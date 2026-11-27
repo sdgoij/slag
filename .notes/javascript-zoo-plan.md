@@ -273,3 +273,46 @@ Traps:
   one >4 GB one), and six `test/harness` self-tests. Three `staging/sm`
   fixtures fail only in the sloppy scenario and pass in strict, which is
   worth a separate look.
+- 2026-11-27, the harness and sloppy-only gaps are closed, and the sweep is
+  **53010/53167 (99.70%)** with `test/harness` at 116/116 and no failures in
+  `language`, `built-ins` or `annexB`:
+  - The template object (`GetTemplateObject`, spec 12.2.9.3) was an array
+    with a null prototype, so the array generics (`map`, `join`) were
+    missing from a tagged template's strings argument — test262's
+    `deepEqual` formatting helpers call `strings.map`. It is created with
+    `%Array.prototype%` now.
+  - `Reflect.construct` accepted a non-constructor `newTarget`; it uses the
+    runtime-level `IsConstructor` (arrows, generators, async functions and
+    methods have no `[[Construct]]`), which is what test262's
+    `isConstructor.js` helper probes.
+  - `%TypedArray%.prototype.sort` was fixed for `-0` earlier, but the
+    optimizing tier still lost the sign: CSE compares `Imm`, whose derived
+    `PartialEq` made `Float(-0.0) == Float(0.0)`, so a `-0` constant was
+    merged into a neighbouring `+0`. `Imm` now compares floats by bits.
+  - `narrow` inferred a frame slot's type from the body's stores alone, so
+    `while (x.length < n) x += x;` over a string parameter typed the load
+    `Number` and lowered the add as f64 (`x` became NaN —
+    `staging/sm/String/replace-math.js`, and this is also why the three
+    "sloppy-only" failures looked mode-dependent). Parameters, `this` and
+    `arguments` are `Function::extern_slots` and never type-inferred.
+  - A class definition is strict code (spec 15.2.1), so its heritage and
+    computed-name expressions now run with `strict` forced on (the VM's
+    `ClassBegin` saves the enclosing strictness, `ClassFinish` and the try
+    frame restore it); `staging/sm/class/strictExecution.js` passes. Object
+    literal methods deliberately keep inheriting the enclosing strictness —
+    test262's `method-definition/*-no-strict` fixtures require the sloppy
+    `this` coercion.
+  - `Symbol.replace` collects all matches before calling the replacer (spec
+    22.2.7.3), which removed an OOM loop when a replacer recompiles the
+    RegExp (`staging/sm/RegExp/replace-compile.js`).
+  - The registry now hands out one box per `Symbol.for` entry (see the
+    previous entry).
+  Validated: clippy `-D warnings` clean; runtime 1202, jit 409, test262 3324
+  (+2 ignored), v8 380 and cli 43 tests pass. Regression tests:
+  `installed_jit_negative_zero_survives_common_subexpression_elimination`,
+  `installed_jit_a_string_parameter_keeps_its_type_in_a_loop`,
+  `class_parts_are_strict_from_a_sloppy_script`,
+  `template_objects_are_arrays_with_array_dot_prototype`,
+  `construct_rejects_a_non_constructor_new_target`,
+  `replace_collects_matches_before_a_recompiling_replacer`. Remaining: 4
+  `intl402/NumberFormat` unit-format cases and 153 `staging/sm` fixtures.

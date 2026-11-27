@@ -10,7 +10,7 @@ use crux::handle::Handle;
 use crux::object::JsObject;
 use crux::property::{PropertyDescriptor, PropertyKey};
 use crux::string::JsString;
-use crux::value::{Value, ValueKind, is_callable, is_constructor};
+use crux::value::{Value, ValueKind, is_callable};
 
 use crate::agent::Agent;
 use crate::context::as_object;
@@ -189,7 +189,10 @@ fn reflect_method(agent: &mut Agent, name: &str, args: &[Value]) -> Result<Value
         }
         "construct" => {
             let target = arg(0);
-            if !is_constructor(&target) {
+            // IsConstructor needs the runtime's slots: crux's Function-level
+            // check reports every ECMAScript function as constructible, so
+            // crux::value::is_constructor would accept an arrow or a method here.
+            if !crate::function::is_constructor(agent, &target) {
                 return Err(JsError::new(
                     ErrorKind::TypeError,
                     "Reflect.construct requires a constructor target".into(),
@@ -198,7 +201,7 @@ fn reflect_method(agent: &mut Agent, name: &str, args: &[Value]) -> Result<Value
             let new_target = match arg(2) {
                 v if v.is_undefined() => target,
                 other => {
-                    if !is_constructor(&other) {
+                    if !crate::function::is_constructor(agent, &other) {
                         return Err(JsError::new(
                             ErrorKind::TypeError,
                             "Reflect.construct newTarget must be a constructor".into(),
@@ -350,6 +353,25 @@ mod tests {
 
     fn str(value: &str) -> Value {
         Value::String(Handle::new(JsString::from_utf8(value)))
+    }
+
+    #[test]
+    fn construct_rejects_a_non_constructor_new_target() {
+        // IsConstructor (spec 7.2.4): arrows, generators, async functions and
+        // methods have no [[Construct]], so none of them can be a newTarget —
+        // this is what test262's isConstructor.js helper probes.
+        for source in [
+            "Reflect.construct(function () {}, [], () => {})",
+            "Reflect.construct(function () {}, [], function* () {})",
+            "Reflect.construct(function () {}, [], async function () {})",
+            "Reflect.construct(function () {}, [], ({ m() {} }).m)",
+            "Reflect.construct(() => {}, [])",
+        ] {
+            assert!(run(source).is_err(), "{source} must throw");
+        }
+        // A plain function and a class are constructors.
+        assert!(run("Reflect.construct(function () {}, [], function () {})").is_ok());
+        assert!(run("Reflect.construct(function () {}, [], class {})").is_ok());
     }
 
     #[test]

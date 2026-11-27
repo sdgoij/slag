@@ -5316,6 +5316,7 @@ extern "C" fn enter_try(ctx: *mut c_void, handler: u64) -> u64 {
         handler: handler as usize,
         saved_env: vm.lexical_env,
         env_depth: vm.env_stack.len(),
+        saved_strict: vm.strict,
     });
     Value::Undefined.bits()
 }
@@ -7924,6 +7925,7 @@ mod tests {
                 crate::env::DeclarativeEnv::new(None),
             )),
             env_depth: 1,
+            saved_strict: false,
         });
         let words = unsafe {
             std::slice::from_raw_parts(

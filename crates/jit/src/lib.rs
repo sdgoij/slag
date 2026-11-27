@@ -11191,6 +11191,60 @@ run(); run(); run(); run(); run(); run(); run(); run(); run();";
     }
 
     #[test]
+    fn installed_jit_negative_zero_survives_common_subexpression_elimination() {
+        // `Imm` equality is bit-based: `-0.0 == 0.0` under IEEE, so a derived
+        // `PartialEq` let CSE merge `Const(-0.0)` into a neighbouring
+        // `Const(+0.0)` and drop the sign of every `-0` constant.
+        let (value, compiled) = with_jit_agent(|agent| {
+            agent
+                .run_script(
+                    "function f() { return -0; }\n\
+                     function isNeg(v) { return Object.is(v, -0); }\n\
+                     for (var i = 0; i < 1000; i++) { f(); isNeg(1); }\n\
+                     (Object.is(f(), -0) ? 1 : 0)\n\
+                       + (isNeg(-0) ? 2 : 0)\n\
+                       + (isNeg(0) ? 4 : 0)",
+                )
+                .expect("runs")
+        });
+        assert_eq!(value.as_number(), Some(3.0));
+        assert!(compiled >= 1, "{compiled} bodies");
+    }
+
+    #[test]
+    fn installed_jit_a_string_parameter_keeps_its_type_in_a_loop() {
+        // `narrow` inferred a slot's type from the body's stores, so a loop over
+        // a string parameter whose only store was `x += x` typed the load
+        // Number and lowered the add as f64 — `x` became NaN. A parameter's
+        // entry value comes from the caller, not the body.
+        let (value, compiled) = with_jit_agent(|agent| {
+            agent
+                .run_script(
+                    "function puff(x, n) { while (x.length < n) { x += x; } return x; }\n\
+                     var out = '';\n\
+                     for (var i = 0; i < 200; i++) { out = puff('ab', 64); }\n\
+                     out.length",
+                )
+                .expect("runs")
+        });
+        assert_eq!(value.as_number(), Some(64.0));
+        assert!(compiled >= 1, "{compiled} bodies");
+        // The numeric shape keeps its arithmetic: the same loop over a Number
+        // parameter still converges.
+        let (value, _) = with_jit_agent(|agent| {
+            agent
+                .run_script(
+                    "function dbl(x, n) { while (x < n) { x += x; } return x; }\n\
+                     var out = 0;\n\
+                     for (var i = 0; i < 200; i++) { out = dbl(1, 64); }\n\
+                     out",
+                )
+                .expect("runs")
+        });
+        assert_eq!(value.as_number(), Some(64.0));
+    }
+
+    #[test]
     fn installed_jit_symbol_strict_equality_uses_the_registry_id() {
         // `Symbol.for` returns a fresh box carrying the registry symbol's id on
         // every call, and a Symbol's identity is that id — not the box. A

@@ -2137,9 +2137,15 @@ pub(crate) fn get_template_object(
     }
     // GetTemplateObject (spec 12.2.9.3): index properties are
     // non-writable/non-configurable, `raw` is non-enumerable, and both
-    // arrays are frozen.
-    let obj = crux::object::JsObject::array_create(None, template.quasis.len() as f64)?;
-    let raw = crux::object::JsObject::array_create(None, template.quasis.len() as f64)?;
+    // arrays are frozen. Step 6 creates them with %Array.prototype%, so the
+    // array generics (`map`, `join`, `instanceof Array`) work on the strings
+    // argument.
+    let array_proto = realm
+        .intrinsics
+        .get("%Array.prototype%")
+        .and_then(|value| value.as_object());
+    let obj = crux::object::JsObject::array_create(array_proto, template.quasis.len() as f64)?;
+    let raw = crux::object::JsObject::array_create(array_proto, template.quasis.len() as f64)?;
     for (index, quasi) in template.quasis.iter().enumerate() {
         let key = &index.to_string();
         // A quasi whose TV is undefined (an invalid escape sequence)

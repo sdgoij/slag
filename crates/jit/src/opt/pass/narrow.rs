@@ -103,8 +103,11 @@ fn is_numeric_inst(inst: &Inst, values: &[bool], slot_numeric: &[bool]) -> bool 
     }
 }
 
-/// Each slot's flag: stored at least once, and every store is a member of the
-/// lattice (`values` carries the value flag for that lattice).
+/// Each slot's flag: stored at least once, every store is a member of the
+/// lattice (`values` carries the value flag for that lattice), and the body
+/// itself supplies the slot's entry value. A parameter (or `this`/
+/// `arguments`) slot's entry value comes from the caller, so a loop body that
+/// only stores a Number must not retype its loads.
 fn slot_flags(func: &Function, values: &[bool], slots: usize) -> Vec<bool> {
     let mut stored = vec![false; slots];
     let mut all = vec![true; slots];
@@ -125,7 +128,9 @@ fn slot_flags(func: &Function, values: &[bool], slots: usize) -> Vec<bool> {
             all[s] &= values.get(value as usize).copied().unwrap_or(false);
         }
     }
-    (0..slots).map(|s| stored[s] && all[s]).collect()
+    (0..slots)
+        .map(|s| stored[s] && all[s] && !func.is_extern_slot(s as u32))
+        .collect()
 }
 
 /// Each value's "is an int32" flag, given the numeric-value flags and the

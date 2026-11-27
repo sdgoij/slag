@@ -188,7 +188,7 @@ impl Effects {
 }
 
 /// A constant or slot payload carried by an instruction.
-#[derive(Clone, PartialEq, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub enum Imm {
     #[default]
     None,
@@ -233,6 +233,59 @@ pub enum Imm {
         op: u32,
         counter: u32,
     },
+}
+
+impl PartialEq for Imm {
+    /// Equality is the *constant's* identity, not IEEE equality: `-0.0` and
+    /// `+0.0` are different constants (CSE must not merge `Const(-0.0)` into
+    /// `Const(+0.0)`, which would silently drop the sign), while two NaNs are
+    /// the same constant bit for bit.
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Imm::None, Imm::None) => true,
+            (Imm::Int(a), Imm::Int(b)) => a == b,
+            (Imm::Float(a), Imm::Float(b)) => a.to_bits() == b.to_bits(),
+            (Imm::Bool(a), Imm::Bool(b)) => a == b,
+            (Imm::Str(a), Imm::Str(b)) => a == b,
+            (Imm::Slot(a), Imm::Slot(b)) => a == b,
+            (Imm::Arg(a), Imm::Arg(b)) => a == b,
+            (Imm::Atom(a), Imm::Atom(b)) => a == b,
+            (Imm::U64(a), Imm::U64(b)) => a == b,
+            (
+                Imm::Context {
+                    depth: d1,
+                    index: i1,
+                },
+                Imm::Context {
+                    depth: d2,
+                    index: i2,
+                },
+            ) => d1 == d2 && i1 == i2,
+            (
+                Imm::ForOfBind {
+                    slot: s1,
+                    cursor: c1,
+                },
+                Imm::ForOfBind {
+                    slot: s2,
+                    cursor: c2,
+                },
+            ) => s1 == s2 && c1 == c2,
+            (
+                Imm::RegResume {
+                    step: s1,
+                    op: o1,
+                    counter: c1,
+                },
+                Imm::RegResume {
+                    step: s2,
+                    op: o2,
+                    counter: c2,
+                },
+            ) => s1 == s2 && o1 == o2 && c1 == c2,
+            _ => false,
+        }
+    }
 }
 
 /// An instruction opcode.
@@ -597,6 +650,13 @@ pub struct Function {
     blocks: Vec<Block>,
     value_types: Vec<Type>,
     entry: BlockId,
+    /// Frame slots whose entry value the body does not write: the parameters
+    /// (`0..arity`), plus the `this` and `arguments` slots when the body uses
+    /// them. The caller fills them, so a type inferred from the body's own
+    /// stores does not describe their value on entry — a slot stored only
+    /// inside a loop is still whatever the caller passed on the first
+    /// iteration.
+    extern_slots: Vec<u32>,
 }
 
 impl Function {
@@ -607,7 +667,22 @@ impl Function {
             blocks: vec![Block::default()],
             value_types: Vec::new(),
             entry: 0,
+            extern_slots: Vec::new(),
         }
+    }
+
+    /// Record a slot whose entry value comes from the caller (`0..arity` and
+    /// the `this`/`arguments` slots).
+    pub fn push_extern_slot(&mut self, slot: u32) {
+        if !self.extern_slots.contains(&slot) {
+            self.extern_slots.push(slot);
+        }
+    }
+
+    /// Whether the body's own stores fully define `slot`'s value.
+    #[must_use]
+    pub fn is_extern_slot(&self, slot: u32) -> bool {
+        self.extern_slots.contains(&slot)
     }
 
     /// The entry block.

@@ -10009,12 +10009,13 @@ mod tests {
     }
 
     /// The strict byte is not decoration. A class method is strict whatever its
-    /// own body says and an object method inherits the strictness of the code it
-    /// was written in, and the evaluation the restore runs is the only place that
-    /// can be told which — so the wrapper is strict code exactly when the record
-    /// says strict. The class half is also the shape deno's walk reaches next: a
-    /// class **with** a method, whose prototype's method is carried through the
-    /// class record's own graph.
+    /// own body says (class code is strict, spec 15.2.1) and an object method
+    /// inherits the strictness of the code it was written in, and the
+    /// evaluation the restore runs is the only place that can be told which — so
+    /// the wrapper is strict code exactly when the record says strict. The class
+    /// half is also the shape deno's walk reaches next: a class **with** a
+    /// method, whose prototype's method is carried through the class record's own
+    /// graph.
     #[test]
     fn a_methods_strictness_survives_the_restore() {
         let mut isolate = api::Isolate::new();

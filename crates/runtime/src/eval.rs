@@ -3158,6 +3158,49 @@ mod tests {
     }
 
     #[test]
+    fn class_parts_are_strict_from_a_sloppy_script() {
+        // ClassDefinitionEvaluation is strict code (spec 15.2.1): a write to a
+        // non-extensible object throws in a class's computed name or heritage
+        // even when the surrounding script is sloppy. An object literal's
+        // method, by contrast, inherits the enclosing strictness.
+        assert!(run("(class { [Object.preventExtensions({}).p = 1]() {} })").is_err());
+        assert!(run("(class extends ((Object.preventExtensions({}).p = 1), Object) {})").is_err());
+        // A throw out of a class part restores the enclosing strictness (the
+        // try frame carries it), so the catch runs sloppy again.
+        assert_eq!(
+            run(
+                "var leaked = false; try { class C { [(() => { throw 1; })()]() {} } } \
+                 catch (e) { leaked = (function () { undeclaredSloppy = 1; return true; })(); } \
+                 leaked"
+            )
+            .unwrap(),
+            Value::Boolean(true)
+        );
+        // A sloppy object method still coerces `this` (methods are not strict
+        // on their own — only class code is).
+        assert_eq!(
+            run("({ m() { return typeof this; } }).m.call(undefined)").unwrap(),
+            Value::String(Handle::new(JsString::from_utf8("object")))
+        );
+    }
+
+    #[test]
+    fn template_objects_are_arrays_with_array_dot_prototype() {
+        // GetTemplateObject (spec 12.2.9.3 step 6) creates the object with
+        // %Array.prototype%, so the array generics work on the strings
+        // argument; a null-prototype array broke test262's deepEqual helpers.
+        assert_eq!(
+            run("(function (s) { return [Array.isArray(s), typeof s.map, \
+                 s.map(function (x) { return x; }).join('|'), s.raw.join('|'), \
+                 Object.getPrototypeOf(s) === Array.prototype].join(','); })`a${1}b`")
+            .unwrap(),
+            Value::String(Handle::new(JsString::from_utf8(
+                "true,function,a|b,a|b,true"
+            )))
+        );
+    }
+
+    #[test]
     fn sequence_comma() {
         assert_eq!(run("(1, 2, 3)").unwrap(), Value::Number(3.0));
         assert_eq!(

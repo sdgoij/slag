@@ -594,12 +594,20 @@ impl Vm {
                     context.private_environment = Some(class_private_env);
                 }
                 self.lexical_env = class_env;
+                // A class definition is strict mode code (spec 15.2.1): the
+                // heritage and computed-name expressions must evaluate with
+                // `strict` on, even from a sloppy script. `ClassFinish` puts
+                // the enclosing strictness back (and the try machinery does so
+                // when one of those expressions throws).
+                let saved_strict = self.strict;
+                self.strict = true;
                 self.class_stack.push(ClassEvalState {
                     class_env,
                     class_private_env,
                     outer_private_env,
                     outer_env,
                     heritage: None,
+                    saved_strict,
                 });
             }
             Step::ClassHeritage => {
@@ -642,6 +650,7 @@ impl Vm {
                     )
                 })?;
                 self.lexical_env = state.outer_env;
+                self.strict = state.saved_strict;
                 if let Ok(mut context) = agent.running_context_mut() {
                     context.lexical_environment = state.outer_env;
                     context.private_environment = state.outer_private_env;

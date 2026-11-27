@@ -2611,6 +2611,10 @@ pub struct TryFrame {
     pub handler: usize,
     pub saved_env: EnvRef,
     pub env_depth: usize,
+    /// The strictness in effect when the try began. A class definition's
+    /// heritage/computed-name expression runs with `strict` forced on (spec
+    /// 15.2.1), so a throw that unwinds to this handler must put it back.
+    pub saved_strict: bool,
 }
 
 impl Trace for TryFrame {
@@ -5132,6 +5136,8 @@ pub struct ClassEvalState {
     pub outer_private_env: Option<crux::handle::Handle<crate::context::PrivateEnvironment>>,
     pub outer_env: EnvRef,
     pub heritage: Option<Value>,
+    /// The enclosing strictness, restored at `ClassFinish`.
+    pub saved_strict: bool,
 }
 
 /// The per-`yield*` delegation state.
@@ -10083,6 +10089,7 @@ impl Vm {
                         handler: *handler,
                         saved_env: self.lexical_env,
                         env_depth: self.env_stack.len(),
+                        saved_strict: self.strict,
                     });
                 }
                 Step::Exit { after } => {
@@ -16008,6 +16015,7 @@ impl Vm {
                         .is_some_and(|h| h.finally.is_some());
                     let saved_env = self.try_stack[index].saved_env;
                     let env_depth = self.try_stack[index].env_depth;
+                    let saved_strict = self.try_stack[index].saved_strict;
                     if !has_finally {
                         // Keep the frame when a finally is pending: the catch's
                         // `Exit` routes through it (spec 14.15.4 step 5: the
@@ -16019,6 +16027,7 @@ impl Vm {
                     // thrown value) before restoring the saved environment.
                     self.pending_catch_disposal = Some((saved_env, env_depth));
                     self.thrown = Some(value);
+                    self.strict = saved_strict;
                     let catch_start = body
                         .handlers
                         .get(handler_index)
@@ -16048,6 +16057,7 @@ impl Vm {
                         handler,
                     });
                     self.restore_env(frame.saved_env, frame.env_depth);
+                    self.strict = frame.saved_strict;
                     let finally = body
                         .handlers
                         .get(frame.handler)
@@ -24599,8 +24609,11 @@ impl Compiler {
         });
         // Every part of a class is strict mode code (spec 15.2.1): function
         // expressions/arrows in the heritage and computed keys inherit strict
-        // even from a sloppy script.
+        // even from a sloppy script, and so must the code that evaluates them
+        // (an assignment to a non-extensible object throws).
         self.class_depth += 1;
+        let saved_strict = self.strict;
+        self.strict = true;
         if let Some(heritage) = &class.heritage {
             self.compile_expr(heritage)?;
             self.emit(Step::ClassHeritage);
@@ -24611,6 +24624,7 @@ impl Compiler {
                 self.emit(Step::ClassKeyToPropertyKey);
             }
         }
+        self.strict = saved_strict;
         self.class_depth -= 1;
         self.emit(Step::ClassFinish {
             class: Box::new(class.clone()),

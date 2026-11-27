@@ -226,6 +226,20 @@ fn lift_impl(body: &CompiledBody, guard_reads: bool) -> Result<Function, Unsuppo
     let depths = stack_depths(steps, &block_starts, &ends, &terms, &succs)?;
 
     let mut func = Function::new();
+    // `narrow` may infer a slot's type from the body's stores, which is only
+    // sound for a slot the body also initializes. Params, `this` and
+    // `arguments` arrive from the caller, so a loop body that only stores a
+    // Number must not retype their entry value (a string `s += s` compiled as
+    // an f64 add).
+    for slot in 0..scope.arity {
+        func.push_extern_slot(slot as u32);
+    }
+    if let Some(slot) = scope.this_slot {
+        func.push_extern_slot(slot as u32);
+    }
+    if let Some(slot) = scope.arguments_slot {
+        func.push_extern_slot(slot as u32);
+    }
     for _ in 1..nb {
         func.push_block();
     }
