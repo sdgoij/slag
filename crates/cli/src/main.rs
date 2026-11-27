@@ -12,6 +12,7 @@
 //! certified bodies in the interpreter; the Cranelift JIT is on by default
 //! when the `jit` feature is compiled and this flag does not exist without
 //! it), `--jit-bench` (run the JIT-vs-interpreter comparison suite),
+//! `--module` (run the file as an ES module; `.mjs` implies it),
 //! `--test262-object` (install test262's `$262` host object), and
 //! the accepted-no-op knobs `--stack-size N`,
 //! `--max-old-space N`, `--harmony-*`, and `--allow-fs[=ROOT]` (install the
@@ -25,6 +26,8 @@ use std::time::Instant;
 
 use crux::error::JsError;
 use runtime::embed::{Context, JsValue};
+
+mod module_loader;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -49,6 +52,9 @@ struct Options {
     nursery_stress: bool,
     nursery_threshold: Option<usize>,
     jsx: bool,
+    /// `--module`: run the file as an ES module. A `.mjs` file selects this
+    /// without the flag.
+    module: bool,
     /// `--test262-object`: install test262's `$262` host object (`global`,
     /// `evalScript`, `gc`, `createRealm`, `detachArrayBuffer`, `IsHTMLDDA`,
     /// `AbstractModuleSource`) before the script runs.
@@ -101,6 +107,7 @@ fn parse(args: &[String]) -> Command {
             "--dump-ast" => options.dump_ast = true,
             "--dump-tokens" => options.dump_tokens = true,
             "--jsx" => options.jsx = true,
+            "--module" | "-m" => options.module = true,
             "--test262-object" => options.test262_object = true,
             "--allow-fs" => options.allow_fs = Some(None),
             flag if flag.starts_with("--allow-fs=") => {
@@ -224,6 +231,7 @@ fn run(command: Command) -> Result<(), u8> {
             eprintln!("  --help, -h");
             eprintln!("  --dump-ast, --dump-tokens");
             eprintln!("  --jsx                     parse the file/input with the JSX extension");
+            eprintln!("  --module, -m              run the file as an ES module (.mjs implies it)");
             eprintln!("  --test262-object          install test262's $262 host object");
             eprintln!(
                 "  --allow-fs[=ROOT]         install the host fs global (confined to ROOT when given)"
@@ -380,16 +388,9 @@ fn run_file(file: &str, args: &[String], options: &Options) -> Result<(), u8> {
     run_file_inner(file, args, options, &source)
 }
 
-fn run_file_inner(file: &str, args: &[String], options: &Options, source: &str) -> Result<(), u8> {
-    if options.dump_tokens {
-        dump_tokens(source)?;
-    }
-    if options.dump_ast {
-        dump_ast(source)?;
-    }
-    if options.print_bytecode {
-        dump_bytecode(source)?;
-    }
+/// Build the context both the script and module runners use: the GC knobs,
+/// the optional JIT, the host globals, and `process.argv`.
+fn build_context(file: &str, args: &[String], options: &Options) -> Result<Context, u8> {
     let mut context = Context::new().map_err(report)?;
     context.set_gc_stress(options.gc_stress);
     // `--gc-stress` already forces the minor audit on; the disjunction keeps
@@ -435,10 +436,29 @@ fn run_file_inner(file: &str, args: &[String], options: &Options, source: &str) 
     if options.test262_object {
         context.install_test262_host().map_err(report)?;
     }
-    let result = if options.jsx {
-        context.eval_jsx(source)
+    Ok(context)
+}
+
+fn run_file_inner(file: &str, args: &[String], options: &Options, source: &str) -> Result<(), u8> {
+    if options.module || module_loader::is_module_path(std::path::Path::new(file)) {
+        return run_module_file(file, args, options, source);
+    }
+    if options.dump_tokens {
+        dump_tokens(source)?;
+    }
+    if options.dump_ast {
+        dump_ast(source)?;
+    }
+    if options.print_bytecode {
+        dump_bytecode(source)?;
+    }
+    let mut context = build_context(file, args, options)?;
+    let result = if !options.jsx && module_loader::uses_dynamic_import(source) {
+        module_loader::run_script(&mut context, std::path::Path::new(file), source)
+    } else if options.jsx {
+        context.eval_jsx(source).map(|_| ())
     } else {
-        context.eval(source)
+        context.eval(source).map(|_| ())
     };
     finish_gc_trace();
     match result {
@@ -450,6 +470,17 @@ fn run_file_inner(file: &str, args: &[String], options: &Options, source: &str) 
             Err(1)
         }
     }
+}
+
+/// Compile and evaluate a module graph rooted at `file`.
+fn run_module_file(file: &str, args: &[String], options: &Options, source: &str) -> Result<(), u8> {
+    let mut context = build_context(file, args, options)?;
+    let result = module_loader::run(&mut context, std::path::Path::new(file), source);
+    finish_gc_trace();
+    result.map_err(|error| {
+        eprintln!("slag: {}", render_error(&mut context, &error));
+        1
+    })
 }
 
 /// Lex `source` and print every token.
@@ -515,24 +546,7 @@ fn dump_bytecode(source: &str) -> Result<(), u8> {
 /// The REPL: read lines, continue while the input is syntactically
 /// incomplete, evaluate complete inputs, and print the completion value.
 fn repl(options: &Options) -> Result<(), u8> {
-    let mut context = Context::new().map_err(report)?;
-    context.set_gc_stress(options.gc_stress);
-    context.set_gc_verify(options.gc_verify || options.gc_stress);
-    apply_nursery_options(&mut context, options);
-    if let Some(root) = &options.allow_fs {
-        context.install_fs_in(root.as_deref()).map_err(report)?;
-    }
-    if options.jsx {
-        context.install_rlx().map_err(report)?;
-    }
-    if options.test262_object {
-        context.install_test262_host().map_err(report)?;
-    }
-    // The JIT is on by default when compiled; only `--jitless` turns it off.
-    #[cfg(feature = "jit")]
-    if !options.jitless {
-        jit::install(context.agent_mut()).map_err(report)?;
-    }
+    let mut context = build_context("", &[], options)?;
     println!("slag {VERSION} REPL (type .exit or Ctrl-D to quit)");
     let stdin = io::stdin();
     let mut buffer = String::new();
@@ -1270,6 +1284,23 @@ mod tests {
     }
 
     #[test]
+    fn module_flag_is_recognized() {
+        for flag in ["--module", "-m"] {
+            assert_eq!(
+                parse(&[flag.into(), "a.js".into()]),
+                Command::Run {
+                    file: "a.js".into(),
+                    args: vec![],
+                    options: Options {
+                        module: true,
+                        ..Options::default()
+                    },
+                }
+            );
+        }
+    }
+
+    #[test]
     fn extra_args_become_script_arguments() {
         assert_eq!(
             parse(&["a.js".into(), "b.js".into(), "c".into()]),
@@ -1404,6 +1435,31 @@ mod tests {
         let result = run_file(path.to_str().unwrap(), &[], &options);
         std::fs::remove_file(&path).ok();
         assert_eq!(result, Ok(()));
+    }
+
+    #[test]
+    fn runs_a_module_file_from_the_extension_and_the_flag() {
+        let dir = std::env::temp_dir().join(format!("slag_cli_module_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("dep.js"), "export const value = 42;\n").unwrap();
+        let body = "import { value } from './dep.js';\n\
+                    if (value !== 42) throw new Error('bad value');\n";
+        let with_extension = dir.join("main.mjs");
+        std::fs::write(&with_extension, body).unwrap();
+        let extension_result = run_file(with_extension.to_str().unwrap(), &[], &Options::default());
+        let with_flag = dir.join("main.js");
+        std::fs::write(&with_flag, body).unwrap();
+        let flag_result = run_file(
+            with_flag.to_str().unwrap(),
+            &[],
+            &Options {
+                module: true,
+                ..Options::default()
+            },
+        );
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(extension_result, Ok(()));
+        assert_eq!(flag_result, Ok(()));
     }
 
     #[test]

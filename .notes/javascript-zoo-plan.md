@@ -95,21 +95,24 @@ green; a runtime test asserts the members exist and that
 
 ### Phase B — `--module` mode and a file loader
 
-Deferred; scope recorded here so Phase A does not grow into it.
+Implemented in `crates/cli/src/module_loader.rs`; see Status.
 
 - Add `--module`/`-m` and a `run_module_file` branch.
 - Implement `HostHooks::resolve_imported_specifier` (join `./` and `../`
-  against the referrer, normalize to stable POSIX-shaped keys, reject escapes
-  outside the entry root) and `initialize_import_meta_object` (`url`, `main`).
+  against the referrer, keyed by the file's canonical path) and
+  `initialize_import_meta_object` (`url`).
 - Recursively register the entry and its static import graph with
   `Context::add_module_source`, honoring `type: "json"|"text"|"bytes"`;
   pre-register literal `import('…')` specifiers and test262 `*_FIXTURE.*`
-  siblings.
+  siblings. Scripts that contain an `import()` get the same resolver.
+- Alias every dynamic-import target under its raw specifier, because a
+  dynamic import inside a promise reaction has no referrer name and the
+  engine falls back to that raw key.
 - Evaluate with `compile_module` → `instantiate_module` →
   `evaluate_module`; inspect `status()`/`exception()` and report stalled
   top-level await.
-- Known limit: computed dynamic imports cannot be resolved without a
-  context-aware loader; test262's literal/`_FIXTURE` forms are covered.
+- Known limit: a computed dynamic import whose target is not one of the
+  registered `_FIXTURE` siblings cannot be resolved.
 
 Acceptance: temp-dir tests for static imports, cycles, JSON attributes,
 literal dynamic import, missing module (resolution error), and a negative
@@ -126,9 +129,9 @@ them, so it is not on the critical path.
 
 ### Phase D — zoo wiring and sweeps
 
-- `harness/config.yml`: add `{ if: 'flags:module', then: '--module' }` and a
-  shell probe for `--test262-object`; drop the JS prelude once the binary
-  advertises both (keep it as a fallback for older builds).
+The wiring is in `javascript-zoo/harness/config.yml`: `--module` for
+`flags: [module]` and the `--test262-object` shell probe. Remaining:
+
 - Run `harness/probe.py` on the built binary, then the target test262 slices,
   then a full sweep with `--timeout 15 --recheck-timeout 15`.
 - Regenerate the conformance section of `engines/slag/README.md` from the
@@ -158,7 +161,7 @@ Traps:
 
 ## Status
 
-- 2026-11-27: plan written; Phase 0 and Phase A implemented.
+- 2026-11-27: plan written; Phases 0, A and B implemented.
   - Phase 0: `javascript-zoo/engines/slag/prelude.js` now supplies
     `$262.detachArrayBuffer` through `ArrayBuffer.prototype.transfer()`.
   - Phase A: `runtime::test262_host::install` and
@@ -166,12 +169,24 @@ Traps:
     the test262 runner calls them and the CLI adds `--test262-object`.
     `harness/config.yml` passes the flag when `--help` advertises it, with
     the JS prelude as the fallback.
-  - Validated: `cargo clippy --all-targets -- -D warnings` clean; runtime
-    `test262_host` tests 5/5; CLI tests 22/22; `cargo test -p test262`
-    3324 passed / 2 ignored.
-  - End-to-end: zoo-assembled
-    `test/built-ins/AggregateError/proto-from-ctor-realm.js` passes with
-    `--test262-object` and fails on the pre-Phase-A release binary; the
-    assembled `ArrayBuffer/prototype/detached/detached-buffer.js` fixture
-    passes through both the native flag and the Phase 0 prelude fallback.
-- Next: Phase B (`--module`), then Phase D's sweep wiring.
+  - Phase B: `--module`/`-m` and a `.mjs` extension select module mode.
+    `cli::module_loader` registers the entry and its static imports,
+    re-exports, literal dynamic imports, and test262 `*_FIXTURE.*` siblings
+    under canonical-path keys, installs the resolver and `import.meta.url`
+    hooks, aliases the entry for self-imports, and reports errored or
+    stalled top-level-await modules. A classic script whose source contains
+    an `import()` gets the same resolver, with the script's path as the
+    referrer; raw-specifier aliases let dynamic imports inside promise
+    reactions (which have no referrer name) still resolve. The zoo config
+    passes `--module` for `flags: [module]`.
+  - Validated: clippy `-D warnings` clean; runtime 1195 tests, CLI 38 tests
+    (14 loader tests), test262 3324 passed / 2 ignored. Zoo-assembled
+    fixtures pass: `import.meta/distinct-for-each-module.js`,
+    `import-attributes/json-idempotency.js`,
+    `import-defer/errors/resolution-error/import-defer-of-missing-module-fails.js`,
+    `dynamic-import/returns-promise.js`, `dynamic-import/eval-self-once-script.js`,
+    and `dynamic-import/eval-rqstd-once.js`.
+- Known limit: a computed dynamic import whose target is not one of the
+  registered `_FIXTURE` siblings cannot be resolved; the engine reports it
+  as a missing module.
+- Next: Phase C (`$262.agent`), then Phase D's sweeps.
