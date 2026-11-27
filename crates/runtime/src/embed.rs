@@ -2797,6 +2797,16 @@ impl Context {
         Ok(())
     }
 
+    /// Install the test262 `$262` host object on this context's current
+    /// realm (test262 `INTERPRETING.md`): `global`, `evalScript`, `gc`,
+    /// `createRealm`, `detachArrayBuffer`, `IsHTMLDDA`, and
+    /// `AbstractModuleSource`. The engine's own conformance runner installs
+    /// the same object through this entry point, and the CLI's
+    /// `--test262-object` switch asks for it.
+    pub fn install_test262_host(&mut self) -> Result<(), JsError> {
+        crate::test262_host::install(&mut self.agent)
+    }
+
     /// Install an `fs` global with a minimal Node-style subset —
     /// `readFileSync`, `writeFileSync`, `readdirSync`, `statSync` — backed
     /// by the host filesystem. Not a full Node `fs`; enough for host tools

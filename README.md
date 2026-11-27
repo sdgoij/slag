@@ -101,7 +101,8 @@ root the global sees the whole filesystem, with one every path is canonicalized
 and must stay inside it. `readFileSync` returns the raw bytes as a `Uint8Array`
 unless a `'utf8'` encoding is passed. The CLI also accepts `--dump-ast`,
 `--dump-tokens`, `--print-bytecode` (dump the compiled `Step` stream),
-`--bench` (interpreter micro-benchmarks), and — when the JIT feature is
+`--bench` (interpreter micro-benchmarks), `--test262-object` (install
+test262's `$262` host object), and — when the JIT feature is
 compiled, the default — `--jitless` (disable the Cranelift JIT for the run;
 it is on by default) and `--jit-bench` (time JIT vs interpreter). Scripts
 get the full `WebAssembly` global in every realm, matching V8/Node; the

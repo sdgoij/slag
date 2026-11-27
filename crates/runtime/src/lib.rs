@@ -42,6 +42,7 @@ pub mod script;
 pub mod snapshot;
 pub mod stack;
 pub mod step_stats;
+pub mod test262_host;
 mod time;
 #[cfg(feature = "workers")]
 pub mod workers;

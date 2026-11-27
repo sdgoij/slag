@@ -91,13 +91,13 @@ assert.throws = function (expectedErrorConstructor, func) {
     /// The harness-global helpers beyond `assert.throws` that the vendored
     /// fixtures rely on, defined in JS because they need user-level calls
     /// (property access, Array.isArray, eval) the native closures cannot make:
-    /// `assert.compareArray` (real assert.js), the `$262` host object with
-    /// `detachArrayBuffer` (detaches through `ArrayBuffer.prototype.transfer`)
-    /// and `evalScript`, the `$DETACHBUFFER` helper of `detachArrayBuffer.js`,
-    /// and a throwable `Test262Error` (the harness include files call it
-    /// without `new`, e.g. `throw Test262Error("...")` in testTypedArray.js).
-    /// The `verifyProperty`-family comes from the real propertyHelper.js when
-    /// included.
+    /// `assert.compareArray` (real assert.js), the `$DETACHBUFFER` helper of
+    /// `detachArrayBuffer.js`, and a throwable `Test262Error` (the harness
+    /// include files call it without `new`, e.g. `throw
+    /// Test262Error("...")` in testTypedArray.js). The `$262` host object
+    /// itself is installed natively by `runtime::test262_host` before the
+    /// fixture runs. The `verifyProperty`-family comes from the real
+    /// propertyHelper.js when included.
     const HARNESS_PRELUDE: &str = r#"
 // Host shell functions the fixtures assume (d8/shell `print`); a no-op that
 // echoes the argument is enough for the vendored fixtures.
@@ -193,20 +193,6 @@ function formatSimpleValue(value) {
 // "undefined is not a function".
 assert._formatIdentityFreeValue = formatIdentityFreeValue;
 assert._toString = formatSimpleValue;
-
-$262 = {};
-$262.global = globalThis;
-$262.detachArrayBuffer = function (buffer) {
-  if (typeof buffer !== "object" || buffer === null || typeof buffer.transfer !== "function") {
-    throw new Test262Error("No method available to detach an ArrayBuffer");
-  }
-  if (buffer.detached) {
-    // A host detach is idempotent (the sort fixtures detach repeatedly).
-    return;
-  }
-  buffer.transfer();
-};
-// `$262.evalScript` is installed natively (it must run as a Script).
 
 function $DETACHBUFFER(buffer) {
   $262.detachArrayBuffer(buffer);
@@ -10971,7 +10957,7 @@ var $DONE = function (error) {
         if !skip_harness {
             agent.run_script(HARNESS_PRELUDE).map_err(|e| e.message)?;
         }
-        install_realm_host_hooks(&mut agent)?;
+        runtime::test262_host::install(&mut agent).map_err(|e| e.message)?;
         // The atomicsHelper fixtures drive `$262.agent`: install the host
         // API (start/broadcast/getReport/sleep/monotonicNow) backed by a
         // per-fixture hub shared with the worker threads before the include
@@ -11145,7 +11131,7 @@ var $DONE = function (error) {
         if !skip_harness {
             agent.run_script(HARNESS_PRELUDE).map_err(|e| e.message)?;
         }
-        install_realm_host_hooks(&mut agent)?;
+        runtime::test262_host::install(&mut agent).map_err(|e| e.message)?;
         if fm.includes.iter().any(|i| i == "atomicsHelper.js") {
             let hub = Arc::new(AgentHub::new());
             install_agent_api(&mut agent, hub)?;
@@ -11561,138 +11547,6 @@ var $DONE = function (error) {
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-    }
-
-    /// Install the `$262` host hooks shared by the script and module paths:
-    /// `evalScript` (evaluates as a Script via intrinsic dispatch), `createRealm`
-    /// (a fresh realm), and `IsHTMLDDA` (the Annex B.3.7 host object).
-    fn install_realm_host_hooks(agent: &mut Agent) -> Result<(), String> {
-        // `$262.evalScript` evaluates its source as a Script (test262 host
-        // spec) — global declaration instantiation, not direct eval. The
-        // native closure cannot reach the agent, so it is dispatched by
-        // intrinsic identity (the `%eval%` pattern) in the runtime.
-        let realm = agent.current_realm().map_err(|e| e.message)?;
-        let eval_script = Function::create_builtin(
-            Some(JsString::from_utf8("evalScript")),
-            1,
-            Box::new(|_agent, _, _| {
-                Err(JsError::new(
-                    ErrorKind::TypeError,
-                    "evalScript must be called through the agent".into(),
-                ))
-            }),
-            None,
-            None,
-        )
-        .map_err(|e| e.message)?;
-        realm
-            .intrinsics
-            .define("%evalScript%", Value::Function(eval_script));
-        let dollar_two_six_two = realm
-            .global_object
-            .get(&JsString::from_utf8("$262"))
-            .map_err(|e| e.message)?;
-        let ValueKind::Object(dollar_two_six_two_obj) = dollar_two_six_two.kind() else {
-            return Err("$262 is not an object".into());
-        };
-        dollar_two_six_two_obj
-            .set(
-                &JsString::from_utf8("evalScript"),
-                Value::Function(eval_script),
-                true,
-            )
-            .map_err(|e| e.message)?;
-        // `$262.gc()` (test262 host spec): force a full collection, making
-        // the WeakMap/WeakSet ephemeron and WeakRef/FinalizationRegistry
-        // semantics observable (GC-3/GC-4).
-        let gc = Function::create_builtin(
-            Some(JsString::from_utf8("gc")),
-            0,
-            Box::new(|_agent, _, _| {
-                let agent = runtime::context::callback_agent(_agent)?;
-                agent.collect_garbage();
-                Ok(Value::Undefined)
-            }),
-            None,
-            None,
-        )
-        .map_err(|e| e.message)?;
-        dollar_two_six_two_obj
-            .set(&JsString::from_utf8("gc"), Value::Function(gc), true)
-            .map_err(|e| e.message)?;
-        // `$262.createRealm` (test262 host spec): a fresh realm with its own
-        // intrinsics and global object, returned as `{ global, evalScript }`.
-        // The record's `evalScript` evaluates as a Script in that realm (the
-        // closure captures the realm; the agent comes from the enclosing
-        // `with_agent` window).
-        let create_realm = Function::create_builtin(
-            Some(JsString::from_utf8("createRealm")),
-            0,
-            Box::new(|_agent, _, _| {
-                let agent = runtime::context::callback_agent(_agent)?;
-                let new_realm = runtime::realm::initialize_host_defined_realm(agent)?;
-                let record = JsObject::ordinary_object_create(None);
-                record.create_data_property_or_throw(
-                    &JsString::from_utf8("global"),
-                    Value::Object(new_realm.global_object),
-                )?;
-                let eval_script = Function::create_builtin(
-                    Some(JsString::from_utf8("evalScript")),
-                    1,
-                    Box::new(move |_agent, _, args| {
-                        let agent = runtime::context::callback_agent(_agent)?;
-                        let source = args.first().cloned().unwrap_or(Value::Undefined);
-                        let text = runtime::context::to_string(agent, &source)?;
-                        agent.push_bootstrap_context(new_realm);
-                        let result = agent.run_script(&text.to_string_lossy());
-                        agent.pop_bootstrap_context();
-                        result
-                    }),
-                    None,
-                    None,
-                )?;
-                record.create_data_property_or_throw(
-                    &JsString::from_utf8("evalScript"),
-                    Value::Function(eval_script),
-                )?;
-                Ok(Value::Object(record))
-            }),
-            None,
-            None,
-        )
-        .map_err(|e| e.message)?;
-        dollar_two_six_two_obj
-            .set(
-                &JsString::from_utf8("createRealm"),
-                Value::Function(create_realm),
-                true,
-            )
-            .map_err(|e| e.message)?;
-        // `$262.IsHTMLDDA` (Annex B.3.7): the host object with an
-        // [[IsHTMLDDA]] internal slot — `typeof` "undefined", falsy,
-        // callable (returns null), and loosely equal to null/undefined.
-        let is_htmldda = Value::Object(JsObject::is_htmldda_object_create(
-            realm
-                .intrinsics
-                .get("%Object.prototype%")
-                .and_then(|value| value.as_object()),
-        ));
-        dollar_two_six_two_obj
-            .set(&JsString::from_utf8("IsHTMLDDA"), is_htmldda, true)
-            .map_err(|e| e.message)?;
-        // `$262.AbstractModuleSource` (source-phase-imports): the
-        // `%AbstractModuleSource%` constructor, for the `instanceof` checks in
-        // the source-phase fixtures.
-        if let Some(abstract_module_source) = realm.intrinsics.get("%AbstractModuleSource%") {
-            dollar_two_six_two_obj
-                .set(
-                    &JsString::from_utf8("AbstractModuleSource"),
-                    abstract_module_source,
-                    true,
-                )
-                .map_err(|e| e.message)?;
-        }
-        Ok(())
     }
 
     /// The per-fixture hub the `$262.agent` host API (`atomicsHelper.js`)

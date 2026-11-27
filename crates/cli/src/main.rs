@@ -11,7 +11,8 @@
 //! `--print-bytecode` (print the compiled step stream), `--jitless` (run
 //! certified bodies in the interpreter; the Cranelift JIT is on by default
 //! when the `jit` feature is compiled and this flag does not exist without
-//! it), `--jit-bench` (run the JIT-vs-interpreter comparison suite), and
+//! it), `--jit-bench` (run the JIT-vs-interpreter comparison suite),
+//! `--test262-object` (install test262's `$262` host object), and
 //! the accepted-no-op knobs `--stack-size N`,
 //! `--max-old-space N`, `--harmony-*`, and `--allow-fs[=ROOT]` (install the
 //! host `fs` global; without a root it is unrestricted, with one every path
@@ -48,6 +49,10 @@ struct Options {
     nursery_stress: bool,
     nursery_threshold: Option<usize>,
     jsx: bool,
+    /// `--test262-object`: install test262's `$262` host object (`global`,
+    /// `evalScript`, `gc`, `createRealm`, `detachArrayBuffer`, `IsHTMLDDA`,
+    /// `AbstractModuleSource`) before the script runs.
+    test262_object: bool,
     /// `--allow-fs[=ROOT]`: install the host `fs` global. Without a root the
     /// script gets the whole filesystem; with one, every path is confined.
     allow_fs: Option<Option<std::path::PathBuf>>,
@@ -96,6 +101,7 @@ fn parse(args: &[String]) -> Command {
             "--dump-ast" => options.dump_ast = true,
             "--dump-tokens" => options.dump_tokens = true,
             "--jsx" => options.jsx = true,
+            "--test262-object" => options.test262_object = true,
             "--allow-fs" => options.allow_fs = Some(None),
             flag if flag.starts_with("--allow-fs=") => {
                 let root = &flag["--allow-fs=".len()..];
@@ -218,6 +224,7 @@ fn run(command: Command) -> Result<(), u8> {
             eprintln!("  --help, -h");
             eprintln!("  --dump-ast, --dump-tokens");
             eprintln!("  --jsx                     parse the file/input with the JSX extension");
+            eprintln!("  --test262-object          install test262's $262 host object");
             eprintln!(
                 "  --allow-fs[=ROOT]         install the host fs global (confined to ROOT when given)"
             );
@@ -425,6 +432,9 @@ fn run_file_inner(file: &str, args: &[String], options: &Options, source: &str) 
         argv.extend(args.iter().cloned());
         context.install_process_argv(&argv).map_err(report)?;
     }
+    if options.test262_object {
+        context.install_test262_host().map_err(report)?;
+    }
     let result = if options.jsx {
         context.eval_jsx(source)
     } else {
@@ -514,6 +524,9 @@ fn repl(options: &Options) -> Result<(), u8> {
     }
     if options.jsx {
         context.install_rlx().map_err(report)?;
+    }
+    if options.test262_object {
+        context.install_test262_host().map_err(report)?;
     }
     // The JIT is on by default when compiled; only `--jitless` turns it off.
     #[cfg(feature = "jit")]
@@ -1242,6 +1255,21 @@ mod tests {
     }
 
     #[test]
+    fn test262_object_flag_is_recognized() {
+        assert_eq!(
+            parse(&["--test262-object".into(), "a.js".into()]),
+            Command::Run {
+                file: "a.js".into(),
+                args: vec![],
+                options: Options {
+                    test262_object: true,
+                    ..Options::default()
+                },
+            }
+        );
+    }
+
+    #[test]
     fn extra_args_become_script_arguments() {
         assert_eq!(
             parse(&["a.js".into(), "b.js".into(), "c".into()]),
@@ -1354,6 +1382,26 @@ mod tests {
         let path = std::env::temp_dir().join(format!("slag_cli_test_{}.js", std::process::id()));
         std::fs::write(&path, "42;").unwrap();
         let result = run_file(path.to_str().unwrap(), &[], &Options::default());
+        std::fs::remove_file(&path).ok();
+        assert_eq!(result, Ok(()));
+    }
+
+    #[test]
+    fn test262_object_flag_installs_the_host_object() {
+        let path = std::env::temp_dir().join(format!("slag_cli_test262_{}.js", std::process::id()));
+        std::fs::write(
+            &path,
+            "if (typeof $262.evalScript !== 'function') throw new Error('missing evalScript'); \
+             var buffer = new ArrayBuffer(1); \
+             $262.detachArrayBuffer(buffer); \
+             if (!buffer.detached) throw new Error('buffer not detached');",
+        )
+        .unwrap();
+        let options = Options {
+            test262_object: true,
+            ..Options::default()
+        };
+        let result = run_file(path.to_str().unwrap(), &[], &options);
         std::fs::remove_file(&path).ok();
         assert_eq!(result, Ok(()));
     }
