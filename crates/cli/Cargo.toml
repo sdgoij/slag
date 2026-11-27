@@ -22,7 +22,7 @@ parser = { path = "../parser" }
 # Defaults off so the `wasm` feature below is the single source of truth for
 # the WebAssembly JS API (runtime defaults would otherwise force it back on);
 # the CLI always wants `fs`.
-runtime = { path = "../runtime", default-features = false, features = ["fs"] }
+runtime = { path = "../runtime", default-features = false, features = ["fs", "workers"] }
 syntax = { path = "../syntax" }
 
 [features]

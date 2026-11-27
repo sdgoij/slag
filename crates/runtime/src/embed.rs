@@ -2807,6 +2807,18 @@ impl Context {
         crate::test262_host::install(&mut self.agent)
     }
 
+    /// Install test262's `$262.agent` host API (worker threads sharing
+    /// `SharedArrayBuffer` blocks). `init` runs on every worker agent before
+    /// its realm is initialized; the runtime cannot name the JIT crate, so the
+    /// host supplies that setup.
+    #[cfg(feature = "workers")]
+    pub fn install_test262_agent(
+        &mut self,
+        init: Option<crate::test262_agent::WorkerInit>,
+    ) -> Result<(), JsError> {
+        crate::test262_agent::install(&mut self.agent, init)
+    }
+
     /// Install an `fs` global with a minimal Node-style subset —
     /// `readFileSync`, `writeFileSync`, `readdirSync`, `statSync` — backed
     /// by the host filesystem. Not a full Node `fs`; enough for host tools

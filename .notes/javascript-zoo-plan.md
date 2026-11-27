@@ -119,18 +119,16 @@ literal dynamic import, missing module (resolution error), and a negative
 parse test; the zoo's module probes pass; `test/language/module-code` and
 `test/language/import` slices pass under the zoo harness.
 
-### Phase C — `$262.agent` (optional)
+### Phase C — `$262.agent`
 
-Move `AgentHub`, `install_agent_api`, and `install_harness_set_timeout` into
-runtime behind a feature; the CLI would enable `runtime/workers`. Gate with a
-separate flag and let the zoo config detect it from `--help`. This is the 112
-Atomics/SharedArrayBuffer fixtures; the engine's own sweep already covers
-them, so it is not on the critical path.
+Implemented in `crates/runtime/src/test262_agent.rs` behind the `workers`
+feature; see Status.
 
 ### Phase D — zoo wiring and sweeps
 
 The wiring is in `javascript-zoo/harness/config.yml`: `--module` for
-`flags: [module]` and the `--test262-object` shell probe. Remaining:
+`flags: [module]`, `--can-block` for `CanBlockIsTrue`, `--drain-jobs` for
+`async`, and shell probes for `--test262-object`/`--test262-agent`. Remaining:
 
 - Run `harness/probe.py` on the built binary, then the target test262 slices,
   then a full sweep with `--timeout 15 --recheck-timeout 15`.
@@ -161,7 +159,7 @@ Traps:
 
 ## Status
 
-- 2026-11-27: plan written; Phases 0, A and B implemented.
+- 2026-11-27: plan written; Phases 0, A, B and C implemented.
   - Phase 0: `javascript-zoo/engines/slag/prelude.js` now supplies
     `$262.detachArrayBuffer` through `ArrayBuffer.prototype.transfer()`.
   - Phase A: `runtime::test262_host::install` and
@@ -195,5 +193,15 @@ Traps:
 - Known limit: a computed dynamic import whose target is not one of the
   registered `_FIXTURE` siblings cannot be resolved; the engine reports it
   as a missing module.
-- Next: Phase C (`$262.agent`), and a release-binary full sweep for the
-  conformance section.
+- Phase C landed: `runtime::test262_agent` (behind `workers`) owns the
+  `AgentHub`, the main- and worker-side `$262.agent` installers, and the
+  test262 `setTimeout`; `test262` and the CLI both call it, the CLI through
+  `--test262-agent`. `--can-block` maps the `CanBlockIsTrue` flag, and
+  `--drain-jobs` keeps the async protocol's `waitAsync` timers and promise
+  reactions running after the first drain.
+- Zoo probe after Phase C: every probe passes, including `$262.agent`.
+  `test/built-ins/Atomics` is 381/382; the one failure is
+  `Atomics.pause/non-integral-iterationnumber-throws`, an unrelated engine
+  gap exposed by the zoo's newer test262 (the engine coerces the argument
+  instead of requiring an integral Number).
+- Next: a release-binary full sweep for the conformance section.

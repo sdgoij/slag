@@ -35,8 +35,10 @@ pub fn is_module_path(path: &Path) -> bool {
         .is_some_and(|extension| extension.eq_ignore_ascii_case("mjs"))
 }
 
-/// Compile and evaluate a module graph rooted at `entry`.
-pub fn run(context: &mut Context, entry: &Path, source: &str) -> Result<(), JsError> {
+/// Compile and evaluate a module graph rooted at `entry`. `drain` keeps
+/// draining jobs while a top-level await is pending (the test262 async
+/// protocol); without it a pending await is reported immediately.
+pub fn run(context: &mut Context, entry: &Path, source: &str, drain: bool) -> Result<(), JsError> {
     let aliases = Rc::new(RefCell::new(HashMap::new()));
     context.set_host_hooks(Box::new(FileModuleHooks {
         aliases: aliases.clone(),
@@ -66,6 +68,15 @@ pub fn run(context: &mut Context, entry: &Path, source: &str) -> Result<(), JsEr
     }
     context.instantiate_module(&module)?;
     context.evaluate_module(&module)?;
+    if drain {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !module.stalled_top_level_await_modules().is_empty()
+            && std::time::Instant::now() < deadline
+        {
+            context.drain_jobs()?;
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
     match module.status() {
         ModuleStatus::Evaluated => {
             if !module.stalled_top_level_await_modules().is_empty() {
@@ -507,7 +518,7 @@ mod tests {
             let path = self.dir.join(entry);
             let source = std::fs::read_to_string(&path).unwrap();
             let mut context = Context::new().unwrap();
-            let result = super::run(&mut context, &path, &source);
+            let result = super::run(&mut context, &path, &source, false);
             (context, result)
         }
 

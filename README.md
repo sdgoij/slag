@@ -103,7 +103,10 @@ unless a `'utf8'` encoding is passed. The CLI also accepts `--dump-ast`,
 `--dump-tokens`, `--print-bytecode` (dump the compiled `Step` stream),
 `--bench` (interpreter micro-benchmarks), `--module` (run the file as an
 ES module; `.mjs` implies it), `--test262-object` (install
-test262's `$262` host object), and — when the JIT feature is
+test262's `$262` host object), `--test262-agent` (install `$262.agent` with
+worker threads), `--can-block` (let `Atomics.wait` block on the main agent),
+`--drain-jobs` (keep draining async jobs after the run), and — when the JIT
+feature is
 compiled, the default — `--jitless` (disable the Cranelift JIT for the run;
 it is on by default) and `--jit-bench` (time JIT vs interpreter). Scripts
 get the full `WebAssembly` global in every realm, matching V8/Node; the

@@ -13,7 +13,10 @@
 //! when the `jit` feature is compiled and this flag does not exist without
 //! it), `--jit-bench` (run the JIT-vs-interpreter comparison suite),
 //! `--module` (run the file as an ES module; `.mjs` implies it),
-//! `--test262-object` (install test262's `$262` host object), and
+//! `--test262-object` (install test262's `$262` host object),
+//! `--test262-agent` (install `$262.agent` with worker threads),
+//! `--can-block` (let `Atomics.wait` block on the main agent),
+//! `--drain-jobs` (keep draining jobs until quiet after the run), and
 //! the accepted-no-op knobs `--stack-size N`,
 //! `--max-old-space N`, `--harmony-*`, and `--allow-fs[=ROOT]` (install the
 //! host `fs` global; without a root it is unrestricted, with one every path
@@ -59,6 +62,17 @@ struct Options {
     /// `evalScript`, `gc`, `createRealm`, `detachArrayBuffer`, `IsHTMLDDA`,
     /// `AbstractModuleSource`) before the script runs.
     test262_object: bool,
+    /// `--test262-agent`: install `$262.agent` (worker threads and shared
+    /// ArrayBuffer delivery) as well.
+    test262_agent: bool,
+    /// `--can-block`: let `Atomics.wait` block on the main agent (test262's
+    /// `CanBlockIsTrue` flag). The default refuses it, matching a browser's
+    /// main thread.
+    can_block: bool,
+    /// `--drain-jobs`: after the script/module runs, keep draining jobs until
+    /// the queue is quiet (test262's async protocol: `waitAsync` timers and
+    /// promise reactions can settle after the first drain).
+    drain_jobs: bool,
     /// `--allow-fs[=ROOT]`: install the host `fs` global. Without a root the
     /// script gets the whole filesystem; with one, every path is confined.
     allow_fs: Option<Option<std::path::PathBuf>>,
@@ -109,6 +123,10 @@ fn parse(args: &[String]) -> Command {
             "--jsx" => options.jsx = true,
             "--module" | "-m" => options.module = true,
             "--test262-object" => options.test262_object = true,
+            "--test262-agent" => options.test262_agent = true,
+            "--can-block" => options.can_block = true,
+            "--no-can-block" => options.can_block = false,
+            "--drain-jobs" => options.drain_jobs = true,
             "--allow-fs" => options.allow_fs = Some(None),
             flag if flag.starts_with("--allow-fs=") => {
                 let root = &flag["--allow-fs=".len()..];
@@ -233,6 +251,9 @@ fn run(command: Command) -> Result<(), u8> {
             eprintln!("  --jsx                     parse the file/input with the JSX extension");
             eprintln!("  --module, -m              run the file as an ES module (.mjs implies it)");
             eprintln!("  --test262-object          install test262's $262 host object");
+            eprintln!("  --test262-agent           install $262.agent (worker threads)");
+            eprintln!("  --can-block               let Atomics.wait block on the main agent");
+            eprintln!("  --drain-jobs              drain queued jobs until quiet after the run");
             eprintln!(
                 "  --allow-fs[=ROOT]         install the host fs global (confined to ROOT when given)"
             );
@@ -392,6 +413,9 @@ fn run_file(file: &str, args: &[String], options: &Options) -> Result<(), u8> {
 /// the optional JIT, the host globals, and `process.argv`.
 fn build_context(file: &str, args: &[String], options: &Options) -> Result<Context, u8> {
     let mut context = Context::new().map_err(report)?;
+    if options.can_block {
+        context.agent_mut().can_block = true;
+    }
     context.set_gc_stress(options.gc_stress);
     // `--gc-stress` already forces the minor audit on; the disjunction keeps
     // `--gc-verify` from turning it back off.
@@ -433,7 +457,19 @@ fn build_context(file: &str, args: &[String], options: &Options) -> Result<Conte
         argv.extend(args.iter().cloned());
         context.install_process_argv(&argv).map_err(report)?;
     }
-    if options.test262_object {
+    if options.test262_agent {
+        #[cfg(feature = "jit")]
+        let jitless = options.jitless;
+        let init: runtime::test262_agent::WorkerInit = std::sync::Arc::new(move |agent| {
+            #[cfg(feature = "jit")]
+            if !jitless {
+                jit::install(agent)
+                    .map_err(|message| JsError::new(crux::error::ErrorKind::TypeError, message))?;
+            }
+            Ok(())
+        });
+        context.install_test262_agent(Some(init)).map_err(report)?;
+    } else if options.test262_object {
         context.install_test262_host().map_err(report)?;
     }
     Ok(context)
@@ -460,6 +496,9 @@ fn run_file_inner(file: &str, args: &[String], options: &Options, source: &str) 
     } else {
         context.eval(source).map(|_| ())
     };
+    if options.drain_jobs && result.is_ok() {
+        drain_until_quiet(&mut context, std::time::Duration::from_secs(15));
+    }
     finish_gc_trace();
     match result {
         // A script file's completion value is not printed (matching node et
@@ -475,12 +514,36 @@ fn run_file_inner(file: &str, args: &[String], options: &Options, source: &str) 
 /// Compile and evaluate a module graph rooted at `file`.
 fn run_module_file(file: &str, args: &[String], options: &Options, source: &str) -> Result<(), u8> {
     let mut context = build_context(file, args, options)?;
-    let result = module_loader::run(&mut context, std::path::Path::new(file), source);
+    let result = module_loader::run(
+        &mut context,
+        std::path::Path::new(file),
+        source,
+        options.drain_jobs,
+    );
+    if options.drain_jobs && result.is_ok() {
+        drain_until_quiet(&mut context, std::time::Duration::from_secs(15));
+    }
     finish_gc_trace();
     result.map_err(|error| {
         eprintln!("slag: {}", render_error(&mut context, &error));
         1
     })
+}
+
+/// Keep running the host job queue until it is quiet or `timeout` elapses.
+/// A `waitAsync` resolution and its promise reactions can arrive after the
+/// first drain, so the test262 async protocol needs more than one pass.
+fn drain_until_quiet(context: &mut Context, timeout: std::time::Duration) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if context.drain_jobs().is_err() || !context.has_pending_jobs() {
+            return;
+        }
+        if Instant::now() >= deadline {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
 }
 
 /// Lex `source` and print every token.
@@ -1284,6 +1347,51 @@ mod tests {
     }
 
     #[test]
+    fn test262_agent_flag_is_recognized() {
+        assert_eq!(
+            parse(&["--test262-agent".into(), "a.js".into()]),
+            Command::Run {
+                file: "a.js".into(),
+                args: vec![],
+                options: Options {
+                    test262_agent: true,
+                    ..Options::default()
+                },
+            }
+        );
+    }
+
+    #[test]
+    fn can_block_flag_is_recognized() {
+        assert_eq!(
+            parse(&["--can-block".into(), "a.js".into()]),
+            Command::Run {
+                file: "a.js".into(),
+                args: vec![],
+                options: Options {
+                    can_block: true,
+                    ..Options::default()
+                },
+            }
+        );
+    }
+
+    #[test]
+    fn drain_jobs_flag_is_recognized() {
+        assert_eq!(
+            parse(&["--drain-jobs".into(), "a.js".into()]),
+            Command::Run {
+                file: "a.js".into(),
+                args: vec![],
+                options: Options {
+                    drain_jobs: true,
+                    ..Options::default()
+                },
+            }
+        );
+    }
+
+    #[test]
     fn module_flag_is_recognized() {
         for flag in ["--module", "-m"] {
             assert_eq!(
@@ -1430,6 +1538,31 @@ mod tests {
         .unwrap();
         let options = Options {
             test262_object: true,
+            ..Options::default()
+        };
+        let result = run_file(path.to_str().unwrap(), &[], &options);
+        std::fs::remove_file(&path).ok();
+        assert_eq!(result, Ok(()));
+    }
+
+    #[test]
+    fn test262_agent_flag_installs_the_worker_api() {
+        let path =
+            std::env::temp_dir().join(format!("slag_cli_test262_agent_{}.js", std::process::id()));
+        std::fs::write(
+            &path,
+            "if (typeof $262.agent !== 'object') throw new Error('missing $262.agent');\n\
+             $262.agent.start(\"$262.agent.report('worker-ok'); $262.agent.leaving();\");\n\
+             var report = null;\n\
+             for (var i = 0; i < 200 && report === null; i++) {\n\
+               report = $262.agent.getReport();\n\
+               if (report === null) $262.agent.sleep(5);\n\
+             }\n\
+             if (report !== 'worker-ok') throw new Error('bad report: ' + report);\n",
+        )
+        .unwrap();
+        let options = Options {
+            test262_agent: true,
             ..Options::default()
         };
         let result = run_file(path.to_str().unwrap(), &[], &options);
