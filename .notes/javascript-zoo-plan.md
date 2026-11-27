@@ -229,3 +229,21 @@ Traps:
   section (zoo commit `ae8bd370`): `data/test262/slag_262.json` does not
   exist yet, and the updater leaves an existing `## Conformance` section
   alone when no report is found.
+- 2026-11-27, the four failures are fixed and the same sweep is now
+  **48243/48243 (100%)**:
+  - Symbol identity: `Symbol.for` returns a fresh box per call carrying the
+    registry symbol's `id`, and `Value` equality is content-based
+    (`Symbol::id`), but the JIT's strict-equality inline compared raw
+    NaN-boxed bits — so compiled `===` answered false for one symbol
+    (`A === B` false while `Object.is(A, B)` true). Both inlines
+    (`compiler.rs::emit_strict_eq_inline`, `opt_lower.rs::emit_strict_eq`)
+    now decline Symbol/Symbol to the helper, as they already did for
+    String/String and BigInt/BigInt. This also fixed `Reflect.ownKeys`.
+  - `Atomics.pause` coerced its argument; it now requires an integral Number
+    and throws a TypeError otherwise (non-Number values included).
+  - `%TypedArray%.prototype.sort` let `-0` and `+0` compare equal;
+    CompareTypedArrayElements steps 7-8 now order `-0` first.
+  Validated: clippy `-D warnings` clean; runtime 1197, jit 407, test262 3324
+  (+2 ignored), cli 43 tests pass; the zoo sweep above is 100%. A regression
+  test for the symbol case lives in `crates/jit/src/lib.rs`
+  (`installed_jit_symbol_strict_equality_uses_the_registry_id`).

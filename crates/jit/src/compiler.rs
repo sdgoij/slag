@@ -6872,6 +6872,26 @@ impl<'a> Lowerer<'a> {
     }
 
     /// `bits & TAG_MASK == TAG_PREFIX` and `(bits >> 44) & 0xF ==
+    /// TAG_SYMBOL` — the Symbol check (I8). Two Symbols are the same value
+    /// only when their `id`s match, and `Symbol.for` hands out a fresh box
+    /// (with the stored id) per call, so equal-box is not the test: the inline
+    /// strict-equality path declines Symbol/Symbol to the helper.
+    fn is_symbol(&mut self, bits: ClifValue) -> ClifValue {
+        let is_heap = self.builder.ins().band_imm_u(bits, crux::TAG_MASK as i64);
+        let is_heap = self
+            .builder
+            .ins()
+            .icmp_imm_u(IntCC::Equal, is_heap, crux::TAG_PREFIX as i64);
+        let tag = self.builder.ins().ushr_imm_u(bits, 44);
+        let tag = self.builder.ins().band_imm_u(tag, 0xF);
+        let is_sym = self
+            .builder
+            .ins()
+            .icmp_imm_u(IntCC::Equal, tag, crux::TAG_SYMBOL as i64);
+        self.builder.ins().band(is_heap, is_sym)
+    }
+
+    /// `bits & TAG_MASK == TAG_PREFIX` and `(bits >> 44) & 0xF ==
     /// TAG_FUNCTION` — the function check (M10: the compiled `CallApply`
     /// fast path's callee gate — a non-function receiver must keep the slow
     /// path's exact `do_call_apply` TypeError). Same discipline as
@@ -10586,8 +10606,9 @@ impl<'a> Lowerer<'a> {
     /// Inline `===`/`!==` for every shape a tag check can decide (the per-step
     /// twin of `opt_lower::emit_strict_eq`): equal bits are equal unless they
     /// are a Number NaN; a Number pair compares as f64 (`+0 === -0`); every
-    /// other unequal-bit pair is unequal, because only String/String and
-    /// BigInt/BigInt compare by content and those fall to the helper.
+    /// other unequal-bit pair is unequal, because only String/String, Symbol/
+    /// Symbol and BigInt/BigInt compare by content and those fall to the
+    /// helper.
     fn emit_strict_eq_inline(
         &mut self,
         op: BinaryOp,
@@ -10623,7 +10644,11 @@ impl<'a> Lowerer<'a> {
         let l_big = self.is_bigint(lhs);
         let r_big = self.is_bigint(rhs);
         let both_big = self.builder.ins().band(l_big, r_big);
-        let needs_helper = self.builder.ins().bor(both_str, both_big);
+        let l_sym = self.is_symbol(lhs);
+        let r_sym = self.is_symbol(rhs);
+        let both_sym = self.builder.ins().band(l_sym, r_sym);
+        let big_or_sym = self.builder.ins().bor(both_big, both_sym);
+        let needs_helper = self.builder.ins().bor(both_str, big_or_sym);
         let res_var = self.builder.declare_var(types::I64);
         let fast = self.builder.create_block();
         let slow = self.builder.create_block();

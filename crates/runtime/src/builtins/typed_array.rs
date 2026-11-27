@@ -1828,6 +1828,15 @@ fn typed_sort_compare(
     let order = match (x.kind(), y.kind()) {
         (ValueKind::BigInt(a), ValueKind::BigInt(b)) => a.as_ref().0.cmp(&b.as_ref().0),
         (ValueKind::Number(a), ValueKind::Number(b)) => {
+            // Spec steps 7-8: neither `<` nor `>` separates the zeros, and the
+            // sort must put -0 before +0 (unlike `<`/`>`'s -0 == +0).
+            if a == 0.0 && b == 0.0 {
+                return Ok(match (a.is_sign_negative(), b.is_sign_negative()) {
+                    (true, false) => -1.0,
+                    (false, true) => 1.0,
+                    _ => 0.0,
+                });
+            }
             a.partial_cmp(&b).unwrap_or(Ordering::Equal)
         }
         _ => {
@@ -3475,6 +3484,22 @@ mod tests {
             ValueKind::Boolean(b) => b,
             other => panic!("expected a boolean, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn sort_orders_negative_zero_before_positive_zero() {
+        // CompareTypedArrayElements steps 7-8: `<`/`>` do not separate the
+        // zeros, so the comparator has to, or the stable insertion sort keeps
+        // the input order.
+        assert!(bool(
+            "Object.is(new Float64Array([1, 0, -0, 2]).sort()[0], -0)"
+        ));
+        assert!(bool("Object.is(new Float32Array([0, -0]).sort()[0], -0)"));
+        // A BigInt array's zeros are plain 0.
+        assert_eq!(
+            text("new Int32Array([1, 0, -0, 2]).sort().join(',')"),
+            "0,0,1,2"
+        );
     }
 
     #[test]

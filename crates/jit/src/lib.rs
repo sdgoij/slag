@@ -11191,6 +11191,28 @@ run(); run(); run(); run(); run(); run(); run(); run(); run();";
     }
 
     #[test]
+    fn installed_jit_symbol_strict_equality_uses_the_registry_id() {
+        // `Symbol.for` returns a fresh box carrying the registry symbol's id on
+        // every call, and a Symbol's identity is that id — not the box. A
+        // bit-wise `===` in compiled code therefore answers false for one
+        // symbol; the inline declines Symbol/Symbol to the helper.
+        let (value, compiled) = with_jit_agent(|agent| {
+            agent
+                .run_script(
+                    "function same(a, b) { if (a === b) { return 1; } return 0; }\n\
+                     var out = 0;\n\
+                     for (var i = 0; i < 1000; i++) {\n\
+                       out = same(Symbol.for('z'), Symbol.for('z'));\n\
+                     }\n\
+                     out",
+                )
+                .expect("runs")
+        });
+        assert_eq!(value.as_number(), Some(1.0));
+        assert!(compiled >= 1, "{compiled} bodies");
+    }
+
+    #[test]
     fn installed_jit_heap_string_constant_in_a_loop() {
         // Cut 62: a string literal (`Push(Value::String)`) now embeds its
         // NaN-boxed pointer bits directly instead of a `push_const` helper

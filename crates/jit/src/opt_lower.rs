@@ -6136,8 +6136,9 @@ fn emit_completion_store(
 /// Inline strict equality for every shape a tag check can decide. Two equal
 /// bit patterns are equal unless they are a Number NaN; a Number pair compares
 /// as f64 (so `+0 === -0` and `NaN !== NaN` follow the spec); every other
-/// unequal-bit pair is unequal, because only Strings and BigInts compare by
-/// content and those fall to the helper. `lhs`/`rhs` are tagged Value bits.
+/// unequal-bit pair is unequal, because only Strings, Symbols and BigInts
+/// compare by content and those fall to the helper. `lhs`/`rhs` are tagged
+/// Value bits.
 fn emit_strict_eq(
     builder: &mut FunctionBuilder,
     helpers: &JitHelpers,
@@ -6203,6 +6204,18 @@ fn emit_strict_eq(
     let r_big = builder.ins().band(r_non_dbl, r_is_big);
     let both_str = builder.ins().band(l_str, r_str);
     let both_big = builder.ins().band(l_big, r_big);
+    // A Symbol's identity is its `id`, and `Symbol.for` returns a fresh box
+    // (carrying the registry id) per call, so equal boxes is not the test.
+    let l_is_sym = builder
+        .ins()
+        .icmp_imm_u(IntCC::Equal, l_tag, crux::TAG_SYMBOL as i64);
+    let l_sym = builder.ins().band(l_non_dbl, l_is_sym);
+    let r_is_sym = builder
+        .ins()
+        .icmp_imm_u(IntCC::Equal, r_tag, crux::TAG_SYMBOL as i64);
+    let r_sym = builder.ins().band(r_non_dbl, r_is_sym);
+    let both_sym = builder.ins().band(l_sym, r_sym);
+    let both_big = builder.ins().bor(both_big, both_sym);
     let needs_helper = builder.ins().bor(both_str, both_big);
     builder.ins().brif(needs_helper, slow, &[], fast, &[]);
     builder.seal_block(fast);

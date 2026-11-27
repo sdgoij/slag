@@ -9,7 +9,7 @@ use crux::error::{ErrorKind, JsError};
 use crux::function::{Function, NativeFn};
 use crux::handle::Handle;
 use crux::object::{JsObject, ObjectKind, TypedArraySlots};
-use crux::ops::same_value_zero;
+use crux::ops::{is_integral_number, same_value_zero};
 use crux::property::{PropertyDescriptor, PropertyKey};
 use crux::string::JsString;
 use crux::typed_array::{
@@ -733,10 +733,22 @@ pub fn service_wait_async(agent: &mut Agent) -> Result<(), JsError> {
     Ok(())
 }
 
-/// Atomics.pause (spec 26.4.12): a hint that yields CPU; a no-op here.
+/// Atomics.pause (spec 26.4.12): a hint that yields CPU; a no-op here. An
+/// `iterationNumber` that is present must be an integral Number (a non-Number
+/// is not integral, so it throws too — no coercion).
 fn pause(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsError> {
     let _ = (agent, this);
-    to_number(&args.first().cloned().unwrap_or(Value::Undefined))?;
+    if let Some(value) = args.first()
+        && !value.is_undefined()
+    {
+        let integral = matches!(value.kind(), ValueKind::Number(n) if is_integral_number(n));
+        if !integral {
+            return Err(JsError::new(
+                ErrorKind::TypeError,
+                "Atomics.pause: iterationNumber is not an integral Number".into(),
+            ));
+        }
+    }
     Ok(Value::Undefined)
 }
 
@@ -992,6 +1004,32 @@ mod tests {
             run("Atomics.notify(new Int32Array(4), 0)").unwrap(),
             Value::Number(0.0)
         );
+    }
+
+    #[test]
+    fn pause_requires_an_integral_number() {
+        // Spec 26.4.12: an omitted/undefined iterationNumber is fine; a
+        // present one must be an integral Number, with no coercion.
+        assert_eq!(run("Atomics.pause()").unwrap(), Value::Undefined);
+        assert_eq!(run("Atomics.pause(undefined)").unwrap(), Value::Undefined);
+        assert_eq!(run("Atomics.pause(0)").unwrap(), Value::Undefined);
+        assert_eq!(run("Atomics.pause(-0)").unwrap(), Value::Undefined);
+        assert_eq!(run("Atomics.pause(42)").unwrap(), Value::Undefined);
+        for source in [
+            "true",
+            "null",
+            "42.42",
+            "-42.42",
+            "NaN",
+            "Infinity",
+            "'42'",
+            "42n",
+            "({ valueOf() { return 42; } })",
+            "Symbol('x')",
+        ] {
+            let script = format!("Atomics.pause({source})");
+            assert!(run(&script).is_err(), "{script} must throw");
+        }
     }
 
     #[test]
