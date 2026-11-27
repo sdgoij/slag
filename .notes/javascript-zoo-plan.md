@@ -316,3 +316,12 @@ Traps:
   `construct_rejects_a_non_constructor_new_target`,
   `replace_collects_matches_before_a_recompiling_replacer`. Remaining: 4
   `intl402/NumberFormat` unit-format cases and 153 `staging/sm` fixtures.
+- 2026-11-27, the Intl unit patterns are fixed: ja-JP and zh-TW's short
+  `kilometer-per-hour` patterns carried no space (and zh-TW's long form had
+  none around the number), so `format` answered `-987km/h` where CLDR says
+  `-987 km/h` and `formatToParts` was one `literal` part short. The data table
+  (`builtins/intl/number_data.rs`) now matches the fixtures for both locales,
+  and the full suite is **53014/53167 (99.71%)** with `intl402` at
+  3324/3324, `language`, `built-ins`, `annexB` and `harness` all 100%, and
+  only the 153 `staging/sm` fixtures left. Regression test:
+  `unit_display_patterns_space_the_number_where_cldr_does`.

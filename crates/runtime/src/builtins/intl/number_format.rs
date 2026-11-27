@@ -3148,3 +3148,58 @@ pub fn to_locale_string(
     let data = locale_data(&record.locale);
     Ok(format_numeric(&record, data, x))
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::agent::Agent;
+
+    fn text(source: &str) -> String {
+        let mut agent = Agent::new();
+        agent.initialize_host_defined_realm().unwrap();
+        match agent.run_script(source).unwrap().kind() {
+            crux::value::ValueKind::String(s) => s.to_string_lossy(),
+            other => panic!("expected a string, got {other:?}"),
+        }
+    }
+
+    fn format(locale: &str, display: &str) -> String {
+        text(&format!(
+            "new Intl.NumberFormat('{locale}', {{ style: 'unit', \
+             unit: 'kilometer-per-hour', unitDisplay: '{display}' }}).format(-987)"
+        ))
+    }
+
+    fn part_types(locale: &str, display: &str) -> String {
+        text(&format!(
+            "new Intl.NumberFormat('{locale}', {{ style: 'unit', \
+             unit: 'kilometer-per-hour', unitDisplay: '{display}' }}) \
+             .formatToParts(-987).map(function (p) {{ return p.type; }}).join(',')"
+        ))
+    }
+
+    #[test]
+    fn unit_display_patterns_space_the_number_where_cldr_does() {
+        // ja-JP: the short form separates the number and the unit, the narrow
+        // form does not, and the long form brackets the number.
+        assert_eq!(format("ja-JP", "short"), "-987 km/h");
+        assert_eq!(format("ja-JP", "narrow"), "-987km/h");
+        assert_eq!(format("ja-JP", "long"), "時速 -987 キロメートル");
+        // zh-TW spaces every display around the number.
+        assert_eq!(format("zh-TW", "short"), "-987 公里/小時");
+        assert_eq!(format("zh-TW", "narrow"), "-987公里/小時");
+        assert_eq!(format("zh-TW", "long"), "每小時 -987 公里");
+        // The separator is a `literal` part, which formatToParts must carry.
+        assert_eq!(
+            part_types("ja-JP", "short"),
+            "minusSign,integer,literal,unit"
+        );
+        assert_eq!(part_types("ja-JP", "narrow"), "minusSign,integer,unit");
+        assert_eq!(
+            part_types("zh-TW", "long"),
+            "unit,literal,minusSign,integer,literal,unit"
+        );
+        // A locale whose pattern already separated stays put.
+        assert_eq!(format("en-US", "short"), "-987 km/h");
+        assert_eq!(format("de-DE", "short"), "-987 km/h");
+    }
+}
