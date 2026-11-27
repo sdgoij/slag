@@ -57,8 +57,13 @@ pub fn run(context: &mut Context, entry: &Path, source: &str) -> Result<(), JsEr
     }
     drop(alias_map);
     let module = context.compile_module(&entry_key, Some(&entry_key), source)?;
-    // A self-import must find this record, not a second parse of the file.
-    context.register_module(&entry_key, &module)?;
+    // A self-import carrying `type: "text"|"bytes"` wants a synthetic module of
+    // this file's bytes, not the running JavaScript record; aliasing the entry
+    // would answer the cache first and ignore the attribute.
+    if !entry_self_is_synthetic(&entry_key, source, &aliases.borrow()) {
+        // A self-import must find this record, not a second parse of the file.
+        context.register_module(&entry_key, &module)?;
+    }
     context.instantiate_module(&module)?;
     context.evaluate_module(&module)?;
     match module.status() {
@@ -326,6 +331,43 @@ fn register_alias(
     aliases.insert(raw.to_string(), key.to_string());
 }
 
+/// Whether the entry imports itself with `type: "text"|"bytes"`, which makes
+/// the self-import a synthetic module of the entry's own bytes.
+fn entry_self_is_synthetic(
+    entry_key: &str,
+    source: &str,
+    aliases: &HashMap<String, String>,
+) -> bool {
+    let Ok(module) = parser::parse_module(source) else {
+        return false;
+    };
+    let referrer = Some(JsString::from_utf8(entry_key));
+    for item in &module.body {
+        let (specifier, attributes) = match item {
+            syntax::ast::ModuleItem::Import(import) => (&import.specifier, &import.attributes),
+            syntax::ast::ModuleItem::Export(syntax::ast::ExportDecl::From {
+                specifier,
+                attributes,
+                ..
+            }) => (specifier, attributes),
+            _ => continue,
+        };
+        if !matches!(
+            attribute_type(attributes).as_deref(),
+            Some("text" | "bytes")
+        ) {
+            continue;
+        }
+        let specifier = String::from_utf16_lossy(specifier);
+        if let Some(path) = resolve_path(&specifier, referrer.as_ref(), aliases)
+            && resolve_key(&path) == entry_key
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn should_recurse(path: &Path, attributes: &[Attribute]) -> bool {
     if matches!(
         attribute_type(attributes).as_deref(),
@@ -531,6 +573,19 @@ mod tests {
         let (mut context, result) = fixture.run("main.mjs");
         assert!(result.is_ok(), "{result:?}");
         assert_eq!(context.eval("result").unwrap().as_boolean(), Some(true),);
+    }
+
+    #[test]
+    fn a_text_self_import_reads_the_entry_bytes() {
+        let fixture = Fixture::new();
+        fixture.write(
+            "main.mjs",
+            "import text from './main.mjs' with { type: 'text' };\nglobalThis.result = text;\n",
+        );
+        let (mut context, result) = fixture.run("main.mjs");
+        assert!(result.is_ok(), "{result:?}");
+        let text = context.eval("result").unwrap().as_string().unwrap();
+        assert!(text.contains("import text"), "{text:?}");
     }
 
     #[test]

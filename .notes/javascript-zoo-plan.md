@@ -179,14 +179,21 @@ Traps:
     referrer; raw-specifier aliases let dynamic imports inside promise
     reactions (which have no referrer name) still resolve. The zoo config
     passes `--module` for `flags: [module]`.
-  - Validated: clippy `-D warnings` clean; runtime 1195 tests, CLI 38 tests
-    (14 loader tests), test262 3324 passed / 2 ignored. Zoo-assembled
-    fixtures pass: `import.meta/distinct-for-each-module.js`,
-    `import-attributes/json-idempotency.js`,
-    `import-defer/errors/resolution-error/import-defer-of-missing-module-fails.js`,
-    `dynamic-import/returns-promise.js`, `dynamic-import/eval-self-once-script.js`,
-    and `dynamic-import/eval-rqstd-once.js`.
+  - Validated: clippy `-D warnings` clean; runtime 1195 tests, CLI 39 tests
+    (15 loader tests), test262 3324 passed / 2 ignored. Zoo harness slices
+    against the WSL debug build: `probe.py` passes every probe except
+    `$262.agent`; `module-code` 596/596; `dynamic-import` 941/941;
+    `import.meta` 22/22; `AggregateError` + legacy RegExp accessors (the
+    createRealm cross-realm fixtures) 49/49; `ArrayBuffer` +
+    `SharedArrayBuffer` 300/300; `WeakRef`/`FinalizationRegistry`/`WeakMap`/
+    `WeakSet` 302/302; `import` 124/127, where the three `import-bytes`
+    failures are the Windows checkout's CRLF byte count (the fixture files
+    are 1-3 bytes longer than upstream's LF sources), not a loader error.
+    The run also found a real bug: a `type: "text"|"bytes"` self-import must
+    not alias the entry, or the cache answers the JavaScript record and the
+    attribute is ignored.
 - Known limit: a computed dynamic import whose target is not one of the
   registered `_FIXTURE` siblings cannot be resolved; the engine reports it
   as a missing module.
-- Next: Phase C (`$262.agent`), then Phase D's sweeps.
+- Next: Phase C (`$262.agent`), and a release-binary full sweep for the
+  conformance section.
