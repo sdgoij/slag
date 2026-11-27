@@ -337,11 +337,11 @@ fn symbol_for(agent: &mut Agent, args: &[Value]) -> Result<Value, JsError> {
     };
     let mut registry = agent.roots.global_symbol_registry.borrow_mut();
     if let Some((_, symbol)) = registry.iter().find(|(k, _)| *k == key) {
-        return Ok(Value::Symbol(Handle::new(symbol.clone())));
+        return Ok(Value::Symbol(*symbol));
     }
-    let symbol = Symbol::new(Some(key.clone()));
-    registry.push((key, symbol.clone()));
-    Ok(Value::Symbol(Handle::new(symbol)))
+    let symbol = Handle::new(Symbol::new(Some(key.clone())));
+    registry.push((key, symbol));
+    Ok(Value::Symbol(symbol))
 }
 
 /// Symbol.keyFor (spec 20.4.2.8): the registry key of a symbol, or
@@ -363,7 +363,7 @@ fn symbol_key_for(agent: &mut Agent, args: &[Value]) -> Result<Value, JsError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::evaluate;
+    use crate::agent::{Agent, evaluate};
 
     fn run(source: &str) -> Result<Value, JsError> {
         evaluate(source)
@@ -398,6 +398,22 @@ mod tests {
             run("Symbol.prototype.toString.call(Symbol('d'))").unwrap(),
             str("Symbol(d)")
         );
+    }
+
+    #[test]
+    fn symbol_for_hands_out_one_box_per_registry_entry() {
+        // The registry stores the box, not a copy of it: compiled code and the
+        // JIT's value caches compare bits, so a per-call re-box would make two
+        // `Symbol.for` values with the same id bit-different.
+        let mut agent = Agent::new();
+        agent.initialize_host_defined_realm().unwrap();
+        let first = agent.run_script("Symbol.for('z')").unwrap();
+        let second = agent.run_script("Symbol.for('z')").unwrap();
+        assert_eq!(first.bits(), second.bits());
+        // A non-registry symbol stays a fresh value.
+        let a = agent.run_script("Symbol('z')").unwrap();
+        let b = agent.run_script("Symbol('z')").unwrap();
+        assert_ne!(a.bits(), b.bits());
     }
 
     #[test]

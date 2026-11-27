@@ -2676,11 +2676,11 @@ impl Context {
         let mut registry = self.agent.roots.global_symbol_registry.borrow_mut();
         let key = JsString::from_utf8(key);
         if let Some((_, symbol)) = registry.iter().find(|(k, _)| *k == key) {
-            return Ok(JsValue(Value::Symbol(Handle::new(symbol.clone()))));
+            return Ok(JsValue(Value::Symbol(*symbol)));
         }
-        let symbol = crux::symbol::Symbol::new(Some(key.clone()));
-        registry.push((key, symbol.clone()));
-        Ok(JsValue(Value::Symbol(Handle::new(symbol))))
+        let symbol = Handle::new(crux::symbol::Symbol::new(Some(key.clone())));
+        registry.push((key, symbol));
+        Ok(JsValue(Value::Symbol(symbol)))
     }
 
     /// Array.prototype.push: append `value` to `array`, returning the new

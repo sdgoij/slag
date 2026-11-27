@@ -952,13 +952,13 @@ impl Symbol {
         let symbol = crate::realm_of(scope).with_agent(|agent| {
             let mut registry = agent.symbol_registry();
             if let Some((_, symbol)) = registry.iter().find(|(name, _)| *name == key) {
-                return symbol.clone();
+                return *symbol;
             }
-            let symbol = crux::symbol::Symbol::new(Some(key.clone()));
-            registry.push((key.clone(), symbol.clone()));
+            let symbol = crux::handle::Handle::new(crux::symbol::Symbol::new(Some(key.clone())));
+            registry.push((key.clone(), symbol));
             symbol
         });
-        symbol_handle(crux::handle::Handle::new(symbol))
+        symbol_handle(symbol)
     }
 
     /// The canonical `Symbol.iterator` (v8::Symbol::GetIterator).

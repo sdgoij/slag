@@ -247,3 +247,29 @@ Traps:
   (+2 ignored), cli 43 tests pass; the zoo sweep above is 100%. A regression
   test for the symbol case lives in `crates/jit/src/lib.rs`
   (`installed_jit_symbol_strict_equality_uses_the_registry_id`).
+- 2026-11-27, registry interning: `Agent::roots.global_symbol_registry` now
+  stores the `Handle<Symbol>` it hands out instead of a `Symbol` value, so
+  every `Symbol.for` of a key returns the same box. `Value` equality is
+  already id-based, but the JIT's value caches and the dense-array/register
+  lanes compare bits, so one box per entry keeps both views agreeing (the
+  Symbol/Symbol helper decline stays as the safety net). Touches
+  `symbol_for` in `builtins/symbol.rs`, `embed.rs` and the v8 shim, plus the
+  snapshot deserializer; a runtime test asserts the bits are equal and that
+  `Symbol('z')` still yields a fresh value each time.
+- 2026-11-27, `Symbol.replace` collects first: the spec (22.2.7.3 steps
+  10-16) collects every match before applying replacements, so a replacer
+  that recompiles the RegExp cannot change the match set. The old inline
+  loop re-exec'd after `compile()` reset `lastIndex` and looped until OOM on
+  `staging/sm/RegExp/replace-compile.js`; that fixture now passes in both
+  modes, and the runtime test that asserted the ES5 ordering now asserts
+  `"bbb"`.
+- 2026-11-27, full-suite measurement (no `--no-intl --no-staging`):
+  **53001/53167 (99.69%)**, peak RSS 4.2 GB. `language` 23645/23645,
+  `built-ins` 23512/23512, `annexB` 1086/1086 (all 100%); `intl402`
+  3320/3324, `staging` 1328/1484, `harness` 110/116. The remaining gaps are
+  four `NumberFormat` unit-format cases (ja-JP/zh-TW spacing and the
+  matching `formatToParts`), 156 `staging/sm` fixtures (proposals and
+  SpiderMonkey-shell expectations, including two >15 s stress fixtures and
+  one >4 GB one), and six `test/harness` self-tests. Three `staging/sm`
+  fixtures fail only in the sloppy scenario and pass in strict, which is
+  worth a separate look.

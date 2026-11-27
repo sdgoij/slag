@@ -6667,10 +6667,10 @@ impl Builder<'_> {
         let key = JsString::from_utf16(key);
         let mut registry = self.agent.roots.global_symbol_registry.borrow_mut();
         if let Some((_, symbol)) = registry.iter().find(|(entry, _)| *entry == key) {
-            return Handle::new(symbol.clone());
+            return *symbol;
         }
         let symbol = Handle::new(Symbol::new(Some(key.clone())));
-        registry.push((key, (*symbol).clone()));
+        registry.push((key, symbol));
         symbol
     }
 
@@ -7065,7 +7065,7 @@ mod tests {
             .roots
             .global_symbol_registry
             .borrow_mut()
-            .push((key, (*symbol).clone()));
+            .push((key, symbol));
         let back = round_trip(&isolate, &realm, Value::Symbol(symbol));
         let back = back.as_symbol().expect("a symbol");
         assert!(

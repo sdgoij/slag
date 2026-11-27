@@ -846,8 +846,11 @@ pub(crate) struct AgentRoots {
     /// otherwise every entry's iterated array stays a root forever.
     pub(crate) array_iter_data:
         RefCell<std::collections::HashMap<u64, (Value, usize, u32, crux::heap::GcAny)>>,
-    /// [[GlobalSymbolRegistry]]: `Symbol.for` entries (Phase 8).
-    pub(crate) global_symbol_registry: RefCell<Vec<(JsString, Symbol)>>,
+    /// [[GlobalSymbolRegistry]]: `Symbol.for` entries (Phase 8). Each entry
+    /// holds the one box the registry hands out, so every `Symbol.for` of a
+    /// key yields bit-identical values (a Symbol's identity is its id, but
+    /// the JIT and the value caches compare bits).
+    pub(crate) global_symbol_registry: RefCell<Vec<(JsString, Handle<Symbol>)>>,
     /// The AsyncFromSyncIterator value-unwrap continuations, keyed by
     /// function identity (spec 27.1.5.4).
     pub(crate) async_from_sync_continuations:
@@ -3213,7 +3216,7 @@ impl Agent {
     /// The global symbol registry (spec 20.4.2.1) as one guard: `Symbol.for`
     /// and the bridge both need to look a description up and insert it in the
     /// same borrow.
-    pub fn symbol_registry(&self) -> std::cell::RefMut<'_, Vec<(JsString, crux::symbol::Symbol)>> {
+    pub fn symbol_registry(&self) -> std::cell::RefMut<'_, Vec<(JsString, Handle<Symbol>)>> {
         self.roots.global_symbol_registry.borrow_mut()
     }
 

@@ -1267,31 +1267,42 @@ fn symbol_replace(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Val
     // buffers the stack scan cannot see while the next exec or replacer call
     // allocates — suppress `--gc-stress` for the whole replace.
     let _stress = crate::ir::StressSuppress::new();
-    // spec 22.2.7.3 steps 13a-13l: one exec-and-replace loop. Each match's
-    // replacement is produced before the next exec, so a functional replacer's
-    // side effects (a `lastIndex` write included) are visible to the next
-    // match, and the matches are never all materialized at once.
+    // spec 22.2.7.3 steps 10-16: collect every match first, then apply the
+    // replacements. A replacer (or an accessor) that mutates `lastIndex` or
+    // recompiles the RegExp therefore cannot change the match set; replacing
+    // inline would re-exec from the reset index and never terminate.
+    let mut results: Vec<Value> = Vec::new();
+    while let Some(result) = regexp_exec(agent, this, &string)? {
+        if global {
+            let matched_value = get_property(agent, &result, &JsString::from_utf8("0"), result)?;
+            let matched = crate::context::to_string(agent, &matched_value)?;
+            if matched.is_empty() {
+                let this_index = to_length(to_number(&get_property(
+                    agent,
+                    this,
+                    &JsString::from_utf8("lastIndex"),
+                    *this,
+                )?)?) as usize;
+                let next_index = simple_advance(&string, this_index, full_unicode);
+                let obj = as_object(this).unwrap();
+                obj.set(
+                    &JsString::from_utf8("lastIndex"),
+                    Value::Number(next_index as f64),
+                    true,
+                )?;
+            }
+        }
+        results.push(result);
+        if !global {
+            break;
+        }
+    }
     let mut accumulated: Vec<u16> = Vec::new();
     let mut next_source_position = 0usize;
-    while let Some(result) = regexp_exec(agent, this, &string)? {
+    for result in results {
         let matched_value = get_property(agent, &result, &JsString::from_utf8("0"), result)?;
         let matched = crate::context::to_string(agent, &matched_value)?;
         let match_length = matched.len();
-        if match_length == 0 && global {
-            let this_index = to_length(to_number(&get_property(
-                agent,
-                this,
-                &JsString::from_utf8("lastIndex"),
-                *this,
-            )?)?) as usize;
-            let next_index = simple_advance(&string, this_index, full_unicode);
-            let obj = as_object(this).unwrap();
-            obj.set(
-                &JsString::from_utf8("lastIndex"),
-                Value::Number(next_index as f64),
-                true,
-            )?;
-        }
         let position_value = to_number(&get_property(
             agent,
             &result,
@@ -1345,9 +1356,6 @@ fn symbol_replace(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Val
             append_units(&mut accumulated, gap.as_slice())?;
             append_units(&mut accumulated, replacement_string.as_slice())?;
             next_source_position = position + match_length;
-        }
-        if !global {
-            break;
         }
     }
     if next_source_position < string_length {
@@ -1944,6 +1952,27 @@ mod tests {
         }
     }
 
+    #[test]
+    fn replace_collects_matches_before_a_recompiling_replacer() {
+        // Spec 22.2.7.3 steps 10-16: the match list is complete before the
+        // replacer runs, so a replacer that recompiles the RegExp (resetting
+        // `lastIndex`) cannot make the loop repeat a match.
+        assert_eq!(
+            text(
+                "var rx = RegExp('a', 'g');\
+                 rx[Symbol.replace]('abba', function () { rx.compile('b', 'g'); return '?'; })"
+            ),
+            "?bb?"
+        );
+        assert_eq!(
+            text(
+                "var rx = RegExp('a', 'g');\
+                 'abba'.replace(rx, function () { rx.compile('b', 'g'); return '?'; })"
+            ),
+            "?bb?"
+        );
+    }
+
     /// The pattern parser recurses, so its nesting is bounded by the host's
     /// stack probe as well as the count: a hostile pattern has to be a
     /// catchable `SyntaxError`, never an abort.
@@ -2004,16 +2033,16 @@ mod tests {
     }
 
     #[test]
-    fn replace_runs_the_replacer_before_the_next_match() {
-        // spec 22.2.7.3 processes each match inside the exec loop, so a
-        // functional replacer's `lastIndex` write is visible to the next exec.
-        // Collecting every match first (the previous shape) produced "bbb".
+    fn replace_collects_matches_before_the_replacer() {
+        // Spec 22.2.7.3 collects every match before applying the replacements,
+        // so a functional replacer's `lastIndex` write does not affect the
+        // match set.
         assert_eq!(
             text(
                 "(function(){ var r = /a/g; \
                  return r[Symbol.replace]('aaa', function(){ r.lastIndex = 3; return 'b'; }); })()"
             ),
-            "baa"
+            "bbb"
         );
     }
 
