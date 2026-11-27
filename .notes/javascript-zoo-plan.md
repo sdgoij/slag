@@ -131,9 +131,14 @@ The wiring is in `javascript-zoo/harness/config.yml`: `--module` for
 `async`, and shell probes for `--test262-object`/`--test262-agent`. Remaining:
 
 - Run `harness/probe.py` on the built binary, then the target test262 slices,
-  then a full sweep with `--timeout 15 --recheck-timeout 15`.
-- Regenerate the conformance section of `engines/slag/README.md` from the
-  data pipeline.
+  then a full sweep with `--timeout 15`.
+- Record the conformance numbers in `engines/slag/README.md`. The zoo's
+  generated table needs `data/test262/slag_262.json`, which only the upstream
+  data pipeline writes, and the app anchors failure links at `conformance/`
+  paths that a local run cannot produce. Until a report exists the section is
+  prose (the updater leaves a `## Conformance` section untouched when
+  `load_reports` comes back empty), and it gets replaced by the generated
+  tables when the pipeline first publishes.
 
 ## Order and risk
 
@@ -204,4 +209,23 @@ Traps:
   `Atomics.pause/non-integral-iterationnumber-throws`, an unrelated engine
   gap exposed by the zoo's newer test262 (the engine coerces the argument
   instead of requiring an integral Number).
-- Next: a release-binary full sweep for the conformance section.
+- 2026-11-27, Phase D complete: release build swept over `test/language`,
+  `test/built-ins` and `test/annexB` with `--no-intl --no-staging`, 16 jobs,
+  15 s timeout: **48239/48243 passed (99.99%)**, peak RSS 282 MB, against an
+  LF checkout of test262 at `4a1e96230008fe27367233f7e4947ace176aac5a`.
+  Reproduced twice with the same four failures:
+  - `built-ins/Array/fromAsync/thisarg-primitive-sloppy.js` — the Symbol
+    wrapper does not keep its primitive value as `thisArg`.
+  - `built-ins/Atomics/pause/non-integral-iterationnumber-throws.js` —
+    `Atomics.pause` coerces instead of requiring an integral Number.
+  - `built-ins/Reflect/ownKeys/return-on-corresponding-order-large-index.js`
+    — symbols are out of property order after a large integer index.
+  - `built-ins/TypedArray/prototype/sort/sorted-values.js` — the
+    number-to-string comparison in `TypedArray.prototype.sort`.
+  None are zoo-related. Measure with the LF clone (`$HOME/test262-lf`): the
+  Windows submodule's CRLF endings add three `import-bytes` failures (fixture
+  files 1-3 bytes longer) and a `toString` line-terminator failure.
+  The zoo README now records these numbers in a prose `## Conformance`
+  section (zoo commit `ae8bd370`): `data/test262/slag_262.json` does not
+  exist yet, and the updater leaves an existing `## Conformance` section
+  alone when no report is found.
