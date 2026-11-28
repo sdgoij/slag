@@ -701,8 +701,33 @@ fn exec(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsErro
 
 /// spec 22.2.5.2 RegExp.prototype.test(string).
 fn test(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsError> {
+    // spec 22.2.6.16 step 2: only `Type(R) is Object` is required, and the
+    // `exec` lookup is observable (spec 22.2.7.1 step 1) — a receiver with
+    // its own `exec` serves the match.
+    if !matches!(this.kind(), ValueKind::Object(_) | ValueKind::Function(_)) {
+        return Err(JsError::new(
+            ErrorKind::TypeError,
+            "RegExp.prototype.test called on a non-object".into(),
+        ));
+    }
     let string =
         crate::context::to_string(agent, &args.first().cloned().unwrap_or(Value::Undefined))?;
+    let exec = get_property(agent, this, &JsString::from_utf8("exec"), *this)?;
+    let builtin_exec = agent.current_realm()?.intrinsics.get(EXEC);
+    if is_callable(&exec)
+        && !builtin_exec.is_some_and(|intrinsic| crux::ops::same_value(&intrinsic, &exec))
+    {
+        let result =
+            crate::function::call(agent, &exec, *this, &[Value::String(Handle::new(string))])?;
+        return match result.kind() {
+            ValueKind::Null => Ok(Value::Boolean(false)),
+            ValueKind::Object(_) | ValueKind::Function(_) => Ok(Value::Boolean(true)),
+            _ => Err(JsError::new(
+                ErrorKind::TypeError,
+                "RegExp exec must return an object or null".into(),
+            )),
+        };
+    }
     // The builtin exec's match half only: `test` keeps the boolean, so the
     // result array — an array object, the `index`/`input`/`groups`
     // properties and a substring per capture — would be built and thrown
@@ -768,17 +793,43 @@ fn escape_source(source: &JsString) -> Vec<u16> {
     let units = source.as_slice();
     let mut out: Vec<u16> = Vec::with_capacity(units.len());
     let mut i = 0;
+    // A `/` only needs escaping outside a character class: inside `[...]`
+    // it cannot terminate the literal, and test262 pins `/[/]`'s source as
+    // `[/]` while `/[\/]/` keeps its backslash.
+    let mut in_class = false;
+    // Whether the current unit follows an odd run of backslashes.
+    let mut escaped = false;
     while i < units.len() {
         let u = units[i];
-        let escaped = i > 0 && units[i - 1] == b'\\' as u16;
         match u {
-            0x2F if !escaped => out.extend_from_slice(&[b'\\' as u16, b'/' as u16]),
-            0x0A => out.extend_from_slice(&[b'\\' as u16, b'n' as u16]),
-            0x0D => out.extend_from_slice(&[b'\\' as u16, b'r' as u16]),
-            0x2028 => out.extend_from_slice(&"\\u2028".encode_utf16().collect::<Vec<u16>>()),
-            0x2029 => out.extend_from_slice(&"\\u2029".encode_utf16().collect::<Vec<u16>>()),
+            0x5B if !escaped => {
+                in_class = true;
+                out.push(u);
+            }
+            0x5D if !escaped => {
+                in_class = false;
+                out.push(u);
+            }
+            0x2F if !escaped && !in_class => out.extend_from_slice(&[b'\\' as u16, b'/' as u16]),
+            // An escaped line terminator (`\` + LF, which the pattern
+            // grammar reads as the LF itself) renders as the canonical
+            // escape: the backslash that escaped it is replaced.
+            0x0A | 0x0D | 0x2028 | 0x2029 => {
+                if escaped {
+                    out.pop();
+                }
+                match u {
+                    0x0A => out.extend_from_slice(&[b'\\' as u16, b'n' as u16]),
+                    0x0D => out.extend_from_slice(&[b'\\' as u16, b'r' as u16]),
+                    0x2028 => {
+                        out.extend_from_slice(&"\\u2028".encode_utf16().collect::<Vec<u16>>())
+                    }
+                    _ => out.extend_from_slice(&"\\u2029".encode_utf16().collect::<Vec<u16>>()),
+                }
+            }
             _ => out.push(u),
         }
+        escaped = u == b'\\' as u16 && !escaped;
         i += 1;
     }
     out
