@@ -236,28 +236,41 @@ fn bind_array_pattern(
     let result = (|| -> Result<(), JsError> {
         for element in elements {
             match element {
-                ArrayBindingElement::Hole => match iterator_step(agent, &iterator) {
-                    Ok(None) => done = true,
-                    Ok(Some(_)) => {}
-                    Err(error) => {
-                        done = true;
-                        return Err(error);
+                ArrayBindingElement::Hole => {
+                    // An exhausted iterator is not stepped again; the
+                    // hole simply consumes nothing (spec 13.2.3.4).
+                    if !done {
+                        match iterator_step(agent, &iterator) {
+                            Ok(None) => done = true,
+                            Ok(Some(_)) => {}
+                            Err(error) => {
+                                done = true;
+                                return Err(error);
+                            }
+                        }
                     }
-                },
-                ArrayBindingElement::Element(element) => match iterator_step(agent, &iterator) {
-                    Ok(Some(next)) => bind_element(agent, element, next, env, strict)?,
-                    Ok(None) => {
-                        done = true;
-                        bind_element(agent, element, Value::Undefined, env, strict)?;
-                    }
-                    Err(error) => {
-                        done = true;
-                        return Err(error);
-                    }
-                },
+                }
+                ArrayBindingElement::Element(element) => {
+                    let next = if done {
+                        Value::Undefined
+                    } else {
+                        match iterator_step(agent, &iterator) {
+                            Ok(Some(next)) => next,
+                            Ok(None) => {
+                                done = true;
+                                Value::Undefined
+                            }
+                            Err(error) => {
+                                done = true;
+                                return Err(error);
+                            }
+                        }
+                    };
+                    bind_element(agent, element, next, env, strict)?;
+                }
                 ArrayBindingElement::Rest(element) => {
                     let mut collected = Vec::new();
-                    loop {
+                    while !done {
                         match iterator_step(agent, &iterator) {
                             Ok(Some(next)) => collected.push(next),
                             Ok(None) => {
@@ -444,14 +457,20 @@ fn array_assignment(
     let result = (|| -> Result<(), JsError> {
         for element in &lit.elements {
             match element {
-                ArrayElement::Hole => match iterator_step(agent, &iterator) {
-                    Ok(None) => done = true,
-                    Ok(Some(_)) => {}
-                    Err(error) => {
-                        done = true;
-                        return Err(error);
+                ArrayElement::Hole => {
+                    // An exhausted iterator is not stepped again; the
+                    // hole simply consumes nothing (spec 13.15.5.5).
+                    if !done {
+                        match iterator_step(agent, &iterator) {
+                            Ok(None) => done = true,
+                            Ok(Some(_)) => {}
+                            Err(error) => {
+                                done = true;
+                                return Err(error);
+                            }
+                        }
                     }
-                },
+                }
                 ArrayElement::Expr(expr) => {
                     // A simple target's reference is evaluated before the
                     // iterator steps (spec 13.15.5.5 note); an abrupt
@@ -471,15 +490,19 @@ fn array_assignment(
                     } else {
                         Some(crate::expr::eval_assignment_target(agent, inner, strict)?)
                     };
-                    let next = match iterator_step(agent, &iterator) {
-                        Ok(Some(next)) => next,
-                        Ok(None) => {
-                            done = true;
-                            Value::Undefined
-                        }
-                        Err(error) => {
-                            done = true;
-                            return Err(error);
+                    let next = if done {
+                        Value::Undefined
+                    } else {
+                        match iterator_step(agent, &iterator) {
+                            Ok(Some(next)) => next,
+                            Ok(None) => {
+                                done = true;
+                                Value::Undefined
+                            }
+                            Err(error) => {
+                                done = true;
+                                return Err(error);
+                            }
                         }
                     };
                     let name = match &inner.kind {
@@ -503,7 +526,7 @@ fn array_assignment(
                         Some(crate::expr::eval_assignment_target(agent, expr, strict)?)
                     };
                     let mut collected = Vec::new();
-                    loop {
+                    while !done {
                         match iterator_step(agent, &iterator) {
                             Ok(Some(next)) => collected.push(next),
                             Ok(None) => {

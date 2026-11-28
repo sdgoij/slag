@@ -755,7 +755,22 @@ impl<'s> Parser<'s> {
                 }
                 Ok(())
             }
-            ExprKind::Paren(inner) => self.check_element_target(inner),
+            ExprKind::Paren(inner) => {
+                // A parenthesized *pattern* or *initializer* is not an
+                // AssignmentElement: the `=` must sit outside the parens
+                // (`[(a) = 5]` is fine, `[(a = 5)]` is not) and a nested
+                // pattern may not be parenthesized (spec 13.15.5.1).
+                if matches!(
+                    inner.kind,
+                    ExprKind::Assign { .. } | ExprKind::Array(_) | ExprKind::Object(_)
+                ) {
+                    return Err(self.error_at(
+                        target.span.start,
+                        "Invalid parenthesized assignment pattern",
+                    ));
+                }
+                self.check_element_target(inner)
+            }
             ExprKind::Member(_) => {
                 if crate::expr::contains_optional(target) {
                     return Err(self.error_at(

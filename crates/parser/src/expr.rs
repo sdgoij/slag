@@ -1003,6 +1003,25 @@ pub(crate) fn parse_subscripts(
     mut expr: Expr,
     no_calls: bool,
 ) -> Result<Expr, JsError> {
+    // A member/call/template suffix makes `expr` an expression, never a
+    // destructuring pattern, so a CoverInitializedName inside a literal base
+    // is an early error (`{a = 0}.x`, and `[{a = 0}.x] = []`).
+    let suffix_follows = matches!(
+        parser.peek()?.kind,
+        TokenKind::Dot
+            | TokenKind::LeftBracket
+            | TokenKind::QuestionDot
+            | TokenKind::NoSubstitutionTemplate { .. }
+            | TokenKind::TemplateHead { .. }
+    ) || (!no_calls && parser.at_punct(TokenKind::LeftParen)?);
+    if suffix_follows
+        && matches!(expr.kind, ExprKind::Object(_) | ExprKind::Array(_))
+        && let Some(span) = parser.cover_error
+        && expr.span.start <= span.start
+        && span.start < expr.span.end
+    {
+        return Err(parser.error_at(span.start, "Invalid shorthand property initializer"));
+    }
     loop {
         match parser.peek()?.kind.clone() {
             TokenKind::Dot => {
@@ -2021,9 +2040,11 @@ fn parse_array_literal_inner(parser: &mut Parser) -> Result<Expr, JsError> {
 /// (spec 13.1.1): keywords always, future-reserved words in strict mode, and
 /// `yield`/`await` in resumable or module code.
 fn is_reference_identifier_error(parser: &Parser, atom: AtomId) -> bool {
+    // `eval`/`arguments` are valid IdentifierReferences in strict mode (only
+    // *binding* or assigning them is an early error), so they are not listed
+    // here: `var o = { eval };` reads the binding and is legal.
     from_identifier(atom).is_some()
         || (parser.strict && is_future_reserved_word(atom))
-        || (parser.strict && (atom == intern_utf8("eval") || atom == intern_utf8("arguments")))
         || (parser.in_generator && atom == intern_utf8("yield"))
         || ((parser.in_async || parser.in_module) && atom == intern_utf8("await"))
 }

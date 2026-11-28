@@ -105,6 +105,14 @@ prototype must see the original base. The compound/update paths
 once and leave the CONVERTED key on the stack for the write (spec 13.15.4:
 ToPropertyKey runs once, before the read).
 
+The destructuring pre-push (`compile_member_reference`) shares one helper for
+plain and super targets, so `emit_member_assign` must branch on
+`member.object == Super`: a super base from `GetSuperBase` is the prototype,
+and writing through a plain `AssignMember*` reference there uses the prototype
+as the setter receiver (`this` becomes the prototype, not the instance). Emit
+`AssignSuperName`/`AssignSuperComputed` so the write is
+`Set(base, key, value, this)`.
+
 ## 4. Destructure/for-of close ordering
 
 - `DestructureClose` pops its iterator before closing — a throwing `return`
@@ -116,6 +124,10 @@ ToPropertyKey runs once, before the read).
   completion).
 - `restore_per_iteration` is emitted ONLY for lexical `for` heads — an
   unconditional env unwind broke `var`/expr-head loops.
+- An exhausted pattern element must NOT step `next()` again: `destructure_done`
+  is consulted at every element AND the rest collector, in the cold step, the
+  JIT helper, and both tree-walker array patterns. The element still receives
+  `undefined` so its default initializer can run (spec 13.15.5.5).
 
 ## 5. Template cache keys are not parse-node pointers
 

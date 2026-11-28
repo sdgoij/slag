@@ -737,25 +737,32 @@ impl Vm {
                         "DestructureNext without a destructure".into(),
                     )
                 })?;
-                let iterator = self.destructure_stack[index].clone();
-                // An abrupt iterator step does not close the iterator
-                // (the error path in `run_inner` skips the close while the
-                // flag is set; it stays set on the error path).
-                self.destructure_stepping = true;
-                match iterator_step(agent, &iterator) {
-                    Ok(Some(value)) => {
-                        self.destructure_stepping = false;
-                        self.stack.push(value);
+                // An exhausted iterator is not stepped again (spec
+                // 13.15.5.5 step 1); the element still receives
+                // *undefined* so its default initializer can run.
+                if self.destructure_done.get(index).copied().unwrap_or(false) {
+                    self.stack.push(Value::Undefined);
+                } else {
+                    let iterator = self.destructure_stack[index].clone();
+                    // An abrupt iterator step does not close the iterator
+                    // (the error path in `run_inner` skips the close while the
+                    // flag is set; it stays set on the error path).
+                    self.destructure_stepping = true;
+                    match iterator_step(agent, &iterator) {
+                        Ok(Some(value)) => {
+                            self.destructure_stepping = false;
+                            self.stack.push(value);
+                        }
+                        Ok(None) => {
+                            self.destructure_stepping = false;
+                            // The iterator is exhausted but the element still
+                            // receives *undefined*: a default initializer must
+                            // run (and may suspend) even after exhaustion.
+                            self.destructure_done[index] = true;
+                            self.stack.push(Value::Undefined);
+                        }
+                        Err(error) => return Err(error),
                     }
-                    Ok(None) => {
-                        self.destructure_stepping = false;
-                        // The iterator is exhausted but the element still
-                        // receives *undefined*: a default initializer must
-                        // run (and may suspend) even after exhaustion.
-                        self.destructure_done[index] = true;
-                        self.stack.push(Value::Undefined);
-                    }
-                    Err(error) => return Err(error),
                 }
             }
             Step::DestructureUndef { use_default } => {
@@ -774,16 +781,22 @@ impl Vm {
                     )
                 })?;
                 let iterator = self.destructure_stack[index].clone();
-                // An abrupt step during the rest collection leaves the
-                // iterator open (mirroring DestructureNext); the flag stays
-                // set on the error path.
-                self.destructure_stepping = true;
                 let mut collected = Vec::new();
-                let stepped = loop {
-                    match iterator_step(agent, &iterator) {
-                        Ok(Some(value)) => collected.push(value),
-                        Ok(None) => break Ok(()),
-                        Err(error) => break Err(error),
+                // An exhausted iterator collects nothing without stepping
+                // again (spec 13.15.5.5 RestElement step 1).
+                let stepped = if self.destructure_done.get(index).copied().unwrap_or(false) {
+                    Ok(())
+                } else {
+                    // An abrupt step during the rest collection leaves the
+                    // iterator open (mirroring DestructureNext); the flag stays
+                    // set on the error path.
+                    self.destructure_stepping = true;
+                    loop {
+                        match iterator_step(agent, &iterator) {
+                            Ok(Some(value)) => collected.push(value),
+                            Ok(None) => break Ok(()),
+                            Err(error) => break Err(error),
+                        }
                     }
                 };
                 match stepped {

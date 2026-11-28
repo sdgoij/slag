@@ -8,7 +8,7 @@ Measured with the release build and the LF test262 clone pinned at
 `4a1e9623`:
 
 ```
-slag: 53120/53167 tests passed (99.91%), 47 failed (OOM: 1, timeouts: 2)
+slag: 53125/53167 tests passed (99.92%), 42 failed (OOM: 1, timeouts: 2)
 ```
 
 Reproduce (WSL, from `javascript-zoo`):
@@ -22,7 +22,7 @@ Use `-v` and parse its `path: <verdict> <ms>` lines; `-o` hangs after
 printing the summary (the harness never reaches `reporter.write`), so an
 output file is only written when the run is left to finish on its own.
 
-The run started at 153 failures; the commits listed below closed 106.
+The run started at 153 failures; the commits listed below closed 111.
 Every remaining failure is in `test/staging/sm`, so the non-staging areas
 are still at 100%. The counts below are failing test *files*.
 
@@ -87,6 +87,10 @@ are still at 100%. The counts below are failing test *files*.
 | `async function` primary | `async function(){}` parses as a PrimaryExpression, so `true && async function(){}` is valid (V8 accepts it) | this commit |
 | Logical-assignment naming | `a ??= / ||= / &&= function(){}` names the function after `a` on the executed path (a parenthesized `(a)` does not) | this commit |
 | for-in head naming | the Annex B `for (var a = <anon fn/class> in obj)` initializer takes `a` as its name (B.3.5 NamedEvaluation) | this commit |
+| Destructuring exhaustion | an exhausted pattern element does not step `next()` again; it receives `undefined` (spec 13.15.5.5), in the compiled/cold path, the JIT helper, and both tree-walker array patterns | this commit |
+| Super destructuring target | `[super.x] = …` / `({k: super.x} = …)` write through a super reference (receiver `this`), not a plain member reference on the prototype | this commit |
+| Destructuring target grammar | a parenthesized Array/Object literal or assignment in an element target is not an AssignmentElement, a member/call suffix on an Array/Object literal base is an early error (`{a=0}.x`), and `eval`/`arguments` parse as valid IdentifierReferences in strict | this commit |
+| `for (pattern in …)` head | an Array/Object-literal head lowers through destructuring assignment instead of `eval_reference` (`for ({__proto__: x} in …)`) | this commit |
 
 ## Closed: the per-iteration environment bug
 
@@ -288,13 +292,18 @@ exclusive; we follow the normative test and leave these two staging fixtures
 failing. Do not "fix" them by relaxing `param_bindings.contains` in the Annex B
 hoist.
 
-### 7. Early errors the parser does not raise (~4)
+### 7. Early errors the parser does not raise (3)
 
-`expressions/destructuring-pattern-parenthesized`,
-`PrivateName/lexical-presence`, `misc/future-reserved-words`,
-`destructuring/bug1396261`.
+`PrivateName/lexical-presence`, `misc/future-reserved-words`, and
+`syntax/keyword-unescaped-requirement` (below).
 
-The three the last round named are closed: `Function/invalid-parameter-list`
+`expressions/destructuring-pattern-parenthesized` and
+`destructuring/bug1396261` are closed: a parenthesized Array/Object literal or
+assignment in an element target is not an AssignmentElement, a member/call
+suffix on an Array/Object literal base is an early error, and `eval`/
+`arguments` parse as valid IdentifierReferences in strict.
+
+The three the earlier round named are closed: `Function/invalid-parameter-list`
 now validates the parameter text as `FormalParameters` on its own
 (`parse_dynamic_parameters`), `statements/arrow-function-in-for-statement-head`
 threads the for-head's `[~In]` into the arrow's concise body, and
@@ -363,9 +372,7 @@ exec.
 `Proxy/revoke-as-side-effect`, `object/extensibility-01` (defining own
 properties on a function), `misc/function-definition-eval`,
 `statements/regress-642975`, `extensions/arguments-property-access-in-function`,
-`extensions/destructuring-for-inof-__proto__`, `String/internalUsage`,
-`expressions/{destructuring-array-done,optional-chain}`,
-`destructuring/order-super`, `generators/runtime`,
+`String/internalUsage`, `expressions/optional-chain`, `generators/runtime`,
 `fields/await-identifier-script` (`await` as an identifier in a script).
 
 The function `name`-inference cluster is closed (`function-name-*`,

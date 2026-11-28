@@ -6004,6 +6004,11 @@ extern "C" fn destructure_next(ctx: *mut c_void) -> u64 {
             ),
         );
     };
+    // An exhausted iterator is not stepped again (spec 13.15.5.5 step 1);
+    // the element still receives *undefined* so its default can run.
+    if vm.destructure_done.get(index).copied().unwrap_or(false) {
+        return Value::Undefined.bits();
+    }
     let iterator = vm.destructure_stack[index].clone();
     vm.destructure_stepping = true;
     match crate::expr::iterator_step(agent, &iterator) {
@@ -6039,13 +6044,17 @@ extern "C" fn destructure_rest(ctx: *mut c_void) -> u64 {
         );
     };
     let iterator = vm.destructure_stack[index].clone();
-    vm.destructure_stepping = true;
     let mut collected = Vec::new();
-    loop {
-        match crate::expr::iterator_step(agent, &iterator) {
-            Ok(Some(value)) => collected.push(value),
-            Ok(None) => break,
-            Err(error) => return slow_error(ctx, error),
+    // An exhausted iterator collects nothing without stepping again (spec
+    // 13.15.5.5 RestElement step 1).
+    if !vm.destructure_done.get(index).copied().unwrap_or(false) {
+        vm.destructure_stepping = true;
+        loop {
+            match crate::expr::iterator_step(agent, &iterator) {
+                Ok(Some(value)) => collected.push(value),
+                Ok(None) => break,
+                Err(error) => return slow_error(ctx, error),
+            }
         }
     }
     vm.destructure_stepping = false;

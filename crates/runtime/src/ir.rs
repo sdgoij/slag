@@ -15652,8 +15652,15 @@ impl Vm {
     ) -> Result<(), JsError> {
         match left {
             ForBinding::Expr(expr) => {
-                let reference = crate::expr::eval_reference(agent, expr, self.strict)?;
-                crate::context::put_value(agent, &reference, value)?;
+                // A destructuring head (`for ({a, b} of …)`, `for ([a] in …)`)
+                // is an assignment pattern, not a reference (spec 14.7.6 step
+                // 6.b).
+                if matches!(&expr.kind, ExprKind::Array(_) | ExprKind::Object(_)) {
+                    crate::binding::destructuring_assignment(agent, expr, value, self.strict)?;
+                } else {
+                    let reference = crate::expr::eval_reference(agent, expr, self.strict)?;
+                    crate::context::put_value(agent, &reference, value)?;
+                }
             }
             ForBinding::VarDecl { kind, pattern, .. } => {
                 if *kind == VarDeclKind::Var {
@@ -16303,6 +16310,18 @@ fn unwrap_default(expr: &Expr) -> (&Expr, Option<&Expr>) {
             value: initializer,
         } => (target.as_ref(), Some(initializer.as_ref())),
         _ => (expr, None),
+    }
+}
+
+/// The member target of a destructuring element, looking through parentheses
+/// (`(o.x)` and `(o[k])` are the same target). The reference must be
+/// pre-evaluated for a member target (spec 13.15.5.5 note), so the parens
+/// cannot hide it.
+fn destructure_member_target(expr: &Expr) -> Option<&syntax::ast::MemberExpr> {
+    match &expr.kind {
+        ExprKind::Member(member) => Some(member),
+        ExprKind::Paren(inner) => destructure_member_target(inner),
+        _ => None,
     }
 }
 
@@ -23330,7 +23349,7 @@ impl Compiler {
                             let (inner, init) = unwrap_default(expr);
                             // A member target evaluates its reference before
                             // the iterator steps (spec 13.15.5.5 note).
-                            if let ExprKind::Member(member) = &inner.kind {
+                            if let Some(member) = destructure_member_target(inner) {
                                 self.compile_member_reference(member)?;
                             }
                             self.emit_destructure_next();
@@ -23341,7 +23360,7 @@ impl Compiler {
                             // the remaining values are collected (spec
                             // 13.15.5.5); a `yield`/`await` in a computed key
                             // suspends here.
-                            if let ExprKind::Member(member) = &expr.kind {
+                            if let Some(member) = destructure_member_target(expr) {
                                 self.compile_member_reference(member)?;
                             }
                             self.emit(Step::DestructureRest);
@@ -23373,7 +23392,7 @@ impl Compiler {
                                 self.emit(Step::ObjectKeyToPropertyKey);
                                 self.emit(Step::DestructureObjKeyStore);
                             }
-                            if let ExprKind::Member(member) = &inner.kind {
+                            if let Some(member) = destructure_member_target(inner) {
                                 self.compile_member_reference(member)?;
                             }
                             match key {
@@ -23406,7 +23425,7 @@ impl Compiler {
                             // array-pattern case above; the tree-walker
                             // evaluates it after CopyDataProperties, but the
                             // stack protocol needs the base below the value).
-                            if let ExprKind::Member(member) = &expr.kind {
+                            if let Some(member) = destructure_member_target(expr) {
                                 self.compile_member_reference(member)?;
                             }
                             self.emit(Step::DestructureObjRest {
@@ -23529,20 +23548,38 @@ impl Compiler {
         Ok(())
     }
 
-    /// The `AssignMember*`/`AssignPrivate` step consuming the pre-compiled
-    /// reference and the value on top of the stack.
+    /// The `AssignMember*`/`AssignSuper*`/`AssignPrivate` step consuming the
+    /// pre-compiled reference and the value on top of the stack. A `super.x`
+    /// base from `compile_member_reference` is the prototype, not the receiver:
+    /// the write must run `Set(base, key, value, this)` so an accessor's
+    /// `this` is the instance (spec 13.15.5.5 sends the value through the
+    /// reference's PutValue, which for super carries the this-binding).
     fn emit_member_assign(&mut self, member: &syntax::ast::MemberExpr) -> Result<(), JsError> {
+        let is_super = matches!(member.object.kind, ExprKind::Super);
         match &member.property {
             MemberProperty::Name(name) => {
-                self.emit(Step::AssignMemberName {
-                    name: *name,
-                    op: AssignOp::Assign,
-                });
+                if is_super {
+                    self.emit(Step::AssignSuperName {
+                        name: *name,
+                        op: AssignOp::Assign,
+                    });
+                } else {
+                    self.emit(Step::AssignMemberName {
+                        name: *name,
+                        op: AssignOp::Assign,
+                    });
+                }
             }
             MemberProperty::Computed(_) => {
-                self.emit(Step::AssignMemberComputed {
-                    op: AssignOp::Assign,
-                });
+                if is_super {
+                    self.emit(Step::AssignSuperComputed {
+                        op: AssignOp::Assign,
+                    });
+                } else {
+                    self.emit(Step::AssignMemberComputed {
+                        op: AssignOp::Assign,
+                    });
+                }
             }
             MemberProperty::Private(atom) => {
                 self.emit(Step::AssignPrivate {
