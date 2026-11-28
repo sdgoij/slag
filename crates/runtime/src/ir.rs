@@ -24350,8 +24350,11 @@ impl Compiler {
             }
             return Ok(());
         }
+        // Parentheses are transparent to a reference: `(eval)(...)` is still a
+        // direct eval (spec 13.4.3), so this looks through the paren-unwrapped
+        // `callee`, not the raw `call.callee`.
         let direct_eval = matches!(
-            call.callee.kind,
+            callee.kind,
             ExprKind::Ident(id) if crux::lookup(id) == JsString::from_utf8("eval")
         );
         if self.with_depth > 0
@@ -29299,6 +29302,21 @@ fn key_allows(
     }
 }
 
+/// Whether `callee` is the identifier `eval` looking through parentheses: a
+/// potential direct eval (spec 13.4.3 — parentheses are transparent to a
+/// reference, so `(eval)(...)` is direct and cannot run on the certified
+/// frame-slot path).
+fn callee_is_eval(callee: &Expr) -> bool {
+    let mut callee = callee;
+    while let ExprKind::Paren(inner) = &callee.kind {
+        callee = inner;
+    }
+    matches!(
+        callee.kind,
+        ExprKind::Ident(id) if crux::lookup(id) == JsString::from_utf8("eval")
+    )
+}
+
 fn closure_expr_allows(
     expr: &Expr,
     bindings: &HashSet<crux::AtomId>,
@@ -29392,10 +29410,7 @@ fn closure_expr_allows(
             object_ok && key_ok
         }
         ExprKind::Call(call) => {
-            if matches!(
-                &call.callee.kind,
-                ExprKind::Ident(id) if crux::lookup(*id) == JsString::from_utf8("eval")
-            ) {
+            if callee_is_eval(&call.callee) {
                 return false;
             }
             closure_expr_allows(&call.callee, bindings, captured, own)
@@ -30524,10 +30539,7 @@ impl FastScopeScan {
                 object_ok && key_ok
             }
             ExprKind::Call(call) => {
-                if matches!(
-                    &call.callee.kind,
-                    ExprKind::Ident(id) if crux::lookup(*id) == JsString::from_utf8("eval")
-                ) {
+                if callee_is_eval(&call.callee) {
                     return false;
                 }
                 let callee_ok = self.expr(&call.callee, depth);

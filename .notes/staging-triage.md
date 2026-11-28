@@ -8,7 +8,7 @@ Measured with the release build and the LF test262 clone pinned at
 `4a1e9623`:
 
 ```
-slag: 53131/53167 tests passed (99.93%), 36 failed (OOM: 1, timeouts: 2)
+slag: 53133/53167 tests passed (99.94%), 34 failed (OOM: 1, timeouts: 2)
 ```
 
 Reproduce (WSL, from `javascript-zoo`):
@@ -22,7 +22,7 @@ Use `-v` and parse its `path: <verdict> <ms>` lines; `-o` hangs after
 printing the summary (the harness never reaches `reporter.write`), so an
 output file is only written when the run is left to finish on its own.
 
-The run started at 153 failures; the commits listed below closed 117.
+The run started at 153 failures; the commits listed below closed 119.
 Every remaining failure is in `test/staging/sm`, so the non-staging areas
 are still at 100%. The counts below are failing test *files*.
 
@@ -97,6 +97,8 @@ are still at 100%. The counts below are failing test *files*.
 | Simple case folding | `simple_case_fold` gained the compatibility simple folds the `to_lowercase` approximation missed (Greek symbol variants ϐϑϕϖϰϱϴϵ, prosgegrammeni ι, long-s-with-dot ẛ, the Cyrillic 1C80–1C88 additions) | this commit |
 | Unicode backreference boundary | a `/u` backreference no longer matches only the lead half of a surrogate pair in the input (and an empty backreference no longer probes out of bounds) | this commit |
 | `@@replace` read order | the accumulation loop reads `LengthOfArrayLike` (`length`) before `0`/`index`/captures/`groups`, matching the spec's observable order | this commit |
+| `(eval)(...)` directness | parentheses are transparent to a reference, so `(eval)(...)` is a direct eval: the compiler, the tree-walker, and the two frame-slot certification predicates all look through `Paren` (a certified body would keep `var` in a frame slot the direct eval cannot see) | this commit |
+| Proxy descriptor value invariant | a non-configurable, non-writable data property must keep its value when a `getOwnPropertyDescriptor`/`defineProperty` trap reports it with `writable: false`; the value check was gated on `writable` being omitted | this commit |
 
 ## Closed: the per-iteration environment bug
 

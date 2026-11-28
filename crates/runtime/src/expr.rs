@@ -352,9 +352,15 @@ fn eval_call_chain(
         // call `eval?.(...)` routes the callee through the chain and is an
         // indirect eval (spec 13.3.9.1: the callee is a value, not the
         // `eval` identifier reference).
+        // Parentheses are transparent to a reference (spec 13.4.3), so
+        // `(eval)(...)` is a direct eval; a sequence/conditional callee is not.
+        let mut callee_expr = &call.callee;
+        while let ExprKind::Paren(inner) = &callee_expr.kind {
+            callee_expr = inner;
+        }
         let direct = !call.optional
             && matches!(
-                call.callee.kind,
+                callee_expr.kind,
                 ExprKind::Ident(id) if crux::lookup(id) == crux::string::JsString::from_utf8("eval")
             );
         let result = crate::script::perform_eval(agent, source.as_ref(), strict, direct)?;

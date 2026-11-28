@@ -5322,8 +5322,10 @@ fn validate_and_apply(
             if desc.writable == Some(true) {
                 return Ok(false);
             }
-            if desc.writable.is_none()
-                && let Some(value) = &desc.value
+            // A non-configurable, non-writable data property must keep its
+            // value: the check applies whether Desc states `writable: false`
+            // or omits it (spec 10.1.6.4 step 4.d).
+            if let Some(value) = &desc.value
                 && !same_value(value, &current.value().unwrap_or(Value::Undefined))
             {
                 return Ok(false);
