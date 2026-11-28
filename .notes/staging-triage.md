@@ -8,7 +8,7 @@ Measured with the release build and the LF test262 clone pinned at
 `4a1e9623`:
 
 ```
-slag: 53099/53167 tests passed (99.87%), 68 failed (OOM: 1, timeouts: 2)
+slag: 53107/53167 tests passed (99.89%), 60 failed (OOM: 1, timeouts: 2)
 ```
 
 Reproduce (WSL, from `javascript-zoo`):
@@ -22,7 +22,7 @@ Use `-v` and parse its `path: <verdict> <ms>` lines; `-o` hangs after
 printing the summary (the harness never reaches `reporter.write`), so an
 output file is only written when the run is left to finish on its own.
 
-The run started at 153 failures; the commits listed below closed 85.
+The run started at 153 failures; the commits listed below closed 93.
 Every remaining failure is in `test/staging/sm`, so the non-staging areas
 are still at 100%. The counts below are failing test *files*.
 
@@ -68,7 +68,14 @@ are still at 100%. The counts below are failing test *files*.
 | `@@unscopables` | exactly the spec's 16 names (so `with` still sees `indexOf`, `map`, …) | this commit |
 | `Array.prototype.filter` | no trailing `Set(length)`; the species object already carries the length | this commit |
 | TypedArray non-index [[Set]] | the `throw` flag was hard-coded false, so `ta.length = n` never threw | `f216cd4b` |
-| A `finally` interrupted by a contained transfer | the pending control the finally was draining is snapshotted per handler and restored when the body completes normally | this commit |
+| A `finally` interrupted by a contained transfer | the pending control the finally was draining is snapshotted per handler and restored when the body completes normally | `67e2c215` |
+| `ToIndex` upper bound | 2^53-1 is a valid index (the bound is inclusive), so a detached `getInt8(2^53-1)` is the TypeError, not a RangeError | this commit |
+| `\u{…}` with long leading zeros | CodePoint is `HexDigits`, not a fixed width — saturate instead of capping at 6 digits (two lexer copies) | this commit |
+| `delete` on a primitive base | DeletePropertyOrThrow wraps with ToObject, so `delete "foo".length` is false / throws in strict | this commit |
+| `Error.prototype.toString` | a function receiver is an Object (SM's extension-land tests) | this commit |
+| AggregateError / SuppressedError props | `errors`, `error`, `suppressed` are non-enumerable (CreateNonEnumerableDataPropertyOrThrow) | this commit |
+| `JSON.parse` reviver source | a repeated member name replaces its ParseRecord, so the last value's source is the one reported | this commit |
+| Register-run member stores | an expression-position `o.x = v` (`var d = o.x = v`) had no register form for its result and left the run's value stack one short | this commit |
 
 ## Closed: the per-iteration environment bug
 
@@ -152,7 +159,7 @@ What the audit established, and what it cost to learn:
 
 Ordered roughly by cost/benefit. Counts are test files (the harness runs a
 sloppy and a strict variant of many, so the failing-run count is higher).
-68 files remain.
+60 files remain.
 
 ### 1. `flatMap` leftovers (0) — closed
 
@@ -248,9 +255,9 @@ species,unscopables,values}`. Two of the fixes were receiver-wide:
   scope (`ReferenceError`) instead of the with-object's chain. The list is
   now exactly the spec's 16 names.
 
-Still failing, all bound-up with detached buffers:
-`Atomics/detached-buffers`, `DataView/get-set-index-range` (RangeError where
-spec wants TypeError), `extensions/ArrayBuffer-slice-arguments-detaching`.
+Still failing, both bound-up with detached buffers:
+`Atomics/detached-buffers` and `extensions/ArrayBuffer-slice-arguments-detaching`
+(`DataView/get-set-index-range` closed with the inclusive `ToIndex` bound).
 
 ### 6. Annex B block-level functions + arguments (6)
 
@@ -327,19 +334,24 @@ there and should be fixed by resetting the control state on that back edge.
 
 ### 11. Singletons (rest)
 
-`Error/AggregateError` (`errors` iterable order), `JSON/parse-with-source`
-(`[4, null]`, the reviver's source text), `Proxy/revoke-as-side-effect`,
-`DataView/get-set-index-range` (RangeError vs TypeError),
-`object/extensibility-01` (defining own properties on a function),
-`misc/function-definition-eval`, `statements/regress-642975`,
-`strict/15.4.5.1`, `strict/15.5.5.1`, `strict/15.5.5.2`,
-`extensions/arguments-property-access-in-function`,
-`extensions/destructuring-for-inof-__proto__`,
-`extensions/error-tostring-function`, `String/internalUsage`,
-`String/unicode-braced` (string-literal `\u{…}`),
+`Proxy/revoke-as-side-effect`, `object/extensibility-01` (defining own
+properties on a function), `misc/function-definition-eval`,
+`statements/regress-642975`, `extensions/arguments-property-access-in-function`,
+`extensions/destructuring-for-inof-__proto__`, `String/internalUsage`,
 `expressions/{destructuring-array-done,optional-chain,short-circuit-compound-assignment-anon-fns}`,
 `destructuring/order-super`, `generators/runtime`,
 `fields/await-identifier-script` (`await` as an identifier in a script).
+
+The `strict/15.4.5.1` heisenbug is closed: an expression-position member
+store had no register form for its result, so the collapsed `RunRegBody`
+left the value stack one short and the following `StoreLocal` popped a
+stale value (the "use strict" directive string). Adding a `console.log`
+to the function changed the run segmentation and hid it. The
+register lowering now refuses `AssignMemberName`/`AssignMemberComputed`
+unless the next step is the (skipped) `SetCompletion` — the same statement-
+boundary gate `UpdateMemberName` already used. Keep that gate when adding a
+result-producing member store: the register model has no operand for the
+assignment expression's value.
 
 `expressions/destructuring-array-default-simple` is flaky: it failed one
 staging-only run (`TypeError: Cannot convert undefined or null to object`)

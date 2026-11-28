@@ -454,7 +454,7 @@ pub(crate) fn error_construct(
         install_cause(agent, &object, args.get(2))?;
         let errors = args.first().cloned().unwrap_or(Value::Undefined);
         let errors_value = list_to_array(agent, &errors)?;
-        object.create_data_property(&JsString::from_utf8("errors"), errors_value)?;
+        create_non_enumerable_data_property(&object, "errors", errors_value)?;
     } else if suppressed {
         // SuppressedError(error, suppressed, message) (spec 20.5.8.1): own
         // properties are created message, then error, then suppressed
@@ -462,8 +462,8 @@ pub(crate) fn error_construct(
         let error = args.first().cloned().unwrap_or(Value::Undefined);
         let suppressed_value = args.get(1).cloned().unwrap_or(Value::Undefined);
         define_message(&object, args.get(2))?;
-        object.create_data_property(&JsString::from_utf8("error"), error)?;
-        object.create_data_property(&JsString::from_utf8("suppressed"), suppressed_value)?;
+        create_non_enumerable_data_property(&object, "error", error)?;
+        create_non_enumerable_data_property(&object, "suppressed", suppressed_value)?;
         install_cause(agent, &object, args.get(2))?;
     } else {
         define_message(&object, args.first())?;
@@ -496,6 +496,29 @@ fn instance_proto(
         .intrinsics
         .get(default_proto_key)
         .and_then(|value| as_object(&value)))
+}
+
+/// CreateNonEnumerableDataPropertyOrThrow (spec 20.1.2.1.1): a writable,
+/// non-enumerable, configurable data property. The AggregateError `errors`
+/// list and the SuppressedError `error`/`suppressed` pair are installed this
+/// way.
+fn create_non_enumerable_data_property(
+    object: &JsObject,
+    name: &str,
+    value: Value,
+) -> Result<(), JsError> {
+    object.define_property(
+        &JsString::from_utf8(name),
+        &PropertyDescriptor {
+            value: Some(value),
+            writable: Some(true),
+            get: None,
+            set: None,
+            enumerable: Some(false),
+            configurable: Some(true),
+        },
+    )?;
+    Ok(())
 }
 
 fn define_message(object: &JsObject, message: Option<&Value>) -> Result<(), JsError> {
@@ -954,7 +977,9 @@ pub fn is_error(agent: &Agent, value: Value) -> bool {
 /// Error.prototype.toString (spec 20.5.3.4): `name + ": " + message` with
 /// the empty-string fallbacks.
 fn error_prototype_to_string(agent: &mut Agent, this: &Value) -> Result<Value, JsError> {
-    if !matches!(this.kind(), ValueKind::Object(_)) {
+    // spec 20.5.3.4 step 2: a function is an Object, so a function receiver is
+    // valid (SM extension-land tests call this on plain functions).
+    if !matches!(this.kind(), ValueKind::Object(_) | ValueKind::Function(_)) {
         return Err(JsError::new(
             ErrorKind::TypeError,
             "Error.prototype.toString requires an object".into(),

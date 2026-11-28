@@ -328,12 +328,14 @@ impl Lexer<'_> {
             loop {
                 match self.peek() {
                     Some(u) if is_hex_digit(u) => {
-                        value = value * 16 + hex_value(u);
+                        // CodePoint is `HexDigits`: any number of leading zeros
+                        // is valid, so stop accumulating past the code-point
+                        // range instead of capping the digit count.
+                        if value <= 0x10FFFF {
+                            value = value * 16 + hex_value(u);
+                        }
                         self.pos += 1;
                         digits += 1;
-                        if digits > 6 {
-                            return Err(());
-                        }
                     }
                     Some(0x7D) => {
                         self.pos += 1;

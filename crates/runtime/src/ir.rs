@@ -26962,6 +26962,18 @@ fn lower_step(
             });
         }
         Step::AssignMemberName { name, op } => {
+            // The step path leaves the assigned value on the value stack (the
+            // assignment expression's result) and the register model has no
+            // operand for it: only a statement-position store — whose result
+            // the following, lowering-skipped `SetCompletion` discards —
+            // lowers. An expression-position store (`var d = o.x = v`,
+            // `return (o.x = v)`) keeps the body on the step path; lowering it
+            // dropped the result, leaving the run's value stack one short, and
+            // the next step popped whatever sat beneath it (a local read back
+            // the directive string).
+            if !matches!(next, Some(Step::SetCompletion)) {
+                return None;
+            }
             let value = stack.pop()?;
             match op {
                 AssignOp::Assign => {
@@ -27116,6 +27128,12 @@ fn lower_step(
         Step::AssignMemberComputed {
             op: AssignOp::Assign,
         } => {
+            // Expression-position stores keep their result on the value stack
+            // (see `AssignMemberName`): only a statement-position store, result
+            // discarded by the skipped `SetCompletion`, lowers here.
+            if !matches!(next, Some(Step::SetCompletion)) {
+                return None;
+            }
             // `o[k] = v` (plain `=` only): the object is the accumulator,
             // the key and value direct operands. A computed value (`Acc`)
             // with a frame-slot object and key (the `o[k] = o[k] + 1`
@@ -27204,6 +27222,11 @@ fn lower_step(
             // side-effectful RHS work ran between the keep and here, whose
             // order this op cannot preserve). The logical assigns
             // (`&&=`/`||=`/`??=`) stay on the step path (they short-circuit).
+            // Expression-position stores are excluded for the reason in
+            // `AssignMemberName`.
+            if !matches!(next, Some(Step::SetCompletion)) {
+                return None;
+            }
             let value = stack.pop()?;
             let key = stack.pop()?;
             let object = stack.pop()?;

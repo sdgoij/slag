@@ -375,12 +375,15 @@ impl<'s> Lexer<'s> {
             loop {
                 match self.peek() {
                     Some(u) if is_hex_digit(u) => {
-                        value = value * 16 + hex_value(u);
+                        // Any number of leading zeros is valid (CodePoint is
+                        // HexDigits, not a fixed width): stop accumulating once
+                        // the value cannot be a code point, but keep consuming
+                        // digits so a long zero run still parses.
+                        if value <= 0x10FFFF {
+                            value = value * 16 + hex_value(u);
+                        }
                         self.pos += 1;
                         digits += 1;
-                        if digits > 6 {
-                            return Err(self.error_at(start, "Invalid Unicode escape"));
-                        }
                     }
                     Some(0x7D) => {
                         self.pos += 1;
@@ -1297,11 +1300,27 @@ mod tests {
             r#""\u{}""#,       // no digits
             r#""\x""#,         // truncated hex escape
             r#""\u""#,         // truncated unicode escape
+            r#""\u{-1}""#,     // sign
+            r#""\u{0.0}""#,    // not hex digits
         ] {
             let src = syntax::SourceText::from_utf8(bad);
             let mut lexer = Lexer::new(&src, LexGoal::Div, false);
             assert!(lexer.next_token().is_err(), "expected error for {bad}");
         }
+    }
+
+    #[test]
+    fn string_literal_unicode_escape_allows_leading_zeros() {
+        // CodePoint is `HexDigits`, not a fixed width: any number of leading
+        // zeros is valid, and the value bound is the only limit.
+        let zeros = "0".repeat(100_000);
+        let src = syntax::SourceText::from_utf8(&format!(r#""\u{{{zeros}1234}}""#));
+        let mut lexer = Lexer::new(&src, LexGoal::Div, false);
+        let token = lexer.next_token().unwrap();
+        let TokenKind::StringLiteral { value, .. } = token.kind else {
+            panic!("expected string literal")
+        };
+        assert_eq!(value.as_slice(), &[0x1234]);
     }
 
     #[test]

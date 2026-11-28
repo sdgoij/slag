@@ -1089,7 +1089,17 @@ pub fn delete_property_or_throw(agent: &mut Agent, reference: &Reference) -> Res
                     crate::function::maybe_materialize_deferred_own(agent, &f.object, key)?;
                     f.object.delete_key(key)?
                 }
-                _ => true,
+                // spec 13.5.1.2 step 4: DeletePropertyOrThrow wraps a
+                // primitive base with ToObject first, so `delete "foo".length`
+                // reports the String exotic's non-configurable property
+                // (false, and a TypeError under strict mode).
+                _ => {
+                    let object = crate::context::to_object(agent, base)?;
+                    match object.kind() {
+                        ValueKind::Object(obj) => obj.delete_key(key)?,
+                        _ => true,
+                    }
+                }
             };
             if !deleted && reference.strict {
                 return Err(JsError::new(

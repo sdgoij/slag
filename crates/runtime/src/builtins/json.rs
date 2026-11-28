@@ -229,7 +229,14 @@ impl<'a> JsonParser<'a> {
             let value = self.parse_value()?;
             object.create_data_property_or_throw(&key, value.value)?;
             if self.records {
-                entries.push((key, value));
+                // A repeated member name replaces the record (the object keeps
+                // the last value, so the last source must be the one the
+                // reviver sees: `{ "b": 2, "b": 1, "b": 4 }` reports "4").
+                if let Some(existing) = entries.iter_mut().find(|(entry, _)| *entry == key) {
+                    existing.1 = value;
+                } else {
+                    entries.push((key, value));
+                }
             } else {
                 let _ = value;
             }

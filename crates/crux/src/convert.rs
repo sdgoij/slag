@@ -656,7 +656,8 @@ pub fn to_index(value: &Value) -> Result<u64, JsError> {
     }
     let number = to_number(value)?;
     let integer = to_integer_or_infinity(number);
-    if !(0.0..9007199254740991.0).contains(&integer) {
+    // ToIndex (spec 7.1.22): the bound is inclusive — 2^53-1 is a valid index.
+    if integer < 0.0 || integer > 9007199254740991.0 {
         return Err(JsError::new(
             ErrorKind::RangeError,
             "Index out of range".into(),
