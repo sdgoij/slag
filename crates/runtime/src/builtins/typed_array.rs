@@ -1639,10 +1639,18 @@ fn reverse(agent: &mut Agent, this: &Value, _args: &[Value]) -> Result<Value, Js
 
 /// spec 25.2.3.26 TypedArray.prototype.set.
 fn set(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsError> {
-    // spec step 2: RequireInternalSlot only — the buffer is validated after
-    // the offset coercion, so a throwing `valueOf` wins over a detached
-    // buffer (and over ToObject(source)).
+    // spec steps 3-5: RequireInternalSlot, then the immutability check — both
+    // before the offset coercion (a throwing `valueOf` must not run for an
+    // immutable target).
     let target_slots = typed_array_slots_required(this)?;
+    if target_slots.buffer.is_immutable() {
+        return Err(JsError::new(
+            ErrorKind::TypeError,
+            "TypedArray buffer is immutable".into(),
+        ));
+    }
+    // spec step 6: the offset, then the detached-buffer checks, so a throwing
+    // `valueOf` wins over a detached buffer (and over ToObject(source)).
     let source = args.first().cloned().unwrap_or(Value::Undefined);
     let source_is_typed_array = is_typed_array(&source);
     let offset = match args.get(1) {
@@ -1650,12 +1658,6 @@ fn set(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsError
         Some(value) if value.is_undefined() => 0,
         Some(value) => crate::context::to_index(agent, value)? as usize,
     };
-    if target_slots.buffer.is_immutable() {
-        return Err(JsError::new(
-            ErrorKind::TypeError,
-            "TypedArray buffer is immutable".into(),
-        ));
-    }
     if typed_array_buffer_detached(agent, &target_slots)
         || typed_array_out_of_bounds(agent, &target_slots)
     {

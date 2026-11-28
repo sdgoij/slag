@@ -17,14 +17,18 @@ only ``Cargo.lock`` is left modified (the reconcile below).
 The patch is handed to cargo through ``--config``, the same mechanism as Deno's
 own ``.cargo/local-build.toml``, so the checkout's sources are never edited.
 
-The checkout's ``Cargo.lock`` is reconciled once, on the first run. Slag's
-dependency graph needs newer patch versions than the lock holds (it pulls
-cranelift 0.137 alongside the checkout's 0.117, and unicode-normalization
-0.1.25), and cargo will not move locked versions on its own. The full reconcile
-also bumps ``locked-tripwire`` -- a crates.io trap that ``compile_error!``s in
-every published version except the stub the lock pins -- so this script pins it
-back afterwards. The reconcile logs every lock entry it moved, and the build
-itself runs with ``--locked``, so nothing resolves beyond the reconciled lock.
+The checkout's ``Cargo.lock`` is reconciled once, on the first run: a plain
+resolve (``cargo metadata``) adds the patched engine's path packages and moves
+only what its pins require (Cranelift 0.117 -> the engine's pin,
+unicode-normalization). It deliberately is NOT a ``cargo update``: a full
+re-selection fails outright once a crate the checkout pins has been yanked
+(deno's ``deno_semver`` requires ``hipstr ^0.6``, and that version is yanked --
+a plain resolve keeps the locked copy, a full update refuses to pick it). The
+same reason leaves ``locked-tripwire`` -- a crates.io trap that
+``compile_error!``s in every published version except the stub the lock pins --
+at its committed stub instead of needing a pin-back. The reconcile logs every
+lock entry it moved, and the build itself runs with ``--locked``, so nothing
+resolves beyond the reconciled lock.
 
 Requires: git, a Rust toolchain (the workspace's pin is handed down to the
 checkout, see ``pinned_channel``), and network access for the initial clone and
@@ -52,10 +56,6 @@ DEFAULT_REPO = "https://github.com/denoland/deno.git"
 # validated against.
 DEFAULT_PIN = "fe7ed012d92c642fd8e5607ac5a45d517538b5c5"
 CARGO = os.environ.get("CARGO", "cargo")
-
-# The harmless version of the `locked-tripwire` trap the lock pins; every other
-# published version of that crate fails to compile on purpose.
-LOCKED_TRIPWIRE = "0.1.1"
 
 
 def log(message: str) -> None:
@@ -89,11 +89,16 @@ def pinned_channel() -> str:
     return match.group(1)
 
 
-def cargo(deno_dir: Path, config: Path, args: list[str]) -> None:
+def cargo(
+    deno_dir: Path,
+    config: Path,
+    args: list[str],
+    stdout: int | None = None,
+) -> None:
     command = [CARGO, "--config", str(config), *args]
     env = dict(os.environ, RUSTUP_TOOLCHAIN=pinned_channel())
     try:
-        subprocess.run(command, cwd=deno_dir, check=True, env=env)
+        subprocess.run(command, cwd=deno_dir, check=True, env=env, stdout=stdout)
     except subprocess.CalledProcessError as error:
         sys.exit(error.returncode)
 
@@ -299,6 +304,32 @@ def log_lock_changes(before: dict[str, str], lock_path: Path) -> None:
         log(f"  ... and {len(changes) - 20} more")
 
 
+def reconcile_lock(deno_dir: Path, config: Path) -> None:
+    """Resolve the patched engine into the checkout's lock, minimally.
+
+    A plain resolve adds the path `v8` package and its subtree and moves the
+    entries the engine's own pins require, while keeping every committed
+    version that still satisfies its requirement. That is what makes this
+    survive a yank: deno's `deno_semver` requires `hipstr ^0.6`, that version
+    is yanked, and a plain resolve keeps the locked copy while `cargo update`
+    refuses to re-select it. The same property keeps `locked-tripwire` at its
+    committed stub (a full update would move it to a published version that
+    deliberately fails to compile).
+
+    The reconcile still cannot smuggle in an unexpected graph: the build runs
+    with `--locked`, so a resolve that had to move anything else fails there.
+    """
+    log("reconciling Cargo.lock for the patched engine (minimal resolve)")
+    before = lock_versions(deno_dir / "Cargo.lock")
+    cargo(
+        deno_dir,
+        config,
+        ["metadata", "--format-version", "1"],
+        stdout=subprocess.DEVNULL,
+    )
+    log_lock_changes(before, deno_dir / "Cargo.lock")
+
+
 def main() -> None:
     argv = sys.argv[1:]
     extra: list[str] = []
@@ -343,15 +374,7 @@ def main() -> None:
             return
 
         if reconcile:
-            log("reconciling Cargo.lock for the patched engine (updates transitive versions)")
-            before = lock_versions(deno_dir / "Cargo.lock")
-            cargo(deno_dir, config, ["update"])
-            cargo(
-                deno_dir,
-                config,
-                ["update", "-p", "locked-tripwire", "--precise", LOCKED_TRIPWIRE],
-            )
-            log_lock_changes(before, deno_dir / "Cargo.lock")
+            reconcile_lock(deno_dir, config)
 
         log(f"building {args.bin} ({profile}; first build compiles the whole workspace)")
         cargo(deno_dir, config, build)
