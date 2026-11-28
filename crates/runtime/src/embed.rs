@@ -1833,7 +1833,7 @@ impl Context {
     /// the job queues, returning the script's completion value.
     pub fn eval(&mut self, source: &str) -> Result<JsValue, JsError> {
         let value = self.agent.run_script(source)?;
-        self.agent.run_jobs()?;
+        self.drain_jobs_keeping(value)?;
         Ok(JsValue(value))
     }
 
@@ -1932,7 +1932,7 @@ impl Context {
     /// elements desugar to `rlx.h(...)` calls at parse time.
     pub fn eval_jsx(&mut self, source: &str) -> Result<JsValue, JsError> {
         let value = self.agent.run_script_jsx(source)?;
-        self.agent.run_jobs()?;
+        self.drain_jobs_keeping(value)?;
         Ok(JsValue(value))
     }
 
@@ -1946,7 +1946,7 @@ impl Context {
         let values: Vec<Value> = args.iter().map(JsValue::value).cloned().collect();
         let result =
             crate::function::call(&mut self.agent, function.value(), *this.value(), &values)?;
-        self.agent.run_jobs()?;
+        self.drain_jobs_keeping(result)?;
         Ok(JsValue(result))
     }
 
@@ -1963,13 +1963,30 @@ impl Context {
             &values,
             constructor.value(),
         )?;
-        self.agent.run_jobs()?;
+        self.drain_jobs_keeping(result)?;
         Ok(JsValue(result))
     }
 
     /// Drain the job queues (promise, timeout, then generic jobs).
     pub fn run_jobs(&mut self) -> Result<(), JsError> {
         self.agent.run_jobs()
+    }
+
+    /// Drain the job queues with `value` kept reachable across the drain.
+    ///
+    /// A completion value lives in a Rust local until the host reads it, and a
+    /// Rust local is not a root the collector knows about. The drain is a GC
+    /// point, so a result that only this frame holds would be freed before the
+    /// caller can copy it — and the allocator may hand the buffer back zeroed.
+    /// Holding the value in [[KeptAlive]] keeps the jobs the drain runs from
+    /// collecting it.
+    fn drain_jobs_keeping(&mut self, value: Value) -> Result<(), JsError> {
+        let roots = self.agent.roots.clone();
+        let mark = roots.kept_alive.borrow().len();
+        roots.kept_alive.borrow_mut().push(value);
+        let jobs = self.agent.run_jobs();
+        roots.kept_alive.borrow_mut().truncate(mark);
+        jobs
     }
 
     /// Milliseconds until the earliest pending timeout fires, or `None` when
@@ -2274,7 +2291,7 @@ impl Context {
     /// this returns.
     pub fn evaluate_module(&mut self, module: &JsModule) -> Result<JsValue, JsError> {
         let value = crate::module::module_evaluation(&mut self.agent, &module.module)?;
-        self.agent.run_jobs()?;
+        self.drain_jobs_keeping(value)?;
         Ok(JsValue(value))
     }
 
@@ -7869,6 +7886,27 @@ local;
 
     fn eval_in(context: &mut Context, source: &str) -> JsValue {
         context.eval(source).unwrap()
+    }
+
+    /// A call's completion value must survive the job drain the call itself
+    /// runs: it lives in a Rust local until the host reads it, and a local is
+    /// not a root. The microtask forces a collection inside the drain, so an
+    /// unrooted result would be freed before the host could copy it.
+    #[test]
+    fn a_call_result_survives_a_collection_in_the_job_drain() {
+        let mut context = Context::new().unwrap();
+        context.install_test262_host().unwrap();
+        context
+            .eval(
+                "globalThis.f = function () {\
+                   Promise.resolve().then(() => $262.gc());\
+                   return 'the answer '.repeat(64);\
+                 };",
+            )
+            .unwrap();
+        let function = context.global().unwrap().get("f").unwrap();
+        let value = context.call(&function, &JsValue::undefined(), &[]).unwrap();
+        assert_eq!(context.to_string(&value).unwrap(), "the answer ".repeat(64));
     }
 
     #[test]
