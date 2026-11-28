@@ -13,7 +13,7 @@ use crux::heap::{GcAny, Trace};
 use crux::object::JsObject;
 use crux::property::{PropertyDescriptor, PropertyKey};
 use crux::string::JsString;
-use crux::value::{Value, ValueKind, is_callable, is_constructor};
+use crux::value::{Value, ValueKind, is_callable};
 
 use crate::agent::Agent;
 use crate::promise::{
@@ -1693,7 +1693,7 @@ fn species_constructor(agent: &mut Agent, promise: &Value) -> Result<Value, JsEr
     // must be a constructor.
     if matches!(species.kind(), ValueKind::Undefined | ValueKind::Null) {
         Ok(constructor)
-    } else if is_constructor(&species) {
+    } else if crate::function::is_constructor(agent, &species) {
         Ok(species)
     } else {
         Err(JsError::new(

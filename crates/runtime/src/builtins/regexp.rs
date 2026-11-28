@@ -1256,7 +1256,7 @@ fn species_constructor(
         // falls back to the default constructor (an inherited `constructor`
         // like %Object% must not become the splitter's constructor).
         ValueKind::Null | ValueKind::Undefined => Ok(default_ctor),
-        _ if is_constructor(&species) => Ok(species),
+        _ if crate::function::is_constructor(agent, &species) => Ok(species),
         _ => Err(JsError::new(
             ErrorKind::TypeError,
             "species is not a constructor".into(),

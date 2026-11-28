@@ -371,7 +371,7 @@ fn species_constructor(
     let species = get_property_key(agent, &ctor, &species_key, ctor)?;
     match species.kind() {
         ValueKind::Null | ValueKind::Undefined => Ok(default_ctor),
-        _ if is_constructor(&species) => Ok(species),
+        _ if crate::function::is_constructor(agent, &species) => Ok(species),
         _ => Err(JsError::new(
             ErrorKind::TypeError,
             "species is not a constructor".into(),

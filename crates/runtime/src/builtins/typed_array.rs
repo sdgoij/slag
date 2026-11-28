@@ -14,7 +14,7 @@ use crux::ops::{is_strictly_equal, same_value_zero};
 use crux::property::{PropertyDescriptor, PropertyKey};
 use crux::string::JsString;
 use crux::typed_array::{ContentType, ElementType, SharedBuffer};
-use crux::value::{Value, ValueKind, is_callable, is_constructor};
+use crux::value::{Value, ValueKind, is_callable};
 
 use crate::agent::Agent;
 use crate::context::{as_object, get_property};
@@ -477,7 +477,7 @@ fn species_constructor(
     if matches!(ctor.kind(), ValueKind::Undefined) {
         return Ok(default_ctor);
     }
-    if !is_constructor(&ctor) && !matches!(ctor.kind(), ValueKind::Object(_)) {
+    if !matches!(ctor.kind(), ValueKind::Object(_) | ValueKind::Function(_)) {
         return Err(JsError::new(
             ErrorKind::TypeError,
             "constructor is not an object".into(),
@@ -487,7 +487,7 @@ fn species_constructor(
     let species = crate::context::get_property_key(agent, &ctor, &species_key, ctor)?;
     match species.kind() {
         ValueKind::Null | ValueKind::Undefined => Ok(default_ctor),
-        _ if is_constructor(&species) => Ok(species),
+        _ if crate::function::is_constructor(agent, &species) => Ok(species),
         _ => Err(JsError::new(
             ErrorKind::TypeError,
             "species is not a constructor".into(),
@@ -853,10 +853,42 @@ pub fn typed_array_buffer_path(
             "ArrayBuffer expected".into(),
         ));
     };
+    // The two index coercions run BEFORE the detached check (spec 25.2.2.1
+    // step 5.b.ii): `new Int32Array(detachedBuffer, throwingValueOf)` throws
+    // the coercion's error, not a TypeError from IsDetachedBuffer. Only the
+    // presence of a buffer is validated here.
+    if agent.buffer_state(buffer_object.id()).is_none() {
+        return Err(JsError::new(
+            ErrorKind::TypeError,
+            "Expected an ArrayBuffer".into(),
+        ));
+    }
+    let element_size = element_type.size();
+    let byte_offset = match args.first() {
+        None => 0,
+        Some(value) if value.is_undefined() => 0,
+        Some(value) => crate::context::to_index(agent, value)? as usize,
+    };
+    // Step 7: the element-size alignment check runs before ToIndex(length) and
+    // before the detached check.
+    if !byte_offset.is_multiple_of(element_size) {
+        return Err(JsError::new(
+            ErrorKind::RangeError,
+            "byteOffset must be a multiple of the element size".into(),
+        ));
+    }
+    let explicit_length = args.len() > 1 && !matches!(args[1].kind(), ValueKind::Undefined);
+    let length = if explicit_length {
+        Some(crate::context::to_index(agent, &args[1])? as usize)
+    } else {
+        None
+    };
     let (variable_length, shared, buffer_byte_length) = {
         let state = agent
             .buffer_state(buffer_object.id())
             .ok_or_else(|| JsError::new(ErrorKind::TypeError, "Expected an ArrayBuffer".into()))?;
+        // Step 9: IsDetachedBuffer, after both coercions and the alignment
+        // check.
         if state.detached {
             return Err(JsError::new(
                 ErrorKind::TypeError,
@@ -873,75 +905,37 @@ pub fn typed_array_buffer_path(
             state.byte_length,
         )
     };
-    let element_size = element_type.size();
-    let byte_offset = match args.first() {
-        None => 0,
-        Some(value) if value.is_undefined() => 0,
-        Some(value) => {
-            let offset = crate::context::to_index(agent, value)? as usize;
-            if !offset.is_multiple_of(element_size) {
+    let byte_length = match length {
+        Some(length) => {
+            let bytes = length.checked_mul(element_size).ok_or_else(|| {
+                JsError::new(ErrorKind::RangeError, "TypedArray length overflow".into())
+            })?;
+            if byte_offset + bytes > buffer_byte_length {
                 return Err(JsError::new(
                     ErrorKind::RangeError,
-                    "byteOffset must be a multiple of the element size".into(),
+                    "TypedArray range exceeds the buffer".into(),
                 ));
             }
-            offset
+            bytes
         }
-    };
-    // The byteOffset coercion may have detached the buffer (spec 25.2.2.1
-    // step 5.b: IsDetachedBuffer throws a TypeError).
-    if agent
-        .buffer_state(buffer_object.id())
-        .map(|state| state.detached)
-        .unwrap_or(false)
-    {
-        return Err(JsError::new(
-            ErrorKind::TypeError,
-            "ArrayBuffer is detached".into(),
-        ));
-    }
-    let explicit_length = args.len() > 1 && !matches!(args[1].kind(), ValueKind::Undefined);
-    let byte_length = if explicit_length {
-        let length = crate::context::to_index(agent, &args[1])? as usize;
-        // The length coercion may have detached the buffer (spec 25.2.2.1
-        // step 5.b: IsDetachedBuffer throws a TypeError).
-        if agent
-            .buffer_state(buffer_object.id())
-            .map(|state| state.detached)
-            .unwrap_or(false)
-        {
-            return Err(JsError::new(
-                ErrorKind::TypeError,
-                "ArrayBuffer is detached".into(),
-            ));
+        None => {
+            if byte_offset > buffer_byte_length {
+                return Err(JsError::new(
+                    ErrorKind::RangeError,
+                    "byteOffset exceeds the buffer".into(),
+                ));
+            }
+            // A fixed-length buffer's view must cover a whole number of
+            // elements (spec 25.2.2.1 step 13); a variable-length buffer's
+            // view is auto and need not.
+            if !variable_length && (buffer_byte_length - byte_offset) % element_size != 0 {
+                return Err(JsError::new(
+                    ErrorKind::RangeError,
+                    "byteLength must be a multiple of the element size".into(),
+                ));
+            }
+            buffer_byte_length - byte_offset
         }
-        let bytes = length.checked_mul(element_size).ok_or_else(|| {
-            JsError::new(ErrorKind::RangeError, "TypedArray length overflow".into())
-        })?;
-        if byte_offset + bytes > buffer_byte_length {
-            return Err(JsError::new(
-                ErrorKind::RangeError,
-                "TypedArray range exceeds the buffer".into(),
-            ));
-        }
-        bytes
-    } else {
-        if byte_offset > buffer_byte_length {
-            return Err(JsError::new(
-                ErrorKind::RangeError,
-                "byteOffset exceeds the buffer".into(),
-            ));
-        }
-        // A fixed-length buffer's view must cover a whole number of elements
-        // (spec 25.2.2.1 step 13); a variable-length buffer's view is auto and
-        // need not.
-        if !variable_length && (buffer_byte_length - byte_offset) % element_size != 0 {
-            return Err(JsError::new(
-                ErrorKind::RangeError,
-                "byteLength must be a multiple of the element size".into(),
-            ));
-        }
-        buffer_byte_length - byte_offset
     };
     let array_length = byte_length / element_size;
     let slots = TypedArraySlots {
@@ -1014,7 +1008,13 @@ fn at(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsError>
     let k = if relative >= 0.0 {
         relative as u64
     } else {
-        (length as i64).saturating_add(relative as i64).max(0) as u64
+        // A negative index that stays negative after the length is added is
+        // out of range (spec step 6) — do not clamp it to 0.
+        let offset = (length as i64).saturating_add(relative as i64);
+        if offset < 0 {
+            return Ok(Value::Undefined);
+        }
+        offset as u64
     };
     if k >= length {
         return Ok(Value::Undefined);
@@ -1996,8 +1996,15 @@ fn to_locale_string(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<V
             continue;
         }
         let boxed = crate::context::to_object(agent, &element)?;
-        let method = get(agent, &boxed, &JsString::from_utf8("toLocaleString"))?;
-        let text = crate::function::call_callback(agent, &method, boxed, &[locales, options])?;
+        // GetV (spec 7.3.2): the *receiver* is the primitive, so a
+        // `toLocaleString` accessor observes a primitive `this`.
+        let method = crate::context::get_property_key(
+            agent,
+            &boxed,
+            &PropertyKey::from_utf8("toLocaleString"),
+            element,
+        )?;
+        let text = crate::function::call_callback(agent, &method, element, &[locales, options])?;
         result.push_str(&crate::context::to_string(agent, &text)?.to_string_lossy());
     }
     Ok(Value::String(Handle::new(JsString::from_utf8(&result))))
@@ -2114,7 +2121,7 @@ fn iterator(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, Js
 
 /// spec 25.2.3.36 %TypedArray%.of.
 fn of(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsError> {
-    if !is_constructor(this) {
+    if !crate::function::is_constructor(agent, this) {
         return Err(JsError::new(
             ErrorKind::TypeError,
             "TypedArray.of: this is not a constructor".into(),
@@ -2130,7 +2137,7 @@ fn of(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsError>
 
 /// spec 25.2.3.37 %TypedArray%.from.
 fn from(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsError> {
-    if !is_constructor(this) {
+    if !crate::function::is_constructor(agent, this) {
         return Err(JsError::new(
             ErrorKind::TypeError,
             "TypedArray.from: this is not a constructor".into(),

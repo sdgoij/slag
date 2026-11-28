@@ -17,7 +17,7 @@ use crux::object::{JsObject, ObjectKind};
 use crux::ops::{is_strictly_equal, same_value_zero};
 use crux::property::{PropertyDescriptor, PropertyKey};
 use crux::string::{JsString, append_units};
-use crux::value::{Value, ValueKind, is_callable, is_constructor};
+use crux::value::{Value, ValueKind, is_callable};
 
 use crate::agent::Agent;
 use crate::context::{as_object, get_property};
@@ -614,7 +614,7 @@ fn array_species_create(
     // spec 9.4.2.3 steps 6-7: a constructor from another realm that *is*
     // that realm's %Array% collapses to undefined — the foreign species
     // getter is skipped and the result uses this realm's prototype.
-    if is_constructor(&c) {
+    if matches!(c.kind(), ValueKind::Object(_) | ValueKind::Function(_)) {
         let realm_c = crate::context::get_function_realm(agent, &c).ok();
         let this_realm = agent.current_realm().ok();
         let different_realm = match (&this_realm, &realm_c) {
@@ -646,7 +646,7 @@ fn array_species_create(
     };
     let ctor = match species.kind() {
         ValueKind::Null | ValueKind::Undefined => return array_create(agent, length),
-        _ if is_constructor(&species) => species,
+        _ if crate::function::is_constructor(agent, &species) => species,
         _ => {
             return Err(JsError::new(
                 ErrorKind::TypeError,
@@ -725,7 +725,7 @@ fn array_is_array(_agent: &mut Agent, _this: &Value, args: &[Value]) -> Result<V
 fn array_of(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsError> {
     // spec steps 3-5: Construct(C, « len ») or ArrayCreate(len).
     let length = args.len() as f64;
-    let array = if is_constructor(this) {
+    let array = if crate::function::is_constructor(agent, this) {
         crate::function::construct(agent, this, &[Value::Number(length)], this)?
     } else {
         Value::Object(array_create(agent, length)?)
@@ -765,7 +765,7 @@ fn array_from(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, 
     if let Some(iterator_method) = using_iterator {
         // spec 23.1.2.2 step 4.a: the constructor is invoked (with no
         // arguments) before the iterator method runs.
-        let array = if is_constructor(this) {
+        let array = if crate::function::is_constructor(agent, this) {
             crate::function::construct(agent, this, &[], this)?
         } else {
             Value::Object(array_create(agent, 0.0)?)
@@ -827,7 +827,7 @@ fn array_from(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, 
     }
     let array_like = crate::context::to_object(agent, &items)?;
     let length = length_of_array_like(agent, &array_like)?;
-    let array = if is_constructor(this) {
+    let array = if crate::function::is_constructor(agent, this) {
         crate::function::construct(agent, this, &[Value::Number(length as f64)], this)?
     } else {
         Value::Object(array_create(agent, length as f64)?)
@@ -865,7 +865,13 @@ fn at(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsError>
     let k = if relative >= 0.0 {
         relative as u64
     } else {
-        (length as i64).saturating_add(relative as i64).max(0) as u64
+        // A negative index that stays negative after the length is added is
+        // out of range (spec step 6) — do not clamp it to 0.
+        let offset = (length as i64).saturating_add(relative as i64);
+        if offset < 0 {
+            return Ok(Value::Undefined);
+        }
+        offset as u64
     };
     if k >= length {
         return Ok(Value::Undefined);
@@ -1232,11 +1238,6 @@ fn filter(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsEr
         }
         Ok(())
     })?;
-    array.set(
-        &JsString::from_utf8("length"),
-        Value::Number(to_index as f64),
-        true,
-    )?;
     Ok(Value::Object(array))
 }
 
@@ -2517,7 +2518,14 @@ fn to_locale_string(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<V
             continue;
         }
         let boxed = crate::context::to_object(agent, &element)?;
-        let method = get(agent, &boxed, &JsString::from_utf8("toLocaleString"))?;
+        // GetV (spec 7.3.2): the *receiver* is the primitive, so a
+        // `toLocaleString` accessor observes a primitive `this`.
+        let method = crate::context::get_property_key(
+            agent,
+            &boxed,
+            &PropertyKey::from_utf8("toLocaleString"),
+            element,
+        )?;
         // spec steps 10-12: the method is invoked with the *element* as the
         // receiver (not the box), so a primitives' overridden toString sees
         // the primitive (primitive_this_value.js); the locales and options
@@ -2798,7 +2806,15 @@ fn array_iterator_next(agent: &mut Agent, this: &Value, _args: &[Value]) -> Resu
             "TypedArray view is out of bounds".into(),
         ));
     }
-    let length = length_of_array_like(agent, &array)?;
+    let length = if let ValueKind::Object(iter_obj) = array.kind()
+        && let crux::object::ObjectKind::IntegerIndexed(slots) = &iter_obj.kind
+    {
+        // spec 23.1.5.2.1 step 8.b: a typed array's iteration length is its
+        // [[ArrayLength]], never the (shadowable) `length` property.
+        crux::object::typed_array_effective_length(slots) as u64
+    } else {
+        length_of_array_like(agent, &array)?
+    };
     let next_index = index as u64;
     if next_index >= length {
         agent
@@ -3143,7 +3159,7 @@ fn from_async(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, 
             // read count).
             iterator = Some(async_iterator_from(agent, &items, using_async, using_sync)?);
             // spec step 4: Construct(C) with no arguments (no @@species).
-            let array = if is_constructor(this) {
+            let array = if crate::function::is_constructor(agent, this) {
                 crate::function::construct(agent, this, &[], this)?
             } else {
                 Value::Object(array_create(agent, 0.0)?)
@@ -3155,7 +3171,7 @@ fn from_async(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, 
             // then Construct(C, « len ») or ArrayCreate(len).
             let array_like = crate::context::to_object(agent, &items)?;
             let len = length_of_array_like(agent, &array_like)?;
-            let array = if is_constructor(this) {
+            let array = if crate::function::is_constructor(agent, this) {
                 crate::function::construct(agent, this, &[Value::Number(len as f64)], this)?
             } else {
                 Value::Object(array_create(agent, len as f64)?)
@@ -3496,34 +3512,22 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
     )?;
 
     // spec 23.1.3.40: @@unscopables, an ordinary object with a null prototype.
+    // Only the methods the spec names are here — anything else (indexOf, map,
+    // join, …) stays visible to a `with` statement.
     let unscopables = JsObject::ordinary_object_create(None);
     for name in [
         "at",
         "copyWithin",
         "entries",
-        "every",
         "fill",
-        "filter",
         "find",
         "findIndex",
         "findLast",
         "findLastIndex",
         "flat",
         "flatMap",
-        "forEach",
         "includes",
-        "indexOf",
         "keys",
-        "lastIndexOf",
-        "map",
-        "reduce",
-        "reduceRight",
-        "reverse",
-        "slice",
-        "some",
-        "sort",
-        "splice",
-        "toLocaleString",
         "toReversed",
         "toSorted",
         "toSpliced",

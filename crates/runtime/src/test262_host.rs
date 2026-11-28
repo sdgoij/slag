@@ -84,41 +84,27 @@ pub fn install(agent: &mut Agent) -> Result<(), JsError> {
     object.set(&JsString::from_utf8("gc"), Value::Function(gc), true)?;
 
     // `$262.createRealm` (test262 host spec): a fresh realm with its own
-    // intrinsics and global object, returned as `{ global, evalScript }`. The
-    // record's `evalScript` evaluates as a Script in that realm; the closure
-    // captures the realm, and the agent comes from the enclosing callback
-    // window.
+    // intrinsics and global object. The new realm gets its own `$262` (that is
+    // what `$262.createRealm().global.$262` means in the fixtures), and the
+    // object returned to the caller is that same host object — it carries
+    // `global` plus the realm's own `evalScript`/`gc`/`detachArrayBuffer`.
     let create_realm = Function::create_builtin(
         Some(JsString::from_utf8("createRealm")),
         0,
         Box::new(|_agent, _, _| {
             let agent = crate::context::callback_agent(_agent)?;
             let new_realm = crate::realm::initialize_host_defined_realm(agent)?;
-            let record = JsObject::ordinary_object_create(None);
-            record.create_data_property_or_throw(
-                &JsString::from_utf8("global"),
-                Value::Object(new_realm.global_object),
-            )?;
-            let eval_script = Function::create_builtin(
-                Some(JsString::from_utf8("evalScript")),
-                1,
-                Box::new(move |_agent, _, args| {
-                    let agent = crate::context::callback_agent(_agent)?;
-                    let source = args.first().cloned().unwrap_or(Value::Undefined);
-                    let text = crate::context::to_string(agent, &source)?;
-                    agent.push_bootstrap_context(new_realm);
-                    let result = agent.run_script(&text.to_string_lossy());
-                    agent.pop_bootstrap_context();
-                    result
-                }),
-                None,
-                None,
-            )?;
-            record.create_data_property_or_throw(
-                &JsString::from_utf8("evalScript"),
-                Value::Function(eval_script),
-            )?;
-            Ok(Value::Object(record))
+            agent.push_bootstrap_context(new_realm);
+            let installed = install(agent);
+            agent.pop_bootstrap_context();
+            installed?;
+            let global = Value::Object(new_realm.global_object);
+            crate::context::get_property_key(
+                agent,
+                &global,
+                &crux::property::PropertyKey::from_utf8("$262"),
+                global,
+            )
         }),
         None,
         None,

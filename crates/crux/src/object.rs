@@ -4212,7 +4212,7 @@ impl JsObject {
                 };
             }
             ObjectKind::IntegerIndexed(slots) => {
-                return typed_array_set(self, slots, key, value, receiver);
+                return typed_array_set(self, slots, key, value, receiver, throw);
             }
             ObjectKind::ModuleNamespace(_) => return Ok(false),
             ObjectKind::Arguments(slots) => {
@@ -6235,6 +6235,7 @@ fn typed_array_set(
     key: &PropertyKey,
     value: Value,
     receiver: Value,
+    throw: bool,
 ) -> Result<bool, JsError> {
     if let Some(index) = canonical_index(key) {
         // IntegerIndexedElementSet coerces the value before the index check:
@@ -6261,7 +6262,7 @@ fn typed_array_set(
             return Ok(true);
         }
     }
-    ordinary_set(obj, key, value, receiver, false)
+    ordinary_set(obj, key, value, receiver, throw)
 }
 
 /// TypedArray [[Delete]] (spec 10.4.5.9): elements cannot be deleted;

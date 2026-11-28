@@ -8,19 +8,23 @@ Measured with the release build and the LF test262 clone pinned at
 `4a1e9623`:
 
 ```
-slag: 53081/53167 tests passed (99.84%), 86 failed (OOM: 1, timeouts: 2)
+slag: 53096/53167 tests passed (99.87%), 71 failed (OOM: 1, timeouts: 2)
 ```
 
 Reproduce (WSL, from `javascript-zoo`):
 
 ```
 python3 harness/test262.py ~/slag-zoo-target/release/slag -c slag \
-  --test262-dir /home/t/test262-lf -j 16 -t 15 -o /tmp/staging.json test/staging
+  --test262-dir /home/t/test262-lf -j 16 -t 15 -v > /home/t/full.log 2>&1
 ```
 
-The run started at 153 failures; the commits listed below closed 67.
-Every remaining failure is in `test/staging/sm`, so the non-staging run is
-still 100%.
+Use `-v` and parse its `path: <verdict> <ms>` lines; `-o` hangs after
+printing the summary (the harness never reaches `reporter.write`), so an
+output file is only written when the run is left to finish on its own.
+
+The run started at 153 failures; the commits listed below closed 82.
+Every remaining failure is in `test/staging/sm`, so the non-staging areas
+are still at 100%. The counts below are failing test *files*.
 
 ## Closed this round
 
@@ -46,14 +50,24 @@ still 100%.
 | `let` as a label | only strict mode forbids it, so sloppy `let: 42` parses | `8ac2b409` |
 | Object-literal method captures | the JIT helper read the (unsynced) agent context, not `vm.lexical_env` | `c8c7287f` |
 | Compiled `try` inside a register-lowered loop body | `apply_register_runs` re-based labels/fixups but not the handler table | `c8c7287f` |
-| Arrow concise body in a for-head | the body inherited `[+In]` instead of the head's `[~In]`, so `for (x => 0 in 1;;)` parsed | this commit |
-| `for await` with a classic head | only the for-in form was rejected; `for await (;;)` parsed | this commit |
-| `Function` parameter string | the spliced source let the body close a comment the parameters opened | this commit |
-| Class-scope binding | only a BindingIdentifier declares one; NamedEvaluation only names the constructor | this commit |
-| Derived-constructor `this` | the frame slot carries the TDZ marker until `super()` writes it | this commit |
-| SuperProperty order | this check → key → `GetSuperBase` → `ToPropertyKey`; `super()` fetches the superclass before its arguments | this commit |
-| Bound function prototype | the target's `[[Prototype]]`, not `%Function.prototype%` | this commit |
-| `new super.m()` / param-default `new.target` | parser gaps | this commit |
+| Arrow concise body in a for-head | the body inherited `[+In]` instead of the head's `[~In]`, so `for (x => 0 in 1;;)` parsed | `9a45c265` |
+| `for await` with a classic head | only the for-in form was rejected; `for await (;;)` parsed | `9a45c265` |
+| `Function` parameter string | the spliced source let the body close a comment the parameters opened | `9a45c265` |
+| Class-scope binding | only a BindingIdentifier declares one; NamedEvaluation only names the constructor | `9a45c265` |
+| Derived-constructor `this` | the frame slot carries the TDZ marker until `super()` writes it | `9a45c265` |
+| SuperProperty order | this check → key → `GetSuperBase` → `ToPropertyKey`; `super()` fetches the superclass before its arguments | `9a45c265` |
+| Bound function prototype | the target's `[[Prototype]]`, not `%Function.prototype%` | `9a45c265` |
+| `new super.m()` / param-default `new.target` | parser gaps | `9a45c265` |
+| `Array.prototype.at` / `%TypedArray%.at` | a negative index that stays negative is out of range, not clamped to 0 | this commit |
+| `Array.prototype.toLocaleString` / `%TypedArray%` | the `toLocaleString` lookup is a GetV: the accessor sees the primitive element | this commit |
+| TypedArray iteration | the iterator's length is `[[ArrayLength]]`, not the shadowable `length` property | this commit |
+| `$262.createRealm` | the new realm gets its own `$262`, and the returned object is that host object | this commit |
+| `new %TypedArray%(buffer, …)` | `ToIndex(byteOffset)` → alignment → `ToIndex(length)` → detached check → bounds | this commit |
+| SpeciesConstructor | `constructor` need only be an Object; only `@@species` must be constructible | this commit |
+| `Array.from` / `of` / `fromAsync`, species ctors | IsConstructor is the runtime slot check, not crux's "every ECMAScript function" | this commit |
+| `@@unscopables` | exactly the spec's 16 names (so `with` still sees `indexOf`, `map`, …) | this commit |
+| `Array.prototype.filter` | no trailing `Set(length)`; the species object already carries the length | this commit |
+| TypedArray non-index [[Set]] | the `throw` flag was hard-coded false, so `ta.length = n` never threw | this commit |
 
 ## Closed: the per-iteration environment bug
 
@@ -188,7 +202,7 @@ All 14 files pass. `test/staging/sm/class` is 94/94. The fixes, in one place:
 Also closed: `fields/bug1587574` and `class/fields-static-class-name-binding*`
 (the class-scope binding fix covers the static-field TDZ).
 
-### 3. SpiderMonkey/shell-only (probably out of scope) (~10)
+### 3. SpiderMonkey/shell-only (probably out of scope) (~17)
 
 These probe `Function.prototype.caller`/`arguments` censoring or SM's
 native-code `toString` shape, which an embeddable engine need not match:
@@ -199,7 +213,7 @@ native-code `toString` shape, which an embeddable engine need not match:
 `regress-584355`, `regress-586482-{1..4}`, `regress-577648-{1,2}`,
 `Date/non-iso` (implementation-defined legacy date parsing).
 
-### 4. NamedEvaluation leftovers (5)
+### 4. NamedEvaluation leftovers (6)
 
 - `Function/function-name-computed-01/02`, `function-name-property`,
   `function-name-method` — the class-field case needs V8/SM's class-body ASI
@@ -211,22 +225,30 @@ native-code `toString` shape, which an embeddable engine need not match:
   NamedEvaluation (Annex B B.3.5).
 - `Function/function-name-assignment` — parse error.
 
-### 5. TypedArray (7) and Array (7) receivers
+### 5. TypedArray and Array receivers — nearly closed
 
-- `TypedArray/iterator-next-with-detached`,
-  `constructor-buffer-sequence`,
-  `extensions/TypedArray-set-object-funky-length-detaches`,
-  `Atomics/detached-buffers`, `extensions/ArrayBuffer-slice-arguments-detaching`
-  — the remaining detached-buffer error types and the "Cannot read
-  properties of null" paths.
-- `TypedArray/set-{detached,toobject,detached-bigint}` pass (`9e23497c`);
-  `set-detached`'s sloppy variant was the captured-environment bug above.
-- `TypedArray/slice-species`, `TypedArray/iterator`, `TypedArray/at`,
-  `Array/at`, `Array/toLocaleString`, `TypedArray/toLocaleString` — receiver
-  and `this` handling.
-- `Array/unscopables`, `Array/values` (`with` + `@@unscopables` lookup),
-  `Array/from_constructor`, `Array/from_errors`, `Array/species`
-  (observable operation order).
+Closed this round: `TypedArray/{at,toLocaleString,iterator,
+iterator-next-with-detached,constructor-buffer-sequence,slice-species,
+set-wrapped}`, `Array/{at,toLocaleString,from_constructor,from_errors,
+species,unscopables,values}`. Two of the fixes were receiver-wide:
+
+- **IsConstructor must be the runtime slot check.** `crux::value::is_constructor`
+  reports *every* ECMAScript function as constructible, so
+  `Array.from.call(() => ({}), xs)` constructed the arrow and threw
+  "not a constructor". `crate::function::is_constructor(agent, v)` narrows
+  through the `EcmaFunction` slots (arrows, methods, async/generators are not
+  constructors); every runtime site that gates behaviour on constructibility
+  (Array `from`/`of`/`fromAsync`, the Array `@@species` ctor, the
+  TypedArray/Promise/RegExp/ArrayBuffer `SpeciesConstructor`s,
+  `%TypedArray%.from`/`of`, NewPromiseCapability) now uses it.
+- **The `@@unscopables` object had extras.** A `with (array)` resolved
+  `indexOf`/`map`/`join`/… as unscopable, so they fell through to the outer
+  scope (`ReferenceError`) instead of the with-object's chain. The list is
+  now exactly the spec's 16 names.
+
+Still failing, all bound-up with detached buffers:
+`Atomics/detached-buffers`, `DataView/get-set-index-range` (RangeError where
+spec wants TypeError), `extensions/ArrayBuffer-slice-arguments-detaching`.
 
 ### 6. Annex B block-level functions + arguments (6)
 
@@ -285,7 +307,13 @@ bug: a `return` in `try` with `finally` (and a generator's `return`) reaches
 `extensions/error-tostring-function`, `String/internalUsage`,
 `String/unicode-braced` (string-literal `\u{…}`),
 `expressions/{destructuring-array-done,optional-chain,short-circuit-compound-assignment-anon-fns}`,
-`destructuring/order-super`, `generators/{iteration,runtime}`.
+`destructuring/order-super`, `generators/{iteration,runtime}`,
+`fields/await-identifier-script` (`await` as an identifier in a script).
+
+`expressions/destructuring-array-default-simple` is flaky: it failed one
+staging-only run (`TypeError: Cannot convert undefined or null to object`)
+and passed both the next run and the full sweep. Watch it, do not "fix" it
+blind.
 
 ## Notes for the next rounds
 

@@ -11,7 +11,7 @@ use crux::error::{ErrorKind, JsError};
 use crux::function::Function;
 use crux::handle::Handle;
 use crux::string::JsString;
-use crux::value::{Value, ValueKind, is_callable, is_constructor};
+use crux::value::{Value, ValueKind, is_callable};
 
 use crate::agent::Agent;
 use crate::host::make_job_callback;
@@ -184,7 +184,7 @@ pub fn new_promise_capability(
     agent: &mut Agent,
     constructor: &Value,
 ) -> Result<PromiseCapability, JsError> {
-    if !is_constructor(constructor) {
+    if !crate::function::is_constructor(agent, constructor) {
         return Err(JsError::new(
             ErrorKind::TypeError,
             "Promise constructor is not a constructor".into(),
