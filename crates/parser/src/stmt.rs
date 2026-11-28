@@ -128,6 +128,7 @@ fn parse_statement_inner(
                     false,
                     !allow_declaration,
                     annex_b_function,
+                    false,
                 );
             }
             Some(Keyword::Class) => {
@@ -213,6 +214,7 @@ fn parse_statement_inner(
                     true,
                     !allow_declaration,
                     annex_b_function,
+                    false,
                 );
             }
             _ => {
@@ -283,7 +285,22 @@ fn parse_labeled(parser: &mut Parser) -> Result<Stmt, JsError> {
         return Err(parser.error_at(start, "Unexpected strict mode reserved word"));
     }
     parser.expect_punct(TokenKind::Colon)?;
+    // Annex B B.3.2: a LabelledItem may be a plain FunctionDeclaration in
+    // sloppy code. It is a declaration at the labelled statement's position
+    // (block-level inside a block, var-scoped at the top level), not a
+    // statement-position function, and the label is inert — no break/continue
+    // can target it. Parse it through the declaration path and drop the labels
+    // so the rest of the pipeline sees the same AST as an unlabelled
+    // declaration.
+    if parser.at_keyword(Keyword::Function)? {
+        return parse_function_declaration(parser, false, false, false, true);
+    }
     let body = Box::new(parse_statement_with(parser, false, true)?);
+    if is_labelled_function(&body) {
+        // Nested labels (`l0: l: function f(){}`) ending in a declaration:
+        // drop them all.
+        return Ok(unwrap_labelled_function(*body));
+    }
     let end = parser.prev.as_ref().unwrap().span.end;
     Ok(Stmt {
         span: Span::new(start, end),
@@ -291,16 +308,22 @@ fn parse_labeled(parser: &mut Parser) -> Result<Stmt, JsError> {
     })
 }
 
+/// The innermost FunctionDeclaration of a labelled-function statement chain.
+fn unwrap_labelled_function(stmt: Stmt) -> Stmt {
+    let Stmt { span, kind } = stmt;
+    match kind {
+        StmtKind::Labeled { body, .. } => unwrap_labelled_function(*body),
+        kind => Stmt { span, kind },
+    }
+}
+
 /// IsLabelledFunction (spec 13.13): a labelled statement whose innermost
 /// statement is a FunctionDeclaration. Such a declaration is never permitted
 /// as the sole body of an if/while/do/for/with statement.
 fn is_labelled_function(stmt: &Stmt) -> bool {
     match &stmt.kind {
-        StmtKind::Labeled { body, .. } => match &body.kind {
-            StmtKind::FunctionDecl(_) => true,
-            StmtKind::Labeled { .. } => is_labelled_function(body),
-            _ => false,
-        },
+        StmtKind::FunctionDecl(f) => f.labelled_item,
+        StmtKind::Labeled { body, .. } => is_labelled_function(body),
         _ => false,
     }
 }
@@ -1238,14 +1261,17 @@ fn lexically_declared_names(stmts: &[Stmt], out: &mut Vec<AtomId>) {
 
 /// `function name ( params ) { body }` — the name is required for
 /// declarations. `annex_b` marks the Annex B statement positions (`if` clause
-/// bodies and labelled statements) where a plain `function` declaration is
-/// accepted in sloppy mode (spec B.3.4/B.3.2); generator and async
-/// declarations are never accepted at Statement position.
+/// bodies) where a plain `function` declaration is accepted in sloppy mode
+/// (spec B.3.4); generator and async declarations are never accepted at
+/// Statement position. `labelled_item` marks a LabelledItem declaration
+/// (B.3.2), which is a normal declaration at its position but is not allowed
+/// in strict code and is never a generator/async declaration.
 fn parse_function_declaration(
     parser: &mut Parser,
     is_async: bool,
     statement_position: bool,
     annex_b: bool,
+    labelled_item: bool,
 ) -> Result<Stmt, JsError> {
     // The span covers the whole declaration; an async declaration's caller
     // has already consumed the `async` keyword, so it is `parser.prev` there.
@@ -1260,6 +1286,12 @@ fn parse_function_declaration(
         return Err(parser.error_at(
             start,
             "Function declarations are not allowed in statement position",
+        ));
+    }
+    if labelled_item && (parser.strict || is_generator) {
+        return Err(parser.error_at(
+            start,
+            "A labelled function declaration must be a plain function in sloppy code",
         ));
     }
     if !parser.at_identifier()? {
@@ -1307,6 +1339,7 @@ fn parse_function_declaration(
             is_async,
             is_generator,
             statement_position,
+            labelled_item,
         }),
     })
 }

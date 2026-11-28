@@ -672,6 +672,12 @@ pub struct Function {
     /// Annex B: this FunctionDeclaration appeared in statement position
     /// (`if (x) function f(){}`) rather than as a StatementListItem.
     pub statement_position: bool,
+    /// Annex B B.3.2: this declaration was written as a LabelledItem
+    /// (`l: function f(){}`). It is a normal declaration at the labelled
+    /// statement's position; the marker only distinguishes it from a bare
+    /// declaration so the labelled form can still be rejected as the body of
+    /// an if/while/do/for/with statement.
+    pub labelled_item: bool,
 }
 
 /// A class declaration or expression (spec 15.7).

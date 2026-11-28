@@ -8,7 +8,7 @@ Measured with the release build and the LF test262 clone pinned at
 `4a1e9623`:
 
 ```
-slag: 53109/53167 tests passed (99.89%), 58 failed (OOM: 1, timeouts: 2)
+slag: 53114/53167 tests passed (99.90%), 53 failed (OOM: 1, timeouts: 2)
 ```
 
 Reproduce (WSL, from `javascript-zoo`):
@@ -22,7 +22,7 @@ Use `-v` and parse its `path: <verdict> <ms>` lines; `-o` hangs after
 printing the summary (the harness never reaches `reporter.write`), so an
 output file is only written when the run is left to finish on its own.
 
-The run started at 153 failures; the commits listed below closed 95.
+The run started at 153 failures; the commits listed below closed 100.
 Every remaining failure is in `test/staging/sm`, so the non-staging areas
 are still at 100%. The counts below are failing test *files*.
 
@@ -77,6 +77,11 @@ are still at 100%. The counts below are failing test *files*.
 | `JSON.parse` reviver source | a repeated member name replaces its ParseRecord, so the last value's source is the one reported | this commit |
 | Register-run member stores | an expression-position `o.x = v` (`var d = o.x = v`) had no register form for its result and left the run's value stack one short | `a9e37462` |
 | RegExp exec `lastIndex` order | ToLength(Get(lastIndex)) runs before the pattern/flags are read, so a `valueOf` that calls `compile()` is honored by this exec | this commit |
+| Duplicate block functions | B.3.3.4 instantiates every declaration and the last wins (env path and certified flat slots); generator/async duplicates are still early errors | this commit |
+| Annex B block entry | a sloppy block *creates* the var binding only when absent (initialized to `undefined`) and leaves an existing one untouched; the declaration statement copies the block closure in when evaluated (B.3.3.3) | this commit |
+| Labelled function declarations | `l: function f(){}` parses as a normal (block-level) declaration in sloppy code, is a SyntaxError in strict code and for generator/async forms, and labels are dropped | this commit |
+| Certified block-function shadow | a `let` (with or without an initializer) that shadows a live Annex B var writes its scratch shadow slot, and the var slot is not retired while the var binding is live | this commit |
+| Fast script block function | a nested block-level function/class shadowing a declared top-level name bails the script's fast path | this commit |
 
 ## Closed: the per-iteration environment bug
 
@@ -260,11 +265,23 @@ Still failing, both bound-up with detached buffers:
 `Atomics/detached-buffers` and `extensions/ArrayBuffer-slice-arguments-detaching`
 (`DataView/get-set-index-range` closed with the inclusive `ToIndex` bound).
 
-### 6. Annex B block-level functions + arguments (6)
+### 6. Annex B block-level functions + arguments — arguments conflict remains (2)
 
-`lexical-environment/block-scoped-functions-*` and `regress-602621`: sloppy
-block-level function hoisting, the `var` copy out of the block, and the
-`arguments`-shadowing rules (Annex B B.3.2/B.3.3).
+Five of the six `lexical-environment/block-scoped-functions-*` fixtures are
+closed (`-eval`, `-label`, `-notapplicable`, `deprecated-redecl`, `strict`) and
+`regress-602621` now passes every check except its `arguments` assertion.
+
+The two that still fail (`block-scoped-functions-annex-b-arguments` and
+`regress-602621`) both require a block function named `arguments` to overwrite
+the function's `arguments` object. That is SpiderMonkey's non-spec behaviour.
+FunctionDeclarationInstantiation step 22.f appends `"arguments"` to
+`parameterNames`, and B.3.3.1 skips the hoist for any `parameterNames` entry,
+so the arguments object must survive — which is exactly what the normative
+test262 fixture `annexB/language/function-code/block-decl-func-skip-arguments.js`
+asserts (node fails that fixture too). The two expectations are mutually
+exclusive; we follow the normative test and leave these two staging fixtures
+failing. Do not "fix" them by relaxing `param_bindings.contains` in the Annex B
+hoist.
 
 ### 7. Early errors the parser does not raise (~4)
 

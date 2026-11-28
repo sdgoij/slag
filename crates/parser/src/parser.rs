@@ -535,11 +535,17 @@ impl<'s> Parser<'s> {
     ) -> Result<(), JsError> {
         let scope = self.scopes.last_mut().unwrap();
         let is_catch_param = scope.is_catch && scope.catch_params.contains(&name);
-        if scope.lexical.contains(&name)
-            && !scope.functions.contains(&name)
-            && !is_catch_param
-            && !relaxed
-        {
+        let plain_function = !is_async && !is_generator;
+        // Redeclaring the name is legal only when the first declaration was
+        // var-scoped (a function body or the script top level), or — Annex B
+        // B.3.3.4 — both are plain FunctionDeclarations in a sloppy block. A
+        // generator/async declaration never gets the block exemption.
+        let redeclaration_ok = if scope.is_block {
+            !self.strict && plain_function && scope.sloppy_block_functions.contains(&name)
+        } else {
+            scope.functions.contains(&name)
+        };
+        if scope.lexical.contains(&name) && !redeclaration_ok && !is_catch_param && !relaxed {
             return Err(self.error_at(start, "Identifier has already been declared"));
         }
         // In a Block, a function declaration is a LexicallyDeclaredName, so a
@@ -547,7 +553,6 @@ impl<'s> Parser<'s> {
         // (spec 14.2.1) — only duplicate plain FunctionDeclarations in sloppy
         // code are exempt (Annex B.3.3.4). At the script top level and in
         // function bodies both are var-scoped and coexist.
-        let plain_function = !is_async && !is_generator;
         let annex_b_duplicate = scope.is_block
             && self.list_vars.contains(&name)
             && !self.strict
@@ -561,7 +566,14 @@ impl<'s> Parser<'s> {
         }
         scope.lexical.insert(name);
         scope.functions.insert(name);
-        self.list_vars.insert(name);
+        // A block-level function declaration is a LexicallyDeclaredName of its
+        // block, not a VarDeclaredName of the enclosing statement list
+        // (Annex B hoists it at *instantiation* time, not early-error time), so
+        // it must not pollute `list_vars`: `{ { function x() {} } let x; }` is
+        // legal. A top-level declaration is var-scoped and does.
+        if !scope.is_block {
+            self.list_vars.insert(name);
+        }
         Ok(())
     }
 

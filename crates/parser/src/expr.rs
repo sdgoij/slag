@@ -2250,6 +2250,7 @@ fn parse_method_tail(
         is_async,
         is_generator,
         statement_position: false,
+        labelled_item: false,
     })
 }
 
@@ -2298,6 +2299,7 @@ pub(crate) fn parse_function_expression(
             is_async,
             is_generator,
             statement_position: false,
+            labelled_item: false,
         }),
     })
 }

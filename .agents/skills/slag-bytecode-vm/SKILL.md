@@ -976,6 +976,46 @@ ir.rs:11247`). Timings from that build are still release timings. Two traps:
   flat self-time table cannot say which *caller* paid, so a slice chosen from
   it must still be A/B'd against its own previous commit, with a control row.
 
+## 20. Annex B block-function slots: keep the var binding live and unstamped
+
+The certified scan gives each sloppy block function a `block_slot` and, when the
+hoist applies, a `var_slot`. Five traps live in that pairing:
+
+- **Do not retire the var slot when the block closes.** `close_scope` adds a
+  block's declared names to `retired`, which marks a flat slot free for reuse.
+  A block function's name may also own the *live, function-scoped* Annex B var
+  binding in `slots[name]`; retiring it lets a later `let x` reuse (and clobber)
+  that slot. Skip retiring any name with an `annex_b` entry whose `var_slot` is
+  `Some` (`{ function x(){} } { let x; }` in one body).
+- **The block entry must not reset an existing var binding.** B.3.2.1 only
+  *creates* the var binding when absent (initialized to `undefined`); an
+  existing binding is left untouched, and B.3.3.3 copies the block closure in
+  when the declaration statement is evaluated. A closure created before the
+  block must still see the old value (node: `read()` before the declaration is
+  the pre-block value). The old code emitted `Push(Undefined); InitLocal{var_slot}`
+  at block entry — remove it.
+- **A shadowing `let` must write its `shadow_slots` entry, with or without an
+  initializer.** The init path consults `shadow_slots`, but the `let x;`
+  (no-init) `BindingLoc::Slot` arm originally wrote `self.binding(name)`'s slot
+  — the live var slot — with `undefined`. Route it through the declarator-span
+  lookup too.
+- **The fast-script path must bail on a nested block function/class that
+  shadows a declared top-level name.** `analyze_script_scope` resolves a
+  declared name to `LoadGlobal`/a frame slot regardless of the open block, so
+  `{ log += f(); function f(){} }` at script level would read the global `f`.
+  `script_stmt_allows` admits a nested `FunctionDecl` unconditionally; add the
+  name-collision check (`block_decl_shadows_declared`) and return `None`.
+- **Duplicate block declarations are *last wins*, not first wins.** B.3.3.4
+  step 3 instantiates every declaration and `SetMutableBinding`s each in order;
+  the env path must create/initialize the binding once and overwrite it for
+  later declarations, and `FastScopeScan` must bail a duplicate to the env path.
+
+A block function named `arguments` is **not** hoisted: step 22.f appends
+`"arguments"` to `parameterNames`, so keep `param_bindings.contains` in the
+hoist skip. Two SpiderMonkey staging fixtures expect the opposite; the
+normative `annexB/language/function-code/block-decl-func-skip-arguments.js`
+(which node also fails) requires the skip, so the spec wins.
+
 ## Validation loop
 
 `cargo clippy --workspace --all-targets -- -D warnings` clean, then

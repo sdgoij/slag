@@ -1426,52 +1426,57 @@ pub(crate) fn block_declaration_instantiation_iter<'a>(
                             .annex_b_hoistable
                             .borrow()
                             .contains(&(f.span.start, f.span.end));
+                        // B.3.2.1: a sloppy block hoists its function
+                        // declarations by creating the variable-environment
+                        // binding *when it is absent*, initialized to
+                        // undefined. An existing binding is left untouched;
+                        // the block function is copied into it when the
+                        // declaration statement is evaluated (B.3.3.3).
                         let hoisted = if !hoistable {
                             false
-                        } else {
-                            match &*variable_env {
-                                EnvRecord::Global(_) => {
-                                    if variable_env.has_binding(&name)?
-                                        && !variable_env.has_lexical_declaration(&name)
-                                    {
-                                        variable_env.set_mutable_binding(
-                                            &name,
-                                            Value::Undefined,
-                                            false,
-                                        )?;
-                                        true
-                                    } else {
-                                        false
-                                    }
+                        } else if matches!(&*variable_env, EnvRecord::Global(_)) {
+                            if variable_env.has_lexical_declaration(&name) {
+                                false
+                            } else {
+                                if !variable_env.has_binding(&name)? {
+                                    // A hoist-created global var is deletable.
+                                    variable_env.create_global_var_binding(&name, true)?;
                                 }
-                                _ if variable_env.has_binding(&name)? => {
-                                    variable_env.set_mutable_binding(
-                                        &name,
-                                        Value::Undefined,
-                                        false,
-                                    )?;
-                                    true
-                                }
-                                _ => false,
+                                true
                             }
+                        } else {
+                            if !variable_env.has_binding(&name)? {
+                                variable_env.create_mutable_binding(&name, false)?;
+                                variable_env.initialize_binding(&name, Value::Undefined)?;
+                            }
+                            true
                         };
                         if hoisted {
                             block_env.add_annex_b_function(name.clone());
                         }
                     }
+                    // B.3.3.4 step 3 instantiates every function declaration in
+                    // declaration order, so a duplicate name ends up holding the
+                    // *last* declaration's function. The binding is created and
+                    // initialized once (the first declaration); later ones
+                    // overwrite it.
                     if !already_bound {
                         block_env.create_mutable_binding(&name, false)?;
-                        let func_obj = crate::function::instantiate_function(
-                            agent,
-                            f,
-                            *block_env,
-                            strict,
-                            Vec::new().into(),
-                            Vec::new().into(),
-                            false,
-                            None,
-                            None,
-                        )?;
+                    }
+                    let func_obj = crate::function::instantiate_function(
+                        agent,
+                        f,
+                        *block_env,
+                        strict,
+                        Vec::new().into(),
+                        Vec::new().into(),
+                        false,
+                        None,
+                        None,
+                    )?;
+                    if already_bound {
+                        block_env.set_mutable_binding(&name, func_obj, false)?;
+                    } else {
                         block_env.initialize_binding(&name, func_obj)?;
                     }
                 }
@@ -7456,10 +7461,10 @@ mod tests {
         // Cut 6 first slice (Annex B): a block-level function declaration
         // in a sloppy body certifies — the block binding is a frame slot
         // initialized at block entry (14.2.3), and when the hoist applies
-        // (B.3.3.4) the function-scoped var binding is reset to *undefined*
-        // at block entry (B.3.2.1) and the declaration statement copies the
-        // block binding's current value into it (B.3.3.3). Statement-
-        // position declarations and captured names stay on the env path.
+        // (B.3.3.4) the declaration statement copies the block binding's
+        // current value into the function-scoped var binding (B.3.3.3).
+        // Statement-position declarations and captured names stay on the env
+        // path.
         let mut agent = Agent::new();
         agent.initialize_host_defined_realm().unwrap();
         agent
@@ -7540,11 +7545,12 @@ mod tests {
                 .unwrap(),
             Value::String(Handle::new(JsString::from_utf8("3,1")))
         );
-        // Duplicate block declarations: the second is dead (14.2.3).
+        // Duplicate block declarations: every declaration is instantiated and
+        // the last one wins (B.3.3.4 step 3, node agrees).
         assert_eq!(
             run("function f() { { function g() { return 1; } function g() { return 2; } return g(); } } f()")
                 .unwrap(),
-            Value::Number(1.0)
+            Value::Number(2.0)
         );
         // Sibling blocks with the same name each bind their own declaration
         // (the already-bound check is per block); the last declaration's

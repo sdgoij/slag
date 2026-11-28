@@ -728,5 +728,6 @@ fn parse_class_method_tail_with(
         is_async,
         is_generator,
         statement_position: false,
+        labelled_item: false,
     })
 }

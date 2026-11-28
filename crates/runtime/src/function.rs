@@ -5542,6 +5542,11 @@ pub(crate) fn function_declaration_instantiation(
     // recorded so block instantiation (B.3.2.1) can repeat it.
     if !strict {
         for (name, span, hoistable) in crate::script::annex_b_function_hoists(&body.stmts) {
+            // `parameterNames` includes the synthesized `arguments` binding
+            // (FunctionDeclarationInstantiation step 22.f), so a block
+            // function named `arguments` is not hoisted — the arguments
+            // object keeps the var binding (test262
+            // `annexB/.../block-decl-func-skip-arguments.js`).
             if param_bindings.contains(&name) || !hoistable {
                 continue;
             }

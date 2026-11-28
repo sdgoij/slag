@@ -1345,6 +1345,7 @@ fn evaluate_static_field_initializer(
         is_async: false,
         is_generator: false,
         statement_position: false,
+        labelled_item: false,
     };
     let closure = instantiate_method(agent, &function, *class_env, true)?;
     set_private_environment(agent, &closure, class_private_env)?;
@@ -1484,6 +1485,7 @@ fn evaluate_static_block(
         is_async: false,
         is_generator: false,
         statement_position: false,
+        labelled_item: false,
     };
     let closure = instantiate_method(agent, &function, *class_env, true)?;
     set_private_environment(agent, &closure, class_private_env)?;

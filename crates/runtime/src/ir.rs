@@ -2009,13 +2009,14 @@ pub struct ScopeInfo {
     /// declarations, in declaration order. Each binds a block-scoped
     /// binding in `block_slot` (initialized with the instantiated closure
     /// at block entry — 14.2.3, no TDZ) and, when the hoist applies, the
-    /// function-scoped var binding in `var_slot` (reset to `undefined` at
-    /// block entry; the declaration statement copies the block binding's
-    /// current value into it — B.3.3.3). `var_slot` is `None` for a
-    /// declaration with no hoist (a strict body, an async/generator
-    /// declaration, or a top-level-lexical/parameter/enclosing-lexical
-    /// conflict — B.3.3.4): it is block-scoped only. `span` pairs each
-    /// entry with its `FunctionDecl` statement during compilation.
+    /// function-scoped var binding in `var_slot` (created initialized to
+    /// `undefined` if absent at block entry; the declaration statement
+    /// copies the block binding's current value into it — B.3.3.3).
+    /// `var_slot` is `None` for a declaration with no hoist (a strict body,
+    /// an async/generator declaration, or a
+    /// top-level-lexical/parameter/enclosing-lexical conflict — B.3.3.4):
+    /// it is block-scoped only. `span` pairs each entry with its
+    /// `FunctionDecl` statement during compilation.
     pub annex_b: Vec<AnnexBFunction>,
     /// Cut 6 continuation (Annex B): the body's statement-position function
     /// declarations (`if (x) function f() {}`), which the hoist applies to.
@@ -19246,29 +19247,19 @@ impl Compiler {
             // Cut 6 first slice: an Annex B block function
             // declaration keeps the block env-free — the block
             // binding is a frame slot initialized at block entry
-            // (14.2.3) with the hoisted var reset to *undefined*
-            // (B.3.2.1) first, and the declaration statement copies
-            // the block binding into the var binding (B.3.3.3).
+            // (14.2.3), and the declaration statement copies it into
+            // the hoisted var binding (B.3.3.3).
             let indices = self.annex_b_block_entries(&block.stmts);
             self.annex_b_stack.push(indices.clone());
             for &index in &indices {
-                let (name, function, block_slot, var_slot) = {
+                let (name, function, block_slot) = {
                     let scope = self
                         .scope
                         .as_ref()
                         .expect("Annex B entries imply a certified body");
                     let entry = &scope.annex_b[index];
-                    (
-                        entry.name,
-                        entry.function.clone(),
-                        entry.block_slot,
-                        entry.var_slot,
-                    )
+                    (entry.name, entry.function.clone(), entry.block_slot)
                 };
-                if let Some(var_slot) = var_slot {
-                    self.emit(Step::Push(Value::Undefined));
-                    self.emit(Step::InitLocal { slot: var_slot });
-                }
                 let outer_chain = self.closure_outer_chain();
                 let per_iteration_chain = self.closure_per_iteration_chain();
                 self.emit(Step::FunctionDeclInit {
@@ -19458,6 +19449,17 @@ impl Compiler {
                         if let BindingPattern::Ident(name) = &decl.pattern
                             && let BindingLoc::Slot(slot) = self.binding(*name)
                         {
+                            // A shadowing declaration (its name is still the
+                            // shadowed binding's in the flat map) writes the
+                            // scratch slot, not the live binding's.
+                            let slot = self
+                                .scope
+                                .as_ref()
+                                .and_then(|scope| {
+                                    scope.shadow_slots.get(&(decl.span.start, decl.span.end))
+                                })
+                                .copied()
+                                .unwrap_or(slot);
                             self.emit(Step::Push(Value::Undefined));
                             self.emit(Step::InitLocal { slot });
                         } else if self.scope.is_some() {
@@ -29581,7 +29583,19 @@ impl FastScopeScan {
     /// slots become reusable and references to them from here on bail).
     fn close_scope(&mut self) {
         if let Some(names) = self.block_names_stack.pop() {
-            self.retired.extend(names);
+            for name in names {
+                // A block function may also own the live function-scoped
+                // Annex B var binding in the flat map; that binding outlives
+                // the block, so the slot is not free for a later same-name
+                // declaration to take over.
+                let live_annex_b_var = self
+                    .annex_b
+                    .iter()
+                    .any(|entry| entry.name == name && entry.var_slot.is_some());
+                if !live_annex_b_var {
+                    self.retired.insert(name);
+                }
+            }
         }
         self.shadowed_names.pop();
     }
@@ -29800,15 +29814,17 @@ impl FastScopeScan {
                     return false;
                 }
                 // Already bound in this block (an earlier function
-                // declaration, or a same-block lexical): the declaration is
-                // dead (14.2.3) — no block binding, no hoist. The check is
-                // per block: a sibling block's binding does not apply.
+                // declaration, or a catch parameter): the block binding must
+                // end up holding the *last* declaration (B.3.3.4), and the
+                // certified flat slots are written once at block entry. Bail to
+                // the env path, which instantiates every declaration. A
+                // same-block lexical is an early error and never reaches here.
                 if self
                     .block_names_stack
                     .last()
                     .is_some_and(|names| names.contains(&name))
                 {
-                    return true;
+                    return false;
                 }
                 // The hoist (B.3.3.4): a sloppy plain declaration whose
                 // name is not a top-level lexical, a parameter, or any
@@ -32324,12 +32340,88 @@ fn expr_contains_call(expr: &Expr) -> bool {
 /// or a direct `eval` call), and for a `try`/`catch` whose catch parameter
 /// shares a declared top-level name — the handler's reference must resolve to
 /// the parameter, not to the global object.
+/// Whether a nested block declares a function or class whose name is also a
+/// declared top-level binding. Such a declaration shadows the top-level
+/// binding for the block's extent, but the fast-script compiler resolves a
+/// declared name to the global object / frame slot regardless of the open
+/// block, so such a script must take the environment path.
+fn block_decl_shadows_declared(stmts: &[Stmt], declared: &HashSet<crux::AtomId>) -> bool {
+    fn shadows_in_block(block: &Block, declared: &HashSet<crux::AtomId>) -> bool {
+        block.stmts.iter().any(|stmt| match &stmt.kind {
+            StmtKind::FunctionDecl(f) => f.name.is_some_and(|n| declared.contains(&n)),
+            StmtKind::ClassDecl(c) => c.name.is_some_and(|n| declared.contains(&n)),
+            _ => false,
+        })
+    }
+    stmts.iter().any(|stmt| {
+        let mut nested: Vec<&Stmt> = Vec::new();
+        match &stmt.kind {
+            StmtKind::Block(block) => {
+                return shadows_in_block(block, declared)
+                    || block_decl_shadows_declared(&block.stmts, declared);
+            }
+            StmtKind::If {
+                consequent,
+                alternate,
+                ..
+            } => {
+                nested.push(consequent);
+                if let Some(alt) = alternate {
+                    nested.push(alt);
+                }
+            }
+            StmtKind::While { body, .. }
+            | StmtKind::DoWhile { body, .. }
+            | StmtKind::Labeled { body, .. }
+            | StmtKind::For { body, .. }
+            | StmtKind::ForIn { body, .. }
+            | StmtKind::ForOf { body, .. } => nested.push(body),
+            StmtKind::Try {
+                block,
+                handler,
+                finalizer,
+            } => {
+                if shadows_in_block(block, declared)
+                    || block_decl_shadows_declared(&block.stmts, declared)
+                {
+                    return true;
+                }
+                if let Some(handler) = handler
+                    && (shadows_in_block(&handler.body, declared)
+                        || block_decl_shadows_declared(&handler.body.stmts, declared))
+                {
+                    return true;
+                }
+                if let Some(finalizer) = finalizer
+                    && (shadows_in_block(finalizer, declared)
+                        || block_decl_shadows_declared(&finalizer.stmts, declared))
+                {
+                    return true;
+                }
+            }
+            StmtKind::Switch { cases, .. } => {
+                return cases
+                    .iter()
+                    .any(|case| block_decl_shadows_declared(&case.consequent, declared));
+            }
+            _ => {}
+        }
+        nested
+            .iter()
+            .any(|stmt| block_decl_shadows_declared(std::slice::from_ref(*stmt), declared))
+    })
+}
+
 fn analyze_script_scope(
     stmts: &[Stmt],
 ) -> Option<(Option<ScriptSlots>, HashSet<String>, HashSet<crux::AtomId>)> {
     let mut names = Vec::new();
     for name in crate::script::top_level_var_declared_names(stmts) {
         names.push(crux::intern_utf8(&name.to_string_lossy()));
+    }
+    let declared: HashSet<crux::AtomId> = names.iter().copied().collect();
+    if block_decl_shadows_declared(stmts, &declared) {
+        return None;
     }
     let mut catch_params = Vec::new();
     if !script_scan_allows(stmts, &mut catch_params) {
@@ -32348,7 +32440,6 @@ fn analyze_script_scope(
     // bindings — instead of taking a frame slot.
     let mut assigned = HashSet::new();
     collect_script_assigned(stmts, &mut assigned);
-    let declared: HashSet<crux::AtomId> = names.iter().copied().collect();
     let certified = certified_functions(&names, &assigned, stmts);
     let return_certs = certified_return_certs(stmts, &declared, &certified);
     let mut var_certs = HashMap::new();

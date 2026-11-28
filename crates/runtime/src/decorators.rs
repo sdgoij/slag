@@ -359,6 +359,7 @@ fn synthesize_access_function(
         is_async: false,
         is_generator: false,
         statement_position: false,
+        labelled_item: false,
     };
     let closure = crate::function::instantiate_method(agent, &function, env, true)?;
     if let ElementName::Private { environment, .. } = name {
