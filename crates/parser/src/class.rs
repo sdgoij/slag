@@ -55,7 +55,7 @@ pub(crate) fn parse_class(
         // not yet in scope (spec 15.7.11), so the class's own private names
         // are not visible to it (enclosing classes' names still are).
         let own = parser.private_names.pop().expect("class private map");
-        let result = parse_lhs(parser);
+        let result = parse_lhs(parser, true);
         parser.private_names.push(own);
         let heritage = result?;
         // ClassHeritage is a LeftHandSideExpression; an unparenthesized
@@ -113,7 +113,7 @@ pub(crate) fn parse_decorators(parser: &mut Parser) -> Result<Vec<Expr>, JsError
         } else {
             // `@ DecoratorMemberExpression` / `@ DecoratorCallExpression`:
             // `parse_lhs` consumes the whole member/call chain.
-            parse_lhs(parser)?
+            parse_lhs(parser, true)?
         };
         decorators.push(expr);
     }

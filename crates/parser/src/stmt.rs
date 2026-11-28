@@ -742,6 +742,12 @@ fn parse_for(parser: &mut Parser) -> Result<Stmt, JsError> {
         // Classic `for ( init ; test ; update )`. When the init slot was empty,
         // its `;` is already consumed. A deferred cover form in the head is an
         // error here (the head is an expression, not a pattern).
+        //
+        // `for await` only has the for-of form (spec 14.7.1), so a classic
+        // head (including the empty one) is an early error.
+        if is_await {
+            return Err(parser.error_at(start, "for await is only valid with of"));
+        }
         if let Some(span) = parser.cover_error.take() {
             return Err(parser.error_at(span.start, "Invalid shorthand property initializer"));
         }

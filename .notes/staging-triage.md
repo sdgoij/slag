@@ -8,7 +8,7 @@ Measured with the release build and the LF test262 clone pinned at
 `4a1e9623`:
 
 ```
-slag: 53063/53167 tests passed (99.80%), 104 failed (OOM: 1, timeouts: 2)
+slag: 53066/53167 tests passed (99.81%), 101 failed (OOM: 1, timeouts: 2)
 ```
 
 Reproduce (WSL, from `javascript-zoo`):
@@ -18,7 +18,7 @@ python3 harness/test262.py ~/slag-zoo-target/release/slag -c slag \
   --test262-dir /home/t/test262-lf -j 16 -t 15 -o /tmp/staging.json test/staging
 ```
 
-The run started at 153 failures; the commits listed below closed 49.
+The run started at 153 failures; the commits listed below closed 52.
 Every remaining failure is in `test/staging/sm`, so the non-staging run is
 still 100%.
 
@@ -44,8 +44,11 @@ still 100%.
 | `Iterator.from` | `OrdinaryHasInstance(%Iterator%)` decides wrapping; the wrapper's `next`/`return` drop their argument and return the raw result; `flatMap` closes the outer iterator on an inner failure | `681eb11e` |
 | `%TypedArray%.prototype.set` | RequireInternalSlot, then the offset, then the buffer validity, then `ToObject`/`LengthOfArrayLike` | `9e23497c` |
 | `let` as a label | only strict mode forbids it, so sloppy `let: 42` parses | `8ac2b409` |
-| Object-literal method captures | the JIT helper read the (unsynced) agent context, not `vm.lexical_env` | this commit |
-| Compiled `try` inside a register-lowered loop body | `apply_register_runs` re-based labels/fixups but not the handler table | this commit |
+| Object-literal method captures | the JIT helper read the (unsynced) agent context, not `vm.lexical_env` | `c8c7287f` |
+| Compiled `try` inside a register-lowered loop body | `apply_register_runs` re-based labels/fixups but not the handler table | `c8c7287f` |
+| Arrow concise body in a for-head | the body inherited `[+In]` instead of the head's `[~In]`, so `for (x => 0 in 1;;)` parsed | this commit |
+| `for await` with a classic head | only the for-in form was rejected; `for await (;;)` parsed | this commit |
+| `Function` parameter string | the spliced source let the body close a comment the parameters opened | this commit |
 
 ## Closed: the per-iteration environment bug
 
@@ -192,15 +195,17 @@ native-code `toString` shape, which an embeddable engine need not match:
 block-level function hoisting, the `var` copy out of the block, and the
 `arguments`-shadowing rules (Annex B B.3.2/B.3.3).
 
-### 7. Early errors the parser does not raise (~7)
+### 7. Early errors the parser does not raise (~4)
 
-`Function/invalid-parameter-list` (the parameter string must parse as
-FormalParameters on its own, not by splicing it into a function source),
 `expressions/destructuring-pattern-parenthesized`,
-`statements/arrow-function-in-for-statement-head` (`for (x => 0 in 1;;)`),
-`AsyncGenerators/for-await-bad-syntax` (`for await (;;);`),
 `PrivateName/lexical-presence`, `misc/future-reserved-words`,
 `destructuring/bug1396261`.
+
+The three the last round named are closed: `Function/invalid-parameter-list`
+now validates the parameter text as `FormalParameters` on its own
+(`parse_dynamic_parameters`), `statements/arrow-function-in-for-statement-head`
+threads the for-head's `[~In]` into the arrow's concise body, and
+`AsyncGenerators/for-await-bad-syntax` rejects the classic `for await` head.
 
 `syntax/keyword-unescaped-requirement` needs a lexer change: a keyword or
 contextual keyword spelled with an escape (`st\u0061tic`, `o\u0066`,

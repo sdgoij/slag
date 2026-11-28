@@ -348,6 +348,9 @@ fn create_dynamic_function(
         .map(crux::string::JsString::to_string_lossy)
         .collect::<Vec<_>>()
         .join(",");
+    // The parameter text must be a complete FormalParameters on its own (a
+    // comment it opens must not be closed by the body).
+    parser::parse_dynamic_parameters(&param_string)?;
     let body_string = body_string.to_string_lossy();
     let source = format!("function anonymous({param_string}\n) {{\n{body_string}\n}}");
     let function_ast = parser::parse_function(&source)?;

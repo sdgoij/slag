@@ -174,6 +174,33 @@ pub fn parse_function(source: &str) -> Result<syntax::ast::Function, JsError> {
     parse_function_goal(source, false, false)
 }
 
+/// Validates a `Function` constructor parameter string as `FormalParameters`
+/// (spec 20.2.1.1 step 5).
+///
+/// The constructor assembles `function anonymous(<P>\n) {\n<body>\n}` and
+/// parses that, but `P` must be a complete parameter list on its own: text in
+/// `P` that opens a comment (or an unterminated template/string) must not be
+/// closed by the body, and `P` must end exactly at the `\n)` delimiter. The
+/// assembled source cannot tell the two apart — `new Function("/*", "*/) {")`
+/// would parse — so the parameter text is probed on its own here.
+///
+/// The probe is delimited exactly like the assembled source (a trailing `\n`
+/// before the `)`), so a line comment at the end of `P` stays valid. It parses
+/// in sloppy, non-async, non-generator context; the assembled source is still
+/// parsed afterwards, so context-dependent early errors are unaffected.
+pub fn parse_dynamic_parameters(source: &str) -> Result<(), JsError> {
+    let text = format!("({source}\n)");
+    let text = SourceText::from_utf8(&text);
+    let mut parser = Parser::new(&text, true, false);
+    parser.expect_punct(syntax::TokenKind::LeftParen)?;
+    expr::parse_parameter_list(&mut parser)?;
+    let tok = parser.peek()?.clone();
+    if tok.kind != syntax::TokenKind::Eof {
+        return Err(parser.unexpected(&tok));
+    }
+    Ok(())
+}
+
 /// Like `parse_function`, for the `async function` / `async function*` forms
 /// CreateDynamicFunction assembles for the AsyncFunction and
 /// AsyncGeneratorFunction constructors; `is_async` consumes the leading

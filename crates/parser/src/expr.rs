@@ -109,7 +109,7 @@ fn parse_assignment_inner(parser: &mut Parser, allow_in: bool) -> Result<Expr, J
                     parser.in_async = saved_async;
                     check_arrow_params(parser, &params)?;
                     parser.expect_punct(TokenKind::Arrow)?;
-                    let body = parse_arrow_body(parser, true, &params)?;
+                    let body = parse_arrow_body(parser, true, &params, allow_in)?;
                     let end = parser.prev.as_ref().unwrap().span.end;
                     return Ok(Expr {
                         span: Span::new(start, end),
@@ -132,7 +132,7 @@ fn parse_assignment_inner(parser: &mut Parser, allow_in: bool) -> Result<Expr, J
                     match result {
                         ParenResult::ArrowParams(params) => {
                             parser.expect_punct(TokenKind::Arrow)?;
-                            let body = parse_arrow_body(parser, true, &params)?;
+                            let body = parse_arrow_body(parser, true, &params, allow_in)?;
                             let end = parser.prev.as_ref().unwrap().span.end;
                             return Ok(Expr {
                                 span: Span::new(start, end),
@@ -228,7 +228,7 @@ fn parse_assignment_inner(parser: &mut Parser, allow_in: bool) -> Result<Expr, J
         }];
         check_arrow_params(parser, &params)?;
         parser.next()?; // `=>`
-        let body = parse_arrow_body(parser, false, &params)?;
+        let body = parse_arrow_body(parser, false, &params, allow_in)?;
         let end = parser.prev.as_ref().unwrap().span.end;
         return Ok(Expr {
             span: Span::new(start, end),
@@ -477,7 +477,7 @@ fn parse_binary(parser: &mut Parser, allow_in: bool, min_prec: u8) -> Result<Exp
             },
         }
     } else {
-        parse_unary(parser)?
+        parse_unary(parser, allow_in)?
     };
     loop {
         let kind = parser.peek()?.kind.clone();
@@ -647,7 +647,12 @@ fn assignment_op(kind: TokenKind) -> Option<AssignOp> {
 }
 
 /// `UnaryExpression` (spec 13.6.2): prefix update, unary operators, await.
-fn parse_unary(parser: &mut Parser) -> Result<Expr, JsError> {
+///
+/// `allow_in` is the enclosing `[In]` context, threaded down to the arrow
+/// concise body (spec 15.4: `ArrowFunction[In]`'s `ConciseBody[?In]`) — a
+/// for-head's `[~In]` reaches an unparenthesized arrow body, so
+/// `for (x => 0 in 1;;)` is an early error.
+fn parse_unary(parser: &mut Parser, allow_in: bool) -> Result<Expr, JsError> {
     let start = parser.peek()?.span.start;
     if parser.at_punct(TokenKind::PlusPlus)? || parser.at_punct(TokenKind::MinusMinus)? {
         let op = if parser.at_punct(TokenKind::PlusPlus)? {
@@ -656,7 +661,7 @@ fn parse_unary(parser: &mut Parser) -> Result<Expr, JsError> {
             UpdateOp::Decrement
         };
         parser.next()?;
-        let operand = parse_unary(parser)?;
+        let operand = parse_unary(parser, allow_in)?;
         // `++x` requires x to be a valid update target (spec 13.5.2); this
         // also rejects `++import('')`, `++a?.b`, and `++(++y)`.
         parser.check_update_target(&operand)?;
@@ -672,7 +677,7 @@ fn parse_unary(parser: &mut Parser) -> Result<Expr, JsError> {
     }
     if (parser.in_async || parser.top_level_await) && parser.at_contextual("await")? {
         parser.next()?;
-        let operand = parse_unary(parser)?;
+        let operand = parse_unary(parser, allow_in)?;
         let end = operand.span.end;
         return Ok(Expr {
             span: Span::new(start, end),
@@ -696,7 +701,7 @@ fn parse_unary(parser: &mut Parser) -> Result<Expr, JsError> {
     };
     if let Some(op) = unary {
         parser.next()?;
-        let operand = parse_unary(parser)?;
+        let operand = parse_unary(parser, allow_in)?;
         if op == UnaryOp::Delete {
             // Parentheses do not hide the derived UnaryExpression for the
             // delete early errors (spec 13.6.2).
@@ -733,13 +738,13 @@ fn parse_unary(parser: &mut Parser) -> Result<Expr, JsError> {
             },
         });
     }
-    let expr = parse_update(parser)?;
+    let expr = parse_update(parser, allow_in)?;
     Ok(expr)
 }
 
 /// `UpdateExpression` (spec 13.5): left-hand side with postfix `++`/`--`.
-fn parse_update(parser: &mut Parser) -> Result<Expr, JsError> {
-    let expr = parse_lhs(parser)?;
+fn parse_update(parser: &mut Parser, allow_in: bool) -> Result<Expr, JsError> {
+    let expr = parse_lhs(parser, allow_in)?;
     if parser.at_punct(TokenKind::PlusPlus)? && !parser.peek()?.line_break_before {
         parser.check_update_target(&expr)?;
         let end = parser.peek()?.span.end;
@@ -771,11 +776,11 @@ fn parse_update(parser: &mut Parser) -> Result<Expr, JsError> {
 
 /// `LeftHandSideExpression`: `new`, `super`, member/call chains, optional
 /// chains (spec 13.4).
-pub(crate) fn parse_lhs(parser: &mut Parser) -> Result<Expr, JsError> {
+pub(crate) fn parse_lhs(parser: &mut Parser, allow_in: bool) -> Result<Expr, JsError> {
     if parser.at_keyword(Keyword::New)? {
         // `new MemberExpression Arguments` is itself a MemberExpression, so
         // the member/call chain continues after it (`new C(5).x`).
-        let expr = parse_new(parser)?;
+        let expr = parse_new(parser, allow_in)?;
         return parse_subscripts(parser, expr, false);
     }
     if parser.at_keyword(Keyword::Super)? {
@@ -784,11 +789,11 @@ pub(crate) fn parse_lhs(parser: &mut Parser) -> Result<Expr, JsError> {
         // access, so the chain continues with subscripts.
         return parse_subscripts(parser, expr, false);
     }
-    let expr = parse_primary(parser)?;
+    let expr = parse_primary(parser, allow_in)?;
     parse_subscripts(parser, expr, false)
 }
 
-fn parse_new(parser: &mut Parser) -> Result<Expr, JsError> {
+fn parse_new(parser: &mut Parser, allow_in: bool) -> Result<Expr, JsError> {
     let start = parser.next()?.span.start; // `new`
     if parser.eat_punct(TokenKind::Dot)? {
         // `new . target` — the MetaProperty requires the exact code units
@@ -817,9 +822,9 @@ fn parse_new(parser: &mut Parser) -> Result<Expr, JsError> {
     // Callee: a member chain that must not consume call arguments (the `(`
     // belongs to this `new`).
     let callee = if parser.at_keyword(Keyword::New)? {
-        parse_new(parser)?
+        parse_new(parser, allow_in)?
     } else {
-        let base = parse_primary(parser)?;
+        let base = parse_primary(parser, allow_in)?;
         parse_subscripts(parser, base, true)?
     };
     if contains_optional(&callee) {
@@ -1196,7 +1201,7 @@ fn is_legacy_octal_literal(raw: Vec<u16>) -> bool {
 }
 
 /// `PrimaryExpression` (spec 13.2).
-fn parse_primary(parser: &mut Parser) -> Result<Expr, JsError> {
+fn parse_primary(parser: &mut Parser, allow_in: bool) -> Result<Expr, JsError> {
     if parser.jsx && parser.at_punct(TokenKind::LessThan)? {
         return crate::jsx::parse_element(parser);
     }
@@ -1466,7 +1471,7 @@ fn parse_primary(parser: &mut Parser) -> Result<Expr, JsError> {
                         ));
                     }
                     parser.expect_punct(TokenKind::Arrow)?;
-                    let body = parse_arrow_body(parser, false, &params)?;
+                    let body = parse_arrow_body(parser, false, &params, allow_in)?;
                     let end = parser.prev.as_ref().unwrap().span.end;
                     Ok(Expr {
                         span: Span::new(tok.span.start, end),
@@ -2595,10 +2600,14 @@ pub(crate) fn scan_directive_prologue(parser: &mut Parser) -> Result<bool, JsErr
 
 /// The arrow body: `=> ConciseBody` — a block or an assignment expression.
 /// Arrows capture the enclosing `super` binding.
+///
+/// `allow_in` is the arrow's `[?In]`: a concise body is `ExpressionBody[?In]`,
+/// so a for-head's `[~In]` survives into it.
 fn parse_arrow_body(
     parser: &mut Parser,
     is_async: bool,
     params: &[BindingElement],
+    allow_in: bool,
 ) -> Result<ArrowBody, JsError> {
     // `=>` consumed by the caller.
     if parser.at_punct(TokenKind::LeftBrace)? {
@@ -2620,7 +2629,7 @@ fn parse_arrow_body(
         parser.in_async = is_async;
         parser.in_generator = false;
         parser.top_level_await = false;
-        let expr = parse_assignment(parser, true);
+        let expr = parse_assignment(parser, allow_in);
         (parser.in_async, parser.in_generator, parser.top_level_await) = saved;
         Ok(ArrowBody::Expr(Box::new(expr?)))
     }

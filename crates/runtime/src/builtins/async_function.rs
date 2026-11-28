@@ -281,6 +281,9 @@ fn create_dynamic_function(
         None => String::new(),
     };
     let param_string = param_strings.join(",");
+    // The parameter text must be a complete FormalParameters on its own (a
+    // comment it opens must not be closed by the body).
+    parser::parse_dynamic_parameters(&param_string)?;
     let source = format!(
         "{} anonymous({param_string}\n) {{\n{body_string}\n}}",
         kind.source_prefix()
