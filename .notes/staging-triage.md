@@ -71,16 +71,41 @@ for (let [offset, error] of [[0, TypeError], [1000000, TypeError], [-1, RangeErr
 ```
 
 Inside the last `valueOf`, every captured binding reads `undefined` (`typeof`
-reports `undefined`, a direct read throws `ReferenceError`) while the loop
-body itself still resolves them, and the global `$DETACHBUFFER` still
-resolves. Requirements found so far: the throw must unwind across two JS
-frames (`assert.throws` → arrow) while crossing the native `set` frame, and
-the loop must iterate several times. A local `check()` function reproduces
-it; an inline `try`/`catch` in the same body does not. The `undefined`
-rather than a stale value suggests the captured per-iteration environment's
-slots end up uninitialized (the TDZ sentinel), so the next step is an audit
-of the compiled path's per-iteration env / context-chain bookkeeping across
-the same-stack call lane and `TryFrame.env_depth` restore.
+reports `undefined`, a direct read throws `ReferenceError: "buffer" is not
+defined` — *not* a TDZ error) while the loop body itself still resolves them
+and the global `$DETACHBUFFER` still resolves. That means the closure's
+`[[Environment]]` chain does not reach the per-iteration record at all.
+
+Audit findings (all reproduced against `~/slag-zoo-target/release/slag`):
+
+- **Deterministic, not GC-timing dependent.** `--gc-stress`,
+  `--nursery-stress` and `--gc-verify` break the *same single* call as a
+  plain run, so this is not a collected-and-recycled environment.
+- **JIT-only and baseline-tier.** `--jitless` is correct; `SLAG_OPT=0` still
+  fails, so it is the Cranelift path, not the optimizing tier. `SLAG_INLINE`
+  and `SLAG_MEM2REG=0` make no difference.
+- **The loop head must destructure.** `for (let o of mk())` with
+  `o.ta`/`o.buf` inside the closure does *not* reproduce (16 iterations,
+  same detach, same `check()` wrapper); `for (let { typedArray, buffer } of
+  …)` does. So the per-iteration environment record (two copied names) is
+  what goes missing, not a plain loop binding.
+- **Two JS frames are required.** `assert.throws` or any local
+  `check(f)` reproduces; an inline `try`/`catch` in the same body does not.
+  The throw comes from the native `set` *after* `valueOf` returned, i.e. the
+  unwind crosses native → arrow → `check`.
+- **Only the last body iteration** loses it; earlier iterations log correct
+  values, and each iteration creates a fresh closure.
+
+Next step: instrument `per_iteration`/`enter_per_iteration`
+(`crates/runtime/src/jit.rs:6817-6877`) and the closure-creation helper to
+log the captured `EnvRef` per iteration, then compare it with the record
+`per_iteration` installed. The suspicious pairing is `vm.env_stack` (which
+`per_iteration` deliberately does *not* join) with `TryFrame.env_depth`
+restore and `env_stack.reset(environment)` in the nested lane
+(`jit.rs:2613`): a `for`-of head that destructures makes the per-iteration
+record the only holder of the names, so a restore that truncates to the
+wrong depth would turn those lookups into "not defined" — which matches the
+observed error exactly.
 
 ## Remaining, by root cause
 
