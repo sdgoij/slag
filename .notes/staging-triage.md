@@ -8,7 +8,7 @@ Measured with the release build and the LF test262 clone pinned at
 `4a1e9623`:
 
 ```
-slag: 53061/53167 tests passed (99.80%), 106 failed (OOM: 1, timeouts: 2)
+slag: 53063/53167 tests passed (99.80%), 104 failed (OOM: 1, timeouts: 2)
 ```
 
 Reproduce (WSL, from `javascript-zoo`):
@@ -18,7 +18,7 @@ python3 harness/test262.py ~/slag-zoo-target/release/slag -c slag \
   --test262-dir /home/t/test262-lf -j 16 -t 15 -o /tmp/staging.json test/staging
 ```
 
-The run started at 153 failures; the commits listed below closed 47.
+The run started at 153 failures; the commits listed below closed 49.
 Every remaining failure is in `test/staging/sm`, so the non-staging run is
 still 100%.
 
@@ -44,16 +44,42 @@ still 100%.
 | `Iterator.from` | `OrdinaryHasInstance(%Iterator%)` decides wrapping; the wrapper's `next`/`return` drop their argument and return the raw result; `flatMap` closes the outer iterator on an inner failure | `681eb11e` |
 | `%TypedArray%.prototype.set` | RequireInternalSlot, then the offset, then the buffer validity, then `ToObject`/`LengthOfArrayLike` | `9e23497c` |
 | `let` as a label | only strict mode forbids it, so sloppy `let: 42` parses | `8ac2b409` |
+| Object-literal method captures | the JIT helper read the (unsynced) agent context, not `vm.lexical_env` | this commit |
+| Compiled `try` inside a register-lowered loop body | `apply_register_runs` re-based labels/fixups but not the handler table | this commit |
 
-## Known runtime bug: per-iteration environments (JIT only)
+## Closed: the per-iteration environment bug
 
-The failure is **JIT-only**: `--jitless` runs the same program correctly, so
-the interpreter is fine and the compiled path loses a closure's captured
-bindings. `SLAG_OPT=0` still fails, so it is the baseline Cranelift path, not
-the optimizing tier.
+The two failures that motivated the audit (`staging/sm/TypedArray/set-detached`
+sloppy and `staging/sm/RegExp/prototype-different-global`) had two independent
+causes, both now fixed.
 
-Shape that reproduces (with `sta.js` + `assert.js` + `detachArrayBuffer.js`
-concatenated, run with `--test262-object`):
+1. **Object-literal methods/accessors captured a stale environment.**
+   `object_method`/`object_accessor` read
+   `agent.running_context()?.lexical_environment`, which the interpreter keeps
+   synced with `Vm::lexical_env` but the JIT does not. A method created inside
+   a JIT-compiled body therefore captured the context env from before the
+   block/catch/per-iteration env was pushed, so its own body could not reach
+   the per-iteration bindings (a direct read: `ReferenceError: "buffer" is not
+   defined`; `typeof`: `undefined`). The recursive literal in
+   `assert.throws(err, () => ta.set(src, { valueOf() { … buffer … } }))` made
+   the method's body the place the missing bindings were read. Both helpers
+   now take the authoritative env — `self.lexical_env` from the interpreter,
+   `vm.lexical_env` from the JIT.
+
+2. **A `try` inside a register-lowered loop body had a stale handler table.**
+   `Compiler::apply_register_runs` collapses straight-line runs of steps into
+   one `RunRegBody` and re-bases the labels and the body's fixups, but not
+   `self.handlers`. A handler registered by a `try` in the collapsed body kept
+   its pre-collapse indices, so `throw_machinery` jumped to `CatchBind + 1`:
+   the catch body ran without binding its parameter, its three `LeaveBlock`s
+   popped the function environment, and the next step underflowed the
+   environment stack (`SyntaxError: Environment stack underflow`, then
+   "Cannot read properties of null" once the resolution chain was gone). The
+   handler table is now re-based too, and a run that would cover a handler
+   boundary step keeps the body on the step path.
+
+Shape that reproduced the first cause (with `sta.js` + `assert.js` +
+`detachArrayBuffer.js` concatenated, run with `--test262-object`):
 
 ```js
 function* createTypedArrays() {
@@ -70,42 +96,34 @@ for (let [offset, error] of [[0, TypeError], [1000000, TypeError], [-1, RangeErr
       }));
 ```
 
-Inside the last `valueOf`, every captured binding reads `undefined` (`typeof`
-reports `undefined`, a direct read throws `ReferenceError: "buffer" is not
-defined` — *not* a TDZ error) while the loop body itself still resolves them
-and the global `$DETACHBUFFER` still resolves. That means the closure's
-`[[Environment]]` chain does not reach the per-iteration record at all.
+Inside `valueOf`, every captured binding read `undefined` (`typeof` reported
+`undefined`, a direct read threw `ReferenceError: "buffer" is not defined` —
+*not* a TDZ error) while the loop body itself still resolved them and the
+global `$DETACHBUFFER` still resolved: the method's `[[Environment]]` chain
+did not reach the per-iteration record.
 
-Audit findings (all reproduced against `~/slag-zoo-target/release/slag`):
+What the audit established, and what it cost to learn:
 
-- **Deterministic, not GC-timing dependent.** `--gc-stress`,
-  `--nursery-stress` and `--gc-verify` break the *same single* call as a
-  plain run, so this is not a collected-and-recycled environment.
-- **JIT-only and baseline-tier.** `--jitless` is correct; `SLAG_OPT=0` still
-  fails, so it is the Cranelift path, not the optimizing tier. `SLAG_INLINE`
-  and `SLAG_MEM2REG=0` make no difference.
-- **The loop head must destructure.** `for (let o of mk())` with
-  `o.ta`/`o.buf` inside the closure does *not* reproduce (16 iterations,
-  same detach, same `check()` wrapper); `for (let { typedArray, buffer } of
-  …)` does. So the per-iteration environment record (two copied names) is
-  what goes missing, not a plain loop binding.
-- **Two JS frames are required.** `assert.throws` or any local
-  `check(f)` reproduces; an inline `try`/`catch` in the same body does not.
-  The throw comes from the native `set` *after* `valueOf` returned, i.e. the
-  unwind crosses native → arrow → `check`.
-- **Only the last body iteration** loses it; earlier iterations log correct
-  values, and each iteration creates a fresh closure.
-
-Next step: instrument `per_iteration`/`enter_per_iteration`
-(`crates/runtime/src/jit.rs:6817-6877`) and the closure-creation helper to
-log the captured `EnvRef` per iteration, then compare it with the record
-`per_iteration` installed. The suspicious pairing is `vm.env_stack` (which
-`per_iteration` deliberately does *not* join) with `TryFrame.env_depth`
-restore and `env_stack.reset(environment)` in the nested lane
-(`jit.rs:2613`): a `for`-of head that destructures makes the per-iteration
-record the only holder of the names, so a restore that truncates to the
-wrong depth would turn those lookups into "not defined" — which matches the
-observed error exactly.
+- **`typeof` was the tell.** A read that gives `ReferenceError: name is not
+  defined` for one spelling and `undefined` for `typeof` is an *unresolvable
+  identifier*, not a stale slot read — so the compiled body was resolving
+  `buffer` dynamically, and the only question was which env it walked from.
+  `LoadPerIteration` would have said "Cannot access a binding before
+  initialization" instead.
+- **JIT-only and baseline-tier.** `--jitless` was correct and `SLAG_OPT=0`
+  still failed, so it was the Cranelift path, not the optimizing tier.
+  `SLAG_INLINE` and `SLAG_MEM2REG=0` made no difference.
+- **Deterministic, not GC timing.** `--gc-stress`, `--nursery-stress` and
+  `--gc-verify` broke the same call as a plain run.
+- **The loop head had to destructure and two JS frames were required**
+  (`assert.throws` or any local `check(f)`). Both were red herrings for the
+  *cause* — they only made the read land in a nested function body — but the
+  destructured head is what makes the per-iteration env the only holder of
+  the names.
+- **The trace that settled it** was per-env pointer logging in
+  `create_function`/`create_arrow` and `DeclarativeEnv` walks, which showed
+  the method created in a compiled frame capturing the root env instead of
+  the loop's per-iteration env.
 
 ## Remaining, by root cause
 
@@ -151,16 +169,16 @@ native-code `toString` shape, which an embeddable engine need not match:
   NamedEvaluation (Annex B B.3.5).
 - `Function/function-name-assignment` — parse error.
 
-### 5. TypedArray (8) and Array (7) receivers
+### 5. TypedArray (7) and Array (7) receivers
 
-- `TypedArray/set-detached` (sloppy only — the per-iteration environment bug
-  above), `iterator-next-with-detached`, `constructor-buffer-sequence`,
+- `TypedArray/iterator-next-with-detached`,
+  `constructor-buffer-sequence`,
   `extensions/TypedArray-set-object-funky-length-detaches`,
   `Atomics/detached-buffers`, `extensions/ArrayBuffer-slice-arguments-detaching`
   — the remaining detached-buffer error types and the "Cannot read
   properties of null" paths.
-- `TypedArray/set-{detached,toobject,detached-bigint}` now pass
-  (`9e23497c`).
+- `TypedArray/set-{detached,toobject,detached-bigint}` pass (`9e23497c`);
+  `set-detached`'s sloppy variant was the captured-environment bug above.
 - `TypedArray/slice-species`, `TypedArray/iterator`, `TypedArray/at`,
   `Array/at`, `Array/toLocaleString`, `TypedArray/toLocaleString` — receiver
   and `this` handling.
@@ -196,15 +214,13 @@ contextual keyword spelled with an escape (`st\u0061tic`, `o\u0066`,
 bug: a `return` in `try` with `finally` (and a generator's `return`) reaches
 `FinallyEnd` with no pending control.
 
-### 9. RegExp leftovers (6)
+### 9. RegExp leftovers (5)
 
 - `RegExp/{match,replace}-local-tolength-recompilation` — `ToLength` on
   `lastIndex` must be re-read after the species/`exec` side effects.
 - `RegExp/replace-trace` — observable operation order in `@@replace`.
 - `RegExp/unicode-back-reference`, `unicode-ignoreCase` — canonicalization of
   lone surrogates and simple case folding (`ι`).
-- `RegExp/prototype-different-global` — `SyntaxError: Environment stack
-  underflow` (a VM bug, not a regexp one).
 
 ### 10. Stress/perf (3)
 

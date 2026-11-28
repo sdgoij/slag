@@ -16746,8 +16746,14 @@ pub(crate) fn object_init_key(
 }
 
 /// MethodDefinition evaluation (spec 15.4.3) for the IR object literal steps.
+///
+/// `env` is the authoritative running environment: the interpreter's `Vm`
+/// env (synced into the agent context) and a compiled body's `lexical_env`
+/// differ after a block/catch pushed one, and the JIT skips the context
+/// sync, so the helper must not read the agent context itself.
 pub(crate) fn object_method(
     agent: &mut Agent,
+    env: EnvRef,
     object: &Value,
     key: PropertyKey,
     function: &Function,
@@ -16756,7 +16762,6 @@ pub(crate) fn object_method(
     let ValueKind::Object(obj) = object.kind() else {
         return Err(JsError::new(ErrorKind::TypeError, "not an object".into()));
     };
-    let env = agent.running_context()?.lexical_environment;
     let closure = crate::function::instantiate_method(agent, function, env, strict)?;
     crate::function::make_method(agent, &closure, Value::Object(obj))?;
     crate::function::set_function_name(&closure, &crate::expr::property_key_display(&key), None)?;
@@ -16765,9 +16770,12 @@ pub(crate) fn object_method(
 }
 
 /// Accessor definition (get/set PropertyDefinition) for the IR steps.
+///
+/// `env` is the authoritative running environment (see [`object_method`]).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn object_accessor(
     agent: &mut Agent,
+    env: EnvRef,
     object: &Value,
     key: PropertyKey,
     get: bool,
@@ -16779,7 +16787,6 @@ pub(crate) fn object_accessor(
     let ValueKind::Object(obj) = object.kind() else {
         return Err(JsError::new(ErrorKind::TypeError, "not an object".into()));
     };
-    let env = agent.running_context()?.lexical_environment;
     let params = if let Some(param) = param {
         vec![param.clone()]
     } else {
@@ -19809,6 +19816,27 @@ impl Compiler {
                 .map(|(start, end, _)| end - start - 1)
                 .sum::<usize>()
         };
+        // A run that covers a try region's boundary step would absorb the
+        // step a handler index names, so the handler table could not be
+        // re-based soundly — keep the body on the step path (the boundary
+        // steps are not register-lowerable today, so this is a guard).
+        if self.handlers.iter().any(|handler| {
+            [
+                Some(handler.start),
+                Some(handler.try_end),
+                handler.catch.map(|catch| catch.start),
+                handler.catch.map(|catch| catch.end),
+                handler.finally,
+            ]
+            .into_iter()
+            .flatten()
+            .any(|pos| {
+                runs.iter()
+                    .any(|(start, end, _)| *start <= pos && pos < *end)
+            })
+        }) {
+            return;
+        }
         // Collapse each run from the end backwards (the earlier offsets stay
         // valid during the splices).
         for (start, end, ops) in runs.iter().rev() {
@@ -19823,6 +19851,23 @@ impl Compiler {
         for fixup in &mut self.fixups[body_fixups..] {
             let index = Self::fixup_index(fixup);
             *index -= absorbed_at(*index);
+        }
+        // The try-handler table records absolute step indices too: a handler
+        // registered inside the collapsed loop body (a `try` in the body) or
+        // covering the loop (an enclosing `try`) must follow the shift, or a
+        // throw dispatches to the step after its `CatchBind` and a catch runs
+        // without binding its parameter.
+        for handler in &mut self.handlers {
+            handler.start -= absorbed_at(handler.start);
+            handler.try_end -= absorbed_at(handler.try_end);
+            if let Some(catch) = &mut handler.catch {
+                catch.start -= absorbed_at(catch.start);
+                catch.end -= absorbed_at(catch.end);
+            }
+            if let Some(finally) = &mut handler.finally {
+                *finally -= absorbed_at(*finally);
+            }
+            handler.finally_end -= absorbed_at(handler.finally_end);
         }
     }
 

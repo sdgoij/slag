@@ -4999,6 +4999,7 @@ extern "C" fn object_key_to_property_key(ctx: *mut c_void, key: u64) -> u64 {
 extern "C" fn object_method_name(ctx: *mut c_void, object: u64, step: u64) -> u64 {
     let ctx = unsafe { ctx_of(ctx) };
     let agent = unsafe { &mut *ctx.agent };
+    let vm = unsafe { &mut *ctx.vm };
     let object = Value::from_bits(object);
     let Some(crate::ir::Step::ObjectMethodName { name, function }) = step_at(ctx, step) else {
         unreachable!("object_method_name on a non-ObjectMethodName step");
@@ -5006,6 +5007,7 @@ extern "C" fn object_method_name(ctx: *mut c_void, object: u64, step: u64) -> u6
     let strict = unsafe { &*ctx.body }.strict;
     match crate::ir::object_method(
         agent,
+        vm.lexical_env,
         &object,
         crux::property::PropertyKey::String(*name),
         function,
@@ -5019,6 +5021,7 @@ extern "C" fn object_method_name(ctx: *mut c_void, object: u64, step: u64) -> u6
 extern "C" fn object_method_computed(ctx: *mut c_void, object: u64, key: u64, step: u64) -> u64 {
     let ctx = unsafe { ctx_of(ctx) };
     let agent = unsafe { &mut *ctx.agent };
+    let vm = unsafe { &mut *ctx.vm };
     let object = Value::from_bits(object);
     let key = Value::from_bits(key);
     let Some(crate::ir::Step::ObjectMethodComputed { function }) = step_at(ctx, step) else {
@@ -5029,7 +5032,7 @@ extern "C" fn object_method_computed(ctx: *mut c_void, object: u64, key: u64, st
         Ok(key) => key,
         Err(error) => return slow_error(ctx, error),
     };
-    match crate::ir::object_method(agent, &object, key, function, strict) {
+    match crate::ir::object_method(agent, vm.lexical_env, &object, key, function, strict) {
         Ok(()) => object.bits(),
         Err(error) => slow_error(ctx, error),
     }
@@ -5038,6 +5041,7 @@ extern "C" fn object_method_computed(ctx: *mut c_void, object: u64, key: u64, st
 extern "C" fn object_accessor_name(ctx: *mut c_void, object: u64, step: u64) -> u64 {
     let ctx = unsafe { ctx_of(ctx) };
     let agent = unsafe { &mut *ctx.agent };
+    let vm = unsafe { &mut *ctx.vm };
     let object = Value::from_bits(object);
     let Some(crate::ir::Step::ObjectAccessorName {
         name,
@@ -5052,6 +5056,7 @@ extern "C" fn object_accessor_name(ctx: *mut c_void, object: u64, step: u64) -> 
     let strict = unsafe { &*ctx.body }.strict;
     match crate::ir::object_accessor(
         agent,
+        vm.lexical_env,
         &object,
         crux::property::PropertyKey::String(*name),
         *get,
@@ -5068,6 +5073,7 @@ extern "C" fn object_accessor_name(ctx: *mut c_void, object: u64, step: u64) -> 
 extern "C" fn object_accessor_computed(ctx: *mut c_void, object: u64, key: u64, step: u64) -> u64 {
     let ctx = unsafe { ctx_of(ctx) };
     let agent = unsafe { &mut *ctx.agent };
+    let vm = unsafe { &mut *ctx.vm };
     let object = Value::from_bits(object);
     let key = Value::from_bits(key);
     let Some(crate::ir::Step::ObjectAccessorComputed {
@@ -5086,6 +5092,7 @@ extern "C" fn object_accessor_computed(ctx: *mut c_void, object: u64, key: u64, 
     };
     match crate::ir::object_accessor(
         agent,
+        vm.lexical_env,
         &object,
         key,
         *get,

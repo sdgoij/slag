@@ -1667,6 +1667,7 @@ impl Vm {
                 let object = self.pop();
                 object_method(
                     agent,
+                    self.lexical_env,
                     &object,
                     PropertyKey::String(*name),
                     function,
@@ -1678,7 +1679,7 @@ impl Vm {
                 let key = self.pop();
                 let object = self.pop();
                 let key = crate::context::to_property_key(agent, &key)?;
-                object_method(agent, &object, key, function, self.strict)?;
+                object_method(agent, self.lexical_env, &object, key, function, self.strict)?;
                 self.stack.push(object);
             }
             Step::ObjectAccessorName {
@@ -1691,6 +1692,7 @@ impl Vm {
                 let object = self.pop();
                 object_accessor(
                     agent,
+                    self.lexical_env,
                     &object,
                     PropertyKey::String(*name),
                     *get,
@@ -1712,6 +1714,7 @@ impl Vm {
                 let key = crate::context::to_property_key(agent, &key)?;
                 object_accessor(
                     agent,
+                    self.lexical_env,
                     &object,
                     key,
                     *get,
