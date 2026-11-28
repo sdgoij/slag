@@ -896,11 +896,20 @@ shared body `Rc<Block>` — `shared_function_body`/`shared_arrow_body`/
   never mutate it (readers take `&[BindingElement]` via deref coercion;
   `record.params.clone()` in `ordinary_call`/`tail_prepare_ordinary` is a
   cheap Rc clone now, not a deep copy).
-- **Keying on the body pointer is sound because the body caches are
-  unbounded**: a shared `Rc<Block>` is never dropped, so its address is
-  never reused by a different site. The one non-cached block — the default
-  constructor's synthetic empty one — always has empty params, so a reused
-  address there would serve the same empty slice.
+- **Keying on the body pointer is sound only because every body that reaches
+  the caches is pinned**: a shared `Rc<Block>` from `shared_function_body`/
+  `shared_arrow_body`/`shared_accessor_body` is held by an unbounded cache,
+  so its address is never reused. The same pointer keys `compiled_bodies`
+  (the compiled IR), not just `PARAMS_CACHE`, so a *transient* body is not
+  benign even when its params are empty: the default constructor used a
+  fresh `Rc::new` empty body, cached its empty compiled body, and dropped the
+  body — a later real body allocated at the reused address then served that
+  empty compiled body, so a real derived constructor ran an empty body, never
+  called `super()`, and threw `this before initialization` at completion.
+  Both default constructors now use `function::default_constructor_body`,
+  pinned in a thread-local (base and derived separately). **Never hand
+  `register_function`/`shared_compiled_body`/`shared_params` a body that is
+  not pinned by one of those caches.**
 - The compiler/analyzer (`analyze_scope`) iterates `function.params` —
   unchanged via deref.
 

@@ -710,6 +710,25 @@ impl Trace for FunctionTable {
 mod function_table_tests {
     use super::*;
 
+    /// The default-constructor body must be a pinned `Rc`: `compiled_bodies`
+    /// and `PARAMS_CACHE` key on its address, and a transient body would leave
+    /// an entry a later real body allocated at the reused address could serve
+    /// (that collision made a real constructor run the empty compiled body and
+    /// skip its `super()`, leaving `this` uninitialized).
+    #[test]
+    fn default_constructor_body_is_pinned_and_distinct() {
+        let b1 = default_constructor_body(false);
+        let b2 = default_constructor_body(false);
+        assert!(std::rc::Rc::ptr_eq(&b1, &b2), "base body must be pinned");
+        let d1 = default_constructor_body(true);
+        let d2 = default_constructor_body(true);
+        assert!(std::rc::Rc::ptr_eq(&d1, &d2), "derived body must be pinned");
+        assert!(
+            !std::rc::Rc::ptr_eq(&b1, &d1),
+            "base and derived default bodies must not share an address"
+        );
+    }
+
     /// A registered record to move between tables (the table owns records, so
     /// every check below inserts and removes real ones).
     fn record(agent: &mut crate::Agent) -> EcmaFunction {
@@ -2187,6 +2206,34 @@ pub fn instantiate_class_constructor(
     )
 }
 
+thread_local! {
+    static DEFAULT_CTOR_BODY_BASE: std::rc::Rc<Block> = std::rc::Rc::new(Block {
+        stmts: Vec::new(),
+        span: crux::Span::new(0, 0),
+    });
+    static DEFAULT_CTOR_BODY_DERIVED: std::rc::Rc<Block> = std::rc::Rc::new(Block {
+        stmts: Vec::new(),
+        span: crux::Span::new(0, 0),
+    });
+}
+
+/// The canonical empty body for a default class constructor. It is pinned in a
+/// thread-local so its `Rc` address is stable and never reused: both
+/// `compiled_bodies` and `PARAMS_CACHE` key on that address, and a transient
+/// (freshly `Rc::new`'d) body there left an entry behind when it was dropped,
+/// so a later real body allocated at the reused address served the stale empty
+/// compiled body — a default-or-explicit constructor would then skip its
+/// `super()`, leaving `this` uninitialized at completion. A base and a derived
+/// default constructor get separate pinned bodies so a future change that makes
+/// the compiled body depend on the derived flag cannot cross-serve them.
+pub(crate) fn default_constructor_body(derived: bool) -> std::rc::Rc<Block> {
+    if derived {
+        DEFAULT_CTOR_BODY_DERIVED.with(|body| body.clone())
+    } else {
+        DEFAULT_CTOR_BODY_BASE.with(|body| body.clone())
+    }
+}
+
 /// Like `instantiate_class_constructor`, marking the synthesized default
 /// derived constructor whose [[Construct]] bypasses the iterator protocol.
 pub fn instantiate_default_derived_constructor(
@@ -2198,10 +2245,7 @@ pub fn instantiate_default_derived_constructor(
     instantiate_class_constructor_with(
         agent,
         std::rc::Rc::from(Vec::<BindingElement>::new()),
-        std::rc::Rc::new(Block {
-            stmts: Vec::new(),
-            span: crux::Span::new(0, 0),
-        }),
+        default_constructor_body(true),
         environment,
         enclosing_strict,
         true,

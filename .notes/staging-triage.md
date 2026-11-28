@@ -8,7 +8,7 @@ Measured with the release build and the LF test262 clone pinned at
 `4a1e9623`:
 
 ```
-slag: 53133/53167 tests passed (99.94%), 34 failed (OOM: 1, timeouts: 2)
+slag: 53134/53167 tests passed (99.94%), 33 failed (OOM: 1, timeouts: 2)
 ```
 
 Reproduce (WSL, from `javascript-zoo`):
@@ -411,48 +411,36 @@ boundary gate `UpdateMemberName` already used. Keep that gate when adding a
 result-producing member store: the register model has no operand for the
 assignment expression's value.
 
-`expressions/destructuring-array-default-simple` is flaky: it failed one
-staging-only run (`TypeError: Cannot convert undefined or null to object`)
-and passed both the next run and the full sweep. Watch it, do not "fix" it
-blind.
+### The destructuring flakes — closed
 
-`expressions/destructuring-array-default-class` is flaky in the same way:
-roughly half the runs throw `ReferenceError: Cannot access 'this' before
-initialization` in sloppy mode. It was confirmed pre-existing by stashing the
-change and reproducing it at HEAD (4 passes / 8 failures over 12 runs). Do not
-chase it from a single sweep diff.
+`expressions/destructuring-array-default-simple` and
+`...-class` were nondeterministic: roughly 4% (`-simple`) and, through the
+harness's `--test262-object --test262-agent` flags, ~60% (`-class`) of runs
+failed, with `TypeError: Cannot convert undefined or null to object` and
+`ReferenceError: Cannot access 'this' before initialization` respectively.
+Both are now fixed: 150/150 (`-simple`) and 40/40 (`-class`, harness flags)
+pass, and the full sweep no longer flips them.
 
-### Flake investigation (2026-11-28)
+Root cause: the implicit default constructor was built with a fresh
+`Rc::new(Block { stmts: [] })` body. `Agent::roots.compiled_bodies` and
+`PARAMS_CACHE` are keyed by the body `Rc` address, and the synthetic body was
+dropped after its compiled (empty) body was cached, so a later *real*
+function/constructor body allocated at the reused address served the stale
+empty compiled body. A real derived constructor then ran the empty body,
+never called `super()`, and `this` was still uninitialized at completion — the
+`-class` failure. The `-simple` failure is the same collision on a
+generator/function body. The layout-dependence (0/140 with ASLR off, 0/60 at
+`--nursery-threshold 16`, ~8% at `1e8`, and no change under `--jitless` or
+`--gc-stress`) fits an address-keyed cache; valgrind flagged only the
+conservative stack scan reading uninitialized stack words, which is
+retain-only.
 
-Both flakes are pre-existing (reproduced at the parent commit), not this
-round's regressions. Findings:
-
-- **Not the JIT**: both flake under `--jitless` and `SLAG_OPT=0`.
-- **Not a GC rooting miss**: `--gc-stress` and `--nursery-stress` run clean
-  (30/30 each); `--gc-verify` keeps the baseline rate. Valgrind memcheck
-  reports only the conservative stack scan (`collect_minor_inner` /
-  `collect_with_stack_compacting` / `mark_young`) hashing uninitialized
-  *stack* words — inherent to the conservative scan, which is documented
-  retain-only ("never free a reachable box"), so it is not premature
-  collection.
-- **Layout-sensitive**: `-simple` fails ~4% of direct runs (192/200), but
-  0/140 with ASLR disabled (`setarch -R`) and 0/60 at `--nursery-threshold
-  16`; a huge nursery (`--nursery-threshold 100000000`) raises it to ~8%.
-- **Triggers**: `-simple` fails on generator + array-destructuring snippets
-  (`function* foo([a=[], ...c]) {}` iterated via `[...g()]`, and a body
-  `var [,a=[]] = [];`); `-class` fails at `var [x=[a=super.foo()]=[]] = [];`
-  inside a derived constructor after `super()`, reporting `this` as
-  uninitialized. Both fixtures depend on sloppy-eval `var` leakage (the free
-  `a` only resolves because earlier `eval` snippets declared it on the
-  caller's variable environment), which is why neither reproduces in
-  isolation.
-
-Lead for the fix: the `-class` case is a derived-constructor `this` frame
-slot read as still in TDZ after `super()`, when the destructuring default's
-assignment target resolves through a leaked global binding (a
-`script_sync`/global-flush path). A deterministic repro needs the full
-`test_one` eval sequence; under the harness flags (`--test262-object
---test262-agent`) `-class` fails ~60% versus 0% plain.
+Fix: `function::default_constructor_body(derived)` returns a canonical empty
+body pinned in a thread-local (separate base/derived), so its address is
+stable and never reused and its cached compiled body is always the correct
+empty one. Never hand `compiled_bodies`/`PARAMS_CACHE` a transient body —
+every body that reaches `register_function` must be pinned by one of the
+unbounded body caches.
 
 ## Notes for the next rounds
 

@@ -1122,10 +1122,7 @@ fn default_constructor(
         instantiate_class_constructor(
             agent,
             std::rc::Rc::from(Vec::<BindingElement>::new()),
-            std::rc::Rc::new(Block {
-                stmts: Vec::new(),
-                span: crux::Span::new(0, 0),
-            }),
+            crate::function::default_constructor_body(false),
             *class_env,
             true,
             source,
