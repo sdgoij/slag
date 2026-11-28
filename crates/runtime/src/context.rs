@@ -427,6 +427,12 @@ pub struct ExecutionContext {
     /// is applicable in this execution, keyed by function span, consulted by
     /// B.3.2.1 at block entry.
     pub annex_b_hoistable: std::cell::RefCell<std::collections::HashSet<(u32, u32)>>,
+    /// The activation's arguments object, recorded when it is materialized —
+    /// by function instantiation (environment path) or `Step::CreateArguments`
+    /// (certified path). The legacy `Function.prototype.arguments` accessor
+    /// serves it while this activation runs, so a body that never names
+    /// `arguments` still exposes the object to `f.arguments`.
+    pub arguments_object: std::cell::RefCell<Option<Value>>,
 }
 
 impl Trace for ExecutionContext {
@@ -438,6 +444,7 @@ impl Trace for ExecutionContext {
         self.variable_environment.trace(visit);
         self.private_environment.trace(visit);
         self.source.trace(visit);
+        self.arguments_object.trace(visit);
     }
 }
 

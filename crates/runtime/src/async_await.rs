@@ -158,6 +158,7 @@ pub fn call_async_function(
                 .and_then(|context| context.source.clone())
         }),
         annex_b_hoistable: Default::default(),
+        arguments_object: Default::default(),
         position: None,
     };
     agent.roots.execution_context_stack.push(context.clone());

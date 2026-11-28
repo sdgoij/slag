@@ -3021,6 +3021,21 @@ impl Vm {
                     }
                 };
                 *self.frame_get_mut(*slot) = value;
+                // The legacy `Function.prototype.arguments` accessor serves
+                // this activation's object from its execution context. A leaf
+                // run pushes no context of its own — skip the record when the
+                // running context still names a caller.
+                let owns_context = self.current_function.is_some_and(|current| {
+                    agent
+                        .running_context()
+                        .ok()
+                        .and_then(|context| context.function)
+                        .is_some_and(|function| crux::ops::same_value(&function, &current))
+                });
+                if owns_context {
+                    let context = agent.running_context_mut()?;
+                    *context.arguments_object.borrow_mut() = Some(value);
+                }
             }
             // The dispatcher's or-pattern admits only this family's
             // variants; anything else is a wiring mistake, not a case.

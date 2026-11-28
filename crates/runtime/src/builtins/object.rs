@@ -1432,10 +1432,9 @@ fn set_prototype_of(
     let Some(obj) = as_object(value) else {
         return Ok(*value);
     };
-    // Setting the same prototype is a no-op (spec step 5).
-    if obj.get_prototype_of()? == proto {
-        return Ok(*value);
-    }
+    // No "same prototype" short-circuit: spec 20.1.2.22 calls
+    // [[SetPrototypeOf]] unconditionally, so its trap side effects (a trap
+    // that revokes the proxy, for instance) stay observable.
     if !obj.set_prototype_of(proto)? {
         return Err(JsError::new(
             ErrorKind::TypeError,

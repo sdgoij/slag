@@ -4443,6 +4443,23 @@ pub(crate) fn trace_active_vms(visit: &mut dyn FnMut(crux::heap::GcAny)) {
     });
 }
 
+/// Whether `function` is the callee the innermost active run is executing —
+/// which includes an activation that runs inline on its caller's Vm (a
+/// certified leaf, or a tail-call frame replacement) and therefore has no
+/// execution context of its own.
+pub(crate) fn is_running_activation(function: &Value) -> bool {
+    ACTIVE_RUNS.with(|stack| {
+        stack.borrow().last().is_some_and(|run| {
+            // SAFETY: as in `trace_active_vms` — an entry is live and
+            // immobile for the duration of its run.
+            unsafe { &*run.vm }
+                .current_function
+                .as_ref()
+                .is_some_and(|current| crux::ops::same_value(current, function))
+        })
+    })
+}
+
 /// Root a JIT body running on `vm` (covering the vm's own state — its
 /// frame, and its stack, which carries the working region) for the duration
 /// of `f`: a helper the compiled code calls can allocate and trigger a
@@ -9067,6 +9084,7 @@ impl Vm {
                 private_environment: None,
                 source: parse_text,
                 annex_b_hoistable: Default::default(),
+                arguments_object: Default::default(),
                 position: None,
             });
         let base = self.stack.len();
@@ -9650,6 +9668,7 @@ impl Vm {
                 private_environment: None,
                 source: parse_text,
                 annex_b_hoistable: Default::default(),
+                arguments_object: Default::default(),
                 position: None,
             });
         // C3.2: carve the callee's frame as a flat `vm.stack` segment (the leaf
@@ -14159,8 +14178,7 @@ impl Vm {
                 Some(context) => context,
                 None => old_env,
             };
-            let context_function =
-                (scope.arguments_slot.is_some() && !strict).then(|| Value::Function(*function));
+            let context_function = Some(Value::Function(*function));
             agent.roots.execution_context_stack.pop();
             agent
                 .roots
@@ -14174,6 +14192,7 @@ impl Vm {
                     private_environment: None,
                     source: parse_text,
                     annex_b_hoistable: Default::default(),
+                    arguments_object: Default::default(),
                     position: None,
                 });
             let this_value = if scope.this_slot.is_some() {
@@ -14262,6 +14281,7 @@ impl Vm {
                 private_environment,
                 source,
                 annex_b_hoistable: Default::default(),
+                arguments_object: Default::default(),
                 position: None,
             });
         if this_mode != crate::function::ThisMode::Lexical {
@@ -30578,6 +30598,19 @@ impl FastScopeScan {
             ExprKind::Member(member) => {
                 if matches!(member.property, MemberProperty::Private(_)) {
                     return false;
+                }
+                // A `.arguments` member read is the web-legacy
+                // `Function.prototype.arguments` accessor, which hands out
+                // this body's live arguments object — the object must exist
+                // even though the identifier `arguments` never appears. The
+                // extra slot only costs a body that mentions the name.
+                if self.allow_arguments
+                    && matches!(
+                        &member.property,
+                        MemberProperty::Name(name) if *name == crux::intern_utf8("arguments")
+                    )
+                {
+                    self.observes_arguments = true;
                 }
                 let object_ok = self.expr(&member.object, depth);
                 let key_ok = match &member.property {

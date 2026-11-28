@@ -250,41 +250,69 @@ fn regexp_construct(
     )
 }
 
-/// GetLegacyRegExpStaticProperty (spec B.2.5.2.1): only %RegExp% itself
-/// (SameValue) may read the legacy slots; with no match state the value is
-/// *undefined*.
-fn legacy_static_getter(agent: &mut Agent, this: &Value) -> Result<Value, JsError> {
-    let regexp = agent
-        .current_realm()?
-        .intrinsics
-        .get(REGEXP)
-        .ok_or_else(|| JsError::new(ErrorKind::TypeError, "%RegExp% is not defined".into()))?;
-    if same_value(&regexp, this) {
-        Ok(Value::Undefined)
-    } else {
-        Err(JsError::new(
-            ErrorKind::TypeError,
-            "RegExp legacy accessor called on a non-%RegExp% receiver".into(),
-        ))
-    }
+/// The legacy slots, selected by the accessor the caller invoked.
+#[derive(Clone, Copy)]
+enum LegacySlot {
+    Input,
+    LastMatch,
+    LastParen,
+    LeftContext,
+    RightContext,
+    /// `$1`..`$9`, zero-based.
+    Capture(usize),
 }
 
-/// SetLegacyRegExpStaticProperty (spec B.2.5.2.2): the same receiver check
-/// as the getter; the slot is not tracked, so a valid set is a no-op.
-fn legacy_static_setter(agent: &mut Agent, this: &Value) -> Result<Value, JsError> {
-    let regexp = agent
-        .current_realm()?
+/// GetLegacyRegExpStaticProperty (spec B.2.5.2.1): only %RegExp% itself
+/// (SameValue) may read the legacy slots; a slot no match has written reads
+/// as *undefined*.
+fn legacy_static_getter(
+    agent: &mut Agent,
+    this: &Value,
+    slot: LegacySlot,
+) -> Result<Value, JsError> {
+    let realm = agent.current_realm()?;
+    let regexp = realm
         .intrinsics
         .get(REGEXP)
         .ok_or_else(|| JsError::new(ErrorKind::TypeError, "%RegExp% is not defined".into()))?;
-    if same_value(&regexp, this) {
-        Ok(Value::Undefined)
-    } else {
-        Err(JsError::new(
+    if !same_value(&regexp, this) {
+        return Err(JsError::new(
             ErrorKind::TypeError,
             "RegExp legacy accessor called on a non-%RegExp% receiver".into(),
-        ))
+        ));
     }
+    let legacy = realm.regexp_legacy.borrow();
+    Ok(match slot {
+        LegacySlot::Input => legacy.input,
+        LegacySlot::LastMatch => legacy.last_match,
+        LegacySlot::LastParen => legacy.last_paren,
+        LegacySlot::LeftContext => legacy.left_context,
+        LegacySlot::RightContext => legacy.right_context,
+        LegacySlot::Capture(index) => legacy.captures[index],
+    }
+    .unwrap_or(Value::Undefined))
+}
+
+/// SetLegacyRegExpStaticProperty (spec B.2.5.2.2): the same receiver check as
+/// the getter, then `ToString(value)` into the `input` slot. The conversion
+/// runs before the slot is borrowed, so a `toString` that allocates (or reads
+/// `RegExp.input`) sees the old value.
+fn legacy_input_setter(agent: &mut Agent, this: &Value, value: &Value) -> Result<Value, JsError> {
+    let realm = agent.current_realm()?;
+    let regexp = realm
+        .intrinsics
+        .get(REGEXP)
+        .ok_or_else(|| JsError::new(ErrorKind::TypeError, "%RegExp% is not defined".into()))?;
+    if !same_value(&regexp, this) {
+        return Err(JsError::new(
+            ErrorKind::TypeError,
+            "RegExp legacy accessor called on a non-%RegExp% receiver".into(),
+        ));
+    }
+    let string = crate::context::to_string(agent, value)?;
+    let string = Value::String(Handle::new(string));
+    realm.regexp_legacy.borrow_mut().input = Some(string);
+    Ok(Value::Undefined)
 }
 
 /// Annex B.2.5.1 RegExp.prototype.compile(pattern, flags): recompile this
@@ -448,9 +476,65 @@ fn regexp_builtin_exec(
     let last_index = read_last_index(agent, regexp, &obj)?;
     let (_, state) = regexp_receiver(agent, regexp)?;
     match regexp_builtin_match(&obj, last_index, &state.compiled, state.flags, string)? {
-        Some(matched) => Ok(Some(regexp_match_array(agent, string, &state, &matched)?)),
+        Some(matched) => {
+            update_legacy_statics(agent, string, &state, &matched)?;
+            Ok(Some(regexp_match_array(agent, string, &state, &matched)?))
+        }
         None => Ok(None),
     }
+}
+
+/// Refresh Annex B.2.5.2's legacy statics after a successful
+/// RegExpBuiltinExec. The update rule is implementation-defined; this follows
+/// V8: every slot is overwritten, `$1`..`$9` (and `lastParen`, which is the
+/// value of the *last* group) read `""` for a group that did not
+/// participate, and a failed match leaves the previous state intact.
+fn update_legacy_statics(
+    agent: &mut Agent,
+    string: &JsString,
+    state: &RegExpState,
+    matched: &MatchSpans,
+) -> Result<(), JsError> {
+    let (start, end) = matched
+        .captures
+        .first()
+        .copied()
+        .flatten()
+        .unwrap_or((matched.index, matched.index));
+    let capture = |index: usize| {
+        matched
+            .captures
+            .get(index)
+            .copied()
+            .flatten()
+            .map(|(from, to)| substring(string, from, to))
+            .unwrap_or_else(|| JsString::from_utf8(""))
+    };
+    // Every value is built (and thus allocation-complete) before the cell is
+    // borrowed: the realm's Trace skips a mutably-borrowed cell, so a
+    // collection during an assignment would not see a slot already written.
+    let input = Value::String(Handle::new(string.clone()));
+    let last_match = Value::String(Handle::new(capture(0)));
+    let last_paren = Value::String(Handle::new(if state.compiled.capturing_groups == 0 {
+        JsString::from_utf8("")
+    } else {
+        capture(state.compiled.capturing_groups)
+    }));
+    let left_context = Value::String(Handle::new(substring(string, 0, start)));
+    let right_context = Value::String(Handle::new(substring(string, end, string.len())));
+    let mut captures = [None; 9];
+    for (index, slot) in captures.iter_mut().enumerate() {
+        *slot = Some(Value::String(Handle::new(capture(index + 1))));
+    }
+    let realm = agent.current_realm()?;
+    let mut legacy = realm.regexp_legacy.borrow_mut();
+    legacy.input = Some(input);
+    legacy.last_match = Some(last_match);
+    legacy.last_paren = Some(last_paren);
+    legacy.left_context = Some(left_context);
+    legacy.right_context = Some(right_context);
+    legacy.captures = captures;
+    Ok(())
 }
 
 /// The `lastIndex` read of RegExpBuiltinExec (spec 22.2.7.2 step 4): the own
@@ -1885,28 +1969,29 @@ pub fn dispatch_call(
     if intrinsics.get(COMPILE).as_ref() == Some(callee) {
         return Some(compile(agent, this, args));
     }
-    for key in [
-        "%RegExp.legacy.input%",
-        "%RegExp.legacy.lastMatch%",
-        "%RegExp.legacy.lastParen%",
-        "%RegExp.legacy.leftContext%",
-        "%RegExp.legacy.rightContext%",
-        "%RegExp.legacy.$1%",
-        "%RegExp.legacy.$2%",
-        "%RegExp.legacy.$3%",
-        "%RegExp.legacy.$4%",
-        "%RegExp.legacy.$5%",
-        "%RegExp.legacy.$6%",
-        "%RegExp.legacy.$7%",
-        "%RegExp.legacy.$8%",
-        "%RegExp.legacy.$9%",
+    for (key, slot) in [
+        ("%RegExp.legacy.input%", LegacySlot::Input),
+        ("%RegExp.legacy.lastMatch%", LegacySlot::LastMatch),
+        ("%RegExp.legacy.lastParen%", LegacySlot::LastParen),
+        ("%RegExp.legacy.leftContext%", LegacySlot::LeftContext),
+        ("%RegExp.legacy.rightContext%", LegacySlot::RightContext),
+        ("%RegExp.legacy.$1%", LegacySlot::Capture(0)),
+        ("%RegExp.legacy.$2%", LegacySlot::Capture(1)),
+        ("%RegExp.legacy.$3%", LegacySlot::Capture(2)),
+        ("%RegExp.legacy.$4%", LegacySlot::Capture(3)),
+        ("%RegExp.legacy.$5%", LegacySlot::Capture(4)),
+        ("%RegExp.legacy.$6%", LegacySlot::Capture(5)),
+        ("%RegExp.legacy.$7%", LegacySlot::Capture(6)),
+        ("%RegExp.legacy.$8%", LegacySlot::Capture(7)),
+        ("%RegExp.legacy.$9%", LegacySlot::Capture(8)),
     ] {
         if intrinsics.get(key).as_ref() == Some(callee) {
-            return Some(legacy_static_getter(agent, this));
+            return Some(legacy_static_getter(agent, this, slot));
         }
     }
     if intrinsics.get("%RegExp.legacy.input.set%").as_ref() == Some(callee) {
-        return Some(legacy_static_setter(agent, this));
+        let value = args.first().cloned().unwrap_or(Value::Undefined);
+        return Some(legacy_input_setter(agent, this, &value));
     }
     if intrinsics.get(GET_SOURCE).as_ref() == Some(callee) {
         return Some(get_source(agent, this));

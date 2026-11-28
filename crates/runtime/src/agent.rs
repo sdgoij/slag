@@ -937,15 +937,12 @@ pub(crate) struct AgentRoots {
     /// object on the final map (see [`crate::ir::ConstructMapCell`]).
     pub(crate) construct_maps:
         Box<[Cell<Option<crate::ir::ConstructMapCell>>; crate::ir::CONSTRUCT_PROTO_CELLS]>,
-    /// Cut 73: the pre-forked ordinary-function boilerplate shapes — the
-    /// 2-key `length`/`name` map (strict/async/generator/method functions)
-    /// and the 4-key map adding the restricted `caller`/`arguments` (sloppy
-    /// ordinary functions), forked ONCE per agent and reused by every
+    /// Cut 73: the pre-forked ordinary-function boilerplate shape — the
+    /// 2-key `length`/`name` map — forked ONCE per agent and reused by every
     /// `register_function` (the (key, attrs) inputs are process constants, so
-    /// the cache never invalidates). Indexed by `restricted`; traced below so
-    /// a collection between creates cannot free the shape (`function.rs`
-    /// `function_boilerplate_map`).
-    pub(crate) function_boilerplate_maps: [Cell<Option<crux::Handle<crux::Map>>>; 2],
+    /// the cache never invalidates). Traced below so a collection between
+    /// creates cannot free the shape (`function.rs` `function_boilerplate_map`).
+    pub(crate) function_boilerplate_map: Cell<Option<crux::Handle<crux::Map>>>,
     /// The for-in enumeration cache (this landing): base id -> the
     /// enumerated (level, key) list + the full chain snapshot for a base
     /// whose whole prototype chain is generation-tracked (see
@@ -1546,7 +1543,7 @@ impl AgentRoots {
             #[cfg(feature = "wasm")]
             wasm_extern_values: RefCell::new(std::collections::HashMap::new()),
             construct_maps: Box::new(std::array::from_fn(|_| Cell::new(None))),
-            function_boilerplate_maps: std::array::from_fn(|_| Cell::new(None)),
+            function_boilerplate_map: Cell::new(None),
             intl_number_format_data: RefCell::new(IdMap::default()),
             intl_plural_rules_data: RefCell::new(IdMap::default()),
             intl_date_time_format_data: RefCell::new(IdMap::default()),
@@ -1825,10 +1822,8 @@ impl Trace for AgentRoots {
                 cell.trace(visit);
             }
         }
-        // Cut 73: the cached ordinary-function boilerplate shapes.
-        for map in self.function_boilerplate_maps.iter() {
-            map.get().trace(visit);
-        }
+        // Cut 73: the cached ordinary-function boilerplate shape.
+        self.function_boilerplate_map.get().trace(visit);
         if let Some(realm) = self.iter_result_realm.get() {
             realm.trace(visit);
         }
@@ -3061,6 +3056,82 @@ impl Agent {
             })
     }
 
+    /// The `arguments` binding of the innermost running activation of
+    /// `function`, when the activation's environment has one. An
+    /// environment-path body binds the object at instantiation; a certified
+    /// body keeps it in a frame slot instead (see
+    /// [`crate::ir::active_arguments_slot`]). The legacy
+    /// `Function.prototype.arguments` accessor is the only reader.
+    /// The function of the activation that called the innermost running
+    /// activation of `function` — the legacy `f.caller` value. Contexts with
+    /// no function (the bootstrap/script/global frames, and a direct eval's
+    /// frame) are skipped, so an eval does not become the reported caller. An
+    /// activation that runs inline on its caller's Vm (a certified leaf) has
+    /// no context of its own; the same-stack call frame saved the caller's
+    /// function.
+    pub(crate) fn caller_of_activation(&self, function: &Value) -> Option<Value> {
+        let (matched, caller_below) = self.roots.execution_context_stack.with(|stack| match stack
+            .iter()
+            .rposition(|context| {
+                context
+                    .function
+                    .as_ref()
+                    .is_some_and(|callee| crux::ops::same_value(callee, function))
+            }) {
+            Some(index) => (
+                true,
+                stack[..index]
+                    .iter()
+                    .rev()
+                    .find_map(|context| context.function),
+            ),
+            None => (false, None),
+        });
+        if matched {
+            return caller_below;
+        }
+        // The activation may be running inline on its caller's Vm (a
+        // certified leaf, or a tail-call frame replacement), with no context
+        // of its own: the nearest enclosing function context is its caller.
+        if !crate::ir::is_running_activation(function) {
+            return None;
+        }
+        self.roots
+            .execution_context_stack
+            .with(|stack| stack.iter().rev().find_map(|context| context.function))
+    }
+
+    /// The arguments object of the innermost running activation of
+    /// `function`: the object recorded on the context when it was materialized
+    /// (function instantiation or `Step::CreateArguments`), else whatever the
+    /// activation's environment binds to `arguments` (an environment-path body
+    /// binds it at entry). `None` when the function is not running.
+    pub(crate) fn activation_arguments(&self, function: &Value) -> Option<Value> {
+        let (recorded, env) = self.roots.execution_context_stack.with(|stack| {
+            match stack.iter().rev().find(|context| {
+                context
+                    .function
+                    .as_ref()
+                    .is_some_and(|callee| crux::ops::same_value(callee, function))
+            }) {
+                Some(context) => (
+                    *context.arguments_object.borrow(),
+                    Some(context.lexical_environment),
+                ),
+                None => (None, None),
+            }
+        });
+        if recorded.is_some() {
+            return recorded;
+        }
+        let env = env?;
+        let name = JsString::from_utf8("arguments");
+        if !env.has_binding(&name).ok()? {
+            return None;
+        }
+        env.get_binding_value(&name, false).ok()
+    }
+
     /// A Vm for a new run: a pooled one reset for this env/strict, or a
     /// fresh allocation when the pool is empty.
     pub(crate) fn take_vm(
@@ -3828,6 +3899,7 @@ impl Agent {
             private_environment: None,
             source: None,
             annex_b_hoistable: Default::default(),
+            arguments_object: Default::default(),
             position: None,
         });
     }

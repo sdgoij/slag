@@ -23,6 +23,10 @@ const CALL: &str = "%Function.prototype.call%";
 const BIND: &str = "%Function.prototype.bind%";
 const TO_STRING: &str = "%Function.prototype.toString%";
 const HAS_INSTANCE: &str = "%Function.prototype.@@hasInstance%";
+pub(crate) const LEGACY_ARGUMENTS: &str = "%Function.prototype.arguments%";
+pub(crate) const LEGACY_ARGUMENTS_SET: &str = "%Function.prototype.arguments.set%";
+pub(crate) const LEGACY_CALLER: &str = "%Function.prototype.caller%";
+pub(crate) const LEGACY_CALLER_SET: &str = "%Function.prototype.caller.set%";
 
 /// Install the Function intrinsics and the global `Function` binding
 /// (spec 20.2.1-20.2.3), during SetDefaultGlobalBindings.
@@ -213,12 +217,13 @@ fn install_methods(
     )?;
 
     // 20.2.3.1 Function.prototype.caller/arguments: own accessor properties
-    // whose get and set are %ThrowTypeError% (spec 10.2.2), so reads/writes
-    // on functions without their own restricted properties (strict, bound,
-    // async, generator) throw a TypeError. Sloppy ordinary functions shadow
-    // them with their own null-valued data properties. The same intrinsic is
-    // the get/set of unmapped arguments objects' `callee`, so all six slots
-    // are one object (ThrowTypeError/unique-per-realm-*).
+    // whose get and set are %ThrowTypeError% (spec 10.2.2) — the built-ins
+    // `prop-desc` fixtures require that getter/setter identity, and a strict,
+    // arrow, method, async, generator, class, bound or builtin function must
+    // throw. The web-legacy values live on each SLOPPY ordinary function's own
+    // accessors instead (`function::ensure_function_properties` installs
+    // them): `f.arguments` is then the live arguments object of the running
+    // activation, or null.
     let thrower = crux::function::throw_type_error(Some(proto))?;
     let thrower_value = Value::Function(thrower);
     realm
@@ -236,6 +241,30 @@ fn install_methods(
                 configurable: Some(true),
             },
         )?;
+    }
+    // The magic getter/setter pair a sloppy ordinary function carries as its
+    // own `caller`/`arguments` (see `define_legacy_accessors`). Not installed
+    // on the prototype: only the intrinsic identities are needed.
+    for (name, get_key, set_key) in [
+        ("arguments", LEGACY_ARGUMENTS, LEGACY_ARGUMENTS_SET),
+        ("caller", LEGACY_CALLER, LEGACY_CALLER_SET),
+    ] {
+        let getter = Function::create_builtin(
+            Some(JsString::from_utf8(&format!("get {name}"))),
+            0,
+            Box::new(placeholder("Function.prototype legacy accessor")),
+            None,
+            Some(proto),
+        )?;
+        let setter = Function::create_builtin(
+            Some(JsString::from_utf8(&format!("set {name}"))),
+            1,
+            Box::new(placeholder("Function.prototype legacy accessor")),
+            None,
+            Some(proto),
+        )?;
+        realm.intrinsics.define(get_key, Value::Function(getter));
+        realm.intrinsics.define(set_key, Value::Function(setter));
     }
     Ok(())
 }
@@ -287,7 +316,89 @@ pub fn dispatch_call(
         let value = args.first().cloned().unwrap_or(Value::Undefined);
         return Some(crate::expr::ordinary_has_instance(agent, this, &value));
     }
+    if intrinsics.get(LEGACY_ARGUMENTS).as_ref() == Some(callee) {
+        return Some(legacy_arguments_getter(agent, this));
+    }
+    if intrinsics.get(LEGACY_CALLER).as_ref() == Some(callee) {
+        return Some(legacy_caller_getter(agent, this));
+    }
+    if intrinsics.get(LEGACY_ARGUMENTS_SET).as_ref() == Some(callee)
+        || intrinsics.get(LEGACY_CALLER_SET).as_ref() == Some(callee)
+    {
+        return Some(legacy_restricted_setter(agent, this));
+    }
     None
+}
+
+fn restricted_error() -> JsError {
+    JsError::new(
+        ErrorKind::TypeError,
+        "'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or the arguments objects for calls to them".into(),
+    )
+}
+
+/// Whether the legacy `caller`/`arguments` accessors serve `this`: a sloppy
+/// ordinary function — not a method, arrow, async, generator, class
+/// constructor, bound function, or builtin (those have no `EcmaFunction`
+/// record at all). Matches the predicate that used to decide which functions
+/// got their own restricted properties.
+fn legacy_eligible(agent: &Agent, this: &Value) -> bool {
+    let ValueKind::Function(function) = this.kind() else {
+        return false;
+    };
+    agent.ecma_function(&function.id()).is_some_and(|data| {
+        data.this_mode == crate::function::ThisMode::Sloppy
+            && !data.is_method
+            && !data.is_async
+            && !data.is_generator
+    })
+}
+
+/// `Function.prototype.arguments` getter: the live arguments object of the
+/// innermost running activation of `this`, or null when it is not running.
+fn legacy_arguments_getter(agent: &mut Agent, this: &Value) -> Result<Value, JsError> {
+    if !legacy_eligible(agent, this) {
+        return Err(restricted_error());
+    }
+    Ok(running_arguments(agent, this).unwrap_or(Value::Null))
+}
+
+/// `Function.prototype.caller` getter. The web-legacy value is the function
+/// that called the current activation, but only when it is itself a sloppy
+/// ordinary function: a strict, arrow, async, generator, method, or native
+/// caller is censored to null (and a top-level caller has none).
+fn legacy_caller_getter(agent: &mut Agent, this: &Value) -> Result<Value, JsError> {
+    if !legacy_eligible(agent, this) {
+        return Err(restricted_error());
+    }
+    let caller = agent
+        .caller_of_activation(this)
+        .filter(|caller| legacy_eligible(agent, caller));
+    Ok(caller.unwrap_or(Value::Null))
+}
+
+/// The legacy setters. V8's own slot is a non-writable data property, so a
+/// sloppy assignment is ignored; every other receiver throws.
+fn legacy_restricted_setter(agent: &mut Agent, this: &Value) -> Result<Value, JsError> {
+    if !legacy_eligible(agent, this) {
+        return Err(restricted_error());
+    }
+    Ok(Value::Undefined)
+}
+
+/// The activation's arguments object, recorded on its execution context when
+/// materialized. A body that never names `arguments` still exposes it to the
+/// legacy `f.arguments` accessor.
+fn running_arguments(agent: &mut Agent, function: &Value) -> Option<Value> {
+    let value = agent.activation_arguments(function)?;
+    is_arguments_object(&value).then_some(value)
+}
+
+fn is_arguments_object(value: &Value) -> bool {
+    match value.kind() {
+        ValueKind::Object(object) => matches!(object.kind, crux::object::ObjectKind::Arguments(_)),
+        _ => false,
+    }
 }
 
 /// Route `new` on the Function constructor to CreateDynamicFunction.
@@ -1228,13 +1339,38 @@ mod tests {
 
     #[test]
     fn restricted_caller_arguments_properties() {
-        // Sloppy ordinary functions have own undefined-valued caller/
-        // arguments data properties (no caller tracked, so reads are
-        // undefined rather than the actual caller).
+        // A sloppy ordinary function's own `caller`/`arguments` are the
+        // web-legacy accessors, not fixed data properties: `arguments` is the
+        // live arguments object of the running activation and null once it
+        // returns, `caller` is null.
         assert_eq!(
             value(
-                "(function () { var d = Object.getOwnPropertyDescriptor(arguments.callee, 'caller'); return d.value === undefined && d.writable === false && d.configurable === false; })()"
+                "(function () { var d = Object.getOwnPropertyDescriptor(arguments.callee, 'arguments'); return typeof d.get === 'function' && typeof d.set === 'function' && d.enumerable === false && d.configurable === false && arguments.callee.arguments === arguments && arguments.callee.caller === null; })()"
             ),
+            Value::Boolean(true)
+        );
+        assert_eq!(
+            value(
+                "(function () { function f() {} return f.arguments === null && f.caller === null; })()"
+            ),
+            Value::Boolean(true)
+        );
+        // The caller is the calling sloppy ordinary function ...
+        assert_eq!(
+            value(
+                "(function () { function inner() { var o = Object.keys({}); return inner.caller === outer; } function outer() { var o = Object.keys({}); var r = inner(); return r; } return outer(); })()"
+            ),
+            Value::Boolean(true)
+        );
+        // ... and is censored to null from a strict or native caller.
+        assert_eq!(
+            value(
+                "(function () { function inner() { var o = Object.keys({}); return inner.caller === null; } function outer() { 'use strict'; var o = Object.keys({}); var r = inner(); return r; } return outer(); })()"
+            ),
+            Value::Boolean(true)
+        );
+        assert_eq!(
+            value("[0].map(function () { return arguments.callee.caller === null; })[0]"),
             Value::Boolean(true)
         );
         // %Function.prototype% carries own caller/arguments accessors whose

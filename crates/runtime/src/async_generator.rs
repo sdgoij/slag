@@ -300,6 +300,7 @@ pub fn call_async_generator(
                 .and_then(|context| context.source.clone())
         }),
         annex_b_hoistable: Default::default(),
+        arguments_object: Default::default(),
         position: None,
     };
     // EvaluateAsyncGeneratorBody runs FunctionDeclarationInstantiation at

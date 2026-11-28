@@ -1008,12 +1008,11 @@ fn set_function_properties(
 
 /// The pre-interned (key, attrs) boilerplate prefix shared by every ordinary
 /// function shape (Cut 67): SetFunctionLength's `length` and SetFunctionName's
-/// `name` — both (writable, enumerable, configurable) = (f, f, t) — plus, for
-/// a sloppy ordinary function, AddRestrictedFunctionProperties' `caller`/
-/// `arguments` ((f, f, f)). The attributes are constant per key, so each
-/// function kind's shape is ONE shared map: only the field VALUES (the length
-/// count, the name text) vary per function. Atom ids are process-global u32s,
-/// so the once-initialized keys are safe to reuse across threads and creates.
+/// `name`, both (writable, enumerable, configurable) = (f, f, t). The
+/// attributes are constant per key, so every function kind's shape is ONE
+/// shared map: only the field VALUES (the length count, the name text) vary
+/// per function. Atom ids are process-global u32s, so the once-initialized
+/// keys are safe to reuse across threads and creates.
 fn function_boilerplate_entries() -> &'static [(crux::AtomId, crux::MapAttrs)] {
     use std::sync::OnceLock;
     static ENTRIES: OnceLock<Vec<(crux::AtomId, crux::MapAttrs)>> = OnceLock::new();
@@ -1027,54 +1026,41 @@ fn function_boilerplate_entries() -> &'static [(crux::AtomId, crux::MapAttrs)] {
                 crux::intern_utf8("name"),
                 crux::MapAttrs::new(false, false, true),
             ),
-            (
-                crux::intern_utf8("caller"),
-                crux::MapAttrs::new(false, false, false),
-            ),
-            (
-                crux::intern_utf8("arguments"),
-                crux::MapAttrs::new(false, false, false),
-            ),
         ]
     })
 }
 
 /// Fork the pre-forked boilerplate shape for a function kind: the
-/// 2-descriptor `length`/`name` map, or the 4-descriptor map with
-/// `caller`/`arguments` for a sloppy ordinary function. Forked from the
-/// prototype-less canonical empty map — the map a fresh `Function::new`
-/// object starts on, so the shape chain the sequential defines would walk is
-/// reused. Pure: the caller caches the result per agent (Cut 73) so the
-/// per-create resolution is a cached-handle read after the first creation of
-/// the kind, not a child-chain walk.
-fn fork_function_boilerplate_map(restricted: bool) -> Option<Handle<crux::Map>> {
+/// `length`/`name` map. Forked from the prototype-less canonical empty map —
+/// the map a fresh `Function::new` object starts on, so the shape chain the
+/// sequential defines would walk is reused. Pure: the caller caches the
+/// result per agent (Cut 73) so the per-create resolution is a cached-handle
+/// read after the first creation, not a child-chain walk.
+fn fork_function_boilerplate_map() -> Option<Handle<crux::Map>> {
     let entries = function_boilerplate_entries();
-    let count = if restricted { 4 } else { 2 };
     let mut map = crux::canonical_empty_map(None);
-    for (atom, attrs) in &entries[..count] {
+    for (atom, attrs) in entries {
         map = map.get_or_create_child(PropertyKey::String(*atom), *attrs)?;
     }
     Some(map)
 }
 
 /// The per-agent cached ordinary-function boilerplate shape (Cut 73): fork
-/// once per (restricted) kind and keep the handle in the roots (traced), so
-/// every later `register_function` skips the child-chain walk.
-fn function_boilerplate_map(agent: &mut Agent, restricted: bool) -> Option<Handle<crux::Map>> {
-    let index = usize::from(restricted);
-    if let Some(map) = agent.roots.function_boilerplate_maps[index].get() {
+/// once and keep the handle in the roots (traced), so every later
+/// `register_function` skips the child-chain walk.
+fn function_boilerplate_map(agent: &mut Agent) -> Option<Handle<crux::Map>> {
+    if let Some(map) = agent.roots.function_boilerplate_map.get() {
         return Some(map);
     }
     // The fork allocates, so it runs with no guard on the table.
-    let map = fork_function_boilerplate_map(restricted);
-    agent.roots.function_boilerplate_maps[index].set(map);
+    let map = fork_function_boilerplate_map();
+    agent.roots.function_boilerplate_map.set(map);
     map
 }
 
-/// SetFunctionLength + SetFunctionName (+ the restricted `caller`/
-/// `arguments` when `restricted`) as ONE shape adoption: pre-fork the
+/// SetFunctionLength + SetFunctionName as ONE shape adoption: pre-fork the
 /// constant (key, attrs) shape and write the field values in place, instead
-/// of 2-4 sequential `fresh_data_define_attrs` calls each paying the
+/// of 2 sequential `fresh_data_define_attrs` calls each paying the
 /// transition/interning/RefCell machinery on the fresh object (~100-140ns per
 /// key, measured 2026-09-08). Returns false when the shape cannot be forked
 /// or adopted; the caller then runs the sequential defines (identical result).
@@ -1083,9 +1069,8 @@ fn set_function_properties_batched(
     function: &Handle<Function>,
     params: &[BindingElement],
     name: Option<&JsString>,
-    restricted: bool,
 ) -> bool {
-    let Some(map) = function_boilerplate_map(agent, restricted) else {
+    let Some(map) = function_boilerplate_map(agent) else {
         return false;
     };
     // An anonymous function's `name` is `""`, which is the same string for
@@ -1094,13 +1079,8 @@ fn set_function_properties_batched(
         Some(name) => Value::String(Handle::new(name.clone())),
         None => agent.empty_string_value(),
     };
-    let mut values = [Value::Undefined; 4];
-    values[0] = Value::Number(function_length(params) as f64);
-    values[1] = name_value;
-    // `caller`/`arguments` (when restricted) hold undefined on a fresh
-    // function with no caller — already in `values`.
-    let n = if restricted { 4 } else { 2 };
-    function.object.adopt_vector_free_fields(map, &values[..n])
+    let values = [Value::Number(function_length(params) as f64), name_value];
+    function.object.adopt_vector_free_fields(map, &values)
 }
 
 /// IsAnonymousFunctionDefinition (spec 14.1.9): a FunctionExpression without
@@ -1327,11 +1307,11 @@ pub(crate) fn ensure_function_properties(
     // Copied out in one borrow: the adoption below allocates (the name box,
     // the empty string's box) and must not run with the record table borrowed.
     //
-    // `restricted` is AddRestrictedFunctionProperties (spec 10.2.1): only a
-    // SLOPPY ordinary function gets the own `caller`/`arguments`. `[[ThisMode]]`
-    // is the discriminator, not strictness — an arrow is lexical-this in both
-    // modes and must never get them.
-    let Some((restricted, params)) = agent.ecma_function(&function.id()).map(|data| {
+    // `legacy` is the old AddRestrictedFunctionProperties predicate: a SLOPPY
+    // ordinary function gets the own `caller`/`arguments` pair. Those are
+    // accessors now (`define_legacy_accessors`), so `f.arguments` serves the
+    // web-legacy value instead of a fixed undefined.
+    let Some((legacy, params)) = agent.ecma_function(&function.id()).map(|data| {
         (
             data.this_mode == ThisMode::Sloppy
                 && !data.is_method
@@ -1345,8 +1325,11 @@ pub(crate) fn ensure_function_properties(
         return Ok(());
     };
     let name = function.name.clone();
-    if !set_function_properties_batched(agent, function, &params, name.as_ref(), restricted) {
-        define_function_boilerplate(function, &params, name.as_ref(), restricted)?;
+    if !set_function_properties_batched(agent, function, &params, name.as_ref()) {
+        define_function_boilerplate(function, &params, name.as_ref())?;
+    }
+    if legacy {
+        define_legacy_accessors(agent, function)?;
     }
     // The object may have been read before this (the compiled chain probe
     // re-validates against the receiver's generation), and own properties just
@@ -1356,16 +1339,53 @@ pub(crate) fn ensure_function_properties(
     Ok(())
 }
 
+/// The own `caller`/`arguments` pair of a sloppy ordinary function (the
+/// legacy restricted properties). They are accessors, not V8's data
+/// properties: the getters serve the web-legacy values from the running
+/// activation (`arguments` is the live arguments object, `caller` the calling
+/// function or null), and the setter ignores a sloppy write, which is what a
+/// non-writable data property does there. `%Function.prototype%` keeps the
+/// `%ThrowTypeError%` pair for every other receiver.
+fn define_legacy_accessors(agent: &mut Agent, function: &Handle<Function>) -> Result<(), JsError> {
+    use crate::builtins::function::{
+        LEGACY_ARGUMENTS, LEGACY_ARGUMENTS_SET, LEGACY_CALLER, LEGACY_CALLER_SET,
+    };
+    let realm = agent.current_realm()?;
+    for (name, get_key, set_key) in [
+        ("caller", LEGACY_CALLER, LEGACY_CALLER_SET),
+        ("arguments", LEGACY_ARGUMENTS, LEGACY_ARGUMENTS_SET),
+    ] {
+        // A realm built before the Function intrinsics exist (a host's minimal
+        // bootstrap, a snapshot restore) leaves the prototype's
+        // %ThrowTypeError% pair in charge rather than failing the create.
+        let (Some(getter), Some(setter)) =
+            (realm.intrinsics.get(get_key), realm.intrinsics.get(set_key))
+        else {
+            return Ok(());
+        };
+        function.object.define_property(
+            &JsString::from_utf8(name),
+            &PropertyDescriptor {
+                value: None,
+                writable: None,
+                get: Some(getter),
+                set: Some(setter),
+                enumerable: Some(false),
+                configurable: Some(false),
+            },
+        )?;
+    }
+    Ok(())
+}
+
 /// Define the boilerplate own properties structurally: the fallback when the
 /// pre-forked shape cannot be adopted (the object is no longer the fresh empty
 /// shape, e.g. a host defined something on it). Same descriptors the batch
-/// writes: `length`/`name` writable:false enumerable:false configurable:true,
-/// `caller`/`arguments` all false.
+/// writes: `length`/`name` writable:false enumerable:false configurable:true.
 fn define_function_boilerplate(
     function: &Handle<Function>,
     params: &[BindingElement],
     name: Option<&JsString>,
-    restricted: bool,
 ) -> Result<(), JsError> {
     let length = PropertyDescriptor {
         value: Some(Value::Number(function_length(params) as f64)),
@@ -1386,19 +1406,7 @@ fn define_function_boilerplate(
         enumerable: Some(false),
         configurable: Some(true),
     };
-    let restricted_property = |value: Value| PropertyDescriptor {
-        value: Some(value),
-        writable: Some(false),
-        get: None,
-        set: None,
-        enumerable: Some(false),
-        configurable: Some(false),
-    };
-    let mut properties = vec![("length", length), ("name", name)];
-    if restricted {
-        properties.push(("caller", restricted_property(Value::Undefined)));
-        properties.push(("arguments", restricted_property(Value::Undefined)));
-    }
+    let properties = vec![("length", length), ("name", name)];
     for (key, descriptor) in properties {
         let key = PropertyKey::from_utf8(key);
         if !function.object.define_property_key(&key, &descriptor)? {
@@ -2576,21 +2584,14 @@ fn register_function(
         let _phase = tracer.enter(phases::PATTERNS);
         crate::ir::store_construct_patterns(agent, function.id(), this_writes);
     }
-    // Cut 67: SetFunctionLength + SetFunctionName + (for sloppy ordinary
-    // functions) AddRestrictedFunctionProperties as ONE pre-forked-shape
-    // adoption instead of 2-4 sequential boilerplate defines (the shape's
-    // (key, attrs) are constant per kind — see
-    // `set_function_properties_batched`). Falls back to the sequential
-    // defines when the shape cannot be forked.
-    // AddRestrictedFunctionProperties (spec 10.2.1): sloppy ordinary
-    // functions carry own `caller`/`arguments` (value undefined when no
-    // caller is known, non-writable, non-configurable). Strict, async, and
-    // generator functions have none, so their reads/writes fall through to
-    // the %Function.prototype% accessors. Methods never get them either
-    // (spec 10.2.4: own caller/arguments are created only for ordinary
-    // non-method functions).
-    let restricted = !strict && !kind.is_method && !kind.is_async && !kind.is_generator;
-    // Plain ordinary functions and arrows DEFER the four boilerplate own
+    // Cut 67: SetFunctionLength + SetFunctionName as ONE pre-forked-shape
+    // adoption instead of two sequential boilerplate defines (the shape's
+    // (key, attrs) are constant — see `set_function_properties_batched`).
+    // Falls back to the sequential defines when the shape cannot be forked.
+    // No own `caller`/`arguments`: the %Function.prototype% legacy accessors
+    // own the web-legacy behavior for every function kind (see
+    // `ensure_function_properties`).
+    // Plain ordinary functions and arrows DEFER the boilerplate own
     // properties: the same set whose MakeConstructor is deferred below, whose
     // values all derive from the record. The first own-property observation
     // materializes them (`ensure_function_properties`), so a closure that is
@@ -2600,26 +2601,8 @@ fn register_function(
         let _phase = tracer.enter(phases::PROPS);
         if deferred {
             function.set_props_pending(true);
-        } else if !set_function_properties_batched(
-            agent,
-            &function,
-            &params,
-            name.as_ref(),
-            restricted,
-        ) {
+        } else if !set_function_properties_batched(agent, &function, &params, name.as_ref()) {
             set_function_properties(&function, &params, name.as_ref())?;
-            if restricted {
-                for name in ["caller", "arguments"] {
-                    // Cut 66: fresh-object fast append (see `set_function_properties`).
-                    function.object.fresh_data_define_attrs(
-                        &PropertyKey::from_utf8(name),
-                        Value::Undefined,
-                        false,
-                        false,
-                        false,
-                    );
-                }
-            }
         }
     }
     // Plain async functions are never constructors and have no `prototype`;
@@ -3888,6 +3871,7 @@ fn ordinary_call(
                 private_environment: None,
                 source: parse_text,
                 annex_b_hoistable: Default::default(),
+                arguments_object: Default::default(),
                 position: None,
             });
         }
@@ -4012,6 +3996,7 @@ fn ordinary_call(
         private_environment,
         source,
         annex_b_hoistable: Default::default(),
+        arguments_object: Default::default(),
         position: None,
     });
     let result = (|| -> Result<Value, JsError> {
@@ -4785,15 +4770,10 @@ fn ordinary_construct(
         // of the call).
         // The context's `function` is read by a sloppy body's mapped
         // `arguments` creation (Step::CreateArguments, for `callee`), by a
-        // stack trace, and by a debug session's frame list, so the clone is
-        // skipped unless one of those can see it.
-        let context_function = ((ir
-            .scope
-            .as_ref()
-            .is_some_and(|scope| scope.arguments_slot.is_some())
-            && !strict)
-            || agent.debug_points())
-        .then_some(function_value);
+        // stack trace, by a debug session's frame list, and by the legacy
+        // `Function.prototype.caller`/`arguments` accessors — which must find
+        // this activation to report (or censor) its caller.
+        let context_function = Some(function_value);
         agent.roots.execution_context_stack.push(ExecutionContext {
             function: context_function,
             realm,
@@ -4803,6 +4783,7 @@ fn ordinary_construct(
             private_environment: None,
             source: parse_text,
             annex_b_hoistable: Default::default(),
+            arguments_object: Default::default(),
             position: None,
         });
         let result = (|| -> Result<Value, JsError> {
@@ -4967,6 +4948,7 @@ fn ordinary_construct(
         private_environment: data.private_environment,
         source,
         annex_b_hoistable: Default::default(),
+        arguments_object: Default::default(),
         position: None,
     });
     let result = (|| -> Result<Value, JsError> {
@@ -5443,6 +5425,14 @@ pub(crate) fn function_declaration_instantiation(
             )?;
         }
         param_env.initialize_binding(&JsString::from_utf8("arguments"), arguments_obj)?;
+        // The legacy `Function.prototype.arguments` accessor serves this
+        // activation's object from the execution context. `undefined` is the
+        // "unobservable, not built" placeholder, so only a real object is
+        // recorded.
+        if crate::context::as_object(&arguments_obj).is_some() {
+            let context = agent.running_context_mut()?;
+            *context.arguments_object.borrow_mut() = Some(arguments_obj);
+        }
         param_bindings.push(JsString::from_utf8("arguments"));
     }
 

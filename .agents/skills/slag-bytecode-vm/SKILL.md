@@ -1062,6 +1062,47 @@ comes out right through the generic value arm (compile, `Pop`,
 `Push(true)`). `expr_may_short_circuit` is false for a `Paren` object, so
 `delete (a?.b).c` correctly throws.
 
+## 22. The legacy `Function.prototype.caller`/`arguments` pair
+
+The web-legacy shape (what V8, SM and the built-ins fixtures expect) is split
+in two:
+
+- `%Function.prototype%`'s `caller`/`arguments` MUST stay the
+  `%ThrowTypeError%` accessors (get === set, enumerable false, configurable
+  true): `test/built-ins/Function/prototype/{caller,arguments}/prop-desc` and
+  `caller-arguments/accessor-properties` assert that identity.
+- A SLOPPY ordinary function (`this_mode == Sloppy`, not a method, async or
+  generator) gets its OWN `caller`/`arguments` accessors, materialized with
+  its deferred boilerplate in `ensure_function_properties`
+  (`define_legacy_accessors`). Their getters/setters are dispatched by
+  intrinsic identity in `builtins::function::dispatch_call`.
+
+`f.arguments` is the activation's arguments object, recorded on its
+`ExecutionContext` (`arguments_object`) by function instantiation (env path)
+or `Step::CreateArguments` (certified) and read back by matching the
+context's `function`. `f.caller` is the nearest enclosing function context,
+censored to null when the caller is not itself a sloppy ordinary function.
+
+Traps:
+
+- **A `.arguments` member read is an observation route** for the arguments
+  object: `analyze_scope`'s scan and `script::body_observes_arguments` must
+  mark it (otherwise the object is bound as `undefined`, or no slot is
+  allocated, for a body that never names the identifier). An arrow's own
+  `arguments` stays lexical (`allow_arguments`).
+- **Every execution-context lane must fill `function`.** The certified
+  construct lane and `tail_prepare_ordinary` skipped the store unless the
+  body had an arguments slot; without it `f.caller`/`f.arguments` cannot find
+  the activation and silently report null. Store it unconditionally.
+- **An inlined activation has no context of its own.** A certified leaf runs
+  on its caller's Vm and `tail_prepare_ordinary` replaces the frame; the
+  caller is then the nearest enclosing function context, returned only while
+  the innermost active run's `current_function` is that activation
+  (`ir::is_running_activation`). A tail call's "caller" is the grandcaller.
+- The `CreateArguments` record must be skipped when the running context names
+  a different function (a leaf run pushes no context), so the caller's
+  recorded object is never clobbered.
+
 ## Validation loop
 
 `cargo clippy --workspace --all-targets -- -D warnings` clean, then

@@ -52,6 +52,9 @@ pub struct Realm {
     /// this realm (V8's `Context::AllowCodeGenerationFromStrings`). True until
     /// a host turns it off; a `Cell` for the same reason `microtask_queue` is.
     pub code_generation_from_strings: std::cell::Cell<bool>,
+    /// Annex B.2.5.2's legacy `RegExp` statics, written by every successful
+    /// RegExpBuiltinExec (see [`RegExpLegacy`]).
+    pub regexp_legacy: RefCell<RegExpLegacy>,
 }
 
 /// The promise hooks a context can install, one slot per
@@ -81,6 +84,34 @@ impl Trace for PromiseHooks {
     }
 }
 
+/// Annex B.2.5.2's legacy `RegExp` match state. The spec leaves the update
+/// rule implementation-defined; this follows V8 — every successful
+/// RegExpBuiltinExec overwrites all slots, a failed match leaves them intact,
+/// and the `$1`..`$9` slots are `""` for a group that did not participate.
+/// `None` is a slot that was never written (reads as `undefined`).
+#[derive(Debug, Default)]
+pub struct RegExpLegacy {
+    pub input: Option<Value>,
+    pub last_match: Option<Value>,
+    pub last_paren: Option<Value>,
+    pub left_context: Option<Value>,
+    pub right_context: Option<Value>,
+    pub captures: [Option<Value>; 9],
+}
+
+impl Trace for RegExpLegacy {
+    fn trace(&self, visit: &mut dyn FnMut(GcAny)) {
+        self.input.trace(visit);
+        self.last_match.trace(visit);
+        self.last_paren.trace(visit);
+        self.left_context.trace(visit);
+        self.right_context.trace(visit);
+        for capture in &self.captures {
+            capture.trace(visit);
+        }
+    }
+}
+
 impl Trace for Realm {
     fn trace(&self, visit: &mut dyn FnMut(GcAny)) {
         self.intrinsics.trace(visit);
@@ -91,6 +122,7 @@ impl Trace for Realm {
         // aborts the sweep instead of panicking.
         self.promise_hooks.trace(visit);
         self.loaded_modules.trace(visit);
+        self.regexp_legacy.trace(visit);
     }
 }
 
@@ -703,6 +735,7 @@ fn initialize_realm_with_signifier(
         loaded_modules: RefCell::new(std::collections::HashMap::new()),
         microtask_queue: std::cell::Cell::new(None),
         code_generation_from_strings: std::cell::Cell::new(true),
+        regexp_legacy: RefCell::new(RegExpLegacy::default()),
     });
     // Root the realm from the moment its box exists. `Agent::realms` is the
     // realm's permanent root (it is only ever pushed, never popped or

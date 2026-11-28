@@ -13,8 +13,8 @@ use crux::string::{JsString, lookup};
 use crux::value::Value;
 use syntax::ast::{
     Argument, ArrayBindingElement, ArrayElement, ArrowBody, BindingPattern, Class, ClassElement,
-    ClassElementName, Expr, ExprKind, ForBinding, ForInit, ObjectBindingProperty, ObjectProperty,
-    Program, PropertyName, Stmt, StmtKind, VarDeclKind,
+    ClassElementName, Expr, ExprKind, ForBinding, ForInit, MemberProperty, ObjectBindingProperty,
+    ObjectProperty, Program, PropertyName, Stmt, StmtKind, VarDeclKind,
 };
 
 use crate::agent::Agent;
@@ -109,6 +109,7 @@ pub fn script_evaluation(
         private_environment: None,
         source: Some(script.source.clone()),
         annex_b_hoistable: Default::default(),
+        arguments_object: Default::default(),
         position: None,
     };
     agent.roots.execution_context_stack.push(context);
@@ -959,6 +960,7 @@ pub fn perform_eval(
         private_environment: private_env,
         source: Some(eval_source),
         annex_b_hoistable: Default::default(),
+        arguments_object: Default::default(),
         position: None,
     };
     agent.roots.execution_context_stack.push(eval_context);
@@ -1200,11 +1202,12 @@ fn contains_arguments(program: &Program) -> bool {
 
 /// Whether a function body can observe the `arguments` binding: it
 /// references the identifier (through nested arrows, which inherit it;
-/// nested functions have their own) or contains a direct `eval` (which
-/// could introduce a reference). When neither, the arguments object is
-/// unobservable and function instantiation may bind `undefined` instead of
-/// building it (the Sputnik decodeURI fixtures call tiny sloppy helpers
-/// millions of times).
+/// nested functions have their own), reads a `.arguments` member (the
+/// web-legacy `Function.prototype.arguments` accessor hands out this body's
+/// object), or contains a direct `eval` (which could introduce a reference).
+/// When none, the arguments object is unobservable and function
+/// instantiation may bind `undefined` instead of building it (the Sputnik
+/// decodeURI fixtures call tiny sloppy helpers millions of times).
 pub(crate) fn body_observes_arguments(body: &syntax::ast::Block) -> bool {
     let arguments_atom = crux::intern_utf8("arguments");
     let eval_atom = crux::intern_utf8("eval");
@@ -1215,6 +1218,10 @@ pub(crate) fn body_observes_arguments(body: &syntax::ast::Block) -> bool {
         }
         match &expr.kind {
             ExprKind::Ident(atom) if *atom == arguments_atom => found = true,
+            ExprKind::Member(member) if matches!(&member.property, MemberProperty::Name(atom) if *atom == arguments_atom) =>
+            {
+                found = true;
+            }
             ExprKind::Call(call) if matches!(&call.callee.kind, ExprKind::Ident(atom) if *atom == eval_atom) =>
             {
                 found = true;

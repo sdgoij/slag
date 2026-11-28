@@ -8,7 +8,7 @@ Measured with the release build and the LF test262 clone pinned at
 `4a1e9623`:
 
 ```
-slag: 53142/53167 tests passed (99.95%), 25 failed (OOM: 1, timeouts: 2)
+slag: 53156/53167 tests passed (99.98%), 11 failed (OOM: 1, timeouts: 2)
 ```
 
 Reproduce (WSL, from `javascript-zoo`):
@@ -106,6 +106,10 @@ are still at 100%. The counts below are failing test *files*.
 | `CanDeclareGlobalFunction` | a configurable property (data *or* accessor) is redeclarable, not only a writable+enumerable one | this commit |
 | `Object.preventExtensions` on a function | materializes the function's deferred boilerplate own properties before freezing extensibility | this commit |
 | `delete` over an optional chain | a nullish `?.` base or an upstream short-circuit makes the operand a value, so the delete is `true` and no key runs (`delete a?.b.c`); the delete node also owns the chain-flag clear because it bypasses `compile_expr_inner` | this commit |
+| `RegExp` legacy statics | `input`/`lastMatch`/`lastParen`/`leftContext`/`rightContext`/`$1`-`$9` track each successful RegExpBuiltinExec (V8 semantics: an unmatched group reads `""`, `lastParen` is the last group's value, a failed match leaves the state) | this commit |
+| `Object.setPrototypeOf` | no "same prototype" short-circuit: spec 20.1.2.22 calls `[[SetPrototypeOf]]` unconditionally, so a trap that revokes the proxy stays observable | this commit |
+| Sloppy `Function` `caller`/`arguments` | a sloppy ordinary function's own pair became accessors: `arguments` is the live activation's object (recorded on its execution context), `caller` is the calling function (censored to null from a strict/native caller); `%Function.prototype%` keeps the `%ThrowTypeError%` pair | this commit |
+| `.arguments` observation | a member read named `arguments` makes the body materialize its arguments object in both scans, so `f.arguments` works in a body that never names the identifier | this commit |
 
 ## Closed: the per-iteration environment bug
 
@@ -241,16 +245,59 @@ All 14 files pass. `test/staging/sm/class` is 94/94. The fixes, in one place:
 Also closed: `fields/bug1587574` and `class/fields-static-class-name-binding*`
 (the class-scope binding fix covers the static-field TDZ).
 
-### 3. SpiderMonkey/shell-only (probably out of scope) (~17)
+### 3. SpiderMonkey/shell-only (out of scope) (5)
 
-These probe `Function.prototype.caller`/`arguments` censoring or SM's
-native-code `toString` shape, which an embeddable engine need not match:
-`Function/10.2.1.1.6`, `function-caller-restrictions`,
-`function-toString-builtin`, `function-toString-builtin-name`,
-`function-bind`, `extensions/censor-strict-caller`,
-`extensions/function-properties`, `extensions/function-caller-skips-eval-frames`,
-`regress-584355`, `regress-586482-{1..4}`, `regress-577648-{1,2}`,
-`Date/non-iso` (implementation-defined legacy date parsing).
+The legacy `Function.prototype.caller`/`arguments` cluster is CLOSED (see
+below) — its own-`arguments` magic, `caller` censoring, and eval-frame
+skipping now match node. What stays is SM's native-code `toString` shape
+and implementation-defined legacy date parsing:
+`Function/10.2.1.1.6`, `Function/function-bind`,
+`Function/function-toString-builtin`, `Function/function-toString-builtin-name`,
+`Date/non-iso`.
+
+### The legacy `Function.prototype.caller`/`arguments` cluster — closed
+
+Fourteen fixtures (`function-caller-restrictions`, `function-properties`,
+`censor-strict-caller`, `function-caller-skips-eval-frames`,
+`regress-577648-{1,2}`, `regress-586482-{1..4}`, `regress-584355`,
+`arguments-property-access-in-function`) were one mechanism. The shape that
+satisfies both the built-ins `prop-desc`/`accessor-properties` fixtures and
+the web-legacy readers:
+
+- `%Function.prototype%` keeps its `caller`/`arguments` accessors as
+  `%ThrowTypeError%` (get === set, enumerable false, configurable true); the
+  built-ins fixtures assert those identities.
+- A sloppy ordinary function (`this_mode == Sloppy`, not a method, async or
+  generator) gets its own `caller`/`arguments` **accessors**, materialized
+  with the rest of its deferred boilerplate (`ensure_function_properties`).
+  V8 uses non-writable data properties there; accessors read the same and let
+  the engine answer `f.arguments` without a per-call property write.
+- `f.arguments` is the activation's arguments object, recorded on its
+  `ExecutionContext` when materialized. `f.caller` is the function of the
+  nearest enclosing function context, censored to null when that caller is
+  strict/arrow/async/generator/method/native (so the ES5 `15.3.5.4_2-*gs`
+  fixtures' `caller || caller.throwTypeError` still throws, and SM's censor
+  fixtures see null).
+
+Three traps:
+
+1. **`.arguments` is an observation route.** The "bind undefined instead of
+   building the object" optimization assumed only the identifier `arguments`
+   could observe it. A body reading `obj.f.arguments` can, so both scans
+   (`analyze_scope`'s and `script::body_observes_arguments`) now treat a
+   member read named `arguments` as observing; only a body that mentions the
+   name pays for the object (the tiny Sputnik helpers keep the fast
+   binding).
+2. **Every lane must fill the context's `function`.** The certified
+   construct and `tail_prepare_ordinary` lanes skipped it unless the body had
+   an arguments slot; without it `f.caller`/`f.arguments` cannot find the
+   activation and silently report null. Both now store it unconditionally
+   (one `Value` store, matching the certified-call lane that always did).
+3. **An inlined activation has no context.** A certified leaf runs on its
+   caller's Vm, so the caller is the nearest enclosing function context, and
+   only while the innermost active run's `current_function` is that
+   activation (`ir::is_running_activation`). A tail call replaces the frame,
+   so its "caller" is the grandcaller (SM's behavior).
 
 ### 4. NamedEvaluation leftovers (6)
 
@@ -395,7 +442,15 @@ exec.
 ### 11. Singletons (rest)
 
 `Proxy/revoke-as-side-effect`, `statements/regress-642975`,
-`extensions/arguments-property-access-in-function`, `String/internalUsage`.
+`extensions/arguments-property-access-in-function` — closed (see the table).
+
+`String/internalUsage` is the only singleton left, and its premise does not
+hold: the `String.prototype[@@split]` override is already isolated (the
+formatted output is invariant under it). The fixture fails because it asserts
+a German date pattern (`2.1.1970`), and the Intl date formatter deliberately
+implements an en-US/en surface only (`de` currently formats as `M/d/y`).
+Closing it means adding CLDR date patterns (+ padding/order per locale), a
+locale-data feature, not a split-isolation bug.
 
 The `object/extensibility-01`, `misc/function-definition-eval`,
 `expressions/optional-chain`, `generators/runtime`, `Atomics/detached-buffers`,
@@ -458,6 +513,11 @@ unbounded body caches.
 
 - Do not "fix" the shell-only cluster; `Date/non-iso` in particular is
   implementation-defined.
+- `String/internalUsage` is a closed boundary, not an open bug: the Intl date
+  formatter is an en-US/en surface by design, and the fixture asserts a German
+  (`d.M.y`) pattern. Only revisit it together with a CLDR locale date-pattern
+  table (default + `dateStyle`, per-locale order/padding); the
+  `String.prototype[@@split]` override is already fully isolated.
 - The three stress tests are expected to stay: two timeouts at the 15 s
   deadline and one 4 GB OOM are by definition too slow.
 - Follow-up in the JIT: the compiled self-tail-call back edge re-enters the
