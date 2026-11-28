@@ -823,6 +823,17 @@ fn parse_new(parser: &mut Parser, allow_in: bool) -> Result<Expr, JsError> {
     // belongs to this `new`).
     let callee = if parser.at_keyword(Keyword::New)? {
         parse_new(parser, allow_in)?
+    } else if parser.at_keyword(Keyword::Super)? {
+        // `new super.constructor()`: a SuperProperty is a MemberExpression, so
+        // it can be the callee. `new super()` is not (the SuperCall grammar
+        // only appears in a CallExpression's callee position inside a derived
+        // constructor's body).
+        let base = parse_super(parser)?;
+        if matches!(&base.kind, ExprKind::Call(call) if matches!(call.callee.kind, ExprKind::Super))
+        {
+            return Err(parser.error_at(start, "Expected a member expression after new super"));
+        }
+        parse_subscripts(parser, base, true)?
     } else {
         let base = parse_primary(parser, allow_in)?;
         parse_subscripts(parser, base, true)?
@@ -2355,6 +2366,17 @@ pub(crate) fn check_function_name_strict(
 
 /// Parses `( params )` — the caller has consumed `(`.
 pub(crate) fn parse_parameter_list(parser: &mut Parser) -> Result<Vec<BindingElement>, JsError> {
+    // A function's FormalParameters are `new.target` code of its own (spec
+    // 13.3.4): a default initializer may read it even though the body's own
+    // context flags are set only when the body parses.
+    let saved_nt_context = parser.nt_context;
+    parser.nt_context = true;
+    let result = parse_parameter_list_inner(parser);
+    parser.nt_context = saved_nt_context;
+    result
+}
+
+fn parse_parameter_list_inner(parser: &mut Parser) -> Result<Vec<BindingElement>, JsError> {
     let mut params = Vec::new();
     if parser.eat_punct(TokenKind::RightParen)? {
         return Ok(params);

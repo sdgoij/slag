@@ -5,7 +5,6 @@
 use crux::convert::{to_property_key, to_string};
 use crux::error::{ErrorKind, JsError};
 use crux::handle::Handle;
-use crux::intern_utf8;
 use crux::object::JsObject;
 use crux::property::{PropertyDescriptor, PropertyKey};
 use crux::string::JsString;
@@ -53,7 +52,7 @@ pub fn class_definition_evaluation(
     // A class definition is always strict mode code (spec 15.7 note): the
     // heritage expression, computed keys, and element bodies run strict even
     // inside a sloppy script.
-    let scope = setup_class_scope(agent, class, class_binding, None)?;
+    let scope = setup_class_scope(agent, class, None)?;
     let heritage = evaluate_heritage(agent, class, &scope)?;
     build_class(agent, class, class_binding, true, scope, heritage, None)
 }
@@ -70,7 +69,7 @@ pub fn class_definition_evaluation_with_keys(
     heritage: Option<Value>,
     keys: &[Option<PropertyKey>],
 ) -> Result<Value, JsError> {
-    let scope = setup_class_scope(agent, class, class_binding, None)?;
+    let scope = setup_class_scope(agent, class, None)?;
     let heritage = resolve_heritage(agent, heritage)?;
     build_class(
         agent,
@@ -98,7 +97,7 @@ pub fn class_definition_evaluation_with_carried_names(
     keys: &[Option<PropertyKey>],
     carried: &[(JsString, u64)],
 ) -> Result<Value, JsError> {
-    let scope = setup_class_scope(agent, class, class_binding, Some(carried))?;
+    let scope = setup_class_scope(agent, class, Some(carried))?;
     let heritage = resolve_heritage(agent, heritage)?;
     build_class(
         agent,
@@ -157,14 +156,16 @@ struct ClassScope {
 fn setup_class_scope(
     agent: &mut Agent,
     class: &Class,
-    class_binding: Option<crux::string::AtomId>,
     carried: Option<&[(JsString, u64)]>,
 ) -> Result<ClassScope, JsError> {
     let outer_env = agent.running_context()?.lexical_environment;
     let class_env = new_declarative_environment(Some(outer_env));
-    let binding: Option<JsString> = class_binding.map(crux::lookup);
-    if let Some(binding) = &binding {
-        class_env.create_immutable_binding(binding, true)?;
+    // Only a BindingIdentifier declares a binding in the class scope; a
+    // NamedEvaluation name (an anonymous class assigned to `C`) only names the
+    // constructor, so `let C = class extends C {}` reads the OUTER `C` (in TDZ)
+    // instead of a shadowing inner binding.
+    if let Some(binding) = class.name.map(crux::lookup) {
+        class_env.create_immutable_binding(&binding, true)?;
     }
 
     // The class PrivateEnvironment (spec steps 4-10): a Private Name per private
@@ -317,6 +318,9 @@ fn build_class(
         super_constructor,
     } = heritage;
     let binding: Option<JsString> = class_binding.map(crux::lookup);
+    // The class scope's binding (spec 15.7.14 step 36) is the BindingIdentifier
+    // only — a NamedEvaluation name just names the constructor.
+    let scope_binding: Option<JsString> = class.name.map(crux::lookup);
 
     let proto = JsObject::ordinary_object_create(proto_parent);
 
@@ -909,7 +913,7 @@ fn build_class(
     }
 
     // Initialize the class binding in the class scope (spec step 36).
-    if let Some(binding) = &binding {
+    if let Some(binding) = &scope_binding {
         class_env.initialize_binding(binding, ctor)?;
     }
 
@@ -1040,13 +1044,16 @@ fn record_computed_key(
 }
 
 /// Whether a class element is the `constructor` method: a plain instance
-/// method named `constructor`.
+/// method whose PropName is `constructor` (spec 15.7.1 — an identifier or a
+/// string literal, never a computed key).
 fn is_constructor(name: &ClassElementName, function: &FunctionAst) -> bool {
-    matches!(
-        name,
-        ClassElementName::Property(PropertyName::Ident(atom)) if *atom == intern_utf8("constructor")
-    ) && !function.is_async
-        && !function.is_generator
+    let named_constructor = match name {
+        ClassElementName::Property(PropertyName::Ident(atom) | PropertyName::Str(atom)) => {
+            crux::lookup(*atom) == JsString::from_utf8("constructor")
+        }
+        _ => false,
+    };
+    named_constructor && !function.is_async && !function.is_generator
 }
 
 /// IsStatic of a class element.

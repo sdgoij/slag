@@ -480,6 +480,7 @@ pub fn evaluate_paused_at(agent: &mut Agent, level: usize, source: &str) -> Resu
     let eval_context = parser::EvalContext {
         in_function: context.function.is_some(),
         in_method: false,
+        in_derived_constructor: false,
         allow_private: false,
     };
     let program = parser::parse_script_utf16_eval(units.as_slice(), &eval_context, &[])?;

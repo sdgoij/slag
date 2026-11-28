@@ -730,11 +730,14 @@ fn bind(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsErro
     }
     let this_arg = args.first().cloned().unwrap_or(Value::Undefined);
     let bound_args = args.get(1..).unwrap_or(&[]).to_vec();
-    let proto = agent
-        .current_realm()?
-        .intrinsics
-        .get(FUNCTION_PROTO)
-        .and_then(|value| as_object(&value));
+    // BoundFunctionCreate (spec 10.4.1.3 step 1): the bound function's
+    // [[Prototype]] is the TARGET's, not %Function.prototype% — that is what
+    // makes `instanceof` and a subclassed constructor's bind work.
+    let proto = match target.kind() {
+        ValueKind::Function(function) => function.get_prototype_of()?,
+        ValueKind::Object(object) => object.get_prototype_of()?,
+        _ => None,
+    };
     let bound = Function::bound_function_create(target, this_arg, bound_args.clone(), proto)?;
 
     // SetFunctionLength (spec steps 4-7): always an own `length`, computed

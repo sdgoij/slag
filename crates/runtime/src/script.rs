@@ -701,15 +701,30 @@ pub fn global_declaration_instantiation(
 
 /// The caller's position for PerformEval's Script early errors (spec
 /// 19.2.1.1 steps 5-7): `in_function` when GetThisEnvironment is a function
-/// Environment Record, `in_method` when that function has a [[HomeObject]].
-fn eval_caller_context(agent: &Agent) -> (bool, bool) {
+/// Environment Record, `in_method` when that function has a [[HomeObject]],
+/// and `in_derived_constructor` when it is a derived class constructor (the
+/// only place `super()` is legal). A class field initializer runs on the
+/// constructor but is "outside a constructor" for these rules (PerformEval's
+/// Additional Early Error Rules for Eval Inside Initializer), so the depth
+/// gate keeps its eval'd `super()` a SyntaxError.
+fn eval_caller_context(agent: &Agent) -> (bool, bool, bool) {
     let Ok(this_env) = crate::context::get_this_environment(agent) else {
-        return (false, false);
+        return (false, false, false);
     };
-    if !matches!(&*this_env, EnvRecord::Function(_)) {
-        return (false, false);
-    }
-    (true, this_env.has_super_binding(agent))
+    let EnvRecord::Function(function_env) = &*this_env else {
+        return (false, false, false);
+    };
+    let in_method = this_env.has_super_binding(agent);
+    let derived = agent.field_initializer_depth == 0
+        && match function_env.function_object.get().kind() {
+            crux::value::ValueKind::Function(function) => {
+                agent.ecma_function(&function.id()).is_some_and(|data| {
+                    data.constructor_kind == crate::function::ConstructorKind::Derived
+                })
+            }
+            _ => false,
+        };
+    (true, in_method, derived)
 }
 
 /// The caller's private identifiers (without the `#`), walking the running
@@ -749,6 +764,7 @@ pub fn validate_shadow_realm_source(source: &JsString) -> Result<(), JsError> {
     let eval_context = parser::EvalContext {
         in_function: false,
         in_method: false,
+        in_derived_constructor: false,
         allow_private: false,
     };
     parser::parse_script_utf16_eval(source.as_slice(), &eval_context, &[])?;
@@ -770,6 +786,7 @@ struct EvalParseKey {
     source: JsString,
     in_function: bool,
     in_method: bool,
+    in_derived_constructor: bool,
     allow_private: bool,
     private_names: Vec<crux::AtomId>,
 }
@@ -796,15 +813,16 @@ pub fn perform_eval(
     // environment). An indirect eval runs in the global scope: all flags stay
     // false. The eval'd `arguments` inside a field initializer is rejected
     // separately below.
-    let (in_function, in_method) = if direct {
+    let (in_function, in_method, in_derived_constructor) = if direct {
         eval_caller_context(agent)
     } else {
-        (false, false)
+        (false, false, false)
     };
     let allow_private = direct && agent.running_context()?.private_environment.is_some();
     let eval_context = parser::EvalContext {
         in_function,
         in_method,
+        in_derived_constructor,
         allow_private,
     };
     // The caller's private identifiers (without the `#`), for validating
@@ -829,6 +847,7 @@ pub fn perform_eval(
         },
         in_function,
         in_method,
+        in_derived_constructor,
         allow_private,
         private_names: caller_private_names.clone(),
     };

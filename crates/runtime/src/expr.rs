@@ -544,11 +544,13 @@ pub(crate) fn eval_assignment_target(
             }));
         }
         if matches!(member.object.kind, ExprKind::Super) {
-            let base = crate::context::get_super_base(agent)?;
-            let this = crate::context::resolve_this_binding(agent)?;
             return match &member.property {
                 MemberProperty::Computed(key_expr) => {
+                    // The key evaluates and converts before the base/this are
+                    // read (spec 13.3.7.1 steps 3-7).
                     let key = eval_expr(agent, key_expr, strict)?;
+                    let base = crate::context::get_super_base(agent)?;
+                    let this = crate::context::resolve_this_binding(agent)?;
                     Ok(LazyReference::SuperComputed {
                         base,
                         this,
@@ -557,6 +559,8 @@ pub(crate) fn eval_assignment_target(
                     })
                 }
                 _ => {
+                    let base = crate::context::get_super_base(agent)?;
+                    let this = crate::context::resolve_this_binding(agent)?;
                     let key = eval_member_key(agent, member, strict)?;
                     Ok(LazyReference::Reference(Reference {
                         base: ReferenceBase::Value(base),

@@ -8,7 +8,7 @@ Measured with the release build and the LF test262 clone pinned at
 `4a1e9623`:
 
 ```
-slag: 53066/53167 tests passed (99.81%), 101 failed (OOM: 1, timeouts: 2)
+slag: 53081/53167 tests passed (99.84%), 86 failed (OOM: 1, timeouts: 2)
 ```
 
 Reproduce (WSL, from `javascript-zoo`):
@@ -18,7 +18,7 @@ python3 harness/test262.py ~/slag-zoo-target/release/slag -c slag \
   --test262-dir /home/t/test262-lf -j 16 -t 15 -o /tmp/staging.json test/staging
 ```
 
-The run started at 153 failures; the commits listed below closed 52.
+The run started at 153 failures; the commits listed below closed 67.
 Every remaining failure is in `test/staging/sm`, so the non-staging run is
 still 100%.
 
@@ -49,6 +49,11 @@ still 100%.
 | Arrow concise body in a for-head | the body inherited `[+In]` instead of the head's `[~In]`, so `for (x => 0 in 1;;)` parsed | this commit |
 | `for await` with a classic head | only the for-in form was rejected; `for await (;;)` parsed | this commit |
 | `Function` parameter string | the spliced source let the body close a comment the parameters opened | this commit |
+| Class-scope binding | only a BindingIdentifier declares one; NamedEvaluation only names the constructor | this commit |
+| Derived-constructor `this` | the frame slot carries the TDZ marker until `super()` writes it | this commit |
+| SuperProperty order | this check → key → `GetSuperBase` → `ToPropertyKey`; `super()` fetches the superclass before its arguments | this commit |
+| Bound function prototype | the target's `[[Prototype]]`, not `%Function.prototype%` | this commit |
+| `new super.m()` / param-default `new.target` | parser gaps | this commit |
 
 ## Closed: the per-iteration environment bug
 
@@ -138,16 +143,50 @@ sloppy and a strict variant of many, so the failing-run count is higher).
 The whole `Iterator.from` / wrapper cluster and the four `flatMap` close
 cases now pass (`681eb11e`).
 
-### 2. Class semantics (14)
+### 2. Class semantics — closed
 
-- `super()`/`new.target` inside `eval` and arrows in a derived constructor
-  (`class/derivedConstructorArrowEval*`, `class/superCallOrder`,
-  `class/newTargetDefaults`).
-- `class/superProp*` — ordering, delete, chain lookup, basic `new` parse.
-- `class/fields-static-class-name-binding*` — the class name binding must be
-  in TDZ inside a static field initializer.
-- `class/superCallProperBase`, `class/stringConstructor`,
-  `class/boundFunctionSubclassing`.
+All 14 files pass. `test/staging/sm/class` is 94/94. The fixes, in one place:
+
+- **NamedEvaluation never declares a class-scope binding.** Only a
+  BindingIdentifier does (`class.name`); an anonymous class assigned to `C`
+  only names the constructor, so `chain = class extends chain {}` reads the
+  OUTER `chain` (in TDZ when it is a `let` initializer) instead of a
+  shadowing inner binding (`superPropChains`).
+- **A derived constructor's `this` slot carries the TDZ marker** until
+  `super()` binds it, and `SuperCall` writes the constructed object back
+  into the frame slot; a certified body reads `this` from that slot, so a
+  read before `super()` is a ReferenceError again
+  (`derivedConstructorTDZExplicitThis`).
+- **`GetSuperConstructor` runs before the arguments.** A new
+  `Step::PushSuperCtor` fetches it before `compile_arguments`, so an
+  argument that changes the running constructor's [[Prototype]] does not
+  change what `super()` calls (`superCallOrder`), and the default derived
+  constructor reads the live prototype too (`superCallProperBase`).
+- **SuperProperty evaluation order** (spec 13.3.7.1): the this-binding check
+  (`Step::SuperThisCheck`) runs before a computed key evaluates, then the
+  key, then `GetSuperBase`, and only then `ToPropertyKey` — so
+  `super[super()]` throws without calling `super()` and a key whose
+  `toString` mutates the prototype still reads the original base
+  (`superPropOrdering`, `prop-expr-*`). `delete super[k]` evaluates the key
+  after the this check and then throws (`superPropDelete`).
+- **`new super.constructor()` parses** (a SuperProperty is a
+  MemberExpression), and `new super()` is rejected.
+- **A string-literal `constructor` key is the constructor** (spec 15.7.1
+  PropName), not just the identifier spelling (`stringConstructor`).
+- **A bound function's [[Prototype]] is the target's**, not
+  `%Function.prototype%` (spec 10.4.1.3 step 1) — `instanceof` and a
+  subclassed constructor's `bind` then work, and a null prototype is
+  carried (`boundFunctionSubclassing`).
+- **`new.target` in a parameter default** parses: a function's
+  FormalParameters are its own `new.target` context, set before the body
+  parses (`newTargetDefaults`).
+- **A direct eval in a derived constructor may call `super()`.**
+  `EvalContext` carries `in_derived_constructor`, gated on
+  `field_initializer_depth == 0` so an initializer's eval still rejects it
+  (PerformEval's Additional Early Error Rules).
+
+Also closed: `fields/bug1587574` and `class/fields-static-class-name-binding*`
+(the class-scope binding fix covers the static-field TDZ).
 
 ### 3. SpiderMonkey/shell-only (probably out of scope) (~10)
 

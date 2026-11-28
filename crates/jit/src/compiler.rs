@@ -9440,6 +9440,14 @@ impl<'a> Lowerer<'a> {
                 self.push(res);
                 self.fall_through(index);
             }
+            Step::SuperThisCheck => {
+                // The SuperProperty this-binding check pushes nothing: read the
+                // this value (the helper's check) and discard it.
+                let res = self.call_slow(self.sig_tdz, Helper::ThisValue, &[])?;
+                self.push(res);
+                self.pop();
+                self.fall_through(index);
+            }
             Step::ThisValue => {
                 let res = self.call_slow(self.sig_tdz, Helper::ThisValue, &[])?;
                 self.push(res);

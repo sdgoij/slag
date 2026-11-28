@@ -88,6 +88,9 @@ pub struct EvalContext {
     pub in_function: bool,
     /// The caller is inside a method: `super` property access is valid.
     pub in_method: bool,
+    /// The caller is inside a derived class constructor's body: `super()` is
+    /// valid (it is nowhere else).
+    pub in_derived_constructor: bool,
     /// The caller has a private environment: `#name` is valid.
     pub allow_private: bool,
 }
@@ -121,6 +124,10 @@ fn parse_script_units(
         // declaration check runs against the caller's names below).
         parser.nt_context = eval.in_function;
         parser.allow_super = eval.in_method;
+        if eval.in_derived_constructor {
+            parser.in_constructor = true;
+            parser.in_derived_class = true;
+        }
         if eval.allow_private {
             let mut names = std::collections::HashMap::new();
             for name in caller_private_names {

@@ -357,7 +357,7 @@ impl Vm {
     pub(crate) fn cold_class(
         &mut self,
         agent: &mut Agent,
-        _body: &CompiledBody,
+        body: &CompiledBody,
         step: &Step,
     ) -> Result<StepControl, JsError> {
         match step {
@@ -393,6 +393,24 @@ impl Vm {
                 let this = self.vm_this_binding(agent)?;
                 let value = crate::context::get_property_key(agent, &base, &key, this)?;
                 self.stack.push(value);
+            }
+            Step::GetSuperKeyComputed => {
+                // `super[key]` with the key already on the stack: GetSuperBase
+                // runs before ToPropertyKey (spec 13.3.7.1 step 7 →
+                // 13.3.7.3 step 3), so the conversion's side effects cannot
+                // change the base this read uses.
+                let key = self.pop();
+                let base = self.vm_super_base(agent)?;
+                let key = crate::context::to_property_key(agent, &key)?;
+                let this = self.vm_this_binding(agent)?;
+                let value = crate::context::get_property_key(agent, &base, &key, this)?;
+                self.stack.push(value);
+            }
+            Step::SuperThisCheck => {
+                // The SuperProperty this-binding check runs before the key
+                // expression (spec 13.3.7.1 step 2): `super[super()]` in a
+                // derived constructor throws without calling `super()`.
+                self.vm_this_binding(agent)?;
             }
             Step::GetPrivate { atom } => {
                 let object = self.pop();
@@ -511,8 +529,10 @@ impl Vm {
                 self.stack.push(if *prefix { new } else { old_numeric });
             }
             Step::DeleteSuper => {
-                // `delete super.x` is a ReferenceError before the key is
-                // even evaluated (spec 13.5.1.2 step 4.b).
+                // `delete super.x` throws a ReferenceError, but only after the
+                // reference is evaluated: a computed key has already run
+                // (spec 13.5.1.2 step 2.b.i, which the compiler emits after
+                // the key).
                 return Err(JsError::new(
                     ErrorKind::ReferenceError,
                     "Unsupported reference to 'super'".into(),
@@ -533,6 +553,13 @@ impl Vm {
                     &object, name_id,
                 )?));
             }
+            Step::PushSuperCtor => {
+                // GetSuperConstructor (spec 9.2.4.6), evaluated before the
+                // argument list: the running constructor's [[Prototype]] may
+                // change while the arguments run.
+                let super_ctor = get_super_constructor(agent)?;
+                self.stack.push(super_ctor);
+            }
             Step::SuperCall => {
                 let base = self.args_base_stack.pop().ok_or_else(|| {
                     JsError::new(
@@ -546,11 +573,17 @@ impl Vm {
                 // (see the `Call` step).
                 let _stress = StressSuppress::new();
                 let args = self.args.split_off(base);
+                // The constructor pushed by `PushSuperCtor` before the args.
+                let super_ctor = self.pop();
                 let new_target = get_new_target(agent)?;
-                let super_ctor = get_super_constructor(agent)?;
                 let result = crate::function::construct(agent, &super_ctor, &args, &new_target)?;
                 let this_env = get_this_environment(agent)?;
                 this_env.bind_this_value(result)?;
+                // A certified derived constructor reads `this` from its frame
+                // slot, which holds the TDZ marker until super() binds it.
+                if let Some(slot) = body.scope.as_ref().and_then(|scope| scope.this_slot) {
+                    *self.frame_get_mut(slot) = result;
+                }
                 let function_value = agent.running_context()?.function;
                 if let Some(function_value) = function_value {
                     crate::function::initialize_instance_elements(agent, &result, &function_value)?;
@@ -559,7 +592,6 @@ impl Vm {
             }
             Step::ClassBegin {
                 class,
-                binding,
                 key_count: _,
             } => {
                 // Create the class scope and PrivateEnvironment and
@@ -568,8 +600,10 @@ impl Vm {
                 // visible (spec 15.7.14 steps 2-11).
                 let outer_env = self.lexical_env;
                 let class_env = new_declarative_environment(Some(outer_env));
-                if let Some(binding) = binding {
-                    let name = crux::lookup(*binding);
+                // Only a BindingIdentifier is a class-scope binding: the
+                // NamedEvaluation name of an anonymous class expression only
+                // names the constructor (see `setup_class_scope`).
+                if let Some(name) = class.name.map(crux::lookup) {
                     class_env.create_immutable_binding(&name, true)?;
                 }
                 let outer_private_env = agent.running_context()?.private_environment;

@@ -4930,12 +4930,11 @@ fn ordinary_construct(
             // spec 15.7.14 step 23 (derived branch): Construct the superclass
             // with the original arguments and the current newTarget — the
             // arguments are passed directly, without the iterator protocol.
-            let Some(super_ctor) = data.super_constructor() else {
-                return Err(JsError::new(
-                    ErrorKind::TypeError,
-                    "A class extending null cannot be constructed".into(),
-                ));
-            };
+            // The default constructor's body is `super(...args)`, so the
+            // superclass is GetSuperConstructor — the running constructor's
+            // live [[Prototype]] (Object.setPrototypeOf can replace the
+            // class-time heritage) — not the captured `super_constructor`.
+            let super_ctor = crate::context::get_super_constructor(agent)?;
             let this = crate::function::construct(agent, &super_ctor, args, new_target)?;
             function_env.bind_this_value(this)?;
             initialize_instance_elements(agent, &this, &function_value)?;
@@ -5004,9 +5003,18 @@ fn ordinary_construct(
                         vm.call_args = args.to_vec();
                     }
                     // Cut 3 continuation (this slots): the constructed
-                    // `this` lands in the body's `this` slot.
+                    // `this` lands in the body's `this` slot. A derived
+                    // constructor's `this` is uninitialized until `super()`
+                    // (spec 10.2.1.1 [[ThisBindingStatus]]), so the slot
+                    // carries the TDZ marker until `Step::SuperCall` binds
+                    // it — a read before that throws instead of seeing
+                    // `undefined`.
                     if let Some(slot) = scope.this_slot {
-                        *vm.frame.get_mut(slot) = this;
+                        *vm.frame.get_mut(slot) = if derived {
+                            Value::uninitialized()
+                        } else {
+                            this
+                        };
                     }
                 }
                 let completion = match vm.start(agent, ir) {

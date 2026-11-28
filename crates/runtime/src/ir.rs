@@ -294,6 +294,15 @@ pub enum Step {
         slot: usize,
     },
     GetSuperBase,
+    /// The this-binding check of a SuperProperty (spec 13.3.7.1 step 2): an
+    /// uninitialized `this` in a derived constructor throws BEFORE the key
+    /// expression evaluates. Pushes nothing.
+    SuperThisCheck,
+    /// `super[key]` where the key is already on the stack: the key's
+    /// ToPropertyKey runs only after GetSuperBase (spec 13.3.7.1 step 7 →
+    /// 13.3.7.3 step 3 → 6.2.5.5 step 3.c), so a key whose conversion mutates
+    /// the home object's prototype still reads through the ORIGINAL base.
+    GetSuperKeyComputed,
     AssignIdent {
         name: crux::AtomId,
         op: AssignOp,
@@ -665,6 +674,12 @@ pub enum Step {
     TailCallSelfCheckVector,
     /// Tail form of `TaggedTemplate` (`return tag\`...\``).
     TailTaggedTemplate(syntax::ast::TemplateLiteral),
+    /// Fetch GetSuperConstructor and push it (spec 13.3.5.1 step 3): the
+    /// superclass is read BEFORE the arguments evaluate, so an argument that
+    /// changes the running constructor's [[Prototype]] does not change the
+    /// constructor `super()` calls (SuperCall then only re-checks
+    /// IsConstructor).
+    PushSuperCtor,
     SuperCall,
     Construct {
         span: crux::Span,
@@ -753,7 +768,6 @@ pub enum Step {
     // ----- class definitions with suspending heritage/computed names -----
     ClassBegin {
         class: Box<Class>,
-        binding: Option<crux::string::AtomId>,
         key_count: usize,
     },
     ClassHeritage,
@@ -2321,8 +2335,10 @@ impl CompiledBody {
                 Step::ThisValue
                     | Step::GetSuperName { .. }
                     | Step::GetSuperComputed
+                    | Step::GetSuperKeyComputed
                     | Step::GetSuperComputedKeep
                     | Step::GetSuperBase
+                    | Step::SuperThisCheck
                     | Step::AssignSuperName { .. }
                     | Step::AssignSuperComputed { .. }
                     | Step::ResolveSuperRefName { .. }
@@ -10376,6 +10392,8 @@ impl Vm {
                 step @ (Step::GetSuperComputedKeep
                 | Step::GetSuperName { .. }
                 | Step::GetSuperComputed
+                | Step::GetSuperKeyComputed
+                | Step::SuperThisCheck
                 | Step::GetPrivate { .. }
                 | Step::GetSuperBase
                 | Step::AssignSuperName { .. }
@@ -10389,6 +10407,7 @@ impl Vm {
                 | Step::UpdatePrivate { .. }
                 | Step::DeleteSuper
                 | Step::PrivateIn { .. }
+                | Step::PushSuperCtor
                 | Step::SuperCall
                 | Step::ClassBegin { .. }
                 | Step::ClassHeritage
@@ -22617,8 +22636,15 @@ impl Compiler {
             }
             ExprKind::Member(member) => {
                 if matches!(member.object.kind, ExprKind::Super) {
-                    // `delete super.x` throws a ReferenceError before the key
-                    // evaluates (spec 13.5.1.2 step 4.b).
+                    // The this-binding check runs first (an uninitialized
+                    // `this` throws without evaluating the key), then the key
+                    // expression, then the SuperReference throws (spec
+                    // 13.3.7.1 step 2, 13.5.1.2 step 2.b.i).
+                    self.emit(Step::SuperThisCheck);
+                    if let MemberProperty::Computed(key) = &member.property {
+                        self.compile_expr(key)?;
+                        self.emit(Step::Pop);
+                    }
                     self.emit(Step::DeleteSuper);
                     return Ok(());
                 }
@@ -23860,14 +23886,18 @@ impl Compiler {
             return Ok(());
         }
         if matches!(member.object.kind, ExprKind::Super) {
-            self.emit(Step::GetSuperBase);
             match &member.property {
                 MemberProperty::Name(name) => {
+                    self.emit(Step::GetSuperBase);
                     self.emit(Step::GetSuperName { name: *name });
                 }
                 MemberProperty::Computed(key) => {
+                    // this-binding check, key expression, then
+                    // GetSuperKeyComputed fetches the base and only then
+                    // converts the key (spec 13.3.7.1 step 2 / 13.3.7.3).
+                    self.emit(Step::SuperThisCheck);
                     self.compile_expr(key)?;
-                    self.emit(Step::GetSuperComputed);
+                    self.emit(Step::GetSuperKeyComputed);
                 }
                 MemberProperty::Private(_) => {
                     return Err(JsError::new(
@@ -24079,22 +24109,25 @@ impl Compiler {
         // expression's own start.
         let site = call_site(call);
         if matches!(call.callee.kind, ExprKind::Super) {
+            self.emit(Step::PushSuperCtor);
             self.compile_arguments(&call.args, false)?;
             self.emit(Step::SuperCall);
             return Ok(());
         }
         if let ExprKind::Member(member) = &call.callee.kind {
             if matches!(member.object.kind, ExprKind::Super) {
-                // super.m(args): this value first, then base, then the method.
+                // super.m(args): this value first, then the method. A
+                // computed key evaluates before the base is read (spec
+                // 13.3.7.1).
                 self.emit(Step::ThisValue);
-                self.emit(Step::GetSuperBase);
                 match &member.property {
                     MemberProperty::Name(name) => {
+                        self.emit(Step::GetSuperBase);
                         self.emit(Step::GetSuperName { name: *name });
                     }
                     MemberProperty::Computed(key) => {
                         self.compile_expr(key)?;
-                        self.emit(Step::GetSuperComputed);
+                        self.emit(Step::GetSuperKeyComputed);
                     }
                     MemberProperty::Private(_) => {
                         return Err(JsError::new(
@@ -24657,7 +24690,6 @@ impl Compiler {
             .count();
         self.emit(Step::ClassBegin {
             class: Box::new(class.clone()),
-            binding,
             key_count,
         });
         // Every part of a class is strict mode code (spec 15.2.1): function
@@ -25210,6 +25242,10 @@ pub fn max_stack_usage(steps: &[Step]) -> usize {
             Step::DestructureObjKeyGet => depth += 1,
             Step::DestructureObjRest { .. } => depth += 1,
             Step::DestructureClose | Step::DestructureObjEnd => {}
+            // The superclass is pushed before the arguments and consumed by
+            // `SuperCall`, which pushes the constructed `this`.
+            Step::PushSuperCtor => depth += 1,
+            Step::SuperCall => depth = depth.saturating_sub(1),
             _ => {}
         }
         max = max.max(depth);
@@ -26052,6 +26088,7 @@ fn steps_are_leaf(steps: &[Step]) -> bool {
                 | Step::TailTaggedTemplate(_)
                 | Step::Construct { .. }
                 | Step::SuperCall
+                | Step::PushSuperCtor
                 | Step::TaggedTemplate(_)
                 | Step::ImportCall { .. }
                 | Step::ImportMeta
@@ -26082,6 +26119,7 @@ fn steps_are_leaf(steps: &[Step]) -> bool {
                 | Step::GetSuperBase
                 | Step::GetSuperName { .. }
                 | Step::GetSuperComputed
+                | Step::GetSuperKeyComputed
                 | Step::GetSuperComputedKeep
                 | Step::AssignSuperName { .. }
                 | Step::AssignSuperComputed { .. }
