@@ -1014,11 +1014,14 @@ pub(crate) fn eval_property_name(
 pub(crate) fn property_key_display(key: &PropertyKey) -> JsString {
     match key {
         PropertyKey::String(id) => crux::lookup(*id),
+        // A symbol key becomes `[description]`; a symbol with no description
+        // at all is an empty name, while an *empty-string* description is
+        // `[]` (SetFunctionName step 2 distinguishes undefined from `""`).
         PropertyKey::Symbol(symbol) => match &symbol.description {
-            Some(description) if !description.is_empty() => {
+            Some(description) => {
                 JsString::from_utf8(&format!("[{}]", description.to_string_lossy()))
             }
-            _ => JsString::from_utf8(""),
+            None => JsString::from_utf8(""),
         },
     }
 }

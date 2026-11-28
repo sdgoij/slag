@@ -10842,6 +10842,20 @@ impl Vm {
             AssignOp::AndAssign | AssignOp::OrAssign | AssignOp::NullishAssign => {
                 let value = self.pop();
                 self.pop(); // old
+                // NamedEvaluation applies to a short-circuit assignment's
+                // executed path (spec 13.15.3 step 5.a) exactly as it does to
+                // a plain assignment.
+                if set_name {
+                    let name_value = agent.atom_string_value(name);
+                    let display =
+                        crate::function::default_binding_display_name(Some(crux::lookup(name)))
+                            .unwrap_or_else(|| crux::lookup(name));
+                    if display == crux::lookup(name) {
+                        crate::function::set_function_name_value(&value, name_value)?;
+                    } else {
+                        crate::function::set_function_name(&value, &display, None)?;
+                    }
+                }
                 crate::context::put_value(agent, &reference, value)?;
                 self.stack.push(value);
             }
@@ -21659,6 +21673,8 @@ impl Compiler {
         }
         // Annex B.2.6: `for (var a = init in expr)` — the initializer runs
         // once and binds `a` before the RHS is evaluated (sloppy mode only).
+        // An anonymous function/class initializer takes `a` as its name
+        // (NamedEvaluation, B.3.5).
         if let ForBinding::VarDecl {
             kind: VarDeclKind::Var,
             pattern,
@@ -21666,7 +21682,16 @@ impl Compiler {
             ..
         } = left
         {
-            self.compile_expr(init_expr)?;
+            if let BindingPattern::Ident(name) = pattern {
+                let set_name = crate::function::is_anonymous_function_definition(init_expr);
+                self.begin_named_initializer(*name, init_expr);
+                self.compile_expr(init_expr)?;
+                if set_name && !self.named_folded {
+                    self.emit(Step::SetFunctionName { name: *name });
+                }
+            } else {
+                self.compile_expr(init_expr)?;
+            }
             self.emit(Step::ForInBind {
                 left: ForBinding::VarDecl {
                     kind: VarDeclKind::Var,

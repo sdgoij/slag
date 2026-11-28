@@ -1943,7 +1943,12 @@ fn eval_for_in(
         ..
     } = left
     {
-        let init_value = eval_expr(agent, init_expr, strict)?;
+        let init_value = match pattern {
+            BindingPattern::Ident(name) => {
+                eval_named_initializer(agent, init_expr, Some(*name), strict)?
+            }
+            _ => eval_expr(agent, init_expr, strict)?,
+        };
         crate::binding::binding_initialization(agent, pattern, init_value, None, strict)?;
     }
     let rhs = eval_for_head(agent, left, right, strict)?;

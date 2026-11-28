@@ -790,6 +790,14 @@ pub(crate) fn parse_lhs(parser: &mut Parser, allow_in: bool) -> Result<Expr, JsE
         return parse_subscripts(parser, expr, false);
     }
     let expr = parse_primary(parser, allow_in)?;
+    // An ArrowFunction is an AssignmentExpression, not a
+    // LeftHandSideExpression, so no member/call/template suffix can follow an
+    // unparenthesized arrow (spec 13.3). Applying one merged two newline-
+    // separated statements/clauses (`()=>{}` then `[x] = 1`) into a member
+    // assignment.
+    if matches!(expr.kind, ExprKind::Arrow { .. }) {
+        return Ok(expr);
+    }
     parse_subscripts(parser, expr, false)
 }
 
@@ -1354,6 +1362,22 @@ fn parse_primary(parser: &mut Parser, allow_in: bool) -> Result<Expr, JsError> {
                 Err(parser.unexpected(&tok))
             }
             None => {
+                // `async function …` is a PrimaryExpression (spec 13.2), so it
+                // is valid anywhere an operand is, e.g. `true && async
+                // function(){}` — not only at the start of an assignment
+                // expression. `async` is contextual: require the `function`
+                // keyword on the same line.
+                if atom == intern_utf8("async")
+                    && !parser.peek2()?.line_break_before
+                    && matches!(
+                        &parser.peek2()?.kind,
+                        TokenKind::Identifier(next)
+                            if from_identifier(*next) == Some(Keyword::Function)
+                    )
+                {
+                    parser.next()?; // `async`
+                    return parse_function_expression(parser, true);
+                }
                 let (name, start) = parser.parse_identifier()?;
                 Ok(Expr {
                     span: Span::new(start, tok.span.end),

@@ -8,7 +8,7 @@ Measured with the release build and the LF test262 clone pinned at
 `4a1e9623`:
 
 ```
-slag: 53114/53167 tests passed (99.90%), 53 failed (OOM: 1, timeouts: 2)
+slag: 53120/53167 tests passed (99.91%), 47 failed (OOM: 1, timeouts: 2)
 ```
 
 Reproduce (WSL, from `javascript-zoo`):
@@ -22,7 +22,7 @@ Use `-v` and parse its `path: <verdict> <ms>` lines; `-o` hangs after
 printing the summary (the harness never reaches `reporter.write`), so an
 output file is only written when the run is left to finish on its own.
 
-The run started at 153 failures; the commits listed below closed 100.
+The run started at 153 failures; the commits listed below closed 106.
 Every remaining failure is in `test/staging/sm`, so the non-staging areas
 are still at 100%. The counts below are failing test *files*.
 
@@ -82,6 +82,11 @@ are still at 100%. The counts below are failing test *files*.
 | Labelled function declarations | `l: function f(){}` parses as a normal (block-level) declaration in sloppy code, is a SyntaxError in strict code and for generator/async forms, and labels are dropped | this commit |
 | Certified block-function shadow | a `let` (with or without an initializer) that shadows a live Annex B var writes its scratch shadow slot, and the var slot is not retired while the var binding is live | this commit |
 | Fast script block function | a nested block-level function/class shadowing a declared top-level name bails the script's fast path | this commit |
+| Computed-key naming | `SetFunctionName` uses the ToPropertyKey'd computed key for object methods, class methods/fields; an empty-description symbol key is `"[]"`, a description-less symbol is `""` | this commit |
+| Arrow as a member base | an unparenthesized arrow is an AssignmentExpression, not a LeftHandSideExpression, so no `[`/`.`/`(` may follow it — `()=>{}` then `[x] = 1` is two ASI-separated units, not a member assignment | this commit |
+| `async function` primary | `async function(){}` parses as a PrimaryExpression, so `true && async function(){}` is valid (V8 accepts it) | this commit |
+| Logical-assignment naming | `a ??= / ||= / &&= function(){}` names the function after `a` on the executed path (a parenthesized `(a)` does not) | this commit |
+| for-in head naming | the Annex B `for (var a = <anon fn/class> in obj)` initializer takes `a` as its name (B.3.5 NamedEvaluation) | this commit |
 
 ## Closed: the per-iteration environment bug
 
@@ -359,9 +364,16 @@ exec.
 properties on a function), `misc/function-definition-eval`,
 `statements/regress-642975`, `extensions/arguments-property-access-in-function`,
 `extensions/destructuring-for-inof-__proto__`, `String/internalUsage`,
-`expressions/{destructuring-array-done,optional-chain,short-circuit-compound-assignment-anon-fns}`,
+`expressions/{destructuring-array-done,optional-chain}`,
 `destructuring/order-super`, `generators/runtime`,
 `fields/await-identifier-script` (`await` as an identifier in a script).
+
+The function `name`-inference cluster is closed (`function-name-*`,
+`short-circuit-compound-assignment-anon-fns`): computed keys resolve through
+`ToPropertyKey`, an empty-description symbol key is `"[]"` while a
+description-less one is `""`, logical assignment and the Annex B for-in head
+apply NamedEvaluation, and the parser no longer lets an unparenthesized arrow
+take a member suffix (which had merged newline-separated class fields).
 
 The `strict/15.4.5.1` heisenbug is closed: an expression-position member
 store had no register form for its result, so the collapsed `RunRegBody`
@@ -381,9 +393,6 @@ blind.
 
 ## Notes for the next rounds
 
-- The class-body ASI rule (arrow-ended field initializer) is a parser change
-  shared by 4 NamedEvaluation tests and is also what makes
-  `function-name-computed-01/02` pass in V8.
 - Do not "fix" the shell-only cluster; `Date/non-iso` in particular is
   implementation-defined.
 - The three stress tests are expected to stay: two timeouts at the 15 s
