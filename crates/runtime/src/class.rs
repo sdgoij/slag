@@ -603,6 +603,7 @@ fn build_class(
                 fields.push(crate::function::ClassField {
                     name: PropertyKey::from_utf8(""),
                     private_name: Some(storage_id),
+                    private_atom: Some(*storage),
                     init: init.clone(),
                     environment: class_env,
                     decorator_inits,
@@ -846,6 +847,7 @@ fn build_class(
                         fields.push(crate::function::ClassField {
                             name: PropertyKey::from_utf8(""),
                             private_name: Some(name_id),
+                            private_atom: Some(*atom),
                             init: init.clone(),
                             environment: class_env,
                             decorator_inits,
@@ -865,6 +867,7 @@ fn build_class(
                     fields.push(crate::function::ClassField {
                         name: key.unwrap(),
                         private_name: None,
+                        private_atom: None,
                         init: init.clone(),
                         environment: class_env,
                         decorator_inits,

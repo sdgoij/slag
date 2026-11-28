@@ -110,6 +110,9 @@ pub struct ClassField {
     pub name: crux::property::PropertyKey,
     /// Set for private fields: the Private Name's id instead of `name`.
     pub private_name: Option<u64>,
+    /// The private identifier's interned atom (the name text without the
+    /// leading `#`), for NamedEvaluation of a private field's initializer.
+    pub private_atom: Option<crux::string::AtomId>,
     pub init: Option<syntax::ast::Expr>,
     pub environment: EnvRef,
     /// Field-decorator value initializers `(value) => value`, applied to the
@@ -5189,6 +5192,22 @@ pub fn initialize_instance_elements(
         // Field-decorator value initializers compose in reverse (proposal).
         for initializer in field.decorator_inits.iter().rev() {
             value = call(agent, initializer, Value::Object(obj), &[value])?;
+        }
+        // spec 15.7.14 Initializer: an anonymous function definition takes
+        // the field name ([[ClassFieldInitializerName]]), a private field's
+        // including its `#`.
+        if field
+            .init
+            .as_ref()
+            .is_some_and(crate::function::is_anonymous_function_definition)
+        {
+            let name = match field.private_atom {
+                Some(atom) => {
+                    JsString::from_utf8(&format!("#{}", crux::lookup(atom).to_string_lossy()))
+                }
+                None => crate::expr::property_key_display(&field.name),
+            };
+            set_function_name(&value, &name, None)?;
         }
         if let Some(name_id) = field.private_name {
             // The initializer may have made `this` non-extensible; the add
