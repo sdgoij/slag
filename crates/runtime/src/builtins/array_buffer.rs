@@ -770,6 +770,15 @@ fn slice(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsErr
         .unwrap_or(Value::Undefined);
     let ctor = species_constructor(agent, this, default_ctor)?;
     let new = crate::function::construct(agent, &ctor, &[Value::Number(new_len as f64)], &ctor)?;
+    // spec 25.1.5.3 step 13: the start/end ToIntegerOrInfinity conversions may
+    // have detached the source buffer, and the TypeError comes after the
+    // species Construct (a side-effecting species constructor still runs).
+    if state(agent, object.id()).is_some_and(|state| state.detached) {
+        return Err(JsError::new(
+            ErrorKind::TypeError,
+            "ArrayBuffer is detached".into(),
+        ));
+    }
     let new_object = as_object(&new).ok_or_else(|| {
         JsError::new(
             ErrorKind::TypeError,

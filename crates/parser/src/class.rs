@@ -296,20 +296,31 @@ fn parse_field_initializer(parser: &mut Parser) -> Result<Option<Expr>, JsError>
         return Ok(None);
     }
     // Field initializers may use `super` and `new.target` (the latter
-    // resolves to undefined at runtime; it is not an early error).
+    // resolves to undefined at runtime; it is not an early error). They are
+    // NOT [Yield]/[Await] context even when the class is nested in an async
+    // function or generator (spec 15.7.10: the initializer runs as its own
+    // non-resumable function), so `await`/`yield` parse as identifiers there —
+    // while a computed element name above still inherits the enclosing
+    // context (`async () => class { [await] = 1 }` is a SyntaxError).
     let saved = (
         parser.allow_super,
         parser.in_constructor,
         parser.in_field_initializer,
+        parser.in_async,
+        parser.in_generator,
     );
     parser.allow_super = true;
     parser.in_constructor = false;
     parser.in_field_initializer = true;
+    parser.in_async = false;
+    parser.in_generator = false;
     let value = parse_assignment(parser, true);
     (
         parser.allow_super,
         parser.in_constructor,
         parser.in_field_initializer,
+        parser.in_async,
+        parser.in_generator,
     ) = saved;
     Ok(Some(value?))
 }

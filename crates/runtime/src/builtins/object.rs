@@ -1263,12 +1263,17 @@ fn object_is_extensible(_agent: &mut Agent, args: &[Value]) -> Result<Value, JsE
 }
 
 /// Object.preventExtensions (spec 20.1.2.19).
-fn object_prevent_extensions(_agent: &mut Agent, args: &[Value]) -> Result<Value, JsError> {
+fn object_prevent_extensions(agent: &mut Agent, args: &[Value]) -> Result<Value, JsError> {
     // spec 20.1.2.18 step 1: a non-object is returned unchanged.
     let value = arg(args, 0);
     let Some(obj) = as_object(&value) else {
         return Ok(value);
     };
+    // A function's deferred own properties (the boilerplate and `prototype`)
+    // must exist before it becomes non-extensible, or their later define fails
+    // (the definition is a new own property `[[PreventExtensions]]` alone does
+    // not create).
+    crate::function::materialize_deferred_own_value(agent, &value)?;
     // spec step 4: a failed [[PreventExtensions]] (e.g. a proxy trap
     // returning false) is a TypeError.
     if !obj.prevent_extensions()? {

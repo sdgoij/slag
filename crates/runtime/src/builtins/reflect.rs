@@ -311,7 +311,11 @@ fn reflect_method(agent: &mut Agent, name: &str, args: &[Value]) -> Result<Value
             Ok(Value::Object(array))
         }
         "preventExtensions" => {
-            let obj = object_of(&arg(0))?;
+            let value = arg(0);
+            // Mirror Object.preventExtensions: materialize a function's deferred
+            // own properties while it is still extensible.
+            crate::function::materialize_deferred_own_value(agent, &value)?;
+            let obj = object_of(&value)?;
             Ok(Value::Boolean(obj.prevent_extensions()?))
         }
         "set" => {

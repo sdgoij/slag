@@ -138,9 +138,24 @@ fn atomic_offset(slots: &TypedArraySlots, args: &[Value]) -> Result<usize, JsErr
     Ok(slots.byte_offset + index * slots.element_type.size())
 }
 
+/// Require the underlying buffer still attached. An index/value conversion
+/// (`ToIndex`/`ToNumeric`) can run user code that detaches the buffer; the
+/// memory access must then throw a TypeError (the conversions precede the
+/// access, so the initial check in `validate_integer_typed_array` is stale).
+fn ensure_attached(slots: &TypedArraySlots) -> Result<(), JsError> {
+    if slots.buffer.is_detached() {
+        return Err(JsError::new(
+            ErrorKind::TypeError,
+            "Atomics operation on a detached buffer".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Read the element at `offset` atomically (spec 26.4.2 GetValueFromBuffer
 /// with the atomic read mode).
 fn read_element(slots: &TypedArraySlots, offset: usize) -> Result<Value, JsError> {
+    ensure_attached(slots)?;
     let size = slots.element_type.size();
     let raw = slots.buffer.atomic_load(offset, size)?;
     raw_element(slots.element_type, raw)
@@ -151,6 +166,7 @@ fn read_element(slots: &TypedArraySlots, offset: usize) -> Result<Value, JsError
 fn write_element(slots: &TypedArraySlots, offset: usize, value: &Value) -> Result<(), JsError> {
     let size = slots.element_type.size();
     let raw = element_raw(slots.element_type, value)?;
+    ensure_attached(slots)?;
     slots
         .buffer
         .atomic_store(offset, size, raw)
@@ -206,6 +222,7 @@ fn raw_rmw(
         Some(value) => Some(element_raw(slots.element_type, value)?),
         None => None,
     };
+    ensure_attached(slots)?;
     let old = slots
         .buffer
         .atomic_rmw(op, offset, size, operand_raw, expected_raw)?;

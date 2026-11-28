@@ -8,7 +8,7 @@ Measured with the release build and the LF test262 clone pinned at
 `4a1e9623`:
 
 ```
-slag: 53134/53167 tests passed (99.94%), 33 failed (OOM: 1, timeouts: 2)
+slag: 53142/53167 tests passed (99.95%), 25 failed (OOM: 1, timeouts: 2)
 ```
 
 Reproduce (WSL, from `javascript-zoo`):
@@ -99,6 +99,13 @@ are still at 100%. The counts below are failing test *files*.
 | `@@replace` read order | the accumulation loop reads `LengthOfArrayLike` (`length`) before `0`/`index`/captures/`groups`, matching the spec's observable order | this commit |
 | `(eval)(...)` directness | parentheses are transparent to a reference, so `(eval)(...)` is a direct eval: the compiler, the tree-walker, and the two frame-slot certification predicates all look through `Paren` (a certified body would keep `var` in a frame slot the direct eval cannot see) | this commit |
 | Proxy descriptor value invariant | a non-configurable, non-writable data property must keep its value when a `getOwnPropertyDescriptor`/`defineProperty` trap reports it with `writable: false`; the value check was gated on `writable` being omitted | this commit |
+| `Atomics` detach re-check | index/value conversions run before the IsDetachedBuffer check, so the buffer is re-validated after them and before every memory access | this commit |
+| `ArrayBuffer.prototype.slice` | the detached check also runs *after* the species `Construct` (node runs the constructor first, spec order) | this commit |
+| Field initializers `[~Await]`/`[~Yield]` | `await`/`yield` are plain identifiers in a field initializer (computed keys still inherit the enclosing `[+Await]`/`[+Yield]`) — closes `fields/await-identifier-script` and `-module-3` | this commit |
+| `%Generator.prototype%[@@iterator]` | removed its own `@@iterator`; it inherits `%Iterator.prototype%`'s | this commit |
+| `CanDeclareGlobalFunction` | a configurable property (data *or* accessor) is redeclarable, not only a writable+enumerable one | this commit |
+| `Object.preventExtensions` on a function | materializes the function's deferred boilerplate own properties before freezing extensibility | this commit |
+| `delete` over an optional chain | a nullish `?.` base or an upstream short-circuit makes the operand a value, so the delete is `true` and no key runs (`delete a?.b.c`); the delete node also owns the chain-flag clear because it bypasses `compile_expr_inner` | this commit |
 
 ## Closed: the per-iteration environment bug
 
@@ -387,11 +394,16 @@ exec.
 
 ### 11. Singletons (rest)
 
-`Proxy/revoke-as-side-effect`, `object/extensibility-01` (defining own
-properties on a function), `misc/function-definition-eval`,
-`statements/regress-642975`, `extensions/arguments-property-access-in-function`,
-`String/internalUsage`, `expressions/optional-chain`, `generators/runtime`,
-`fields/await-identifier-script` (`await` as an identifier in a script).
+`Proxy/revoke-as-side-effect`, `statements/regress-642975`,
+`extensions/arguments-property-access-in-function`, `String/internalUsage`.
+
+The `object/extensibility-01`, `misc/function-definition-eval`,
+`expressions/optional-chain`, `generators/runtime`, `Atomics/detached-buffers`,
+`extensions/ArrayBuffer-slice-arguments-detaching`, and
+`fields/await-identifier-*` singletons are closed (see the table above).
+The `delete`-over-a-chain case has its own compiler trap (the delete node
+bypasses `compile_expr_inner`, so it must both guard the short-circuit and
+own the chain-flag clear) — recorded in the `slag-bytecode-vm` skill.
 
 The function `name`-inference cluster is closed (`function-name-*`,
 `short-circuit-compound-assignment-anon-fns`): computed keys resolve through

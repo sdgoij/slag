@@ -22740,24 +22740,13 @@ impl Compiler {
                     self.emit(Step::DeleteSuper);
                     return Ok(());
                 }
-                match &member.property {
-                    MemberProperty::Name(name) => {
-                        self.compile_expr(&member.object)?;
-                        self.emit(Step::DeleteMemberName { name: *name });
-                    }
-                    MemberProperty::Computed(key) => {
-                        self.compile_expr(&member.object)?;
-                        self.compile_expr(key)?;
-                        self.emit(Step::DeleteMemberComputed);
-                    }
-                    MemberProperty::Private(_) => {
-                        return Err(JsError::new(
-                            ErrorKind::SyntaxError,
-                            "delete of a private name is a syntax error".into(),
-                        ));
-                    }
-                }
-                Ok(())
+                // A `delete` operand bypasses `compile_expr_inner`'s chain
+                // wrapper, so this node owns the runtime chain-flag clear when
+                // it is the outermost link (`delete a?.b`).
+                let entered = self.enter_chain(operand);
+                let result = self.compile_delete_member(member);
+                self.leave_chain(entered);
+                result
             }
             _ => {
                 self.compile_expr(operand)?;
@@ -22766,6 +22755,65 @@ impl Compiler {
                 Ok(())
             }
         }
+    }
+
+    /// `delete <member>`: an optional link whose base is nullish — or an
+    /// upstream `?.` that already short-circuited — makes the operand a
+    /// value rather than a reference, so the delete yields `true` without
+    /// touching any property (spec 13.5.1.2, 13.4.3).
+    fn compile_delete_member(&mut self, member: &syntax::ast::MemberExpr) -> Result<(), JsError> {
+        let short = self.new_label();
+        let done = self.new_label();
+        if member.optional {
+            self.compile_expr(&member.object)?;
+            self.emit(Step::Dup);
+            self.jump_if_nullish_keep(short);
+            self.compile_delete_member_operation(member)?;
+            self.jump(done);
+            self.place(short);
+            self.emit(Step::Pop);
+            self.emit(Step::Pop);
+            self.emit(Step::Push(Value::Boolean(true)));
+            // The rest of the chain (keys, links) is skipped.
+            self.emit(Step::SetChainShort);
+        } else {
+            self.compile_expr(&member.object)?;
+            let guarded = expr_may_short_circuit(&member.object);
+            if guarded {
+                self.jump_if_chain_short(short);
+            }
+            self.compile_delete_member_operation(member)?;
+            if guarded {
+                self.jump(done);
+                self.place(short);
+                self.emit(Step::Pop);
+                self.emit(Step::Push(Value::Boolean(true)));
+            }
+        }
+        self.place(done);
+        Ok(())
+    }
+
+    fn compile_delete_member_operation(
+        &mut self,
+        member: &syntax::ast::MemberExpr,
+    ) -> Result<(), JsError> {
+        match &member.property {
+            MemberProperty::Name(name) => {
+                self.emit(Step::DeleteMemberName { name: *name });
+            }
+            MemberProperty::Computed(key) => {
+                self.compile_expr(key)?;
+                self.emit(Step::DeleteMemberComputed);
+            }
+            MemberProperty::Private(_) => {
+                return Err(JsError::new(
+                    ErrorKind::SyntaxError,
+                    "delete of a private name is a syntax error".into(),
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn compile_update(

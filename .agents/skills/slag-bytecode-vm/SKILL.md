@@ -1037,6 +1037,31 @@ hoist skip. Two SpiderMonkey staging fixtures expect the opposite; the
 normative `annexB/language/function-code/block-decl-func-skip-arguments.js`
 (which node also fails) requires the skip, so the spec wins.
 
+## 21. `delete` over an optional chain yields `true`, not a TypeError
+
+`delete a?.b` (and `delete a?.b.c`) is a chain expression whose operand
+is a VALUE, not a reference, when the chain short-circuits — the delete
+is `true` and no key expression runs. `compile_delete` handles a member
+operand directly, bypassing `compile_expr_inner`'s chain wrapper, so it
+must own BOTH halves:
+
+- the chain-flag lifecycle: `enter_chain(operand)` before the member arm
+  and `leave_chain(entered)` after it, or the `SetChainShort` a short
+  circuit just emitted leaks into the next statement;
+- the short-circuit result. `compile_delete_member` mirrors the
+  optional-member READ discipline: `object; Dup;
+  JumpIfNullishKeep(short); <DeleteMember…>; Jump(end); short: Pop; Pop;
+  Push(true); SetChainShort`.
+
+A NON-optional link whose object can short-circuit needs
+`jump_if_chain_short` AFTER the object compiles (the stack then holds the
+short-circuit `undefined`): `delete a?.b.c` with `a` nullish is `true`,
+but `delete o?.missing.deep` throws — the `?.` did not short-circuit, so
+`.deep` is a real member read on `undefined`. `delete a?.()` already
+comes out right through the generic value arm (compile, `Pop`,
+`Push(true)`). `expr_may_short_circuit` is false for a `Paren` object, so
+`delete (a?.b).c` correctly throws.
+
 ## Validation loop
 
 `cargo clippy --workspace --all-targets -- -D warnings` clean, then

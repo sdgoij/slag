@@ -1553,12 +1553,13 @@ impl GlobalEnv {
     fn can_declare_global_function(&self, name: &JsString) -> Result<bool, JsError> {
         match self.object.get_own_property(name)? {
             None => Ok(self.object.is_extensible()?),
+            // spec 9.2.6.9: a configurable property (data OR accessor) is
+            // always redeclarable; otherwise only a writable+enumerable data
+            // property is. The accessor case must not short-circuit to false —
+            // `function acc1(){}` over a configurable global accessor must
+            // replace it with a data property.
             Some(prop) => {
-                // An existing accessor property blocks the declaration.
-                let Some(writable) = prop.writable() else {
-                    return Ok(false);
-                };
-                Ok(prop.configurable || (writable && prop.enumerable))
+                Ok(prop.configurable || (prop.writable() == Some(true) && prop.enumerable))
             }
         }
     }
