@@ -8,7 +8,7 @@ Measured with the release build and the LF test262 clone pinned at
 `4a1e9623`:
 
 ```
-slag: 53125/53167 tests passed (99.92%), 42 failed (OOM: 1, timeouts: 2)
+slag: 53128/53167 tests passed (99.93%), 39 failed (OOM: 1, timeouts: 2)
 ```
 
 Reproduce (WSL, from `javascript-zoo`):
@@ -22,7 +22,7 @@ Use `-v` and parse its `path: <verdict> <ms>` lines; `-o` hangs after
 printing the summary (the harness never reaches `reporter.write`), so an
 output file is only written when the run is left to finish on its own.
 
-The run started at 153 failures; the commits listed below closed 111.
+The run started at 153 failures; the commits listed below closed 114.
 Every remaining failure is in `test/staging/sm`, so the non-staging areas
 are still at 100%. The counts below are failing test *files*.
 
@@ -91,6 +91,9 @@ are still at 100%. The counts below are failing test *files*.
 | Super destructuring target | `[super.x] = …` / `({k: super.x} = …)` write through a super reference (receiver `this`), not a plain member reference on the prototype | this commit |
 | Destructuring target grammar | a parenthesized Array/Object literal or assignment in an element target is not an AssignmentElement, a member/call suffix on an Array/Object literal base is an early error (`{a=0}.x`), and `eval`/`arguments` parse as valid IdentifierReferences in strict | this commit |
 | `for (pattern in …)` head | an Array/Object-literal head lowers through destructuring assignment instead of `eval_reference` (`for ({__proto__: x} in …)`) | this commit |
+| Escaped statement keyword | an escaped spelling is an IdentifierName, never the keyword, so the statement dispatcher falls through to the label/expression arms (`\u0064o { } while (0)` no longer parses as a do-while) | this commit |
+| Retroactive strict params | a body `"use strict"` re-validates the parsed parameter names against the future-reserved words, not only `eval`/`arguments` and duplicates | this commit |
+| `Function` private names | the dynamic-`Function` body runs the private-name lexical walk with an empty enclosing-class env, so `this.#x` with no declaration is a SyntaxError | this commit |
 
 ## Closed: the per-iteration environment bug
 
@@ -292,28 +295,32 @@ exclusive; we follow the normative test and leave these two staging fixtures
 failing. Do not "fix" them by relaxing `param_bindings.contains` in the Annex B
 hoist.
 
-### 7. Early errors the parser does not raise (3)
+### 7. Early errors the parser does not raise — closed
 
 `PrivateName/lexical-presence`, `misc/future-reserved-words`, and
-`syntax/keyword-unescaped-requirement` (below).
+`syntax/keyword-unescaped-requirement` are closed. A `"use strict"` directive
+in a body now re-validates the already-parsed parameter names against the
+future-reserved words (not just `eval`/`arguments` and duplicates); an escaped
+spelling of a statement keyword (`\u0064o { } while (0)`) is no longer taken as
+the keyword at statement position; and the `Function` constructor's body runs
+the private-name lexical walk with no enclosing class, so `this.#x` with no
+declaration is a SyntaxError. (The lexer already carried the `escaped` bit and
+`at_keyword` already honored it; the gap was the statement dispatcher, which
+matched `from_identifier` without checking the bit.)
 
 `expressions/destructuring-pattern-parenthesized` and
-`destructuring/bug1396261` are closed: a parenthesized Array/Object literal or
-assignment in an element target is not an AssignmentElement, a member/call
-suffix on an Array/Object literal base is an early error, and `eval`/
-`arguments` parse as valid IdentifierReferences in strict.
+`destructuring/bug1396261` were closed earlier: a parenthesized Array/Object
+literal or assignment in an element target is not an AssignmentElement, a
+member/call suffix on an Array/Object literal base is an early error, and
+`eval`/`arguments` parse as valid IdentifierReferences in strict.
 
-The three the earlier round named are closed: `Function/invalid-parameter-list`
-now validates the parameter text as `FormalParameters` on its own
+The three before those are also closed: `Function/invalid-parameter-list` now
+validates the parameter text as `FormalParameters` on its own
 (`parse_dynamic_parameters`), `statements/arrow-function-in-for-statement-head`
 threads the for-head's `[~In]` into the arrow's concise body, and
 `AsyncGenerators/for-await-bad-syntax` rejects the classic `for await` head.
-
-`syntax/keyword-unescaped-requirement` needs a lexer change: a keyword or
-contextual keyword spelled with an escape (`st\u0061tic`, `o\u0066`,
-`n\u0065w`) is not that keyword, so the identifier token has to carry a
-"had an escape" bit. `syntax/let-as-label` and
-`syntax/escaped-let-static-identifier` are fixed by `8ac2b409`.
+`syntax/let-as-label` and `syntax/escaped-let-static-identifier` are fixed by
+`8ac2b409`.
 
 ### 8. `FinallyEnd without a pending control` — closed
 
@@ -397,6 +404,12 @@ assignment expression's value.
 staging-only run (`TypeError: Cannot convert undefined or null to object`)
 and passed both the next run and the full sweep. Watch it, do not "fix" it
 blind.
+
+`expressions/destructuring-array-default-class` is flaky in the same way:
+roughly half the runs throw `ReferenceError: Cannot access 'this' before
+initialization` in sloppy mode. It was confirmed pre-existing by stashing the
+change and reproducing it at HEAD (4 passes / 8 failures over 12 runs). Do not
+chase it from a single sweep diff.
 
 ## Notes for the next rounds
 

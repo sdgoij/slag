@@ -2523,6 +2523,12 @@ pub(crate) fn parse_function_body_block(
                     parser.error_at(body_start, "Unexpected eval or arguments in strict mode")
                 );
             }
+            // A reserved word bound as a parameter is an early error once the
+            // body's directive makes the parameter list strict too (spec
+            // 15.2.1), so an escaped spelling is not the only way in.
+            if is_future_reserved_word(name) {
+                return Err(parser.error_at(body_start, "Unexpected reserved word"));
+            }
         }
         check_duplicate_params(parser, params, false)?;
     }

@@ -263,6 +263,10 @@ fn parse_function_goal(
         unreachable!("function expression");
     };
     early_errors::check_function(&function)?;
+    // CreateDynamicFunction's body has no enclosing class, so an undeclared
+    // private name is a SyntaxError even though the parse-time check only
+    // looks for an enclosing class frame.
+    early_errors::check_standalone_function_private_names(&function)?;
     Ok(function)
 }
 

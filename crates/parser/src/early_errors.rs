@@ -447,6 +447,16 @@ pub(crate) fn check_function(f: &syntax::Function) -> Result<(), JsError> {
     check_stmts(&f.body.stmts, &mut fresh)
 }
 
+/// Validates the private names of a standalone function (the `Function`
+/// constructor's body). No enclosing class is in scope, so every `#name` must
+/// be declared inside the function itself.
+pub(crate) fn check_standalone_function_private_names(
+    function: &syntax::Function,
+) -> Result<(), JsError> {
+    let mut env = Vec::new();
+    check_private_function(function, &mut env)
+}
+
 fn check_function_body(body: &Block) -> Result<(), JsError> {
     check_stmts(&body.stmts, &mut LabelState::default())
 }

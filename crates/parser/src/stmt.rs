@@ -93,7 +93,11 @@ fn parse_statement_inner(
                 kind: StmtKind::ClassDecl(class),
             });
         }
-        TokenKind::Identifier(atom) => match from_identifier(atom) {
+        // An escaped spelling is an IdentifierName, never the keyword itself
+        // (spec 5.1.5), so it falls through to the label/expression arms below
+        // instead of selecting a statement form (`\u0064o { } while (0)` must
+        // not parse as a do-while).
+        TokenKind::Identifier(atom) if !tok.escaped => match from_identifier(atom) {
             Some(Keyword::Var) => return parse_var_statement(parser, VarDeclKind::Var),
             Some(Keyword::Const) => {
                 // LexicalDeclaration is a Declaration, not a Statement; it is
@@ -224,6 +228,15 @@ fn parse_statement_inner(
                 return parse_expression_statement(parser);
             }
         },
+        TokenKind::Identifier(_) => {
+            // An escaped identifier (the guard above excluded non-escaped
+            // ones). A reserved word is not a valid label or
+            // IdentifierReference, so the expression statement rejects it.
+            if is_label_start(parser)? {
+                return parse_labeled(parser);
+            }
+            return parse_expression_statement(parser);
+        }
         _ => return parse_expression_statement(parser),
     };
     let end = parser.prev.as_ref().unwrap().span.end;
