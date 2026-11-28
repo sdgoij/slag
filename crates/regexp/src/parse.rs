@@ -244,12 +244,13 @@ impl<'a> Parser<'a> {
             Some(0x28) => self.parse_group()?,
             // A quantifier with no preceding atom is a SyntaxError (spec
             // Term :: Atom Quantifier?; `a**`, `*a`, `x{1}{1,}` all fail).
-            // A `{` is only a quantifier start when it matches the
-            // DecimalDigits form; otherwise it is a PatternCharacter.
+            // A `{` is only a quantifier start when a complete braced
+            // quantifier follows; otherwise it is a PatternCharacter in
+            // legacy mode (`\u{4A}` is the identity escape `u` plus the
+            // literal text `{4A}` — spec Annex B).
             Some(atom)
                 if matches!(atom, 0x2A | 0x2B | 0x3F)
-                    || (atom == 0x7B
-                        && self.peek_at(1).is_some_and(|a| (0x30..=0x39).contains(&a))) =>
+                    || (atom == 0x7B && self.at_braced_quantifier()?) =>
             {
                 return Err(self.error("Nothing to repeat"));
             }
@@ -331,6 +332,16 @@ impl<'a> Parser<'a> {
         };
         let greedy = !self.eat(0x3F);
         Ok(Some((min, max, greedy)))
+    }
+
+    /// Whether the cursor (at `{`) begins a complete braced quantifier. A `{`
+    /// that does not is a PatternCharacter in legacy mode (Annex B), so
+    /// `x{4A}` is the atom `x` followed by literal text, not a repeat.
+    fn at_braced_quantifier(&mut self) -> Result<bool, Error> {
+        let saved = self.pos;
+        let parsed = self.try_parse_braced_quantifier();
+        self.pos = saved;
+        Ok(matches!(parsed, Ok(Some(_))))
     }
 
     fn try_parse_braced_quantifier(&mut self) -> Result<Option<(u32, Option<u32>)>, Error> {
@@ -747,17 +758,18 @@ impl<'a> Parser<'a> {
     }
 
     /// A `\uXXXX` escape decodes to a code unit; in unicode mode a leading
-    /// surrogate must form a `\uD800\uDC00` pair, per the spec's escape
-    /// semantics.
+    /// surrogate pairs with a following trail-surrogate escape
+    /// (`u LeadSurrogate \u TrailSurrogate`), while a lone lead or trail
+    /// surrogate is a valid escape of its own (spec 22.2.1
+    /// RegExpUnicodeEscapeSequence) that matches a lone surrogate code point.
     fn char_from_code_unit(&mut self, code_unit: u32) -> Result<Node, Error> {
         if !self.unicode() {
             return Ok(self.char_node(code_unit));
         }
-        if (0xD800..=0xDBFF).contains(&code_unit) {
-            if let Some(cp) = self.combine_surrogate_pair(code_unit) {
-                return Ok(self.char_node(cp));
-            }
-            return Err(self.error("Invalid unicode escape"));
+        if (0xD800..=0xDBFF).contains(&code_unit)
+            && let Some(cp) = self.combine_surrogate_pair(code_unit)
+        {
+            return Ok(self.char_node(cp));
         }
         Ok(self.char_node(code_unit))
     }
