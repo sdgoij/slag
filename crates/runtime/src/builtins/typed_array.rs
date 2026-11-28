@@ -1637,18 +1637,44 @@ fn reverse(agent: &mut Agent, this: &Value, _args: &[Value]) -> Result<Value, Js
     Ok(*this)
 }
 
-/// spec 25.2.3.25 TypedArray.prototype.set.
+/// spec 25.2.3.26 TypedArray.prototype.set.
 fn set(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsError> {
-    let target_slots = validate_typed_array_write(agent, this)?;
+    // spec step 2: RequireInternalSlot only — the buffer is validated after
+    // the offset coercion, so a throwing `valueOf` wins over a detached
+    // buffer (and over ToObject(source)).
+    let target_slots = typed_array_slots_required(this)?;
     let source = args.first().cloned().unwrap_or(Value::Undefined);
+    let source_is_typed_array = is_typed_array(&source);
+    let offset = match args.get(1) {
+        None => 0,
+        Some(value) if value.is_undefined() => 0,
+        Some(value) => crate::context::to_index(agent, value)? as usize,
+    };
+    if target_slots.buffer.is_immutable() {
+        return Err(JsError::new(
+            ErrorKind::TypeError,
+            "TypedArray buffer is immutable".into(),
+        ));
+    }
+    if typed_array_buffer_detached(agent, &target_slots)
+        || typed_array_out_of_bounds(agent, &target_slots)
+    {
+        return Err(JsError::new(
+            ErrorKind::TypeError,
+            "TypedArray buffer is detached".into(),
+        ));
+    }
     let target_length = typed_array_effective_length(&target_slots);
-    if is_typed_array(&source) {
-        let source_slots = validate_typed_array(agent, &source)?;
-        let offset = match args.get(1) {
-            None => 0,
-            Some(value) if value.is_undefined() => 0,
-            Some(value) => crate::context::to_index(agent, value)? as usize,
-        };
+    if source_is_typed_array {
+        let source_slots = typed_array_slots_required(&source)?;
+        if typed_array_buffer_detached(agent, &source_slots)
+            || typed_array_out_of_bounds(agent, &source_slots)
+        {
+            return Err(JsError::new(
+                ErrorKind::TypeError,
+                "TypedArray buffer is detached".into(),
+            ));
+        }
         if offset > target_length {
             return Err(JsError::new(
                 ErrorKind::RangeError,
@@ -1660,16 +1686,6 @@ fn set(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsError
             return Err(JsError::new(
                 ErrorKind::RangeError,
                 "Source is too large".into(),
-            ));
-        }
-        // The offset coercion may have detached either buffer (spec
-        // 25.2.3.25.2 steps 9-10).
-        if typed_array_buffer_detached(agent, &target_slots)
-            || typed_array_buffer_detached(agent, &source_slots)
-        {
-            return Err(JsError::new(
-                ErrorKind::TypeError,
-                "TypedArray buffer is detached".into(),
             ));
         }
         if target_slots.element_type == source_slots.element_type {
@@ -1704,17 +1720,6 @@ fn set(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsError
     }
     let source_object = crate::context::to_object(agent, &source)?;
     let source_length = length_of_array_like(agent, &source_object)? as usize;
-    let offset = match args.get(1) {
-        None => 0,
-        Some(value) if value.is_undefined() => 0,
-        Some(value) => crate::context::to_index(agent, value)? as usize,
-    };
-    if typed_array_buffer_detached(agent, &target_slots) {
-        return Err(JsError::new(
-            ErrorKind::TypeError,
-            "TypedArray buffer is detached".into(),
-        ));
-    }
     if offset > target_length || source_length > target_length - offset {
         return Err(JsError::new(
             ErrorKind::RangeError,
