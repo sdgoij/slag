@@ -422,6 +422,38 @@ initialization` in sloppy mode. It was confirmed pre-existing by stashing the
 change and reproducing it at HEAD (4 passes / 8 failures over 12 runs). Do not
 chase it from a single sweep diff.
 
+### Flake investigation (2026-11-28)
+
+Both flakes are pre-existing (reproduced at the parent commit), not this
+round's regressions. Findings:
+
+- **Not the JIT**: both flake under `--jitless` and `SLAG_OPT=0`.
+- **Not a GC rooting miss**: `--gc-stress` and `--nursery-stress` run clean
+  (30/30 each); `--gc-verify` keeps the baseline rate. Valgrind memcheck
+  reports only the conservative stack scan (`collect_minor_inner` /
+  `collect_with_stack_compacting` / `mark_young`) hashing uninitialized
+  *stack* words — inherent to the conservative scan, which is documented
+  retain-only ("never free a reachable box"), so it is not premature
+  collection.
+- **Layout-sensitive**: `-simple` fails ~4% of direct runs (192/200), but
+  0/140 with ASLR disabled (`setarch -R`) and 0/60 at `--nursery-threshold
+  16`; a huge nursery (`--nursery-threshold 100000000`) raises it to ~8%.
+- **Triggers**: `-simple` fails on generator + array-destructuring snippets
+  (`function* foo([a=[], ...c]) {}` iterated via `[...g()]`, and a body
+  `var [,a=[]] = [];`); `-class` fails at `var [x=[a=super.foo()]=[]] = [];`
+  inside a derived constructor after `super()`, reporting `this` as
+  uninitialized. Both fixtures depend on sloppy-eval `var` leakage (the free
+  `a` only resolves because earlier `eval` snippets declared it on the
+  caller's variable environment), which is why neither reproduces in
+  isolation.
+
+Lead for the fix: the `-class` case is a derived-constructor `this` frame
+slot read as still in TDZ after `super()`, when the destructuring default's
+assignment target resolves through a leaked global binding (a
+`script_sync`/global-flush path). A deterministic repro needs the full
+`test_one` eval sequence; under the harness flags (`--test262-object
+--test262-agent`) `-class` fails ~60% versus 0% plain.
+
 ## Notes for the next rounds
 
 - Do not "fix" the shell-only cluster; `Date/non-iso` in particular is
