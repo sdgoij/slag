@@ -8,7 +8,7 @@ Measured with the release build and the LF test262 clone pinned at
 `4a1e9623`:
 
 ```
-slag: 53107/53167 tests passed (99.89%), 60 failed (OOM: 1, timeouts: 2)
+slag: 53109/53167 tests passed (99.89%), 58 failed (OOM: 1, timeouts: 2)
 ```
 
 Reproduce (WSL, from `javascript-zoo`):
@@ -22,7 +22,7 @@ Use `-v` and parse its `path: <verdict> <ms>` lines; `-o` hangs after
 printing the summary (the harness never reaches `reporter.write`), so an
 output file is only written when the run is left to finish on its own.
 
-The run started at 153 failures; the commits listed below closed 93.
+The run started at 153 failures; the commits listed below closed 95.
 Every remaining failure is in `test/staging/sm`, so the non-staging areas
 are still at 100%. The counts below are failing test *files*.
 
@@ -75,7 +75,8 @@ are still at 100%. The counts below are failing test *files*.
 | `Error.prototype.toString` | a function receiver is an Object (SM's extension-land tests) | this commit |
 | AggregateError / SuppressedError props | `errors`, `error`, `suppressed` are non-enumerable (CreateNonEnumerableDataPropertyOrThrow) | this commit |
 | `JSON.parse` reviver source | a repeated member name replaces its ParseRecord, so the last value's source is the one reported | this commit |
-| Register-run member stores | an expression-position `o.x = v` (`var d = o.x = v`) had no register form for its result and left the run's value stack one short | this commit |
+| Register-run member stores | an expression-position `o.x = v` (`var d = o.x = v`) had no register form for its result and left the run's value stack one short | `a9e37462` |
+| RegExp exec `lastIndex` order | ToLength(Get(lastIndex)) runs before the pattern/flags are read, so a `valueOf` that calls `compile()` is honored by this exec | this commit |
 
 ## Closed: the per-iteration environment bug
 
@@ -159,7 +160,7 @@ What the audit established, and what it cost to learn:
 
 Ordered roughly by cost/benefit. Counts are test files (the harness runs a
 sloppy and a strict variant of many, so the failing-run count is higher).
-60 files remain.
+58 files remain.
 
 ### 1. `flatMap` leftovers (0) — closed
 
@@ -318,13 +319,16 @@ but snapshotting the whole `pending` vec turned it into an O(n²) walk
 snapshot is O(1), which keeps `tco-finally` at ~6 ms; the leak itself is still
 there and should be fixed by resetting the control state on that back edge.
 
-### 9. RegExp leftovers (5)
+### 9. RegExp leftovers (3)
 
-- `RegExp/{match,replace}-local-tolength-recompilation` — `ToLength` on
-  `lastIndex` must be re-read after the species/`exec` side effects.
 - `RegExp/replace-trace` — observable operation order in `@@replace`.
 - `RegExp/unicode-back-reference`, `unicode-ignoreCase` — canonicalization of
   lone surrogates and simple case folding (`ι`).
+
+The two `*-local-tolength-recompilation` files closed with the exec-order
+fix: RegExpBuiltinExec reads `lastIndex` (ToLength) *before* the
+pattern/flags, so a `valueOf` calling `compile()` is honored by that same
+exec.
 
 ### 10. Stress/perf (3)
 

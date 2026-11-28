@@ -441,35 +441,55 @@ fn regexp_builtin_exec(
     regexp: &Value,
     string: &JsString,
 ) -> Result<Option<Value>, JsError> {
-    let (obj, state) = regexp_receiver(agent, regexp)?;
-    match regexp_builtin_match(agent, regexp, &obj, &state.compiled, state.flags, string)? {
+    let (obj, _state) = regexp_receiver(agent, regexp)?;
+    // spec step 4 first: ToLength(Get(R, "lastIndex")). A `valueOf` may call
+    // `compile()`, so the pattern and flags are re-read afterwards — the exec
+    // must run the NEW program (`match-local-tolength-recompilation`).
+    let last_index = read_last_index(agent, regexp, &obj)?;
+    let (_, state) = regexp_receiver(agent, regexp)?;
+    match regexp_builtin_match(&obj, last_index, &state.compiled, state.flags, string)? {
         Some(matched) => Ok(Some(regexp_match_array(agent, string, &state, &matched)?)),
         None => Ok(None),
     }
 }
 
-/// The matching half of RegExpBuiltinExec (spec 22.2.7.2 steps 1-12): the
-/// `lastIndex` read, the search, and the `lastIndex` write. It stops before
-/// the result array, so a caller that keeps only a boolean does not build
-/// one. The read is unconditional — the spec reads `lastIndex` *before* the
-/// global/sticky check that may then zero it, so it is observable on a
-/// non-global regex too (steps 4 and 8;
-/// `built-ins/RegExp/prototype/exec/failure-lastindex-access.js` pins the
-/// single read), and it must not be moved inside the check.
-fn regexp_builtin_match(
+/// The `lastIndex` read of RegExpBuiltinExec (spec 22.2.7.2 step 4): the own
+/// data property when present, else the exact [[Get]], then ToLength. It runs
+/// unconditionally, before the flags/pattern are read, so a `valueOf` that
+/// recompiles the regexp is observable.
+fn read_last_index(
     agent: &mut Agent,
     regexp: &Value,
     obj: &Handle<JsObject>,
+) -> Result<usize, JsError> {
+    let key = last_index_key();
+    let value = match own_data_value(obj, &key)? {
+        Some(value) => value,
+        // No own data property: the read may resolve a getter further up the
+        // chain, so take the exact [[Get]].
+        None => get_property(agent, regexp, &key_string(&key), *regexp)?,
+    };
+    Ok(to_length(to_number(&value)?) as usize)
+}
+
+/// The matching half of RegExpBuiltinExec (spec 22.2.7.2 steps 1-12): the
+/// `lastIndex` protocol, the search, and the `lastIndex` write. It stops
+/// before the result array, so a caller that keeps only a boolean does not
+/// build one. `last_index` is the ToLength'd value the caller read BEFORE
+/// choosing the pattern (a `valueOf` may recompile the regexp, so the read
+/// and the pattern fetch must stay in that order).
+fn regexp_builtin_match(
+    obj: &Handle<JsObject>,
+    last_index: usize,
     compiled: &regexp::Regex,
     flags: regexp::Flags,
     string: &JsString,
 ) -> Result<Option<MatchSpans>, JsError> {
     let input = string.as_slice();
     let Some((index, captures)) = regexp_exec_protocol(
-        agent,
-        regexp,
         obj,
         flags,
+        last_index,
         string.len(),
         |i| compiled.exec_at_checked(input, i),
         |i| compiled.search_at_checked(input, i),
@@ -482,13 +502,12 @@ fn regexp_builtin_match(
 }
 
 /// The `lastIndex` protocol of RegExpBuiltinExec (spec 22.2.7.2 steps 1-12)
-/// around a match: the `lastIndex` read, the sticky attempt or the leftmost
-/// search, and the `lastIndex` write. `at`/`search` are the two match shapes
-/// (with captures for `exec`, end-only for `test`) and `end` reports the match
-/// end of whatever they returned, so the read-before-check order — the read is
-/// unconditional and comes *before* the global/sticky check that may then zero
-/// it (steps 4 and 8; `built-ins/RegExp/prototype/exec/failure-lastindex-
-/// access.js` pins the single read) — cannot drift between the two callers.
+/// around a match: the sticky attempt or the leftmost search, and the
+/// `lastIndex` write. `last_index` is the ToLength'd value the caller read
+/// before choosing the pattern (step 4 precedes the flag test, and a `valueOf`
+/// may recompile the regexp, so the order is observable). `at`/`search` are the
+/// two match shapes (with captures for `exec`, end-only for `test`) and `end`
+/// reports the match end of whatever they returned.
 fn regexp_budget_error(_: regexp::BudgetExceeded) -> JsError {
     JsError::new(
         ErrorKind::RangeError,
@@ -498,23 +517,15 @@ fn regexp_budget_error(_: regexp::BudgetExceeded) -> JsError {
 
 #[allow(clippy::too_many_arguments)]
 fn regexp_exec_protocol<M>(
-    agent: &mut Agent,
-    regexp: &Value,
     obj: &Handle<JsObject>,
     flags: regexp::Flags,
+    last_index: usize,
     length: usize,
     at: impl FnOnce(usize) -> Result<Option<M>, regexp::BudgetExceeded>,
     search: impl FnOnce(usize) -> Result<Option<(usize, M)>, regexp::BudgetExceeded>,
     end: impl FnOnce(usize, &M) -> usize,
 ) -> Result<Option<(usize, M)>, JsError> {
-    let key = last_index_key();
-    let last_index_value = match own_data_value(obj, &key)? {
-        Some(value) => value,
-        // No own data property: the read may resolve a getter further up the
-        // chain, so take the exact [[Get]].
-        None => get_property(agent, regexp, &key_string(&key), *regexp)?,
-    };
-    let mut last_index = to_length(to_number(&last_index_value)?) as usize;
+    let mut last_index = last_index;
     let global = flags.g;
     let sticky = flags.y;
     if !global && !sticky {
@@ -733,17 +744,16 @@ fn test(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsErro
     // properties and a substring per capture — would be built and thrown
     // away. The `lastIndex` protocol is unchanged, because it lives in the
     // match half.
+    let (obj, _compiled, _flags) = regexp_match_parts(agent, this)?;
+    // spec 22.2.7.2 step 4 before the flag test: a `lastIndex` valueOf may
+    // recompile the regexp, and the match must use the new program.
+    let last_index = read_last_index(agent, this, &obj)?;
     let (obj, compiled, flags) = regexp_match_parts(agent, this)?;
-    // The builtin exec's match half only, on the engine's capture-free lane:
-    // `test` keeps the boolean, so neither the result array nor the engine's
-    // capture buffer is built. The `lastIndex` protocol is unchanged, because
-    // it lives in the shared match half.
     let input = string.as_slice();
     let matched = regexp_exec_protocol(
-        agent,
-        this,
         &obj,
         flags,
+        last_index,
         string.len(),
         |i| compiled.match_end_at_checked(input, i),
         |i| compiled.search_end_at_checked(input, i),
