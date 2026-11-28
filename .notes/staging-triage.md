@@ -8,7 +8,7 @@ Measured with the release build and the LF test262 clone pinned at
 `4a1e9623`:
 
 ```
-slag: 53059/53167 tests passed (99.80%), 108 failed (OOM: 1, timeouts: 2)
+slag: 53061/53167 tests passed (99.80%), 106 failed (OOM: 1, timeouts: 2)
 ```
 
 Reproduce (WSL, from `javascript-zoo`):
@@ -18,7 +18,7 @@ python3 harness/test262.py ~/slag-zoo-target/release/slag -c slag \
   --test262-dir /home/t/test262-lf -j 16 -t 15 -o /tmp/staging.json test/staging
 ```
 
-The run started at 153 failures; the commits listed below closed 45.
+The run started at 153 failures; the commits listed below closed 47.
 Every remaining failure is in `test/staging/sm`, so the non-staging run is
 still 100%.
 
@@ -43,36 +43,44 @@ still 100%.
 | Class field initializers | NamedEvaluation gives an instance field's anonymous function the field name (`#name` for private) | `7de66b9d` |
 | `Iterator.from` | `OrdinaryHasInstance(%Iterator%)` decides wrapping; the wrapper's `next`/`return` drop their argument and return the raw result; `flatMap` closes the outer iterator on an inner failure | `681eb11e` |
 | `%TypedArray%.prototype.set` | RequireInternalSlot, then the offset, then the buffer validity, then `ToObject`/`LengthOfArrayLike` | `9e23497c` |
+| `let` as a label | only strict mode forbids it, so sloppy `let: 42` parses | `8ac2b409` |
 
-## Known runtime bug: per-iteration environments
+## Known runtime bug: per-iteration environments (JIT only)
 
-`test/staging/sm/TypedArray/set-detached.js` (sloppy variant) and the
-`lexical-environment/block-scoped-functions-*` failures share a VM symptom:
-a closure created in a `for (let … of …)` body whose head binds by
-destructuring loses the iteration's bindings when it is invoked from a
-native builtin (`set` → `ToNumber` → `valueOf`). `typeof` reports
-`undefined` for every binding, and a direct read throws `ReferenceError`.
+The failure is **JIT-only**: `--jitless` runs the same program correctly, so
+the interpreter is fine and the compiled path loses a closure's captured
+bindings. `SLAG_OPT=0` still fails, so it is the baseline Cranelift path, not
+the optimizing tier.
 
-Minimal shape (sloppy):
+Shape that reproduces (with `sta.js` + `assert.js` + `detachArrayBuffer.js`
+concatenated, run with `--test262-object`):
 
 ```js
-function* gen() {
-  for (let n of [0, 1]) yield { ta: new Int32Array(n), buf: new ArrayBuffer(n * 4) };
-}
-for (let [offset] of [[0]]) {
-  for (let source of [[], [0]]) {
-    for (let { ta, buf } of gen()) {
-      ta.set(source, { valueOf() { return buf.byteLength + offset; } });
-    }
+function* createTypedArrays() {
+  for (let n of [0, 1, 4, 4096]) {
+    let buffer = new ArrayBuffer(n * 4);
+    yield { typedArray: new Int32Array(buffer), buffer };
   }
 }
+for (let [offset, error] of [[0, TypeError], [1000000, TypeError], [-1, RangeError]])
+  for (let source of [[], [0], new Int32Array(0), new Int32Array(1)])
+    for (let { typedArray, buffer } of createTypedArrays())
+      assert.throws(error, () => typedArray.set(source, {
+        valueOf() { $DETACHBUFFER(buffer); return offset; },
+      }));
 ```
 
-Only the last iteration loses its environment, so it looks like the
-per-iteration record is recycled while the closure (or the native call
-frame above it) still refers to it. Worth fixing before the Annex B cluster:
-the same defect probably explains `Environment stack underflow` in
-`RegExp/prototype-different-global`.
+Inside the last `valueOf`, every captured binding reads `undefined` (`typeof`
+reports `undefined`, a direct read throws `ReferenceError`) while the loop
+body itself still resolves them, and the global `$DETACHBUFFER` still
+resolves. Requirements found so far: the throw must unwind across two JS
+frames (`assert.throws` → arrow) while crossing the native `set` frame, and
+the loop must iterate several times. A local `check()` function reproduces
+it; an inline `try`/`catch` in the same body does not. The `undefined`
+rather than a stale value suggests the captured per-iteration environment's
+slots end up uninitialized (the TDZ sentinel), so the next step is an audit
+of the compiled path's per-iteration env / context-chain bookkeeping across
+the same-stack call lane and `TryFrame.env_depth` restore.
 
 ## Remaining, by root cause
 
@@ -141,14 +149,21 @@ native-code `toString` shape, which an embeddable engine need not match:
 block-level function hoisting, the `var` copy out of the block, and the
 `arguments`-shadowing rules (Annex B B.3.2/B.3.3).
 
-### 7. Early errors the parser does not raise (~9)
+### 7. Early errors the parser does not raise (~7)
 
-`Function/invalid-parameter-list`, `expressions/destructuring-pattern-parenthesized`,
-`statements/arrow-function-in-for-statement-head`,
-`AsyncGenerators/for-await-bad-syntax`, `PrivateName/lexical-presence`,
-`misc/future-reserved-words`, `syntax/keyword-unescaped-requirement`,
-`fields/await-identifier-*`, `destructuring/bug1396261`,
-`syntax/escaped-let-static-identifier`, `syntax/let-as-label`.
+`Function/invalid-parameter-list` (the parameter string must parse as
+FormalParameters on its own, not by splicing it into a function source),
+`expressions/destructuring-pattern-parenthesized`,
+`statements/arrow-function-in-for-statement-head` (`for (x => 0 in 1;;)`),
+`AsyncGenerators/for-await-bad-syntax` (`for await (;;);`),
+`PrivateName/lexical-presence`, `misc/future-reserved-words`,
+`destructuring/bug1396261`.
+
+`syntax/keyword-unescaped-requirement` needs a lexer change: a keyword or
+contextual keyword spelled with an escape (`st\u0061tic`, `o\u0066`,
+`n\u0065w`) is not that keyword, so the identifier token has to carry a
+"had an escape" bit. `syntax/let-as-label` and
+`syntax/escaped-let-static-identifier` are fixed by `8ac2b409`.
 
 ### 8. `FinallyEnd without a pending control` (2)
 
