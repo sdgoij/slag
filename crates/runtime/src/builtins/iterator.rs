@@ -1656,7 +1656,17 @@ fn step_helper(agent: &mut Agent, state: &mut HelperState) -> Result<Value, JsEr
         HelperMode::FlatMap { mapper, inner } => {
             loop {
                 if let Some(inner_record) = inner {
-                    let Some(value) = step_value(agent, inner_record)? else {
+                    // spec 27.1.3.3.7 step 4.a.viii.2: an abrupt completion
+                    // from the inner iterator closes the *outer* one.
+                    let value = match step_value(agent, inner_record) {
+                        Ok(value) => value,
+                        Err(e) => {
+                            state.done = true;
+                            close_helper_iterators(agent, state);
+                            return Err(e);
+                        }
+                    };
+                    let Some(value) = value else {
                         *inner = None;
                         continue;
                     };
@@ -1684,16 +1694,18 @@ fn step_helper(agent: &mut Agent, state: &mut HelperState) -> Result<Value, JsEr
                         return Err(e);
                     }
                 };
-                if !matches!(mapped.kind(), ValueKind::Object(_) | ValueKind::Function(_)) {
-                    return Err(JsError::new(
-                        ErrorKind::TypeError,
-                        "flatMap mapper must return an iterable object".into(),
-                    ));
-                }
                 // GetIteratorFlattenable (spec 27.1.3.2): an @@iterator when
                 // present, otherwise the object's own `next` (a flat iterator);
-                // strings are rejected.
-                let (inner_record, _) = get_iterator_flattenable(agent, &mapped, false)?;
+                // strings are rejected. A failure here closes the outer one
+                // (spec step 4.a.vi).
+                let inner_record = match get_iterator_flattenable(agent, &mapped, false) {
+                    Ok(record) => record,
+                    Err(e) => {
+                        state.done = true;
+                        close_helper_iterators(agent, state);
+                        return Err(e);
+                    }
+                };
                 *inner = Some(inner_record);
             }
         }
@@ -1964,15 +1976,15 @@ fn zip_keyed_object(
 
 // ---- the statics ----
 
-/// GetIteratorFlattenable (spec 7.4.3): a value is either an iterable (has
-/// @@iterator) or a flat iterator (wrapped). Returns the record and whether a
-/// wrapper object was created. `accept_strings` distinguishes Iterator.from
-/// (ACCEPT_STRINGS) from Iterator.concat/zip (REJECT_STRINGS).
+/// GetIteratorFlattenable (spec 7.4.5): a value is either an iterable (has
+/// @@iterator, whose method is called) or a flat iterator (its own `next` is
+/// read). `accept_strings` distinguishes Iterator.from (REJECT_PRIMITIVES
+/// still admits a string) from Iterator.concat/zip.
 fn get_iterator_flattenable(
     agent: &mut Agent,
     value: &Value,
     accept_strings: bool,
-) -> Result<(IteratorRecord, bool), JsError> {
+) -> Result<IteratorRecord, JsError> {
     if !(matches!(value.kind(), ValueKind::Object(_) | ValueKind::Function(_))
         || accept_strings && matches!(value.kind(), ValueKind::String(_)))
     {
@@ -1985,15 +1997,12 @@ fn get_iterator_flattenable(
     let Some(method) = method else {
         // A flat iterable: the wrapper stores the value's own `next`; a
         // non-callable one surfaces as a TypeError from the first next()
-        // (spec 7.4.3 step 3: the check is deferred).
+        // (spec 7.4.5 step 3: the check is deferred).
         let next = get_property(agent, value, &JsString::from_utf8("next"), *value)?;
-        return Ok((
-            IteratorRecord {
-                iterator: *value,
-                next,
-            },
-            true,
-        ));
+        return Ok(IteratorRecord {
+            iterator: *value,
+            next,
+        });
     };
     let iterator = crate::function::call_callback(agent, &method, *value, &[])?;
     if !matches!(iterator.kind(), ValueKind::Object(_)) {
@@ -2009,13 +2018,23 @@ fn get_iterator_flattenable(
             "Iterator's next method is not callable".into(),
         ));
     }
-    Ok((IteratorRecord { iterator, next }, false))
+    Ok(IteratorRecord { iterator, next })
 }
 
+/// spec 27.1.3.2.2 Iterator.from(obj): an iterator that is already an
+/// instance of this realm's %Iterator.prototype% is returned as-is; anything
+/// else is wrapped in %WrapForValidIteratorPrototype%.
 fn iterator_from(agent: &mut Agent, _this: &Value, args: &[Value]) -> Result<Value, JsError> {
     let value = args.first().cloned().unwrap_or(Value::Undefined);
-    let (record, wrapped) = get_iterator_flattenable(agent, &value, true)?;
-    if !wrapped {
+    let record = get_iterator_flattenable(agent, &value, true)?;
+    let iterator_ctor = agent.current_realm()?.intrinsics.get(ITERATOR);
+    if let Some(ctor) = iterator_ctor
+        && to_boolean(&crate::expr::ordinary_has_instance(
+            agent,
+            &ctor,
+            &record.iterator,
+        )?)
+    {
         return Ok(record.iterator);
     }
     let proto = agent
@@ -2054,15 +2073,9 @@ fn wrap_method(
     let record = state.borrow().record.clone();
     match name {
         NEXT => {
-            let result =
-                crate::function::call_callback(agent, &record.next, record.iterator, args)?;
-            if !matches!(result.kind(), ValueKind::Object(_)) {
-                return Err(JsError::new(
-                    ErrorKind::TypeError,
-                    "Iterator result is not an object".into(),
-                ));
-            }
-            Ok(result)
+            // spec 27.1.3.2.2.1: IteratorNext with no value, and the result is
+            // returned as-is (the wrapper does not re-validate it).
+            crate::function::call_callback(agent, &record.next, record.iterator, &[])
         }
         RETURN => {
             let return_method = get_property(
@@ -2072,10 +2085,11 @@ fn wrap_method(
                 record.iterator,
             )?;
             if is_callable(&return_method) {
-                crate::function::call_callback(agent, &return_method, record.iterator, args)
+                // spec 27.1.3.2.2.2 step 6: the argument is not forwarded.
+                crate::function::call_callback(agent, &return_method, record.iterator, &[])
             } else {
-                // spec 27.1.4.2.2 step 6: no return method — a fresh result
-                // object with an undefined value (not the argument).
+                // spec 27.1.3.2.2.2 steps 4-5: no return method — a fresh
+                // result object with an undefined value (not the argument).
                 iterator_result(agent, Value::Undefined, true)
             }
         }
@@ -2201,7 +2215,7 @@ fn iterator_zip(
             if matches!(value.kind(), ValueKind::Undefined) {
                 continue;
             }
-            let (inner, _) = match get_iterator_flattenable(agent, &value, false) {
+            let inner = match get_iterator_flattenable(agent, &value, false) {
                 Ok(pair) => pair,
                 Err(e) => {
                     close_collected_throw(agent, &mut iterators);
@@ -2225,7 +2239,7 @@ fn iterator_zip(
                 return Err(e);
             }
         } {
-            let (inner, _) = match get_iterator_flattenable(agent, &element, false) {
+            let inner = match get_iterator_flattenable(agent, &element, false) {
                 Ok(pair) => pair,
                 Err(e) => {
                     // IfAbruptCloseIterators (spec 27.1.4.4.1 step 12.c.ii):
