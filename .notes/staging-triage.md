@@ -8,7 +8,7 @@ Measured with the release build and the LF test262 clone pinned at
 `4a1e9623`:
 
 ```
-slag: 53042/53167 tests passed (99.76%), 125 failed (OOM: 1, timeouts: 2)
+slag: 53059/53167 tests passed (99.80%), 108 failed (OOM: 1, timeouts: 2)
 ```
 
 Reproduce (WSL, from `javascript-zoo`):
@@ -18,7 +18,7 @@ python3 harness/test262.py ~/slag-zoo-target/release/slag -c slag \
   --test262-dir /home/t/test262-lf -j 16 -t 15 -o /tmp/staging.json test/staging
 ```
 
-The run started at 153 failures; the commits listed below closed 28.
+The run started at 153 failures; the commits listed below closed 45.
 Every remaining failure is in `test/staging/sm`, so the non-staging run is
 still 100%.
 
@@ -41,26 +41,48 @@ still 100%.
 | `RegExp.prototype.test` | follows `RegExpExec` (an own `exec` is honoured) | `65bd410f` |
 | `EscapeRegExpPattern` | escape `/` only outside a class; escaped line terminators render canonically | `65bd410f` |
 | Class field initializers | NamedEvaluation gives an instance field's anonymous function the field name (`#name` for private) | `7de66b9d` |
+| `Iterator.from` | `OrdinaryHasInstance(%Iterator%)` decides wrapping; the wrapper's `next`/`return` drop their argument and return the raw result; `flatMap` closes the outer iterator on an inner failure | `681eb11e` |
+| `%TypedArray%.prototype.set` | RequireInternalSlot, then the offset, then the buffer validity, then `ToObject`/`LengthOfArrayLike` | `9e23497c` |
+
+## Known runtime bug: per-iteration environments
+
+`test/staging/sm/TypedArray/set-detached.js` (sloppy variant) and the
+`lexical-environment/block-scoped-functions-*` failures share a VM symptom:
+a closure created in a `for (let … of …)` body whose head binds by
+destructuring loses the iteration's bindings when it is invoked from a
+native builtin (`set` → `ToNumber` → `valueOf`). `typeof` reports
+`undefined` for every binding, and a direct read throws `ReferenceError`.
+
+Minimal shape (sloppy):
+
+```js
+function* gen() {
+  for (let n of [0, 1]) yield { ta: new Int32Array(n), buf: new ArrayBuffer(n * 4) };
+}
+for (let [offset] of [[0]]) {
+  for (let source of [[], [0]]) {
+    for (let { ta, buf } of gen()) {
+      ta.set(source, { valueOf() { return buf.byteLength + offset; } });
+    }
+  }
+}
+```
+
+Only the last iteration loses its environment, so it looks like the
+per-iteration record is recycled while the closure (or the native call
+frame above it) still refers to it. Worth fixing before the Annex B cluster:
+the same defect probably explains `Environment stack underflow` in
+`RegExp/prototype-different-global`.
 
 ## Remaining, by root cause
 
 Ordered roughly by cost/benefit. Counts are test files (the harness runs a
 sloppy and a strict variant of many, so the failing-run count is higher).
 
-### 1. `Iterator.from` / wrapper prototype (11) and `flatMap` close (4)
+### 1. `flatMap` leftovers (0) — closed
 
-`Iterator.from` must wrap a non-iterator in `%WrapForValidIteratorPrototype%`:
-
-- `Iterator/from/proxy-*` — the wrapper's `next`/`return` must consult
-  `[[GetPrototypeOf]]` of the wrapped object; the engine reads only
-  `@@iterator`/`next`.
-- `Iterator/from/wrap-*` — forwarding (`next`, `return`, argument passing),
-  cross-realm wrapper identity, and returning the wrapper only for objects
-  that are not already `%Iterator.prototype%` instances.
-- `Iterator/from/wrap-next-not-object-throws` — the spec's wrapper `next`
-  returns the result *unvalidated* (our engine throws).
-- `Iterator/prototype/flatMap/*` — `IteratorClose` on the outer iterator when
-  the inner one throws (next/complete/value) or is not iterable.
+The whole `Iterator.from` / wrapper cluster and the four `flatMap` close
+cases now pass (`681eb11e`).
 
 ### 2. Class semantics (14)
 
@@ -98,12 +120,14 @@ native-code `toString` shape, which an embeddable engine need not match:
 
 ### 5. TypedArray (8) and Array (7) receivers
 
-- `TypedArray/set-{detached,detached-bigint,toobject,wrapped}`,
-  `iterator-next-with-detached`, `constructor-buffer-sequence`,
+- `TypedArray/set-detached` (sloppy only — the per-iteration environment bug
+  above), `iterator-next-with-detached`, `constructor-buffer-sequence`,
   `extensions/TypedArray-set-object-funky-length-detaches`,
   `Atomics/detached-buffers`, `extensions/ArrayBuffer-slice-arguments-detaching`
-  — the detached/`ToObject`-ordering error types and the "Cannot read
+  — the remaining detached-buffer error types and the "Cannot read
   properties of null" paths.
+- `TypedArray/set-{detached,toobject,detached-bigint}` now pass
+  (`9e23497c`).
 - `TypedArray/slice-species`, `TypedArray/iterator`, `TypedArray/at`,
   `Array/at`, `Array/toLocaleString`, `TypedArray/toLocaleString` — receiver
   and `this` handling.
