@@ -1766,31 +1766,39 @@ fn slice(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsErr
     // reads +0, not NaN — spec 25.2.3.27 with resizable buffers).
     let current = typed_array_effective_length(&slots) as u64;
     let copy_count = count.min(current.saturating_sub(k));
-    // spec 25.2.3.27 step 14.g: a same-element-type copy transfers the
-    // bytes verbatim, which preserves NaN bit patterns (an element read/
-    // write round trip would canonicalize a signalling NaN).
+    // spec 25.2.3.27 step 14.g: when the element types match the copy
+    // transfers each element's bytes verbatim, which preserves NaN bit
+    // patterns. It is per element (uint8 reads and writes), not a block
+    // copy: a species view over the same buffer must observe the writes made
+    // by earlier iterations.
     if copy_count > 0
         && let Some(target) = typed_array_slots(&result)
         && target.element_type == slots.element_type
     {
         let size = slots.element_type.size();
-        let byte_count = copy_count as usize * size;
         let src_start = slots.byte_offset + k as usize * size;
-        let bytes = slots.buffer.read(src_start, byte_count).map_err(|_| {
-            JsError::new(
-                ErrorKind::TypeError,
-                "TypedArray source view is out of bounds".into(),
-            )
-        })?;
-        target
-            .buffer
-            .write(target.byte_offset, &bytes)
-            .map_err(|_| {
-                JsError::new(
-                    ErrorKind::TypeError,
-                    "TypedArray target view is out of bounds".into(),
-                )
-            })?;
+        let dst_start = target.byte_offset;
+        let mut bytes = [0u8; crux::typed_array::MAX_ELEMENT_SIZE];
+        for i in 0..copy_count as usize {
+            slots
+                .buffer
+                .read_into(src_start + i * size, &mut bytes[..size])
+                .map_err(|_| {
+                    JsError::new(
+                        ErrorKind::TypeError,
+                        "TypedArray source view is out of bounds".into(),
+                    )
+                })?;
+            target
+                .buffer
+                .write(dst_start + i * size, &bytes[..size])
+                .map_err(|_| {
+                    JsError::new(
+                        ErrorKind::TypeError,
+                        "TypedArray target view is out of bounds".into(),
+                    )
+                })?;
+        }
         return Ok(result);
     }
     for i in 0..copy_count {

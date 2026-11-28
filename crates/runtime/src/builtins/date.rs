@@ -264,13 +264,23 @@ pub(crate) fn now_ms() -> f64 {
     crate::time::epoch_ms()
 }
 
-/// The year field of the Date Time String Format: 4 digits for 0-9999,
-/// ±6 digits otherwise.
+/// The year field of the human-readable date strings (DateString,
+/// TimeString): four digits for a non-negative year, "-" plus four digits
+/// for a negative one (spec 21.4.4.41.2).
 fn format_year(year: i64) -> String {
+    if year < 0 {
+        format!("-{:04}", year.abs())
+    } else {
+        format!("{year:04}")
+    }
+}
+
+/// The year field of the Date Time String Format: 4 digits for 0-9999,
+/// ±6 digits otherwise (spec 21.4.1.32).
+fn format_year_iso(year: i64) -> String {
     if (0..=9999).contains(&year) {
         format!("{year:04}")
     } else if year < 0 {
-        // The Date Time String Format pads an extended year to six digits.
         format!("-{:06}", year.abs())
     } else {
         format!("+{year:06}")
@@ -709,7 +719,7 @@ pub(crate) fn to_iso_string(t: f64) -> Result<String, JsError> {
     }
     Ok(format!(
         "{}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
-        format_year(year_from_time(t)),
+        format_year_iso(year_from_time(t)),
         month_from_time(t) + 1,
         date_from_time(t) as i64,
         hour_from_time(t),
