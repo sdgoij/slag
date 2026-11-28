@@ -276,7 +276,10 @@ fn parse_labeled(parser: &mut Parser) -> Result<Stmt, JsError> {
     if name == intern_utf8("await") && parser.in_async {
         return Err(parser.error_at(start, "Unexpected await label"));
     }
-    if name == intern_utf8("let") {
+    if name == intern_utf8("let") && parser.strict {
+        // `let` is an ordinary Identifier in sloppy mode (spec 12.1's
+        // strict-mode early error is what forbids it), so `let: 42` is a
+        // valid label unless the code is strict.
         return Err(parser.error_at(start, "Unexpected strict mode reserved word"));
     }
     parser.expect_punct(TokenKind::Colon)?;
