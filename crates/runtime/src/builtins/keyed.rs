@@ -576,17 +576,25 @@ fn set_data_count(agent: &Agent, id: u64) -> usize {
     })
 }
 
-/// The element at `index` of the live [[SetData]], or `None` past the end.
-/// The set-methods' per-element loops re-read the list each step, because a
-/// user `has`/`keys` call can mutate the receiver (set-like-class-mutation).
-fn set_data_at(agent: &Agent, id: u64, index: usize) -> Option<Value> {
+/// The length of the [[SetData]] List, empty (deleted) slots included. The
+/// spec's per-element loops bound their index by "the number of elements in
+/// set.[[SetData]]" — the List length, re-read each step — while the size
+/// predicates use SetDataSize (the non-empty count).
+fn set_data_len(agent: &Agent, id: u64) -> usize {
+    agent.set_entries(id).map_or(0, |entries| entries.len())
+}
+
+/// The raw [[SetData]] slot at `index`: `Some(None)` is a deleted (empty)
+/// entry, `None` is past the end. The spec's per-element loops advance an
+/// index (an empty entry is skipped, it does not end the walk) and compare
+/// it against SetDataSize, so they need the two cases apart.
+fn set_data_entry(agent: &Agent, id: u64, index: usize) -> Option<Option<Value>> {
     agent
         .set_collection(id)?
         .borrow()
         .entries
         .get(index)
-        .cloned()
-        .flatten()
+        .copied()
 }
 
 /// Whether the live [[SetData]] contains `value`.
@@ -1156,14 +1164,17 @@ fn new_set_from_data(agent: &mut Agent, data: Vec<Option<Value>>) -> Result<Valu
     Ok(Value::Object(set))
 }
 
-/// Set.prototype.union (spec 24.2.4.9): a copy of `this` plus every element
+/// Set.prototype.union (spec 24.2.4.16): a copy of `this` plus every element
 /// of `other` that is not already present.
 fn set_union(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsError> {
     let object = set_of(agent, this)?;
     let other = args.first().cloned().unwrap_or(Value::Undefined);
     let record = get_set_record(agent, &other)?;
-    let mut result = agent.set_entries(object.id()).unwrap();
+    // spec steps 4-5: the keys iterator is obtained first (its `next` lookup
+    // can run user code, which may mutate the receiver) and only then is
+    // [[SetData]] copied.
     let keys = get_iterator_from_method(agent, &record.object, &record.keys)?;
+    let mut result = agent.set_entries(object.id()).unwrap();
     while let Some(next) = crate::expr::iterator_step(agent, &keys)? {
         let value = canonicalize_key(next);
         if find_set_index(&result, &value).is_none() {
@@ -1173,33 +1184,43 @@ fn set_union(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, J
     new_set_from_data(agent, result)
 }
 
-/// Set.prototype.intersection (spec 24.2.4.3): elements of `this` present in
+/// Set.prototype.intersection (spec 24.2.4.9): elements of `this` present in
 /// `other` (scanning the smaller side).
 fn set_intersection(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsError> {
     let object = set_of(agent, this)?;
     let other = args.first().cloned().unwrap_or(Value::Undefined);
     let record = get_set_record(agent, &other)?;
-    let data = agent.set_entries(object.id()).unwrap();
-    let this_size = data.iter().filter(|e| e.is_some()).count();
+    let id = object.id();
+    let this_size = set_data_count(agent, id);
     let mut result: Vec<Option<Value>> = Vec::new();
     if this_size <= record.size {
-        for value in data.iter().flatten() {
-            let in_other = to_boolean(&crate::function::call(
-                agent,
-                &record.has,
-                record.object,
-                std::slice::from_ref(value),
-            )?);
-            if in_other && find_set_index(&result, value).is_none() {
-                result.push(Some(*value));
+        // spec 24.2.4.9 steps 6.a-6.d: walk the live [[SetData]] by index (a
+        // `has` call can delete or re-add an element) and re-read the List
+        // length as the bound after each element.
+        let mut bound = set_data_len(agent, id);
+        let mut index = 0usize;
+        while index < bound {
+            let entry = set_data_entry(agent, id, index);
+            index += 1;
+            if let Some(value) = entry.flatten() {
+                let in_other = to_boolean(&crate::function::call(
+                    agent,
+                    &record.has,
+                    record.object,
+                    std::slice::from_ref(&value),
+                )?);
+                if in_other && find_set_index(&result, &value).is_none() {
+                    result.push(Some(value));
+                }
             }
+            bound = set_data_len(agent, id);
         }
     } else {
         let keys = get_iterator_from_method(agent, &record.object, &record.keys)?;
         while let Some(next) = crate::expr::iterator_step(agent, &keys)? {
             let value = canonicalize_key(next);
-            if find_set_index(&data, &value).is_some() && find_set_index(&result, &value).is_none()
-            {
+            // spec step 9.c.i: membership is tested against the *live* set.
+            if set_data_contains(agent, id, &value) && find_set_index(&result, &value).is_none() {
                 result.push(Some(value));
             }
         }
@@ -1256,12 +1277,10 @@ fn set_symmetric_difference(
     let other = args.first().cloned().unwrap_or(Value::Undefined);
     let record = get_set_record(agent, &other)?;
     let id = object.id();
-    // The result starts as a copy of [[SetData]]; each key's membership is
-    // checked against the *live* set, because the key iterator's `next` can
-    // mutate the receiver (set-like-class-mutation keeps values deleted by
-    // the mutation and drops values re-added by it).
-    let mut result = agent.set_entries(id).unwrap();
+    // spec 24.2.4.15 steps 3-4: the keys iterator (whose `next` lookup runs
+    // user code) is obtained before [[SetData]] is copied.
     let keys = get_iterator_from_method(agent, &record.object, &record.keys)?;
+    let mut result = agent.set_entries(id).unwrap();
     while let Some(next) = crate::expr::iterator_step(agent, &keys)? {
         let value = canonicalize_key(next);
         if find_set_index(&result, &value).is_none() {
@@ -1289,18 +1308,26 @@ fn set_is_subset_of(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<V
     if set_data_count(agent, id) > record.size {
         return Ok(Value::Boolean(false));
     }
-    let mut index = 0;
-    while let Some(value) = set_data_at(agent, id, index) {
-        let in_other = to_boolean(&crate::function::call(
-            agent,
-            &record.has,
-            record.object,
-            std::slice::from_ref(&value),
-        )?);
-        if !in_other {
-            return Ok(Value::Boolean(false));
-        }
+    // spec 24.2.4.11 steps 6.a-6.d: advance an index over the live
+    // [[SetData]] (an empty entry is skipped, not an end of data), re-reading
+    // the List length as the bound after each element.
+    let mut bound = set_data_len(agent, id);
+    let mut index = 0usize;
+    while index < bound {
+        let entry = set_data_entry(agent, id, index);
         index += 1;
+        if let Some(value) = entry.flatten() {
+            let in_other = to_boolean(&crate::function::call(
+                agent,
+                &record.has,
+                record.object,
+                std::slice::from_ref(&value),
+            )?);
+            if !in_other {
+                return Ok(Value::Boolean(false));
+            }
+        }
+        bound = set_data_len(agent, id);
     }
     Ok(Value::Boolean(true))
 }
@@ -1311,14 +1338,16 @@ fn set_is_superset_of(agent: &mut Agent, this: &Value, args: &[Value]) -> Result
     let object = set_of(agent, this)?;
     let other = args.first().cloned().unwrap_or(Value::Undefined);
     let record = get_set_record(agent, &other)?;
-    let data = agent.set_entries(object.id()).unwrap();
-    let this_size = data.iter().filter(|e| e.is_some()).count();
+    let id = object.id();
+    let this_size = set_data_count(agent, id);
     if this_size < record.size {
         return Ok(Value::Boolean(false));
     }
     let keys = get_iterator_from_method(agent, &record.object, &record.keys)?;
     while let Some(next) = crate::expr::iterator_step(agent, &keys)? {
-        if find_set_index(&data, &canonicalize_key(next)).is_none() {
+        // spec 24.2.4.7 step 8.a: membership is tested against the live set
+        // (the key iterator's `next` can add elements to it).
+        if !set_data_contains(agent, id, &canonicalize_key(next)) {
             crate::expr::iterator_close(agent, &keys)?;
             return Ok(Value::Boolean(false));
         }
@@ -1335,18 +1364,23 @@ fn set_is_disjoint_from(agent: &mut Agent, this: &Value, args: &[Value]) -> Resu
     // The size is read once; the element loop walks the live [[SetData]]
     // (set-like-class-mutation: `has` deletes and re-adds mid-iteration).
     if set_data_count(agent, id) <= record.size {
-        let mut index = 0;
-        while let Some(value) = set_data_at(agent, id, index) {
-            let in_other = to_boolean(&crate::function::call(
-                agent,
-                &record.has,
-                record.object,
-                std::slice::from_ref(&value),
-            )?);
-            if in_other {
-                return Ok(Value::Boolean(false));
-            }
+        let mut bound = set_data_len(agent, id);
+        let mut index = 0usize;
+        while index < bound {
+            let entry = set_data_entry(agent, id, index);
             index += 1;
+            if let Some(value) = entry.flatten() {
+                let in_other = to_boolean(&crate::function::call(
+                    agent,
+                    &record.has,
+                    record.object,
+                    std::slice::from_ref(&value),
+                )?);
+                if in_other {
+                    return Ok(Value::Boolean(false));
+                }
+            }
+            bound = set_data_len(agent, id);
         }
         return Ok(Value::Boolean(true));
     }

@@ -834,43 +834,14 @@ fn find_ecma_accessor(
         // A deferred namespace in the chain triggers its module's evaluation
         // on a non-symbol-like access (import-defer [[GetOwnProperty]]).
         crate::module::ensure_deferred_namespace_evaluation_key(agent, obj, key)?;
-        // A proxy forwards [[Get]]/[[Set]] to its target when the handler
-        // has no get/set trap (spec 10.5.8 step 5 / 10.5.9 step 5): the
-        // target's own descriptor and prototype chain are then probed with
-        // ordinary internal methods, never with the proxy's traps. When the
-        // trap is present the crux [[Get]]/[[Set]] runs it, so report no
-        // agent-dispatched accessor here.
-        if let crux::object::ObjectKind::Proxy(slots) = &obj.kind {
-            let (target, handler) = match (*slots.target.borrow(), *slots.handler.borrow()) {
-                (Some(target), Some(handler)) => (target, handler),
-                // A revoked proxy throws via the crux path; report no
-                // accessor so [[Get]]/[[Set]] surfaces the TypeError.
-                _ => return Ok(None),
-            };
-            let trap_name = match which {
-                AccessorKind::Get => "get",
-                AccessorKind::Set => "set",
-            };
-            // GetMethod on the handler (spec 10.5.8/10.5.9 step 2).
-            let trap = match handler.kind() {
-                ValueKind::Object(handler_obj) => {
-                    handler_obj.get_method(&JsString::from_utf8(trap_name))?
-                }
-                _ => None,
-            };
-            if trap.is_some() {
-                return Ok(None);
-            }
-            let target_obj = match target.kind() {
-                ValueKind::Object(obj) => Some(obj),
-                ValueKind::Function(f) => f.object.handle(),
-                _ => None,
-            };
-            let Some(target_obj) = target_obj else {
-                return Ok(None);
-            };
-            prototype = Some(target_obj);
-            continue;
+        // A proxy's [[Get]]/[[Set]] runs the handler's trap exactly once
+        // (spec 10.5.8/10.5.9 step 2), and the crux path can invoke an
+        // ECMAScript getter/setter itself, so the pre-walk must not look the
+        // trap up (a handler that is itself a proxy or has an accessor for
+        // the trap name would observe the second lookup). The crux [[Get]]
+        // also forwards to the target when the trap is absent.
+        if matches!(obj.kind, crux::object::ObjectKind::Proxy(_)) {
+            return Ok(None);
         }
         // The Integer-Indexed exotic intercepts canonical numeric index keys
         // (its [[Get]]/[[Set]] do not consult the prototype chain), so

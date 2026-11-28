@@ -198,17 +198,20 @@ fn reflect_method(agent: &mut Agent, name: &str, args: &[Value]) -> Result<Value
                     "Reflect.construct requires a constructor target".into(),
                 ));
             }
-            let new_target = match arg(2) {
-                v if v.is_undefined() => target,
-                other => {
-                    if !crate::function::is_constructor(agent, &other) {
-                        return Err(JsError::new(
-                            ErrorKind::TypeError,
-                            "Reflect.construct newTarget must be a constructor".into(),
-                        ));
-                    }
-                    other
+            // spec 28.1.2: newTarget defaults to target only when the
+            // argument is *absent*; an explicit `undefined` must still be a
+            // constructor.
+            let new_target = if args.len() > 2 {
+                let other = arg(2);
+                if !crate::function::is_constructor(agent, &other) {
+                    return Err(JsError::new(
+                        ErrorKind::TypeError,
+                        "Reflect.construct newTarget must be a constructor".into(),
+                    ));
                 }
+                other
+            } else {
+                target
             };
             let list = list_from_array_like(agent, &arg(1))?;
             crate::function::construct(agent, &target, &list, &new_target)
@@ -233,9 +236,12 @@ fn reflect_method(agent: &mut Agent, name: &str, args: &[Value]) -> Result<Value
         "get" => {
             let obj = object_of(&arg(0))?;
             let key = crate::context::to_property_key(agent, &arg(1))?;
-            let receiver = match arg(2) {
-                v if v.is_undefined() => Value::Object(obj),
-                other => other,
+            // spec 28.1.6: the receiver defaults to target only when the
+            // argument is *absent*; an explicit `undefined` is passed through.
+            let receiver = if args.len() > 2 {
+                arg(2)
+            } else {
+                Value::Object(obj)
             };
             crate::context::get_property_key(agent, &Value::Object(obj), &key, receiver)
         }
@@ -315,9 +321,13 @@ fn reflect_method(agent: &mut Agent, name: &str, args: &[Value]) -> Result<Value
             // boilerplate must come first (see `put_value`).
             crate::function::ensure_deferred_before_structural(agent, &obj)?;
             let value = arg(2);
-            let receiver = match arg(3) {
-                v if v.is_undefined() => Value::Object(obj),
-                other => other,
+            // spec 28.1.13: absent receiver defaults to target; an explicit
+            // `undefined` stays undefined (the [[Set]] then fails for a data
+            // write and still invokes an inherited setter).
+            let receiver = if args.len() > 3 {
+                arg(3)
+            } else {
+                Value::Object(obj)
             };
             let status = obj.set_with_receiver_key(&key, value, receiver, false)?;
             Ok(Value::Boolean(status))

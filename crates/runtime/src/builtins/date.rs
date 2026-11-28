@@ -270,8 +270,8 @@ fn format_year(year: i64) -> String {
     if (0..=9999).contains(&year) {
         format!("{year:04}")
     } else if year < 0 {
-        // Negative years pad to at least four digits (no forced six).
-        format!("-{:04}", year.abs())
+        // The Date Time String Format pads an extended year to six digits.
+        format!("-{:06}", year.abs())
     } else {
         format!("+{year:06}")
     }

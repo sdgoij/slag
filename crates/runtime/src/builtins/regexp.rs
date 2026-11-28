@@ -732,10 +732,20 @@ fn test(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsErro
 /// and Get(R, "flags") so overridden accessors are honored and the flags
 /// come back in the canonical (sorted) order.
 fn to_string_method(agent: &mut Agent, this: &Value, _args: &[Value]) -> Result<Value, JsError> {
-    regexp_state(agent, this)?; // thisRegExpValue brand check
+    // spec 22.2.5.10 step 2: only `Type(R) is Object` is checked — any object
+    // composes from its own `source`/`flags` (so `{}` renders
+    // "/undefined/undefined" and %RegExp.prototype% "/"+"(?:)").
+    if !matches!(this.kind(), ValueKind::Object(_) | ValueKind::Function(_)) {
+        return Err(JsError::new(
+            ErrorKind::TypeError,
+            "RegExp.prototype.toString called on a non-object".into(),
+        ));
+    }
+    // spec 22.2.5.10 steps 3-4: ToString(Get(R, "source")) runs to
+    // completion before Get(R, "flags") — a proxy observes the order.
     let source = get_property(agent, this, &JsString::from_utf8("source"), *this)?;
-    let flags = get_property(agent, this, &JsString::from_utf8("flags"), *this)?;
     let source_text = crate::context::to_string(agent, &source)?;
+    let flags = get_property(agent, this, &JsString::from_utf8("flags"), *this)?;
     let flags_text = crate::context::to_string(agent, &flags)?;
     let mut units = Vec::with_capacity(source_text.len() + flags_text.len() + 2);
     units.push(b'/' as u16);

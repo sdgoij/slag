@@ -160,7 +160,8 @@ fn to_fixed(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, Js
         return Ok(number_to_string(number));
     }
     let f = fraction_count as u32;
-    let negative = number < 0.0 || (number == 0.0 && number.is_sign_negative());
+    // spec 21.1.3.4 step 10: the sign is present only when x < 0, so -0 reads "0".
+    let negative = number < 0.0;
     let int_value = crux::number::to_fixed_scale(number.abs(), f);
     let mut digits = int_value.to_decimal();
     let mut out = String::new();
@@ -746,7 +747,7 @@ mod tests {
         assert_eq!(text("(0.1).toFixed(20)"), "0.10000000000000000555");
         assert_eq!(text("(1.5).toFixed(0)"), "2");
         assert_eq!(text("(2.5).toFixed(0)"), "3");
-        assert_eq!(text("(-0).toFixed(2)"), "-0.00");
+        assert_eq!(text("(-0).toFixed(2)"), "0.00");
         assert_eq!(
             text("(1000000000000000128).toFixed(0)"),
             "1000000000000000128"

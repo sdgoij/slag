@@ -3373,6 +3373,13 @@ const INLINE_FRAME: usize = 8;
 /// depth and bounds the per-`Vm` reservation.
 const MAX_VALUE_STACK: usize = 1 << 16;
 
+/// Array literals above this element count take the incremental
+/// `ArrayBegin`/`ArrayElement` lowering instead of the fused `ArrayFast`
+/// create. `ArrayFast` needs one value-stack slot per element, so a literal
+/// at the cap (the 2^16-entry Unicode tables in `test/staging/sm`) cannot
+/// fit; the incremental form holds only the array plus the current element.
+const ARRAY_FAST_MAX_ELEMENTS: usize = 1024;
+
 /// The same-stack lane's depth bound (see `run_inner_impl`'s call arm): the
 /// lane runs the callee in the driver's loop, so no native frame grows per
 /// level and the value-stack guard is the only bound on runaway recursion. A
@@ -22376,6 +22383,7 @@ impl Compiler {
                 // literal, where the fused create measures no faster — keeps
                 // the per-element steps below.
                 if !literal.elements.is_empty()
+                    && literal.elements.len() <= ARRAY_FAST_MAX_ELEMENTS
                     && literal
                         .elements
                         .iter()

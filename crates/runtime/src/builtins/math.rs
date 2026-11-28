@@ -484,6 +484,19 @@ fn unary(body: fn(f64) -> f64) -> NativeFn {
     Box::new(move |_, _, args| Ok(Value::Number(body(arg(args, 0)?))))
 }
 
+/// `Math.atanh` (spec 21.3.2.6). Rust's `f64::atanh` routes through
+/// `log1p(2x/(1-x))`, whose `1 - x` cancels catastrophically for `x` near 1
+/// (~400 ULP at x = -0.9999983). Split at 0.5: the direct
+/// `0.5 * ln((1+x)/(1-x))` is exact up to the logarithm when `|x| >= 0.5`,
+/// while `log1p` keeps the small-`x` branch accurate.
+fn atanh(x: f64) -> f64 {
+    if x.abs() < 0.5 {
+        0.5 * (2.0 * x / (1.0 - x)).ln_1p()
+    } else {
+        0.5 * ((1.0 + x) / (1.0 - x)).ln()
+    }
+}
+
 /// Install the `Math` intrinsic and the global `Math` binding (spec 21.3.1)
 /// during SetDefaultGlobalBindings.
 pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
@@ -525,7 +538,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
         ("asin", 1, unary(f64::asin)),
         ("asinh", 1, unary(f64::asinh)),
         ("atan", 1, unary(f64::atan)),
-        ("atanh", 1, unary(f64::atanh)),
+        ("atanh", 1, unary(atanh)),
         ("cbrt", 1, unary(f64::cbrt)),
         ("ceil", 1, unary(f64::ceil)),
         ("clz32", 1, unary(clz32)),

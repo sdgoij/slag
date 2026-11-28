@@ -4914,7 +4914,7 @@ impl JsObject {
                 if let PropertyKey::String(id) = key {
                     let text = lookup(*id);
                     if let Some(index) = canonical_numeric_index_string(text.as_slice())
-                        && index >= 0.0
+                        && !index.is_sign_negative()
                         && index.trunc() == index
                         && (index as usize) < string.len()
                     {
@@ -5185,7 +5185,8 @@ fn string_get_own_property(string: &JsString, key: &PropertyKey) -> Option<Prope
     };
     let text = lookup(*id);
     let index = canonical_numeric_index_string(text.as_slice())?;
-    if index < 0.0 || index.trunc() != index {
+    // spec 10.4.3.1: -0 and any negative index are not string elements.
+    if index.is_sign_negative() || index.trunc() != index {
         return None;
     }
     let length = string.len() as f64;
