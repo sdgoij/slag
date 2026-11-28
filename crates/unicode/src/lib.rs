@@ -142,6 +142,28 @@ pub fn simple_case_fold(cp: u32) -> u32 {
         0x1FD3 => return 0x0390, // iota with dialytika and oxia → tonos
         0x1FE3 => return 0x03B0, // upsilon with dialytika and oxia → tonos
         0xFB05 => return 0xFB06, // long s t ligature → st ligature
+        // Greek symbol/letter variants whose lowercase is themselves but
+        // whose CaseFolding.txt simple mapping is the base letter.
+        0x03D0 => return 0x03B2, // beta symbol → beta
+        0x03D1 => return 0x03B8, // theta symbol → theta
+        0x03D5 => return 0x03C6, // phi symbol → phi
+        0x03D6 => return 0x03C0, // pi symbol → pi
+        0x03F0 => return 0x03BA, // kappa symbol → kappa
+        0x03F1 => return 0x03C1, // rho symbol → rho
+        0x03F4 => return 0x03B8, // capital theta symbol → theta
+        0x03F5 => return 0x03B5, // lunate epsilon symbol → epsilon
+        0x1FBE => return 0x03B9, // prosgegrammeni → iota
+        0x1E9B => return 0x1E61, // long s with dot above → s with dot above
+        // Cyrillic small-letter variants (Unicode 9.0 additions).
+        0x1C80 => return 0x0432, // rounded ve → ve
+        0x1C81 => return 0x0434, // long-legged de → de
+        0x1C82 => return 0x043E, // narrow o → o
+        0x1C83 => return 0x0441, // narrow es → es
+        0x1C84 => return 0x0442, // tall te → te
+        0x1C85 => return 0x0442, // three-legged te → te
+        0x1C86 => return 0x044A, // tall hard sign → hard sign
+        0x1C87 => return 0x0463, // yat → yat
+        0x1C88 => return 0xA64B, // broad uk → uk
         _ => {}
     }
     match char_of(cp) {

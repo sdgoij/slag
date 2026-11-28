@@ -8,7 +8,7 @@ Measured with the release build and the LF test262 clone pinned at
 `4a1e9623`:
 
 ```
-slag: 53128/53167 tests passed (99.93%), 39 failed (OOM: 1, timeouts: 2)
+slag: 53131/53167 tests passed (99.93%), 36 failed (OOM: 1, timeouts: 2)
 ```
 
 Reproduce (WSL, from `javascript-zoo`):
@@ -22,7 +22,7 @@ Use `-v` and parse its `path: <verdict> <ms>` lines; `-o` hangs after
 printing the summary (the harness never reaches `reporter.write`), so an
 output file is only written when the run is left to finish on its own.
 
-The run started at 153 failures; the commits listed below closed 114.
+The run started at 153 failures; the commits listed below closed 117.
 Every remaining failure is in `test/staging/sm`, so the non-staging areas
 are still at 100%. The counts below are failing test *files*.
 
@@ -94,6 +94,9 @@ are still at 100%. The counts below are failing test *files*.
 | Escaped statement keyword | an escaped spelling is an IdentifierName, never the keyword, so the statement dispatcher falls through to the label/expression arms (`\u0064o { } while (0)` no longer parses as a do-while) | this commit |
 | Retroactive strict params | a body `"use strict"` re-validates the parsed parameter names against the future-reserved words, not only `eval`/`arguments` and duplicates | this commit |
 | `Function` private names | the dynamic-`Function` body runs the private-name lexical walk with an empty enclosing-class env, so `this.#x` with no declaration is a SyntaxError | this commit |
+| Simple case folding | `simple_case_fold` gained the compatibility simple folds the `to_lowercase` approximation missed (Greek symbol variants ϐϑϕϖϰϱϴϵ, prosgegrammeni ι, long-s-with-dot ẛ, the Cyrillic 1C80–1C88 additions) | this commit |
+| Unicode backreference boundary | a `/u` backreference no longer matches only the lead half of a surrogate pair in the input (and an empty backreference no longer probes out of bounds) | this commit |
+| `@@replace` read order | the accumulation loop reads `LengthOfArrayLike` (`length`) before `0`/`index`/captures/`groups`, matching the spec's observable order | this commit |
 
 ## Closed: the per-iteration environment bug
 
@@ -357,14 +360,20 @@ but snapshotting the whole `pending` vec turned it into an O(n²) walk
 snapshot is O(1), which keeps `tco-finally` at ~6 ms; the leak itself is still
 there and should be fixed by resetting the control state on that back edge.
 
-### 9. RegExp leftovers (3)
+### 9. RegExp leftovers — closed
 
-- `RegExp/replace-trace` — observable operation order in `@@replace`.
-- `RegExp/unicode-back-reference`, `unicode-ignoreCase` — canonicalization of
-  lone surrogates and simple case folding (`ι`).
+`RegExp/replace-trace`, `unicode-back-reference`, and `unicode-ignoreCase`
+are closed. The fold table was missing the compatibility simple mappings
+(the Greek symbol variants, `ι`, `ẛ`, and the Cyrillic `1C80`–`1C88`
+additions) that `to_lowercase` does not produce; a `/u` backreference now
+rejects a match whose boundary falls inside a surrogate pair; and the
+`@@replace` accumulation loop reads `length` before `0`/`index`/captures/
+`groups`. The built-ins `named-groups/unicode-references` crash the boundary
+check first exposed (an empty backreference at position 0 indexed `end - 1`)
+is fixed too.
 
-The two `*-local-tolength-recompilation` files closed with the exec-order
-fix: RegExpBuiltinExec reads `lastIndex` (ToLength) *before* the
+The two `*-local-tolength-recompilation` files closed earlier with the
+exec-order fix: RegExpBuiltinExec reads `lastIndex` (ToLength) *before* the
 pattern/flags, so a `valueOf` calling `compile()` is honored by that same
 exec.
 

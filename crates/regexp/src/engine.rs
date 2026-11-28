@@ -942,7 +942,15 @@ impl<'a, 'i> Matcher<'a, 'i> {
                         }
                         let captured = &self.ctx.input[s..e];
                         let window = &self.ctx.input[window_start..window_end];
-                        if units_eq(&self.ctx, captured, window, *fold) {
+                        if units_eq(&self.ctx, captured, window, *fold)
+                            && !(self.ctx.unicode
+                                && boundary_splits_pair(
+                                    self.ctx.input,
+                                    window_start,
+                                    window_end,
+                                    self.dir,
+                                ))
+                        {
                             self.pos = advance(self.pos, self.dir, len);
                             true
                         } else {
@@ -1636,6 +1644,31 @@ fn is_word_char_at(ctx: &Ctx<'_>, pos: usize, extra_folded: bool) -> bool {
                 || (extra_folded && unicode::is_ascii_word_char(canonicalize(true, c)))
         }
         None => false,
+    }
+}
+
+fn is_lead_surrogate(u: u16) -> bool {
+    (0xD800..=0xDBFF).contains(&u)
+}
+
+fn is_trail_surrogate(u: u16) -> bool {
+    (0xDC00..=0xDFFF).contains(&u)
+}
+
+/// In unicode mode a backreference must match whole code points: a match whose
+/// boundary falls inside a surrogate pair is rejected (spec 22.2.2.7.2). A
+/// forward match fails when its last unit is a lead surrogate followed by a
+/// trail surrogate in the input; a backward match fails when its first unit is
+/// a trail surrogate preceded by a lead surrogate.
+fn boundary_splits_pair(input: &[u16], start: usize, end: usize, dir: i32) -> bool {
+    if end <= start {
+        // An empty backreference consumes no unit, so it cannot split a pair.
+        return false;
+    }
+    if dir > 0 {
+        end < input.len() && is_lead_surrogate(input[end - 1]) && is_trail_surrogate(input[end])
+    } else {
+        start > 0 && is_trail_surrogate(input[start]) && is_lead_surrogate(input[start - 1])
     }
 }
 

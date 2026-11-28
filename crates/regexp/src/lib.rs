@@ -655,6 +655,45 @@ mod tests {
     }
 
     #[test]
+    fn unicode_backreference_does_not_split_a_surrogate_pair() {
+        // In unicode mode a backreference must match whole code points: a
+        // lone lead surrogate captured before `bar` must not match when the
+        // input at that position is the lead half of a pair (spec 22.2.2.7.2).
+        let re = compile(
+            "foo(.+)bar\\1"
+                .encode_utf16()
+                .collect::<Vec<u16>>()
+                .as_slice(),
+            f("u"),
+        )
+        .unwrap();
+        let mut paired: Vec<u16> = "foo".encode_utf16().collect();
+        paired.push(0xD834);
+        paired.extend("bar".encode_utf16());
+        paired.push(0xD834);
+        paired.push(0xDC00);
+        assert!(re.exec(&paired, 0).is_none());
+        // A lead surrogate that is not followed by a trail still matches.
+        let mut lone: Vec<u16> = "foo".encode_utf16().collect();
+        lone.push(0xD834);
+        lone.extend("bar".encode_utf16());
+        lone.push(0xD834);
+        lone.push(0xD834);
+        assert!(re.exec(&lone, 0).is_some());
+        // A backreference to an unset group is empty and must not probe the
+        // input bounds (it used to index `end - 1` at position 0).
+        let empty = compile(
+            "(a)?b\\1".encode_utf16().collect::<Vec<u16>>().as_slice(),
+            f("u"),
+        )
+        .unwrap();
+        let m = empty
+            .exec(&"b".encode_utf16().collect::<Vec<u16>>(), 0)
+            .unwrap();
+        assert_eq!(m[0], Some((0, 1)));
+    }
+
+    #[test]
     fn lookahead_and_lookbehind() {
         let re = compile(
             "a(?=b)".encode_utf16().collect::<Vec<u16>>().as_slice(),

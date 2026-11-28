@@ -1371,6 +1371,11 @@ fn symbol_replace(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Val
     let mut accumulated: Vec<u16> = Vec::new();
     let mut next_source_position = 0usize;
     for result in results {
+        // spec 22.2.7.3 step 10: LengthOfArrayLike reads `length` before the
+        // `0`/`index`/capture/`groups` accesses (the trace fixtures observe
+        // this order on an accessor-bearing result).
+        let result_length = array_length(agent, &result)?;
+        let captures_count = result_length.saturating_sub(1);
         let matched_value = get_property(agent, &result, &JsString::from_utf8("0"), result)?;
         let matched = crate::context::to_string(agent, &matched_value)?;
         let match_length = matched.len();
@@ -1389,8 +1394,6 @@ fn symbol_replace(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Val
             string_length
         };
         let mut captures: Vec<Value> = Vec::new();
-        let result_length = array_length(agent, &result)?;
-        let captures_count = result_length.saturating_sub(1);
         for i in 1..=captures_count {
             let capture =
                 get_property(agent, &result, &JsString::from_utf8(&i.to_string()), result)?;
