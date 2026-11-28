@@ -8,7 +8,7 @@ Measured with the release build and the LF test262 clone pinned at
 `4a1e9623`:
 
 ```
-slag: 53096/53167 tests passed (99.87%), 71 failed (OOM: 1, timeouts: 2)
+slag: 53099/53167 tests passed (99.87%), 68 failed (OOM: 1, timeouts: 2)
 ```
 
 Reproduce (WSL, from `javascript-zoo`):
@@ -22,7 +22,7 @@ Use `-v` and parse its `path: <verdict> <ms>` lines; `-o` hangs after
 printing the summary (the harness never reaches `reporter.write`), so an
 output file is only written when the run is left to finish on its own.
 
-The run started at 153 failures; the commits listed below closed 82.
+The run started at 153 failures; the commits listed below closed 85.
 Every remaining failure is in `test/staging/sm`, so the non-staging areas
 are still at 100%. The counts below are failing test *files*.
 
@@ -67,7 +67,8 @@ are still at 100%. The counts below are failing test *files*.
 | `Array.from` / `of` / `fromAsync`, species ctors | IsConstructor is the runtime slot check, not crux's "every ECMAScript function" | this commit |
 | `@@unscopables` | exactly the spec's 16 names (so `with` still sees `indexOf`, `map`, …) | this commit |
 | `Array.prototype.filter` | no trailing `Set(length)`; the species object already carries the length | this commit |
-| TypedArray non-index [[Set]] | the `throw` flag was hard-coded false, so `ta.length = n` never threw | this commit |
+| TypedArray non-index [[Set]] | the `throw` flag was hard-coded false, so `ta.length = n` never threw | `f216cd4b` |
+| A `finally` interrupted by a contained transfer | the pending control the finally was draining is snapshotted per handler and restored when the body completes normally | this commit |
 
 ## Closed: the per-iteration environment bug
 
@@ -151,6 +152,7 @@ What the audit established, and what it cost to learn:
 
 Ordered roughly by cost/benefit. Counts are test files (the harness runs a
 sloppy and a strict variant of many, so the failing-run count is higher).
+68 files remain.
 
 ### 1. `flatMap` leftovers (0) — closed
 
@@ -274,11 +276,40 @@ contextual keyword spelled with an escape (`st\u0061tic`, `o\u0066`,
 "had an escape" bit. `syntax/let-as-label` and
 `syntax/escaped-let-static-identifier` are fixed by `8ac2b409`.
 
-### 8. `FinallyEnd without a pending control` (2)
+### 8. `FinallyEnd without a pending control` — closed
 
-`Function/return-finally`, `generators/return-finally` — a VM control-flow
-bug: a `return` in `try` with `finally` (and a generator's `return`) reaches
-`FinallyEnd` with no pending control.
+`Function/return-finally` and `generators/return-finally` were one VM
+control-flow bug: the pending control a `finally` is draining was *discarded*
+when a transfer inside the finally overrode it, so a finally whose own abrupt
+completion was then contained again (a `break`/`continue` of a loop that lives
+inside the finally) reached `FinallyEnd` with nothing to apply.
+
+Example:
+
+```js
+try { return 42 } finally { do try { return 43 } finally { break } while (0) }
+```
+
+The inner `return 43` pops the outer `Return 42` (correct: it overrides), the
+`break` pops `Return 43`, the do-while swallows the break, and the finally
+completes *normally*, so B (return 42) must still be applied.
+
+`SaveCompletion` now snapshots the record the finally is draining (stack
+length + the top record, keyed by the try statement's handler so a nested
+finally's skipped restore cannot shadow an enclosing one), and
+`RestoreCompletion` puts it back when the body completes normally. The steps
+carry the handler index for that reason; the per-step JIT gets
+`save_completion`/`restore_completion` helpers (the optimizing tier already
+refuses `EnterTry`, so it needs nothing).
+
+Trap found while measuring: a compiled **self**-tail-call back edge re-enters
+the body without resetting the Vm's control stacks, so a body that enters a
+`finally` and then tail-calls itself leaves one `pending` record per
+iteration. That leak is pre-existing (harmless while nothing read the stack),
+but snapshotting the whole `pending` vec turned it into an O(n²) walk
+(14 s for the 100 000-iteration `tco-finally` fixture). The per-handler
+snapshot is O(1), which keeps `tco-finally` at ~6 ms; the leak itself is still
+there and should be fixed by resetting the control state on that back edge.
 
 ### 9. RegExp leftovers (5)
 
@@ -307,7 +338,7 @@ bug: a `return` in `try` with `finally` (and a generator's `return`) reaches
 `extensions/error-tostring-function`, `String/internalUsage`,
 `String/unicode-braced` (string-literal `\u{…}`),
 `expressions/{destructuring-array-done,optional-chain,short-circuit-compound-assignment-anon-fns}`,
-`destructuring/order-super`, `generators/{iteration,runtime}`,
+`destructuring/order-super`, `generators/runtime`,
 `fields/await-identifier-script` (`await` as an identifier in a script).
 
 `expressions/destructuring-array-default-simple` is flaky: it failed one
@@ -317,8 +348,6 @@ blind.
 
 ## Notes for the next rounds
 
-- `Iterator.from` is the single biggest cluster: one wrapper implementation
-  closes 15 files.
 - The class-body ASI rule (arrow-ended field initializer) is a parser change
   shared by 4 NamedEvaluation tests and is also what makes
   `function-name-computed-01/02` pass in V8.
@@ -326,3 +355,9 @@ blind.
   implementation-defined.
 - The three stress tests are expected to stay: two timeouts at the 15 s
   deadline and one 4 GB OOM are by definition too slow.
+- Follow-up in the JIT: the compiled self-tail-call back edge re-enters the
+  body without resetting the Vm's control stacks (`try_stack`, `pending`,
+  `pending_saves`), so a tail call made inside a `finally` leaves one pending
+  record per iteration. Correct today only because nothing later reads that
+  stack in the same activation; resetting it on the back edge (or refusing
+  the fast path when the body has try machinery) would close it.

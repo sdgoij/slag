@@ -2252,14 +2252,53 @@ impl Vm {
                     self.args.push(value);
                 }
             }
-            Step::SaveCompletion => {
+            Step::SaveCompletion { handler } => {
                 self.completion_stack
                     .push((self.completion, self.completion_is_empty));
+                // The finally's own evaluation may override the pending it is
+                // draining (a `return`/`throw` inside it pops the record); if
+                // that transfer is then contained by a loop that lives inside
+                // the finally, the finally still completes normally and must
+                // apply its saved B completion (spec 14.15.4 step 4). Only the
+                // record being drained can go missing, so the snapshot is the
+                // stack length plus that record, keyed by the try statement's
+                // handler (a nested finally's skipped restore must not shadow
+                // an enclosing one).
+                let saved_len = self.pending.len();
+                let saved_top = self.pending.last().cloned();
+                if let Some(entry) = self
+                    .pending_saves
+                    .iter_mut()
+                    .find(|(key, _, _)| key == handler)
+                {
+                    entry.1 = saved_len;
+                    entry.2 = saved_top;
+                } else {
+                    self.pending_saves.push((*handler, saved_len, saved_top));
+                }
             }
-            Step::RestoreCompletion => {
+            Step::RestoreCompletion { handler } => {
                 if let Some((value, empty)) = self.completion_stack.pop() {
                     self.completion = value;
                     self.completion_is_empty = empty;
+                }
+                if let Some(position) = self
+                    .pending_saves
+                    .iter()
+                    .position(|(key, _, _)| key == handler)
+                {
+                    let (_, saved_len, saved_top) = self.pending_saves.swap_remove(position);
+                    if self.pending.len() > saved_len {
+                        self.pending.truncate(saved_len);
+                    }
+                    // The saved record is back in place unless the body popped
+                    // it; pushing only then keeps a normal finally's restore a
+                    // no-op.
+                    if let Some(record) = saved_top
+                        && self.pending.len() < saved_len
+                    {
+                        self.pending.push(record);
+                    }
                 }
             }
             Step::FusedCompoundLocal { slot, op, rhs } => {

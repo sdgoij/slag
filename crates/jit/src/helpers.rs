@@ -158,6 +158,12 @@ pub enum Helper {
     ContinueControl,
     ThrowControl,
     FinallyEnd,
+    /// Snapshot the pending-control stack for a finally's try handler
+    /// (`Step::SaveCompletion`).
+    SaveCompletion,
+    /// Put the handler's pending-control snapshot back when the finally body
+    /// completes normally (`Step::RestoreCompletion`).
+    RestoreCompletion,
     CatchBind,
     DispatchError,
     SwitchDisc,
@@ -323,6 +329,8 @@ impl Helper {
             Helper::ContinueControl => "continue_control",
             Helper::ThrowControl => "throw_control",
             Helper::FinallyEnd => "finally_end",
+            Helper::SaveCompletion => "save_completion",
+            Helper::RestoreCompletion => "restore_completion",
             Helper::CatchBind => "catch_bind",
             Helper::DispatchError => "dispatch_error",
             Helper::SwitchDisc => "switch_disc",
@@ -826,6 +834,8 @@ pub struct JitHelpers {
     pub continue_control: Option<extern "C" fn(vm: *mut c_void, ip: u64, target: u64) -> u64>,
     pub throw_control: Option<extern "C" fn(vm: *mut c_void, ip: u64, value: u64) -> u64>,
     pub finally_end: Option<extern "C" fn(vm: *mut c_void, ip: u64) -> u64>,
+    pub save_completion: Option<extern "C" fn(vm: *mut c_void, handler: u64) -> u64>,
+    pub restore_completion: Option<extern "C" fn(vm: *mut c_void, handler: u64) -> u64>,
     pub catch_bind: Option<extern "C" fn(vm: *mut c_void, step: u64) -> u64>,
     pub dispatch_error: Option<extern "C" fn(vm: *mut c_void, ip: u64) -> u64>,
     /// Switch steps (Cut 56): `SwitchDisc` stores the discriminant;
@@ -1054,6 +1064,8 @@ impl JitHelpers {
             continue_control: None,
             throw_control: None,
             finally_end: None,
+            save_completion: None,
+            restore_completion: None,
             catch_bind: None,
             dispatch_error: None,
             switch_disc: None,
@@ -1215,6 +1227,8 @@ impl JitHelpers {
             Helper::ContinueControl => self.continue_control.map(|f| f as usize as u64),
             Helper::ThrowControl => self.throw_control.map(|f| f as usize as u64),
             Helper::FinallyEnd => self.finally_end.map(|f| f as usize as u64),
+            Helper::SaveCompletion => self.save_completion.map(|f| f as usize as u64),
+            Helper::RestoreCompletion => self.restore_completion.map(|f| f as usize as u64),
             Helper::CatchBind => self.catch_bind.map(|f| f as usize as u64),
             Helper::DispatchError => self.dispatch_error.map(|f| f as usize as u64),
             Helper::SwitchDisc => self.switch_disc.map(|f| f as usize as u64),
@@ -1847,6 +1861,14 @@ pub extern "C" fn test_throw_control(_vm: *mut c_void, _ip: u64, value: u64) -> 
 
 pub extern "C" fn test_finally_end(_vm: *mut c_void, _ip: u64) -> u64 {
     Value::Number(87.0).bits()
+}
+
+pub extern "C" fn test_save_completion(_vm: *mut c_void, _handler: u64) -> u64 {
+    Value::Number(187.0).bits()
+}
+
+pub extern "C" fn test_restore_completion(_vm: *mut c_void, _handler: u64) -> u64 {
+    Value::Number(188.0).bits()
 }
 
 pub extern "C" fn test_catch_bind(_vm: *mut c_void, _step: u64) -> u64 {

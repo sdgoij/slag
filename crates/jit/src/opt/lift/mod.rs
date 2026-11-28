@@ -664,8 +664,8 @@ fn stack_delta(step: &Step) -> Result<i32, Unsupported> {
         | Step::NormalizeCompletion
         | Step::ListBegin
         | Step::ListEnd
-        | Step::SaveCompletion
-        | Step::RestoreCompletion
+        | Step::SaveCompletion { .. }
+        | Step::RestoreCompletion { .. }
         | Step::FunctionDeclInit { .. } => 0,
         // The value-discarding update (`i++` in a `for` head): a read-update-store
         // that pushes nothing.
@@ -1462,8 +1462,8 @@ fn emit_step(
         Step::NormalizeCompletion
         | Step::ListBegin
         | Step::ListEnd
-        | Step::SaveCompletion
-        | Step::RestoreCompletion
+        | Step::SaveCompletion { .. }
+        | Step::RestoreCompletion { .. }
         | Step::DebugCheck { .. } => {}
         Step::Binary(op) => {
             let right = stack.pop().ok_or(Unsupported::Stack)?;

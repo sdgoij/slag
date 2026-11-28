@@ -632,8 +632,8 @@ fn step_name(step: &Step) -> &'static str {
         | Step::NormalizeCompletion
         | Step::ListBegin
         | Step::ListEnd
-        | Step::SaveCompletion
-        | Step::RestoreCompletion => "Completion",
+        | Step::SaveCompletion { .. }
+        | Step::RestoreCompletion { .. } => "Completion",
         Step::JumpIfRelLimit { .. } => "JumpIfRelLimit",
         Step::JumpIfEqImm { .. } | Step::JumpIfNeqImm { .. } => "JumpIfEqImm/NeqImm",
         Step::TypedArrayLengthHoist { .. } => "TypedArrayLengthHoist",
@@ -9593,12 +9593,20 @@ impl<'a> Lowerer<'a> {
                 let _res = self.call_slow(self.sig_tdz, Helper::LeaveBlock, &[])?;
                 self.fall_through(index);
             }
-            Step::SaveCompletion | Step::RestoreCompletion => {
-                // The completion register is unobservable in the certified
-                // model (the pending control carries the finally's deferred
-                // return/throw; the body result comes from the machine-code
-                // return), so the finally's save/restore round trip is a
-                // no-op — same treatment as `ResetCompletion`.
+            Step::SaveCompletion { handler } => {
+                // The statement-completion register is unobservable in the
+                // certified model, but the pending-control snapshot is not:
+                // a nested finally that overrides the control this one is
+                // draining must be able to put it back when it completes
+                // normally (see the interpreter's `SaveCompletion`).
+                let handler_imm = self.builder.ins().iconst(types::I64, *handler as i64);
+                let _res = self.call_slow(self.sig_bool, Helper::SaveCompletion, &[handler_imm])?;
+                self.fall_through(index);
+            }
+            Step::RestoreCompletion { handler } => {
+                let handler_imm = self.builder.ins().iconst(types::I64, *handler as i64);
+                let _res =
+                    self.call_slow(self.sig_bool, Helper::RestoreCompletion, &[handler_imm])?;
                 self.fall_through(index);
             }
             Step::SwitchDisc => {

@@ -1271,6 +1271,14 @@ pub struct JitSlowPaths {
     /// `DISPATCH_DONE` (a completed return), or `DISPATCH_PROPAGATE` (an
     /// escaping throw).
     pub finally_end: extern "C" fn(ctx: *mut c_void, ip: u64) -> u64,
+    /// `Step::SaveCompletion`: snapshot the pending-control stack for the
+    /// try statement identified by `handler`, so a nested finally that
+    /// overrides the pending it drains can be undone when the outer finally
+    /// body completes normally. Returns 0.
+    pub save_completion: extern "C" fn(ctx: *mut c_void, handler: u64) -> u64,
+    /// `Step::RestoreCompletion`: put back the snapshot `save_completion`
+    /// took for `handler` (a missing entry leaves the stack alone). Returns 0.
+    pub restore_completion: extern "C" fn(ctx: *mut c_void, handler: u64) -> u64,
     /// `Step::CatchBind` (Cut 55): bind the catch parameter and instantiate
     /// the catch body's declarations; the parameter is read back from the
     /// running body at `step`.
@@ -1589,6 +1597,8 @@ pub static JIT_SLOW_PATHS: JitSlowPaths = JitSlowPaths {
     continue_control,
     throw_control,
     finally_end,
+    save_completion,
+    restore_completion,
     catch_bind,
     dispatch_error,
     switch_disc,
@@ -5489,6 +5499,50 @@ extern "C" fn finally_end(ctx: *mut c_void, ip: u64) -> u64 {
             dispatch_result(ctx, vm, result)
         }
     }
+}
+
+extern "C" fn save_completion(ctx: *mut c_void, handler: u64) -> u64 {
+    let ctx = unsafe { ctx_of(ctx) };
+    let vm = unsafe { &mut *ctx.vm };
+    // Mirrors the interpreter's `SaveCompletion`: the stack length plus the
+    // record this finally is draining, keyed by the try statement's handler so
+    // a nested finally's skipped restore cannot shadow an enclosing one.
+    let handler = handler as usize;
+    let saved_len = vm.pending.len();
+    let saved_top = vm.pending.last().cloned();
+    if let Some(entry) = vm
+        .pending_saves
+        .iter_mut()
+        .find(|(key, _, _)| *key == handler)
+    {
+        entry.1 = saved_len;
+        entry.2 = saved_top;
+    } else {
+        vm.pending_saves.push((handler, saved_len, saved_top));
+    }
+    Value::Undefined.bits()
+}
+
+extern "C" fn restore_completion(ctx: *mut c_void, handler: u64) -> u64 {
+    let ctx = unsafe { ctx_of(ctx) };
+    let vm = unsafe { &mut *ctx.vm };
+    let handler = handler as usize;
+    if let Some(position) = vm
+        .pending_saves
+        .iter()
+        .position(|(key, _, _)| *key == handler)
+    {
+        let (_, saved_len, saved_top) = vm.pending_saves.swap_remove(position);
+        if vm.pending.len() > saved_len {
+            vm.pending.truncate(saved_len);
+        }
+        if let Some(record) = saved_top
+            && vm.pending.len() < saved_len
+        {
+            vm.pending.push(record);
+        }
+    }
+    Value::Undefined.bits()
 }
 
 extern "C" fn catch_bind(ctx: *mut c_void, step: u64) -> u64 {

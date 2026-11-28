@@ -899,11 +899,23 @@ pub enum Step {
     ListEnd,
     /// Save the statement-completion register before a `finally` block runs:
     /// the finally's statements must not clobber the completion of the
-    /// statement whose control passes through it (spec 14.15.5).
-    SaveCompletion,
+    /// statement whose control passes through it (spec 14.15.5). `handler`
+    /// keys the pending-control snapshot taken at the same point, so the
+    /// snapshot of an enclosing finally survives a nested finally whose own
+    /// restore was skipped by an abrupt exit.
+    SaveCompletion {
+        handler: usize,
+    },
     /// Restore the statement-completion register after a `finally` block
-    /// completed normally (an abrupt finally replaces the completion anyway).
-    RestoreCompletion,
+    /// completed normally (an abrupt finally replaces the completion anyway),
+    /// along with the pending control saved for `handler`. A transfer inside
+    /// the finally may override the pending it is draining (a `return`/`throw`)
+    /// and then be contained again by a loop that lives inside the finally; the
+    /// finally then still completes normally and must apply its saved B
+    /// completion (spec 14.15.4 step 4).
+    RestoreCompletion {
+        handler: usize,
+    },
     LeaveBlock,
     EnterTry {
         handler: usize,
@@ -2647,7 +2659,7 @@ impl Trace for TryFrame {
 /// run on to its own normal completion, which still applies the pending. The
 /// question is a step range ([`Handler::finally_end`]), not an environment
 /// depth — an env-free finally leaves those equal.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum PendingControl {
     Normal {
         after: usize,
@@ -4578,6 +4590,12 @@ impl VmScratch {
 pub(crate) struct SavedControl {
     try_stack: Vec<TryFrame>,
     pending: Vec<PendingControl>,
+    /// Snapshots of `pending` taken when a finally body starts, keyed by the
+    /// try statement's `handler` index: the stack length and the record this
+    /// finally was draining. A nested finally's `restore` is skipped when it
+    /// exits abruptly, so the snapshot is looked up by key rather than popped.
+    /// `SaveCompletion` overwrites an entry on a re-entry.
+    pending_saves: Vec<(usize, usize, Option<PendingControl>)>,
     thrown: Option<Value>,
     resume_abrupt: Option<ResumeAbrupt>,
     for_of_stepping: bool,
@@ -4605,6 +4623,11 @@ impl Trace for SavedControl {
     fn trace(&self, visit: &mut dyn FnMut(GcAny)) {
         self.try_stack.trace(visit);
         self.pending.trace(visit);
+        for (_, _, top) in &self.pending_saves {
+            if let Some(control) = top {
+                control.trace(visit);
+            }
+        }
         self.thrown.trace(visit);
         self.resume_abrupt.trace(visit);
         for state in &self.for_in_stack {
@@ -4854,6 +4877,14 @@ pub struct Vm {
     /// Pending control transfers awaiting their finally (a stack: nested
     /// finallys push their own pending instead of overwriting an outer one).
     pub pending: Vec<PendingControl>,
+    /// The per-handler pending-control snapshots a finally body saves at its
+    /// start (see `SaveCompletion`): the stack length plus the record the
+    /// finally is draining, so a contained transfer that popped it can be
+    /// undone when the body completes normally. Storing one record (not the
+    /// whole stack) keeps the per-iteration cost O(1) for a self-tail-call
+    /// loop, where a compiled back edge re-enters the body without resetting
+    /// the Vm's control stacks.
+    pub pending_saves: Vec<(usize, usize, Option<PendingControl>)>,
     pub thrown: Option<Value>,
     pub resume_abrupt: Option<ResumeAbrupt>,
     /// Whether the innermost for-of is stepping its iterator (`ForOfNext`):
@@ -5065,6 +5096,11 @@ impl Trace for Vm {
         self.completion.trace(visit);
         self.try_stack.trace(visit);
         self.pending.trace(visit);
+        for (_, _, top) in &self.pending_saves {
+            if let Some(control) = top {
+                control.trace(visit);
+            }
+        }
         self.thrown.trace(visit);
         self.resume_abrupt.trace(visit);
         // The suspended-loop/iteration stacks hold live values and iterator
@@ -5219,6 +5255,7 @@ impl Vm {
             completion: Value::Undefined,
             try_stack: Vec::new(),
             pending: Vec::new(),
+            pending_saves: Vec::new(),
             thrown: None,
             resume_abrupt: None,
             for_of_stepping: false,
@@ -5381,6 +5418,7 @@ impl Vm {
     pub(crate) fn is_control_free(&self) -> bool {
         self.try_stack.is_empty()
             && self.pending.is_empty()
+            && self.pending_saves.is_empty()
             && self.thrown.is_none()
             && self.resume_abrupt.is_none()
             && !self.for_of_stepping
@@ -5411,6 +5449,7 @@ impl Vm {
     pub(crate) fn clear_control_state(&mut self) {
         self.try_stack.clear();
         self.pending.clear();
+        self.pending_saves.clear();
         self.thrown = None;
         self.resume_abrupt = None;
         self.for_of_stepping = false;
@@ -5441,6 +5480,7 @@ impl Vm {
         self.saved_control.push(SavedControl {
             try_stack: std::mem::take(&mut self.try_stack),
             pending: std::mem::take(&mut self.pending),
+            pending_saves: std::mem::take(&mut self.pending_saves),
             thrown: self.thrown.take(),
             resume_abrupt: self.resume_abrupt.take(),
             for_of_stepping: self.for_of_stepping,
@@ -5542,6 +5582,7 @@ impl Vm {
             .expect("a nested run's saved control state is pushed before it runs");
         self.try_stack = control.try_stack;
         self.pending = control.pending;
+        self.pending_saves = control.pending_saves;
         self.thrown = control.thrown;
         self.resume_abrupt = control.resume_abrupt;
         self.for_of_stepping = control.for_of_stepping;
@@ -5593,6 +5634,7 @@ impl Vm {
         self.completion = Value::Undefined;
         self.try_stack.clear();
         self.pending.clear();
+        self.pending_saves.clear();
         self.thrown = None;
         self.resume_abrupt = None;
         self.for_of_stepping = false;
@@ -10524,8 +10566,8 @@ impl Vm {
                 | Step::TemplateSub
                 | Step::TemplateJoin { .. }
                 | Step::ArgsSpread
-                | Step::SaveCompletion
-                | Step::RestoreCompletion
+                | Step::SaveCompletion { .. }
+                | Step::RestoreCompletion { .. }
                 | Step::FusedCompoundLocal { .. }
                 | Step::JumpIfLtImm { .. }
                 | Step::JumpIfEqImm { .. }
@@ -22031,7 +22073,9 @@ impl Compiler {
         if let Some(finalizer) = finalizer {
             let finally_start = self.steps.len();
             self.handlers[handler_index].finally = Some(finally_start);
-            self.emit(Step::SaveCompletion);
+            self.emit(Step::SaveCompletion {
+                handler: handler_index,
+            });
             self.emit(Step::ListBegin);
             self.try_depth += 1;
             // A return in the finally is tail-safe (it overrides the pending
@@ -22043,7 +22087,9 @@ impl Compiler {
             self.tail_safe_depth = saved_safe;
             self.try_depth -= 1;
             self.emit(Step::ListEnd);
-            self.emit(Step::RestoreCompletion);
+            self.emit(Step::RestoreCompletion {
+                handler: handler_index,
+            });
             self.emit(Step::FinallyEnd);
             // The step after `FinallyEnd` closes the finally's own range: a
             // transfer targeting a step in `[finally_start, here)` stays inside
