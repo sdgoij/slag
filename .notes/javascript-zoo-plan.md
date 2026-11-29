@@ -409,6 +409,31 @@ Traps:
     so the lookups are O(1): build 40 ms, walk 41 ms. Making it weak is how the
     roots trace it (keys are ephemerons, not strong children), not the shape of
     its data.
+  - **A `WeakSet` was the same `Vec` with the same linear scan.** No fixture
+    exercised it and nothing measured it, so this is structural symmetry rather
+    than a staged-fixture win: `weak_set_data` is a `SetCollection` now (the
+    entries-plus-index a strong `Set` keeps), the compaction calls its
+    `rebuild_index`, and the snapshot writer and the v8 facade read
+    `data.entries`. Two things are worth recording.
+    - **The compaction's slot renumbering is the hazard, not the weakness.**
+      `Vec::retain` moves every survivor down, so an index row left over from
+      before the collection points at the wrong element:
+      `the_compaction_keeps_a_weak_sets_survivors_findable` adds 500 kept and
+      500 dying elements interleaved and requires every survivor to answer
+      `has` afterwards. It fails with the `rebuild_index()` removed, which is
+      the mutation that matters here — with all entries surviving, nothing
+      renumbers and the test would pass anyway.
+    - **An in-process weakness assertion measures the script, not the table.**
+      A first attempt filled the set from a script, nulled the array that held
+      the elements, scrubbed the native stack and collected: all 1 000 survived.
+      The elements were not being retained by the weak table — a `var` binding
+      holding the array outlives the `run_script` call that made it, and one
+      retained array retains every element in it, which no stack scrub reaches.
+      Filling the set from Rust instead (`#[inline(never)]` helper, only the
+      table holding the boxes) collects all 1 000, which is what
+      `a_weak_set_holds_its_elements_only_weakly` pins; the pre-existing
+      ephemeron-lifetime tests cover the script-driven path through the heap's
+      live count.
   - **The GC's ephemeron fixpoint was a pass per chain level.** The fixture is
     a `WeakMap` used as a linked list 100 000 deep, so each pass marked one more
     link and re-scanned every edge: O(edges × depth), 84 s for one collection.

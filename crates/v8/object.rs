@@ -1280,7 +1280,7 @@ fn preview_entries_of(agent: &runtime::Agent, id: u64) -> Option<(Vec<EngineValu
         return Some((entries, true));
     }
     if let Some(cell) = agent.weak_set_entries(id) {
-        let values = cell.borrow().iter().flatten().copied().collect();
+        let values = cell.borrow().entries.iter().flatten().copied().collect();
         return Some((values, false));
     }
     if let Some(cell) = agent.map_iter_record(id) {

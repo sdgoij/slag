@@ -73,3 +73,5 @@ pub use wasm;
 
 #[cfg(test)]
 mod litbench;
+#[cfg(test)]
+pub(crate) mod test_support;

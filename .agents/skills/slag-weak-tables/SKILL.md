@@ -17,14 +17,14 @@ be traced as strong children, or the map would keep its own keys alive.
 `MapCollection`'s `slot` / `get_value` / `set` / `push_new` / `remove` /
 `rebuild_index` live in `builtins/keyed.rs`.
 
-The history matters: this was a `Vec<MapEntry>` with a `find_index` linear
-scan, which made every `set`/`get` O(n) — 25.9 s to build a 100 000-entry map
-and 12.4 s to walk it. A new weak structure should start from the strong
-collection's storage for the same reason.
+`weak_set_data: RefCell<IdMap<Rc<RefCell<SetCollection>>>>` — likewise the
+`SetCollection` (`entries` + `KeyedIndex` + `collided`) a strong `Set` keeps;
+its `add` / `contains` / `remove` / `rebuild_index` are in `builtins/keyed.rs`.
 
-`WeakSet` has **not** been converted yet (`weak_set_data` is still
-`Vec<SetEntry>` with `find_set_index`), so the same O(n²) is latent there. No
-fixture covers it; treat it as a known follow-up rather than a pattern to copy.
+The history is why both are: as `Vec<MapEntry>` / `Vec<SetEntry>` with a
+`find_index` / `find_set_index` linear scan, every lookup was O(n) — 25.9 s to
+build a 100 000-entry map and 12.4 s to walk it. A new weak structure starts
+from the strong collection's storage for the same reason.
 
 ## Tracing: register ephemerons, do not trace
 

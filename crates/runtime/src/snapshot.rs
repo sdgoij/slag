@@ -2849,7 +2849,7 @@ fn children(agent: &Agent, object: &Handle<JsObject>) -> Result<Vec<Value>, Unsu
         }
     } else if let Some(data) = agent.weak_set_entries(object.id()) {
         let data = data.borrow();
-        for entry in data.iter().flatten() {
+        for entry in data.entries.iter().flatten() {
             children.push(*entry);
         }
     }
@@ -3227,7 +3227,7 @@ fn write_keyed(
         _ => {
             if let Some(data) = agent.weak_set_entries(id) {
                 let data = data.borrow();
-                elements.extend(data.iter().flatten().copied());
+                elements.extend(data.entries.iter().flatten().copied());
             }
         }
     }
@@ -5710,7 +5710,13 @@ impl Builder<'_> {
                                 crate::agent::SetCollection::from_entries(elements),
                             );
                         } else {
-                            self.agent.register_weak_set(id, elements);
+                            // The weak table keeps the same entry list and
+                            // accelerator; its weakness is how the roots trace
+                            // it, not the shape of its data.
+                            self.agent.register_weak_set(
+                                id,
+                                crate::agent::SetCollection::from_entries(elements),
+                            );
                         }
                     }
                 }

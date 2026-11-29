@@ -744,7 +744,7 @@ pub(crate) struct AgentRoots {
     /// keys are traced as ephemerons rather than strong edges.
     pub(crate) weak_map_data: RefCell<IdMap<Rc<RefCell<MapCollection>>>>,
     /// The [[WeakSetData]] of WeakSet instances (spec 26.4.1).
-    pub(crate) weak_set_data: RefCell<IdMap<Rc<RefCell<Vec<SetEntry>>>>>,
+    pub(crate) weak_set_data: RefCell<IdMap<Rc<RefCell<SetCollection>>>>,
     /// The [[IteratedMap]], [[MapNextIndex]], and [[MapIterationKind]] of Map
     /// iterators, keyed by iterator-object identity (spec 24.1.6). The map
     /// value is `None` once iteration is done.
@@ -1330,13 +1330,16 @@ impl AgentRoots {
         }
         for cell in self.weak_set_data.borrow().values() {
             let mut data = cell.borrow_mut();
-            data.retain(|entry| match entry {
+            data.entries.retain(|entry| match entry {
                 Some(element) => match value_box_addr(element) {
                     Some(element) => !is_dead(element.addr()),
                     None => true,
                 },
                 None => false,
             });
+            // Compaction renumbered the slots, so the accelerator's rows are
+            // stale (and a dropped element's rows would dangle).
+            data.rebuild_index();
         }
         // GC-4 WeakRef: a dead target clears the entry (deref → undefined).
         for target in self.weak_ref_targets.borrow_mut().values_mut() {
@@ -1977,7 +1980,7 @@ impl Trace for AgentRoots {
                     crux::heap::note_aborted_trace();
                     return;
                 };
-                for element in data.iter().flatten() {
+                for element in data.entries.iter().flatten() {
                     if let Some(element) = value_box_addr(element) {
                         crux::heap::note_ephemeron(element, element);
                     }
@@ -3242,7 +3245,7 @@ impl Agent {
     }
 
     /// The [[WeakSetData]] entry list of `id`, when the object is a WeakSet.
-    pub fn weak_set_entries(&self, id: u64) -> Option<Rc<RefCell<Vec<SetEntry>>>> {
+    pub fn weak_set_entries(&self, id: u64) -> Option<Rc<RefCell<SetCollection>>> {
         self.roots.weak_set_data.borrow().get(&id).cloned()
     }
 
@@ -3566,7 +3569,7 @@ impl Agent {
             .insert(id, Rc::new(RefCell::new(entries)));
     }
 
-    pub(crate) fn register_weak_set(&self, id: u64, entries: Vec<SetEntry>) {
+    pub(crate) fn register_weak_set(&self, id: u64, entries: SetCollection) {
         self.roots
             .weak_set_data
             .borrow_mut()

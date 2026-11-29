@@ -416,7 +416,7 @@ impl crate::agent::SetCollection {
         self.entries.iter().filter(|entry| entry.is_some()).count()
     }
 
-    fn rebuild_index(&mut self) {
+    pub(crate) fn rebuild_index(&mut self) {
         self.index.clear();
         self.collided = false;
         for (slot, entry) in self.entries.iter().enumerate() {
@@ -1530,10 +1530,7 @@ fn weak_set_add(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value
     }
     preserve_weak_target(&value);
     let data = agent.weak_set_entries(object.id()).unwrap();
-    let mut data = data.borrow_mut();
-    if find_set_index(&data, &value).is_none() {
-        data.push(Some(value));
-    }
+    data.borrow_mut().add(value);
     Ok(*this)
 }
 
@@ -1545,8 +1542,7 @@ fn weak_set_has(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value
         return Ok(Value::Boolean(false));
     }
     let data = agent.weak_set_entries(object.id()).unwrap();
-    let data = data.borrow();
-    Ok(Value::Boolean(find_set_index(&data, &value).is_some()))
+    Ok(Value::Boolean(data.borrow().contains(&value)))
 }
 
 /// WeakSet.prototype.delete (spec 26.4.3.2).
@@ -1557,13 +1553,7 @@ fn weak_set_delete(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Va
         return Ok(Value::Boolean(false));
     }
     let data = agent.weak_set_entries(object.id()).unwrap();
-    let mut data = data.borrow_mut();
-    if let Some(index) = find_set_index(&data, &value) {
-        data[index] = None;
-        Ok(Value::Boolean(true))
-    } else {
-        Ok(Value::Boolean(false))
-    }
+    Ok(Value::Boolean(data.borrow_mut().remove(&value)))
 }
 
 /// AddEntriesFromIterable (spec 24.1.1.1): iterate `[key, value]` pairs and
@@ -1795,7 +1785,7 @@ fn weak_set_construct(
 ) -> Result<Value, JsError> {
     let proto = get_prototype_from_constructor(agent, new_target, WEAK_SET_PROTO)?;
     let set = JsObject::ordinary_object_create(Some(proto));
-    agent.register_weak_set(set.id(), Vec::new());
+    agent.register_weak_set(set.id(), crate::agent::SetCollection::default());
     let set_value = Value::Object(set);
     let iterable = args.first().cloned().unwrap_or(Value::Undefined);
     if matches!(iterable.kind(), ValueKind::Undefined | ValueKind::Null) {
@@ -2777,6 +2767,110 @@ mod tests {
             ValueKind::Number(n) => n,
             other => panic!("expected a number, got {other:?}"),
         }
+    }
+
+    /// The compaction renumbers the entry slots, so the index has to be rebuilt
+    /// with it: a `has` served from a stale row would answer for the wrong
+    /// element, or for none. Every second element is dropped here, so every
+    /// survivor moves down a slot.
+    ///
+    /// The dying elements are added from a call whose frame is gone by the time
+    /// the collection runs. An element a script still names through a live
+    /// binding stays reachable — a `var` holding an array of them outlives the
+    /// script that made it — so a table that keeps them all says nothing about
+    /// the compaction.
+    #[test]
+    fn the_compaction_keeps_a_weak_sets_survivors_findable() {
+        let mut agent = Agent::new();
+        agent.initialize_host_defined_realm().unwrap();
+        agent
+            .run_script(
+                "var ws = new WeakSet, live = [];
+                 for (var i = 0; i < 500; i++) {
+                   var kept = {}; live.push(kept); ws.add(kept);
+                   (function () { ws.add({}); })();
+                 }",
+            )
+            .unwrap();
+        let ws = agent.run_script("ws").unwrap();
+        let id = match ws.kind() {
+            ValueKind::Object(object) => object.id(),
+            other => panic!("expected an object, got {other:?}"),
+        };
+
+        agent.collect_garbage();
+        assert_eq!(
+            agent.weak_set_entries(id).unwrap().borrow().live_count(),
+            500,
+            "the array holds half the elements, so half the entries survive"
+        );
+        assert_eq!(
+            agent
+                .run_script("live.every(function (o) { return ws.has(o); })")
+                .unwrap(),
+            Value::Boolean(true),
+            "every survivor is still found after the slots were renumbered"
+        );
+    }
+
+    /// A `WeakSet`'s elements are reachable only through whatever else holds
+    /// them: the table withholds them from the trace (each is its own ephemeron
+    /// key) and the compaction drops an entry once its element's box is swept.
+    ///
+    /// The elements are made here rather than by a script because a script's
+    /// own machinery outlives it: the Vm's operand stack and the compiled body's
+    /// feedback vectors still name the objects after the `var` that held them is
+    /// reassigned, and neither is a native stack word `scrub_stack` can reach. A
+    /// script-driven version of this test measures those caches instead of the
+    /// weak table — it reads 1000 survivors however correct the table is. A
+    /// helper's frame is retired and the region below it scrubbed, which is the
+    /// pattern `.notes/host-object-gc.md` §5 records.
+    #[test]
+    fn a_weak_set_holds_its_elements_only_weakly() {
+        let mut agent = Agent::new();
+        agent.initialize_host_defined_realm().unwrap();
+        agent.run_script("var ws = new WeakSet;").unwrap();
+        let ws = agent.run_script("ws").unwrap();
+        let id = match ws.kind() {
+            ValueKind::Object(object) => object.id(),
+            other => panic!("expected an object, got {other:?}"),
+        };
+
+        #[inline(never)]
+        fn fill(agent: &mut Agent, ws: &Value) {
+            for _ in 0..1000 {
+                let object = crux::object::JsObject::ordinary_object_create(None);
+                weak_set_add(agent, ws, &[Value::Object(object)]).unwrap();
+            }
+        }
+
+        fill(&mut agent, &ws);
+        assert_eq!(
+            agent.weak_set_entries(id).unwrap().borrow().live_count(),
+            1000,
+            "the set holds every element it was given"
+        );
+
+        crate::test_support::scrub_stack(32);
+        agent.collect_garbage();
+        assert_eq!(
+            agent.weak_set_entries(id).unwrap().borrow().live_count(),
+            0,
+            "nothing else holds the elements, so the set must not keep them alive"
+        );
+    }
+
+    #[test]
+    fn weak_set_operations_use_same_value_identity() {
+        assert_eq!(
+            text(
+                "(function(){ var ws = new WeakSet(); var a = {}, b = {};
+                   ws.add(a).add(a).add(b);
+                   return ws.has(a) + '|' + ws.has(b) + '|' + ws.delete(a) + '|' + ws.has(a) + '|' + ws.delete(a);
+                 })()"
+            ),
+            "true|true|true|false|false"
+        );
     }
 
     /// A `WeakMap` used as a linked list: every entry's value is the next
