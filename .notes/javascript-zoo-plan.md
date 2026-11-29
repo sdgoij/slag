@@ -424,3 +424,6 @@ Traps:
     is what `a_weak_map_chain_survives_a_collection` pins.
   The full zoo sweep is now **53159/53167 (99.98%), 8 failed** — the documented
   out-of-scope set, with no timeouts and no OOM — and the sweep takes 3m19s.
+  The reusable procedure (measure the slope, retention vs pacing, the
+  pristine-binary bisect) and the census of defects live in
+  `.agents/skills/slag-scaling-defects`.

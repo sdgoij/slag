@@ -1,0 +1,141 @@
+---
+name: slag-scaling-defects
+description: Load when a conformance or stress fixture times out, OOMs, or grows memory without bound — `staging/sm` stress fixtures, a `sweep` hang, a heap that only a `$262.gc()` shrinks, or a per-item cost (KB/block, ms/op) that does not scale linearly. Covers the measure-the-slope procedure, the census of defects already found (dead steps per empty block, insertion-sort TypedArray sort, linear-scan weak tables, pass-per-level ephemeron fixpoint, unbounded source-keyed caches), the registrations trap that breaks a linearized ephemeron fixpoint silently, telling GC pacing from retention, and the pristine-binary bisect that isolates which change broke it.
+---
+
+# Slag scaling defects
+
+A fixture that fails on a deadline or a memory cap is not "too slow" — it is a
+missing bound somewhere, and it is usually a data structure chosen for one
+operation's convenience. Two `staging/sm` fixtures and one OOM were all of
+this shape, and all three fell to the same procedure.
+
+Do not raise the deadline. The `.rules` hard rule is 15 s, and a `hang` under
+it is the real result.
+
+## Measure the slope before reading any code
+
+A per-item cost tells you which of the three shapes a defect is:
+
+- **Flat per item** as the item count doubles (KB/block, ms/op) — linear, so
+  the cost is in the item itself, not in an interaction between items.
+- **×2 per doubling** — the algorithm is fine and the constant is large.
+- **×4 per doubling** — quadratic; there is a linear scan, a pass per level, or
+  a per-item full re-scan behind it.
+
+Fork the engine and take `ru_maxrss` from `os.wait4` for peak RSS, and print
+`Date.now()` deltas from the script to split the phases (build / collect /
+read). `--test262-object` gives the script `$262.gc()` so a phase boundary can
+be forced. Probe scripts live in `scratch/` (gitignored) and are not part of
+the tree.
+
+Real numbers from this procedure: 1.22 KB resident per *empty block* of a
+2^21-block program; 33 s to sort one 262 144-element `Int16Array`; 25.9 s to
+build a 100 000-entry `WeakMap`, 84 s for one collection, 12.4 s to walk it.
+
+## Retention is not pacing
+
+Before concluding "leak", force a major collection periodically from the
+script (`$262.gc()` every few thousand iterations) and re-measure. If the peak
+collapses, the memory is collectible and the peak was garbage accumulating
+between collections — `new Function` at 200 000 distinct sources went from
+537 MB to 159 MB when the real retention was fixed, and to 35 MB with a major
+every 5 000 iterations. Only the first number is a bug.
+
+The converse test: memory that survives a major and keeps growing with the
+item count is retained. Then find the owner, and check whether the owner is a
+cache keyed by something unbounded (source text, an `Rc` address, a node
+address).
+
+## Isolate with a pristine binary
+
+When several changes are in flight, `git stash push -- <paths>` and rebuild, or
+revert one file (`git checkout HEAD -- crates/crux/src/heap.rs`) and rebuild.
+Both are ~1 minute for `-p cli` with the shared target dir, and either
+answers "was it me?" exactly. This is what turned a chain-truncation into "the
+ephemeron worklist", after the chain probe disagreed with a pristine run.
+
+## The census
+
+Each of these was a missing bound, each is fixed, and each has a guard:
+
+- **Dead steps per empty block.** `StmtKind::Block` used to emit
+  `ListBegin; EnterBlock; LeaveBlock; ListEnd` for `{}`. None of the four is
+  observable for an empty block (`ListEnd` restores the pair `ListBegin`
+  saved, and nothing inside can read the scope or `return` past it).
+  `compile_statement` emits nothing now.
+- **`TypedArray.prototype.sort` was an insertion sort.** O(n²), 33 s for
+  262 144 elements. A comparator that throws does *not* require insertion
+  sort: `stable_sort_by` (the array built-ins' merge sort, in
+  `builtins/array.rs`) returns on the first failing comparison, so no later
+  comparison runs, which is the whole of the spec's requirement. It is
+  `pub(crate)` for exactly this reuse.
+- **A `WeakMap` was a `Vec` scanned linearly.** See `slag-weak-tables`.
+- **The ephemeron fixpoint was a pass per level.** See below.
+- **`EVAL_PARSE_CACHE` and `AgentRoots::script_bodies` were unbounded and
+  keyed by the exact source text.** An eval loop that builds a new string each
+  iteration gains nothing from them (every lookup misses) yet pins an AST and
+  a compiled body per iteration. Bounded by `script::CACHED_SOURCES` (64
+  entries) and `script::MAX_CACHED_SOURCE` (1 MiB of source);
+  `script::cache_source_entry` is the insert that enforces both.
+- **`FUNCTION_BODY_CACHE` and `PARAMS_CACHE` pinned a one-shot body.** A
+  `new Function` AST is built per call and dropped, so those site caches can
+  never answer for it — but an entry pins the body, the param slice and the
+  assembled source, and the pinned body keeps its `compiled_bodies` entry
+  alive. `instantiate_function_from_source` (CreateDynamicFunction and the
+  snapshot restore) now builds the `Rc`s directly instead of going through the
+  caches. Both caches assume a body is *never* dropped — that is what makes
+  its address a sound key — so do not "fix" them by bounding them.
+
+## Making the ephemeron fixpoint linear
+
+`WeakMap`/`WeakSet` values are reachable only while their key is: the entries
+are registered as ephemeron edges (`note_ephemeron` → `EPHEMERONS`, a
+thread-local `Vec<(GcAny, GcAny)>` in `crates/crux/src/heap.rs`), and a
+fixpoint promotes value → mark → its children → more keys. The original
+implementation made one pass per level, so a `WeakMap` used as a linked list
+cost O(edges × depth): 84 s for a 100 000-deep chain.
+
+A worklist makes it O(edges + boxes promoted): group the edges by key address,
+promote the values of every marked key, and re-examine only the keys that the
+promotion marked. `resolve_ephemerons` (mark bits),
+`resolve_precise_ephemerons` (the GC-4 `AddrSet`), and the minor's
+`mark_young` (whose reachability rule is `is_marked() || !is_young()`) all have
+this shape.
+
+**The trap: a fixpoint must copy the registrations, never take them.** One
+major collection runs *two* fixpoints. The GC-4 precise pass resolves the edges
+against its own mark set, then the conservative pass resolves the same edges
+against the mark bits. A `std::mem::take` in the first one leaves the second
+with no edges, so nothing is promoted, the chain is never marked past the
+first level, and the weak compaction then keeps entries whose values were
+swept. The symptom is a chain that stops partway (`has()` false for a key a
+linear scan still finds — the tell is a *dangling* `Value` whose slot was
+reused, so `key_word` reads the new object's id) while **every existing
+fixture still passes**, because the fixture that would catch it is excluded by
+its own timeout. `ephemeron_edges()` copies for that reason; only the caller
+clears the list, after the last fixpoint.
+
+The minor keeps its own registrations until its sweep, and the retained-box
+re-run needs them again, so "clear when you are done" means "after the last
+fixpoint that can read them", never "when you finish consuming".
+
+## Guards
+
+A scaling fix gets a test that fails on the *shape*, not on a clock:
+
+- `a_weak_map_chain_survives_a_collection` — a 5 000-link `WeakMap` chain,
+  two collections, then a walk that must still see all 5 001 objects. It is
+  the chain shape (not the speed) that pins the registrations rule.
+- `evaluating_distinct_sources_keeps_the_caches_bounded`,
+  `dynamic_functions_do_not_pin_their_bodies`,
+  `the_compiled_body_table_reclaims_bodies_that_are_gone`.
+
+Prefer asserting a count or an invariant over elapsed time. A timing assertion
+is a flake; a count (entries, links, live bodies) is not.
+
+## Related
+
+`slag-weak-tables` for the weak-collection storage and tracing rules;
+`slag-perf-measurement` for A/B-ing a change's wall clock;
+`slag-gc-rooting` for values held in Rust locals across a collection.

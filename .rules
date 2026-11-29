@@ -32,6 +32,8 @@ See the following skills for full details:
 - **Testing requirements**: `minix-testing` skill
 - **Commit message format**: `git-commit-messages` skill
 - **GC rooting of GC values held in runtime/builtin locals**: `slag-gc-rooting` skill
+- **Weak collections, ephemerons, weak compaction**: `slag-weak-tables` skill
+- **A fixture that times out, OOMs, or grows without bound**: `slag-scaling-defects` skill
 
 ## Sweep timeouts
 
