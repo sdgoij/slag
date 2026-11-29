@@ -14,6 +14,12 @@
 # reach it. It is gated on its own manifest here because a root-only run is
 # exactly how a lint reached CI once already: the formatting step aborted the
 # job before the fuzz clippy step could run.
+#
+# The lint steps are gated on what the commit actually touches. They used to run
+# for every commit, so a `.notes/` or `.rules` change paid the same cost as a JIT
+# change — including two extra feature-set builds of `quickjs`, which no docs
+# commit can affect. Formatting and the dependency policy stay unconditional
+# (both are seconds, and both check the tree rather than a crate).
 
 set -eu
 
@@ -25,23 +31,51 @@ if ! command -v cargo >/dev/null 2>&1; then
     exit 0
 fi
 
+# Paths this commit changes (vs HEAD; a `--amend` includes the amended commit).
+staged=$(git diff --cached --name-only --diff-filter=ACMRD)
+needs_workspace=0
+needs_fuzz=0
+needs_skins=0
+if printf '%s\n' "$staged" | grep -Eq '(^|/)Cargo\.(toml|lock)$'; then
+    needs_workspace=1
+    needs_fuzz=1
+    needs_skins=1
+fi
+if printf '%s\n' "$staged" | grep -Eq '\.rs$'; then
+    needs_workspace=1
+fi
+if printf '%s\n' "$staged" | grep -q '^fuzz/'; then
+    needs_fuzz=1
+fi
+if printf '%s\n' "$staged" | grep -q '^crates/quickjs/'; then
+    needs_skins=1
+    needs_workspace=1
+fi
+
 echo "pre-commit: fmt --all"
 cargo fmt --all -- --check
 
-echo "pre-commit: fmt fuzz targets"
-cargo fmt --manifest-path fuzz/Cargo.toml -- --check
+if [ "$needs_workspace" = "1" ]; then
+    echo "pre-commit: clippy --locked --workspace --all-targets"
+    cargo clippy --locked --workspace --all-targets -- -D warnings
+else
+    echo "pre-commit: no Rust staged; skipping the workspace clippy"
+fi
 
-echo "pre-commit: clippy --locked --workspace --all-targets"
-cargo clippy --locked --workspace --all-targets -- -D warnings
+if [ "$needs_fuzz" = "1" ]; then
+    echo "pre-commit: fmt fuzz targets"
+    cargo fmt --manifest-path fuzz/Cargo.toml -- --check
+    echo "pre-commit: clippy --locked fuzz targets"
+    cargo clippy --locked --manifest-path fuzz/Cargo.toml --all-targets -- -D warnings
+fi
 
-echo "pre-commit: clippy --locked fuzz targets"
-cargo clippy --locked --manifest-path fuzz/Cargo.toml --all-targets -- -D warnings
-
-# The facade's skins are features no workspace member enables, so the
-# `--workspace` run above compiles neither of them either.
-echo "pre-commit: clippy the quickjs facade skins"
-cargo clippy --locked -p quickjs --features ng --all-targets -- -D warnings
-cargo clippy --locked -p quickjs --features bellard --all-targets -- -D warnings
+if [ "$needs_skins" = "1" ]; then
+    # The facade's skins are features no workspace member enables, so the
+    # `--workspace` run above compiles neither of them either.
+    echo "pre-commit: clippy the quickjs facade skins"
+    cargo clippy --locked -p quickjs --features ng --all-targets -- -D warnings
+    cargo clippy --locked -p quickjs --features bellard --all-targets -- -D warnings
+fi
 
 # The dependency policy needs a tool cargo does not ship. Skipping it with a
 # warning keeps a fresh clone committable; CI runs it either way.
