@@ -956,6 +956,79 @@ produced the 21x claim differed from the 2M one by ~35% on every row. Minimum of
 five at 2M iterations is the floor for this shape, and an allocation probe needs
 an escape or it measures the optimizer.
 
+## 2026-11-29: the first cross-engine Octane run
+
+The zoo's `harness/bench.py` runs an engine binary, inlines the Octane script's
+`load()` calls, and parses the engine's own `Name: score` lines. Slag needed no
+harness change: `harness/config.yml` already carries a `slag:` entry, so
+`bench.py <binary> -C slag -- <tests>` resolves the binary by path and passes
+`--script`-style flags per engine.
+
+Method: one machine (32 cores, 30 GB), Fedora 44 under WSL, `cargo build
+--release -p cli` with the JIT on. The harness runs every engine on a test in
+parallel, shuffles the order each round, and repeats; these are 3 rounds, mean ±
+spread. Engines: this tree, node 24.18.0 (V8 15.0), deno 2.9.8 (V8 15.0),
+quickjs-ng 0.18.0, hermes 0.12.0. SpiderMonkey and JavaScriptCore are absent —
+neither ships a Linux shell binary and there is no Docker here to build the
+zoo's images — so this is five engines, not the zoo's 130.
+
+| Benchmark | slag | node | deno | qjs | hermes |
+|---|---|---|---|---|---|
+| Richards | 100.6 | 56 540 | 63 043 | 1 061 | 1 972 |
+| DeltaBlue | 308 | 143 359 | 149 865 | 1 088 | 1 752 |
+| RayTrace | 441 | 139 093 | 121 728 | 2 327 | 3 039 |
+| RegExp | 39.7 | 14 775 | 15 097 | 476 | 893 |
+| Splay | 1 821 | 42 275 | 47 664 | 3 618 | 3 944 |
+| SplayLatency | 5 267 | 90 733 | 60 445 | 8 833 | 10 584 |
+| NavierStokes | 131 | 59 954 | — | 2 890 | 2 944 |
+| Crypto | — | 70 082 | — | 1 322 | 2 263 |
+| EarleyBoyer | — | 118 092 | — | 3 126 | 5 717 |
+| **gmean** | **352.8** | **68 149** | 60 701 | **1 989** | **2 909** |
+
+Deno's row is not comparable as a whole: three of the eight tests fail before
+they score (`setupEngine` is undefined, an octal escape in `earley-boyer` is a
+SyntaxError once the file runs as a module, and `navier-stokes` sets a property
+on `undefined`), and its gmean covers the five that ran.
+
+So the Octane gap to V8 is **~193x on the gmean, 23x best row (Splay) to 562x
+worst (Richards)** — two orders of magnitude, where the 81-row corpus measures
+~10x. The corpus rows are microbenchmarks that fit the lift; Octane's are whole
+programs, and something the corpus does not model dominates them.
+
+One measurement towards that: the rows are not running in the optimizing tier.
+On `deltablue.js` the interpreter alone scores 301, the default tier split
+scores 301–310, and `SLAG_OPT=0` (baseline JIT, no optimizing tier) scores
+481–584, reproducibly. The optimizing tier is therefore ~1.7x *slower* here than
+the baseline JIT alone, and the row is exactly as fast as the interpreter — a
+pessimization plus a non-participation, neither of which the corpus shows.
+
+### Three engine bugs the run found
+
+- **`splay.js` computes a wrong answer under `SLAG_OPT=0`** — `Splay: Error:
+  Splay tree has wrong size`, deterministic over three runs. The default split
+  and `--jitless` both produce a correct score, so this is a miscompile in the
+  baseline JIT on a step the optimizing tier happens to take instead. This is a
+  correctness bug, not a speed one.
+- **`earley-boyer.js` fails with the JIT on** — `SyntaxError: Construct without
+  an argument boundary` (it is `Step::Construct`'s stack-protocol check in
+  `ir.rs`, not a parse error). `--jitless` scores 152, so a compiled
+  `construct` step is entered without its argument boundary on the stack.
+- **`crypto.js` recurses forever in both modes** — jsbn's `bnpToRadix` calls
+  `toString`, which calls `toRadix`, which calls `divRemTo`, which calls back
+  into `toString`: `RangeError: Maximum call stack size exceeded` after ~8 000
+  frames. A five-line reproducer is enough: slice `crypto.js` at
+  `BenchmarkSuite.RunSuites(` and append
+  `new BigInteger("1234567890123456789012345678901234567890", 10).toString(10)`.
+  Node prints the number; Slag overflows. `Math.LN2`, `Math.log(10)` and the
+  resulting `chunkSize(10) == 8` are all correct, so the divisor is not the
+  degenerate 1 the loop shape first suggests; the suspect is the division's
+  inner loop, where `r_array[i] += y.am(...)` writes through an array captured
+  before the call and `qd` is computed with `--i` used twice in one expression.
+
+The uncomfortable lesson for the corpus: it cannot see a bug that needs an
+allocating, aliasing, whole-program loop to reach. Two of these three are
+reached by `splay` and `crypto` on the first run.
+
 ## What the current design has taken as far as it goes
 
 The register and materialization work is exhausted, and it is exhausted at
