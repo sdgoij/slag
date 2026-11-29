@@ -4912,6 +4912,26 @@ impl Agent {
                 cells[index] = None;
             }
         }
+        // The records just released owned the shared bodies the compile cache
+        // is keyed by, so the entries whose body is now gone are reclaimable.
+        self.purge_compiled_bodies();
+    }
+
+    /// Drop the entries of `compiled_bodies` whose shared body is gone.
+    ///
+    /// The table is keyed by the body's `Rc` address, which a reaped record
+    /// hands back to the allocator: such an entry is dead weight, and a lookup
+    /// that found it for a *different* body now allocated there would serve
+    /// that body the wrong IR (`shared_compiled_body` checks liveness for
+    /// exactly that reason). Reclaiming them keeps the table proportional to
+    /// the live bodies it can still answer for — a body created once per call
+    /// (`new Function` with a distinct source) otherwise leaves one per call.
+    fn purge_compiled_bodies(&self) {
+        let mut bodies = self.roots.compiled_bodies.borrow_mut();
+        if bodies.len() < crate::function::COMPILED_BODIES_PURGE_AT {
+            return;
+        }
+        bodies.retain(|_, entry| entry.body.strong_count() > 0);
     }
 
     /// Drop the per-object records of primitive-wrapper boxes a sweep

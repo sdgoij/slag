@@ -369,9 +369,28 @@ Traps:
   cap), the full zoo sweep is **53157/53167 (99.98%), 10 failed** — the two
   `staging/sm` timeouts plus the documented out-of-scope set — with no
   regressions. Regression test:
+  Regression test:
   `evaluating_distinct_sources_keeps_the_caches_bounded`.
-  Not closed by this: `new Function` with a distinct source still grows
-  (~2.8 KB per call at 200 000 calls). That is `AgentRoots::compiled_bodies`,
-  keyed by the shared body's `Rc` address with entries that live for the
-  agent's life, so each distinct body leaks one compiled body — a
-  pointer-keyed design the `f3165680` pinning work deliberately left alone.
+- 2026-11-29, the `new Function` half of the same leak is closed too. A dynamic
+  function's AST is built for one instantiation and dropped when the call
+  returns, so the two *site* caches could never answer for it — and an entry
+  pinned the body, the param slice and the assembled source per call, which in
+  turn kept the corresponding `compiled_bodies` entry alive. Both caches are
+  keyed by an address the entry assumes is never reused (the body's, and the
+  params cache by the body's), so the fix is not to bound them but to stop
+  routing this one path through them: `instantiate_function_from_source` makes
+  the body and param `Rc`s directly, so they die with the record. That also
+  removed the last true retention behind `compiled_bodies`, which is now
+  keyed by a body liveness-checked through a `Weak` (a reaped record hands the
+  address back to the allocator, so a stale entry could serve a *different*
+  body the wrong IR — the `f3165680` hazard in general form) and reclaims dead
+  entries when a sweep reaps their records. Measured: 200 000 `new Function`
+  calls went from 537 MB to 159 MB, and to 35 MB with a major collection every
+  5 000 iterations — the residual is GC pacing for Rust-side garbage, not
+  retention. Regression tests: `dynamic_functions_do_not_pin_their_bodies`,
+  `the_compiled_body_table_reclaims_bodies_that_are_gone`.
+  Still open, measured: the site caches themselves are unbounded by design (the
+  params cache keys on the body address precisely because the body is never
+  dropped), so a host that keeps creating closures from *new parses* — a
+  REPL, or a long-lived `eval` loop with distinct sources — grows them;
+  `EVAL_PARSE_CACHE`'s bound is what now keeps that case in check.

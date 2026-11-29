@@ -144,6 +144,15 @@ pub struct CompiledBodyCacheEntry {
     /// The creation site's id (see `Function::body_site`). Monotonic, never
     /// reused, unlike the `Rc`'s address.
     pub site_id: u64,
+    /// The shared body this entry was compiled from.
+    ///
+    /// The cache is keyed by that body's `Rc` **address**, which is only an
+    /// identity while the body is alive: a reaped closure gives the address
+    /// back to the allocator, so a later body can be allocated there and a
+    /// lookup would serve it this entry's IR. The weak reference is what lets
+    /// the lookup refuse that — and what makes a dead entry reclaimable at all
+    /// (see `shared_compiled_body`).
+    pub body: std::rc::Weak<Block>,
 }
 
 /// The next compiled-body site id; 0 is the "no site" sentinel.
@@ -2344,7 +2353,17 @@ fn shared_compiled_body(
     data: &EcmaFunction,
     body_key: usize,
 ) -> Result<CompiledBodyCacheEntry, JsError> {
-    if let Some(entry) = agent.roots.compiled_bodies.borrow().get(&body_key) {
+    debug_assert_eq!(
+        std::rc::Rc::as_ptr(&data.body) as usize,
+        body_key,
+        "the compile cache is keyed by the record's own body"
+    );
+    // A hit needs the body the key names to still be alive: the address is an
+    // identity only while something holds the `Rc`, and a recycled one would
+    // serve a different body this IR (see `CompiledBodyCacheEntry::body`).
+    if let Some(entry) = agent.roots.compiled_bodies.borrow().get(&body_key)
+        && entry.body.strong_count() > 0
+    {
         return Ok(entry.clone());
     }
     let (compiled, this_writes) = crate::ir::compile_body(data, agent.debug_points())?;
@@ -2352,6 +2371,7 @@ fn shared_compiled_body(
         compiled: std::rc::Rc::new(compiled),
         this_writes,
         site_id: next_body_site(),
+        body: std::rc::Rc::downgrade(&data.body),
     };
     agent
         .roots
@@ -2360,6 +2380,11 @@ fn shared_compiled_body(
         .insert(body_key, entry.clone());
     Ok(entry)
 }
+
+/// The size at which `compiled_bodies` starts reclaiming entries whose shared
+/// body is gone. Below it a sweep is not worth the pass; above it the table
+/// only grows by genuinely live bodies.
+pub(crate) const COMPILED_BODIES_PURGE_AT: usize = 1024;
 
 /// Recompile one registered function's body under the agent's current debug
 /// setting and install it on the record (`Agent::set_debug_attached`).
@@ -2865,12 +2890,16 @@ pub fn instantiate_function_from_source(
             key,
         })
     });
-    let site = source_info
-        .as_ref()
-        .and_then(|info| info.site())
-        .or_else(|| site_source(agent, f.span));
-    let body = shared_function_body_at(agent, f, site);
-    let params = shared_params(&body, &f.params);
+    // A dynamic function's AST is built for this one instantiation and dropped
+    // when the call returns, so the site caches can never answer for it: the
+    // body cache is keyed by the node's address (and the params cache by the
+    // body's), both of which this parse hands back to the allocator. Going
+    // through them only pinned one body, one param slice and one assembled
+    // source per call for the life of the process — the caches assume a body is
+    // never dropped, and this is the one path where it is. The values are made
+    // here instead, so they die with the record.
+    let body = std::rc::Rc::new(f.body.clone());
+    let params: std::rc::Rc<[BindingElement]> = std::rc::Rc::from(f.params.clone());
     let value = register_function(
         agent,
         f.name.map(crux::lookup),
@@ -5628,6 +5657,71 @@ mod tests {
 
     fn run(source: &str) -> Result<Value, JsError> {
         evaluate(source)
+    }
+
+    /// A dynamic function's AST is built for one instantiation and dropped, so
+    /// the two body caches cannot answer for it — and an entry would pin the
+    /// body, the param slice and the assembled source for the life of the
+    /// process. This is the one path whose body is *not* never-dropped, so it
+    /// goes around both caches instead.
+    #[test]
+    fn dynamic_functions_do_not_pin_their_bodies() {
+        let mut agent = Agent::new();
+        agent.initialize_host_defined_realm().unwrap();
+        agent.run_script("new Function('return 0')();").unwrap();
+        let bodies = FUNCTION_BODY_CACHE.with(|cache| cache.borrow().len());
+        let params = PARAMS_CACHE.with(|cache| cache.borrow().len());
+
+        agent
+            .run_script("for (var i = 0; i < 200; i++) new Function('return ' + i)();")
+            .unwrap();
+
+        assert_eq!(
+            FUNCTION_BODY_CACHE.with(|cache| cache.borrow().len()),
+            bodies,
+            "a one-shot body is shared with nothing, so it is not cached"
+        );
+        assert_eq!(
+            PARAMS_CACHE.with(|cache| cache.borrow().len()),
+            params,
+            "and neither is its param slice"
+        );
+    }
+
+    /// The compiled-body table is keyed by the body's `Rc` address, so an entry
+    /// whose body a sweep reclaimed is both dead weight and wrong: the address
+    /// can be allocated again. The lookup refuses such an entry, and the table
+    /// reclaims them once it is large enough for a pass to be worth it.
+    #[test]
+    fn the_compiled_body_table_reclaims_bodies_that_are_gone() {
+        let mut agent = Agent::new();
+        agent.initialize_host_defined_realm().unwrap();
+        // Each iteration creates and drops a function whose body is its own, so
+        // one dead entry is left behind per iteration.
+        agent
+            .run_script("for (var i = 0; i < 3000; i++) new Function('return ' + i)();")
+            .unwrap();
+        // A collection queues the ids of the closures it swept; the next run
+        // boundary reaps their records, which is what releases the bodies.
+        agent.collect_garbage();
+        agent.run_script("0").unwrap();
+        let live = agent
+            .roots
+            .compiled_bodies
+            .borrow()
+            .values()
+            .filter(|entry| entry.body.strong_count() > 0)
+            .count();
+        let total = agent.roots.compiled_bodies.borrow().len();
+        assert!(
+            total < 3000 / 2,
+            "the table must not keep one entry per body ever compiled ({total})"
+        );
+        // What a purge leaves is exactly the entries the cache can still answer
+        // for. The survivors are the bodies the fixed-size call caches still
+        // hold (the leaf and same-stack tables, 256 slots each) — a bound, not a
+        // leak.
+        assert_eq!(live, total, "every kept entry has a live body");
     }
 
     /// `new` on a cross-realm non-constructor throws the **current** realm's
