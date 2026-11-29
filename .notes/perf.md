@@ -1038,15 +1038,42 @@ the cached path costs nothing extra; the derived path calls it. Pinned by
 `installed_jit_recursive_method_call_keeps_its_receiver` (`crates/jit`), which
 walks a three-node chain in a prototype method and requires `123`; restoring
 the hardcoded flag makes it read `23`, the splay symptom exactly. The same fix
-closes `earley-boyer.js` under `SLAG_OPT=0`, which now scores 411.
+closes `earley-boyer.js` under `SLAG_OPT=0`, which now scores 411; the same
+file's optimizing-tier failure is a separate bug, below.
 
-### Two of the three remain
+### `earley-boyer` in the optimizing tier: a deopt inside a fused construct run
 
-- **`earley-boyer.js` still fails in the default tier** — `SyntaxError:
-  Construct without an argument boundary`, while `SLAG_OPT=0` (411) and
-  `--jitless` (158) both score. The baseline lane is clean now, so the
-  remaining bug is the optimizing tier's `Construct` lowering: a compiled
-  construct step is entered without its argument boundary.
+Fixed too. `SLAG_JIT_DEOPT_TRACE` named the body, the step and the ops: the
+`while` loop at `earley-boyer.js:5030` deopted at step 32, in the middle of the
+argument run that starts at `ArgsBase` (step 29) — `ArgsBase; LoadLocal;
+GetMemberName(.car); Dup; StoreLocal`. The lift fuses
+`ArgsBase; <args>; ArgsPush*; Construct` into one `Op::ConstructArgs`, which
+carries its arguments in the working region and never touches the VM's argument
+boundary. The typer's read guard on `.car` therefore deopted the INTERPRETER
+into the middle of that run, where the run's later `Construct` found
+`args_base_stack` empty.
+
+The guard is pure speculation, so the fix drops the typer's read guard for any
+step inside a pending construct run instead of giving up the fusion — the probe
+and the vector-form steps flush the boundary first, so they keep theirs. Pinned
+by `a_construct_argument_run_is_lifted_without_a_read_guard`, which lifts
+`new C(o.x, 1)` and asserts the fused op carries no `GuardType`.
+
+### The typer's read guard deopts in a storm on whole-program rows
+
+With that closed, `earley-boyer` completes in the default tier and scores 305 —
+while `SLAG_TYPER=0` (no read guard) scores 423 and `SLAG_OPT=0` 432, and the
+guard-free runs record **zero** deopts. The guard is not occasionally wrong on
+these rows, it is systematically wrong, and the trace counts the damage:
+`deltablue` 912 805 deopts, `earley-boyer` 208 164, `splay` 4 045. That is the
+missing half of the default-vs-`SLAG_OPT=0` inversion above (288 vs 576 on
+`deltablue`): it is not that the optimizing tier fails to help, it is that its
+speculation deopts and re-enters the interpreter. `deopt_retries` is supposed to
+drop the guard from a body after its first deopt; six figures on a handful of
+bodies says it is not containing the storm. Open.
+
+### One of the three remains
+
 - **`crypto.js` recurses forever in both modes** — jsbn's `bnpToRadix` calls
   `toString`, which calls `toRadix`, which calls `divRemTo`, which calls back
   into `toString`: `RangeError: Maximum call stack size exceeded` after ~8 000

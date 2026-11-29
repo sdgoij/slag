@@ -99,6 +99,11 @@ Each of these has a section in the file named; none is guessable from the code.
   `self_entry`/`self_inline_ok`, so a body with a `this` slot was served by
   `self_call_inline`, which never binds `this` — Octane's splay walker lost its
   deepest node *silently*, from the second nested call on.
+- **Nothing may deopt inside a fused construct argument run** (`opt-tier.md`
+  §39): the `ArgsBase; <args>; ArgsPush*; Construct` fusion drops the VM's
+  argument boundary, so a guard on a step in the run resumes the interpreter
+  mid-run and the following `Construct` throws "Construct without an argument
+  boundary".
 - **A function receiver's own properties may be deferred**
   (`member-reads.md` §35.2): the chain probe must decline while
   `Function::props_pending` is set, or it serves the prototype's `name` for a

@@ -400,3 +400,30 @@ process is how to find which rows pay. The dump names the offending
 - **The fix must be measured as a tier change, not a code change**: the row's
 value is unchanged either way, so only the timing (and the disappearance of
 `opt assemble failed`) reports it.
+
+## 39. Nothing may deopt inside a fused construct argument run
+
+The lift fuses `ArgsBase; <args>; ArgsPush*; Construct` into one
+`Op::ConstructArgs`, whose arguments ride the working region. The fusion is sound
+only because the fused op also *drops* the VM's argument boundary: the
+`construct_args` helper never touches `args_base_stack`.
+
+Everything the run swallows is then invisible to a deopt. A guard emitted
+anywhere between that `ArgsBase` and the `Construct` resumes the INTERPRETER at
+the guarded step (no step boundary is mirrored mid-run), the run's remaining
+steps execute, and the `Construct` that follows pops an empty
+`args_base_stack` — `SyntaxError: Construct without an argument boundary`, raised
+by `ir.rs`'s `Step::Construct` handler, not by the parser.
+
+Octane's `earley-boyer` hit this: `SLAG_JIT_DEOPT_TRACE` showed the loop at
+`earley-boyer.js:5030` deopting at step 32 where the ops were `ArgsBase` (29),
+`LoadLocal`, `GetMemberName(.car)`, `Dup`, `StoreLocal` — the typer's read guard
+on `.car`. The step loop now passes
+`guard_reads && pending_construct_args.is_none()` to `emit_step`, so a step
+inside the run gets no read guard and the fusion survives. The diagnostic probe
+and the vector-form flush emit the boundary first, so they keep their guards.
+
+The general rule, and the reason the probe's flush exists at all: a resume point
+inside a fused run needs the boundary, and the only way to have it is to not
+have swallowed it. If you add a fusion that swallows an effect, audit every
+`Imm::Int` and `Imm::RegResume` the fused range can produce.

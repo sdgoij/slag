@@ -338,13 +338,22 @@ fn lift_impl(body: &CompiledBody, guard_reads: bool) -> Result<Function, Unsuppo
                     stack.push(result);
                 }
                 _ => {
+                    // A step inside a pending construct argument run must not
+                    // speculate: the fusion swallowed the run's `ArgsBase`, so a
+                    // deopt from here resumes the INTERPRETER at this step with
+                    // no argument boundary on the VM, and the run's later
+                    // `Construct` then throws "Construct without an argument
+                    // boundary". The read guard is pure speculation, so it is
+                    // dropped for the run's steps instead of the whole fusion.
+                    // (The probe and the vector-form steps flush first, which is
+                    // why they keep their guards.)
                     emit_step(
                         &mut builder,
                         bi as BlockId,
                         &mut stack,
                         tdz,
                         block_starts[bi] + off,
-                        guard_reads,
+                        guard_reads && pending_construct_args.is_none(),
                         step,
                         counter,
                     )
@@ -3121,6 +3130,40 @@ mod tests {
 
     fn ops(func: &Function, block: BlockId) -> Vec<Op> {
         func.block(block).insts.iter().map(|i| i.op).collect()
+    }
+
+    /// A member read inside a `new (...)` argument run must not take the
+    /// typer's read guard: the fusion swallows the run's `ArgsBase`, so a guard
+    /// here deopts the INTERPRETER into the middle of the run, where the run's
+    /// `Construct` finds no argument boundary and throws "Construct without an
+    /// argument boundary". Octane's `earley-boyer` hit exactly that.
+    #[test]
+    fn a_construct_argument_run_is_lifted_without_a_read_guard() {
+        let member = crux::intern(&[u16::from(b'x')]);
+        // new C(o.x, 1): the callee, then the run, which fuses into one op.
+        let b = body(
+            vec![
+                Step::LoadLocal { slot: 0 },
+                Step::ArgsBase,
+                Step::LoadLocal { slot: 1 },
+                Step::GetMemberName { name: member },
+                Step::ArgsPush,
+                Step::Push(Value::Number(1.0)),
+                Step::ArgsPush,
+                Step::Construct {
+                    span: crux::Span::empty(0),
+                },
+                Step::Return,
+            ],
+            2,
+        );
+        let func = lift_impl(&b, true).expect("lifts");
+        let ops = ops(&func, func.entry());
+        assert!(ops.contains(&Op::ConstructArgs), "the run fuses: {ops:?}");
+        assert!(
+            !ops.contains(&Op::GuardType),
+            "no guard inside the fused run: {ops:?}"
+        );
     }
 
     #[test]
