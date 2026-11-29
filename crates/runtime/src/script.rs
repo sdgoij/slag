@@ -779,9 +779,10 @@ pub fn validate_shadow_realm_source(source: &JsString) -> Result<(), JsError> {
 /// parse was repeating. `perform_eval` still bumps the template parse
 /// generation per evaluation, so a cached parse presents a fresh template
 /// site just as a fresh parse would. The key source is materialised to a
-/// leaf so the cache holds no arena edge. Entries live for the process, like
-/// the other site caches (a dynamic-source eval loop grows it — the same
-/// documented tradeoff as `script_bodies`).
+/// leaf so the cache holds no arena edge. The entries are bounded by
+/// [`CACHED_SOURCES`] and [`MAX_CACHED_SOURCE`]: the cache is for re-evaluating
+/// one source, and a loop that builds a new string each iteration gains nothing
+/// from it.
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct EvalParseKey {
     source: JsString,
@@ -798,6 +799,47 @@ type EvalParseCache =
 thread_local! {
     static EVAL_PARSE_CACHE: std::cell::RefCell<EvalParseCache> =
         std::cell::RefCell::new(EvalParseCache::default());
+}
+
+/// How many distinct sources the two eval caches (`EVAL_PARSE_CACHE` and
+/// `AgentRoots::script_bodies`) may pin at once, and how large a source may be
+/// and still be pinned.
+///
+/// Both caches exist for evaluating the *same* source repeatedly — an eval in a
+/// loop re-parses and re-compiles nothing after the first pass. A loop that
+/// builds a fresh string each iteration gains nothing from them (every lookup
+/// misses), yet each entry is kept for the life of the process: measured, a
+/// dynamic-source eval loop grew without bound (2.8 KB per iteration at
+/// 200 000 iterations for `eval`, and a 4 MB program evaluated three times
+/// pinned three multi-hundred-megabyte ASTs). The caps keep the case the caches
+/// are for and stop the growth in the case they do nothing for.
+pub(crate) const CACHED_SOURCES: usize = 64;
+
+/// The largest source, in UTF-16 units, either cache will pin. A multi-megabyte
+/// eval is a one-shot program; holding its AST and its compiled body for the
+/// life of the process is pure cost.
+pub(crate) const MAX_CACHED_SOURCE: usize = 1024 * 1024;
+
+/// Whether a source is one the eval caches should remember at all.
+pub(crate) fn cacheable_source(source: &JsString) -> bool {
+    source.len() <= MAX_CACHED_SOURCE
+}
+
+/// Insert under the shared policy above, dropping one arbitrary entry when the
+/// cache is full. Arbitrary rather than least-recently-used: the caches are
+/// keyed by source text, so any entry other than the one just inserted is worth
+/// the same, and an eval loop's entry is the one being refreshed.
+pub(crate) fn cache_source_entry<K, V, H>(cache: &mut HashMap<K, V, H>, key: K, value: V)
+where
+    K: Eq + std::hash::Hash + Clone,
+    H: std::hash::BuildHasher,
+{
+    if cache.len() >= CACHED_SOURCES
+        && let Some(arbitrary) = cache.keys().next().cloned()
+    {
+        cache.remove(&arbitrary);
+    }
+    cache.insert(key, value);
 }
 
 pub fn perform_eval(
@@ -852,7 +894,12 @@ pub fn perform_eval(
         allow_private,
         private_names: caller_private_names.clone(),
     };
-    let cached = EVAL_PARSE_CACHE.with(|cache| cache.borrow().get(&key).cloned());
+    let cacheable = cacheable_source(source);
+    let cached = if cacheable {
+        EVAL_PARSE_CACHE.with(|cache| cache.borrow().get(&key).cloned())
+    } else {
+        None
+    };
     let program = match cached {
         Some(program) => program,
         None => {
@@ -861,9 +908,11 @@ pub fn perform_eval(
                 &eval_context,
                 &caller_private_names,
             )?);
-            EVAL_PARSE_CACHE.with(|cache| {
-                cache.borrow_mut().insert(key, program.clone());
-            });
+            if cacheable {
+                EVAL_PARSE_CACHE.with(|cache| {
+                    cache_source_entry(&mut cache.borrow_mut(), key, program.clone());
+                });
+            }
             program
         }
     };
@@ -1680,6 +1729,52 @@ mod tests {
             Value::Number(4.0)
         );
         assert_eq!(agent.roots.script_bodies.borrow().len(), 4);
+    }
+
+    #[test]
+    fn evaluating_distinct_sources_keeps_the_caches_bounded() {
+        // The two eval caches exist for re-evaluating one source. A loop that
+        // builds a fresh string each iteration misses on every lookup, so the
+        // only thing the caches do there is pin one AST and one compiled body
+        // per iteration for the life of the process — which is how a 4 MB
+        // program evaluated three times reached multiple gigabytes.
+        let mut agent = Agent::new();
+        agent.initialize_host_defined_realm().unwrap();
+        for index in 0..CACHED_SOURCES + 8 {
+            let source = JsString::from_utf8(&format!("var v{index} = {index}; v{index}"));
+            assert_eq!(
+                perform_eval(&mut agent, &source, false, true).unwrap(),
+                Value::Number(index as f64)
+            );
+        }
+        assert!(
+            agent.roots.script_bodies.borrow().len() <= CACHED_SOURCES,
+            "the compiled-body cache is bounded, got {}",
+            agent.roots.script_bodies.borrow().len()
+        );
+        assert!(
+            eval_parse_cache_len() <= CACHED_SOURCES,
+            "the parse cache is bounded, got {}",
+            eval_parse_cache_len()
+        );
+
+        // A source over the size limit is neither parsed into the cache nor
+        // compiled into the body cache: a 4 MB one-shot program must not be
+        // pinned.
+        let before_bodies = agent.roots.script_bodies.borrow().len();
+        let before_parses = eval_parse_cache_len();
+        let filler = "1;".repeat(MAX_CACHED_SOURCE / 2 + 1);
+        assert_eq!(
+            perform_eval(&mut agent, &JsString::from_utf8(&filler), false, true).unwrap(),
+            Value::Number(1.0)
+        );
+        assert_eq!(agent.roots.script_bodies.borrow().len(), before_bodies);
+        assert_eq!(eval_parse_cache_len(), before_parses);
+    }
+
+    /// The thread-local eval parse cache's current entry count.
+    fn eval_parse_cache_len() -> usize {
+        EVAL_PARSE_CACHE.with(|cache| cache.borrow().len())
     }
 
     #[test]

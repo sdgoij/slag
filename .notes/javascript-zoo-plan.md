@@ -344,3 +344,34 @@ Traps:
   (`JsObject::overwrite_data_property_value`, an engine-internal write for a
   descriptor both sides own), which leaves the define a no-change. Regression
   test: `a_classs_prototype_is_the_carried_object`.
+- 2026-11-29, the 4 GB OOM (`staging/sm/regress/regress-610026`) is closed.
+  The fixture evaluates a 4 MB string of 2^21 empty blocks, then two more of
+  ~2^22. Measured per empty block: 1.22 KB resident, against two bytes of
+  source. Three costs, each measured on its own:
+  - **Four dead steps per block.** A block statement compiled
+    `ListBegin; EnterBlock; LeaveBlock; ListEnd`. For an *empty* block all four
+    are unobservable: `ListBegin`/`ListEnd` save and restore the same
+    completion, and the entered environment declares nothing and nothing inside
+    can read the scope or `return`/`break` past it. `StmtKind::Block` now emits
+    nothing at all for an empty body. At 2^20 blocks that alone took the peak
+    from 1247 MB to 309 MB (1.22 -> 0.30 KB/block).
+  - **An unbounded eval parse cache.** `EVAL_PARSE_CACHE` kept every distinct
+    eval source's AST for the life of the process, so the fixture's three
+    evals pinned three multi-hundred-megabyte ASTs (2.97 GB). `script_bodies`
+    had the same shape for compiled bodies. Both are now bounded by
+    `CACHED_SOURCES` (64 entries, one arbitrary entry evicted on insert) and
+    `MAX_CACHED_SOURCE` (1 MiB of source): the caches exist for re-evaluating
+    one source, and a loop that builds a new string each iteration gains
+    nothing from them. Measured: 200 000 distinct eval sources went from 867 MB
+    and climbing to a flat 15 MB, and three distinct 2^19-block evals from
+    455 MB to 310 MB.
+  The fixture is now 1.23 GB in 5.3 s (it was killed at the harness's 4 GB
+  cap), the full zoo sweep is **53157/53167 (99.98%), 10 failed** — the two
+  `staging/sm` timeouts plus the documented out-of-scope set — with no
+  regressions. Regression test:
+  `evaluating_distinct_sources_keeps_the_caches_bounded`.
+  Not closed by this: `new Function` with a distinct source still grows
+  (~2.8 KB per call at 200 000 calls). That is `AgentRoots::compiled_bodies`,
+  keyed by the shared body's `Rc` address with entries that live for the
+  agent's life, so each distinct body leaks one compiled body — a
+  pointer-keyed design the `f3165680` pinning work deliberately left alone.

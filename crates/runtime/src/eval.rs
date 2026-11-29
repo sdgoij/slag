@@ -41,8 +41,12 @@ pub fn eval_program(
     source: Option<&crux::JsString>,
 ) -> Result<Value, JsError> {
     let script = agent.current_script();
+    // The body cache is for re-running one source; a source too large to pin,
+    // or a loop over distinct sources, is compiled fresh here (see
+    // `script::CACHED_SOURCES`).
+    let cacheable = source.is_some_and(crate::script::cacheable_source);
     let body = match source {
-        Some(source) => {
+        Some(source) if cacheable => {
             let key = (script, source.clone(), strict, fast_script, jsx);
             if let Some(body) = agent.roots.script_bodies.borrow().get(&key).cloned() {
                 body
@@ -54,15 +58,15 @@ pub fn eval_program(
                     agent.debug_points(),
                 )?);
                 body.script.set(script);
-                agent
-                    .roots
-                    .script_bodies
-                    .borrow_mut()
-                    .insert(key, body.clone());
+                crate::script::cache_source_entry(
+                    &mut agent.roots.script_bodies.borrow_mut(),
+                    key,
+                    body.clone(),
+                );
                 body
             }
         }
-        None => {
+        _ => {
             let body = std::rc::Rc::new(crate::ir::compile_statements(
                 &program.body,
                 strict,
@@ -403,8 +407,14 @@ pub fn debug_points(agent: &Agent, source: &str) -> Result<Vec<(u32, u32)>, JsEr
     // The identity the run of this text will carry, so the body cached here is
     // the body that run reuses and its points are breakpoint-comparable.
     let identity = crate::function::source_identity(&script.source);
-    let key = (Some(identity), script.source.clone(), strict, true, jsx);
-    if let Some(body) = agent.roots.script_bodies.borrow().get(&key).cloned() {
+    // A script too large to pin is compiled here each time the host asks for
+    // its points rather than kept for the life of the process (see
+    // `script::CACHED_SOURCES`).
+    let cacheable = crate::script::cacheable_source(&script.source);
+    let key = cacheable.then(|| (Some(identity), script.source.clone(), strict, true, jsx));
+    if let Some(key) = &key
+        && let Some(body) = agent.roots.script_bodies.borrow().get(key).cloned()
+    {
         return Ok(point_spans(&body));
     }
     let body = std::rc::Rc::new(crate::ir::compile_statements(
@@ -415,7 +425,9 @@ pub fn debug_points(agent: &Agent, source: &str) -> Result<Vec<(u32, u32)>, JsEr
     )?);
     body.script.set(Some(identity));
     let spans = point_spans(&body);
-    agent.roots.script_bodies.borrow_mut().insert(key, body);
+    if let Some(key) = key {
+        crate::script::cache_source_entry(&mut agent.roots.script_bodies.borrow_mut(), key, body);
+    }
     Ok(spans)
 }
 

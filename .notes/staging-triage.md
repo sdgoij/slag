@@ -8,7 +8,7 @@ Measured with the release build and the LF test262 clone pinned at
 `4a1e9623`:
 
 ```
-slag: 53156/53167 tests passed (99.98%), 11 failed (OOM: 1, timeouts: 2)
+slag: 53157/53167 tests passed (99.98%), 10 failed (timeouts: 2)
 ```
 
 Reproduce (WSL, from `javascript-zoo`):
@@ -433,11 +433,16 @@ exec-order fix: RegExpBuiltinExec reads `lastIndex` (ToLength) *before* the
 pattern/flags, so a `valueOf` calling `compile()` is honored by that same
 exec.
 
-### 10. Stress/perf (3)
+### 10. Stress/perf (2)
 
 `TypedArray/sort_large_countingsort` (timeout),
-`regress/regress-1507322-deep-weakmap` (timeout, 2^21 nested),
-`regress/regress-610026` (OOM, a 4 MB 2^21-nested-braces script).
+`regress/regress-1507322-deep-weakmap` (timeout, 2^21 nested).
+
+`regress/regress-610026` (a 4 MB 2^21-empty-block script) used to OOM at the
+harness's 4 GB cap. It is now 1.2 GB: an empty block emitted four dead steps
+(`ListBegin`, `EnterBlock`, `LeaveBlock`, `ListEnd`) and the two eval caches
+pinned an AST and a compiled body per distinct source. See
+`.notes/javascript-zoo-plan.md` for the measurements.
 
 ### 11. Singletons (rest)
 
@@ -518,8 +523,8 @@ unbounded body caches.
   (`d.M.y`) pattern. Only revisit it together with a CLDR locale date-pattern
   table (default + `dateStyle`, per-locale order/padding); the
   `String.prototype[@@split]` override is already fully isolated.
-- The three stress tests are expected to stay: two timeouts at the 15 s
-  deadline and one 4 GB OOM are by definition too slow.
+- The two remaining stress tests are expected to stay: both are timeouts at
+  the 15 s deadline.
 - Follow-up in the JIT: the compiled self-tail-call back edge re-enters the
   body without resetting the Vm's control stacks (`try_stack`, `pending`,
   `pending_saves`), so a tail call made inside a `finally` leaves one pending

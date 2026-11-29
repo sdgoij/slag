@@ -19347,6 +19347,16 @@ impl Compiler {
         self.emit_debug_point(stmt.span);
         match &stmt.kind {
             StmtKind::Block(block) => {
+                // An empty block is unobservable, certified or not: it declares
+                // nothing, so its environment holds no binding and nothing
+                // inside it can read the scope or `return`/`break` past the
+                // `ListEnd`. Entering the environment, and the
+                // `ListBegin`/`ListEnd` pair (which would only save and restore
+                // the same completion), are therefore dead steps — which is what
+                // a program made of empty blocks pays per brace pair.
+                if block.stmts.is_empty() {
+                    return Ok(());
+                }
                 self.emit(Step::ListBegin);
                 self.compile_block_contents(block)?;
                 self.emit(Step::ListEnd);
