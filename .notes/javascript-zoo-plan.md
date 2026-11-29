@@ -325,3 +325,22 @@ Traps:
   3324/3324, `language`, `built-ins`, `annexB` and `harness` all 100%, and
   only the 153 `staging/sm` fixtures left. Regression test:
   `unit_display_patterns_space_the_number_where_cldr_does`.
+- 2026-11-29, the Deno smoke test is green again: every WebIDL interface
+  (`TextEncoder`, `URL`, `EventTarget`, `crypto`, the `Deno` fs ops that
+  encode a path, the global `dispatchEvent`) answered `Illegal invocation`
+  after the boot snapshot restore. The cause was a *correct* fix elsewhere:
+  `validate_and_apply` now rejects a value change on a non-configurable,
+  non-writable data property (spec 10.1.6.4 step 4.d), and a class's own
+  `prototype` is exactly that. The restore rebuilds a carried class from its
+  source (a class constructor's `[[SourceText]]` is the class), so the
+  evaluation makes a prototype of its own, and the property list's define was
+  the only thing re-pointing `prototype` at the object the graph carries. That
+  define used to be *accepted* because the old check only fired when the
+  descriptor left `writable` out; `Ok(false)` is discarded by
+  `define_properties`, so the orphan silently stayed and the carried prototype
+  — the one a module's captured `C.prototype` and every post-definition write
+  like `webidl.configureInterface` saw — became a second object that no
+  instance was on. The restore now writes the carried value in place first
+  (`JsObject::overwrite_data_property_value`, an engine-internal write for a
+  descriptor both sides own), which leaves the define a no-change. Regression
+  test: `a_classs_prototype_is_the_carried_object`.

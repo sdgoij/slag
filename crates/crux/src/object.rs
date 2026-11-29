@@ -3915,6 +3915,43 @@ impl JsObject {
         false
     }
 
+    /// Replace the value of an existing own **data** property in place,
+    /// whatever its attributes — the write `[[DefineOwnProperty]]` refuses on a
+    /// non-configurable property (spec 10.1.6.4 step 4.d).
+    ///
+    /// This exists for a descriptor both sides already own: a snapshot restore
+    /// re-installs a class's own `prototype`, which is non-configurable and
+    /// non-writable, pointing it at the object the writing realm's class had
+    /// rather than at the orphan the restore's own class evaluation made. The
+    /// ordinary define cannot say that, and the caller owns both descriptors —
+    /// so it writes the value here and leaves the attributes untouched.
+    ///
+    /// Answers false when `key` is not an own data property, or the object keeps
+    /// its own properties somewhere other than the vector (an exotic); the
+    /// caller then falls back to the ordinary define.
+    pub fn overwrite_data_property_value(&self, key: &PropertyKey, value: Value) -> bool {
+        if !matches!(self.kind, ObjectKind::Ordinary) {
+            return false;
+        }
+        let mut props = self.properties.borrow_mut();
+        let Some(position) = props.iter().position(|(name, _)| name == key) else {
+            return false;
+        };
+        let PropertyKind::Data { value: cell, .. } = &mut props[position].1.kind else {
+            return false;
+        };
+        crate::heap::write_barrier(self, value);
+        *cell = value;
+        // The map read path serves a mapped key from its inline field, so a
+        // stale field would win over the vector.
+        let _ = self.map_set(key, value);
+        // An own-property value change invalidates the read-side caches that
+        // key on the generation, exactly as the other in-place writers' callers
+        // do.
+        self.bump_generation();
+        true
+    }
+
     /// The cached-slot in-place write behind the interpreter's warm-store
     /// fast path (L1a): write `value` into the own writable data property
     /// `key` at property-vector `slot` and mirror the inline field. The

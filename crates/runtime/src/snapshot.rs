@@ -5285,6 +5285,17 @@ impl Builder<'_> {
                         },
                     )?;
                 }
+                // A class's own `prototype` is non-configurable and non-writable
+                // (spec 15.7.14 MakeConstructor), so the property list's define
+                // cannot re-point it. The evaluation this record ran made a
+                // prototype of its own, and the object the graph carries — the
+                // one a captured `C.prototype` and every post-definition write
+                // (deno's `configureInterface`, for one) saw — would be left as a
+                // second, unreachable object. The value is written in place
+                // first, which makes the define below a no-change.
+                if *grammar == Grammar::Class {
+                    self.install_carried_prototype(&function, properties)?;
+                }
                 define_properties(self, object, properties)?;
                 if !*deferred {
                     function.set_props_pending(false);
@@ -6329,6 +6340,44 @@ impl Builder<'_> {
                 ))
             })?;
         Ok(function)
+    }
+
+    /// Re-point a rebuilt class's own `prototype` at the object the record
+    /// carries.
+    ///
+    /// A class definition evaluation always makes the prototype, so the restore's
+    /// class has one before the record's property list is applied — and
+    /// `[[DefineOwnProperty]]` refuses to change the value of the
+    /// non-configurable `prototype` it made (spec 10.1.6.4 step 4.d). The carried
+    /// object is that same property's value on the encoder's side, so both
+    /// descriptors are the engine's own and the value is written directly rather
+    /// than defined.
+    ///
+    /// The evaluation's prototype is not discarded: `class_prototypes` keeps it
+    /// for the class-member records, whose private-name members can only be read
+    /// out of the class's own evaluation.
+    fn install_carried_prototype(
+        &mut self,
+        function: &Handle<Function>,
+        properties: &[StoredProperty],
+    ) -> Result<(), DecodeError> {
+        let key = PropertyKey::from_utf8("prototype");
+        for property in properties {
+            if property.flags & FLAG_ACCESSOR != 0 || property.first == NO_REF {
+                continue;
+            }
+            let name = self.materialize(property.key)?;
+            if property_key(&name) != Some(key.clone()) {
+                continue;
+            }
+            let value = self.materialize(property.first)?;
+            if value.as_object().is_none() {
+                return Ok(());
+            }
+            function.object.overwrite_data_property_value(&key, value);
+            return Ok(());
+        }
+        Ok(())
     }
 
     /// A class record, rebuilt by the engine's own class evaluation with the
@@ -10929,5 +10978,56 @@ mod tests {
         let error = encode(agent_of(&isolate), &realm, Value::Function(bound))
             .expect_err("the walk refuses");
         assert_eq!(error.type_name, "a built-in function");
+    }
+
+    /// A class's own `prototype` is non-configurable, so the record's property
+    /// list cannot re-point it at the object the graph carries: the restore's
+    /// class evaluation makes a prototype of its own, and without the in-place
+    /// write the carried object — the one a captured `C.prototype` and every
+    /// write made after the class definition saw — becomes a second object that
+    /// instances are not on and `C.prototype` is not equal to.
+    ///
+    /// Deno's WebIDL brand check is what this cost: `assertBranded` compares the
+    /// prototype its module captured against the instance's chain, so every
+    /// interface (`TextEncoder`, `URL`, `EventTarget`, …) answered "Illegal
+    /// invocation" after a restore.
+    #[test]
+    fn a_classs_prototype_is_the_carried_object() {
+        let mut isolate = api::Isolate::new();
+        let context = api::Context::new(&mut isolate).expect("a realm");
+        let realm = *context.realm();
+        let api = context
+            .try_eval(
+                "var api = (function () {\n\
+                   class Thing { m() { return 41; } }\n\
+                   var Proto = Thing.prototype;\n\
+                   Object.defineProperty(Proto, 'mark', { value: 7, configurable: true });\n\
+                   return {\n\
+                     Thing: Thing,\n\
+                     probe: function (instance) {\n\
+                       return (Object.prototype.isPrototypeOf.call(Proto, instance) ? 1 : 0)\n\
+                            + (Proto === Thing.prototype ? 2 : 0)\n\
+                            + (Proto.mark === 7 ? 4 : 0);\n\
+                     },\n\
+                   };\n\
+                 })();\n\
+                 api",
+            )
+            .expect("an api")
+            .into_value();
+
+        let back = round_trip(&isolate, &realm, api);
+        let answer = run_restored(
+            &isolate,
+            &realm,
+            back,
+            "var t = new restored.Thing(); restored.probe(t)",
+        );
+        assert_eq!(
+            answer.as_number(),
+            Some(7.0),
+            "the class prototype is the carried object: on the chain (1), \
+             identical to Thing.prototype (2), and carrying its mark (4)"
+        );
     }
 }
