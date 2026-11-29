@@ -11,7 +11,7 @@ When asked to write a commit message, produce the entire message (subject + body
 
 A commit that changes behavior carries its own documentation — the `.notes/` section, the area doc, the README row — in the **same** commit. Never split "the code" and "the docs for the code" into two commits: a revert of the code then leaves the docs describing a mechanism that no longer exists, and the next reader has no reason to distrust them. The same applies to a test, a benchmark row, or a skill: the text that explains the change is part of the change.
 
-If work has already been committed as a docs-only follow-up, fold it back — `git reset`/rebase while the commit is unpushed — rather than leaving the pair.
+If work has already been committed as a docs-only follow-up, fold it back — `git reset`/rebase while the commit is unpushed — rather than leaving the pair. The mechanics: `git reset --mixed <the fixing commit>` leaves every later change in the worktree, unstaged; stage one commit's docs, `git commit --amend --no-edit`, re-stage the next, and commit it. A file both commits touch (a skill's trap index, a README table) needs the later half held back — revert that hunk, amend, then re-add it for the next commit. Verify with `git diff <old-head> <new-head>`: it must be empty.
 
 A commit that is *only* documentation is legitimate when the documentation is the deliverable (a plan, a measurement record, a policy). What is not legitimate is documenting someone else's change in a later commit.
 

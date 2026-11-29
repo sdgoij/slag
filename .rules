@@ -27,6 +27,11 @@
 
 **NOTE**: Ensure skill descriptions are at most 1024 bytes; longer ones may consume more model-context tokens.
 
+**A change's documentation ships in the same commit as the change** — the
+`.notes/` entry, the area doc, the skill section, the README row. Never split
+them into a docs-only follow-up, and fold a committed one back while it is
+unpushed (`git-commit-messages` has the mechanics).
+
 See the following skills for full details:
 - **No stubs / real implementations**: `minix-c-to-rust` skill
 - **Testing requirements**: `minix-testing` skill
