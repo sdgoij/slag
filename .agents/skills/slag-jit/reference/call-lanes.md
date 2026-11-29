@@ -663,3 +663,36 @@ non-capturing −20%, stable closure −17%, and `CertifiedCall` 7.0 M → 2.3 k
   correctness; kept because the lane needs the fixed-offset load anyway.
 - Building `Object.entries` pairs through `array_from_values` (one dense extend
   instead of two defines) is neutral at 2 elements.
+
+## 27. A lane's nested context must rebuild the callee's self-call verdict
+
+`certified_lane_inline` runs a callee's machine code on the caller's `Vm` with a
+`JitCallContext` of its own, and that context installs the *callee* as the
+running function. Two of its fields must therefore come from the callee body,
+never from the caller: `self_entry` (this body's compiled entry, or 0) and
+`self_inline_ok`. `run_jit_body` derives both from
+`self_call_ok = body.self_call_eligible()` (and `!info.deopts`); the lane used
+to hardcode `self_entry: entry` and `self_inline_ok: true`.
+
+That is wrong for any body with a `this` slot, which is exactly what
+`self_call_eligible()` exists to exclude: `self_call_inline` rebuilds the frame
+from the arguments alone (params, missing args `undefined`, TDZ slots
+uninitialized, vars `undefined`) and never binds `this`. With the hardcoded flag,
+a body like Octane's splay walker — `var current = this; while (current) { ...
+current.left ... }` — ran its first nested call through the certified lane
+(correctly bound) and every later one through the self lane, where `this` is
+`undefined`. Sloppy `bind_this_value` never runs on that lane, so nothing coerces
+it to the global object, `while (this)` skips the loop, and the recursion loses
+its deepest node *silently*. A two-node tree passes: only the second nested call
+is mis-served, so the symptom tracks recursion depth rather than the call site.
+
+The verdict now rides on the certified record (`CertifiedInlineInfo::self_ok`,
+computed in `certified_verdict`) so the cached path costs no step scan, and the
+derived path calls `body.self_call_eligible()`. Pinned by
+`installed_jit_recursive_method_call_keeps_its_receiver` in
+`crates/jit/src/lib.rs`: a three-node chain walked by a prototype method must
+read `123`, and the old flag reads `23`.
+
+Rule: a lane that installs a new running function rebuilds every field derived
+from `ctx.current_function` from that body. Anything else can serve a call
+through a lane whose contract the callee does not meet.

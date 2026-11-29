@@ -1,6 +1,6 @@
 ---
 name: slag-jit
-description: "Load when working on Slag's Cranelift JIT (crates/jit/src, crates/runtime/src/jit.rs, JIT-visible crates/runtime/src/ir.rs) — helper ABI registration, emit_step lowering, block sealing, dispatch sentinels, leaf-call probe, certified iterators (for-of/for-in/AsyncForOf*), suspension (Yield/Await resume dispatch), super access, new.target, or destructuring (Destructure* steps, flat binds). Traps: the four-file helper mirror, the pending-error ABI, the dispatch chain, the element-via-work-stack convention, the certified-callee lane, the ForOfBegin boundary span, the compiled for-of close requirements, the sealed-block/back-edge rules, the for_of_advance core contract, resumable-body rules, the destructure rules (flat binds, for-head trap, close gates), the script completion-register writes, and the Cut 69 compile threshold (the lookup_info gate, body_has_loop↔step_targets sync, the call_slow→try_jit_leaf chain)."
+description: "Load when working on Slag's Cranelift JIT (crates/jit/src, crates/runtime/src/jit.rs, JIT-visible crates/runtime/src/ir.rs) — helper ABI registration, emit_step lowering, block sealing, dispatch sentinels, leaf-call probe, certified iterators (for-of/for-in/AsyncForOf*), suspension (Yield/Await resume dispatch), super access, new.target, or destructuring (Destructure* steps, flat binds). Traps: the four-file helper mirror, the pending-error ABI, the dispatch chain, the element-via-work-stack convention, the certified-callee lane's nested-context fields, the ForOfBegin boundary span, the compiled for-of close requirements, the sealed-block/back-edge rules, the for_of_advance core contract, resumable-body rules, the destructure rules (flat binds, for-head trap, close gates), the fused construct argument run (no deopt inside it), the script completion-register writes, and the Cut 69 compile threshold (the lookup_info gate, body_has_loop↔step_targets sync, the call_slow→try_jit_leaf chain)."
 ---
 
 # Slag JIT traps
@@ -94,6 +94,11 @@ Each of these has a section in the file named; none is guessable from the code.
   `crates/jit/src/cells.rs`** (`member-reads.md` §35.2): a function's object part
   is now its box payload (no field load), and the failure signature for missing
   this is a release-only segfault while the debug suite is green.
+- **A lane's nested context must rebuild the callee's self-call verdict**
+  (`call-lanes.md` §27): `certified_lane_inline` hardcoded
+  `self_entry`/`self_inline_ok`, so a body with a `this` slot was served by
+  `self_call_inline`, which never binds `this` — Octane's splay walker lost its
+  deepest node *silently*, from the second nested call on.
 - **A function receiver's own properties may be deferred**
   (`member-reads.md` §35.2): the chain probe must decline while
   `Function::props_pending` is set, or it serves the prototype's `name` for a

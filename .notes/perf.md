@@ -1001,18 +1001,52 @@ scores 301–310, and `SLAG_OPT=0` (baseline JIT, no optimizing tier) scores
 481–584, reproducibly. The optimizing tier is therefore ~1.7x *slower* here than
 the baseline JIT alone, and the row is exactly as fast as the interpreter — a
 pessimization plus a non-participation, neither of which the corpus shows.
+Re-measured on Windows after the fix below: `deltablue` 288 default / 576
+`SLAG_OPT=0` / 278 interpreter, `richards` 94.7 / 104 / 83, so the ordering is
+not a Linux artifact.
 
-### Three engine bugs the run found
+### The `splay` miscompile: a lane that assumes no `this` slot
 
-- **`splay.js` computes a wrong answer under `SLAG_OPT=0`** — `Splay: Error:
-  Splay tree has wrong size`, deterministic over three runs. The default split
-  and `--jitless` both produce a correct score, so this is a miscompile in the
-  baseline JIT on a step the optimizing tier happens to take instead. This is a
-  correctness bug, not a speed one.
-- **`earley-boyer.js` fails with the JIT on** — `SyntaxError: Construct without
-  an argument boundary` (it is `Step::Construct`'s stack-protocol check in
-  `ir.rs`, not a parse error). `--jitless` scores 152, so a compiled
-  `construct` step is entered without its argument boundary on the stack.
+Fixed the same day. The root cause is one line: `certified_lane_inline` builds
+the nested `JitCallContext` with `self_inline_ok: true` and
+`self_entry: entry` unconditionally, while `run_jit_body` sets both from the
+body's `self_call_eligible()`. That predicate exists precisely because
+`self_call_inline` rebuilds a frame from the arguments alone — it fills no
+`this` slot — so it must never serve a body that has one.
+
+The shape that reached it: a prototype method that reads `this`, loops, and
+recurses through a member call (Octane's splay tree). The outermost call goes
+through the interpreter funnel, which binds `this` correctly. Its body then
+calls itself through the certified lane, which binds `this` correctly too and —
+by hardcoding the flag — advertises itself as self-call eligible. The next
+level's call is therefore served by the self lane, whose frame leaves the
+`this` slot `undefined`, so the recursion's third level walks nothing.
+`splay.js` exported 57 of 200 keys rather than throwing, and `Splay tree has
+wrong size` is what surfaced it.
+
+Three details made it hard to see. The wrong `this` is `undefined` and a sloppy
+callee's `bind_this_value` never runs on the self lane, so nothing coerces it
+to the global object and the body's `while (this)` skips its whole loop — the
+symptom is *silence*, not an error. The failure tracks recursion *depth*, not
+the call site, because the first nested call is laned correctly, so a two-node
+tree passes. And the gate's two sides disagreed: `certified_callee_eligible`
+tests `this_slot.is_none()` while the nested context it creates asserted
+eligibility outright.
+
+The fix carries `self_call_eligible()` on the certified record (`self_ok`) so
+the cached path costs nothing extra; the derived path calls it. Pinned by
+`installed_jit_recursive_method_call_keeps_its_receiver` (`crates/jit`), which
+walks a three-node chain in a prototype method and requires `123`; restoring
+the hardcoded flag makes it read `23`, the splay symptom exactly. The same fix
+closes `earley-boyer.js` under `SLAG_OPT=0`, which now scores 411.
+
+### Two of the three remain
+
+- **`earley-boyer.js` still fails in the default tier** — `SyntaxError:
+  Construct without an argument boundary`, while `SLAG_OPT=0` (411) and
+  `--jitless` (158) both score. The baseline lane is clean now, so the
+  remaining bug is the optimizing tier's `Construct` lowering: a compiled
+  construct step is entered without its argument boundary.
 - **`crypto.js` recurses forever in both modes** — jsbn's `bnpToRadix` calls
   `toString`, which calls `toRadix`, which calls `divRemTo`, which calls back
   into `toString`: `RangeError: Maximum call stack size exceeded` after ~8 000
@@ -1026,8 +1060,8 @@ pessimization plus a non-participation, neither of which the corpus shows.
   before the call and `qd` is computed with `--i` used twice in one expression.
 
 The uncomfortable lesson for the corpus: it cannot see a bug that needs an
-allocating, aliasing, whole-program loop to reach. Two of these three are
-reached by `splay` and `crypto` on the first run.
+allocating, aliasing, whole-program loop to reach. `splay` reached one on the
+first run, and `crypto` on the same run.
 
 ## What the current design has taken as far as it goes
 

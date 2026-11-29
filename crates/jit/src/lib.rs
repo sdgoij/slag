@@ -3254,6 +3254,44 @@ mod tests {
         assert!(compiled >= 2, "{compiled} bodies");
     }
 
+    /// A prototype method that reads `this`, loops, and recurses through a
+    /// member call — the shape of Octane's splay tree. The body has a `this`
+    /// slot, so it is **not** self-call eligible (`self_call_inline` rebuilds
+    /// the frame from the arguments alone and by contract never binds `this`).
+    /// A certified-lane run installs its callee as the nested context's
+    /// running function, and that nested context used to enable the self lane
+    /// unconditionally, so from the second recursion level on the call was
+    /// served by the self lane and `this` read `undefined` — the tree lost its
+    /// deepest node, and `splay.js` exported 57 of 200 keys.
+    #[test]
+    fn installed_jit_recursive_method_call_keeps_its_receiver() {
+        let source = "function Node(k) { this.key = k; } \
+                      Node.prototype.left = null; \
+                      Node.prototype.right = null; \
+                      Node.prototype.walk = function (out) { \
+                        var current = this; \
+                        while (current) { \
+                          var left = current.left; \
+                          if (left) left.walk(out); \
+                          out.push(current.key); \
+                          current = current.right; \
+                        } \
+                      }; \
+                      var c = new Node(1), b = new Node(2), a = new Node(3); \
+                      b.left = c; \
+                      a.left = b; \
+                      var out = [], i = 0; \
+                      for (; i < 4; i++) { out = []; a.walk(out); } \
+                      +out.join('');";
+        let (value, compiled) = with_jit_agent(|agent| agent.run_script(source).expect("runs"));
+        assert_eq!(
+            value.as_number(),
+            Some(123.0),
+            "every node is visited, in order, from every recursion level"
+        );
+        assert!(compiled >= 1, "{compiled} bodies");
+    }
+
     #[test]
     fn installed_jit_known_number_operands_match_the_interpreter() {
         // Slice A of the type-specialized loop lowering: the register

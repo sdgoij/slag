@@ -188,6 +188,11 @@ pub struct CertifiedInlineInfo {
     /// can skip `call_apply_intrinsic_bits`/`intrinsic_bits` when absent.
     pub has_call_apply: u32,
     pub has_call_intrinsic: u32,
+    /// `CompiledBody::self_call_eligible` at probe time: whether the callee may
+    /// run a *self*-call through `self_call_inline`, which assumes the frame has
+    /// no `this`/`arguments` slot. A lane run's nested context enables that path
+    /// for the callee it installs, so it must not inherit the caller's answer.
+    pub self_ok: u32,
     /// The callee's unique function id. The record's box-address identity
     /// (`callee_payload`/`callee_hi`) is unsound on its own for a POSITIVE
     /// cached verdict: a swept callee's box can be recycled by a different
@@ -216,6 +221,7 @@ impl CertifiedInlineInfo {
             globals_unshadowed: 0,
             has_call_apply: 0,
             has_call_intrinsic: 0,
+            self_ok: 0,
             callee_id: 0,
             body_site: 0,
         }
@@ -2706,6 +2712,16 @@ fn certified_lane_inline(
         } else {
             string_prototype_bits(agent)
         };
+    // The nested context installs `body` as the running function, so the
+    // self-call lane it can take is *this* body's — not the caller's. Mirror
+    // `run_jit_body`: the path is enabled only for a body whose frame has no
+    // `this`/`arguments` slot and no hazard step, because `self_call_inline`
+    // rebuilds the frame from the arguments alone and would leave the `this`
+    // slot `undefined`.
+    let self_ok = match cached {
+        Some(cached) => cached.self_ok != 0,
+        None => body.self_call_eligible(),
+    };
     let mut nested = JitCallContext {
         pending: false,
         error: None,
@@ -2729,9 +2745,9 @@ fn certified_lane_inline(
         body: std::rc::Rc::as_ptr(&body),
         tail: false,
         current_function: callee,
-        self_entry: entry as usize as u64,
+        self_entry: if self_ok { entry as usize as u64 } else { 0 },
         self_stack_usage: stack_usage as u64,
-        self_inline_ok: true,
+        self_inline_ok: self_ok,
         apply_builtin_bits,
         call_builtin_bits,
         intrinsic_bits,
@@ -3298,6 +3314,7 @@ fn certified_verdict(
         )),
         has_call_apply: u32::from(ir.has_call_apply),
         has_call_intrinsic: u32::from(ir.has_call_intrinsic),
+        self_ok: u32::from(ir.self_call_eligible()),
         callee_id: function.id(),
         body_site: function.body_site(),
     }
