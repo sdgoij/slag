@@ -394,3 +394,33 @@ Traps:
   dropped), so a host that keeps creating closures from *new parses* — a
   REPL, or a long-lived `eval` loop with distinct sources — grows them;
   `EVAL_PARSE_CACHE`'s bound is what now keeps that case in check.
+- 2026-11-29, the two remaining `staging/sm` timeouts are closed, both pure
+  performance defects.
+  - **`TypedArray.prototype.sort` was an insertion sort** — O(n²). The staged
+    fixture sorts a 262 144-element `Int16Array` and took 33 s. The insertion
+    sort was there for the spec's "a comparator's abrupt completion stops the
+    sort" rule, but a stable merge sort satisfies that just as immediately (it
+    returns on the first failing comparison, so no further comparisons run).
+    `sort_indexed_properties` now calls the array built-ins' `stable_sort_by`:
+    sort 33 s -> 76 ms, and the whole fixture 2.9 s.
+  - **A `WeakMap` was a `Vec` with a linear scan.** 100 000 `set`/`get` calls
+    took 25.9 s to build and 12.4 s to walk. The table is now a
+    `MapCollection` — the same entries-plus-hash-index a strong `Map` keeps —
+    so the lookups are O(1): build 40 ms, walk 41 ms. Making it weak is how the
+    roots trace it (keys are ephemerons, not strong children), not the shape of
+    its data.
+  - **The GC's ephemeron fixpoint was a pass per chain level.** The fixture is
+    a `WeakMap` used as a linked list 100 000 deep, so each pass marked one more
+    link and re-scanned every edge: O(edges × depth), 84 s for one collection.
+    It is a worklist now — an edge is examined when, and only when, its key
+    becomes marked — for O(edges + boxes promoted): the same collection is
+    44 ms at 100 000 links (and 68 ms for a 80 000-link chain end to end).
+    The minor's fixpoint took the same treatment (it had grown its own copy of
+    the loop). One trap, recorded because the first attempt got it wrong: the
+    registrations must **stay** in `EPHEMERONS` — the GC-4 precise pass resolves
+    them against its own mark set and the conservative pass then resolves the
+    same edges against the mark bits. Consuming them (taking the list) silently
+    truncated a chain after ~3 000 links while every fixture still passed, which
+    is what `a_weak_map_chain_survives_a_collection` pins.
+  The full zoo sweep is now **53159/53167 (99.98%), 8 failed** — the documented
+  out-of-scope set, with no timeouts and no OOM — and the sweep takes 3m19s.

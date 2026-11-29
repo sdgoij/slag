@@ -317,7 +317,7 @@ impl crate::agent::MapCollection {
         self.entries.iter().filter(|entry| entry.is_some()).count()
     }
 
-    fn rebuild_index(&mut self) {
+    pub(crate) fn rebuild_index(&mut self) {
         self.index.clear();
         self.collided = false;
         for (slot, entry) in self.entries.iter().enumerate() {
@@ -1407,14 +1407,7 @@ fn weak_map_set(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value
     preserve_weak_target(&key);
     let value = args.get(1).cloned().unwrap_or(Value::Undefined);
     let data = agent.weak_map_entries(object.id()).unwrap();
-    let mut data = data.borrow_mut();
-    if let Some(index) = find_index(&data, &key) {
-        if let Some(entry) = &mut data[index] {
-            entry.1 = value;
-        }
-    } else {
-        data.push(Some((key, value)));
-    }
+    data.borrow_mut().set(key, value);
     Ok(*this)
 }
 
@@ -1426,14 +1419,7 @@ fn weak_map_get(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value
         return Ok(Value::Undefined);
     }
     let data = agent.weak_map_entries(object.id()).unwrap();
-    let data = data.borrow();
-    Ok(match find_index(&data, &key) {
-        Some(index) => data[index]
-            .as_ref()
-            .map(|entry| entry.1)
-            .unwrap_or(Value::Undefined),
-        None => Value::Undefined,
-    })
+    Ok(data.borrow().get_value(&key))
 }
 
 /// WeakMap.prototype.has (spec 26.3.3.5): false for non-weak keys.
@@ -1444,8 +1430,7 @@ fn weak_map_has(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value
         return Ok(Value::Boolean(false));
     }
     let data = agent.weak_map_entries(object.id()).unwrap();
-    let data = data.borrow();
-    Ok(Value::Boolean(find_index(&data, &key).is_some()))
+    Ok(Value::Boolean(data.borrow().contains(&key)))
 }
 
 /// WeakMap.prototype.delete (spec 26.3.3.2): false for non-weak keys.
@@ -1456,13 +1441,7 @@ fn weak_map_delete(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Va
         return Ok(Value::Boolean(false));
     }
     let data = agent.weak_map_entries(object.id()).unwrap();
-    let mut data = data.borrow_mut();
-    if let Some(index) = find_index(&data, &key) {
-        data[index] = None;
-        Ok(Value::Boolean(true))
-    } else {
-        Ok(Value::Boolean(false))
-    }
+    Ok(Value::Boolean(data.borrow_mut().remove(&key)))
 }
 
 /// WeakMap.prototype.getOrInsert (spec 26.3.3.4.1).
@@ -1483,15 +1462,16 @@ fn weak_map_get_or_insert(
     let value = args.get(1).cloned().unwrap_or(Value::Undefined);
     let data = agent.weak_map_entries(object.id()).unwrap();
     let mut data = data.borrow_mut();
-    if let Some(index) = find_index(&data, &key) {
-        let value = data[index]
+    match data.slot(&key) {
+        Some(index) => Ok(data.entries[index]
             .as_ref()
             .map(|entry| entry.1)
-            .unwrap_or(Value::Undefined);
-        return Ok(value);
+            .unwrap_or(Value::Undefined)),
+        None => {
+            data.push_new(key, value);
+            Ok(value)
+        }
     }
-    data.push(Some((key, value)));
-    Ok(value)
 }
 
 /// WeakMap.prototype.getOrInsertComputed (spec 26.3.3.5.1).
@@ -1519,8 +1499,8 @@ fn weak_map_get_or_insert_computed(
     {
         let data = agent.weak_map_entries(object.id()).unwrap();
         let data = data.borrow();
-        if let Some(index) = find_index(&data, &key) {
-            let value = data[index]
+        if let Some(index) = data.slot(&key) {
+            let value = data.entries[index]
                 .as_ref()
                 .map(|entry| entry.1)
                 .unwrap_or(Value::Undefined);
@@ -1534,14 +1514,7 @@ fn weak_map_get_or_insert_computed(
         std::slice::from_ref(&key),
     )?;
     let data = agent.weak_map_entries(object.id()).unwrap();
-    let mut data = data.borrow_mut();
-    if let Some(index) = find_index(&data, &key) {
-        if let Some(entry) = &mut data[index] {
-            entry.1 = value;
-        }
-    } else {
-        data.push(Some((key, value)));
-    }
+    data.borrow_mut().set(key, value);
     Ok(value)
 }
 
@@ -1798,7 +1771,7 @@ fn weak_map_construct(
 ) -> Result<Value, JsError> {
     let proto = get_prototype_from_constructor(agent, new_target, WEAK_MAP_PROTO)?;
     let map = JsObject::ordinary_object_create(Some(proto));
-    agent.register_weak_map(map.id(), Vec::new());
+    agent.register_weak_map(map.id(), crate::agent::MapCollection::default());
     let map_value = Value::Object(map);
     let iterable = args.first().cloned().unwrap_or(Value::Undefined);
     if matches!(iterable.kind(), ValueKind::Undefined | ValueKind::Null) {
@@ -2804,6 +2777,46 @@ mod tests {
             ValueKind::Number(n) => n,
             other => panic!("expected a number, got {other:?}"),
         }
+    }
+
+    /// A `WeakMap` used as a linked list: every entry's value is the next
+    /// entry's key, so the chain hangs off the original root through the
+    /// ephemerons alone. A collection has to promote the whole chain and drop
+    /// none of it.
+    ///
+    /// This is the shape the fixpoint's cost is decided by. A pass per level
+    /// marks one more link each time, so a 100 000-deep chain re-scanned
+    /// 100 000 edges 100 000 times — minutes for one collection. A worklist
+    /// makes it linear, and the chain here pins that it still reaches the end
+    /// (a worklist that consumed the registrations instead of leaving them for
+    /// the conservative pass broke the chain after ~3 000 links).
+    #[test]
+    fn a_weak_map_chain_survives_a_collection() {
+        let mut agent = Agent::new();
+        agent.initialize_host_defined_realm().unwrap();
+        agent
+            .run_script(
+                "var chain = new WeakMap;
+                 var head = new Object;
+                 for (var key = head, i = 0; i < 5000; i++, key = chain.get(key)) {
+                   chain.set(key, new Object);
+                 }",
+            )
+            .unwrap();
+        agent.collect_garbage();
+        agent.collect_garbage();
+        let walked = agent
+            .run_script(
+                "var seen = 0;
+                 for (var k = head; k !== undefined; k = chain.get(k)) seen++;
+                 seen",
+            )
+            .unwrap();
+        assert_eq!(
+            walked.as_number(),
+            Some(5001.0),
+            "the head plus every link it reaches through the weak map"
+        );
     }
 
     #[test]

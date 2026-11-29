@@ -1272,6 +1272,7 @@ fn preview_entries_of(agent: &runtime::Agent, id: u64) -> Option<(Vec<EngineValu
     if let Some(cell) = agent.weak_map_entries(id) {
         let entries = cell
             .borrow()
+            .entries
             .iter()
             .flatten()
             .flat_map(|(key, value)| [*key, *value])

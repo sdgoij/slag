@@ -1912,21 +1912,23 @@ fn sort_indexed_properties(
     for k in 0..length {
         items.push(element_read(object, &slots, k)?);
     }
-    // Insertion sort: a comparefn abrupt completion propagates immediately,
-    // so no further comparisons happen (spec 25.2.3.29: the sort stops on
-    // the first error).
-    for i in 1..items.len() {
-        let mut j = i;
-        while j > 0 {
-            let cmp = typed_sort_compare(agent, comparefn, &items[j - 1], &items[j])?;
-            if cmp > 0.0 {
-                items.swap(j - 1, j);
-                j -= 1;
-            } else {
-                break;
-            }
-        }
-    }
+    // A stable merge sort, not insertion sort: the spec's only ordering
+    // constraint beyond the comparison itself is that a comparator's abrupt
+    // completion stops the sort, and a merge sort propagates that just as
+    // immediately (it returns on the first failing comparison). Insertion sort
+    // is O(n²) — 30 s for the 262 144-element Int16Array a staged fixture
+    // sorts. The comparator is numeric and allocation-free unless a caller
+    // supplied one.
+    crate::builtins::array::stable_sort_by(&mut items, |left, right| {
+        let cmp = typed_sort_compare(agent, comparefn, left, right)?;
+        Ok(if cmp > 0.0 {
+            std::cmp::Ordering::Greater
+        } else if cmp < 0.0 {
+            std::cmp::Ordering::Less
+        } else {
+            std::cmp::Ordering::Equal
+        })
+    })?;
     for (k, item) in items.into_iter().enumerate() {
         set_property(object, &key(k as u64), item)?;
     }

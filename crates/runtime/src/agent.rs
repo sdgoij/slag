@@ -742,7 +742,7 @@ pub(crate) struct AgentRoots {
     /// The [[WeakMapData]] of WeakMap instances, keyed by object identity
     /// (spec 26.3.1). The entry list is a cell for the same reason, and its
     /// keys are traced as ephemerons rather than strong edges.
-    pub(crate) weak_map_data: RefCell<IdMap<Rc<RefCell<Vec<MapEntry>>>>>,
+    pub(crate) weak_map_data: RefCell<IdMap<Rc<RefCell<MapCollection>>>>,
     /// The [[WeakSetData]] of WeakSet instances (spec 26.4.1).
     pub(crate) weak_set_data: RefCell<IdMap<Rc<RefCell<Vec<SetEntry>>>>>,
     /// The [[IteratedMap]], [[MapNextIndex]], and [[MapIterationKind]] of Map
@@ -1316,7 +1316,7 @@ impl AgentRoots {
             .retain(|address, _| !is_dead(*address));
         for cell in self.weak_map_data.borrow().values() {
             let mut data = cell.borrow_mut();
-            data.retain(|entry| match entry {
+            data.entries.retain(|entry| match entry {
                 Some((key, _)) => match value_box_addr(key) {
                     Some(key) => !is_dead(key.addr()),
                     // A non-heap key cannot have been swept.
@@ -1324,6 +1324,9 @@ impl AgentRoots {
                 },
                 None => false,
             });
+            // Compaction renumbered the slots, so the accelerator's rows are
+            // stale (and a dropped entry's rows would dangle).
+            data.rebuild_index();
         }
         for cell in self.weak_set_data.borrow().values() {
             let mut data = cell.borrow_mut();
@@ -1956,7 +1959,7 @@ impl Trace for AgentRoots {
                     crux::heap::note_aborted_trace();
                     return;
                 };
-                for entry in data.iter().flatten() {
+                for entry in data.entries.iter().flatten() {
                     let Some(key) = value_box_addr(&entry.0) else {
                         continue;
                     };
@@ -3234,7 +3237,7 @@ impl Agent {
     }
 
     /// The [[WeakMapData]] entry list of `id`, when the object is a WeakMap.
-    pub fn weak_map_entries(&self, id: u64) -> Option<Rc<RefCell<Vec<MapEntry>>>> {
+    pub fn weak_map_entries(&self, id: u64) -> Option<Rc<RefCell<MapCollection>>> {
         self.roots.weak_map_data.borrow().get(&id).cloned()
     }
 
@@ -3556,7 +3559,7 @@ impl Agent {
             .insert(id, Rc::new(RefCell::new(entries)));
     }
 
-    pub(crate) fn register_weak_map(&self, id: u64, entries: Vec<MapEntry>) {
+    pub(crate) fn register_weak_map(&self, id: u64, entries: MapCollection) {
         self.roots
             .weak_map_data
             .borrow_mut()

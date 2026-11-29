@@ -2843,7 +2843,7 @@ fn children(agent: &Agent, object: &Handle<JsObject>) -> Result<Vec<Value>, Unsu
         }
     } else if let Some(data) = agent.weak_map_entries(object.id()) {
         let data = data.borrow();
-        for (key, value) in data.iter().flatten() {
+        for (key, value) in data.entries.iter().flatten() {
             children.push(*key);
             children.push(*value);
         }
@@ -3212,7 +3212,7 @@ fn write_keyed(
         KEYED_WEAK_MAP => {
             if let Some(data) = agent.weak_map_entries(id) {
                 let data = data.borrow();
-                for (key, value) in data.iter().flatten() {
+                for (key, value) in data.entries.iter().flatten() {
                     elements.push(*key);
                     elements.push(*value);
                 }
@@ -5689,11 +5689,14 @@ impl Builder<'_> {
                             self.agent
                                 .register_map(id, crate::agent::MapCollection::from_entries(pairs));
                         } else {
-                            // A weak table is the plain entry list: the index the
-                            // strong map keeps is an accelerator a WeakMap has no
-                            // use for, and its keys are ephemerons rather than
-                            // strong children.
-                            self.agent.register_weak_map(id, pairs);
+                            // The weak table keeps the same entry list and
+                            // accelerator; what makes it weak is how the roots
+                            // trace it (keys are ephemerons, not strong
+                            // children), not the shape of its data.
+                            self.agent.register_weak_map(
+                                id,
+                                crate::agent::MapCollection::from_entries(pairs),
+                            );
                         }
                     }
                     _ => {

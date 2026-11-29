@@ -1670,6 +1670,156 @@ pub fn note_ephemeron(key: GcAny, value: GcAny) {
     EPHEMERONS.with(|slot| slot.borrow_mut().push((key, value)));
 }
 
+/// The registered ephemeron edges, copied out for a fixpoint.
+///
+/// Copied rather than taken: the GC-4 precise pass resolves the edges against
+/// its own mark set and the conservative pass then resolves the same edges
+/// against the mark bits, so a fixpoint must leave the registrations in place.
+/// Each caller clears the list once no later fixpoint can read it.
+fn ephemeron_edges() -> Vec<(GcAny, GcAny)> {
+    EPHEMERONS.with(|slot| slot.borrow().clone())
+}
+
+/// The edges grouped by their key's box address. A key is one box, so its
+/// address is the identity the mark bit (or a mark set) is read through.
+fn group_ephemerons(
+    edges: Vec<(GcAny, GcAny)>,
+) -> std::collections::HashMap<usize, (GcAny, Vec<GcAny>)> {
+    let mut by_key = std::collections::HashMap::with_capacity(edges.len());
+    for (key, value) in edges {
+        by_key
+            .entry(key.addr())
+            .or_insert_with(|| (key, Vec::new()))
+            .1
+            .push(value);
+    }
+    by_key
+}
+
+/// Mark the ephemeron values whose key is reachable, to a fixpoint.
+///
+/// The promotion is a worklist, not a pass per level: an edge is examined when
+/// — and only when — its key becomes marked, so the cost is O(edges + boxes
+/// promoted). A pass-per-level is O(edges × depth), which is what a
+/// 100 000-deep chain (each entry's value holding the next entry's key — a
+/// `WeakMap` used as a linked list) turned into minutes: every pass marked one
+/// more level and re-scanned every edge.
+fn resolve_ephemerons() {
+    let mut seen = 0usize;
+    loop {
+        let edges = ephemeron_edges();
+        if edges.len() == seen {
+            return;
+        }
+        seen = edges.len();
+        let by_key = group_ephemerons(edges);
+        let (mut stack, mut newly) = (Vec::new(), Vec::new());
+        // Every box marked so far is a candidate key, and `by_key` holds every
+        // key there is, so one pass over it finds each already-marked one.
+        for (key, values) in by_key.values() {
+            if key.is_marked() {
+                stack.extend_from_slice(values);
+                drain_marks(&mut stack, &mut newly);
+            }
+        }
+        // A promoted value's children can be other keys, so every box the
+        // promotion marked is checked against the same map.
+        while let Some(any) = newly.pop() {
+            if let Some((_, values)) = by_key.get(&any.addr()) {
+                stack.extend_from_slice(values);
+                drain_marks(&mut stack, &mut newly);
+            }
+        }
+    }
+}
+
+/// [`resolve_ephemerons`] over the GC-4 precise mark set instead of the mark
+/// bits. The compaction's dead set is decided from true heap reachability, so
+/// it must not read the conservative mark.
+fn resolve_precise_ephemerons(marked: &mut AddrSet) {
+    let mut seen = 0usize;
+    loop {
+        let edges = ephemeron_edges();
+        if edges.len() == seen {
+            return;
+        }
+        seen = edges.len();
+        let by_key = group_ephemerons(edges);
+        let (mut stack, mut newly) = (Vec::new(), Vec::new());
+        for (key, values) in by_key.values() {
+            if marked.contains(&key.addr()) {
+                stack.extend_from_slice(values);
+                drain_into_set(&mut stack, marked, &mut newly);
+            }
+        }
+        while let Some(any) = newly.pop() {
+            if let Some((_, values)) = by_key.get(&any.addr()) {
+                stack.extend_from_slice(values);
+                drain_into_set(&mut stack, marked, &mut newly);
+            }
+        }
+    }
+}
+
+/// Whether a minor counts `any` as reachable: a minor never sweeps an old box,
+/// so an old one counts as marked.
+fn minor_reachable(any: GcAny) -> bool {
+    // SAFETY: an ephemeron end is a live box (the edge was registered while
+    // tracing one).
+    unsafe { (*any.0).is_marked() || !(*any.0).is_young() }
+}
+
+/// Mark and trace everything reachable from `stack`, recording every box newly
+/// marked in `newly` so an edge keyed by one of them is examined next.
+fn drain_marks(stack: &mut Vec<GcAny>, newly: &mut Vec<GcAny>) {
+    while let Some(any) = stack.pop() {
+        // SAFETY: an ephemeron value is a live box (the edge was registered
+        // while tracing one), and every child a trace yields is live too.
+        unsafe {
+            if any.is_marked() {
+                continue;
+            }
+            any.set_marked(true);
+            newly.push(any);
+            any.trace(&mut |child| stack.push(child));
+        }
+    }
+}
+
+/// [`drain_marks`] into the precise mark set.
+fn drain_into_set(stack: &mut Vec<GcAny>, marked: &mut AddrSet, newly: &mut Vec<GcAny>) {
+    while let Some(any) = stack.pop() {
+        if !marked.insert(any.addr()) {
+            continue;
+        }
+        newly.push(any);
+        // SAFETY: as in `drain_marks`.
+        unsafe {
+            any.trace(&mut |child| stack.push(child));
+        }
+    }
+}
+
+/// [`drain_young_work`] recording what it marked, for the minor's ephemeron
+/// fixpoint.
+fn drain_young_promoted(stack: &mut Vec<GcAny>, newly: &mut Vec<GcAny>) {
+    while let Some(any) = stack.pop() {
+        // SAFETY: every box here is a live ephemeron value or a child of one.
+        unsafe {
+            if (*any.0).is_marked() || !(*any.0).is_young() {
+                continue;
+            }
+            (*any.0).set_marked(true);
+            newly.push(any);
+            any.trace(&mut |child| {
+                if (*child.0).is_young() {
+                    stack.push(child);
+                }
+            });
+        }
+    }
+}
+
 /// Enable or disable the A2 write-barrier verifier (see [`VERIFY_BARRIER`]).
 /// The release sweep turns it on by flag; debug builds default it on.
 pub fn set_verify_barrier(enabled: bool) {
@@ -3322,28 +3472,27 @@ impl Heap {
     /// a minor never sweeps it, so a value it weakly holds must survive.
     fn mark_young(&self, work: &mut Vec<GcAny>) {
         drain_young_work(work);
+        let mut seen = 0usize;
         loop {
-            let mut promoted = false;
-            let edges = EPHEMERONS.with(|slot| std::mem::take(&mut *slot.borrow_mut()));
-            for (key, value) in edges {
-                // SAFETY: the ephemerons were registered while tracing live
-                // boxes, so both ends are live for the duration of the mark.
-                let promote = unsafe {
-                    let key_reachable = (*key.0).is_marked() || !(*key.0).is_young();
-                    let value_reachable = (*value.0).is_marked() || !(*value.0).is_young();
-                    key_reachable && !value_reachable
-                };
-                if promote {
-                    // Push unmarked so the drain marks *and traces* it.
-                    work.push(value);
-                    promoted = true;
+            let edges = ephemeron_edges();
+            if edges.len() == seen {
+                return;
+            }
+            seen = edges.len();
+            let by_key = group_ephemerons(edges);
+            let (mut stack, mut newly) = (Vec::new(), Vec::new());
+            for (key, values) in by_key.values() {
+                if minor_reachable(*key) {
+                    stack.extend_from_slice(values);
+                    drain_young_promoted(&mut stack, &mut newly);
                 }
-                EPHEMERONS.with(|slot| slot.borrow_mut().push((key, value)));
             }
-            if !promoted {
-                break;
+            while let Some(any) = newly.pop() {
+                if let Some((_, values)) = by_key.get(&any.addr()) {
+                    stack.extend_from_slice(values);
+                    drain_young_promoted(&mut stack, &mut newly);
+                }
             }
-            drain_young_work(work);
         }
     }
 
@@ -3470,32 +3619,7 @@ impl Heap {
                     any.trace(&mut |child| pwork.push(child));
                 }
             }
-            loop {
-                let mut promoted = false;
-                let edges = EPHEMERONS.with(|slot| std::mem::take(&mut *slot.borrow_mut()));
-                for (key, value) in edges {
-                    let key_marked = marked.contains(&key.addr());
-                    let value_marked = marked.contains(&value.addr());
-                    if key_marked && !value_marked {
-                        pwork.push(value);
-                        promoted = true;
-                    }
-                    EPHEMERONS.with(|slot| slot.borrow_mut().push((key, value)));
-                }
-                if !promoted {
-                    break;
-                }
-                while let Some(any) = pwork.pop() {
-                    let addr = any.addr();
-                    if !marked.insert(addr) {
-                        continue;
-                    }
-                    // SAFETY: as above; the promoted value is a live box.
-                    unsafe {
-                        any.trace(&mut |child| pwork.push(child));
-                    }
-                }
-            }
+            resolve_precise_ephemerons(&mut marked);
             Some(marked)
         } else {
             None
@@ -3517,34 +3641,7 @@ impl Heap {
         // the values whose keys are now marked (their trace can register
         // further edges — e.g. a WeakMap value that is itself a WeakMap key
         // — so the passes repeat until nothing new is promoted).
-        loop {
-            let mut promoted = false;
-            let edges = EPHEMERONS.with(|slot| std::mem::take(&mut *slot.borrow_mut()));
-            for (key, value) in edges {
-                let key_marked = key.is_marked();
-                let value_marked = value.is_marked();
-                if key_marked && !value_marked {
-                    // Push unmarked: the drain below marks *and traces* the
-                    // promoted value (a pre-mark would make the drain skip
-                    // it, leaving its children unmarked and sweepable).
-                    work.push(value);
-                    promoted = true;
-                }
-                EPHEMERONS.with(|slot| slot.borrow_mut().push((key, value)));
-            }
-            if !promoted {
-                break;
-            }
-            while let Some(any) = work.pop() {
-                unsafe {
-                    if any.is_marked() {
-                        continue;
-                    }
-                    any.set_marked(true);
-                    any.trace(&mut |child| work.push(child));
-                }
-            }
-        }
+        resolve_ephemerons();
         EPHEMERONS.with(|slot| slot.borrow_mut().clear());
         // A traced `RefCell` was mutably borrowed mid-mark (per-allocation
         // `--gc-stress`): the mark is incomplete, so retain everything —
@@ -3604,31 +3701,7 @@ impl Heap {
                 }
             }
             // Re-run the fixpoint for edges reachable from the retained box.
-            loop {
-                let mut promoted = false;
-                let edges = EPHEMERONS.with(|slot| std::mem::take(&mut *slot.borrow_mut()));
-                for (key, value) in edges {
-                    if key.is_marked() && !value.is_marked() {
-                        // Push unmarked so the drain traces it (see the
-                        // main fixpoint).
-                        work.push(value);
-                        promoted = true;
-                    }
-                    EPHEMERONS.with(|slot| slot.borrow_mut().push((key, value)));
-                }
-                if !promoted {
-                    break;
-                }
-                while let Some(any) = work.pop() {
-                    unsafe {
-                        if any.is_marked() {
-                            continue;
-                        }
-                        any.set_marked(true);
-                        any.trace(&mut |child| work.push(child));
-                    }
-                }
-            }
+            resolve_ephemerons();
             EPHEMERONS.with(|slot| slot.borrow_mut().clear());
         }
         // GC-6: the sweep frees the unmarked boxes below. Prune the caches

@@ -2195,7 +2195,7 @@ fn some(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsErro
 /// A stable merge sort with a fallible comparator. `slice::sort_by` panics
 /// when a JS comparator violates a total order — a legal, attacker-reachable
 /// input — so the engine cannot use it directly.
-fn stable_sort_by<T: Copy, F>(items: &mut [T], mut compare: F) -> Result<(), JsError>
+pub(crate) fn stable_sort_by<T: Copy, F>(items: &mut [T], mut compare: F) -> Result<(), JsError>
 where
     F: FnMut(&T, &T) -> Result<std::cmp::Ordering, JsError>,
 {
