@@ -7684,9 +7684,10 @@ pub(crate) fn run_jit_body(
         ir.jit_info.set(0);
         if JIT_DEOPT_TRACE.load(std::sync::atomic::Ordering::Relaxed) {
             eprintln!(
-                "jit-deopt step={} depth={} {}",
+                "jit-deopt step={} depth={} caller_depth={} {}",
                 vm.ip,
                 depth,
+                agent.jit_depth,
                 deopt_body_id(ir)
             );
         }

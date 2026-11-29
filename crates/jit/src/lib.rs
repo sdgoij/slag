@@ -276,6 +276,11 @@ pub struct JitCache {
     /// `OPT_COMPILED` counter is bumped by every parallel test's cache, so a
     /// global delta cannot tell whether the body under test lifted.
     opt_compiled: usize,
+    /// Code a rebuild replaced while a compiled frame was still on the native
+    /// stack. The entry is already gone, but the old code can be executing
+    /// above us — a body that deopts in a nested call rebuilds itself — so the
+    /// `Rc` is dropped only at the next consult with nothing in flight.
+    retired: Vec<Rc<Compiled>>,
 }
 
 /// One cached body: the strong `Rc` (pins the body so its identity cannot
@@ -336,6 +341,7 @@ impl JitCache {
             cap,
             evictions_since_decay: 0,
             opt_compiled: 0,
+            retired: Vec::new(),
         })
     }
 
@@ -348,21 +354,33 @@ impl JitCache {
     pub fn lookup(&mut self, body: &Rc<CompiledBody>, in_flight: bool) -> *const JitCompiledInfo {
         let key = Rc::as_ptr(body) as usize;
         self.clock = self.clock.wrapping_add(1);
+        if !in_flight {
+            // Nothing is executing compiled code, so no retired code can still
+            // be on the native stack: the only safe point to free it.
+            self.retired.clear();
+        }
         // A body whose code deopted since this entry was built is rebuilt: the
         // deopt means a speculation in that code was wrong, so re-running it
         // would deopt again, and a deopt has no way back into compiled code (the
-        // rest of the run falls to the VM lane). Not while a frame is in flight:
-        // the entry's code is live on the native stack, so the rebuild waits for
-        // the next consult.
+        // rest of the run falls to the VM lane).
+        //
+        // The rebuild must NOT wait for the next out-of-flight consult: a body
+        // reached only from compiled code (a nested method call) is consulted
+        // with a frame in flight every time it runs, so waiting left it on the
+        // speculation that had already deopted and re-deopted on every call —
+        // `deltablue` recorded 912k deopts from one body that way. It is safe to
+        // replace the entry while in flight because the code being replaced is
+        // retired, not freed, until a consult with nothing in flight proves no
+        // frame can still be running it.
         let stale = self
             .entries
             .get(&key)
             .is_some_and(|entry| entry.retries != body.deopt_retries.get());
-        if stale
-            && !in_flight
-            && let Some(entry) = self.entries.remove(&key)
-        {
+        if stale && let Some(entry) = self.entries.remove(&key) {
             entry.body.jit_info.set(0);
+            if let Some(compiled) = entry.compiled {
+                self.retired.push(compiled);
+            }
             runtime::jit::record_evicted();
         }
         if let Some(entry) = self.entries.get_mut(&key) {
@@ -1987,6 +2005,39 @@ mod tests {
     }
 
     #[test]
+    fn cache_rebuilds_a_deopted_body_while_a_frame_is_in_flight() {
+        // A body reached only from compiled code is consulted with a frame in
+        // flight every time it runs, so a rebuild gated on `!in_flight` never
+        // runs for it and it keeps the speculation that already deopted
+        // (deltablue: 912 805 deopts from one body). The rebuild must happen on
+        // the next consult, and the code it replaces must be retired rather
+        // than freed: the body can be running itself higher on the stack.
+        let mut cache = JitCache::new(helpers_all()).expect("isa");
+        let body = std::rc::Rc::new(make_body(
+            vec![Step::Push(Value::Number(1.0)), Step::Return],
+            0,
+        ));
+        let first = cache.lookup(&body, false);
+        assert!(!first.is_null(), "a supported body compiles");
+        // The runtime stores the entry pointer in the body after a consult.
+        body.jit_info.set(first as usize);
+        body.deopt_retries.set(1);
+        let rebuilt = cache.lookup(&body, true);
+        assert!(!rebuilt.is_null(), "the rebuild compiles");
+        assert_ne!(first, rebuilt, "the deopted code was not reused");
+        assert_eq!(cache.compiled_count(), 1, "the entry was replaced");
+        assert_eq!(body.jit_info.get(), 0, "the stale fast pointer is cleared");
+        assert_eq!(cache.retired.len(), 1, "the replaced code was retired");
+        // The entry now carries the new generation: no second rebuild.
+        assert_eq!(cache.lookup(&body, true), rebuilt);
+        assert_eq!(cache.retired.len(), 1, "no rebuild without a new deopt");
+        // Nothing can be running retired code once a consult has no frame in
+        // flight, so that consult is where it is freed.
+        assert_eq!(cache.lookup(&body, false), rebuilt);
+        assert!(cache.retired.is_empty(), "the retired code was freed");
+    }
+
+    #[test]
     fn cache_keeps_an_application_sized_working_set_compiled() {
         // An application's body set routinely runs to a few hundred bodies
         // (a scene plus its mods). All of them stay compiled: evicting the LRU
@@ -2699,6 +2750,46 @@ mod tests {
         );
         assert!(compiled >= 1, "{compiled} bodies compiled");
         assert!(deopts >= 1, "the read guard must have fired ({deopts})");
+    }
+
+    #[test]
+    fn opt_tier_a_nested_body_rebuilds_once_instead_of_deopting_per_call() {
+        // The storm shape. `f` is non-leaf (it reads a global), so it carries
+        // the typer's read guard, and it is reached only from the compiled
+        // `run`, i.e. every consult has a frame in flight. `o.x` is a string,
+        // so the `Number` speculation is wrong on every call: the guard deopts,
+        // and before the in-flight rebuild the body kept that guard and deopted
+        // again on the next call, six figures of times on whole-program rows.
+        // One rebuild per body is all the run gets.
+        let source = "var g = 1; \
+                      function f(o) { return o.x + g; } \
+                      function run() { \
+                        var t = 0; \
+                        for (var i = 0; i < 50; i++) { t = t + f({ x: 'v' + i }); } \
+                        return t; \
+                      } \
+                      var t = ''; \
+                      for (var j = 0; j < 20; j++) { t = t + run(); } \
+                      t.length;";
+        let interp = {
+            let mut agent = runtime::Agent::new();
+            agent.initialize_host_defined_realm().expect("realm");
+            agent.run_script(source).expect("interp runs")
+        };
+        let deopts_before = runtime::jit::JIT_DEOPT_COUNT.load(Ordering::Relaxed);
+        crate::opt::lift::OPT_TYPER.store(1, Ordering::Relaxed);
+        let (value, compiled) = with_opt_jit_agent(|agent| agent.run_script(source).expect("runs"));
+        crate::opt::lift::OPT_TYPER.store(0, Ordering::Relaxed);
+        let deopts = runtime::jit::JIT_DEOPT_COUNT.load(Ordering::Relaxed) - deopts_before;
+        assert_eq!(
+            value, interp,
+            "the optimizing tier must match the interpreter"
+        );
+        assert!(compiled >= 1, "{compiled} bodies compiled");
+        assert!(
+            deopts <= 4,
+            "the guard deopted {deopts} times: the nested body never rebuilt"
+        );
     }
 
     #[test]

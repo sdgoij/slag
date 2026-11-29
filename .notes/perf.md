@@ -1059,18 +1059,42 @@ and the vector-form steps flush the boundary first, so they keep theirs. Pinned
 by `a_construct_argument_run_is_lifted_without_a_read_guard`, which lifts
 `new C(o.x, 1)` and asserts the fused op carries no `GuardType`.
 
-### The typer's read guard deopts in a storm on whole-program rows
+### The read-guard storm: the rebuild never ran while a frame was in flight
 
-With that closed, `earley-boyer` completes in the default tier and scores 305 —
-while `SLAG_TYPER=0` (no read guard) scores 423 and `SLAG_OPT=0` 432, and the
-guard-free runs record **zero** deopts. The guard is not occasionally wrong on
-these rows, it is systematically wrong, and the trace counts the damage:
-`deltablue` 912 805 deopts, `earley-boyer` 208 164, `splay` 4 045. That is the
-missing half of the default-vs-`SLAG_OPT=0` inversion above (288 vs 576 on
-`deltablue`): it is not that the optimizing tier fails to help, it is that its
-speculation deopts and re-enters the interpreter. `deopt_retries` is supposed to
-drop the guard from a body after its first deopt; six figures on a handful of
-bodies says it is not containing the storm. Open.
+Fixed. `deopt_retries` was not the missing piece — the gate on the *rebuild* was.
+`JitCache::lookup` replaced a deopted body's entry only when no frame was in
+flight, on the reasoning that the entry's code may be live on the native stack.
+But a body reached only from compiled code — a hot callee called by compiled
+methods — is consulted with `agent.jit_depth > 0` on every call
+(`lookup_info(hook, ir, agent.jit_depth > 0)`), so for exactly the bodies that
+stormed the rebuild was never reached: every call reloaded the entry carrying
+the guard that had already deopted, and deopted again.
+
+The trace names the shape. All 940 467 deopts on `deltablue` carried
+`caller_depth > 0`, and 864 389 of them were the same body (`steps=12 frame=1
+arity=0`); the same tree recorded 208 164 on `earley-boyer` and 4 045 on
+`splay`.
+
+The fix rebuilds on the next consult regardless of `in_flight`, and retires the
+replaced code instead of freeing it — the storming body can be running itself
+higher on the stack — dropping the retired `Rc`s at the next consult with
+nothing in flight. Counts after the fix, same session, same machine: `deltablue`
+9, `earley-boyer` 10, `splay` 2 — one per body, not one per call.
+
+Scores are not a usable measurement at this granularity: three identical
+`deltablue` runs on the fixed binary gave 521, 4 979 and 513, so a single figure
+is noise, and the pre-fix scores above are from an earlier session. The deopt
+count is the measurement: one deopt per body instead of one per call. A score
+A/B — 3 interleaved reps against a same-session control, median reported — is
+owed before any speed claim is made here.
+
+Pinned by `cache_rebuilds_a_deopted_body_while_a_frame_is_in_flight`
+(`crates/jit`), which requires the in-flight consult to return new code, the
+old code to be retired, and the retirement to be dropped only at an
+out-of-flight consult, and by
+`opt_tier_a_nested_body_rebuilds_once_instead_of_deopting_per_call`, which
+requires the guard to deopt at most a handful of times over a thousand calls
+rather than once per call.
 
 ### One of the three remains
 
