@@ -25246,6 +25246,9 @@ pub fn max_stack_usage(steps: &[Step]) -> usize {
                 let popped = if is_compound_assign(op) { 4 } else { 3 };
                 depth = depth.saturating_sub(popped).saturating_add(1);
             }
+            // `o.x++`/`o.x--`: pop the object + the cached old value, push the
+            // result.
+            Step::UpdateMemberName { .. } => depth = depth.saturating_sub(1),
             // Super property access (Cut 61): `GetSuperBase`/`ThisValue`
             // push the base/this; the reads pop the base(+key) and push the
             // value back (net 0 / -1); the Keep pops the duplicated pair +

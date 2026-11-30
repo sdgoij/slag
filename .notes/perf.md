@@ -1582,6 +1582,34 @@ object and typed-array keys. Remaining `richards` cost is the certified-call
 and member-read helpers (`CertifiedCall` ~0.35 M, `GetMemberName` ~0.13 M,
 `SetMemberSlot` ~0.12 M per run) — the next lever, not addressed here.
 
+## 2026-11-30: named member updates compile (`o.x++`)
+
+The follow-up to the constructor/compound/`==` arc. `Step::UpdateMemberName` had
+no arm in either JIT tier, so any body containing `this.x++` / `this.x--` (a
+very common object-method shape) failed the optimizing lift and the per-step
+lowerer and ran interpreted. In richards that is `Scheduler.queue`,
+`holdCurrent` and `WorkerTask.run`; four bodies were interpreted outright.
+
+Added a per-step arm: a Number old value has `ToNumeric(old) == old`, so
+`old ± 1` is exact and side-effect free and the store runs through the existing
+validated named-store path (`emit_validated_member_store`); the result is the
+new value (prefix) or the old value (postfix). Every other old value (BigInt, a
+string/object needing a user-code `valueOf`) goes to a new `UpdateMemberName`
+helper that applies `update_value` and the general [[Set]] machinery, with the
+receiver's nullish check ahead of the coercion to match spec order. The suite
+must not fall back to a body-level bail: the compiled code computes the inline
+result or calls the helper, not the interpreter.
+
+Measured (same tree, release): richards 470 -> **706** (+50%); the extracted
+`runRichards` corpus probe 7.07 -> 4.93 ms. `UpdateMemberName` still bails the
+*optimizing* tier (per-step compiles; a lift arm is the next step), and
+DeltaBlue/Splay are unchanged because their hot bodies do not use the shape.
+
+Verified: cargo test -p runtime -p jit 1214 + 415 pass; the 83-row corpus
+differential is mismatches=0; a differential over prefix/postfix number, string,
+BigInt, object-`valueOf` and nullish receivers is identical to node and to
+`--jitless`.
+
 ## Measuring
 
 `.agents/skills/slag-perf-measurement` is the protocol and the trap list: same

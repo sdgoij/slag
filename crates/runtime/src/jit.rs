@@ -1021,6 +1021,20 @@ pub struct JitSlowPaths {
     /// The identifier `++`/`--` (resolve, update, store, return the result).
     pub update_ident:
         extern "C" fn(ctx: *mut c_void, name: u64, op: u64, prefix: u64, old: u64) -> u64,
+    /// The named member update (`o.x++` / `o.x--`): `op` is an `UpdateOp`
+    /// discriminant, `prefix` nonzero for the prefix form. Applies
+    /// `ToNumeric(old) ± 1`, stores it as `o.x`, and returns the prefix's new
+    /// value or the postfix's old numeric value. The compiled `UpdateMemberName`
+    /// step calls this only for a non-Number old value; the Number shape is
+    /// computed inline.
+    pub update_member_name: extern "C" fn(
+        ctx: *mut c_void,
+        op: u64,
+        prefix: u64,
+        object: u64,
+        name: u64,
+        old: u64,
+    ) -> u64,
     /// The general named member assign (`o.x = v` and `o.x += v`): `op` is
     /// an `AssignOp` discriminant, `old` the cached GetValue for a compound
     /// op (ignored for `=`). Returns the stored value (the assignment's
@@ -1558,6 +1572,7 @@ pub static JIT_SLOW_PATHS: JitSlowPaths = JitSlowPaths {
     resolve_var_ident,
     put_var_reference,
     update_ident,
+    update_member_name,
     assign_member_name,
     assign_member_computed,
     fast_array_element_write,
@@ -3897,6 +3912,47 @@ extern "C" fn update_ident(ctx: *mut c_void, name: u64, op: u64, prefix: u64, ol
     match crate::context::put_value(agent, &reference, new) {
         Ok(()) => (if prefix { new } else { old_numeric }).bits(),
         Err(error) => slow_error(ctx, error),
+    }
+}
+
+extern "C" fn update_member_name(
+    raw: *mut c_void,
+    op: u64,
+    prefix: u64,
+    object: u64,
+    name: u64,
+    old: u64,
+) -> u64 {
+    // The receiver's nullish check precedes the coercion (spec: the
+    // PutValue-target check runs before ToNumeric), so an object `old` with a
+    // user-code `valueOf` must not run when the receiver is nullish.
+    let (old_numeric, new) = {
+        let ctx = unsafe { ctx_of(raw) };
+        let obj = Value::from_bits(object);
+        if obj.is_undefined() || obj.is_null() {
+            return slow_error(
+                ctx,
+                JsError::new(ErrorKind::TypeError, "Cannot set properties of null".into()),
+            );
+        }
+        let agent = unsafe { &mut *ctx.agent };
+        let old = Value::from_bits(old);
+        let op = UPDATE_OPS
+            .get(op as usize)
+            .copied()
+            .unwrap_or(UpdateOp::Increment);
+        match crate::ir::update_value(agent, &op, &old) {
+            Ok(result) => result,
+            Err(error) => return slow_error(ctx, error),
+        }
+    };
+    // Store through the shared named-store helper (it pops the assign result,
+    // keeping the VM value stack balanced); a store error surfaces as pending.
+    let _ = set_member_name(raw, object, name, new.bits());
+    if prefix != 0 {
+        new.bits()
+    } else {
+        old_numeric.bits()
     }
 }
 

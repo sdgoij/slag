@@ -9345,6 +9345,57 @@ impl<'a> Lowerer<'a> {
                 self.push(res);
                 self.fall_through(index);
             }
+            Step::UpdateMemberName { name, op, prefix } => {
+                // `[object, old]` -> the update's result. A Number old value is
+                // `ToNumeric(old) == old` and `old ± 1` is exact and
+                // side-effect free, so the new value and the result are computed
+                // inline and the store runs through the validated named-store
+                // path. Any other old value (a BigInt, a string/object needing a
+                // user-code `valueOf`) takes the helper, which applies
+                // `update_value` and stores with the general [[Set]] machinery.
+                let old = self.pop();
+                let object = self.pop();
+                let result_var = self.builder.declare_var(types::I64);
+                let calc = self.builder.create_block();
+                let helper = self.builder.create_block();
+                let merge = self.builder.create_block();
+                let is_num = self.is_number(old);
+                self.builder.ins().brif(is_num, calc, &[], helper, &[]);
+                self.builder.switch_to_block(calc);
+                let old_f = self.value_as_f64(old);
+                let one = self.builder.ins().f64const(1.0);
+                let new_f = match op {
+                    UpdateOp::Increment => self.builder.ins().fadd(old_f, one),
+                    UpdateOp::Decrement => self.builder.ins().fsub(old_f, one),
+                };
+                let new_bits = self
+                    .builder
+                    .ins()
+                    .bitcast(types::I64, MemFlagsData::new(), new_f);
+                let new = self.canon(new_bits);
+                let result = if *prefix { new } else { old };
+                self.builder.def_var(result_var, result);
+                self.emit_validated_member_store(object, new, *name)?;
+                self.builder.ins().jump(merge, &[]);
+                self.builder.seal_block(calc);
+                self.builder.switch_to_block(helper);
+                let name_imm = self.builder.ins().iconst(types::I64, *name as i64);
+                let op_imm = self.builder.ins().iconst(types::I64, *op as i64);
+                let prefix_imm = self.builder.ins().iconst(types::I64, *prefix as i64);
+                let res = self.call_slow(
+                    self.sig_call_slow,
+                    Helper::UpdateMemberName,
+                    &[op_imm, prefix_imm, object, name_imm, old],
+                )?;
+                self.builder.def_var(result_var, res);
+                self.builder.ins().jump(merge, &[]);
+                self.builder.seal_block(helper);
+                self.builder.seal_block(merge);
+                self.builder.switch_to_block(merge);
+                let value = self.builder.use_var(result_var);
+                self.push(value);
+                self.fall_through(index);
+            }
             Step::Return => {
                 let value = self.pop();
                 if self.has_try || self.has_for_of || self.has_for_in {
