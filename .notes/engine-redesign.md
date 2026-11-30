@@ -168,6 +168,12 @@ box. The map model (Part B) attacks all three at once.
 > cheap and the sweep was a free-list push). A1-A4 below are the *deferred*
 > semi-space/generational design; the free-list route sidestepped the copying
 > collector's pointer-update problem entirely.
+>
+> **2026-11-30:** the revisit condition A-D1 named has been met. The scoping,
+> the measured per-row death rates, the bandwidth argument, the divergences
+> from A1-A4, and why `splay` is the one row this does *not* help are in
+> `.notes/scavenge-plan.md`. Start at its Phase 1, which tests the allocation
+> half without a collector change.
 
 ### A0. Design decisions
 

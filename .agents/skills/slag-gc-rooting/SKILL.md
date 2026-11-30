@@ -95,6 +95,15 @@ A test for a resource-releasing payload therefore needs no collection at all:
 allocate, drop the handle, drop the `HeapState`, and assert the release ran.
 `a_live_payloads_destructor_runs_when_the_heap_goes` is the model.
 
+**`DROP_MAY_RELEASE = false` only pays where the drop does per-box work.** The
+constant makes the sweep call `drop_releases_heap()` instead of running
+`drop_in_place`, so it is a win only when the derived drop is expensive —
+`JsObject` qualified because its drop is a chain of empty field checks on a
+~450-byte payload. Opting `JsString` out the same way was built and measured as
+a null (2026-11-30, `navier-stokes`), because its derived drop is already just a
+match on five variants and the predicate is the same match. Measure the drop
+glue before copying the pattern.
+
 Two rules follow for anything a payload destructor touches:
 
 - **It must not read or allocate in the heap.** `&mut Heap` is outstanding for
