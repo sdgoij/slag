@@ -2187,6 +2187,46 @@ mod tests {
         (value, compiled, opt_compiled)
     }
 
+    /// Serializes the tests that flip the process-global `OPT_TYPER` and
+    /// `OPT_PROBE_DEPTH` switches. Tests run in parallel threads, and a test
+    /// that resets a switch while another is mid-run changes what the other's
+    /// bodies compile to — the "one rebuild per body" count moved from 4 to 5
+    /// that way, with no cross-agent deopts involved (the count is per-agent
+    /// now). The switch is only meaningful inside this lock.
+    static OPT_SWITCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn opt_switch_guard() -> std::sync::MutexGuard<'static, ()> {
+        OPT_SWITCH
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Like [`with_opt_jit_agent`], but also returns how many typer-guard
+    /// deopts this agent took. The process-global `JIT_DEOPT_COUNT` cannot
+    /// serve a per-test assertion: tests run in parallel, and another test's
+    /// deopts land in the same counter — which made the "one rebuild per body"
+    /// bound below fail with 31 where 4 was expected. `Agent::jit_deopts` is
+    /// this agent's own count.
+    fn with_opt_jit_agent_deopts(
+        f: impl FnOnce(&mut runtime::Agent) -> Value,
+    ) -> (Value, usize, u64) {
+        extern "C" fn noop_drop(_cache: *mut c_void) {}
+        let mut agent = runtime::Agent::new();
+        agent.initialize_host_defined_realm().expect("realm");
+        let mut cache = JitCache::new_with_opt(runtime_helpers()).expect("isa");
+        agent.jit_hook = Some(runtime::jit::JitHook {
+            cache: (&mut cache as *mut JitCache) as *mut c_void,
+            lookup: jit_cache_lookup,
+            drop_cache: noop_drop,
+            helpers: &runtime::jit::JIT_SLOW_PATHS,
+        });
+        let value = f(&mut agent);
+        let compiled = cache.compiled_count();
+        let deopts = agent.jit_deopts();
+        agent.jit_hook = None;
+        (value, compiled, deopts)
+    }
+
     #[test]
     fn opt_tier_straight_line_body_matches_the_interpreter() {
         // I1: a straight-line certified function (params + `var`s + arithmetic)
@@ -2677,6 +2717,7 @@ mod tests {
 
     #[test]
     fn opt_tier_leaf_body_matches_the_interpreter_without_a_read_guard() {
+        let _switch = opt_switch_guard();
         // 9b4ce2b1: a leaf body is a call-site inline candidate, and a guard
         // marks a body `deopts` — which every machine-code inline lane refuses
         // (its caller has no deopt path) — so the typer's read guard is emitted
@@ -2715,6 +2756,7 @@ mod tests {
 
     #[test]
     fn opt_tier_guarded_read_resumes_on_a_non_number_value() {
+        let _switch = opt_switch_guard();
         // With the typer on, a non-leaf body's member read is guarded `Number`.
         // When the property is not a Number the guard must deopt and the
         // interpreter must resume at the step AFTER the read, so a read with an
@@ -2736,11 +2778,10 @@ mod tests {
             agent.initialize_host_defined_realm().expect("realm");
             agent.run_script(source).expect("interp runs")
         };
-        let deopts_before = runtime::jit::JIT_DEOPT_COUNT.load(Ordering::Relaxed);
         crate::opt::lift::OPT_TYPER.store(1, Ordering::Relaxed);
-        let (value, compiled) = with_opt_jit_agent(|agent| agent.run_script(source).expect("runs"));
+        let (value, compiled, deopts) =
+            with_opt_jit_agent_deopts(|agent| agent.run_script(source).expect("runs"));
         crate::opt::lift::OPT_TYPER.store(0, Ordering::Relaxed);
-        let deopts = runtime::jit::JIT_DEOPT_COUNT.load(Ordering::Relaxed) - deopts_before;
         // The value carries `reads`: if the deopt re-ran the read (`imm = index`
         // instead of `index + 1`) the getter would fire twice on the deopting
         // calls and `reads` would differ.
@@ -2754,6 +2795,7 @@ mod tests {
 
     #[test]
     fn opt_tier_a_nested_body_rebuilds_once_instead_of_deopting_per_call() {
+        let _switch = opt_switch_guard();
         // The storm shape. `f` is non-leaf (it reads a global), so it carries
         // the typer's read guard, and it is reached only from the compiled
         // `run`, i.e. every consult has a frame in flight. `o.x` is a string,
@@ -2776,11 +2818,10 @@ mod tests {
             agent.initialize_host_defined_realm().expect("realm");
             agent.run_script(source).expect("interp runs")
         };
-        let deopts_before = runtime::jit::JIT_DEOPT_COUNT.load(Ordering::Relaxed);
         crate::opt::lift::OPT_TYPER.store(1, Ordering::Relaxed);
-        let (value, compiled) = with_opt_jit_agent(|agent| agent.run_script(source).expect("runs"));
+        let (value, compiled, deopts) =
+            with_opt_jit_agent_deopts(|agent| agent.run_script(source).expect("runs"));
         crate::opt::lift::OPT_TYPER.store(0, Ordering::Relaxed);
-        let deopts = runtime::jit::JIT_DEOPT_COUNT.load(Ordering::Relaxed) - deopts_before;
         assert_eq!(
             value, interp,
             "the optimizing tier must match the interpreter"
@@ -2794,6 +2835,7 @@ mod tests {
 
     #[test]
     fn opt_tier_guarded_callee_deopt_from_a_compiled_caller_matches_the_interpreter() {
+        let _switch = opt_switch_guard();
         // Deno's `headerListFromHeaders` (`ext/fetch/20_headers.js`), the body
         // the typer's read guard miscompiled: a guarded symbol-keyed read into a
         // `let`, a `=== null` lazy init whose two arms (a call and a named member
@@ -2870,10 +2912,9 @@ mod tests {
             agent.run_script(source).expect("interp runs")
         };
         let before = crate::opt_lower::OPT_COMPILED.load(Ordering::Relaxed);
-        let deopts_before = runtime::jit::JIT_DEOPT_COUNT.load(Ordering::Relaxed);
-        let (value, compiled) = with_opt_jit_agent(|agent| agent.run_script(source).expect("runs"));
+        let (value, compiled, deopts) =
+            with_opt_jit_agent_deopts(|agent| agent.run_script(source).expect("runs"));
         let lowered = crate::opt_lower::OPT_COMPILED.load(Ordering::Relaxed) - before;
-        let deopts = runtime::jit::JIT_DEOPT_COUNT.load(Ordering::Relaxed) - deopts_before;
         assert_eq!(
             value, interp,
             "an Int value on the deopt stack must round-trip"
@@ -2885,6 +2926,7 @@ mod tests {
 
     #[test]
     fn opt_tier_flushes_a_promoted_slot_before_a_deopt() {
+        let _switch = opt_switch_guard();
         // Cut B (`.notes/archive/perf/opt-per-op-overhead.md` §8) keeps a numeric frame slot
         // in a register even when the body holds guards. A guard that fails
         // resumes the interpreter at the next step, and every later step reads
@@ -2911,11 +2953,10 @@ mod tests {
             agent.initialize_host_defined_realm().expect("realm");
             agent.run_script(source).expect("interp runs")
         };
-        let deopts_before = runtime::jit::JIT_DEOPT_COUNT.load(Ordering::Relaxed);
         crate::opt::lift::OPT_TYPER.store(1, Ordering::Relaxed);
-        let (value, compiled) = with_opt_jit_agent(|agent| agent.run_script(source).expect("runs"));
+        let (value, compiled, deopts) =
+            with_opt_jit_agent_deopts(|agent| agent.run_script(source).expect("runs"));
         crate::opt::lift::OPT_TYPER.store(0, Ordering::Relaxed);
-        let deopts = runtime::jit::JIT_DEOPT_COUNT.load(Ordering::Relaxed) - deopts_before;
         assert_eq!(
             value, interp,
             "a deopt must resume with the promoted slot's current value"
@@ -3076,6 +3117,7 @@ mod tests {
 
     #[test]
     fn opt_tier_deopt_probe_resumes_the_interpreter() {
+        let _switch = opt_switch_guard();
         // The tier's resume-fidelity path: a forced `Op::Check` mirrors the live
         // operand stack into the working region and returns `DISPATCH_DEOPT`;
         // `run_jit_body` rebuilds `vm.stack` and the interpreter resumes at the
@@ -3097,14 +3139,13 @@ mod tests {
             agent.run_script(source).expect("interp runs")
         };
         let before = crate::opt_lower::OPT_COMPILED.load(Ordering::Relaxed);
-        let deopts_before = runtime::jit::JIT_DEOPT_COUNT.load(Ordering::Relaxed);
         // Force the guard at the first non-leaf body step whose incoming stack
         // has depth 1.
         crate::opt::lift::OPT_PROBE_DEPTH.store(1, Ordering::Relaxed);
-        let (value, compiled) = with_opt_jit_agent(|agent| agent.run_script(source).expect("runs"));
+        let (value, compiled, deopts) =
+            with_opt_jit_agent_deopts(|agent| agent.run_script(source).expect("runs"));
         crate::opt::lift::OPT_PROBE_DEPTH.store(0, Ordering::Relaxed);
         let lowered = crate::opt_lower::OPT_COMPILED.load(Ordering::Relaxed) - before;
-        let deopts = runtime::jit::JIT_DEOPT_COUNT.load(Ordering::Relaxed) - deopts_before;
         assert_eq!(
             value, interp,
             "the optimizing tier must match the interpreter"
@@ -4413,8 +4454,6 @@ mod tests {
         // increment, so the counter in the result proves the resume position.
         // Value parity alone would not — an unguarded lowering computes the
         // same answer.
-        let deopts_before =
-            runtime::jit::JIT_DEOPT_COUNT.load(std::sync::atomic::Ordering::Relaxed);
         let source = "var out = [];\n\
                       function t(v) { out.push(String(v)); }\n\
                       function helper() { return 1; }\n\
@@ -4454,13 +4493,13 @@ mod tests {
             "a fused body's read guard must resume the program exactly"
         );
         assert!(compiled >= 1, "{compiled} bodies");
-        // The counter is process-wide, so a concurrently running test can only
-        // make this pass; the value parity above is the semantic check and this
-        // is the one that would catch the guard silently not being emitted.
-        let deopts = runtime::jit::JIT_DEOPT_COUNT.load(std::sync::atomic::Ordering::Relaxed);
+        // `Agent::jit_deopts` is this run's own count, so a concurrent test
+        // cannot satisfy it: the value parity above is the semantic check and
+        // this is the one that would catch the guard silently not being emitted.
+        let deopts = agent.jit_deopts();
         assert!(
-            deopts > deopts_before,
-            "the fused body's read guard must have deopted ({deopts_before} -> {deopts})"
+            deopts > 0,
+            "the fused body's read guard must have deopted ({deopts})"
         );
     }
 

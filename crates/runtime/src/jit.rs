@@ -7674,6 +7674,7 @@ pub(crate) fn run_jit_body(
             ctx.reg_resume = 0;
         }
         JIT_DEOPT_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        agent.note_jit_deopt();
         // The speculation this guard carried was wrong for this body. Mark the
         // body and clear its fast pointer so the next consult rebuilds it with
         // the typer's read guards off (`opt::lift::lift`), keeping the remaining

@@ -2181,6 +2181,11 @@ pub struct Agent {
     /// buffers (`runtime::jit::MAX_JIT_DEPTH`), and the cache's in-flight
     /// signal: eviction is disabled while any frame runs.
     pub jit_depth: usize,
+    /// How many typer-guard deopts this agent has taken. The process-global
+    /// `jit::JIT_DEOPT_COUNT` is a gauge for the whole process, so a test that
+    /// asserts on one of its own runs cannot read a delta of it — a parallel
+    /// test's deopts land in the same counter. This one is the agent's own.
+    pub(crate) deopt_count: std::cell::Cell<u64>,
     /// Whether a debug session is attached (`Isolate::SetDebugAttached`). While
     /// it is, the JIT refuses to compile and serves no cached entry: a stepping
     /// hook the interpreter consults is skipped by code compiled before the
@@ -2941,6 +2946,7 @@ impl Agent {
             collection_observers: RefCell::new(Vec::new()),
             jit_hook: None,
             jit_depth: 0,
+            deopt_count: std::cell::Cell::new(0),
             debug_attached: std::cell::Cell::new(false),
             pause_requested: std::cell::Cell::new(false),
             vm_depth: std::cell::Cell::new(0),
@@ -4553,6 +4559,17 @@ impl Agent {
     /// inside code that already holds `&mut Agent` without aliasing it.
     pub fn collect_garbage(&self) {
         self.collect_garbage_with(None);
+    }
+
+    /// The number of typer-guard deopts this agent has taken. Unlike the
+    /// process-global `jit::JIT_DEOPT_COUNT`, no other agent contributes to it.
+    pub fn jit_deopts(&self) -> u64 {
+        self.deopt_count.get()
+    }
+
+    /// Record one typer-guard deopt on this agent, beside the global counter.
+    pub(crate) fn note_jit_deopt(&self) {
+        self.deopt_count.set(self.deopt_count.get() + 1);
     }
 
     /// [`Agent::collect_garbage`] with an extra root: the fresh box of the

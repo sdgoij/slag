@@ -15243,6 +15243,7 @@ impl Vm {
         // `frame_base`, operands above it.
         if result == crate::jit::DISPATCH_DEOPT {
             crate::jit::JIT_DEOPT_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            agent.note_jit_deopt();
             let resume_ip = self.ip;
             // A leaf deopt is a distinct event from the general path's: it
             // neither clears the body's fast pointer nor bumps

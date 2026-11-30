@@ -126,3 +126,20 @@ top-level directories, not by reading the count. A JIT e2e test lives in `crates
 the compiled-body count); the `installed_jit_*` tests are the behavioral
 suite — new steps need one, including the iterator-close shapes
 (break/return close, `next()` error does not, body error does).
+
+## A test that counts JIT events must read the agent's own count
+
+The process-global gauges (`JIT_DEOPT_COUNT`, `OPT_COMPILED`, `OPT_TYPER`,
+`OPT_PROBE_DEPTH`) are shared by every test in a binary, and `cargo test` runs
+tests on parallel threads. Two traps follow, both paid for:
+
+- **Never assert on a delta of a global gauge.** Use the per-agent or per-cache
+  count — `Agent::jit_deopts` and `JitCache::opt_compiled_count` exist for this —
+  and `with_opt_jit_agent_deopts` returns them as a tuple. A global delta made
+  `opt_tier_a_nested_body_rebuilds_once_instead_of_deopting_per_call` see 31
+  deopts against a bound of 4 on both platforms, while in the other direction
+  it lets a "the guard fired" assertion pass on another test's deopts.
+- **A test that flips a switch must hold `OPT_SWITCH`** (the test module's
+  mutex). Attribution alone is not enough: a sibling test resetting `OPT_TYPER`
+  mid-run changes what the asserting test's bodies compile to, which moved that
+  same count from 4 to 5 with the per-agent counter already in place.
