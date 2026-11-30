@@ -3022,7 +3022,7 @@ fn emit_typed_element_float(
     addr: ClifValue,
     width: u8,
 ) -> ClifValue {
-    if width == 4 {
+    let bits = if width == 4 {
         let raw = builder
             .ins()
             .load(types::I32, MemFlagsData::new(), addr, Offset32::new(0));
@@ -3033,7 +3033,8 @@ fn emit_typed_element_float(
         builder
             .ins()
             .load(types::I64, MemFlagsData::new(), addr, Offset32::new(0))
-    }
+    };
+    crate::index_gate::canonical_float_bits(builder, bits)
 }
 
 /// The inline direct-mapped global-value read (the read mirror of the per-step

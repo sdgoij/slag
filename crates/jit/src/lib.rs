@@ -10528,6 +10528,42 @@ run(); run(); run(); run(); run(); run(); run(); run(); run();";
     }
 
     #[test]
+    fn installed_jit_typed_array_float_read_canonicalizes_nan() {
+        // A Float64Array/Float32Array element whose stored bytes are the quiet
+        // NaN `0x7FF8_0000_0000_0000` collides with the NaN-box tag region —
+        // read raw it IS `Value::Undefined`. The store paths produce it from
+        // `ToNumber(undefined)` (`Float64Array.from([NaN, undefined])`), and a
+        // byte view can write it directly; the interpreter re-boxes through
+        // `Value::Number` (canonicalizing), so the compiled inline read must
+        // canonicalize too or it returns `undefined` for a NaN.
+        let source = r#"function probe(a, n) {
+                            var hits = 0;
+                            for (var i = 0; i < n; i++) {
+                              if (Number.isNaN(a[i & 1])) hits++;
+                            }
+                            return hits;
+                          }
+                          var f64 = Float64Array.from([NaN, undefined]);
+                          var f32 = Float32Array.from([NaN, undefined]);
+                          var raw = new Float64Array(2);
+                          var bytes = new Uint8Array(raw.buffer);
+                          var nan = [0, 0, 0, 0, 0, 0, 248, 127];
+                          for (var i = 0; i < 8; i++) bytes[i] = nan[i];
+                          probe(f64, 2000) + probe(f32, 2000) + probe(raw, 2000);"#;
+        let interp = {
+            let mut agent = runtime::Agent::new();
+            agent.initialize_host_defined_realm().expect("realm");
+            agent.run_script(source).expect("interp runs")
+        };
+        let (value, compiled) = with_jit_agent(|agent| agent.run_script(source).expect("runs"));
+        assert_eq!(
+            value, interp,
+            "a canonical-NaN element read must match the interpreter"
+        );
+        assert!(compiled >= 1, "{compiled} bodies");
+    }
+
+    #[test]
     fn installed_jit_typed_array_element_store_inlines() {
         // The inline TypedArray element store: `ta[k] = v` over a numeric
         // element kind in a compiled loop must take the machine-code store —

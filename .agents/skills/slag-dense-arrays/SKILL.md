@@ -1,6 +1,6 @@
 ---
 name: slag-dense-arrays
-description: "Load when working on Slag's dense Array element storage, its compiled append, its inline pop, or its compiled element read — `ArraySlots` (crates/crux/src/object.rs), the `Value::hole()` sentinel, the `elem_ptr`/`elem_len`/`elem_cap` cursor and `elements()`/`elements_mut()` guards, the JIT's inline dense append (`emit_dense_array_append_inline`), inline pop (`emit_array_pop_inline`) and inline element read (`emit_element_read` / `emit_dense_element_read_into` / `emit_typed_array_read_into`), the array-`length` read gates, or the `properties[0]` length mirror. Documents the traps - authoritative-vs-mirror length, cursor-based GC tracing, the hole sentinel's reserved tag, why a hole declines a read to the chain, inline re-validation of extensible + the chain verdict, why the read lane is single-agent only, and why the gate must stay branchy."
+description: "Load when working on Slag's dense Array element storage, its compiled append, its inline pop, or its compiled element read — `ArraySlots` (crates/crux/src/object.rs), the `Value::hole()` sentinel, the `elem_ptr`/`elem_len`/`elem_cap` cursor and `elements()`/`elements_mut()` guards, the JIT's inline dense append (`emit_dense_array_append_inline`), inline pop (`emit_array_pop_inline`) and inline element read (`emit_element_read` / `emit_dense_element_read_into` / `emit_typed_array_read_into`), the array-`length` read gates, or the `properties[0]` length mirror. Documents the traps - authoritative-vs-mirror length, cursor-based GC tracing, the hole sentinel's reserved tag, why a hole declines a read to the chain, inline re-validation of extensible + the chain verdict, why the read lane is single-agent only, why the gate must stay branchy, and why the inline float read must canonicalize a NaN whose bits collide with the tag region."
 ---
 
 # Slag dense Array stores and the compiled append
@@ -302,8 +302,19 @@ holds no guard, so it needs no write barrier and no epoch check.
 - the key gate is the dense arm's, plus `idx < array_length`;
 - the element kind dispatches to one conversion block per supported kind: every
   integer width (sign- or zero-extended) plus Float32 (widened) and Float64
-  (its stored bytes already are its Number bits). Float16 (a soft-float decode)
-  and BigInt64/BigUint64 (a BigInt allocation) are absent and decline.
+  (loaded raw). Both floats are then **canonicalized**
+  (`index_gate::canonical_float_bits`): a raw quiet NaN whose top 16 bits are
+  `0x7FF8` collides with the tag region — that exact pattern IS
+  `Value::Undefined` — so the lane rewrites it to `CANON_NAN`, mirroring what
+  `Value::Number` does on box. The buffer is raw bytes and the colliding pattern
+  is reachable two ways: the store path writes `ToNumber(undefined)`'s
+  `f64::NAN` verbatim (`Float64Array.from([NaN, undefined])`), and user code can
+  write the same eight bytes through a `Uint8Array`/`DataView` view. Without the
+  rewrite the inline read returns `undefined` where the interpreter's
+  `Value::Number(f64::from_bits(..))` returns `NaN` — so fix it here, not only
+  at the store; the store cannot close the byte-view route. Float16 (a
+  soft-float decode) and BigInt64/BigUint64 (a BigInt allocation) are absent and
+  decline.
 
 **The whole lane is single-agent only.** Under the `workers` feature the
 shared-buffer block layout is cfg'd, so `emit_typed_array_read_into` jumps

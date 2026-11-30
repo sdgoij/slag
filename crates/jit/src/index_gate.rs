@@ -8,7 +8,7 @@
 //! [`crate::cells`] exists — two forks drift, and a drifted gate is a wrong
 //! value, not a slow path.
 
-use cranelift_codegen::ir::condcodes::FloatCC;
+use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{InstBuilder, Value, types};
 use cranelift_frontend::FunctionBuilder;
 
@@ -61,4 +61,25 @@ pub(crate) fn index_from_number(builder: &mut FunctionBuilder, num: Value) -> Va
 /// would be a software sequence.
 pub(crate) fn number_from_index(builder: &mut FunctionBuilder, index: Value) -> Value {
     builder.ins().fcvt_from_sint(types::F64, index)
+}
+
+/// Canonicalize the raw `f64` bits of a TypedArray element into a NaN-boxed
+/// Number, mirroring [`crux::value::Value::Number`]'s box-time rewrite.
+/// A quiet NaN whose top 16 bits are `TAG_PREFIX` (`0x7FF8`) collides with the
+/// tag region — that exact pattern is `Value::Undefined` — so it must become
+/// `CANON_NAN`. A TypedArray buffer is raw bytes: a `Float64Array` read at an
+/// element stored from `ToNumber(undefined)` is `f64::NAN` (`0x7FF8…`), and
+/// user code can write the same pattern through a byte view; without this the
+/// inline read would return `undefined` where the interpreter's
+/// `Value::Number(f64::from_bits(..))` returns `NaN`.
+pub(crate) fn canonical_float_bits(builder: &mut FunctionBuilder, bits: Value) -> Value {
+    let top = builder.ins().ushr_imm_u(bits, 48);
+    let collides =
+        builder
+            .ins()
+            .icmp_imm_u(IntCC::Equal, top, (crux::value::TAG_PREFIX >> 48) as i64);
+    let canon = builder
+        .ins()
+        .iconst(types::I64, crux::value::CANON_NAN as i64);
+    builder.ins().select(collides, canon, bits)
 }

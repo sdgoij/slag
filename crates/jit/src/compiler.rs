@@ -4457,9 +4457,11 @@ impl<'a> Lowerer<'a> {
 
     /// Load a Float32/Float64 TypedArray element at `addr` as NaN-boxed Number
     /// bits (a Float64's stored bytes are already its Number bits; a Float32
-    /// widens).
+    /// widens). The raw bits are canonicalized because a buffer can hold a
+    /// quiet NaN whose pattern collides with the tag region (see
+    /// [`crate::index_gate::canonical_float_bits`]).
     fn emit_typed_element_float(&mut self, addr: ClifValue, width: u8) -> ClifValue {
-        if width == 4 {
+        let bits = if width == 4 {
             let raw =
                 self.builder
                     .ins()
@@ -4476,7 +4478,8 @@ impl<'a> Lowerer<'a> {
             self.builder
                 .ins()
                 .load(types::I64, MemFlagsData::new(), addr, Offset32::new(0))
-        }
+        };
+        crate::index_gate::canonical_float_bits(&mut self.builder, bits)
     }
 
     /// The inline dense-array append gate (gap-close M1 C), shared by the

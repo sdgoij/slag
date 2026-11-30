@@ -27,7 +27,11 @@ use crate::symbol::Symbol;
 /// a stable ABI constant.
 pub const TAG_MASK: u64 = 0xFFFF_0000_0000_0000;
 pub const TAG_PREFIX: u64 = 0x7FF8_0000_0000_0000;
-const CANON_NAN: u64 = 0x7FF9_0000_0000_0000;
+/// The canonical quiet-NaN payload a colliding double boxes as. Public for the
+/// JIT's inline TypedArray float read, which loads raw buffer bytes and must
+/// apply the same rewrite `Value::Number` does on box — a stored `f64::NAN`
+/// (`0x7FF8…`) would otherwise read back as `Value::Undefined`.
+pub const CANON_NAN: u64 = 0x7FF9_0000_0000_0000;
 /// The low 44 bits of a heap value's NaN-boxing payload (the box address >> 4
 /// after the tag). Public for the JIT crate's inline object-pointer
 /// extraction — the NaN-boxing layout is frozen.
