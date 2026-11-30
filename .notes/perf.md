@@ -1874,17 +1874,48 @@ sweep's arena walk is O(committed), so `concat_loop` at a 69 MB arena pays for i
 (15 -> 35 ms after a 300-iteration burst). In a real process one async/GC-heavy
 burst leaves the heap permanently larger.
 
-**The bound (next): release fully-dead arena chunks.** A chunk can be dropped
-when it holds no live box (every slot is in a free list or was never bumped). On
-a major — and at a job-drain boundary when `committed_bytes` is far above
-`allocated_bytes` and such chunks exist — walk each chunk for a live box, and for
-the dead ones remove their slot addresses from `free` (by `[start, end)` range),
-drop them from `chunks`/`order`, and rebuild `arena_low`/`arena_high`. Addresses
-of live boxes stay stable, so the JIT's baked pointers are unaffected; slot
-reuse already recycles addresses, so no new conservative-mark hazard. Validate
-with the full test262 sweep **and** `--gc-stress` (which the collector runs per
-allocation and would catch a chunk freed under a live box), plus `SLAG_HEAP_STATS`
+**The fix (implemented in the next section): release fully-dead arena
+chunks.** A chunk can be dropped when it holds no live box (every slot is in a
+free list or was never bumped). On a major, when `committed_bytes` is far above
+`allocated_bytes`, walk each chunk for a live box, and for the dead ones remove
+their slot addresses from `free` (by `[start, end)` range), drop them from
+`chunks`/`order`, and rebuild `arena_low`/`arena_high`. Addresses of live boxes
+stay stable, so the JIT's baked pointers are unaffected; slot reuse already
+recycles addresses, so no new conservative-mark hazard. Validate with the full
+test262 sweep **and** `--gc-stress` (which the collector runs per allocation
+and would catch a chunk freed under a live box), plus `SLAG_HEAP_STATS`
 showing `arena_mb` collapsing to near `live_mb` after the burst.
+
+## 2026-11-30: fully-dead arena chunks are released on a major
+
+`Heap::release_dead_chunks` runs at the end of a successful major sweep. It
+walks each chunk for a live box; a chunk with none returns its `[start, end)`
+to the allocator, its slots are purged from the size-classed free lists (a
+binary search over the released ranges, which are disjoint and sorted), and
+`order` is rebuilt (its indices into `chunks` shifted) together with
+`arena_low`/`arena_high`. A live box keeps its chunk, so its address is stable
+(a JIT-baked pointer is unaffected), and slot reuse already recycled swept
+addresses, so a released chunk adds no new conservative-scan hazard. The gate
+`committed <= live*2 + 4 MiB` keeps the chunk walk off the steady-state path
+(a churn loop reuses its free slots and stays within a chunk or two).
+
+Measured with `SLAG_HEAP_STATS` on the same probes:
+
+```
+before  for-await 3000    arena_mb=341.0  live_mb=0.70  chunks=341
+ after  for-await 3000    arena_mb=1.0    live_mb=0.70  chunks=1
+before  concat after 300  arena_mb=69.0   live_mb=0.69  chunks=69
+ after  concat after 300  arena_mb=3.0    live_mb=0.69  chunks=3
+```
+
+And the unrelated `concat` row after a burst no longer pays for the retained
+chunks (the sweep's arena walk is O(committed)): it runs at its own ~11 ms with
+a 3 MB arena instead of 35 ms behind a 69 MB one. Validated with `--gc-stress
+--gc-verify` on an async-drain probe and a scattered-live allocation burst (a
+chunk freed under a live box would fault), the full `built-ins`/`language`/
+`annexB` test262 sweeps (the 11 TypedArray NaN-conversion failures were
+already there, identical on the pre-change tree), and the cross-engine corpus
+run (`mismatches=0`).
 
 ## Measuring
 

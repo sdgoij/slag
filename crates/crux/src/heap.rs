@@ -961,17 +961,20 @@ fn free_index(size: usize) -> Option<usize> {
 /// isolate entered owns one of its own.
 pub struct Heap {
     /// The bump arena backing every box. Boxes live at stable addresses
-    /// inside these chunks.
+    /// inside these chunks. A chunk is appended by the bump and released by
+    /// [`Heap::release_dead_chunks`] once a sweep leaves it with no live box.
     chunks: Vec<ArenaChunk>,
     /// Chunk indices sorted by `start`, so the arena walk visits boxes in
     /// ascending address order without sorting them per collection (the
     /// conservative stack scan's list must be sorted). Refreshed by
-    /// `push_chunk`.
+    /// `push_chunk` and rebuilt by `release_dead_chunks` (removing a chunk
+    /// shifts the indices).
     order: Vec<usize>,
     /// Reclaimed slots by rounded size class (see [`FREE_CLASSES`]): swept
-    /// (dead) boxes are reused by `Gc::new` before the bump advances. Boxes
-    /// are never freed individually — the arena keeps the memory, and slots
-    /// cycle through the free list.
+    /// (dead) boxes are reused by `Gc::new` before the bump advances. A box's
+    /// slot is never freed individually — the arena keeps the memory, and the
+    /// slot cycles through the free list — but a chunk whose every slot is
+    /// dead is released whole (and its slots purged from here).
     free: [Vec<usize>; FREE_CLASSES],
     /// Live boxes, maintained by allocation and the sweep. The growth
     /// trigger (`Agent::maybe_collect`) and the leak harness read it.
@@ -987,10 +990,10 @@ pub struct Heap {
     /// from here, so it costs O(young) rather than O(live); a box that
     /// survives a collection is promoted in place and the list is drained.
     young: Vec<usize>,
-    /// `[low, high)` spanning every chunk's allocated slots. Chunks are never
-    /// freed, so the bounds only widen; a chunk push updates them. Used as the
-    /// conservative stack scan's pre-filter and as the write barrier's
-    /// debug-only "is this a box address" check.
+    /// `[low, high)` spanning every chunk's allocated slots. A chunk push
+    /// widens them; releasing dead chunks recomputes them over the survivors.
+    /// Used as the conservative stack scan's pre-filter and as the write
+    /// barrier's debug-only "is this a box address" check.
     arena_low: usize,
     arena_high: usize,
     /// A5 `--gc-trace`: the stack words the current collection's conservative
@@ -2873,6 +2876,11 @@ impl Heap {
     /// commits, so this is both the size a host sees as the heap's and the
     /// physical memory the chunks hold — which is why `HeapStatistics` reports
     /// the two as the same number (see `crate::api::HeapStatistics`).
+    ///
+    /// This is the *current* commitment, not the high-water: a sweep that
+    /// leaves a chunk with no live box releases it (see
+    /// [`Heap::release_dead_chunks`]), so a transient burst's growth does not
+    /// stay committed for the process's life.
     pub fn committed_bytes(&self) -> usize {
         self.chunks
             .iter()
@@ -2900,6 +2908,89 @@ impl Heap {
             total += unsafe { (*header).size as usize };
         });
         total
+    }
+
+    /// Release every arena chunk that holds no live box, returning its memory
+    /// to the allocator.
+    ///
+    /// The bump arena is append-only, so without this a transient burst's
+    /// high-water stays committed for the process's life even after the sweep
+    /// has emptied every one of its slots. Measured: an async workload churned
+    /// a 341 MB arena (341 chunks, 1.2 M swept slots) around a 0.7 MB live set,
+    /// and the stale commitment both was the process's RSS and made every later
+    /// sweep's arena walk pay for it (`.notes/perf.md`, 2026-11-30).
+    ///
+    /// Called at the end of a major collection, when the whole heap has just
+    /// been classified, so every chunk's live bit is final. A live box keeps
+    /// its chunk, so its address is stable and a JIT-baked pointer is
+    /// unaffected. Slot reuse already recycles swept addresses, so a released
+    /// chunk adds no new conservative-scan hazard: a stale stack word names no
+    /// live box either way.
+    ///
+    /// The gate keeps the chunk walk off the common path: releasing only pays
+    /// when the committed arena is far above the live set, which is the
+    /// post-burst shape and never the steady state (a small churn loop reuses
+    /// its free slots and stays within a chunk or two).
+    fn release_dead_chunks(&mut self) {
+        if self.chunks.is_empty()
+            || self.committed_bytes() <= self.live_bytes.saturating_mul(2) + (4 << 20)
+        {
+            return;
+        }
+        let mut released: Vec<(usize, usize)> = Vec::new();
+        let mut kept = Vec::with_capacity(self.chunks.len());
+        for chunk in self.chunks.drain(..) {
+            let mut dead = true;
+            let mut addr = chunk.start;
+            while addr + size_of::<GcHeader>() <= chunk.bump {
+                // SAFETY: `addr` is a slot start in this chunk's allocated
+                // range, and every slot's header was written at allocation
+                // and survives the sweep.
+                let header = addr as *mut GcHeader;
+                let size = unsafe { (*header).size as usize };
+                debug_assert!(size >= size_of::<GcHeader>());
+                if unsafe { (*header).is_live() } {
+                    dead = false;
+                    break;
+                }
+                addr += size;
+            }
+            if dead {
+                // The whole `[start, end)` goes back to the allocator, so no
+                // free-list entry inside it may survive.
+                released.push((chunk.start, chunk.end));
+            } else {
+                kept.push(chunk);
+            }
+        }
+        self.chunks = kept;
+        if released.is_empty() {
+            return;
+        }
+        // Purge the released slots from the free lists. Ranges are disjoint and
+        // are sorted so each lookup is a binary search: only the last range
+        // starting at or below the address can contain it.
+        released.sort_unstable_by_key(|&(start, _)| start);
+        for slots in &mut self.free {
+            slots.retain(|&addr| {
+                let after = released.partition_point(|&(start, _)| start <= addr);
+                after == 0 || addr >= released[after - 1].1
+            });
+        }
+        // `order` indexes `chunks`, which just shrank. Rebuild it sorted by
+        // base so the arena walk still yields ascending addresses, and
+        // recompute the range the stack scan pre-filters on.
+        self.order.clear();
+        self.order.extend(0..self.chunks.len());
+        let chunks = &self.chunks;
+        self.order
+            .sort_unstable_by_key(|&index| chunks[index].start);
+        self.arena_low = usize::MAX;
+        self.arena_high = 0;
+        for chunk in &self.chunks {
+            self.arena_low = self.arena_low.min(chunk.start);
+            self.arena_high = self.arena_high.max(chunk.end);
+        }
     }
 
     /// Allocate `size` bytes aligned to `align` in the arena, reusing a
@@ -3888,6 +3979,11 @@ impl Heap {
         self.drain_remembered();
         self.verify_no_marks_left();
         bump_collection_generation();
+        // Every box is classified now, so a chunk the sweep left with no live
+        // box can go back to the allocator instead of staying committed as a
+        // burst's high-water. `young` is already drained, and the swept
+        // addresses the caller reaps by are keys only (never dereferenced).
+        self.release_dead_chunks();
         swept
     }
 
@@ -4394,6 +4490,45 @@ mod tests {
                 with_heap(|heap| heap.free_count())
             );
         }
+    }
+
+    #[test]
+    fn a_major_collection_releases_fully_dead_arena_chunks() {
+        // The bump arena is append-only unless a sweep releases what it
+        // emptied: a burst whose boxes all die must hand its chunks back to
+        // the allocator rather than keep the high-water committed (the
+        // post-burst shape that retained ~340 MB around a ~0.7 MB live set).
+        let (start_live, start_chunks, start_committed) = with_heap(|heap| {
+            (
+                heap.live_count(),
+                heap.chunk_count(),
+                heap.committed_bytes(),
+            )
+        });
+        for _ in 0..300_000 {
+            std::hint::black_box(Gc::new(Node::default()));
+        }
+        let (burst_chunks, burst_committed) =
+            with_heap(|heap| (heap.chunk_count(), heap.committed_bytes()));
+        assert!(
+            burst_chunks >= start_chunks + 4,
+            "the burst should span several chunks ({start_chunks} -> {burst_chunks})"
+        );
+        assert!(burst_committed > start_committed + (4 << 20));
+        with_heap_mut(|heap| heap.collect(&[]));
+        assert_eq!(with_heap(|heap| heap.live_count()), start_live);
+        assert_eq!(
+            with_heap(|heap| heap.chunk_count()),
+            start_chunks,
+            "every chunk the burst filled held no live box and should be released"
+        );
+        assert_eq!(with_heap(|heap| heap.committed_bytes()), start_committed);
+        // A fresh allocation after the release takes a new chunk and survives
+        // the next collection: the heap is usable, not just smaller.
+        let live = Gc::new(Node::default());
+        with_heap_mut(|heap| heap.collect(&[live.as_any()]));
+        assert_eq!(with_heap(|heap| heap.live_count()), start_live + 1);
+        assert!(with_heap(|heap| heap.chunk_count()) <= start_chunks + 1);
     }
 
     #[test]
