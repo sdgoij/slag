@@ -972,8 +972,8 @@ fn run_jit_benchmarks(options: &Options) -> Result<(), u8> {
     println!("slag {VERSION} JIT vs interpreter micro-benchmarks");
     println!("(ratio < 1 means the JIT is faster; ~1 means the body did not JIT)");
     for (name, source) in benchmarks {
-        let (interp, interp_result, _) = bench_once(source, false, Some(SAMPLE_FLOOR), options)?;
-        let (jit, jit_result, _) = bench_once(source, true, Some(SAMPLE_FLOOR), options)?;
+        let (interp, interp_result, _, _) = bench_once(source, false, Some(SAMPLE_FLOOR), options)?;
+        let (jit, jit_result, _, _) = bench_once(source, true, Some(SAMPLE_FLOOR), options)?;
         let ratio = jit.as_secs_f64() / interp.as_secs_f64();
         let agrees = interp_result == jit_result;
         if agrees {
@@ -985,6 +985,33 @@ fn run_jit_benchmarks(options: &Options) -> Result<(), u8> {
         }
     }
     Ok(())
+}
+
+/// A per-row heap snapshot for `SLAG_HEAP_STATS`: the arena's committed bytes
+/// (which never shrink — chunks are appended) against the live boxes' bytes
+/// after a final collection. A large gap is arena retention of a transient
+/// burst, not a leak.
+#[cfg(feature = "jit")]
+#[derive(Clone, Copy, Default)]
+struct HeapSnapshot {
+    arena_bytes: usize,
+    live_bytes: usize,
+    live_boxes: usize,
+    chunks: usize,
+    free_slots: usize,
+    young: usize,
+}
+
+#[cfg(feature = "jit")]
+fn heap_snapshot() -> HeapSnapshot {
+    crux::heap::with_heap(|heap| HeapSnapshot {
+        arena_bytes: heap.committed_bytes(),
+        live_bytes: heap.allocated_bytes(),
+        live_boxes: heap.live_count(),
+        chunks: heap.chunk_count(),
+        free_slots: heap.free_count(),
+        young: heap.young_count(),
+    })
 }
 
 /// Time every workload under `dir` in one mode. Each workload file defines
@@ -1014,12 +1041,23 @@ fn run_corpus(dir: &std::path::Path, jit: bool, options: &Options) -> Result<(),
             .map(|rel| rel.display().to_string())
             .unwrap_or_else(|_| path.display().to_string())
             .replace('\\', "/");
-        let (elapsed, result, steps_per_call) =
+        let (elapsed, result, steps_per_call, snapshot) =
             bench_once(&source, jit, Some(TIMING_FLOOR), options)?;
         let ms = elapsed.as_secs_f64() * 1000.0;
         match result {
             Some(value) => println!("bench\t{mode}\t{name}\t{ms}\t{value}"),
             None => println!("bench\t{mode}\t{name}\t{ms}\tNA"),
+        }
+        if let Some(h) = snapshot {
+            println!(
+                "heap\t{mode}\t{name}\tarena_mb={:.1}\tlive_mb={:.2}\tchunks={}\tfree={}\tlive_boxes={}\tyoung={}",
+                h.arena_bytes as f64 / (1024.0 * 1024.0),
+                h.live_bytes as f64 / (1024.0 * 1024.0),
+                h.chunks,
+                h.free_slots,
+                h.live_boxes,
+                h.young
+            );
         }
         // The step census is its own line so the bench table's parser (which
         // keys on the `bench` tag) is unaffected. Off unless the crate was
@@ -1142,7 +1180,7 @@ fn bench_once(
     jit: bool,
     batch_target: Option<std::time::Duration>,
     options: &Options,
-) -> Result<(std::time::Duration, Option<f64>, f64), u8> {
+) -> Result<(std::time::Duration, Option<f64>, f64, Option<HeapSnapshot>), u8> {
     const WARMUP: u32 = 2;
     const TIMED: u32 = 3;
     // A batch-size cap so a pathological (closed-form-folded) workload
@@ -1271,10 +1309,21 @@ fn bench_once(
     } else {
         0.0
     };
+    // `SLAG_HEAP_STATS`: per-row arena-vs-live after a collection. The arena is
+    // append-only (chunks are never freed), so `arena_bytes` is its high-water
+    // mark; comparing it to a post-collect `live_bytes` tells arena retention of
+    // a transient burst apart from a leak. Off by default (no extra collect).
+    let snapshot = if std::env::var_os("SLAG_HEAP_STATS").is_some() {
+        context.agent().collect_garbage();
+        Some(heap_snapshot())
+    } else {
+        None
+    };
     Ok((
         std::time::Duration::from_secs_f64(best),
         value.as_number(),
         steps_per_call,
+        snapshot,
     ))
 }
 

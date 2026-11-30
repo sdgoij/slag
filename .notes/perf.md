@@ -1849,6 +1849,43 @@ drain + generator states and the remaining per-reaction job-closure churn), so t
 row still stays out of the shared corpus; the honest next step is the boxed job
 closure per reaction (`PromiseReaction`/`Job`), not more handler work.
 
+## 2026-11-30: the retained memory is the append-only arena, measured
+
+Added `SLAG_HEAP_STATS` (per corpus row: `arena_mb` committed, `live_mb` and
+`live_boxes` after a final collect, `chunks`, `free` slots, `young`). It settles
+the question the earlier sections left open, and the answer is not GC garbage,
+not a leak, and not the handler/context structures (all three measured and
+ruled out):
+
+```
+for-await 3000 row   arena_mb=341.0  live_mb=0.70  chunks=341  free=1218003  live_boxes=2190
+for-await 300 row    arena_mb=59.0   live_mb=0.70  chunks=59   free=208805   live_boxes=2190
+concat alone         arena_mb=14.0   live_mb=0.69  chunks=14   free=200963   live_boxes=2181
+concat after 300     arena_mb=69.0   live_mb=0.69  chunks=69   free=358295   live_boxes=2184
+```
+
+After a collection the live set is ~0.7 MB (about 2 190 boxes) in every case,
+but the **arena** is 341 MB after the burst and 1.2 M swept slots sit on the free
+lists. `Heap`'s arena is 1 MiB chunks ([`ARENA_CHUNK_SIZE`]) appended by the bump
+and **never freed** (a swept slot is reused from `free`, but its chunk is kept),
+so the high-water a transient burst reaches stays committed for the process's
+life. That is the ~460 MB RSS, and it is why an unrelated later row is slow: the
+sweep's arena walk is O(committed), so `concat_loop` at a 69 MB arena pays for it
+(15 -> 35 ms after a 300-iteration burst). In a real process one async/GC-heavy
+burst leaves the heap permanently larger.
+
+**The bound (next): release fully-dead arena chunks.** A chunk can be dropped
+when it holds no live box (every slot is in a free list or was never bumped). On
+a major — and at a job-drain boundary when `committed_bytes` is far above
+`allocated_bytes` and such chunks exist — walk each chunk for a live box, and for
+the dead ones remove their slot addresses from `free` (by `[start, end)` range),
+drop them from `chunks`/`order`, and rebuild `arena_low`/`arena_high`. Addresses
+of live boxes stay stable, so the JIT's baked pointers are unaffected; slot
+reuse already recycles addresses, so no new conservative-mark hazard. Validate
+with the full test262 sweep **and** `--gc-stress` (which the collector runs per
+allocation and would catch a chunk freed under a live box), plus `SLAG_HEAP_STATS`
+showing `arena_mb` collapsing to near `live_mb` after the burst.
+
 ## Measuring
 
 `.agents/skills/slag-perf-measurement` is the protocol and the trap list: same
