@@ -1799,6 +1799,41 @@ async-generator footprint is bounded. The likely lever is the never-removed
 `release_resume_handlers` fix was never ported) plus the per-suspension
 generator state/Vm; measure peak RSS, not a clock, before and after.
 
+**Fixed 2026-11-30: the await-entry table was the leak.** The state now records
+its current resume-closure pair (`AsyncGeneratorState::await_handlers`) and
+removes the previous pair on the next `attach_await` (their promise already
+settled — that is what resumed the generator) and on completion; completion
+also drops the suspended `vm` and `body_env` (the async-function
+`release_state_vm` equivalent). A single generator that awaits 200000 times
+(400000 entries if unpruned) went **232 -> 22 MB peak RSS (~10x)**, and an
+inline one-generator-at-a-time run 406 -> 373 MB. Sweeps green (for-await-of
+1289, async 6033, AsyncGenerator 72, AsyncIterator 13, Promise 732; 0 fail).
+
+What this does **not** fix, and the corrected diagnosis of the residual: the
+parked-3000 shape still peaks ~518 MB, and it is **not GC garbage and not a
+leak** — it is allocator RSS retained from cumulative Rust-heap churn across the
+harness's ~6 calls (2 warmup + a differential + 3 timed, each draining), measured
+on 2026-11-30:
+
+- A **single** call of the same shape peaks at **86 MB** — the per-frame cost
+  (~28 KB) is the same as a plain parked `await` (3000 `await num` = 84 MB).
+  There is no per-for-await frame blowup.
+- `--nursery-threshold 4096` leaves the 518 MB peak **unchanged** (513 -> 518),
+  so it is not collected garbage that a tighter nursery would bound.
+- Peak scales with the iteration count and the call count: 300 iterations x 6
+  calls ~ 60 MB, 3000 x 6 ~ 504 MB, linear.
+
+So the lever is **fewer Rust-heap allocations per async-iteration step** (each
+await mints two `Function::create_builtin` closures + two `Rc` entries, and each
+reaction a boxed job closure; caching a resume-handler pair per async generator
+the way `AsyncFunctionState` caches `resume_ok`/`resume_err` would remove two
+`create_builtin` per await), or a smaller corpus row. Do **not** chase GC pacing
+here: the allocation counter and the minor/major triggers could not have moved
+this number (the nursery test above rules it out). Until the churn is reduced, a
+`for await` corpus row still perturbs later rows through the retained heap and
+stays out of the shared corpus; the probe lives in `scratch/seq` (for-await then
+`concat_loop`).
+
 ## Measuring
 
 `.agents/skills/slag-perf-measurement` is the protocol and the trap list: same

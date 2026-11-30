@@ -87,6 +87,14 @@ pub struct AsyncGeneratorState {
     /// EvaluateAsyncGeneratorBody step 1), and the VM runs against this
     /// environment on the first request.
     pub body_env: Option<EnvRef>,
+    /// The ids of this generator's current await-resume closures (the
+    /// fulfill/reject pair the last `attach_await` minted), 0 when none. They
+    /// are the keys into `AgentRoots::async_generator_awaits`, and that table
+    /// is never swept on its own, so the state records the pair to remove it
+    /// (on the next attach, and on completion) — otherwise every await leaves
+    /// an entry behind for the agent's life, and a completed generator holds
+    /// its whole suspended VM until a major sweep happens to reap it.
+    pub await_handlers: [u64; 2],
 }
 
 impl Trace for AsyncGeneratorState {
@@ -391,6 +399,7 @@ pub fn call_async_generator(
             function: Value::Function(*function),
             realm: data.realm,
             body_env: Some(body_env),
+            await_handlers: [0, 0],
         })),
     );
     Ok(object_value)
@@ -450,7 +459,29 @@ fn set_flag(agent: &Agent, object_id: u64, flag: AsyncGeneratorFlag) -> Result<(
         .get(&object_id)
         .cloned()
         .ok_or_else(|| JsError::new(ErrorKind::TypeError, "not an async generator".into()))?;
-    state.borrow_mut().flag = flag;
+    let released = {
+        let mut state = state.borrow_mut();
+        state.flag = flag;
+        if flag == AsyncGeneratorFlag::Completed {
+            // The body will never run again (both Completed paths only settle
+            // already-queued requests), so release the suspended VM and its
+            // body environment now instead of pinning them until a major sweep
+            // reaps the state.
+            state.vm = None;
+            state.body_env = None;
+            std::mem::take(&mut state.await_handlers)
+        } else {
+            [0, 0]
+        }
+    };
+    if released != [0, 0] {
+        let mut table = agent.roots.async_generator_awaits.borrow_mut();
+        for id in released {
+            if id != 0 {
+                table.remove(&id);
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1003,7 +1034,8 @@ fn attach_await(
         .get("%Promise%")
         .unwrap_or(Value::Undefined);
     let promise = promise_resolve(agent, &promise_ctor, value)?;
-    for is_reject in [false, true] {
+    let mut ids = [0u64; 2];
+    for (slot, is_reject) in [false, true].into_iter().enumerate() {
         let closure = Function::create_builtin(
             Some(JsString::from_utf8("")),
             1,
@@ -1016,6 +1048,7 @@ fn attach_await(
             None,
             None,
         )?;
+        ids[slot] = closure.id();
         agent.roots.async_generator_awaits.borrow_mut().insert(
             closure.id(),
             Rc::new(AsyncGeneratorAwaitEntry {
@@ -1031,6 +1064,28 @@ fn attach_await(
             (Some(handler), None)
         };
         perform_promise_then(agent, &promise, on_fulfilled, on_rejected, None)?;
+    }
+    // Drop the previous pair's entries: the promise they watched has settled
+    // (that is what resumed this generator), so they can never dispatch again.
+    let previous = {
+        let state = agent
+            .roots
+            .async_generators
+            .borrow()
+            .get(&object_id)
+            .cloned();
+        match state {
+            Some(state) => std::mem::replace(&mut state.borrow_mut().await_handlers, ids),
+            None => [0, 0],
+        }
+    };
+    if previous != ids {
+        let mut table = agent.roots.async_generator_awaits.borrow_mut();
+        for id in previous {
+            if id != 0 {
+                table.remove(&id);
+            }
+        }
     }
     Ok(())
 }
