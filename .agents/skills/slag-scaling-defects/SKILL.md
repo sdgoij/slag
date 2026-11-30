@@ -47,6 +47,22 @@ item count is retained. Then find the owner, and check whether the owner is a
 cache keyed by something unbounded (source text, an `Rc` address, a node
 address).
 
+### An empty major can latch the level off for the whole script
+
+`note_collection(swept)` sets `MAJOR_DISABLED` when a major sweeps nothing, and
+only a script or job boundary (`reset_allocation_budget`) clears it. A major
+that runs while the heap is still young therefore latches the level off for an
+entire script, and everything promoted afterwards accumulates until the teardown
+major: Octane `splay` climbs to several times its 1.27 M live tree and pays a
+0.9 s pause at the end that its score does not sample. That reads exactly like
+unbounded retention, and the tell is `--gc-trace`'s `majors=2` with one
+`swept=0` — not a growing `live` on its own.
+
+It is not automatically a bug to fix. Re-arming the level bounds the heap
+(5.86 M -> 2.57 M on `splay`) and *loses* on a latency-scored row, because the
+reclaiming majors land inside the samples and the metric squares whatever pause
+it finds there. Decide with the score, not the peak RSS.
+
 ## Isolate with a pristine binary
 
 When several changes are in flight, `git stash push -- <paths>` and rebuild, or

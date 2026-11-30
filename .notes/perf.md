@@ -1354,15 +1354,15 @@ follow-ups fall out, neither of them part of this fix:
   of `young=33 270` at 32 k. The other ~80% is promoted, every time, at every
   threshold. So the minor walks young boxes scattered across hundreds of MB.
 
-  That 80% is where the cost lives, not the nursery, and the mechanism is now
-  pinned: **`JsObject` does not override `trace_dirty`.** The default is
+  That 80% is where the cost lives, not the nursery, and the first hypothesis
+  was: **`JsObject` does not override `trace_dirty`.** The default is
   `self.trace(visit)` — every field — while `ArraySlots` has A5.1's bounded
   version (`dirty_from`, plus a `--gc-verify` net that asserts the bound really
-  is a superset of the young elements). So when a minor seeds an old splay node
-  because the write barrier recorded its rewired `left`/`right`, the trace walks
-  `payload` too, and a depth-5 payload tree that has just been detached is
-  marked and promoted. ~140 remembered boxes x ~160 boxes per payload is the
-  promoted volume, and at every threshold.
+  is a superset of the young elements). So a minor seeding an old splay node
+  because the write barrier recorded its rewired `left`/`right` would walk
+  `payload` too, and a depth-5 payload tree that had just been detached would be
+  marked and promoted. A few hundred remembered boxes x ~160 boxes per payload
+  would have been the promoted volume, and at every threshold.
 
   The fix looked like the A5.1 treatment for ordinary objects — a per-slot dirty
   bound on `JsObject`'s inline fields — and that was **built and measured, and it
@@ -1375,16 +1375,41 @@ follow-ups fall out, neither of them part of this fix:
   | inline fields bounded | 6 711 968 | 1 427 |
   | bounded, and the property vector skipped too | 6 361 271 | — |
 
-  So the ~27 k young boxes that survive each minor are **not** reached through an
-  object's fields at all, and the "detached payload tree" model above is wrong.
-  What the numbers do say: after the final major `live` is **2 360**, so the
-  whole 5.9 M is garbage — and the per-minor mark that keeps it is a *precise*
-  young-graph drain, not the stack scan (5 711 scanned words cannot name 27 k
-  boxes). The next instrumented run has to answer which of the ~21 young root
-  seeds reaches that subgraph, and why the same subgraph is gone by the time the
-  major runs. Bounding `JsObject` was reverted: it costs 8 bytes of payload
+  Bounding `JsObject` was reverted: it costs 8 bytes of payload
   (`432 -> 440`, i.e. the next arena size class, +16 bytes per object) for no
   measured gain.
+
+  So the ~27 k young boxes that survive each minor are **not** reached through an
+  object's fields at all, and the "detached payload tree" model above is wrong.
+  The seed drain named what they are instead: one young `JsObject` root owns
+  27 681 of them, and the small seeds are single payload trees. A
+  `GeneratePayloadTree(5)` is exactly **159 boxes** — 31 branch objects plus 32
+  leaves, each leaf an object whose `array` is an Array object and its
+  `ArraySlots` buffer and whose `string` is a `JsString` (31 + 32 x 4) — and the
+  diagnostic printed `young=159` for those seeds verbatim. 27 681 is ~172 of
+  them, each with the `SplayTree.Node` and key tag inserted with it, i.e. the
+  payloads `SplayRun` inserted since the previous minor, still attached to the
+  tree.
+
+  That is the resolution: **the 80% survival is the live tree, not a root bug.**
+  `splayTree` is a global holding all 8 000 nodes, so every payload an insertion
+  attaches is reachable from an old object and must be promoted; only the
+  detached ones die, and those are the ~20% `swept` reports. A per-object tracing
+  bound could not have moved it, because the boxes are not garbage.
+
+  The **old** generation is the other half, and it is where the dead weight is.
+  A node removed by `findGreatestLessThan` was promoted while live and then
+  detached, so its ~160 boxes are old-gen garbage only a major can reclaim — and
+  the latch below means the run gets none. That is why `live` climbs to several
+  times the ~1.27 M live tree and the teardown major sweeps almost all of it,
+  leaving a few thousand behind: the tell that everything it took was dead.
+
+  Re-measured on the native Windows binary after reverting the instrument
+  (counts, which are platform-independent; the timings are not, and the table
+  above stays Linux): 334 minors, 2 majors, `young=33 270` and `swept=6 387` per
+  minor, `remembered` ~510, `live` climbing to 9 020 435, the teardown major at
+  898 ms leaving 2 351. Same shape as recorded, so the diagnostic left no
+  residue.
 
   Two things from that attempt are worth keeping for whoever picks it up: the
   bound has to be cleared by its reader (no generation stamp needed, unlike
@@ -1411,8 +1436,18 @@ follow-ups fall out, neither of them part of this fix:
   reclaim landed *inside* the benchmark's samples, where the RMS metric prices
   them. The deferral is not free either (400 MB of dead promoted boxes, and a
   654 ms pause deferred to the teardown that the score does not sample), but on
-  this row it is cheaper. So the backoff stays, and the promotion is the thing
-  to fix. `splay`'s memory is the price of its score today.
+  this row it is cheaper. So the backoff stays, and `splay`'s memory is the price
+  of its score today.
+
+  With the live-tree resolution above, both directions are now closed rather
+  than merely measured: the promotion cannot be avoided (it is the tree), and
+  the reclaim cannot be scheduled inside the run (the RMS metric squares whatever
+  pause a major lands in). What is left is the minor's unit cost. A mark-sweep
+  over a cohort that is ~80% live pays a full vtable walk — 34 to 92 ns per box
+  by cohort size, the table above — to promote data it then keeps; a copying
+  nursery copies the same survivors out and drops the semi-space, which is a
+  memcpy per box. That is the structural change the row is pointing at, not a
+  trigger knob.
 
   Chasing this turned up a third defect on the way, now fixed: **a minor did
   not derive its weak dead set from a scan-free mark.** Three of the four tests

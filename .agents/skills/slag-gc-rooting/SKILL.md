@@ -63,6 +63,24 @@ dangling/reuse case, not a missing barrier. A quick probe is a TLS
 the offending child at the miss. The container being *unreachable* (dead
 garbage the verifier still walks) is a separate, benign false positive.
 
+## A young survivor subgraph is usually the workload, not a stale root
+
+A minor that promotes most of its cohort draws the "some precise root never
+lets go" diagnosis. Size the surviving subgraph against the workload's
+allocation shape before hunting roots. Drain it per seed — `trace` on young
+boxes, `trace_dirty` on old ones — and print the subgraph size: the 159 boxes of
+one Octane splay `GeneratePayloadTree(5)` (31 branch objects, plus 32 leaves
+each with its Array object, `ArraySlots` buffer and string) appeared verbatim as
+`young=159` seeds,
+and the largest seed's 27 681 was exactly the ~172 payloads the run had attached
+to the live tree since the previous minor. Nothing was unreachable.
+
+The tell for genuine garbage is the *other* generation. If old-gen live climbs
+without a major and a teardown major then sweeps nearly all of it, the dead
+weight is what was promoted while live and detached afterwards (a removed splay
+node carries its whole ~160-box payload). No root is wrong in that case; the
+reclaim *policy* is, and a latency-scored row may still prefer the deferral.
+
 ## A payload's `Drop` runs at teardown too, from a dried-out thread
 
 `Heap::drop_live_boxes` walks the arena and runs every live box's `vtable.drop`
