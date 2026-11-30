@@ -1733,9 +1733,42 @@ facts, in order:
 
 Instrumenting the resume phases showed `settle_async_completion`'s own work is
 ~0.5 us, so the drain cost is the job/reaction dispatch and the GC of the freed
-async state, not the settlement algorithm. `--profile prof`/`SLAG_SAMPLE`
+async state, not the settlement algorithm — and, as the next section shows, it
+was really the builtin identity-chain scan. `--profile prof`/`SLAG_SAMPLE`
 deadlocks on this workload, so the split was found with env-gated `Instant`
 phase timers (removed).
+
+## 2026-11-30: the async drain was the builtin dispatch scan
+
+Following the attribution above, the drain (~8 us/resume) was the builtin
+dispatch scan, not GC. An async resume handler is a fresh builtin closure minted
+per async call (`make_resume_handler`), so its function id never recurs and the
+per-id `builtin_dispatch_cache` can never warm. `call_inner` therefore ran the
+full `resolve_builtin_dispatch` identity scan — arms 1..20, each an
+`intrinsics.get` (SipHash over a `%`-name) — before reaching arm 21
+(`dispatch_resume`) on *every* await resume. The same cold-id failure the
+`new_promise_capability` comment records for the capability executor (18.3 us of
+18.7 us).
+
+Route it in O(1) first: on the cold path, before the `%eval%`/`%evalScript%`
+probes, ask `async_await::dispatch_resume` once — a single `async_resume` id
+lookup that returns `Some` only for a resume handler and leaves every other
+builtin's cold resolve unchanged (one extra probe, once, before its cache warms).
+
+`builtins/async_churn` **38.8 -> 14.6 ms** (2.7x; the isolated 2000-await row
+31.5 -> 11.0, ~16 -> ~5.5 us/call); `--jitless` moves the same (39.0 -> 14.7), so
+it is the interpreter dispatch, not the JIT. The builtins family mean drops
+16.35 -> 10.06 and the corpus overall 10.09 -> 9.25.
+
+The same fresh-closure-per-call pattern is in the sibling dispatches — arm 25
+(`async_generator::dispatch_await`, `for await`), 22/34 (async-from-sync), 35
+(async-body disposal), 37/38 (deferred module) — and each still pays the scan
+until routed the same way; there is no `for await` corpus row to measure, so
+that is a follow-up with its own probe rather than an unmeasured guess.
+
+Verified: async/generator sweeps green (language await 2153, async 6033;
+built-ins Promise 732, Async 442, Generator 157; 0 fail), `cargo test -p runtime
+-p cli`, and the 83-row corpus mismatches=0 with no builtin-row regression.
 
 ## Measuring
 

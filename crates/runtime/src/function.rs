@@ -3299,6 +3299,18 @@ pub(crate) fn call_inner(
                         // First call: %eval% and %evalScript% are host
                         // operations outside the module dispatch chain, then
                         // the chain itself is resolved and memoized.
+                        //
+                        // An async/resume handler is a fresh builtin closure
+                        // minted per async call (`make_resume_handler`), so its
+                        // id never recurs and the cache below can never warm:
+                        // the 42-arm identity scan would run on every await
+                        // resume. Its entry lives in `async_resume`, so route it
+                        // in one O(1) lookup first.
+                        if let Some(result) =
+                            crate::async_await::dispatch_resume(agent, callee, args)
+                        {
+                            return result;
+                        }
                         if agent.current_realm()?.intrinsics.get("%eval%").as_ref() == Some(callee)
                         {
                             let source = args.first().cloned().unwrap_or(Value::Undefined);
