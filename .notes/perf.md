@@ -1917,6 +1917,20 @@ chunk freed under a live box would fault), the full `built-ins`/`language`/
 already there, identical on the pre-change tree), and the cross-engine corpus
 run (`mismatches=0`).
 
+The for-await row still stays **out** of `tools/corpus/workloads/`, for a
+second reason now that the pollution is gone: the corpus cannot time it fairly.
+Slag drains the microtasks a `for await` queues at the end of each corpus call,
+inside the timed region, while node defers the same jobs to its event loop
+after the call, so node's number is the synchronous submission alone. Measured
+on a 500-iteration, three-await-per-iteration row: slag 13.9 ms, node 0.1-0.4
+ms — the latter is timer noise, and the gap swung 52x to 98x between runs. A
+row that is that quantization-dominated on one engine would poison the family
+mean while measuring the harness's asymmetry, not the engine. It becomes a
+fair row only if the node runner drains to quiescence *inside* its timed
+region (a `setImmediate` hop per call, which shifts every other row's node
+time and needs a protocol change: `tools/corpus/README.md`), so the async
+probes stay in `scratch/` until then.
+
 ## Measuring
 
 `.agents/skills/slag-perf-measurement` is the protocol and the trap list: same

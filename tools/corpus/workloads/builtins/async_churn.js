@@ -1,9 +1,10 @@
 // Async-function creation and await-resume scheduling.
 //
 // Each call returns a promise and parks a resume in the await-resume table.
-// The resumes do not run inside `bench` (the runner never empties the stack
-// between timed calls), so the completion value is zero on every engine; what
-// is measured is the synchronous allocation and state-table work.
+// Slag drains the queued microtasks at the end of each corpus call, inside the
+// timed region, so this row measures the park/drain cost; node defers the same
+// jobs to its event loop, after the timed call. The completion value is the
+// synchronous `s` (zero on every engine), returned before the drain.
 async function step(i) {
   var v = await i;
   return v;
