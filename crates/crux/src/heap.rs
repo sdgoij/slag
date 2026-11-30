@@ -1276,6 +1276,79 @@ pub fn leave() {
     CURRENT.with(|current| current.set(previous));
 }
 
+thread_local! {
+    /// Set while a heap tears its live boxes down (see [`Heap::drop_live_boxes`]).
+    /// A payload's `Drop` runs there with `&mut Heap` outstanding and the arena
+    /// already moved out of it, so a destructor that read or allocated in the
+    /// heap would alias it; [`with_state`] asserts the rule in debug builds.
+    static DROPPING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Clears [`DROPPING`] when the teardown walk ends, including on an unwind.
+struct DroppingGuard;
+
+impl Drop for DroppingGuard {
+    fn drop(&mut self) {
+        let _ = DROPPING.try_with(|flag| flag.set(false));
+    }
+}
+
+impl Drop for Heap {
+    fn drop(&mut self) {
+        self.drop_live_boxes();
+    }
+}
+
+impl Heap {
+    /// Run every live payload's destructor before the arena is freed.
+    ///
+    /// Dropping the chunks alone frees the memory regardless: `ArenaChunk::data`
+    /// is a `Box<[u8]>`, so a box inside it never runs its `Drop`. Until this
+    /// existed, a box still live when its heap went released nothing — the host
+    /// memory behind a `BorrowedBlock`-backed `ArrayBuffer` (the v8 facade's
+    /// host-memory buffer is the case that found this), a primitive wrapper's
+    /// id-keyed table entry, a function's captured chain — unless a *sweep*
+    /// happened to run first, which made
+    /// `array_buffer::tests::a_buffer_over_host_memory_releases_it_when_the_isolate_goes`
+    /// pass or fail on collection timing.
+    ///
+    /// A destructor must not allocate, collect, or read the heap: the contract
+    /// is [`Trace::request_finalize`]'s, and it holds today — `Function` and
+    /// `JsObject` push to a thread-local id queue and `BorrowedBlock` calls the
+    /// host's deleter, which owns memory and nothing else.
+    fn drop_live_boxes(&mut self) {
+        if self.chunks.is_empty() {
+            return;
+        }
+        DROPPING.try_with(|flag| flag.set(true)).ok();
+        let _guard = DroppingGuard;
+        let chunks = std::mem::take(&mut self.chunks);
+        for chunk in &chunks {
+            let mut addr = chunk.start;
+            while addr + std::mem::size_of::<GcHeader>() <= chunk.bump {
+                // SAFETY: `[chunk.start, chunk.bump)` is the chunk's allocated
+                // range, every slot start in it keeps its rounded size (written
+                // at allocation and never cleared by a sweep), and a live
+                // slot's payload is initialized.
+                unsafe {
+                    let header = addr as *mut GcHeader;
+                    let size = (*header).size as usize;
+                    if size == 0 {
+                        debug_assert!(false, "a slot start must keep its size");
+                        break;
+                    }
+                    if (*header).is_live() {
+                        (*header).set_live(false);
+                        ((*header).vtable.drop)((*header).data_ptr(header));
+                    }
+                    addr += size;
+                }
+            }
+        }
+        // `chunks` frees their memory here, after every payload has been dropped.
+    }
+}
+
 /// Run `body` against the entered heap's state, or this thread's own when no
 /// isolate is entered.
 ///
@@ -1284,6 +1357,11 @@ pub fn leave() {
 /// are the individual `RefCell` fields'.
 #[inline]
 fn with_state<R>(body: impl FnOnce(&HeapState) -> R) -> R {
+    debug_assert!(
+        !DROPPING.try_with(|flag| flag.get()).unwrap_or(false),
+        "a payload's Drop ran while its heap was tearing down: a destructor must \
+         not allocate, collect, or read the heap (see `Trace::request_finalize`)"
+    );
     let current = CURRENT.with(|slot| slot.get());
     if current.is_null() {
         OWN.with(|own| body(&own.borrow()))
@@ -4633,6 +4711,41 @@ mod tests {
 
     /// The safe-point pacing counter belongs to the heap: a second heap does
     /// not inherit the first one's spent budget.
+    #[test]
+    fn a_live_payloads_destructor_runs_when_the_heap_goes() {
+        // A payload's `Drop` is what releases a resource the box owns: the host
+        // memory behind a borrowed block, a wrapper's table entry. The arena is
+        // raw bytes, so a box still live when its heap goes used to release
+        // nothing — the destructor ran only if a sweep happened first.
+        use std::cell::Cell as StdCell;
+        use std::rc::Rc;
+
+        struct Counted(Rc<StdCell<usize>>);
+        impl Trace for Counted {
+            fn trace(&self, _visit: &mut dyn FnMut(GcAny)) {}
+        }
+        impl Drop for Counted {
+            fn drop(&mut self) {
+                self.0.set(self.0.get() + 1);
+            }
+        }
+
+        let drops = Rc::new(StdCell::new(0));
+        {
+            let state = HeapState::new();
+            enter(&state);
+            // The box stays live and rooted (no collection runs), so nothing but
+            // the heap's teardown can run its destructor.
+            let _ = Gc::new(Counted(Rc::clone(&drops)));
+            leave();
+        }
+        assert_eq!(
+            drops.get(),
+            1,
+            "a box live at teardown must still run its Drop"
+        );
+    }
+
     #[test]
     fn the_allocation_budget_is_per_heap() {
         let first = HeapState::new();

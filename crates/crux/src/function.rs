@@ -378,13 +378,9 @@ impl Trace for Function {
 
 impl Drop for Function {
     fn drop(&mut self) {
-        // The arena sweep dropped this function box: no live value can
-        // reference it anymore, so the runtime's per-function record
-        // (whose `environment` roots the closure's captured chain) can be
-        // released. Pushing the id is cheap and allocation-free; the
-        // runtime drains the queue at its next collection trigger and
-        // filters ids it never registered (builtins, bound functions).
-        DEAD_FUNCTION_IDS.with(|slot| slot.borrow_mut().push(self.id));
+        // `try_with`: a heap teardown can run this at thread exit, after the
+        // queue's own TLS slot is gone. A dead id nobody will drain is harmless.
+        let _ = DEAD_FUNCTION_IDS.try_with(|slot| slot.borrow_mut().push(self.id));
     }
 }
 

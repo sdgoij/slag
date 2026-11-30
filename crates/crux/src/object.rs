@@ -1497,7 +1497,10 @@ impl Drop for JsObject {
         // cleared, so the check is a cheap filter that keeps ordinary
         // objects (the construct hot path) off the queue.
         if self.boxed.get().is_some() {
-            DEAD_WRAPPER_IDS.with(|queue| queue.borrow_mut().push(self.id));
+            // `try_with`: a heap teardown can run this at thread exit, after the
+            // queue's own TLS slot is gone. A dead id nobody will drain is
+            // harmless.
+            let _ = DEAD_WRAPPER_IDS.try_with(|queue| queue.borrow_mut().push(self.id));
         }
     }
 }

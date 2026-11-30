@@ -315,7 +315,10 @@ thread_local! {
 /// Pushing a pair is safe mid-collection: it neither allocates in the arena nor
 /// touches the heap.
 pub(crate) fn request_finalize(object: &HostObject, object_id: u64) {
-    PENDING_FINALIZERS.with(|queue| {
+    // `try_with`: a heap teardown walks the live boxes at thread exit, after
+    // this queue's TLS slot may already be gone. A finalizer nobody will drain
+    // is the right outcome there — the host is going away too.
+    let _ = PENDING_FINALIZERS.try_with(|queue| {
         queue
             .borrow_mut()
             .push((std::rc::Rc::clone(object.behaviour()), object_id));

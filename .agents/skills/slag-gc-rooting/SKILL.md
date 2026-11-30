@@ -63,6 +63,31 @@ dangling/reuse case, not a missing barrier. A quick probe is a TLS
 the offending child at the miss. The container being *unreachable* (dead
 garbage the verifier still walks) is a separate, benign false positive.
 
+## A payload's `Drop` runs at teardown too, from a dried-out thread
+
+`Heap::drop_live_boxes` walks the arena and runs every live box's `vtable.drop`
+before the chunks are freed. That is the only way a `Gc<T>` that owns an
+external resource releases it — `ArenaChunk` is a `Box<[u8]>`, so nothing else
+runs a payload destructor — and until 2026-11-30 nothing did, so the v8
+facade's host-memory `ArrayBuffer` leaked unless a *sweep* happened to run
+first (`array_buffer::tests::a_buffer_over_host_memory_releases_it_when_the_isolate_goes`
+passed or failed on collection timing).
+
+A test for a resource-releasing payload therefore needs no collection at all:
+allocate, drop the handle, drop the `HeapState`, and assert the release ran.
+`a_live_payloads_destructor_runs_when_the_heap_goes` is the model.
+
+Two rules follow for anything a payload destructor touches:
+
+- **It must not read or allocate in the heap.** `&mut Heap` is outstanding for
+  the whole walk; `with_state` debug-asserts the rule.
+- **Anything thread-local must use `try_with`.** The walk also runs at thread
+  exit, when those slots are already destroyed, and a `.with` panics with
+  `cannot access a Thread Local Storage value during or after destruction` —
+  from `Drop`, which aborts the process. `Function::drop`, `JsObject::drop` and
+  `crux::host::request_finalize` are all `try_with` for this reason; a dead id
+  or a finalizer nobody will drain is the right outcome there.
+
 ## Tests that need a value to be *unreachable*
 
 A unit test that asserts the collector took a value must make the value
