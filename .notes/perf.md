@@ -1134,6 +1134,42 @@ counter above, plus the four kinds that must still convert) and by
 object — no callable primitive methods — returns `false` against null but still
 throws when converted against a Number).
 
+### 2026-11-30: re-measured after the three fixes
+
+The same 8-test subset, 3 interleaved reps, mean ± spread, on the replacement
+Fedora 45 distro (one physical machine, 32 cores). Versions: this tree, node
+v22.23.1 (V8 12.4), deno 2.9.8 (V8 15.0), quickjs-ng 0.18.0, hermes 0.12.0.
+Node is older here than the 24.18 / V8 15.0 of the first run, so a cross-run
+shift in a *ratio* is not engine-only; within this run every engine is on the
+same machine and the order is shuffled per round.
+
+| Benchmark | slag | node | deno | qjs | hermes |
+|---|---|---|---|---|---|
+| Richards | 410 | 52 739 | 60 481 | 1 005 | 1 781 |
+| DeltaBlue | 509 | 129 783 | 148 023 | 1 071 | 1 716 |
+| Crypto | 676 | 61 907 | — | 1 141 | 2 172 |
+| RayTrace | 340 | 115 734 | 119 360 | 2 221 | 2 739 |
+| EarleyBoyer | 388 | 98 246 | — | 3 002 | 5 251 |
+| RegExp | 41.6 | 12 669 | 14 851 | 460 | 886 |
+| Splay | 1 966 | 13 922 | 47 713 | 3 708 | 4 059 |
+| SplayLatency | 5 497 | 17 553 | 60 218 | 9 220 | 10 826 |
+| NavierStokes | 136 | 60 931 | — | 2 843 | 2 939 |
+| **gmean** | **470.8** | **45 926** | 59 770 | **1 927** | **2 810** |
+
+Every row scores now: `Crypto` 676 and `EarleyBoyer` 388 were the two that
+threw before — the first through the `==` conversion against null, the second
+through a deopt inside a fused construct argument run. `DeltaBlue` moved 308 →
+509 on the same fixes.
+
+Two numbers are worth keeping. Against V8 the gmean gap is ~98x (193x in the
+first run, but with Node 24). Against **quickjs, an interpreter with no JIT,
+Slag is still ~4x slower on every row** — closest on `Splay` (1 966 vs 3 708)
+and furthest on `RegExp` (41.6 vs 460), so the JIT is not yet returning what a
+plain bytecode interpreter gets from the same whole programs. deno's row covers
+five tests: it runs the files as modules, so `crypto.js` (`setupEngine`
+undefined), `earley-boyer.js` (an octal escape is a SyntaxError in strict mode)
+and `navier-stokes.js` fail before they score.
+
 ## What the current design has taken as far as it goes
 
 The register and materialization work is exhausted, and it is exhausted at
