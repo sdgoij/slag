@@ -127,10 +127,13 @@ impl<T: Trace> Trace for InlineArray<T> {
     const DROP_MAY_RELEASE: bool = T::DROP_MAY_RELEASE;
 
     fn drop_releases_heap(&self) -> bool {
-        // Consulted only when `T::DROP_MAY_RELEASE` is false, which is that
-        // type's promise that no instance owns Rust-heap storage — so no
-        // element can own any either.
-        false
+        // Consulted only when `T::DROP_MAY_RELEASE` is false, and that constant
+        // means "ask at runtime", not "never owns": `JsObject` opts out while
+        // a spilled property vector still owns a buffer. Ask the elements, or
+        // a false `false` skips the array's drop and leaks that storage.
+        self.as_slice()
+            .iter()
+            .any(|element| element.drop_releases_heap())
     }
 }
 
@@ -218,5 +221,57 @@ mod tests {
         assert_eq!(dropped.get(), 0);
         with_heap_mut(|heap| heap.collect(&[]));
         assert_eq!(dropped.get(), 3, "every element is dropped with its box");
+    }
+
+    #[test]
+    fn an_opt_out_element_that_owns_storage_is_not_skipped() {
+        // `DROP_MAY_RELEASE = false` means "ask at runtime", not "never owns":
+        // `JsObject` opts out while a spilled property vector owns a buffer. If
+        // the array trusted the constant it would report that it owns nothing,
+        // the sweep would skip `drop_in_place`, and the owning element's buffer
+        // would leak.
+        struct OptOut {
+            dropped: Option<std::rc::Rc<std::cell::Cell<usize>>>,
+        }
+
+        impl Trace for OptOut {
+            const DROP_MAY_RELEASE: bool = false;
+
+            fn trace(&self, _visit: &mut dyn FnMut(GcAny)) {}
+
+            fn drop_releases_heap(&self) -> bool {
+                self.dropped.is_some()
+            }
+        }
+
+        impl Drop for OptOut {
+            fn drop(&mut self) {
+                if let Some(count) = &self.dropped {
+                    count.set(count.get() + 1);
+                }
+            }
+        }
+
+        let dropped = std::rc::Rc::new(std::cell::Cell::new(0));
+        let clean = Gc::<InlineArray<OptOut>>::with_len(2, |_| OptOut { dropped: None });
+        assert!(
+            !(*clean).drop_releases_heap(),
+            "an array of non-owning opt-outs still skips its drop"
+        );
+
+        let array = Gc::<InlineArray<OptOut>>::with_len(3, |index| OptOut {
+            dropped: (index == 1).then(|| dropped.clone()),
+        });
+        assert!(
+            (*array).drop_releases_heap(),
+            "one owning element makes the array own storage"
+        );
+        assert_eq!(dropped.get(), 0);
+        with_heap_mut(|heap| heap.collect(&[]));
+        assert_eq!(
+            dropped.get(),
+            1,
+            "the array's drop runs, so the owning element's storage is released"
+        );
     }
 }

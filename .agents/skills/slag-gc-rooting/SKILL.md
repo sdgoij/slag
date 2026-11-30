@@ -104,6 +104,12 @@ a null (2026-11-30, `navier-stokes`), because its derived drop is already just a
 match on five variants and the predicate is the same match. Measure the drop
 glue before copying the pattern.
 
+The constant is also not a promise that no instance owns — `JsObject` opts out
+while a spilled property vector, a built key index or reserved private elements
+still own a buffer — so a container holding elements of an opted-out type must
+ask the elements, not the constant. `InlineArray::drop_releases_heap` does, and
+a `false` there leaks the element's buffer.
+
 Two rules follow for anything a payload destructor touches:
 
 - **It must not read or allocate in the heap.** `&mut Heap` is outstanding for
