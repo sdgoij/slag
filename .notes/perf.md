@@ -1449,6 +1449,13 @@ follow-ups fall out, neither of them part of this fix:
   memcpy per box. That is the structural change the row is pointing at, not a
   trigger knob.
 
+  A follow-up this thread handed over, and the highest-value item it found:
+  `raytrace`'s young cohort is a quarter `ArgumentsSlots` — 2 594 635 boxes —
+  every one of them the Prototype.js `Class.create` shape
+  `this.initialize.apply(this, arguments)`, which builds an arguments object
+  only to have `CallApply` spread it back. See
+  `.notes/arguments-forwarding.md`.
+
   Chasing this turned up a third defect on the way, now fixed: **a minor did
   not derive its weak dead set from a scan-free mark.** Three of the four tests
   it broke were vacuous and are corrected — `weak_map_ephemeron_lifetime_under_minor`
