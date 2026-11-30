@@ -1705,15 +1705,37 @@ Measured (one-row corpus, interleaved min-of-3, same machine): **45.7 -> 39.4 ms
 `lastIndex` whose `valueOf` recompiles mid-read, and the g/y protocol — identical
 to node and `--jitless`.
 
-**Open, measured negative: `builtins/async_churn` is not the stack reservation.**
-That row is ~14-19 us per async call (~75x node). I tested the hypothesis that a
-parked async state holds the JIT's 512 KB `vm.stack` reservation: it is false —
-`--jitless` (which never reserves) is equally slow, and the row's async body is
-not taking the JIT path that reserves. `attach_await` is ~1 us (promise_resolve,
-resume-handler pair, perform_promise_then) and instrumentation of the setup/build
-phases only accounts for ~4-5 us of the total, so the remainder is unexplained
-and `--profile prof`/`SLAG_SAMPLE` deadlocks on this workload. Do not "fix" the
-reservation; profile it first.
+**Attributed: `builtins/async_churn` is allocation volume, not the stack
+reservation.** That row is ~16 us per async call (~75x node). Three measured
+facts, in order:
+
+- **The timed region includes the post-call drain.** `bench_once` times
+  `Context::call(bench)`, which runs through `entered` and drains the job queue
+  (the `Auto` microtask policy) before returning. So each await that queues a
+  resume job is *both* parked and resumed inside the timed window; the row is
+  park + drain, not park alone (the corpus comment that says otherwise is
+  wrong). A probe that awaits a never-settling promise (reactions attach, no
+  job is queued) measures **~6.5 us/ call**; the real row measures **~16 us**, so
+  the drain is **~9.5 us** of resume-job machinery plus the garbage each
+  completion leaves.
+- **The 512 KB `vm.stack` reservation is not it.** `--jitless` (which never
+  reserves) is equally slow, and this body does not take the JIT path that
+  reserves. Do not "fix" the reservation.
+- **Park is ~6.5 us of async setup**, and `Function::create_builtin` is a
+  recurring cost in it: an async call mints ~4 builtin closures (two capability
+  resolving functions, two await resume handlers) and `new Promise(fn)` alone
+  measures ~2 us. `create_builtin` still defines its `length`/`name` boilerplate
+  through the slow general `define_property` path — the Cut 66
+  `fresh_data_define_attrs` fast path (~100-140 ns/key) is used by
+  `register_function` but not here. That is the next contained lever, but it is
+  a `crux`-wide change (every builtin closure), so validate against the full
+  workspace test + built-ins sweep, not one row.
+
+Instrumenting the resume phases showed `settle_async_completion`'s own work is
+~0.5 us, so the drain cost is the job/reaction dispatch and the GC of the freed
+async state, not the settlement algorithm. `--profile prof`/`SLAG_SAMPLE`
+deadlocks on this workload, so the split was found with env-gated `Instant`
+phase timers (removed).
 
 ## Measuring
 
