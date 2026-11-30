@@ -224,6 +224,11 @@ pub struct Intrinsics {
     /// populated at bootstrap and never reassigned).
     apply_builtin: RefCell<Option<Value>>,
     call_builtin: RefCell<Option<Value>>,
+    /// The realm's %RegExp.prototype.exec% builtin, cached after the first
+    /// resolution: `RegExp.prototype.test` compares the resolved `exec` against
+    /// it on every call, and a per-call `Intrinsics::get` hashes the 23-char
+    /// name through SipHash. The value is stable for the realm's life.
+    regexp_exec: RefCell<Option<Value>>,
     /// The realm's cached Stage-B intrinsic values (index = `Intrinsic as
     /// usize`), resolved once each like `function_prototypes`: the compiled
     /// `CallIntrinsic` step compares the member-read result against its kind's
@@ -299,6 +304,7 @@ impl Trace for Intrinsics {
         }
         self.apply_builtin.trace(visit);
         self.call_builtin.trace(visit);
+        self.regexp_exec.trace(visit);
         match self.intrinsic_cache.try_borrow() {
             Ok(guard) => {
                 for slot in guard.iter() {
@@ -432,6 +438,19 @@ impl Intrinsics {
         let value = self.get("%Function.prototype.call%")?;
         self.cache_barrier(value);
         *self.call_builtin.borrow_mut() = Some(value);
+        Some(value)
+    }
+
+    /// The realm's %RegExp.prototype.exec% builtin, cached after the first
+    /// resolution (see the struct field). `RegExp.prototype.test` reads it on
+    /// every call to decide whether the receiver's `exec` is the builtin.
+    pub fn regexp_exec(&self) -> Option<Value> {
+        if let Some(value) = self.regexp_exec.borrow().as_ref() {
+            return Some(*value);
+        }
+        let value = self.get("%RegExp.prototype.exec%")?;
+        self.cache_barrier(value);
+        *self.regexp_exec.borrow_mut() = Some(value);
         Some(value)
     }
 

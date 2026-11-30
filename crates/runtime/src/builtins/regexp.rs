@@ -469,12 +469,18 @@ fn regexp_builtin_exec(
     regexp: &Value,
     string: &JsString,
 ) -> Result<Option<Value>, JsError> {
-    let (obj, _state) = regexp_receiver(agent, regexp)?;
+    let (obj, state) = regexp_receiver(agent, regexp)?;
     // spec step 4 first: ToLength(Get(R, "lastIndex")). A `valueOf` may call
     // `compile()`, so the pattern and flags are re-read afterwards — the exec
-    // must run the NEW program (`match-local-tolength-recompilation`).
-    let last_index = read_last_index(agent, regexp, &obj)?;
-    let (_, state) = regexp_receiver(agent, regexp)?;
+    // must run the NEW program (`match-local-tolength-recompilation`). Only
+    // when that read CAN have run user code must the state be re-cloned; an
+    // own data property holding a primitive cannot recompile.
+    let (last_index, user_code) = read_last_index(agent, regexp, &obj)?;
+    let state = if user_code {
+        regexp_receiver(agent, regexp)?.1
+    } else {
+        state
+    };
     match regexp_builtin_match(&obj, last_index, &state.compiled, state.flags, string)? {
         Some(matched) => {
             update_legacy_statics(agent, string, &state, &matched)?;
@@ -545,15 +551,25 @@ fn read_last_index(
     agent: &mut Agent,
     regexp: &Value,
     obj: &Handle<JsObject>,
-) -> Result<usize, JsError> {
+) -> Result<(usize, bool), JsError> {
     let key = last_index_key();
-    let value = match own_data_value(obj, &key)? {
-        Some(value) => value,
+    // Whether reading `lastIndex` may have run user code (a getter further up
+    // the chain, or a `ToNumber` valueOf on a heap value). Only then can it
+    // recompile the regexp, so the caller must re-read the program; an own
+    // data property holding a primitive cannot.
+    let (value, user_code) = match own_data_value(obj, &key)? {
+        Some(value) => (
+            value,
+            matches!(value.kind(), ValueKind::Object(_) | ValueKind::Function(_)),
+        ),
         // No own data property: the read may resolve a getter further up the
         // chain, so take the exact [[Get]].
-        None => get_property(agent, regexp, &key_string(&key), *regexp)?,
+        None => (
+            get_property(agent, regexp, &key_string(&key), *regexp)?,
+            true,
+        ),
     };
-    Ok(to_length(to_number(&value)?) as usize)
+    Ok((to_length(to_number(&value)?) as usize, user_code))
 }
 
 /// The matching half of RegExpBuiltinExec (spec 22.2.7.2 steps 1-12): the
@@ -807,8 +823,15 @@ fn test(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsErro
     }
     let string =
         crate::context::to_string(agent, &args.first().cloned().unwrap_or(Value::Undefined))?;
-    let exec = get_property(agent, this, &JsString::from_utf8("exec"), *this)?;
-    let builtin_exec = agent.current_realm()?.intrinsics.get(EXEC);
+    // Get(R, "exec") with the interned atom: the name is resolved on every
+    // call, so a fresh `JsString` encode + intern would be fixed cost per test.
+    let exec = get_property_key(
+        agent,
+        this,
+        &PropertyKey::String(crux::string::exec_atom()),
+        *this,
+    )?;
+    let builtin_exec = agent.current_realm()?.intrinsics.regexp_exec();
     if is_callable(&exec)
         && !builtin_exec.is_some_and(|intrinsic| crux::ops::same_value(&intrinsic, &exec))
     {
@@ -828,11 +851,18 @@ fn test(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsErro
     // properties and a substring per capture — would be built and thrown
     // away. The `lastIndex` protocol is unchanged, because it lives in the
     // match half.
-    let (obj, _compiled, _flags) = regexp_match_parts(agent, this)?;
-    // spec 22.2.7.2 step 4 before the flag test: a `lastIndex` valueOf may
-    // recompile the regexp, and the match must use the new program.
-    let last_index = read_last_index(agent, this, &obj)?;
     let (obj, compiled, flags) = regexp_match_parts(agent, this)?;
+    // spec 22.2.7.2 step 4 before the flag test: a `lastIndex` valueOf may
+    // recompile the regexp, and the match must use the new program. Only a
+    // read that could have run user code can recompile; otherwise the program
+    // fetched above (after the receiver brand check) is still current.
+    let (last_index, user_code) = read_last_index(agent, this, &obj)?;
+    let (compiled, flags) = if user_code {
+        let (_, compiled, flags) = regexp_match_parts(agent, this)?;
+        (compiled, flags)
+    } else {
+        (compiled, flags)
+    };
     let input = string.as_slice();
     let matched = regexp_exec_protocol(
         &obj,

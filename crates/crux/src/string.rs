@@ -879,6 +879,15 @@ pub fn last_index_atom() -> AtomId {
     *LAST_INDEX.get_or_init(|| intern_utf8("lastIndex"))
 }
 
+/// The interned `exec` atom: `RegExp.prototype.test` resolves the `exec`
+/// property on every call (spec 22.2.7.1 step 1), so a per-call
+/// `JsString` encode/inter for it is avoidable fixed cost in the same hot
+/// loop as [`last_index_atom`].
+pub fn exec_atom() -> AtomId {
+    static EXEC: OnceLock<AtomId> = OnceLock::new();
+    *EXEC.get_or_init(|| intern_utf8("exec"))
+}
+
 /// Returns the interned text for `id`.
 pub fn lookup(id: AtomId) -> JsString {
     LOOKUP_MEMO.with(|memo| {

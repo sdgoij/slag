@@ -1676,6 +1676,45 @@ element-kind/coercion/clamping/OOB/shared differentials and a `.length` /
 resizable-view probe are identical to node and `--jitless`; the 83-row corpus
 is mismatches=0.
 
+## 2026-11-30: the regexp `test` scaffold, not the engine
+
+`opcost/regexp_test` was 44-46 ms against node's 1.5 ms (~29x). The engine is not
+the cost: `/z/.test("")` on empty input is ~218 ns, a plain JS method call is
+20 ns, and `m.abs(x)` (a native through a member) is 6 ns, so ~218 ns is fixed
+`RegExp.prototype.test` scaffold that runs before any matching. It did three
+avoidable per-call things: encoded + interned `"exec"` (`JsString::from_utf8`
+into `PropertyKey::from_js_string`), looked up `%RegExp.prototype.exec%` by name
+in the intrinsics `HashMap<Rc<str>>` (SipHash over a 23-char key) just to compare
+the resolved `exec` against it, and fetched the compiled program a *second* time
+after reading `lastIndex` even when that read provably could not have run user
+code.
+
+Fixed with caches and one exactness-preserving skip: a cached `exec_atom()`
+(mirroring `last_index_atom()`); a cached `Intrinsics::regexp_exec()` (mirroring
+`apply_builtin`/`call_builtin`); and `read_last_index` now returns whether the
+read *may* have run user code — only an accessor/absent own property or a heap
+`lastIndex` whose `ToNumber` runs `valueOf` can call `compile()` and recompile,
+so an own data property holding a primitive reuses the program fetched before
+the read. `regexp_builtin_exec` uses the same flag to skip its second
+`RegExpState` clone (source + flag text).
+
+Measured (one-row corpus, interleaved min-of-3, same machine): **45.7 -> 39.4 ms**
+(~14%); full-corpus row 45.0 -> 40.9. Validated: regexp sweeps green (built-ins
+1899, language 279, annexB 62, 0 fail), `cargo test -p runtime -p crux` (1214 +
+290), and a differential over own-`exec` shadowing, non-object `exec`, an object
+`lastIndex` whose `valueOf` recompiles mid-read, and the g/y protocol — identical
+to node and `--jitless`.
+
+**Open, measured negative: `builtins/async_churn` is not the stack reservation.**
+That row is ~14-19 us per async call (~75x node). I tested the hypothesis that a
+parked async state holds the JIT's 512 KB `vm.stack` reservation: it is false —
+`--jitless` (which never reserves) is equally slow, and the row's async body is
+not taking the JIT path that reserves. `attach_await` is ~1 us (promise_resolve,
+resume-handler pair, perform_promise_then) and instrumentation of the setup/build
+phases only accounts for ~4-5 us of the total, so the remainder is unexplained
+and `--profile prof`/`SLAG_SAMPLE` deadlocks on this workload. Do not "fix" the
+reservation; profile it first.
+
 ## Measuring
 
 `.agents/skills/slag-perf-measurement` is the protocol and the trap list: same
