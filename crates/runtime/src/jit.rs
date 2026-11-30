@@ -599,22 +599,36 @@ pub struct JitCallContext {
     pub resume_sp: u64,
     /// The resume value for the machinery kinds (throw/return).
     pub resume_value: u64,
-    /// The compiled-loop safe-point countdown: machine code decrements it at
-    /// each loop header (a block executed once per iteration) and calls
-    /// `gc_safepoint` when it reaches zero, resetting it to
-    /// [`JIT_GC_PROBE_INTERVAL`]. This is the compiled analogue of the
-    /// interpreter's per-back-edge allocation-budget check (a TLS read per
-    /// iteration would be unreachable from machine code, so the poll is a
-    /// cheap ctx field instead). Seeded per run — a compiled body is
+    /// The compiled-loop safe-point countdown for the **termination** check:
+    /// machine code decrements it at each loop header (a block executed once
+    /// per iteration) and calls `gc_safepoint` when it reaches zero, resetting
+    /// it to [`JIT_GC_PROBE_INTERVAL`]. Seeded per run — a compiled body is
     /// single-threaded and the field never crosses a context boundary.
+    ///
+    /// Pacing *collections* off this countdown was wrong (see
+    /// [`JitCallContext::alloc_count`]); it survives for the termination
+    /// request, which has no allocation to ride on.
     pub gc_ticks: u64,
+    /// The address of this heap's allocation counter ([`crux::heap::alloc_counter_ptr`]),
+    /// which `Gc::new` bumps. A loop header reads it inline and calls the safe
+    /// point once it reaches [`crux::heap::ALLOC_BUDGET`], so compiled code
+    /// paces collections on the same quantity the interpreter's back edge does.
+    ///
+    /// The per-run countdown above cannot serve that purpose: it is seeded at
+    /// each body entry, so a program made of many *short* loop entries (every
+    /// compiled loop running fewer than the interval's iterations per call —
+    /// `raytrace`'s nested 100x100 render, or any loop inside a helper called
+    /// in a loop) never reaches it. The cohort then grows to the nursery
+    /// threshold and one huge minor pays for the whole run
+    /// (`scratch/alloc_short.js`: 4M boxes, one ~100k-box minor per call, versus
+    /// 785 small minors when interpreted).
+    pub alloc_count: *const u64,
 }
 
-/// The number of loop-header visits between compiled safe-point polls (see
-/// `JitCallContext::gc_ticks`). 1024 matches the interpreter's
-/// `ALLOC_BUDGET`: an allocating loop (>= 1 box per iteration) crosses the
-/// budget within one interval, so the collection trigger fires at the same
-/// pace the interpreter's back edges would set.
+/// The number of loop-header visits between compiled safe-point polls for the
+/// termination request (see `JitCallContext::gc_ticks`). Collection pacing is
+/// not tied to this interval — it follows the heap's allocation counter — so a
+/// compiled loop's cohort bound is `ALLOC_BUDGET`, not 1024 iterations.
 pub const JIT_GC_PROBE_INTERVAL: u64 = 1024;
 
 /// A direct-mapped global-value cell the compiled `LoadGlobal`/`StoreGlobal`
@@ -842,11 +856,12 @@ pub struct JitSlowPaths {
     pub to_boolean_slow: extern "C" fn(ctx: *mut c_void, value: u64) -> u64,
     /// Throws the TDZ ReferenceError (reported through the context).
     pub tdz_error: extern "C" fn(ctx: *mut c_void) -> u64,
-    /// The compiled-loop safe point (see `JitCallContext::gc_ticks`): runs
-    /// `Agent::maybe_collect` when the allocation budget is exceeded and
-    /// clears the leaf-call-cache records (a collection can recycle a freed
-    /// closure box's address, which a record's payload match would then
-    /// mistake for the original callee). Returns 0.
+    /// The compiled-loop safe point: the loop header calls it when the heap's
+    /// allocation counter reached `ALLOC_BUDGET` (the interpreter's own trigger)
+    /// or the termination ticker underflowed. Runs `Agent::maybe_collect` when
+    /// the budget is exceeded and clears the leaf-call-cache records (a
+    /// collection can recycle a freed closure box's address, which a record's
+    /// payload match would then mistake for the original callee). Returns 0.
     pub gc_safepoint: extern "C" fn(ctx: *mut c_void) -> u64,
     /// `Get(o, name)`; `name` is an `AtomId`.
     pub get_member_name: extern "C" fn(ctx: *mut c_void, object: u64, name: u64) -> u64,
@@ -1940,9 +1955,13 @@ extern "C" fn tdz_error(ctx: *mut c_void) -> u64 {
     )
 }
 
-/// The compiled-loop safe point: the machine code polls every
-/// [`JIT_GC_PROBE_INTERVAL`] iterations (the interpreter checks the same
-/// budget at every loop back edge); when enough boxes were allocated since
+/// The compiled-loop safe point: the machine code calls it when the heap's
+/// allocation counter reached [`crux::heap::ALLOC_BUDGET`] (exactly the check
+/// the interpreter makes at a loop back edge; the header reads the counter
+/// itself so the call is skipped while nothing was allocated) or when the
+/// termination ticker underflowed — the interval the interpreter has no
+/// equivalent of, because a compiled loop is a host request's only check point.
+/// When enough boxes were allocated since
 /// the last check, run the real collection trigger. Can never set the
 /// pending error — a GC runs no user code (finalizer callbacks are queued
 /// as jobs). The leaf-call-cache records are cleared when a sweep actually
@@ -2762,6 +2781,7 @@ fn certified_lane_inline(
         resume_sp: 0,
         resume_value: 0,
         gc_ticks: JIT_GC_PROBE_INTERVAL,
+        alloc_count: ctx.alloc_count,
     };
     agent.jit_depth += 1;
     // SAFETY: `nested` is the live per-call context the entry expects.
@@ -7600,6 +7620,7 @@ pub(crate) fn run_jit_body(
             resume_sp: 0,
             resume_value: 0,
             gc_ticks: JIT_GC_PROBE_INTERVAL,
+            alloc_count: crux::heap::alloc_counter_ptr(),
         }
     };
     // Register the vm (its trace covers `vm.frame` and `vm.stack`, which
@@ -7937,6 +7958,7 @@ pub(crate) fn run_jit_resume(
         resume_sp: (work_ptr as usize + sp_offset * std::mem::size_of::<Value>()) as u64,
         resume_value: resume_value.bits(),
         gc_ticks: JIT_GC_PROBE_INTERVAL,
+        alloc_count: crux::heap::alloc_counter_ptr(),
     };
     agent.jit_depth += 1;
     let result = crate::ir::with_jit_run(vm, ir, || unsafe {

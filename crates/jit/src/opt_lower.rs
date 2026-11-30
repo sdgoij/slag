@@ -5113,21 +5113,38 @@ fn emit_shape_store_probe(
 }
 
 /// The optimizing tier's compiled GC safe point — the `opt_lower` twin of
-/// `compiler.rs::emit_gc_probe`. Emitted at the top of a loop header: count the
-/// ctx's per-run ticker down, and on underflow reset it to
-/// [`JIT_GC_PROBE_INTERVAL`] and call `gc_safepoint`, which runs the collection
-/// trigger when the allocation budget is exceeded (and bails the body when a
-/// termination request is outstanding — `call_helper`'s pending check is the
-/// channel). Without it a lifted loop allocates without ever collecting, so the
-/// young cohort balloons and one enormous collection follows. The block's
-/// parameters flow through the poll's continuation (the probe needs none of
-/// them; the loop body runs there).
+/// `compiler.rs::emit_gc_probe`. Emitted at the top of a loop header: read the
+/// heap's allocation counter (its address is in the ctx) and call
+/// `gc_safepoint` once it reaches `ALLOC_BUDGET`, which runs the collection
+/// trigger for whatever the budget bought. Collections ride the counter rather
+/// than an iteration countdown because a short loop is re-entered with a fresh
+/// countdown — a program whose compiled loops each run fewer than the interval's
+/// iterations per call would otherwise never poll. Termination keeps its own
+/// per-run ticker: a compiled loop is the only check point a host's request can
+/// reach, and a non-allocating loop would otherwise never stop. Without any
+/// probe a lifted loop allocates without ever collecting, so the young cohort
+/// balloons and one enormous collection follows. The block's parameters flow
+/// through the poll's continuation (the probe needs none of them; the loop body
+/// runs there).
 fn emit_gc_probe(
     builder: &mut FunctionBuilder,
     abi: &Abi,
     helpers: &JitHelpers,
     params: &[ClifValue],
 ) -> Result<Vec<ClifValue>, Unsupported> {
+    let counter_off = Offset32::new(std::mem::offset_of!(JitCallContext, alloc_count) as i32);
+    let counter = builder
+        .ins()
+        .load(types::I64, MemFlagsData::new(), abi.vm, counter_off);
+    let allocated = builder
+        .ins()
+        .load(types::I64, MemFlagsData::new(), counter, Offset32::new(0));
+    let budget = builder
+        .ins()
+        .iconst(types::I64, crux::heap::ALLOC_BUDGET as i64);
+    let alloc_due = builder
+        .ins()
+        .icmp(IntCC::UnsignedGreaterThanOrEqual, allocated, budget);
     let offset = Offset32::new(std::mem::offset_of!(JitCallContext, gc_ticks) as i32);
     let ticks = builder
         .ins()
@@ -5136,7 +5153,8 @@ fn emit_gc_probe(
     builder
         .ins()
         .store(MemFlagsData::new(), next, abi.vm, offset);
-    let due = builder.ins().icmp_imm_u(IntCC::Equal, next, 0);
+    let ticks_due = builder.ins().icmp_imm_u(IntCC::Equal, next, 0);
+    let due = builder.ins().bor(alloc_due, ticks_due);
     let poll = builder.create_block();
     let cont = builder.create_block();
     // `cont`'s parameters mirror the loop header's, representation included

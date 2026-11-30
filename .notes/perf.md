@@ -1170,6 +1170,134 @@ five tests: it runs the files as modules, so `crypto.js` (`setupEngine`
 undefined), `earley-boyer.js` (an octal escape is a SyntaxError in strict mode)
 and `navier-stokes.js` fail before they score.
 
+### The compiled safe point paced collections on iterations
+
+Found while asking why quickjs beats the JIT. The poll itself was never the
+problem — both tiers emit `emit_gc_probe` at every loop header. Its *gate* was a
+per-run iteration countdown: `JitCallContext::gc_ticks`, seeded to 1024 at every
+body entry and decremented per loop-header visit. A compiled body therefore only
+consulted the heap after 1024 iterations **of one call**, where the interpreter
+reads the heap's global allocation counter at every back edge.
+
+The two rules agree for one long loop and disagree for every program built out of
+short ones, which is most programs. `raytrace` is the second kind: its loops run
+100 iterations per call, so no body ever reached the countdown, and the heap's
+only pacing was whatever `maybe_collect` applies when something else finally
+calls it at 100 k young boxes.
+
+```js
+function inner(k) {
+    var keep = [];
+    for (var i = 0; i < 500; i++) { keep.push({ a: i + k }); }
+    return keep.length;
+}
+function driver() {
+    var t = 0;
+    for (var j = 0; j < 20; j++) { t += inner(j); }
+    return t;
+}
+var total = 0;
+for (var r = 0; r < 10; r++) { total += driver(); }
+```
+
+100 000 boxes in loops of 500, 20 and 10 iterations:
+
+| mode | collections | minor avg | young at the last minor |
+|---|---|---|---|
+| before — default | **40** | 3 830 µs | 100 401 |
+| before — `SLAG_OPT=0` | **40** | 3 013 µs | 100 401 |
+| before — `--jitless` | 787 | 93 µs | 5 120 |
+| after — all three tiers | 787 | ~83 µs | 1 024 |
+
+On `raytrace` that was the row: default 9.42 s → **6.52 s**, its 2 minors (one
+584 ms sweeping 10.1 M boxes) → 1 842 minors averaging 186 µs. `SLAG_OPT=0` went
+9.97 s → 5.40 s. The interpreted run is unchanged (6.53 s → 6.67 s, noise now
+that it is the slower of the three).
+
+`--nursery-threshold` could not compensate, and the table says why: the quantity
+that was wrong is *how often the heap is asked*, and no threshold changes that.
+
+Two red herrings from the first reading of this defect are worth keeping,
+because both are easy to hit again. The twelve-line `work(k)` loop that sums
+`({a: i + k}).a` reports `collections=2`, which looks like a missing poll — the
+optimizing tier *elides the object*, so it allocates nothing; its CLIF carried
+the probe all along. And the compiled and interpreted lanes disagreed by a row
+in `raytrace` because the two lanes have different loop shapes, not because one
+lane lacked an emitter.
+
+The fix moves collection pacing onto the heap counter
+(`crux::heap::alloc_counter_ptr` handed to the JIT call context) and leaves the
+iteration countdown for the termination request, which has no allocation to ride
+on. `slag-jit` carries the resulting rule.
+
+#### What it costs: `earley-boyer`, and why that row is not a regression
+
+The 8-row V8-V7 set, 3 interleaved reps, same machine:
+
+| row | before | after | |
+|---|---|---|---|
+| RayTrace | 356 | 475 | +33% |
+| DeltaBlue | 575 | 608 | +5.8% |
+| Richards | 464 | 467 | +0.6% |
+| Crypto | 752 | 754 | +0.4% |
+| NavierStokes | 133 | 133 | 0 |
+| RegExp | 40.1 | 38.7 | -3.7% (noise: a count, ±1) |
+| Splay | 1 853 | 1 590 | score noise; wall 4.02 s → 3.30 s |
+| EarleyBoyer | 407 | 209 | **-49%** |
+
+The Splay row's *score* and its wall clock disagree (1 853/4.02 s versus
+1 590/3.30 s), so the harness number there is inside the benchmark's own noise;
+the direct binary runs say the fixed one is the faster of the two.
+
+`earley-boyer` is the real change, and it is the expected one. Before the fix
+the compiled tier collected **117** times where the interpreter collects
+**1 282** — 11x fewer, letting the young cohort reach **8.7 M** boxes and the
+heap 9.2 M live, at the price of a 611 ms minor. That was the bug seen from the
+other side. With the pace corrected the compiled tier matches the interpreter's
+cadence (`young` at each minor is 8 202, i.e. the documented 8 192 nursery), so
+it lands at 42 s against the interpreter's 58 s — still 27% ahead, where the bug
+had bought it 2.5x by not pacing at all.
+
+That makes the honest statement about the engine: **a minor on this heap costs
+~20 ms at a 4 M live set and the trace's `pause_us` only sees ~1 ms of it**, so
+the cadence, not the cohort bound, is what an allocating benchmark pays. Two
+follow-ups fall out, neither of them part of this fix:
+
+- **`--nursery-threshold` is inert above ~11 k.** The floor for
+  `young_dominated` is `2 x last_collected_live`, and `last_collected_live` is
+  re-derived only by a *major* — a major whose sweep freed nothing stays
+  disabled until the next script boundary. A frozen early baseline therefore
+  pins the minor cadence at a couple of ten-thousand young however large the
+  flag is: `--nursery-threshold 524288` still collected every ~11 k on
+  `earley-boyer`. Flooring the trigger at the configured threshold makes the
+  flag monotone (`524288` then gives 21 minors and 18.5 s), but it moves
+  promotion timing enough to fail four tests — and three of them turn out to
+  have been **vacuous**:
+
+  `weak_map_ephemeron_lifetime_under_minor` and its `WeakSet`/`FinalizationRegistry`
+  siblings create the "dead" key with a top-level `var`, which is a **global
+  object property** (`globalThis.dead` is defined afterwards), so the key is
+  strongly reachable and must not be swept. They passed only because
+  `after < grown` compares whole-heap live counts and *unrelated* boxes were
+  swept in its place — 1, 2 or 4 of them depending on the run. `FinalizationRegistry`'s
+  test is the exception: `fr.register({}, 'held')` registers an unnamed
+  temporary, so it is a genuine fixture, and it is the one to reason from.
+
+  On a fresh agent the first minor promotes the whole young cohort (2 155 boxes,
+  **2 154 marked, 1 swept**) while a *major* at the same point finds the target
+  dead (2 swept) and the cleanup job fires. The minor's young-only stack scan
+  contributes nothing (18 young boxes seeded from precise roots, still 18 after
+  the scan — all 2 154 are reachable through the realm's graph), so the two
+  tiers disagree **in the mark itself**, not in the roots: either
+  `minor_reachable`'s `is_marked() || !is_young()` counts an *old* ephemeron key
+  as reachable where the major's fixpoint requires a marked one, or
+  `seed_minor`'s `trace_dirty` on an old root reaches a slot the major's `trace`
+  does not. That is the open piece, and it is why the floor is not in the tree.
+- **A minor is not proportional to its cohort.** `earley-boyer`'s 1 000-odd
+  minors cost ~20 ms each at a 4 M live set while the recorded pause is ~1 ms,
+  so the untimed half (root gathering, the conservative stack scan) dominates.
+  That is where the next multiple is.
+
 ## What the current design has taken as far as it goes
 
 The register and materialization work is exhausted, and it is exhausted at

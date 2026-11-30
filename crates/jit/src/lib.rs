@@ -980,6 +980,7 @@ mod tests {
             resume_sp: 0,
             resume_value: 0,
             gc_ticks: runtime::jit::JIT_GC_PROBE_INTERVAL,
+            alloc_count: crux::heap::alloc_counter_ptr(),
         };
         // Safety: the buffers outlive the call; `vm` is never dereferenced by
         // the scaffold's test helpers.
@@ -1414,6 +1415,7 @@ mod tests {
             resume_sp: 0,
             resume_value: 0,
             gc_ticks: runtime::jit::JIT_GC_PROBE_INTERVAL,
+            alloc_count: crux::heap::alloc_counter_ptr(),
         };
         let result = unsafe {
             compiled.call(
@@ -1726,6 +1728,7 @@ mod tests {
             resume_sp: 0,
             resume_value: 0,
             gc_ticks: runtime::jit::JIT_GC_PROBE_INTERVAL,
+            alloc_count: crux::heap::alloc_counter_ptr(),
         };
         let result = unsafe {
             compiled.call(
@@ -1823,6 +1826,7 @@ mod tests {
             resume_sp: 0,
             resume_value: 0,
             gc_ticks: runtime::jit::JIT_GC_PROBE_INTERVAL,
+            alloc_count: crux::heap::alloc_counter_ptr(),
         };
         let result = unsafe {
             compiled.call(
@@ -10834,6 +10838,124 @@ run(); run(); run(); run(); run(); run(); run(); run(); run();";
         assert!(
             worst < 20000,
             "the opt probe must pace the cohort (peaked at {worst} over 200k allocations)"
+        );
+    }
+
+    /// A6: the compiled safe point paces collections off the **heap's allocation
+    /// counter**, not off a per-run iteration countdown. A body is entered with
+    /// a fresh countdown, so a program built from many *short* compiled loops —
+    /// every loop running fewer than the interval's iterations per call — never
+    /// reached it: the cohort grew to the nursery threshold and one oversized
+    /// minor swept the whole run. On `raytrace` (a 100x100 render whose loops
+    /// each run ~100 iterations) the default tier paid 2 minors, one of 578ms
+    /// sweeping 9.3M boxes, where the interpreted run pays ~1,900 minors of
+    /// ~200us. Every loop here is under 1024 iterations per call.
+    #[test]
+    fn installed_jit_short_loop_safe_point_paces_the_cohort() {
+        extern "C" fn noop_drop(_cache: *mut c_void) {}
+        let mut agent = runtime::Agent::new();
+        agent.initialize_host_defined_realm().expect("realm");
+        let mut cache = JitCache::new(runtime_helpers()).expect("isa");
+        agent.jit_hook = Some(runtime::jit::JitHook {
+            cache: (&mut cache as *mut JitCache) as *mut c_void,
+            lookup: jit_cache_lookup,
+            drop_cache: noop_drop,
+            helpers: &runtime::jit::JIT_SLOW_PATHS,
+        });
+        agent.set_nursery_threshold(512);
+        crux::heap::set_gc_trace(true);
+        let _ = crux::heap::take_gc_trace_records();
+        let value = agent
+            .run_script(
+                "function inner(k) {\n\
+                   var keep = [];\n\
+                   for (var i = 0; i < 500; i++) { keep.push({ a: i + k }); }\n\
+                   return keep.length;\n\
+                 }\n\
+                 function driver() {\n\
+                   var t = 0;\n\
+                   for (var j = 0; j < 20; j++) { t += inner(j); }\n\
+                   return t;\n\
+                 }\n\
+                 var total = 0;\n\
+                 for (var r = 0; r < 10; r++) { total += driver(); }\n\
+                 total;",
+            )
+            .expect("runs");
+        let records = crux::heap::take_gc_trace_records();
+        crux::heap::set_gc_trace(false);
+        let compiled = cache.compiled_count();
+        agent.jit_hook = None;
+
+        // 10 x 20 x 500 boxed lengths.
+        assert_eq!(value.as_number(), Some(100000.0));
+        assert!(compiled >= 1, "{compiled} bodies");
+        let minors: Vec<_> = records.iter().filter(|r| r.level == "minor").collect();
+        assert!(
+            minors.len() > 20,
+            "short loops' allocations must reach the collector ({} minors over 100k allocations)",
+            minors.len()
+        );
+        let worst = minors.iter().map(|r| r.young).max().unwrap_or(0);
+        assert!(
+            worst < 20000,
+            "the compiled probe must pace the cohort (peaked at {worst} over 100k allocations)"
+        );
+    }
+
+    /// The optimizing tier's twin of [`installed_jit_short_loop_safe_point_paces_the_cohort`]:
+    /// a lifted body is entered with its own context, but the probe reads the
+    /// same heap counter, so a short lifted loop paces like the step tier's.
+    #[test]
+    fn installed_jit_opt_short_loop_safe_point_paces_the_cohort() {
+        extern "C" fn noop_drop(_cache: *mut c_void) {}
+        let mut agent = runtime::Agent::new();
+        agent.initialize_host_defined_realm().expect("realm");
+        let mut cache = JitCache::new_with_opt(runtime_helpers()).expect("isa");
+        agent.jit_hook = Some(runtime::jit::JitHook {
+            cache: (&mut cache as *mut JitCache) as *mut c_void,
+            lookup: jit_cache_lookup,
+            drop_cache: noop_drop,
+            helpers: &runtime::jit::JIT_SLOW_PATHS,
+        });
+        agent.set_nursery_threshold(512);
+        crux::heap::set_gc_trace(true);
+        let _ = crux::heap::take_gc_trace_records();
+        let value = agent
+            .run_script(
+                "function inner(k) {\n\
+                   var s = 0;\n\
+                   for (var i = 0; i < 400; i++) { var t = \"v\" + i + k; s += t.length; }\n\
+                   return s;\n\
+                 }\n\
+                 function driver() {\n\
+                   var t = 0;\n\
+                   for (var j = 0; j < 20; j++) { t += inner(j); }\n\
+                   return t;\n\
+                 }\n\
+                 var total = 0;\n\
+                 for (var r = 0; r < 10; r++) { total += driver(); }\n\
+                 total;",
+            )
+            .expect("runs");
+        let records = crux::heap::take_gc_trace_records();
+        crux::heap::set_gc_trace(false);
+        let compiled = cache.compiled_count();
+        agent.jit_hook = None;
+
+        // 10 x 20 x sum(len("v" + i + k) for i in 0..400) for k in 0..20.
+        assert_eq!(value.as_number(), Some(418000.0));
+        assert!(compiled >= 1, "{compiled} bodies");
+        let minors: Vec<_> = records.iter().filter(|r| r.level == "minor").collect();
+        assert!(
+            minors.len() > 20,
+            "short lifted loops' allocations must reach the collector ({} minors)",
+            minors.len()
+        );
+        let worst = minors.iter().map(|r| r.young).max().unwrap_or(0);
+        assert!(
+            worst < 20000,
+            "the opt probe must pace the cohort (peaked at {worst} over 80k allocations)"
         );
     }
 

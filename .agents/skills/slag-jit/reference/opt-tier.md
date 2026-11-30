@@ -280,6 +280,20 @@ process) while `--jitless` was unaffected. Full write-up:
   is fine (its cohort is collected at the script boundary); the pathology needs a
   preceding allocating workload. `node tools/corpus/bench.js` at the README's
   commit vs HEAD is the check.
+- **The probe's *gate* must be the heap's allocation counter, never an iteration
+  countdown** (fixed 2026-11-30). The gate was `JitCallContext::gc_ticks`, a
+  countdown reseeded to 1024 at every body entry, so a compiled body only asked
+  the heap after 1024 iterations *of one call*; the interpreter compares the
+  global `ALLOC_BUDGET` counter at every back edge. A program whose compiled
+  loops are all **shorter than the interval per entry** — `raytrace`'s
+  100-iteration loops nested in a 100-iteration render — never asked at all, and
+  its collection cadence fell back to whatever `maybe_collect` applies at 100 k
+  young boxes (one 584 ms minor sweeping 10.1 M, against 1 842 minors of ~186 µs
+  interpreted). The header now loads `crux::heap::alloc_counter_ptr` from the
+  ctx and compares it inline; the countdown survives only for the termination
+  request, which has no allocation to ride on. `installed_jit_short_loop_safe_point_paces_the_cohort`
+  and its `_opt_` twin pin the shape (every loop under 1024 iterations per
+  call).
 
 ## 34. A nested run on the caller's Vm must restore every per-activation Vm field
 

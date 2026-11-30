@@ -6973,16 +6973,44 @@ impl<'a> Lowerer<'a> {
     // ----- steps -----
 
     /// The compiled GC safe point, emitted at the top of a loop-header block
-    /// (see the `emit_step` gate): count the ctx's per-run ticker down; on
-    /// underflow reset it to [`JIT_GC_PROBE_INTERVAL`] and call the
-    /// `gc_safepoint` helper, which runs the collection trigger when the
-    /// allocation budget is exceeded and bails the body out when a termination
-    /// request is outstanding — the one check point a compiled loop has, which is
+    /// (see the `emit_step` gate). Two independent conditions lead to
+    /// `gc_safepoint`:
+    ///
+    /// - **Collections** ride the heap's allocation counter, exactly as the
+    ///   interpreter's back edge does: read the counter inline (its address
+    ///   comes from the ctx) and poll once it reaches `ALLOC_BUDGET`. This has
+    ///   to be the quantity, not an iteration countdown — a body is entered
+    ///   with a fresh countdown, so a program whose compiled loops each run
+    ///   fewer than the interval's iterations per call never polls, and its
+    ///   cohort is paced by the nursery threshold alone.
+    /// - **Termination** rides the per-run iteration countdown: a compiled loop
+    ///   is the only check point a host's request has to reach, and a
+    ///   non-allocating loop would otherwise never stop.
+    ///
+    /// The helper runs the collection trigger when the budget is exceeded and
+    /// bails the body out when a termination request is outstanding, which is
     /// why the call goes through `call_slow`: the pending byte is the channel.
     /// No leaf-epoch bump is needed (the helper clears the leaf-call-cache
     /// records itself when it collects).
     fn emit_gc_probe(&mut self) -> Result<(), Unsupported> {
         let ctx = self.vm();
+        let counter_off = Offset32::new(std::mem::offset_of!(JitCallContext, alloc_count) as i32);
+        let counter = self
+            .builder
+            .ins()
+            .load(types::I64, MemFlagsData::new(), ctx, counter_off);
+        let allocated =
+            self.builder
+                .ins()
+                .load(types::I64, MemFlagsData::new(), counter, Offset32::new(0));
+        let budget = self
+            .builder
+            .ins()
+            .iconst(types::I64, crux::heap::ALLOC_BUDGET as i64);
+        let alloc_due =
+            self.builder
+                .ins()
+                .icmp(IntCC::UnsignedGreaterThanOrEqual, allocated, budget);
         let offset = Offset32::new(std::mem::offset_of!(JitCallContext, gc_ticks) as i32);
         let ticks = self
             .builder
@@ -6992,7 +7020,8 @@ impl<'a> Lowerer<'a> {
         self.builder
             .ins()
             .store(MemFlagsData::new(), next, ctx, offset);
-        let due = self.builder.ins().icmp_imm_u(IntCC::Equal, next, 0);
+        let ticks_due = self.builder.ins().icmp_imm_u(IntCC::Equal, next, 0);
+        let due = self.builder.ins().bor(alloc_due, ticks_due);
         let slow = self.builder.create_block();
         let cont = self.builder.create_block();
         self.builder.ins().brif(due, slow, &[], cont, &[]);
@@ -7078,11 +7107,9 @@ impl<'a> Lowerer<'a> {
             self.builder.def_var(self.sp_var, entry);
         }
         // The compiled GC safe point: a block that runs once per iteration —
-        // a back-edge target or the certified `FastLoopHead` — counts the
-        // ctx's ticker down and polls the allocation budget every
-        // `JIT_GC_PROBE_INTERVAL` iterations (the interpreter checks the
-        // same budget at every loop back edge; compiled code cannot read the
-        // crux TLS counter from machine code, so it polls instead).
+        // a back-edge target or the certified `FastLoopHead` — polls the heap's
+        // allocation counter (the interpreter's own back-edge trigger) and the
+        // ctx's termination ticker.
         if (matches!(step, Step::FastLoopHead { .. }) || self.back_targets.contains(&index))
             && !self.probe_suppressed.contains(&index)
         {

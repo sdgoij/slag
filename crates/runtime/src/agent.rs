@@ -4833,6 +4833,15 @@ impl Agent {
         // cohort of a few hundred, each one re-walking the whole root set. The
         // async-churn probe paid 537 of them for 20k iterations and spent a third
         // of its time in them.
+        //
+        // `last_collected_live` is re-derived only by a MAJOR, and a major whose
+        // sweep freed nothing stays disabled until the next script boundary — so
+        // this baseline can be frozen at an early, tiny live count for a whole
+        // script, making the trigger fire well below the configured nursery and
+        // `--nursery-threshold` inert above the stale value (`earley-boyer` at
+        // 524288 still collected every ~11k young). Flooring the trigger at the
+        // configured threshold is not free: it moves promotion timing enough to
+        // fail the ephemeron-under-minor tests. See `.notes/perf.md`.
         let young_dominated = young > threshold;
         if !suppressed
             && (self.gc_stress.get()

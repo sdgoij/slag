@@ -101,6 +101,22 @@ Both walk `collection.entries` (`snapshot.rs` for the writer and the
 `MapCollection::from_entries(pairs)`, which also builds the index — a restore
 that inserts the entries directly would leave `slot()` missing every key.
 
+## A test that asserts a key died must make it unreachable
+
+`weak_map_ephemeron_lifetime_under_minor` and its `WeakSet` sibling create their
+"dead" key with a top-level `var`, and a top-level `var` is a **global object
+property** — `globalThis.dead` is defined, the key is strongly reachable from an
+old box, and a minor correctly keeps it. The assertions still passed because
+`after < grown` compares whole-heap live counts, and unrelated boxes were swept
+in the target's place (1, 2 or 4 of them, varying run to run). Any change to
+collection timing silently turns such a test from vacuous to failing.
+
+Scope the key (`(function () { var dead = {}; wm.set(dead, v); })()`) and assert
+on something the collection owns — the entry list via `weak_map_entries`, or a
+`WeakRef`'s cleared target — not on a `live_count()` delta. Checking
+`globalThis.<name>` is the cheap way to prove a fixture's key really is
+garbage.
+
 ## Related
 
 `slag-scaling-defects` for the ephemeron fixpoint's cost and its

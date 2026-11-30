@@ -1369,7 +1369,23 @@ per_heap!(
 /// live count). 1024 keeps the heap bounded at a few thousand garbage
 /// boxes in a hot allocation loop while the back-edge check itself stays a
 /// single compare.
-const ALLOC_BUDGET: u64 = 1024;
+///
+/// Compiled loop headers compare the heap's live counter against this same
+/// value ([`alloc_counter_ptr`]) before calling their safe point, so the two
+/// tiers pace collections on one quantity and one budget.
+pub const ALLOC_BUDGET: u64 = 1024;
+
+/// The address of this heap's allocation counter — the value [`Gc::new`] bumps
+/// and [`allocation_budget_exceeded`] compares against [`ALLOC_BUDGET`].
+///
+/// A compiled loop header cannot reach the counter through a thread-local, so
+/// it loads the counter's address from the JIT call context once and reads the
+/// counter inline. Handing out the interior address is why the counter is a
+/// `Cell` field of the heap state rather than a thread-local of its own: the
+/// address is stable for as long as the heap is installed.
+pub fn alloc_counter_ptr() -> *const u64 {
+    ALLOC_SINCE_COLLECT.with(|count| count.as_ptr() as *const u64)
+}
 
 /// GC-5/A5: the cheap safe-point check for loop back-edges. Returns true when
 /// enough allocations have happened since the last check (the caller then runs

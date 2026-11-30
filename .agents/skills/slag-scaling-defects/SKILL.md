@@ -134,6 +134,62 @@ A scaling fix gets a test that fails on the *shape*, not on a clock:
 Prefer asserting a count or an invariant over elapsed time. A timing assertion
 is a flake; a count (entries, links, live bodies) is not.
 
+## A compiled loop paced its collections on iterations, not allocations (fixed 2026-11-30)
+
+A safe point that exists is not a safe point that runs. Both tiers emitted
+their poll at every loop header, but the poll's *gate* was a per-run iteration
+countdown (`JitCallContext::gc_ticks`, reseeded at every body entry), while the
+interpreter reads the heap's global allocation counter at every back edge. A
+compiled body therefore only asked the heap after 1024 iterations of one call.
+
+The tell is the fixture shape, not the collection count: a loop entered many
+times with **fewer than the interval's iterations per entry** never asks.
+
+```js
+function inner(k) {
+    var keep = [];
+    for (var i = 0; i < 500; i++) { keep.push({ a: i + k }); }
+    return keep.length;
+}
+function driver() {
+    var t = 0;
+    for (var j = 0; j < 20; j++) { t += inner(j); }
+    return t;
+}
+var total = 0;
+for (var r = 0; r < 10; r++) { total += driver(); }
+```
+
+Run any suspect fixture under `--gc-trace` in the three modes (default,
+`SLAG_OPT=0`, `--jitless`) and compare `collections=` and the per-minor `young`.
+Before the fix this script gave 40 minors averaging 3.8 ms at 100 k young for
+both compiled tiers and 787 minors averaging 93 µs at 5 120 young interpreted;
+after it every mode agrees. `--nursery-threshold` will not move a divergence —
+the quantity that is wrong is *how often the heap is asked*, not the size it is
+asked at.
+
+Two traps in the diagnosis, both hit once:
+
+- **A `collections=2` fixture may allocate nothing.** `for (var i = 0; i < 20000; i++) { var o = { a: i + k }; n += o.a; }` reported
+  2 collections under the optimizing tier and looked like a missing poll. That
+  tier scalar-replaces the object; its CLIF carried the probe the whole time.
+  Confirm an allocation actually happens (an escape: `keep.push`, a return, a
+  global store) before reading the count as a signal.
+- **A compiled and an interpreted lane can diverge because their loop shapes
+  differ**, not because one lane lacks an emitter.
+
+Distinguish it from a retention defect: here the boxes *are* garbage, and the
+heap holds them because no collection ran, not because a root kept them.
+
+A related pacing trap found in the same session: **`--nursery-threshold` is
+inert above ~11 k**. `young_dominated`'s baseline is `2 x last_collected_live`,
+which only a *major* re-derives, and a major whose sweep freed nothing is
+disabled until the next script boundary — so a frozen early baseline pins the
+minor cadence regardless of the flag. Diagnose it by setting the flag absurdly
+high (524 288) and reading `young=` from the `--gc-trace` records: if the cohort
+still fires at ~11 k, the trigger is not the threshold. Do not conclude "the
+threshold is wrong" from a collection count alone.
+
 ## Related
 
 `slag-weak-tables` for the weak-collection storage and tracing rules;

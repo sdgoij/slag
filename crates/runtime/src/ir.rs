@@ -15208,6 +15208,7 @@ impl Vm {
             resume_sp: 0,
             resume_value: 0,
             gc_ticks: crate::jit::JIT_GC_PROBE_INTERVAL,
+            alloc_count: crux::heap::alloc_counter_ptr(),
         };
         let frame_ptr = region_ptr as *mut std::os::raw::c_void;
         // SAFETY: the region has `frame_size + stack_usage + slack` slots, so
