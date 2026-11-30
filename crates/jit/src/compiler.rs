@@ -6853,6 +6853,29 @@ impl<'a> Lowerer<'a> {
         self.builder.ins().band(is_heap, is_str)
     }
 
+    /// `bits & TAG_MASK == TAG_PREFIX` and the tag is `TAG_OBJECT` or
+    /// `TAG_FUNCTION` — the values whose `ToPropertyKey` can run user code
+    /// (every other primitive key converts idempotently).
+    fn is_object_or_function(&mut self, bits: ClifValue) -> ClifValue {
+        let is_heap = self.builder.ins().band_imm_u(bits, crux::TAG_MASK as i64);
+        let is_heap = self
+            .builder
+            .ins()
+            .icmp_imm_u(IntCC::Equal, is_heap, crux::TAG_PREFIX as i64);
+        let tag = self.builder.ins().ushr_imm_u(bits, 44);
+        let tag = self.builder.ins().band_imm_u(tag, 0xF);
+        let is_obj = self
+            .builder
+            .ins()
+            .icmp_imm_u(IntCC::Equal, tag, crux::TAG_OBJECT as i64);
+        let is_fn = self
+            .builder
+            .ins()
+            .icmp_imm_u(IntCC::Equal, tag, crux::TAG_FUNCTION as i64);
+        let either = self.builder.ins().bor(is_obj, is_fn);
+        self.builder.ins().band(is_heap, either)
+    }
+
     /// `bits & TAG_MASK == TAG_PREFIX` and `(bits >> 44) & 0xF ==
     /// TAG_BIGINT` — the BigInt check (I8). BigInt/BigInt `===` compares by
     /// value, so the inline strict-equality path declines it to the helper.
@@ -7141,6 +7164,33 @@ impl<'a> Lowerer<'a> {
             }
             Step::Dup => {
                 self.dup();
+                self.fall_through(index);
+            }
+            Step::Dup2 => {
+                // `[.., a, b]` -> `[.., a, b, a, b]` (the computed
+                // compound/update path's duplicated `(object, key)` pair).
+                let sp = self.builder.use_var(self.sp_var);
+                let base = self.builder.ins().iadd_imm_s(sp, -16);
+                let a = self.builder.ins().load(
+                    types::I64,
+                    MemFlagsData::new(),
+                    base,
+                    Offset32::new(0),
+                );
+                let b = self.builder.ins().load(
+                    types::I64,
+                    MemFlagsData::new(),
+                    base,
+                    Offset32::new(8),
+                );
+                self.builder
+                    .ins()
+                    .store(MemFlagsData::new(), a, sp, Offset32::new(0));
+                self.builder
+                    .ins()
+                    .store(MemFlagsData::new(), b, sp, Offset32::new(8));
+                let next = self.builder.ins().iadd_imm_s(sp, 16);
+                self.builder.def_var(self.sp_var, next);
                 self.fall_through(index);
             }
             Step::Binary(op) => {
@@ -7687,6 +7737,62 @@ impl<'a> Lowerer<'a> {
                 self.push(res);
                 self.fall_through(index);
             }
+            Step::GetMemberComputedKeep => {
+                // Compound/update: the `(object, key)` pair was duplicated; the
+                // read consumes one copy and the original key stays below for
+                // the write. A primitive key needs no conversion (ToPropertyKey
+                // is idempotent and side-effect free), so the read keeps the
+                // raw numeric key and stays on the inline element path. An
+                // Object/Function key runs ToPrimitive, which must happen
+                // exactly once: convert here and store the converted key into
+                // the write copy. A nullish receiver throws before any
+                // conversion (spec 13.3.3 step 3 precedes step 6).
+                let key = self.pop();
+                let object = self.pop();
+                let value_var = self.builder.declare_var(types::I64);
+                let nullish_blk = self.builder.create_block();
+                let ktest = self.builder.create_block();
+                let convert = self.builder.create_block();
+                let prim = self.builder.create_block();
+                let merge = self.builder.create_block();
+                let nullish = self.emit_nullish(object);
+                self.builder
+                    .ins()
+                    .brif(nullish, nullish_blk, &[], ktest, &[]);
+                // Nullish: the read helper raises the TypeError itself.
+                self.builder.switch_to_block(nullish_blk);
+                let _ =
+                    self.call_slow(self.sig_get_comp, Helper::GetMemberComputed, &[object, key])?;
+                self.builder.ins().jump(merge, &[]);
+                // Object/Function key? Those can run user code in ToPrimitive.
+                self.builder.switch_to_block(ktest);
+                let needs = self.is_object_or_function(key);
+                self.builder.ins().brif(needs, convert, &[], prim, &[]);
+                self.builder.switch_to_block(convert);
+                let converted =
+                    self.call_slow(self.sig_bool, Helper::ObjectKeyToPropertyKey, &[key])?;
+                let sp = self.builder.use_var(self.sp_var);
+                let out = self.builder.ins().iadd_imm_s(sp, -8);
+                self.builder
+                    .ins()
+                    .store(MemFlagsData::new(), converted, out, Offset32::new(0));
+                let res = self.emit_element_read(object, converted)?;
+                self.builder.def_var(value_var, res);
+                self.builder.ins().jump(merge, &[]);
+                self.builder.switch_to_block(prim);
+                let res = self.emit_element_read(object, key)?;
+                self.builder.def_var(value_var, res);
+                self.builder.ins().jump(merge, &[]);
+                self.builder.seal_block(nullish_blk);
+                self.builder.seal_block(ktest);
+                self.builder.seal_block(convert);
+                self.builder.seal_block(prim);
+                self.builder.seal_block(merge);
+                self.builder.switch_to_block(merge);
+                let value = self.builder.use_var(value_var);
+                self.push(value);
+                self.fall_through(index);
+            }
             Step::AssignMemberName { name, op } => {
                 // `[object, old?, value]` — the compound forms carry the
                 // cached GetValue (the `Dup` + `GetMemberName` the compiler
@@ -8006,12 +8112,65 @@ impl<'a> Lowerer<'a> {
                     self.push(value);
                     self.fall_through(index);
                 } else {
+                    // Compound computed assign (`a[k] op= v`). For a dense
+                    // Array receiver, a canonical index, and two numeric
+                    // operands the new value is computed inline and written
+                    // through the inline element store (the register tier's
+                    // `CompoundMemberComputedLocal` shape). Every other shape —
+                    // a string/object operand, a non-`+ - * /` op, a hole, a
+                    // spilled array, or a String key — keeps the full
+                    // `AssignMemberComputed` helper.
+                    let old_bits = old.expect("compound assigns carry the cached old value");
+                    let result_var = self.builder.declare_var(types::I64);
+                    let merge = self.builder.create_block();
+                    let helper = self.builder.create_block();
+                    let inline_op = matches!(
+                        op,
+                        AssignOp::AddAssign
+                            | AssignOp::SubAssign
+                            | AssignOp::MulAssign
+                            | AssignOp::DivAssign
+                    );
+                    if inline_op {
+                        let calc = self.builder.create_block();
+                        let old_num = self.is_number(old_bits);
+                        let value_num = self.is_number(value);
+                        let nums = self.builder.ins().band(old_num, value_num);
+                        self.builder.ins().brif(nums, calc, &[], helper, &[]);
+                        self.builder.switch_to_block(calc);
+                        let old_f = self.value_as_f64(old_bits);
+                        let value_f = self.value_as_f64(value);
+                        let res = match op {
+                            AssignOp::AddAssign => self.builder.ins().fadd(old_f, value_f),
+                            AssignOp::SubAssign => self.builder.ins().fsub(old_f, value_f),
+                            AssignOp::MulAssign => self.builder.ins().fmul(old_f, value_f),
+                            AssignOp::DivAssign => self.builder.ins().fdiv(old_f, value_f),
+                            _ => unreachable!("the gate restricted the compound op"),
+                        };
+                        let res_bits =
+                            self.builder
+                                .ins()
+                                .bitcast(types::I64, MemFlagsData::new(), res);
+                        let new = self.canon(res_bits);
+                        self.builder.def_var(result_var, new);
+                        self.emit_dense_element_store_into(object, key, new, helper, merge)?;
+                        self.builder.seal_block(calc);
+                    } else {
+                        self.builder.ins().jump(helper, &[]);
+                    }
+                    self.builder.switch_to_block(helper);
                     let res = self.call_slow(
                         self.sig_assign,
                         Helper::AssignMemberComputed,
                         &[op_imm, object, key, old_imm, value],
                     )?;
-                    self.push(res);
+                    self.builder.def_var(result_var, res);
+                    self.builder.ins().jump(merge, &[]);
+                    self.builder.seal_block(helper);
+                    self.builder.seal_block(merge);
+                    self.builder.switch_to_block(merge);
+                    let result = self.builder.use_var(result_var);
+                    self.push(result);
                     self.fall_through(index);
                 }
             }
@@ -10803,11 +10962,39 @@ impl<'a> Lowerer<'a> {
         let merge = self.builder.create_block();
         let slow = self.builder.create_block();
         self.builder.ins().brif(both, merge, &[], slow, &[]);
-        // The slow branch: for `Add`, the string-string rope concat runs
-        // through a direct helper (Cut 41 — the compiled code checks both
-        // operands' string tags, so `apply_binary`'s dispatch and number
-        // checks are skipped); everything else goes to `binary_slow`.
         self.builder.switch_to_block(slow);
+        // Abstract equality against `null`/`undefined` (`x == null`, `x != null`)
+        // is decided by the tag alone: a nullish operand compares true only
+        // with another nullish operand, and no coercion runs (`null == obj` is
+        // false, not a ToPrimitive). Without this the very common `== null`
+        // guard paid a `binary_slow` call per iteration (richards: ~0.7M slow
+        // binary calls per run, essentially its whole runtime).
+        if matches!(op, BinaryOp::Equal | BinaryOp::NotEqual) {
+            let l_null = self.emit_nullish(lhs);
+            let r_null = self.emit_nullish(rhs);
+            let either = self.builder.ins().bor(l_null, r_null);
+            let nullish_blk = self.builder.create_block();
+            let cmp_slow = self.builder.create_block();
+            self.builder
+                .ins()
+                .brif(either, nullish_blk, &[], cmp_slow, &[]);
+            self.builder.switch_to_block(nullish_blk);
+            let both_null = self.builder.ins().band(l_null, r_null);
+            let one = self.builder.ins().iconst(types::I8, 1);
+            let answer = if op == BinaryOp::Equal {
+                both_null
+            } else {
+                self.builder.ins().bxor(both_null, one)
+            };
+            let t = self.builder.ins().iconst(types::I64, self.true_bits);
+            let f = self.builder.ins().iconst(types::I64, self.false_bits);
+            let bits = self.builder.ins().select(answer, t, f);
+            self.builder.def_var(res_var, bits);
+            self.builder.ins().jump(merge, &[]);
+            self.builder.seal_block(nullish_blk);
+            self.builder.seal_block(cmp_slow);
+            self.builder.switch_to_block(cmp_slow);
+        }
         if op == BinaryOp::Add {
             let lhs_str = self.is_string(lhs);
             let rhs_str = self.is_string(rhs);

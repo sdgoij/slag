@@ -537,7 +537,7 @@ fn lower_inst(
             }
             let numeric = matches!(
                 inst.op,
-                Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Lt | Op::Le | Op::Gt | Op::Ge
+                Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Eq | Op::Lt | Op::Le | Op::Gt | Op::Ge
             );
             // With both operands proven Numbers (the narrowing pass), the
             // arithmetic/comparison is a bare f64 op with no tag check, no slow
@@ -6277,6 +6277,16 @@ fn emit_bare_numeric(
     let l = as_f64(builder, lhs, lhs_ty);
     let r = as_f64(builder, rhs, rhs_ty);
     match op {
+        Op::Eq => {
+            let c = builder.ins().fcmp(FloatCC::Equal, l, r);
+            let t = builder
+                .ins()
+                .iconst(types::I64, JsValue::Boolean(true).bits() as i64);
+            let f = builder
+                .ins()
+                .iconst(types::I64, JsValue::Boolean(false).bits() as i64);
+            builder.ins().select(c, t, f)
+        }
         Op::Lt | Op::Le | Op::Gt | Op::Ge => {
             let cc = match op {
                 Op::Lt => FloatCC::LessThan,
@@ -6328,6 +6338,16 @@ fn call_numeric_binary(
     let lhs_num = value_as_f64(builder, lhs);
     let rhs_num = value_as_f64(builder, rhs);
     let fast = match op {
+        Op::Eq => {
+            let c = builder.ins().fcmp(FloatCC::Equal, lhs_num, rhs_num);
+            let t = builder
+                .ins()
+                .iconst(types::I64, JsValue::Boolean(true).bits() as i64);
+            let f = builder
+                .ins()
+                .iconst(types::I64, JsValue::Boolean(false).bits() as i64);
+            builder.ins().select(c, t, f)
+        }
         Op::Lt | Op::Le | Op::Gt | Op::Ge => {
             let cc = match op {
                 Op::Lt => FloatCC::LessThan,
@@ -6372,6 +6392,31 @@ fn call_numeric_binary(
     let slow = builder.create_block();
     builder.ins().brif(both, merge, &[], slow, &[]);
     builder.switch_to_block(slow);
+    // Abstract equality against `null`/`undefined` is decided by the tag
+    // alone (a nullish operand equals only another nullish operand; no
+    // coercion runs), so `x == null` never pays the helper.
+    if op == Op::Eq {
+        let undef = JsValue::Undefined.bits() as i64;
+        let null = JsValue::Null.bits() as i64;
+        let l_undef = builder.ins().icmp_imm_u(IntCC::Equal, lhs, undef);
+        let l_null = builder.ins().icmp_imm_u(IntCC::Equal, lhs, null);
+        let l_nil = builder.ins().bor(l_undef, l_null);
+        let r_undef = builder.ins().icmp_imm_u(IntCC::Equal, rhs, undef);
+        let r_null = builder.ins().icmp_imm_u(IntCC::Equal, rhs, null);
+        let r_nil = builder.ins().bor(r_undef, r_null);
+        let either = builder.ins().bor(l_nil, r_nil);
+        let nil_blk = builder.create_block();
+        let cmp_slow = builder.create_block();
+        builder.ins().brif(either, nil_blk, &[], cmp_slow, &[]);
+        builder.switch_to_block(nil_blk);
+        let both_nil = builder.ins().band(l_nil, r_nil);
+        let answer = canonical_bool(builder, both_nil);
+        builder.def_var(result, answer);
+        builder.ins().jump(merge, &[]);
+        builder.seal_block(nil_blk);
+        builder.seal_block(cmp_slow);
+        builder.switch_to_block(cmp_slow);
+    }
     let op_imm = builder.ins().iconst(types::I64, disc);
     let slow_res = call_helper(
         builder,

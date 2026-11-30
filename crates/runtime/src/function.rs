@@ -4774,16 +4774,17 @@ fn ordinary_construct(
             && data.private_methods().is_empty()
         {
             data.ir.clone().and_then(|ir| {
-                ir.scope
-                    .as_ref()
-                    .is_some_and(|scope| scope.context_names.is_empty())
-                    .then_some((
+                if ir.scope.is_some() {
+                    Some((
                         ir,
                         data.environment,
                         data.realm,
                         data.strict,
                         data.parse_text().cloned(),
                     ))
+                } else {
+                    None
+                }
             })
         } else {
             None
@@ -4792,6 +4793,19 @@ fn ordinary_construct(
     if let Some((ir, environment, realm, strict, parse_text)) = certified {
         let this = construct_this_object(agent, new_target)?;
         let function_value = function.self_value();
+        // Cut 3 continuation: a body whose closures capture bindings needs a
+        // per-call capture context (the call path's `new_body_context`), not
+        // the bare closure environment. Running it on the closure env instead
+        // would make every closure the constructor creates read its free
+        // variables through the dynamic env walk — the shape that put
+        // closure-heavy constructors (Octane's FluidField, Richards) 100x
+        // behind an interpreter. Bodies without capture keep the plain env.
+        let body_env = match ir.scope.as_ref() {
+            Some(scope) => scope
+                .new_body_context(&environment, args)?
+                .unwrap_or(environment),
+            None => environment,
+        };
         // The body observes only the closure environment, the realm, and
         // the frame — mirror the certified call's context
         // (script_or_module and private_environment are never consulted; the
@@ -4807,8 +4821,8 @@ fn ordinary_construct(
             function: context_function,
             realm,
             script_or_module: None,
-            lexical_environment: environment,
-            variable_environment: environment,
+            lexical_environment: body_env,
+            variable_environment: body_env,
             private_environment: None,
             source: parse_text,
             annex_b_hoistable: Default::default(),
@@ -4816,17 +4830,15 @@ fn ordinary_construct(
             position: None,
         });
         let result = (|| -> Result<Value, JsError> {
-            let body_env = agent.running_context()?.lexical_environment;
             let mut vm = agent.take_vm(body_env, strict);
             // Only a `new` the declaring step could resume declares the body
             // parkable (`Agent::pause_resumable_callee`); nothing else can be.
             vm.pause_ok = agent.take_pause_ticket().unwrap_or(false);
-            // Closures created inside the body record the function's
-            // captured environment — the running context's lexical env here
-            // (set above) is that environment, so a depth-0 static
-            // context-chain read lands on the right context.
-            vm.body_context = Some(environment);
-            vm.lexical_env = environment;
+            // Closures created inside the body record the running context's
+            // lexical env (the capture context pushed above), so a depth-0
+            // static context-chain read lands on the right context.
+            vm.body_context = Some(body_env);
+            vm.lexical_env = body_env;
             // Cut 62: the certified construct's `new.target` — the body's
             // `Step::NewTarget` reads this field (the frame-slot model has
             // no FunctionEnv to carry it).

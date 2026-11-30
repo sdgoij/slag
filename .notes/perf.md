@@ -1529,6 +1529,59 @@ A refusal is a parity decision, not a gap: the tier declines a step kind rather
 than miscompiling it, and `JIT_DUMP_IR` names every refusal. A lift that makes a
 row slower by more than 2% is a missing parity port, not a result.
 
+## 2026-11-30: constructors with captures, compound element assigns, `==`
+
+Three defects made whole shapes run at interpreter speed *with the JIT on*.
+Each was invisible to the corpus rows that exist today; they were found from
+the javascript-zoo (Octane) suite and then reproduced as corpus-sized probes.
+
+**A constructor whose body has captured locals ran on the AST/env path.**
+`ordinary_construct`'s certified fast path required
+`scope.context_names.is_empty()`, so a constructor that creates closures over
+its `var`s (the overwhelmingly common object shape: `function C() { var x; this.m = function(){ return x; } }`) fell to
+`eval_statement_list`, and the closures created there carried an empty
+`outer_chain`. Every one of their free-variable reads then compiled to
+`Step::LoadIdent` — a dynamic environment-record walk per access — instead of a
+frame/context slot. The fix builds the call path's per-call capture context
+(`ScopeInfo::new_body_context`) in the certified construct branch and runs the
+compiled body with it (`crates/runtime/src/function.rs`).
+
+Measured (Octane `NavierStokes`, whose `FluidField` is exactly this shape):
+score **112 -> 7332** (release, same tree; node 64851, node `--jitless` 3067).
+The extracted `update()` loop went from **4242 ms -> ~60 ms** per 3 frames. The
+allocation-heavy `richards`/`splay` constructors gain less because they are
+capture-free (they already certified) and are now bound by call/property
+helpers (below).
+
+**`a[i] op= v` bailed both JIT tiers.** The bytecode for a compound computed
+assignment is `... Dup2; GetMemberComputedKeep; <rhs>; AssignMemberComputed`.
+Neither tier had an arm for `Dup2` or `GetMemberComputedKeep`, so the whole
+body fell to the interpreter (~500 ns/iteration), and the register body's
+fusion does not cover this shape when the RHS reads another array
+(`x[i] += dt*s[i]`). Added both lowerings plus an inline compound dense-element
+store in the per-step tier (`crates/jit/src/compiler.rs`). `GetMemberComputedKeep`
+leaves a primitive key unconverted (ToPropertyKey is idempotent and side-effect
+free) so the numeric key stays on the inline dense path; only an
+Object/Function key runs `ObjectKeyToPropertyKey` once and writes the converted
+key into the write copy, preserving the spec's single `ToPrimitive`. Measured
+on the `x[i] += dt*s[i]` probe: **1710 ms -> 5.3 ms**. This is what took
+`NavierStokes` the rest of the way (the `addFields` and `project` bodies).
+
+**`==` was a helper per use.** The optimizing tier sent every `Op::Eq` to
+`BinarySlow`, including `x == null` and number==number; the per-step tier only
+inlined number==number. Added the nullish shortcut (a nullish operand equals
+only another nullish; no coercion runs) in both tiers and routed `Op::Eq`
+through the numeric fast path in `opt_lower.rs`. `x == null` in a loop:
+**70 ms -> 29 ms**; it removed `richards`' ~0.37 M slow binary calls per run
+(~10% of the row).
+
+Validation: `cargo test -p runtime -p jit` (1214 + 415 pass), `cargo clippy -p
+runtime -p jit -p cli --all-targets -- -D warnings` clean, and a differential
+(`jit` vs `--jitless` vs node) over compound assigns with numeric, string,
+object and typed-array keys. Remaining `richards` cost is the certified-call
+and member-read helpers (`CertifiedCall` ~0.35 M, `GetMemberName` ~0.13 M,
+`SetMemberSlot` ~0.12 M per run) — the next lever, not addressed here.
+
 ## Measuring
 
 `.agents/skills/slag-perf-measurement` is the protocol and the trap list: same
