@@ -1077,8 +1077,14 @@ pub fn make_suppressed_error(
 /// `using` resources.
 #[derive(Debug, Clone)]
 pub enum AsyncBodySettlement {
-    /// Async function: settle the promise with the final completion.
-    Function { resolve: Value, reject: Value },
+    /// Async function: settle the promise with the final completion. The
+    /// resolving functions are `undefined` for an internal capability (see
+    /// `PromiseCapability`), which the settle helpers handle.
+    Function {
+        promise: Value,
+        resolve: Value,
+        reject: Value,
+    },
     /// Async generator: complete the current request and drain the queue.
     Generator { object_id: u64 },
     /// Module body: settle the module record with the final completion.
@@ -1091,7 +1097,12 @@ pub enum AsyncBodySettlement {
 impl Trace for AsyncBodySettlement {
     fn trace(&self, visit: &mut dyn FnMut(GcAny)) {
         match self {
-            AsyncBodySettlement::Function { resolve, reject } => {
+            AsyncBodySettlement::Function {
+                promise,
+                resolve,
+                reject,
+            } => {
+                promise.trace(visit);
                 resolve.trace(visit);
                 reject.trace(visit);
             }
@@ -1292,27 +1303,38 @@ fn settle_async_body_completion(
     completion: crate::flow::Completion,
 ) -> Result<(), JsError> {
     match settlement {
-        AsyncBodySettlement::Function { resolve, reject } => match completion {
-            crate::flow::Completion::Return(value) => {
-                crate::function::call(agent, resolve, Value::Undefined, &[value])?;
+        AsyncBodySettlement::Function {
+            promise,
+            resolve,
+            reject,
+        } => {
+            let capability = crate::promise::PromiseCapability {
+                promise: *promise,
+                resolve: *resolve,
+                reject: *reject,
+            };
+            match completion {
+                crate::flow::Completion::Return(value) => {
+                    crate::promise::settle_capability(agent, &capability, value)?;
+                }
+                crate::flow::Completion::Normal(_) | crate::flow::Completion::Empty => {
+                    crate::promise::settle_capability(agent, &capability, Value::Undefined)?;
+                }
+                crate::flow::Completion::Throw(value) => {
+                    crate::promise::reject_capability(agent, &capability, value)?;
+                }
+                crate::flow::Completion::Break { .. }
+                | crate::flow::Completion::Continue { .. } => {
+                    crate::promise::reject_capability(
+                        agent,
+                        &capability,
+                        Value::String(Handle::new(JsString::from_utf8(
+                            "Illegal control flow in an async body",
+                        ))),
+                    )?;
+                }
             }
-            crate::flow::Completion::Normal(_) | crate::flow::Completion::Empty => {
-                crate::function::call(agent, resolve, Value::Undefined, &[Value::Undefined])?;
-            }
-            crate::flow::Completion::Throw(value) => {
-                crate::function::call(agent, reject, Value::Undefined, &[value])?;
-            }
-            crate::flow::Completion::Break { .. } | crate::flow::Completion::Continue { .. } => {
-                crate::function::call(
-                    agent,
-                    reject,
-                    Value::Undefined,
-                    &[Value::String(Handle::new(JsString::from_utf8(
-                        "Illegal control flow in an async body",
-                    )))],
-                )?;
-            }
-        },
+        }
         AsyncBodySettlement::Generator { object_id } => {
             crate::async_generator::complete_current_request(agent, *object_id, completion)?;
         }

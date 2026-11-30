@@ -1931,6 +1931,66 @@ region (a `setImmediate` hop per call, which shifts every other row's node
 time and needs a protocol change: `tools/corpus/README.md`), so the async
 probes stay in `scratch/` until then.
 
+## 2026-11-30: the per-await and per-promise cost, cut four ways
+
+The async rows were the corpus's worst (async_churn ~36x off node). A temporary
+rdtsc instrument (`SLAG_ASYNC_PHASES`, removed before commit) split one 2000-call
+row into per-op phases. Cycles per op, on the shipping JIT (the rows read the
+same under `--jitless`: the bodies are trivial and the cost is all machinery):
+
+```
+async call, no await   call_total 9178   cap 2926 (resolvers 1545, obj 350, proto 300)
+async call, one await  call_total 17213  run 3160  attach 4464  resume 4848  job 6002
+promise + then         new_promise 1831 x2   job 1097 (handler 905)
+```
+
+Four fixes, each measured against the pre-change binary interleaved
+(`scratch/ab.py`, 5-6 paired rounds, min and median of B/A):
+
+- **A resume handler is an internal builtin.** `make_resume_handler` minted two
+  `create_builtin` closures per async call, each materializing own `length` and
+  `name` properties that no script can ever read (the closure is only ever
+  called by the engine as a reaction handler). `Function::create_internal_builtin`
+  allocates the box with no boilerplate; `Function.prototype` still answers `0`
+  and `""` if a host inspects it. This alone took the await row 11.2 -> 5.5 ms.
+- **A promise resolving function takes an O(1) cold route.** It is a fresh
+  builtin closure per promise (`create_resolving_functions`), so its id never
+  recurs: `call_inner`'s 42-arm identity scan ran on every settle, and its memo
+  insert grew `builtin_dispatch_cache` once per promise ever created. One
+  `function.resolver()` field check now routes it, before the scan.
+- **An async function's capability is internal.** Its resolving functions are
+  never handed to script (the body's promise is settled only by the async
+  machinery), so `new_internal_capability` builds the promise with no closures
+  and the settle calls `resolve_promise`/`reject_promise` directly through
+  `settle_capability`/`reject_capability`. `AsyncBodySettlement::Function`
+  carries the capability for the disposal path, which settles the same way.
+- **`%Promise%` and `%Promise.prototype%` are cached on the realm.**
+  `GetPrototypeFromConstructor`'s `Get(constructor, "prototype")` was a generic
+  keyed read per promise; `Promise.prototype` is non-writable and
+  non-configurable, so for the realm's own `%Promise%` the cached intrinsic is
+  exact. The constructor lookup replaced three `Intrinsics::get("%Promise%")`
+  SipHash probes in the async entry and await-attach paths.
+
+Paired, same session, pre-change binary vs the final one, on 10x scaled probes
+(rows of 30-350 ms, above the cross-binary noise floor; B/A median of the
+per-round ratio, 5-8 rounds): the async_churn shape **0.51-0.54** (-46 to
+-49%), the no-await async call **0.64-0.67** (-33 to -36%), promise+then
+**0.97-0.99** (unchanged — the 2000-iteration row sits at the floor, where
+individual rounds read anywhere from -12% to +4%). The corpus run reads
+async_churn 15.2 -> **7.2 ms** (gap 36.3 -> 25.3) and mean-jitGap 9.27 -> 8.68,
+with the same result parity.
+
+Validated: `cargo test --workspace` (all pass), clippy `-D warnings` clean,
+`--gc-stress --gc-verify` on async probes covering await, rejection after a
+suspension, a caught await-rejection, a returned thenable, and `using` inside an
+async body; the three full test262 sweeps are byte-for-byte the baseline
+(annexB 1086/1086, language 23726/23726, built-ins 23810/23821, the same 11
+pre-existing TypedArray NaN-conversion failures); the corpus reports
+`mismatches=0`. The filtered `language/*async*` sweep under `--gc-stress` shows
+54 async-generator destructuring fixtures hanging on "never called $DONE" —
+identical on the pre-change tree, so it is a pre-existing hole in that
+instrument, not a regression here.
+
 ## Measuring
 
 `.agents/skills/slag-perf-measurement` is the protocol and the trap list: same

@@ -590,6 +590,27 @@ impl Function {
         Ok(function)
     }
 
+    /// CreateBuiltinFunction for a callback only the engine ever calls: no
+    /// `length`/`name` own properties are materialized, so creation is the box
+    /// allocation alone instead of the box plus two property vectors. Use it
+    /// for an internal callback (an await resume handler, an async-iterator
+    /// continuation) that script can never observe. Reading `length`/`name`
+    /// still answers the prototype's defaults (`0` and `""`), so even a host
+    /// probe sees nothing surprising.
+    pub fn create_internal_builtin(
+        call: NativeFn,
+        prototype: Option<Handle<JsObject>>,
+    ) -> Handle<Function> {
+        Self::allocate(
+            None,
+            FunctionKind::Builtin {
+                call: Some(call),
+                construct: None,
+            },
+            prototype,
+        )
+    }
+
     /// BoundFunctionCreate (spec 10.4.1.3). The bound function's [[Prototype]]
     /// is `%Function.prototype%` per spec step 5; the caller (the runtime
     /// `bind` builtin) supplies it, `None` leaves the prototype null.

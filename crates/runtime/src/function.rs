@@ -3300,6 +3300,19 @@ pub(crate) fn call_inner(
                         // operations outside the module dispatch chain, then
                         // the chain itself is resolved and memoized.
                         //
+                        // A promise resolving function is a fresh builtin
+                        // closure per promise (`create_resolving_functions`),
+                        // so its id never recurs either: the 42-arm identity
+                        // scan and the memo insert below would both run on
+                        // every settle, and the insert would grow the memo
+                        // once per promise ever created. One field check
+                        // routes it.
+                        if let Some((flag, data, is_reject)) = function.resolver() {
+                            return crate::builtins::promise::dispatch_resolver(
+                                agent, flag, data, is_reject, args,
+                            );
+                        }
+                        //
                         // An async/resume handler is a fresh builtin closure
                         // minted per async call (`make_resume_handler`), so its
                         // id never recurs and the cache below can never warm:

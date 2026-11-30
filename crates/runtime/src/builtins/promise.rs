@@ -496,8 +496,25 @@ pub(crate) fn handler_for(name: &str) -> Option<crate::function::BuiltinHandler>
     })
 }
 
+/// The cached `%Promise.prototype%` when `constructor` is the realm's own
+/// `%Promise%`, whose `prototype` own property is non-writable and
+/// non-configurable; `None` for any other constructor, which must read it.
+fn stock_promise_prototype(agent: &Agent, constructor: &Value) -> Option<Handle<JsObject>> {
+    let realm = agent.current_realm().ok()?;
+    let stock = realm.intrinsics.promise_constructor()?;
+    if !crux::ops::same_value(&stock, constructor) {
+        return None;
+    }
+    let proto = realm.intrinsics.promise_prototype()?;
+    crate::context::as_object(&proto)
+}
+
 /// The Promise Resolve/Reject Function algorithm (spec 27.2.1.3.2).
-fn dispatch_resolver(
+///
+/// Reached from [`dispatch_call`] and from `function::call_inner`'s O(1) cold
+/// route: a resolving function is a fresh builtin closure per promise, so its
+/// id never recurs and the builtin dispatch memo can never warm for it.
+pub(crate) fn dispatch_resolver(
     agent: &mut Agent,
     flag: Handle<crux::function::ResolverFlag>,
     data: Handle<crux::heap::GcCell<crate::promise::PromiseData>>,
@@ -546,6 +563,13 @@ pub(crate) fn get_prototype_from_constructor(
     constructor: &Value,
     intrinsic_name: &str,
 ) -> Result<Handle<JsObject>, JsError> {
+    // GetPrototypeFromConstructor's `Get(constructor, "prototype")` costs a
+    // generic keyed read. For the realm's own %Promise%, `prototype` is
+    // non-writable and non-configurable, so its value is the cached intrinsic
+    // for the realm's life — no read, no chain walk.
+    if let Some(proto) = stock_promise_prototype(agent, constructor) {
+        return Ok(proto);
+    }
     let proto = crate::context::get_property_key(
         agent,
         constructor,

@@ -443,7 +443,7 @@ fn new_capability(agent: &mut Agent) -> Result<PromiseCapability, JsError> {
     let promise_ctor = agent
         .current_realm()?
         .intrinsics
-        .get("%Promise%")
+        .promise_constructor()
         .unwrap_or(Value::Undefined);
     new_promise_capability(agent, &promise_ctor)
 }

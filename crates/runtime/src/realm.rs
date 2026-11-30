@@ -210,6 +210,13 @@ pub struct Intrinsics {
     /// (`array_create` — array literals, `new Array`, the array builtins)
     /// reads it, and `Intrinsics::get` allocates a JsString per call.
     array_prototype: RefCell<Option<Value>>,
+    /// The realm's %Promise% constructor and %Promise.prototype%, cached after
+    /// the first resolution. Every promise creation reads both
+    /// (`NewPromiseCapability`, `PromiseResolve`, the async-function return),
+    /// and `%Promise%.prototype` is non-writable/non-configurable, so the
+    /// pair is fixed for the realm's life.
+    promise_constructor: RefCell<Option<Value>>,
+    promise_prototype: RefCell<Option<Value>>,
     /// Cut 66: the function-creation prototype intrinsics (%Function.prototype%
     /// and the generator/async variants), resolved once per realm like
     /// `object_prototype` — `set_function_prototype`/`make_constructor` read
@@ -294,6 +301,8 @@ impl Trace for Intrinsics {
         self.entries.trace(visit);
         self.object_prototype.trace(visit);
         self.array_prototype.trace(visit);
+        self.promise_constructor.trace(visit);
+        self.promise_prototype.trace(visit);
         match self.function_prototypes.try_borrow() {
             Ok(guard) => {
                 for slot in guard.iter() {
@@ -398,6 +407,30 @@ impl Intrinsics {
         let value = self.get("%Array.prototype%")?;
         self.cache_barrier(value);
         *self.array_prototype.borrow_mut() = Some(value);
+        Some(value)
+    }
+
+    /// The realm's %Promise% constructor, cached after the first resolution
+    /// (see the struct field).
+    pub fn promise_constructor(&self) -> Option<Value> {
+        if let Some(value) = self.promise_constructor.borrow().as_ref() {
+            return Some(*value);
+        }
+        let value = self.get("%Promise%")?;
+        self.cache_barrier(value);
+        *self.promise_constructor.borrow_mut() = Some(value);
+        Some(value)
+    }
+
+    /// The realm's %Promise.prototype%, cached after the first resolution
+    /// (see the struct field).
+    pub fn promise_prototype(&self) -> Option<Value> {
+        if let Some(value) = self.promise_prototype.borrow().as_ref() {
+            return Some(*value);
+        }
+        let value = self.get("%Promise.prototype%")?;
+        self.cache_barrier(value);
+        *self.promise_prototype.borrow_mut() = Some(value);
         Some(value)
     }
 

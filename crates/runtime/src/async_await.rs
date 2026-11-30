@@ -165,9 +165,20 @@ pub fn call_async_function(
     let promise_ctor = agent
         .current_realm()?
         .intrinsics
-        .get("%Promise%")
+        .promise_constructor()
         .unwrap_or(Value::Undefined);
-    let capability = crate::promise::new_promise_capability(agent, &promise_ctor)?;
+    let capability = {
+        // The capability's resolving functions are never handed to user code
+        // (an async function's promise is settled only by this machinery), so
+        // the internal bare form is spec-equivalent and skips building two
+        // closures. `new_internal_capability` answers `None` for a
+        // non-stock constructor; the stock `%Promise%` here is always the
+        // realm's own.
+        match crate::promise::new_internal_capability(agent, &promise_ctor)? {
+            Some(capability) => capability,
+            None => crate::promise::new_promise_capability(agent, &promise_ctor)?,
+        }
+    };
     (|| -> Result<Value, JsError> {
         // Any failure — parameter binding (defaults may eval), the VM's
         // initial run, or a settle/attach hook — rejects the promise: an
@@ -321,7 +332,7 @@ pub fn call_async_function(
             Err(error) => {
                 agent.roots.execution_context_stack.pop();
                 let rejection = crate::promise::error_value(agent, &error);
-                crate::function::call(agent, &capability.reject, Value::Undefined, &[rejection])?;
+                crate::promise::reject_capability(agent, &capability, rejection)?;
                 Ok(capability.promise)
             }
         }
@@ -357,7 +368,7 @@ pub(crate) fn attach_await(
     let promise_ctor = agent
         .current_realm()?
         .intrinsics
-        .get("%Promise%")
+        .promise_constructor()
         .unwrap_or(Value::Undefined);
     let promise = crate::promise::promise_resolve(agent, &promise_ctor, value)?;
     let cached = {
@@ -370,8 +381,8 @@ pub(crate) fn attach_await(
     let (on_fulfilled, on_rejected) = match cached {
         Some(pair) => pair,
         None => {
-            let ok = make_resume_handler(agent, state.clone(), false)?;
-            let err = make_resume_handler(agent, state.clone(), true)?;
+            let ok = make_resume_handler(agent, state.clone(), false);
+            let err = make_resume_handler(agent, state.clone(), true);
             let mut state = state.borrow_mut();
             state.resume_ok = Some(ok);
             state.resume_err = Some(err);
@@ -412,10 +423,8 @@ fn make_resume_handler(
     agent: &mut Agent,
     state: Rc<RefCell<AsyncFunctionState>>,
     is_reject: bool,
-) -> Result<Value, JsError> {
-    let closure = Function::create_builtin(
-        Some(JsString::from_utf8("")),
-        1,
+) -> Value {
+    let closure = Function::create_internal_builtin(
         Box::new(|_, _, _| {
             Err(JsError::new(
                 ErrorKind::TypeError,
@@ -423,14 +432,13 @@ fn make_resume_handler(
             ))
         }),
         None,
-        None,
-    )?;
+    );
     agent
         .roots
         .async_resume
         .borrow_mut()
         .insert(closure.id(), Rc::new(ResumeHandler { state, is_reject }));
-    Ok(Value::Function(closure))
+    Value::Function(closure)
 }
 
 /// Dispatch a resume handler by identity.
@@ -489,12 +497,17 @@ fn resume_async(
         // A step error in a resumed body rejects the function's promise — the
         // await reaction must not surface a synchronous throw.
         Err(error) => {
-            let (reject, promise) = {
+            let (promise, resolve, reject) = {
                 let state = state.borrow();
-                (state.reject, state.promise)
+                (state.promise, state.resolve, state.reject)
+            };
+            let capability = crate::promise::PromiseCapability {
+                promise,
+                resolve,
+                reject,
             };
             let rejection = crate::promise::error_value(agent, &error);
-            crate::function::call(agent, &reject, Value::Undefined, &[rejection])?;
+            crate::promise::reject_capability(agent, &capability, rejection)?;
             return Ok(promise);
         }
     };
@@ -553,15 +566,19 @@ fn settle_async_completion(
     let result = if resources.is_empty() {
         settle_async(agent, state, completion).map(|_| ())
     } else {
-        let (resolve, reject) = {
+        let (promise, resolve, reject) = {
             let state = state.borrow();
-            (state.resolve, state.reject)
+            (state.promise, state.resolve, state.reject)
         };
         crate::builtins::disposable::dispose_async_body_resources(
             agent,
             resources,
             completion,
-            crate::builtins::disposable::AsyncBodySettlement::Function { resolve, reject },
+            crate::builtins::disposable::AsyncBodySettlement::Function {
+                promise,
+                resolve,
+                reject,
+            },
         )
     };
     // The body can never run again, so hand its value stack back to the pool
@@ -594,30 +611,34 @@ fn settle_async(
         crate::module::finish_module_evaluation(agent, &module, state, completion)?;
         return Ok(Value::Undefined);
     }
-    let (resolve, reject) = {
+    let (promise, resolve, reject) = {
         let state = state.borrow();
-        (state.resolve, state.reject)
+        (state.promise, state.resolve, state.reject)
+    };
+    let capability = crate::promise::PromiseCapability {
+        promise,
+        resolve,
+        reject,
     };
     match completion {
         // Only a `return` completion carries a value; a normal completion
         // resolves the promise with *undefined*.
         Completion::Return(value) => {
-            crate::function::call(agent, &resolve, Value::Undefined, &[value])?;
+            crate::promise::settle_capability(agent, &capability, value)?;
         }
         Completion::Normal(_) | Completion::Empty => {
-            crate::function::call(agent, &resolve, Value::Undefined, &[Value::Undefined])?;
+            crate::promise::settle_capability(agent, &capability, Value::Undefined)?;
         }
         Completion::Throw(value) => {
-            crate::function::call(agent, &reject, Value::Undefined, &[value])?;
+            crate::promise::reject_capability(agent, &capability, value)?;
         }
         Completion::Break { .. } | Completion::Continue { .. } => {
-            crate::function::call(
+            crate::promise::reject_capability(
                 agent,
-                &reject,
-                Value::Undefined,
-                &[Value::String(Handle::new(JsString::from_utf8(
+                &capability,
+                Value::String(Handle::new(JsString::from_utf8(
                     "Illegal control flow in an async body",
-                )))],
+                ))),
             )?;
         }
     }
@@ -720,7 +741,7 @@ fn run_async_from_sync(
     let promise_ctor = agent
         .current_realm()?
         .intrinsics
-        .get("%Promise%")
+        .promise_constructor()
         .unwrap_or(Value::Undefined);
     let capability = new_promise_capability(agent, &promise_ctor)?;
     let promise = capability.promise;

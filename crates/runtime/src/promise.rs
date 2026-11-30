@@ -524,11 +524,11 @@ pub fn perform_promise_then(
 
 /// Whether `constructor` is the realm's own `%Promise%` — the capability path
 /// whose executor (`GetCapabilitiesExecutor`) is never user code.
-fn is_stock_promise(agent: &Agent, constructor: &Value) -> bool {
+pub(crate) fn is_stock_promise(agent: &Agent, constructor: &Value) -> bool {
     agent.current_realm().is_ok_and(|realm| {
         realm
             .intrinsics
-            .get(crate::builtins::promise::PROMISE)
+            .promise_constructor()
             .is_some_and(|stock| crux::ops::same_value(&stock, constructor))
     })
 }
