@@ -4840,8 +4840,8 @@ impl Agent {
         // script, making the trigger fire well below the configured nursery and
         // `--nursery-threshold` inert above the stale value (`earley-boyer` at
         // 524288 still collected every ~11k young). Flooring the trigger at the
-        // configured threshold is not free: it moves promotion timing enough to
-        // fail the ephemeron-under-minor tests. See `.notes/perf.md`.
+        // configured threshold makes the flag monotone, and is held back only by
+        // one unrelated v8 teardown test. See `.notes/perf.md`.
         let young_dominated = young > threshold;
         if !suppressed
             && (self.gc_stress.get()

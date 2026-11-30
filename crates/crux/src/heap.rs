@@ -3368,8 +3368,39 @@ impl Heap {
         // structure to compact the set has no reader (the verifier re-marks
         // independently), so it is skipped: gathering and sorting the whole
         // cohort measured ~31% of a minor's pause on an allocation loop.
+        //
+        // With a weak structure present the set comes from a scan-free mark —
+        // the minor's half of the major's GC-4 rule (`collect_from_work`). A
+        // stale stack word is the conservative scan's safety net for a Rust-held
+        // handle, but it must not keep a *weakly held* target alive, or a dead
+        // `WeakRef`/`FinalizationRegistry` target survives every minor while a
+        // major reclaims it. Reproduced on
+        // `finalization_registry_cleanup_job_runs_under_minor`: the registered
+        // target's address was still on the stack, the minor's mark promoted it,
+        // and only the major's precise set captured the held value into a
+        // cleanup job. The set holds young boxes only, because that is all this
+        // collection may sweep.
         let mut dead = if weak_present || verify_minor_enabled() {
-            let mut dead = self.dead_young();
+            let mut dead = if weak_present {
+                let mut marked = AddrSet::default();
+                let mut pwork: Vec<GcAny> = roots.to_vec();
+                while let Some(any) = pwork.pop() {
+                    if !marked.insert(any.addr()) {
+                        continue;
+                    }
+                    // SAFETY: `any` is a live box (a precise root); the mark
+                    // set breaks cycles.
+                    unsafe { any.trace(&mut |child| pwork.push(child)) };
+                }
+                resolve_precise_ephemerons(&mut marked);
+                self.young
+                    .iter()
+                    .copied()
+                    .filter(|&addr| !marked.contains(&addr))
+                    .collect()
+            } else {
+                self.dead_young()
+            };
             dead.sort_unstable();
             dead
         } else {

@@ -101,6 +101,27 @@ Both walk `collection.entries` (`snapshot.rs` for the writer and the
 `MapCollection::from_entries(pairs)`, which also builds the index — a restore
 that inserts the entries directly would leave `slot()` missing every key.
 
+## A minor must derive its weak dead set from a scan-free mark
+
+The major has a GC-4 precise pass (`collect_from_work`): when a weak structure
+exists, the compaction's dead set comes from a mark seeded by the *precise*
+roots, so a stale stack word cannot keep a `WeakRef`/`FinalizationRegistry`
+target alive. The minor had no counterpart until 2026-11-30, so a target whose
+address was still a word on the native stack survived **every** minor while the
+next major reclaimed it — `finalization_registry_cleanup_job_runs_under_minor`
+was the fixture that showed it (`swept=1` under a minor, `swept=2` under a major
+at the same point).
+
+`collect_minor_inner` now does the same, with the dead set restricted to the
+young cohort and gated on `weak_present`, so a collection with no weak structure
+still skips the O(live) pass entirely. Keep the gate: on the allocation
+benchmarks it is the difference between a root walk per minor and none.
+
+When a minor *should* keep something, the old-key counter-test
+(`an_old_weak_map_key_keeps_a_young_value_across_a_minor`) is what proves the
+precise pass did not over-collect: an old, reachable key is in the precise mark,
+so `resolve_precise_ephemerons` promotes its young value.
+
 ## A test that asserts a key died must make it unreachable
 
 `weak_map_ephemeron_lifetime_under_minor` and its `WeakSet` sibling create their
@@ -112,10 +133,10 @@ in the target's place (1, 2 or 4 of them, varying run to run). Any change to
 collection timing silently turns such a test from vacuous to failing.
 
 Scope the key (`(function () { var dead = {}; wm.set(dead, v); })()`) and assert
-on something the collection owns — the entry list via `weak_map_entries`, or a
-`WeakRef`'s cleared target — not on a `live_count()` delta. Checking
-`globalThis.<name>` is the cheap way to prove a fixture's key really is
-garbage.
+on something the collection owns — the entry list via `weak_map_entries` /
+`weak_set_entries`, or a `WeakRef`'s cleared target — not on a `live_count()`
+delta. Checking `globalThis.<name>` is the cheap way to prove a fixture's key
+really is garbage.
 
 ## Related
 

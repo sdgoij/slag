@@ -1270,29 +1270,47 @@ follow-ups fall out, neither of them part of this fix:
   pins the minor cadence at a couple of ten-thousand young however large the
   flag is: `--nursery-threshold 524288` still collected every ~11 k on
   `earley-boyer`. Flooring the trigger at the configured threshold makes the
-  flag monotone (`524288` then gives 21 minors and 18.5 s), but it moves
-  promotion timing enough to fail four tests — and three of them turn out to
-  have been **vacuous**:
+  flag monotone (`524288` then gives 21 minors and 18.5 s), and it is still not
+  in the tree — but only because of one unrelated test,
+  `v8::array_buffer::tests::a_buffer_over_host_memory_releases_it_when_the_isolate_goes`,
+  and the reason is a separate defect worth its own change: **heap teardown
+  runs no box destructors.** `ArenaChunk` is a `Box<[u8]>`, `Agent::drop` does
+  not collect, and there is no `Drop for Heap`, so a payload's `Drop` runs only
+  when its box is **swept**. A `Gc<T>` owning an external resource — the v8
+  facade's host-memory `ArrayBuffer` is the case here — therefore leaks it at
+  teardown unless a sweep happened to run first. That test passes today only
+  because a boundary collection sweeps the buffer before the isolate goes;
+  the floor removed the last sweep, so the host never got its memory back.
+  The contract it asserts ("the host gets it back when the isolate goes") is
+  the right one, and it is unmet. Fixing it means running the live boxes'
+  `vtable.drop` during teardown, which needs the re-entrancy question answered
+  first (a destructor that calls `with_heap`, `Function::drop`'s dead-id queue,
+  a host callback that re-enters), so it is deliberately not folded in here.
 
-  `weak_map_ephemeron_lifetime_under_minor` and its `WeakSet`/`FinalizationRegistry`
-  siblings create the "dead" key with a top-level `var`, which is a **global
-  object property** (`globalThis.dead` is defined afterwards), so the key is
-  strongly reachable and must not be swept. They passed only because
-  `after < grown` compares whole-heap live counts and *unrelated* boxes were
-  swept in its place — 1, 2 or 4 of them depending on the run. `FinalizationRegistry`'s
-  test is the exception: `fr.register({}, 'held')` registers an unnamed
-  temporary, so it is a genuine fixture, and it is the one to reason from.
+  Chasing the floor turned up a real defect on the way, now fixed: **a minor
+  did not derive its weak dead set from a scan-free mark.** Three of the four
+  tests it broke were vacuous and are corrected — `weak_map_ephemeron_lifetime_under_minor`
+  and its `WeakSet` sibling created the "dead" key with a top-level `var`,
+  which is a **global object property** (`globalThis.dead` is defined
+  afterwards), so the key was strongly reachable and must not be swept; they
+  passed only because `after < grown` compares whole-heap live counts and
+  *unrelated* boxes were swept in its place, 1, 2 or 4 of them varying by run.
+  They now scope the key and assert on the entry list.
 
-  On a fresh agent the first minor promotes the whole young cohort (2 155 boxes,
-  **2 154 marked, 1 swept**) while a *major* at the same point finds the target
-  dead (2 swept) and the cleanup job fires. The minor's young-only stack scan
-  contributes nothing (18 young boxes seeded from precise roots, still 18 after
-  the scan — all 2 154 are reachable through the realm's graph), so the two
-  tiers disagree **in the mark itself**, not in the roots: either
-  `minor_reachable`'s `is_marked() || !is_young()` counts an *old* ephemeron key
-  as reachable where the major's fixpoint requires a marked one, or
-  `seed_minor`'s `trace_dirty` on an old root reaches a slot the major's `trace`
-  does not. That is the open piece, and it is why the floor is not in the tree.
+  The fourth, `finalization_registry_cleanup_job_runs_under_minor`, is a
+  genuine fixture (`fr.register({}, 'held')` registers an unnamed temporary),
+  and it pointed straight at the defect: at the same point a *major* swept the
+  target (`swept=2`) while a *minor* kept it (`swept=1`), and instrumenting the
+  minor's stages showed the only difference was the conservative stack scan
+  (`after roots: target_in=false`, `after scan: target_in=true`) — the returned
+  script's address was still a word on the native stack. The major survives
+  that because, with a weak structure present, it derives the compaction's dead
+  set from a GC-4 **scan-free** mark; the minor had no such pass, so a stale
+  word kept a weakly held target alive through every minor.
+  `collect_minor_inner` now does the same (`resolve_precise_ephemerons` over a
+  scan-free mark from the precise roots, restricted to the young cohort), gated
+  on `weak_present` so the allocation benchmarks (no weak structures) pay
+  nothing.
 - **A minor is not proportional to its cohort.** `earley-boyer`'s 1 000-odd
   minors cost ~20 ms each at a 4 M live set while the recorded pause is ~1 ms,
   so the untimed half (root gathering, the conservative stack scan) dominates.

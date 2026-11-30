@@ -2945,14 +2945,40 @@ mod tests {
         );
     }
 
+    /// The number of resident entries in the WeakMap `map` names.
+    fn weak_map_len(agent: &Agent, map: &Value) -> usize {
+        let id = match map.kind() {
+            ValueKind::Object(object) => object.id(),
+            _ => panic!("the WeakMap is not an object"),
+        };
+        agent.weak_map_entries(id).map_or(0, |entries| {
+            entries.borrow().entries.iter().flatten().count()
+        })
+    }
+
+    /// The number of resident elements in the WeakSet `set` names.
+    fn weak_set_len(agent: &Agent, set: &Value) -> usize {
+        let id = match set.kind() {
+            ValueKind::Object(object) => object.id(),
+            _ => panic!("the WeakSet is not an object"),
+        };
+        agent.weak_set_entries(id).map_or(0, |entries| {
+            entries.borrow().entries.iter().flatten().count()
+        })
+    }
+
     #[test]
     fn weak_map_ephemeron_lifetime() {
         // GC-3: a WeakMap value lives only while its key is reachable from
-        // other roots, and an entry whose key dies is dropped (its boxes are
-        // swept, not retained by the table).
+        // other roots, and an entry whose key dies is dropped. The dead key is
+        // created in a scope — a top-level `var` is a *global object property*,
+        // so such a key is reachable and its entry rightly survives (see
+        // `slag-weak-tables`). The assertion is on the entry list rather than a
+        // whole-heap `live_count()` delta, which unrelated boxes can satisfy.
         let mut agent = Agent::new();
         agent.initialize_host_defined_realm().unwrap();
         agent.run_script("globalThis.wm = new WeakMap();").unwrap();
+        let map = agent.run_script("wm").unwrap();
         // A live key keeps its entry (and value) across a collection.
         agent
             .run_script("var live = {}; wm.set(live, { tag: 'kept' }); globalThis.live = live;")
@@ -2960,18 +2986,25 @@ mod tests {
         agent.collect_garbage();
         let value = agent.run_script("wm.get(live).tag").unwrap();
         assert!(matches!(value.kind(), ValueKind::String(s) if s.to_string_lossy() == "kept"));
-        // An unreferenced key's entry — key and value both — is swept.
-        let baseline = crux::heap::with_heap(|heap| heap.live_count());
+        assert_eq!(
+            weak_map_len(&agent, &map),
+            1,
+            "the live key's entry survives"
+        );
+        // An unreferenced key's entry — key and value both — is dropped.
         agent
-            .run_script("var dead = {}; var payload = {}; wm.set(dead, payload);")
+            .run_script("(function () { var dead = {}; wm.set(dead, {}); })()")
             .unwrap();
-        let grown = crux::heap::with_heap(|heap| heap.live_count());
-        assert!(grown > baseline, "the dead key and payload should be live");
+        assert_eq!(
+            weak_map_len(&agent, &map),
+            2,
+            "the dead key's entry is resident"
+        );
         agent.collect_garbage();
-        let after = crux::heap::with_heap(|heap| heap.live_count());
-        assert!(
-            after < grown,
-            "the dead-key entry (key + value) must be swept, not retained"
+        assert_eq!(
+            weak_map_len(&agent, &map),
+            1,
+            "the dead-key entry must be dropped, not retained"
         );
         // The live entry still works after the collection.
         let has = agent.run_script("wm.has(live)").unwrap();
@@ -2983,20 +3016,29 @@ mod tests {
         let mut agent = Agent::new();
         agent.initialize_host_defined_realm().unwrap();
         agent.run_script("globalThis.ws = new WeakSet();").unwrap();
+        let set = agent.run_script("ws").unwrap();
         agent
             .run_script("var live = {}; ws.add(live); globalThis.live = live;")
             .unwrap();
         agent.collect_garbage();
         let has = agent.run_script("ws.has(live)").unwrap();
         assert!(matches!(has.kind(), ValueKind::Boolean(true)));
+        assert_eq!(weak_set_len(&agent, &set), 1, "the live element survives");
         // A dead element is dropped from the set.
-        let baseline = crux::heap::with_heap(|heap| heap.live_count());
-        agent.run_script("var dead = {}; ws.add(dead);").unwrap();
-        let grown = crux::heap::with_heap(|heap| heap.live_count());
-        assert!(grown > baseline);
+        agent
+            .run_script("(function () { var dead = {}; ws.add(dead); })()")
+            .unwrap();
+        assert_eq!(
+            weak_set_len(&agent, &set),
+            2,
+            "the dead element is resident"
+        );
         agent.collect_garbage();
-        let after = crux::heap::with_heap(|heap| heap.live_count());
-        assert!(after < grown, "the dead element must be swept");
+        assert_eq!(
+            weak_set_len(&agent, &set),
+            1,
+            "the dead element must be dropped"
+        );
     }
 
     #[test]
@@ -3006,23 +3048,31 @@ mod tests {
         let mut agent = Agent::new();
         agent.initialize_host_defined_realm().unwrap();
         agent.run_script("globalThis.wm = new WeakMap();").unwrap();
+        let map = agent.run_script("wm").unwrap();
         agent
             .run_script("var live = {}; wm.set(live, { tag: 'kept' }); globalThis.live = live;")
             .unwrap();
         agent.collect_minor_garbage_with(None);
         let value = agent.run_script("wm.get(live).tag").unwrap();
         assert!(matches!(value.kind(), ValueKind::String(s) if s.to_string_lossy() == "kept"));
-        let baseline = crux::heap::with_heap(|heap| heap.live_count());
+        assert_eq!(
+            weak_map_len(&agent, &map),
+            1,
+            "the live key's entry survives"
+        );
         agent
-            .run_script("var dead = {}; var payload = {}; wm.set(dead, payload);")
+            .run_script("(function () { var dead = {}; wm.set(dead, {}); })()")
             .unwrap();
-        let grown = crux::heap::with_heap(|heap| heap.live_count());
-        assert!(grown > baseline, "the dead key and payload should be live");
+        assert_eq!(
+            weak_map_len(&agent, &map),
+            2,
+            "the dead key's entry is resident"
+        );
         agent.collect_minor_garbage_with(None);
-        let after = crux::heap::with_heap(|heap| heap.live_count());
-        assert!(
-            after < grown,
-            "the young dead-key entry (key + value) must be swept by the minor"
+        assert_eq!(
+            weak_map_len(&agent, &map),
+            1,
+            "the young dead-key entry must be dropped by the minor"
         );
         let has = agent.run_script("wm.has(live)").unwrap();
         assert!(matches!(has.kind(), ValueKind::Boolean(true)));
@@ -3055,19 +3105,28 @@ mod tests {
         let mut agent = Agent::new();
         agent.initialize_host_defined_realm().unwrap();
         agent.run_script("globalThis.ws = new WeakSet();").unwrap();
+        let set = agent.run_script("ws").unwrap();
         agent
             .run_script("var live = {}; ws.add(live); globalThis.live = live;")
             .unwrap();
         agent.collect_minor_garbage_with(None);
         let has = agent.run_script("ws.has(live)").unwrap();
         assert!(matches!(has.kind(), ValueKind::Boolean(true)));
-        let baseline = crux::heap::with_heap(|heap| heap.live_count());
-        agent.run_script("var dead = {}; ws.add(dead);").unwrap();
-        let grown = crux::heap::with_heap(|heap| heap.live_count());
-        assert!(grown > baseline);
+        assert_eq!(weak_set_len(&agent, &set), 1, "the live element survives");
+        agent
+            .run_script("(function () { var dead = {}; ws.add(dead); })()")
+            .unwrap();
+        assert_eq!(
+            weak_set_len(&agent, &set),
+            2,
+            "the dead element is resident"
+        );
         agent.collect_minor_garbage_with(None);
-        let after = crux::heap::with_heap(|heap| heap.live_count());
-        assert!(after < grown, "the young dead element must be swept");
+        assert_eq!(
+            weak_set_len(&agent, &set),
+            1,
+            "the young dead element must be dropped by the minor"
+        );
     }
 
     #[test]
