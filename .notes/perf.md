@@ -1601,13 +1601,38 @@ must not fall back to a body-level bail: the compiled code computes the inline
 result or calls the helper, not the interpreter.
 
 Measured (same tree, release): richards 470 -> **706** (+50%); the extracted
-`runRichards` corpus probe 7.07 -> 4.93 ms. `UpdateMemberName` still bails the
-*optimizing* tier (per-step compiles; a lift arm is the next step), and
-DeltaBlue/Splay are unchanged because their hot bodies do not use the shape.
+`runRichards` corpus probe 7.07 -> 4.93 ms. DeltaBlue/Splay are unchanged
+because their hot bodies do not use the shape.
 
-Verified: cargo test -p runtime -p jit 1214 + 415 pass; the 83-row corpus
-differential is mismatches=0; a differential over prefix/postfix number, string,
-BigInt, object-`valueOf` and nullish receivers is identical to node and to
+**Optimizing-tier lift (same day).** The lift now lowers `UpdateMemberName` to a
+dedicated `Op::MemberUpdate` (`Imm::MemberUpdate { name, op, prefix }`; the
+lowering mirrors the per-step arm: inline Number `± 1` through the validated
+store, runtime helper for every other old value), and compound
+`AssignMemberName` to `old <binop> value` + `Op::MemberStore` (the logical
+short-circuit forms `&&=`/`||=`/`??=` still refuse). That removed the
+`UpdateMemberName` and `AssignMemberName` whole-body bails from
+DeltaBlue/Splay/RayTrace (opt bodies 64/15/40 -> 66/16/43). The isolated
+`this.n++` probe is **29.4 -> 20.1 ms** (~46% faster).
+
+A caveat worth recording, now measured rather than assumed. On the
+`runRichards` probe the optimizing tier looked 5-8% behind the per-step tier at
+min-of-2/3, but that is allocation/GC noise: at min-of-5 the same binary reads
+**4.83 ms (opt) vs ~4.69 ms (per-step)**, a ~3% delta inside the session's noise
+band. Isolating further with the pass seams (same binary, so no layout
+confound): `SLAG_GUARD=0` costs **32%** (7.13 ms — the read guard is
+load-bearing), `SLAG_MEM2REG=0` costs ~3%, and quiet probes put the call lane at
+**parity** (72.2 vs 72.3 ms) while arithmetic is opt +27% (48.5 vs 61.7) and
+property-heavy opt +40% (69 vs 114). So there is no codegen defect to chase on
+richards: the optimizing tier is near parity there and clearly ahead on the
+shapes it targets. The four hottest richards methods still bail on
+`Malformed("unreachable block")` and run per-step, which happens to be the
+marginally faster tier for that allocation-heavy loop.
+
+Verified: cargo test -p runtime -p jit 1214 + 415 pass; clippy -D warnings and
+fmt clean; the 83-row corpus differential is mismatches=0; differentials over
+prefix/postfix number, string, BigInt, object-`valueOf`, nullish receivers, and
+compound member assigns (`+= -= *= /= %= **= <<= >>= >>>= &= ^= |=`, string and
+BigInt operands, logical `||=`/`&&=`/`??=`) are identical to node and to
 `--jitless`.
 
 ## Measuring

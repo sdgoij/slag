@@ -635,6 +635,29 @@ fn stack_depths(
         .collect()
 }
 
+/// The binary [`Op`] a compound member assign applies (`o.x += v` is
+/// `old + v` then a store). `None` for the logical short-circuit forms
+/// (`&&=`, `||=`, `??=`, which may skip the write) and for plain `=`.
+fn assign_op_binop(op: AssignOp) -> Option<Op> {
+    Some(match op {
+        AssignOp::Assign | AssignOp::AndAssign | AssignOp::OrAssign | AssignOp::NullishAssign => {
+            return None;
+        }
+        AssignOp::AddAssign => Op::Add,
+        AssignOp::SubAssign => Op::Sub,
+        AssignOp::MulAssign => Op::Mul,
+        AssignOp::DivAssign => Op::Div,
+        AssignOp::RemAssign => Op::Mod,
+        AssignOp::ExpAssign => Op::Pow,
+        AssignOp::LeftShiftAssign => Op::Shl,
+        AssignOp::RightShiftAssign => Op::Shr,
+        AssignOp::UnsignedRightShiftAssign => Op::UShr,
+        AssignOp::BitAndAssign => Op::BitAnd,
+        AssignOp::BitXorAssign => Op::BitXor,
+        AssignOp::BitOrAssign => Op::BitOr,
+    })
+}
+
 /// The operand-stack effect of a step the lift accepts (it must mirror
 /// `emit_step`); a step outside the subset is refused here too, so the bail
 /// names the step rather than a spurious depth mismatch.
@@ -714,6 +737,9 @@ fn stack_delta(step: &Step) -> Result<i32, Unsupported> {
                 -2
             }
         }
+        // A named member update pops the object and the cached old value and
+        // pushes the update's result.
+        Step::UpdateMemberName { .. } => -1,
         // A `CallFast` pops `this` + callee + `argc` args and pushes the result.
         Step::CallFast {
             argc,
@@ -1127,25 +1153,71 @@ fn emit_step(
             stack.push(value);
         }
         // A plain member-name assignment (`o.x = v`, stack `[object, value]`)
-        // and a plain computed assignment (`o[k] = v`, stack
-        // `[object, key, value]`): the validated `Op::MemberStore` and the
-        // `Op::ElementStore` (via `set_member_computed`). The compound forms
-        // (a read-modify-write) are refused — their own slice.
+        // and a compound one (`o.x += v`, stack `[object, old, value]`): the
+        // validated `Op::MemberStore` after the matching binary op for the
+        // compound form. The logical short-circuit forms (`&&=`, `||=`, `??=`)
+        // stay refused (they may skip the write).
         Step::AssignMemberName { name, op } => {
-            if *op != AssignOp::Assign {
-                return Err(Unsupported::step(step_name(step)));
-            }
             let value = stack.pop().ok_or(Unsupported::Stack)?;
+            if *op == AssignOp::Assign {
+                let object = stack.pop().ok_or(Unsupported::Stack)?;
+                builder.emit_void(
+                    block,
+                    Op::MemberStore,
+                    &[object, value],
+                    Op::MemberStore.default_effects(),
+                    Imm::Atom(*name),
+                );
+                // The stored value is the expression result (the per-step arm
+                // pushes it).
+                stack.push(value);
+            } else {
+                // A compound member assign (`o.x += v`, stack `[object, old,
+                // value]`): `old <op> value` through the matching binary op,
+                // then the validated store. The logical short-circuit forms
+                // (`&&=`, `||=`, `??=`) may skip the write and keep no binary
+                // op, so they stay refused.
+                let bin = assign_op_binop(*op).ok_or(Unsupported::step(step_name(step)))?;
+                let old = stack.pop().ok_or(Unsupported::Stack)?;
+                let object = stack.pop().ok_or(Unsupported::Stack)?;
+                let new = builder.emit(
+                    block,
+                    bin,
+                    &[old, value],
+                    Type::Unknown,
+                    bin.default_effects(),
+                    Imm::None,
+                );
+                builder.emit_void(
+                    block,
+                    Op::MemberStore,
+                    &[object, new],
+                    Op::MemberStore.default_effects(),
+                    Imm::Atom(*name),
+                );
+                stack.push(new);
+            }
+        }
+        // A named member update (`o.x++` / `o.x--`, stack `[object, old]`): a
+        // dedicated op, because the result is the new value for the prefix
+        // form and the old numeric value for the postfix form and both need
+        // `ToNumeric(old)` exactly once. The lowering inlines a Number and
+        // falls to the runtime helper otherwise (mirrors the per-step arm).
+        Step::UpdateMemberName { name, op, prefix } => {
+            let old = stack.pop().ok_or(Unsupported::Stack)?;
             let object = stack.pop().ok_or(Unsupported::Stack)?;
-            builder.emit_void(
+            let value = builder.emit(
                 block,
-                Op::MemberStore,
-                &[object, value],
-                Op::MemberStore.default_effects(),
-                Imm::Atom(*name),
+                Op::MemberUpdate,
+                &[object, old],
+                Type::Unknown,
+                Op::MemberUpdate.default_effects(),
+                Imm::MemberUpdate {
+                    name: *name,
+                    op: *op as i32,
+                    prefix: *prefix,
+                },
             );
-            // The stored value is the expression result (the per-step arm
-            // pushes it).
             stack.push(value);
         }
         // A plain computed assignment (`o[k] = v`, stack `[object, key, value]`),

@@ -1306,6 +1306,61 @@ fn lower_inst(
                 .ins()
                 .iconst(types::I64, JsValue::Undefined.bits() as i64)
         }
+        // A lifted `o.x++` / `o.x--`: a Number old value updates inline
+        // (`ToNumeric(old) == old`) and stores through the validated named
+        // store; the result is the new value for the prefix form and the old
+        // value for the postfix form. Anything else (a BigInt, a string/object
+        // needing a user-code `valueOf`) takes the runtime helper, which applies
+        // `update_value` and the general [[Set]] machinery.
+        Op::MemberUpdate => {
+            let Imm::MemberUpdate { name, op, prefix } = inst.imm else {
+                return Err(Unsupported::Step("opt:member-update"));
+            };
+            let object = arg!(0);
+            let old = arg!(1);
+            let result = builder.declare_var(types::I64);
+            let fast = builder.create_block();
+            let slow = builder.create_block();
+            let merge = builder.create_block();
+            let is_num = is_number(builder, old);
+            builder.ins().brif(is_num, fast, &[], slow, &[]);
+            builder.switch_to_block(fast);
+            let num = value_as_f64(builder, old);
+            let delta = if op == UpdateOp::Increment as i32 {
+                1.0
+            } else {
+                -1.0
+            };
+            let delta = builder.ins().f64const(delta);
+            let new_f = builder.ins().fadd(num, delta);
+            let bits = builder
+                .ins()
+                .bitcast(types::I64, MemFlagsData::new(), new_f);
+            let new = canon_double(builder, bits);
+            emit_member_store(builder, helpers, abi, object, new, name)?;
+            let fast_result = if prefix { new } else { old };
+            builder.def_var(result, fast_result);
+            builder.ins().jump(merge, &[]);
+            builder.switch_to_block(slow);
+            let op_imm = builder.ins().iconst(types::I64, i64::from(op));
+            let prefix_imm = builder.ins().iconst(types::I64, i64::from(prefix));
+            let name_imm = builder.ins().iconst(types::I64, i64::from(name));
+            let slow_res = call_helper(
+                builder,
+                helpers,
+                abi,
+                abi.sig_call_slow,
+                Helper::UpdateMemberName,
+                &[op_imm, prefix_imm, object, name_imm, old],
+            )?;
+            builder.def_var(result, slow_res);
+            builder.ins().jump(merge, &[]);
+            builder.seal_block(fast);
+            builder.seal_block(slow);
+            builder.switch_to_block(merge);
+            builder.seal_block(merge);
+            builder.use_var(result)
+        }
         // A lifted `o[k]`: the inline dense element read (the read mirror of
         // the append), falling back to `get_member_computed` for every other
         // receiver, key, or a hole.

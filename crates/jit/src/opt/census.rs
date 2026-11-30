@@ -296,7 +296,8 @@ fn cause_of(op: Op) -> Cause {
         | Op::ForOfBindLocal
         | Op::CompletionReset
         | Op::CompletionStore
-        | Op::UpdateValue => Cause::Call,
+        | Op::UpdateValue
+        | Op::MemberUpdate => Cause::Call,
         Op::Add
         | Op::Sub
         | Op::Mul

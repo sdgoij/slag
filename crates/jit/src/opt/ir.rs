@@ -216,6 +216,13 @@ pub enum Imm {
     },
     /// Raw 64 bits (a NaN-boxed `Value` or an identity).
     U64(u64),
+    /// A named member update ([`Op::MemberUpdate`]): the property `name`, the
+    /// `op` (`UpdateOp` discriminant) and whether this is the `prefix` form.
+    MemberUpdate {
+        name: u32,
+        op: i32,
+        prefix: bool,
+    },
     /// A speculation guard *inside* a fused register body (`Step::RunRegBody`
     /// or a body's `reg_ops`): the interpreter resumes at the `RunRegBody` step
     /// `step`, and its register interpreter continues from `op` — the op after
@@ -366,6 +373,13 @@ pub enum Op {
     TypeofTop,
     MemberLoad,
     MemberStore,
+    /// A named member update (`o.x++` / `o.x--`): `args = [object, old]`,
+    /// `imm` is [`Imm::MemberUpdate`]. Emitted by the lift for
+    /// `Step::UpdateMemberName`; the lowering computes `ToNumeric(old) ± 1`
+    /// inline for a Number, stores it through the validated named store, and
+    /// takes the runtime helper for every other old value. Yields the prefix's
+    /// new value or the postfix's old numeric value.
+    MemberUpdate,
     /// A speculative member-value cell load: `object`'s `atom` data-property
     /// value read straight from the `member_value_cells` cache, safe for any
     /// receiver (a non-Object yields a dummy) and validated by the covering
@@ -590,6 +604,7 @@ impl Op {
             | Op::ForInNext
             | Op::ForOfBindLocal
             | Op::UpdateValue
+            | Op::MemberUpdate
             | Op::PerIterEnter
             | Op::PerIterNext
             | Op::PerIterLoad
