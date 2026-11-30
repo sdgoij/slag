@@ -87,14 +87,17 @@ pub struct AsyncGeneratorState {
     /// EvaluateAsyncGeneratorBody step 1), and the VM runs against this
     /// environment on the first request.
     pub body_env: Option<EnvRef>,
-    /// The ids of this generator's current await-resume closures (the
-    /// fulfill/reject pair the last `attach_await` minted), 0 when none. They
-    /// are the keys into `AgentRoots::async_generator_awaits`, and that table
-    /// is never swept on its own, so the state records the pair to remove it
-    /// (on the next attach, and on completion) — otherwise every await leaves
-    /// an entry behind for the agent's life, and a completed generator holds
-    /// its whole suspended VM until a major sweep happens to reap it.
-    pub await_handlers: [u64; 2],
+    /// The fulfill/reject await-resume closures, created once and reused for
+    /// every await of this generator (only `await_kind` changes per await, so
+    /// an await mints no new builtin closures). Their ids are the keys into
+    /// `AgentRoots::async_generator_awaits`, which is removed on completion
+    /// (the async-function `release_state_vm` equivalent for the table).
+    pub resume_ok: Option<Value>,
+    pub resume_err: Option<Value>,
+    /// What the *currently pending* await is for; read by `dispatch_await` when
+    /// one of the reused handlers fires. Exactly one await is pending at a time
+    /// (a generator resumes one request at a time), so this is unambiguous.
+    pub await_kind: AwaitKind,
 }
 
 impl Trace for AsyncGeneratorState {
@@ -106,6 +109,8 @@ impl Trace for AsyncGeneratorState {
         self.function.trace(visit);
         self.realm.trace(visit);
         self.body_env.trace(visit);
+        self.resume_ok.trace(visit);
+        self.resume_err.trace(visit);
         // The compiled body's steps embed literal `Value`s; while suspended
         // at a yield/await the body is no longer in the active-run stack, so
         // the state must root it (GC-2).
@@ -127,12 +132,13 @@ pub enum AwaitKind {
     AwaitReturn,
 }
 
-/// The state of an await-resume closure of an async generator body.
+/// The state of an await-resume closure of an async generator body. The
+/// continuation `kind` is not stored here: the pair is reused across awaits,
+/// so the current kind lives on [`AsyncGeneratorState::await_kind`].
 #[derive(Debug, Clone)]
 pub struct AsyncGeneratorAwaitEntry {
     pub object_id: u64,
     pub is_reject: bool,
-    pub kind: AwaitKind,
 }
 
 impl Trace for AsyncGeneratorAwaitEntry {
@@ -399,7 +405,9 @@ pub fn call_async_generator(
             function: Value::Function(*function),
             realm: data.realm,
             body_env: Some(body_env),
-            await_handlers: [0, 0],
+            resume_ok: None,
+            resume_err: None,
+            await_kind: AwaitKind::Body,
         })),
     );
     Ok(object_value)
@@ -466,10 +474,20 @@ fn set_flag(agent: &Agent, object_id: u64, flag: AsyncGeneratorFlag) -> Result<(
             // The body will never run again (both Completed paths only settle
             // already-queued requests), so release the suspended VM and its
             // body environment now instead of pinning them until a major sweep
-            // reaps the state.
+            // reaps the state, and drop the reused handler pair (its table
+            // entries go with it; a later `return()` re-creates them).
             state.vm = None;
             state.body_env = None;
-            std::mem::take(&mut state.await_handlers)
+            let taken = [state.resume_ok.take(), state.resume_err.take()];
+            let mut ids = [0u64; 2];
+            for (slot, value) in taken.into_iter().enumerate() {
+                if let Some(value) = value
+                    && let ValueKind::Function(function) = value.kind()
+                {
+                    ids[slot] = function.id();
+                }
+            }
+            ids
         } else {
             [0, 0]
         }
@@ -1034,60 +1052,66 @@ fn attach_await(
         .get("%Promise%")
         .unwrap_or(Value::Undefined);
     let promise = promise_resolve(agent, &promise_ctor, value)?;
-    let mut ids = [0u64; 2];
-    for (slot, is_reject) in [false, true].into_iter().enumerate() {
-        let closure = Function::create_builtin(
-            Some(JsString::from_utf8("")),
-            1,
-            Box::new(|_, _, _| {
-                Err(JsError::new(
-                    ErrorKind::TypeError,
-                    "async generator await handler must be called through the agent".into(),
-                ))
-            }),
-            None,
-            None,
-        )?;
-        ids[slot] = closure.id();
-        agent.roots.async_generator_awaits.borrow_mut().insert(
-            closure.id(),
-            Rc::new(AsyncGeneratorAwaitEntry {
-                object_id,
-                is_reject,
-                kind,
-            }),
-        );
-        let handler = Value::Function(closure);
-        let (on_fulfilled, on_rejected) = if is_reject {
-            (None, Some(handler))
-        } else {
-            (Some(handler), None)
+    // The fulfill/reject resume handlers are created once per generator and
+    // reused for every await; an await only changes `await_kind`, so it mints
+    // no new builtin closures (the churn a plain async function already avoids
+    // by caching its own resume pair).
+    let state = agent
+        .roots
+        .async_generators
+        .borrow()
+        .get(&object_id)
+        .cloned()
+        .ok_or_else(|| JsError::new(ErrorKind::TypeError, "not an async generator".into()))?;
+    let (ok, err) = {
+        let cached = {
+            let mut state = state.borrow_mut();
+            state.await_kind = kind;
+            (state.resume_ok, state.resume_err)
         };
-        perform_promise_then(agent, &promise, on_fulfilled, on_rejected, None)?;
-    }
-    // Drop the previous pair's entries: the promise they watched has settled
-    // (that is what resumed this generator), so they can never dispatch again.
-    let previous = {
-        let state = agent
-            .roots
-            .async_generators
-            .borrow()
-            .get(&object_id)
-            .cloned();
-        match state {
-            Some(state) => std::mem::replace(&mut state.borrow_mut().await_handlers, ids),
-            None => [0, 0],
-        }
-    };
-    if previous != ids {
-        let mut table = agent.roots.async_generator_awaits.borrow_mut();
-        for id in previous {
-            if id != 0 {
-                table.remove(&id);
+        match cached {
+            (Some(ok), Some(err)) => (ok, err),
+            _ => {
+                let ok = make_await_handler(agent, object_id, false)?;
+                let err = make_await_handler(agent, object_id, true)?;
+                let mut state = state.borrow_mut();
+                state.resume_ok = Some(ok);
+                state.resume_err = Some(err);
+                (ok, err)
             }
         }
-    }
+    };
+    perform_promise_then(agent, &promise, Some(ok), None, None)?;
+    perform_promise_then(agent, &promise, None, Some(err), None)?;
     Ok(())
+}
+
+/// One await-resume closure, registered in `async_generator_awaits` by id.
+fn make_await_handler(
+    agent: &mut Agent,
+    object_id: u64,
+    is_reject: bool,
+) -> Result<Value, JsError> {
+    let closure = Function::create_builtin(
+        Some(JsString::from_utf8("")),
+        1,
+        Box::new(|_, _, _| {
+            Err(JsError::new(
+                ErrorKind::TypeError,
+                "async generator await handler must be called through the agent".into(),
+            ))
+        }),
+        None,
+        None,
+    )?;
+    agent.roots.async_generator_awaits.borrow_mut().insert(
+        closure.id(),
+        Rc::new(AsyncGeneratorAwaitEntry {
+            object_id,
+            is_reject,
+        }),
+    );
+    Ok(Value::Function(closure))
 }
 
 /// Dispatch an await-resume closure by identity.
@@ -1105,17 +1129,27 @@ pub fn dispatch_await(
         .borrow()
         .get(&function.id())
         .cloned()?;
-    Some(resume_from_await(agent, entry, args))
+    // The pair is reused across awaits, so the continuation kind lives on the
+    // state (exactly one await is pending at a time).
+    let kind = agent
+        .roots
+        .async_generators
+        .borrow()
+        .get(&entry.object_id)
+        .cloned()
+        .map(|state| state.borrow().await_kind)?;
+    Some(resume_from_await(agent, entry, kind, args))
 }
 
 /// The await continuation: dispatch by what the await was for.
 fn resume_from_await(
     agent: &mut Agent,
     entry: Rc<AsyncGeneratorAwaitEntry>,
+    kind: AwaitKind,
     args: &[Value],
 ) -> Result<Value, JsError> {
     let value = args.first().cloned().unwrap_or(Value::Undefined);
-    match entry.kind {
+    match kind {
         AwaitKind::Body => {
             let completion = if entry.is_reject {
                 Resume::Throw(value)

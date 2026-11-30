@@ -1834,6 +1834,21 @@ this number (the nursery test above rules it out). Until the churn is reduced, a
 stays out of the shared corpus; the probe lives in `scratch/seq` (for-await then
 `concat_loop`).
 
+**Done 2026-11-30: the resume-handler pair is now reused.** `AsyncGeneratorState`
+holds `resume_ok`/`resume_err` (created once) and the current `await_kind`; an
+await attaches the cached pair and only updates the kind, so it mints no closures
+(the `AsyncGeneratorAwaitEntry` lost its `kind`; `dispatch_await` reads it from
+the state — exactly one await is pending at a time). A long-lived generator that
+awaits 200000 times went **427 -> 262 ms (1.6x)** and 36 -> 20 MB peak RSS (those
+awaits had each minted two builtins); a 300-iteration for-await probe 60 -> 37 MB;
+the parked-3000 probe 504 -> 462 MB. Sweeps green (for-await-of 1289, async 6033,
+AsyncGenerator 72, AsyncIterator 13, Promise 732, Generator 157; 0 fail).
+
+The parked-3000 peak is still ~462 MB (dominated by the simultaneously parked
+drain + generator states and the remaining per-reaction job-closure churn), so the
+row still stays out of the shared corpus; the honest next step is the boxed job
+closure per reaction (`PromiseReaction`/`Job`), not more handler work.
+
 ## Measuring
 
 `.agents/skills/slag-perf-measurement` is the protocol and the trap list: same
