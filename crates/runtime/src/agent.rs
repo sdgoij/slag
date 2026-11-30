@@ -2466,7 +2466,14 @@ impl Drop for InstalledHeap {
 /// point. Small enough that the cohort's reclamation trails allocation closely,
 /// large enough that a minor is not run for a handful of boxes. `--nursery-
 /// threshold` and `--nursery-stress` override it per agent.
-const DEFAULT_NURSERY_THRESHOLD: usize = 8192;
+///
+/// 32 768, measured 2026-11-30 over the eight V8-V7 rows (3 interleaved reps)
+/// against 8 192: gmean 329 -> 361, `earley-boyer` 187 -> 403 (its 4 ms minor at
+/// an 8 k cohort is not worth running 1 270 times), `raytrace` and `richards`
+/// flat, `splay` 1 562 -> 1 438 (a longer cohort is a longer pause, which its
+/// latency metric feels). 65 536 buys `earley-boyer` another 65 points and costs
+/// `splay` another 100, so the knee is here.
+const DEFAULT_NURSERY_THRESHOLD: usize = 32768;
 
 /// The error a check point throws when a termination request is outstanding:
 /// V8's termination exception, which is a plain `Error` and not a NativeError.
@@ -4842,7 +4849,7 @@ impl Agent {
         // 524288 still collected every ~11k young). Flooring the trigger at the
         // configured threshold makes the flag monotone, and is held back only by
         // one unrelated v8 teardown test. See `.notes/perf.md`.
-        let young_dominated = young > threshold;
+        let young_dominated = young > threshold.max(self.nursery_threshold.get());
         if !suppressed
             && (self.gc_stress.get()
                 || (!crux::heap::minor_disabled()

@@ -182,13 +182,15 @@ Distinguish it from a retention defect: here the boxes *are* garbage, and the
 heap holds them because no collection ran, not because a root kept them.
 
 A related pacing trap found in the same session: **`--nursery-threshold` is
-inert above ~11 k**. `young_dominated`'s baseline is `2 x last_collected_live`,
-which only a *major* re-derives, and a major whose sweep freed nothing is
-disabled until the next script boundary — so a frozen early baseline pins the
-minor cadence regardless of the flag. Diagnose it by setting the flag absurdly
-high (524 288) and reading `young=` from the `--gc-trace` records: if the cohort
-still fires at ~11 k, the trigger is not the threshold. Do not conclude "the
-threshold is wrong" from a collection count alone.
+inert above ~11 k** (fixed 2026-11-30). `young_dominated`'s baseline is
+`2 x last_collected_live`, which only a *major* re-derives, and a major whose
+sweep freed nothing is disabled until the next script boundary — so a frozen
+early baseline pinned the minor cadence regardless of the flag. The trigger is
+now floored at the configured threshold. If it ever regresses, diagnose it by
+setting the flag absurdly high (524 288) and reading `young=` from the
+`--gc-trace` records: a cohort that still fires at ~11 k means the trigger is
+not the threshold. Do not conclude "the threshold is wrong" from a collection
+count alone.
 
 ## Related
 

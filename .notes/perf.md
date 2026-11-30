@@ -1263,33 +1263,160 @@ That makes the honest statement about the engine: **a minor on this heap costs
 the cadence, not the cohort bound, is what an allocating benchmark pays. Two
 follow-ups fall out, neither of them part of this fix:
 
-- **`--nursery-threshold` is inert above ~11 k.** The floor for
-  `young_dominated` is `2 x last_collected_live`, and `last_collected_live` is
-  re-derived only by a *major* — a major whose sweep freed nothing stays
-  disabled until the next script boundary. A frozen early baseline therefore
-  pins the minor cadence at a couple of ten-thousand young however large the
-  flag is: `--nursery-threshold 524288` still collected every ~11 k on
-  `earley-boyer`. Flooring the trigger at the configured threshold makes the
-  flag monotone (`524288` then gives 21 minors and 18.5 s), and it is still not
-  in the tree — but only because of one unrelated test,
-  `v8::array_buffer::tests::a_buffer_over_host_memory_releases_it_when_the_isolate_goes`,
-  and the reason is a separate defect worth its own change: **heap teardown
-  runs no box destructors.** `ArenaChunk` is a `Box<[u8]>`, `Agent::drop` does
-  not collect, and there is no `Drop for Heap`, so a payload's `Drop` runs only
-  when its box is **swept**. A `Gc<T>` owning an external resource — the v8
-  facade's host-memory `ArrayBuffer` is the case here — therefore leaks it at
-  teardown unless a sweep happened to run first. That test passes today only
-  because a boundary collection sweeps the buffer before the isolate goes;
-  the floor removed the last sweep, so the host never got its memory back.
-  The contract it asserts ("the host gets it back when the isolate goes") is
-  the right one, and it is unmet. Fixing it means running the live boxes'
-  `vtable.drop` during teardown, which needs the re-entrancy question answered
-  first (a destructor that calls `with_heap`, `Function::drop`'s dead-id queue,
-  a host callback that re-enters), so it is deliberately not folded in here.
+- **`--nursery-threshold` was inert above ~11 k** (fixed 2026-11-30). The
+  floor for `young_dominated` is `2 x last_collected_live`, and
+  `last_collected_live` is re-derived only by a *major* — a major whose sweep
+  freed nothing stays disabled until the next script boundary. A frozen early
+  baseline pinned the minor cadence at a couple of ten-thousand young however
+  large the flag was: `--nursery-threshold 524288` still collected every ~11 k
+  on `earley-boyer`. The trigger is now floored at the configured threshold, so
+  the flag is monotone.
 
-  Chasing the floor turned up a real defect on the way, now fixed: **a minor
-  did not derive its weak dead set from a scan-free mark.** Three of the four
-  tests it broke were vacuous and are corrected — `weak_map_ephemeron_lifetime_under_minor`
+  That change was held back for a session by one test,
+  `v8::array_buffer::tests::a_buffer_over_host_memory_releases_it_when_the_isolate_goes`,
+  which turned out to be a separate defect: **heap teardown ran no box
+  destructors.** `ArenaChunk` is a `Box<[u8]>`, `Agent::drop` does not collect,
+  and there was no `Drop for Heap`, so a payload's `Drop` ran only when its box
+  was **swept** — a `Gc<T>` owning an external resource therefore leaked it at
+  teardown unless a sweep happened to run first. Running the live boxes'
+  `vtable.drop` before the arena goes fixes it; the re-entrancy rule it needs
+  is `Trace::request_finalize`'s, and the audit was that a destructor touches
+  only a thread-local id queue or the host's deleter. Making those queues
+  `try_with` is part of the fix: the walk runs at thread exit, when the slots
+  are already destroyed (`cannot access a Thread Local Storage value during or
+  after destruction`).
+
+  With both in, the nursery default moves from 8 192 to **32 768** — the
+  measured knee over the eight V8-V7 rows, 3 interleaved reps each:
+
+  | row | 8 k | 16 k | 32 k | 64 k |
+  |---|---|---|---|---|
+  | EarleyBoyer | 187 | 299 | 403 | 468 |
+  | RayTrace | 467 | 462 | 443 | 453 |
+  | Splay | 1 562 | 1 490 | 1 438 | 1 322 |
+  | Richards | 472 | 478 | 462 | 466 |
+  | DeltaBlue | 556 | 548 | 587 | 535 |
+  | Crypto | 751 | 755 | 731 | 751 |
+  | RegExp | 38.0 | 39.7 | 41.1 | 41.7 |
+  | NavierStokes | 133 | 133 | 137 | 130 |
+  | **gmean** | 329 | 348 | **361** | 361 |
+
+  `earley-boyer` is the whole story: at an 8 k cohort its minor costs ~4 ms and
+  runs 1 270 times, and no cohort that small is worth that; at 32 k the same 10.9 M
+  allocations need 348 minors. `splay` is the only consistent loser — a longer
+  cohort is a longer pause, which its latency metric feels — and 64 k buys
+  `earley-boyer` another 65 points for another 100 lost there, so the knee is at
+  32 k. The peak heap grows by the cohort (32 k boxes is ~1.5 MB), which the
+  earlier `raytrace` work already showed is nothing next to the 9.3 M-box cohort
+  it replaced.
+
+  Net against the binary from before this whole thread (3 interleaved reps, the
+  new default in place):
+
+  | row | before | after | |
+  |---|---|---|---|
+  | RayTrace | 339 | 452 | +33% |
+  | EarleyBoyer | 392 | 401 | +2% |
+  | RegExp | 39.5 | 41.1 | +4% |
+  | DeltaBlue | 577 | 588 | +2% |
+  | Richards | 484 | 464 | -4% |
+  | Crypto | 762 | 743 | -2% |
+  | NavierStokes | 134 | 132 | -1% |
+  | Splay | 1 795 | 1 439 | -20% |
+  | **gmean** | 358 | **361** | +0.9% |
+
+  The 8 k default would now be *worse* than the old binary (gmean ~336): the old
+  compiled code bought its rows by collecting 11x less than the interpreter, so
+  restoring the pace and keeping a small nursery pays twice. `splay` is that
+  effect concentrated — it is the row that under-collection flattered most.
+  Before the pacing fix it ran **8 minors in the whole benchmark**, one of
+  674 ms, with a 7.5 M-box young cohort.
+
+  #### Why `splay` is the row that feels the cohort
+
+  Its score is the *RMS* of per-batch pauses (`SplayUpdateStats` squares each
+  one), so a peak dominates quadratically — but the peak's size is set by
+  something other than the nursery:
+
+  | threshold | minors | minor avg | minor max | young/minor |
+  |---|---|---|---|---|
+  | 8 192 | 966 | 281 us | 1 808 us | 8 319 |
+  | 32 768 | 249 | 1 774 us | 2 871 us | 33 270 |
+  | 131 072 | 49 | 12 166 us | 19 328 us | 131 891 |
+
+  A 4x cohort costs 6.3x and a 16x cohort costs 43x, i.e. the per-box cost rises
+  from 34 ns to 92 ns as the cohort outgrows cache. The reason is that the arena
+  it is walking is **not** the cohort's size: `splay`'s `live` climbs from 33 k
+  to **6.6 M boxes** in one benchmark and is only reclaimed at the end. Each
+  `SplayRun` inserts 80 nodes whose payload is a depth-5 binary tree
+  (`GeneratePayloadTree`, ~160 boxes each), and **only ~19% of every young
+  cohort is collected** — `swept=1 595` of `young=8 316` at 8 k and `swept=6 389`
+  of `young=33 270` at 32 k. The other ~80% is promoted, every time, at every
+  threshold. So the minor walks young boxes scattered across hundreds of MB.
+
+  That 80% is where the cost lives, not the nursery, and the mechanism is now
+  pinned: **`JsObject` does not override `trace_dirty`.** The default is
+  `self.trace(visit)` — every field — while `ArraySlots` has A5.1's bounded
+  version (`dirty_from`, plus a `--gc-verify` net that asserts the bound really
+  is a superset of the young elements). So when a minor seeds an old splay node
+  because the write barrier recorded its rewired `left`/`right`, the trace walks
+  `payload` too, and a depth-5 payload tree that has just been detached is
+  marked and promoted. ~140 remembered boxes x ~160 boxes per payload is the
+  promoted volume, and at every threshold.
+
+  The fix looked like the A5.1 treatment for ordinary objects — a per-slot dirty
+  bound on `JsObject`'s inline fields — and that was **built and measured, and it
+  is not the lever.** The bound works (it passes `--gc-verify` on five rows and
+  the whole suite) but it does not move the promotion at all:
+
+  | | `live` at the last minor | Splay |
+  |---|---|---|
+  | before | 6 710 968 | 1 614 |
+  | inline fields bounded | 6 711 968 | 1 427 |
+  | bounded, and the property vector skipped too | 6 361 271 | — |
+
+  So the ~27 k young boxes that survive each minor are **not** reached through an
+  object's fields at all, and the "detached payload tree" model above is wrong.
+  What the numbers do say: after the final major `live` is **2 360**, so the
+  whole 5.9 M is garbage — and the per-minor mark that keeps it is a *precise*
+  young-graph drain, not the stack scan (5 711 scanned words cannot name 27 k
+  boxes). The next instrumented run has to answer which of the ~21 young root
+  seeds reaches that subgraph, and why the same subgraph is gone by the time the
+  major runs. Bounding `JsObject` was reverted: it costs 8 bytes of payload
+  (`432 -> 440`, i.e. the next arena size class, +16 bytes per object) for no
+  measured gain.
+
+  Two things from that attempt are worth keeping for whoever picks it up: the
+  bound has to be cleared by its reader (no generation stamp needed, unlike
+  `ArraySlots`), and the one machine-code writer of `in_fields` is the compiled
+  constructor fill (`emit_deferred_field_store`) — every other inline store is
+  Rust, through `map_set` / `write_data_property_slot` /
+  `deferred_field_write*`.
+
+  The nearby policy lever was measured and it loses. A major that sweeps nothing
+  disables majors until the next script boundary (`note_collection`), and
+  `splay` hits exactly that: the first major runs at 28 k live, sweeps **0**, and
+  disables the level for the rest of the run. 5.86 M dead boxes then accumulate,
+  and the only major left is the teardown's **654 ms** one that sweeps all of
+  them. Making the backoff geometric (re-arm at 2x the live count it backed off
+  at) bounds the heap — 5.86 M → 2.57 M peak — and is a net loss on the row:
+
+  | | majors | pointless majors | Splay | SplayLatency |
+  |---|---|---|---|---|
+  | back off to the boundary | 2 | 1 | 1 584 | 5 863 |
+  | re-arm at 2x of live | 8 | 4 (swept 4/8/16/32 boxes) | 1 331 | 1 274 |
+
+  Four of the eight majors ran at 84 k / 195 k / 418 k / 863 k live and swept
+  4, 8, 16 and 32 boxes — 237 ms of pure overhead — and the three that did
+  reclaim landed *inside* the benchmark's samples, where the RMS metric prices
+  them. The deferral is not free either (400 MB of dead promoted boxes, and a
+  654 ms pause deferred to the teardown that the score does not sample), but on
+  this row it is cheaper. So the backoff stays, and the promotion is the thing
+  to fix. `splay`'s memory is the price of its score today.
+
+  Chasing this turned up a third defect on the way, now fixed: **a minor did
+  not derive its weak dead set from a scan-free mark.** Three of the four tests
+  it broke were vacuous and are corrected — `weak_map_ephemeron_lifetime_under_minor`
   and its `WeakSet` sibling created the "dead" key with a top-level `var`,
   which is a **global object property** (`globalThis.dead` is defined
   afterwards), so the key was strongly reachable and must not be swept; they
