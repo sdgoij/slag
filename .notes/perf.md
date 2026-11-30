@@ -1991,6 +1991,49 @@ pre-existing TypedArray NaN-conversion failures); the corpus reports
 identical on the pre-change tree, so it is a pre-existing hole in that
 instrument, not a regression here.
 
+## 2026-11-30: the reaction-job path is tight; the resolver call was not
+
+Profiling moved from the await entry to the job path. The reaction job itself
+is ~1.1k cycles: the handler call is 905 of them, the capability settle 82, and
+the rest is the two promise hooks plus the `run_job` preamble; the enqueue is a
+`Job` box and a `VecDeque` push. Nothing structural was left to remove there
+(a process-global gate on the promise hooks would save ~110 cycles/job, ~1% of
+the row, and is not worth the branch on every promise operation).
+
+What was expensive is the *resolver call* inside `new Promise(executor)`.
+Shape probes at 20k iterations: `Promise.resolve(i)` (a bare promise, no
+resolvers, no executor call) 0.12 us; `new Promise(function(){})` (two
+resolvers plus the executor call) 1.01 us; `new Promise(function(r){r(i)})`
+1.55 us — so `resolve(i)` cost ~0.54 us because it withdrew to the general
+path (`PendingCall`, `function::call`, `call_inner`, the dispatch memo) even
+after the previous section's id routing, which had only removed the scan, not
+the call.
+
+`BuiltinCall::Resolver` now classifies a resolving function in
+`Agent::builtin_call_lookup` (final for the box's life, checked before the
+registry probe), and the three dispatch sites run it in place: `Vm::fast_call_core`,
+the JIT's `call_slow`, and `try_builtin_call`. It is engine code like a
+registered handler, so the nested call it can trigger (a `then` getter, a
+thenable's `then`, a promise hook) returns before it does; only a host callback
+withdraws. `call_inner`'s field check stays as the route for every other
+caller. The classification is gated by `SLAG_RESOLVER_INPLACE` (on by default;
+`=0` is the control), read once per process.
+
+Measured on the **same binary** through that seam, 8 paired rounds (the
+cross-binary comparison read -13% on one build and parity on a rebuild, which
+is the layout swing a 6 ms row is known for): `new Promise(r => r(i))` at 20k
+iterations **0.884** median B/A (-12%), the promise_churn row **0.910** (-9%),
+and async_churn 0.985 (that row has no user resolver call, as expected). The
+corpus reads promise_churn 6.8 -> 6.1 ms with `mismatches=0`.
+
+Verified: `cargo test --workspace` 6146 pass / 0 fail; clippy `-D warnings`
+clean; `--gc-stress --gc-verify` on a thenable object, a `then` getter, a double
+settle, self-resolution, await, post-suspension rejection, a caught await
+rejection, a returned thenable, and `using` inside an async body; test262
+annexB 1086/1086, language 23726/23726, built-ins 23821/23821 — all 100%, since
+`080e9179` fixed the 11 TypedArray NaN-conversion fixtures that were the
+tail of the previous baseline.
+
 ## Measuring
 
 `.agents/skills/slag-perf-measurement` is the protocol and the trap list: same

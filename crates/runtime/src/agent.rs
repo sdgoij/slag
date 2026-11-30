@@ -3818,6 +3818,7 @@ impl Agent {
         &mut self,
         id: u64,
         is_native: bool,
+        is_resolver: bool,
     ) -> crate::function::BuiltinCall {
         let index = id.wrapping_mul(0x9E37_79B9_7F4A_7C15) as usize
             & (crate::ir::BUILTIN_HANDLER_CELLS - 1);
@@ -3826,12 +3827,18 @@ impl Agent {
         {
             return call;
         }
-        // A host callback's re-entrancy is a property the embedding boundary
-        // records once per function (`mark_host_reentrant`); an engine-defined
-        // built-in is never marked. Folding the bit into the cached verdict
-        // keeps the per-call cost a cell hit — the registry is read only when
-        // the verdict is first computed.
-        let call = if let Some(handler) = crate::function::builtin_handler(id) {
+        // A resolver's verdict is final for the box's life, like a registered
+        // handler's: `set_resolver` runs once at creation, and a resolver's id
+        // is never reused. Checking it first keeps a fresh resolver id off the
+        // registry probe and the dispatch memo below. A host callback's
+        // re-entrancy is likewise a property the embedding boundary records
+        // once per function (`mark_host_reentrant`); an engine-defined built-in
+        // is never marked. Folding the bit into the cached verdict keeps the
+        // per-call cost a cell hit — the registry is read only when the verdict
+        // is first computed.
+        let call = if is_resolver && crate::function::resolver_inplace() {
+            crate::function::BuiltinCall::Resolver
+        } else if let Some(handler) = crate::function::builtin_handler(id) {
             crate::function::BuiltinCall::Handler {
                 handler,
                 reentrant: crate::function::host_reentrant(id),

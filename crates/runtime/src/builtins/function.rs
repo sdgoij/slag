@@ -663,11 +663,18 @@ pub(crate) fn try_builtin_call(
     if agent.is_terminating() {
         return Some(Err(crate::agent::termination_error()));
     }
-    match agent.builtin_call_lookup(function.id(), call.is_some()) {
+    match agent.builtin_call_lookup(function.id(), call.is_some(), function.resolver().is_some()) {
         crate::function::BuiltinCall::Handler { handler, .. } => Some(crux::function::with_agent(
             agent as *mut Agent as *mut (),
             || handler(agent, &this, args),
         )),
+        crate::function::BuiltinCall::Resolver => {
+            let (flag, data, is_reject) = function.resolver()?;
+            Some(crux::function::with_agent(
+                agent as *mut Agent as *mut (),
+                || crate::builtins::promise::dispatch_resolver(agent, flag, data, is_reject, args),
+            ))
+        }
         crate::function::BuiltinCall::Native { .. } => {
             let native = call.as_ref()?;
             Some(crux::function::with_agent(

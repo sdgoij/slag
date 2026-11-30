@@ -15472,7 +15472,11 @@ impl Vm {
                     &function.kind,
                     crux::function::FunctionKind::Builtin { call: Some(_), .. }
                 );
-                match agent.builtin_call_lookup(function.id(), is_native) {
+                match agent.builtin_call_lookup(
+                    function.id(),
+                    is_native,
+                    function.resolver().is_some(),
+                ) {
                     // A registered builtin's handler — an agent-dependent engine
                     // method (the Map/Set/String/Array members `Intrinsics::define`
                     // installs). Only a host callback withdraws (see the
@@ -15494,6 +15498,22 @@ impl Vm {
                         self.stack.truncate(arg_start - below);
                         self.stack.push(result);
                         return Ok(());
+                    }
+                    // A promise resolving function (spec 27.2.1.3.1) settles
+                    // the promise its record names. It is engine code, like a
+                    // registered handler, so it runs in place here rather than
+                    // withdrawing to the general path: an object resolution's
+                    // `then` getter is a nested call that returns before this
+                    // one does.
+                    crate::function::BuiltinCall::Resolver => {
+                        if let Some((flag, data, is_reject)) = function.resolver() {
+                            let result = crate::builtins::promise::dispatch_resolver(
+                                agent, flag, data, is_reject, args,
+                            )?;
+                            self.stack.truncate(arg_start - below);
+                            self.stack.push(result);
+                            return Ok(());
+                        }
                     }
                     // Warm crux-native builtins (Math/JSON/typed-array methods
                     // whose body is a plain `NativeFn`): the function's own

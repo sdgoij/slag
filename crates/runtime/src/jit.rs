@@ -2249,7 +2249,7 @@ extern "C" fn call_slow(
         // `argc` slots; the machine code is suspended for this call.
         let args_slice = unsafe { std::slice::from_raw_parts(args as *const Value, argc as usize) };
         let this_value = Value::from_bits(this);
-        match agent.builtin_call_lookup(function.id(), is_native) {
+        match agent.builtin_call_lookup(function.id(), is_native, function.resolver().is_some()) {
             crate::function::BuiltinCall::Handler {
                 handler,
                 reentrant: false,
@@ -2258,6 +2258,16 @@ extern "C" fn call_slow(
                     Ok(value) => value.bits(),
                     Err(error) => slow_error(ctx, error),
                 };
+            }
+            crate::function::BuiltinCall::Resolver => {
+                if let Some((flag, data, is_reject)) = function.resolver() {
+                    return match crate::builtins::promise::dispatch_resolver(
+                        agent, flag, data, is_reject, args_slice,
+                    ) {
+                        Ok(value) => value.bits(),
+                        Err(error) => slow_error(ctx, error),
+                    };
+                }
             }
             crate::function::BuiltinCall::Native { reentrant: false } => {
                 if let crux::function::FunctionKind::Builtin {

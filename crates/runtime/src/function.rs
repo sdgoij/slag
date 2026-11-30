@@ -3422,6 +3422,13 @@ pub(crate) enum BuiltinCall {
         /// See [`host_reentrant`].
         reentrant: bool,
     },
+    /// A promise resolving function (spec 27.2.1.3.1): a fresh builtin closure
+    /// per promise, so its id never recurs and the dispatch memo can never
+    /// warm. Its record on the box names the promise it settles, so the call
+    /// runs in place here instead of withdrawing to the general path (which
+    /// used to pay a `PendingCall` round trip and a full `call_inner` per
+    /// settle).
+    Resolver,
     /// Neither: fall through to the general call path.
     Other,
 }
@@ -3463,6 +3470,16 @@ pub(crate) fn mark_host_reentrant(id: u64) {
 /// built-in.
 pub(crate) fn host_reentrant(id: u64) -> bool {
     HOST_REENTRANT.with(|set| set.borrow().contains_key(&id))
+}
+
+/// Whether a promise resolving function is dispatched in place
+/// (`BuiltinCall::Resolver`). Read once per process; `SLAG_RESOLVER_INPLACE=0`
+/// routes resolvers back through the general call path, which is the
+/// same-binary control for the change's measurement.
+pub(crate) fn resolver_inplace() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SLAG_RESOLVER_INPLACE").map_or(true, |value| value != "0"))
 }
 
 /// An installed builtin constructor's native construct handler (the
