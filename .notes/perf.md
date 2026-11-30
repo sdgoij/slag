@@ -1096,23 +1096,43 @@ out-of-flight consult, and by
 requires the guard to deopt at most a handful of times over a thousand calls
 rather than once per call.
 
-### One of the three remains
+### `crypto.js`: loose equality converted where the spec says not to
 
-- **`crypto.js` recurses forever in both modes** — jsbn's `bnpToRadix` calls
-  `toString`, which calls `toRadix`, which calls `divRemTo`, which calls back
-  into `toString`: `RangeError: Maximum call stack size exceeded` after ~8 000
-  frames. A five-line reproducer is enough: slice `crypto.js` at
-  `BenchmarkSuite.RunSuites(` and append
-  `new BigInteger("1234567890123456789012345678901234567890", 10).toString(10)`.
-  Node prints the number; Slag overflows. `Math.LN2`, `Math.log(10)` and the
-  resulting `chunkSize(10) == 8` are all correct, so the divisor is not the
-  degenerate 1 the loop shape first suggests; the suspect is the division's
-  inner loop, where `r_array[i] += y.am(...)` writes through an array captured
-  before the call and `qd` is computed with `--i` used twice in one expression.
+`crypto.js` scored 755 once the recursion below was understood. jsbn's
+`bnpDivRemTo` guards its early-out with `r == null` on a `BigInteger` whose
+`valueOf` is `toString`. Slag's `abstract_loosely_equal`
+(`crates/runtime/src/expr.rs`) converted the object side to a primitive
+*unconditionally* and only then looked at the other operand, so that guard ran
+`toString()` → `toRadix` → `divRemTo` → the guard again, forever: `RangeError:
+Maximum call stack size exceeded` after ~8 000 frames.
 
-The uncomfortable lesson for the corpus: it cannot see a bug that needs an
-allocating, aliasing, whole-program loop to reach. `splay` reached one on the
-first run, and `crypto` on the same run.
+Spec 7.2.15 steps 10-11 name the primitive kinds an object converts against —
+String, Number, BigInt, Symbol. Against null or undefined the answer is false
+with **no** conversion (step 13), and that is observable: a `valueOf` may have
+side effects, and here it re-entered the comparison. The fix converts only
+against those four kinds, and moves the Boolean arm (steps 8-9) ahead of them,
+which is the spec's order — a `Boolean` operand becomes a `Number` before an
+object converts. The same defect was in `crux::ops::is_loosely_equal`, the path
+the BigInt built-ins use; both now share the rule.
+
+A probe makes the difference visible without any engine internals:
+
+```js
+var calls = 0;
+var o = { valueOf: function () { calls++; return 1; } };
+[o == null, o != null, null == o, o == undefined, o == 1].join(',') + '|' + calls
+// was   false,true,false,false,true|1   (and every nullish compare coerced)
+// now   false,true,false,false,true|1   with the conversion only on `o == 1`
+```
+
+The values were already right; only the conversion ran. That is why test262 did
+not catch it — a fixture asserts the result of `o == null`, and the extra
+`valueOf` changes nothing observable unless it has a side effect. Pinned by
+`expr::tests::loose_equality_does_not_convert_an_object_against_nullish` (the
+counter above, plus the four kinds that must still convert) and by
+`ops::tests::loose_equality_does_not_convert_an_object_against_nullish` (a bare
+object — no callable primitive methods — returns `false` against null but still
+throws when converted against a Number).
 
 ## What the current design has taken as far as it goes
 

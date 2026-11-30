@@ -1941,10 +1941,11 @@ fn abstract_relational(
     }
 }
 
-/// IsLooselyEqual (spec 7.2.15): the object/object case is identity (same
-/// type, spec step 1), so ToPrimitive runs only on the object side of a
-/// mixed comparison (step 12) — the crux `is_loosely_equal` cannot dispatch
-/// valueOf/toString.
+/// IsLooselyEqual (spec 7.2.15). The object/object case is identity (same
+/// type, step 1), so ToPrimitive runs only on the object side of a mixed
+/// comparison — and only against the primitive kinds steps 10-11 name. The
+/// crux `is_loosely_equal` cannot dispatch valueOf/toString itself, so the
+/// object side is converted here and that function compares the primitives.
 fn abstract_loosely_equal(agent: &mut Agent, left: &Value, right: &Value) -> Result<bool, JsError> {
     // spec 7.2.15 steps 1-2: an [[IsHTMLDDA]] object is loosely equal to
     // null/undefined before any ToPrimitive runs.
@@ -1957,6 +1958,27 @@ fn abstract_loosely_equal(agent: &mut Agent, left: &Value, right: &Value) -> Res
     let right_obj = matches!(right.kind(), ValueKind::Object(_) | ValueKind::Function(_));
     if left_obj && right_obj {
         return Ok(is_strictly_equal(left, right));
+    }
+    // spec 7.2.15 steps 8-9: a Boolean operand converts to a Number before any
+    // ToPrimitive of the object side (steps 10-11).
+    if matches!(left.kind(), ValueKind::Boolean(_)) {
+        let left = Value::Number(crux::convert::to_number(left)?);
+        return abstract_loosely_equal(agent, &left, right);
+    }
+    if matches!(right.kind(), ValueKind::Boolean(_)) {
+        let right = Value::Number(crux::convert::to_number(right)?);
+        return abstract_loosely_equal(agent, left, &right);
+    }
+    // spec 7.2.15 steps 10-13: the object side converts only against a String,
+    // Number, BigInt or Symbol. Against null/undefined the answer is false and
+    // the conversion must NOT run — `valueOf` is observable, and a `valueOf`
+    // that formats the object (jsbn's `r == null`, whose valueOf is
+    // `toString`) re-enters the comparison and never terminates.
+    if left_obj && !object_converts_against(right) {
+        return Ok(false);
+    }
+    if right_obj && !object_converts_against(left) {
+        return Ok(false);
     }
     let left_prim = if left_obj {
         crate::context::to_primitive(agent, left, ToPrimitiveHint::Default)?
@@ -1982,6 +2004,15 @@ fn abstract_loosely_equal(agent: &mut Agent, left: &Value, right: &Value) -> Res
         }));
     }
     crux::ops::is_loosely_equal(&left_prim, &right_prim)
+}
+
+/// Whether an object operand converts against `value` — the primitive kinds
+/// spec 7.2.15 steps 10-11 name (String, Number, BigInt, Symbol).
+fn object_converts_against(value: &Value) -> bool {
+    matches!(
+        value.kind(),
+        ValueKind::String(_) | ValueKind::Number(_) | ValueKind::BigInt(_) | ValueKind::Symbol(_)
+    )
 }
 
 /// Whether the value is the host's `$262.IsHTMLDDA` (Annex B.3.7).
@@ -2723,6 +2754,43 @@ pub fn get_method(
 #[cfg(test)]
 mod tests {
     use super::number_exponentiate;
+
+    fn text(source: &str) -> String {
+        let mut agent = crate::agent::Agent::new();
+        agent.initialize_host_defined_realm().unwrap();
+        match agent.run_script(source).unwrap().kind() {
+            crux::value::ValueKind::String(s) => s.to_string_lossy(),
+            other => panic!("expected a string, got {other:?}"),
+        }
+    }
+
+    /// spec 7.2.15 steps 10-13: comparing an object with null or undefined is
+    /// false and must not run `valueOf`. jsbn's `divRemTo` guarded with
+    /// `r == null` on a BigInteger whose `valueOf` is `toString`, and a
+    /// conversion there re-entered `divRemTo` through `toRadix` forever
+    /// (Octane's `crypto.js`).
+    #[test]
+    fn loose_equality_does_not_convert_an_object_against_nullish() {
+        assert_eq!(
+            text(
+                "var calls = 0;\n\
+                 var o = { valueOf: function () { calls++; return 1; } };\n\
+                 [o == null, o != null, null == o, o == undefined,\n\
+                  undefined == o, o === null].join(',') + '|' + calls"
+            ),
+            "false,true,false,false,false,false|0"
+        );
+        // The kinds steps 10-11 do name still convert — once each — and a
+        // Symbol conversion is what step 10 asks for too.
+        assert_eq!(
+            text(
+                "var calls = 0;\n\
+                 var o = { valueOf: function () { calls++; return 1; } };\n\
+                 [o == 1, o == '1', o == Symbol('s'), o == true].join(',') + '|' + calls"
+            ),
+            "true,true,false,true|4"
+        );
+    }
 
     #[test]
     fn number_exponentiate_special_cases() {

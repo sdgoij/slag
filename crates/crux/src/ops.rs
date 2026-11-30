@@ -61,8 +61,9 @@ pub fn is_integral_number(number: f64) -> bool {
 }
 
 /// IsLooselyEqual (spec 7.2.15). Object operands convert via ToPrimitive
-/// (spec steps 1-2, 11); bare Phase 4 objects throw a TypeError, which is
-/// OrdinaryToPrimitive's result for an object with no callable methods.
+/// only against the primitive kinds steps 10-11 name; against null/undefined
+/// the answer is false with no conversion, and a bare Phase 4 object (no
+/// callable primitive methods) throws when it does convert.
 pub fn is_loosely_equal(x: &Value, y: &Value) -> Result<bool, JsError> {
     // spec 7.2.15 steps 1-2: an [[IsHTMLDDA]] object (Annex B.3.7) is
     // loosely equal to null/undefined.
@@ -79,16 +80,33 @@ pub fn is_loosely_equal(x: &Value, y: &Value) -> Result<bool, JsError> {
     }
     let x_is_object = x.is_object() || x.is_function();
     let y_is_object = y.is_object() || y.is_function();
-    if x_is_object && !y_is_object {
+    if x_is_object && y_is_object {
+        return Ok(same_value(x, y));
+    }
+    // spec 7.2.15 steps 8-9: a Boolean operand becomes a Number before any
+    // ToPrimitive of the object side (steps 10-11).
+    if matches!(x.kind(), ValueKind::Boolean(_)) {
+        return is_loosely_equal(&Value::Number(to_number(x)?), y);
+    }
+    if matches!(y.kind(), ValueKind::Boolean(_)) {
+        return is_loosely_equal(x, &Value::Number(to_number(y)?));
+    }
+    // steps 10-13: the object side converts only against a String, Number,
+    // BigInt or Symbol. Against null/undefined the answer is false and the
+    // conversion must NOT run — `valueOf` is observable.
+    if x_is_object {
+        if !object_converts_against(y) {
+            return Ok(false);
+        }
         let x = to_primitive(x, ToPrimitiveHint::Default)?;
         return is_loosely_equal(&x, y);
     }
-    if y_is_object && !x_is_object {
+    if y_is_object {
+        if !object_converts_against(x) {
+            return Ok(false);
+        }
         let y = to_primitive(y, ToPrimitiveHint::Default)?;
         return is_loosely_equal(x, &y);
-    }
-    if x_is_object && y_is_object {
-        return Ok(same_value(x, y));
     }
     if matches!(x.kind(), ValueKind::Number(_)) && matches!(y.kind(), ValueKind::String(_)) {
         return is_loosely_equal(x, &Value::Number(to_number(y)?));
@@ -107,12 +125,6 @@ pub fn is_loosely_equal(x: &Value, y: &Value) -> Result<bool, JsError> {
     if matches!(x.kind(), ValueKind::String(_)) && matches!(y.kind(), ValueKind::BigInt(_)) {
         return is_loosely_equal(y, x);
     }
-    if matches!(x.kind(), ValueKind::Boolean(_)) {
-        return is_loosely_equal(&Value::Number(to_number(x)?), y);
-    }
-    if matches!(y.kind(), ValueKind::Boolean(_)) {
-        return is_loosely_equal(x, &Value::Number(to_number(y)?));
-    }
     if let (ValueKind::BigInt(a), ValueKind::Number(b)) = (x.kind(), y.kind()) {
         return Ok(bigint_number_equal(&a, b));
     }
@@ -124,6 +136,15 @@ pub fn is_loosely_equal(x: &Value, y: &Value) -> Result<bool, JsError> {
         (ValueKind::Number(a), ValueKind::Number(b)) => Ok(a == b),
         _ => Ok(x == y),
     }
+}
+
+/// Whether an object operand converts against `value` — the primitive kinds
+/// spec 7.2.15 steps 10-11 name (String, Number, BigInt, Symbol).
+fn object_converts_against(value: &Value) -> bool {
+    matches!(
+        value.kind(),
+        ValueKind::String(_) | ValueKind::Number(_) | ValueKind::BigInt(_) | ValueKind::Symbol(_)
+    )
 }
 
 /// Whether a value is an [[IsHTMLDDA]] exotic object (Annex B.3.7).
@@ -257,5 +278,22 @@ mod tests {
         assert!(is_loosely_equal(&str("a"), &str("a")).unwrap());
         assert!(!is_loosely_equal(&str("a"), &str("b")).unwrap());
         assert!(is_loosely_equal(&big(7), &big(7)).unwrap());
+    }
+
+    /// spec 7.2.15 steps 10-13: an object converts only against a String,
+    /// Number, BigInt or Symbol. Against null/undefined the answer is false
+    /// and ToPrimitive must not run — observable, because a `valueOf` may
+    /// format the object (jsbn's BigInteger `valueOf` is `toString`).
+    #[test]
+    fn loose_equality_does_not_convert_an_object_against_nullish() {
+        let object = Value::Object(crate::object::JsObject::ordinary_object_create(None));
+        assert!(!is_loosely_equal(&object, &Value::Null).unwrap());
+        assert!(!is_loosely_equal(&Value::Null, &object).unwrap());
+        assert!(!is_loosely_equal(&object, &Value::Undefined).unwrap());
+        assert!(!is_loosely_equal(&Value::Undefined, &object).unwrap());
+        // A bare object has no callable primitive methods, so the conversion
+        // steps 10-11 do name still runs — and still throws.
+        assert!(is_loosely_equal(&object, &num(1.0)).is_err());
+        assert!(is_loosely_equal(&object, &str("1")).is_err());
     }
 }
