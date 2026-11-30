@@ -1770,6 +1770,35 @@ Verified: async/generator sweeps green (language await 2153, async 6033;
 built-ins Promise 732, Async 442, Generator 157; 0 fail), `cargo test -p runtime
 -p cli`, and the 83-row corpus mismatches=0 with no builtin-row regression.
 
+## 2026-11-30: async iteration's sibling dispatches, and the memory it parks
+
+Extended the O(1) cold route to the other async-iteration closures that are
+minted fresh per step — arm 25 (`async_generator::dispatch_await`), 22
+(`dispatch_async_from_sync`) and 34 (the async-from-sync value-unwrap
+continuation) — because each has the same cold-id scan. A `for await`-over-an-
+async-generator probe (3000 drains of `gen(3)`, `scratch/fa`) went **220 -> 124
+ms** (~1.8x); the residual there is the async-generator state volume, not the
+dispatch. Sweeps green (language for-await-of 1289, async 6033, built-ins
+AsyncGenerator 72, AsyncIterator 13).
+
+**Found while probing: this workload is also a memory scaling defect, and it is
+why it is not a corpus row.** The probe parks ~500 MB for 3000 iterations (peak
+RSS 528 MB; a plain 2000-`await` row peaks at 50 MB, so it is the async-
+generator machinery, not the awaits). In one process that burst also slows
+*unrelated* later rows that allocate heavily — `strings/concat_loop` goes 15 ->
+255 ms after the 3000-iteration probe and 42 ms after a 300-iteration one, so
+the cost scales with the burst and survives the per-row `collect_garbage`.
+That is the thread-global arena staying large (the async-generator garbage is
+reclaimed, but the pages are not returned and later GC/allocation scales with
+them), consistent with the "retention is not pacing" trap. Adding the row to
+the shared corpus would make every later row unreliable, so the probe stays in
+`scratch/seq` (two-file dir: for-await then `concat_loop`) until the
+async-generator footprint is bounded. The likely lever is the never-removed
+`async_generator_awaits` entries (inserted per await at
+`async_generator.rs:1019`, never reaped — the async-function
+`release_resume_handlers` fix was never ported) plus the per-suspension
+generator state/Vm; measure peak RSS, not a clock, before and after.
+
 ## Measuring
 
 `.agents/skills/slag-perf-measurement` is the protocol and the trap list: same

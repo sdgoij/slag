@@ -3311,6 +3311,28 @@ pub(crate) fn call_inner(
                         {
                             return result;
                         }
+                        // The same fresh-closure-per-step pattern holds for async
+                        // iteration: an `AsyncFromSyncIterator` closure per loop,
+                        // a value-unwrap continuation per element, and an async
+                        // generator's await handler per await. Each id is fresh,
+                        // so route them O(1) here too, before the identity scan.
+                        if let Some(result) =
+                            crate::async_await::dispatch_async_from_sync(agent, callee, args)
+                        {
+                            return result;
+                        }
+                        if let Some(result) =
+                            crate::async_generator::dispatch_await(agent, callee, args)
+                        {
+                            return result;
+                        }
+                        if let Some(result) =
+                            crate::async_await::dispatch_async_from_sync_continuation(
+                                agent, callee, args,
+                            )
+                        {
+                            return result;
+                        }
                         if agent.current_realm()?.intrinsics.get("%eval%").as_ref() == Some(callee)
                         {
                             let source = args.first().cloned().unwrap_or(Value::Undefined);
