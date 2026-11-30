@@ -3047,10 +3047,14 @@ impl<'a> Lowerer<'a> {
     /// detached/resizable/own-length-shadow receivers. The internal blocks
     /// are created and sealed here; on return the current block is the
     /// sealed hit block (it defined `value_var` and jumped to `merge`).
+    /// internal blocks are created and sealed here; on return the current
+    /// block is the sealed hit block (it defined `value_var` and jumped to
+    /// `merge`).
     ///
-    /// Emitted only in the single-agent build (`crux::typed_array::WORKERS`
-    /// false): under `workers` the block layout is cfg'd and the read would
-    /// need atomics, so the probe collapses to the miss jump.
+    /// Emitted in both builds: the value is the engine-side `array_length`
+    /// and the flags are one-byte fields with the same offset in either cfg,
+    /// so no block byte is touched (a shared buffer's length is fixed too —
+    /// only a resizable buffer tracks, and that declines to `miss`).
     fn emit_typed_array_length_inline(
         &mut self,
         object: ClifValue,
@@ -3058,10 +3062,6 @@ impl<'a> Lowerer<'a> {
         miss: Block,
         merge: Block,
     ) -> Result<(), Unsupported> {
-        if crux::typed_array::WORKERS {
-            self.builder.ins().jump(miss, &[]);
-            return Ok(());
-        }
         let inline = self.builder.create_block();
         let mirror = self.builder.create_block();
         let state = self.builder.create_block();
@@ -4206,10 +4206,12 @@ impl<'a> Lowerer<'a> {
     /// only the effective length while the buffer has not shrunk below it, and
     /// a null data pointer declines before any load. `immutable` is
     /// deliberately NOT checked — reads of an immutable buffer are allowed.
-    /// The canonical-index key gate is the same as the dense arm's, and
-    /// `idx < array_length` is `IsValidIntegerIndex` exactly: a non-resizable
-    /// buffer's fixed view cannot shrink, and a non-resizable buffer's view is
-    /// never auto-length.
+    /// A *shared* buffer declines too: another agent thread may touch its
+    /// bytes, so the helper reads them with per-byte relaxed atomics; every
+    /// other block reads inline in both builds. The canonical-index key gate is
+    /// the same as the dense arm's, and `idx < array_length` is
+    /// `IsValidIntegerIndex` exactly: a non-resizable buffer's fixed view cannot
+    /// shrink, and a non-resizable buffer's view is never auto-length.
     ///
     /// The element kind then dispatches to one conversion block per supported
     /// kind; Float16 (a soft-float decode) and BigInt64/BigUint64 (a BigInt
@@ -4263,10 +4265,6 @@ impl<'a> Lowerer<'a> {
             ),
         ];
         self.builder.switch_to_block(entry);
-        if crux::typed_array::WORKERS {
-            self.builder.ins().jump(legacy, &[]);
-            return Ok(());
-        }
         let geom = self.builder.create_block();
         let key_gate = self.builder.create_block();
         let mut tests: Vec<Block> = Vec::with_capacity(KINDS.len());
@@ -4334,6 +4332,16 @@ impl<'a> Lowerer<'a> {
             flags_addr,
             Offset32::new(std::mem::offset_of!(crux::typed_array::BufferFlags, resizable) as i32),
         );
+        // A SharedArrayBuffer may be touched by another agent thread, so its
+        // non-atomic inline read would race; the helper reads a shared block
+        // with per-byte relaxed atomics. Every other block takes the plain
+        // inline read in both builds.
+        let is_shared = self.builder.ins().load(
+            types::I8,
+            MemFlagsData::new(),
+            flags_addr,
+            Offset32::new(std::mem::offset_of!(crux::typed_array::BufferFlags, is_shared) as i32),
+        );
         let arr_len = self.builder.ins().load(
             types::I64,
             MemFlagsData::new(),
@@ -4348,8 +4356,10 @@ impl<'a> Lowerer<'a> {
         );
         let det_ok = self.builder.ins().icmp_imm_u(IntCC::Equal, detached, 0);
         let res_ok = self.builder.ins().icmp_imm_u(IntCC::Equal, resizable, 0);
+        let shared_ok = self.builder.ins().icmp_imm_u(IntCC::Equal, is_shared, 0);
         let has_data = self.builder.ins().icmp_imm_u(IntCC::NotEqual, data, 0);
         let geom_ok = self.builder.ins().band(det_ok, res_ok);
+        let geom_ok = self.builder.ins().band(geom_ok, shared_ok);
         let geom_ok = self.builder.ins().band(geom_ok, has_data);
         self.builder.ins().brif(geom_ok, key_gate, &[], legacy, &[]);
         self.builder.seal_block(key_gate);
@@ -4744,13 +4754,15 @@ impl<'a> Lowerer<'a> {
     /// (the caller re-runs the full IntegerIndexedElementSet and nothing
     /// observable happened on the fast attempt).
     ///
-    /// Emitted only in the single-agent build (`crux::typed_array::WORKERS`
-    /// false): under `workers` the block layout is cfg'd and the write would
-    /// need atomics, so the whole probe collapses to the legacy jump. The
-    /// internal blocks are created and sealed here; on return the current
-    /// block is the sealed `store` block — the caller emits `legacy` and
-    /// switches to `merge` (both created by the caller; their predecessors
-    /// are this gate's exits plus the caller's other paths, so they seal at
+    /// Emitted in both builds. A *shared* buffer's bytes may be touched by
+    /// another agent thread, so its non-atomic machine write would race; the
+    /// gate reads the live `is_shared` flag and declines it to the helper
+    /// (which does per-byte relaxed atomics). Every other block takes the
+    /// plain write, exactly as the runtime's own `write` does. The internal
+    /// blocks are created and sealed here; on return the current block is the
+    /// sealed `store` block — the caller emits `legacy` and switches to
+    /// `merge` (both created by the caller; their predecessors are this
+    /// gate's exits plus the caller's other paths, so they seal at
     /// `seal_all_blocks`).
     fn emit_typed_array_store_inline(
         &mut self,
@@ -4760,10 +4772,6 @@ impl<'a> Lowerer<'a> {
         legacy: Block,
         merge: Block,
     ) -> Result<(), Unsupported> {
-        if crux::typed_array::WORKERS {
-            self.builder.ins().jump(legacy, &[]);
-            return Ok(());
-        }
         let tag = self.builder.create_block();
         let probe = self.builder.create_block();
         let loads = self.builder.create_block();
@@ -4877,6 +4885,16 @@ impl<'a> Lowerer<'a> {
             flags_addr,
             Offset32::new(std::mem::offset_of!(crux::typed_array::BufferFlags, resizable) as i32),
         );
+        // A SharedArrayBuffer may be touched by another agent thread; the
+        // helper does its per-byte atomic stores, so the non-atomic inline
+        // write declines it. Every other block takes the plain inline write in
+        // both builds.
+        let is_shared = self.builder.ins().load(
+            types::I8,
+            MemFlagsData::new(),
+            flags_addr,
+            Offset32::new(std::mem::offset_of!(crux::typed_array::BufferFlags, is_shared) as i32),
+        );
         let arr_len = self.builder.ins().load(
             types::I64,
             MemFlagsData::new(),
@@ -4892,8 +4910,10 @@ impl<'a> Lowerer<'a> {
         let det_ok = self.builder.ins().icmp_imm_u(IntCC::Equal, detached, 0);
         let imm_ok = self.builder.ins().icmp_imm_u(IntCC::Equal, immutable, 0);
         let res_ok = self.builder.ins().icmp_imm_u(IntCC::Equal, resizable, 0);
+        let shared_ok = self.builder.ins().icmp_imm_u(IntCC::Equal, is_shared, 0);
         let clear_ok = self.builder.ins().band(det_ok, imm_ok);
         let clear_ok = self.builder.ins().band(clear_ok, res_ok);
+        let clear_ok = self.builder.ins().band(clear_ok, shared_ok);
         let has_data = self.builder.ins().icmp_imm_u(IntCC::NotEqual, data, 0);
         let geom_ok = self.builder.ins().band(is_u8, clear_ok);
         let geom_ok = self.builder.ins().band(geom_ok, has_data);

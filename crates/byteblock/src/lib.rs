@@ -71,8 +71,10 @@ fn applied_op(op: AtomicOp, old: u64, operand: u64, expected: Option<u64>) -> u6
 /// that moves the storage is picked up by the next store. The field is `pub`
 /// (cross-crate `offset_of!` needs pub fields) and exists in both cfg builds
 /// with an identical name — `Cell` on the single-agent path, an atomic under
-/// `workers` (the box can be shared across agent threads there; the JIT inline
-/// is never emitted in that build).
+/// `workers` (the box can be shared across agent threads there). The JIT reads
+/// this base inline in both builds; a shared buffer's bytes are the exception,
+/// and the inline access declines them to the helper (see
+/// `crates/jit`'s `emit_typed_array_store_inline`).
 #[derive(Debug)]
 pub struct BlockState {
     /// The address of the byte storage's first byte: the Vec's buffer
@@ -164,9 +166,12 @@ impl Default for BufferFlags {
 }
 
 /// Whether this build shares byte blocks across agent threads (the
-/// `workers` feature). The JIT's inline element store — a plain, non-atomic
-/// machine write to the block — is emitted only when this is false (see
-/// `crates/jit`'s `emit_typed_array_store_inline`).
+/// `workers` feature). The JIT's inline element access is a plain, non-atomic
+/// machine access to the block, so a *shared* buffer's block declines it to
+/// the helper, which uses per-byte relaxed atomics; every other block is
+/// accessed inline in both builds (see `crates/jit`'s
+/// `emit_typed_array_store_inline`, which gates on the live `is_shared` flag
+/// rather than this compile-time constant).
 pub const WORKERS: bool = cfg!(feature = "workers");
 
 #[cfg(not(feature = "workers"))]

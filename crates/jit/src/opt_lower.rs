@@ -2518,10 +2518,6 @@ fn emit_typed_element_read(
         ),
     ];
     builder.switch_to_block(entry);
-    if crux::typed_array::WORKERS {
-        builder.ins().jump(slow, &[]);
-        return;
-    }
     let geom = builder.create_block();
     let key_gate = builder.create_block();
     let mut tests: Vec<Block> = Vec::with_capacity(KINDS.len());
@@ -2585,6 +2581,18 @@ fn emit_typed_element_read(
         flags_addr,
         Offset32::new(std::mem::offset_of!(crux::typed_array::BufferFlags, resizable) as i32),
     );
+    // A SharedArrayBuffer's bytes may be touched by another agent thread, so
+    // its non-atomic inline access would race. The runtime's own `read`/`write`
+    // likewise fall back to per-byte relaxed atomics for a shared block; this
+    // arm declines it to the helper. Every other block takes the plain inline
+    // access in both builds (the single-agent `Vec` and the workers `Arc` of
+    // words are both byte-addressable through `data`).
+    let is_shared = builder.ins().load(
+        types::I8,
+        MemFlagsData::new(),
+        flags_addr,
+        Offset32::new(std::mem::offset_of!(crux::typed_array::BufferFlags, is_shared) as i32),
+    );
     let arr_len = builder.ins().load(
         types::I64,
         MemFlagsData::new(),
@@ -2599,8 +2607,10 @@ fn emit_typed_element_read(
     );
     let det_ok = builder.ins().icmp_imm_u(IntCC::Equal, detached, 0);
     let res_ok = builder.ins().icmp_imm_u(IntCC::Equal, resizable, 0);
+    let shared_ok = builder.ins().icmp_imm_u(IntCC::Equal, is_shared, 0);
     let has_data = builder.ins().icmp_imm_u(IntCC::NotEqual, data, 0);
     let geom_ok = builder.ins().band(det_ok, res_ok);
+    let geom_ok = builder.ins().band(geom_ok, shared_ok);
     let geom_ok = builder.ins().band(geom_ok, has_data);
     builder.ins().brif(geom_ok, key_gate, &[], slow, &[]);
     builder.seal_block(key_gate);
@@ -2746,10 +2756,6 @@ fn emit_typed_element_store(
         ),
     ];
     builder.switch_to_block(entry);
-    if crux::typed_array::WORKERS {
-        builder.ins().jump(slow, &[]);
-        return;
-    }
     let geom = builder.create_block();
     let key_gate = builder.create_block();
     let mut tests: Vec<Block> = Vec::with_capacity(KINDS.len());
@@ -2818,6 +2824,16 @@ fn emit_typed_element_store(
         flags_addr,
         Offset32::new(std::mem::offset_of!(crux::typed_array::BufferFlags, resizable) as i32),
     );
+    // A SharedArrayBuffer's bytes may be touched by another agent thread, so
+    // its non-atomic inline write would race; the helper does the atomic
+    // per-byte stores. Every other block takes the plain inline write in both
+    // builds (the runtime's own `write` does the same for a non-shared block).
+    let is_shared = builder.ins().load(
+        types::I8,
+        MemFlagsData::new(),
+        flags_addr,
+        Offset32::new(std::mem::offset_of!(crux::typed_array::BufferFlags, is_shared) as i32),
+    );
     let arr_len = builder.ins().load(
         types::I64,
         MemFlagsData::new(),
@@ -2833,8 +2849,10 @@ fn emit_typed_element_store(
     let det_ok = builder.ins().icmp_imm_u(IntCC::Equal, detached, 0);
     let imm_ok = builder.ins().icmp_imm_u(IntCC::Equal, immutable, 0);
     let res_ok = builder.ins().icmp_imm_u(IntCC::Equal, resizable, 0);
+    let shared_ok = builder.ins().icmp_imm_u(IntCC::Equal, is_shared, 0);
     let clear_ok = builder.ins().band(det_ok, imm_ok);
     let clear_ok = builder.ins().band(clear_ok, res_ok);
+    let clear_ok = builder.ins().band(clear_ok, shared_ok);
     let has_data = builder.ins().icmp_imm_u(IntCC::NotEqual, data, 0);
     let geom_ok = builder.ins().band(clear_ok, has_data);
     builder.ins().brif(geom_ok, key_gate, &[], slow, &[]);

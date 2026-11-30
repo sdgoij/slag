@@ -1635,6 +1635,47 @@ compound member assigns (`+= -= *= /= %= **= <<= >>= >>>= &= ^= |=`, string and
 BigInt operands, logical `||=`/`&&=`/`??=`) are identical to node and to
 `--jitless`.
 
+## 2026-11-30: typed-array element lanes were compiled out of the CLI
+
+The `arrays/typed_array` row was 61.75 ms against node's 1.11 ms (~55x). The
+cause was not the lane's codegen but a compile-time gate: `crates/cli/Cargo.toml`
+builds `runtime` with `features = ["fs", "workers"]` (the test262 `$262.agent`
+host needs it), `byteblock` defines `pub const WORKERS: bool =
+cfg!(feature = "workers")`, and all four typed-array inline arms began with
+`if crux::typed_array::WORKERS { jump(slow); return }`. So in the shipping CLI
+**every** typed-array element read and store went through a helper — the row
+showed 14M `GetMemberComputed` + 14M `SetMemberComputed` calls.
+
+The gate was over-broad. `SharedBuffer::read`/`read_into`/`write` already take
+the plain `copy_nonoverlapping` path for a *non-shared* block under `workers`
+and the per-byte relaxed atomics only when `is_shared`; the block is a
+byte-addressable base in both builds. Replaced the compile-time bail with a
+runtime `is_shared` load from `BufferFlags` folded into the geometry gate: a
+SharedArrayBuffer still declines to the helper (its bytes may be touched by
+another agent thread), every other block takes the plain machine access in both
+builds. Same change in `emit_typed_array_read_into` /
+`emit_typed_array_store_inline` (compiler.rs) and
+`emit_typed_element_read`/`emit_typed_element_store` (opt_lower.rs). The typed
+length inline is un-gated too: it reads the engine-side `array_length` and
+one-byte flags (identical offset in either cfg), never a block byte.
+
+Measured (same release tree): `arrays/typed_array` **61.75 -> 15.5 ms** (~4x),
+node gap ~55x -> ~14x; `--jitless` unchanged (153.7 ms), confirming this was
+JIT-only. The 28M per-element helper calls are gone.
+
+**The trap:** `WORKERS` is a compile-time constant, so gating a lane on it
+silently deletes the fast path from every `workers` build — which is the
+shipping CLI, not the single-agent test build. Gate on the live buffer state
+(`is_shared`) instead. The three JIT tests that skipped their inline assertions
+behind `if !crux::typed_array::WORKERS` now assert unconditionally and pass in
+the `workers`-unified build.
+
+Verified: `cargo test -p jit -p runtime` (415 + 1214) and `cargo test -p jit
+-p cli` (workers unified) pass; clippy `-D warnings` and fmt clean; typed-array
+element-kind/coercion/clamping/OOB/shared differentials and a `.length` /
+resizable-view probe are identical to node and `--jitless`; the 83-row corpus
+is mismatches=0.
+
 ## Measuring
 
 `.agents/skills/slag-perf-measurement` is the protocol and the trap list: same

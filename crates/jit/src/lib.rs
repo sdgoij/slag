@@ -9510,16 +9510,14 @@ run(); run(); run(); run(); run(); run(); run(); run(); run();";
         agent.jit_hook = None;
         assert_eq!(value, interp, "the typed read must match the interpreter");
         assert!(compiled >= 1, "{compiled} bodies must compile");
-        // The `workers` build cfg's the shared-buffer block layout, so the
-        // typed-array lane declines to the helper there (as the store does) and
-        // every read counts; the inline assertion is single-agent-only.
-        if !crux::typed_array::WORKERS {
-            let reads = READ_CALLS.load(std::sync::atomic::Ordering::Relaxed);
-            assert!(
-                reads < 100,
-                "the lifted read loop must inline the typed-array element read ({reads} get_member_computed calls)"
-            );
-        }
+        // The inline lane is emitted in both builds; only a shared buffer's
+        // block declines to the helper, and this source uses ordinary
+        // ArrayBuffers, so every element read must inline.
+        let reads = READ_CALLS.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            reads < 100,
+            "the lifted read loop must inline the typed-array element read ({reads} get_member_computed calls)"
+        );
     }
 
     #[test]
@@ -10520,16 +10518,13 @@ run(); run(); run(); run(); run(); run(); run(); run(); run();";
         );
         assert!(compiled >= 1, "{compiled} bodies must compile");
         let reads = READ_CALLS.load(std::sync::atomic::Ordering::Relaxed);
-        // The `workers` build cfg's the shared-buffer block layout, so the
-        // typed-array lane deliberately declines to the helper there (as the
-        // inline store does) and every read counts. The inline assertion is
-        // only meaningful in the single-agent build (`cargo test -p jit`).
-        if !crux::typed_array::WORKERS {
-            assert!(
-                reads < 50,
-                "the compiled read loop must inline the typed-array element read ({reads} get_member_computed calls)"
-            );
-        }
+        // The inline lane is emitted in both builds; only a shared buffer's
+        // block declines to the helper, and this source uses ordinary
+        // ArrayBuffers, so every element read must inline.
+        assert!(
+            reads < 50,
+            "the compiled read loop must inline the typed-array element read ({reads} get_member_computed calls)"
+        );
     }
 
     #[test]
@@ -10599,13 +10594,13 @@ run(); run(); run(); run(); run(); run(); run(); run(); run();";
         );
         assert!(compiled >= 1, "{compiled} bodies must compile");
         let writes = SET_CALLS.load(std::sync::atomic::Ordering::Relaxed);
-        // A `workers` build's shared-buffer layout declines to the helper.
-        if !crux::typed_array::WORKERS {
-            assert!(
-                writes < 200,
-                "the compiled store loop must inline the typed-array element store ({writes} set_member_computed calls)"
-            );
-        }
+        // The inline store is emitted in both builds; only a shared buffer's
+        // block declines to the helper, and this source uses ordinary
+        // ArrayBuffers, so the element stores must inline.
+        assert!(
+            writes < 200,
+            "the compiled store loop must inline the typed-array element store ({writes} set_member_computed calls)"
+        );
     }
 
     #[test]
