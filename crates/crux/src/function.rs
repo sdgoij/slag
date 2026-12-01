@@ -400,6 +400,31 @@ impl fmt::Debug for Function {
     }
 }
 
+thread_local! {
+    /// The interned `length`/`name` keys of a builtin's boilerplate own
+    /// properties. `intern` takes the thread-local memo and can fall through
+    /// to the global interner, and every per-call builtin closure (a promise
+    /// resolver, an engine resume handler) defines both properties. Atoms are
+    /// never collected, so caching the id is sound.
+    static LENGTH_ATOM: Cell<Option<u32>> = const { Cell::new(None) };
+    static NAME_ATOM: Cell<Option<u32>> = const { Cell::new(None) };
+}
+
+/// The property key for one of the fixed builtin boilerplate names, interned
+/// once per thread and cached in `slot`.
+fn boilerplate_key(
+    slot: &'static std::thread::LocalKey<Cell<Option<u32>>>,
+    text: &str,
+) -> PropertyKey {
+    PropertyKey::String(slot.with(|cell| {
+        cell.get().unwrap_or_else(|| {
+            let id = crate::string::intern_utf8(text);
+            cell.set(Some(id));
+            id
+        })
+    }))
+}
+
 impl Function {
     /// The stable identity of this function (used by the runtime to look up
     /// the ECMAScript body, spec 10.2.1 slots).
@@ -563,8 +588,8 @@ impl Function {
             },
             prototype,
         );
-        function.define_property(
-            &JsString::from_utf8("length"),
+        function.define_property_key(
+            &boilerplate_key(&LENGTH_ATOM, "length"),
             &PropertyDescriptor {
                 value: Some(Value::Number(length as f64)),
                 writable: Some(false),
@@ -575,8 +600,8 @@ impl Function {
             },
         )?;
         if let Some(name) = name {
-            function.define_property(
-                &JsString::from_utf8("name"),
+            function.define_property_key(
+                &boilerplate_key(&NAME_ATOM, "name"),
                 &PropertyDescriptor {
                     value: Some(Value::String(Handle::new(name))),
                     writable: Some(false),

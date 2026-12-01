@@ -2061,6 +2061,21 @@ caught await rejection, a returned thenable, `using`, and a thenable resolver;
 test262 annexB 1086/1086, language 23726/23726, built-ins 23821/23821, all
 100%.
 
+## 2026-12-01: a builtin's boilerplate keys are interned once
+
+Splitting `create_builtin` with the same instrument: 723 cycles per call — the
+box 188, the `length` define 293, the `name` define 242. Both defines went
+through `PropertyKey::from_js_string`, which re-interns the key per call (the
+thread-local interner memo, then possibly the global interner), and every
+per-call builtin closure (a promise resolver, an engine handler) pays for both.
+
+The two names are constant and Atoms are never collected, so `create_builtin`
+caches the interned ids per thread and defines through `define_property_key`.
+Paired same-session: the `new Promise(r => r(i))` shape **-4%** and the
+promise_churn row **-6%** (median). What remains per define is the spec's own
+path (`ValidateAndApplyPropertyDescriptor` on a fresh object); bypassing it for
+a two-property object is not worth a second definition of the define rules.
+
 ## Measuring
 
 `.agents/skills/slag-perf-measurement` is the protocol and the trap list: same
