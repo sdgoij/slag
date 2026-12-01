@@ -2203,6 +2203,35 @@ Verified: `cargo test --workspace` all pass; clippy `-D warnings` clean;
 `generators` filter 556/556, `GeneratorPrototype` 109/109, `for-of` 779/779 and
 the `Iterator` filter 780/780, all 100%.
 
+## 2026-12-01: the execution context is 128 bytes, not 208
+
+An `ExecutionContext` is pushed and popped on every call and moved four times per
+generator/async resume (see `perf.md`'s `SLAG_GEN_NOPUSH` seam: skipping the
+resume's push/pop alone was worth ~30 ns of a 173 ns `next()`). At the time it
+was 208 bytes, and two thirds of that was cold state held by value:
+`source: Option<JsString>` is 48 bytes because `JsString` inlines a small-string
+buffer, and the Annex-B hoistable set is an inline `HashSet` (48) that almost no
+activation ever writes.
+
+`SourceInfo::full` is now an `Rc<JsString>` and `ExecutionContext::source` an
+`Option<Rc<JsString>>`, so the per-call `parse_text().cloned()` is a refcount
+bump rather than a 48-byte copy. The Annex-B set moved behind
+`RefCell<Option<Box<HashSet>>>` with `annex_b_hoists`/`note_annex_b_hoist` on the
+context; `Box` (not `Rc`) because a cloned context must not share the set. The
+struct is 128 bytes, and `context::tests::the_execution_context_stays_small`
+pins a bound so a new cold field has to be boxed.
+
+Measured paired, same session, against the pre-shrink build: a 12k-iteration
+`fib` probe **1.725 s vs 2.063 s jitless (-16%)**, a 20M-call method probe 0.483
+vs 0.498 s (JIT, -3%) and flat jitless (its body is the property update, not the
+call), generators 1.333 vs 1.444 s jitless and 0.909 vs 1.022 s with the previous
+commit included. `direct_leaf` (the leaf lane pushes no context) is flat.
+
+Verified: `cargo test --workspace` 56 binaries pass; clippy `-D warnings` clean;
+`--gc-stress --gc-verify` on a closure/`toString`/Annex-B/`eval`/generator probe
+and on the generator and `recursive_fib` rows; test262 language 23726/23726,
+annexB 1086/1086, the `toString` filter 676/676 and the `eval` filter 69/69.
+
 ## Measuring
 
 `.agents/skills/slag-perf-measurement` is the protocol and the trap list: same

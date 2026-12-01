@@ -1435,9 +1435,7 @@ pub(crate) fn block_declaration_instantiation_iter<'a>(
                         // binding exists when the hoist applies.
                         let hoistable = agent
                             .running_context()?
-                            .annex_b_hoistable
-                            .borrow()
-                            .contains(&(f.span.start, f.span.end));
+                            .annex_b_hoists((f.span.start, f.span.end));
                         // B.3.2.1: a sloppy block hoists its function
                         // declarations by creating the variable-environment
                         // binding *when it is absent*, initialized to

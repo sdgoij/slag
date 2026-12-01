@@ -6081,7 +6081,7 @@ impl Builder<'_> {
         self.agent.push_bootstrap_context(realm);
         let source = JsString::from_utf8(&wrapped);
         if let Some(mut context) = self.agent.roots.execution_context_stack.last_mut() {
-            context.source = Some(source);
+            context.source = Some(std::rc::Rc::new(source));
         }
         let value = crate::function::instantiate_arrow(
             self.agent,
@@ -6196,7 +6196,7 @@ impl Builder<'_> {
         self.agent.push_bootstrap_context(realm);
         let source = JsString::from_utf8(&wrapped);
         if let Some(mut context) = self.agent.roots.execution_context_stack.last_mut() {
-            context.source = Some(source);
+            context.source = Some(std::rc::Rc::new(source));
         }
         let value = crate::function::instantiate_arrow(
             self.agent,
@@ -6288,7 +6288,7 @@ impl Builder<'_> {
         self.agent.push_bootstrap_context(realm);
         let source = JsString::from_utf8(&wrapped);
         if let Some(mut context) = self.agent.roots.execution_context_stack.last_mut() {
-            context.source = Some(source);
+            context.source = Some(std::rc::Rc::new(source));
         }
         let value = match definition {
             MethodDefinition::Method(function) => {
@@ -6457,7 +6457,7 @@ impl Builder<'_> {
         self.agent.push_bootstrap_context(realm);
         let source = JsString::from_utf8(&wrapped);
         if let Some(mut context) = self.agent.roots.execution_context_stack.last_mut() {
-            context.source = Some(source);
+            context.source = Some(std::rc::Rc::new(source));
             // `setup_class_scope` builds the class scope record's outer from the
             // running context's lexical environment, and every method the
             // evaluation makes closes over that class scope record — so this is

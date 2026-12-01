@@ -3939,7 +3939,7 @@ pub(crate) struct SameStackEntry {
     pub strict: bool,
     /// The body's own text, which the frame this call pushes runs
     /// ([`EcmaFunction::parse_text`]).
-    pub parse_text: Option<JsString>,
+    pub parse_text: Option<std::rc::Rc<JsString>>,
 }
 
 impl Trace for SameStackEntry {

@@ -218,7 +218,11 @@ impl std::fmt::Debug for SiteCell {
 #[derive(Debug, Clone)]
 pub struct SourceInfo {
     pub slice: Option<JsString>,
-    pub full: Option<JsString>,
+    /// The text the body's spans index into, shared: an `ExecutionContext`
+    /// carries this on every call, and a `JsString` is 48 bytes inline (a
+    /// small-string buffer), so holding it by value made the 208-byte context
+    /// copy four more words per call and per resume.
+    pub full: Option<std::rc::Rc<JsString>>,
     /// The `full` text's site identity (`source_site_identity`), shared so the
     /// body cache does not resolve its own text per closure
     /// (`shared_function_body_at`).
@@ -231,7 +235,7 @@ impl SourceInfo {
     /// source's address unique for as long as an entry keys on it.
     fn site(&self) -> Option<SiteSource> {
         self.full.as_ref().map(|text| SiteSource {
-            text: text.clone(),
+            text: JsString::clone(text),
             key: self.key,
         })
     }
@@ -846,7 +850,7 @@ impl EcmaFunction {
     }
 
     /// The text this body's AST spans are offsets into.
-    pub fn parse_text(&self) -> Option<&JsString> {
+    pub fn parse_text(&self) -> Option<&std::rc::Rc<JsString>> {
         self.source_info
             .as_ref()
             .and_then(|info| info.full.as_ref())
@@ -898,6 +902,7 @@ impl EcmaFunction {
     /// module declaration pass registers under a frame with no text of its own
     /// (and a function's own slice is too short for a nested closure's span).
     pub(crate) fn set_parse_text(&mut self, text: JsString) {
+        let text = std::rc::Rc::new(text);
         match &mut self.source_info {
             Some(info) => std::rc::Rc::make_mut(info).full = Some(text),
             None => {
@@ -1803,10 +1808,10 @@ fn shared_source_info(
         // (`ConsString`/`Rope`/`Sliced`) would leave arena handles dangling in
         // it. Materialise a leaf once; script and module texts are already
         // leaves.
-        let full = if matches!(text, JsString::Flat(_) | JsString::Small { .. }) {
-            text
+        let full = if matches!(&*text, JsString::Flat(_) | JsString::Small { .. }) {
+            text.clone()
         } else {
-            JsString::from_utf16(text.as_slice())
+            std::rc::Rc::new(JsString::from_utf16(text.as_slice()))
         };
         let info = std::rc::Rc::new(SourceInfo {
             slice: Some(slice),
@@ -1828,7 +1833,7 @@ fn shared_source_info(
 /// full resolution.
 fn running_source_identity(agent: &Agent) -> Option<usize> {
     agent.roots.execution_context_stack.with(|stack| {
-        let source = stack.last()?.source.as_ref()?;
+        let source = stack.last()?.source.as_deref()?;
         match source {
             JsString::Flat(units) if !units.is_empty() => Some(units.as_ptr() as usize),
             _ => None,
@@ -1925,8 +1930,8 @@ fn source_info_with_slice(
     span: crux::Span,
     slice: JsString,
 ) -> std::rc::Rc<SourceInfo> {
-    let full = enclosing_source(agent, span).or_else(|| Some(slice.clone()));
-    let key = source_site_identity(full.as_ref().unwrap_or(&slice));
+    let full = enclosing_source(agent, span).or_else(|| Some(std::rc::Rc::new(slice.clone())));
+    let key = source_site_identity(full.as_deref().unwrap_or(&slice));
     std::rc::Rc::new(SourceInfo {
         slice: Some(slice),
         full,
@@ -1956,7 +1961,7 @@ pub(crate) fn source_identity(source: &JsString) -> u64 {
 /// closure the body creates, and the body-cache key `source_hash_at` derives.
 /// The script a node belongs to is the innermost frame whose source covers the
 /// span.
-fn enclosing_source(agent: &Agent, span: crux::Span) -> Option<JsString> {
+fn enclosing_source(agent: &Agent, span: crux::Span) -> Option<std::rc::Rc<JsString>> {
     let (start, end) = (span.start as usize, span.end as usize);
     if start >= end {
         return None;
@@ -2009,7 +2014,10 @@ fn source_site_identity(text: &JsString) -> usize {
 fn site_source(agent: &Agent, span: crux::Span) -> Option<SiteSource> {
     let text = enclosing_source(agent, span)?;
     let key = source_site_identity(&text);
-    Some(SiteSource { text, key })
+    Some(SiteSource {
+        text: JsString::clone(&text),
+        key,
+    })
 }
 
 /// FNV-1a over UTF-16 code units, narrowed to `usize`. The 64-bit basis and
@@ -2927,8 +2935,9 @@ pub fn instantiate_function_from_source(
     // spans index into it, not into whatever the running frame has.
     let source_info = source.map(|full| {
         let key = source_site_identity(&full);
+        let full = std::rc::Rc::new(full);
         std::rc::Rc::new(SourceInfo {
-            slice: Some(full.clone()),
+            slice: Some(JsString::clone(&full)),
             full: Some(full),
             key,
         })
@@ -3910,7 +3919,7 @@ struct FastCall {
     strict: bool,
     /// The body's own text, which the frame this call pushes runs
     /// ([`EcmaFunction::parse_text`]).
-    parse_text: Option<JsString>,
+    parse_text: Option<std::rc::Rc<JsString>>,
 }
 
 type FastCallData = Option<FastCall>;
@@ -5734,9 +5743,7 @@ pub(crate) fn function_declaration_instantiation(
             }
             agent
                 .running_context()?
-                .annex_b_hoistable
-                .borrow_mut()
-                .insert((span.start, span.end));
+                .note_annex_b_hoist((span.start, span.end));
             if instantiated.contains(&name) || func_names.contains(&name) {
                 continue;
             }

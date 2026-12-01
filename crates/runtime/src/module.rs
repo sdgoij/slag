@@ -1879,7 +1879,7 @@ fn execute_module_body(
         lexical_environment: env,
         variable_environment: env,
         private_environment: None,
-        source: Some(module.source.clone()),
+        source: Some(std::rc::Rc::new(module.source.clone())),
         annex_b_hoistable: Default::default(),
         arguments_object: Default::default(),
         position: None,

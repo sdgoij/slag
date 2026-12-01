@@ -107,7 +107,7 @@ pub fn script_evaluation(
         lexical_environment: global_env,
         variable_environment: global_env,
         private_environment: None,
-        source: Some(script.source.clone()),
+        source: Some(std::rc::Rc::new(script.source.clone())),
         annex_b_hoistable: Default::default(),
         arguments_object: Default::default(),
         position: None,
@@ -691,9 +691,7 @@ pub fn global_declaration_instantiation(
             }
             agent
                 .running_context()?
-                .annex_b_hoistable
-                .borrow_mut()
-                .insert((span.start, span.end));
+                .note_annex_b_hoist((span.start, span.end));
         }
     }
 
@@ -999,7 +997,7 @@ pub fn perform_eval(
 
     let script_or_module = running.script_or_module.clone();
     drop(running);
-    let eval_source = source.clone();
+    let eval_source = std::rc::Rc::new(source.clone());
     let eval_context = ExecutionContext {
         function: None,
         realm: eval_realm,
@@ -1199,9 +1197,7 @@ fn eval_declaration_instantiation(
             }
             agent
                 .running_context()?
-                .annex_b_hoistable
-                .borrow_mut()
-                .insert((span.start, span.end));
+                .note_annex_b_hoist((span.start, span.end));
         }
     }
 

@@ -406,6 +406,10 @@ pub fn to_object(agent: &mut Agent, value: &Value) -> Result<Value, JsError> {
     }
 }
 
+/// The Annex-B hoistable spans an activation has recorded, allocated on the
+/// first one — nearly no activation records any.
+pub type AnnexBHoistable = std::cell::RefCell<Option<Box<std::collections::HashSet<(u32, u32)>>>>;
+
 /// The active script or module (spec 9.4.2): what the running code came from.
 #[derive(Debug, Clone)]
 pub enum ScriptOrModule {
@@ -435,7 +439,10 @@ pub struct ExecutionContext {
     pub private_environment: Option<Handle<PrivateEnvironment>>,
     /// The source text of the code currently running, when known — used to
     /// capture exact function sources for `Function.prototype.toString`.
-    pub source: Option<JsString>,
+    /// Shared (`Rc`) because this field rides on every call's context: by value
+    /// a `JsString` is 48 bytes of inline small-string buffer, so four words of
+    /// every context copy.
+    pub source: Option<std::rc::Rc<JsString>>,
     /// The site the code in this context is at: the call that entered the
     /// callee running now, or the throw it raised. Published by the running
     /// body (a `Step::Site`, emitted at every call and throw the compiler
@@ -446,14 +453,36 @@ pub struct ExecutionContext {
     pub position: Option<crux::Span>,
     /// Annex B: the declarations whose block-level function hoist (B.3.3.x)
     /// is applicable in this execution, keyed by function span, consulted by
-    /// B.3.2.1 at block entry.
-    pub annex_b_hoistable: std::cell::RefCell<std::collections::HashSet<(u32, u32)>>,
+    /// B.3.2.1 at block entry. Lazily allocated: nearly every activation never
+    /// records one, and as an inline `HashSet` it was 48 bytes of the 208-byte
+    /// context that every call and every resume copies.
+    pub annex_b_hoistable: AnnexBHoistable,
     /// The activation's arguments object, recorded when it is materialized —
     /// by function instantiation (environment path) or `Step::CreateArguments`
     /// (certified path). The legacy `Function.prototype.arguments` accessor
     /// serves it while this activation runs, so a body that never names
     /// `arguments` still exposes the object to `f.arguments`.
     pub arguments_object: std::cell::RefCell<Option<Value>>,
+}
+
+impl ExecutionContext {
+    /// Whether the block-level function at `(start, end)` may Annex-B hoist in
+    /// this execution (B.3.3.x, consulted at block entry).
+    pub(crate) fn annex_b_hoists(&self, span: (u32, u32)) -> bool {
+        self.annex_b_hoistable
+            .borrow()
+            .as_ref()
+            .is_some_and(|set| set.contains(&span))
+    }
+
+    /// Record that the block-level function at `(start, end)` may Annex-B
+    /// hoist in this execution.
+    pub(crate) fn note_annex_b_hoist(&self, span: (u32, u32)) {
+        self.annex_b_hoistable
+            .borrow_mut()
+            .get_or_insert_with(Default::default)
+            .insert(span);
+    }
 }
 
 impl Trace for ExecutionContext {
@@ -1451,6 +1480,20 @@ mod tests {
 
     fn name(text: &str) -> JsString {
         JsString::from_utf8(text)
+    }
+
+    /// The context is copied on every call (`execution_context_stack`) and four
+    /// times per generator/async resume, so its size is a hot-path property.
+    /// Both cold fields are lazy/shared: `source` is an `Rc` and the Annex-B
+    /// set is absent until an activation records one. Keep it under 20 words.
+    #[test]
+    fn the_execution_context_stays_small() {
+        let size = std::mem::size_of::<ExecutionContext>();
+        assert!(
+            size <= 160,
+            "ExecutionContext grew to {size} bytes; it is copied per call and \
+             per resume, so move any new cold field behind an Rc or a lazy Box"
+        );
     }
 
     /// A carried id is never handed out again: `reserve_private_ids` raises the
