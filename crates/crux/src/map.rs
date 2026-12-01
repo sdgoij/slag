@@ -358,10 +358,87 @@ impl Map {
 /// arena, and the cache is pruned against that arena's mark
 /// ([`drop_unmarked_empty_maps`]), so a cache shared across arenas would hand a
 /// later isolate a map the sweep freed.
-fn with_empty_map_cache<R>(
-    body: impl FnOnce(&std::cell::RefCell<Vec<(Option<u64>, Handle<Map>)>>) -> R,
-) -> R {
-    crate::heap::with_heap_cell(|| std::cell::RefCell::new(Vec::new()), body)
+///
+/// `entries` is authoritative (the prunes walk it); `direct` is a fast path over
+/// it. Object creation overwhelmingly asks for the same prototype, so a hash of
+/// the prototype id lands on one slot and a single comparison answers instead of
+/// a scan — a program with many prototypes (every class in it) otherwise pays
+/// the whole list on every object it creates. Both are always rebuilt together,
+/// so a slot can never name a map the prune dropped.
+struct EmptyMapCache {
+    direct: Vec<EmptyMapSlot>,
+    entries: Vec<(Option<u64>, Handle<Map>)>,
+}
+
+/// One direct-mapped slot, 16 bytes so the whole table stays a few cache
+/// lines. `map: None` marks the slot empty (object ids can be any `u64`,
+/// including 0); `key` is `u64::MAX` for the null prototype, which has no id.
+#[derive(Clone, Copy)]
+struct EmptyMapSlot {
+    key: u64,
+    map: Option<Handle<Map>>,
+}
+
+/// Power of two; the corpus' object creation is monomorphic per site, so a
+/// handful of slots would do — the size only spreads distinct prototypes.
+const EMPTY_MAP_DIRECT_SLOTS: usize = 64;
+
+fn empty_map_key(prototype: Option<Handle<JsObject>>) -> u64 {
+    prototype.map(|p| p.id()).unwrap_or(u64::MAX)
+}
+
+impl EmptyMapCache {
+    fn new() -> Self {
+        Self {
+            direct: vec![EmptyMapSlot { key: 0, map: None }; EMPTY_MAP_DIRECT_SLOTS],
+            entries: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn slot(key: u64) -> usize {
+        // Object ids are dense small integers, so a multiplicative mix (the
+        // `leaf_cache` shape) spreads them without a real hash.
+        (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize & (EMPTY_MAP_DIRECT_SLOTS - 1)
+    }
+
+    #[inline]
+    fn lookup(&self, key: u64) -> Option<Handle<Map>> {
+        let slot = &self.direct[Self::slot(key)];
+        if slot.map.is_some() && slot.key == key {
+            slot.map
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn fill(&mut self, key: u64, map: Handle<Map>) {
+        let index = Self::slot(key);
+        self.direct[index] = EmptyMapSlot {
+            key,
+            map: Some(map),
+        };
+    }
+
+    /// Rebuild the direct slots from `entries` (after a prune). `entries` is a
+    /// handful of prototypes, so this is cheaper than leaving the fast path
+    /// cold for the creations that follow a collection.
+    fn reindex(&mut self) {
+        self.direct
+            .iter_mut()
+            .for_each(|slot| *slot = EmptyMapSlot { key: 0, map: None });
+        // `entries` is small; a colliding pair keeps the later one, which is
+        // the same thing an insert does.
+        for index in 0..self.entries.len() {
+            let (key, map) = self.entries[index];
+            self.fill(key.unwrap_or(u64::MAX), map);
+        }
+    }
+}
+
+fn with_empty_map_cache<R>(body: impl FnOnce(&std::cell::RefCell<EmptyMapCache>) -> R) -> R {
+    crate::heap::with_heap_cell(|| std::cell::RefCell::new(EmptyMapCache::new()), body)
 }
 
 /// Get or create a canonical empty map for the given prototype.
@@ -374,22 +451,36 @@ pub fn canonical_empty_map(prototype: Option<Handle<JsObject>>) -> Handle<Map> {
     // is where a new link is registered with the elements protector before any
     // child can record a clean-chain verdict against it.
     crate::object::mark_prototype(prototype.as_ref());
-    let key = prototype.map(|p| p.id());
+    let key = empty_map_key(prototype);
     // The cache lookup must not hold its borrow across `Map::new_empty`: a
     // `--gc-stress` collection fires inside the allocation, and the sweep's
     // cache prune (`drop_unmarked_empty_maps`) needs the borrow.
     let cached = with_empty_map_cache(|cache| {
-        cache
-            .borrow()
+        let mut cache = cache.borrow_mut();
+        if let Some(map) = cache.lookup(key) {
+            return Some(map);
+        }
+        // A collision, or the first ask for this prototype: fall back to the
+        // authoritative list and remember the answer in the slot.
+        let found = cache
+            .entries
             .iter()
-            .find(|(k, _)| *k == key)
-            .map(|(_, handle)| *handle)
+            .find(|(k, _)| k.unwrap_or(u64::MAX) == key)
+            .map(|(_, handle)| *handle);
+        if let Some(map) = found {
+            cache.fill(key, map);
+        }
+        found
     });
     if let Some(handle) = cached {
         return handle;
     }
     let handle = Map::new_empty(prototype);
-    with_empty_map_cache(|cache| cache.borrow_mut().push((key, handle)));
+    with_empty_map_cache(|cache| {
+        let mut cache = cache.borrow_mut();
+        cache.entries.push((prototype.map(|p| p.id()), handle));
+        cache.fill(key, handle);
+    });
     handle
 }
 
@@ -403,9 +494,9 @@ pub fn canonical_empty_map(prototype: Option<Handle<JsObject>>) -> Handle<Map> {
 /// collection, so a surviving entry cannot go stale before the next sweep.
 pub(crate) fn drop_unmarked_empty_maps() {
     with_empty_map_cache(|cache| {
-        cache
-            .borrow_mut()
-            .retain(|(_, map)| map.as_any().is_marked());
+        let mut cache = cache.borrow_mut();
+        cache.entries.retain(|(_, map)| map.as_any().is_marked());
+        cache.reindex();
     });
 }
 
@@ -421,10 +512,12 @@ pub(crate) fn drop_unmarked_empty_maps() {
 /// Called with the minor's final mark bits, right before its sweep.
 pub(crate) fn drop_unmarked_young_empty_maps() {
     with_empty_map_cache(|cache| {
-        cache.borrow_mut().retain(|(_, map)| {
+        let mut cache = cache.borrow_mut();
+        cache.entries.retain(|(_, map)| {
             let map = map.as_any();
             !map.is_young() || map.is_marked()
         });
+        cache.reindex();
     });
 }
 
@@ -662,6 +755,31 @@ mod tests {
         let m2 = canonical_empty_map(Some(proto2));
         // Different prototypes → different maps
         assert_ne!(m1.id(), m2.id());
+    }
+
+    /// The direct-mapped fast path must agree with the authoritative list for
+    /// every prototype, including ones that share a slot (more prototypes than
+    /// slots) and a repeat ask after the list has been re-scanned.
+    #[test]
+    fn canonical_empty_map_direct_path_agrees_with_the_list() {
+        let protos: Vec<_> = (0..(super::EMPTY_MAP_DIRECT_SLOTS * 3))
+            .map(|_| JsObject::ordinary_object_create(None))
+            .collect();
+        let first: Vec<_> = protos
+            .iter()
+            .map(|proto| canonical_empty_map(Some(*proto)).id())
+            .collect();
+        // A second pass hits the direct slots (and the collision fallback for
+        // the prototypes that share one).
+        for (proto, id) in protos.iter().zip(&first) {
+            assert_eq!(canonical_empty_map(Some(*proto)).id(), *id);
+        }
+        // Every prototype has its own map, so a slot collision can never serve
+        // the wrong one.
+        let mut ids = first.clone();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), first.len());
     }
 
     #[test]

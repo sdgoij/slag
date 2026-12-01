@@ -2232,6 +2232,38 @@ Verified: `cargo test --workspace` 56 binaries pass; clippy `-D warnings` clean;
 and on the generator and `recursive_fib` rows; test262 language 23726/23726,
 annexB 1086/1086, the `toString` filter 676/676 and the `eval` filter 69/69.
 
+## 2026-12-01: the canonical empty map is direct-mapped
+
+`canonical_empty_map` runs on every ordinary object creation, and it answered
+with a linear scan of the per-heap `(prototype id, map)` list. A program with
+many prototypes (every class in it) pays the whole list per object; the flat
+profile of a creation-heavy probe put the whole function at ~40 cycles, of which
+the scan is the only part that grows.
+
+The list stays authoritative (the two prunes walk it) and a 64-slot direct table
+sits in front: a multiplicative mix of the prototype id picks a 16-byte slot
+(`u64` key + `Option<Handle<Map>>`; emptiness is `map: None`, since object ids
+can be 0), and one comparison answers. A slot collision falls back to the list
+and refills the slot; both prunes rebuild the table from the surviving list, so
+a slot can never name a map the sweep dropped. The first cut used
+`Option<(Option<u64>, Handle<Map>)>` slots, which are 32 bytes — a 2 KB table read
+at a random index measured as a wash; the 16-byte slot keeps it to 1 KB.
+
+Measured paired, same session: a probe creating 3M objects over 200 distinct
+prototypes reads 0.330 vs 0.345 s median (JIT, -4.3%; min -4.5%) and 0.546 vs
+0.569 s jitless (median -4.0%, min -5.3%). The monomorphic probe (`{}` plus
+`Object.create(null)`) is flat with the JIT and 0.469 vs 0.491 s jitless (median
+-4.5%), which is the expected shape: the fast path costs the same as a one-entry
+scan and removes the growth.
+
+Verified: `cargo test --workspace` 56 binaries (the new
+`canonical_empty_map_direct_path_agrees_with_the_list` covers more prototypes
+than slots and a second pass through the direct path); clippy `-D warnings`
+clean; `--gc-stress --gc-verify` on a probe that churns 60k objects across 300
+prototypes and then checks a fresh one's prototype, inherited property and own
+keys; test262 language 23726/23726, built-ins 23821/23821, and the `Object/create`
+(320) and `Object/defineProperty` (1131) filters.
+
 ## Measuring
 
 `.agents/skills/slag-perf-measurement` is the protocol and the trap list: same
