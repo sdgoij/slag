@@ -889,6 +889,10 @@ pub(crate) struct AgentRoots {
     /// are traced below.
     pub(crate) iter_result_realm: std::cell::Cell<Option<Handle<Realm>>>,
     pub(crate) iter_result_map: std::cell::Cell<Option<crux::Handle<crux::Map>>>,
+    /// The base the cached `{value, done}` shape was forked from (the
+    /// canonical empty map for `%Object.prototype%`), so an iteration-result
+    /// object is created directly on it.
+    pub(crate) iter_result_empty: std::cell::Cell<Option<crux::Handle<crux::Map>>>,
     /// The `%Generator.prototype%` methods `dispatch_call` compares a callee
     /// against, resolved once per prototype generation: every `g.next()`
     /// otherwise paid an intrinsic-table hash, three property lookups and
@@ -1496,6 +1500,7 @@ impl AgentRoots {
             finalization_registries: RefCell::new(IdMap::default()),
             iter_result_realm: Cell::new(None),
             iter_result_map: Cell::new(None),
+            iter_result_empty: Cell::new(None),
             generator_methods: Cell::new(None),
             for_of_fast_cells: std::array::from_fn(|_| Cell::new(None)),
             species_fast_cells: std::array::from_fn(|_| Cell::new(None)),
@@ -1839,6 +1844,9 @@ impl Trace for AgentRoots {
             realm.trace(visit);
         }
         if let Some(map) = self.iter_result_map.get() {
+            map.trace(visit);
+        }
+        if let Some(map) = self.iter_result_empty.get() {
             map.trace(visit);
         }
         if let Some(methods) = self.generator_methods.get() {

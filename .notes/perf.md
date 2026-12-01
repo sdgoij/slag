@@ -2172,6 +2172,37 @@ clean; `--gc-stress --gc-verify` on await, a thenable, `using`, rejection, a
 caught rejection, a thenable resolver and a top-level-await module; test262
 annexB 1086/1086, language 23726/23726, built-ins 23821/23821, all 100%.
 
+## 2026-12-01: an iteration result reuses its cached shape; a resume's context moves once
+
+Flat self-time sampling on a 6M-`next()` probe priced the resume path in phases
+(temporary rdtsc counters, gated on an env seam): lookup 49, pre-run 62, the
+compiled run 137 and **post 246** cycles of ~630. `post` split into the iteration
+result object (`ordinary_object_create` 106, adopt 36) and the context pop/store.
+A same-binary seam that skipped the per-resume execution-context push/pop saved
+~30 ns, so the 208-byte `ExecutionContext` moves are real, not noise.
+
+`CreateIterResultObject` had a cached `{value, done}` shape but still resolved
+the canonical empty map again to create the object on:
+`ordinary_object_create` re-entered the empty-map cache (a TLS heap-cell lookup
+plus a `TypeId` scan) on every iterator step. The fork's base is now cached
+beside the shape and the object is created with `ordinary_object_create_with_map`
+(`mark_prototype` already ran when the shape was forked, and is idempotent). The
+resume path also stores the popped context straight into the state — the
+`ok_or_else` + `Some(..)` pair copied it twice — and the compiled resume no
+longer re-derives `suspended_at_delegate`, which is now computed only on the
+interpreter arm that uses it.
+
+Measured paired, same session, on `--corpus` (5 rounds each): generator_loop
+**32.93 -> 30.99 ms** min (median 34.24 -> 32.24, ~-6%), and `for_of_dense`,
+`array_for_each_js` and `destructure` flat. On the 6M-iteration probe: 1.021 ->
+0.970 s min.
+
+Verified: `cargo test --workspace` all pass; clippy `-D warnings` clean;
+`--gc-stress` on the generator row and a yield/return/throw/`yield*` probe
+(identical results stressed and not); test262 language 23726/23726, the
+`generators` filter 556/556, `GeneratorPrototype` 109/109, `for-of` 779/779 and
+the `Iterator` filter 780/780, all 100%.
+
 ## Measuring
 
 `.agents/skills/slag-perf-measurement` is the protocol and the trap list: same

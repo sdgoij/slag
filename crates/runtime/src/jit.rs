@@ -7858,7 +7858,7 @@ pub(crate) fn run_jit_resume_loop(
         .checked_sub(1)
         .and_then(|ip| ir.steps.get(ip))
         .is_some_and(|step| matches!(step, crate::ir::Step::Yield { delegate: true }));
-    match run_jit_resume(agent, vm, ir, resume.clone())? {
+    match run_jit_resume(agent, vm, ir, resume.clone(), suspended_at_delegate)? {
         JitRunOutcome::Value(value) => Ok(crate::ir::VmOutcome::Completed(
             crate::flow::Completion::Return(value),
         )),
@@ -7896,6 +7896,7 @@ pub(crate) fn run_jit_resume(
     vm: &mut Vm,
     ir: &std::rc::Rc<CompiledBody>,
     resume: crate::ir::Resume,
+    suspended_at_delegate: bool,
 ) -> Result<JitRunOutcome, JsError> {
     let Some(hook) = agent.jit_hook else {
         return Ok(JitRunOutcome::Interp);
@@ -7935,12 +7936,8 @@ pub(crate) fn run_jit_resume(
     // An abrupt resume of a `yield*` delegation is delivered to the resume
     // step (spec 15.5.5): the value pushes and `resume_abrupt` carries the
     // kind (mirroring `vm.run`). A plain `yield`/`await` routes the abrupt
-    // through the control machinery (mirroring `vm.run_abrupt`).
-    let suspended_at_delegate = vm
-        .ip
-        .checked_sub(1)
-        .and_then(|ip| ir.steps.get(ip))
-        .is_some_and(|step| matches!(step, crate::ir::Step::Yield { delegate: true }));
+    // through the control machinery (mirroring `vm.run_abrupt`). The caller
+    // already classified the suspension point.
     let (kind, resume_value, push) = match resume {
         crate::ir::Resume::Normal(value) => (0u8, value, true),
         crate::ir::Resume::Throw(value) if suspended_at_delegate => {

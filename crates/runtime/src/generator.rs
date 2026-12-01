@@ -667,14 +667,6 @@ fn resume_body(
         .clone()
         .ok_or_else(|| JsError::new(ErrorKind::TypeError, "no saved body".into()))?;
     agent.roots.execution_context_stack.push(context);
-    // Was the suspension a `yield*` delegation? Its continuation reads the
-    // abrupt completion; a plain `yield` propagates it through the machinery.
-    let suspended_at_delegate = state
-        .vm
-        .as_ref()
-        .and_then(|vm| vm.ip.checked_sub(1))
-        .and_then(|ip| body.steps.get(ip))
-        .is_some_and(|step| matches!(step, crate::ir::Step::Yield { delegate: true }));
     let outcome = {
         let vm = state
             .vm
@@ -692,6 +684,16 @@ fn resume_body(
                 completion,
             )
         } else {
+            // Was the suspension a `yield*` delegation? Its continuation reads
+            // the abrupt completion; a plain `yield` propagates it through the
+            // machinery. Only the interpreter path needs the answer (the
+            // compiled resume re-derives it), so it is not computed on the
+            // machine-code path.
+            let suspended_at_delegate = vm
+                .ip
+                .checked_sub(1)
+                .and_then(|ip| body.steps.get(ip))
+                .is_some_and(|step| matches!(step, crate::ir::Step::Yield { delegate: true }));
             match completion {
                 Resume::Throw(_) | Resume::Return(_) if !suspended_at_delegate => {
                     vm.run_abrupt(agent, &body, completion)
@@ -739,10 +741,15 @@ fn finish_resume(
             )),
             VmOutcome::Paused(_) => Err(crate::ir::pause_without_run()),
             VmOutcome::Suspended(Suspension::Yield { value, delegate }) => {
-                let context = agent.roots.execution_context_stack.pop().ok_or_else(|| {
-                    JsError::new(ErrorKind::TypeError, "no context to pop".into())
-                })?;
-                state.context = Some(context);
+                // One move: the popped context is stored straight into the
+                // state (an `ok_or_else` + `Some(..)` pair copied it twice).
+                state.context = agent.roots.execution_context_stack.pop();
+                if state.context.is_none() {
+                    return Err(JsError::new(
+                        ErrorKind::TypeError,
+                        "no context to pop".into(),
+                    ));
+                }
                 state.flag = GeneratorFlag::SuspendedYield;
                 if delegate {
                     // Spec 15.5.5: GeneratorYield(innerResult) yields the inner

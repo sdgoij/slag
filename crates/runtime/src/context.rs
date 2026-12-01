@@ -124,18 +124,32 @@ pub fn as_object(value: &Value) -> Option<Handle<JsObject>> {
 /// The two `CreateDataProperty` calls dominate the cost on a fresh object
 /// (~100-140 ns each). Fork the two-key shape once per realm and adopt it in
 /// one step; fall back to the sequential defines if the shape cannot be
-/// adopted.
+/// adopted. The fork's own base (the canonical empty map for
+/// `%Object.prototype%`) is cached alongside it, so the object is created on
+/// that map directly instead of resolving it through the canonical-empty-map
+/// cache again (`mark_prototype` has already run when the shape was forked,
+/// and it is idempotent).
+#[derive(Clone, Copy)]
+struct IterResultShape {
+    empty: Handle<Map>,
+    full: Handle<Map>,
+}
+
 pub fn create_iter_result_object(
     agent: &Agent,
     value: Value,
     done: bool,
 ) -> Result<Handle<JsObject>, JsError> {
     let realm = agent.current_realm().ok();
-    let map = iter_result_map(agent, realm);
-    let proto = map.and_then(|map| map.prototype());
-    let object = JsObject::ordinary_object_create(proto);
-    if let Some(map) = map
-        && object.adopt_vector_free_fields(map, &[value, Value::Boolean(done)])
+    let shape = iter_result_shape(agent, realm);
+    let object = match shape {
+        Some(shape) => {
+            JsObject::ordinary_object_create_with_map(shape.full.prototype(), shape.empty)
+        }
+        None => JsObject::ordinary_object_create(None),
+    };
+    if let Some(shape) = shape
+        && object.adopt_vector_free_fields(shape.full, &[value, Value::Boolean(done)])
     {
         return Ok(object);
     }
@@ -148,25 +162,32 @@ pub fn create_iter_result_object(
 /// `%Object.prototype%`, so a realm switch refork. Keying on the realm handle
 /// (rather than the resolved prototype) keeps the intrinsic-table lookup off
 /// the hot path.
-fn iter_result_map(agent: &Agent, realm: Option<Handle<Realm>>) -> Option<Handle<Map>> {
+fn iter_result_shape(agent: &Agent, realm: Option<Handle<Realm>>) -> Option<IterResultShape> {
     let same_realm = match (agent.roots.iter_result_realm.get(), realm) {
         (Some(cached), Some(current)) => cached.ptr_eq(current),
         (None, None) => true,
         _ => false,
     };
-    if same_realm && let Some(map) = agent.roots.iter_result_map.get() {
-        return Some(map);
+    if same_realm
+        && let (Some(empty), Some(full)) = (
+            agent.roots.iter_result_empty.get(),
+            agent.roots.iter_result_map.get(),
+        )
+    {
+        return Some(IterResultShape { empty, full });
     }
     let proto = realm
         .and_then(|realm| realm.intrinsics.get("%Object.prototype%"))
         .and_then(|value| as_object(&value));
     let attrs = MapAttrs::new(true, true, true);
-    let mut map = canonical_empty_map(proto);
+    let empty = canonical_empty_map(proto);
+    let mut map = empty;
     map = map.get_or_create_child(PropertyKey::String(intern_utf8("value")), attrs)?;
     map = map.get_or_create_child(PropertyKey::String(intern_utf8("done")), attrs)?;
     agent.roots.iter_result_realm.set(realm);
+    agent.roots.iter_result_empty.set(Some(empty));
     agent.roots.iter_result_map.set(Some(map));
-    Some(map)
+    Some(IterResultShape { empty, full: map })
 }
 
 /// ToPrimitive (spec 7.1.1) with agent dispatch: an object's builtin
