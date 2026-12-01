@@ -401,10 +401,13 @@ fn is_array_for_to_string(value: &Value) -> Result<bool, JsError> {
 }
 
 /// EnumerableOwnPropertyNames (spec 7.3.23) restricted to string keys.
-fn enumerable_string_keys(agent: &mut Agent, value: &Value) -> Result<Vec<JsString>, JsError> {
+fn enumerable_string_keys(agent: &mut Agent, value: &Value) -> Result<Vec<Value>, JsError> {
     let object = to_object(agent, value)?;
     let obj = as_object(&object)
         .ok_or_else(|| JsError::new(ErrorKind::TypeError, "value is not an object".into()))?;
+    // GC-2: the boxed keys accumulate in a native `Vec` the stack scan cannot
+    // see, and a box on a cache miss allocates.
+    let _stress = crate::ir::StressSuppress::new();
     let mut out = Vec::new();
     for key in obj.own_property_keys()? {
         let PropertyKey::String(id) = key else {
@@ -418,7 +421,7 @@ fn enumerable_string_keys(agent: &mut Agent, value: &Value) -> Result<Vec<JsStri
         // ReferenceError (spec 9.4.6.4 step 4).
         let desc = namespace_live_descriptor(agent, &obj, &key, &prop)?;
         if desc.enumerable.unwrap_or(false) {
-            out.push(crux::lookup(id));
+            out.push(agent.atom_string_value(id));
         }
     }
     Ok(out)
@@ -445,38 +448,20 @@ fn own_keys_of(agent: &mut Agent, value: &Value, want_symbols: bool) -> Result<V
         crate::function::materialize_deferred_own_value(agent, value)?;
     }
     let keys = obj.own_property_keys()?;
-    let count = keys
-        .iter()
-        .filter(|key| {
-            matches!(
-                (key, want_symbols),
-                (PropertyKey::String(_), false) | (PropertyKey::Symbol(_), true)
-            )
-        })
-        .count();
-    // GC-2: define each element on the array as it is boxed — collecting
-    // the `Value`s in a local Vec would leave the earlier boxes in a heap
-    // buffer the conservative stack scan cannot see, and the next
-    // `Handle::new` (per-allocation `--gc-stress`) would sweep them (the
-    // array handle is a stack local, so the scan roots it and its property
-    // vector keeps the defined elements).
-    let array = crate::builtins::array::array_create(agent, count as f64)?;
-    let mut index: u64 = 0;
+    // GC-2: the boxed keys accumulate in a native `Vec`, which the conservative
+    // stack scan cannot see, and a box on a cache miss (`atom_string_value`)
+    // fires a per-allocation stress collection — suppress the window (as
+    // `object_keys` does) and hand the whole list to one dense extend.
+    let _stress = crate::ir::StressSuppress::new();
+    let mut values: Vec<Value> = Vec::with_capacity(keys.len());
     for key in keys {
-        let matches = matches!(
-            (&key, want_symbols),
-            (PropertyKey::String(_), false) | (PropertyKey::Symbol(_), true)
-        );
-        if matches {
-            let value = match key {
-                PropertyKey::String(id) => agent.atom_string_value(id),
-                PropertyKey::Symbol(sym) => Value::Symbol(sym),
-            };
-            array.create_data_property(&JsString::from_utf8(&index.to_string()), value)?;
-            index += 1;
+        match (key, want_symbols) {
+            (PropertyKey::String(id), false) => values.push(agent.atom_string_value(id)),
+            (PropertyKey::Symbol(sym), true) => values.push(Value::Symbol(sym)),
+            _ => {}
         }
     }
-    Ok(Value::Object(array))
+    crate::builtins::array::array_from_values(agent, &values)
 }
 
 /// Object.freeze/Object.seal (spec 20.1.2.7 / 20.1.2.20): a primitive
@@ -1151,16 +1136,7 @@ fn object_keys(agent: &mut Agent, args: &[Value]) -> Result<Value, JsError> {
         return array_of(agent, &keys);
     }
     let keys = enumerable_string_keys(agent, &object)?;
-    // GC-2: the freshly-boxed key strings accumulate in a local Vec
-    // the stack scan cannot see while the next `Handle::new` fires a
-    // stress collection — suppress the window so the half-built Vec
-    // cannot be swept (the array is built by `array_of` after).
-    let _stress = crate::ir::StressSuppress::new();
-    let values: Vec<Value> = keys
-        .into_iter()
-        .map(|key| Value::String(Handle::new(key)))
-        .collect();
-    array_of(agent, &values)
+    array_of(agent, &keys)
 }
 
 /// Object.getOwnPropertyDescriptor (spec 20.1.2.8).

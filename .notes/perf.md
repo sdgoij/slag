@@ -2314,6 +2314,31 @@ getOwnPropertyNames/Reflect.ownKeys, for-in and a computed key write; test262
 `Object/entries` 21/21, `Object/values` 20/20, for-in 153/153 and language
 23726/23726.
 
+## 2026-12-01: the own-key listings build one array, not one define per key
+
+`Object.getOwnPropertyNames`, `Object.getOwnPropertySymbols` and
+`Reflect.ownKeys` pre-sized the result array and then wrote each element with
+`create_data_property(&JsString::from_utf8(&index.to_string()), value)` — a
+formatted index string *and* a per-element define (write barrier, length mirror,
+generation bump) for every key. `Object.keys`'s exotic-receiver fallback boxed
+the same way. They now collect the key values (already shared through
+`atom_string_value`) into one `Vec` and hand it to `array_from_values`, which
+`Object.keys` was already using; the GC-2 window that the per-element define was
+avoiding is covered by a `StressSuppress`, so the `--gc-stress` audit still sees
+nothing unrooted.
+
+Same-session, 200k-call probes: `Object.getOwnPropertyNames` median **0.188 ->
+0.098 s (-48%)**, `Reflect.ownKeys` **0.377 -> 0.285 s (-24%)**. The per-key
+index-string allocation was most of what these builtins spent.
+
+Verified: `cargo test --workspace` 56 binaries; clippy `-D warnings` clean;
+`--gc-stress --gc-verify` on a probe covering names/symbols/ownKeys on a mixed
+string+symbol object, `Object.keys`/`values`/`entries`, and a Proxy receiver for
+the descriptor-re-reading fallback; test262 `Object/getOwnPropertyNames` 45/45,
+`Object/getOwnPropertySymbols` 12/12, `Reflect/ownKeys` 13/13, `Object/keys`
+59/59, `Object/entries` 21/21, `Object/values` 20/20, Proxy `ownKeys` 27/27,
+`Object/*` 3411/3411 and language 23726/23726.
+
 ## Measuring
 
 `.agents/skills/slag-perf-measurement` is the protocol and the trap list: same
