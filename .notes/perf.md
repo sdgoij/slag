@@ -2147,6 +2147,31 @@ rooting edge fixed), rejection, a caught rejection, a thenable resolver and a
 top-level-await module; test262 annexB 1086/1086, language 23726/23726,
 built-ins 23821/23821, all 100%.
 
+## 2026-12-01: a promise resolving function defers its boilerplate
+
+Attribution first: temporarily creating the resolvers with no own properties
+measured **-27%** on promise_churn and -10% on the 20k construct shapes. The
+`length`/`name` defines were about a third of `new Promise`'s capability, and
+their property-vector writes also feed the collector.
+
+A resolving function is now built by `create_internal_builtin` with
+`props_pending` set and its pending name (`""`) on the box;
+`ensure_function_properties` materializes `length` 1 and `name` `""` from the
+resolver record on the first own-property observation, through the same barrier
+every other deferred function uses (a read's chain probe declines while the flag
+is set, `getOwnPropertyNames` materializes the whole set). Snapshot-safe: a
+builtin is only serializable through a host callback, so a resolver never
+round-trips as a deferred builtin and cannot lose its properties to a restore.
+
+Measured same-session against the previous build: promise_churn **-26%** (median
+B/A 0.736), the construct shapes -10%, the async rows flat. The corpus reads
+promise_churn 5.8 -> **4.8 ms** with `mismatches=0`.
+
+Verified: `cargo test --workspace` 6148 pass / 0 fail; clippy `-D warnings`
+clean; `--gc-stress --gc-verify` on await, a thenable, `using`, rejection, a
+caught rejection, a thenable resolver and a top-level-await module; test262
+annexB 1086/1086, language 23726/23726, built-ins 23821/23821, all 100%.
+
 ## Measuring
 
 `.agents/skills/slag-perf-measurement` is the protocol and the trap list: same

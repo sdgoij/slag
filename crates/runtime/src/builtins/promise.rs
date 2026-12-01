@@ -1757,6 +1757,29 @@ mod tests {
         evaluate(source)
     }
 
+    /// A resolving function is created with its boilerplate own properties
+    /// deferred (the two defines were a third of `new Promise`'s capability);
+    /// the first own-property observation must materialize exactly what
+    /// CreateResolvingFunctions specifies.
+    #[test]
+    fn a_resolving_functions_boilerplate_materializes_on_demand() {
+        let value = run("var resolve;
+             new Promise(function (r) { resolve = r; });
+             var d = Object.getOwnPropertyDescriptor(resolve, 'length');
+             if (resolve.length !== 1) throw new Error('length: ' + resolve.length);
+             if (resolve.name !== '') throw new Error('name: ' + resolve.name);
+             if (Object.getOwnPropertyNames(resolve).join(',') !== 'length,name')
+               throw new Error('order: ' + Object.getOwnPropertyNames(resolve));
+             if (d.writable || d.enumerable || !d.configurable)
+               throw new Error('attributes: ' + JSON.stringify(d));
+             'ok'")
+        .unwrap();
+        let ValueKind::String(text) = value.kind() else {
+            panic!("the probe did not return a string");
+        };
+        assert_eq!(text.to_string_lossy(), "ok");
+    }
+
     /// A dropped promise is reclaimed with its record. The record — settled
     /// value, reaction lists, resolving-function flag — is the object's own
     /// payload, so it dies in the collection that frees the object; nothing is

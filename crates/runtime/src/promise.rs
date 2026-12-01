@@ -315,19 +315,24 @@ pub fn create_resolving_functions(
     // no box of its own.
     let flag = crux::function::ResolverFlag::new();
     let make = |is_reject: bool, name: &str| -> Value {
-        let resolver = Function::create_builtin(
-            Some(JsString::from_utf8(name)),
-            1,
+        // CreateBuiltinFunction with its boilerplate own properties (`length`
+        // 1, `name` "") DEFERRED: a resolving function is built per
+        // capability and is rarely inspected, while the two defines cost about
+        // a third of the capability (removing them measured -27% on the
+        // promise_churn row). `ensure_function_properties` materializes them
+        // from this record on the first own-property observation; the pending
+        // name rides on the box, as a deferred ECMAScript function's does.
+        let mut resolver = Function::create_internal_builtin(
             Box::new(|_, _, _| {
                 Err(JsError::new(
                     ErrorKind::TypeError,
                     "Promise resolving functions must be called through the agent".into(),
                 ))
             }),
-            None,
             function_proto,
-        )
-        .expect("builtin creation cannot fail");
+        );
+        resolver.name = Some(JsString::from_utf8(name));
+        resolver.set_props_pending(true);
         resolver.set_resolver(flag, data, is_reject);
         Value::Function(resolver)
     };

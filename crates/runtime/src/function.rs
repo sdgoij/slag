@@ -1329,8 +1329,16 @@ pub(crate) fn ensure_function_properties(
             data.params.clone(),
         )
     }) else {
-        // A function box with no record (a host-made one) has nothing to
-        // materialize from; leave the flag alone rather than guessing.
+        // A function box with no record is a builtin. A promise resolving
+        // function deferred its boilerplate (see `create_resolving_functions`):
+        // CreateResolvingFunctions fixes its `length` (1) and `name` (""). Any
+        // other host-made box has nothing to materialize from, so the flag is
+        // left alone rather than guessed at.
+        if function.resolver().is_some() {
+            define_builtin_boilerplate(function, 1, function.name.clone())?;
+            function.object.bump_generation();
+            function.set_props_pending(false);
+        }
         return Ok(());
     };
     let name = function.name.clone();
@@ -1381,6 +1389,41 @@ fn define_legacy_accessors(agent: &mut Agent, function: &Handle<Function>) -> Re
                 set: Some(setter),
                 enumerable: Some(false),
                 configurable: Some(false),
+            },
+        )?;
+    }
+    Ok(())
+}
+
+/// Define a deferred builtin's boilerplate own properties, in creation order
+/// (`length`, then `name`): the same descriptors `create_builtin` writes, for a
+/// box that carried the values until its first own-property observation.
+fn define_builtin_boilerplate(
+    function: &Handle<Function>,
+    length: u64,
+    name: Option<JsString>,
+) -> Result<(), JsError> {
+    function.define_property(
+        &JsString::from_utf8("length"),
+        &PropertyDescriptor {
+            value: Some(Value::Number(length as f64)),
+            writable: Some(false),
+            get: None,
+            set: None,
+            enumerable: Some(false),
+            configurable: Some(true),
+        },
+    )?;
+    if let Some(name) = name {
+        function.define_property(
+            &JsString::from_utf8("name"),
+            &PropertyDescriptor {
+                value: Some(Value::String(Handle::new(name))),
+                writable: Some(false),
+                get: None,
+                set: None,
+                enumerable: Some(false),
+                configurable: Some(true),
             },
         )?;
     }
