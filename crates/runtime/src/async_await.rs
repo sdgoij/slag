@@ -133,6 +133,13 @@ pub fn call_async_function(
             )
         })?;
     let function_value = function.self_value();
+    // A certified body's bindings are frame slots (see `ordinary_call`'s Cut 3
+    // path): its certification excludes `this`/`arguments`/`new.target`/eval/
+    // import/private names/Annex B, and `setup_certified_frame` fills the
+    // params and `this` slot, so declaration instantiation — which builds the
+    // function env's bindings — is pure cost here. Measured ~3.9k cycles of a
+    // 10.4k no-await async call.
+    let certified = data.ir.as_ref().is_some_and(|ir| ir.scope.is_some());
     let old_env = data.environment;
     let function_env = crate::env::new_function_environment(
         Some(old_env),
@@ -206,16 +213,18 @@ pub fn call_async_function(
             } else {
                 None
             };
-            crate::function::function_declaration_instantiation(
-                agent,
-                &function_value,
-                &data.params,
-                &data.body,
-                data.this_mode,
-                data.strict,
-                args,
-                &function_env,
-            )?;
+            if !certified {
+                crate::function::function_declaration_instantiation(
+                    agent,
+                    &function_value,
+                    &data.params,
+                    &data.body,
+                    data.this_mode,
+                    data.strict,
+                    args,
+                    &function_env,
+                )?;
+            }
             // The VM drives the body's lexical environment (the one
             // function_declaration_instantiation installed on the running
             // context), not the outer function env, so body-level let/const

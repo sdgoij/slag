@@ -2034,6 +2034,33 @@ annexB 1086/1086, language 23726/23726, built-ins 23821/23821 — all 100%, sinc
 `080e9179` fixed the 11 TypedArray NaN-conversion fixtures that were the
 tail of the previous baseline.
 
+## 2026-12-01: a certified async body skips declaration instantiation
+
+The async entry was the remaining per-call cost. An rdtsc phase instrument
+(removed before commit) on the 2000-call async_churn row split a 10.4k-cycle
+call: instantiation 3.9k (38%), attach 2.5k, run 1.5k, state 1.2k, resume
+settle 1.3k, capability 0.5k, env 0.3k, fetch 0.1k.
+
+`call_async_function` ran `function_declaration_instantiation` unconditionally,
+and then `setup_certified_frame` filled the same params from the frame slots.
+`ordinary_call` has skipped instantiation for a certified body since Cut 3 —
+its certification excludes `this`/`arguments`/`new.target`/eval/import/private
+names/Annex B, so the body's bindings are frame slots and no function-env
+bindings are needed. The async path now takes the same branch when
+`ir.scope.is_some()`; a non-certified body (eval, `arguments`, defaults) keeps
+the instantiation.
+
+Measured paired on shape rows of the same binary: async_churn **-30%** (median
+B/A 0.696) and the 20k-iteration await row **-57%** (0.433 — at that size the
+removed per-call bindings were also feeding the collector). The corpus reads
+async_churn 6.1 -> **3.9 ms** (gap 14.7 -> 9.7) with `mismatches=0`.
+
+Verified: `cargo test --workspace` 6146 pass / 0 fail; clippy `-D warnings`
+clean; `--gc-stress --gc-verify` on await, rejection after a suspension, a
+caught await rejection, a returned thenable, `using`, and a thenable resolver;
+test262 annexB 1086/1086, language 23726/23726, built-ins 23821/23821, all
+100%.
+
 ## Measuring
 
 `.agents/skills/slag-perf-measurement` is the protocol and the trap list: same
