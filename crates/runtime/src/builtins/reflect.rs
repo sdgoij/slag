@@ -300,8 +300,8 @@ fn reflect_method(agent: &mut Agent, name: &str, args: &[Value]) -> Result<Value
             let array = crate::builtins::array::array_create(agent, keys.len() as f64)?;
             for (index, key) in keys.into_iter().enumerate() {
                 let value = match key {
-                    PropertyKey::String(id) => Value::String(Handle::new(crux::lookup(id))),
-                    PropertyKey::Symbol(symbol) => Value::Symbol(symbol),
+                    PropertyKey::String(id) => agent.atom_string_value(id),
+                    PropertyKey::Symbol(sym) => Value::Symbol(sym),
                 };
                 array.create_data_property(
                     &crux::string::JsString::from_utf8(&index.to_string()),

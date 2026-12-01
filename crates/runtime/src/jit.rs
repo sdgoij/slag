@@ -5101,9 +5101,7 @@ extern "C" fn object_key_to_property_key(ctx: *mut c_void, key: u64) -> u64 {
     let agent = unsafe { &mut *ctx.agent };
     let key = Value::from_bits(key);
     match crate::context::to_property_key(agent, &key) {
-        Ok(crux::property::PropertyKey::String(id)) => {
-            Value::String(crux::Handle::new(crux::lookup(id))).bits()
-        }
+        Ok(crux::property::PropertyKey::String(id)) => agent.atom_string_value(id).bits(),
         Ok(crux::property::PropertyKey::Symbol(symbol)) => Value::Symbol(symbol).bits(),
         Err(error) => slow_error(ctx, error),
     }
@@ -6761,9 +6759,7 @@ extern "C" fn get_super_computed_keep(ctx: *mut c_void, stack: u64, base: u64, k
         // The converted key's value form for the write (mirroring the
         // interpreter's pop + push of the converted key).
         let key_value = match key {
-            crux::property::PropertyKey::String(id) => {
-                Value::String(crux::Handle::new(crux::lookup(id)))
-            }
+            crux::property::PropertyKey::String(id) => agent.atom_string_value(id),
             crux::property::PropertyKey::Symbol(symbol) => Value::Symbol(symbol),
         };
         // SAFETY: the machine code passed its live working-stack pointer

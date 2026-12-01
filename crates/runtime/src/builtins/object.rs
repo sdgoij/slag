@@ -469,7 +469,7 @@ fn own_keys_of(agent: &mut Agent, value: &Value, want_symbols: bool) -> Result<V
         );
         if matches {
             let value = match key {
-                PropertyKey::String(id) => Value::String(Handle::new(crux::lookup(id))),
+                PropertyKey::String(id) => agent.atom_string_value(id),
                 PropertyKey::Symbol(sym) => Value::Symbol(sym),
             };
             array.create_data_property(&JsString::from_utf8(&index.to_string()), value)?;
@@ -1101,14 +1101,13 @@ fn object_entries(agent: &mut Agent, args: &[Value]) -> Result<Value, JsError> {
         let Some(value) = enumerable_own_value(agent, &object, &obj, *id)? else {
             continue;
         };
-        let text = crux::lookup(*id);
         // CreateArrayFromList: one dense extend, not two per-element defines
         // (each pays the store's write barrier, length mirror and generation
         // bump — `slag-dense-arrays` 9). Nothing observes a fresh pair between
         // its creation and the fill, so the two are the same array.
         let pair = crate::builtins::array::array_from_values(
             agent,
-            &[Value::String(Handle::new(text)), value],
+            &[agent.atom_string_value(*id), value],
         )?;
         entries.push(pair);
     }

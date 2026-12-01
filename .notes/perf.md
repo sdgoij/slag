@@ -2288,6 +2288,32 @@ Verified: `cargo test --workspace`; clippy `-D warnings` clean;
 the getter-hides-a-later-key case; test262 `Object/entries` 21/21,
 `Object/values` 20/20, `Object/keys` 59/59.
 
+## 2026-12-01: key materialization reuses the interned string's box
+
+`Agent::atom_string_value` (an `AtomId` → boxed `Value::String`, direct-mapped,
+64 cells) existed for `SetFunctionName` but the key-materialization paths never
+used it: `Object.entries`/`getOwnPropertyNames`/`Reflect.ownKeys`, for-in's key
+list and the JIT's computed-key helpers each boxed the same interned string again
+(`Handle::new(crux::lookup(id))`), one GC allocation per key per call. All of
+them now go through the cache; a string is immutable, so sharing the box is
+indistinguishable from a fresh one (the enumerable-key cache already shares the
+`Value`s it hands out).
+
+Same-session, 200k-call probes: `Object.entries` median **0.235 → 0.217 s
+(-7.7%)**, `Object.getOwnPropertyNames` 0.196 → 0.187 s (-4.6%), a for-in probe
+flat (the JIT's per-object for-in cache already returns boxed keys, so the change
+reaches the interpreter and the cache misses). `ir_diff.py` reports **0 of 83
+rows** with different IR — the change is lowering-only — so the `opcost/object_keys`
+row's +8% in the same pass is native layout, not this code (that row's loop
+reaches none of the changed functions).
+
+Verified: `cargo test --workspace` 56 binaries; clippy `-D warnings` clean;
+`--gc-stress --gc-verify` on a probe covering keys/values/entries/
+getOwnPropertyNames/Reflect.ownKeys, for-in and a computed key write; test262
+`Object/getOwnPropertyNames` 45/45, `Reflect/ownKeys` 13/13, `Object/keys` 59/59,
+`Object/entries` 21/21, `Object/values` 20/20, for-in 153/153 and language
+23726/23726.
+
 ## Measuring
 
 `.agents/skills/slag-perf-measurement` is the protocol and the trap list: same

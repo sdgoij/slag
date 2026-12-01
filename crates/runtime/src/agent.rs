@@ -3797,7 +3797,7 @@ impl Agent {
             .into_iter()
             .filter_map(|(key, enumerable)| match key {
                 crux::property::PropertyKey::String(id) if enumerable => {
-                    Some(Value::String(Handle::new(crux::lookup(id))))
+                    Some(self.atom_string_value(id))
                 }
                 _ => None,
             })

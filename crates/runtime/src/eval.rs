@@ -1814,7 +1814,7 @@ fn for_in_key_levels_inner(agent: &mut Agent, rhs: &Value) -> Result<Vec<(usize,
                             }
                         }
                         if enumerable {
-                            keys.push((level, key_value(&key)));
+                            keys.push((level, key_value(agent, &key)));
                         }
                     }
                 }
@@ -1841,7 +1841,7 @@ fn for_in_key_levels_inner(agent: &mut Agent, rhs: &Value) -> Result<Vec<(usize,
                                 crate::module::namespace_get(agent, &module, &crux::lookup(*id))?;
                             }
                             if property.enumerable {
-                                keys.push((level, key_value(&key)));
+                                keys.push((level, key_value(agent, &key)));
                             }
                         }
                     }
@@ -2018,9 +2018,9 @@ fn eval_for_in(
     Ok(Completion::Normal(iteration_result))
 }
 
-fn key_value(key: &PropertyKey) -> Value {
+fn key_value(agent: &Agent, key: &PropertyKey) -> Value {
     match key {
-        PropertyKey::String(id) => Value::String(Handle::new(crux::lookup(*id))),
+        PropertyKey::String(id) => agent.atom_string_value(*id),
         PropertyKey::Symbol(_) => Value::Undefined,
     }
 }
