@@ -2339,6 +2339,132 @@ the descriptor-re-reading fallback; test262 `Object/getOwnPropertyNames` 45/45,
 59/59, `Object/entries` 21/21, `Object/values` 20/20, Proxy `ownKeys` 27/27,
 `Object/*` 3411/3411 and language 23726/23726.
 
+## 2026-12-01: the zoo Octane run, and why the JIT lost to the interpreter
+
+This tree's Octane rows on one Windows host (node 24.12 / V8; same session,
+one round, `javascript-zoo/bench/*.js` run directly because the zoo harness
+needs POSIX `rusage`). Scores are Octane's own throughput metric, higher is
+better.
+
+| row | slag before | slag after | node |
+|---|---|---|---|
+| Richards | 697 | 744 | 60 243 |
+| DeltaBlue | 584 | 618 | 166 664 |
+| Crypto | 788 | 783 | 63 956 |
+| RayTrace | 429 | 469 | 119 360 |
+| EarleyBoyer | 435 | 445 | 123 004 |
+| RegExp | 43 | 46 | 15 350 |
+| Splay | 2 190 | 2 784 | 53 002 |
+| NavierStokes | 7 686 | 7 834 | 65 083 |
+| Mandreel | 604 | 644 | 61 539 |
+| gbemu | 1 828 | 2 004 | 162 825 |
+| Box2D | 655 | 839 | 194 648 |
+| zlib | 1 046 (146 s) | 1 069 (143 s) | fails |
+| typescript | timeout >180 s | **2 238 (62.5 s)** | 145 223 |
+
+The table is one round of Octane's own scores per row; the defensible A/B
+numbers are the interleaved ones below, because a single score moves several
+percent between runs.
+
+The flat-self-time sampler (`SLAG_SAMPLE`) named two different bottlenecks:
+
+- `typescript` and `regexp` spent **~50-62% of the run inside Cranelift**
+  (`Context::optimize`, the verifier, `libcall::signature`, settings, regalloc),
+  not executing JavaScript. The old policy compiled **every loop body on its
+  first consult**, so a program made of thousands of short-lived functions paid
+  a compile each. `typescript`'s bounded two-compile probe recorded 624 compiles,
+  ~22 ms each, plus 103 evictions of the 1024-entry cache.
+- `zlib` spent **51% in `Vm::setup_frame`**: `leaf_frame` asked
+  `tdz_store.get(index)` for every slot on every call. The JIT native code was
+  only 18% of the run.
+
+### The tier-up policy
+
+`CompiledBody` now carries `jit_work` (executed-work estimate). Each consult
+adds the body's step count; each interpreted loop back-edge adds one. A body
+compiles once the work reaches `JIT_WORK_THRESHOLD` (default 16 384) **or** the
+consult count reaches `JIT_COMPILE_THRESHOLD` (16). The one exception is a
+script/module top-level body with a loop: it is entered once and has no second
+consult in which to earn a compile, so it keeps the first-consult rule (one
+compile per script). An eviction clears `jit_work` as well as `jit_calls`, so a
+body that lost its slot re-earns it instead of recompiling on the next call.
+
+The back-edge check is a **register-local `track_work`** read once per
+activation in `run_inner_inner`, not a `Vm` field: the first cut stored the
+flag and the limit on `Vm`, and `--jitless` regressed **6.5%** (some tight
+loops 20-29%) from the per-iteration memory access plus the `Vm` layout change.
+With the local, `--jitless` is back to 1.006x (noise) and `switch_dispatch`
+went from 1.289x back to 1.029x. The `JIT_WORK`/`JIT_THRESHOLD` switches are
+the A/B seam; the JIT crate's e2e tests use a thread-local eager seam so they
+still exercise the compiled lanes after one call.
+
+The single-call shape that remains is a loop body called once with all its work
+inside the loop: work accumulated during that call cannot earn a compile for a
+next call that never comes. `navier-stokes` is exactly this shape — with
+work-only tier-up it fell from 7 808 to 184 (2.1 s -> 14.7 s) while the JIT
+compiled 18 bodies, because the hot grid loops were called once each. Making
+first-consult compiles unbounded again fixes it but brings back the `regexp`
+storm (bounded probe: 0.68 -> 2.82 s). The policy is instead a **bounded
+warm-up budget**: a non-script loop body's first consult may compile eagerly,
+while the *actual* compile time spent stays under `SLAG_JIT_EAGER_MS` (default
+100 ms) and the body is at most `SLAG_JIT_EAGER_STEPS` (512). Once the budget
+is spent, tier-up is work-based again. Time, not step count, is the budget:
+compile cost varies by two orders of magnitude with body size. Measured:
+`navier-stokes` 23 bodies fit in the budget -> **2.07 s / 7 538** (control
+2.09 s / 7 818); the bounded `regexp` pays ~0.1 s instead of ~2.1 s;
+`typescript` is unchanged (18.4 s bounded, 62.5 s full).
+
+### The frame fill
+
+`leaf_frame` now bulk-fills (`[Value::Undefined; 8]` or a `vec!`) and only walks
+`tdz_store` when the scope actually has a TDZ slot; params are one
+`copy_from_slice`. The old per-slot `get(...).unwrap_or(false)` was the zlib
+hotspot above.
+
+### Measurements (same session, interleaved, min of 3)
+
+| probe | before | after | |
+|---|---|---|---|
+| typescript, bounded 2 compiles | 22.82 s | **18.23 s** | -20% |
+| typescript, full row | >180 s timeout | **62.5 s**, score 2 238 | completes |
+| regexp, bounded 3 runs | 3.21-3.54 s | **0.71-0.79 s** | 4.5-5x |
+| regexp, full row | 43.24 s | **37.9 s**, score 46 | execution-bound |
+| zlib, bounded 2 runs | 28.43 s | 28.4-29.7 s | flat |
+| zlib, full row | 146.2 s, score 1 046 | **143.0 s**, score 1 069 | ~2-5% |
+| navier-stokes, full row | 2.09 s, score 7 686 | **2.07 s**, score 7 834 | restored by the eager budget |
+| corpus, JIT total | 1 487-1 571 ms | 1 486-1 597 ms | 0.995-1.016x |
+| corpus, `--jitless` total | 3 554-3 584 ms | 3 607-3 719 ms | 1.006-1.046x |
+
+The `--jitless` total is the one number to read carefully. The first build with
+the per-activation local read 1.006x; later builds read up to 1.046x, with
+`switch_dispatch` moving 1.03-1.33x. A cached build identical to the final one
+in `--jitless` (the eager-budget code is never reached in that mode) reads
+1.038x against it on the same rows, so the movement is native layout, not a
+per-iteration cost: the binary grew and the interpreter's hot functions moved.
+Same-binary seams are the instrument for a claim about this path.
+
+Release builds also skip Cranelift's verifier (`SLAG_JIT_VERIFY=1` forces it),
+which was ~6% of codegen. A fast-compile ISA (`opt_level=none`) for large
+bodies was measured and **not kept**: it bought ~3% on `typescript` and cost
+~5% on `zlib`'s small hot bodies.
+
+### What is left
+
+- Full `regexp` is now **execution-bound**: the row's score (46) is the regexp
+  engine, not codegen. The engine's `search_checked`/`exec_checked` and
+  `Flags::parse` are the next target.
+- Full `typescript` is still 62.5 s against node's ~1 s. Its remaining split is
+  compile (~624 bodies) plus interpreted compiler work (`setup_frame`, map
+  lookups, property access). The cache still evicts ~103 times at 1024 entries.
+- `zlib`'s next costs after the frame fix are typed-array `decode_element`/
+  `encode_element_into` and `__udivti3` (128-bit division) in the element
+  index math.
+- A one-shot loop body over 512 steps, or one whose compile falls after the
+  100 ms warm-up budget, still has no second consult in which to earn a
+  work-based compile. Reaching those needs a static trip-count hint or an
+  on-stack replacement entry at the loop header; the eager budget is the
+  bounded approximation in this cut.
+
 ## Measuring
 
 `.agents/skills/slag-perf-measurement` is the protocol and the trap list: same

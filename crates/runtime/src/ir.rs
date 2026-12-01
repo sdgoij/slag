@@ -2186,14 +2186,20 @@ pub struct CompiledBody {
     /// body with the typer's read guards off on the next consult: the same
     /// guard cannot strand the run twice (`scratch/row/h7`).
     pub deopt_retries: std::cell::Cell<u32>,
-    /// Cut 69: the number of JIT consultations this body received while
-    /// below `crate::jit::JIT_COMPILE_THRESHOLD` (saturating). A
-    /// straight-line body (`has_loop` false) is run interpreted until the
-    /// count reaches the threshold, then compiles on the next consult; a
-    /// loop body compiles on the first consult. The count is shared across
-    /// every `Rc` clone of the body (the per-site closures of one body), so
-    /// the consult counts aggregate.
+    /// The number of JIT consultations this body received while below the
+    /// promotion thresholds (saturating). Shared across every `Rc` clone of
+    /// the body (the per-site closures of one body), so the consult counts
+    /// aggregate.
     pub jit_calls: std::cell::Cell<u32>,
+    /// Executed-work estimate used to earn a compile (saturating). Each
+    /// consult contributes the body's straight-line step count and every
+    /// interpreted loop back-edge contributes one more, so a body that runs a
+    /// long loop inside a single call accumulates work even though its
+    /// consult count stays at one. A body compiles once this reaches the
+    /// work threshold (or the consult count reaches its floor); a body that
+    /// runs briefly stays interpreted, which is what keeps a program made of
+    /// thousands of one-shot bodies from paying a Cranelift compile each.
+    pub jit_work: std::cell::Cell<u32>,
     /// How many times this body has been evicted from the JIT cache. A body
     /// that lost its slot has to earn a recompilation the way a straight-line
     /// body earns its first one — otherwise a body used once per frame is
@@ -2219,11 +2225,17 @@ pub struct CompiledBody {
     /// bodies, so the check has to be per name. Empty when the body reads no
     /// global through the chain.
     pub ident_names: Vec<crux::AtomId>,
-    /// Cut 69: whether the body contains a loop (see [`body_has_loop`]).
-    /// Loop bodies compile on first JIT use — they run once with many
-    /// internal iterations, so a pure call-count threshold would never
-    /// promote them.
+    /// Whether the body contains a loop (see [`body_has_loop`]). Retained for
+    /// introspection and tests; tier-up no longer keys on it for functions —
+    /// executed work ([`CompiledBody::jit_work`]) decides, so a body with a
+    /// short loop can stay interpreted while a loop-less body that runs long
+    /// enough promotes.
     pub has_loop: bool,
+    /// Whether this is a script/module top-level body. Such a body is entered
+    /// once and runs the program's top-level loops, so it has no second call
+    /// in which to earn a compile from executed work: it keeps the
+    /// compile-on-first-consult rule (bounded to one compile per script).
+    pub is_script: bool,
     /// M10: whether the body contains a `Step::CallApply` site. The JIT's
     /// per-run context snapshots the realm's `apply`/`call` intrinsic bits
     /// only for such bodies (the snapshot costs a realm + intrinsics read
@@ -4127,34 +4139,35 @@ impl Frame {
 /// order), `var`s undefined, `let`/`const` slots in the TDZ. Shared by
 /// `Vm::setup_frame` and the Cut 25 leaf-inline (which swaps it in for the
 /// duration of the leaf's run).
+///
+/// The no-TDZ case is the common one (params and `var`s), so it is a bulk
+/// fill and a slice copy; the per-slot TDZ check only runs when the scope has
+/// at least one `let`/`const` slot. The old form asked `tdz_store.get(index)`
+/// for every slot on every call, which made frame setup 51% of a zlib run.
 fn leaf_frame(scope: &ScopeInfo, args: &[Value]) -> Frame {
+    let has_tdz = scope.tdz_store.iter().any(|&tdz| tdz);
+    let arity = scope.arity.min(args.len());
     if scope.frame_size <= INLINE_FRAME {
-        let mut buf = std::array::from_fn(|index| {
-            // A `let`/`const` slot starts in the TDZ (`LoadLocal`/`StoreLocal`
-            // check the marker); params and `var`s start `undefined`.
-            if scope.tdz_store.get(index).copied().unwrap_or(false) {
-                Value::uninitialized()
-            } else {
-                Value::Undefined
+        let mut buf = [Value::Undefined; INLINE_FRAME];
+        if has_tdz {
+            for (index, &tdz) in scope.tdz_store.iter().enumerate().take(INLINE_FRAME) {
+                if tdz {
+                    buf[index] = Value::uninitialized();
+                }
             }
-        });
-        for (index, arg) in args.iter().take(scope.arity).enumerate() {
-            buf[index] = *arg;
         }
+        buf[..arity].copy_from_slice(&args[..arity]);
         Frame::Inline(buf)
     } else {
-        let mut slots: Vec<Value> = (0..scope.frame_size)
-            .map(|index| {
-                if scope.tdz_store[index] {
-                    Value::uninitialized()
-                } else {
-                    Value::Undefined
+        let mut slots = vec![Value::Undefined; scope.frame_size];
+        if has_tdz {
+            for (index, &tdz) in scope.tdz_store.iter().enumerate().take(scope.frame_size) {
+                if tdz {
+                    slots[index] = Value::uninitialized();
                 }
-            })
-            .collect();
-        for (index, arg) in args.iter().take(scope.arity).enumerate() {
-            slots[index] = *arg;
+            }
         }
+        slots[..arity].copy_from_slice(&args[..arity]);
         Frame::Heap(slots)
     }
 }
@@ -5771,6 +5784,23 @@ impl Vm {
     /// scope analysis certified.
     pub fn setup_frame(&mut self, scope: &ScopeInfo, args: &[Value]) {
         self.frame = leaf_frame(scope, args);
+    }
+
+    /// Account one interpreted loop iteration toward the body's JIT tier-up
+    /// budget. A loop body used to compile on its first consult; that made a
+    /// program built from thousands of short-lived loops pay a Cranelift
+    /// compile for each (Octane's `typescript` spent ~62% of its time in
+    /// codegen). Work is counted instead, so a body compiles only after the
+    /// interpreter has run it long enough for the compile to pay for itself.
+    ///
+    /// Callers gate this on a local `track_work` (a register, not a `Vm`
+    /// field), so `--jitless` pays no memory access at a back edge.
+    #[inline]
+    fn note_loop_work(&self, body: &CompiledBody, work_limit: u32) {
+        let work = body.jit_work.get();
+        if work < work_limit {
+            body.jit_work.set(work.saturating_add(1));
+        }
     }
 
     /// The frame's slots, copied out for a debugger evaluation
@@ -9979,6 +10009,16 @@ impl Vm {
             self.pending_call.is_none(),
             "a withdrawn call must be performed before the next body step"
         );
+        // Tier-up accounting is a register value, not a `Vm` field: without a
+        // JIT cache there is nothing to tier into, and a `--jitless` back edge
+        // must not touch memory for it. Read once per activation; the hook
+        // cannot change during a run.
+        let track_work = agent.jit_hook.is_some();
+        let work_limit = if track_work {
+            crate::jit::work_threshold()
+        } else {
+            0
+        };
         loop {
             let steps = &body.steps;
             let step = match steps.get(self.ip) {
@@ -10294,12 +10334,18 @@ impl Vm {
                         if crux::heap::allocation_budget_exceeded() {
                             agent.maybe_collect();
                         }
+                        if track_work {
+                            self.note_loop_work(body, work_limit);
+                        }
                     }
                     self.ip = *target
                 }
                 Step::JumpIfFalse(target) => {
                     let value = self.pop();
                     if !truthy(&value) {
+                        if *target < self.ip && track_work {
+                            self.note_loop_work(body, work_limit);
+                        }
                         self.ip = *target;
                     }
                 }
@@ -10319,6 +10365,10 @@ impl Vm {
                     }
                     if crux::heap::allocation_budget_exceeded() {
                         agent.maybe_collect();
+                    }
+                    // The head is the loop's back edge: one executed iteration.
+                    if track_work {
+                        self.note_loop_work(body, work_limit);
                     }
                     // The fused canonical loop head: increment, re-test, and
                     // jump back (or out) in one dispatch — the body dispatches
@@ -10616,10 +10666,12 @@ impl Vm {
                 | Step::JumpIfNotNullishKeep(..)
                 | Step::InvalidAssignmentTarget
                 | Step::Await { .. }
-                | Step::ImportMeta) => match self.cold_misc(agent, body, step)? {
-                    StepControl::Next => {}
-                    StepControl::Outcome(outcome) => return Ok(outcome),
-                },
+                | Step::ImportMeta) => {
+                    match self.cold_misc(agent, body, step, track_work, work_limit)? {
+                        StepControl::Next => {}
+                        StepControl::Outcome(outcome) => return Ok(outcome),
+                    }
+                }
                 step @ (Step::ScriptGlobalFlush { .. }
                 | Step::ScriptGlobalReload { .. }
                 | Step::FunctionDecl { .. }
@@ -28266,10 +28318,12 @@ pub fn compile_body(
             jit_info: std::cell::Cell::new(0),
             deopt_retries: std::cell::Cell::new(0),
             jit_calls: std::cell::Cell::new(0),
+            jit_work: std::cell::Cell::new(0),
             jit_evictions: std::cell::Cell::new(0),
             jit_used: std::cell::Cell::new(0),
             ident_names,
             has_loop,
+            is_script: false,
             has_call_apply,
             has_call_intrinsic,
             max_stack,
@@ -28363,10 +28417,12 @@ pub fn compile_statements(
         jit_info: std::cell::Cell::new(0),
         deopt_retries: std::cell::Cell::new(0),
         jit_calls: std::cell::Cell::new(0),
+        jit_work: std::cell::Cell::new(0),
         jit_evictions: std::cell::Cell::new(0),
         jit_used: std::cell::Cell::new(0),
         ident_names,
         has_loop,
+        is_script: true,
         has_call_apply,
         has_call_intrinsic,
         max_stack,
@@ -28421,10 +28477,12 @@ pub(crate) fn compile_eval_in_frame(
         jit_info: std::cell::Cell::new(0),
         deopt_retries: std::cell::Cell::new(0),
         jit_calls: std::cell::Cell::new(0),
+        jit_work: std::cell::Cell::new(0),
         jit_evictions: std::cell::Cell::new(0),
         jit_used: std::cell::Cell::new(0),
         ident_names,
         has_loop,
+        is_script: false,
         has_call_apply,
         has_call_intrinsic,
         max_stack,

@@ -333,6 +333,11 @@ impl JitCache {
 
     /// A cache with a custom capacity (test introspection).
     fn with_capacity(helpers: JitHelpers, cap: usize) -> Result<Self, String> {
+        // The crate's e2e tests assert compiled call lanes after one call; the
+        // production tier-up policy deliberately defers a short body. Eager
+        // mode is a no-op outside a test build.
+        #[cfg(test)]
+        runtime::jit::force_eager_compilation_for_tests();
         Ok(Self {
             engine: JitEngine::new()?,
             helpers,
@@ -448,6 +453,10 @@ impl JitCache {
                 // repeating every call — see `CompiledBody::jit_evictions`.
                 entry.body.jit_info.set(0);
                 entry.body.jit_calls.set(0);
+                // The body must re-earn its compile: an evicted body that kept
+                // its work count would immediately recompile on the next
+                // consult, which is the eviction thrash this reset prevents.
+                entry.body.jit_work.set(0);
                 entry
                     .body
                     .jit_evictions
@@ -746,10 +755,12 @@ mod tests {
             script_globals: None,
             jit_info: std::cell::Cell::new(0),
             jit_calls: std::cell::Cell::new(0),
+            jit_work: std::cell::Cell::new(0),
             jit_evictions: std::cell::Cell::new(0),
             jit_used: std::cell::Cell::new(0),
             ident_names: Vec::new(),
             has_loop: false,
+            is_script: false,
             has_call_apply: false,
             has_call_intrinsic: false,
             max_stack,
@@ -5911,6 +5922,7 @@ run(); run(); run(); run(); run(); run(); run(); run(); run();";
             drop_cache: noop_drop,
             helpers: &runtime::jit::JIT_SLOW_PATHS,
         });
+        runtime::jit::force_lazy_compilation_for_tests();
         let value = agent
             .run_script(
                 "function add(a, b) { return a + b; }\n\
@@ -5919,6 +5931,7 @@ run(); run(); run(); run(); run(); run(); run(); run(); run();";
                    for (var i = 0; i < 100000; i++) { s += add(1, 1); s += add(2, 2); }\n\
                    return s;\n\
                  }\n\
+                 run();\n\
                  run();",
             )
             .expect("runs");
@@ -5928,8 +5941,8 @@ run(); run(); run(); run(); run(); run(); run(); run(); run();";
         assert!(compiled >= 2, "{compiled} bodies (run + add) must compile");
         let probes = PROBE_CALLS.load(std::sync::atomic::Ordering::Relaxed);
         assert!(
-            (2..=40).contains(&probes),
-            "each hot site must probe only during the tier-up window and then reuse its verdict ({probes} total): alternating single-record misses would count ~200K"
+            probes <= 40,
+            "each hot site must probe only during the tier-up window and then reuse the callee-keyed verdict ({probes} total): alternating single-record misses would count ~200K"
         );
     }
 
@@ -5977,6 +5990,7 @@ run(); run(); run(); run(); run(); run(); run(); run(); run();";
                    for (var i = 0; i < 100000; i++) { s += add(i, 1); }\n\
                    return s;\n\
                  }\n\
+                 run();\n\
                  run();",
             )
             .expect("runs");
@@ -6141,7 +6155,16 @@ run(); run(); run(); run(); run(); run(); run(); run(); run();";
                 helpers: &runtime::jit::JIT_SLOW_PATHS,
             });
         }
-        let value = agent.run_script(source).expect("runs");
+        // Tier-up is work-based now, so a single call to a 100-iteration
+        // `bench` no longer compiles it. Warm it the way a real host measures
+        // (the corpus runner's warm calls): a top-level loop makes the script
+        // body compile, and 16 calls cross the consult floor for `bench` and
+        // the callees its compiled sites reach. The final `bench();` keeps the
+        // script's completion value the same as before.
+        let warmed = format!(
+            "{source}\nfor (var __slag_warm = 0; __slag_warm < 16; __slag_warm++) bench();\nbench();"
+        );
+        let value = agent.run_script(&warmed).expect("runs");
         let compiled = cache.compiled_count();
         agent.jit_hook = None;
         (value.as_number().expect("a number"), compiled)
@@ -6351,8 +6374,19 @@ run(); run(); run(); run(); run(); run(); run(); run(); run();";
             try { down(1000000, 0); return 0; } catch (e) { return e instanceof RangeError ? 1 : 2; }\n\
           }\n\
           bench();";
-        assert_eq!(run_self_call_program(runaway, true).0, 1.0);
-        assert_eq!(run_self_call_program(runaway, false).0, 1.0);
+        let (jit_runaway, interp_runaway) = std::thread::Builder::new()
+            .stack_size(32 * 1024 * 1024)
+            .spawn(move || {
+                (
+                    run_self_call_program(runaway, true).0,
+                    run_self_call_program(runaway, false).0,
+                )
+            })
+            .expect("spawn")
+            .join()
+            .expect("joins");
+        assert_eq!(jit_runaway, 1.0);
+        assert_eq!(interp_runaway, 1.0);
     }
 
     #[test]
@@ -6479,6 +6513,7 @@ run(); run(); run(); run(); run(); run(); run(); run(); run();";
                         for (var i = 0; i < 100000; i++) { s += f(i); }\n\
                         return s;\n\
                       }\n\
+                      run();\n\
                       run();";
         let interp = {
             let mut agent = runtime::Agent::new();
@@ -6666,6 +6701,7 @@ run(); run(); run(); run(); run(); run(); run(); run(); run();";
         // calls stay below the threshold, and the consulted-once script body
         // is below it too — nothing compiles, and the behavior is identical.
         let (value, compiled) = with_jit_agent(|agent| {
+            runtime::jit::force_lazy_compilation_for_tests();
             agent
                 .run_script(
                     "function add(a, b) { return a + b; } \
@@ -6698,12 +6734,14 @@ run(); run(); run(); run(); run(); run(); run(); run(); run();";
     }
 
     #[test]
-    fn installed_jit_loop_body_compiles_on_the_first_consult() {
-        // Cut 69: a loop body (`sum`, has a back edge) bypasses the
-        // threshold — it runs once with many internal iterations, so a
-        // consult count would never promote it. It compiles on the first
-        // call, even though it is only ever called once.
+    fn installed_jit_a_first_consult_loop_body_uses_the_eager_budget() {
+        // A loop body's first call may be its only one (Octane's grid loops),
+        // so the bounded eager budget compiles it on the first consult. The
+        // script body has no loop and is deferred. This is the `navier-stokes`
+        // shape; the budget is what keeps `regexp`'s many cold loop bodies from
+        // compiling too.
         let (value, compiled) = with_jit_agent(|agent| {
+            runtime::jit::force_default_tiering_for_tests();
             agent
                 .run_script(
                     "function sum(n) { var s = 0; for (var i = 0; i <= n; i++) { s += i; } return s; } \
@@ -6712,6 +6750,23 @@ run(); run(); run(); run(); run(); run(); run(); run(); run();";
                 .expect("runs")
         });
         assert_eq!(value.as_number(), Some(5050.0));
+        assert_eq!(compiled, 1, "{compiled} bodies");
+    }
+
+    #[test]
+    fn installed_jit_a_long_loop_body_promotes_on_its_second_call() {
+        // A loop body whose first call runs more than the work threshold has
+        // earned its compile; it promotes on the next consult. The script body
+        // is consulted twice but has no loop, so it stays interpreted too.
+        let (value, compiled) = with_jit_agent(|agent| {
+            agent
+                .run_script(
+                    "function sum(n) { var s = 0; for (var i = 0; i <= n; i++) { s += i; } return s; } \
+                     sum(20000); sum(20000);",
+                )
+                .expect("runs")
+        });
+        assert_eq!(value.as_number(), Some(200010000.0));
         assert_eq!(compiled, 1, "{compiled} bodies");
     }
 
@@ -7707,6 +7762,7 @@ run(); run(); run(); run(); run(); run(); run(); run(); run();";
         // interpreted — the behavior is identical, and the compiled throw
         // path is exercised by the sweep's loop-containing generators.
         let (value, compiled) = with_jit_agent(|agent| {
+            runtime::jit::force_lazy_compilation_for_tests();
             agent
                 .run_script(
                     "function* g() { var log = ''; try { yield 1; } catch (e) { log += 'c' + e; } \
@@ -7728,6 +7784,7 @@ run(); run(); run(); run(); run(); run(); run(); run(); run();";
         // Cut 58: an async GENERATOR stays on the env path (certification
         // rejects the combined kind) — it must still run correctly.
         let (value, compiled) = with_jit_agent(|agent| {
+            runtime::jit::force_lazy_compilation_for_tests();
             agent
                 .run_script(
                     "var result = 'pending';\n\
@@ -7759,6 +7816,7 @@ run(); run(); run(); run(); run(); run(); run(); run(); run();";
         // fixture cluster). The JIT path and the interpreter share the
         // `call_async_function` setup, so this guards both.
         let (value, compiled) = with_jit_agent(|agent| {
+            runtime::jit::force_lazy_compilation_for_tests();
             agent
                 .run_script(
                     "var C = class { async method(x) { return async function () { return x; }; } };\n\

@@ -441,3 +441,40 @@ The general rule, and the reason the probe's flush exists at all: a resume point
 inside a fused run needs the boundary, and the only way to have it is to not
 have swallowed it. If you add a fusion that swallows an effect, audit every
 `Imm::Int` and `Imm::RegResume` the fused range can produce.
+
+## 40. Tier-up is work-based; a script body is the only first-consult compile
+
+`lookup_info` no longer keys on `has_loop`. `CompiledBody::jit_work`
+accumulates the body's step count per consult plus one per interpreted loop
+back-edge, and a body compiles when it reaches `JIT_WORK_THRESHOLD` (default
+16 384) or `JIT_COMPILE_THRESHOLD` (default 16) consults. The exception is a
+script/module top-level body with a loop: it is entered once and has no second
+consult, so it keeps the first-consult rule (one compile per script). An
+eviction clears `jit_work` as well as `jit_calls`, or an evicted body would
+immediately recompile — the eviction thrash the reset exists to prevent.
+
+Traps, all paid for in the 2026-12-01 arc:
+
+- **The back-edge check must be a register local, not a `Vm` field.**
+  `run_inner_inner` computes `track_work = agent.jit_hook.is_some()` once per
+  activation and passes it (with `work_limit`) to `cold_misc`. The first cut
+  stored both on `Vm` and `--jitless` regressed **6.5%** (tight loops 20-29%)
+  from the per-iteration memory access plus the `Vm` layout change; with the
+  local it is back to 1.006x and `switch_dispatch` returns from 1.289x to
+  1.029x.
+- **A one-shot loop body needs the bounded eager budget.** A body that runs its
+  whole loop in one call has no second consult to earn a work-based compile;
+  `navier-stokes` fell from ~7 800 to 184 with work-only tier-up. The first
+  consult may compile a non-script loop body while the *actual* compile time
+  spent stays under `SLAG_JIT_EAGER_MS` (100 ms) and the body is
+  <= `SLAG_JIT_EAGER_STEPS` (512); then tier-up is work-based again. Unbounded
+  eager compiles bring the `regexp` storm back, so the budget is not optional.
+  Reaching a body beyond it needs a static trip-count hint or an OSR entry.
+- **The e2e tests use a thread-local eager seam.** `JitCache::new` sets it in a
+  `cfg(test)` build so tests that assert compiled call lanes after one call
+  still do. A test that asserts the production deferral policy calls
+  `runtime::jit::force_lazy_compilation_for_tests()` first; the flag is
+  thread-local so parallel tests do not race.
+- **`SLAG_JIT_WORK` / `SLAG_JIT_THRESHOLD` are the same-binary seams** for a
+  policy sweep; `SLAG_JIT_STATS=1` prints the compile/refuse/evict/deopt
+  counters at exit.

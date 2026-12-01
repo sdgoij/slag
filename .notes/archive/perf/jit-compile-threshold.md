@@ -1,5 +1,12 @@
 # Plan: JIT compile threshold (Cut 69)
 
+> **Superseded 2026-12-01.** The loop-body exemption below was measured and
+> removed: compiling every loop body on its first consult made whole programs
+> (`typescript`, `regexp`) spend 50-62% of their run in Cranelift. Tier-up is
+> now work-based (`CompiledBody::jit_work`, `JIT_WORK_THRESHOLD`), with only a
+> script/module top-level body keeping the first-consult rule. See
+> `.notes/perf.md`'s 2026-12-01 entry and `slag-jit` §40.
+
 ## 1. Problem (measured)
 
 | Build | JIT (default) | `--jitless` |

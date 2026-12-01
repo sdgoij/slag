@@ -60,6 +60,10 @@ Each of these has a section in the file named; none is guessable from the code.
 - **A body that bails the optimizing tier looks fine** (`opt-tier.md` §24,
   `call-lanes.md` §17): `JIT_DUMP_CLIF=1` prints `opt bail: Step("…")`, and a
   missing `emit_step`/lift arm is a silent 10-30% loss on exactly those rows.
+- **Tier-up is work-based, and the back-edge check must stay a register local**
+  (`opt-tier.md` §40): storing `track_work` on `Vm` regressed `--jitless` 6.5%;
+  a script body with a loop is the only unbudgeted first-consult compile, and
+  a one-shot loop body gets the bounded `SLAG_JIT_EAGER_MS` budget.
 - **A probe that never hits is indistinguishable from a fast one**
   (`member-reads.md` §35.1): check the table pointer *and* the slot arithmetic
   against the runtime's index function before touching the gates.

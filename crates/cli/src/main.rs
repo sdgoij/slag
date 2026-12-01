@@ -307,6 +307,15 @@ fn run(command: Command) -> Result<(), u8> {
                     "  SLAG_WIDEN=0              disable narrow's effect widening (default: on)"
                 );
                 eprintln!(
+                    "  SLAG_JIT_WORK=N           executed-work count that earns a compile (default: 16384)"
+                );
+                eprintln!(
+                    "  SLAG_JIT_THRESHOLD=N      consult count that earns a compile (default: 16)"
+                );
+                eprintln!(
+                    "  SLAG_JIT_VERIFY=1         keep Cranelift's IR verifier in release (default: off)"
+                );
+                eprintln!(
                     "  JIT_DUMP_IR=1             dump the optimizing tier's SSA IR to stderr"
                 );
                 eprintln!("                            and its materialization census");
@@ -500,6 +509,7 @@ fn run_file_inner(file: &str, args: &[String], options: &Options, source: &str) 
         drain_until_quiet(&mut context, std::time::Duration::from_secs(15));
     }
     finish_gc_trace();
+    dump_jit_stats();
     match result {
         // A script file's completion value is not printed (matching node et
         // al.); the REPL prints its own results.
@@ -524,6 +534,7 @@ fn run_module_file(file: &str, args: &[String], options: &Options, source: &str)
         drain_until_quiet(&mut context, std::time::Duration::from_secs(15));
     }
     finish_gc_trace();
+    dump_jit_stats();
     result.map_err(|error| {
         eprintln!("slag: {}", render_error(&mut context, &error));
         1
@@ -745,6 +756,19 @@ fn apply_nursery_options(context: &mut Context, options: &Options) {
 /// `last_minor` line pairs the most recent minor's pause with the live set it
 /// ran against — the "pause independent of the live set" check reads that
 /// together with the live column of the per-collection lines.
+/// `SLAG_JIT_STATS`: the process-global tier-up counters at exit. Diagnostic
+/// only, so a benchmark can report how many bodies a run compiled.
+fn dump_jit_stats() {
+    if std::env::var_os("SLAG_JIT_STATS").is_none() {
+        return;
+    }
+    let stats = runtime::jit::jit_stats();
+    eprintln!(
+        "jit-stats\tcompiled={}\trefused={}\tevicted={}\tdeopted={}",
+        stats.compiled, stats.refused, stats.evicted, stats.deopted
+    );
+}
+
 fn finish_gc_trace() {
     if !crux::heap::gc_trace_enabled() {
         return;

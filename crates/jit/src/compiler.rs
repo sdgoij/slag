@@ -71,8 +71,30 @@ const TRY_FRAME_HANDLER_OFFSET: usize = std::mem::offset_of!(TryFrame, handler);
 const TRY_FRAME_SAVED_ENV_OFFSET: usize = std::mem::offset_of!(TryFrame, saved_env);
 const TRY_FRAME_ENV_DEPTH_OFFSET: usize = std::mem::offset_of!(TryFrame, env_depth);
 
+/// Build one native ISA for `opt_level`. The Cranelift verifier re-checks IR
+/// this crate generates, so release builds skip it (it was ~6% of codegen);
+/// debug builds and tests keep it on, and `SLAG_JIT_VERIFY=1` forces it.
+fn build_isa(opt_level: &str) -> Result<Arc<dyn TargetIsa>, String> {
+    let mut flag_builder = settings::builder();
+    flag_builder
+        .set("opt_level", opt_level)
+        .map_err(|e| e.to_string())?;
+    if !cfg!(debug_assertions) && std::env::var_os("SLAG_JIT_VERIFY").is_none() {
+        flag_builder
+            .set("enable_verifier", "false")
+            .map_err(|e| e.to_string())?;
+    }
+    let flags = settings::Flags::new(flag_builder);
+    cranelift_native::builder()?
+        .finish(flags)
+        .map_err(|e| e.to_string())
+}
+
 /// The native-code generation engine: a native `TargetIsa` plus reusable
-/// compilation contexts.
+/// compilation contexts. The verifier is skipped in release builds (see
+/// [`build_isa`]); code quality is `opt_level=speed` for both tiers — a
+/// fast-compile ISA was measured and is not a net win (it saved ~3% on
+/// `typescript` and cost ~5% on `zlib`'s small hot bodies).
 pub struct JitEngine {
     isa: Arc<dyn TargetIsa>,
     /// Whether the optimizing-tier IR lowering (`.notes/archive/perf/optimizing-tier-impl.md`)
@@ -82,8 +104,8 @@ pub struct JitEngine {
 }
 
 impl JitEngine {
-    /// Build a native ISA (host triple + `opt_level=speed`). The optimizing
-    /// tier is enabled by `SLAG_OPT`.
+    /// Build the native ISAs (host triple). The optimizing tier is enabled by
+    /// `SLAG_OPT`.
     pub fn new() -> Result<Self, String> {
         // The optimizing tier is on by default; `SLAG_OPT=0` disables it (a body
         // the lift refuses keeps the per-step path either way).
@@ -92,15 +114,10 @@ impl JitEngine {
 
     /// Build an engine with the optimizing-tier lowering explicitly on or off.
     pub fn with_opt(opt: bool) -> Result<Self, String> {
-        let mut flag_builder = settings::builder();
-        flag_builder
-            .set("opt_level", "speed")
-            .map_err(|e| e.to_string())?;
-        let flags = settings::Flags::new(flag_builder);
-        let isa = cranelift_native::builder()?
-            .finish(flags)
-            .map_err(|e| e.to_string())?;
-        Ok(Self { isa, opt })
+        Ok(Self {
+            isa: build_isa("speed")?,
+            opt,
+        })
     }
 
     /// Lower a hand-built IR function directly, bypassing the lift — the seam

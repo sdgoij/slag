@@ -34,6 +34,11 @@ measurement and the knobs an embedder can experiment with; `SLAG_OPT` and
 | `SLAG_UNBOX` | on | `=0` disables the **raw-f64 chain pass** (`pass/unbox.rs`): arithmetic results are then NaN-box canonicalized per operation instead of where the value leaves the chain. |
 | `SLAG_CHAIN_PROBE` | on | `=0` disables the **inline prototype-chain read probe** (`compiler.rs::emit_chain_cell_probe`): a named read then always takes the `get_member_name` helper, as before the cache was inlined. A same-binary seam, since the probe's effect across two binaries mixes in native layout. |
 | `SLAG_WIDEN` | on | `=0` disables `narrow`'s **effect widening**. |
+| `SLAG_JIT_THRESHOLD` | `16` | The consult count at which a body is compiled even if its executed-work count is low. |
+| `SLAG_JIT_WORK` | `16384` | The executed-work count (straight-line steps per consult plus one per interpreted loop back-edge) at which a body earns a compile. A script/module top-level body with a loop still compiles on its first consult. |
+| `SLAG_JIT_EAGER_MS` | `100` | Wall-clock budget (milliseconds) for compiling first-consult loop bodies whose single call would run them too briefly to earn a work-based compile later. Spent once per process; afterwards tier-up is work-based. |
+| `SLAG_JIT_EAGER_STEPS` | `512` | The largest body (in steps) the eager budget may spend on. |
+| `SLAG_JIT_VERIFY` | **off in release** | `1` re-enables Cranelift's IR verifier. Release builds skip it (it was ~6% of codegen); debug builds and tests always keep it on. |
 
 ## JIT diagnostics
 
@@ -50,6 +55,7 @@ All write to **stderr**. They are for debugging a workload, not for production.
 | `SLAG_TRACE` | select **named diagnostic channels**: a comma-separated list of `inline` (the optimizing tier's inliner: sites it found, why it refused), `live` (the values live across each call) and `stackmap` (the user stack maps a body finalized), or `*` for all. Each channel is its own stream, the selection is resolved once, and a disabled channel costs a test with no formatting; an unknown name warns on stderr. Replaces the one-off switches these three used. |
 | `SLAG_JIT_DEOPT_PROBE=<step>` | force a deopt guard at that step in every eligible body — exercises the spill/resume path deterministically. |
 | `SLAG_JIT_DEOPT_TRACE` | trace each deopt (`jit-deopt step=<n> depth=<n>`). |
+| `SLAG_JIT_STATS` | print one `jit-stats compiled=… refused=… evicted=… deopted=…` line at exit. `=2` also logs each compile's steps/work/calls, `=3` also logs the first 32 deferred consults. |
 
 A quick recipe for a body that runs slower than expected:
 

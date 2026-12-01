@@ -1714,13 +1714,143 @@ pub const JIT_INLINE_HEADROOM: usize = 4;
 /// recursion falls back to the interpreter.
 pub const MAX_JIT_DEPTH: usize = 128;
 
-/// Cut 69: the number of interpreted consultations a straight-line body
-/// (no loop) must receive before it is promoted to compiled code. The
-/// corpus's one-shot script/function bodies run once each, so they never
-/// amortize a Cranelift compile; loop bodies bypass the gate entirely
-/// (they run once with many internal iterations, so a pure count would
-/// never promote them). See `.notes/archive/perf/jit-compile-threshold.md`.
+/// The number of interpreted consultations a body must receive before it is
+/// promoted to compiled code, regardless of how much work it has run. This
+/// is the second half of the tier-up gate; [`JIT_WORK_THRESHOLD`] is the
+/// first. See `.notes/archive/perf/jit-compile-threshold.md`.
 pub(crate) const JIT_COMPILE_THRESHOLD: u32 = 16;
+
+/// The executed-work count a body must reach before it is compiled. A
+/// consult contributes the body's straight-line step count and each
+/// interpreted loop back edge contributes one more. This is what lets a body
+/// that runs one long loop inside a single call tier up on its second call
+/// while a body with a short loop stays interpreted: the previous policy
+/// compiled every loop body on its first consult, so whole programs made of
+/// thousands of short-lived functions paid a Cranelift compile each
+/// (`typescript` spent ~62% of its run in codegen). A small body compiles in
+/// ~0.4 ms, so ~16k interpreted steps is the point where the compile has a
+/// chance to pay for itself.
+pub(crate) const JIT_WORK_THRESHOLD: u32 = 16_384;
+
+/// Read a u32 tuning knob once, so a hot path never takes the environment
+/// lock or allocates. `SLAG_JIT_THRESHOLD` / `SLAG_JIT_WORK` override the
+/// tier-up thresholds for A/B measurement.
+fn env_u32(name: &str, default: u32) -> u32 {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.trim().parse().ok())
+        .unwrap_or(default)
+}
+
+// Test-only: make every consult compile immediately on the current test
+// thread. The JIT crate's e2e tests assert compiled call lanes after a single
+// call, while the production tier-up policy deliberately keeps a short body
+// interpreted; `JitCache::new` sets this in a test build so those tests keep
+// exercising the lanes they name. Thread-local, so the few tests that assert
+// the deferral policy can clear it without racing the rest of the suite. A
+// `pub` fn (not `#[cfg(test)]`) because the jit crate is a dependency compiled
+// without `cfg(test)`.
+thread_local! {
+    static FORCE_EAGER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static EAGER_BUDGET_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// See [`FORCE_EAGER`].
+#[doc(hidden)]
+pub fn force_eager_compilation_for_tests() {
+    FORCE_EAGER.with(|flag| flag.set(true));
+    EAGER_BUDGET_OFF.with(|flag| flag.set(false));
+}
+
+/// Undo [`force_eager_compilation_for_tests`] on this thread: a test that
+/// asserts the production tier-up policy calls this before running. It also
+/// disables the bounded eager budget, so a unit test of the work gate sees the
+/// gate rather than a first-consult compile.
+#[doc(hidden)]
+pub fn force_lazy_compilation_for_tests() {
+    FORCE_EAGER.with(|flag| flag.set(false));
+    EAGER_BUDGET_OFF.with(|flag| flag.set(true));
+}
+
+/// Restore the production policy on this thread: work-based tier-up plus the
+/// bounded eager budget. A test that exercises the budget itself uses this
+/// instead of the lazy seam.
+#[doc(hidden)]
+pub fn force_default_tiering_for_tests() {
+    FORCE_EAGER.with(|flag| flag.set(false));
+    EAGER_BUDGET_OFF.with(|flag| flag.set(false));
+}
+
+fn eager_compilation() -> bool {
+    FORCE_EAGER.with(|flag| flag.get())
+}
+
+pub(crate) fn compile_threshold() -> u32 {
+    if eager_compilation() {
+        return 0;
+    }
+    static VALUE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *VALUE.get_or_init(|| env_u32("SLAG_JIT_THRESHOLD", JIT_COMPILE_THRESHOLD))
+}
+
+pub(crate) fn work_threshold() -> u32 {
+    if eager_compilation() {
+        return 0;
+    }
+    static VALUE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *VALUE.get_or_init(|| env_u32("SLAG_JIT_WORK", JIT_WORK_THRESHOLD))
+}
+
+/// Wall-clock budget for *first-consult* loop-body compiles. A body that runs a
+/// long loop has no second consult in which to earn a compile, so it would
+/// stay interpreted for its whole life (Octane's `navier-stokes` and its grid
+/// loops). Compiling every such body eagerly is what made `typescript` spend
+/// ~62% of its run in Cranelift, so this is a bounded warm-up spend: once the
+/// budget is exhausted, loop bodies tier up by work like any other. The budget
+/// is actual compile time, because compile cost varies by two orders of
+/// magnitude with body size; a step count cannot bound it.
+static EAGER_COMPILE_NANOS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+const EAGER_COMPILE_BUDGET_MS: u64 = 100;
+/// Only bodies at or below this size may use the eager budget. A 600-step
+/// body's compile is a large fraction of the whole budget for one body.
+const EAGER_MAX_STEPS: usize = 512;
+
+fn eager_compile_budget_nanos() -> u64 {
+    static VALUE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *VALUE.get_or_init(|| {
+        std::env::var("SLAG_JIT_EAGER_MS")
+            .ok()
+            .and_then(|value| value.trim().parse().ok())
+            .unwrap_or(EAGER_COMPILE_BUDGET_MS)
+            .saturating_mul(1_000_000)
+    })
+}
+
+fn eager_max_steps() -> usize {
+    static VALUE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *VALUE.get_or_init(|| {
+        std::env::var("SLAG_JIT_EAGER_STEPS")
+            .ok()
+            .and_then(|value| value.trim().parse().ok())
+            .unwrap_or(EAGER_MAX_STEPS)
+    })
+}
+
+fn eager_compile_allowed(steps: usize) -> bool {
+    // In a test build's eager mode the thresholds are already zero, so the
+    // budget has nothing to gate; a lazy test turns the budget off so it can
+    // assert the work gate directly.
+    if eager_compilation() || EAGER_BUDGET_OFF.with(|flag| flag.get()) {
+        return false;
+    }
+    steps <= eager_max_steps()
+        && EAGER_COMPILE_NANOS.load(std::sync::atomic::Ordering::Relaxed)
+            < eager_compile_budget_nanos()
+}
+
+fn note_eager_compile(nanos: u64) {
+    EAGER_COMPILE_NANOS.fetch_add(nanos, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// The largest body (in steps) the JIT will compile at all. Compile cost is
 /// roughly linear in a body's step count, and a body above this cap costs more
@@ -7393,35 +7523,67 @@ pub(crate) fn lookup_info(
             ir.jit_info.set(1);
             return std::ptr::null();
         }
-        // Cut 69: a straight-line body (`has_loop` false) is run
-        // interpreted until it has been consulted `JIT_COMPILE_THRESHOLD`
-        // times. The count is deliberately NOT cached (`jit_info` stays 0),
-        // so every consult re-counts and promotion is never blocked; the
-        // `1` sticky-unsupported mark is never written here, so a genuinely
-        // unsupported body fails once (at or past the threshold) and
-        // sticks. A loop body compiles on the first consult — it runs once
-        // with many internal iterations, so a pure count would never
-        // promote it. `saturating_add` bounds the counter.
+        // Tier-up: compile only after the interpreter has run the body long
+        // enough for the compile to pay for itself. Two independent
+        // evidences count. A consult contributes the body's straight-line
+        // step count, so a frequently called small body promotes; every
+        // interpreted loop back-edge contributes one more (`Vm::
+        // note_loop_work`), so a body that runs a long loop inside a single
+        // call promotes on its next call. Loop bodies used to compile on
+        // their first consult, which made a program built from thousands of
+        // short-lived loops pay a Cranelift compile for each.
         //
-        // An EVICTED body waits for the threshold again whatever its shape:
-        // its slot was lost to a program whose working set exceeds the cache,
-        // and without this a body used once per frame is recompiled on every
-        // frame — a small body compiles in ~0.4ms, which is a frame's budget.
-        // The cache bumps `jit_evictions` and resets the count when it evicts.
-        // A loop body compiles on the first consult unless the feedback probe is
-        // on: the probe records call sites while the body runs interpreted, and a
-        // body that compiles immediately never records, which is what left the
-        // inline pass with nothing to splice (`sites_from_feedback` reads the
-        // store at compile time). Under the probe a loop body waits the same
-        // count as any other, so measurement sees the calls it is measuring.
-        if ir.jit_calls.get() < JIT_COMPILE_THRESHOLD
-            && (!ir.has_loop || ir.jit_evictions.get() > 0 || crate::feedback::enabled())
+        // The one exception is a script/module top-level body with a loop: it
+        // is entered once and runs the program's top-level loop, so it has no
+        // second consult in which to earn a compile. It keeps the old
+        // first-consult rule, which is bounded to one compile per script and
+        // is what lets an interpreted top-level loop's call sites reach the
+        // compiled lanes. A non-script first-consult loop body gets the same
+        // treatment only while the bounded warm-up budget below remains.
+        let entry_work = ir.steps.len().min(u32::MAX as usize) as u32;
+        let first_consult = ir.jit_work.get() == 0 && ir.jit_calls.get() == 0;
+        ir.jit_work
+            .set(ir.jit_work.get().saturating_add(entry_work));
+        let calls = ir.jit_calls.get();
+        // A first-consult loop body may be the single-call shape above; spend
+        // the bounded warm-up budget on it while any remains.
+        let eager =
+            first_consult && ir.has_loop && !ir.is_script && eager_compile_allowed(ir.steps.len());
+        if !eager
+            && !(ir.is_script && ir.has_loop)
+            && ir.jit_work.get() < work_threshold()
+            && calls < compile_threshold()
         {
-            ir.jit_calls.set(ir.jit_calls.get().saturating_add(1));
+            if std::env::var("SLAG_JIT_STATS").is_ok_and(|level| level == "3") {
+                use std::sync::atomic::{AtomicUsize, Ordering};
+                static SEEN: AtomicUsize = AtomicUsize::new(0);
+                if SEEN.fetch_add(1, Ordering::Relaxed) < 32 {
+                    eprintln!(
+                        "jit-defer steps={} work={} calls={} loop={} script={}",
+                        ir.steps.len(),
+                        ir.jit_work.get(),
+                        calls,
+                        ir.has_loop,
+                        ir.is_script
+                    );
+                }
+            }
+            ir.jit_calls.set(calls.saturating_add(1));
             return std::ptr::null();
         }
         // SAFETY: `hook.cache` is the installed cache and `ir` is alive for
         // the call.
+        if std::env::var("SLAG_JIT_STATS").is_ok_and(|level| level == "2" || level == "3") {
+            eprintln!(
+                "jit-compile steps={} work={} calls={} loop={} script={}",
+                ir.steps.len(),
+                ir.jit_work.get(),
+                calls,
+                ir.has_loop,
+                ir.is_script
+            );
+        }
+        let started = eager.then(std::time::Instant::now);
         let ptr = unsafe {
             (hook.lookup)(
                 hook.cache,
@@ -7429,6 +7591,9 @@ pub(crate) fn lookup_info(
                 in_flight,
             )
         };
+        if let Some(started) = started {
+            note_eager_compile(started.elapsed().as_nanos() as u64);
+        }
         if ptr.is_null() {
             record_refused();
             ir.jit_info.set(1);
@@ -8552,10 +8717,12 @@ mod tests {
             script_globals: None,
             jit_info: std::cell::Cell::new(0),
             jit_calls: std::cell::Cell::new(0),
+            jit_work: std::cell::Cell::new(0),
             jit_evictions: std::cell::Cell::new(0),
             jit_used: std::cell::Cell::new(0),
             ident_names: Vec::new(),
             has_loop,
+            is_script: false,
             has_call_apply: false,
             has_call_intrinsic: false,
             max_stack,
@@ -8627,6 +8794,7 @@ mod tests {
             helpers: &JIT_SLOW_PATHS as *const JitSlowPaths,
         };
         let body = make_body(vec![crate::ir::Step::Push(Value::Undefined)], true);
+        body.jit_work.set(work_threshold());
         assert!(
             !lookup_info_for(&agent, hook, &body, false).is_null(),
             "a body compiles while no session is attached"
@@ -8644,10 +8812,11 @@ mod tests {
     }
 
     #[test]
-    fn lookup_info_compiles_loop_bodies_on_the_first_consult() {
-        // Cut 69: a loop body (`has_loop` true) bypasses the threshold — it
-        // runs once with many internal iterations, so a pure count would
-        // never promote it.
+    fn lookup_info_gates_loop_bodies_below_the_work_threshold() {
+        // A loop body no longer bypasses tier-up: a body with a back edge but
+        // only a few executed steps must stay interpreted, because a compile
+        // costs more than the loop repays. Work, not shape, is the evidence.
+        force_lazy_compilation_for_tests();
         FAKE_LOOP_LOOKUP_CALLS.store(0, std::sync::atomic::Ordering::Relaxed);
         let hook = JitHook {
             cache: std::ptr::null_mut(),
@@ -8656,16 +8825,25 @@ mod tests {
             helpers: &JIT_SLOW_PATHS as *const JitSlowPaths,
         };
         let body = make_body(vec![crate::ir::Step::Push(Value::Undefined)], true);
+        assert!(
+            lookup_info(hook, &body, false).is_null(),
+            "a short loop stays interpreted"
+        );
+        assert_eq!(body.jit_calls.get(), 1, "the consult is counted");
+        assert_eq!(body.jit_work.get(), 1, "the entry's step work is counted");
+        assert_eq!(
+            FAKE_LOOP_LOOKUP_CALLS.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "the hook is not consulted"
+        );
+        // Once the body has executed the work threshold it promotes, even
+        // though its consult count is still one.
+        body.jit_work.set(work_threshold());
         assert!(!lookup_info(hook, &body, false).is_null());
         assert_eq!(
             FAKE_LOOP_LOOKUP_CALLS.load(std::sync::atomic::Ordering::Relaxed),
             1,
-            "a loop body compiles on first use"
-        );
-        assert_eq!(
-            body.jit_calls.get(),
-            0,
-            "the threshold count is skipped for loops"
+            "the hot body compiles"
         );
     }
 
@@ -8815,11 +8993,13 @@ mod tests {
         // A repeated consult stays refused through the sticky mark.
         assert!(lookup_info(hook, &over, false).is_null());
         assert_eq!(fake_cap_lookup_calls(), 0);
-        // A body exactly at the cap compiles as usual.
+        // A body exactly at the cap compiles as usual once it has earned the
+        // tier-up (the size test is about the cap, not the work gate).
         let at_cap = make_body(
             vec![crate::ir::Step::Push(Value::Undefined); JIT_MAX_COMPILE_STEPS],
             true,
         );
+        at_cap.jit_work.set(work_threshold());
         assert!(!lookup_info(hook, &at_cap, false).is_null());
         assert_eq!(fake_cap_lookup_calls(), 1);
         // A body with a self-tail-call is exempt whatever its size: its
@@ -8831,6 +9011,7 @@ mod tests {
             vec![crate::ir::Step::Push(Value::Undefined); JIT_MAX_COMPILE_STEPS + 1];
         oversized_tail_call.push(crate::ir::Step::TailCallSelf { argc: 1 });
         let tail_call = make_body(oversized_tail_call, true);
+        tail_call.jit_work.set(work_threshold());
         assert!(!lookup_info(hook, &tail_call, false).is_null());
         assert_eq!(fake_cap_lookup_calls(), 2);
     }
@@ -8842,9 +9023,10 @@ mod tests {
         // keeps a once-per-frame body from paying a compile per frame. A loop
         // body bypasses the threshold only until it has been evicted once.
         // `fake_evict_lookup` and its own counter: the parallel
-        // `..._compiles_loop_bodies_on_the_first_consult` test asserts an
+        // `..._gates_loop_bodies_below_the_work_threshold` test asserts an
         // absolute count on the shared `FAKE_LOOP_LOOKUP_CALLS`, so the two
         // could not share it.
+        force_lazy_compilation_for_tests();
         FAKE_EVICT_LOOKUP_CALLS.store(0, std::sync::atomic::Ordering::Relaxed);
         let hook = JitHook {
             cache: std::ptr::null_mut(),
@@ -8853,15 +9035,19 @@ mod tests {
             helpers: &JIT_SLOW_PATHS as *const JitSlowPaths,
         };
         let body = make_body(vec![crate::ir::Step::Push(Value::Undefined)], true);
+        body.jit_work.set(work_threshold());
         assert!(
             !lookup_info(hook, &body, false).is_null(),
-            "a loop body compiles on the first consult"
+            "a body that has executed enough work compiles"
         );
-        // The cache's eviction: fast pointer cleared, eviction counted, and
-        // the consult count restarted.
+        // The cache's eviction: fast pointer cleared, eviction counted, the
+        // consult count restarted, and the work counter cleared (a body that
+        // kept its work would immediately recompile, the eviction thrash the
+        // reset exists to prevent).
         body.jit_info.set(0);
         body.jit_evictions.set(1);
         body.jit_calls.set(0);
+        body.jit_work.set(0);
         let consulted = fake_evict_lookup_calls();
         for _ in 0..JIT_COMPILE_THRESHOLD {
             assert!(lookup_info(hook, &body, false).is_null());
