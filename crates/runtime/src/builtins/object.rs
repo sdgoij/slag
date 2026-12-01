@@ -1102,10 +1102,15 @@ fn object_entries(agent: &mut Agent, args: &[Value]) -> Result<Value, JsError> {
             continue;
         };
         let text = crux::lookup(*id);
-        let pair = crate::builtins::array::array_create(agent, 2.0)?;
-        pair.create_data_property_index(0, Value::String(Handle::new(text)))?;
-        pair.create_data_property_index(1, value)?;
-        entries.push(Value::Object(pair));
+        // CreateArrayFromList: one dense extend, not two per-element defines
+        // (each pays the store's write barrier, length mirror and generation
+        // bump — `slag-dense-arrays` 9). Nothing observes a fresh pair between
+        // its creation and the fill, so the two are the same array.
+        let pair = crate::builtins::array::array_from_values(
+            agent,
+            &[Value::String(Handle::new(text)), value],
+        )?;
+        entries.push(pair);
     }
     array_of(agent, &entries)
 }

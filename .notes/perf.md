@@ -2264,6 +2264,30 @@ prototypes and then checks a fresh one's prototype, inherited property and own
 keys; test262 language 23726/23726, built-ins 23821/23821, and the `Object/create`
 (320) and `Object/defineProperty` (1131) filters.
 
+## 2026-12-01: Object.entries builds its pairs with the array funnel
+
+`Object.entries` made each `[key, value]` pair with a pre-sized array and two
+`create_data_property_index` calls — the per-element define `slag-dense-arrays`
+§9 prices at ~55 ns a slot, each paying its own write barrier, length mirror and
+generation bump. A pair now comes from `array_from_values`, the one-extend
+CreateArrayFromList funnel the other array-returning builtins use; nothing
+observes a fresh pair between its creation and the fill, so the two are the same
+array (the outer `array_of` already went through that funnel).
+
+Same-session: a 10x `Object.entries` probe reads 0.222 vs 0.233 s min (-4.7%),
+median flat; the `builtins/object_keys` row is flat (28.1 vs 29.5 ms min). The
+honest reading is that the pair's *allocations* dominate, not the define: a
+6-key call still boxes six key strings (`Handle::new(crux::lookup(id))`), six
+pair arrays and the outer array, and `Object.keys` avoids the re-boxing only
+because `Agent::enumerable_key_values` caches boxed key `Value`s per object
+shape — a per-`AtomId` boxed-string cache is the follow-up that would let
+`values`/`entries` skip their six boxes too.
+
+Verified: `cargo test --workspace`; clippy `-D warnings` clean;
+`--gc-stress --gc-verify` on a probe checking pair shape, element attributes and
+the getter-hides-a-later-key case; test262 `Object/entries` 21/21,
+`Object/values` 20/20, `Object/keys` 59/59.
+
 ## Measuring
 
 `.agents/skills/slag-perf-measurement` is the protocol and the trap list: same
