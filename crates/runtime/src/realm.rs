@@ -84,6 +84,18 @@ impl Trace for PromiseHooks {
     }
 }
 
+impl PromiseHooks {
+    /// Whether no hook slot is installed. A hook-free realm can take the
+    /// `await` primitive shortcut, which never creates the intermediate
+    /// promise this set would else observe.
+    pub fn is_empty(&self) -> bool {
+        self.init.is_none()
+            && self.before.is_none()
+            && self.after.is_none()
+            && self.resolve.is_none()
+    }
+}
+
 /// Annex B.2.5.2's legacy `RegExp` match state. The spec leaves the update
 /// rule implementation-defined; this follows V8 — every successful
 /// RegExpBuiltinExec overwrites all slots, a failed match leaves them intact,

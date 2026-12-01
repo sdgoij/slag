@@ -387,6 +387,38 @@ pub(crate) fn attach_await(
     state: &Rc<RefCell<AsyncFunctionState>>,
     value: Value,
 ) -> Result<(), JsError> {
+    // `Await` of a primitive builds the spec's intermediate promise only so
+    // `PerformPromiseThen` can enqueue one reaction job. Nothing else can see
+    // that promise: `PromiseResolve(%Promise%, primitive)` runs no user code,
+    // and a fulfilled, never-exposed promise produces no rejection-tracker
+    // event a host could correlate. With no promise hook installed, enqueue
+    // the resumption directly — same queue position, same
+    // `current_task_promise` — and skip the promise object, the two handler
+    // functions and the reaction record. An object/function awaitable (a
+    // thenable) and any realm with a hook installed take the full path.
+    if !matches!(value.kind(), ValueKind::Object(_) | ValueKind::Function(_))
+        && !realm_has_promise_hooks(agent)
+    {
+        let realm = agent.current_realm().ok();
+        let promise = state.borrow().promise;
+        // Root the state for the GC: the job closure below holds it as a Rust
+        // `Rc`, which the conservative closure scan cannot follow into the
+        // state's `Value`s.
+        agent
+            .roots
+            .await_states
+            .borrow_mut()
+            .insert(Rc::as_ptr(state) as usize as u64, state.clone());
+        let state = state.clone();
+        agent.enqueue_promise_job(realm, move |agent| {
+            let saved = agent.roots.current_task_promise.get();
+            agent.roots.current_task_promise.set(Some(promise));
+            let result = resume_state(agent, state, false, value);
+            agent.roots.current_task_promise.set(saved);
+            result
+        });
+        return Ok(());
+    }
     let promise_ctor = agent
         .current_realm()?
         .intrinsics
@@ -419,6 +451,14 @@ pub(crate) fn attach_await(
         None,
     )?;
     Ok(())
+}
+
+/// Whether the running realm has any promise hook installed (the guard for
+/// [`attach_await`]'s primitive shortcut).
+fn realm_has_promise_hooks(agent: &Agent) -> bool {
+    agent
+        .current_realm()
+        .is_ok_and(|realm| !realm.promise_hooks.borrow().is_empty())
 }
 
 /// Remove this call's resume handlers from the agent's table (see
@@ -482,9 +522,19 @@ pub fn dispatch_resume(
 }
 
 fn resume_async(agent: &mut Agent, entry: ResumeHandler, args: &[Value]) -> Result<Value, JsError> {
-    let state = entry.state.clone();
-    let is_reject = entry.is_reject;
     let value = args.first().cloned().unwrap_or(Value::Undefined);
+    resume_state(agent, entry.state, entry.is_reject, value)
+}
+
+/// Resume a suspended async body with the settled await value. Both the
+/// reaction handler (a resumed `PromiseReaction`) and the hook-free primitive
+/// shortcut in [`attach_await`] land here.
+fn resume_state(
+    agent: &mut Agent,
+    state: Rc<RefCell<AsyncFunctionState>>,
+    is_reject: bool,
+    value: Value,
+) -> Result<Value, JsError> {
     let resume = if is_reject {
         Resume::Throw(value)
     } else {
@@ -532,6 +582,9 @@ fn resume_async(agent: &mut Agent, entry: ResumeHandler, args: &[Value]) -> Resu
             };
             let rejection = crate::promise::error_value(agent, &error);
             crate::promise::reject_capability(agent, &capability, rejection)?;
+            // The body can never resume again: drop the state's GC edge and
+            // hand its VM back rather than leaving both until the state drops.
+            release_state_vm(agent, &state);
             return Ok(promise);
         }
     };
@@ -618,6 +671,13 @@ fn settle_async_completion(
 /// once the body completed; `None` is the terminal shape, so a disposal job
 /// still holding the state sees no VM rather than a half-reset one.
 fn release_state_vm(agent: &mut Agent, state: &Rc<RefCell<AsyncFunctionState>>) {
+    // The hook-free await shortcut's GC edge (see `AgentRoots::await_states`);
+    // a no-op for a state that never took it.
+    agent
+        .roots
+        .await_states
+        .borrow_mut()
+        .remove(&(Rc::as_ptr(state) as usize as u64));
     if let Some(vm) = state.borrow_mut().vm.take() {
         agent.return_vm(vm);
     }
@@ -1018,6 +1078,56 @@ mod tests {
     fn async_function_with_await() {
         let value = settle("async function f() { var x = await 10; return x + 5; } f()").unwrap();
         assert_eq!(value, number(15.0));
+    }
+
+    #[test]
+    fn a_hook_installed_realm_still_makes_the_intermediate_await_promise() {
+        // `attach_await`'s primitive shortcut is guarded on "no promise hook
+        // installed": with one, the spec's intermediate promise and its
+        // reaction must still be built, so init/resolve (the promise) and
+        // before/after (its reaction job) all run.
+        let mut agent = Agent::new();
+        let realm = agent.initialize_host_defined_realm().unwrap();
+        let seen: Rc<RefCell<Vec<&'static str>>> = Default::default();
+        let hook = |kind: &'static str| {
+            let seen = seen.clone();
+            Value::Function(
+                Function::create_builtin(
+                    Some(JsString::from_utf8("")),
+                    1,
+                    Box::new(move |_, _, _| {
+                        seen.borrow_mut().push(kind);
+                        Ok(Value::Undefined)
+                    }),
+                    None,
+                    None,
+                )
+                .expect("hook"),
+            )
+        };
+        {
+            let mut hooks = realm.promise_hooks.borrow_mut();
+            hooks.init = Some(hook("init"));
+            hooks.before = Some(hook("before"));
+            hooks.after = Some(hook("after"));
+            hooks.resolve = Some(hook("resolve"));
+        }
+        let promise = agent
+            .run_script("async function f() { await 1; return 2; } f()")
+            .unwrap();
+        agent.run_jobs().unwrap();
+        let ValueKind::Object(object) = promise.kind() else {
+            panic!("the async call did not return a promise");
+        };
+        let data = agent.promise_data(&object).expect("a promise");
+        match &data.borrow().state {
+            PromiseState::Fulfilled(value) => assert_eq!(*value, number(2.0)),
+            other => panic!("the promise did not fulfill: {other:?}"),
+        }
+        let seen = seen.borrow();
+        for kind in ["init", "resolve", "before", "after"] {
+            assert!(seen.contains(&kind), "{kind} did not run: {seen:?}");
+        }
     }
 
     #[test]

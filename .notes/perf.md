@@ -2109,6 +2109,44 @@ module; test262 annexB 1086/1086, language 23726/23726, built-ins 23821/23821.
 settle" identically on the pre-change build — pre-existing CLI behaviour; the
 module fixtures in test262 cover that path.)
 
+## 2026-12-01: `await` of a primitive skips the intermediate promise
+
+What remained of `attach` was the spec's own structure: `PromiseResolve`
+builds a promise, `PerformPromiseThen` attaches two reactions and enqueues one
+job, and the await machinery minted two builtin handler functions for them.
+For a primitive awaitable `PromiseResolve` runs no user code (`then` is never
+read), and the promise it builds is never exposed — so with no promise hook
+installed nothing can observe it. The rejection tracker cannot correlate it
+either: it never saw an Init hook for that promise, and a fulfilled promise
+produces no Reject event.
+
+`attach_await` now enqueues the resumption directly for a primitive awaitable
+in a hook-free realm, with the suspended body's own promise as
+`current_task_promise` and the same queue position — no intermediate promise,
+no handler functions, no reaction record. An object/function awaitable (a
+thenable) and any realm with a hook installed take the full path; a new test
+(`a_hook_installed_realm_still_makes_the_intermediate_await_promise`) pins
+that guard.
+
+The shortcut's job closure holds the state as a Rust `Rc`, which the
+conservative closure-region scan cannot follow into the state's `Value`s —
+`--gc-stress` proved it (a segfault on an async body with a `using` resource).
+`AgentRoots::await_states` is the tracing edge: keyed by the state's address,
+inserted at the attach and removed by `release_state_vm` at completion (and on
+the engine-error path, which now hands the VM back instead of dropping it
+unrooted).
+
+Measured same-session against the previous build: async_churn **-47%** (median
+B/A 0.526) and the 20k await row **-32.5%** (0.675); the no-await async call
+and promise_churn are flat, as they must be. The corpus reads async_churn
+**1.5 ms** (gap 6.6x) with `mismatches=0`.
+
+Verified: `cargo test --workspace` 6147 pass / 0 fail; clippy `-D warnings`
+clean; `--gc-stress --gc-verify` on await, a thenable, `using` (the case the
+rooting edge fixed), rejection, a caught rejection, a thenable resolver and a
+top-level-await module; test262 annexB 1086/1086, language 23726/23726,
+built-ins 23821/23821, all 100%.
+
 ## Measuring
 
 `.agents/skills/slag-perf-measurement` is the protocol and the trap list: same

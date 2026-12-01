@@ -667,6 +667,13 @@ pub(crate) struct AgentRoots {
     /// reference to the state, and an `Rc` around it would be a second
     /// allocation per handler (two per async call).
     pub(crate) async_resume: RefCell<IdMap<crate::async_await::ResumeHandler>>,
+    /// The suspended async states whose resumption was queued by
+    /// `attach_await`'s hook-free primitive shortcut. That job's closure holds
+    /// the state as a Rust `Rc`, which the conservative closure-region scan
+    /// cannot follow into the state's `Value`s, so this table is the tracing
+    /// edge that keeps them alive from the attach to the completion. Keyed by
+    /// the state's `Rc` address, which is unique while it is suspended.
+    pub(crate) await_states: RefCell<IdMap<Rc<RefCell<crate::async_await::AsyncFunctionState>>>>,
     /// The generator objects' states, keyed by object identity (spec 27.4.3).
     pub(crate) generators: RefCell<IdMap<Rc<RefCell<crate::generator::GeneratorState>>>>,
     /// The async generator objects' states, keyed by object identity (spec
@@ -1453,6 +1460,7 @@ impl AgentRoots {
             promise_compound: RefCell::new(IdMap::default()),
             promise_finally: RefCell::new(IdMap::default()),
             async_resume: RefCell::new(IdMap::default()),
+            await_states: RefCell::new(IdMap::default()),
             generators: RefCell::new(IdMap::default()),
             async_generators: RefCell::new(IdMap::default()),
             vm_pool: RefCell::new(Vec::new()),
@@ -1660,6 +1668,7 @@ impl Trace for AgentRoots {
         self.promise_compound.trace(visit);
         self.promise_finally.trace(visit);
         self.async_resume.trace(visit);
+        self.await_states.trace(visit);
         self.generators.trace(visit);
         self.async_generators.trace(visit);
         if let Ok(pool) = self.vm_pool.try_borrow() {
