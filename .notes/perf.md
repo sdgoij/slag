@@ -2076,6 +2076,39 @@ promise_churn row **-6%** (median). What remains per define is the spec's own
 path (`ValidateAndApplyPropertyDescriptor` on a fresh object); bypassing it for
 a two-property object is not worth a second definition of the define rules.
 
+## 2026-12-01: the per-await state and tables
+
+After the instantiation cut, the same instrument put the remaining async call
+at attach 2.5k, state 1.2k, run 1.5k, resume settle 1.3k. Three changes here,
+each measured on the same binary against the previous build:
+
+- The id-keyed tables on the await/promise path (`async_resume`,
+  `promise_compound`, `promise_finally`, `generators`, `async_generators`) were
+  std `HashMap`s with SipHash, which `IdMap`/`IdentityHasher` exists to replace:
+  the keys are already unique sequential ids. await row (20k) **-5.6%**.
+- `AsyncFunctionState.vm` was a bare `Vm`, while `take_vm` hands back a
+  `Box<Vm>`: every async call moved the Vm (inline frame and all) into the
+  state's `Rc` allocation, freed the pool's Box, and at completion moved it out
+  again into a fresh Box. It is now `Option<Box<Vm>>` — the shape the generator
+  states already use — so the pooled Box moves by pointer and `None` is the
+  terminal state. await row **-8.7%**.
+- The resume-handler record was stored as `Rc<ResumeHandler>` in the table, a
+  second allocation per handler (two per async call) on top of the one
+  reference to the state it already holds. Stored by value now. await row
+  **-7.4%**.
+
+Together, against the previous build: the 20k await row **-24%** (median B/A
+0.763), async_churn **-11%** (0.887), promise_churn unchanged (0.976). The
+corpus reads async_churn 3.9 -> **3.1 ms** with `mismatches=0`.
+
+Verified: `cargo test --workspace` 6146 pass / 0 fail; clippy `-D warnings`
+clean; `--gc-stress --gc-verify` on await, post-suspension rejection, a caught
+rejection, a thenable, `using`, a thenable resolver, and a top-level-await
+module; test262 annexB 1086/1086, language 23726/23726, built-ins 23821/23821.
+(A CLI module that combines top-level await with `using` reports "did not
+settle" identically on the pre-change build — pre-existing CLI behaviour; the
+module fixtures in test262 cover that path.)
+
 ## Measuring
 
 `.agents/skills/slag-perf-measurement` is the protocol and the trap list: same

@@ -28,7 +28,12 @@ use crate::promise::{
 /// module record (status, evaluation error, async-parent propagation).
 #[derive(Debug)]
 pub struct AsyncFunctionState {
-    pub vm: Vm,
+    /// The suspended body's VM. Boxed, matching the pool's own shape
+    /// (`take_vm` hands back a `Box`), so an async call stores the pooled VM
+    /// instead of copying its inline frame and stacks into this `Rc` and back
+    /// out at completion. `None` once the body completed and the VM went back
+    /// to the pool.
+    pub vm: Option<Box<Vm>>,
     pub body: Rc<CompiledBody>,
     pub context: ExecutionContext,
     pub promise: Value,
@@ -48,7 +53,9 @@ pub struct AsyncFunctionState {
 
 impl Trace for AsyncFunctionState {
     fn trace(&self, visit: &mut dyn FnMut(GcAny)) {
-        self.vm.trace(visit);
+        if let Some(vm) = &self.vm {
+            vm.trace(visit);
+        }
         self.context.trace(visit);
         self.promise.trace(visit);
         self.resolve.trace(visit);
@@ -262,7 +269,7 @@ pub fn call_async_function(
                 // call used to build a fresh `Vm` and drop it, so every call
                 // paid an allocation and a free of that reservation (490 ns
                 // measured). A pooled Vm keeps the capacity between calls.
-                vm: *agent.take_vm(run_env, data.strict),
+                vm: Some(agent.take_vm(run_env, data.strict)),
                 body,
                 context,
                 promise: capability.promise,
@@ -279,24 +286,30 @@ pub fn call_async_function(
             }
             let mut state_ref = state.borrow_mut();
             let body = state_ref.body.clone();
+            let Some(vm) = state_ref.vm.as_mut() else {
+                return Err(JsError::new(
+                    ErrorKind::TypeError,
+                    "async body has no VM".into(),
+                ));
+            };
             // Cut 61: the certified super machinery resolves the home object
             // and this slot through `current_function` — set it for the whole
             // run (a certified async method can use `super`).
-            state_ref.vm.current_function = Some(function_value);
+            vm.current_function = Some(function_value);
             let outcome = if body.scope.is_some() {
                 // A certified body: fill the frame (params from the call's
                 // args, the this slot) and the capture context, then run the
                 // compiled machine code (looping on tail replacements).
-                state_ref.vm.body_context = Some(run_env);
+                vm.body_context = Some(run_env);
                 if let Some(scope) = &body.scope {
-                    state_ref.vm.setup_certified_frame(scope, args, bound_this);
+                    vm.setup_certified_frame(scope, args, bound_this);
                 }
-                let mut body_rc = state_ref.body.clone();
-                let result = crate::jit::run_jit_body_loop(agent, &mut state_ref.vm, &mut body_rc);
+                let mut body_rc = body.clone();
+                let result = crate::jit::run_jit_body_loop(agent, vm, &mut body_rc);
                 state_ref.body = body_rc;
                 result?
             } else {
-                state_ref.vm.start(agent, &body)?
+                vm.start(agent, &body)?
             };
             drop(state_ref);
             match outcome {
@@ -446,7 +459,7 @@ fn make_resume_handler(
         .roots
         .async_resume
         .borrow_mut()
-        .insert(closure.id(), Rc::new(ResumeHandler { state, is_reject }));
+        .insert(closure.id(), ResumeHandler { state, is_reject });
     Value::Function(closure)
 }
 
@@ -468,11 +481,7 @@ pub fn dispatch_resume(
     Some(resume_async(agent, entry, args))
 }
 
-fn resume_async(
-    agent: &mut Agent,
-    entry: Rc<ResumeHandler>,
-    args: &[Value],
-) -> Result<Value, JsError> {
+fn resume_async(agent: &mut Agent, entry: ResumeHandler, args: &[Value]) -> Result<Value, JsError> {
     let state = entry.state.clone();
     let is_reject = entry.is_reject;
     let value = args.first().cloned().unwrap_or(Value::Undefined);
@@ -484,21 +493,27 @@ fn resume_async(
     let context = state.borrow().context.clone();
     agent.roots.execution_context_stack.push(context);
     let body = state.borrow().body.clone();
+    let scope_is_some = state.borrow().body.scope.is_some();
+    let mut body_rc = body.clone();
     let outcome = {
         let mut state = state.borrow_mut();
-        if state.body.scope.is_some() {
+        let Some(vm) = state.vm.as_mut() else {
+            return Err(JsError::new(
+                ErrorKind::TypeError,
+                "resumed async body has no VM".into(),
+            ));
+        };
+        if scope_is_some {
             // A certified body: re-enter the compiled machine code at the
             // continuation (the abrupt-rejection routing falls back to the
             // interpreter when the body has no compiled code).
-            let mut body_rc = state.body.clone();
-            let result =
-                crate::jit::run_jit_resume_loop(agent, &mut state.vm, &mut body_rc, resume);
-            state.body = body_rc;
-            result
+            crate::jit::run_jit_resume_loop(agent, vm, &mut body_rc, resume)
         } else {
-            state.vm.run_abrupt(agent, &body, resume)
+            vm.run_abrupt(agent, &body, resume)
         }
     };
+    // The borrow above ends here; a tail call may have replaced the body.
+    state.borrow_mut().body = body_rc;
     save_await_site(agent, &state);
     agent.roots.execution_context_stack.pop();
     let outcome = match outcome {
@@ -570,7 +585,10 @@ fn settle_async_completion(
     release_resume_handlers(agent, state);
     let resources = {
         let state = state.borrow();
-        state.vm.lexical_env.drain_disposable_resources()
+        state
+            .vm
+            .as_ref()
+            .map_or_else(Vec::new, |vm| vm.lexical_env.drain_disposable_resources())
     };
     let result = if resources.is_empty() {
         settle_async(agent, state, completion).map(|_| ())
@@ -597,15 +615,12 @@ fn settle_async_completion(
 }
 
 /// Return the state's `Vm` to the agent's pool. Its persistent frame is dead
-/// once the body completed; a fresh empty Vm takes its place so the state (which
-/// a disposal job may still hold) stays well formed.
+/// once the body completed; `None` is the terminal shape, so a disposal job
+/// still holding the state sees no VM rather than a half-reset one.
 fn release_state_vm(agent: &mut Agent, state: &Rc<RefCell<AsyncFunctionState>>) {
-    let vm = {
-        let mut state = state.borrow_mut();
-        let env = state.vm.lexical_env;
-        std::mem::replace(&mut state.vm, crate::ir::Vm::new(env, false))
-    };
-    agent.return_vm(Box::new(vm));
+    if let Some(vm) = state.borrow_mut().vm.take() {
+        agent.return_vm(vm);
+    }
 }
 
 /// Resolve or reject the async function's promise with the body completion.

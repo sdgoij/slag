@@ -29,7 +29,7 @@ use crate::async_await::AsyncFunctionState;
 use crate::context::{ExecutionContext, ScriptOrModule};
 use crate::env::{EnvRef, create_import_binding, new_module_environment};
 use crate::flow::Completion;
-use crate::ir::{Suspension, Vm, VmOutcome};
+use crate::ir::{Suspension, VmOutcome};
 use crate::realm::Realm;
 
 /// The wait state of an `import.defer(...).then(...)` promise: (remaining,
@@ -1906,7 +1906,7 @@ fn execute_module_body(
     // first-run window so they cannot be swept.
     let _stress = crate::ir::StressSuppress::new();
     let state = Rc::new(RefCell::new(AsyncFunctionState {
-        vm: Vm::new(env, strict),
+        vm: Some(agent.take_vm(env, strict)),
         body: Rc::new(body),
         context,
         promise,
@@ -1918,7 +1918,13 @@ fn execute_module_body(
     }));
     let mut state_ref = state.borrow_mut();
     let body = state_ref.body.clone();
-    let outcome = state_ref.vm.start(agent, &body);
+    let outcome = match state_ref.vm.as_mut() {
+        Some(vm) => vm.start(agent, &body),
+        None => Err(JsError::new(
+            ErrorKind::TypeError,
+            "module body has no VM".into(),
+        )),
+    };
     drop(state_ref);
     match outcome {
         Ok(VmOutcome::Completed(completion)) => {
@@ -1926,7 +1932,11 @@ fn execute_module_body(
             // The module body's `using` resources are disposed at completion
             // in reverse registration order, like an async body (spec 9.4.3
             // + 16.2.2.5): drain and dispose before settling the capability.
-            let resources = state.borrow().vm.lexical_env.drain_disposable_resources();
+            let resources = state
+                .borrow()
+                .vm
+                .as_ref()
+                .map_or_else(Vec::new, |vm| vm.lexical_env.drain_disposable_resources());
             if resources.is_empty() {
                 finish_module_evaluation(agent, module, &state, completion)?;
             } else {
@@ -1998,7 +2008,11 @@ fn execute_module_body(
             // `flow::uncaught_error`, which already carries the value the body
             // threw, so the rejection reason keeps that identity.
             let completion = Completion::Throw(crate::promise::error_value(agent, &error));
-            let resources = state.borrow().vm.lexical_env.drain_disposable_resources();
+            let resources = state
+                .borrow()
+                .vm
+                .as_ref()
+                .map_or_else(Vec::new, |vm| vm.lexical_env.drain_disposable_resources());
             if resources.is_empty() {
                 finish_module_evaluation(agent, module, &state, completion)?;
             } else {

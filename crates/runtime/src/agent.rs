@@ -657,26 +657,22 @@ pub(crate) struct AgentRoots {
     pub(crate) kept_alive: RefCell<Vec<Value>>,
     /// Per-element handlers created by the Promise combinators (all/
     /// allSettled/any), keyed by function identity.
-    pub(crate) promise_compound: RefCell<
-        std::collections::HashMap<u64, Rc<RefCell<crate::builtins::promise::CompoundState>>>,
-    >,
+    pub(crate) promise_compound:
+        RefCell<IdMap<Rc<RefCell<crate::builtins::promise::CompoundState>>>>,
     /// The closures created by `Promise.prototype.finally`, keyed by function
     /// identity.
-    pub(crate) promise_finally: RefCell<
-        std::collections::HashMap<u64, Rc<RefCell<crate::builtins::promise::FinallyState>>>,
-    >,
+    pub(crate) promise_finally: RefCell<IdMap<Rc<RefCell<crate::builtins::promise::FinallyState>>>>,
     /// The await-resume handlers of running async functions, keyed by function
-    /// identity.
-    pub(crate) async_resume:
-        RefCell<std::collections::HashMap<u64, Rc<crate::async_await::ResumeHandler>>>,
+    /// identity. The record is stored by value: each handler already owns one
+    /// reference to the state, and an `Rc` around it would be a second
+    /// allocation per handler (two per async call).
+    pub(crate) async_resume: RefCell<IdMap<crate::async_await::ResumeHandler>>,
     /// The generator objects' states, keyed by object identity (spec 27.4.3).
-    pub(crate) generators:
-        RefCell<std::collections::HashMap<u64, Rc<RefCell<crate::generator::GeneratorState>>>>,
+    pub(crate) generators: RefCell<IdMap<Rc<RefCell<crate::generator::GeneratorState>>>>,
     /// The async generator objects' states, keyed by object identity (spec
     /// 27.6.1).
-    pub(crate) async_generators: RefCell<
-        std::collections::HashMap<u64, Rc<RefCell<crate::async_generator::AsyncGeneratorState>>>,
-    >,
+    pub(crate) async_generators:
+        RefCell<IdMap<Rc<RefCell<crate::async_generator::AsyncGeneratorState>>>>,
     /// The pooled Vms (idle ones; a running Vm is on the native stack and
     /// reached by [`crate::ir::trace_active_vms`]). Their heap-buffered value
     /// stacks are roots the conservative scan cannot see. Boxed so taking and
@@ -1454,11 +1450,11 @@ impl AgentRoots {
             timeout_jobs: RefCell::new(VecDeque::new()),
             microtask_queues: RefCell::new(Vec::new()),
             kept_alive: RefCell::new(Vec::new()),
-            promise_compound: RefCell::new(std::collections::HashMap::new()),
-            promise_finally: RefCell::new(std::collections::HashMap::new()),
-            async_resume: RefCell::new(std::collections::HashMap::new()),
-            generators: RefCell::new(std::collections::HashMap::new()),
-            async_generators: RefCell::new(std::collections::HashMap::new()),
+            promise_compound: RefCell::new(IdMap::default()),
+            promise_finally: RefCell::new(IdMap::default()),
+            async_resume: RefCell::new(IdMap::default()),
+            generators: RefCell::new(IdMap::default()),
+            async_generators: RefCell::new(IdMap::default()),
             vm_pool: RefCell::new(Vec::new()),
             compiled_bodies: RefCell::new(std::collections::HashMap::default()),
             script_bodies: RefCell::new(std::collections::HashMap::new()),
