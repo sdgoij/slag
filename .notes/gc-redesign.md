@@ -65,12 +65,32 @@ Function prototypes, found by shrinking `control/generator_loop.js`: both
 generator path hold the freshly created prototype object across
 `make_constructor`, which defines `function.prototype` and
 `prototype.constructor` and can allocate — rooted now. That fixes the plain
-case (`Object.create(f.prototype)` with a dead `f` passes). The generator case
-still fails, and its tell is sharper: holding `c.prototype` in a global makes
-it pass, so the function's own `prototype` property is not what keeps a
-generator's prototype alive. Next: inspect how `make_constructor`'s
-`fresh_data_define_attrs` stores that property (deferred table vs.
-`properties`/`in_fields`) and whether `JsObject::trace` reaches it.
+case (`Object.create(f.prototype)` with a dead `f` passes).
+
+The generator case still failed, and the cause was the opposite of the first
+guess: an id watch showed the **function box itself** was swept by a
+`--gc-stress` major inside `register_function`, *before* the prototype existed.
+`Function::new` is deliberately built before the shared-body compile (the
+compiled body's literals root through the record), but nothing rooted the
+function handle across the compile, the `length`/`name` defines, or the
+generator prototype creation. The box was recycled, then `make_constructor` and
+the property defines wrote into freed memory, and the prototype (also only
+reachable through that dead function) was swept a collection later. The
+`Map -> JsObject`/`Function -> JsObject` readings were *symptoms*: a map had
+been created with a prototype handle whose box the missed root had freed.
+`register_function` now holds the function in a `RootScope` for the rest of the
+registration. `call_generator` additionally roots its callee, receiver,
+arguments and the popped instantiation context (the execution stack was the
+only thing rooting that environment, and it pops before `GeneratorState` takes
+ownership). The generator probe (`function* c(){ yield 1; } var g = c(); g.next()`)
+now passes, and `control`/`calls` no longer trip the verifier (only the
+per-allocation audit's slowness remains).
+
+Remaining audit offenders after this round: `app` (`Function -> EnvRecord`),
+`objects` (`ArraySlots -> JsObject`, which aborts because the panic unwinds
+through the JIT's non-unwinding allocation helper), and `builtins`. Each is the
+same class — a Rust local or container edge the precise-root conversion has not
+covered yet — and needs its own shrunk probe.
 
 The current collector is a working stop-the-world mark-sweep with a
 size-classed arena, but its *policy* is a pile of local heuristics, and its

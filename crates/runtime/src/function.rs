@@ -2630,6 +2630,15 @@ fn register_function(
         }
         function
     };
+    // The function is a Rust local from here until the caller stores the
+    // returned value, and every step below allocates (the shared-body
+    // compile, the property defines, the generator prototype). Under precise
+    // roots a `--gc-stress` major in that window sweeps the box, and the
+    // later property writes then land on a recycled slot — observed as a
+    // `Function -> JsObject` (and derived `Map -> JsObject`) audit miss on
+    // the generator loop. Disengaged in production, so free there.
+    let mut function_roots = crux::heap::RootScope::new();
+    function_roots.root_box(function);
     // The paired `this_writes` pattern is re-applied to each fresh
     // constructor record below (Cut 43: the compiled body is shared per
     // site, so the pattern is computed once and copied).
@@ -6049,6 +6058,43 @@ mod tests {
             .create_data_property(&JsString::from_utf8("iter"), iterable(values))
             .unwrap();
         agent.run_script(source)
+    }
+
+    /// A generator's own `prototype` property must root the prototype object:
+    /// the shrink of `control/generator_loop.js` shows the prototype is swept
+    /// during the first `c()` unless an unrelated reference holds it.
+    #[test]
+    fn a_generator_function_roots_its_lazy_prototype() {
+        let mut agent = Agent::new();
+        agent.initialize_host_defined_realm().unwrap();
+        let function = agent
+            .run_script("(function* c() { yield 1; })")
+            .expect("the generator constructor");
+        let mut roots = crux::heap::RootScope::new();
+        roots.root_value(function);
+        let object = crate::context::as_object(&function).expect("a function's object part");
+        let key = JsString::from_utf8("prototype");
+        let before = object
+            .get(&key)
+            .expect("a property read")
+            .as_object()
+            .expect("the prototype is an object")
+            .id();
+
+        crux::heap::set_precise_roots(true);
+        agent.collect_garbage();
+        crux::heap::set_precise_roots(false);
+
+        let after = object
+            .get(&key)
+            .expect("a second property read")
+            .as_object()
+            .expect("the prototype survived the collection")
+            .id();
+        assert_eq!(
+            after, before,
+            "the function's own `prototype` property must root the prototype object"
+        );
     }
 
     #[test]

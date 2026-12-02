@@ -239,6 +239,17 @@ pub fn call_generator(
     this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
+    // Everything below runs across allocating calls (a fresh environment, the
+    // declaration instantiation, `ordinary_object_create`). Under precise roots
+    // the conservative stack scan is off, so the callee, the receiver and the
+    // arguments held in Rust locals must be registered or a `--gc-stress`
+    // collection sweeps them (the `Map -> JsObject` miss on `generator_loop`).
+    let mut call_roots = crux::heap::RootScope::new();
+    call_roots.root(function);
+    call_roots.root_value(this);
+    for arg in args {
+        call_roots.root_value(*arg);
+    }
     // Fetch the record with a scoped borrow: a `.cloned()` would copy the
     // whole `EcmaFunction` (name, source info, chains, class parts) on every
     // generator call. Only the slots this call reads are copied.
@@ -352,6 +363,9 @@ pub fn call_generator(
         .ok_or_else(|| JsError::new(ErrorKind::TypeError, "no context to capture".into()))?;
     let body_env = instantiated_context.lexical_environment;
     agent.roots.execution_context_stack.pop();
+    // The popped context leaves the execution stack, so nothing else roots the
+    // instantiated environment until `GeneratorState` is inserted below.
+    call_roots.root(&instantiated_context);
 
     let proto_value = crate::context::get_property(
         agent,
@@ -380,6 +394,13 @@ pub fn call_generator(
                 })?
         }
     };
+    // `proto_value` (the generator function's own `prototype`) is a Rust local
+    // across `ordinary_object_create`, which allocates. Under precise roots a
+    // `--gc-stress` collection inside it sweeps the prototype, and the new
+    // object's canonical map is keyed by the recycled address — the
+    // `Map -> JsObject` audit miss on `generator_loop`.
+    let mut proto_roots = crux::heap::RootScope::new();
+    proto_roots.root_value(proto_value);
     let object = JsObject::ordinary_object_create(Some(proto));
     let object_value = Value::Object(object);
     agent.roots.generators.borrow_mut().insert(
