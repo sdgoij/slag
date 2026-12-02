@@ -16859,6 +16859,18 @@ pub(crate) fn object_fast_create(
         .object_prototype()
         .and_then(|value| crate::context::as_object(&value));
     let object = crux::object::JsObject::ordinary_object_create(proto);
+    // `object` is a Rust local across the shape fork and the field adopts
+    // below, both of which allocate (`get_or_create_child` even allocates a
+    // Map box). Under precise roots a `--gc-stress` collection there sweeps
+    // it, and every later store then writes into a recycled slot — the
+    // `rows.push({...})` object that surfaced as an `ArraySlots -> JsObject`
+    // audit miss. The `values` slice may also be a native buffer the precise
+    // roots do not cover.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_box(object);
+    for value in values {
+        roots.root_value(*value);
+    }
     // Resolve the vector-free head shape from the object's (empty) map —
     // the cached child chain shared by every literal with the same key
     // prefix — then adopt. The base map is the canonical empty map for the
@@ -16915,6 +16927,14 @@ pub(crate) fn object_fast_create(
 /// the two engines cannot drift.
 pub(crate) fn array_fast_create(agent: &mut Agent, values: &[Value]) -> Result<Value, JsError> {
     let array = crate::builtins::array::array_create(agent, 0.0)?;
+    // Same rule as `object_fast_create`: the fresh array must stay rooted
+    // across the extend (and any allocation it grows into), or a
+    // `--gc-stress` collection recycles it before the literal escapes.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_box(array);
+    for value in values {
+        roots.root_value(*value);
+    }
     array.array_extend_dense(values)?;
     Ok(Value::Object(array))
 }

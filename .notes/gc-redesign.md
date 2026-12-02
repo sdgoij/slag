@@ -100,11 +100,25 @@ the edge stored it. `register_function` now roots its `environment` for the
 whole registration, and `instantiate_function_expression` roots the returned
 function and the scope across `create_immutable_binding`/`initialize_binding`.
 
-Remaining audit offenders after this round: `app/frame_render` next names
-`ArraySlots -> JsObject` (the `objects` category's offender, which aborts
-because the panic unwinds through the JIT's non-unwinding allocation helper),
-and `builtins`. Each is the same class — a Rust local or container edge the
-precise-root conversion has not covered yet — and needs its own shrunk probe.
+The `ArraySlots -> JsObject` offender (`app/frame_render`, the `objects`
+category) shrank to `for (r){ rows.push({fg:r}); }`. An id/free watch showed the
+row object was **swept by a major before the push stored it**: the fused
+object-literal create `object_fast_create` builds the object with
+`ordinary_object_create` and then forks its shape with `get_or_create_child`,
+which allocates a `Map` box. The object is a Rust local across that fork (and
+the field adopts), so the `--gc-stress` collection there recycled it, and the
+literal returned/adopted into a dead box. It is the same local-buffer trap one
+layer below the VM stack. `object_fast_create` and `array_fast_create` now root
+the fresh object/array and the value slice for the whole create. With that,
+`app` (both JIT and `--jitless`) and every `objects` workload pass under
+`--precise-roots --gc-stress`; the corpus-wide runs that still stop early are
+stopping on the audit's per-allocation cost, not a verifier miss.
+
+The remaining category is `builtins`, plus the audit slowness that makes the
+large workloads (`control`, `calls`, `objects`, `language`) impractical to run
+as a batch. Each new offender is the same class — a Rust local or container
+edge the precise-root conversion has not covered yet — and needs its own
+shrunk probe.
 
 The current collector is a working stop-the-world mark-sweep with a
 size-classed arena, but its *policy* is a pile of local heuristics, and its
