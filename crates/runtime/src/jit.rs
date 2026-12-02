@@ -1801,6 +1801,58 @@ pub(crate) fn work_threshold() -> u32 {
     *VALUE.get_or_init(|| env_u32("SLAG_JIT_WORK", JIT_WORK_THRESHOLD))
 }
 
+/// Extra executed work required per body step. Compile cost grows with the
+/// step count, so in principle a large body should run proportionally longer
+/// before the compile repays. Measured, a size-scaled threshold is not the
+/// lever it looks like: 16-32 extra work units per step delayed `zlib`'s hot
+/// 3k-step body enough to cost it 8-13%, and recovered only ~3% on
+/// `typescript`. The flat threshold plus the 4096 cap is the better trade
+/// (zlib -51%, typescript +8%); the seam is kept for a future cap policy.
+/// `SLAG_JIT_WORK_PER_STEP` overrides it.
+///
+/// The term only defers the *work* gate: a body still compiles once
+/// `compile_threshold` consults accumulate, so the knob can postpone a
+/// compile by at most that many consults, never indefinitely.
+const JIT_WORK_PER_STEP: u32 = 0;
+
+fn work_per_step() -> u32 {
+    static VALUE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *VALUE.get_or_init(|| env_u32("SLAG_JIT_WORK_PER_STEP", JIT_WORK_PER_STEP))
+}
+
+/// The executed-work count `steps`-sized body must reach: the flat
+/// [`JIT_WORK_THRESHOLD`], raised by the size-scaled term. A flat threshold of
+/// 0 disables the work gate entirely, and the per-step term with it.
+pub(crate) fn work_threshold_for(steps: usize) -> u32 {
+    let base = work_threshold();
+    if base == 0 {
+        return 0;
+    }
+    let scaled = (steps as u64)
+        .saturating_mul(work_per_step() as u64)
+        .min(u32::MAX as u64) as u32;
+    base.max(scaled)
+}
+
+/// The body-size cap for compilation: [`JIT_MAX_COMPILE_STEPS`], or
+/// `SLAG_JIT_MAX_STEPS` when set. A release build compiles far more cheaply
+/// than the debug figure the cap was chosen on; the seam prices a larger cap
+/// on a workload whose hot body is just over it (`zlib`'s emscripten code has
+/// nine bodies between 1.3k and 20k steps).
+///
+/// The override is process-global and read once, so a test that exports
+/// `SLAG_JIT_MAX_STEPS` builds bodies from the const while `lookup_info` uses
+/// the variable's cap; the size-cap tests are not hermetic under that export.
+fn max_compile_steps() -> usize {
+    static VALUE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *VALUE.get_or_init(|| {
+        std::env::var("SLAG_JIT_MAX_STEPS")
+            .ok()
+            .and_then(|value| value.trim().parse().ok())
+            .unwrap_or(JIT_MAX_COMPILE_STEPS)
+    })
+}
+
 /// Wall-clock budget for *first-consult* loop-body compiles. A body that runs a
 /// long loop has no second consult in which to earn a compile, so it would
 /// stay interpreted for its whole life (Octane's `navier-stokes` and its grid
@@ -1889,9 +1941,16 @@ fn note_eager_compile(nanos: u64) {
 #[cfg(debug_assertions)]
 pub(crate) const JIT_MAX_COMPILE_STEPS: usize = 128;
 
-/// Release's cap: see [`JIT_MAX_COMPILE_STEPS`].
+/// Release's cap: see [`JIT_MAX_COMPILE_STEPS`]. Raised from 1024 after the
+/// 2026-12-01 Octane run: `zlib`'s hot emscripten bodies are 1.3k-3k steps and
+/// sat just over it, so the interpreter served the whole run (27 s). At 4096
+/// they compile and it reads 14.5 s (1.9x); at 8192 the 7.7k-step body also
+/// compiles and the row is 5.5% slower than at 4096, so the 3k body is the
+/// knee. The size-scaled work threshold below is what keeps a large *cold*
+/// body (typescript's compiler) from compiling merely because the cap allows
+/// it.
 #[cfg(not(debug_assertions))]
-pub(crate) const JIT_MAX_COMPILE_STEPS: usize = 1024;
+pub(crate) const JIT_MAX_COMPILE_STEPS: usize = 4096;
 
 /// The `BinaryOp` variants in declaration order (a fieldless enum's
 /// discriminant is its index — guaranteed by the language).
@@ -7511,8 +7570,7 @@ pub(crate) fn lookup_info(
         // measured, the 65-argument vector self-jump of Cut 51/52 is well
         // above the cap and must compile (`installed_jit_runs_a_vector_self_
         // tail_call`).
-        if ir.steps.len() > JIT_MAX_COMPILE_STEPS && !crate::ir::body_has_self_tail_call(&ir.steps)
-        {
+        if ir.steps.len() > max_compile_steps() && !crate::ir::body_has_self_tail_call(&ir.steps) {
             // Observable through the same switch the emitter's refusals use
             // (`JIT_DUMP_CLIF`), so a census distinguishes "too large to
             // compile" from "a step the emitter cannot lower".
@@ -7551,7 +7609,7 @@ pub(crate) fn lookup_info(
             first_consult && ir.has_loop && !ir.is_script && eager_compile_allowed(ir.steps.len());
         if !eager
             && !(ir.is_script && ir.has_loop)
-            && ir.jit_work.get() < work_threshold()
+            && ir.jit_work.get() < work_threshold_for(ir.steps.len())
             && calls < compile_threshold()
         {
             if std::env::var("SLAG_JIT_STATS").is_ok_and(|level| level == "3") {

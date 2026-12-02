@@ -6,3 +6,5 @@ crates/v8/cpp/build/
 /deno/
 /celld/
 /docs/slag.wasm
+# TMP DO NOT COMMIT!
+/crates/ladybird-bridge

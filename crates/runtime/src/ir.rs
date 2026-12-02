@@ -3396,10 +3396,13 @@ pub(crate) fn for_in_cache_put(
     Ok(())
 }
 
-/// Frame slots for small layouts live in a fixed inline array so a fast
-/// call allocates nothing (the bench's simple-param functions are ≤ 8
-/// slots); larger layouts fall back to the heap.
-const INLINE_FRAME: usize = 8;
+/// Frame slots for small layouts live in a fixed inline array so a fast call
+/// allocates nothing (the bench's simple-param functions are <= 16 slots);
+/// larger layouts fall back to the heap. The array is the enum's largest
+/// variant, so every `Frame` — and therefore every `Vm` — carries all 16 slots
+/// even when it holds a `Vec`; the 8 -> 16 raise buys the leaf lane for call
+/// shapes that used to allocate, at ~128 bytes of `Vm` footprint.
+const INLINE_FRAME: usize = 16;
 
 /// The value-stack cap: the maximum number of slots one activation may use. A
 /// body's per-step stack effect is bounded by its [`CompiledBody::max_stack`],
@@ -4135,6 +4138,32 @@ impl Frame {
     }
 }
 
+/// Apply the TDZ markers and the call arguments over a frame whose slots are
+/// already `undefined`. Split from [`fill_frame_slots`] so the reuse path can
+/// reset only the region the previous activation left behind: it grows its
+/// `Vec` with `resize(.., Undefined)`, which already wrote the new tail, and
+/// re-filling the whole slice there would write every slot twice.
+fn fill_tdz_and_args(slots: &mut [Value], tdz_store: &[bool], arity: usize, args: &[Value]) {
+    if tdz_store.iter().take(slots.len()).any(|&tdz| tdz) {
+        for (index, &tdz) in tdz_store.iter().enumerate().take(slots.len()) {
+            if tdz {
+                slots[index] = Value::uninitialized();
+            }
+        }
+    }
+    let arity = arity.min(args.len()).min(slots.len());
+    slots[..arity].copy_from_slice(&args[..arity]);
+}
+
+/// Fill `slots` (already the body's frame length) with the certified body's
+/// initial state: `undefined` for params and `var`s, the TDZ marker for a
+/// `let`/`const`, then the call arguments over the parameter prefix. Used by
+/// the fresh-frame path, whose buffer starts uninitialized or zeroed.
+fn fill_frame_slots(slots: &mut [Value], tdz_store: &[bool], arity: usize, args: &[Value]) {
+    slots.fill(Value::Undefined);
+    fill_tdz_and_args(slots, tdz_store, arity, args);
+}
+
 /// Build a certified body's frame: params in slots `0..arity` (source
 /// order), `var`s undefined, `let`/`const` slots in the TDZ. Shared by
 /// `Vm::setup_frame` and the Cut 25 leaf-inline (which swaps it in for the
@@ -4142,32 +4171,16 @@ impl Frame {
 ///
 /// The no-TDZ case is the common one (params and `var`s), so it is a bulk
 /// fill and a slice copy; the per-slot TDZ check only runs when the scope has
-/// at least one `let`/`const` slot. The old form asked `tdz_store.get(index)`
-/// for every slot on every call, which made frame setup 51% of a zlib run.
+/// at least one `let`/`const` slot.
 fn leaf_frame(scope: &ScopeInfo, args: &[Value]) -> Frame {
-    let has_tdz = scope.tdz_store.iter().any(|&tdz| tdz);
     let arity = scope.arity.min(args.len());
     if scope.frame_size <= INLINE_FRAME {
         let mut buf = [Value::Undefined; INLINE_FRAME];
-        if has_tdz {
-            for (index, &tdz) in scope.tdz_store.iter().enumerate().take(INLINE_FRAME) {
-                if tdz {
-                    buf[index] = Value::uninitialized();
-                }
-            }
-        }
-        buf[..arity].copy_from_slice(&args[..arity]);
+        fill_frame_slots(&mut buf, &scope.tdz_store, arity, args);
         Frame::Inline(buf)
     } else {
         let mut slots = vec![Value::Undefined; scope.frame_size];
-        if has_tdz {
-            for (index, &tdz) in scope.tdz_store.iter().enumerate().take(scope.frame_size) {
-                if tdz {
-                    slots[index] = Value::uninitialized();
-                }
-            }
-        }
-        slots[..arity].copy_from_slice(&args[..arity]);
+        fill_frame_slots(&mut slots, &scope.tdz_store, arity, args);
         Frame::Heap(slots)
     }
 }
@@ -5783,6 +5796,29 @@ impl Vm {
     /// `function_declaration_instantiation` for a body whose references the
     /// scope analysis certified.
     pub fn setup_frame(&mut self, scope: &ScopeInfo, args: &[Value]) {
+        // A frame over `INLINE_FRAME` slots used to allocate a fresh `Vec` on
+        // every call; the pooled Vm's previous frame keeps its capacity across
+        // activations (`clear_frame` only clears it), so reuse it when it is
+        // large enough. Frame setup was 61% of a zlib run with the allocation.
+        //
+        // Reuse needs the previous frame to have been a heap frame with enough
+        // capacity: a call that alternates a >INLINE_FRAME body with a smaller
+        // one resets `self.frame` to `Inline`, and the next large call
+        // reallocates. A spare `Vec` in its own `Vm` field would make the reuse
+        // unconditional; that is a separate change.
+        if scope.frame_size > INLINE_FRAME
+            && let Frame::Heap(slots) = &mut self.frame
+            && slots.capacity() >= scope.frame_size
+        {
+            // `resize` writes `Undefined` into a grown tail. A shrunk or reused
+            // region still holds the previous activation's values, so reset
+            // exactly that prefix — one write per slot either way.
+            let stale = slots.len().min(scope.frame_size);
+            slots.resize(scope.frame_size, Value::Undefined);
+            slots[..stale].fill(Value::Undefined);
+            fill_tdz_and_args(slots, &scope.tdz_store, scope.arity.min(args.len()), args);
+            return;
+        }
         self.frame = leaf_frame(scope, args);
     }
 
@@ -33743,6 +33779,84 @@ mod tests {
         assert!(
             vm.globals_unshadowed,
             "restore_scratch must return the caller's globals_unshadowed verdict"
+        );
+    }
+
+    /// A `ScopeInfo` with only the frame-layout fields a `setup_frame` test
+    /// reads; every other field is the empty/absent value.
+    fn frame_scope(frame_size: usize, arity: usize, tdz_store: Vec<bool>) -> ScopeInfo {
+        ScopeInfo {
+            frame_size,
+            arity,
+            slots: HashMap::new(),
+            tdz_store,
+            shadow_slots: HashMap::new(),
+            shadowed_catch_params: HashSet::new(),
+            context_names: Vec::new(),
+            context_tdz: Vec::new(),
+            context_const: Vec::new(),
+            context_param: Vec::new(),
+            context_slots: HashMap::new(),
+            context_names_shared: std::cell::Cell::new(None),
+            arguments_slot: None,
+            arguments_formals: None,
+            this_slot: None,
+            captured_this: None,
+            args_alias: false,
+            annex_b: Vec::new(),
+            statement_fns: Vec::new(),
+        }
+    }
+
+    /// The heap-frame reuse path must reset every slot it exposes. A reused
+    /// buffer still holds the previous activation's values — including one the
+    /// previous layout held in the TDZ — so inheriting them would leak a stale
+    /// (or uninitialized) value into a live binding.
+    #[test]
+    fn setup_frame_reuses_the_heap_buffer_and_resets_every_slot() {
+        let mut vm = Vm::new(crate::env::new_declarative_environment(None), false);
+        let mut tdz = vec![false; 40];
+        tdz[3] = true;
+        vm.setup_frame(
+            &frame_scope(40, 2, tdz),
+            &[Value::Number(1.0), Value::Number(2.0)],
+        );
+        let Frame::Heap(slots) = &vm.frame else {
+            panic!("a 40-slot frame is a heap frame");
+        };
+        assert!(slots.capacity() >= 40);
+        assert_eq!(slots.len(), 40);
+        assert_eq!(slots[0].as_number(), Some(1.0));
+        assert_eq!(slots[1].as_number(), Some(2.0));
+        assert_eq!(slots[2].kind(), ValueKind::Undefined);
+        assert!(
+            slots[3].is_uninitialized(),
+            "a `let` slot starts in the TDZ"
+        );
+        // Poison the buffer: the next setup must overwrite every slot it
+        // exposes rather than inherit these values.
+        let Frame::Heap(slots) = &mut vm.frame else {
+            panic!("a 40-slot frame is a heap frame");
+        };
+        let capacity = slots.capacity();
+        for slot in slots.iter_mut() {
+            *slot = Value::Number(99.0);
+        }
+
+        // A shorter layout over the same buffer: the capacity is kept, every
+        // exposed slot is reset, and nothing past the new length is reachable.
+        vm.setup_frame(&frame_scope(20, 1, vec![false; 20]), &[Value::Number(7.0)]);
+        let Frame::Heap(slots) = &vm.frame else {
+            panic!("the heap frame is reused, not reallocated");
+        };
+        assert_eq!(slots.capacity(), capacity, "the buffer is retained");
+        assert_eq!(slots.len(), 20, "no slot past the new length is exposed");
+        assert_eq!(slots[0].as_number(), Some(7.0));
+        assert!(
+            slots[1..]
+                .iter()
+                .all(|value| value.kind() == ValueKind::Undefined),
+            "every non-argument slot is reset to undefined"
         );
     }
 

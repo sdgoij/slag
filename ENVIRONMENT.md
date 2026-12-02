@@ -38,6 +38,8 @@ measurement and the knobs an embedder can experiment with; `SLAG_OPT` and
 | `SLAG_JIT_WORK` | `16384` | The executed-work count (straight-line steps per consult plus one per interpreted loop back-edge) at which a body earns a compile. A script/module top-level body with a loop still compiles on its first consult. |
 | `SLAG_JIT_EAGER_MS` | `100` | Wall-clock budget (milliseconds) for compiling first-consult loop bodies whose single call would run them too briefly to earn a work-based compile later. Spent once per process; afterwards tier-up is work-based. |
 | `SLAG_JIT_EAGER_STEPS` | `512` | The largest body (in steps) the eager budget may spend on. |
+| `SLAG_JIT_MAX_STEPS` | `4096` in release, `128` in debug | The body-size cap for compilation. Raise it to price a larger cap on a workload whose hot body sits just over it (`zlib`'s emscripten bodies are 1.3k-3k steps); `8192` was measured worse than `4096`. |
+| `SLAG_JIT_WORK_PER_STEP` | `0` | Extra executed-work units required per body step before a compile. It only defers the *work* gate — a body still compiles at the 16-consult threshold — and a flat `SLAG_JIT_WORK=0` disables it too. Measured at 16-32 it costs `zlib` 8-13% and recovers ~3% on `typescript`; `0` keeps the flat threshold. |
 | `SLAG_JIT_VERIFY` | **off in release** | `1` re-enables Cranelift's IR verifier. Release builds skip it (it was ~6% of codegen); debug builds and tests always keep it on. |
 
 ## JIT diagnostics

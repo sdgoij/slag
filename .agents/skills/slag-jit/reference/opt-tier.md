@@ -478,3 +478,17 @@ Traps, all paid for in the 2026-12-01 arc:
 - **`SLAG_JIT_WORK` / `SLAG_JIT_THRESHOLD` are the same-binary seams** for a
   policy sweep; `SLAG_JIT_STATS=1` prints the compile/refuse/evict/deopt
   counters at exit.
+- **The step cap is a throughput knob, not a safety rail.** Release's
+  `JIT_MAX_COMPILE_STEPS` is 4 096. At 1 024, `zlib`'s nine 1.3k-3k-step
+  emscripten bodies never compiled and the interpreter served the row (28.5 s
+  bounded); at 4 096 it reads 14.7 s, and the full row 146 s -> 65 s. 8 192 is
+  worse (its 7.7k-step body compiles for a 5.5% loss), and `typescript` pays
+  ~8% for the larger cap because its compiler bodies are large and cold. The
+  cap and the work threshold are a pair: a size-scaled threshold
+  (`SLAG_JIT_WORK_PER_STEP`) was measured at 16 and 32 and costs `zlib` 8-13%
+  to recover ~3% on `typescript`, so it defaults to 0.
+- **A heap frame's capacity is reused across calls, and `INLINE_FRAME` is 16.**
+  `setup_frame` resizes the pooled `Vm`'s previous `Frame::Heap` instead of
+  allocating a `Vec`, and only when its capacity covers the scope; the fill
+  goes through `fill_frame_slots`, shared with `leaf_frame`. A frame over the
+  inline size was 61% of a zlib run with the allocation.

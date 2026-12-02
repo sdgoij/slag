@@ -2422,6 +2422,11 @@ pub struct Agent {
     /// its survivors, so a fresh baseline would let the old generation grow
     /// without ever triggering the major that reclaims it).
     pub last_collected_live: Cell<usize>,
+    /// The live boxes' *byte* footprint after the last major collection: the
+    /// byte counterpart of [`Self::last_collected_live`], and the baseline the
+    /// byte growth trigger compares against. Box counts hide a workload of a
+    /// few large boxes; the bytes do not.
+    pub last_collected_live_bytes: Cell<usize>,
     /// Hot constructor property patterns (Cut 35 slice 30): function id →
     /// `(count, array)` of the property names that constructor body assigns
     /// to `this`. Direct-mapped (a SipHash HashMap lookup per construct
@@ -2487,6 +2492,20 @@ impl Drop for InstalledHeap {
 /// latency metric feels). 65 536 buys `earley-boyer` another 65 points and costs
 /// `splay` another 100, so the knee is here.
 const DEFAULT_NURSERY_THRESHOLD: usize = 32768;
+
+/// A3/A5: the young cohort's byte size that also paces a minor. The count
+/// threshold above is invisible to a workload of a few large boxes — a
+/// compiler's 1 MiB strings and emitted buffers — which is how Octane
+/// `typescript` grew its arena to gigabytes with the collector never asked.
+/// 16 MiB matches the default count at the ~450-byte object this engine
+/// allocates, so small-object cadence is unchanged; a cohort of large boxes
+/// now arms a minor after a bounded number of them instead of never.
+const NURSERY_BYTES: usize = 16 * 1024 * 1024;
+
+/// The floor on the major's byte baseline. The box baseline has an equivalent
+/// floor of 1 024 boxes (~450 KiB at this engine's object size); without one a
+/// near-empty heap would collect a major every few hundred KiB.
+const MIN_MAJOR_BYTES: usize = 512 * 1024;
 
 /// The error a check point throws when a termination request is outstanding:
 /// V8's termination exception, which is a plain `Error` and not a NativeError.
@@ -3038,6 +3057,7 @@ impl Agent {
             gc_stress: Cell::new(false),
             nursery_threshold: Cell::new(DEFAULT_NURSERY_THRESHOLD),
             last_collected_live: Cell::new(0),
+            last_collected_live_bytes: Cell::new(0),
         }
     }
 
@@ -4796,8 +4816,10 @@ impl Agent {
             // baseline (the post-major live count) is deliberately untouched.
             crux::heap::note_minor_collection(swept);
         } else {
-            self.last_collected_live
-                .set(crux::heap::with_heap(|heap| heap.live_count()));
+            let (live, live_bytes) =
+                crux::heap::with_heap(|heap| (heap.live_count(), heap.allocated_bytes()));
+            self.last_collected_live.set(live);
+            self.last_collected_live_bytes.set(live_bytes);
             crux::heap::note_collection(swept);
         }
     }
@@ -4843,8 +4865,11 @@ impl Agent {
         // builtin's local `Vec` would be swept out from under the call. So the
         // window suppresses this trigger too.
         let suppressed = crate::ir::is_compiling();
-        let young = crux::heap::with_heap(|heap| heap.young_count());
-        let threshold = self.last_collected_live.get().max(1024).saturating_mul(2);
+        let (young, young_bytes) =
+            crux::heap::with_heap(|heap| (heap.young_count(), heap.young_bytes()));
+        let base = self.last_collected_live.get().max(1024);
+        let base_bytes = self.last_collected_live_bytes.get().max(MIN_MAJOR_BYTES);
+        let threshold = base.saturating_mul(2);
         // The young cohort is the minor's to collect. Pace it by its size, and
         // also collect it when the cohort *alone* has grown past the major's
         // growth budget: a total-live comparison fires a full major there, but a
@@ -4856,15 +4881,20 @@ impl Agent {
         // The condition is the cohort's own size. The looser `live > threshold &&
         // young > 0` held on any long-lived heap (`live` stays above a threshold
         // that only a major re-derives, and a disabled major never does), so it
-        // collected at every safe point: a minor per 1024 allocations against a
+        // collected at every safe point: a minor per allocation budget against a
         // cohort of a few hundred, each one re-walking the whole root set. The
         // async-churn probe paid 537 of them for 20k iterations and spent a third
         // of its time in them.
         //
-        // `last_collected_live` is re-derived only by a MAJOR, and a major whose
-        // sweep freed nothing stays disabled until the next script boundary — so
-        // this baseline can be frozen at an early, tiny live count for a whole
-        // script, making the trigger fire well below the configured nursery and
+        // The byte half is not redundant with the count half. A box's payload is
+        // unbounded, so a workload of a few large boxes (Octane `typescript`
+        // allocates its compiler's 1 MiB-class strings and emitted buffers) never
+        // reaches a box-count threshold no matter how much memory it holds; that
+        // is how the arena grew to gigabytes with the collector never asked.
+        //
+        // `last_collected_live` is re-derived only by a MAJOR — so this baseline
+        // can be frozen at an early, tiny live count for a while, making the
+        // trigger fire well below the configured nursery and
         // `--nursery-threshold` inert above the stale value (`earley-boyer` at
         // 524288 still collected every ~11k young). Flooring the trigger at the
         // configured threshold makes the flag monotone, and is held back only by
@@ -4873,19 +4903,37 @@ impl Agent {
         if !suppressed
             && (self.gc_stress.get()
                 || (!crux::heap::minor_disabled()
-                    && (young >= self.nursery_threshold.get() || young_dominated)))
+                    && (young >= self.nursery_threshold.get()
+                        || young_bytes >= NURSERY_BYTES
+                        || young_dominated)))
         {
             self.clear_derived_caches();
             self.collect_minor_garbage_with(None);
         }
-        // A major paces the *old generation's* growth. `live_count` carries the
-        // young cohort still awaiting its minor, so the comparison subtracts it
-        // and only promoted growth counts.
-        let live = crux::heap::with_heap(|heap| heap.live_count());
-        let young = crux::heap::with_heap(|heap| heap.young_count());
+        // A major paces the *old generation's* growth, in both boxes and bytes.
+        // `live` carries the young cohort still awaiting its minor, so both
+        // comparisons subtract it and only promoted growth counts. The growth
+        // factor widens after a sweep that freed nothing, but it is a factor and
+        // not a latch: the heap stays bounded at that multiple of the post-major
+        // live size. A latch let one script (`v8-v7`, every benchmark in one
+        // file) grow unstopped once an early major happened to sweep nothing.
+        let (live, live_bytes, young, young_bytes) = crux::heap::with_heap(|heap| {
+            (
+                heap.live_count(),
+                heap.allocated_bytes(),
+                heap.young_count(),
+                heap.young_bytes(),
+            )
+        });
         let old_gen_live = live.saturating_sub(young);
+        let old_gen_bytes = live_bytes.saturating_sub(young_bytes);
+        let growth = crux::heap::major_growth();
+        let major_threshold = base.saturating_mul(growth);
+        let major_threshold_bytes = base_bytes.saturating_mul(growth);
         if !suppressed
-            && (self.gc_stress.get() || (!crux::heap::major_disabled() && old_gen_live > threshold))
+            && (self.gc_stress.get()
+                || old_gen_live > major_threshold
+                || old_gen_bytes > major_threshold_bytes)
         {
             self.clear_derived_caches();
             self.collect_garbage();

@@ -2448,6 +2448,34 @@ which was ~6% of codegen. A fast-compile ISA (`opt_level=none`) for large
 bodies was measured and **not kept**: it bought ~3% on `typescript` and cost
 ~5% on `zlib`'s small hot bodies.
 
+### The compile cap and the frame pool
+
+The 1 024-step release cap was serving `zlib`'s hot emscripten bodies from the
+interpreter: nine of them sit between 1.3k and 3k steps, just over it. Raising
+`JIT_MAX_COMPILE_STEPS` to **4 096** compiles them, and the bounded row goes
+28.5 s -> **14.7 s** (1.9x); the full row 146 s -> **65 s** (score 1 046 ->
+2 333). 8 192 is worse than 4 096 — its 7.7k-step body also compiles and the
+row reads 5.5% slower — so 3k is the knee. The price is `typescript`, whose
+compiler bodies are large and cold: its full row moves 62.5 s -> ~68 s (+8%).
+`SLAG_JIT_MAX_STEPS` prices a different cap without a rebuild.
+
+A body-size-scaled work threshold was the obvious way to keep a large cold
+body from compiling: `SLAG_JIT_WORK_PER_STEP` adds that many work units per
+step. Measured at 16 and 32 it delayed zlib's 3k-step body enough to cost the
+row 8-13% and recovered only ~3% on `typescript`, so the default is **0** and
+the flat threshold stands.
+
+`setup_frame` now reuses the pooled `Vm`'s previous `Frame::Heap` capacity
+(`resize` plus the shared `fill_frame_slots`) instead of allocating a `Vec`
+per call, and `INLINE_FRAME` is 16 (was 8) so the leaf lane covers the common
+call shapes without a heap frame. The inline array is the enum's largest
+variant, so every `Vm` carries all 16 slots even when its frame is a `Vec` —
+about 128 B of `Vm` footprint, the documented cost of the raise. Reuse needs
+the previous frame to have been a heap frame with capacity; a call that
+alternates a >16-slot body with a small one falls back to `Inline` and
+reallocates on the next large call. A spare `Vec` in its own `Vm` field would
+make the reuse unconditional (future work).
+
 ### What is left
 
 - Full `regexp` is now **execution-bound**: the row's score (46) is the regexp
@@ -2464,6 +2492,39 @@ bodies was measured and **not kept**: it bought ~3% on `typescript` and cost
   work-based compile. Reaching those needs a static trip-count hint or an
   on-stack replacement entry at the loop header; the eager budget is the
   bounded approximation in this cut.
+
+## 2026-12-02: the major level was latched off by one empty sweep
+
+`note_collection` disabled majors for the rest of the script whenever a sweep
+freed nothing. Octane `v8-v7` runs every benchmark in one file — one script —
+so a single early major that found an 8.7k-box heap with nothing to free
+turned the level off for the whole run: **1 major, 689 minors**, `live`
+climbing past 3.1 M boxes and the completed run's peak RSS 4.4 GB. Standalone
+`splay` peaked at 3.3 GB and `earley-boyer` at 1.7 GB. At the point the trace
+last reported (a 1.5 GB kill), 3.1 M live boxes at 432 B each are ~1.34 GB of
+that RSS — the bulk is promoted garbage the collector refused to look at, not
+a Rust-side leak. The `bytes=`/`arena=` trace columns are what separate the
+three cases: box payload bytes, committed-but-unreused arena, and RSS neither
+explains (a Rust allocation outside the heap).
+
+The latch is now a **bounded growth factor**: the old generation must exceed
+`2x` the post-major live count normally, and `4x` after a sweep that freed
+nothing. It still avoids a full mark per doubling on a growing live set, but
+the heap can no longer exceed that multiple. Same-session interleaved:
+
+| row | latch | factor 4 |
+|---|---|---|
+| v8-v7 score | 343 | **366** |
+| v8-v7 peak RSS | 4 394 MiB | **2 444 MiB** |
+| v8-v7 wall | 179 s | **149 s** |
+| earley-boyer | 429 / 1 707 MiB | **498 / 123 MiB** |
+| splay, standalone | 2 600 / latency 8 859 / 3 290 MiB / 3.8 s | 1 100 / latency 1 357 / 920 MiB / 2.8 s |
+
+Standalone `splay` is the one loss. Its score samples a 1 s window, and the
+three full-heap marks it now pays (270 ms each at 2.5 M boxes) land inside it,
+where the latch deferred every one to the unsampled teardown; its wall time
+and peak both improve. The factor is the whole policy — a boolean latch is an
+unbounded heap for any long single-script run.
 
 ## Measuring
 

@@ -47,21 +47,31 @@ item count is retained. Then find the owner, and check whether the owner is a
 cache keyed by something unbounded (source text, an `Rc` address, a node
 address).
 
-### An empty major can latch the level off for the whole script
+### The major level is a growth factor, never a boolean latch
 
-`note_collection(swept)` sets `MAJOR_DISABLED` when a major sweeps nothing, and
-only a script or job boundary (`reset_allocation_budget`) clears it. A major
-that runs while the heap is still young therefore latches the level off for an
-entire script, and everything promoted afterwards accumulates until the teardown
-major: Octane `splay` climbs to several times its 1.27 M live tree and pays a
-0.9 s pause at the end that its score does not sample. That reads exactly like
-unbounded retention, and the tell is `--gc-trace`'s `majors=2` with one
-`swept=0` — not a growing `live` on its own.
+`note_collection(swept)` used to set `MAJOR_DISABLED` when a major swept
+nothing, and only a script or job boundary cleared it. A major that ran while
+the heap was still young latched the level off for the whole script, and
+everything promoted afterwards accumulated until the teardown major. Octane
+`splay` climbed to 3.3 GB that way, but the fatal case is a suite that runs in
+**one script**: `v8-v7` reached its first major on an 8.7k-box heap, swept
+nothing, and then ran **1 major against 689 minors** while `live` passed
+3.1 M boxes and RSS passed 4 GB. The tell is `--gc-trace`'s `majors=1` with
+`swept=0` beside hundreds of minors — not a growing `live` on its own.
 
-It is not automatically a bug to fix. Re-arming the level bounds the heap
-(5.86 M -> 2.57 M on `splay`) and *loses* on a latency-scored row, because the
-reclaiming majors land inside the samples and the metric squares whatever pause
-it finds there. Decide with the score, not the peak RSS.
+A boolean is the bug. The level is now a bounded **growth factor**: `2x` the
+post-major live count normally, `4x` after a sweep that freed nothing. It
+still skips the pointless mark on a genuinely growing live set, but the heap
+cannot exceed the multiple. Measured on the same session: `v8-v7` 343 -> 366
+score, 4.4 -> 2.4 GB, 179 -> 149 s; `earley-boyer` 429 -> 498 and
+1.7 GB -> 123 MB. The cost is a latency-scored row whose 1 s samples now
+contain full-heap marks that the latch deferred to teardown (standalone
+`splay` 2 600 -> 1 100 score, though wall time and peak both improve). That
+trade is real; an unbounded heap on a long run is not.
+
+If you re-tune the factor, measure the reported score *and* the peak. A tighter
+factor buys memory with in-window pauses; a looser one buys score with memory
+until the machine swaps.
 
 ## Isolate with a pristine binary
 

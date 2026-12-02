@@ -508,7 +508,7 @@ impl<T: Trace> Gc<T> {
                 });
             }
             heap.note_alloc(raw as usize, size);
-            let stress = note_alloc_in_state(state);
+            let stress = note_alloc_in_state(state, size);
             (
                 Gc {
                     ptr: unsafe { NonNull::new_unchecked(raw) },
@@ -592,7 +592,7 @@ impl<T: Trace> Gc<T> {
                 init(std::ptr::addr_of_mut!((*raw).data));
             }
             heap.note_alloc(raw as usize, size);
-            let stress = note_alloc_in_state(state);
+            let stress = note_alloc_in_state(state, size);
             (
                 Gc {
                     ptr: unsafe { NonNull::new_unchecked(raw) },
@@ -654,7 +654,7 @@ impl<T: Trace> Gc<T> {
                 );
             }
             heap.note_alloc(raw as usize, size);
-            let stress = note_alloc_in_state(state);
+            let stress = note_alloc_in_state(state, size);
             (
                 Gc {
                     ptr: unsafe { NonNull::new_unchecked(raw) },
@@ -990,6 +990,11 @@ pub struct Heap {
     /// from here, so it costs O(young) rather than O(live); a box that
     /// survives a collection is promoted in place and the list is drained.
     young: Vec<usize>,
+    /// The young cohort's footprint in bytes, maintained beside it. Pacing on
+    /// the cohort's size rather than its length is what keeps a workload of a
+    /// few large boxes (a compiler's strings, an array buffer) collectable:
+    /// a count-based trigger cannot see them. Reset with the list.
+    young_bytes: usize,
     /// `[low, high)` spanning every chunk's allocated slots. A chunk push
     /// widens them; releasing dead chunks recomputes them over the survivors.
     /// Used as the conservative stack scan's pre-filter and as the write
@@ -1099,7 +1104,7 @@ type AddrSet = std::collections::HashSet<usize, std::hash::BuildHasherDefault<Fx
 pub struct HeapState {
     heap: RefCell<Heap>,
     alloc_since_collect: Cell<u64>,
-    major_disabled: Cell<bool>,
+    major_growth: Cell<usize>,
     minor_disabled: Cell<bool>,
     swept_since_check: Cell<usize>,
     gc_trace: Cell<bool>,
@@ -1144,7 +1149,7 @@ impl HeapState {
         Self {
             heap: RefCell::new(Heap::new()),
             alloc_since_collect: Cell::new(0),
-            major_disabled: Cell::new(false),
+            major_growth: Cell::new(MAJOR_GROWTH_BASE),
             minor_disabled: Cell::new(false),
             swept_since_check: Cell::new(0),
             gc_trace: Cell::new(false),
@@ -1407,18 +1412,36 @@ per_heap!(
     ALLOC_SINCE_COLLECT = AllocSinceCollect => alloc_since_collect: Cell<u64>;
 );
 
+/// The old generation may grow to this multiple of the live count a major last
+/// saw before the next major runs. `2` is the normal doubling.
+const MAJOR_GROWTH_BASE: usize = 2;
+
+/// The multiple used after a major swept nothing: no garbage existed at that
+/// instant, so the next one is deferred further out. This is a *factor*, not a
+/// latch — an empty sweep still leaves a bound, and a later sweep that reclaims
+/// resets it to [`MAJOR_GROWTH_BASE`].
+///
+/// A latch here is what let a single-script suite grow without bound: Octane
+/// `v8-v7` runs every benchmark inside one script, its first safe-point major
+/// found an 8.7k-box heap with nothing to free, and the level then stayed off
+/// for the rest of the run while every benchmark's promoted garbage piled up
+/// (`live` 8.7k -> millions, RSS -> the machine's swap). A growing live set
+/// still avoids a mark per doubling, but the heap can never exceed four times
+/// the post-major live count.
+const MAJOR_GROWTH_AFTER_EMPTY: usize = 4;
+
 per_heap!(
-    /// GC-5/A5: whether a major collection is suppressed at safe points. A
-    /// major that swept nothing is pure overhead for a growing live set (a
-    /// concat rope keeps every node reachable), so it is disabled until the
-    /// next script boundary — the same policy GC-5 had, but now applying to
-    /// the major level alone.
+    /// GC-5/A5: the growth factor the major level applies to the live count its
+    /// last collection saw. [`MAJOR_GROWTH_BASE`] normally,
+    /// [`MAJOR_GROWTH_AFTER_EMPTY`] after a sweep that freed nothing — a major
+    /// that swept nothing is pure overhead for a growing live set (a concat
+    /// rope keeps every node reachable), but it must stay *bounded* overhead.
     ///
     /// The minor level is gated by its own flag, never by this one: a minor
     /// costs O(young + remembered + the roots' fan-out) rather than O(live), and
     /// its job is to keep the young cohort bounded, so the two levels back off
     /// independently (see [`MINOR_DISABLED`]).
-    MAJOR_DISABLED = MajorDisabled => major_disabled: Cell<bool>;
+    MAJOR_GROWTH = MajorGrowth => major_growth: Cell<usize>;
 );
 
 per_heap!(
@@ -1444,17 +1467,21 @@ per_heap!(
     SWEPT_SINCE_CHECK = SweptSinceCheck => swept_since_check: Cell<usize>;
 );
 
-/// The allocation budget that paces safe-point collections (GC-5): after
-/// this many allocations since the last check, the runtime runs its real
-/// collection trigger (`Agent::maybe_collect`, which still gates on the
-/// live count). 1024 keeps the heap bounded at a few thousand garbage
-/// boxes in a hot allocation loop while the back-edge check itself stays a
-/// single compare.
+/// The allocation budget that paces safe-point collections (GC-5): after this
+/// many **bytes** have been allocated since the last check, the runtime runs its
+/// real collection trigger (`Agent::maybe_collect`, which still gates on the
+/// live count). 512 KiB is about the old 1024-small-box figure.
 ///
-/// Compiled loop headers compare the heap's live counter against this same
+/// Bytes, not boxes, because a box's payload is unbounded: a workload that
+/// allocates a few 1 MiB strings (or array buffers) would never cross a
+/// box-count budget, so the collector would never be asked and the arena would
+/// grow unstopped. Octane `typescript` is that shape. What counts is the box's
+/// whole arena footprint (header included), so the large boxes pay their way.
+///
+/// Compiled loop headers compare the heap's allocation counter against this same
 /// value ([`alloc_counter_ptr`]) before calling their safe point, so the two
 /// tiers pace collections on one quantity and one budget.
-pub const ALLOC_BUDGET: u64 = 1024;
+pub const ALLOC_BUDGET: u64 = 512 * 1024;
 
 /// The address of this heap's allocation counter — the value [`Gc::new`] bumps
 /// and [`allocation_budget_exceeded`] compares against [`ALLOC_BUDGET`].
@@ -1473,7 +1500,7 @@ pub fn alloc_counter_ptr() -> *const u64 {
 /// its per-level trigger). The counter is reset either way. `#[inline]` so the
 /// back-edge check is a TLS read + compare (cross-crate calls are not inlined
 /// otherwise). The interval is a plain pacing counter: the *levels* decide what
-/// to do with the safe point (see [`major_disabled`]), so a backed-off major
+/// to do with the safe point (see [`major_growth`]), so a backed-off major
 /// cannot starve a minor, and vice versa.
 #[inline]
 pub fn allocation_budget_exceeded() -> bool {
@@ -1488,11 +1515,11 @@ pub fn allocation_budget_exceeded() -> bool {
 
 /// GC-5/A5: reset the safe-point allocation budget (a script/job boundary —
 /// the budget counts allocations since the last trigger or collection, so it
-/// must not leak across scripts). Also re-enables the major level that an empty
-/// sweep disabled.
+/// must not leak across scripts). Also restores the major level's growth factor
+/// after an empty sweep backed it off.
 pub fn reset_allocation_budget() {
     ALLOC_SINCE_COLLECT.with(|count| count.set(0));
-    MAJOR_DISABLED.with(|disabled| disabled.set(false));
+    MAJOR_GROWTH.with(|growth| growth.set(MAJOR_GROWTH_BASE));
     MINOR_DISABLED.with(|disabled| disabled.set(false));
 }
 
@@ -1500,19 +1527,25 @@ pub fn reset_allocation_budget() {
 /// safe point, or `--gc-stress`): the allocation budget restarts from zero
 /// (so it counts allocations since the last collection, never drifting). A
 /// collection that swept nothing is pure overhead for a growing live set (a
-/// concat rope keeps every node reachable), so mid-loop collections are
-/// disabled until the next script boundary; reclamation keeps them eager.
+/// concat rope keeps every node reachable), so the next major waits for more
+/// growth; one that reclaimed resets the ordinary doubling.
 pub fn note_collection(swept: usize) {
     ALLOC_SINCE_COLLECT.with(|count| count.set(0));
-    MAJOR_DISABLED.with(|disabled| disabled.set(swept == 0));
+    MAJOR_GROWTH.with(|growth| {
+        growth.set(if swept == 0 {
+            MAJOR_GROWTH_AFTER_EMPTY
+        } else {
+            MAJOR_GROWTH_BASE
+        })
+    });
     SWEPT_SINCE_CHECK.with(|count| count.set(count.get() + swept));
 }
 
-/// A5: whether the major level is currently suppressed at safe points (an
-/// earlier major swept nothing — see [`note_collection`]). The caller must
-/// consult this before running a major; the minor level never is.
-pub fn major_disabled() -> bool {
-    MAJOR_DISABLED.with(|disabled| disabled.get())
+/// A5: the multiple of the last major's live count the old generation must grow
+/// past before the next major runs (see [`note_collection`]). The caller must
+/// consult this before running a major; the minor level never does.
+pub fn major_growth() -> usize {
+    MAJOR_GROWTH.with(|growth| growth.get())
 }
 
 /// A5: whether the minor level is currently suppressed at safe points (an
@@ -1574,6 +1607,18 @@ pub struct GcTraceRecord {
     pub remembered: usize,
     /// Stack words the conservative scan examined.
     pub stack_words: usize,
+    /// Bytes the live boxes occupy, from the allocator's counter
+    /// ([`Heap::allocated_bytes`] — not the O(live) [`Heap::live_bytes`] walk).
+    ///
+    /// `live_after` counts *boxes*; one box can carry an arbitrarily large
+    /// payload (a flat string, an array's element storage), so a heap of a few
+    /// thousand boxes can still hold gigabytes. This and [`Self::arena_bytes`]
+    /// separate "many boxes" from "big payloads" from "swept slots the arena
+    /// never reused".
+    pub allocated_bytes: usize,
+    /// Bytes the arena has committed (every chunk), including swept slots
+    /// waiting on a size-classed free list.
+    pub arena_bytes: usize,
 }
 
 per_heap!(
@@ -1604,7 +1649,7 @@ pub fn take_gc_trace_records() -> Vec<GcTraceRecord> {
 /// A5 `--gc-trace`: print `record` and keep it for the exit summary.
 fn record_gc_trace(record: GcTraceRecord) {
     eprintln!(
-        "gc-trace\t{}\tpause_us={}\tlive={}->{}\tswept={}\tyoung={}\tremembered={}\tstack_words={}",
+        "gc-trace\t{}\tpause_us={}\tlive={}->{}\tswept={}\tyoung={}\tremembered={}\tstack_words={}\tbytes={}\tarena={}",
         record.level,
         record.pause_us,
         record.live_before,
@@ -1613,6 +1658,8 @@ fn record_gc_trace(record: GcTraceRecord) {
         record.young,
         record.remembered,
         record.stack_words,
+        record.allocated_bytes,
+        record.arena_bytes,
     );
     GC_TRACE_RECORDS.with(|records| records.borrow_mut().push(record));
 }
@@ -1658,6 +1705,8 @@ impl Heap {
             young: start.young,
             remembered: start.remembered,
             stack_words: self.stack_words.get(),
+            allocated_bytes: self.live_bytes,
+            arena_bytes: self.committed_bytes(),
         });
     }
 }
@@ -2166,14 +2215,15 @@ pub fn with_heap_mut<R>(f: impl FnOnce(&mut Heap) -> R) -> R {
 }
 
 /// The per-allocation bookkeeping, done on the state the allocation already
-/// borrowed: bump the safe-point pacing counter and report whether this box has
-/// to go through the `--gc-stress` collector (GC-2). Both used to be separate
-/// thread-local round trips — `Gc::new` is the hottest function in the engine,
-/// and the stress check was a whole round trip per box to learn "off".
-fn note_alloc_in_state(state: &HeapState) -> bool {
+/// borrowed: bump the safe-point pacing counter by the box's footprint and
+/// report whether this box has to go through the `--gc-stress` collector
+/// (GC-2). Both used to be separate thread-local round trips — `Gc::new` is the
+/// hottest function in the engine, and the stress check was a whole round trip
+/// per box to learn "off".
+fn note_alloc_in_state(state: &HeapState, size: usize) -> bool {
     state
         .alloc_since_collect
-        .set(state.alloc_since_collect.get() + 1);
+        .set(state.alloc_since_collect.get() + size as u64);
     state.stress.get() && !state.collecting.get()
 }
 
@@ -2832,6 +2882,7 @@ impl Heap {
             free: [const { Vec::new() }; FREE_CLASSES],
             live_boxes: 0,
             live_bytes: 0,
+            young_bytes: 0,
             young: Vec::new(),
             arena_low: usize::MAX,
             arena_high: 0,
@@ -2851,6 +2902,13 @@ impl Heap {
     /// limit is measured against this.
     pub fn allocated_bytes(&self) -> usize {
         self.live_bytes
+    }
+
+    /// The young cohort's footprint in bytes: the quantity a minor is paced by,
+    /// because a few large boxes are invisible to a count of boxes. Reset when
+    /// the cohort is emptied.
+    pub fn young_bytes(&self) -> usize {
+        self.young_bytes
     }
 
     /// Number of boxes allocated since the last collection (A1's cohort).
@@ -3076,7 +3134,15 @@ impl Heap {
     fn note_alloc(&mut self, addr: usize, size: usize) {
         self.live_boxes += 1;
         self.live_bytes += size;
+        self.young_bytes += size;
         self.young.push(addr);
+    }
+
+    /// Empty the young cohort, resetting its byte total with it. Called by each
+    /// collection once every young box is promoted or dead.
+    fn clear_young(&mut self) {
+        self.young.clear();
+        self.young_bytes = 0;
     }
 
     /// Visit every live box in ascending address order. The arena walk
@@ -3645,7 +3711,7 @@ impl Heap {
         sweep_weak_handles(&swept);
         // Every young box is now promoted or dead, so every recorded old->young
         // edge has become old->old and the set is stale.
-        self.young.clear();
+        self.clear_young();
         self.drain_remembered();
         for &addr in &seeded_old {
             // SAFETY: a seeded old box stayed live through the collection.
@@ -3875,7 +3941,7 @@ impl Heap {
                     (*header).set_young(false);
                 }
             });
-            self.young.clear();
+            self.clear_young();
             self.debug_assert_young_drained();
             self.drain_remembered();
             bump_collection_generation();
@@ -3974,7 +4040,7 @@ impl Heap {
         sweep_weak_handles(&swept);
         // A1: the collection reclassified every survivor, so the cohort is
         // empty until the next allocation.
-        self.young.clear();
+        self.clear_young();
         self.debug_assert_young_drained();
         self.drain_remembered();
         self.verify_no_marks_left();
@@ -4885,9 +4951,12 @@ mod tests {
     fn the_allocation_budget_is_per_heap() {
         let first = HeapState::new();
         let second = HeapState::new();
+        // The budget is bytes, so this many small boxes spend it; the loop is
+        // not `0..ALLOC_BUDGET` repetitions.
+        let boxes = boxes_to_spend_the_budget();
 
         enter(&first);
-        for _ in 0..ALLOC_BUDGET {
+        for _ in 0..boxes {
             let _ = Gc::new(Node::default());
         }
         assert!(
@@ -4901,6 +4970,89 @@ mod tests {
             "a fresh heap starts its own budget"
         );
         leave();
+        leave();
+    }
+
+    /// How many `Node` boxes spend [`ALLOC_BUDGET`]. The budget counts bytes, so
+    /// this is the floor-division count plus one, not the budget itself.
+    fn boxes_to_spend_the_budget() -> usize {
+        let per_box = round_up(std::mem::size_of::<GcBox<Node>>(), ARENA_GRANULARITY);
+        (ALLOC_BUDGET as usize / per_box) + 1
+    }
+
+    /// The safe-point budget is bytes, not boxes: a few large boxes must spend
+    /// it, because a count-based budget is blind to them (that is how Octane
+    /// `typescript` grew the arena with the collector never asked).
+    #[test]
+    fn the_allocation_budget_counts_bytes_not_boxes() {
+        let state = HeapState::new();
+        enter(&state);
+        let per_box = round_up(std::mem::size_of::<GcBox<Node>>(), ARENA_GRANULARITY);
+        let boxes = boxes_to_spend_the_budget();
+        for _ in 0..boxes {
+            let _ = Gc::new(Node::default());
+        }
+        assert!(
+            allocation_budget_exceeded(),
+            "a modest number of boxes spends the byte budget"
+        );
+        assert!(
+            (boxes as u64) * (per_box as u64) >= ALLOC_BUDGET,
+            "the allocations' byte total crossed the budget"
+        );
+        assert!(
+            boxes < ALLOC_BUDGET as usize,
+            "the budget is bytes: {boxes} boxes is far fewer than {ALLOC_BUDGET}"
+        );
+        leave();
+    }
+
+    /// A minor is paced by the cohort's bytes as well as its length, so a few
+    /// large boxes still arm one.
+    #[test]
+    fn the_young_cohort_tracks_bytes_not_only_boxes() {
+        let state = HeapState::new();
+        enter(&state);
+        let before = with_heap(|heap| heap.young_bytes());
+        let box_ = Gc::new(Node::default());
+        let per_box = round_up(std::mem::size_of::<GcBox<Node>>(), ARENA_GRANULARITY);
+        assert_eq!(
+            with_heap(|heap| heap.young_bytes()),
+            before + per_box,
+            "the cohort's byte total grows with each allocation"
+        );
+        let _ = std::hint::black_box(box_);
+        leave();
+    }
+
+    #[test]
+    fn an_empty_major_widens_the_growth_factor_without_disabling_it() {
+        let state = HeapState::new();
+        enter(&state);
+        assert_eq!(major_growth(), MAJOR_GROWTH_BASE);
+        note_collection(0);
+        assert_eq!(
+            major_growth(),
+            MAJOR_GROWTH_AFTER_EMPTY,
+            "a sweep that freed nothing defers the next major"
+        );
+        assert!(
+            major_growth() < usize::MAX,
+            "the deferral is a bounded factor, not a latch: the heap must still be collectable"
+        );
+        note_collection(7);
+        assert_eq!(
+            major_growth(),
+            MAJOR_GROWTH_BASE,
+            "a sweep that reclaimed resets the ordinary doubling"
+        );
+        note_collection(0);
+        reset_allocation_budget();
+        assert_eq!(
+            major_growth(),
+            MAJOR_GROWTH_BASE,
+            "a script boundary restores the base factor"
+        );
         leave();
     }
 
