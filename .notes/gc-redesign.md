@@ -164,25 +164,21 @@ gone. Rooting the realm's global directly was tried and did not help (it was
 the wrong box). The repro is `scratch/probe/l23.txt` (json-extensibility +
 json-value).
 
-Two remain in that sample. `rest-parameters-produce-an-array.js` hangs, but
-**only under `--gc-stress`**: it passes under `--precise-roots` alone and under
-`--precise-roots --gc-verify`, so it is a per-allocation-major window, not the
-normal collection path. A 90s budget still spins, so it is a real loop and not
-the audit's setup cost; an id/free probe showed the **bound rest array itself
-was not the freed box** (it stayed live while a nearby id was swept), so the
-body's `a` read may come from a different slot than the one `bind_rest_element`
-filled. The call itself is fine (`function af(...a){}` passes), but **any read
-of `a` in the body** spins or crashes (`a.length`, `a[0]`, `a.constructor` hang;
-`return a` segfaults). A standalone `function af(...a){ return a.constructor
-=== Array; } af(1)` passes (CLI), and rooting the array across
-`bind_rest_element` in `iterator_binding_initialization` did **not** fix it (and
-was reverted). The array is created by `array_from_values` under its own
-`StressSuppress` and stored in `param_env` (`lexical_env -> variable_env ->
-param_env -> function_env`), which the context trace covers, so the next probe
-is whether the body's `a` read actually loads that slot (the compiled frame
-path) or whether the loop is in a prototype/chain walk on a corrupted value. The other is `statements/async-generator/dstr/...` never
-reaching `$DONE` (an async-generator machinery miss). Both reproduce with
-`--jitless`, so neither is the JIT.
+`rest-parameters-produce-an-array.js` was the next one, and is now **fixed**.
+It hung only under `--gc-stress` (it passed under `--precise-roots` and
+`--precise-roots --gc-verify`), and any body read of `a` spun or crashed
+(`return a` segfaulted) while `function af(...a){}` passed. The cause was the
+environment split: for a non-simple parameter list `function_declaration_
+instantiation` creates `param_env` and `variable_env` as **Rust locals** and
+only installs `param_env` on the running context *later*; neither is reachable
+from `function_env` (the edge runs param -> function), so a `--gc-stress` major
+during the param-binding loop or the arguments-object creation swept them and
+every later binding read resolved through a dead environment. Rooting
+`variable_env` (which traces its outer `param_env`) and `param_env` across the
+setup fixed it; the audit sample is now 24 pass / 1 fail / 0 crash / 0 hang.
+The last one is `statements/async-generator/dstr/...` never reaching `$DONE`
+(an async-generator machinery miss); it reproduces with `--jitless`, so it is
+not the JIT.
 
 After those batch-dependent misses are rooted, the last step is removing the
 conservative stack scan and `StressSuppress` (the user's "make it not

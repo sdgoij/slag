@@ -5537,6 +5537,17 @@ pub(crate) fn function_declaration_instantiation(
         let variable_env = new_declarative_environment(Some(param_env));
         (param_env, variable_env)
     };
+    // For a non-simple list these two records are Rust locals until they are
+    // installed on the running context below (line `lexical_environment =
+    // param_env`), and neither is reachable from `function_env` (the edge runs
+    // the other way). A `--gc-stress` major during the param-binding loop or
+    // the arguments-object creation therefore swept them, and every later
+    // binding read resolved through a dead environment (`rest-parameters-
+    // produce-an-array` spins on `a.length`). `variable_env` traces its outer,
+    // so rooting it keeps both.
+    let mut env_roots = crux::heap::RootScope::new();
+    env_roots.root_box(variable_env);
+    env_roots.root_box(param_env);
 
     // Parameter bindings are created up front (uninitialized), so a default
     // initializer referencing an earlier parameter hits its TDZ correctly.
