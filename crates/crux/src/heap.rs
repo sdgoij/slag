@@ -2434,6 +2434,30 @@ pub trait GcObserver: 'static {
     fn epilogue(&self, generation: GcGeneration);
 }
 
+// Addresses swept while the barrier verifier is on, so a miss can distinguish
+// a genuinely young child from a dangling slot whose address was reused. Debug
+// instrumentation only: empty and untouched with the verifier off.
+thread_local! {
+    static FREED_ADDRS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+}
+
+fn note_freed(addr: usize) {
+    if verify_barrier_enabled() {
+        FREED_ADDRS.with(|freed| {
+            let mut freed = freed.borrow_mut();
+            // A probe, not a ledger: keep it bounded.
+            if freed.len() >= 16384 {
+                freed.clear();
+            }
+            freed.push(addr);
+        });
+    }
+}
+
+fn was_freed(addr: usize) -> bool {
+    FREED_ADDRS.with(|freed| freed.borrow().contains(&addr))
+}
+
 /// The precise roots for a collection: the caller's, plus every pin, plus
 /// everything a registered [`RootSource`] holds, plus every live
 /// [`RootScope`]'s slots.
@@ -3817,6 +3841,7 @@ impl Heap {
                     let size = (*header).size as usize;
                     ((*header).vtable.drop)((*header).data_ptr(header));
                     if let Some(class) = free_index(size) {
+                        note_freed(addr);
                         self.free[class].push(addr);
                     }
                     swept.push(addr);
@@ -4142,6 +4167,7 @@ impl Heap {
                             // never freed to the allocator. Sizes beyond the
                             // classes bump forever (rare; the arena grows).
                             if let Some(class) = free_index(size) {
+                                note_freed(addr);
                                 self.free[class].push(addr);
                             }
                             swept.push(addr);
@@ -4209,7 +4235,7 @@ impl Heap {
         let saved_abort = ABORT_SWEEP.with(|abort| abort.get());
         let mut misses = 0usize;
         let mut imprecise = 0usize;
-        let mut offenders: Vec<(&'static str, &'static str)> = Vec::new();
+        let mut offenders: Vec<(&'static str, &'static str, bool)> = Vec::new();
         self.for_each_live(|header| {
             // SAFETY: `header` is a live box for the duration of the walk.
             unsafe {
@@ -4218,9 +4244,13 @@ impl Heap {
                 }
                 let mut has_young_child = false;
                 let mut young_child = "";
+                let mut recycled = false;
                 GcAny(header).trace(&mut |child| {
                     if (*child.0).is_young() {
                         has_young_child = true;
+                        if was_freed(child.addr()) {
+                            recycled = true;
+                        }
                         if young_child.is_empty() {
                             young_child = ((*child.0).vtable.name)();
                         }
@@ -4230,7 +4260,7 @@ impl Heap {
                     (false, true) => {
                         misses += 1;
                         if offenders.len() < 4 {
-                            offenders.push((((*header).vtable.name)(), young_child));
+                            offenders.push((((*header).vtable.name)(), young_child, recycled));
                         }
                     }
                     (true, false) => imprecise += 1,
@@ -4242,7 +4272,8 @@ impl Heap {
         assert!(
             misses == 0,
             "write-barrier miss: {misses} old box(es) hold a young reference the barrier never \
-             recorded ({imprecise} imprecise entries); offenders: {offenders:?}"
+             recorded ({imprecise} imprecise entries; third field = the child's address was \
+             swept earlier and reused); offenders: {offenders:?}"
         );
     }
 

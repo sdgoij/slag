@@ -33,11 +33,14 @@ Stage B progress — the audit has found four missing roots so far:
 
 Still open: a property store of a young value into an old container
 (`box.v = m(i)` and `globalThis.o = m(i)` both fail; a function-local variable
-and a discarded result do not). It is not the barrier in the warm-store path
-and not the global/property store roots above; the next step is to identify
-the stale container (extend `verify_barrier` with the container's address and
-`ObjectKind`, or record freed addresses as the skill's `was_freed` probe
-describes) so the missing root can be named rather than inferred.
+and a discarded result do not; two single stores pass, a loop does not). The
+verifier now reports that the offending child's address was **swept earlier and
+reused** (the skill's `was_freed` probe), so this is not a missing barrier: the
+stored object was collectible even though the container holds it. Rooting
+`put_value`'s value arm did not change it. The remaining suspects are the
+script-level binding path (a script `var`'s value) and a store that writes the
+value *after* an allocation that sweeps it; the next probe should record which
+allocation site reused the freed address.
 
 The current collector is a working stop-the-world mark-sweep with a
 size-classed arena, but its *policy* is a pile of local heuristics, and its
