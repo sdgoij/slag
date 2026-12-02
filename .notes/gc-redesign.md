@@ -137,12 +137,39 @@ deadline, and `--corpus builtins` stops after `async_churn` on a pre-existing
 cross-file stress interaction (reproduced under `--gc-stress` alone, where the
 precise-root changes are no-ops).
 
-The next step is the same audit over test262, which needs either a
-`--precise-roots` pass-through in `sweep` or a per-fixture harness run, and only
-then removing the conservative stack scan and `StressSuppress` (the user's
-"make it not conservative"). Every offender found so far has been the same
-class — a Rust local or container edge the precise-root conversion has not
-covered yet — so the audit, not a redesign, is what closes the gap.
+`sweep` now forwards `--precise-roots` (the harness sets
+`Agent::set_precise_roots` on each fixture agent), so `sweep <area>
+--precise-roots --gc-stress --gc-verify` is the test262 audit. A first
+`language --sample 4 --filter '*array*'` run is 25/25 without precise roots but
+20 pass / 3 crash / 1 fail / 1 hang with them, so test262 covers real gaps the
+corpus did not. The crashes are **batch-dependent** —
+`import/import-attributes/json-value-array.js` passes on its own and dies only
+in a batch, the same composition sensitivity as the known TypedArray/reduce
+flake — so reproducing one needs the batch's exact fixture list (`--list` with
+`--print-fixtures` gives it). The reported pair there was
+`JsObject -> Function`.
+
+That pair is localized: the container is the **global object** (`id=1`, 109 own
+keys) and the dangling key is `__join` — the harness line
+`var __join = Function.prototype.call.bind(Array.prototype.join)` in
+`test262/harness/propertyHelper.js`. So it is a **bound function** assigned to
+a global after the global is already large and old. A standalone
+`var __join = Function.prototype.call.bind(Array.prototype.join)` under
+`--precise-roots --gc-stress` passes, so the trigger is the stale-batch context
+(old, 109-key global; the `bind` builtin may hold the bound function young
+across a `StressSuppress` window). Rooting the realm's global directly did not
+fix it, so it is the **store edge** (the global's `__join` slot not opening a
+barrier when a young bound function lands in it), not minor seeding. The repro
+is `scratch/probe/l23.txt` (json-extensibility + json-value); the next step is
+to instrument the bound-function store into the global and find which of the
+global-store paths (`set_mutable_binding` → `JsObject::set`, the compiled
+global cell, or `bound_function_create`) skips the barrier.
+
+After those batch-dependent misses are rooted, the last step is removing the
+conservative stack scan and `StressSuppress` (the user's "make it not
+conservative"). Every offender found so far has been the same class — a Rust
+local or container edge the precise-root conversion has not covered yet — so
+the audit, not a redesign, is what closes the gap.
 
 The current collector is a working stop-the-world mark-sweep with a
 size-classed arena, but its *policy* is a pile of local heuristics, and its

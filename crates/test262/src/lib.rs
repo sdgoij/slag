@@ -33,6 +33,7 @@ pub mod harness {
     thread_local! {
         static GC_STRESS: Cell<bool> = const { Cell::new(false) };
         static GC_VERIFY: Cell<bool> = const { Cell::new(false) };
+        static PRECISE_ROOTS: Cell<bool> = const { Cell::new(false) };
         static JIT: Cell<bool> = const { Cell::new(true) };
     }
 
@@ -51,6 +52,13 @@ pub mod harness {
         GC_VERIFY.with(|verify| verify.set(enabled));
     }
 
+    /// Enable the precise-root audit for subsequent fixture agents: the
+    /// conservative stack scan is skipped, so a value held only in a Rust
+    /// local is collectible. Use with `--gc-stress` (`.notes/gc-redesign.md`).
+    pub fn set_precise_roots(enabled: bool) {
+        PRECISE_ROOTS.with(|precise| precise.set(enabled));
+    }
+
     /// Set the Cranelift JIT mode for subsequent fixture agents. The JIT is
     /// on by default — every certified body runs its compiled machine code
     /// instead of the interpreter — and `test262-sweep --jitless` disables it.
@@ -63,6 +71,7 @@ pub mod harness {
     fn test262_worker_init(agent: &mut Agent) -> Result<(), JsError> {
         agent.set_gc_stress(GC_STRESS.with(|stress| stress.get()));
         agent.set_gc_verify(GC_VERIFY.with(|verify| verify.get()));
+        agent.set_precise_roots(PRECISE_ROOTS.with(|precise| precise.get()));
         if JIT.with(|jit| jit.get()) {
             jit::install(agent).map_err(|message| JsError::new(ErrorKind::TypeError, message))?;
         }
@@ -10950,6 +10959,7 @@ var $DONE = function (error) {
             .map_err(|e| e.message)?;
         agent.set_gc_stress(GC_STRESS.with(|stress| stress.get()));
         agent.set_gc_verify(GC_VERIFY.with(|verify| verify.get()));
+        agent.set_precise_roots(PRECISE_ROOTS.with(|precise| precise.get()));
         if JIT.with(|jit| jit.get()) {
             jit::install(&mut agent)?;
         }
@@ -11129,6 +11139,7 @@ var $DONE = function (error) {
             .map_err(|e| e.message)?;
         agent.set_gc_stress(GC_STRESS.with(|stress| stress.get()));
         agent.set_gc_verify(GC_VERIFY.with(|verify| verify.get()));
+        agent.set_precise_roots(PRECISE_ROOTS.with(|precise| precise.get()));
         if JIT.with(|jit| jit.get()) {
             jit::install(&mut agent)?;
         }

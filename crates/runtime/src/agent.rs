@@ -4840,6 +4840,14 @@ impl Agent {
         }
     }
 
+    /// `--precise-roots`: skip the conservative native-stack scan, so only
+    /// explicit [`crux::heap::RootScope`]s (and the other precise sources) keep
+    /// a value alive. An audit mode: pair it with `--gc-stress`, where a value
+    /// held only in a Rust local is collectible and its loss is a bug to root.
+    pub fn set_precise_roots(&self, enabled: bool) {
+        crux::heap::set_precise_roots(enabled);
+    }
+
     /// The safe-point collection trigger (A3 splits it by generation, A5 makes
     /// the levels independent): a minor collection is paced by the young cohort,
     /// a major by the old generation having grown past twice the post-major live
