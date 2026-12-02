@@ -2503,16 +2503,27 @@ thread_local! {
 /// A scope is a stack of slots: dropping it truncates back to its start, so
 /// nested scopes restore the previous depth exactly. It is thread-local and
 /// `!Send`, matching the collector's thread affinity.
+///
+/// With precise roots off (production today) a scope is *disengaged*: `new`
+/// costs one thread-local read and `root`/`drop` do nothing, so a call site can
+/// be added to a hot path without paying for it until the mode is enabled.
 pub struct RootScope {
     base: usize,
+    engaged: bool,
     _not_send: std::marker::PhantomData<*const ()>,
 }
 
 impl RootScope {
     pub fn new() -> Self {
-        let base = ROOT_SCOPE_SLOTS.with(|slots| slots.borrow().len());
+        let engaged = precise_roots();
+        let base = if engaged {
+            ROOT_SCOPE_SLOTS.with(|slots| slots.borrow().len())
+        } else {
+            0
+        };
         Self {
             base,
+            engaged,
             _not_send: std::marker::PhantomData,
         }
     }
@@ -2522,6 +2533,9 @@ impl RootScope {
     /// a plain `Copy`/borrowed value: the heap does not move boxes, so only
     /// reachability needs registering.
     pub fn root<T: Trace + ?Sized>(&mut self, value: &T) {
+        if !self.engaged {
+            return;
+        }
         ROOT_SCOPE_SLOTS.with(|slots| {
             let mut slots = slots.borrow_mut();
             value.trace(&mut |any| slots.push(any));
@@ -2547,7 +2561,9 @@ impl Default for RootScope {
 
 impl Drop for RootScope {
     fn drop(&mut self) {
-        ROOT_SCOPE_SLOTS.with(|slots| slots.borrow_mut().truncate(self.base));
+        if self.engaged {
+            ROOT_SCOPE_SLOTS.with(|slots| slots.borrow_mut().truncate(self.base));
+        }
     }
 }
 
@@ -3639,7 +3655,7 @@ impl Heap {
         // The A2 invariant is exactly what a minor's correctness rests on, so
         // it is audited here too (the verifier is O(live) and therefore only on
         // in debug builds and `--gc-stress`).
-        self.verify_barrier();
+        self.verify_barrier(roots);
         self.reset_trace_start();
         let trace = self.trace_start();
         let roots = pinned_roots(roots);
@@ -4025,7 +4041,7 @@ impl Heap {
     ) -> Vec<usize> {
         // A2: the barrier's exactness is only testable while the young bits
         // still describe the pre-collection heap, so it runs first.
-        self.verify_barrier();
+        self.verify_barrier(precise_roots);
         // GC-4: precise dead set for the weak tables. Run before the
         // conservative mark so the compaction decides liveness from true
         // heap reachability (plus the ephemeron fixpoint), never from stale
@@ -4226,13 +4242,31 @@ impl Heap {
     /// with no young child is imprecise — it costs one extra trace, never
     /// correctness — and is counted, not asserted: unwinding a store that
     /// overwrote a young value with a primitive would need a delete barrier.
-    fn verify_barrier(&self) {
+    fn verify_barrier(&self, roots: &[GcAny]) {
         if !verify_barrier_enabled() {
             return;
         }
         // Tracing a mutably-borrowed `RefCell` calls `note_aborted_trace`, so
         // the verifier's own traversal must not abort the real collection.
         let saved_abort = ABORT_SWEEP.with(|abort| abort.get());
+        // An old box that is itself unreachable may legitimately still hold a
+        // young (or a recycled) address: it is dead garbage the next major will
+        // sweep, not a missing barrier. Compute reachability from the precise
+        // roots once, and only judge boxes in it. Debug-only and O(live), like
+        // the rest of this verifier.
+        let reachable: std::collections::HashSet<usize> = {
+            let mut reachable = std::collections::HashSet::new();
+            let mut work = pinned_roots(roots);
+            while let Some(any) = work.pop() {
+                if !reachable.insert(any.addr()) {
+                    continue;
+                }
+                // SAFETY: `any` is a live box — a pinned root or a child of one
+                // — and the verifier runs at a quiescent point.
+                unsafe { any.trace(&mut |child| work.push(child)) };
+            }
+            reachable
+        };
         let mut misses = 0usize;
         let mut imprecise = 0usize;
         let mut offenders: Vec<(&'static str, &'static str, bool)> = Vec::new();
@@ -4240,6 +4274,9 @@ impl Heap {
             // SAFETY: `header` is a live box for the duration of the walk.
             unsafe {
                 if (*header).is_young() {
+                    return;
+                }
+                if !reachable.contains(&(header as usize)) {
                     return;
                 }
                 let mut has_young_child = false;
@@ -5186,6 +5223,7 @@ mod tests {
 
         let state = HeapState::new();
         enter(&state);
+        set_precise_roots(true);
         let value = Value::String(Handle::new(JsString::from_utf8("kept")));
 
         {
@@ -5206,6 +5244,7 @@ mod tests {
             1,
             "an unrooted Rust local is collectible (or a scan is required)"
         );
+        set_precise_roots(false);
         leave();
     }
 

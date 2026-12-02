@@ -31,16 +31,23 @@ Stage B progress — the audit has found four missing roots so far:
 3. `store_global_value` / `store_ident_value` / `put_value`'s environment arm
    held the stored value across a resolve that can create a property.
 
-Still open: a property store of a young value into an old container
-(`box.v = m(i)` and `globalThis.o = m(i)` both fail; a function-local variable
-and a discarded result do not; two single stores pass, a loop does not). The
-verifier now reports that the offending child's address was **swept earlier and
-reused** (the skill's `was_freed` probe), so this is not a missing barrier: the
-stored object was collectible even though the container holds it. Rooting
-`put_value`'s value arm did not change it. The remaining suspects are the
-script-level binding path (a script `var`'s value) and a store that writes the
-value *after* an allocation that sweeps it; the next probe should record which
-allocation site reused the freed address.
+Still open after the first pass: `box.v = m(i)` / `globalThis.o = m(i)` in a loop failed
+while a single store passed. That turned out to be the *verifier*, not the
+collector: it judged every allocated old box, including unreachable dead
+garbage, whose stale slot can legitimately name a recycled young address. The
+verifier now computes reachability from the precise roots once and judges only
+reachable containers. With that, the probe set and the `arrays` and `globals`
+corpus categories pass under `--precise-roots --gc-stress`.
+
+Roots added on the way (all in the interpreter's store funnels, where the value
+is a Rust local across an allocating define): `assign_member`,
+`assign_computed_plain`, the literal evaluators, `array_create`, and the
+global/environment store paths. `RootScope` is *disengaged* unless
+`--precise-roots` is on, so a scope on a hot path costs one thread-local read
+in production and nothing else.
+
+Next: run the audit over the rest of the corpus and test262, then delete the
+scan and `StressSuppress`, then incremental marking.
 
 The current collector is a working stop-the-world mark-sweep with a
 size-classed arena, but its *policy* is a pile of local heuristics, and its

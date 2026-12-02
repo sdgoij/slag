@@ -11011,6 +11011,13 @@ impl Vm {
         key: Value,
         value: Value,
     ) -> Result<(), JsError> {
+        // `key` and `value` are Rust locals; the property-define below and the
+        // key's to-property-key conversion may allocate, so under precise roots
+        // a `--gc-stress` collection would sweep them before they are stored.
+        // (The root audit's dangling-store probe.)
+        let mut roots = crux::heap::RootScope::new();
+        roots.root_value(key);
+        roots.root_value(value);
         if is_nullish(&object) {
             return Err(nullish_error("Cannot set properties of null"));
         }
@@ -11607,6 +11614,11 @@ impl Vm {
         value: Value,
         op: AssignOp,
     ) -> Result<(), JsError> {
+        // `value` is a Rust local across the fresh-store/[[Set]] paths, which
+        // allocate (a property vector, a `member_reference`). Under precise
+        // roots a `--gc-stress` collection would sweep it before the store.
+        let mut roots = crux::heap::RootScope::new();
+        roots.root_value(value);
         match op {
             AssignOp::Assign => {
                 // L1a: probe the warm-store cell before the fresh-store and
