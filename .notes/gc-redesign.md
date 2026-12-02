@@ -114,11 +114,35 @@ the fresh object/array and the value slice for the whole create. With that,
 `--precise-roots --gc-stress`; the corpus-wide runs that still stop early are
 stopping on the audit's per-allocation cost, not a verifier miss.
 
-The remaining category is `builtins`, plus the audit slowness that makes the
-large workloads (`control`, `calls`, `objects`, `language`) impractical to run
-as a batch. Each new offender is the same class — a Rust local or container
-edge the precise-root conversion has not covered yet — and needs its own
-shrunk probe.
+The `builtins` offender was `async_churn`'s promise record:
+`JsObject -> GcCell<PromiseData>`. It shrank to two `await` calls. The promise
+cell is created first, then `Self::with_kind` builds the promise object — and
+*that* constructor resolves `canonical_empty_map`, which allocates a Map box on
+a cache miss. The object struct (holding `ObjectKind::Promise(cell)`) is only a
+stack value at that point, so the `--gc-stress` collection inside
+`canonical_empty_map` recycled the cell and the promise object was born holding
+a dead record. `with_kind` now roots its `kind` (and the prototype) across the
+map resolution. Every `builtins` workload passes individually under
+`--precise-roots --gc-stress`; a corpus-wide run still stops after
+`async_churn`, but the same stop happens under `--gc-stress` alone, where this
+round's changes are no-ops, so it is a pre-existing cross-file stress
+interaction, not a barrier miss.
+
+Corpus audit status (file-by-file, `--precise-roots --gc-stress`, release):
+**all seven categories now run without a verifier miss** — `arrays`, `globals`,
+`app`, `objects` (7/7), `builtins` (7/7), `calls` (7/7), `control` (5/5),
+`opcost` (38/38), `strings` (5/5), `language` (3/3). The batch runner is still
+impractical: each collection is O(live), so the loop rows hit the memwatch
+deadline, and `--corpus builtins` stops after `async_churn` on a pre-existing
+cross-file stress interaction (reproduced under `--gc-stress` alone, where the
+precise-root changes are no-ops).
+
+The next step is the same audit over test262, which needs either a
+`--precise-roots` pass-through in `sweep` or a per-fixture harness run, and only
+then removing the conservative stack scan and `StressSuppress` (the user's
+"make it not conservative"). Every offender found so far has been the same
+class — a Rust local or container edge the precise-root conversion has not
+covered yet — so the audit, not a redesign, is what closes the gap.
 
 The current collector is a working stop-the-world mark-sweep with a
 size-classed arena, but its *policy* is a pile of local heuristics, and its

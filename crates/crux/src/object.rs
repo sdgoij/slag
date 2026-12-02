@@ -1981,6 +1981,16 @@ impl JsObject {
     /// of a type with drop glue is an error — so the shared constructor
     /// spells the fields out once.
     fn with_kind(kind: ObjectKind, prototype: Option<Handle<JsObject>>) -> Self {
+        // `canonical_empty_map` below allocates a Map box on a cache miss, and
+        // a `--gc-stress` collection there sweeps any handle `kind` holds (a
+        // promise record, a dense-element box, a proxy/typed-array shell): the
+        // struct under construction is only a stack value. Root the kind (and
+        // the prototype, which `realm_for`/the map also read) across it.
+        let mut roots = crate::heap::RootScope::new();
+        roots.root(&kind);
+        if let Some(prototype) = prototype {
+            roots.root_box(prototype);
+        }
         Self {
             id: next_object_id(),
             kind,
