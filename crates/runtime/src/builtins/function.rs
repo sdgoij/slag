@@ -857,6 +857,13 @@ fn bind(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsErro
         _ => None,
     };
     let bound = Function::bound_function_create(target, this_arg, bound_args.clone(), proto)?;
+    // `bound` is a Rust local across the target's own-property reads and the
+    // `length`/`name` defines below, all of which allocate. Its own allocation
+    // collect promotes it to old under `--gc-stress`, so the next major would
+    // sweep it here — the `__join` bound function `test262/harness/
+    // propertyHelper.js` assigns to the global (`JsObject -> Function`).
+    let mut bound_roots = crux::heap::RootScope::new();
+    bound_roots.root_box(bound);
 
     // SetFunctionLength (spec steps 4-7): always an own `length`, computed
     // from the target's when it is a Number. A deferred target has no own

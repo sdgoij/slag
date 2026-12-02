@@ -149,21 +149,40 @@ flake — so reproducing one needs the batch's exact fixture list (`--list` with
 `--print-fixtures` gives it). The reported pair there was
 `JsObject -> Function`.
 
-That pair is localized: the container is the **global object** (`id=1`, 109 own
-keys) and the dangling key is `__join` — the harness line
-`var __join = Function.prototype.call.bind(Array.prototype.join)` in
-`test262/harness/propertyHelper.js`. So it is a **bound function** assigned to
-a global after the global is already large and old. A standalone
-`var __join = Function.prototype.call.bind(Array.prototype.join)` under
-`--precise-roots --gc-stress` passes, so the trigger is the stale-batch context
-(old, 109-key global; the `bind` builtin may hold the bound function young
-across a `StressSuppress` window). Rooting the realm's global directly did not
-fix it, so it is the **store edge** (the global's `__join` slot not opening a
-barrier when a young bound function lands in it), not minor seeding. The repro
-is `scratch/probe/l23.txt` (json-extensibility + json-value); the next step is
-to instrument the bound-function store into the global and find which of the
-global-store paths (`set_mutable_binding` → `JsObject::set`, the compiled
-global cell, or `bound_function_create`) skips the barrier.
+That pair localized to the **global object** (`id=1`, 109 own keys) and the key
+`__join` — `test262/harness/propertyHelper.js`'s
+`var __join = Function.prototype.call.bind(Array.prototype.join)`. The bound
+function itself was the swept one, not the store: `bind` calls
+`Function::bound_function_create`, whose own allocation collect promotes the
+new bound function to **old** under `--gc-stress`, and then defines its
+`length`/`name` (and reads the target's) while `bound` is only a Rust local.
+The next major swept it and `bind` returned a dead handle, which the script
+stored into the global — the global was merely where the miss was detected.
+Rooting `bound` for the rest of `bind` fixes it; the sample goes 20 pass / 3
+crash / 1 fail / 1 hang → **23 pass / 1 fail / 1 hang** and the crashes are
+gone. Rooting the realm's global directly was tried and did not help (it was
+the wrong box). The repro is `scratch/probe/l23.txt` (json-extensibility +
+json-value).
+
+Two remain in that sample. `rest-parameters-produce-an-array.js` hangs, but
+**only under `--gc-stress`**: it passes under `--precise-roots` alone and under
+`--precise-roots --gc-verify`, so it is a per-allocation-major window, not the
+normal collection path. A 90s budget still spins, so it is a real loop and not
+the audit's setup cost; an id/free probe showed the **bound rest array itself
+was not the freed box** (it stayed live while a nearby id was swept), so the
+body's `a` read may come from a different slot than the one `bind_rest_element`
+filled. The call itself is fine (`function af(...a){}` passes), but **any read
+of `a` in the body** spins or crashes (`a.length`, `a[0]`, `a.constructor` hang;
+`return a` segfaults). A standalone `function af(...a){ return a.constructor
+=== Array; } af(1)` passes (CLI), and rooting the array across
+`bind_rest_element` in `iterator_binding_initialization` did **not** fix it (and
+was reverted). The array is created by `array_from_values` under its own
+`StressSuppress` and stored in `param_env` (`lexical_env -> variable_env ->
+param_env -> function_env`), which the context trace covers, so the next probe
+is whether the body's `a` read actually loads that slot (the compiled frame
+path) or whether the loop is in a prototype/chain walk on a corrupted value. The other is `statements/async-generator/dstr/...` never
+reaching `$DONE` (an async-generator machinery miss). Both reproduce with
+`--jitless`, so neither is the JIT.
 
 After those batch-dependent misses are rooted, the last step is removing the
 conservative stack scan and `StressSuppress` (the user's "make it not
