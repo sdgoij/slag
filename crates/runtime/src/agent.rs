@@ -4899,13 +4899,19 @@ impl Agent {
         // 524288 still collected every ~11k young). Flooring the trigger at the
         // configured threshold makes the flag monotone, and is held back only by
         // one unrelated v8 teardown test. See `.notes/perf.md`.
+        // The minor level backs off by widening its cohort multiple after a
+        // collection that reclaimed nothing (see `note_minor_collection`), not
+        // by latching off: a latch is an unbounded young cohort for the rest of
+        // the script (the same defect the major level had).
         let young_dominated = young > threshold.max(self.nursery_threshold.get());
+        let minor_growth = crux::heap::minor_growth();
+        let young_threshold = self.nursery_threshold.get().saturating_mul(minor_growth);
+        let young_byte_threshold = NURSERY_BYTES.saturating_mul(minor_growth);
         if !suppressed
             && (self.gc_stress.get()
-                || (!crux::heap::minor_disabled()
-                    && (young >= self.nursery_threshold.get()
-                        || young_bytes >= NURSERY_BYTES
-                        || young_dominated)))
+                || young >= young_threshold
+                || young_bytes >= young_byte_threshold
+                || young_dominated)
         {
             self.clear_derived_caches();
             self.collect_minor_garbage_with(None);

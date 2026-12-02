@@ -1105,7 +1105,8 @@ pub struct HeapState {
     heap: RefCell<Heap>,
     alloc_since_collect: Cell<u64>,
     major_growth: Cell<usize>,
-    minor_disabled: Cell<bool>,
+    minor_growth: Cell<usize>,
+    precise_roots: Cell<bool>,
     swept_since_check: Cell<usize>,
     gc_trace: Cell<bool>,
     gc_trace_records: RefCell<Vec<GcTraceRecord>>,
@@ -1150,7 +1151,8 @@ impl HeapState {
             heap: RefCell::new(Heap::new()),
             alloc_since_collect: Cell::new(0),
             major_growth: Cell::new(MAJOR_GROWTH_BASE),
-            minor_disabled: Cell::new(false),
+            minor_growth: Cell::new(MINOR_GROWTH_BASE),
+            precise_roots: Cell::new(false),
             swept_since_check: Cell::new(0),
             gc_trace: Cell::new(false),
             gc_trace_records: RefCell::new(Vec::new()),
@@ -1437,26 +1439,32 @@ per_heap!(
     /// that swept nothing is pure overhead for a growing live set (a concat
     /// rope keeps every node reachable), but it must stay *bounded* overhead.
     ///
-    /// The minor level is gated by its own flag, never by this one: a minor
+    /// The minor level is gated by its own factor, never by this one: a minor
     /// costs O(young + remembered + the roots' fan-out) rather than O(live), and
     /// its job is to keep the young cohort bounded, so the two levels back off
-    /// independently (see [`MINOR_DISABLED`]).
+    /// independently (see [`MINOR_GROWTH`]).
     MAJOR_GROWTH = MajorGrowth => major_growth: Cell<usize>;
 );
 
+/// The minor level's base cohort multiple: 1 means "collect at the configured
+/// nursery".
+const MINOR_GROWTH_BASE: usize = 1;
+
+/// The largest multiple an empty minor may widen the cohort to. A collection
+/// whose cohort was entirely live reclaimed nothing, so the next attempt waits
+/// for more growth — bounded, because a latch is what lets a growing-live-set
+/// loop grow without limit (the same defect the major level had).
+const MINOR_GROWTH_MAX: usize = 8;
+
 per_heap!(
-    /// A5: whether a minor collection is suppressed at safe points. Same policy
-    /// as the major, one level down: a minor whose cohort was entirely live
-    /// reclaimed nothing, so re-walking the roots and re-marking that cohort
-    /// every `nursery_threshold` allocations is pure overhead until the next
-    /// script boundary. The levels are independent by design — a backing-off
-    /// minor does not stall majors (their growth trigger still fires and their
-    /// sweep drains the cohort), and a backing-off major does not stall minors.
-    ///
-    /// This is what keeps the `string concat` row (a 100k-node rope, every node
-    /// reachable) off the minor path: without it the row pays a root walk every
-    /// 8192 allocations and measured ~20% slower.
-    MINOR_DISABLED = MinorDisabled => minor_disabled: Cell<bool>;
+    /// A5: the multiple of the nursery a minor waits for before running. It
+    /// doubles after a minor that reclaimed nothing, up to [`MINOR_GROWTH_MAX`],
+    /// and resets on one that reclaimed. This is what keeps the `string concat`
+    /// row (a 100k-node rope, every node reachable) from paying a root walk
+    /// every nursery's allocations — but unlike a boolean latch it leaves a
+    /// bound. The levels are independent: a backing-off minor does not stall
+    /// majors, and a backing-off major does not stall minors.
+    MINOR_GROWTH = MinorGrowth => minor_growth: Cell<usize>;
 );
 
 per_heap!(
@@ -1470,7 +1478,7 @@ per_heap!(
 /// The allocation budget that paces safe-point collections (GC-5): after this
 /// many **bytes** have been allocated since the last check, the runtime runs its
 /// real collection trigger (`Agent::maybe_collect`, which still gates on the
-/// live count). 512 KiB is about the old 1024-small-box figure.
+/// live count).
 ///
 /// Bytes, not boxes, because a box's payload is unbounded: a workload that
 /// allocates a few 1 MiB strings (or array buffers) would never cross a
@@ -1478,10 +1486,16 @@ per_heap!(
 /// grow unstopped. Octane `typescript` is that shape. What counts is the box's
 /// whole arena footprint (header included), so the large boxes pay their way.
 ///
+/// 128 KiB sits inside the range the old 1024-box budget covered (about 69 KiB
+/// for a small string box, 440 KiB for a 432-byte `JsObject`), so a small-object
+/// loop's check cadence is close to what it was while a large box is caught
+/// after one or two allocations. 512 KiB halved the minor count on the compiled
+/// safe-point probe; 128 KiB keeps it.
+///
 /// Compiled loop headers compare the heap's allocation counter against this same
 /// value ([`alloc_counter_ptr`]) before calling their safe point, so the two
 /// tiers pace collections on one quantity and one budget.
-pub const ALLOC_BUDGET: u64 = 512 * 1024;
+pub const ALLOC_BUDGET: u64 = 128 * 1024;
 
 /// The address of this heap's allocation counter — the value [`Gc::new`] bumps
 /// and [`allocation_budget_exceeded`] compares against [`ALLOC_BUDGET`].
@@ -1520,7 +1534,7 @@ pub fn allocation_budget_exceeded() -> bool {
 pub fn reset_allocation_budget() {
     ALLOC_SINCE_COLLECT.with(|count| count.set(0));
     MAJOR_GROWTH.with(|growth| growth.set(MAJOR_GROWTH_BASE));
-    MINOR_DISABLED.with(|disabled| disabled.set(false));
+    MINOR_GROWTH.with(|growth| growth.set(MINOR_GROWTH_BASE));
 }
 
 /// GC-5: record a collection that ran (any path — a script/job boundary, a
@@ -1548,10 +1562,10 @@ pub fn major_growth() -> usize {
     MAJOR_GROWTH.with(|growth| growth.get())
 }
 
-/// A5: whether the minor level is currently suppressed at safe points (an
-/// earlier minor reclaimed nothing — see [`note_minor_collection`]).
-pub fn minor_disabled() -> bool {
-    MINOR_DISABLED.with(|disabled| disabled.get())
+/// A5: the multiple of the nursery the young cohort must reach before a minor
+/// runs (see [`note_minor_collection`]).
+pub fn minor_growth() -> usize {
+    MINOR_GROWTH.with(|growth| growth.get())
 }
 
 /// A5.1: the current collection interval's stamp (see [`COLLECTION_GEN`]). A type
@@ -1571,11 +1585,18 @@ fn bump_collection_generation() {
 /// A3: record a minor collection. The pacing restarts so the next trigger is
 /// measured from here; the major level is left exactly as it was (a minor that
 /// reclaims nothing must not suppress a major). A minor that reclaimed nothing
-/// suppresses the *minor* level until the next script boundary, which is what
-/// keeps a growing-live-set loop (a concat rope) off the minor path.
+/// widens the minor level's cohort multiple (bounded by [`MINOR_GROWTH_MAX`])
+/// instead of latching the level off, which is what keeps a growing-live-set
+/// loop (a concat rope) off the minor path without an unbounded heap.
 pub fn note_minor_collection(swept: usize) {
     ALLOC_SINCE_COLLECT.with(|count| count.set(0));
-    MINOR_DISABLED.with(|disabled| disabled.set(swept == 0));
+    MINOR_GROWTH.with(|growth| {
+        growth.set(if swept == 0 {
+            growth.get().saturating_mul(2).min(MINOR_GROWTH_MAX)
+        } else {
+            MINOR_GROWTH_BASE
+        })
+    });
     SWEPT_SINCE_CHECK.with(|count| count.set(count.get() + swept));
 }
 
@@ -1791,6 +1812,24 @@ impl Drop for RegionScanScope {
 pub fn region_scan_young_only() -> RegionScanScope {
     let previous = REGION_SCAN_YOUNG.with(|flag| flag.replace(true));
     RegionScanScope { previous }
+}
+
+per_heap!(
+    /// Whether collections trace only explicit roots (see [`RootScope`]) and
+    /// skip the conservative native-stack scan. Off in production while the
+    /// audit runs; the migration's goal is for this to be the only mode.
+    /// Set from a debug build's `--precise-roots`.
+    PRECISE_ROOTS = PreciseRoots => precise_roots: Cell<bool>;
+);
+
+/// Whether the conservative stack scan is disabled for this heap.
+pub fn precise_roots() -> bool {
+    PRECISE_ROOTS.with(|flag| flag.get())
+}
+
+/// Enable or disable the conservative stack scan. See [`precise_roots`].
+pub fn set_precise_roots(enabled: bool) {
+    PRECISE_ROOTS.with(|flag| flag.set(enabled));
 }
 
 per_heap!(
@@ -2396,10 +2435,12 @@ pub trait GcObserver: 'static {
 }
 
 /// The precise roots for a collection: the caller's, plus every pin, plus
-/// everything a registered [`RootSource`] holds.
+/// everything a registered [`RootSource`] holds, plus every live
+/// [`RootScope`]'s slots.
 ///
 /// Every collection entry point seeds its mark through this, so neither a pin
-/// nor a registered table can be lost by taking a path that collects.
+/// nor a registered table nor a scope root can be lost by taking a path that
+/// collects.
 fn pinned_roots(roots: &[GcAny]) -> Vec<GcAny> {
     // The host may disown a traced reference between collections. Ask before
     // marking, so a disowned reference cannot root its value in this one.
@@ -2417,7 +2458,88 @@ fn pinned_roots(roots: &[GcAny]) -> Vec<GcAny> {
             source.roots(&mut |any| all.push(any));
         }
     });
+    ROOT_SCOPE_SLOTS.with(|slots| all.extend(slots.borrow().iter().copied()));
     all
+}
+
+// The explicit roots a `RootScope` holds are stored per thread: a scope is
+// stack-scoped, and the collector traces the slots rather than a pointer to
+// the scope (which could move with the Rust stack frame).
+thread_local! {
+    static ROOT_SCOPE_SLOTS: RefCell<Vec<GcAny>> = const { RefCell::new(Vec::new()) };
+}
+
+/// An explicit root for a box a runtime function holds across an allocation.
+///
+/// The collector traces these slots on every collection, so a value can be
+/// kept alive without the conservative stack scan. That is the migration
+/// instrument for precise roots: the scan is the only thing a Rust local
+/// otherwise relies on, and `--precise-roots` disables it.
+///
+/// A scope is a stack of slots: dropping it truncates back to its start, so
+/// nested scopes restore the previous depth exactly. It is thread-local and
+/// `!Send`, matching the collector's thread affinity.
+pub struct RootScope {
+    base: usize,
+    _not_send: std::marker::PhantomData<*const ()>,
+}
+
+/// A slot index within a [`RootScope`]. Indices are only meaningful in the
+/// scope that produced them.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Rooted(usize);
+
+impl RootScope {
+    pub fn new() -> Self {
+        let base = ROOT_SCOPE_SLOTS.with(|slots| slots.borrow().len());
+        Self {
+            base,
+            _not_send: std::marker::PhantomData,
+        }
+    }
+
+    /// Root every box `value` points at until the scope drops. The value itself
+    /// stays a plain `Copy` `Value`: the heap is non-moving, so a local's
+    /// pointers remain valid while the boxes they name are marked.
+    pub fn root_value(&mut self, value: crate::value::Value) {
+        ROOT_SCOPE_SLOTS.with(|slots| {
+            let mut slots = slots.borrow_mut();
+            value.trace(&mut |any| slots.push(any));
+        });
+    }
+
+    /// Root a box handle directly (a `Gc<T>`/`Handle<T>`, not a `Value`).
+    #[must_use]
+    pub fn root_box<T: Trace>(&mut self, value: Gc<T>) -> Rooted {
+        let index = ROOT_SCOPE_SLOTS.with(|slots| {
+            let mut slots = slots.borrow_mut();
+            slots.push(value.as_any());
+            slots.len() - 1
+        });
+        Rooted(index - self.base)
+    }
+}
+
+impl Default for RootScope {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for RootScope {
+    fn drop(&mut self) {
+        ROOT_SCOPE_SLOTS.with(|slots| slots.borrow_mut().truncate(self.base));
+    }
+}
+
+/// The precise roots a [`RootScope`] holds, for the collector (called from
+/// [`pinned_roots`]).
+pub fn trace_root_scopes(visit: &mut dyn FnMut(GcAny)) {
+    ROOT_SCOPE_SLOTS.with(|slots| {
+        for &any in slots.borrow().iter() {
+            visit(any);
+        }
+    });
 }
 
 impl Default for Heap {
@@ -3438,7 +3560,8 @@ impl Heap {
         let mut work: Vec<GcAny> = roots.clone();
         self.reset_trace_start();
         let trace = self.trace_start();
-        if let Some((_low, high)) = stack_bounds()
+        if !precise_roots()
+            && let Some((_low, high)) = stack_bounds()
             && high > sp
         {
             // A0: the arena walk yields the live boxes already sorted by
@@ -3537,6 +3660,7 @@ impl Heap {
         let probe = 0usize;
         let sp = &probe as *const usize as usize;
         if stack_scan
+            && !precise_roots()
             && let Some((_low, high)) = stack_bounds()
             && high > sp
         {
@@ -5025,6 +5149,40 @@ mod tests {
         leave();
     }
 
+    /// The precise-root instrument: a box reachable only from a Rust local is
+    /// swept by a scan-free collection, and a [`RootScope`] is what keeps it.
+    /// This is the shape every builtin must convert to (see `.notes/gc-redesign.md`).
+    #[test]
+    fn a_root_scope_keeps_a_box_alive_without_the_stack_scan() {
+        use crate::handle::Handle;
+        use crate::string::JsString;
+        use crate::value::Value;
+
+        let state = HeapState::new();
+        enter(&state);
+        let value = Value::String(Handle::new(JsString::from_utf8("kept")));
+
+        {
+            let mut scope = RootScope::new();
+            scope.root_value(value);
+            let swept = with_heap_mut(|heap| heap.collect(&[]));
+            assert!(
+                swept.is_empty(),
+                "the scoped value survives a precise collection"
+            );
+        }
+
+        // Same local, scope gone: it is not a root, so the scan-free
+        // collection is entitled to sweep it.
+        let swept = with_heap_mut(|heap| heap.collect(&[]));
+        assert_eq!(
+            swept.len(),
+            1,
+            "an unrooted Rust local is collectible (or a scan is required)"
+        );
+        leave();
+    }
+
     #[test]
     fn an_empty_major_widens_the_growth_factor_without_disabling_it() {
         let state = HeapState::new();
@@ -5053,6 +5211,39 @@ mod tests {
             MAJOR_GROWTH_BASE,
             "a script boundary restores the base factor"
         );
+        leave();
+    }
+
+    #[test]
+    fn an_empty_minor_widens_the_cohort_multiple_without_latching() {
+        let state = HeapState::new();
+        enter(&state);
+        assert_eq!(minor_growth(), MINOR_GROWTH_BASE);
+        note_minor_collection(0);
+        assert_eq!(minor_growth(), 2, "an empty cohort defers the next minor");
+        note_minor_collection(0);
+        assert_eq!(minor_growth(), 4);
+        for _ in 0..10 {
+            note_minor_collection(0);
+        }
+        assert_eq!(
+            minor_growth(),
+            MINOR_GROWTH_MAX,
+            "the deferral is capped, so the cohort stays bounded"
+        );
+        assert!(
+            minor_growth() < usize::MAX,
+            "a bounded multiple, not a latch"
+        );
+        note_minor_collection(3);
+        assert_eq!(
+            minor_growth(),
+            MINOR_GROWTH_BASE,
+            "a reclaiming minor resets the multiple"
+        );
+        note_minor_collection(0);
+        reset_allocation_budget();
+        assert_eq!(minor_growth(), MINOR_GROWTH_BASE);
         leave();
     }
 

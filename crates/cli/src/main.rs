@@ -52,6 +52,9 @@ struct Options {
     gc_stress: bool,
     gc_verify: bool,
     gc_trace: bool,
+    /// Root audit: trace only explicit roots, skip the conservative stack scan
+    /// (`.notes/gc-redesign.md`). A missing root is a use-after-free.
+    precise_roots: bool,
     nursery_stress: bool,
     nursery_threshold: Option<usize>,
     jsx: bool,
@@ -169,6 +172,7 @@ fn parse(args: &[String]) -> Command {
             "--gc-stress" => options.gc_stress = true,
             "--gc-verify" => options.gc_verify = true,
             "--gc-trace" => options.gc_trace = true,
+            "--precise-roots" => options.precise_roots = true,
             "--nursery-stress" => options.nursery_stress = true,
             "--nursery-threshold" => {
                 index += 1;
@@ -282,6 +286,7 @@ fn run(command: Command) -> Result<(), u8> {
                 "  --nursery-threshold N     young boxes that pace a minor GC (default 8192)"
             );
             eprintln!("  --gc-trace                per-collection GC telemetry + an exit summary");
+            eprintln!("  --precise-roots           root audit: skip the conservative stack scan");
             eprintln!("  --harmony-*               (no-op)");
             if cfg!(feature = "jit") {
                 eprintln!();
@@ -749,6 +754,13 @@ fn apply_nursery_options(context: &mut Context, options: &Options) {
         context.set_nursery_threshold(threshold);
     }
     context.set_gc_trace(options.gc_trace);
+    if options.precise_roots {
+        eprintln!(
+            "slag: --precise-roots: conservative stack scan disabled (root audit; \
+             a value held only in a Rust local is collectible)"
+        );
+        context.set_precise_roots(true);
+    }
 }
 
 /// A5 `--gc-trace`: the exit summary over every collection the run made. The

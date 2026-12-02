@@ -1,0 +1,158 @@
+# GC redesign: precise roots first, then incremental mark-sweep
+
+## Status (stage B started)
+
+- `crux::heap::RootScope` (with `root_value` / `root_box`) roots a box
+  explicitly; `trace_root_scopes` feeds the slots into every collection
+  through `pinned_roots`, so no collection path can miss them.
+- `set_precise_roots` and `--precise-roots` disable the native-stack scan.
+  It is an **audit mode**, not a supported production mode yet: a value held
+  only in a Rust local is collectible under it.
+- First audit result (`scratch/probe-roots.js`, debug): `--gc-stress` alone
+  passes, `--precise-roots` alone passes, **together** they fail in the
+  write-barrier verifier with `JsObject -> ArraySlots` — an array's box is
+  reachable only from a Rust local in object construction. That is the first
+  conversion target; the mode is working as intended.
+
+The remainder of this note is the target and the dependency order.
+
+Stage A progress: the byte-paced safe-point budget is 128 KiB (512 KiB
+under-collected for the safe-point pacing probes), and the minor level now uses
+the same bounded backoff as the major (`MINOR_GROWTH`, doubling to 8) instead
+of a boolean latch — an empty minor used to turn minors off for the rest of the
+script.
+
+The current collector is a working stop-the-world mark-sweep with a
+size-classed arena, but its *policy* is a pile of local heuristics, and its
+*roots* are conservative. Both have to go. This note is the target, the
+dependency order, and the exit criteria for each stage.
+
+## Why the present design cannot be tuned into a good one
+
+Three blind spots, each measured:
+
+- **It does not know how much memory exists.** `JsString::Flat(Arc<[u16]>)`
+  keeps the bytes outside the box. At 400 MB RSS the heap reported
+  `bytes=4.8 MB`, `arena=13 MB`. `--max-old-space` is a no-op. Nothing can
+  bound the heap.
+- **It cannot bound a pause.** A major is a full stop-the-world mark: 270 ms
+  at 2.5 M live boxes (~120 ns/box, memory-bound). The only lever was to stop
+  running majors, which is how `v8-v7` (1 major / 689 minors) and `typescript`
+  grew without bound.
+- **It only reuses slots up to 4 KiB** (`free_index`), so larger boxes bump
+  forever and a chunk is released only when *fully* dead.
+
+And the root set is conservative, which is the constraint behind most of the
+rest:
+
+- the arena walk is kept address-sorted (`Heap::order`) solely because the
+  stack scan binary-searches it;
+- a stale stack word pins whatever it used to point at, so retention is
+  over-approximated and `--gc-verify` must tolerate imprecision;
+- `StressSuppress` / `is_compiling` exist because a compile holds unrooted
+  handles in Rust locals the scan cannot see;
+- **incremental marking is unsound with it** — the stack changes between
+  slices, so a value can be created or moved onto the stack after the roots
+  were scanned;
+- **moving collections are impossible with it**, because a `Gc<T>` is a raw
+  pointer and the scan only knows addresses.
+
+Precise roots are therefore the prerequisite, not an optimization.
+
+## Target
+
+1. **Precise roots.** No stack scan. Every live reference is reachable from a
+   traced structure, a `Handle<T>`, or a `RootScope`.
+2. **Truthful byte accounting.** `Trace::heap_size()` reports out-of-line
+   payload bytes; `heap_bytes = box bytes + payload bytes`; the heap limit is
+   enforced against it.
+3. **Non-moving incremental mark-sweep.** Mark in bounded slices at existing
+   safe points; a write barrier maintains the tricolor invariant.
+4. **Size-class ladder + large-object space.** Geometric classes past 4 KiB;
+   boxes above the ladder release per object.
+5. **Moving young generation — only after 1-4, and only if measured to pay.**
+   Requires indirect handles (`Handle<T>` as a slot index rather than a raw
+   pointer) so a move can update every reference. Do not start here.
+
+## Root model
+
+| holder | today | target |
+|---|---|---|
+| interpreter frame slots | traced (`Frame::trace`) | unchanged — already precise |
+| interpreter value stack / active-run state | traced | unchanged |
+| compiled frames | stack maps per body | unchanged — already precise |
+| builtin / runtime Rust locals | conservative scan | `RootScope` + `Handle<T>` |
+| JIT compile-time locals | `StressSuppress` | explicit roots |
+
+The work is therefore concentrated in `crates/runtime/src/builtins/**` and
+the helper paths, not in the VM. That is what makes it tractable.
+
+Rules after this lands:
+
+- a `Value`, `Gc<T>`, or `Handle<T>` local may not outlive an allocation or a
+  safe point unless it is in a `RootScope` or is a `Handle<T>`;
+- a scope's slots are traced as one root record, so a builtin pays one
+  registration per scope, not per value;
+- `Handle<T>` stays the cross-call form; `Value` stays `Copy` for slot and
+  stack traffic (no per-value registration).
+
+## Migration
+
+Stages are ordered by dependency, not by size. Each has a mechanical exit
+criterion; none is "looks fine".
+
+**A. Accounting + policy (independent, do first).**
+`Trace::heap_size()` + vtable entry; `box_bytes` / `payload_bytes`;
+`--max-old-space` enforced; one allocation-paced policy (young byte target,
+major at `live_after_last_major x growth`, growth adaptive on the swept
+fraction); delete `MAJOR_DISABLED` / `MINOR_DISABLED` and the empty-sweep
+special cases. Exit: the 400 x 1 MiB probe stays under ~32 MiB; `typescript`
+and `v8-v7` bounded; `heap_bytes <= limit` invariant test.
+
+**B. Precise roots (the foundation).**
+Add `RootScope` (a traced slot buffer) and convert builtins to it. Add a
+debug-only `--precise-roots` that *disables* the scan and opts the run into
+`--gc-stress`-style aggressive collection, so every unrooted local crashes in
+CI instead of surviving silently. Convert until the whole suite is green
+under it. Then make precise the default, delete the scan, delete
+`StressSuppress`, and drop the address-sorted arena requirement.
+Exit: test262 (language/built-ins/annexB/intl402), the corpus, JIT e2e, weak
+tables, and the async suite green under `--precise-roots`.
+
+**C. Incremental marking (needs B).**
+Tricolor state on the existing mark bit; grey worklist; the write barrier
+shades a white value stored into a black object; a marking cycle drains a
+step budget per safe point and finishes with the sweep. Roots are exact, so
+no stack snapshot is needed and there is no floating garbage from stale
+words. Exit: splay's major pause bounded by `slices x budget` while peak RSS
+does not regress; `--gc-stress` and `--gc-verify` still green.
+
+**D. Ladder + LOS (independent, can run beside B).**
+Free classes 16, 32, 48 ... 4096, 8192, 16384 ...; multi-chunk boxes get a
+per-object release path. Exit: `arena` stops growing on a large-box churn
+probe; chunk count bounded by live bytes / chunk size.
+
+**E. Moving young generation (gated).**
+Only if C and D leave fragmentation or young-promotion cost dominant.
+Requires indirect handles and updating rooted slots on move. Not planned as
+part of this effort; recorded so nobody starts it by accident.
+
+## Invariants and guards
+
+- `heap_bytes <= limit`; `peak <= live x growth + floor`.
+- A run with growing `live` cannot report `majors=0`.
+- The big-box probe stays under ~32 MiB; the 1 MiB-string cohort arms a
+  collection.
+- Major pause <= slice budget; no unbounded sweep on one collection.
+- `--precise-roots` is a CI job, not a local convenience: an unrooted local
+  must be a hard failure, not a rare crash.
+
+## Do not
+
+- Do not move objects before E — `Gc<T>` is a raw pointer and every Rust
+  local would be stale.
+- Do not keep the conservative scan "just in case" after B. It is the reason
+  incremental marking is unsound; a fallback mode hides the bugs the audit
+  exists to find.
+- Do not retune the growth factors as a substitute for C. The memory-versus-
+  pause tradeoff we measured on splay is what incremental marking removes.

@@ -2526,6 +2526,19 @@ where the latch deferred every one to the unsampled teardown; its wall time
 and peak both improve. The factor is the whole policy — a boolean latch is an
 unbounded heap for any long single-script run.
 
+The **minor** level had the same latch and now has the same fix: a boolean
+`MINOR_DISABLED` is replaced by `MINOR_GROWTH`, which doubles the cohort
+multiple after a collection that reclaimed nothing (capped at 8) and resets on
+one that reclaimed. The two safe-point pacing probes found it: one reported 2
+minors over 100k allocations, and the other failed its count once the
+safe-point budget became byte-based.
+
+That budget is **128 KiB**. 512 KiB (the first byte-based value) halved the
+minor count on the pacing probes; 128 KiB sits inside the range the old
+1024-box budget covered — about 69 KiB for a small string box, 440 KiB for a
+432-byte `JsObject` — so a small-object loop keeps its cadence while a large
+box is caught after one or two allocations.
+
 ## Measuring
 
 `.agents/skills/slag-perf-measurement` is the protocol and the trap list: same

@@ -1264,6 +1264,14 @@ impl Context {
         crux::heap::set_gc_trace(enabled);
     }
 
+    /// `--precise-roots`: trace only explicit roots and skip the conservative
+    /// native-stack scan. A root audit: a `Value` held only in a Rust local is
+    /// then collectible, so a missing [`crux::heap::RootScope`] is a
+    /// use-after-free. See `.notes/gc-redesign.md`.
+    pub fn set_precise_roots(&mut self, enabled: bool) {
+        crux::heap::set_precise_roots(enabled);
+    }
+
     /// The realm's global object.
     pub fn global(&self) -> Result<JsObject, JsError> {
         Ok(JsObject(self.agent.current_realm()?.global_object))

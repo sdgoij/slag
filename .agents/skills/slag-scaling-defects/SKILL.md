@@ -73,6 +73,15 @@ If you re-tune the factor, measure the reported score *and* the peak. A tighter
 factor buys memory with in-window pauses; a looser one buys score with memory
 until the machine swaps.
 
+**The minor level is the same defect.** `MINOR_DISABLED` was a boolean latch set
+by a minor that swept nothing (a cohort that was entirely live). One such minor
+turned the level off for the rest of the script, so the cohort grew until a
+major happened to drain it. The safe-point pacing probes caught it: 2 minors
+over 100k allocations, then a *different* probe failed its count once the budget
+was byte-based. It is now `MINOR_GROWTH`, a cohort multiple that doubles after
+an empty minor up to 8 and resets on one that reclaimed. The tell is the same:
+`swept=0` on a minor followed by very few later minors.
+
 ## Isolate with a pristine binary
 
 When several changes are in flight, `git stash push -- <paths>` and rebuild, or
