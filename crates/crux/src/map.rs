@@ -475,6 +475,14 @@ pub fn canonical_empty_map(prototype: Option<Handle<JsObject>>) -> Handle<Map> {
     if let Some(handle) = cached {
         return handle;
     }
+    // The prototype handle is a Rust local across the Map allocation; under
+    // precise roots a `--gc-stress` collection inside `new_empty` would sweep
+    // the prototype before the map stores it (the `Map -> JsObject` audit
+    // miss).
+    let mut roots = crate::heap::RootScope::new();
+    if let Some(proto) = prototype {
+        roots.root_box(proto);
+    }
     let handle = Map::new_empty(prototype);
     with_empty_map_cache(|cache| {
         let mut cache = cache.borrow_mut();

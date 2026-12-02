@@ -3098,6 +3098,11 @@ impl JsObject {
     /// writable length. `Ok(None)` means the caller must fall back to the
     /// full `[[Set]]`.
     pub fn array_element_write(&self, index: u64, value: Value) -> Result<Option<()>, JsError> {
+        // Dense growth / spill can allocate before the element is written; the
+        // value is a Rust local across it (the `ArraySlots -> JsObject` audit
+        // miss).
+        let mut roots = crate::heap::RootScope::new();
+        roots.root_value(value);
         let ObjectKind::Array(slots) = &self.kind else {
             return Ok(None);
         };
@@ -3800,6 +3805,9 @@ impl JsObject {
     /// Non-writable properties and absent setters fail: silently when `throw`
     /// is false, with a TypeError when it is true.
     pub fn set(&self, key: &JsString, value: Value, throw: bool) -> Result<bool, JsError> {
+        // Defining the property can allocate; `value` is a Rust local across it.
+        let mut roots = crate::heap::RootScope::new();
+        roots.root_value(value);
         self.set_key(&PropertyKey::from_js_string(key), value, throw)
     }
 
@@ -4395,6 +4403,9 @@ impl JsObject {
         key: &PropertyKey,
         value: Value,
     ) -> Result<bool, JsError> {
+        // Appending the property can allocate; `value` is a Rust local across it.
+        let mut roots = crate::heap::RootScope::new();
+        roots.root_value(value);
         // Fast path (object literals, spread, Object.assign, destructuring
         // defaults): an ordinary, extensible object with the key absent
         // appends a fresh w/e/c data property via `fresh_data_define`,

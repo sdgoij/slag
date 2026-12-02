@@ -49,6 +49,17 @@ in production and nothing else.
 Next: run the audit over the rest of the corpus and test262, then delete the
 scan and `StressSuppress`, then incremental marking.
 
+Corpus audit (release, `--precise-roots --gc-stress`): `arrays` and `globals`
+pass; `app`, `builtins`, `calls`, `objects` and `control` name more missing
+roots, and they are a long tail rather than one bug — `Function -> EnvRecord`,
+`Function -> JsObject`, `ArraySlots -> JsObject`, `JsObject -> Function`, and a
+segfault in `control` (a use-after-free the verifier did not catch first). All
+report `recycled = true`, so each is a Rust local swept before it was stored.
+Roots added for this round: the `Map` prototype in `canonical_empty_map`, and
+the value in `JsObject::set`, `create_data_property_key` and
+`array_element_write`. Each remaining offender needs its own shrunk probe; the
+corpus files are the source.
+
 The current collector is a working stop-the-world mark-sweep with a
 size-classed arena, but its *policy* is a pile of local heuristics, and its
 *roots* are conservative. Both have to go. This note is the target, the
