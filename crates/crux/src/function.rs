@@ -440,6 +440,13 @@ impl Function {
     /// field's note). The runtime calls it once at registration, from the
     /// record's `environment`.
     pub fn set_environment_edge(&self, environment: Option<crate::heap::GcAny>) {
+        // The box may already be old here: under `--gc-stress`, `Function::new`
+        // collects (and promotes it) before this edge is stored, and the
+        // environment is a fresh young box. Without the barrier a minor never
+        // walks the edge — the `Function -> EnvRecord` audit miss.
+        if let Some(any) = environment {
+            crate::heap::write_barrier_any(self, any);
+        }
         self.environment
             .set(environment.map_or(0, |any| any.addr()));
     }
@@ -464,6 +471,9 @@ impl Function {
     /// Record the closure's [[HomeObject]] as this box's GC edge (see the
     /// field's note). The runtime calls it from `make_method`.
     pub fn set_home_object_edge(&self, home_object: Option<crate::heap::GcAny>) {
+        if let Some(any) = home_object {
+            crate::heap::write_barrier_any(self, any);
+        }
         self.home_object.set(home_object);
     }
 
@@ -476,6 +486,12 @@ impl Function {
         data: Handle<crate::heap::GcCell<crate::promise::PromiseData>>,
         is_reject: bool,
     ) {
+        // A resolving function is often created old (the promise machinery
+        // allocates it after the promise record), and the flag/record it holds
+        // can be young on a later re-set; the barrier keeps a minor from
+        // sweeping them out from under the old function.
+        crate::heap::write_barrier_handle(self, flag);
+        crate::heap::write_barrier_handle(self, data);
         self.resolver.set(Some((flag, data, is_reject)));
     }
 

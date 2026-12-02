@@ -2096,6 +2096,14 @@ pub fn write_barrier_handle<T: Trace, U: Trace>(target: &T, child: Gc<U>) {
     remember_if_young(barrier_target(target), child.as_any(), None);
 }
 
+/// The type-erased form of [`write_barrier_handle`], for an edge stored as a
+/// raw box address or inside a `Cell` (a closure's [[Environment]] and
+/// [[HomeObject]]). An old box receiving a young child must join the
+/// remembered set or a minor will not walk the edge and will sweep the child.
+pub fn write_barrier_any<T: Trace>(target: &T, child: GcAny) {
+    remember_if_young(barrier_target(target), child, None);
+}
+
 /// The box that owns `target`. The caller's rooting discipline guarantees
 /// `target` is a live box payload.
 #[inline]

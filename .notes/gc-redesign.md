@@ -86,11 +86,25 @@ ownership). The generator probe (`function* c(){ yield 1; } var g = c(); g.next(
 now passes, and `control`/`calls` no longer trip the verifier (only the
 per-allocation audit's slowness remains).
 
-Remaining audit offenders after this round: `app` (`Function -> EnvRecord`),
-`objects` (`ArraySlots -> JsObject`, which aborts because the panic unwinds
-through the JIT's non-unwinding allocation helper), and `builtins`. Each is the
-same class — a Rust local or container edge the precise-root conversion has not
-covered yet — and needs its own shrunk probe.
+`app/frame_render` then named `Function -> EnvRecord`, and had two causes, both
+the same shape as the function-box miss. First, the setters that store a
+function's raw/cell edges — `set_environment_edge` (a bare address),
+`set_home_object_edge`, `set_resolver` — never called the write barrier, so a
+box `Function::new` had already promoted could receive a young environment
+without joining the remembered set, and a minor never walked the edge. They now
+barrier (`heap::write_barrier_any` was added for the type-erased address form).
+Second, a named function expression's *self-binding scope* is created in
+`instantiate_function_expression` and passed to `register_function` as a Rust
+argument; the `Function::new` collection inside registration swept it before
+the edge stored it. `register_function` now roots its `environment` for the
+whole registration, and `instantiate_function_expression` roots the returned
+function and the scope across `create_immutable_binding`/`initialize_binding`.
+
+Remaining audit offenders after this round: `app/frame_render` next names
+`ArraySlots -> JsObject` (the `objects` category's offender, which aborts
+because the panic unwinds through the JIT's non-unwinding allocation helper),
+and `builtins`. Each is the same class — a Rust local or container edge the
+precise-root conversion has not covered yet — and needs its own shrunk probe.
 
 The current collector is a working stop-the-world mark-sweep with a
 size-classed arena, but its *policy* is a pile of local heuristics, and its

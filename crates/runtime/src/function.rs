@@ -2517,6 +2517,14 @@ fn register_function(
     // cannot provide); `enclosing_strict` still forces strictness.
     let tracer = phases::Tracer::begin();
     let _self = tracer.enter(phases::SELF);
+    // The caller often passes a freshly created environment (a named function
+    // expression's self-binding scope, a per-iteration head) held only by this
+    // Rust argument. `Function::new` fires a `--gc-stress` collection before
+    // the function's environment edge is stored, and the scope is unreachable
+    // then — it would be swept and the edge would dangle (`Function ->
+    // EnvRecord` on `app/frame_render`). Root it for the whole registration.
+    let mut environment_roots = crux::heap::RootScope::new();
+    environment_roots.root_box(environment);
     let (strict, this_mode, body_strict) = {
         let _phase = tracer.enter(phases::STRICT);
         let body_strict = body_strict.unwrap_or_else(|| body_is_strict(agent, &body, None));
@@ -2904,6 +2912,12 @@ pub fn instantiate_function_expression(
         named,
         site,
     )?;
+    // `value` (and the self-binding scope only it reaches) is a Rust local
+    // across both allocating calls below; an untraced local here was swept
+    // and the function then wrote through a dead environment.
+    let mut value_roots = crux::heap::RootScope::new();
+    value_roots.root_value(value);
+    value_roots.root_box(scope);
     // spec 15.2.5 step 6: the self-binding is a non-strict immutable binding,
     // so a sloppy-mode assignment to the function's own name is ignored.
     scope.create_immutable_binding(&name, false)?;
