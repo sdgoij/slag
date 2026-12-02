@@ -1293,6 +1293,14 @@ pub(crate) fn ensure_function_prototype(
         .object_prototype()
         .and_then(|value| crate::context::as_object(&value));
     let prototype = crux::object::JsObject::ordinary_object_create(proto);
+    // `make_constructor` defines `function.prototype` and
+    // `prototype.constructor`, both of which can allocate while `prototype` is
+    // only a Rust local. Under precise roots a `--gc-stress` collection in that
+    // window sweeps it, and the function (and the canonical map keyed by it)
+    // then point at a recycled slot — the `Function -> JsObject` and
+    // `Map -> JsObject` audit misses.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_box(prototype);
     make_constructor(function, prototype, true, true)?;
     let Some(mut data) = agent.ecma_function_mut(&function.id()) else {
         return Err(JsError::new(
@@ -2705,6 +2713,13 @@ fn register_function(
                 .function_prototype(intrinsic)
                 .and_then(|value| crate::context::as_object(&value));
             let prototype = JsObject::ordinary_object_create(proto);
+            // Held across `make_constructor`, which defines
+            // `function.prototype` and `prototype.constructor` (both can
+            // allocate). Without the root the generator's prototype is swept
+            // and every map keyed by it dangles — the `Map -> JsObject` audit
+            // miss on the generator loop.
+            let mut roots = crux::heap::RootScope::new();
+            roots.root_box(prototype);
             make_constructor(&function, prototype, true, !kind.is_generator)?;
         }
     }

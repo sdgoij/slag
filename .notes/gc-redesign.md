@@ -60,6 +60,18 @@ the value in `JsObject::set`, `create_data_property_key` and
 `array_element_write`. Each remaining offender needs its own shrunk probe; the
 corpus files are the source.
 
+Function prototypes, found by shrinking `control/generator_loop.js`: both
+`ensure_function_prototype` (the lazy plain-function path) and the eager
+generator path hold the freshly created prototype object across
+`make_constructor`, which defines `function.prototype` and
+`prototype.constructor` and can allocate — rooted now. That fixes the plain
+case (`Object.create(f.prototype)` with a dead `f` passes). The generator case
+still fails, and its tell is sharper: holding `c.prototype` in a global makes
+it pass, so the function's own `prototype` property is not what keeps a
+generator's prototype alive. Next: inspect how `make_constructor`'s
+`fresh_data_define_attrs` stores that property (deferred table vs.
+`properties`/`in_fields`) and whether `JsObject::trace` reaches it.
+
 The current collector is a working stop-the-world mark-sweep with a
 size-classed arena, but its *policy* is a pile of local heuristics, and its
 *roots* are conservative. Both have to go. This note is the target, the
