@@ -22,6 +22,23 @@ the same bounded backoff as the major (`MINOR_GROWTH`, doubling to 8) instead
 of a boolean latch — an empty minor used to turn minors off for the rest of the
 script.
 
+Stage B progress — the audit has found four missing roots so far:
+
+1. `JsObject::array_create` held the `ArraySlots` handle across the JsObject
+   allocation (the array was born pointing at a freed box).
+2. `eval_array_literal` / `eval_object_literal` held the array/object and each
+   element/property value across allocating calls.
+3. `store_global_value` / `store_ident_value` / `put_value`'s environment arm
+   held the stored value across a resolve that can create a property.
+
+Still open: a property store of a young value into an old container
+(`box.v = m(i)` and `globalThis.o = m(i)` both fail; a function-local variable
+and a discarded result do not). It is not the barrier in the warm-store path
+and not the global/property store roots above; the next step is to identify
+the stale container (extend `verify_barrier` with the container's address and
+`ObjectKind`, or record freed addresses as the skill's `was_freed` probe
+describes) so the missing root can be named rather than inferred.
+
 The current collector is a working stop-the-world mark-sweep with a
 size-classed arena, but its *policy* is a pile of local heuristics, and its
 *roots* are conservative. Both have to go. This note is the target, the

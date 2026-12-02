@@ -948,6 +948,11 @@ pub fn put_value(agent: &mut Agent, reference: &Reference, value: Value) -> Resu
     }
     match &reference.base {
         ReferenceBase::Environment(env) => {
+            // Creating the binding allocates (a global object record's property),
+            // and `value` is held in a Rust local across it. A bare `Value` is
+            // not a root under precise roots, so register it for the store.
+            let mut roots = crux::heap::RootScope::new();
+            roots.root_value(value);
             env.set_mutable_binding(&string_name(&reference.name), value, reference.strict)
         }
         ReferenceBase::Value(base) => {

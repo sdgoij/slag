@@ -2484,11 +2484,6 @@ pub struct RootScope {
     _not_send: std::marker::PhantomData<*const ()>,
 }
 
-/// A slot index within a [`RootScope`]. Indices are only meaningful in the
-/// scope that produced them.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Rooted(usize);
-
 impl RootScope {
     pub fn new() -> Self {
         let base = ROOT_SCOPE_SLOTS.with(|slots| slots.borrow().len());
@@ -2498,25 +2493,25 @@ impl RootScope {
         }
     }
 
-    /// Root every box `value` points at until the scope drops. The value itself
-    /// stays a plain `Copy` `Value`: the heap is non-moving, so a local's
-    /// pointers remain valid while the boxes they name are marked.
-    pub fn root_value(&mut self, value: crate::value::Value) {
+    /// Root every box `value` traces — a `Value`, a `Gc<T>`/`Handle<T>`, an
+    /// iterator record, anything the collector follows. The value itself stays
+    /// a plain `Copy`/borrowed value: the heap does not move boxes, so only
+    /// reachability needs registering.
+    pub fn root<T: Trace + ?Sized>(&mut self, value: &T) {
         ROOT_SCOPE_SLOTS.with(|slots| {
             let mut slots = slots.borrow_mut();
             value.trace(&mut |any| slots.push(any));
         });
     }
 
-    /// Root a box handle directly (a `Gc<T>`/`Handle<T>`, not a `Value`).
-    #[must_use]
-    pub fn root_box<T: Trace>(&mut self, value: Gc<T>) -> Rooted {
-        let index = ROOT_SCOPE_SLOTS.with(|slots| {
-            let mut slots = slots.borrow_mut();
-            slots.push(value.as_any());
-            slots.len() - 1
-        });
-        Rooted(index - self.base)
+    /// Root every box a `Value` points at until the scope drops.
+    pub fn root_value(&mut self, value: crate::value::Value) {
+        self.root(&value);
+    }
+
+    /// Root a box handle directly (a `Gc<T>`/`Handle<T>`).
+    pub fn root_box<T: Trace>(&mut self, value: Gc<T>) {
+        self.root(&value);
     }
 }
 

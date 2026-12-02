@@ -693,19 +693,36 @@ fn eval_array_literal(
     strict: bool,
 ) -> Result<Value, JsError> {
     let array = crate::builtins::array::array_create(agent, 0.0)?;
+    // The array is held across `eval_expr`/`iterator_step` calls, each of which
+    // may allocate; a bare `Handle` is not a root, so register it for the
+    // literal's whole evaluation. The heap does not move boxes, so the handle
+    // stays a plain `Gc`.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_box(array);
     let mut index = 0usize;
     for element in &literal.elements {
         match element {
             ArrayElement::Hole => index += 1,
             ArrayElement::Expr(expr) => {
                 let value = eval_expr(agent, expr, strict)?;
+                // The element must stay reachable across the property creation's
+                // allocation; a bare `Value` local is not a root under precise
+                // roots.
+                let mut value_roots = crux::heap::RootScope::new();
+                value_roots.root_value(value);
                 array.create_data_property(&JsString::from_utf8(&index.to_string()), value)?;
                 index += 1;
             }
             ArrayElement::Spread(expr) => {
                 let iterable = eval_expr(agent, expr, strict)?;
                 let iterator = get_iterator(agent, &iterable)?;
+                let mut iter_roots = crux::heap::RootScope::new();
+                iter_roots.root_value(iterable);
+                iter_roots.root_value(iterator.iterator);
+                iter_roots.root_value(iterator.next);
                 while let Some(value) = iterator_step(agent, &iterator)? {
+                    let mut value_roots = crux::heap::RootScope::new();
+                    value_roots.root_value(value);
                     array.create_data_property(&JsString::from_utf8(&index.to_string()), value)?;
                     index += 1;
                 }
@@ -733,6 +750,10 @@ fn eval_object_literal(
         .get("%Object.prototype%")
         .and_then(|value| crate::context::as_object(&value));
     let object = crux::object::JsObject::ordinary_object_create(proto);
+    // Held across every property's `eval_expr`, which may allocate; a bare
+    // `Handle` is not a root under precise roots.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_box(object);
     for property in &literal.props {
         match property {
             ObjectProperty::Init {
@@ -742,6 +763,12 @@ fn eval_object_literal(
             } => {
                 let key = eval_property_name(agent, key, strict)?;
                 let value = eval_expr(agent, value_expr, strict)?;
+                // The value must stay reachable across the NamedEvaluation,
+                // prototype-setter and property-definition calls below; each
+                // may allocate, and a bare `Value` local is not a root under
+                // precise roots.
+                let mut value_roots = crux::heap::RootScope::new();
+                value_roots.root_value(value);
                 // Only a non-computed, non-shorthand `__proto__` key is the
                 // prototype setter (Annex B.3.1); computed keys and shorthand
                 // properties are ordinary own data properties, and duplicate

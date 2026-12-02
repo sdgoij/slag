@@ -2051,6 +2051,13 @@ impl JsObject {
             ));
         }
         let slots = Handle::new(ArraySlots::new(Vec::new(), length));
+        // The element storage is held across the JsObject allocation below. A
+        // bare `Handle` is not a root under precise roots, and `--gc-stress`
+        // collects after every allocation, so without this the slot is swept and
+        // the array is born pointing at a freed box (the `JsObject ->
+        // ArraySlots` write-barrier miss the root audit reports).
+        let mut roots = crate::heap::RootScope::new();
+        roots.root_box(slots);
         // In-place init: `Handle::new(Self { .. })` would build the whole
         // JsObject on the stack and memcpy it into the arena slot (~80ns per
         // allocation on the hot creation paths — the `new_in_place` lesson);
@@ -2127,6 +2134,9 @@ impl JsObject {
             }
         });
         Self::link_self_handle(&array);
+        // The array is live from here; root it across the `length` mirror push
+        // (which may intern a key).
+        roots.root_box(array);
         // The dense `length` mirror: `properties[0]` holds the canonical
         // length entry so the generic paths (which read the first entry as
         // length) stay coherent while the cell is authoritative.

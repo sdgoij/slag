@@ -6429,8 +6429,18 @@ impl Vm {
                 return Ok(());
             }
         }
-        let reference = self.global_reference(agent, name)?;
-        crate::context::put_value(agent, &reference, value)?;
+        {
+            // The first store of a declared global has no cached slot: resolving
+            // the reference and creating the property both allocate, and `value`
+            // is held in a Rust local across them. A bare `Value` is not a root
+            // under precise roots, so the right-hand side must be registered for
+            // the store (the `gl` root-audit probe: an old global object ended up
+            // pointing at a recycled young object).
+            let mut roots = crux::heap::RootScope::new();
+            roots.root_value(value);
+            let reference = self.global_reference(agent, name)?;
+            crate::context::put_value(agent, &reference, value)?;
+        }
         Self::resolve_global_cell(agent, name);
         Ok(())
     }
@@ -6457,8 +6467,16 @@ impl Vm {
                 return Ok(());
             }
         }
-        let reference = crate::context::resolve_binding(agent, &crux::lookup(name), self.strict)?;
-        crate::context::put_value(agent, &reference, value)?;
+        let reference = {
+            // `value` is held in a Rust local across the resolve and the store,
+            // both of which may allocate; see `store_global_value`.
+            let mut roots = crux::heap::RootScope::new();
+            roots.root_value(value);
+            let reference =
+                crate::context::resolve_binding(agent, &crux::lookup(name), self.strict)?;
+            crate::context::put_value(agent, &reference, value)?;
+            reference
+        };
         // Warm the cell for the next read: a DECLARATIVE binding records its
         // binding-vector index (spec 9.1.1.2.5 either stored the value or threw —
         // a const write is a TypeError even in sloppy code — so `value` is what
