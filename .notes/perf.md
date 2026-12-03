@@ -2556,3 +2556,72 @@ delta on any other row is known to be layout), `helper_rows.py` (the
 resolves a row under ~5 ms); in the engine, `JIT_DUMP_IR`,
 `JIT_DUMP_CLIF`, `JIT_HELPER_STATS`, and `--features step-stats`.
 `ENVIRONMENT.md` documents each switch.
+
+## 2026-12-03: the cross-engine baseline, and what `setup_frame` is not
+
+Baseline on the 83-row corpus, `python tools/corpus/measure.py --rounds 3`
+(interleaved, min per row, one session):
+
+| column | ms |
+|---|---|
+| slag jit | 1 548 |
+| slag `--jitless` | 3 787 |
+| node jit | 706 |
+| slag / node | **2.19x** |
+| jitless / jit | 2.45x |
+
+The `javascript-zoo` harness is not the instrument for this host: it imports
+`resource` (POSIX-only), its slag config forwards `--test262-object
+--test262-agent` into bench runs, and accurate rusage needs a Linux Slag build
+under WSL rather than Windows-exe interop. `tools/corpus/measure.py` runs the
+same protocol (eval once, 2 warm calls, 3 timed, min) and the same 83 rows, so
+it is the substitute until a Linux build exists.
+
+### The flat sampler, and the trap in its names
+
+`SLAG_SAMPLE=5000 target/release/slag.exe --corpus tools/corpus/workloads`,
+then `python tools/profile.py <stderr> --group/--top`: 41.2% of samples are
+outside the image (JIT native code), then `runtime::ir` 12.2%, `runtime::jit`
+7.5%, `runtime::builtins` 6.4%, heap/GC ~7%, `crux::object` 4.2%. That is the
+same verdict the GC arc reached from the other direction: **collection is
+~5-7%, not the lever.**
+
+A named row of `<runtime::ir::Vm>::setup_frame` in this profile is **not frame
+setup** — it is the bytecode dispatch loop. The interpreter is one 41 KB
+unwind range (`0x1406e3fa0..0x1406ee23a`) whose first public symbol is
+`setup_frame`, and both `llvm-symbolizer` and the unwind+publics table name a
+whole range after the symbol at its start. The tell is that a *call-free*
+interpreted loop reports the same 95-99% label; `llvm-objdump` at the sampled
+address shows the computed-goto dispatch (`leaq .../movslq .../addq/jmpq *%rax`).
+So read that row as "the interpreter ran here", and expect the same shape for
+any large unnamed function that follows a named one.
+
+Corollary: a micro that is 98% `setup_frame` under `--jitless` is 98%
+*interpreter dispatch*, which is exactly what `--jitless` should be. It says
+nothing about `setup_frame`'s cost.
+
+### Tier-up is not the lever
+
+`SLAG_JIT_WORK=0 SLAG_JIT_THRESHOLD=1` (compile on first consult) on the same
+binary, same session: 1 593 ms vs 1 627 ms control, about **2%**, and it is a
+trade. `head-let` -12.3%, template `evaluation-order` -7.6%, `spread_assign`
+-6.7%, `proto_read` -5.6%, `warm_store` -6.0%; but `recursive_fib` +8.2%,
+`apply_call` +6.2%, `typed_array` +7.1%, `app/frame_render` +15.7%. Cold bodies
+compiled eagerly pay for their compile; the hot ones were already compiling.
+
+### Where the 2.19x actually sits
+
+`python tools/corpus/helper_rows.py` (one row per process) attributes the
+remaining calls: every method/builtin-call row pays `CallSlow` (18) +
+`GetMemberName` (11) per call, i.e. a generic runtime helper for what V8 serves
+from a call-site inline cache. `10` on every row is `GcSafepoint`, once per
+interpreting back edge — expected.
+
+The largest per-row gaps are *not* helper traffic. `control/nested_loops`
+(7.5x), `arrays/index_loop` (4.8x), `calls/recursive_fib` (6.8x) and
+`objects/warm_store` (9.5x) show no `CallSlow` in the census at all: they are
+fully compiled, and their cost is the already-documented frame-slot loop-carried
+locals (an `i`/`s` reload+store around the arithmetic) and call ABI, not
+dispatch. That splits the next work into two structural projects — a call-site
+inline cache, and registers for loop-carried locals — both multi-session, and
+neither of them GC.
