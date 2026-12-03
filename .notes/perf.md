@@ -2555,6 +2555,48 @@ delta on any other row is known to be layout), `helper_rows.py` (the
 `seam_ab.py` (a same-binary A/B of an env-gated pass, the only protocol that
 resolves a row under ~5 ms); in the engine, `JIT_DUMP_IR`,
 `JIT_DUMP_CLIF`, `JIT_HELPER_STATS`, and `--features step-stats`.
+### Scoping the call-site inline cache
+
+The question was whether to build a per-call-site `(receiver map, name) -> callee`
+cache. Measured verdict: **most of it already exists, and the residual is too
+small to pay for it.**
+
+What is already in place: a per-callee `LeafCallRecord` keyed by body site with
+the leaf and certified lanes (`crates/runtime/src/jit.rs`, `LEAF_CALL_RECORDS`),
+a per-id builtin-handler verdict (`Agent::builtin_call_cells` via
+`builtin_call_lookup`, `crates/runtime/src/agent.rs:3850`), per-site member
+value cells with live id/generation, and an identity-keyed prototype-chain
+probe for `GetMemberName` (`crates/jit/src/compiler.rs:1907`).
+
+The `helper_rows.py` counts overstate the cost because a cached helper is a
+few nanoseconds: on the corpus profile `runtime::jit` is 7.5% of samples, of
+which `call_slow` is 2.0% and `get_member_name` 0.45%. So a cache that removed
+*all* generic call traffic would move the corpus by ~2%, not the 2.19x.
+
+The decoded census confirms the calls are already specialised where it matters:
+the hot indices are direct builtin helpers (`MapGet` 130, `MapSet` 132,
+`CharCodeAt` 127, `ArrayIndexOf` 129, `ArrayReverse` 137, `ArrayIncludes` 134),
+and `CallSlow` remains only for builtins without a dedicated helper
+(`Array.prototype.slice`, `JSON.stringify`, `valueOf`). Those want a
+builtin-specific helper each, which is the existing pattern, not a new cache.
+
+### What the 2.19x actually is
+
+41% of samples are JIT native code, and the rows with the largest gaps show
+**no helper traffic at all** in the census: `control/nested_loops` (7.5x),
+`arrays/index_loop` (4.8x), `calls/recursive_fib` (6.8x), `objects/warm_store`
+(9.5x). Their cost is the compiled body itself — which for the arithmetic rows
+is the documented frame-slot loop-carried local (`load v0+16` … `fadd` …
+`store v0+16`) — and the call ABI. So the next cut is codegen quality, not
+capability:
+
+- Keep loop-carried locals in registers across a back edge (the register tier's
+  missing resume/promotion), priced on `arrays/index_loop` and
+  `control/nested_loops` with `JIT_DUMP_CLIF` cycle counting — the excess is
+  store-to-load forwarding around the arithmetic, as documented above.
+- Gate it with `ir_diff.py` first (blast radius), then `ab_lift.py` against
+  `SLAG_OPT=0` on rows over ~5 ms only, per the measurement skill.
+
 `ENVIRONMENT.md` documents each switch.
 
 ## 2026-12-03: the cross-engine baseline, and what `setup_frame` is not
