@@ -23,26 +23,44 @@ pub struct SafepointRoots {
 
 /// Whether a value of `ty` may be a GC reference at a safepoint.
 ///
-/// The representations this tier keeps in a register without a box (`Int`,
-/// `Float`, `Bool`) and the immediates (`Undefined`, `Null`, `Never`) cannot be.
-/// `Number` can — it is either an int32 or a heap number — so it is included,
-/// as is every unknown.
+/// A JS number is NaN-boxed inline (a `Value::Number` stores the f64 bits
+/// directly and is never a heap pointer), and so is the dense-array hole, so
+/// neither needs a root slot. The GC reference kinds are `Object` (which
+/// includes functions), `String`, and `Unknown` (which may be any of them).
 #[must_use]
 pub fn may_be_heap(ty: Type) -> bool {
-    matches!(
-        ty,
-        Type::Unknown | Type::Object | Type::String | Type::Number | Type::Hole
-    )
+    matches!(ty, Type::Unknown | Type::Object | Type::String)
 }
 
-/// Whether lowering this op emits a call, i.e. whether it is a safepoint.
+/// Whether a safepoint's liveness must be considered around `op`.
 ///
-/// This must stay in step with the ops whose lowering calls a helper in
-/// `opt_lower`: a safepoint missing here is a frame whose roots the collector
-/// cannot see. `Op::Call` is `call_slow` plus the leaf lanes, `Op::Intrinsic`
-/// the intrinsic fast path with the same fallback.
+/// A value held only in a register across an allocating helper is invisible to
+/// the precise collector, so an op that is wrongly classified as call-free
+/// loses its operands. This is therefore deliberately conservative: `true` for
+/// every op except the ones whose lowering is register-only and cannot reach a
+/// helper (no allocation, no user code, no write barrier). Over-approximating
+/// costs one root slot per value the call did not actually need; under-
+/// approximating is a use-after-free.
 fn is_safepoint(op: Op) -> bool {
-    matches!(op, Op::Call | Op::Intrinsic)
+    !matches!(
+        op,
+        Op::Const
+            | Op::Canon
+            | Op::IntAdd
+            | Op::IntSub
+            | Op::IntMul
+            | Op::BitAnd
+            | Op::BitOr
+            | Op::BitXor
+            | Op::Shl
+            | Op::Shr
+            | Op::UShr
+            | Op::CalleeEq
+            | Op::FrameLoad
+            | Op::MemberCellLoad
+            | Op::CompletionReset
+            | Op::GuardCallee
+    )
 }
 
 fn successors(f: &Function, block: BlockId, out: &mut Vec<BlockId>) {

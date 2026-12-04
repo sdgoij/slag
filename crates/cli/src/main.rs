@@ -52,8 +52,8 @@ struct Options {
     gc_stress: bool,
     gc_verify: bool,
     gc_trace: bool,
-    /// Root audit: trace only explicit roots, skip the conservative stack scan
-    /// (`.notes/gc-redesign.md`). A missing root is a use-after-free.
+    /// Accepted for compatibility: precise roots are always on (the
+    /// conservative stack scan was removed, `.notes/gc-redesign.md`).
     precise_roots: bool,
     nursery_stress: bool,
     nursery_threshold: Option<usize>,
@@ -756,8 +756,8 @@ fn apply_nursery_options(context: &mut Context, options: &Options) {
     context.set_gc_trace(options.gc_trace);
     if options.precise_roots {
         eprintln!(
-            "slag: --precise-roots: conservative stack scan disabled (root audit; \
-             a value held only in a Rust local is collectible)"
+            "slag: --precise-roots: precise roots are always on (the conservative \
+             stack scan was removed); the flag is now a no-op"
         );
         context.set_precise_roots(true);
     }

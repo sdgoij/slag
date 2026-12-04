@@ -1145,6 +1145,10 @@ pub fn set_function_name(
     name: &JsString,
     prefix: Option<&str>,
 ) -> Result<(), JsError> {
+    // The name box below is an allocation; `function` is a borrowed Rust
+    // local that must survive it.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root(function);
     if !function_name_is_placeholder(function)? {
         return Ok(());
     }
@@ -1160,6 +1164,9 @@ pub fn set_function_name(
 /// compile-time atom, whose box the agent caches — boxing it once per closure
 /// was an allocation on the closure-creation path.
 pub fn set_function_name_value(function: &Value, name_value: Value) -> Result<(), JsError> {
+    let mut roots = crux::heap::RootScope::new();
+    roots.root(function);
+    roots.root_value(name_value);
     if !function_name_is_placeholder(function)? {
         return Ok(());
     }
@@ -3262,6 +3269,16 @@ pub(crate) fn call_inner(
     if agent.is_terminating() {
         return Err(crate::agent::termination_error());
     }
+    // The callee, receiver, and arguments are the call's roots for as long as
+    // the body runs: a builtin or an ordinary body may allocate before it has
+    // stored any of them, and a precise-root collection would otherwise sweep
+    // them out of this Rust frame.
+    let mut call_roots = crux::heap::RootScope::new();
+    call_roots.root(callee);
+    call_roots.root_value(this);
+    for arg in args {
+        call_roots.root(arg);
+    }
     // A realm's builtin called while another realm is current (the
     // `$262.createRealm` fixtures) must dispatch with its own realm current:
     // push it, re-enter, and restore. With a single realm the current realm
@@ -3706,6 +3723,15 @@ fn construct_inner(
     args: &[Value],
     new_target: &Value,
 ) -> Result<Value, JsError> {
+    // The constructor, its `new.target`, and the argument list are the
+    // construct's roots for as long as the body runs: instantiation and the
+    // body itself allocate before any of them is stored.
+    let mut construct_roots = crux::heap::RootScope::new();
+    construct_roots.root(callee);
+    construct_roots.root(new_target);
+    for arg in args {
+        construct_roots.root(arg);
+    }
     // Cross-realm builtin constructors (`new $262.createRealm().global.Array`)
     // dispatch with their own realm current, like `call_inner`.
     //
@@ -4946,6 +4972,12 @@ fn ordinary_construct(
     };
     if let Some((ir, environment, realm, strict, parse_text)) = certified {
         let this = construct_this_object(agent, new_target)?;
+        // `this` is a Rust local until it lands in the body's slot (or is
+        // returned), across the context/frame setup and the body's allocations.
+        // Without this root a body that creates an `arguments` object first
+        // lets the collector recycle `this` into it.
+        let mut this_roots = crux::heap::RootScope::new();
+        this_roots.root_value(this);
         let function_value = function.self_value();
         // Cut 3 continuation: a body whose closures capture bindings needs a
         // per-call capture context (the call path's `new_body_context`), not
@@ -5115,6 +5147,10 @@ fn ordinary_construct(
     } else {
         construct_this_object(agent, new_target)?
     };
+    // `this` is a Rust local until it is bound into the function env (base
+    // constructors) or returned, across the env/context setup below.
+    let mut this_roots = crux::heap::RootScope::new();
+    this_roots.root_value(this);
     let function_value = function.self_value();
     let old_env = data.environment;
     let function_env = new_function_environment(Some(old_env), function_value, *new_target, false);

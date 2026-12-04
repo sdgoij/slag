@@ -500,11 +500,13 @@ fn atanh(x: f64) -> f64 {
 /// Install the `Math` intrinsic and the global `Math` binding (spec 21.3.1)
 /// during SetDefaultGlobalBindings.
 pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
+    let mut roots = crux::heap::RootScope::new();
     let object_proto = realm
         .intrinsics
         .get("%Object.prototype%")
         .and_then(|value| as_object(&value));
     let math = JsObject::ordinary_object_create(object_proto);
+    roots.root_box(math);
 
     for (name, value) in [
         ("E", std::f64::consts::E),
@@ -628,6 +630,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
             None,
             function_proto,
         )?;
+        roots.root_box(func);
         math.define_property(
             &JsString::from_utf8(name),
             &PropertyDescriptor {
@@ -649,6 +652,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
         None,
         None,
     )?;
+    roots.root_box(sum_precise);
     realm
         .intrinsics
         .define(MATH_SUM_PRECISE, Value::Function(sum_precise));

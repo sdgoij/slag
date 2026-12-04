@@ -2200,6 +2200,7 @@ fn format_number(value: i64, min_digits: u32, ns: &str) -> String {
 
 /// Install `Intl.DateTimeFormat` onto `%Intl%`.
 pub fn install(realm: &Handle<Realm>, intl_value: &Value) -> Result<(), JsError> {
+    let mut roots = crux::heap::RootScope::new();
     let object_proto = realm
         .intrinsics
         .get("%Object.prototype%")
@@ -2209,6 +2210,7 @@ pub fn install(realm: &Handle<Realm>, intl_value: &Value) -> Result<(), JsError>
         .get("%Function.prototype%")
         .and_then(|value| as_object(&value));
     let proto = JsObject::ordinary_object_create(object_proto);
+    roots.root_box(proto);
     let ctor = Function::create_builtin(
         Some(JsString::from_utf8("DateTimeFormat")),
         0,
@@ -2216,6 +2218,7 @@ pub fn install(realm: &Handle<Realm>, intl_value: &Value) -> Result<(), JsError>
         Some(placeholder("Intl.DateTimeFormat")),
         function_proto,
     )?;
+    roots.root_box(ctor);
     proto.define_property(
         &JsString::from_utf8("constructor"),
         &PropertyDescriptor {
@@ -2241,6 +2244,7 @@ pub fn install(realm: &Handle<Realm>, intl_value: &Value) -> Result<(), JsError>
             None,
             function_proto,
         )?;
+        roots.root_box(func);
         realm.intrinsics.define(key, Value::Function(func));
         proto.define_property(
             &JsString::from_utf8(name),
@@ -2262,6 +2266,7 @@ pub fn install(realm: &Handle<Realm>, intl_value: &Value) -> Result<(), JsError>
         None,
         function_proto,
     )?;
+    roots.root_box(format_getter);
     realm
         .intrinsics
         .define(DTF_FORMAT_GETTER, Value::Function(format_getter));
@@ -2309,6 +2314,7 @@ pub fn install(realm: &Handle<Realm>, intl_value: &Value) -> Result<(), JsError>
         None,
         function_proto,
     )?;
+    roots.root_box(supported);
     realm
         .intrinsics
         .define(DTF_SUPPORTED_LOCALES_OF, Value::Function(supported));
@@ -2591,14 +2597,19 @@ fn format_to_parts_method(
         .get("%Object.prototype%")
         .and_then(|value| as_object(&value));
     let mut array = Vec::new();
+    // The parts array and each part object are Rust locals across the builds;
+    // each part's string values are across its defines.
+    let mut array_roots = crux::heap::RootScope::new();
     for part in parts {
         let obj = JsObject::ordinary_object_create(object_proto);
+        array_roots.root_box(obj);
+        let mut roots = crux::heap::RootScope::new();
+        let type_value = Value::String(Handle::new(JsString::from_utf8(&part.part_type)));
+        roots.root_value(type_value);
         obj.define_property(
             &JsString::from_utf8("type"),
             &PropertyDescriptor {
-                value: Some(Value::String(Handle::new(JsString::from_utf8(
-                    &part.part_type,
-                )))),
+                value: Some(type_value),
                 writable: Some(true),
                 get: None,
                 set: None,
@@ -2606,10 +2617,12 @@ fn format_to_parts_method(
                 configurable: Some(true),
             },
         )?;
+        let value_value = Value::String(Handle::new(JsString::from_utf8(&part.value)));
+        roots.root_value(value_value);
         obj.define_property(
             &JsString::from_utf8("value"),
             &PropertyDescriptor {
-                value: Some(Value::String(Handle::new(JsString::from_utf8(&part.value)))),
+                value: Some(value_value),
                 writable: Some(true),
                 get: None,
                 set: None,
@@ -2618,10 +2631,12 @@ fn format_to_parts_method(
             },
         )?;
         if let Some(source) = part.source {
+            let source_value = Value::String(Handle::new(JsString::from_utf8(&source)));
+            roots.root_value(source_value);
             obj.define_property(
                 &JsString::from_utf8("source"),
                 &PropertyDescriptor {
-                    value: Some(Value::String(Handle::new(JsString::from_utf8(&source)))),
+                    value: Some(source_value),
                     writable: Some(true),
                     get: None,
                     set: None,
@@ -2713,8 +2728,13 @@ fn resolved_options_method(agent: &mut Agent, this: &Value) -> Result<Value, JsE
         .get("%Object.prototype%")
         .and_then(|value| as_object(&value));
     let options = JsObject::ordinary_object_create(object_proto);
+    // The options object and each value are Rust locals across the defines.
+    let mut options_roots = crux::heap::RootScope::new();
+    options_roots.root_box(options);
     let define = |name: &str, value: Option<Value>| -> Result<(), JsError> {
         if let Some(value) = value {
+            let mut roots = crux::heap::RootScope::new();
+            roots.root_value(value);
             options.define_property(
                 &JsString::from_utf8(name),
                 &PropertyDescriptor {
@@ -2805,10 +2825,14 @@ fn supported_locales_of(
     )?;
     let available = crate::builtins::intl::number_data::NUMBER_FORMAT_LOCALES;
     let mut subset = Vec::new();
+    // Each pushed value is a Rust-heap `Vec` entry across the next boxing.
+    let mut roots = crux::heap::RootScope::new();
     for locale in &requested {
         let base = number_format::strip_unicode_extension(locale);
         if number_format::best_fit(available, &base).is_some() {
-            subset.push(Value::String(Handle::new(JsString::from_utf8(locale))));
+            let value = Value::String(Handle::new(JsString::from_utf8(locale)));
+            roots.root_value(value);
+            subset.push(value);
         }
     }
     crate::builtins::array::array_from_values(agent, &subset)
@@ -3095,12 +3119,14 @@ fn format_range_to_parts_method(
         .and_then(|value| as_object(&value));
     let part_object = |part: &DtfPart| -> Result<Value, JsError> {
         let obj = JsObject::ordinary_object_create(object_proto);
+        let mut roots = crux::heap::RootScope::new();
+        roots.root_box(obj);
+        let type_value = Value::String(Handle::new(JsString::from_utf8(&part.part_type)));
+        roots.root_value(type_value);
         obj.define_property(
             &JsString::from_utf8("type"),
             &PropertyDescriptor {
-                value: Some(Value::String(Handle::new(JsString::from_utf8(
-                    &part.part_type,
-                )))),
+                value: Some(type_value),
                 writable: Some(true),
                 get: None,
                 set: None,
@@ -3108,10 +3134,12 @@ fn format_range_to_parts_method(
                 configurable: Some(true),
             },
         )?;
+        let value_value = Value::String(Handle::new(JsString::from_utf8(&part.value)));
+        roots.root_value(value_value);
         obj.define_property(
             &JsString::from_utf8("value"),
             &PropertyDescriptor {
-                value: Some(Value::String(Handle::new(JsString::from_utf8(&part.value)))),
+                value: Some(value_value),
                 writable: Some(true),
                 get: None,
                 set: None,
@@ -3120,10 +3148,12 @@ fn format_range_to_parts_method(
             },
         )?;
         if let Some(source) = &part.source {
+            let source_value = Value::String(Handle::new(JsString::from_utf8(source)));
+            roots.root_value(source_value);
             obj.define_property(
                 &JsString::from_utf8("source"),
                 &PropertyDescriptor {
-                    value: Some(Value::String(Handle::new(JsString::from_utf8(source)))),
+                    value: Some(source_value),
                     writable: Some(true),
                     get: None,
                     set: None,
@@ -3135,8 +3165,12 @@ fn format_range_to_parts_method(
         Ok(Value::Object(obj))
     };
     let mut array = Vec::new();
+    // Each part object is a Rust Vec entry across the next part's build.
+    let mut array_roots = crux::heap::RootScope::new();
     for part in &parts {
-        array.push(part_object(part)?);
+        let value = part_object(part)?;
+        array_roots.root_value(value);
+        array.push(value);
     }
     crate::builtins::array::array_from_values(agent, &array)
 }
@@ -3383,6 +3417,10 @@ fn construct_inner(
         && ordinary_has_instance(agent, this)
     {
         let inner = create_instance(agent, proto, record)?;
+        // `inner` is a fresh box across the fallback-symbol lookup and the
+        // property define.
+        let mut roots = crux::heap::RootScope::new();
+        roots.root_value(inner);
         this_obj.define_property_key(
             &PropertyKey::Symbol(fallback_symbol(agent)?),
             &PropertyDescriptor {

@@ -1154,6 +1154,11 @@ fn eval_declaration_instantiation(
             None,
             None,
         )?;
+        // The binding creation below allocates before it stores `func_obj` into
+        // the (traced) environment; an unrooted function here is swept and the
+        // env is born holding a recycled slot.
+        let mut roots = crux::heap::RootScope::new();
+        roots.root_value(func_obj);
         if variable_env_is_global {
             // Eval-created global functions are deletable.
             variable_env.create_global_function_binding(&name, func_obj, true)?;

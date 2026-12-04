@@ -1523,15 +1523,22 @@ fn map(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsError
     // elements are visited (out-of-bounds elements read as undefined).
     let length = typed_array_effective_length(&slots) as u64;
     let result = typed_array_species_create(agent, this, length as usize)?;
+    // The result is a Rust local; a callback's fresh objects (an `arguments`
+    // object, say) can recycle its slot, and the per-element store below would
+    // then write into that object instead.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_value(result);
     crate::builtins::function::CallbackVm::with(agent, |agent, callback| {
         for k in 0..length {
             let k_value = element_read(this, &slots, k)?;
+            roots.root_value(k_value);
             let mapped = callback.call(
                 agent,
                 &callbackfn,
                 this_arg,
                 &[k_value, Value::Number(k as f64), *this],
             )?;
+            roots.root_value(mapped);
             set_property(&result, &key(k), mapped)?;
         }
         Ok(())
@@ -1566,7 +1573,12 @@ fn reduce(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsEr
     }
     crate::builtins::function::CallbackVm::with(agent, |agent, callback| {
         while k < length {
+            // The accumulator is a Rust local across the element read and the
+            // callback, both of which allocate.
+            let mut roots = crux::heap::RootScope::new();
+            roots.root_value(accumulator);
             let k_value = element_read(this, &slots, k)?;
+            roots.root_value(k_value);
             accumulator = callback.call(
                 agent,
                 &callbackfn,
@@ -1607,7 +1619,12 @@ fn reduce_right(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value
     }
     crate::builtins::function::CallbackVm::with(agent, |agent, callback| {
         while k >= 0 {
+            // The accumulator is a Rust local across the element read and the
+            // callback, both of which allocate.
+            let mut roots = crux::heap::RootScope::new();
+            roots.root_value(accumulator);
             let k_value = element_read(this, &slots, k as u64)?;
+            roots.root_value(k_value);
             accumulator = callback.call(
                 agent,
                 &callbackfn,
@@ -1721,6 +1738,10 @@ fn set(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsError
         return Ok(Value::Undefined);
     }
     let source_object = crate::context::to_object(agent, &source)?;
+    // A primitive source boxes to a fresh wrapper only this local names,
+    // across the length read and every element read below.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_value(source_object);
     let source_length = length_of_array_like(agent, &source_object)? as usize;
     if offset > target_length || source_length > target_length - offset {
         return Err(JsError::new(
@@ -1730,6 +1751,7 @@ fn set(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsError
     }
     for k in 0..source_length {
         let value = get(agent, &source_object, &key(k as u64))?;
+        roots.root_value(value);
         // TypedArraySetElement coerces the source element through the agent
         // (an element may be an object whose valueOf/toString are intrinsics).
         let coerced = match target_slots.element_type.content_type() {
@@ -1738,6 +1760,7 @@ fn set(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsError
             }
             ContentType::Number => Value::Number(crate::context::to_number(agent, &value)?),
         };
+        roots.root_value(coerced);
         set_property(this, &key((offset + k) as u64), coerced)?;
     }
     Ok(Value::Undefined)
@@ -2099,6 +2122,10 @@ fn with(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsErro
             &args.get(1).cloned().unwrap_or(Value::Undefined),
         )?),
     };
+    // The coerced value and the result array are Rust locals across the index
+    // revalidation and the copy loop.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_value(value);
     let current_slots = typed_array_slots_required(this)?;
     if actual_index >= typed_array_effective_length(&current_slots) as u64 {
         return Err(JsError::new(
@@ -2107,12 +2134,14 @@ fn with(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsErro
         ));
     }
     let result = typed_array_create_same_type(agent, &slots, length as usize)?;
+    roots.root_value(result);
     for k in 0..length {
         let new_value = if k == actual_index {
             value
         } else {
             element_read(this, &slots, k)?
         };
+        roots.root_value(new_value);
         set_property(&result, &key(k), new_value)?;
     }
     Ok(result)
@@ -2332,6 +2361,9 @@ fn written_read_result(agent: &Agent, written: usize, read: usize) -> Result<Val
         .get("%Object.prototype%")
         .and_then(|value| as_object(&value));
     let object = JsObject::ordinary_object_create(proto);
+    // The result object is a Rust local across its own property defines.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_box(object);
     object.create_data_property(
         &JsString::from_utf8("written"),
         Value::Number(written as f64),
@@ -2745,6 +2777,10 @@ fn from_hex(agent: &mut Agent, _this: &Value, args: &[Value]) -> Result<Value, J
 fn from_base64(agent: &mut Agent, _this: &Value, args: &[Value]) -> Result<Value, JsError> {
     let source = string_arg(args)?;
     let options = get_options_object(agent, args.get(1))?;
+    // The options object (fresh when the argument is undefined) is a Rust
+    // local across the two option getters, which may run user code.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_value(options);
     let alphabet = base64_alphabet_option(agent, &options)?;
     let last_chunk = last_chunk_handling_option(agent, &options)?;
     let result = decode_base64(source.as_slice(), alphabet, last_chunk, usize::MAX);
@@ -2793,6 +2829,10 @@ fn set_from_base64(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Va
     }
     let source = string_arg(args)?;
     let options = get_options_object(agent, args.get(1))?;
+    // The options object (fresh when the argument is undefined) is a Rust
+    // local across the two option getters, which may run user code.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_value(options);
     let alphabet = base64_alphabet_option(agent, &options)?;
     let last_chunk = last_chunk_handling_option(agent, &options)?;
     let result = decode_base64(
@@ -2818,6 +2858,8 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
         .get("%Object.prototype%")
         .and_then(|value| as_object(&value));
     let typed_array_proto = JsObject::ordinary_object_create(object_proto);
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_box(typed_array_proto);
     let typed_array_proto_value = Value::Object(typed_array_proto);
 
     let typed_array_ctor = Function::create_builtin(
@@ -2827,6 +2869,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
         Some(Box::new(placeholder("TypedArray"))),
         None,
     )?;
+    roots.root_box(typed_array_ctor);
     let typed_array_ctor_value = Value::Function(typed_array_ctor);
     realm.intrinsics.define(TYPED_ARRAY, typed_array_ctor_value);
     realm
@@ -3084,6 +3127,9 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
     })?;
     for kind in KINDS {
         let kind_proto = JsObject::ordinary_object_create(Some(typed_array_proto));
+        // The per-kind prototype and constructor are only Rust locals across
+        // each other's allocation and the intrinsics defines.
+        roots.root_box(kind_proto);
         let kind_proto_value = Value::Object(kind_proto);
         let ctor = Function::create_builtin(
             Some(JsString::from_utf8(kind.tag)),
@@ -3092,6 +3138,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
             Some(Box::new(placeholder(kind.tag))),
             None,
         )?;
+        roots.root_box(ctor);
         let ctor_value = Value::Function(ctor);
         // spec 25.2.1: the kind constructors inherit %TypedArray%.
         ctor.object.set_prototype_of(Some(typed_array_object))?;

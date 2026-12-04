@@ -53,6 +53,8 @@ pub fn class_definition_evaluation(
     // heritage expression, computed keys, and element bodies run strict even
     // inside a sloppy script.
     let scope = setup_class_scope(agent, class, None)?;
+    let mut roots = crux::heap::RootScope::new();
+    scope.root(&mut roots);
     let heritage = evaluate_heritage(agent, class, &scope)?;
     build_class(agent, class, class_binding, true, scope, heritage, None)
 }
@@ -70,6 +72,13 @@ pub fn class_definition_evaluation_with_keys(
     keys: &[Option<PropertyKey>],
 ) -> Result<Value, JsError> {
     let scope = setup_class_scope(agent, class, None)?;
+    let mut roots = crux::heap::RootScope::new();
+    scope.root(&mut roots);
+    // `resolve_heritage` reads `superclass.prototype` (allocating) before the
+    // resolved heritage reaches `build_class`'s roots; root the incoming value.
+    if let Some(superclass) = &heritage {
+        roots.root(superclass);
+    }
     let heritage = resolve_heritage(agent, heritage)?;
     build_class(
         agent,
@@ -98,6 +107,11 @@ pub fn class_definition_evaluation_with_carried_names(
     carried: &[(JsString, u64)],
 ) -> Result<Value, JsError> {
     let scope = setup_class_scope(agent, class, Some(carried))?;
+    let mut roots = crux::heap::RootScope::new();
+    scope.root(&mut roots);
+    if let Some(superclass) = &heritage {
+        roots.root(superclass);
+    }
     let heritage = resolve_heritage(agent, heritage)?;
     build_class(
         agent,
@@ -131,6 +145,11 @@ pub fn class_definition_evaluation_with_scope(
         outer_private_env,
         outer_env,
     };
+    let mut roots = crux::heap::RootScope::new();
+    scope.root(&mut roots);
+    if let Some(superclass) = &heritage {
+        roots.root(superclass);
+    }
     let heritage = resolve_heritage(agent, heritage)?;
     build_class(
         agent,
@@ -153,6 +172,20 @@ struct ClassScope {
     outer_env: EnvRef,
 }
 
+impl ClassScope {
+    /// The scope's environments are plain handles on the Rust stack for the
+    /// whole class definition, which runs user code (heritage, computed keys,
+    /// field initializers) and allocates.
+    fn root(&self, roots: &mut crux::heap::RootScope) {
+        roots.root_box(self.class_env);
+        roots.root_box(self.outer_env);
+        roots.root_box(self.class_private_env);
+        if let Some(private) = self.outer_private_env {
+            roots.root_box(private);
+        }
+    }
+}
+
 fn setup_class_scope(
     agent: &mut Agent,
     class: &Class,
@@ -160,6 +193,11 @@ fn setup_class_scope(
 ) -> Result<ClassScope, JsError> {
     let outer_env = agent.running_context()?.lexical_environment;
     let class_env = new_declarative_environment(Some(outer_env));
+    // Binding creation may materialize the shared name table (a GC
+    // allocation), and this scope is not installed anywhere yet.
+    let mut env_roots = crux::heap::RootScope::new();
+    env_roots.root_box(class_env);
+    env_roots.root_box(outer_env);
     // Only a BindingIdentifier declares a binding in the class scope; a
     // NamedEvaluation name (an anonymous class assigned to `C`) only names the
     // constructor, so `let C = class extends C {}` reads the OUTER `C` (in TDZ)
@@ -317,12 +355,28 @@ fn build_class(
         proto_parent,
         super_constructor,
     } = heritage;
+    // The whole definition runs user code and allocates; every handle below is
+    // a plain Rust local until it is stored into a traced structure.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_box(class_env);
+    roots.root_box(env_record);
+    roots.root_box(class_private_env);
+    if let Some(private) = outer_private_env {
+        roots.root_box(private);
+    }
+    if let Some(parent) = proto_parent {
+        roots.root_box(parent);
+    }
+    if let Some(super_ctor) = &super_constructor {
+        roots.root(super_ctor);
+    }
     let binding: Option<JsString> = class_binding.map(crux::lookup);
     // The class scope's binding (spec 15.7.14 step 36) is the BindingIdentifier
     // only — a NamedEvaluation name just names the constructor.
     let scope_binding: Option<JsString> = class.name.map(crux::lookup);
 
     let proto = JsObject::ordinary_object_create(proto_parent);
+    roots.root_box(proto);
 
     // The constructor (spec steps 21-25): the ConstructorMethod of the body,
     // or a default constructor.
@@ -348,6 +402,7 @@ fn build_class(
         }
         None => default_constructor(agent, super_constructor.is_some(), &class_env, class_source)?,
     };
+    roots.root_value(ctor);
     set_private_environment(agent, &ctor, &class_private_env)?;
     // MakeMethod(constructor, proto): the constructor's [[HomeObject]] lets
     // `super.prop` resolve inside it and in arrows created by field
@@ -518,6 +573,7 @@ fn build_class(
                 true,
                 crate::function::capture_source(agent, *span),
             )?;
+            roots.root_value(getter);
             set_private_environment(agent, &getter, &class_private_env)?;
             make_method(agent, &getter, home)?;
             set_function_name(
@@ -538,6 +594,7 @@ fn build_class(
                 true,
                 crate::function::capture_source(agent, *span),
             )?;
+            roots.root_value(setter);
             set_private_environment(agent, &setter, &class_private_env)?;
             make_method(agent, &setter, home)?;
             set_function_name(
@@ -633,6 +690,7 @@ fn build_class(
         } else {
             Value::Object(proto)
         };
+        roots.root_value(home);
         match element {
             ClassElement::Method {
                 name,
@@ -644,6 +702,7 @@ fn build_class(
                     element_key_with(agent, name, strict, precomputed_keys, computed_key_index)?;
                 record_computed_key(&mut computed_keys, element, &key);
                 let mut closure = instantiate_method(agent, function, class_env, true)?;
+                roots.root_value(closure);
                 set_private_environment(agent, &closure, &class_private_env)?;
                 make_method(agent, &closure, home)?;
                 set_function_name(&closure, &element_name_text(name, key.as_ref()), None)?;
@@ -701,6 +760,7 @@ fn build_class(
                     true,
                     crate::function::capture_source(agent, *span),
                 )?;
+                roots.root_value(getter);
                 set_private_environment(agent, &getter, &class_private_env)?;
                 make_method(agent, &getter, home)?;
                 set_function_name(&getter, &element_name_text(name, key.as_ref()), Some("get"))?;
@@ -767,6 +827,7 @@ fn build_class(
                     true,
                     crate::function::capture_source(agent, *span),
                 )?;
+                roots.root_value(setter);
                 set_private_environment(agent, &setter, &class_private_env)?;
                 make_method(agent, &setter, home)?;
                 set_function_name(&setter, &element_name_text(name, key.as_ref()), Some("set"))?;
@@ -1344,7 +1405,12 @@ fn evaluate_static_field_initializer(
         statement_position: false,
         labelled_item: false,
     };
+    let mut roots = crux::heap::RootScope::new();
+    roots.root(receiver);
+    roots.root(class_env);
+    roots.root(class_private_env);
     let closure = instantiate_method(agent, &function, *class_env, true)?;
+    roots.root_value(closure);
     set_private_environment(agent, &closure, class_private_env)?;
     make_method(agent, &closure, *receiver)?;
     // The synthetic initializer function carries [[ClassFieldInitializerName]]
@@ -1484,7 +1550,12 @@ fn evaluate_static_block(
         statement_position: false,
         labelled_item: false,
     };
+    let mut roots = crux::heap::RootScope::new();
+    roots.root(ctor);
+    roots.root(class_env);
+    roots.root(class_private_env);
     let closure = instantiate_method(agent, &function, *class_env, true)?;
+    roots.root_value(closure);
     set_private_environment(agent, &closure, class_private_env)?;
     // MakeMethod(body, homeObject): the home object is the class constructor,
     // so `super.prop` in a static block resolves against the superclass

@@ -1,15 +1,17 @@
 ---
 name: slag-gc-rooting
-description: Load when runtime/builtin code holds Slag GC values (`Value`, `Handle<T>`, `Gc<T>`) in Rust locals across an allocation, when a `--gc-stress` or nursery collection sweeps a value that was still live, or when the A2 write-barrier verifier reports an "old box holds a young reference the barrier never recorded". Covers the local-buffer rooting trap, `StressSuppress` (which must suppress the per-allocation *and* safe-point collections), why a `Vec<Value>` on the Rust heap is invisible to the conservative stack scan, and how such a barrier "miss" is often a freed-and-recycled slot (a dangling `Value`), not a missing barrier.
+description: Load when runtime/builtin code holds Slag GC values (`Value`, `Handle<T>`, `Gc<T>`) in Rust locals across an allocation, when a `--gc-stress` or nursery collection sweeps a value that was still live, or when the A2 write-barrier verifier reports an "old box holds a young reference the barrier never recorded". Covers the local-buffer rooting trap, `StressSuppress` (which must suppress the per-allocation *and* safe-point collections), why a `Vec<Value>` or a plain stack local is invisible without a `RootScope`, and how such a barrier "miss" is often a freed-and-recycled slot (a dangling `Value`), not a missing barrier.
 ---
 
 # Slag GC rooting: the local-buffer trap
 
-The GC is a mark-sweep heap reached from precise roots (every live `Agent`)
-plus a conservative native-stack scan. Neither sees a `Vec<Value>` /
-`Vec<Handle<T>>` / `Vec<Gc<T>>` on the Rust heap: the scan only sees the
-`Vec`'s *pointer* on the stack, and a heap-buffer address is not a box
-address, so the elements are not retained. Any collection that runs between
+The GC is a mark-sweep heap reached only from precise roots: traced
+structures, `RootScope` slots, the `JsError` throw-root table, pins, and
+registered `RootSource` tables. The conservative native-stack scan is gone.
+The collector does not see a `Vec<Value>` /
+`Vec<Handle<T>>` / `Vec<Gc<T>>` on the Rust heap, nor a plain `let x: Value`
+local: only those explicit roots are traced, so the elements are not retained.
+Any collection that runs between
 "the buffer is filled" and "the values are rooted by a traced structure"
 will **sweep them**, and the stale `Value` bits are then a use-after-free
 when read.
@@ -39,12 +41,11 @@ to a constructor (`array_from_values`, `json_parse`, `sort_indexed_properties`,
 `group_by`, `promise_all_settled`, the disposable/atomics drains, …). Wrap the
 *build and any user-code calls in between*, not just the final store.
 
-An alternative to `StressSuppress` is to keep the value in a **stack local**
-(a plain `let x: Value` / `let h: Handle<T>`), which the conservative scan
-*does* see. `promise_all`/`promise_any`/`promise_race` are safe this way (one
-closure in a local); `promise_all_settled` was not, because it pushed two
-closures into a `Vec` and the second allocation swept the first. A `Vec` is
-the trap; a stack local is not.
+A stack local is **not** a root any more: a plain `let x: Value` / `let h:
+Handle<T>` is as invisible as a `Vec` is. Every value a call site needs to
+keep across an allocation — one local or a buffer — must be in a `RootScope`
+(`root_value`/`root_box`/`root_slice`) or the refcounted `root_keep_alive`,
+or reachable from a registered root source or pin.
 
 ## The A2 verifier is a symptom, not always the diagnosis
 
@@ -123,22 +124,12 @@ Two rules follow for anything a payload destructor touches:
 
 ## Tests that need a value to be *unreachable*
 
-A unit test that asserts the collector took a value must make the value
-unreachable, and the conservative scan makes that harder than it looks: it
-reads every word of `[sp, high)`, so a stale word the test's `scrub_stack`
-was too shallow to overwrite can keep the box alive on some stack layouts
-(`.notes/host-object-gc.md` §5). The pattern is create the value in an
-`#[inline(never)]` helper, `scrub_stack` the region below the caller, and
-**retry with a fresh object**: a fresh address cannot be named by an earlier
-attempt's stale word, so a loop that gives up on the first attempt is the
-only part of this that is deterministic. Assert the exact verdict (the id
-finalized once, `[1, 2]` in order, handle empty) on the attempt that swept.
-`crates/runtime/src/api/mod.rs`'s `a_swept_host_object_finalizes_through_the_isolate`
-and `a_second_pass_arrives_after_the_first_through_the_isolate` are the model;
-an attempt that did not sweep is not a failure, it is the next iteration.
-A test that does not retry flakes in CI instead. Do **not** "fix" it with
-`--test-threads=1` — the failure is a stack-layout property of one process,
-not parallelism.
+With precise roots, a value is unreachable as soon as no traced root names it:
+a plain `let a = Gc::new(...)` (or a `Handle<T>`) local is not a root, so
+`heap.collect(&[])` sweeps it with no `scrub_stack` or retry. If the test
+opened a `RootScope` (or registered a root source) for the value, drop or
+unregister it first. The old conservative-scan workarounds (`scrub_stack`,
+retry with a fresh object) are obsolete and should not be reintroduced.
 
 ## Diagnosing
 
@@ -147,9 +138,9 @@ not parallelism.
   `--jitless` to rule the JIT out).
 - `--gc-stress` runs a major on every allocation *and* a minor at every safe
   point; both can sweep an unrooted local buffer under stress.
-- The four sweep entry points are `Heap::collect*`/`collect_minor*`; the
-  conservative scan is `stack_bounds`/`scan_stack`, and the write barrier is
-  `crux::heap::write_barrier` → `remember_if_young`.
+- The collection entry points are `Heap::collect*`/`collect_minor*`; there is
+  no stack scan. The write barrier is `crux::heap::write_barrier` →
+  `remember_if_young`.
 - `crux::heap::value_box_is_young`, `was_freed`-style registries, and
   `for_each_live_box` (public, yields `(GcAny, name, size, edges)` with
   `GcAny::cast::<T>()`) are the tools for a field-level probe without adding

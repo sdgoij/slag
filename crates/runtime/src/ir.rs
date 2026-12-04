@@ -4402,27 +4402,26 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
     /// A body is being compiled: the compiler's `steps` Vec is the only
     /// reference to the literal `Value`s it embeds, and it is a heap buffer
-    /// the stack scan cannot see — a mid-compile stress collection would
-    /// sweep them. The compiled body becomes a root once the run starts.
+    /// the collector cannot see — a mid-compile collection would sweep them.
+    /// The compiled body becomes a root once the run starts.
     static COMPILING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// GC-2: a window where a local `Vec<Value>` holds unrooted handles
-    /// across a collection (the tail-call argument copy — the instantiation
-    /// that follows allocates). Collections are suppressed (retain
-    /// everything) for the window's duration.
+    /// A window where a local `Vec<Value>` holds unrooted handles across a
+    /// collection. Collections are suppressed (retain everything) for the
+    /// window's duration.
     static SUPPRESS_STRESS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
-/// Whether a body is currently being compiled (GC-2): the `--gc-stress`
-/// collector skips allocations inside the compile so the constants a
-/// half-built body holds are not swept.
+/// Whether a body is currently being compiled or a suppression window is open:
+/// a collection skips allocations inside the window so the handles a half-built
+/// buffer holds are not swept.
 pub(crate) fn is_compiling() -> bool {
     COMPILING.with(|compiling| compiling.get())
         || SUPPRESS_STRESS.with(|suppress| suppress.get() > 0)
 }
 
-/// RAII: suppress `--gc-stress` collections for the duration of a window
-/// where unrooted handles sit in local heap buffers (the tail-call
-/// argument Vec). Nests with the compile guard via the counter.
+/// RAII: suppress collections for the duration of a window where unrooted
+/// handles sit in local heap buffers. Nests with the compile guard via the
+/// counter.
 pub(crate) struct StressSuppress;
 impl StressSuppress {
     pub(crate) fn new() -> Self {
@@ -4436,7 +4435,7 @@ impl Drop for StressSuppress {
     }
 }
 
-/// RAII: suppress `--gc-stress` collections for the duration of a compile.
+/// RAII: suppress collections for the duration of a compile.
 struct CompilingGuard;
 impl CompilingGuard {
     fn new() -> Self {
@@ -8784,6 +8783,10 @@ impl Vm {
                     // body's handler table.
                     return self.resume_pending_disposal(agent, body, Err(value));
                 }
+                // The destructure closes below run user code and allocate
+                // before `throw_machinery` roots the value.
+                let mut roots = crux::heap::RootScope::new();
+                roots.root_value(value);
                 // A rejected for-await-of `next()` promise leaves the iterator
                 // open (spec 14.7.5.5 — only body abrupt completions close):
                 // drop the record without closing it.
@@ -10157,17 +10160,27 @@ impl Vm {
                 }
                 Step::Unary(op) => {
                     let operand = self.pop();
+                    // The operand was popped off the traced stack; the
+                    // conversion allocates (a user `valueOf`/`toString`).
+                    let mut roots = crux::heap::RootScope::new();
+                    roots.root_value(operand);
                     let value = crate::expr::eval_unary_value(agent, op, operand)?;
                     self.stack.push(value);
                 }
                 Step::Binary(op) => {
                     let right = self.pop();
                     let left = self.pop();
+                    // ToPrimitive/ToString below run user code and allocate.
+                    let mut roots = crux::heap::RootScope::new();
+                    roots.root_value(left);
+                    roots.root_value(right);
                     let value = Self::binary_inline(agent, *op, &left, &right)?;
                     self.stack.push(value);
                 }
                 Step::BinaryImm { op, imm } => {
                     let left = self.pop();
+                    let mut roots = crux::heap::RootScope::new();
+                    roots.root_value(left);
                     // The number-number arithmetic shape inlines `apply_binary`
                     // (two tag checks + a direct op) — the general evaluator
                     // adds a call and the RHS tag check for no semantic gain.
@@ -10950,6 +10963,10 @@ impl Vm {
         match op {
             AssignOp::Assign => {
                 let value = self.pop();
+                // `atom_string_value`/`put_value` allocate; the popped value is
+                // otherwise unrooted until the stack push below.
+                let mut roots = crux::heap::RootScope::new();
+                roots.root_value(value);
                 if set_name {
                     let name_value = agent.atom_string_value(name);
                     let display =
@@ -10967,6 +10984,8 @@ impl Vm {
             AssignOp::AndAssign | AssignOp::OrAssign | AssignOp::NullishAssign => {
                 let value = self.pop();
                 self.pop(); // old
+                let mut roots = crux::heap::RootScope::new();
+                roots.root_value(value);
                 // NamedEvaluation applies to a short-circuit assignment's
                 // executed path (spec 13.15.3 step 5.a) exactly as it does to
                 // a plain assignment.
@@ -10987,6 +11006,9 @@ impl Vm {
             _ => {
                 let value = self.pop();
                 let old = self.pop();
+                let mut roots = crux::heap::RootScope::new();
+                roots.root_value(value);
+                roots.root_value(old);
                 let new = crate::expr::apply_compound(agent, op, &old, &value)?;
                 crate::context::put_value(agent, &reference, new)?;
                 self.stack.push(new);
@@ -11665,7 +11687,11 @@ impl Vm {
                         "compound assignment without a cached old value".into(),
                     ));
                 };
+                // The cached read value and the result are Rust locals across
+                // the compound's allocation and the fresh-store/[[Set]] paths.
+                roots.root_value(old);
                 let new = crate::expr::apply_compound(agent, op, &old, &value)?;
+                roots.root_value(new);
                 if let Some(atom) = name_atom(&key)
                     && Self::warm_store_put(agent, &object, atom, new)
                 {
@@ -11714,6 +11740,9 @@ impl Vm {
             | AssignOp::AndAssign
             | AssignOp::OrAssign
             | AssignOp::NullishAssign => {
+                let mut roots = crux::heap::RootScope::new();
+                roots.root_value(value);
+                roots.root_value(this);
                 let reference = super_reference(&base, &key, self.strict, &this);
                 crate::context::put_value(agent, &reference, value)?;
                 Ok(value)
@@ -11725,7 +11754,14 @@ impl Vm {
                         "compound assignment without a cached old value".into(),
                     ));
                 };
+                // The cached read value and the result are Rust locals across
+                // the compound's allocation and the reference build.
+                let mut roots = crux::heap::RootScope::new();
+                roots.root_value(value);
+                roots.root_value(old);
+                roots.root_value(this);
                 let new = crate::expr::apply_compound(agent, op, &old, &value)?;
+                roots.root_value(new);
                 let reference = super_reference(&base, &key, self.strict, &this);
                 crate::context::put_value(agent, &reference, new)?;
                 Ok(new)
@@ -11870,7 +11906,7 @@ impl Vm {
         // instantiation, a rest binding's `array_from_values`) allocates —
         // suppress `--gc-stress` collections for the window so the copy
         // cannot be swept out from under the callee.
-        let _stress = StressSuppress::new();
+        let _stress = crate::ir::StressSuppress::new();
         let args = self.args.split_off(base);
         let argc = args.len();
         // Rebuild the fast-form layout and route through the shared core
@@ -13459,8 +13495,11 @@ impl Vm {
 
     /// The construct core over an argument slice: the interpreter's
     /// `Step::Construct` (its vector detached by `step_construct_impl`) and the
-    /// JIT's fused `construct_args` helper (the arguments in the compiled
-    /// body's working region, rooted by the native-stack scan).
+    /// JIT's fused `construct_args` helper. Every lane below may allocate
+    /// before the arguments are stored (the leaf lane's `this` allocation, the
+    /// certified lane's frame setup, the general lane's env records), and the
+    /// `args` slice is a Rust buffer the collector cannot see, so root the
+    /// callee and the arguments for the whole core.
     pub(crate) fn step_construct_from_args(
         &mut self,
         agent: &mut Agent,
@@ -13468,6 +13507,9 @@ impl Vm {
         args: &[Value],
         shared: Option<(*mut std::os::raw::c_void, usize)>,
     ) -> Result<Value, JsError> {
+        let mut construct_roots = crux::heap::RootScope::new();
+        construct_roots.root(&callee);
+        construct_roots.root_slice(args);
         if self.can_inline_leaf()
             && let ValueKind::Function(function) = callee.kind()
             && matches!(function.kind, crux::function::FunctionKind::EcmaScript)
@@ -13520,7 +13562,6 @@ impl Vm {
                 }
                 Ok(None) => {
                     self.stack.truncate(push_at);
-                    let _stress = StressSuppress::new();
                     crate::function::construct(agent, &callee, args, &callee)
                 }
                 Err(error) => {
@@ -13547,16 +13588,16 @@ impl Vm {
             // happens only for the intrinsic the chain matches by identity),
             // and the single-realm guard preserves the cross-realm owning-
             // realm push.
-            let _stress = StressSuppress::new();
+            let _stress = crate::ir::StressSuppress::new();
             return ctor(agent, &callee, args, &callee);
         }
-        let _stress = StressSuppress::new();
         // A `new` of an ordinary function runs its body on a `Vm` of its own, so
         // the construct can be parked and resumed (see `LevelKind::Construct`).
         let resumable = self.pause_ok && agent.pause_resumable_callee(&callee);
         if resumable {
             agent.set_pause_ticket(true);
         }
+        let _stress = crate::ir::StressSuppress::new();
         let result = crate::function::construct(agent, &callee, args, &callee);
         if resumable {
             agent.clear_pause_ticket();
@@ -14215,7 +14256,7 @@ impl Vm {
         // instantiation, the rest binding's `array_from_values`) allocates —
         // suppress `--gc-stress` collections for the window so the copy
         // cannot be swept out from under the callee.
-        let _stress = StressSuppress::new();
+        let _stress = crate::ir::StressSuppress::new();
         let args: Vec<Value> = self.stack[args_base..self.stack.len()].to_vec();
         if let ValueKind::Function(function) = callee.kind()
             && matches!(function.kind, crux::function::FunctionKind::EcmaScript)
@@ -14497,7 +14538,7 @@ impl Vm {
         // GC-2: the argument copy is a local the stack scan cannot see, and
         // `setup_frame` may allocate the heap frame — mirror
         // `tail_call_shared`'s suppression window.
-        let _stress = StressSuppress::new();
+        let _stress = crate::ir::StressSuppress::new();
         self.reset(env, body.strict);
         self.body_context = Some(env);
         if scope.frame_size > 0 {
@@ -15164,8 +15205,9 @@ impl Vm {
         if agent.jit_depth >= crate::jit::MAX_JIT_DEPTH {
             return Ok(false);
         }
-        // The value-stack side of the guard (see `Vm::check_value_stack`).
-        self.check_value_stack(ir.max_stack)?;
+        // The value-stack side of the guard (see `Vm::check_value_stack`)
+        // runs after the lookup so it uses `stack_usage`, which includes the
+        // optimizing tier's GC-root spill slots.
         // G15: see `jit::run_jit_body` — this entry point's `lookup_info` can
         // evict compiled code, so a top-level leaf run bumps the code
         // generation to keep the agent's shared leaf-call records from naming
@@ -15190,6 +15232,7 @@ impl Vm {
         // a pointer the caller just obtained (with no frame in flight to
         // evict) is into the cache's own live entry.
         let info = unsafe { &*info_ptr };
+        self.check_value_stack(info.stack_usage)?;
         // SAFETY: `info.entry` is a code pointer the cache owns; a fn
         // pointer is pointer-sized, so the integer cast is exact.
         let entry: crate::jit::JitEntry = unsafe { std::mem::transmute(info.entry) };
@@ -15810,6 +15853,12 @@ impl Vm {
         left: &ForBinding,
         value: Value,
     ) -> Result<(), JsError> {
+        // The loop value (a for-in key string / for-of element) is a Rust
+        // local, and the per-iteration environment is not on the env stack yet
+        // while its bindings are created — both must be rooted across the
+        // allocating binding calls below.
+        let mut roots = crux::heap::RootScope::new();
+        roots.root_value(value);
         match left {
             ForBinding::Expr(expr) => {
                 // A destructuring head (`for ({a, b} of …)`, `for ([a] in …)`)
@@ -15834,6 +15883,7 @@ impl Vm {
                 } else {
                     let outer = self.lexical_env;
                     let env = new_declarative_environment(Some(outer));
+                    roots.root_box(env);
                     let mut names = Vec::new();
                     crate::script::bound_names(pattern, &mut names);
                     for name in &names {
@@ -16205,6 +16255,11 @@ impl Vm {
         body: &CompiledBody,
         value: Value,
     ) -> Result<CtlResult, JsError> {
+        // The escaping path below closes an open for-of iterator (user code,
+        // which allocates) before returning the thrown value in the completion;
+        // root it for the whole machinery so the close cannot sweep it.
+        let mut roots = crux::heap::RootScope::new();
+        roots.root_value(value);
         loop {
             let decision = {
                 let mut found: Option<(usize, ThrowAction)> = None;
@@ -16949,6 +17004,11 @@ pub(crate) fn object_init(
     let ValueKind::Object(obj) = object.kind() else {
         return Err(JsError::new(ErrorKind::TypeError, "not an object".into()));
     };
+    // The object and the property value are Rust locals here; the slow key path
+    // and SetFunctionName both allocate before the store.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root(object);
+    roots.root_value(value);
     let name = match key {
         PropertyName::Ident(id) => {
             // Fast path: a plain data property (not the `__proto__`
@@ -17013,6 +17073,8 @@ pub(crate) fn object_init_key(
     value: Value,
     set_name: bool,
 ) -> Result<(), JsError> {
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_value(value);
     if set_name {
         crate::function::set_function_name(&value, &crate::expr::property_key_display(&key), None)?;
     }
@@ -17037,7 +17099,13 @@ pub(crate) fn object_method(
     let ValueKind::Object(obj) = object.kind() else {
         return Err(JsError::new(ErrorKind::TypeError, "not an object".into()));
     };
+    // The object was popped off the VM stack by the caller and
+    // `instantiate_method` allocates before the closure exists; the closure is
+    // then a bare local across MakeMethod and the property store.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root(object);
     let closure = crate::function::instantiate_method(agent, function, env, strict)?;
+    roots.root_value(closure);
     crate::function::make_method(agent, &closure, Value::Object(obj))?;
     crate::function::set_function_name(&closure, &crate::expr::property_key_display(&key), None)?;
     obj.create_data_property_key(&key, closure)?;
@@ -17067,6 +17135,11 @@ pub(crate) fn object_accessor(
     } else {
         Vec::new()
     };
+    // The object was popped off the VM stack by the caller and
+    // `instantiate_accessor` allocates (and its body compile may collect)
+    // before the closure exists, so root it first.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root(object);
     let closure = crate::function::instantiate_accessor(
         agent,
         params,
@@ -17075,6 +17148,9 @@ pub(crate) fn object_accessor(
         strict,
         crate::function::capture_source(agent, span),
     )?;
+    // The accessor is a bare local across MakeMethod, the name define, and the
+    // descriptor define, each of which allocates.
+    roots.root_value(closure);
     crate::function::make_method(agent, &closure, Value::Object(obj))?;
     let prefix = if get { Some("get") } else { Some("set") };
     crate::function::set_function_name(&closure, &crate::expr::property_key_display(&key), prefix)?;
@@ -17171,6 +17247,9 @@ fn get_async_iterator_record(
     }
     let sync = crate::expr::get_iterator(agent, value)?;
     let object = crate::async_await::async_from_sync_iterator(agent, &sync)?;
+    // The wrapper is only a Rust local across the `next` property read.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_box(object);
     let iterator = Value::Object(object);
     let next =
         crate::context::get_property(agent, &iterator, &JsString::from_utf8("next"), iterator)?;
@@ -17199,6 +17278,8 @@ fn async_from_sync_or_async(
     // Wrap the sync iterator.
     let sync = get_iterator(agent, value)?;
     let wrapped = crate::async_await::async_from_sync_iterator(agent, &sync)?;
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_box(wrapped);
     let next = crate::context::get_property(
         agent,
         &Value::Object(wrapped),

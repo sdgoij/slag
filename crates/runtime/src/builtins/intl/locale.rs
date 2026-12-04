@@ -52,6 +52,7 @@ fn type_error(message: &str) -> JsError {
 
 /// Install the `Intl.Locale` constructor and prototype onto `%Intl%`.
 pub fn install(realm: &Handle<Realm>, intl_value: &Value) -> Result<(), JsError> {
+    let mut roots = crux::heap::RootScope::new();
     let object_proto = realm
         .intrinsics
         .get("%Object.prototype%")
@@ -61,6 +62,7 @@ pub fn install(realm: &Handle<Realm>, intl_value: &Value) -> Result<(), JsError>
         .get("%Function.prototype%")
         .and_then(|value| as_object(&value));
     let locale_proto = JsObject::ordinary_object_create(object_proto);
+    roots.root_box(locale_proto);
 
     let locale_ctor = Function::create_builtin(
         Some(JsString::from_utf8("Locale")),
@@ -69,6 +71,7 @@ pub fn install(realm: &Handle<Realm>, intl_value: &Value) -> Result<(), JsError>
         Some(placeholder_ctor("Intl.Locale")),
         function_proto,
     )?;
+    roots.root_box(locale_ctor);
     // Intl.Locale.prototype.constructor.
     locale_proto.define_property(
         &JsString::from_utf8("constructor"),
@@ -103,6 +106,7 @@ pub fn install(realm: &Handle<Realm>, intl_value: &Value) -> Result<(), JsError>
             None,
             function_proto,
         )?;
+        roots.root_box(func);
         realm.intrinsics.define(key, Value::Function(func));
         locale_proto.define_property(
             &JsString::from_utf8(name),
@@ -140,6 +144,7 @@ pub fn install(realm: &Handle<Realm>, intl_value: &Value) -> Result<(), JsError>
             None,
             function_proto,
         )?;
+        roots.root_box(getter);
         realm.intrinsics.define(key, Value::Function(getter));
         locale_proto.define_property(
             &JsString::from_utf8(name),
@@ -349,8 +354,7 @@ fn string_value(text: &str) -> Value {
 }
 
 fn array_of(agent: &mut Agent, items: impl Iterator<Item = Value>) -> Result<Value, JsError> {
-    let values: Vec<Value> = items.collect();
-    crate::builtins::array::array_from_values(agent, &values)
+    crate::builtins::array::array_from_value_iter(agent, items)
 }
 
 /// An ordinary object with %Object.prototype% (the info-object shape the
@@ -446,8 +450,14 @@ fn get_time_zones(agent: &mut Agent, this: &Value) -> Result<Value, JsError> {
 fn get_text_info(agent: &mut Agent, this: &Value) -> Result<Value, JsError> {
     let record = locale_record(agent, this)?;
     let info = info_object(agent)?;
+    // The info object and the direction string are Rust locals across the
+    // define.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_box(info);
     if let Some(direction) = locale_info::text_direction(&record.locale) {
-        define_data_property(&info, "direction", string_value(direction))?;
+        let value = string_value(direction);
+        roots.root_value(value);
+        define_data_property(&info, "direction", value)?;
     }
     Ok(Value::Object(info))
 }
@@ -457,12 +467,17 @@ fn get_week_info(agent: &mut Agent, this: &Value) -> Result<Value, JsError> {
     let first_day_of_week = bcp47::unicode_extension_value(&record.locale, "fw");
     let (first_day, weekend) = locale_info::week_info(&record.locale, first_day_of_week.as_deref());
     let info = info_object(agent)?;
+    // The info object and the weekend array are Rust locals across the
+    // defines.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_box(info);
     define_data_property(&info, "firstDay", Value::Number(f64::from(first_day)))?;
     let weekend_values: Vec<Value> = weekend
         .iter()
         .map(|day| Value::Number(f64::from(*day)))
         .collect();
     let weekend_array = crate::builtins::array::array_from_values(agent, &weekend_values)?;
+    roots.root_value(weekend_array);
     define_data_property(&info, "weekend", weekend_array)?;
     Ok(Value::Object(info))
 }
@@ -525,6 +540,12 @@ fn construct(agent: &mut Agent, new_target: &Value, args: &[Value]) -> Result<Va
             .ok_or_else(|| type_error("%Intl.Locale.prototype% missing"))?
     };
     let instance = JsObject::ordinary_object_create(Some(proto));
+    // `initialize_locale` runs ToString(tag) and the options reads (user code),
+    // both of which allocate; the instance is otherwise only a Rust local and a
+    // collection there sweeps it before it is stored (the `JsObject -> JsObject`
+    // audit miss on `Locale/proto-from-ctor-realm`).
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_box(instance);
     let locale = initialize_locale(
         agent,
         args.first().cloned().unwrap_or(Value::Undefined),

@@ -17,9 +17,10 @@ pub struct Error {
 
 impl Error {
     pub(crate) fn from_js_error(error: JsError) -> Self {
+        let mut error = error;
         let kind = error.kind;
-        let message = error.message;
-        let thrown = error.value.map(Value::from_crux);
+        let message = std::mem::take(&mut error.message);
+        let thrown = error.value.take().map(Value::from_crux);
         Self {
             kind,
             message,

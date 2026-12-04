@@ -1912,6 +1912,11 @@ impl JsObject {
         let data = Handle::new(crate::heap::GcCell::new(
             crate::promise::PromiseData::pending(),
         ));
+        // The record is a bare handle until the object exists; building the
+        // object resolves its map (a GC allocation), which under precise roots
+        // would sweep the record.
+        let mut roots = crate::heap::RootScope::new();
+        roots.root_box(data);
         let object = Handle::new(Self::with_kind(ObjectKind::Promise(data), prototype));
         Self::link_self_handle(&object);
         data.borrow_mut().promise = Value::Object(object);
@@ -2327,9 +2332,16 @@ impl JsObject {
         prototype: Option<Handle<JsObject>>,
     ) -> Result<Handle<JsObject>, JsError> {
         let length = value.len() as f64;
+        // The inner string box is allocated before the wrapper, and the
+        // wrapper's own allocation is a per-allocation stress collection point:
+        // root the inner box (and then the wrapper, across the `length`
+        // define) rather than leaving them as bare Rust temporaries.
+        let mut roots = crate::heap::RootScope::new();
+        let string_value = Handle::new(value);
+        roots.root_box(string_value);
         let string = Handle::new(Self {
             id: next_object_id(),
-            kind: ObjectKind::String(Handle::new(value)),
+            kind: ObjectKind::String(string_value),
             internal_fields: Cell::new(None),
             realm: Cell::new(realm_for(prototype)),
             array_dense: Cell::new(None),
@@ -2351,6 +2363,7 @@ impl JsObject {
             function_self: Cell::new(None),
             boxed: Cell::new(None),
         });
+        roots.root_box(string);
         Self::link_self_handle(&string);
         let length_desc = PropertyDescriptor {
             value: Some(Value::Number(length)),
@@ -2367,9 +2380,14 @@ impl JsObject {
     /// The object half of ProxyCreate (spec 10.5.14): the proxy's own slots
     /// are set up by `crate::proxy::proxy_create`.
     pub fn proxy_object_create(slots: crate::proxy::ProxySlots) -> Handle<JsObject> {
+        // The slots box is allocated before the proxy wrapper; root it across
+        // the wrapper's allocation.
+        let mut roots = crate::heap::RootScope::new();
+        let slots_handle = Handle::new(slots);
+        roots.root_box(slots_handle);
         let proxy = Handle::new(Self {
             id: next_object_id(),
-            kind: ObjectKind::Proxy(Handle::new(slots)),
+            kind: ObjectKind::Proxy(slots_handle),
             internal_fields: Cell::new(None),
             realm: Cell::new(realm_for(None)),
             array_dense: Cell::new(None),
@@ -2401,7 +2419,11 @@ impl JsObject {
         slots: TypedArraySlots,
         prototype: Option<Handle<JsObject>>,
     ) -> Result<Handle<JsObject>, JsError> {
+        // The slots box is allocated before the object; root it across the
+        // object's allocation (`typed_array` also holds the same box).
+        let mut roots = crate::heap::RootScope::new();
         let slots_handle = Handle::new(slots);
+        roots.root_box(slots_handle);
         let object = Handle::new(Self {
             id: next_object_id(),
             kind: ObjectKind::IntegerIndexed(slots_handle),
@@ -2426,6 +2448,7 @@ impl JsObject {
             function_self: Cell::new(None),
             boxed: Cell::new(None),
         });
+        roots.root_box(object);
         Self::link_self_handle(&object);
         Ok(object)
     }
@@ -2515,12 +2538,15 @@ impl JsObject {
         exports: Vec<PropertyKey>,
         deferred: bool,
     ) -> Result<Handle<JsObject>, JsError> {
+        // The slots box is allocated before the wrapper; root it (and the
+        // wrapper, across the `@@toStringTag` define) rather than leaving them
+        // bare Rust temporaries.
+        let mut roots = crate::heap::RootScope::new();
+        let slots_handle = Handle::new(ModuleNamespaceSlots { exports, deferred });
+        roots.root_box(slots_handle);
         let object = Handle::new(Self {
             id: next_object_id(),
-            kind: ObjectKind::ModuleNamespace(Handle::new(ModuleNamespaceSlots {
-                exports,
-                deferred,
-            })),
+            kind: ObjectKind::ModuleNamespace(slots_handle),
             internal_fields: Cell::new(None),
             realm: Cell::new(realm_for(None)),
             array_dense: Cell::new(None),
@@ -2542,6 +2568,7 @@ impl JsObject {
             function_self: Cell::new(None),
             boxed: Cell::new(None),
         });
+        roots.root_box(object);
         Self::link_self_handle(&object);
         // spec 26.3.1: `@@toStringTag` is an own data property ("Module", or
         // "Deferred Module" for the deferred form, non-writable,
@@ -2560,6 +2587,10 @@ impl JsObject {
                 false,
             ),
         ));
+        // The tag string is young while `object` may already have been promoted
+        // by one of the per-allocation collections above; the raw vector push
+        // bypasses the store barrier, so record the edge explicitly.
+        crate::heap::write_barrier_box(&*object);
         Ok(object)
     }
 
@@ -2576,13 +2607,25 @@ impl JsObject {
         make_setter: impl Fn(&JsString) -> Value,
     ) -> Result<Handle<JsObject>, JsError> {
         let map = JsObject::ordinary_object_create(None);
+        // `map` lives inside the arguments object's slots only after the object
+        // is built, and that construction resolves the canonical empty map (a
+        // GC allocation); the object itself is then a bare handle across the
+        // getter/setter creation and the property defines.
+        let mut roots = crate::heap::RootScope::new();
+        if let Some(prototype) = prototype {
+            roots.root_box(prototype);
+        }
+        roots.root_value(func);
+        roots.root_box(map);
+        let slots_handle = Handle::new(ArgumentsSlots {
+            parameter_map: Some(map),
+            env: None,
+            formals: formals.to_vec(),
+        });
+        roots.root_box(slots_handle);
         let obj = Handle::new(Self {
             id: next_object_id(),
-            kind: ObjectKind::Arguments(Handle::new(ArgumentsSlots {
-                parameter_map: Some(map),
-                env: None,
-                formals: formals.to_vec(),
-            })),
+            kind: ObjectKind::Arguments(slots_handle),
             internal_fields: Cell::new(None),
             realm: Cell::new(realm_for(prototype)),
             array_dense: Cell::new(None),
@@ -2605,6 +2648,7 @@ impl JsObject {
             boxed: Cell::new(None),
         });
         Self::link_self_handle(&obj);
+        roots.root_box(obj);
         // spec steps 15-16: index properties first, then length. The map is
         // still empty, so these defines do not touch the mappings.
         for (index, value) in args.iter().enumerate() {
@@ -2631,7 +2675,9 @@ impl JsObject {
                 mapped_names.push(name.clone());
                 if (index as usize) < args.len() {
                     let getter = make_getter(name);
+                    roots.root_value(getter);
                     let setter = make_setter(name);
+                    roots.root_value(setter);
                     map.define_property(
                         &JsString::from_utf8(&index.to_string()),
                         &PropertyDescriptor {
@@ -2682,13 +2728,20 @@ impl JsObject {
         args: &[Value],
         thrower: Value,
     ) -> Result<Handle<JsObject>, JsError> {
+        let mut roots = crate::heap::RootScope::new();
+        if let Some(prototype) = prototype {
+            roots.root_box(prototype);
+        }
+        roots.root_value(thrower);
+        let slots_handle = Handle::new(ArgumentsSlots {
+            parameter_map: None,
+            env: None,
+            formals: Vec::new(),
+        });
+        roots.root_box(slots_handle);
         let obj = Handle::new(Self {
             id: next_object_id(),
-            kind: ObjectKind::Arguments(Handle::new(ArgumentsSlots {
-                parameter_map: None,
-                env: None,
-                formals: Vec::new(),
-            })),
+            kind: ObjectKind::Arguments(slots_handle),
             internal_fields: Cell::new(None),
             realm: Cell::new(realm_for(prototype)),
             array_dense: Cell::new(None),
@@ -2711,6 +2764,7 @@ impl JsObject {
             boxed: Cell::new(None),
         });
         Self::link_self_handle(&obj);
+        roots.root_box(obj);
         obj.define_property(
             &JsString::from_utf8("length"),
             &PropertyDescriptor {

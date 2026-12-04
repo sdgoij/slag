@@ -68,6 +68,7 @@ fn type_error(message: &str) -> JsError {
 
 /// Install `ShadowRealm` onto `realm` (spec sec-shadowrealm-constructor).
 pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
+    let mut roots = crux::heap::RootScope::new();
     let object_proto = realm
         .intrinsics
         .get("%Object.prototype%")
@@ -78,6 +79,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
         .and_then(|value| crate::context::as_object(&value));
 
     let proto = JsObject::ordinary_object_create(object_proto);
+    roots.root_box(proto);
     let ctor = Function::create_builtin(
         Some(JsString::from_utf8("ShadowRealm")),
         0,
@@ -85,6 +87,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
         Some(Box::new(placeholder("ShadowRealm"))),
         function_proto,
     )?;
+    roots.root_box(ctor);
     let ctor_value = Value::Function(ctor);
     realm.intrinsics.define(SHADOW_REALM, ctor_value);
     realm
@@ -122,6 +125,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
             None,
             function_proto,
         )?;
+        roots.root_box(method);
         realm.intrinsics.define(key, Value::Function(method));
         proto.define_property(
             &JsString::from_utf8(name),
@@ -185,8 +189,14 @@ pub fn dispatch_construct(
 }
 
 fn construct(agent: &mut Agent, new_target: &Value) -> Result<Value, JsError> {
+    // The instance is a Rust local while the inner realm is built, and that
+    // build installs a whole realm's intrinsics under per-allocation collection;
+    // an unrooted instance is swept and its slot reused before `construct`
+    // returns it.
+    let mut roots = crux::heap::RootScope::new();
     let proto = get_prototype_from_constructor(agent, new_target)?;
     let instance = JsObject::ordinary_object_create(Some(proto));
+    roots.root_box(instance);
     // InitializeHostDefinedRealm: a fresh realm with its own intrinsics and
     // global object. The free function does not push an execution context, so
     // the caller's context stays running.
@@ -441,6 +451,12 @@ fn wrapped_function_create(
     error_realm: Handle<Realm>,
     target: &Value,
 ) -> Result<Value, JsError> {
+    // `target` and the wrapper are Rust locals across the name/length copy and
+    // the property defines; the wrapper is only stored (and the target only
+    // captured into `shadow_wrapped`) after them, so a swept slot here leaves a
+    // stale target that stops rooting the inner function.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_value(*target);
     let (length, name) = copy_name_and_length(agent, target)
         .map_err(|_| type_error("ShadowRealm boundary: cannot wrap the callable"))?;
     let _ = error_realm;
@@ -455,6 +471,7 @@ fn wrapped_function_create(
         None,
         function_proto,
     )?;
+    roots.root_box(function);
     function.define_property(
         &JsString::from_utf8("length"),
         &PropertyDescriptor {

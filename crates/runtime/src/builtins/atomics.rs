@@ -384,12 +384,12 @@ fn notify(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsEr
         return Ok(Value::Number(0.0));
     }
     let key = (slots.buffer.block_id(), offset);
-    // GC-2: the same-thread resolve functions move from the traced
-    // `agent.roots.wait_async` root into this local Vec, whose heap buffer the
-    // stack scan cannot see while each resolution call allocates —
-    // suppress `--gc-stress` for the drain so the not-yet-resolved
-    // entries cannot be swept.
+    // The same-thread resolve functions move from the traced
+    // `agent.roots.wait_async` map into this local Vec; root each and also
+    // suppress the window so a resolution call's allocation cannot sweep the
+    // not-yet-resolved ones.
     let _stress = crate::ir::StressSuppress::new();
+    let mut roots = crux::heap::RootScope::new();
     let mut woken = 0usize;
     let mut same_thread: Vec<(u64, Value)> = Vec::new();
     {
@@ -420,6 +420,7 @@ fn notify(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsEr
                             // event.
                             drop(status);
                             queue.remove(i);
+                            roots.root_value(resolve);
                             same_thread.push((async_key, resolve));
                         } else {
                             // A cross-thread waiter: the promise belongs to
@@ -712,11 +713,11 @@ fn wait_async(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, 
 /// while unresolved, and the timeout job also removes them, so an entry can
 /// never be resolved twice.
 pub fn service_wait_async(agent: &mut Agent) -> Result<(), JsError> {
-    // GC-2: the collected resolve functions sit in a local Vec the stack
-    // scan cannot see while each resolution call allocates — suppress
-    // `--gc-stress` for the drain so the not-yet-resolved entries cannot be
-    // swept.
+    // The collected resolve functions sit in a local Vec; root each and
+    // suppress the window so a resolution call's allocation cannot sweep the
+    // not-yet-resolved ones.
     let _stress = crate::ir::StressSuppress::new();
+    let mut roots = crux::heap::RootScope::new();
     let mut resolved: Vec<(u64, Value, usize, usize, &'static str)> = Vec::new();
     {
         let registry = registry()
@@ -734,6 +735,7 @@ pub fn service_wait_async(agent: &mut Agent) -> Result<(), JsError> {
                 .lock()
                 .map_err(|_| JsError::new(ErrorKind::TypeError, "wait registry poisoned".into()))?;
             if let Some(outcome) = *status {
+                roots.root_value(*resolve);
                 resolved.push((*resolve_id, *resolve, *block_id, *offset, outcome));
             }
         }
@@ -770,12 +772,14 @@ fn pause(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsErr
 }
 
 pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
+    let mut roots = crux::heap::RootScope::new();
     let atomics = JsObject::ordinary_object_create(
         realm
             .intrinsics
             .get("%Object.prototype%")
             .and_then(|value| as_object(&value)),
     );
+    roots.root_box(atomics);
     realm.intrinsics.define(ATOMICS, Value::Object(atomics));
 
     let methods: [(&str, &str, u64); 14] = [
@@ -802,6 +806,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
             None,
             None,
         )?;
+        roots.root_box(func);
         realm.intrinsics.define(intrinsic, Value::Function(func));
         atomics.define_property(
             &JsString::from_utf8(name),

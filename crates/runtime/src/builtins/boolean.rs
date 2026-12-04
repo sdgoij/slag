@@ -38,6 +38,9 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
         .get("%Object.prototype%")
         .and_then(|value| as_object(&value));
     let boolean_proto = JsObject::ordinary_object_create(object_proto);
+    // The prototype is only a Rust local across the constructor's creation.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_box(boolean_proto);
     // spec 20.3.3: %Boolean.prototype% is a Boolean object wrapping false, so
     // `%Object.prototype.toString%` reports "[object Boolean]" and the `==`
     // coercion yields false.
@@ -53,6 +56,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
         Some(Box::new(placeholder("Boolean"))),
         None,
     )?;
+    roots.root_box(boolean_ctor);
     let boolean_ctor_value = Value::Function(boolean_ctor);
 
     realm.intrinsics.define(BOOLEAN, boolean_ctor_value);

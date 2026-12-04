@@ -810,6 +810,10 @@ fn eval_object_literal(
                 let key = eval_property_name(agent, key, strict)?;
                 let env = agent.running_context()?.lexical_environment;
                 let closure = crate::function::instantiate_method(agent, function, env, strict)?;
+                // The closure is a bare Rust local until the property store;
+                // MakeMethod and the name define both allocate.
+                let mut roots = crux::heap::RootScope::new();
+                roots.root_value(closure);
                 crate::function::make_method(agent, &closure, Value::Object(object))?;
                 crate::function::set_function_name(&closure, &property_key_display(&key), None)?;
                 object.create_data_property_key(&key, closure)?;
@@ -826,6 +830,10 @@ fn eval_object_literal(
                     strict,
                     crate::function::capture_source(agent, *span),
                 )?;
+                // The accessor is a bare local across MakeMethod, SetFunctionName
+                // and the descriptor define, each of which allocates.
+                let mut roots = crux::heap::RootScope::new();
+                roots.root_value(getter);
                 crate::function::make_method(agent, &getter, Value::Object(object))?;
                 crate::function::set_function_name(
                     &getter,
@@ -867,6 +875,8 @@ fn eval_object_literal(
                     strict,
                     crate::function::capture_source(agent, *span),
                 )?;
+                let mut roots = crux::heap::RootScope::new();
+                roots.root_value(setter);
                 crate::function::make_method(agent, &setter, Value::Object(object))?;
                 crate::function::set_function_name(
                     &setter,
@@ -938,11 +948,11 @@ pub(crate) fn copy_data_properties(
     }
     let result = (|| -> Result<(), JsError> {
         let keys = crate::ir::own_keys_cached(agent, &from_obj)?;
-        // The freshness test is cheap and allocation-free, so it runs before
-        // the snapshot: a copy into a destination that already has properties
+        // The freshness test is cheap and allocation-free, so it runs before the
+        // snapshot: a copy into a destination that already has properties
         // pays neither the snapshot's vectors nor a second descriptor read.
         if to.is_fresh_plain_object()
-            && let Some(snapshot) = plain_data_snapshot(&from_obj, &keys)?
+            && let Some(snapshot) = plain_data_snapshot(agent, &from_obj, &keys)?
             && to.adopt_fresh_data_properties(snapshot.atoms(), snapshot.values())
         {
             return Ok(());
@@ -991,6 +1001,7 @@ impl PlainDataSnapshot {
 /// user code, and a non-data descriptor cannot be adopted), or more keys than
 /// the vector-free batch can hold.
 pub(crate) fn plain_data_snapshot(
+    agent: &mut Agent,
     from: &crux::handle::Handle<crux::object::JsObject>,
     keys: &[crux::PropertyKey],
 ) -> Result<Option<PlainDataSnapshot>, JsError> {
@@ -1016,6 +1027,11 @@ pub(crate) fn plain_data_snapshot(
         let crux::object::PropertyKind::Data { value, .. } = property.kind else {
             return Ok(None);
         };
+        // A String wrapper's indexed read mints a fresh char box, and the
+        // snapshot's fixed array is a Rust stack slot the precise-root mode
+        // does not scan: root each value as it is read, before the next key's
+        // read allocates. The caller truncates the set after adopting.
+        agent.roots.kept_during_job.borrow_mut().push(value);
         snapshot.atoms[snapshot.len] = *atom;
         snapshot.values[snapshot.len] = value;
         snapshot.len += 1;
@@ -1514,18 +1530,26 @@ pub(crate) fn apply_binary(
                 return Ok(value);
             }
             let left_prim = crate::context::to_primitive(agent, left, ToPrimitiveHint::Default)?;
+            // Both primitives and the UTF-16 texts below are Rust locals across
+            // the calls and box allocations that follow.
+            let mut roots = crux::heap::RootScope::new();
+            roots.root_value(left_prim);
             let right_prim = crate::context::to_primitive(agent, right, ToPrimitiveHint::Default)?;
+            roots.root_value(right_prim);
             if matches!(left_prim.kind(), ValueKind::String(_))
                 || matches!(right_prim.kind(), ValueKind::String(_))
             {
                 // Concatenate at the UTF-16 unit level; a lossy Display path
                 // would replace lone surrogates with U+FFFD.
                 let left_text = crate::context::to_string(agent, &left_prim)?;
+                roots.root(&left_text);
                 let right_text = crate::context::to_string(agent, &right_prim)?;
-                return Ok(Value::String(JsString::concat(
-                    &Handle::new(left_text),
-                    &Handle::new(right_text),
-                )));
+                roots.root(&right_text);
+                let left_text = Handle::new(left_text);
+                roots.root_box(left_text);
+                let right_text = Handle::new(right_text);
+                roots.root_box(right_text);
+                return Ok(Value::String(JsString::concat(&left_text, &right_text)));
             }
             numeric_add(&left_prim, &right_prim)
         }
@@ -2331,6 +2355,12 @@ pub struct IteratorRecord {
 /// GetIterator (spec 7.4.2): fetch `@@iterator`, invoke it, and extract the
 /// `next` method.
 pub fn get_iterator(agent: &mut Agent, value: &Value) -> Result<IteratorRecord, JsError> {
+    // Every value here is a Rust local across a user-code call (`@@iterator`)
+    // and an allocating property read (`next`). In particular the iterator
+    // object is not otherwise rooted: `array_iter_data` keys it by id but its
+    // traced value is the iterated array, so a precise-root collection would
+    // sweep the iterator before the caller can root the returned record.
+    let mut roots = crux::heap::RootScope::new();
     let method = get_method(agent, value, "@@iterator")?;
     let Some(method) = method else {
         return Err(JsError::new(
@@ -2338,6 +2368,7 @@ pub fn get_iterator(agent: &mut Agent, value: &Value) -> Result<IteratorRecord, 
             "Value is not iterable".into(),
         ));
     };
+    roots.root_value(method);
     let iterator = crate::function::call(agent, &method, *value, &[])?;
     if !matches!(iterator.kind(), ValueKind::Object(_)) {
         return Err(JsError::new(
@@ -2345,11 +2376,13 @@ pub fn get_iterator(agent: &mut Agent, value: &Value) -> Result<IteratorRecord, 
             "Iterator must be an object".into(),
         ));
     }
+    roots.root_value(iterator);
     // The `next` method is fetched and cached here (the getter fires once,
     // spec 7.4.1-7.4.2), but a non-callable `next` only surfaces when it is
     // called: a `yield`/`await` may suspend between GetIterator and the first
     // step (spec 7.4.2 step 3 + 7.4.3).
     let next = get_property(agent, &iterator, &JsString::from_utf8("next"), iterator)?;
+    roots.root_value(next);
     Ok(IteratorRecord { iterator, next })
 }
 

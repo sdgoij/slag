@@ -83,6 +83,10 @@ impl Vm {
                 self.async_for_of_stepping = false;
                 // Resumed with the awaited iterator result object.
                 let result = self.pop();
+                // `.done` and `.value` can run user getters that allocate; the
+                // result object was popped off the traced stack.
+                let mut roots = crux::heap::RootScope::new();
+                roots.root_value(result);
                 let is_done = iterator_result_done(agent, &result)?;
                 if is_done {
                     self.async_for_of_stack.pop();
@@ -102,6 +106,9 @@ impl Vm {
             }
             Step::AsyncForOfBind { left } => {
                 let value = self.pop();
+                // The binding put can allocate (a setter, an environment init).
+                let mut roots = crux::heap::RootScope::new();
+                roots.root_value(value);
                 self.for_binding_put(agent, left, value)?;
             }
             Step::AsyncForOfRestore => {
@@ -372,6 +379,9 @@ impl Vm {
                 let key = crate::context::to_property_key(agent, &key)?;
                 let this = self.vm_this_binding(agent)?;
                 let value = crate::context::get_property_key(agent, &base, &key, this)?;
+                // The read value is a Rust local across the key's re-boxing.
+                let mut roots = crux::heap::RootScope::new();
+                roots.root_value(value);
                 self.pop(); // the write copy of the raw key
                 let key = match key {
                     PropertyKey::String(id) => Value::String(Handle::new(crux::lookup(id))),
@@ -435,6 +445,12 @@ impl Vm {
                     None
                 };
                 let base = self.pop();
+                let mut roots = crux::heap::RootScope::new();
+                roots.root_value(value);
+                roots.root_value(base);
+                if let Some(old) = old {
+                    roots.root_value(old);
+                }
                 self.assign_super(agent, base, PropertyKeyName::Name(*name), old, value, *op)?;
             }
             Step::AssignSuperComputed { op } => {
@@ -446,12 +462,25 @@ impl Vm {
                 };
                 let key = self.pop();
                 let base = self.pop();
+                // The popped operands are Rust locals across the key
+                // conversion and the compound's allocations.
+                let mut roots = crux::heap::RootScope::new();
+                roots.root_value(value);
+                roots.root_value(base);
+                if let Some(old) = old {
+                    roots.root_value(old);
+                }
                 let key = crate::context::to_property_key(agent, &key)?;
                 self.assign_super(agent, base, PropertyKeyName::Key(key), old, value, *op)?;
             }
             Step::AssignPrivate { atom, op } => {
                 let value = self.pop();
                 let object = self.pop();
+                // `private_get` can run an accessor (user code, allocating)
+                // and the compound allocates; the popped operands are locals.
+                let mut roots = crux::heap::RootScope::new();
+                roots.root_value(value);
+                roots.root_value(object);
                 let name_id = crate::context::resolve_private_name(agent, *atom)?.id;
                 // Only a compound assignment reads the old value; a plain
                 // `=` must not invoke the getter (PrivateSet on an
@@ -463,9 +492,11 @@ impl Vm {
                     | AssignOp::NullishAssign => value,
                     _ => {
                         let old = crate::context::private_get(agent, &object, name_id)?;
+                        roots.root_value(old);
                         crate::expr::apply_compound(agent, *op, &old, &value)?
                     }
                 };
+                roots.root_value(new);
                 crate::context::private_set(agent, &object, name_id, new)?;
                 self.stack.push(new);
             }
@@ -571,7 +602,7 @@ impl Vm {
                 // the stack scan cannot see, and the super constructor's
                 // setup allocates — suppress `--gc-stress` for the window
                 // (see the `Call` step).
-                let _stress = StressSuppress::new();
+                let _stress = crate::ir::StressSuppress::new();
                 let args = self.args.split_off(base);
                 // The constructor pushed by `PushSuperCtor` before the args.
                 let super_ctor = self.pop();
@@ -600,6 +631,12 @@ impl Vm {
                 // visible (spec 15.7.14 steps 2-11).
                 let outer_env = self.lexical_env;
                 let class_env = new_declarative_environment(Some(outer_env));
+                // The class scope is installed on the running context and the
+                // class stack only below; binding creation, the private
+                // environment, and its names all allocate before that.
+                let mut roots = crux::heap::RootScope::new();
+                roots.root_box(outer_env);
+                roots.root_box(class_env);
                 // Only a BindingIdentifier is a class-scope binding: the
                 // NamedEvaluation name of an anonymous class expression only
                 // names the constructor (see `setup_class_scope`).
@@ -608,6 +645,7 @@ impl Vm {
                 }
                 let outer_private_env = agent.running_context()?.private_environment;
                 let class_private_env = crate::context::new_private_environment(outer_private_env);
+                roots.root_box(class_private_env);
                 {
                     let mut names = class_private_env.names.borrow_mut();
                     for element in &class.elements {
@@ -882,6 +920,10 @@ impl Vm {
                     all.extend(frame.iter().cloned());
                 }
                 let rest = crate::binding::rest_object(agent)?;
+                // The rest object is a Rust local while the copy allocates
+                // (string index boxes, appends).
+                let mut roots = crux::heap::RootScope::new();
+                roots.root_box(rest);
                 crate::binding::copy_data_properties_excluding(agent, &rest, &object, &all)?;
                 self.stack.push(Value::Object(rest));
             }
@@ -970,6 +1012,10 @@ impl Vm {
                             CtlResult::Done(outcome) => return Ok(StepControl::Outcome(outcome)),
                         },
                     };
+                // The result is a Rust local across the `.done`/`.value` reads,
+                // which can run getters and allocate.
+                let mut roots = crux::heap::RootScope::new();
+                roots.root_value(result);
                 if !matches!(result.kind(), ValueKind::Object(_)) {
                     // Spec 15.5.5 normal case step a.iii.
                     let error = JsError::new(
@@ -1059,6 +1105,9 @@ impl Vm {
                                     }
                                 },
                             };
+                            // `inner` is a Rust local across the getter reads below.
+                            let mut roots = crux::heap::RootScope::new();
+                            roots.root_value(inner);
                             if !matches!(inner.kind(), ValueKind::Object(_)) {
                                 // Spec 15.5.5 throw case step b.iii.
                                 let error = JsError::new(
@@ -1164,6 +1213,9 @@ impl Vm {
                                     }
                                 },
                             };
+                            // `inner` is a Rust local across the getter reads below.
+                            let mut roots = crux::heap::RootScope::new();
+                            roots.root_value(inner);
                             if !matches!(inner.kind(), ValueKind::Object(_)) {
                                 // Spec 15.5.5 return case step c.vi.
                                 let error = JsError::new(
@@ -1536,7 +1588,7 @@ impl Vm {
                 // GC-2: the substitution Vec is unrooted while the tag
                 // invocation allocates — suppress `--gc-stress` for the
                 // window (see the tail-call dispatch).
-                let _stress = StressSuppress::new();
+                let _stress = crate::ir::StressSuppress::new();
                 let substitutions = self.args.split_off(base);
                 let value = tagged_template(agent, self, this, tag, template, substitutions)?;
                 self.stack.push(value);
@@ -1553,6 +1605,7 @@ impl Vm {
                 // GC-2: borrow the substitutions from the traced
                 // `self.args` (see the `Construct` step) — the template
                 // object creation below allocates.
+                let _stress = crate::ir::StressSuppress::new();
                 let substitutions = &self.args[base..];
                 // The tag invocation is the tail call: build the
                 // template object + substitution arguments, lay them out
@@ -1591,6 +1644,12 @@ impl Vm {
                 let value = self.pop();
                 let array = self.pop();
                 let index = *self.array_index()?;
+                // The element define can grow the dense buffer (a fresh
+                // `ArraySlots` box), and `value` can be a fresh box itself:
+                // both are popped off the stack, so root them across it.
+                let mut roots = crux::heap::RootScope::new();
+                roots.root_value(array);
+                roots.root_value(value);
                 // The literal's own array is the fresh dense Array
                 // `ArrayBegin` created (unreachable before it completes),
                 // so the index-native CreateDataProperty stores directly
@@ -1608,8 +1667,16 @@ impl Vm {
             Step::ArraySpread => {
                 let iterable = self.pop();
                 let array = self.pop();
+                // `get_iterator`/`iterator_step` run user code and allocate
+                // while the half-built array and the spread source are only
+                // Rust locals (they were popped off the stack).
+                let mut roots = crux::heap::RootScope::new();
+                roots.root_value(array);
+                roots.root_value(iterable);
                 let iterator = get_iterator(agent, &iterable)?;
+                roots.root(&iterator);
                 while let Some(value) = iterator_step(agent, &iterator)? {
+                    roots.root_value(value);
                     let index = *self.array_index()?;
                     match array.kind() {
                         ValueKind::Object(obj) => {
@@ -1630,6 +1697,10 @@ impl Vm {
                 let length = self.array_index_stack.pop().ok_or_else(|| {
                     JsError::new(ErrorKind::SyntaxError, "ArrayEnd without an array".into())
                 })?;
+                // Setting `length` can allocate, and the array is only a Rust
+                // local after the pop.
+                let mut roots = crux::heap::RootScope::new();
+                roots.root_value(array);
                 let ValueKind::Object(obj) = array.kind() else {
                     return Err(JsError::new(ErrorKind::TypeError, "not an object".into()));
                 };
@@ -1694,6 +1765,11 @@ impl Vm {
                 let value = self.pop();
                 let key = self.pop();
                 let object = self.pop();
+                // The key conversion and the define both allocate; the object
+                // was just popped off the traced stack.
+                let mut roots = crux::heap::RootScope::new();
+                roots.root_value(object);
+                roots.root_value(value);
                 let ValueKind::Object(obj) = object.kind() else {
                     return Err(JsError::new(ErrorKind::TypeError, "not an object".into()));
                 };
@@ -1725,6 +1801,9 @@ impl Vm {
             Step::ObjectMethodComputed { function } => {
                 let key = self.pop();
                 let object = self.pop();
+                let mut roots = crux::heap::RootScope::new();
+                roots.root_value(object);
+                roots.root_value(key);
                 let key = crate::context::to_property_key(agent, &key)?;
                 object_method(agent, self.lexical_env, &object, key, function, self.strict)?;
                 self.stack.push(object);
@@ -1758,6 +1837,9 @@ impl Vm {
             } => {
                 let key = self.pop();
                 let object = self.pop();
+                let mut roots = crux::heap::RootScope::new();
+                roots.root_value(object);
+                roots.root_value(key);
                 let key = crate::context::to_property_key(agent, &key)?;
                 object_accessor(
                     agent,
@@ -1775,6 +1857,9 @@ impl Vm {
             Step::ObjectSpread => {
                 let from = self.pop();
                 let object = self.pop();
+                let mut roots = crux::heap::RootScope::new();
+                roots.root_value(object);
+                roots.root_value(from);
                 let ValueKind::Object(obj) = object.kind() else {
                     return Err(JsError::new(ErrorKind::TypeError, "not an object".into()));
                 };
@@ -2031,6 +2116,10 @@ impl Vm {
                 }
                 let key = crate::context::to_property_key(agent, &key)?;
                 let value = crate::context::get_property_key(agent, &object, &key, object)?;
+                // The read value is a Rust local across the key's re-boxing
+                // (a `Handle::new` for a String key allocates).
+                let mut roots = crux::heap::RootScope::new();
+                roots.root_value(value);
                 self.pop(); // the write copy of the raw key
                 let key = match key {
                     PropertyKey::String(id) => Value::String(Handle::new(crux::lookup(id))),
@@ -2056,6 +2145,13 @@ impl Vm {
                 let key = self.pop();
                 let object = self.pop();
                 if let Some(old) = old {
+                    // The popped operands are Rust locals across the key
+                    // conversion (a Number key's ToString allocates) and the
+                    // compound's own allocations; root them first.
+                    let mut roots = crux::heap::RootScope::new();
+                    roots.root_value(object);
+                    roots.root_value(old);
+                    roots.root_value(value);
                     if is_nullish(&object) {
                         return Err(nullish_error("Cannot set properties of null"));
                     }
@@ -2262,7 +2358,13 @@ impl Vm {
             }
             Step::ArgsSpread => {
                 let iterable = self.pop();
+                // The iterable and the iterator record are Rust locals across
+                // the user-code `next` calls; `self.args` holds only the values
+                // already pushed.
+                let mut roots = crux::heap::RootScope::new();
+                roots.root_value(iterable);
                 let iterator = get_iterator(agent, &iterable)?;
+                roots.root(&iterator);
                 while let Some(value) = iterator_step(agent, &iterator)? {
                     self.args.push(value);
                 }
@@ -2770,6 +2872,10 @@ impl Vm {
             }
             Step::SetFunctionName { name } => {
                 let value = self.pop();
+                // `atom_string_value` may box a string and collect; the popped
+                // value is otherwise unrooted until the stack push below.
+                let mut roots = crux::heap::RootScope::new();
+                roots.root_value(value);
                 let raw = crux::lookup(*name);
                 let display = crate::function::default_binding_display_name(Some(raw.clone()))
                     .unwrap_or_else(|| raw.clone());
@@ -3104,6 +3210,13 @@ impl Vm {
     ) -> Result<StepControl, JsError> {
         match step {
             Step::CatchBind { param, decls } => {
+                // The thrown value is taken out of the traced `thrown` slot and
+                // then held across catch-env creation, parameter binding, and
+                // declaration instantiation — all of which allocate.
+                let mut thrown_roots = crux::heap::RootScope::new();
+                if let Some(thrown) = self.thrown {
+                    thrown_roots.root_value(thrown);
+                }
                 // A caught throw discarded the try block's envs: dispose
                 // their `using` resources first, folding into the thrown
                 // value (spec 9.4.3 on the try block's abrupt
@@ -3141,6 +3254,10 @@ impl Vm {
                     }
                 }
                 let thrown = self.thrown.take().unwrap_or(Value::Undefined);
+                // The disposal above replaced `thrown` with the folded
+                // completion; that value is a Rust local across the catch-env
+                // creation and parameter binding below, so root it too.
+                thrown_roots.root_value(thrown);
                 let old_env = self.lexical_env;
                 let env = new_declarative_environment(Some(old_env));
                 // The catch parameter binds in its own environment, so a

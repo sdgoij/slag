@@ -91,6 +91,8 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
         .and_then(|value| as_object(&value));
 
     let error_proto = JsObject::ordinary_object_create(object_proto);
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_box(error_proto);
     let error_proto_value = Value::Object(error_proto);
 
     let error_ctor = Function::create_builtin(
@@ -100,6 +102,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
         Some(Box::new(placeholder("Error"))),
         None,
     )?;
+    roots.root_box(error_ctor);
     let error_ctor_value = Value::Function(error_ctor);
 
     realm.intrinsics.define(ERROR, error_ctor_value);
@@ -160,6 +163,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
         None,
         None,
     )?;
+    roots.root_box(stack_getter);
     let stack_setter = Function::create_builtin(
         Some(JsString::from_utf8("set stack")),
         1,
@@ -167,6 +171,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
         None,
         None,
     )?;
+    roots.root_box(stack_setter);
     realm
         .intrinsics
         .define(GET_STACK, Value::Function(stack_getter));
@@ -282,6 +287,8 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
             None,
         )?;
         let ctor_value = Value::Function(ctor);
+        // set_prototype_of below can allocate before the intrinsic define.
+        roots.root_box(ctor);
         ctor.object.set_prototype_of(Some(error_ctor_object))?;
         realm.intrinsics.define(key, ctor_value);
 
@@ -444,6 +451,10 @@ pub(crate) fn error_construct(
 ) -> Result<Value, JsError> {
     let proto = instance_proto(agent, &new_target, &format!("%{name}.prototype%"))?;
     let object = JsObject::ordinary_object_create(proto);
+    // The new error object is a bare handle across the message ToString, the
+    // cause install, and the stack capture — all of which allocate.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_box(object);
     agent.error_data.insert(object.id());
 
     if aggregate {

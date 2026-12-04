@@ -313,13 +313,49 @@ pub fn array_create(agent: &Agent, length: f64) -> Result<Handle<JsObject>, JsEr
 /// Do not pre-size the create to `values.len()`: `array_extend_dense` appends
 /// at `length`, so a pre-sized array would be padded with holes first.
 pub fn array_from_values(agent: &Agent, values: &[Value]) -> Result<Value, JsError> {
-    // GC-2: the caller's `values` slice may live in a native heap buffer the
-    // stack scan cannot see (a freshly-built `Vec<Value>`); the array
-    // creation and the extend below allocate — suppress `--gc-stress` for the
-    // window so the slice cannot be swept.
+    // The caller's `values` slice may live in a native heap buffer the precise
+    // collector cannot see (a freshly-built `Vec<Value>`); the array creation
+    // and the extend below allocate.
+    let _stress = crate::ir::StressSuppress::new();
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_slice(values);
+    let array = array_create(agent, 0.0)?;
+    roots.root_box(array);
+    array.array_extend_dense(values)?;
+    Ok(Value::Object(array))
+}
+
+/// `ToObject` plus a root for the wrapper it may create. A primitive receiver
+/// yields a fresh wrapper that only this local names, and every caller below
+/// allocates (a length getter, a species construct, a callback invocation)
+/// before the wrapper is otherwise reachable.
+fn to_object_rooted(
+    agent: &mut Agent,
+    this: &Value,
+) -> Result<(Value, crux::heap::RootScope), JsError> {
+    let object = crate::context::to_object(agent, this)?;
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_value(object);
+    Ok((object, roots))
+}
+
+/// Like [`array_from_values`], but for a **lazy** value source. Each value is
+/// rooted as the array is built, so a `Handle::new` per element cannot be
+/// swept before the array stores it. Use this instead of collecting into a
+/// `Vec<Value>` first: that buffer lives on the Rust heap, where the precise
+/// collector cannot see it across the next element's allocation.
+pub fn array_from_value_iter<I>(agent: &mut Agent, items: I) -> Result<Value, JsError>
+where
+    I: IntoIterator<Item = Value>,
+{
     let _stress = crate::ir::StressSuppress::new();
     let array = array_create(agent, 0.0)?;
-    array.array_extend_dense(values)?;
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_box(array);
+    for (index, value) in items.into_iter().enumerate() {
+        roots.root_value(value);
+        array.create_data_property_or_throw(&key(index as u64), value)?;
+    }
     Ok(Value::Object(array))
 }
 
@@ -730,6 +766,9 @@ fn array_of(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, Js
     } else {
         Value::Object(array_create(agent, length)?)
     };
+    // The result array is a Rust local across the per-item defines below.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_value(array);
     let obj = as_object(&array).ok_or_else(|| {
         JsError::new(
             ErrorKind::TypeError,
@@ -750,6 +789,12 @@ fn array_from(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, 
     let items = args.first().cloned().unwrap_or(Value::Undefined);
     let mapfn = args.get(1).cloned().unwrap_or(Value::Undefined);
     let this_arg = args.get(2).cloned().unwrap_or(Value::Undefined);
+    // The source, callbacks, result array, iterator record, and each element
+    // are Rust locals across the user-code/compose calls below.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_value(items);
+    roots.root_value(mapfn);
+    roots.root_value(this_arg);
     let mapping = if matches!(mapfn.kind(), ValueKind::Undefined) {
         false
     } else {
@@ -770,6 +815,7 @@ fn array_from(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, 
         } else {
             Value::Object(array_create(agent, 0.0)?)
         };
+        roots.root_value(array);
         let iterator = crate::function::call_callback(agent, &iterator_method, items, &[])?;
         if !matches!(iterator.kind(), ValueKind::Object(_)) {
             return Err(JsError::new(
@@ -785,6 +831,7 @@ fn array_from(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, 
             ));
         }
         let iterator_record = IteratorRecord { iterator, next };
+        roots.root(&iterator_record);
         let mut k = 0u64;
         loop {
             let next_value = match crate::expr::iterator_step(agent, &iterator_record)? {
@@ -798,6 +845,7 @@ fn array_from(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, 
                     return Ok(array);
                 }
             };
+            roots.root_value(next_value);
             // The mapfn receives « nextValue, k » and an abrupt completion
             // closes the iterator (spec 23.1.2.2 step 4.g).
             let mapped_value = if mapping {
@@ -816,6 +864,7 @@ fn array_from(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, 
             } else {
                 next_value
             };
+            roots.root_value(mapped_value);
             if let Err(error) =
                 object_of(&array)?.create_data_property_or_throw(&key(k), mapped_value)
             {
@@ -826,14 +875,17 @@ fn array_from(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, 
         }
     }
     let array_like = crate::context::to_object(agent, &items)?;
+    roots.root_value(array_like);
     let length = length_of_array_like(agent, &array_like)?;
     let array = if crate::function::is_constructor(agent, this) {
         crate::function::construct(agent, this, &[Value::Number(length as f64)], this)?
     } else {
         Value::Object(array_create(agent, length as f64)?)
     };
+    roots.root_value(array);
     for k in 0..length {
         let k_value = get(agent, &array_like, &key(k))?;
+        roots.root_value(k_value);
         let mapped_value = if mapping {
             crate::function::call_callback(
                 agent,
@@ -844,6 +896,7 @@ fn array_from(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, 
         } else {
             k_value
         };
+        roots.root_value(mapped_value);
         object_of(&array)?.create_data_property_or_throw(&key(k), mapped_value)?;
     }
     set_property(
@@ -857,7 +910,7 @@ fn array_from(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, 
 /// spec 23.1.3.1 Array.prototype.at.
 fn at(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsError> {
     require_object_coercible(this)?;
-    let object = crate::context::to_object(agent, this)?;
+    let (object, _roots) = to_object_rooted(agent, this)?;
     let length = length_of_array_like(agent, &object)?;
     let relative = to_integer_or_infinity(to_number(
         &args.first().cloned().unwrap_or(Value::Undefined),
@@ -972,8 +1025,10 @@ fn concat_fast_length(agent: &mut Agent, element: &Value) -> Result<Option<u64>,
 /// spec 23.1.3.2 Array.prototype.concat.
 fn concat(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsError> {
     require_object_coercible(this)?;
-    let object = crate::context::to_object(agent, this)?;
+    let (object, _roots) = to_object_rooted(agent, this)?;
     let array = array_species_create(agent, &object, 0.0)?;
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_box(array);
     let mut n = 0u64;
     let mut elements = vec![object];
     elements.extend_from_slice(args);
@@ -1022,6 +1077,7 @@ fn concat(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsEr
                     for k in 0..length {
                         if has_property(&element, &key(k))? {
                             let value = get(agent, &element, &key(k))?;
+                            roots.root_value(value);
                             array.create_data_property_or_throw(&key(n + k), value)?;
                         }
                     }
@@ -1053,7 +1109,7 @@ fn concat(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsEr
 /// spec 23.1.3.3 Array.prototype.copyWithin.
 fn copy_within(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsError> {
     require_object_coercible(this)?;
-    let object = crate::context::to_object(agent, this)?;
+    let (object, _roots) = to_object_rooted(agent, this)?;
     let length = length_of_array_like(agent, &object)?;
     let relative_target = to_integer_or_infinity(to_number(
         &args.first().cloned().unwrap_or(Value::Undefined),
@@ -1132,14 +1188,14 @@ pub(crate) fn create_array_iterator(
 /// spec 23.1.3.4 Array.prototype.entries.
 fn entries(agent: &mut Agent, this: &Value, _args: &[Value]) -> Result<Value, JsError> {
     require_object_coercible(this)?;
-    let object = crate::context::to_object(agent, this)?;
+    let (object, _roots) = to_object_rooted(agent, this)?;
     create_array_iterator(agent, object, ArrayIterationKind::KeyValue)
 }
 
 /// spec 23.1.3.5 Array.prototype.every.
 fn every(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsError> {
     require_object_coercible(this)?;
-    let object = crate::context::to_object(agent, this)?;
+    let (object, _roots) = to_object_rooted(agent, this)?;
     // spec: the length is read before the callback is checked.
     let length = length_of_array_like(agent, &object)?;
     let callbackfn = args.first().cloned().unwrap_or(Value::Undefined);
@@ -1178,7 +1234,7 @@ fn every(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsErr
 /// spec 23.1.3.6 Array.prototype.fill.
 fn fill(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsError> {
     require_object_coercible(this)?;
-    let object = crate::context::to_object(agent, this)?;
+    let (object, _roots) = to_object_rooted(agent, this)?;
     let value = args.first().cloned().unwrap_or(Value::Undefined);
     let length = length_of_array_like(agent, &object)?;
     let relative_start = to_integer_or_infinity(to_number(
@@ -1199,7 +1255,7 @@ fn fill(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsErro
 /// spec 23.1.3.7 Array.prototype.filter.
 fn filter(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsError> {
     require_object_coercible(this)?;
-    let object = crate::context::to_object(agent, this)?;
+    let (object, _roots) = to_object_rooted(agent, this)?;
     // spec: the length is read before the callback is checked.
     let length = length_of_array_like(agent, &object)?;
     let callbackfn = args.first().cloned().unwrap_or(Value::Undefined);
@@ -1213,6 +1269,8 @@ fn filter(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsEr
     let array = array_species_create(agent, &object, 0.0)?;
     let mut to_index = 0u64;
     crate::builtins::function::CallbackVm::with(agent, |agent, callback| {
+        let mut roots = crux::heap::RootScope::new();
+        roots.root_box(array);
         for k in 0..length {
             let k_value = match dense_own_element(&object, k) {
                 Some(value) => value,
@@ -1223,6 +1281,7 @@ fn filter(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsEr
                     get(agent, &object, &key(k))?
                 }
             };
+            roots.root_value(k_value);
             let selected = callback.call(
                 agent,
                 &callbackfn,
@@ -1244,7 +1303,7 @@ fn filter(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsEr
 /// spec 23.1.3.8 Array.prototype.find.
 fn find(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsError> {
     require_object_coercible(this)?;
-    let object = crate::context::to_object(agent, this)?;
+    let (object, _roots) = to_object_rooted(agent, this)?;
     // spec: the length is read before the predicate is checked.
     let length = length_of_array_like(agent, &object)?;
     let predicate = args.first().cloned().unwrap_or(Value::Undefined);
@@ -1278,7 +1337,7 @@ fn find(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsErro
 /// spec 23.1.3.9 Array.prototype.findIndex.
 fn find_index(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsError> {
     require_object_coercible(this)?;
-    let object = crate::context::to_object(agent, this)?;
+    let (object, _roots) = to_object_rooted(agent, this)?;
     // spec: the length is read before the predicate is checked.
     let length = length_of_array_like(agent, &object)?;
     let predicate = args.first().cloned().unwrap_or(Value::Undefined);
@@ -1317,7 +1376,7 @@ fn find_last_common(
     want_index: bool,
 ) -> Result<Value, JsError> {
     require_object_coercible(this)?;
-    let object = crate::context::to_object(agent, this)?;
+    let (object, _roots) = to_object_rooted(agent, this)?;
     // spec: the length is read before the predicate is checked.
     let length = length_of_array_like(agent, &object)?;
     let predicate = args.first().cloned().unwrap_or(Value::Undefined);
@@ -1429,7 +1488,7 @@ fn flatten_into_array(
 /// spec 23.1.3.12 Array.prototype.flat.
 fn flat(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsError> {
     require_object_coercible(this)?;
-    let object = crate::context::to_object(agent, this)?;
+    let (object, _roots) = to_object_rooted(agent, this)?;
     let source_len = length_of_array_like(agent, &object)?;
     let depth_number = match args.first() {
         None => 1.0,
@@ -1437,6 +1496,8 @@ fn flat(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsErro
         Some(value) => to_integer_or_infinity(to_number(value)?),
     };
     let array = array_species_create(agent, &object, 0.0)?;
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_box(array);
     let depth = depth_number.max(0.0) as u64;
     flatten_into_array(agent, &array, &object, source_len, 0, depth, None, 0)?;
     Ok(Value::Object(array))
@@ -1445,7 +1506,7 @@ fn flat(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsErro
 /// spec 23.1.3.13 Array.prototype.flatMap.
 fn flat_map(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsError> {
     require_object_coercible(this)?;
-    let object = crate::context::to_object(agent, this)?;
+    let (object, _roots) = to_object_rooted(agent, this)?;
     let mapfn = args.first().cloned().unwrap_or(Value::Undefined);
     if !is_callable(&mapfn) {
         return Err(JsError::new(
@@ -1456,6 +1517,8 @@ fn flat_map(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, Js
     let this_arg = args.get(1).cloned().unwrap_or(Value::Undefined);
     let source_len = length_of_array_like(agent, &object)?;
     let array = array_species_create(agent, &object, 0.0)?;
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_box(array);
     flatten_into_array(
         agent,
         &array,
@@ -1472,7 +1535,7 @@ fn flat_map(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, Js
 /// spec 23.1.3.14 Array.prototype.forEach.
 fn for_each(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsError> {
     require_object_coercible(this)?;
-    let object = crate::context::to_object(agent, this)?;
+    let (object, _roots) = to_object_rooted(agent, this)?;
     // spec: the length is read before the callback is checked.
     let length = length_of_array_like(agent, &object)?;
     let callbackfn = args.first().cloned().unwrap_or(Value::Undefined);
@@ -1508,7 +1571,7 @@ fn for_each(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, Js
 /// spec 23.1.3.15 Array.prototype.includes.
 fn includes(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsError> {
     require_object_coercible(this)?;
-    let object = crate::context::to_object(agent, this)?;
+    let (object, _roots) = to_object_rooted(agent, this)?;
     let search_element = args.first().cloned().unwrap_or(Value::Undefined);
     let length = length_of_array_like(agent, &object)?;
     if length == 0 {
@@ -1537,7 +1600,7 @@ fn includes(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, Js
 /// spec 23.1.3.16 Array.prototype.indexOf.
 fn index_of(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsError> {
     require_object_coercible(this)?;
-    let object = crate::context::to_object(agent, this)?;
+    let (object, _roots) = to_object_rooted(agent, this)?;
     let search_element = args.first().cloned().unwrap_or(Value::Undefined);
     let length = length_of_array_like(agent, &object)?;
     if length == 0 {
@@ -1571,7 +1634,7 @@ fn index_of(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, Js
 /// spec 23.1.3.17 Array.prototype.join.
 fn join(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsError> {
     require_object_coercible(this)?;
-    let object = crate::context::to_object(agent, this)?;
+    let (object, _roots) = to_object_rooted(agent, this)?;
     // spec 23.1.3.18: the length is read before the separator is coerced, so
     // a separator ToString that resizes a backing resizable buffer (shrinking
     // a fixed-length view out of bounds) does not change the iteration count.
@@ -1620,14 +1683,14 @@ fn join(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsErro
 /// spec 23.1.3.18 Array.prototype.keys.
 fn keys(agent: &mut Agent, this: &Value, _args: &[Value]) -> Result<Value, JsError> {
     require_object_coercible(this)?;
-    let object = crate::context::to_object(agent, this)?;
+    let (object, _roots) = to_object_rooted(agent, this)?;
     create_array_iterator(agent, object, ArrayIterationKind::Key)
 }
 
 /// spec 23.1.3.19 Array.prototype.lastIndexOf.
 fn last_index_of(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsError> {
     require_object_coercible(this)?;
-    let object = crate::context::to_object(agent, this)?;
+    let (object, _roots) = to_object_rooted(agent, this)?;
     let search_element = args.first().cloned().unwrap_or(Value::Undefined);
     let length = length_of_array_like(agent, &object)?;
     if length == 0 {
@@ -1676,7 +1739,7 @@ fn last_index_of(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Valu
 /// spec 23.1.3.20 Array.prototype.map.
 fn map(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsError> {
     require_object_coercible(this)?;
-    let object = crate::context::to_object(agent, this)?;
+    let (object, _roots) = to_object_rooted(agent, this)?;
     // spec steps 3-4: the length is read before the callback is checked, so
     // a length getter's side effects and errors are visible when the
     // callback is missing or non-callable.
@@ -1691,6 +1754,8 @@ fn map(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsError
     let this_arg = args.get(1).cloned().unwrap_or(Value::Undefined);
     let array = array_species_create(agent, &object, length as f64)?;
     crate::builtins::function::CallbackVm::with(agent, |agent, callback| {
+        let mut roots = crux::heap::RootScope::new();
+        roots.root_box(array);
         for k in 0..length {
             let k_value = match dense_own_element(&object, k) {
                 Some(value) => value,
@@ -1701,12 +1766,14 @@ fn map(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsError
                     get(agent, &object, &key(k))?
                 }
             };
+            roots.root_value(k_value);
             let mapped = callback.call(
                 agent,
                 &callbackfn,
                 this_arg,
                 &[k_value, Value::Number(k as f64), object],
             )?;
+            roots.root_value(mapped);
             if !array.create_data_property_index(k, mapped)? {
                 array.create_data_property_or_throw(&key(k), mapped)?;
             }
@@ -1718,7 +1785,7 @@ fn map(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsError
 /// spec 23.1.3.21 Array.prototype.pop.
 fn pop(agent: &mut Agent, this: &Value, _args: &[Value]) -> Result<Value, JsError> {
     require_object_coercible(this)?;
-    let object = crate::context::to_object(agent, this)?;
+    let (object, _roots) = to_object_rooted(agent, this)?;
     // Fast path: a dense Array whose last slot holds an own data element —
     // pop is exactly a truncate there (see `array_pop_dense`). A hole at the
     // end (whose [[Get]] must consult the prototype chain) or a non-dense
@@ -1752,7 +1819,7 @@ fn pop(agent: &mut Agent, this: &Value, _args: &[Value]) -> Result<Value, JsErro
 /// the new length. Exposed for the embedding API (`Context::array_push`).
 pub(crate) fn push(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsError> {
     require_object_coercible(this)?;
-    let object = crate::context::to_object(agent, this)?;
+    let (object, _roots) = to_object_rooted(agent, this)?;
     // A genuine dense Array's length cell is authoritative (dense keeps the
     // length property mirrored), so read it directly instead of the generic
     // LengthOfArrayLike [[Get]]. Each argument appends through
@@ -1850,7 +1917,7 @@ pub(crate) fn reverse_fast(object: &Value) -> Option<()> {
 /// spec 23.1.3.23 Array.prototype.reduce.
 fn reduce(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsError> {
     require_object_coercible(this)?;
-    let object = crate::context::to_object(agent, this)?;
+    let (object, _roots) = to_object_rooted(agent, this)?;
     // spec: the length is read before the callback is checked.
     let length = length_of_array_like(agent, &object)?;
     let callbackfn = args.first().cloned().unwrap_or(Value::Undefined);
@@ -1892,6 +1959,10 @@ fn reduce(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsEr
     }
     crate::builtins::function::CallbackVm::with(agent, |agent, callback| {
         while k < length {
+            // The accumulator is a Rust local across the element read (which
+            // allocates), and both it and the element are across the callback.
+            let mut roots = crux::heap::RootScope::new();
+            roots.root_value(accumulator.unwrap_or(Value::Undefined));
             let k_value = match dense_own_element(&object, k) {
                 Some(value) => value,
                 None => {
@@ -1902,6 +1973,7 @@ fn reduce(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsEr
                     get(agent, &object, &key(k))?
                 }
             };
+            roots.root_value(k_value);
             let current = accumulator.take().unwrap_or(Value::Undefined);
             accumulator = Some(callback.call(
                 agent,
@@ -1919,7 +1991,7 @@ fn reduce(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsEr
 /// spec 23.1.3.24 Array.prototype.reduceRight.
 fn reduce_right(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsError> {
     require_object_coercible(this)?;
-    let object = crate::context::to_object(agent, this)?;
+    let (object, _roots) = to_object_rooted(agent, this)?;
     // spec: the length is read before the callback is checked.
     let length = length_of_array_like(agent, &object)?;
     let callbackfn = args.first().cloned().unwrap_or(Value::Undefined);
@@ -1961,6 +2033,10 @@ fn reduce_right(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value
     }
     crate::builtins::function::CallbackVm::with(agent, |agent, callback| {
         while k >= 0 {
+            // The accumulator is a Rust local across the element read (which
+            // allocates), and both it and the element are across the callback.
+            let mut roots = crux::heap::RootScope::new();
+            roots.root_value(accumulator.unwrap_or(Value::Undefined));
             let k_value = match dense_own_element(&object, k as u64) {
                 Some(value) => value,
                 None => {
@@ -1971,6 +2047,7 @@ fn reduce_right(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value
                     get(agent, &object, &key(k as u64))?
                 }
             };
+            roots.root_value(k_value);
             let current = accumulator.take().unwrap_or(Value::Undefined);
             accumulator = Some(callback.call(
                 agent,
@@ -1988,7 +2065,7 @@ fn reduce_right(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value
 /// spec 23.1.3.25 Array.prototype.reverse.
 fn reverse(agent: &mut Agent, this: &Value, _args: &[Value]) -> Result<Value, JsError> {
     require_object_coercible(this)?;
-    let object = crate::context::to_object(agent, this)?;
+    let (object, _roots) = to_object_rooted(agent, this)?;
     let length = length_of_array_like(agent, &object)?;
     let mut lower = 0u64;
     while lower < length / 2 {
@@ -2050,7 +2127,7 @@ fn reverse(agent: &mut Agent, this: &Value, _args: &[Value]) -> Result<Value, Js
 /// spec 23.1.3.26 Array.prototype.shift.
 fn shift(agent: &mut Agent, this: &Value, _args: &[Value]) -> Result<Value, JsError> {
     require_object_coercible(this)?;
-    let object = crate::context::to_object(agent, this)?;
+    let (object, _roots) = to_object_rooted(agent, this)?;
     let length = length_of_array_like(agent, &object)?;
     if length == 0 {
         set_property(&object, &JsString::from_utf8("length"), Value::Number(0.0))?;
@@ -2089,7 +2166,7 @@ fn shift(agent: &mut Agent, this: &Value, _args: &[Value]) -> Result<Value, JsEr
 /// spec 23.1.3.27 Array.prototype.slice.
 fn slice(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsError> {
     require_object_coercible(this)?;
-    let object = crate::context::to_object(agent, this)?;
+    let (object, _roots) = to_object_rooted(agent, this)?;
     let length = length_of_array_like(agent, &object)?;
     let relative_start = to_integer_or_infinity(to_number(
         &args.first().cloned().unwrap_or(Value::Undefined),
@@ -2102,6 +2179,8 @@ fn slice(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsErr
     let final_index = clamped_end(args, length)?;
     let count = final_index.saturating_sub(k);
     let array = array_species_create(agent, &object, count as f64)?;
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_box(array);
     let mut n = 0u64;
     // Dense fast path: when the source is a dense Array and the WHOLE
     // copied range is dense-present (no holes), each index's HasProperty is
@@ -2138,6 +2217,7 @@ fn slice(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsErr
         while k < final_index {
             if has_property(&object, &key(k))? {
                 let value = get(agent, &object, &key(k))?;
+                roots.root_value(value);
                 array.create_data_property_or_throw(&key(n), value)?;
             }
             k += 1;
@@ -2155,7 +2235,7 @@ fn slice(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsErr
 /// spec 23.1.3.28 Array.prototype.some.
 fn some(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsError> {
     require_object_coercible(this)?;
-    let object = crate::context::to_object(agent, this)?;
+    let (object, _roots) = to_object_rooted(agent, this)?;
     // spec: the length is read before the callback is checked.
     let length = length_of_array_like(agent, &object)?;
     let callbackfn = args.first().cloned().unwrap_or(Value::Undefined);
@@ -2278,11 +2358,6 @@ fn sort_indexed_properties(
     length: u64,
     comparefn: &Value,
 ) -> Result<(), JsError> {
-    // GC-2: the collected elements sit in a local Vec the stack scan cannot
-    // see across the collection and the comparator calls (user code that
-    // allocates) — suppress `--gc-stress` for the whole sort so the buffer
-    // cannot be swept out from under the comparisons.
-    let _stress = crate::ir::StressSuppress::new();
     // Fast path: a dense Array whose every index is a present primitive and
     // whose comparator is the default. A primitive's `ToString` runs no user
     // code, so nothing can mutate the receiver between collection and
@@ -2291,6 +2366,7 @@ fn sort_indexed_properties(
     // object elements (their `ToString` can mutate the array), symbols (the
     // throw order is observable) and a supplied `comparefn` keep the generic
     // path.
+    let _stress = crate::ir::StressSuppress::new();
     if matches!(comparefn.kind(), ValueKind::Undefined)
         && let ValueKind::Object(object_ref) = object.kind()
         && let crux::object::ObjectKind::Array(slots) = &object_ref.kind
@@ -2324,11 +2400,17 @@ fn sort_indexed_properties(
             return Ok(());
         }
     }
+    // The generic path collects elements into a local Vec and then runs the
+    // comparator (user code that allocates) and write-back, so each collected
+    // value is rooted across those calls.
+    let mut roots = crux::heap::RootScope::new();
     let mut items: Vec<Value> = Vec::new();
     for k in 0..length {
         let name = key(k);
         if has_property(object, &name)? {
-            items.push(get(agent, object, &name)?);
+            let value = get(agent, object, &name)?;
+            roots.root_value(value);
+            items.push(value);
         }
     }
     stable_sort_by(&mut items, |a, b| {
@@ -2364,7 +2446,7 @@ fn pure_default_sort_element(value: &Value) -> bool {
 /// spec 23.1.3.29 Array.prototype.sort.
 fn sort(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsError> {
     require_object_coercible(this)?;
-    let object = crate::context::to_object(agent, this)?;
+    let (object, _roots) = to_object_rooted(agent, this)?;
     let comparefn = args.first().cloned().unwrap_or(Value::Undefined);
     if !matches!(comparefn.kind(), ValueKind::Undefined) && !is_callable(&comparefn) {
         return Err(JsError::new(
@@ -2380,7 +2462,7 @@ fn sort(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsErro
 /// spec 23.1.3.30 Array.prototype.splice.
 fn splice(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsError> {
     require_object_coercible(this)?;
-    let object = crate::context::to_object(agent, this)?;
+    let (object, _roots) = to_object_rooted(agent, this)?;
     let length = length_of_array_like(agent, &object)?;
     let relative_start = to_integer_or_infinity(to_number(
         &args.first().cloned().unwrap_or(Value::Undefined),
@@ -2412,6 +2494,8 @@ fn splice(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsEr
         ));
     }
     let removed = array_species_create(agent, &object, actual_delete_count as f64)?;
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_box(removed);
     for k in 0..actual_delete_count {
         let value = match dense_own_element(&object, actual_start + k) {
             Some(value) => Some(value),
@@ -2424,10 +2508,11 @@ fn splice(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsEr
                 }
             }
         };
-        if let Some(value) = value
-            && !removed.create_data_property_index(k, value)?
-        {
-            removed.create_data_property_or_throw(&key(k), value)?;
+        if let Some(value) = value {
+            roots.root_value(value);
+            if !removed.create_data_property_index(k, value)? {
+                removed.create_data_property_or_throw(&key(k), value)?;
+            }
         }
     }
     removed.set(
@@ -2451,7 +2536,10 @@ fn splice(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsEr
                 }
             };
             match value {
-                Some(value) => set_own_element(&object, to, value)?,
+                Some(value) => {
+                    roots.root_value(value);
+                    set_own_element(&object, to, value)?;
+                }
                 None => delete_property_or_throw(&object, &key(to))?,
             }
         }
@@ -2479,7 +2567,10 @@ fn splice(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsEr
                 }
             };
             match value {
-                Some(value) => set_own_element(&object, to, value)?,
+                Some(value) => {
+                    roots.root_value(value);
+                    set_own_element(&object, to, value)?;
+                }
                 None => delete_property_or_throw(&object, &key(to))?,
             }
             k -= 1;
@@ -2501,7 +2592,7 @@ fn splice(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsEr
 /// element's toLocaleString is invoked with the locales/options arguments).
 fn to_locale_string(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsError> {
     require_object_coercible(this)?;
-    let object = crate::context::to_object(agent, this)?;
+    let (object, _roots) = to_object_rooted(agent, this)?;
     let length = length_of_array_like(agent, &object)?;
     let locales = args.first().cloned().unwrap_or(Value::Undefined);
     let options = args.get(1).cloned().unwrap_or(Value::Undefined);
@@ -2540,7 +2631,7 @@ fn to_locale_string(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<V
 /// spec 23.1.3.32 Array.prototype.toReversed.
 fn to_reversed(agent: &mut Agent, this: &Value, _args: &[Value]) -> Result<Value, JsError> {
     require_object_coercible(this)?;
-    let object = crate::context::to_object(agent, this)?;
+    let (object, _roots) = to_object_rooted(agent, this)?;
     let length = length_of_array_like(agent, &object)?;
     // spec step 3: ArrayCreate — @@species is ignored (ignores-species.js).
     let array = array_create(agent, length as f64)?;
@@ -2555,7 +2646,7 @@ fn to_reversed(agent: &mut Agent, this: &Value, _args: &[Value]) -> Result<Value
 /// spec 23.1.3.33 Array.prototype.toSorted.
 fn to_sorted(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsError> {
     require_object_coercible(this)?;
-    let object = crate::context::to_object(agent, this)?;
+    let (object, _roots) = to_object_rooted(agent, this)?;
     let comparefn = args.first().cloned().unwrap_or(Value::Undefined);
     if !matches!(comparefn.kind(), ValueKind::Undefined) && !is_callable(&comparefn) {
         return Err(JsError::new(
@@ -2600,7 +2691,7 @@ fn to_sorted(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, J
 /// spec 23.1.3.34 Array.prototype.toSpliced.
 fn to_spliced(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsError> {
     require_object_coercible(this)?;
-    let object = crate::context::to_object(agent, this)?;
+    let (object, _roots) = to_object_rooted(agent, this)?;
     let length = length_of_array_like(agent, &object)?;
     let relative_start = to_integer_or_infinity(to_number(
         &args.first().cloned().unwrap_or(Value::Undefined),
@@ -2669,7 +2760,7 @@ fn to_spliced(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, 
 /// spec 23.1.3.35 Array.prototype.toString.
 fn to_string_method(agent: &mut Agent, this: &Value, _args: &[Value]) -> Result<Value, JsError> {
     require_object_coercible(this)?;
-    let object = crate::context::to_object(agent, this)?;
+    let (object, _roots) = to_object_rooted(agent, this)?;
     let join_method = get(agent, &object, &JsString::from_utf8("join"))?;
     let func = if is_callable(&join_method) {
         join_method
@@ -2686,7 +2777,7 @@ fn to_string_method(agent: &mut Agent, this: &Value, _args: &[Value]) -> Result<
 /// spec 23.1.3.36 Array.prototype.unshift.
 fn unshift(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsError> {
     require_object_coercible(this)?;
-    let object = crate::context::to_object(agent, this)?;
+    let (object, _roots) = to_object_rooted(agent, this)?;
     let length = length_of_array_like(agent, &object)?;
     let arg_count = args.len() as u64;
     if arg_count > 0 {
@@ -2732,14 +2823,14 @@ fn unshift(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsE
 /// spec 23.1.3.37 Array.prototype.values.
 fn values(agent: &mut Agent, this: &Value, _args: &[Value]) -> Result<Value, JsError> {
     require_object_coercible(this)?;
-    let object = crate::context::to_object(agent, this)?;
+    let (object, _roots) = to_object_rooted(agent, this)?;
     create_array_iterator(agent, object, ArrayIterationKind::Value)
 }
 
 /// spec 23.1.3.38 Array.prototype.with.
 fn with(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsError> {
     require_object_coercible(this)?;
-    let object = crate::context::to_object(agent, this)?;
+    let (object, _roots) = to_object_rooted(agent, this)?;
     let length = length_of_array_like(agent, &object)?;
     let relative_index = to_integer_or_infinity(to_number(
         &args.first().cloned().unwrap_or(Value::Undefined),
@@ -2896,14 +2987,22 @@ fn attach_from_async_await(
     state: Rc<RefCell<FromAsyncState>>,
     value: Value,
 ) -> Result<(), JsError> {
+    // The state (whose fields include the array and the capability's promise)
+    // is only registered in the traced handler table once the first handler is
+    // made below; `promise_resolve` and the handler builds allocate before that.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root(&state);
     let promise_ctor = agent
         .current_realm()?
         .intrinsics
         .get("%Promise%")
         .unwrap_or(Value::Undefined);
     let promise = crate::promise::promise_resolve(agent, &promise_ctor, value)?;
+    roots.root_value(promise);
     let on_fulfilled = make_from_async_handler(agent, state.clone(), false)?;
+    roots.root_value(on_fulfilled);
     let on_rejected = make_from_async_handler(agent, state.clone(), true)?;
+    roots.root_value(on_rejected);
     crate::promise::perform_promise_then(
         agent,
         &promise,
@@ -3128,6 +3227,10 @@ fn from_async(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, 
         .get("%Promise%")
         .unwrap_or(Value::Undefined);
     let capability = crate::promise::new_promise_capability(agent, &promise_ctor)?;
+    // The capability is a Rust local until the state takes it, across the array
+    // construction and iterator setup below.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root(&capability);
     let reject = capability.reject;
     let promise = capability.promise;
     let result = (|| -> Result<(), JsError> {
@@ -3190,6 +3293,7 @@ fn from_async(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, 
             capability,
             phase: FromAsyncPhase::Mapped,
         }));
+        roots.root(&state);
         // Kick the loop: the first Await is on the raw element 0
         // (array-like) or on the first IteratorStep (iterator path).
         if is_array_like {
@@ -3281,6 +3385,8 @@ fn async_iterator_from(
         next,
     };
     let async_iterator = crate::async_await::async_from_sync_iterator(agent, &sync_record)?;
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_box(async_iterator);
     let async_value = Value::Object(async_iterator);
     let next = get_property(
         agent,
@@ -3313,6 +3419,10 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
         .get("%Object.prototype%")
         .and_then(|value| as_object(&value));
     let array_proto = JsObject::array_create(object_proto, 0.0)?;
+    // The prototype is only a Rust local across the constructor's creation, and
+    // the intrinsics define below comes after it.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_box(array_proto);
     let array_proto_value = Value::Object(array_proto);
 
     let array_ctor = Function::create_builtin(
@@ -3322,6 +3432,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
         Some(Box::new(placeholder("Array"))),
         None,
     )?;
+    roots.root_box(array_ctor);
     let array_ctor_value = Value::Function(array_ctor);
 
     realm.intrinsics.define(ARRAY, array_ctor_value);

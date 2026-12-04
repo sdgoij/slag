@@ -880,6 +880,8 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
         .get("%Object.prototype%")
         .and_then(|value| as_object(&value));
     let date_proto = JsObject::ordinary_object_create(object_proto);
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_box(date_proto);
     let date_proto_value = Value::Object(date_proto);
 
     let date_ctor = Function::create_builtin(
@@ -889,6 +891,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
         Some(Box::new(placeholder("Date"))),
         None,
     )?;
+    roots.root_box(date_ctor);
     let date_ctor_value = Value::Function(date_ctor);
 
     realm.intrinsics.define(DATE, date_ctor_value);

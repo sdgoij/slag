@@ -13,11 +13,12 @@
 //! and every box header carries a per-type vtable, so the erased walk can
 //! trace and drop a box it only knows by address.
 //!
-//! Soundness invariant: **every live `Gc<T>` must be reachable from the roots
-//! passed to [`Heap::collect`]** (or from a conservative stack scan, which the
-//! arena refinement in GC-1 adds). A `Gc<T>` that is unmarked at sweep time
-//! is dropped while the handle still exists — a use-after-free. The
-//! `--gc-stress` mode (collect on every allocation) is the test net for this.
+//! Soundness invariant: **every live `Gc<T>` must be reachable from the precise
+//! roots** — a traced structure, a [`RootScope`], or a registered root source.
+//! The conservative native-stack scan is gone (`.notes/gc-redesign.md`), so a
+//! `Gc<T>` that is unmarked at sweep time is dropped while the handle still
+//! exists — a use-after-free. The `--gc-stress` mode (collect on every
+//! allocation) is the test net for this.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
@@ -93,8 +94,8 @@ pub trait Trace: 'static {
 pub struct GcAny(*mut GcHeader);
 
 impl GcAny {
-    /// The box base address (the identity used by the conservative stack
-    /// scan and the weak-table compaction after a collection).
+    /// The box base address (the identity used by the weak-table compaction
+    /// after a collection).
     pub fn addr(self) -> usize {
         self.0 as usize
     }
@@ -965,10 +966,9 @@ pub struct Heap {
     /// [`Heap::release_dead_chunks`] once a sweep leaves it with no live box.
     chunks: Vec<ArenaChunk>,
     /// Chunk indices sorted by `start`, so the arena walk visits boxes in
-    /// ascending address order without sorting them per collection (the
-    /// conservative stack scan's list must be sorted). Refreshed by
-    /// `push_chunk` and rebuilt by `release_dead_chunks` (removing a chunk
-    /// shifts the indices).
+    /// ascending address order without sorting them per collection (the region
+    /// scan's address list must be sorted). Refreshed by `push_chunk` and
+    /// rebuilt by `release_dead_chunks` (removing a chunk shifts the indices).
     order: Vec<usize>,
     /// Reclaimed slots by rounded size class (see [`FREE_CLASSES`]): swept
     /// (dead) boxes are reused by `Gc::new` before the bump advances. A box's
@@ -997,23 +997,10 @@ pub struct Heap {
     young_bytes: usize,
     /// `[low, high)` spanning every chunk's allocated slots. A chunk push
     /// widens them; releasing dead chunks recomputes them over the survivors.
-    /// Used as the conservative stack scan's pre-filter and as the write
-    /// barrier's debug-only "is this a box address" check.
+    /// Used as the region scan's pre-filter and as the write barrier's
+    /// debug-only "is this a box address" check.
     arena_low: usize,
     arena_high: usize,
-    /// A5 `--gc-trace`: the stack words the current collection's conservative
-    /// scan examined (reset at the start of each collection, set by
-    /// [`Heap::scan_stack`]). A `Cell` because `scan_stack` borrows `&self`.
-    stack_words: Cell<usize>,
-    /// Scratch for the minor's stack scan: an open-addressed membership table
-    /// over the cohort's addresses (`0` = empty), with `young_table_len` its
-    /// live power-of-two capacity. Kept across collections so the scan does
-    /// not allocate. Replaced the previous sorted-array + binary-search form:
-    /// freeing the last cohort scrambles the next one's allocation order
-    /// (the free list is LIFO), which made the sort the dominant term of a
-    /// minor on an allocation loop (measured 1.6-21 us, bimodal).
-    young_table: Vec<usize>,
-    young_table_len: usize,
 }
 
 /// Round `n` up to the next multiple of `m` (a power of two).
@@ -1021,9 +1008,10 @@ const fn round_up(n: usize, m: usize) -> usize {
     n.div_ceil(m) * m
 }
 
-/// The open-addressed slot for a cohort address in the minor's stack-scan
-/// table. Box addresses are arena slot addresses (16-byte granularity), so
-/// the slot index is the cohort's natural key; the odd multiplier spreads it.
+/// The open-addressed slot for a cohort address in the young cohort's
+/// membership table (the region scan's resolver). Box addresses are arena slot
+/// addresses (16-byte granularity), so the slot index is the cohort's natural
+/// key; the odd multiplier spreads it.
 /// The multiplier is the golden-ratio odd constant for the pointer width,
 /// because the address is already a `usize`: the 64-bit literal does not fit
 /// on wasm32.
@@ -1106,7 +1094,6 @@ pub struct HeapState {
     alloc_since_collect: Cell<u64>,
     major_growth: Cell<usize>,
     minor_growth: Cell<usize>,
-    precise_roots: Cell<bool>,
     swept_since_check: Cell<usize>,
     gc_trace: Cell<bool>,
     gc_trace_records: RefCell<Vec<GcTraceRecord>>,
@@ -1152,7 +1139,6 @@ impl HeapState {
             alloc_since_collect: Cell::new(0),
             major_growth: Cell::new(MAJOR_GROWTH_BASE),
             minor_growth: Cell::new(MINOR_GROWTH_BASE),
-            precise_roots: Cell::new(false),
             swept_since_check: Cell::new(0),
             gc_trace: Cell::new(false),
             gc_trace_records: RefCell::new(Vec::new()),
@@ -1626,7 +1612,8 @@ pub struct GcTraceRecord {
     /// The remembered set when the collection started — the barrier's recorded
     /// old->young edges since the last collection.
     pub remembered: usize,
-    /// Stack words the conservative scan examined.
+    /// Stack words the conservative scan examined. Retained in the trace
+    /// format for compatibility; the scan is gone, so this is always `0`.
     pub stack_words: usize,
     /// Bytes the live boxes occupy, from the allocator's counter
     /// ([`Heap::allocated_bytes`] — not the O(live) [`Heap::live_bytes`] walk).
@@ -1695,12 +1682,6 @@ struct GcTraceStart {
 }
 
 impl Heap {
-    /// A5: clear the per-collection scan counter. Called by each entry point
-    /// before it (maybe) scans the stack.
-    fn reset_trace_start(&self) {
-        self.stack_words.set(0);
-    }
-
     /// A5: capture the pre-collection state, or `None` when tracing is off (the
     /// only cost on the hot path is one TLS read).
     fn trace_start(&self) -> Option<GcTraceStart> {
@@ -1725,7 +1706,7 @@ impl Heap {
             swept,
             young: start.young,
             remembered: start.remembered,
-            stack_words: self.stack_words.get(),
+            stack_words: 0,
             allocated_bytes: self.live_bytes,
             arena_bytes: self.committed_bytes(),
         });
@@ -1814,23 +1795,12 @@ pub fn region_scan_young_only() -> RegionScanScope {
     RegionScanScope { previous }
 }
 
-per_heap!(
-    /// Whether collections trace only explicit roots (see [`RootScope`]) and
-    /// skip the conservative native-stack scan. Off in production while the
-    /// audit runs; the migration's goal is for this to be the only mode.
-    /// Set from a debug build's `--precise-roots`.
-    PRECISE_ROOTS = PreciseRoots => precise_roots: Cell<bool>;
-);
-
-/// Whether the conservative stack scan is disabled for this heap.
-pub fn precise_roots() -> bool {
-    PRECISE_ROOTS.with(|flag| flag.get())
-}
-
-/// Enable or disable the conservative stack scan. See [`precise_roots`].
-pub fn set_precise_roots(enabled: bool) {
-    PRECISE_ROOTS.with(|flag| flag.set(enabled));
-}
+/// Precise roots are now the only mode: the conservative native-stack scan
+/// has been removed, so every collection traces explicit [`RootScope`] slots,
+/// the throw-root table, and the registration tables. This setter is retained
+/// so `--precise-roots` and the test262 harness keep their existing command
+/// lines; it is a no-op.
+pub fn set_precise_roots(_enabled: bool) {}
 
 per_heap!(
     /// A5.1: the current collection interval's stamp. A type that bounds its
@@ -1857,10 +1827,10 @@ pub fn note_ephemeron(key: GcAny, value: GcAny) {
 
 /// The registered ephemeron edges, copied out for a fixpoint.
 ///
-/// Copied rather than taken: the GC-4 precise pass resolves the edges against
-/// its own mark set and the conservative pass then resolves the same edges
-/// against the mark bits, so a fixpoint must leave the registrations in place.
-/// Each caller clears the list once no later fixpoint can read it.
+/// Copied rather than taken: the minor's weak dead set resolves the edges
+/// against its own mark set while a major resolves the same edges against the
+/// mark bits, so a fixpoint must leave the registrations in place. Each caller
+/// clears the list once no later fixpoint can read it.
 fn ephemeron_edges() -> Vec<(GcAny, GcAny)> {
     EPHEMERONS.with(|slot| slot.borrow().clone())
 }
@@ -1918,9 +1888,9 @@ fn resolve_ephemerons() {
     }
 }
 
-/// [`resolve_ephemerons`] over the GC-4 precise mark set instead of the mark
-/// bits. The compaction's dead set is decided from true heap reachability, so
-/// it must not read the conservative mark.
+/// [`resolve_ephemerons`] over an explicit mark set instead of the mark bits.
+/// The minor's compaction dead set is decided from true heap reachability, so
+/// it must not read the mark bits.
 fn resolve_precise_ephemerons(marked: &mut AddrSet) {
     let mut seen = 0usize;
     loop {
@@ -2204,9 +2174,9 @@ fn maybe_stress_collect(fresh: GcAny) {
 /// bit.
 fn drain_young_work(work: &mut Vec<GcAny>) {
     while let Some(any) = work.pop() {
-        // SAFETY: every `GcAny` in `work` is a live box (a root, a box the
-        // conservative scan or remembered set contributed, or a traced child);
-        // the mark bit breaks cycles.
+        // SAFETY: every `GcAny` in `work` is a live box (a root, a
+        // remembered-set entry, or a traced child); the mark bit breaks
+        // cycles.
         unsafe {
             if (*any.0).is_marked() || !(*any.0).is_young() {
                 continue;
@@ -2300,12 +2270,11 @@ per_heap!(
 
 /// A pin: the value it names is a root of every collection until it is dropped.
 ///
-/// This is what makes a handle that does not live on the stack safe. The
-/// conservative stack scan finds Rust-held handles because they sit in stack
-/// words; a handle stored in a heap box — a host's persistent handle, a handle
-/// table — is invisible to it, so without a pin a collection can free the box
-/// and let its address be reused, and the handle then silently aliases
-/// whatever took the slot.
+/// This is what makes a handle stored outside every traced root table safe. A
+/// [`RootScope`] covers a Rust local for a lexical window, and a [`RootSource`]
+/// covers a registered table; a handle in an unregistered host structure has
+/// neither, so without a pin a collection can free the box and let its address
+/// be reused, and the handle then silently aliases whatever took the slot.
 pub struct Pin {
     any: Option<GcAny>,
     /// The pinned list this pin joined, held strongly.
@@ -2419,7 +2388,7 @@ pub fn register_root_source(source: &'static dyn RootSource) {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum GcGeneration {
     /// A young-only collection ([`Heap::collect_minor`] and its
-    /// stack-scanning sibling).
+    /// weak-compaction sibling).
     Minor,
     /// A whole-heap collection ([`Heap::collect`] and its siblings).
     Major,
@@ -2491,6 +2460,13 @@ fn pinned_roots(roots: &[GcAny]) -> Vec<GcAny> {
         }
     });
     ROOT_SCOPE_SLOTS.with(|slots| all.extend(slots.borrow().iter().copied()));
+    // A thrown value a `JsError` carries lives in a Rust local across
+    // allocating frames, so trace the throw-root table like any other root.
+    THROW_ROOTS.with(|roots| {
+        for &(bits, _) in roots.borrow().iter() {
+            crate::value::Value::from_bits(bits).trace(&mut |any| all.push(any));
+        }
+    });
     all
 }
 
@@ -2503,35 +2479,22 @@ thread_local! {
 
 /// An explicit root for a box a runtime function holds across an allocation.
 ///
-/// The collector traces these slots on every collection, so a value can be
-/// kept alive without the conservative stack scan. That is the migration
-/// instrument for precise roots: the scan is the only thing a Rust local
-/// otherwise relies on, and `--precise-roots` disables it.
+/// The collector traces these slots on every collection; with the conservative
+/// native-stack scan gone, a `RootScope` (or a registered root source) is the
+/// only thing that keeps a Rust-local handle alive.
 ///
 /// A scope is a stack of slots: dropping it truncates back to its start, so
 /// nested scopes restore the previous depth exactly. It is thread-local and
 /// `!Send`, matching the collector's thread affinity.
-///
-/// With precise roots off (production today) a scope is *disengaged*: `new`
-/// costs one thread-local read and `root`/`drop` do nothing, so a call site can
-/// be added to a hot path without paying for it until the mode is enabled.
 pub struct RootScope {
     base: usize,
-    engaged: bool,
     _not_send: std::marker::PhantomData<*const ()>,
 }
 
 impl RootScope {
     pub fn new() -> Self {
-        let engaged = precise_roots();
-        let base = if engaged {
-            ROOT_SCOPE_SLOTS.with(|slots| slots.borrow().len())
-        } else {
-            0
-        };
         Self {
-            base,
-            engaged,
+            base: ROOT_SCOPE_SLOTS.with(|slots| slots.borrow().len()),
             _not_send: std::marker::PhantomData,
         }
     }
@@ -2541,9 +2504,6 @@ impl RootScope {
     /// a plain `Copy`/borrowed value: the heap does not move boxes, so only
     /// reachability needs registering.
     pub fn root<T: Trace + ?Sized>(&mut self, value: &T) {
-        if !self.engaged {
-            return;
-        }
         ROOT_SCOPE_SLOTS.with(|slots| {
             let mut slots = slots.borrow_mut();
             value.trace(&mut |any| slots.push(any));
@@ -2553,6 +2513,18 @@ impl RootScope {
     /// Root every box a `Value` points at until the scope drops.
     pub fn root_value(&mut self, value: crate::value::Value) {
         self.root(&value);
+    }
+
+    /// Root every box each value in `values` points at, in one slots borrow.
+    /// Use this for a slice a call site holds across an allocating call (a
+    /// freshly built `Vec<Value>` handed to a constructor).
+    pub fn root_slice(&mut self, values: &[crate::value::Value]) {
+        ROOT_SCOPE_SLOTS.with(|slots| {
+            let mut slots = slots.borrow_mut();
+            for value in values {
+                value.trace(&mut |any| slots.push(any));
+            }
+        });
     }
 
     /// Root a box handle directly (a `Gc<T>`/`Handle<T>`).
@@ -2569,9 +2541,7 @@ impl Default for RootScope {
 
 impl Drop for RootScope {
     fn drop(&mut self) {
-        if self.engaged {
-            ROOT_SCOPE_SLOTS.with(|slots| slots.borrow_mut().truncate(self.base));
-        }
+        ROOT_SCOPE_SLOTS.with(|slots| slots.borrow_mut().truncate(self.base));
     }
 }
 
@@ -2583,6 +2553,70 @@ pub fn trace_root_scopes(visit: &mut dyn FnMut(GcAny)) {
             visit(any);
         }
     });
+}
+
+// Thrown values a `JsError` carries across a Rust `Result` boundary, keyed by
+// encoded bits with a reference count (an error is `Clone`). Unlike a
+// `RootScope`, an error's lifetime is not a lexical scope, so the collector
+// traces these until the last clone is dropped. Only heap values are entries;
+// a `throw 42` needs no root.
+thread_local! {
+    static THROW_ROOTS: RefCell<Vec<(u64, usize)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Root a thrown value carried by a [`crate::error::JsError`] until the error
+/// (and every clone of it) is dropped. A `JsError` crosses allocating Rust
+/// frames before a host reads it, so the value must be collector-visible.
+pub fn root_throw_value(value: crate::value::Value) {
+    let bits = value.bits();
+    if crate::value::Value::encoded_box_address(bits).is_none() {
+        return;
+    }
+    THROW_ROOTS.with(|roots| {
+        if let Ok(mut roots) = roots.try_borrow_mut() {
+            if let Some(entry) = roots.iter_mut().find(|(existing, _)| *existing == bits) {
+                entry.1 += 1;
+            } else {
+                roots.push((bits, 1));
+            }
+        }
+    });
+}
+
+/// Drop one reference to a thrown value rooted by [`root_throw_value`].
+///
+/// The matching release must run unconditionally: a value rooted by an error
+/// that is still alive has to leave the table when its last clone drops.
+pub fn unroot_throw_value(value: crate::value::Value) {
+    let bits = value.bits();
+    if crate::value::Value::encoded_box_address(bits).is_none() {
+        return;
+    }
+    THROW_ROOTS.with(|roots| {
+        if let Ok(mut roots) = roots.try_borrow_mut()
+            && let Some(index) = roots.iter().position(|(existing, _)| *existing == bits)
+        {
+            if roots[index].1 <= 1 {
+                roots.swap_remove(index);
+            } else {
+                roots[index].1 -= 1;
+            }
+        }
+    });
+}
+
+/// The refcounted, non-lexical sibling of [`RootScope`]: keep a value that lives
+/// only in a Rust heap buffer alive across an allocation until the matching
+/// [`unroot_keep_alive`]. It shares the table with [`root_throw_value`]; use it
+/// where a `RootScope` cannot (a buffer whose lifetime is not a stack scope, so
+/// LIFO slot release would be wrong).
+pub fn root_keep_alive(value: crate::value::Value) {
+    root_throw_value(value);
+}
+
+/// Release one reference taken by [`root_keep_alive`].
+pub fn unroot_keep_alive(value: crate::value::Value) {
+    unroot_throw_value(value);
 }
 
 impl Default for Heap {
@@ -3051,9 +3085,6 @@ impl Heap {
             young: Vec::new(),
             arena_low: usize::MAX,
             arena_high: 0,
-            stack_words: Cell::new(0),
-            young_table: Vec::new(),
-            young_table_len: 0,
         }
     }
 
@@ -3147,8 +3178,7 @@ impl Heap {
     /// been classified, so every chunk's live bit is final. A live box keeps
     /// its chunk, so its address is stable and a JIT-baked pointer is
     /// unaffected. Slot reuse already recycles swept addresses, so a released
-    /// chunk adds no new conservative-scan hazard: a stale stack word names no
-    /// live box either way.
+    /// chunk adds no new hazard: a stale address names no live box either way.
     ///
     /// The gate keeps the chunk walk off the common path: releasing only pays
     /// when the committed arena is far above the live set, which is the
@@ -3202,7 +3232,7 @@ impl Heap {
         }
         // `order` indexes `chunks`, which just shrank. Rebuild it sorted by
         // base so the arena walk still yields ascending addresses, and
-        // recompute the range the stack scan pre-filters on.
+        // recompute the range the region scan pre-filters on.
         self.order.clear();
         self.order.extend(0..self.chunks.len());
         let chunks = &self.chunks;
@@ -3285,7 +3315,7 @@ impl Heap {
         self.arena_low = self.arena_low.min(start);
         self.arena_high = self.arena_high.max(end);
         // Keep `order` sorted by chunk base so the arena walk yields an
-        // ascending box list (the stack scan binary-searches it). Chunk
+        // ascending box list (the region scan binary-searches it). Chunk
         // pushes are rare (one per MiB), so the insert is not hot.
         let position = self
             .order
@@ -3332,9 +3362,9 @@ impl Heap {
         }
     }
 
-    /// The live boxes in ascending address order, for the conservative stack
-    /// scan's binary search. Built by the arena walk (already sorted), so no
-    /// per-collection sort is needed.
+    /// The live boxes in ascending address order, for the region scan's binary
+    /// search. Built by the arena walk (already sorted), so no per-collection
+    /// sort is needed.
     fn live_sorted(&self) -> Vec<usize> {
         let mut live = Vec::with_capacity(self.live_boxes);
         self.for_each_live(|header| live.push(header as usize));
@@ -3380,8 +3410,8 @@ impl Heap {
     }
 
     /// The address range spanned by the arena's allocated slots. A pre-filter
-    /// for the stack scan: most stack words are not box addresses, and two
-    /// compares beat a binary search per word. It may include dead slots and
+    /// for the region scan: most words are not box addresses, and two compares
+    /// beat a membership probe per word. It may include dead slots and
     /// inter-chunk gaps, so it never excludes a live box.
     fn live_range(&self) -> (usize, usize) {
         if self.arena_low == usize::MAX {
@@ -3406,10 +3436,8 @@ impl Heap {
     /// stack.
     pub fn collect(&mut self, roots: &[GcAny]) -> Vec<usize> {
         let roots = pinned_roots(roots);
-        let work = roots.clone();
-        self.reset_trace_start();
         let trace = self.trace_start();
-        let swept = self.collect_from_work(work, &roots, false, &mut |_, _| {});
+        let swept = self.collect_from_work(&roots, &mut |_, _| {});
         self.trace_end("major", trace, swept.len());
         swept
     }
@@ -3421,199 +3449,21 @@ impl Heap {
 /// the sweep (a captured FinalizationRegistry heldValue).
 pub type CompactHook<'a> = dyn FnMut(&[usize], &mut dyn FnMut(GcAny)) + 'a;
 
-/// The current thread's committed stack region `[low, high)`, or `None`
-/// when the platform cannot provide it (the collector then relies on the
-/// precise roots alone). The conservative native-stack scan marks every live
-/// box whose address appears as a stack word, so Rust locals and closure
-/// captures holding `Gc<T>` or `Value` survive collection.
-#[cfg(windows)]
-fn stack_bounds() -> Option<(usize, usize)> {
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        // Windows 8+; works for the main thread and worker threads alike.
-        fn GetCurrentThreadStackLimits(low: *mut usize, high: *mut usize) -> i32;
-    }
-    let mut low = 0usize;
-    let mut high = 0usize;
-    // SAFETY: kernel32 writes the two locals; both pointers are valid for
-    // writes and the function always initializes them before returning.
-    let ok = unsafe { GetCurrentThreadStackLimits(&mut low, &mut high) };
-    if ok != 0 && low != 0 && high > low {
-        Some((low, high))
-    } else {
-        None
-    }
-}
-
-/// Linux: the current thread's stack top. `pthread_getattr_np`/`pthread_attr_getstack`
-/// report the exact usable range of the calling thread (guard excluded) — the same
-/// source the Boehm GC uses. Parsing `/proc/self/maps` alone is not reliable here:
-/// adjacent per-thread stacks can be covered by one mapping (and split by nothing
-/// the scan can see), so the region containing the stack pointer may extend past
-/// this thread's stack into a neighbour's guard page, faulting the scan.
-#[cfg(target_os = "linux")]
-fn stack_bounds() -> Option<(usize, usize)> {
-    // A named local's address is a genuine stack location; taking the address
-    // of the literal (`&0usize`) would be const-promoted to the binary's
-    // read-only data, so any mapping lookup would match the wrong region.
-    let probe = 0usize;
-    let sp = &probe as *const usize as usize;
-    let high = match (pthread_stack_top(), maps_stack_top(sp)) {
-        (Some(a), Some(m)) => Some(a.min(m)),
-        (a, m) => a.or(m),
-    }?;
-    (high > sp).then_some((sp, high))
-}
-
-#[cfg(target_os = "linux")]
-fn pthread_stack_top() -> Option<usize> {
-    // SAFETY: `pthread_getattr_np` initializes `attr` for the current thread;
-    // after it succeeds the attribute is valid for `pthread_attr_getstack` and
-    // must be released with `pthread_attr_destroy`.
-    unsafe {
-        let mut attr = std::mem::MaybeUninit::<libc::pthread_attr_t>::uninit();
-        if libc::pthread_getattr_np(libc::pthread_self(), attr.as_mut_ptr()) != 0 {
-            return None;
-        }
-        let mut base: *mut libc::c_void = std::ptr::null_mut();
-        let mut size = 0usize;
-        let got = libc::pthread_attr_getstack(attr.as_ptr(), &mut base, &mut size);
-        let destroyed = libc::pthread_attr_destroy(attr.as_mut_ptr());
-        if got == 0 && destroyed == 0 && !base.is_null() && size > 0 {
-            Some(base as usize + size)
-        } else {
-            None
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn maps_stack_top(sp: usize) -> Option<usize> {
-    // The end of the readable mapping containing `sp` (the guard page is a
-    // separate `---p` mapping, excluded by the read-permission check). Only a
-    // clamp on the pthread bounds: it is the *smaller* endpoint that wins, so
-    // a merged multi-stack mapping can never widen the scan, only narrow it.
-    let text = std::fs::read_to_string("/proc/self/maps").ok()?;
-    for line in text.lines() {
-        let mut fields = line.split_whitespace();
-        let (Some(range), Some(perms)) = (fields.next(), fields.next()) else {
-            continue;
-        };
-        if !perms.contains('r') {
-            continue;
-        }
-        let Some((start, end)) = range.split_once('-') else {
-            continue;
-        };
-        let (Ok(start), Ok(end)) = (
-            usize::from_str_radix(start, 16),
-            usize::from_str_radix(end, 16),
-        ) else {
-            continue;
-        };
-        if start <= sp && sp < end {
-            return Some(end);
-        }
-    }
-    None
-}
-
-/// wasm32: the shadow stack lives in the module's linear memory, and the
-/// platform has no stack API. The module-initial stack pointer is captured by
-/// an `.init_array` constructor, so the scan stops at the real stack top
-/// instead of the end of linear memory. Scanning past the top is not merely
-/// wasteful: the dlmalloc heap and static data live there, so every address
-/// stored in the heap becomes a root, `live` climbs, `swept` stays zero, and
-/// the pause grows with the heap (GC-7). The constructor's own frame sits just
-/// below the initial stack pointer; the frames above it belong to the runtime's
-/// constructor call chain, which holds no GC handles.
-#[cfg(target_arch = "wasm32")]
-fn stack_bounds() -> Option<(usize, usize)> {
-    let probe = 0usize;
-    let sp = &probe as *const usize as usize;
-    let high = WASM_STACK_HIGH.load(core::sync::atomic::Ordering::Relaxed);
-    if high > sp {
-        return Some((sp, high));
-    }
-    // The constructor did not run (a target that does not invoke
-    // `.init_array`): fall back to the memory end. That is wider than the real
-    // stack, so it only widens retention -- it never frees a live box.
-    let end = core::arch::wasm32::memory_size::<0>().saturating_mul(65536);
-    (end > sp).then_some((sp, end))
-}
-
-/// The stack pointer recorded at module initialization (see `stack_bounds`).
-#[cfg(target_arch = "wasm32")]
-static WASM_STACK_HIGH: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-
-#[cfg(target_arch = "wasm32")]
-#[used]
-#[unsafe(link_section = ".init_array")]
-static WASM_STACK_HIGH_INIT: extern "C" fn() = record_wasm_stack_high;
-
-#[cfg(target_arch = "wasm32")]
-extern "C" fn record_wasm_stack_high() {
-    let probe = 0usize;
-    WASM_STACK_HIGH.store(
-        &probe as *const usize as usize,
-        core::sync::atomic::Ordering::Relaxed,
-    );
-}
-
-/// Platforms without a stack-bounds source: no conservative scan.
-#[cfg(not(any(windows, target_os = "linux", target_arch = "wasm32")))]
-fn stack_bounds() -> Option<(usize, usize)> {
-    None
-}
-
 impl Heap {
-    /// Mark-sweep with a conservative native-stack scan: every live box
-    /// whose address appears on the current thread's stack (a raw `Gc<T>`
-    /// local or an encoded `Value` payload) is marked before the precise
-    /// `roots` are traced, then the sweep frees everything unmarked. The
-    /// scan is the safety net for Rust-held handles that no precise root
-    /// can see; it may retain garbage, never free a reachable box.
-    pub fn collect_with_stack(&mut self, roots: &[GcAny]) -> Vec<usize> {
-        self.collect_with_stack_compacting(roots, false, &mut |_, _| {})
-    }
-
-    /// [`Heap::collect_with_stack`] with a GC-4 compaction hook: `compact`
-    /// runs between the mark and the sweep with the addresses of the boxes
-    /// that would be swept (still allocated, so the weak tables can capture
-    /// values into cleanup jobs) and a `retain` closure that marks boxes the
-    /// hook needs to keep alive (a captured heldValue). The retained boxes
-    /// are traced and the ephemeron fixpoint re-runs before the sweep.
-    ///
-    /// `precise` requests a second, scan-free mark (GC-4): the compaction's
-    /// dead set comes from it, so a stale stack word cannot keep a WeakRef
-    /// or FinalizationRegistry target alive. The sweep still uses the
-    /// conservative mark — the scan remains the safety net for Rust-held
-    /// handles, and clearing a weak entry never frees a box.
-    pub fn collect_with_stack_compacting(
+    /// Mark-sweep with a GC-4 compaction hook: `compact` runs between the mark
+    /// and the sweep with the addresses of the boxes that would be swept
+    /// (still allocated, so the weak tables can capture values into cleanup
+    /// jobs) and a `retain` closure that marks boxes the hook needs to keep
+    /// alive (a captured heldValue). The retained boxes are traced and the
+    /// ephemeron fixpoint re-runs before the sweep.
+    pub fn collect_compacting(
         &mut self,
         roots: &[GcAny],
-        precise: bool,
         compact: &mut CompactHook<'_>,
     ) -> Vec<usize> {
-        // The scan starts at a local's address (this frame) and runs to the
-        // stack top, covering every caller frame that may hold a handle.
-        let stack_bottom_marker = 0usize;
-        let sp = &stack_bottom_marker as *const usize as usize;
         let roots = pinned_roots(roots);
-        let mut work: Vec<GcAny> = roots.clone();
-        self.reset_trace_start();
         let trace = self.trace_start();
-        if !precise_roots()
-            && let Some((_low, high)) = stack_bounds()
-            && high > sp
-        {
-            // A0: the arena walk yields the live boxes already sorted by
-            // address (the stack scan binary-searches that list), so no
-            // per-collection sort is needed.
-            let live_sorted = self.live_sorted();
-            self.scan_stack(sp, high, &live_sorted, &mut work);
-        }
-        let swept = self.collect_from_work(work, &roots, precise, compact);
+        let swept = self.collect_from_work(&roots, compact);
         self.trace_end("major", trace, swept.len());
         swept
     }
@@ -3622,12 +3472,11 @@ impl Heap {
     ///
     /// Only the boxes allocated since the last collection are at risk, so only
     /// they are swept; the old generation's mark bits are never touched. The
-    /// mark is seeded from the precise roots, the conservative stack scan
-    /// restricted to young boxes, and the remembered set — the old boxes the
-    /// write barrier recorded. A traced child that is old is not followed: its
-    /// young children are exactly what the remembered set holds. That rule is
-    /// what keeps the cost O(young + remembered + the roots' fan-out) rather
-    /// than O(live).
+    /// mark is seeded from the precise roots and the remembered set — the old
+    /// boxes the write barrier recorded. A traced child that is old is not
+    /// followed: its young children are exactly what the remembered set holds.
+    /// That rule is what keeps the cost O(young + remembered + the roots'
+    /// fan-out) rather than O(live).
     ///
     /// An old box counts as marked for the ephemeron fixpoint (a minor never
     /// sweeps it, so its weakly held value must survive). The boxes the mark did
@@ -3638,25 +3487,24 @@ impl Heap {
     /// `weak_present` says whether the caller's `compact` hook has any weak
     /// structure to compact; when it does not (and no verifier is on) the dead
     /// set has no reader and is not built.
-    pub fn collect_minor_with_stack(
+    pub fn collect_minor_compacting(
         &mut self,
         roots: &[GcAny],
         weak_present: bool,
         compact: &mut CompactHook<'_>,
     ) -> Vec<usize> {
-        self.collect_minor_inner(roots, true, weak_present, compact)
+        self.collect_minor_inner(roots, weak_present, compact)
     }
 
-    /// [`Heap::collect_minor_with_stack`] without the conservative stack scan:
-    /// the deterministic entry point ([`Heap::collect`]'s counterpart for A3).
+    /// The deterministic minor entry point ([`Heap::collect`]'s counterpart
+    /// for A3), without a weak-compaction hook.
     pub fn collect_minor(&mut self, roots: &[GcAny]) -> Vec<usize> {
-        self.collect_minor_inner(roots, false, false, &mut |_, _| {})
+        self.collect_minor_inner(roots, false, &mut |_, _| {})
     }
 
     fn collect_minor_inner(
         &mut self,
         roots: &[GcAny],
-        stack_scan: bool,
         weak_present: bool,
         compact: &mut CompactHook<'_>,
     ) -> Vec<usize> {
@@ -3664,7 +3512,6 @@ impl Heap {
         // it is audited here too (the verifier is O(live) and therefore only on
         // in debug builds and `--gc-stress`).
         self.verify_barrier(roots);
-        self.reset_trace_start();
         let trace = self.trace_start();
         let roots = pinned_roots(roots);
         let mut work: Vec<GcAny> = Vec::new();
@@ -3696,34 +3543,6 @@ impl Heap {
                 }
                 self.seed_minor(any, &mut work);
             }
-        }
-        // The conservative stack scan, restricted to young boxes: an old box on
-        // the stack contributes nothing on its own, and the young cohort is far
-        // shorter than the arena walk a major's scan binary-searches.
-        let probe = 0usize;
-        let sp = &probe as *const usize as usize;
-        if stack_scan
-            && !precise_roots()
-            && let Some((_low, high)) = stack_bounds()
-            && high > sp
-        {
-            let mut young_table = std::mem::take(&mut self.young_table);
-            let cap = (self.young.len() * 2).next_power_of_two().max(16);
-            if young_table.len() < cap {
-                young_table.resize(cap, 0);
-            }
-            young_table[..cap].fill(0);
-            let mask = cap - 1;
-            for &addr in &self.young {
-                let mut index = young_slot(addr, mask);
-                while young_table[index] != 0 {
-                    index = (index + 1) & mask;
-                }
-                young_table[index] = addr;
-            }
-            self.young_table = young_table;
-            self.young_table_len = cap;
-            self.scan_stack_young(sp, high, &mut work);
         }
         // The remembered set: the old boxes a young store reached. They are old,
         // so they are stepped through but never marked — a young box's mark bit
@@ -3771,17 +3590,14 @@ impl Heap {
         // independently), so it is skipped: gathering and sorting the whole
         // cohort measured ~31% of a minor's pause on an allocation loop.
         //
-        // With a weak structure present the set comes from a scan-free mark —
-        // the minor's half of the major's GC-4 rule (`collect_from_work`). A
-        // stale stack word is the conservative scan's safety net for a Rust-held
-        // handle, but it must not keep a *weakly held* target alive, or a dead
-        // `WeakRef`/`FinalizationRegistry` target survives every minor while a
-        // major reclaims it. Reproduced on
-        // `finalization_registry_cleanup_job_runs_under_minor`: the registered
-        // target's address was still on the stack, the minor's mark promoted it,
-        // and only the major's precise set captured the held value into a
-        // cleanup job. The set holds young boxes only, because that is all this
-        // collection may sweep.
+        // With a weak structure present the set comes from a mark over the
+        // precise roots alone: a weakly held target must not be kept alive by
+        // anything but a real edge, or a dead `WeakRef`/`FinalizationRegistry`
+        // target survives every minor while a major reclaims it. Reproduced on
+        // `finalization_registry_cleanup_job_runs_under_minor`: a target the
+        // minor's mark promoted had only the major's precise dead set capture
+        // its held value into a cleanup job. The set holds young boxes only,
+        // because that is all this collection may sweep.
         let mut dead = if weak_present || verify_minor_enabled() {
             let mut dead = if weak_present {
                 let mut marked = AddrSet::default();
@@ -3894,7 +3710,7 @@ impl Heap {
 
     /// Push `any` when it is young; otherwise step through its direct children
     /// and push the young ones, without marking `any`. An old box is never
-    /// marked by a minor collection (see [`Heap::collect_minor_with_stack`]).
+    /// marked by a minor collection (see [`Heap::collect_minor_compacting`]).
     ///
     /// SAFETY: `any` must be a live box.
     unsafe fn seed_minor(&self, any: GcAny, work: &mut Vec<GcAny>) {
@@ -4028,55 +3844,16 @@ impl Heap {
         None
     }
 
-    /// The mark phase shared by [`Heap::collect`] and
-    /// [`Heap::collect_with_stack`]: drain `work` (the roots plus any boxes
-    /// the conservative stack scan found) iteratively, run the GC-4
-    /// compaction hook, then sweep. Returns the addresses of the swept
-    /// boxes.
-    ///
-    /// GC-4: `precise_roots` are the precise roots only — the stack scan's
-    /// findings in `work` are imprecise, since a stale word in a popped
-    /// frame can retain a box the heap no longer reaches. When `precise` is
-    /// requested and the scan found boxes, a second scan-free mark runs
-    /// first and the compaction's dead set comes from it; the sweep still
-    /// uses the conservative mark.
-    fn collect_from_work(
-        &mut self,
-        mut work: Vec<GcAny>,
-        precise_roots: &[GcAny],
-        precise: bool,
-        compact: &mut CompactHook<'_>,
-    ) -> Vec<usize> {
+    /// The major mark phase shared by [`Heap::collect`] and
+    /// [`Heap::collect_compacting`]: drain the roots iteratively, run the GC-4
+    /// compaction hook, then sweep. Returns the addresses of the swept boxes.
+    fn collect_from_work(&mut self, roots: &[GcAny], compact: &mut CompactHook<'_>) -> Vec<usize> {
         // A2: the barrier's exactness is only testable while the young bits
         // still describe the pre-collection heap, so it runs first.
-        self.verify_barrier(precise_roots);
-        // GC-4: precise dead set for the weak tables. Run before the
-        // conservative mark so the compaction decides liveness from true
-        // heap reachability (plus the ephemeron fixpoint), never from stale
-        // stack words. The ephemeron edges registered while tracing the
-        // roots flow through to the conservative pass below.
-        let precise_marked: Option<AddrSet> = if precise && work.len() > precise_roots.len() {
-            let mut marked = AddrSet::default();
-            let mut pwork: Vec<GcAny> = precise_roots.to_vec();
-            while let Some(any) = pwork.pop() {
-                let addr = any.addr();
-                if !marked.insert(addr) {
-                    continue;
-                }
-                // SAFETY: `any` is a live box (a precise root); the mark set
-                // breaks cycles.
-                unsafe {
-                    any.trace(&mut |child| pwork.push(child));
-                }
-            }
-            resolve_precise_ephemerons(&mut marked);
-            Some(marked)
-        } else {
-            None
-        };
+        self.verify_barrier(roots);
+        let mut work: Vec<GcAny> = roots.to_vec();
         // SAFETY: every `GcAny` in `work` is a live box (a root from a live
-        // `Gc<T>`'s `Trace` impl, or a box the scan looked up in the arena);
-        // the mark bit breaks cycles.
+        // `Gc<T>`'s `Trace` impl); the mark bit breaks cycles.
         while let Some(any) = work.pop() {
             unsafe {
                 if any.is_marked() {
@@ -4121,21 +3898,12 @@ impl Heap {
         // re-traced, and the ephemeron fixpoint re-runs (a retained
         // heldValue may itself be a weak key).
         let mut dead: Vec<usize> = Vec::new();
-        if let Some(precise_marked) = precise_marked.as_ref() {
-            self.for_each_live(|header| {
-                let addr = header as usize;
-                if !precise_marked.contains(&addr) {
-                    dead.push(addr);
-                }
-            });
-        } else {
-            self.for_each_live(|header| {
-                // SAFETY: `header` belongs to a live box.
-                if !unsafe { (*header).is_marked() } {
-                    dead.push(header as usize);
-                }
-            });
-        }
+        self.for_each_live(|header| {
+            // SAFETY: `header` belongs to a live box.
+            if !unsafe { (*header).is_marked() } {
+                dead.push(header as usize);
+            }
+        });
         dead.sort_unstable();
         let mut retained: Vec<GcAny> = Vec::new();
         compact(&dead, &mut |any| retained.push(any));
@@ -4364,113 +4132,6 @@ impl Heap {
                 );
             });
         }
-    }
-
-    /// Scan every word in the current thread's live stack region
-    /// `[sp, high)` and push boxes whose address appears there onto `work`.
-    /// `sorted_addrs` is the address set the scan may resolve — the arena's
-    /// live boxes in ascending order for a major (the walk yields it, A0), the
-    /// cohort for a minor — so a membership test is a binary search and a
-    /// coincidental stack word can only be marked when it is a real box
-    /// (imprecise, never unsafe).
-    /// [`Heap::scan_stack`] over the minor's cohort table: the same
-    /// conservative walk, with membership answered by the open-addressed
-    /// table [`Heap::collect_minor_inner`] builds from `young` instead of a
-    /// sorted array. Exact, like the binary search it replaces.
-    fn scan_stack_young(&self, sp: usize, high: usize, work: &mut Vec<GcAny>) {
-        let capacity = self.young_table_len;
-        if capacity == 0 {
-            self.stack_words.set(0);
-            return;
-        }
-        let mask = capacity - 1;
-        let table = &self.young_table[..capacity];
-        let (live_low, live_high) = self.live_range();
-        let find = |addr: usize| {
-            let mut index = young_slot(addr, mask);
-            loop {
-                let slot = table[index];
-                if slot == 0 {
-                    return None;
-                }
-                if slot == addr {
-                    return Some(GcAny(addr as *mut GcHeader));
-                }
-                index = (index + 1) & mask;
-            }
-        };
-        // A box address can appear in many scanned words (every stored
-        // reference to it); push each box once so the work list stays bounded
-        // by the live set no matter how wide the scanned region is.
-        let mut seen: AddrSet = AddrSet::default();
-        let mut addr = sp;
-        let mut words = 0usize;
-        while addr < high {
-            // SAFETY: `[sp, high)` is the current thread's committed stack
-            // (platform stack_bounds guarantees readability); reads are
-            // unaligned so the exact frame layout does not matter.
-            let word = unsafe { std::ptr::read_unaligned::<usize>(addr as *const usize) };
-            if (live_low..=live_high).contains(&word)
-                && let Some(any) = find(word)
-            {
-                if seen.insert(any.addr()) {
-                    work.push(any);
-                }
-            } else if let Some(box_addr) = crate::value::Value::encoded_box_address(word as u64)
-                && (live_low..=live_high).contains(&box_addr)
-                && let Some(any) = find(box_addr)
-                && seen.insert(box_addr)
-            {
-                work.push(any);
-            }
-            addr += std::mem::size_of::<usize>();
-            words += 1;
-        }
-        self.stack_words.set(words);
-    }
-
-    fn scan_stack(&self, sp: usize, high: usize, sorted_addrs: &[usize], work: &mut Vec<GcAny>) {
-        // GC-5: most stack words are not box addresses — skip the search for
-        // words outside the arena's address range.
-        let (live_low, live_high) = self.live_range();
-        let find = |addr: usize| {
-            sorted_addrs
-                .binary_search(&addr)
-                .ok()
-                .map(|index| GcAny(sorted_addrs[index] as *mut GcHeader))
-        };
-        // A box address can appear in many scanned words (every stored
-        // reference to it); push each box once so the work list stays bounded
-        // by the live set no matter how wide the scanned region is.
-        let mut seen: AddrSet = AddrSet::default();
-        let mut addr = sp;
-        let mut words = 0usize;
-        while addr < high {
-            // SAFETY: `[sp, high)` is the current thread's committed stack
-            // (platform stack_bounds guarantees readability); reads are
-            // unaligned so the exact frame layout does not matter.
-            let word = unsafe { std::ptr::read_unaligned::<usize>(addr as *const usize) };
-            if (live_low..=live_high).contains(&word)
-                && let Some(any) = find(word)
-            {
-                // The scan only pushes boxes already in the address set.
-                if seen.insert(any.addr()) {
-                    work.push(any);
-                }
-            } else if let Some(box_addr) = crate::value::Value::encoded_box_address(word as u64)
-                && (live_low..=live_high).contains(&box_addr)
-                && let Some(any) = find(box_addr)
-            {
-                // A box decoded from a tagged Value; the scan only pushes
-                // boxes already live.
-                if seen.insert(box_addr) {
-                    work.push(any);
-                }
-            }
-            addr += std::mem::size_of::<usize>();
-            words += 1;
-        }
-        self.stack_words.set(words);
     }
 
     /// Visit every box the given heap-buffered regions name, from the young
@@ -5022,7 +4683,7 @@ mod tests {
                 }
             }
             let roots: Vec<GcAny> = keep.iter().map(|wide| wide.as_any()).collect();
-            with_heap_mut(|heap| heap.collect_with_stack(&roots));
+            with_heap_mut(|heap| heap.collect(&roots));
             for wide in &keep {
                 assert!(
                     wide.next.borrow().is_some(),
@@ -5032,41 +4693,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn stack_scan_roots_local_gc_handles() {
-        let start = with_heap(|heap| heap.live_count());
-        let a = Gc::new(Node::default());
-        let b = Gc::new(Node::default());
-        a.next.borrow_mut().replace(b);
-        b.next.borrow_mut().replace(a);
-        // The cycle is reachable only through the stack locals; the
-        // conservative scan must keep it alive with no explicit roots.
-        // (black_box takes the addresses, forcing both locals to stack
-        // slots the scan can see.)
-        std::hint::black_box(&a);
-        std::hint::black_box(&b);
-        with_heap_mut(|heap| heap.collect_with_stack(&[]));
-        assert!(a.next.borrow().is_some());
-        assert!(b.next.borrow().is_some());
-        assert_eq!(with_heap(|heap| heap.live_count()), start + 2);
-        let _ = std::hint::black_box((a, b));
-    }
-
-    #[test]
-    fn stack_scan_roots_encoded_value_payloads() {
-        use crate::Handle;
-        use crate::string::JsString;
-        use crate::value::{Value, ValueKind};
-        let start = with_heap(|heap| heap.live_count());
-        let value = Value::String(Handle::new(JsString::from_utf8("stack-scanned")));
-        // `value` is the only reference; taking its address spills it to a
-        // stack slot the scan can see (a `Value` is a NaN-boxed word).
-        std::hint::black_box(&value);
-        with_heap_mut(|heap| heap.collect_with_stack(&[]));
-        assert!(matches!(value.kind(), ValueKind::String(_)));
-        assert_eq!(with_heap(|heap| heap.live_count()), start + 1);
-        let _ = std::hint::black_box(&value);
-    }
     /// The collector's tables travel with the heap: a box allocated under one
     /// state is invisible to a collection of another, and is still there when
     /// its own state is entered again.
@@ -5221,8 +4847,8 @@ mod tests {
     }
 
     /// The precise-root instrument: a box reachable only from a Rust local is
-    /// swept by a scan-free collection, and a [`RootScope`] is what keeps it.
-    /// This is the shape every builtin must convert to (see `.notes/gc-redesign.md`).
+    /// swept by a collection, and a [`RootScope`] is what keeps it. This is the
+    /// shape every builtin must convert to (see `.notes/gc-redesign.md`).
     #[test]
     fn a_root_scope_keeps_a_box_alive_without_the_stack_scan() {
         use crate::handle::Handle;
@@ -5231,28 +4857,19 @@ mod tests {
 
         let state = HeapState::new();
         enter(&state);
-        set_precise_roots(true);
         let value = Value::String(Handle::new(JsString::from_utf8("kept")));
 
         {
             let mut scope = RootScope::new();
             scope.root_value(value);
             let swept = with_heap_mut(|heap| heap.collect(&[]));
-            assert!(
-                swept.is_empty(),
-                "the scoped value survives a precise collection"
-            );
+            assert!(swept.is_empty(), "the scoped value survives a collection");
         }
 
-        // Same local, scope gone: it is not a root, so the scan-free
-        // collection is entitled to sweep it.
+        // Same local, scope gone: it is not a root, so the collection is
+        // entitled to sweep it.
         let swept = with_heap_mut(|heap| heap.collect(&[]));
-        assert_eq!(
-            swept.len(),
-            1,
-            "an unrooted Rust local is collectible (or a scan is required)"
-        );
-        set_precise_roots(false);
+        assert_eq!(swept.len(), 1, "an unrooted Rust local is collectible");
         leave();
     }
 

@@ -244,7 +244,24 @@ pub fn from_property_descriptor(
     desc: &PropertyDescriptor,
     prototype: Option<Handle<JsObject>>,
 ) -> Result<Value, JsError> {
+    // The descriptor's values may be freshly created (a module namespace's
+    // `@@toStringTag` string is minted per `[[GetOwnProperty]]`), and the
+    // object allocation below happens before any of them is stored.
+    let mut roots = crate::heap::RootScope::new();
+    if let Some(value) = &desc.value {
+        roots.root_value(*value);
+    }
+    if let Some(get) = &desc.get {
+        roots.root_value(*get);
+    }
+    if let Some(set) = &desc.set {
+        roots.root_value(*set);
+    }
     let obj = JsObject::ordinary_object_create(prototype.or_else(current_object_proto));
+    // The descriptor object is a bare handle across the property appends, each
+    // of which may allocate; a precise-root collection would sweep it and every
+    // later read of the returned object would see a recycled slot.
+    roots.root_box(obj);
     if let Some(value) = &desc.value {
         obj.create_data_property_or_throw(&JsString::from_utf8("value"), *value)?;
     }

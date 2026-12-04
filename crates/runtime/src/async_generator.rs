@@ -74,6 +74,12 @@ pub struct AsyncGeneratorState {
     /// The address of the generator object this state belongs to; see
     /// [`crate::generator::GeneratorState::object_addr`].
     pub object_addr: usize,
+    /// The generator object itself. A request only holds its own promise, not
+    /// the generator, so a `next()` on `ag()` whose result is dropped would
+    /// otherwise let the object be swept while its request is still pending.
+    /// It is traced only while a request is in flight (see the `Trace` impl),
+    /// so an idle, unreferenced generator is still collectable.
+    pub object_value: Value,
     pub flag: AsyncGeneratorFlag,
     pub queue: VecDeque<AsyncGeneratorRequest>,
     pub current: Option<AsyncGeneratorRequest>,
@@ -100,8 +106,27 @@ pub struct AsyncGeneratorState {
     pub await_kind: AwaitKind,
 }
 
+impl AsyncGeneratorState {
+    /// Whether a request is pending or the body is running, i.e. the generator
+    /// object must stay alive even if the script holds no reference to it.
+    /// Idle states (`SuspendedStart`/`SuspendedYield`/`Completed` with an empty
+    /// queue) may drop the object, which lets `reap_dead_generators` reclaim
+    /// this state.
+    fn keeps_object_alive(&self) -> bool {
+        self.current.is_some()
+            || !self.queue.is_empty()
+            || matches!(
+                self.flag,
+                AsyncGeneratorFlag::Executing | AsyncGeneratorFlag::AwaitingReturn
+            )
+    }
+}
+
 impl Trace for AsyncGeneratorState {
     fn trace(&self, visit: &mut dyn FnMut(GcAny)) {
+        if self.keeps_object_alive() {
+            self.object_value.trace(visit);
+        }
         self.queue.trace(visit);
         self.current.trace(visit);
         self.vm.trace(visit);
@@ -296,6 +321,14 @@ pub fn call_async_generator(
         Value::Undefined,
         data.this_mode == ThisMode::Lexical,
     );
+    // The environment and callee are Rust locals from here until the state is
+    // registered; instantiating the body and reading the function's
+    // `prototype` both allocate, so root them for the whole setup. The
+    // parameter/variable records created during instantiation are reachable
+    // from this environment's chain once the instantiation returns.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_value(function_value);
+    roots.root_box(function_env);
     let context = ExecutionContext {
         function: Some(function_value),
         realm: data.realm,
@@ -362,6 +395,8 @@ pub fn call_async_generator(
         .map(|context| context.clone())
         .ok_or_else(|| JsError::new(ErrorKind::TypeError, "no context to capture".into()))?;
     let body_env = instantiated_context.lexical_environment;
+    roots.root(&instantiated_context);
+    roots.root_box(body_env);
     agent.roots.execution_context_stack.pop();
 
     // OrdinaryCreateFromConstructor (spec 10.2.4): the instance inherits the
@@ -396,6 +431,7 @@ pub fn call_async_generator(
         Rc::new(RefCell::new(AsyncGeneratorState {
             object: object.id(),
             object_addr: object.as_any().addr(),
+            object_value,
             flag: AsyncGeneratorFlag::SuspendedStart,
             queue: VecDeque::new(),
             current: None,
@@ -584,6 +620,10 @@ fn pop_front(
 /// throwing synchronously.
 fn async_generator_next(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsError> {
     let capability = new_capability(agent)?;
+    // The capability is only a Rust local until the request takes ownership; the
+    // `validate`/`state`/result-building calls below allocate.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root(&capability);
     let promise = capability.promise;
     let object_id = match validate(agent, this) {
         Ok(id) => id,
@@ -626,6 +666,8 @@ fn async_generator_return(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let capability = new_capability(agent)?;
+    let mut roots = crux::heap::RootScope::new();
+    roots.root(&capability);
     let promise = capability.promise;
     let object_id = match validate(agent, this) {
         Ok(id) => id,
@@ -671,6 +713,8 @@ fn async_generator_throw(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let capability = new_capability(agent)?;
+    let mut roots = crux::heap::RootScope::new();
+    roots.root(&capability);
     let promise = capability.promise;
     let object_id = match validate(agent, this) {
         Ok(id) => id,
@@ -792,6 +836,15 @@ fn drive(
             agent.roots.execution_context_stack.pop();
             let request = take_current(agent, object_id)?;
             set_flag(agent, object_id, AsyncGeneratorFlag::Completed)?;
+            // The request left the traced state, so it (and its capability's
+            // promise) is reachable only from this frame; `error_value` builds
+            // the TypeError object and allocates before `complete_step` roots
+            // it, which would sweep the promise and make the reject call write
+            // into a recycled cell (heap corruption).
+            let mut roots = crux::heap::RootScope::new();
+            if let Some(request) = &request {
+                roots.root(request);
+            }
             if let Some(request) = request {
                 let rejection = crate::promise::error_value(agent, &error);
                 complete_step(agent, &request, Completion::Throw(rejection), true)?;
@@ -1052,6 +1105,10 @@ fn attach_await(
         .get("%Promise%")
         .unwrap_or(Value::Undefined);
     let promise = promise_resolve(agent, &promise_ctor, value)?;
+    // The resume handlers are built below (each allocates), and the promise is
+    // reachable only from this frame until the reactions store it.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_value(promise);
     // The fulfill/reject resume handlers are created once per generator and
     // reused for every await; an await only changes `await_kind`, so it mints
     // no new builtin closures (the churn a plain async function already avoids
@@ -1073,6 +1130,9 @@ fn attach_await(
             (Some(ok), Some(err)) => (ok, err),
             _ => {
                 let ok = make_await_handler(agent, object_id, false)?;
+                // Building the reject handler allocates before either is stored
+                // on the state; the first is otherwise only a Rust local.
+                roots.root_value(ok);
                 let err = make_await_handler(agent, object_id, true)?;
                 let mut state = state.borrow_mut();
                 state.resume_ok = Some(ok);
@@ -1149,6 +1209,10 @@ fn resume_from_await(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let value = args.first().cloned().unwrap_or(Value::Undefined);
+    // The awaited value drives the resumed body, running entirely from this
+    // frame; nothing else roots it while the VM allocates its first box.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_value(value);
     match kind {
         AwaitKind::Body => {
             let completion = if entry.is_reject {
@@ -1263,6 +1327,12 @@ fn await_return(agent: &mut Agent, object_id: u64, value: Value) -> Result<(), J
         Err(error) => {
             let request = take_current(agent, object_id)?;
             set_flag(agent, object_id, AsyncGeneratorFlag::Completed)?;
+            // As in `drive`: the taken request is unrooted and `error_value`
+            // allocates before `complete_step` roots it.
+            let mut roots = crux::heap::RootScope::new();
+            if let Some(request) = &request {
+                roots.root(request);
+            }
             if let Some(request) = request {
                 let rejection = crate::promise::error_value(agent, &error);
                 complete_step(agent, &request, Completion::Throw(rejection), true)?;
@@ -1284,6 +1354,11 @@ fn complete_step(
     completion: Completion,
     done: bool,
 ) -> Result<(), JsError> {
+    // The request has been taken out of the generator state, so its capability
+    // is reachable only from this Rust argument. Building the iteration result
+    // and the general call both allocate.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root(request);
     match completion {
         Completion::Throw(value) => {
             crate::function::call(

@@ -3810,18 +3810,21 @@ impl Agent {
             }
         }
         let props = object.own_string_props()?;
-        // GC-2: the values accumulate in a local `Vec` the stack scan cannot
-        // see while the next `Handle::new` allocates.
+        // The newly boxed keys accumulate in a local `Vec` the precise
+        // collector cannot see while the next `atom_string_value` allocates;
+        // root each and suppress the window.
         let _stress = crate::ir::StressSuppress::new();
-        let keys: Vec<Value> = props
-            .into_iter()
-            .filter_map(|(key, enumerable)| match key {
-                crux::property::PropertyKey::String(id) if enumerable => {
-                    Some(self.atom_string_value(id))
-                }
-                _ => None,
-            })
-            .collect();
+        let mut roots = crux::heap::RootScope::new();
+        let mut keys: Vec<Value> = Vec::new();
+        for (key, enumerable) in props {
+            if let crux::property::PropertyKey::String(id) = key
+                && enumerable
+            {
+                let value = self.atom_string_value(id);
+                roots.root_value(value);
+                keys.push(value);
+            }
+        }
         let keys: std::rc::Rc<[Value]> = keys.into();
         if let Some(map_id) = shape_map {
             let slot = map_id as usize & (crate::ir::ENUM_KEY_CELLS - 1);
@@ -4592,18 +4595,28 @@ impl Agent {
             // traced agent roots or the native stack, so a threshold-
             // triggered collection there cannot free a box a queued job
             // closure (opaque to tracing) still captures.
+            //
+            // The completion value is a Rust local until the caller stores it,
+            // and a heap completion (`$262.evalScript("(function(){})")` returns
+            // a function) is invisible to precise roots: a collection here swept
+            // it, and the caller then stored a dangling address. Root the `Ok`
+            // completion across the trigger (a thrown value is already rooted by
+            // `JsError`'s throw-root table).
             if self.job_queues_empty() {
+                let mut roots = crux::heap::RootScope::new();
+                if let Ok(value) = &result {
+                    roots.root_value(*value);
+                }
                 self.maybe_collect();
             }
             result
         })
     }
 
-    /// GC-1 slice 3: gather the precise roots and mark-sweep with the
-    /// conservative native-stack scan. Must run at a quiescent point (no
-    /// job closures in flight, no active RefCell borrows on the traced
-    /// tables). Takes `&self` so the `--gc-stress` collector can run it from
-    /// inside code that already holds `&mut Agent` without aliasing it.
+    /// GC-1 slice 3: gather the precise roots and mark-sweep. Must run at a
+    /// quiescent point (no job closures in flight, no active RefCell borrows on
+    /// the traced tables). Takes `&self` so the `--gc-stress` collector can run
+    /// it from inside code that already holds `&mut Agent` without aliasing it.
     pub fn collect_garbage(&self) {
         self.collect_garbage_with(None);
     }
@@ -4739,9 +4752,9 @@ impl Agent {
         };
         let mut swept_addrs = crux::heap::with_heap_mut(|heap| {
             if minor {
-                heap.collect_minor_with_stack(&roots, has_weak, compact)
+                heap.collect_minor_compacting(&roots, has_weak, compact)
             } else {
-                heap.collect_with_stack_compacting(&roots, has_weak, compact)
+                heap.collect_compacting(&roots, compact)
             }
         });
         let swept = swept_addrs.len();
@@ -4840,10 +4853,9 @@ impl Agent {
         }
     }
 
-    /// `--precise-roots`: skip the conservative native-stack scan, so only
-    /// explicit [`crux::heap::RootScope`]s (and the other precise sources) keep
-    /// a value alive. An audit mode: pair it with `--gc-stress`, where a value
-    /// held only in a Rust local is collectible and its loss is a bug to root.
+    /// `--precise-roots`: retained for command-line compatibility. Precise
+    /// roots are now the only mode — the conservative native-stack scan has
+    /// been removed — so this is a no-op.
     pub fn set_precise_roots(&self, enabled: bool) {
         crux::heap::set_precise_roots(enabled);
     }
@@ -4866,12 +4878,9 @@ impl Agent {
         // or bound functions) are filtered out.
         self.reap_dead_functions();
         self.reap_dead_wrappers();
-        // A `StressSuppress` window — and a running compile — holds GC handles
-        // in local buffers the stack scan cannot see, which is the whole reason
-        // the window suppresses the per-allocation collector. A safe-point
-        // collection is just as unsafe inside it: a handler held only in a
-        // builtin's local `Vec` would be swept out from under the call. So the
-        // window suppresses this trigger too.
+        // A running compile holds GC handles in the compiler's local step
+        // buffers the collector cannot see; a safe-point collection inside the
+        // compile would sweep them, so the compile suppresses this trigger.
         let suppressed = crate::ir::is_compiling();
         let (young, young_bytes) =
             crux::heap::with_heap(|heap| (heap.young_count(), heap.young_bytes()));

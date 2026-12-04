@@ -1624,11 +1624,10 @@ where
         ));
     }
     let iterator = crate::expr::get_iterator(agent, items)?;
-    // GC-2: the group keys and element Values accumulate in a local Vec the
-    // stack scan cannot see while the next iterator step / callback call
-    // allocates — suppress `--gc-stress` for the loop so the half-built
-    // groups cannot be swept.
+    // The group keys and element Values accumulate in a local Vec while the
+    // next iterator step / callback call allocates.
     let _stress = crate::ir::StressSuppress::new();
+    let mut roots = crux::heap::RootScope::new();
     let mut groups: Vec<(Value, Vec<Value>)> = Vec::new();
     let mut k = 0u64;
     loop {
@@ -1666,8 +1665,15 @@ where
             .iter_mut()
             .find(|(existing, _)| same_value(existing, &key))
         {
-            Some((_, elements)) => elements.push(next),
-            None => groups.push((key, vec![next])),
+            Some((_, elements)) => {
+                roots.root_value(next);
+                elements.push(next);
+            }
+            None => {
+                roots.root_value(key);
+                roots.root_value(next);
+                groups.push((key, vec![next]));
+            }
         }
         k += 1;
     }
@@ -1676,16 +1682,19 @@ where
 
 /// GroupBy (spec 7.3.38) with ~collection~ key coercion: `Map.groupBy`.
 fn map_group_by(agent: &mut Agent, _this: &Value, args: &[Value]) -> Result<Value, JsError> {
-    // GC-2: the collected groups sit in a local Vec the stack scan cannot
-    // see from `group_by`'s loop through the map build (each callback call
-    // and array build allocates) — suppress `--gc-stress` for the whole
-    // operation so the half-built groups cannot be swept.
-    let _stress = crate::ir::StressSuppress::new();
     let items = args.first().cloned().unwrap_or(Value::Undefined);
     let callback = args.get(1).cloned().unwrap_or(Value::Undefined);
     let groups = group_by(agent, &items, &callback, |_agent, key| {
         Ok(canonicalize_key(key))
     })?;
+    // The collected groups are a local Vec once `group_by` returns; root every
+    // key and element across the map build below.
+    let _stress = crate::ir::StressSuppress::new();
+    let mut roots = crux::heap::RootScope::new();
+    for (key, elements) in &groups {
+        roots.root_value(*key);
+        roots.root_slice(elements);
+    }
     let proto = agent
         .current_realm()?
         .intrinsics
@@ -1693,9 +1702,11 @@ fn map_group_by(agent: &mut Agent, _this: &Value, args: &[Value]) -> Result<Valu
         .and_then(|value| as_object(&value))
         .ok_or_else(|| JsError::new(ErrorKind::TypeError, "%Map.prototype% missing".into()))?;
     let map = JsObject::ordinary_object_create(Some(proto));
+    roots.root_box(map);
     let mut data = Vec::with_capacity(groups.len());
     for (key, elements) in groups {
         let array = crate::builtins::array::array_from_values(agent, &elements)?;
+        roots.root_value(array);
         data.push(Some((key, array)));
     }
     agent.register_map(map.id(), crate::agent::MapCollection::from_entries(data));
@@ -1814,6 +1825,7 @@ fn weak_set_construct(
 /// Install the Map/Set/WeakMap/WeakSet intrinsics and global bindings during
 /// SetDefaultGlobalBindings (spec 24.1, 24.2, 26.3, 26.4).
 pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
+    let mut roots = crux::heap::RootScope::new();
     let object_proto = realm
         .intrinsics
         .get("%Object.prototype%")
@@ -1828,6 +1840,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
 
     // ---- Map ----
     let map_proto = JsObject::ordinary_object_create(object_proto);
+    roots.root_box(map_proto);
     let map_proto_value = Value::Object(map_proto);
     let map_ctor = Function::create_builtin(
         Some(JsString::from_utf8("Map")),
@@ -1836,6 +1849,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
         Some(Box::new(placeholder("Map"))),
         None,
     )?;
+    roots.root_box(map_ctor);
     let map_ctor_value = Value::Function(map_ctor);
     realm.intrinsics.define(MAP, map_ctor_value);
     realm.intrinsics.define(MAP_PROTO, map_proto_value);
@@ -1870,6 +1884,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
         None,
         None,
     )?;
+    roots.root_box(group_by);
     realm
         .intrinsics
         .define(MAP_GROUP_BY, Value::Function(group_by));
@@ -1891,6 +1906,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
         None,
         None,
     )?;
+    roots.root_box(map_species);
     realm
         .intrinsics
         .define(MAP_SPECIES, Value::Function(map_species));
@@ -1962,6 +1978,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
             None,
             None,
         )?;
+        roots.root_box(func);
         realm.intrinsics.define(intrinsic, Value::Function(func));
         if name == "entries" {
             entries_func = Some(Value::Function(func));
@@ -1986,6 +2003,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
         None,
         None,
     )?;
+    roots.root_box(size_getter);
     realm
         .intrinsics
         .define(MAP_SIZE, Value::Function(size_getter));
@@ -2003,6 +2021,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
 
     // %MapIteratorPrototype%.
     let map_iterator_proto = JsObject::ordinary_object_create(object_proto);
+    roots.root_box(map_iterator_proto);
     let map_iterator_proto_value = Value::Object(map_iterator_proto);
     realm
         .intrinsics
@@ -2014,6 +2033,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
         None,
         None,
     )?;
+    roots.root_box(map_next);
     realm
         .intrinsics
         .define(MAP_ITERATOR_NEXT, Value::Function(map_next));
@@ -2038,6 +2058,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
         None,
         function_proto,
     )?;
+    roots.root_box(map_self);
     map_iterator_proto.define_property_key(
         &PropertyKey::Symbol(crux::symbol::well_known("iterator")),
         &PropertyDescriptor {
@@ -2063,6 +2084,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
 
     // ---- Set ----
     let set_proto = JsObject::ordinary_object_create(object_proto);
+    roots.root_box(set_proto);
     let set_proto_value = Value::Object(set_proto);
     let set_ctor = Function::create_builtin(
         Some(JsString::from_utf8("Set")),
@@ -2071,6 +2093,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
         Some(Box::new(placeholder("Set"))),
         None,
     )?;
+    roots.root_box(set_ctor);
     let set_ctor_value = Value::Function(set_ctor);
     realm.intrinsics.define(SET, set_ctor_value);
     realm.intrinsics.define(SET_PROTO, set_proto_value);
@@ -2103,6 +2126,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
         None,
         None,
     )?;
+    roots.root_box(set_species);
     realm
         .intrinsics
         .define(SET_SPECIES, Value::Function(set_species));
@@ -2160,6 +2184,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
             None,
             None,
         )?;
+        roots.root_box(func);
         realm.intrinsics.define(intrinsic, Value::Function(func));
         if name == "values" {
             values_func_opt = Some(Value::Function(func));
@@ -2213,6 +2238,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
         None,
         None,
     )?;
+    roots.root_box(set_size_getter);
     realm
         .intrinsics
         .define(SET_SIZE, Value::Function(set_size_getter));
@@ -2230,6 +2256,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
 
     // %SetIteratorPrototype%.
     let set_iterator_proto = JsObject::ordinary_object_create(object_proto);
+    roots.root_box(set_iterator_proto);
     let set_iterator_proto_value = Value::Object(set_iterator_proto);
     realm
         .intrinsics
@@ -2241,6 +2268,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
         None,
         None,
     )?;
+    roots.root_box(set_next);
     realm
         .intrinsics
         .define(SET_ITERATOR_NEXT, Value::Function(set_next));
@@ -2262,6 +2290,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
         None,
         function_proto,
     )?;
+    roots.root_box(set_self);
     set_iterator_proto.define_property_key(
         &PropertyKey::Symbol(crux::symbol::well_known("iterator")),
         &PropertyDescriptor {
@@ -2287,6 +2316,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
 
     // ---- WeakMap ----
     let weak_map_proto = JsObject::ordinary_object_create(object_proto);
+    roots.root_box(weak_map_proto);
     let weak_map_proto_value = Value::Object(weak_map_proto);
     let weak_map_ctor = Function::create_builtin(
         Some(JsString::from_utf8("WeakMap")),
@@ -2295,6 +2325,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
         Some(Box::new(placeholder("WeakMap"))),
         None,
     )?;
+    roots.root_box(weak_map_ctor);
     let weak_map_ctor_value = Value::Function(weak_map_ctor);
     realm.intrinsics.define(WEAK_MAP, weak_map_ctor_value);
     realm
@@ -2338,6 +2369,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
             None,
             None,
         )?;
+        roots.root_box(func);
         realm.intrinsics.define(intrinsic, Value::Function(func));
         weak_map_proto.define_property(
             &JsString::from_utf8(name),
@@ -2365,6 +2397,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
 
     // ---- WeakSet ----
     let weak_set_proto = JsObject::ordinary_object_create(object_proto);
+    roots.root_box(weak_set_proto);
     let weak_set_proto_value = Value::Object(weak_set_proto);
     let weak_set_ctor = Function::create_builtin(
         Some(JsString::from_utf8("WeakSet")),
@@ -2373,6 +2406,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
         Some(Box::new(placeholder("WeakSet"))),
         None,
     )?;
+    roots.root_box(weak_set_ctor);
     let weak_set_ctor_value = Value::Function(weak_set_ctor);
     realm.intrinsics.define(WEAK_SET, weak_set_ctor_value);
     realm
@@ -2413,6 +2447,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
             None,
             None,
         )?;
+        roots.root_box(func);
         realm.intrinsics.define(intrinsic, Value::Function(func));
         weak_set_proto.define_property(
             &JsString::from_utf8(name),

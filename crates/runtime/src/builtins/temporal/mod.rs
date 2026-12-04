@@ -100,6 +100,10 @@ pub fn install_constructor(
         .get("%Object.prototype%")
         .and_then(|value| as_object(&value));
     let proto = JsObject::ordinary_object_create(object_proto);
+    // The prototype is only a Rust local across the constructor's creation,
+    // which allocates before the intrinsic define below.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_box(proto);
     let proto_value = Value::Object(proto);
 
     let ctor = Function::create_builtin(
@@ -109,6 +113,7 @@ pub fn install_constructor(
         Some(Box::new(placeholder(name))),
         None,
     )?;
+    roots.root_box(ctor);
     let ctor_value = Value::Function(ctor);
 
     realm.intrinsics.define(intrinsic, ctor_value);

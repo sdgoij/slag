@@ -89,6 +89,7 @@ fn weakly_holdable(agent: &Agent, value: &Value) -> Result<(), JsError> {
 /// Install WeakRef and FinalizationRegistry (spec 26.1, 26.2) during
 /// SetDefaultGlobalBindings.
 pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
+    let mut roots = crux::heap::RootScope::new();
     let object_proto = realm
         .intrinsics
         .get("%Object.prototype%")
@@ -96,6 +97,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
 
     // %WeakRef% (26.1.1) and %WeakRef.prototype% (26.1.3).
     let weak_ref_proto = JsObject::ordinary_object_create(object_proto);
+    roots.root_box(weak_ref_proto);
     let weak_ref_proto_value = Value::Object(weak_ref_proto);
     let weak_ref_ctor = Function::create_builtin(
         Some(JsString::from_utf8("WeakRef")),
@@ -104,6 +106,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
         Some(Box::new(placeholder("WeakRef"))),
         None,
     )?;
+    roots.root_box(weak_ref_ctor);
     let weak_ref_ctor_value = Value::Function(weak_ref_ctor);
     realm.intrinsics.define(WEAK_REF, weak_ref_ctor_value);
     realm
@@ -138,6 +141,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
         None,
         None,
     )?;
+    roots.root_box(deref);
     realm
         .intrinsics
         .define(WEAK_REF_DEREF, Value::Function(deref));
@@ -167,6 +171,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
     // %FinalizationRegistry% (26.2.1) and %FinalizationRegistry.prototype%
     // (26.2.3).
     let fr_proto = JsObject::ordinary_object_create(object_proto);
+    roots.root_box(fr_proto);
     let fr_proto_value = Value::Object(fr_proto);
     let fr_ctor = Function::create_builtin(
         Some(JsString::from_utf8("FinalizationRegistry")),
@@ -175,6 +180,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
         Some(Box::new(placeholder("FinalizationRegistry"))),
         None,
     )?;
+    roots.root_box(fr_ctor);
     let fr_ctor_value = Value::Function(fr_ctor);
     realm
         .intrinsics
@@ -215,6 +221,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
             None,
             None,
         )?;
+        roots.root_box(method);
         realm.intrinsics.define(key, Value::Function(method));
         fr_proto.define_property(
             &JsString::from_utf8(name),

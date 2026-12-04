@@ -117,6 +117,7 @@ fn get_options_object(_agent: &mut Agent, options: &Value) -> Result<Value, JsEr
 }
 
 pub fn install(realm: &Handle<Realm>, intl_value: &Value) -> Result<(), JsError> {
+    let mut roots = crux::heap::RootScope::new();
     let object_proto = realm
         .intrinsics
         .get("%Object.prototype%")
@@ -126,6 +127,7 @@ pub fn install(realm: &Handle<Realm>, intl_value: &Value) -> Result<(), JsError>
         .get("%Function.prototype%")
         .and_then(|value| as_object(&value));
     let proto = JsObject::ordinary_object_create(object_proto);
+    roots.root_box(proto);
     let ctor = Function::create_builtin(
         Some(JsString::from_utf8("Segmenter")),
         0,
@@ -133,6 +135,7 @@ pub fn install(realm: &Handle<Realm>, intl_value: &Value) -> Result<(), JsError>
         Some(placeholder("Intl.Segmenter")),
         function_proto,
     )?;
+    roots.root_box(ctor);
     proto.define_property(
         &JsString::from_utf8("constructor"),
         &PropertyDescriptor {
@@ -151,6 +154,7 @@ pub fn install(realm: &Handle<Realm>, intl_value: &Value) -> Result<(), JsError>
         None,
         function_proto,
     )?;
+    roots.root_box(segment);
     realm
         .intrinsics
         .define(SEGMENTER_SEGMENT, Value::Function(segment));
@@ -172,6 +176,7 @@ pub fn install(realm: &Handle<Realm>, intl_value: &Value) -> Result<(), JsError>
         None,
         function_proto,
     )?;
+    roots.root_box(resolved);
     realm
         .intrinsics
         .define(SEGMENTER_RESOLVED_OPTIONS, Value::Function(resolved));
@@ -219,6 +224,7 @@ pub fn install(realm: &Handle<Realm>, intl_value: &Value) -> Result<(), JsError>
         None,
         function_proto,
     )?;
+    roots.root_box(supported);
     realm
         .intrinsics
         .define(SEGMENTER_SUPPORTED_LOCALES_OF, Value::Function(supported));
@@ -252,6 +258,7 @@ pub fn install(realm: &Handle<Realm>, intl_value: &Value) -> Result<(), JsError>
     // %IntlSegmentsPrototype% (ECMA-402 §19.5.2): an ordinary object with
     // %Object.prototype% as its prototype.
     let segments_proto = JsObject::ordinary_object_create(object_proto);
+    roots.root_box(segments_proto);
     let containing = Function::create_builtin(
         Some(JsString::from_utf8("containing")),
         1,
@@ -259,6 +266,7 @@ pub fn install(realm: &Handle<Realm>, intl_value: &Value) -> Result<(), JsError>
         None,
         function_proto,
     )?;
+    roots.root_box(containing);
     realm
         .intrinsics
         .define(SEGMENTS_CONTAINING, Value::Function(containing));
@@ -280,6 +288,7 @@ pub fn install(realm: &Handle<Realm>, intl_value: &Value) -> Result<(), JsError>
         None,
         function_proto,
     )?;
+    roots.root_box(segments_iter);
     realm
         .intrinsics
         .define(SEGMENTS_ITERATOR, Value::Function(segments_iter));
@@ -305,6 +314,7 @@ pub fn install(realm: &Handle<Realm>, intl_value: &Value) -> Result<(), JsError>
         .get("%Iterator.prototype%")
         .and_then(|value| as_object(&value));
     let segment_iter_proto = JsObject::ordinary_object_create(iterator_proto);
+    roots.root_box(segment_iter_proto);
     let next = Function::create_builtin(
         Some(JsString::from_utf8("next")),
         0,
@@ -312,6 +322,7 @@ pub fn install(realm: &Handle<Realm>, intl_value: &Value) -> Result<(), JsError>
         None,
         function_proto,
     )?;
+    roots.root_box(next);
     realm
         .intrinsics
         .define(SEGMENT_ITERATOR_NEXT, Value::Function(next));
@@ -432,6 +443,11 @@ fn create_segments_object(
         .get(SEGMENTS_PROTO)
         .and_then(|value| as_object(&value));
     let object = JsObject::ordinary_object_create(proto);
+    // `string` is a Rust local across the object's creation and the table
+    // insert (a `--gc-stress` collection would otherwise recycle its box).
+    let mut roots = crux::heap::RootScope::new();
+    roots.root(&string);
+    roots.root_box(object);
     let segmenter_id = as_object(segmenter)
         .ok_or_else(|| type_error("Not a Segmenter instance"))?
         .id();
@@ -497,6 +513,11 @@ fn create_segment_iterator(
         .get(SEGMENT_ITERATOR_PROTO)
         .and_then(|value| as_object(&value));
     let object = JsObject::ordinary_object_create(proto);
+    // `string` is a Rust local across the object's creation and the table
+    // insert.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root(&string);
+    roots.root_box(object);
     agent.roots.intl_segment_iterator_data.borrow_mut().insert(
         object.id(),
         SegmentIteratorRecord {
@@ -546,7 +567,12 @@ fn segment_iterator_next(
 
 /// CreateIteratorResultObject (spec 7.4.9).
 fn iterator_result(value: Value, done: bool) -> Result<Value, JsError> {
+    // Root the value *before* the result object's own allocation, which would
+    // otherwise recycle a just-built segment-data object's slot.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_value(value);
     let object = JsObject::ordinary_object_create(None);
+    roots.root_box(object);
     object.create_data_property(&JsString::from_utf8("value"), value)?;
     object.create_data_property(&JsString::from_utf8("done"), Value::Boolean(done))?;
     Ok(Value::Object(object))
@@ -567,7 +593,12 @@ fn create_segment_data_object(
         .get("%Object.prototype%")
         .and_then(|value| as_object(&value));
     let object = JsObject::ordinary_object_create(object_proto);
+    // The object and each value are Rust locals across the defines.
+    let mut object_roots = crux::heap::RootScope::new();
+    object_roots.root_box(object);
     let define = |name: &str, value: Value| -> Result<(), JsError> {
+        let mut roots = crux::heap::RootScope::new();
+        roots.root_value(value);
         object.define_property(
             &JsString::from_utf8(name),
             &PropertyDescriptor {
@@ -679,7 +710,12 @@ fn resolved_options_method(agent: &mut Agent, this: &Value) -> Result<Value, JsE
         .get("%Object.prototype%")
         .and_then(|value| as_object(&value));
     let options = JsObject::ordinary_object_create(object_proto);
+    // The options object and each value are Rust locals across the defines.
+    let mut options_roots = crux::heap::RootScope::new();
+    options_roots.root_box(options);
     let define = |name: &str, value: Value| -> Result<(), JsError> {
+        let mut roots = crux::heap::RootScope::new();
+        roots.root_value(value);
         options.define_property(
             &JsString::from_utf8(name),
             &PropertyDescriptor {
@@ -718,10 +754,14 @@ fn supported_locales_of(
     )?;
     let available = crate::builtins::intl::number_data::NUMBER_FORMAT_LOCALES;
     let mut subset = Vec::new();
+    // Each pushed value is a Rust-heap `Vec` entry across the next boxing.
+    let mut roots = crux::heap::RootScope::new();
     for locale in &requested {
         let base = number_format::strip_unicode_extension(locale);
         if number_format::best_fit(available, &base).is_some() {
-            subset.push(Value::String(Handle::new(JsString::from_utf8(locale))));
+            let value = Value::String(Handle::new(JsString::from_utf8(locale)));
+            roots.root_value(value);
+            subset.push(value);
         }
     }
     crate::builtins::array::array_from_values(agent, &subset)

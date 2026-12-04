@@ -163,6 +163,8 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
         .get("%Object.prototype%")
         .and_then(|value| as_object(&value));
     let bigint_proto = JsObject::ordinary_object_create(object_proto);
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_box(bigint_proto);
     let bigint_proto_value = Value::Object(bigint_proto);
 
     let bigint_ctor = Function::create_builtin(
@@ -172,6 +174,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
         Some(Box::new(placeholder("BigInt"))),
         None,
     )?;
+    roots.root_box(bigint_ctor);
     let bigint_ctor_value = Value::Function(bigint_ctor);
 
     realm.intrinsics.define(BIGINT, bigint_ctor_value);

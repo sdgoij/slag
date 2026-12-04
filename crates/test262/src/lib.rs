@@ -52,9 +52,9 @@ pub mod harness {
         GC_VERIFY.with(|verify| verify.set(enabled));
     }
 
-    /// Enable the precise-root audit for subsequent fixture agents: the
-    /// conservative stack scan is skipped, so a value held only in a Rust
-    /// local is collectible. Use with `--gc-stress` (`.notes/gc-redesign.md`).
+    /// Accepted for compatibility: precise roots are always on. The
+    /// conservative stack scan has been removed (`.notes/gc-redesign.md`), so
+    /// this is a no-op.
     pub fn set_precise_roots(enabled: bool) {
         PRECISE_ROOTS.with(|precise| precise.set(enabled));
     }
@@ -10956,7 +10956,7 @@ var $DONE = function (error) {
         }
         agent
             .initialize_host_defined_realm()
-            .map_err(|e| e.message)?;
+            .map_err(|e| e.message.clone())?;
         agent.set_gc_stress(GC_STRESS.with(|stress| stress.get()));
         agent.set_gc_verify(GC_VERIFY.with(|verify| verify.get()));
         agent.set_precise_roots(PRECISE_ROOTS.with(|precise| precise.get()));
@@ -10971,19 +10971,22 @@ var $DONE = function (error) {
         // scripts.
         agent
             .run_script(ASSERT_THROWS_PRELUDE)
-            .map_err(|e| e.message)?;
+            .map_err(|e| e.message.clone())?;
         if !skip_harness {
-            agent.run_script(HARNESS_PRELUDE).map_err(|e| e.message)?;
+            agent
+                .run_script(HARNESS_PRELUDE)
+                .map_err(|e| e.message.clone())?;
         }
-        runtime::test262_host::install(&mut agent).map_err(|e| e.message)?;
+        runtime::test262_host::install(&mut agent).map_err(|e| e.message.clone())?;
         // The atomicsHelper fixtures drive `$262.agent`: install the host
         // API (start/broadcast/getReport/sleep/monotonicNow) backed by a
         // per-fixture hub shared with the worker threads before the include
         // loads (atomicsHelper.js binds `$262.agent.getReport` at load time).
         if fm.includes.iter().any(|i| i == "atomicsHelper.js") {
             runtime::test262_agent::install(&mut agent, Some(Arc::new(test262_worker_init)))
-                .map_err(|e| e.message)?;
-            runtime::test262_agent::install_set_timeout(&mut agent).map_err(|e| e.message)?;
+                .map_err(|e| e.message.clone())?;
+            runtime::test262_agent::install_set_timeout(&mut agent)
+                .map_err(|e| e.message.clone())?;
         }
         // The real harness include files (testTypedArray.js, propertyHelper.js,
         // testAtomics.js, …) are plain JS built on the globals above; load
@@ -10991,13 +10994,15 @@ var $DONE = function (error) {
         // helper surface.
         for include in &fm.includes {
             let source = harness_include_source(include)?;
-            agent.run_script(&source).map_err(|e| e.message)?;
+            agent.run_script(&source).map_err(|e| e.message.clone())?;
         }
         // Async fixtures (test262 async protocol) complete via `$DONE`; the
         // prelude records the call (and any failure value) in globals the
         // runner reads after the job queue drains.
         if fm.flags.iter().any(|f| f == "async") {
-            agent.run_script(ASYNC_PRELUDE).map_err(|e| e.message)?;
+            agent
+                .run_script(ASYNC_PRELUDE)
+                .map_err(|e| e.message.clone())?;
         }
         // Dynamic-import fixtures load real sibling support files from the
         // submodule; register them (transitively) before the fixture runs.
@@ -11019,9 +11024,9 @@ var $DONE = function (error) {
         {
             drain_jobs_until_done(&mut agent)?;
         } else {
-            agent.run_jobs().map_err(|e| e.message)?;
+            agent.run_jobs().map_err(|e| e.message.clone())?;
         }
-        let realm = agent.current_realm().map_err(|e| e.message)?;
+        let realm = agent.current_realm().map_err(|e| e.message.clone())?;
         let async_failure = if fm.flags.iter().any(|f| f == "async") {
             read_async_completion(&mut agent, &Value::Object(realm.global_object))?
         } else {
@@ -11136,7 +11141,7 @@ var $DONE = function (error) {
         }
         agent
             .initialize_host_defined_realm()
-            .map_err(|e| e.message)?;
+            .map_err(|e| e.message.clone())?;
         agent.set_gc_stress(GC_STRESS.with(|stress| stress.get()));
         agent.set_gc_verify(GC_VERIFY.with(|verify| verify.get()));
         agent.set_precise_roots(PRECISE_ROOTS.with(|precise| precise.get()));
@@ -11146,22 +11151,27 @@ var $DONE = function (error) {
         install_harness_globals(&agent)?;
         agent
             .run_script(ASSERT_THROWS_PRELUDE)
-            .map_err(|e| e.message)?;
+            .map_err(|e| e.message.clone())?;
         if !skip_harness {
-            agent.run_script(HARNESS_PRELUDE).map_err(|e| e.message)?;
+            agent
+                .run_script(HARNESS_PRELUDE)
+                .map_err(|e| e.message.clone())?;
         }
-        runtime::test262_host::install(&mut agent).map_err(|e| e.message)?;
+        runtime::test262_host::install(&mut agent).map_err(|e| e.message.clone())?;
         if fm.includes.iter().any(|i| i == "atomicsHelper.js") {
             runtime::test262_agent::install(&mut agent, Some(Arc::new(test262_worker_init)))
-                .map_err(|e| e.message)?;
-            runtime::test262_agent::install_set_timeout(&mut agent).map_err(|e| e.message)?;
+                .map_err(|e| e.message.clone())?;
+            runtime::test262_agent::install_set_timeout(&mut agent)
+                .map_err(|e| e.message.clone())?;
         }
         for include in &fm.includes {
             let source = harness_include_source(include)?;
-            agent.run_script(&source).map_err(|e| e.message)?;
+            agent.run_script(&source).map_err(|e| e.message.clone())?;
         }
         if fm.flags.iter().any(|f| f == "async") {
-            agent.run_script(ASYNC_PRELUDE).map_err(|e| e.message)?;
+            agent
+                .run_script(ASYNC_PRELUDE)
+                .map_err(|e| e.message.clone())?;
         }
         // Register the fixture as a module plus every dependency its static
         // imports/exports request (resolved against the fixture's directory),
@@ -11175,7 +11185,7 @@ var $DONE = function (error) {
             &JsString::from_utf8(body),
             &[],
         )
-        .map_err(|e| e.message)?;
+        .map_err(|e| e.message.clone())?;
         for request in &parsed.requested_modules {
             register_module_recursive(
                 &mut agent,
@@ -11190,7 +11200,7 @@ var $DONE = function (error) {
             None,
             &[],
         )
-        .map_err(|e| e.message)?;
+        .map_err(|e| e.message.clone())?;
         // A fixture that imports itself (`import './<name>.js'`) must resolve
         // to this same module record, not a second instance of the source:
         // alias the entry under its own specifier so self- and circular
@@ -11211,7 +11221,7 @@ var $DONE = function (error) {
                 })
         });
         if !fixture_specifier.is_empty() && !self_is_synthetic {
-            let realm = agent.current_realm().map_err(|e| e.message)?;
+            let realm = agent.current_realm().map_err(|e| e.message.clone())?;
             realm
                 .loaded_modules
                 .borrow_mut()
@@ -11232,7 +11242,7 @@ var $DONE = function (error) {
             };
         }
         runtime::module::module_declaration_instantiation(&mut agent, &entry)
-            .map_err(|e| e.message)?;
+            .map_err(|e| e.message.clone())?;
         let promise = match runtime::module::module_evaluation(&mut agent, &entry) {
             Ok(promise) => promise,
             Err(e) => {
@@ -11253,12 +11263,12 @@ var $DONE = function (error) {
                         describe_thrown(&mut agent, &value)?
                     ));
                 }
-                return Err(e.message);
+                return Err(e.message.clone());
             }
         };
-        agent.run_jobs().map_err(|e| e.message)?;
+        agent.run_jobs().map_err(|e| e.message.clone())?;
         let rejection = module_settled(&agent, &promise)?;
-        let realm = agent.current_realm().map_err(|e| e.message)?;
+        let realm = agent.current_realm().map_err(|e| e.message.clone())?;
         let async_failure = if fm.flags.iter().any(|f| f == "async") {
             read_async_completion(&mut agent, &Value::Object(realm.global_object))?
         } else {
@@ -11395,7 +11405,7 @@ var $DONE = function (error) {
             &JsString::from_utf8("asyncTestPassed"),
             *global,
         )
-        .map_err(|e| e.message)?;
+        .map_err(|e| e.message.clone())?;
         if !to_boolean(&passed) {
             return Err("async test never called $DONE".into());
         }
@@ -11405,7 +11415,7 @@ var $DONE = function (error) {
             &JsString::from_utf8("asyncTestError"),
             *global,
         )
-        .map_err(|e| e.message)?;
+        .map_err(|e| e.message.clone())?;
         if matches!(error.kind(), ValueKind::Undefined | ValueKind::Null) {
             Ok(None)
         } else {
@@ -11552,15 +11562,15 @@ var $DONE = function (error) {
     fn drain_jobs_until_done(agent: &mut Agent) -> Result<(), String> {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         loop {
-            agent.run_jobs().map_err(|e| e.message)?;
-            let realm = agent.current_realm().map_err(|e| e.message)?;
+            agent.run_jobs().map_err(|e| e.message.clone())?;
+            let realm = agent.current_realm().map_err(|e| e.message.clone())?;
             let passed = runtime::context::get_property(
                 agent,
                 &Value::Object(realm.global_object),
                 &JsString::from_utf8("asyncTestPassed"),
                 Value::Object(realm.global_object),
             )
-            .map_err(|e| e.message)?;
+            .map_err(|e| e.message.clone())?;
             if to_boolean(&passed) || std::time::Instant::now() >= deadline {
                 return Ok(());
             }
@@ -11570,7 +11580,10 @@ var $DONE = function (error) {
 
     /// Minimal native `assert` helper: the surface the vendored fixtures use.
     fn install_harness_globals(agent: &Agent) -> Result<(), String> {
-        let global = agent.current_realm().map_err(|e| e.message)?.global_object;
+        let global = agent
+            .current_realm()
+            .map_err(|e| e.message.clone())?
+            .global_object;
         // The global `assert` is the callable bare function with the helper
         // methods attached (real test262 assert.js defines `assert` as a
         // function), so fixtures calling `assert(x)` directly work.
@@ -11590,7 +11603,7 @@ var $DONE = function (error) {
             None,
             None,
         )
-        .map_err(|e| e.message)?;
+        .map_err(|e| e.message.clone())?;
 
         let same_value = Function::create_builtin(
             Some(JsString::from_utf8("sameValue")),
@@ -11610,7 +11623,7 @@ var $DONE = function (error) {
             None,
             None,
         )
-        .map_err(|e| e.message)?;
+        .map_err(|e| e.message.clone())?;
 
         let not_same_value = Function::create_builtin(
             Some(JsString::from_utf8("notSameValue")),
@@ -11630,7 +11643,7 @@ var $DONE = function (error) {
             None,
             None,
         )
-        .map_err(|e| e.message)?;
+        .map_err(|e| e.message.clone())?;
 
         let assert_true = Function::create_builtin(
             Some(JsString::from_utf8("true")),
@@ -11648,7 +11661,7 @@ var $DONE = function (error) {
             None,
             None,
         )
-        .map_err(|e| e.message)?;
+        .map_err(|e| e.message.clone())?;
 
         let assert_false = Function::create_builtin(
             Some(JsString::from_utf8("false")),
@@ -11666,7 +11679,7 @@ var $DONE = function (error) {
             None,
             None,
         )
-        .map_err(|e| e.message)?;
+        .map_err(|e| e.message.clone())?;
 
         for (name, func) in [
             ("sameValue", same_value),
@@ -11676,7 +11689,7 @@ var $DONE = function (error) {
         ] {
             bare.object
                 .create_data_property(&JsString::from_utf8(name), Value::Function(func))
-                .map_err(|e| e.message)?;
+                .map_err(|e| e.message.clone())?;
         }
 
         let test262_error = Function::create_builtin(
@@ -11688,7 +11701,7 @@ var $DONE = function (error) {
             })),
             None,
         )
-        .map_err(|e| e.message)?;
+        .map_err(|e| e.message.clone())?;
 
         let dollar_error = Function::create_builtin(
             Some(JsString::from_utf8("$ERROR")),
@@ -11700,7 +11713,7 @@ var $DONE = function (error) {
             None,
             None,
         )
-        .map_err(|e| e.message)?;
+        .map_err(|e| e.message.clone())?;
 
         // isConstructor (harness isConstructor.js needs Reflect.construct,
         // which is Phase 16); the abstract op itself is crux-level, so the
@@ -11717,29 +11730,29 @@ var $DONE = function (error) {
             None,
             None,
         )
-        .map_err(|e| e.message)?;
+        .map_err(|e| e.message.clone())?;
 
         global
             .create_data_property(&JsString::from_utf8("assert"), Value::Function(bare))
-            .map_err(|e| e.message)?;
+            .map_err(|e| e.message.clone())?;
         global
             .create_data_property(
                 &JsString::from_utf8("isConstructor"),
                 Value::Function(is_constructor),
             )
-            .map_err(|e| e.message)?;
+            .map_err(|e| e.message.clone())?;
         global
             .create_data_property(
                 &JsString::from_utf8("Test262Error"),
                 Value::Function(test262_error),
             )
-            .map_err(|e| e.message)?;
+            .map_err(|e| e.message.clone())?;
         global
             .create_data_property(
                 &JsString::from_utf8("$ERROR"),
                 Value::Function(dollar_error),
             )
-            .map_err(|e| e.message)?;
+            .map_err(|e| e.message.clone())?;
         Ok(())
     }
 

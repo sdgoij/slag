@@ -376,11 +376,13 @@ fn is_safe_integer(_this: &Value, args: &[Value]) -> Result<Value, JsError> {
 /// Install the Number intrinsics and the global `Number` binding (spec
 /// 21.1.1-21.1.3) during SetDefaultGlobalBindings.
 pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
+    let mut roots = crux::heap::RootScope::new();
     let object_proto = realm
         .intrinsics
         .get("%Object.prototype%")
         .and_then(|value| as_object(&value));
     let number_proto = JsObject::ordinary_object_create(object_proto);
+    roots.root_box(number_proto);
     // spec 21.1.3: %Number.prototype% is a Number object wrapping 0, so
     // `%Object.prototype.toString%` reports "[object Number]" and ToNumber
     // coercion yields 0.
@@ -396,6 +398,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
         Some(Box::new(placeholder("Number"))),
         None,
     )?;
+    roots.root_box(number_ctor);
     let number_ctor_value = Value::Function(number_ctor);
 
     realm.intrinsics.define(NUMBER, number_ctor_value);
@@ -473,6 +476,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
             None,
             function_proto,
         )?;
+        roots.root_box(func);
         number_ctor.define_property(
             &JsString::from_utf8(name),
             &PropertyDescriptor {
@@ -519,6 +523,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
             None,
             None,
         )?;
+        roots.root_box(func);
         realm.intrinsics.define(key, Value::Function(func));
         number_proto.define_property(
             &JsString::from_utf8(name),

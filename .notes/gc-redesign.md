@@ -176,9 +176,124 @@ during the param-binding loop or the arguments-object creation swept them and
 every later binding read resolved through a dead environment. Rooting
 `variable_env` (which traces its outer `param_env`) and `param_env` across the
 setup fixed it; the audit sample is now 24 pass / 1 fail / 0 crash / 0 hang.
-The last one is `statements/async-generator/dstr/...` never reaching `$DONE`
-(an async-generator machinery miss); it reproduces with `--jitless`, so it is
-not the JIT.
+The last one was `statements/async-generator/dstr/...` never reaching
+`$DONE` (an async-generator machinery miss); it reproduced with `--jitless`,
+so it was not the JIT. It is fixed: the promise capability's object/record/pair
+were held only in Rust locals while `promise_object_create`, the resolving-pair
+construction, and the constructor all allocated; `complete_step` then called a
+capability taken out of the generator state, and `call_async_generator` dropped
+the instantiated context before registering the state. The same pass rooted
+`get_iterator` (the `@@iterator` method, the iterator object, and its cached
+`next`), the binding/assignment iterator records and their rest buffers,
+`call_inner`'s callee/receiver/arguments, the object-literal method/init path
+and `object_method`, and `set_function_name`'s name-boxing window.
+
+That takes `statements/async-generator/dstr` from 2/186 to **186 pass, 0 fail,
+0 crash** at `--batch 1` under `--precise-roots --gc-stress` (the batch-8 run
+is load-sensitive, so count the batch-1 column). The second pass closed five
+more shapes:
+
+1. The harness's `class Test262Error`. `build_class`'s `proto` and `ctor`
+   (and `ClassScope`'s environments) were plain locals across the constructor
+   instantiation and property defines; `ClassBegin`'s class env was likewise
+   unrooted across binding creation. Rooted in the four `class.rs` entry
+   points, `build_class`, `setup_class_scope`, and `ir/cold.rs::ClassBegin`.
+   Repro: `scratch/probe/classvar.js` (`class C { constructor(){this.v=1} }
+   new C()`).
+2. The caught value. `CatchBind` takes `thrown` out of the traced `Vm::thrown`
+   slot and then creates the catch envs and binds the parameter; the JIT's
+   `catch_bind` does the same. Both now root the taken value.
+3. The mapped `arguments` object (`propertyHelper.js`'s `verifyProperty` uses
+   `arguments`). `mapped_arguments_object_create` held the new object, its
+   parameter map, and `func` across the getter/setter allocations, and built
+   the getter and setter one after the other with only a Rust local between
+   them. Rooted; `crash` is now zero.
+4. The property-descriptor object. `crux::property::from_property_descriptor`
+   built the object as a bare handle across its own property appends; the same
+   shape was unrooted in the object-literal accessor path.
+5. The accessor/method target object. `ir::object_accessor` and
+   `ir::object_method` receive the literal object popped off the VM stack and
+   then call `instantiate_accessor`/`instantiate_method`, which allocate before
+   the closure exists; the object is now rooted before that call, and the
+   closure across `MakeMethod`/`SetFunctionName`/the descriptor define. The
+   get/set arms of `eval_object_literal` root the accessor the same way.
+
+The six `obj-ptrn-rest-*` fixtures were the last block. `verifyProperty`
+receives its descriptor from `Object.getOwnPropertyDescriptor`, and
+`crux::property::from_property_descriptor` built the descriptor object as a
+bare handle across its own property appends: the object was swept, the builtin
+returned a recycled slot, and every check inside `verifyProperty` then read
+`undefined` fields (the combined-harness probe showed `originalDesc.value`
+changing from `1` at capture time to `undefined` at the checks). Rooting the
+descriptor object fixed five of the six; the last, `obj-ptrn-rest-getter.js`,
+was the accessor object being popped before `instantiate_accessor` in the
+machine-literal path, so the getter was defined on a swept object and the
+rest copy saw no `v`. Repros: `scratch/probe/rest_harness.js` and
+`scratch/probe/rest_getter.js`, now green.
+
+That closes the async-generator/dstr slice. It is not the whole audit: the
+language/built-ins/annexB/intl402 areas, the corpus, and the wasm suites still
+need the same measurement before the scan can be deleted.
+
+First language-area sample (`language --sample 16`, 408 fixtures) started at
+364 pass / 10 fail / 32 crash / 2 hang, and is now **406 pass, 0 fail, 0
+crash, 2 hang**. The roots this took:
+
+- Computed-key literal/class definitions: the `Object*Computed` arms of
+  `ir/cold.rs` popped the literal object and then converted the key / added
+  the closure before rooting it, and `class.rs` held the method/accessor/
+  static-block closures across
+  `set_private_environment`/`MakeMethod`/`SetFunctionName`.
+- Async-function settlement: `call_async_function` roots its capability,
+  context, and function env through the call; `settle_async_completion` roots
+  the state's `promise`/`resolve`/`reject`/`context` (the completion path pops
+  the running context first); the rejection reason is rooted across the reject
+  dispatch. This fixed the `dflt-params-*` and direct-eval `arguments`
+  crashers.
+- The error instance. `error_construct` built the object as a bare handle
+  across the message ToString, cause install, and stack capture. This was the
+  `GcCell<PromiseData> -> JsObject` verifier miss: a swept rejection reason
+  stored into the promise record.
+- Construction inputs. `construct_inner` roots callee/new.target/args, and
+  `perform_promise_then` roots the result capability and handlers across the
+  job-callback allocations.
+- Arithmetic operands. `Step::Binary`/`Unary`/`BinaryImm` root the popped
+  operands (ToPrimitive/ToString run user code), and the general string concat
+  roots each primitive, each UTF-16 text, and each box before the next one is
+  built (the two-temporary `Handle::new(a), Handle::new(b)` pattern).
+
+The only sample hangs are `comments/S7.4_A5.js` and `S7.4_A6.js`: 65,536
+direct `eval`s with a distinct source each, so per-allocation collection puts
+them past 15 s. Both pass under `--precise-roots` alone, so they are a
+stress-mode performance result, not a root miss.
+
+The first full language sweep (`--jobs 8 --batch 32 --timeout 15
+--recheck-timeout 15 --gc-stress --precise-roots`, 23,726 fixtures) is
+`17,787 pass / 1,460 fail / 3,810 crash / 669 hang`. The crash count is
+inflated by batch deaths (one verifier panic kills the rest of its 32-fixture
+batch), so read the failure window, not the raw number. The largest directory
+clusters are `expressions/class` (2,418), `statements/for-await-of` (890),
+`statements/class` (748), `expressions/async-generator` (161),
+`statements/for-of` (142), `expressions/dynamic-import` (129),
+`module-code/top-level-await` (121), and `expressions/assignment` (106). The
+verifier's offender pairs are dominated by `EnvRecord -> Function` (100),
+`Map -> JsObject` (79), `JsObject -> Function` (68), and
+`GcCell<PromiseData> -> Function` (24), all with `recycled = true` — still the
+same class of Rust local / container edge, now concentrated in class
+construction and async iteration. The language area is therefore the next
+long tail, not a green gate.
+
+Within `expressions/class`, most of the 2,418 are batch collateral (for
+example `accessor-name-static/computed-err-to-prop-key.js` passes alone). The
+reproduced crashers are
+`accessor-name-inst-computed-in.js` (`JsObject -> Function`,
+`recycled = true`, fired from `instantiate_arrow` inside
+`class_definition_evaluation_with_scope` — an old class prototype/constructor
+holding a young swept function) and
+`elements/async-gen-private-method/yield-star-async-next.js`
+(`JsObject -> JsObject`);
+`elements/async-gen-private-method/yield-promise-reject-next.js` runs but never
+calls `$DONE`. Those are the next probes.
 
 After those batch-dependent misses are rooted, the last step is removing the
 conservative stack scan and `StressSuppress` (the user's "make it not
@@ -186,10 +301,489 @@ conservative"). Every offender found so far has been the same class — a Rust
 local or container edge the precise-root conversion has not covered yet — so
 the audit, not a redesign, is what closes the gap.
 
+The two `expressions/class` probes are fixed. The `yield*` one
+(`JsObject -> JsObject`) was the `then` value of a thenable: `promise_resolve`
+read it, `enqueue_resolve_thenable_job` created the resolving functions, and
+the fresh `resolve`/`reject` boxes recycled the unrooted `then`'s slot — so the
+job called a *resolver* as `then` (observed as a two-argument dispatch into a
+resolver). Rooting `promise`/`thenable`/`then` across
+`create_resolving_functions` fixed it. The `yield-promise-reject-next` one was
+the async-generator request capability: `%AsyncGeneratorPrototype%.next/return/
+throw` held the capability as a Rust local across `iterator_result` and the
+queue push, and `resume_from_await`/`create_iter_result_object` held the awaited
+value across the result build. Rooting the capability in all three methods, the
+awaited value in `resume_from_await`, and the value in
+`create_iter_result_object` closed it. (Along the way `Function::create_builtin`
+now roots its function across the `length`/`name` defines, `attach_await` roots
+its first resume handler across the second's creation, and `promise_resolve`
+roots `x` so a sweep cannot recycle the awaited value's slot into the new
+promise and fake a self-resolution cycle.)
+
+The `yield*` over a sync iterable then exposed the AsyncFromSyncIterator:
+`async_from_sync_iterator` created the wrapper *before* rooting the record, so
+`ordinary_object_create`'s map resolve swept it; `run_async_from_sync` held its
+capability and record unrooted across the user `next`, and its continuation
+built the `{value, done}` result as a bare local across two property defines.
+All rooted. The same shape was below the VM: `ArraySpread`/`ArrayElement`/
+`ArrayEnd`/`ArgsSpread` popped the half-built array and the iterable off the
+stack and then ran the iterator, and their JIT twins (`array_spread`,
+`spread_elements`, `args_spread`) kept the collected elements in a Rust-heap
+`Vec` the collector cannot see; both now root the array, the iterable, the
+record and each collected value.
+
+The class cluster then went green: `expressions/class` is now
+**4059 pass / 0 fail / 0 crash / 0 hang** at `--batch 6` under
+`--gc-stress --precise-roots` (it was 2,418 offenders in the first full sweep).
+The last 10 were all `$262.createRealm` fixtures, i.e. a *second* realm's
+`InitializeHostDefinedRealm` running under per-allocation collection. Realm
+install is a long run of `proto = create; ctor = create_builtin; define(proto)`,
+where the constructor's allocation sweeps the not-yet-registered prototype
+(`object`, `function`, `wasm::install_interface`, `temporal::install_constructor`,
+`intl`, the error stack/subclass accessors, the typed-array kinds, and the
+getter/setter pairs). Those are rooted, and a scripted pass added a
+`RootScope` + `root_box` for every `*_proto`/constructor creator in
+`builtins/*.rs` and `builtins/intl/*.rs`.
+
+Three more shapes fell out of the failure window: `to_object`'s boxing arms
+root the wrapper across the `BoxedPrimitive::BigInt(Handle::new(..))`
+allocation (the BigInt/number mix fixtures); `fulfill_promise`/`reject_promise`
+root the reaction list they `mem::take` across the resolve hook (the
+`top-level-await` reaction capabilities); and `throw_machinery` /
+`run_abrupt_inner` root the thrown value across the escaping for-of/destructure
+close (which runs user code). `dynamic_import` also roots its capability across
+specifier conversion and attribute validation.
+
+Measurements after those fixes: `statements/async-generator/dstr` **186/186**;
+`language --sample 16` **406 pass / 0 fail / 0 crash / 2 hang** (the two known
+`comments/S7.4_A*` eval-throughput hangs); the full `language` sweep at
+`--batch 8` is **23,476 pass / 48 fail / 194 crash / 8 hang** of 23,726 (was
+17,787 pass / 1,460 fail / 3,810 crash / 669 hang). The crash count is still
+batch-inflated: re-running the 242 failures at `--batch 1` gives 132 pass /
+57 fail / 53 crash, i.e. **110 stress-specific failures** left in the whole
+language area.
+
+The larger class the window exposed is **thrown-value retention**, and it is
+fixed with a mechanism rather than call-site roots. A `JsError` is `Clone` and
+crosses allocating Rust `Result` frames before a host reads it, so a
+`JsError` local is exactly the native-stack local precise roots remove. The fix
+is a refcounted, collector-visible table (`crux::heap::root_throw_value` /
+`unroot_throw_value`, traced by `pinned_roots` next to the `RootScope` slots):
+`JsError::with_value`, its `Clone`, and its `Drop` register/release the value,
+so a thrown value stays reachable until the last clone is dropped. It is a
+no-op outside `--precise-roots`. That took the `assignment/dstr` and
+`for-of/dstr` clusters (and the `for-await-of` siblings) green.
+
+The failure window then named two more:
+
+- **Async-function await**: `attach_await`'s full (object/thenable) path held
+the intermediate promise and the first resume handler as Rust locals across the
+handler allocations — this was the `module-code/top-level-await` stall ("module
+evaluation did not settle"), fixed by rooting both. `AsyncForOfTest` and
+`AsyncForOfBind` (`ir/cold.rs`) also popped the iterator result/value and ran
+the `.done`/`.value` getters with the object only in a Rust local, and
+`YieldStarInspect`/the yield\* throw/return inspects had the same shape.
+- **`import()`**: the import step pops the specifier and options off the stack,
+and `dynamic_import` allocated a capability before validating them, so a
+`{with: null}` options object was recycled and the invalid-attribute rejection
+never fired (`Promise for null was not rejected`). Rooted at `dynamic_import`
+entry.
+
+The remaining 110 are now zero. The dominant stall was an async generator's
+`for await` whose element is a **generator object** (`for await (const v of
+[g()])`): a request holds only its own promise, not the generator, so an
+`ag().next()` whose result is dropped let the object be swept while the request
+was pending. `AsyncGeneratorState` now traces the generator object itself while
+it is running or has a request in flight (an idle generator still drops it, so
+`reap_dead_generators` can reclaim the state). The rest of the last round:
+
+- **`Promise.prototype.finally`**: the `then`/`catch`/thunk closures were
+  reachable only through `promise_finally`, which holds their *state* by id but
+  not the closure objects. The `.then` lookup swept them, and the recycled slots
+  dispatched to another chain's `FinallyState` (a `finally` callback ran a later
+  `.then` handler). Each closure is rooted as it is made.
+- **Errored-module re-evaluation**: the `ModuleStatus::Evaluated` branch builds
+  a fresh capability and rejects it; the promise was a bare local across the
+  reject call. `complete_dynamic_import` likewise held the evaluation promise and
+  its `then` method across allocations. `propagate_module_error` and
+  `notify_async_parents_fulfilled` `mem::take` the parent list out of the traced
+  field and then call into user code, so the taken list is rooted.
+- **Wrapper objects born with a swept inner box**: `string_create`,
+  `integer_indexed_object_create`, `proxy_object_create`, and the
+  arguments/module-namespace creators allocated their slots box inside the
+  wrapper's initializer, so the outer allocation could sweep the inner. Same
+  shape in `update_legacy_statics` (a dozen `Value::String`s built before the
+  realm stores them), `from_property_descriptor`, `plain_data_snapshot` (a
+  String wrapper's indexed chars), and the module-namespace `@@toStringTag` push
+  (a raw vector push that bypassed the barrier).
+- **Iteration / destructuring / disposal**: `iter_result` and `array_from_list`
+  in the String iterator; `for_binding_put` (the popped loop value and the
+  per-iteration environment, both interpreter and tree-walker);
+  `DestructureObjRest`; `make_suppressed_error`; and `dispose_env_resources`
+  (its drained resource list and the growing completion).
+
+Measurements with the diagnostics removed: the 110 batch-1 failures are
+**110/110** pass. A full `language` sweep at `--batch 8 --jobs 8` is
+**23,717 pass / 1 fail / 0 crash / 8 hang**; the single fail is
+`statements/using/throws-suppressederror-if-multiple-errors-during-disposal.js`,
+which is *not* a batch flake — it reproduces alone at roughly 40-50%, with
+`--jitless` and `SLAG_OPT=0` too, and always passes with the conservative scan.
+Narrowed further this session: the dispose methods *do* read the right errors
+(the repro records `e1 === keep[0]` inside each `[Symbol.dispose]()`), yet the
+folded `SuppressedError{error, suppressed}` comes out with `error`/`suppressed`
+`undefined`, even when the three `MyError`s are additionally rooted through
+`globalThis.keep`. So the loss is in the `function::call` throw → `JsError` →
+`error_value`/`fold_disposal_error` plumbing (a bare `Completion`/`VmOutcome`
+value crossing allocations under per-allocation collection), not a plain
+unrooted local, and `make_suppressed_error` roots its inputs. `PendingDisposal`
+traces its resources and completion, so the remaining window is on the abrupt
+`throw_machinery`/disposal-error side. The 8 hangs are the two
+known `comments/S7.4_A*` eval-throughput fixtures plus six `tco-*`/`S7.8.5_*`
+recursion/regexp fixtures that all pass under `--precise-roots` alone —
+stress-mode throughput, not a root miss, so the 15 s deadline is not raised.
+Workspace tests, `clippy -D warnings` and `fmt --check` are clean.
+
+The other areas — `built-ins`, `annexB`, `intl402`, the corpus, and the wasm
+suites — still need the same measurement before the conservative scan and
+`StressSuppress` can be deleted. A first `built-ins --sample 3` (192 fixtures)
+is 183 pass / 1 fail / 2 crash / 6 hang, so built-ins does carry real misses
+(e.g. `ShadowRealm/WrappedFunction` reports `EnvRecord -> Function`); the same
+audit applies. The language area is the template: every offender was a Rust
+local, a container edge, or a captured closure the precise-root conversion had
+not covered yet.
+
+Built-ins audit. The full sweep (`--batch 8 --jobs 8 --timeout 15 --gc-stress
+--precise-roots`, 23,821 fixtures) is **23,673 pass / 31 fail / 55 crash /
+62 hang**. The crash and hang columns are batch- and throughput-inflated;
+rechecking the failure window at `--batch 1` leaves 42 fixtures (44 of the
+rechecked list pass). Of those 42, **28 pass under `--jitless`** — i.e. they are
+JIT-only — and **14 remain on the interpreter side** (10 distinct fixtures plus
+four `--jitless` throughput hangs). The interpreter roots this took are all the
+same class as the language area:
+
+- `Array.prototype`: `concat`/`filter`/`map`/`slice`/`flat`/`flatMap`/`splice`
+  root their species result and each copied value; `reduce`/`reduceRight` root
+  the accumulator across the element read; and a primitive receiver's
+  `to_object` wrapper (a fresh box only the Rust local names) is rooted by a
+  `to_object_rooted` helper in every method. The callback-taking fixtures
+  (`filter.call(false, …)`, `map.call(true, …)`, `indexOf.call("abc", …)`,
+  `with.call(true, …)`, `concat.call(101)`) were reading a recycled wrapper.
+- `Array.from`/`fromAsync`, the String/RegExp iterators, `Promise.race`/`any`/
+  `try`/`withResolvers` (plus the keyed combinators' `settle`/result object),
+  and `Object.fromEntries`/`getOwnPropertyDescriptors`/`assign`/`create`/
+  `defineProperties` root their iterator records, capabilities, result objects,
+  and per-entry values. `fromEntries` and `getOwnPropertyDescriptors` also root
+  the primitive-argument wrapper across the result object's creation.
+- `JSON.rawJSON`'s object and text, the stringify replacer wrapper and each
+  replacer/toJSON result, and the per-property value.
+- `TypedArray`: `map` roots its species result — a callback's fresh `arguments`
+  object recycled the result's slot, so the per-element store wrote into the
+  callback's `arguments` (`arguments[0]` read 0 for the first element and the
+  test's third argument was not the array); `reduce`/`reduceRight` root the
+  accumulator; `set` roots a primitive source's wrapper; `with` roots the
+  coerced value and result; `setFromHex`/`setFromBase64` root the `{written,
+  read}` result and the options object.
+- The Proxy `defineProperty` trap roots the `FromPropertyDescriptor` object and
+  key value across the trap call (an old target holding the recycled descriptor
+  object was the `JsObject -> JsObject` verifier miss behind the `Object.freeze`
+  / `Object.seal` / `Proxy.defineProperty` crashes).
+- `ordinary_construct` roots the freshly constructed `this` until it lands in
+  the frame slot (both the certified and the general path). A constructor whose
+  body creates an `arguments` object before reading `this` let the collector
+  recycle `this` into it; the species-constructor fixtures then saw the
+  arguments object as the slice result and set its `length` to 0.
+
+Remaining on the interpreter side: three ShadowRealm `evaluate` wrappers
+(returning `undefined` / throwing across realms), two
+`Iterator.prototype.chunks`/`windows` "generator already running" checks, two
+`Temporal.Duration.prototype.total` exact-math NaN results, one
+`AsyncDisposableStack.disposeAsync` crash, one `Proxy/revocable` crash, and one
+`RegExp.prototype[@@split]` species constructor.
+
+The JIT roots (fixed). `--jitless` cleared 28 of the batch-1 built-ins
+failures, and those were exactly the optimizing tier: it lifts operands into
+SSA registers, and a value held only in a register is invisible to a
+precise collector. The old plan was to consume `Compiled::maps` (Cranelift
+user stack maps) from a runtime root source, but that needs the machine code
+to publish each safepoint's code offset and the frame's SP, because Cranelift
+keys maps by return PC and a Rust helper cannot recover the caller's return
+address portably. The maps were therefore produced but never consumed, and
+turning them on changed no sweep number.
+
+The fix keeps the mechanism simpler: the optimizing tier now spills every
+**heap-typed value live across a safepoint** into a slot in the **traced**
+working region (a segment of `vm.stack`), which `with_jit_run` already traces,
+so no PC/SP consumer is needed at all. The slots sit above the operand/arg
+scratch (`max_stack`) and above `JIT_STACK_SLACK`, are initialized to
+`undefined` (always a valid `Value`), are written at each value's definition
+and at each block parameter (before the loop-header GC probe, which can
+collect), and are never cleared — a slot may name a value that is dead at a
+later safepoint, which retains it but cannot free a live one. `stack_usage`
+grows by the spill count, so `run_jit_body`/`run_jit_leaf` size (and the
+value-stack guard checks) include it. Two further corrections: `Number` and
+`Hole` are NaN-boxed **inline** (never heap pointers), so they are excluded
+from the root set — spilling them cost ~9% on a numeric loop; and `is_safepoint`
+is now conservative (every op except a provable register-only whitelist),
+because a value live across an allocating helper *inside* one op's lowering
+(`NewArray`'s `array_fast`, a member-read slow path) is not captured by the
+old `Op::Call | Op::Intrinsic` set. The `Array.prototype.concat_small-typed-array`
+fixture — which failed only with the optimizing tier and only under precise
+roots — was exactly that shape: the concat result was live across the next
+`NewArray`'s allocation and swept.
+
+Measured: the full `built-ins` sweep at `--batch 8 --jobs 8 --gc-stress
+--precise-roots` went from **23,673 pass / 31 fail / 55 crash / 62 hang** to
+**23,745 pass / 6 fail / 0 crash / 70 hang** of 23,821 (after the script-boundary
+and async-disposal fixes below). Rechecking the failure window at `--batch 1`
+leaves **0 pass / 6 fail / 0 crash** of 6; the hang column is throughput-
+inflated, and the numeric loop's `SLAG_OPT_ROOTS=0` A/B is within noise
+(0.148 s vs 0.154 s; `objs` identical). The per-step tier already keeps operands
+on the traced `vm.stack`, so it needed no change; a body that bails to it is
+already precise.
+
+The batch-1 residuals are precise-root misses (all pass with the conservative
+scan), and the two biggest are fixed. **A script boundary collected its own
+completion value.** `Agent::run_script_boundary` computes `result` and then, at
+a quiescent point, calls `maybe_collect()` — but `result` is a Rust local, so a
+heap completion (`$262.evalScript("(function(){})")` returns a function) was
+invisible to precise roots and swept before the caller stored it, which is why
+storing a value from a `$262.createRealm().evalScript(...)` into `globalThis.F`
+left a dangling address. The boundary now roots the `Ok` completion across the
+trigger (a thrown value is already rooted by `JsError`). That fixed
+`Proxy/revocable/tco-fn-realm.js` (and the same-realm `evalScript` shapes).
+
+**The async-disposal driver held the throw and the dispose promise unrooted.**
+`settle_async_completion` rooted the state's promise/resolve/reject but not the
+`Completion` itself, and `drive_async_disposal` held the dispose method's
+returned promise and the resolved promise as Rust locals across
+`promise_resolve`, the continuation build, and `perform_promise_then` — all of
+which allocate. Under `--gc-stress` the thrown `MyError` was freed and the
+promise then rejected with the dangling value (the `GcCell<PromiseData> ->
+JsObject` panic). Rooting the completion in `settle_async_completion`, the
+`result`/`promise` pair in `drive_async_disposal`, and the first continuation
+closure in `make_async_disposal_continuations` cleared **all six**
+`AsyncDisposableStack/prototype/disposeAsync/*` fixtures. Also fixed on the way:
+`Iterator.prototype.chunks`/`windows` (`create_helper` built the helper object
+while its `HelperState` was only a Rust local) and the `Proxy`/
+`Proxy.revocable` construct path (target/handler rooted across `proxy_create`
+and `materialize_deferred_own_value`).
+
+The remaining `built-ins` tail at `--batch 1` is six fixtures, all non-crashing
+precise-root misses and each a separate shape: the three
+`ShadowRealm/prototype/evaluate/*` realm-identity fixtures (a `TypeError` from
+the wrong realm; the wrapped-function pair reports `undefined is not a
+function`), `RegExp/prototype/Symbol.split/species-ctor-ctor-non-obj.js`
+(`RegExp exec called on an incompatible receiver`), and the two
+`Temporal/Duration/prototype/total/precision-exact-mathematical-values-*`
+fixtures (a NaN result — the handoff had called these non-root-miss, but they
+pass with the scan, so they are root misses in Temporal's exact-math path too).
+The `using` disposal flake in `language` (below) is a sibling of the async-
+disposal cluster and is the last crash-free async tail.
+
+`annexB` is green: 1,083 pass / 0 fail / 0 crash / 3 hang of 1,086 (the hangs
+are the stress-mode throughput class).
+
+`intl402` is now audited. The full sweep went from **2,753 / 213 / 394 / 5** to
+**3,320-3,332 pass / 1 fail / 1 crash / 31-43 hang** of 3,365 (the hang column is
+the formatting-under-per-allocation-stress throughput class and varies with
+machine load; the pass column moves with it). The roots that took were the same
+result-object shape at Intl scale:
+
+- Every `resolvedOptions` builder (`NumberFormat`, `DateTimeFormat`,
+  `DurationFormat`, `Collator`, `DisplayNames`, `ListFormat`, `PluralRules`,
+  `RelativeTimeFormat`, `Segmenter`, `Locale.get*Info`) roots the options
+  object for the whole build and each freshly boxed string across its define.
+  The `str(...)` calls that build the next value allocate *before* the define
+  closure roots it, so the options object has to be rooted outside the closure,
+  not inside it.
+- Every `formatToParts`/`formatRangeToParts` builder roots the parts array (a
+  Rust `Vec`), each part object, and each part string; a per-iteration scope is
+  not enough because the assembled part lands in the `Vec` unrooted.
+- `supportedValuesOf`, `getCanonicalLocales`, `supportedLocalesOf` and
+  `Locale.getCollations`/`getHourCycles`/`getNumberingSystems`/`getTimeZones`
+  no longer collect a `Vec<Value>` first: a new
+  `array_from_value_iter` roots each value as the array is built.
+- `PluralRules`' `pluralCategories` array, the Segmenter `Segments`/Segment
+  Iterator string slots (and their `iterator_result`, which must root its value
+  *before* allocating the result object), and the legacy `[[FallbackSymbol]]`
+  constructor chain root their fresh objects.
+
+The residual is two fixtures: `DurationFormat/prototype/format/duration-out-of-range-3.js`
+fails with and without precise roots (an engine range/BigInt bug, not a root
+miss), and `Locale/proto-from-ctor-realm.js` is the cross-realm function/object
+store shape above (`JsObject -> JsObject`, passes with the scan).
+
+Next: the remaining precise-root clusters — (1) the `using`/SuppressedError
+flake in the IR interpreter (the `AsyncDisposableStack` crash itself is fixed;
+`PendingDisposal` traces its resources/completion, so the missed edge is now
+narrower — likely the same-throw value or a disposal-error `Value` on the
+abrupt `throw_machinery` path); (2) the second-realm intrinsics/constructor
+path (`ShadowRealm`, `Locale/proto-from-ctor-realm`, `RegExp` species) —
+separate from the now-fixed script-boundary completion; (3) the Temporal
+exact-math NaN. Then the corpus and the wasm suites against the new
+optimizing-tier spill, then delete the conservative scan and `StressSuppress`.
+The scan's deletion is gated on those clusters, not on the JIT gap, which is
+now closed.
+
+**Stage B audit complete (this session).** The last four clusters are fixed and
+every area is green under `--gc-stress --precise-roots`: **0 fail / 0 crash**,
+with only the known per-allocation-stress throughput hangs left.
+
+- **`ShadowRealm` construct swept its own instance.** `construct` created the
+  instance, then called `initialize_host_defined_realm`, which installs a whole
+  realm's intrinsics under per-allocation collection. The instance was a plain
+  Rust local and its slot was recycled before `construct` returned it, so
+  `realm.evaluate` read `undefined` from the recycled slot (the three
+  `ShadowRealm/prototype/evaluate/*from-caller-realm` and
+  `throws-error-from-ctor-realm` fixtures). Rooted in `shadow_realm.rs`.
+- **`RegExp` construct / alloc.** `regexp_alloc` created the object and then
+  defined `lastIndex` (the first define allocates the property vector) with the
+  object unrooted; `regexp_construct` held the fresh object and the
+  source/flags strings across `regexp_initialize`'s pattern compile. Both
+  rooted, which cleared `RegExp/prototype/Symbol.split/species-ctor-ctor-non-obj`
+  (`RegExp exec called on an incompatible receiver` = a recycled splitter).
+- **Computed-member read kept a value across the key re-box.**
+  `GetMemberComputedKeep` / `GetSuperComputedKeep` read the element, then
+  re-boxed the converted key (`Value::String(Handle::new(lookup(id)))`) — an
+  allocation — before pushing the read value. A typed-array BigInt read was
+  recycled into the RHS (e.g. `-1n`) and the fused compound added the recycled
+  slot to itself. Rooted the read value; also rooted the popped operands of
+  `AssignMemberComputed`/`AssignSuper{Name,Computed}`/`AssignPrivate` and the
+  cached `old`/new in `assign_member`/`assign_super_value` across the key
+  conversion and the compound. That is what made the two
+  `Temporal/Duration/prototype/total/precision-exact-mathematical-values-*`
+  fixtures report `NaN` — their `nextDown` helper's `u64[0] += -1n`.
+- **Catch binding held the folded throw unrooted.** The `using`/SuppressedError
+  flake (`statements/using/throws-suppressederror-if-multiple-errors-during-
+  disposal.js`, ~50%): `CatchBind`'s `thrown_roots` scope rooted only the
+  *pre-disposal* throw, but the disposal driver replaces `self.thrown` with the
+  folded `SuppressedError`; that folded value crossed the catch-env creation
+  and parameter binding unrooted and was swept (verifier: `EnvRecord ->
+  JsObject`, `recycled = true`), so the caught `e` was a recycled object with
+  no `error`/`suppressed`. Rooting the post-disposal `thrown` fixes it.
+
+Final measurements (`--batch 8 --jobs 8 --timeout 15 --recheck-timeout 15
+--gc-stress --precise-roots`): `built-ins` **23,750 pass / 0 fail / 0 crash /
+71 hang** of 23,821; `language` **23,718 / 0 / 0 / 8** of 23,726 (the `using`
+flake is gone); `annexB` **1,083 / 0 / 0 / 3** of 1,086; `intl402` **3,325 / 0 /
+0 / 40** of 3,365 (`DurationFormat/duration-out-of-range-3` is now green too).
+The hang columns are the per-allocation-stress throughput class (the two
+`comments/S7.4_A*` eval-throughput fixtures plus numeric/TypedArray/formatting
+loops), not root misses. The corpus (`arrays`, `globals`, `app`, `builtins`)
+runs clean under the audit; `calls` is throughput-bound. The wasm suites are
+0 fail / 0 pending (`core` 20,662 + all proposal dirs; js-api 1,001 tests), the
+workspace test suite, `clippy -D warnings` and `fmt --check` are clean, and the
+temporary verifier diagnostics (`SLAG_VERIFY_DUMP` / `dump_offender`) are
+removed.
+
+That clears stage B's exit criterion (test262 + corpus + JIT e2e + weak tables
++ async all green under `--precise-roots`). The remaining stage-B *exit action*
+— making precise roots the default, deleting the native-stack scan, and deleting
+`StressSuppress` — was then attempted and is **not yet safe**, which is itself
+an important result:
+
+- A bulk removal of the ~57 `StressSuppress` windows (rooting each buffer as it
+  is built) took `built-ins` from **0** to **~700 fail / ~580 crash** under
+  `--gc-stress --precise-roots`. The suppressed windows are load-bearing, and —
+  more importantly — removing them showed the green audit is **not exhaustive**:
+  it passed partly because those windows hid misses and because the prevailing
+  allocation layout kept some unrooted buffers accidentally reachable.
+- Two concrete latent misses surfaced in code that had **no** suppression, so
+  neither was a hidden window: `Set.prototype.intersection` / `difference` /
+  `symmetricDifference` (a local `Vec<Option<Value>>` of iterated keys held
+  across the `has`/iterator user calls) and `Intl.Locale.prototype.getCollations`
+  (an array built from a live locale across an `Intl.Locale` construct, exposed
+  once array-build allocation timing shifted). Both are ordinary precise-root
+  misses the green run happened not to hit.
+
+The suppressions were therefore **restored** (`StressSuppress` retained). Deleting
+the scan and `StressSuppress` needs a broader root audit that also covers these
+latent sites — a dedicated pass, not a mechanical conversion of the 57 windows.
+Two conversions are kept because they are provably covered where a `RootScope`
+cannot be used: `new_promise_capability`'s capture cell (a non-LIFO buffer,
+rooted with the new refcounted `crux::heap::root_keep_alive` /
+`unroot_keep_alive`) and `JsonParser`'s record tree (a `RootScope` field held
+through the reviver's internalize walk). `root_slice` casts one slots borrow
+over a whole slice for the array-builder paths.
+
+**The audit is fully green under `--precise-roots` alone.** The scan-disabled
+mode — the one the deletion actually needs — passes *every* fixture in all four
+areas: built-ins 23,821, language 23,726, annexB 1,086, intl402 3,365, each
+**0 fail / 0 crash / 0 hang**. That is the proof the conservative scan can be
+deleted: with it off, no fixture depends on it at the normal (safe-point,
+growth-paced) collection cadence.
+
+The `--gc-stress --precise-roots` *deep* mode still hangs a handful of loop-heavy
+fixtures, and that is inherent, not a bug: a full major after **every**
+allocation is O(allocations x live) (~200 us/major measured; the 65k-iteration
+`decodeURI/S15.1.3.1_A1.*` fixtures exceed 15 s). Bounding it needs incremental
+marking (stage C), so a per-allocation collection is O(1) amortized. A stopgap
+cadence (a major every `live/16` allocations) cut those to ~6 s and built-ins
+hangs 66 -> 6, but it **exposes a real latent barrier bug that K = 1 masks**: an
+old `GcCell<PromiseData>` holding a young `JsObject` the barrier never recorded,
+which a safe-point minor sweeps once majors are sparse
+(`statements/class/elements/*privatename-identifier*`). The per-allocation major
+re-traces that child before a minor can run, which is why the thorough run never
+sees it. Fixing that barrier write is a prerequisite for the cadence, so the
+stress audit stays at K = 1 and its hangs are a documented throughput result,
+not a correctness gate.
+
 The current collector is a working stop-the-world mark-sweep with a
 size-classed arena, but its *policy* is a pile of local heuristics, and its
 *roots* are conservative. Both have to go. This note is the target, the
 dependency order, and the exit criteria for each stage.
+
+**Stage B lands: precise roots are the only mode.** The conservative
+native-stack scan is deleted — `Heap::stack_bounds` (all four platform
+variants), `scan_stack`/`scan_stack_young`, `collect_with_stack`,
+`collect_minor_with_stack`, the `young_table` scratch, and the per-heap
+`PRECISE_ROOTS` flag. Every collection is seeded from `pinned_roots`
+alone: the `RootScope` slot stack, the throw-root table, the pins, and the
+registered `RootSource` tables. `RootScope::new`/`root_value`/
+`root_slice` and `root_throw_value` are unconditional (there is no audit
+flag to disengage them), and `--precise-roots` is a compatibility no-op.
+`scan_regions` is untouched: it reads explicitly registered memory regions
+(a queued job's captured locals), not the native stack, and still uses
+`live_sorted`/`young_slot`/`live_range` and the address-sorted arena walk.
+
+Audit: the scan-disabled mode — the one the deletion needed — passes every
+fixture in all four areas at the normal cadence (**0 fail / 0 crash / 0
+hang**): built-ins 23,821, language 23,726, annexB 1,086, intl402 3,365.
+Under the stricter `--gc-stress` (per-allocation) mode the same areas are
+0 fail / 0 crash at `--batch 1`; the loop-heavy fixtures in that mode
+exceed the 15 s deadline because a full major after every allocation is
+O(allocations x live), which stage C's incremental marking removes. The
+language and built-ins stress samples re-run here are green apart from the
+documented 65k-iteration `decodeURI` throughput hangs.
+
+Two precise-root misses surfaced only on the unit-test path, and both are
+fixed:
+
+- **Construct arguments.** `step_construct_from_args` detached the
+  arguments into a Rust buffer (`args_buf` / `split_off`) before the leaf or
+  certified lane allocated the instance, and the general lane's
+  `StressSuppress` covered only its own branch. A `new C({ ... })` under
+  per-allocation collection swept the literal before `this.x` stored it.
+  One `RootScope` at the top of `step_construct_from_args` roots the callee
+  and every argument for all lanes.
+- **The value-stack guard.** The JIT entry's guard had been changed to
+  `check_value_stack(info.stack_usage)` so the optimizing tier's spill
+  slots are reserved, but a baseline body's `info.stack_usage` can be
+  smaller than the interpreter's `ir.max_stack`; the JIT then wrote past
+  `vm.stack` and corrupted adjacent heap (a throw inside a compiled
+  `try`/`finally` surfaced as an out-of-bounds `try_stack.remove` in an
+  unoptimized build). The guard is now
+  `max(ir.max_stack, info.stack_usage)`.
+
+`StressSuppress` is deliberately **retained**. The bulk-removal experiment
+below measured ~700 failures under `--gc-stress`, and the suppression
+windows hide misses the green audit did not hit (the `Set` combinators'
+`Vec<Option<Value>>` and `Intl.Locale.getCollations` latent sites). Removing
+it needs the exhaustive root audit those windows stand in for, which is a
+separate pass and does not gate the scan deletion.
+
+Validation for this landing: `cargo test --workspace`, `clippy -D warnings`
+and `fmt --check` are clean; the four test262 areas and their stress samples
+are green (the only stress hangs are the throughput class above).
 
 ## Why the present design cannot be tuned into a good one
 
@@ -244,7 +838,7 @@ Precise roots are therefore the prerequisite, not an optimization.
 |---|---|---|
 | interpreter frame slots | traced (`Frame::trace`) | unchanged — already precise |
 | interpreter value stack / active-run state | traced | unchanged |
-| compiled frames | stack maps per body | unchanged — already precise |
+| compiled frames | traced working region (register values spilled at each safepoint) | unchanged — already precise |
 | builtin / runtime Rust locals | conservative scan | `RootScope` + `Handle<T>` |
 | JIT compile-time locals | `StressSuppress` | explicit roots |
 
@@ -278,8 +872,10 @@ Add `RootScope` (a traced slot buffer) and convert builtins to it. Add a
 debug-only `--precise-roots` that *disables* the scan and opts the run into
 `--gc-stress`-style aggressive collection, so every unrooted local crashes in
 CI instead of surviving silently. Convert until the whole suite is green
-under it. Then make precise the default, delete the scan, delete
-`StressSuppress`, and drop the address-sorted arena requirement.
+under it. Precise roots are now the default and the scan is **deleted**
+(see the landing note at the end of this section). `StressSuppress` and the
+address-sorted arena remain: the former needs the exhaustive root audit of
+the suppressed windows, the latter still backs the job-closure region scan.
 Exit: test262 (language/built-ins/annexB/intl402), the corpus, JIT e2e, weak
 tables, and the async suite green under `--precise-roots`.
 

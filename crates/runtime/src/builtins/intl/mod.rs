@@ -57,6 +57,10 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
         .get("%Function.prototype%")
         .and_then(|value| as_object(&value));
     let intl = JsObject::ordinary_object_create(object_proto);
+    // The namespace object is only a Rust local until the intrinsic define far
+    // below; the constructor creation in between allocates.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_box(intl);
 
     // Intl.getCanonicalLocales (spec 9.2.1).
     let get_canonical = Function::create_builtin(
@@ -373,9 +377,9 @@ pub fn canonicalize_locale_list(
 /// locale strings.
 fn get_canonical_locales(agent: &mut Agent, locales: Value) -> Result<Value, JsError> {
     let list = canonicalize_locale_list(agent, &locales)?;
-    let values: Vec<Value> = list
-        .into_iter()
-        .map(|tag| Value::String(Handle::new(JsString::from_utf8(&tag))))
-        .collect();
-    crate::builtins::array::array_from_values(agent, &values)
+    crate::builtins::array::array_from_value_iter(
+        agent,
+        list.into_iter()
+            .map(|tag| Value::String(Handle::new(JsString::from_utf8(&tag)))),
+    )
 }

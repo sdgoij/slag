@@ -174,6 +174,10 @@ fn install_interface(
     length: u64,
 ) -> Result<Value, JsError> {
     let proto = JsObject::ordinary_object_create(parent);
+    // The prototype is only a Rust local across the constructor's creation,
+    // which allocates before the intrinsic define below.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_box(proto);
     let proto_value = Value::Object(proto);
     let ctor = Function::create_builtin(
         Some(JsString::from_utf8(name)),
@@ -182,6 +186,7 @@ fn install_interface(
         Some(placeholder(name)),
         None,
     )?;
+    roots.root_box(ctor);
     let ctor_value = Value::Function(ctor);
 
     realm.intrinsics.define(ctor_key, ctor_value);
@@ -241,10 +246,12 @@ fn instance_proto(
 
 /// Install the `WebAssembly` global (JS-API spec 4).
 pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
+    let mut roots = crux::heap::RootScope::new();
     let object_proto = object_proto(realm);
     let error_proto = error_proto(realm);
 
     let namespace = JsObject::ordinary_object_create(object_proto);
+    roots.root_box(namespace);
     let namespace_value = Value::Object(namespace);
 
     // SetDefaultGlobalBindings: `WebAssembly` is a writable global whose
@@ -385,6 +392,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
         .and_then(|value| as_object(&value))
         .expect("WebAssembly.Tag just installed");
     let jstag = JsObject::ordinary_object_create(Some(jstag_proto));
+    roots.root_box(jstag);
     let jstag_value = Value::Object(jstag);
     realm.intrinsics.define("%WebAssembly.JSTag%", jstag_value);
     define_data(&namespace, "JSTag", jstag_value, false, false, true)?;

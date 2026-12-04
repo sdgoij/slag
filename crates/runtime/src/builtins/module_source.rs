@@ -33,11 +33,13 @@ fn placeholder(name: &'static str) -> NativeFn {
 
 /// Install the `%AbstractModuleSource%` intrinsic (SetDefaultGlobalBindings).
 pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
+    let mut roots = crux::heap::RootScope::new();
     let object_proto = realm
         .intrinsics
         .get("%Object.prototype%")
         .and_then(|value| as_object(&value));
     let proto = JsObject::ordinary_object_create(object_proto);
+    roots.root_box(proto);
     let proto_value = Value::Object(proto);
 
     let ctor = Function::create_builtin(
@@ -47,6 +49,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
         Some(Box::new(placeholder("AbstractModuleSource"))),
         None,
     )?;
+    roots.root_box(ctor);
     let ctor_value = Value::Function(ctor);
 
     realm.intrinsics.define(ABSTRACT_MODULE_SOURCE, ctor_value);
@@ -58,6 +61,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
     // [[Prototype]] is an object whose own [[Prototype]] is
     // %AbstractModuleSource%.prototype (proposal "Module Source Objects").
     let module_source_proto = JsObject::ordinary_object_create(Some(proto));
+    roots.root_box(module_source_proto);
     realm
         .intrinsics
         .define(MODULE_SOURCE_PROTO, Value::Object(module_source_proto));
@@ -94,6 +98,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
         None,
         None,
     )?;
+    roots.root_box(to_string);
     proto.create_data_property_or_throw(
         &JsString::from_utf8("toString"),
         Value::Function(to_string),
@@ -112,6 +117,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
         None,
         None,
     )?;
+    roots.root_box(to_string_tag);
     proto.define_property_key(
         &crux::property::PropertyKey::Symbol(crux::symbol::well_known("toStringTag")),
         &PropertyDescriptor {

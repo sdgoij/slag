@@ -1264,10 +1264,9 @@ impl Context {
         crux::heap::set_gc_trace(enabled);
     }
 
-    /// `--precise-roots`: trace only explicit roots and skip the conservative
-    /// native-stack scan. A root audit: a `Value` held only in a Rust local is
-    /// then collectible, so a missing [`crux::heap::RootScope`] is a
-    /// use-after-free. See `.notes/gc-redesign.md`.
+    /// `--precise-roots`: retained for command-line compatibility. Precise
+    /// roots are now the only mode — the conservative native-stack scan has
+    /// been removed — so this is a no-op. See `.notes/gc-redesign.md`.
     pub fn set_precise_roots(&mut self, enabled: bool) {
         crux::heap::set_precise_roots(enabled);
     }

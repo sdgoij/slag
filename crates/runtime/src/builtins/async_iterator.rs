@@ -205,11 +205,13 @@ impl Trace for AwaitEntry {
 }
 
 pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
+    let mut roots = crux::heap::RootScope::new();
     let object_proto = realm
         .intrinsics
         .get("%Object.prototype%")
         .and_then(|value| as_object(&value));
     let proto = JsObject::ordinary_object_create(object_proto);
+    roots.root_box(proto);
     let proto_value = Value::Object(proto);
     realm.intrinsics.define(ASYNC_ITERATOR_PROTO, proto_value);
 
@@ -225,6 +227,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
         None,
         function_proto,
     )?;
+    roots.root_box(async_iterator);
     proto.define_property_key(
         &PropertyKey::Symbol(crux::symbol::well_known("asyncIterator")),
         &PropertyDescriptor {
@@ -245,6 +248,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
         None,
         function_proto,
     )?;
+    roots.root_box(async_dispose);
     realm.intrinsics.define(
         "%AsyncIterator.prototype.@@asyncDispose%",
         Value::Function(async_dispose),
@@ -298,6 +302,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
             None,
             None,
         )?;
+        roots.root_box(method);
         realm.intrinsics.define(
             &format!("%AsyncIterator.prototype.{name}%"),
             Value::Function(method),
@@ -1240,6 +1245,8 @@ fn continue_lazy(agent: &mut Agent, object_id: u64, result: Value) -> Result<Val
                         // Fall back to a sync iterator wrapped as async-from-sync.
                         let sync = crate::expr::get_iterator(agent, &mapped)?;
                         let object = crate::async_await::async_from_sync_iterator(agent, &sync)?;
+                        let mut roots = crux::heap::RootScope::new();
+                        roots.root_box(object);
                         let next = crate::context::get_property(
                             agent,
                             &Value::Object(object),

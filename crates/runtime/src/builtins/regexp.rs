@@ -124,6 +124,10 @@ fn regexp_alloc(agent: &mut Agent, new_target: &Value) -> Result<Handle<JsObject
         }
     };
     let object = JsObject::ordinary_object_create(Some(proto));
+    // The `lastIndex` define allocates the fresh object's property vector, so
+    // the object is a Rust local across an allocating call.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_box(object);
     object.define_property(
         &JsString::from_utf8("lastIndex"),
         &PropertyDescriptor {
@@ -208,6 +212,7 @@ fn regexp_construct(
             .get(REGEXP)
             .ok_or_else(|| JsError::new(ErrorKind::TypeError, "%RegExp% is not defined".into()))?
     };
+    let mut roots = crux::heap::RootScope::new();
     let (pattern_source, effective_flags) = if let ValueKind::Object(obj) = pattern_or_regexp.kind()
         && agent.has_regexp(obj.id())
     {
@@ -240,7 +245,13 @@ fn regexp_construct(
     } else {
         (pattern_or_regexp, flags)
     };
+    // The source and flags are fresh boxes held across `regexp_alloc` (which
+    // allocates the object and its `lastIndex` property), and the object is
+    // held across `regexp_initialize`'s compile.
+    roots.root_value(pattern_source);
+    roots.root_value(effective_flags);
     let object = regexp_alloc(agent, &effective_new_target)?;
+    roots.root_box(object);
     regexp_initialize(
         agent,
         &object,
@@ -519,18 +530,29 @@ fn update_legacy_statics(
     // Every value is built (and thus allocation-complete) before the cell is
     // borrowed: the realm's Trace skips a mutably-borrowed cell, so a
     // collection during an assignment would not see a slot already written.
+    // Each box is also rooted as it is built: the next `Handle::new` allocates
+    // and would otherwise sweep the unrooted ones (precise-root mode).
+    let mut roots = crux::heap::RootScope::new();
     let input = Value::String(Handle::new(string.clone()));
+    roots.root_value(input);
     let last_match = Value::String(Handle::new(capture(0)));
+    roots.root_value(last_match);
     let last_paren = Value::String(Handle::new(if state.compiled.capturing_groups == 0 {
         JsString::from_utf8("")
     } else {
         capture(state.compiled.capturing_groups)
     }));
+    roots.root_value(last_paren);
     let left_context = Value::String(Handle::new(substring(string, 0, start)));
+    roots.root_value(left_context);
     let right_context = Value::String(Handle::new(substring(string, end, string.len())));
+    roots.root_value(right_context);
     let mut captures = [None; 9];
     for (index, slot) in captures.iter_mut().enumerate() {
         *slot = Some(Value::String(Handle::new(capture(index + 1))));
+        if let Some(value) = *slot {
+            roots.root_value(value);
+        }
     }
     let realm = agent.current_realm()?;
     let mut legacy = realm.regexp_legacy.borrow_mut();
@@ -540,6 +562,11 @@ fn update_legacy_statics(
     legacy.left_context = Some(left_context);
     legacy.right_context = Some(right_context);
     legacy.captures = captures;
+    drop(legacy);
+    // The realm is old and the statics are young; record the edge explicitly
+    // (the cell is traced every cycle, but the barrier verifier requires the
+    // old holder to be remembered).
+    crux::heap::write_barrier_box(&*realm);
     Ok(())
 }
 
@@ -678,6 +705,10 @@ fn regexp_match_array(
     let has_indices = state.flags.d;
     let capturing_groups = state.compiled.capturing_groups;
     let array = crate::builtins::array::array_create(agent, (capturing_groups + 1) as f64)?;
+    // The result array and the nested groups/indices objects are Rust locals
+    // across every property define below, each of which allocates.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_box(array);
     array.create_data_property(
         &JsString::from_utf8("index"),
         Value::Number(last_index as f64),
@@ -691,6 +722,7 @@ fn regexp_match_array(
     // groups that matched.
     let groups = if state.compiled.has_group_names {
         let groups_obj = JsObject::ordinary_object_create(None);
+        roots.root_box(groups_obj);
         let named = groups_obj;
         for name in &state.compiled.named_group_order {
             let value = match last_named_span(&state.compiled, result, name) {
@@ -716,20 +748,24 @@ fn regexp_match_array(
     if has_indices {
         let indices_obj =
             crate::builtins::array::array_create(agent, (capturing_groups + 1) as f64)?;
+        roots.root_box(indices_obj);
         for (i, capture) in result.iter().enumerate() {
             let pair = match capture {
                 Some((s, e)) => pair_array(agent, *s, *e)?,
                 None => Value::Undefined,
             };
+            roots.root_value(pair);
             indices_obj.create_data_property(&JsString::from_utf8(&i.to_string()), pair)?;
         }
         let groups_indices = if state.compiled.has_group_names {
             let groups_indices = JsObject::ordinary_object_create(None);
+            roots.root_box(groups_indices);
             for name in &state.compiled.named_group_order {
                 let pair = match last_named_span(&state.compiled, result, name) {
                     Some((s, e)) => pair_array(agent, s, e)?,
                     None => Value::Undefined,
                 };
+                roots.root_value(pair);
                 groups_indices
                     .create_data_property(&JsString::from_utf16(&to_utf16(name)), pair)?;
             }
@@ -1142,6 +1178,11 @@ fn symbol_match_all(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<V
         &[*this, Value::String(Handle::new(flags))],
         &ctor,
     )?;
+    // The matcher is a Rust local across the lastIndex set and the iterator's
+    // own allocation before the traced record stores it; a swept matcher makes
+    // every later exec report an incompatible receiver.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_value(matcher);
     // The pinned fixtures keep the 2018 MatchAllIterator step: the initial
     // lastIndex is read and length-coerced here (a throwing valueOf
     // propagates from matchAll itself) and cached onto the matcher, so later
@@ -1451,11 +1492,11 @@ fn symbol_replace(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Val
     // GC-2: the per-match replacer argument vector and capture list are heap
     // buffers the stack scan cannot see while the next exec or replacer call
     // allocates — suppress `--gc-stress` for the whole replace.
-    let _stress = crate::ir::StressSuppress::new();
     // spec 22.2.7.3 steps 10-16: collect every match first, then apply the
     // replacements. A replacer (or an accessor) that mutates `lastIndex` or
     // recompiles the RegExp therefore cannot change the match set; replacing
     // inline would re-exec from the reset index and never terminate.
+    let _stress = crate::ir::StressSuppress::new();
     let mut results: Vec<Value> = Vec::new();
     while let Some(result) = regexp_exec(agent, this, &string)? {
         if global {
@@ -1640,7 +1681,10 @@ fn string_iterator_next(
 
 /// CreateIterResultObject (spec 7.4.9).
 fn iter_result(value: Value, done: bool) -> Result<Value, JsError> {
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_value(value);
     let object = JsObject::ordinary_object_create(None);
+    roots.root_box(object);
     object.create_data_property(&JsString::from_utf8("value"), value)?;
     object.create_data_property(&JsString::from_utf8("done"), Value::Boolean(done))?;
     Ok(Value::Object(object))
@@ -1667,6 +1711,8 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
         .get("%Object.prototype%")
         .and_then(|value| as_object(&value));
     let regexp_proto = JsObject::ordinary_object_create(object_proto);
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_box(regexp_proto);
     let regexp_proto_value = Value::Object(regexp_proto);
 
     let regexp_ctor = Function::create_builtin(
@@ -1676,6 +1722,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
         Some(Box::new(placeholder("RegExp"))),
         None,
     )?;
+    roots.root_box(regexp_ctor);
     let regexp_ctor_value = Value::Function(regexp_ctor);
 
     realm.intrinsics.define(REGEXP, regexp_ctor_value);

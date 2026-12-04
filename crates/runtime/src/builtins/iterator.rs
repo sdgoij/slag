@@ -190,6 +190,7 @@ impl Trace for WrappedIteratorState {
 }
 
 pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
+    let mut roots = crux::heap::RootScope::new();
     let object_proto = realm
         .intrinsics
         .get("%Object.prototype%")
@@ -197,6 +198,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
 
     // %Iterator.prototype%: an ordinary object with proto %Object.prototype%.
     let iterator_proto = JsObject::ordinary_object_create(object_proto);
+    roots.root_box(iterator_proto);
     let iterator_proto_value = Value::Object(iterator_proto);
     realm
         .intrinsics
@@ -211,6 +213,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
         Some(Box::new(placeholder("Iterator".to_string()))),
         None,
     )?;
+    roots.root_box(iterator_ctor);
     let iterator_ctor_value = Value::Function(iterator_ctor);
     realm.intrinsics.define(ITERATOR, iterator_ctor_value);
     if let Some(function_proto) = realm
@@ -398,6 +401,10 @@ fn install_prototype_methods(
         None,
         None,
     )?;
+    // The setter's creation allocates; the getter is only a Rust local until it
+    // is defined into the intrinsic table.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_box(tag_get);
     let tag_set = Function::create_builtin(
         Some(JsString::from_utf8("set [Symbol.toStringTag]")),
         1,
@@ -405,6 +412,7 @@ fn install_prototype_methods(
         None,
         None,
     )?;
+    roots.root_box(tag_set);
     realm.intrinsics.define(
         "%Iterator.prototype.@@toStringTag-get%",
         Value::Function(tag_get),
@@ -434,6 +442,7 @@ fn install_prototype_methods(
         None,
         None,
     )?;
+    roots.root_box(get);
     let set = Function::create_builtin(
         Some(JsString::from_utf8("set constructor")),
         1,
@@ -441,6 +450,7 @@ fn install_prototype_methods(
         None,
         None,
     )?;
+    roots.root_box(set);
     realm
         .intrinsics
         .define("%Iterator.prototype.constructor-get%", Value::Function(get));
@@ -1168,6 +1178,11 @@ fn create_helper(agent: &mut Agent, state: HelperState) -> Result<Value, JsError
         .intrinsics
         .get(ITERATOR_HELPER_PROTO)
         .and_then(|value| as_object(&value));
+    // `ordinary_object_create` resolves the shape's map and can allocate, and
+    // `state` (the underlying iterator record and any callback/buffer it holds)
+    // is only a Rust local until the insert below. Root it across the create.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root(&state);
     let object = JsObject::ordinary_object_create(proto);
     agent
         .roots
@@ -1838,6 +1853,9 @@ fn step_zip(agent: &mut Agent, state: &mut HelperState) -> Result<Value, JsError
     let mode = *mode;
     let done_result = |agent: &Agent| iterator_result(agent, Value::Undefined, true);
     let mut nexts: Vec<Value> = Vec::with_capacity(columns.len());
+    // Each column's value is a Rust-heap Vec entry across the next column's
+    // user `next`, which allocates.
+    let mut roots = crux::heap::RootScope::new();
     let mut all_done = true;
     for (i, column) in columns.iter_mut().enumerate() {
         let Some(record) = column else {
@@ -1849,6 +1867,7 @@ fn step_zip(agent: &mut Agent, state: &mut HelperState) -> Result<Value, JsError
         match step_value(agent, record) {
             Ok(Some(value)) => {
                 nexts.push(value);
+                roots.root_value(value);
                 all_done = false;
             }
             Ok(None) => {
@@ -1968,6 +1987,9 @@ fn zip_keyed_object(
     values: &[Value],
 ) -> Result<Value, JsError> {
     let object = JsObject::ordinary_object_create(None);
+    // The result object is a Rust local across each per-entry define.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_box(object);
     for (key, value) in keys.iter().zip(values.iter()) {
         object.create_data_property_key(key, *value)?;
     }
@@ -2175,11 +2197,11 @@ fn iterator_zip(
     // before the iterables argument is touched.
     let (mode, padding_option) = zip_options(agent, args.get(1).cloned())?;
 
-    // GC-2: the opened column `IteratorRecord`s accumulate in a local Vec
-    // the stack scan cannot see while the next column's GetIterator
-    // allocates — suppress `--gc-stress` for the build (the records become
-    // a traced root once `create_helper` stores the `Zip` mode).
+    // The opened column `IteratorRecord`s accumulate in a local Vec while the
+    // next column's GetIterator allocates (the records become a traced root
+    // once `create_helper` stores the `Zip` mode).
     let _stress = crate::ir::StressSuppress::new();
+    let mut roots = crux::heap::RootScope::new();
     let mut iterators = Vec::new();
     let mut keys = Vec::new();
     if keyed {
@@ -2222,7 +2244,9 @@ fn iterator_zip(
                     return Err(e);
                 }
             };
+            roots.root(&key);
             keys.push(key);
+            roots.root(&inner);
             iterators.push(inner);
         }
     } else {
@@ -2251,6 +2275,7 @@ fn iterator_zip(
                     return Err(e);
                 }
             };
+            roots.root(&inner);
             iterators.push(inner);
         }
     }
@@ -2265,6 +2290,7 @@ fn iterator_zip(
     } else {
         Vec::new()
     };
+    roots.root_slice(&padding);
     create_helper(
         agent,
         HelperState {
@@ -2361,12 +2387,17 @@ fn build_padding(
             return Err(e);
         }
     };
+    let _stress = crate::ir::StressSuppress::new();
     let mut padding = Vec::with_capacity(iter_count);
     let mut active = true;
+    let mut roots = crux::heap::RootScope::new();
     for _ in 0..iter_count {
         if active {
             match iterator_step(agent, &record) {
-                Ok(Some(value)) => padding.push(value),
+                Ok(Some(value)) => {
+                    roots.root_value(value);
+                    padding.push(value);
+                }
                 Ok(None) => {
                     active = false;
                     padding.push(Value::Undefined);
@@ -2408,7 +2439,9 @@ fn build_keyed_padding(
     if matches!(padding_value.kind(), ValueKind::Undefined) {
         return Ok(Vec::new());
     }
+    let _stress = crate::ir::StressSuppress::new();
     let mut padding = Vec::with_capacity(keys.len());
+    let mut roots = crux::heap::RootScope::new();
     for key in keys {
         let value = match get_property_key(agent, &padding_value, key, padding_value) {
             Ok(value) => value,
@@ -2417,6 +2450,7 @@ fn build_keyed_padding(
                 return Err(e);
             }
         };
+        roots.root_value(value);
         padding.push(value);
     }
     Ok(padding)

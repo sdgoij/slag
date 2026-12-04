@@ -96,6 +96,7 @@ impl Kind {
 
 /// Install the three constructor intrinsics and their prototype objects.
 pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
+    let mut roots = crux::heap::RootScope::new();
     let function_proto = realm
         .intrinsics
         .get("%Function.prototype%")
@@ -106,6 +107,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
         .and_then(|value| as_object(&value));
     for kind in Kind::all() {
         let proto = JsObject::ordinary_object_create(function_proto);
+        roots.root_box(proto);
         let proto_value = Value::Object(proto);
         let ctor = Function::create_builtin(
             Some(JsString::from_utf8(kind.name())),
@@ -114,6 +116,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
             Some(Box::new(placeholder(kind.name()))),
             None,
         )?;
+        roots.root_box(ctor);
         let ctor_value = Value::Function(ctor);
         realm.intrinsics.define(kind.key(), ctor_value);
         realm.intrinsics.define(kind.proto_key(), proto_value);

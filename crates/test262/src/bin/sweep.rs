@@ -273,8 +273,7 @@ options:
   --list FILE          only the fixtures listed in FILE (one relative path per line)
   --gc-stress          collect after every allocation (GC-2 root-audit net)
   --gc-verify          precise-mark check after every minor GC (A3 net)
-  --precise-roots      root audit: skip the conservative stack scan (a value
-                       held only in a Rust local is collectible)
+  --precise-roots      accepted for compatibility; precise roots are always on
   --print-fixtures     print the ordered fixture list with batch boundaries and exit
   --jitless            run every certified body through the interpreter (the JIT
                        is on by default)

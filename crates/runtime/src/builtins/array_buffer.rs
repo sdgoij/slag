@@ -1247,6 +1247,7 @@ fn species_getter(agent: &mut Agent, this: &Value, _args: &[Value]) -> Result<Va
 }
 
 pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
+    let mut roots = crux::heap::RootScope::new();
     let object_proto = realm
         .intrinsics
         .get("%Object.prototype%")
@@ -1254,6 +1255,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
 
     // ---- ArrayBuffer ----
     let ab_proto = JsObject::ordinary_object_create(object_proto);
+    roots.root_box(ab_proto);
     let ab_proto_value = Value::Object(ab_proto);
     let ab_ctor = Function::create_builtin(
         Some(JsString::from_utf8("ArrayBuffer")),
@@ -1262,6 +1264,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
         Some(Box::new(placeholder("ArrayBuffer"))),
         None,
     )?;
+    roots.root_box(ab_ctor);
     let ab_ctor_value = Value::Function(ab_ctor);
     realm.intrinsics.define(ARRAY_BUFFER, ab_ctor_value);
     realm.intrinsics.define(ARRAY_BUFFER_PROTO, ab_proto_value);
@@ -1296,6 +1299,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
         None,
         None,
     )?;
+    roots.root_box(is_view_func);
     realm
         .intrinsics
         .define(AB_IS_VIEW, Value::Function(is_view_func));
@@ -1317,6 +1321,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
         None,
         None,
     )?;
+    roots.root_box(ab_species);
     realm
         .intrinsics
         .define(AB_SPECIES, Value::Function(ab_species));
@@ -1348,6 +1353,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
             None,
             None,
         )?;
+        roots.root_box(func);
         realm.intrinsics.define(intrinsic, Value::Function(func));
         ab_proto.define_property(
             &JsString::from_utf8(name),
@@ -1379,6 +1385,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
             None,
             None,
         )?;
+        roots.root_box(func);
         realm.intrinsics.define(intrinsic, Value::Function(func));
         ab_proto.define_property(
             &JsString::from_utf8(name),
@@ -1406,6 +1413,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
 
     // ---- SharedArrayBuffer ----
     let sab_proto = JsObject::ordinary_object_create(object_proto);
+    roots.root_box(sab_proto);
     let sab_proto_value = Value::Object(sab_proto);
     let sab_ctor = Function::create_builtin(
         Some(JsString::from_utf8("SharedArrayBuffer")),
@@ -1414,6 +1422,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
         Some(Box::new(placeholder("SharedArrayBuffer"))),
         None,
     )?;
+    roots.root_box(sab_ctor);
     let sab_ctor_value = Value::Function(sab_ctor);
     realm.intrinsics.define(SHARED_ARRAY_BUFFER, sab_ctor_value);
     realm
@@ -1449,6 +1458,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
         None,
         None,
     )?;
+    roots.root_box(sab_species);
     realm
         .intrinsics
         .define(SAB_SPECIES, Value::Function(sab_species));
@@ -1477,6 +1487,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
             None,
             None,
         )?;
+        roots.root_box(func);
         realm.intrinsics.define(intrinsic, Value::Function(func));
         sab_proto.define_property(
             &JsString::from_utf8(name),
@@ -1498,6 +1509,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
             None,
             None,
         )?;
+        roots.root_box(func);
         realm.intrinsics.define(intrinsic, Value::Function(func));
         sab_proto.define_property(
             &JsString::from_utf8(name),

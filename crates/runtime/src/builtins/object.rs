@@ -69,6 +69,11 @@ fn placeholder(name: &'static str) -> NativeFn {
 /// built-ins can link their prototypes to `%Object.prototype%`.
 pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
     let object_proto = JsObject::ordinary_object_create(None);
+    // Before either is defined into the (rooted) intrinsic table, the
+    // prototype and constructor are only Rust locals across the other's
+    // allocation.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_box(object_proto);
     // spec 20.1.3: %Object.prototype% is an immutable prototype exotic
     // object (9.4.7): its prototype is null and never changes.
     object_proto.mark_immutable_prototype();
@@ -81,6 +86,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
         Some(Box::new(placeholder("Object"))),
         None,
     )?;
+    roots.root_box(object_ctor);
     let object_ctor_value = Value::Function(object_ctor);
 
     realm.intrinsics.define(OBJECT, object_ctor_value);
@@ -185,6 +191,10 @@ fn install_prototype_methods(realm: &Handle<Realm>, proto: &JsObject) -> Result<
         None,
         None,
     )?;
+    // The setter's creation allocates; the getter is only a Rust local until it
+    // is defined into the intrinsic table.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_box(getter);
     let setter = Function::create_builtin(
         Some(JsString::from_utf8("set __proto__")),
         1,
@@ -192,6 +202,7 @@ fn install_prototype_methods(realm: &Handle<Realm>, proto: &JsObject) -> Result<
         None,
         None,
     )?;
+    roots.root_box(setter);
     realm
         .intrinsics
         .define(PROTO_GET_PROTO, Value::Function(getter));
@@ -405,9 +416,10 @@ fn enumerable_string_keys(agent: &mut Agent, value: &Value) -> Result<Vec<Value>
     let object = to_object(agent, value)?;
     let obj = as_object(&object)
         .ok_or_else(|| JsError::new(ErrorKind::TypeError, "value is not an object".into()))?;
-    // GC-2: the boxed keys accumulate in a native `Vec` the stack scan cannot
-    // see, and a box on a cache miss allocates.
+    // The boxed keys accumulate in a native `Vec` while a box on a cache miss
+    // allocates; root each as it is produced.
     let _stress = crate::ir::StressSuppress::new();
+    let mut roots = crux::heap::RootScope::new();
     let mut out = Vec::new();
     for key in obj.own_property_keys()? {
         let PropertyKey::String(id) = key else {
@@ -421,7 +433,9 @@ fn enumerable_string_keys(agent: &mut Agent, value: &Value) -> Result<Vec<Value>
         // ReferenceError (spec 9.4.6.4 step 4).
         let desc = namespace_live_descriptor(agent, &obj, &key, &prop)?;
         if desc.enumerable.unwrap_or(false) {
-            out.push(agent.atom_string_value(id));
+            let value = agent.atom_string_value(id);
+            roots.root_value(value);
+            out.push(value);
         }
     }
     Ok(out)
@@ -448,16 +462,22 @@ fn own_keys_of(agent: &mut Agent, value: &Value, want_symbols: bool) -> Result<V
         crate::function::materialize_deferred_own_value(agent, value)?;
     }
     let keys = obj.own_property_keys()?;
-    // GC-2: the boxed keys accumulate in a native `Vec`, which the conservative
-    // stack scan cannot see, and a box on a cache miss (`atom_string_value`)
-    // fires a per-allocation stress collection — suppress the window (as
-    // `object_keys` does) and hand the whole list to one dense extend.
+    // The boxed keys accumulate in a native `Vec`; root each as it is produced.
     let _stress = crate::ir::StressSuppress::new();
+    let mut roots = crux::heap::RootScope::new();
     let mut values: Vec<Value> = Vec::with_capacity(keys.len());
     for key in keys {
         match (key, want_symbols) {
-            (PropertyKey::String(id), false) => values.push(agent.atom_string_value(id)),
-            (PropertyKey::Symbol(sym), true) => values.push(Value::Symbol(sym)),
+            (PropertyKey::String(id), false) => {
+                let value = agent.atom_string_value(id);
+                roots.root_value(value);
+                values.push(value);
+            }
+            (PropertyKey::Symbol(sym), true) => {
+                let value = Value::Symbol(sym);
+                roots.root_value(value);
+                values.push(value);
+            }
             _ => {}
         }
     }
@@ -584,6 +604,10 @@ fn object_define_properties(
     properties: &Value,
 ) -> Result<Value, JsError> {
     let props = to_object(agent, properties)?;
+    // A primitive `properties` boxes to a fresh wrapper only this local names,
+    // across the descriptor reads and defines below.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_value(props);
     let props_obj = as_object(&props)
         .ok_or_else(|| JsError::new(ErrorKind::TypeError, "value is not an object".into()))?;
     // spec 20.1.2.3 step 1: a primitive receiver throws (functions are
@@ -605,6 +629,7 @@ fn object_define_properties(
             continue;
         }
         let value = crate::context::get_property_key(agent, &props, &key, props)?;
+        roots.root_value(value);
         let mut desc = crux::property::to_property_descriptor(&value)?;
         // ArraySetLength coerces an object [[Value]] through the agent
         // (spec 10.4.2.4 steps 3-4); crux cannot invoke user toString.
@@ -962,6 +987,9 @@ fn object_create(agent: &mut Agent, args: &[Value]) -> Result<Value, JsError> {
     };
     let obj = JsObject::ordinary_object_create(proto);
     let value = Value::Object(obj);
+    // `value` is a Rust local across the properties define below.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_value(value);
     // spec 20.1.2.2 step 3: undefined Properties are skipped.
     if args.len() > 1 {
         let properties = arg(args, 1);
@@ -1068,12 +1096,10 @@ fn object_entries(agent: &mut Agent, args: &[Value]) -> Result<Value, JsError> {
     let object = to_object(agent, &arg(args, 0))?;
     let obj = as_object(&object)
         .ok_or_else(|| JsError::new(ErrorKind::TypeError, "value is not an object".into()))?;
-    // GC-2: the freshly-created pair objects accumulate in a local
-    // Vec the stack scan cannot see while the next pair's creation
-    // allocates — suppress `--gc-stress` for the build so the
-    // half-built Vec cannot be swept (the per-key descriptor re-read
-    // makes a count-first pass unsound: getters may hide later keys).
+    // The freshly-created pair objects accumulate in a local Vec; root each
+    // as it is built (the next pair's creation allocates).
     let _stress = crate::ir::StressSuppress::new();
+    let mut roots = crux::heap::RootScope::new();
     let mut entries = Vec::new();
     for key in crate::ir::own_keys_cached(agent, &obj)?.iter() {
         // EnumerableOwnProperties (spec 7.3.26): the descriptor's
@@ -1094,6 +1120,7 @@ fn object_entries(agent: &mut Agent, args: &[Value]) -> Result<Value, JsError> {
             agent,
             &[agent.atom_string_value(*id), value],
         )?;
+        roots.root_value(pair);
         entries.push(pair);
     }
     array_of(agent, &entries)
@@ -1105,11 +1132,10 @@ fn object_values(agent: &mut Agent, args: &[Value]) -> Result<Value, JsError> {
     let obj = as_object(&object)
         .ok_or_else(|| JsError::new(ErrorKind::TypeError, "value is not an object".into()))?;
     let mut values = Vec::new();
-    // GC-2: the values (freshly-boxed for a primitive-string receiver)
-    // accumulate in a local Vec the stack scan cannot see while the
-    // next property read allocates — suppress `--gc-stress` for the
-    // build so the half-built Vec cannot be swept.
+    // The values (freshly-boxed for a primitive-string receiver) accumulate in
+    // a local Vec; root each as it is read.
     let _stress = crate::ir::StressSuppress::new();
+    let mut roots = crux::heap::RootScope::new();
     for key in crate::ir::own_keys_cached(agent, &obj)?.iter() {
         // EnumerableOwnProperties re-reads each descriptor, so a
         // getter for an earlier key can hide a later one.
@@ -1117,6 +1143,7 @@ fn object_values(agent: &mut Agent, args: &[Value]) -> Result<Value, JsError> {
             continue;
         };
         if let Some(value) = enumerable_own_value(agent, &object, &obj, *id)? {
+            roots.root_value(value);
             values.push(value);
         }
     }
@@ -1132,7 +1159,6 @@ fn object_keys(agent: &mut Agent, args: &[Value]) -> Result<Value, JsError> {
     if let Some(obj) = as_object(&object)
         && let Some(keys) = agent.enumerable_key_values(&obj)
     {
-        let _stress = crate::ir::StressSuppress::new();
         return array_of(agent, &keys);
     }
     let keys = enumerable_string_keys(agent, &object)?;
@@ -1184,6 +1210,10 @@ fn object_get_own_property_descriptors(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let object = to_object(agent, &arg(args, 0))?;
+    // A primitive argument boxes to a fresh wrapper only this local names,
+    // across the deferred-own materialization and the result's creation.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_value(object);
     let obj = as_object(&object)
         .ok_or_else(|| JsError::new(ErrorKind::TypeError, "value is not an object".into()))?;
     crate::function::materialize_deferred_own_value(agent, &arg(args, 0))?;
@@ -1194,6 +1224,9 @@ fn object_get_own_property_descriptors(
             .get(OBJECT_PROTO)
             .and_then(|v| as_object(&v)),
     );
+    // The result and each descriptor object are Rust locals across the next
+    // descriptor build/define, which allocate.
+    roots.root_box(result);
     for key in obj.own_property_keys()? {
         if let Some(prop) = obj.get_own_property_key(&key)? {
             let desc = crux::property::from_property_descriptor(
@@ -1203,6 +1236,7 @@ fn object_get_own_property_descriptors(
                     .get(OBJECT_PROTO)
                     .and_then(|v| as_object(&v)),
             )?;
+            roots.root_value(desc);
             result.create_data_property_key(&key, desc)?;
         }
     }
@@ -1543,11 +1577,6 @@ fn lookup_legacy_accessor(
 /// returned as an ordinary object with a null prototype whose own data
 /// properties are the group arrays.
 fn object_group_by(agent: &mut Agent, args: &[Value]) -> Result<Value, JsError> {
-    // GC-2: the collected groups sit in a local Vec the stack scan cannot
-    // see from `group_by`'s loop through the result-object build (each
-    // callback call and array build allocates) — suppress `--gc-stress` for
-    // the whole operation so the half-built groups cannot be swept.
-    let _stress = crate::ir::StressSuppress::new();
     let items = arg(args, 0);
     let callback = arg(args, 1);
     let groups = crate::builtins::keyed::group_by(agent, &items, &callback, |agent, key| {
@@ -1557,11 +1586,21 @@ fn object_group_by(agent: &mut Agent, args: &[Value]) -> Result<Value, JsError> 
             PropertyKey::Symbol(symbol) => Value::Symbol(symbol),
         })
     })?;
+    // The collected groups are a local Vec once `group_by` returns; root every
+    // key and element across the result-object build below.
+    let _stress = crate::ir::StressSuppress::new();
+    let mut roots = crux::heap::RootScope::new();
+    for (key, elements) in &groups {
+        roots.root_value(*key);
+        roots.root_slice(elements);
+    }
     // spec 20.1.2.9 steps 2-4: OrdinaryObjectCreate(null), then one
     // CreateDataPropertyOrThrow per group.
     let obj = JsObject::ordinary_object_create(None);
+    roots.root_box(obj);
     for (key, elements) in groups {
         let array = crate::builtins::array::array_from_values(agent, &elements)?;
+        roots.root_value(array);
         let key = match key.kind() {
             ValueKind::String(text) => PropertyKey::String(crux::intern(text.as_slice())),
             ValueKind::Symbol(symbol) => PropertyKey::Symbol(symbol),
@@ -1584,6 +1623,9 @@ fn object_group_by(agent: &mut Agent, args: &[Value]) -> Result<Value, JsError> 
 /// and skipped a function source's properties entirely.
 fn object_assign(agent: &mut Agent, args: &[Value]) -> Result<Value, JsError> {
     let target_value = to_object(agent, &arg(args, 0))?;
+    // `target_value` is a Rust local across every copy below.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_value(target_value);
     // `to_object` answers an object for every input it does not throw on, so the
     // only way to reach the error is a `to_object` that changes shape.
     let target = as_object(&target_value).ok_or_else(|| {
@@ -1597,11 +1639,16 @@ fn object_assign(agent: &mut Agent, args: &[Value]) -> Result<Value, JsError> {
     // (the fresh-destination fast path below would otherwise adopt the source's
     // shape in place of it).
     crate::function::ensure_deferred_before_structural(agent, &target)?;
+    // The snapshot fast path roots each copied value in the KeepDuringJob set
+    // (a plain source's values are already rooted by the source, but a String
+    // wrapper mints fresh char boxes); release the extra roots after the loop.
+    let root_len = agent.roots.kept_during_job.borrow().len();
     for source_value in &args[1..] {
         if matches!(source_value.kind(), ValueKind::Null | ValueKind::Undefined) {
             continue;
         }
         let source_value = to_object(agent, source_value)?;
+        roots.root_value(source_value);
         let Some(source) = as_object(&source_value) else {
             continue;
         };
@@ -1617,7 +1664,7 @@ fn object_assign(agent: &mut Agent, args: &[Value]) -> Result<Value, JsError> {
         if ordinary_source
             && !keys.is_empty()
             && target_is_fresh_plain(&target, agent)
-            && let Some(snapshot) = crate::expr::plain_data_snapshot(&source, &keys)?
+            && let Some(snapshot) = crate::expr::plain_data_snapshot(agent, &source, &keys)?
             && !snapshot.atoms().is_empty()
             && !snapshot
                 .atoms()
@@ -1635,10 +1682,12 @@ fn object_assign(agent: &mut Agent, args: &[Value]) -> Result<Value, JsError> {
                 // function rather than its object part.
                 let value =
                     crate::context::get_property_key(agent, &source_value, key, source_value)?;
+                roots.root_value(value);
                 target.set_key(key, value, true)?;
             }
         }
     }
+    agent.roots.kept_during_job.borrow_mut().truncate(root_len);
     Ok(target_value)
 }
 
@@ -1666,13 +1715,21 @@ fn target_is_fresh_plain(target: &crux::handle::Handle<JsObject>, agent: &Agent)
 /// pairs and define each on a fresh object.
 fn from_entries(agent: &mut Agent, iterable: &Value) -> Result<Value, JsError> {
     let iterator = crate::expr::get_iterator(agent, iterable)?;
+    // Root the record immediately: the result object's creation below
+    // allocates, and the iterator object is not otherwise reachable.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root(&iterator);
     let realm = agent.current_realm()?;
     let proto = realm
         .intrinsics
         .get(OBJECT_PROTO)
         .and_then(|v| as_object(&v));
     let obj = JsObject::ordinary_object_create(proto);
+    // The growing object is a Rust local across every step; each entry and its
+    // key/value likewise across the reads and define.
+    roots.root_box(obj);
     while let Some(entry) = crate::expr::iterator_step(agent, &iterator)? {
+        roots.root_value(entry);
         // AddEntriesFromIterable (spec 10.1.4.3 step 4.d): a non-object
         // entry closes the iterator with a TypeError.
         if !matches!(entry.kind(), ValueKind::Object(_) | ValueKind::Function(_)) {
@@ -1684,7 +1741,7 @@ fn from_entries(agent: &mut Agent, iterable: &Value) -> Result<Value, JsError> {
         }
         // IfAbruptCloseIterator around the key read, the value read, and
         // the key coercion.
-        let key =
+        let key_value =
             match crate::context::get_property(agent, &entry, &JsString::from_utf8("0"), entry) {
                 Ok(key) => key,
                 Err(error) => {
@@ -1692,6 +1749,7 @@ fn from_entries(agent: &mut Agent, iterable: &Value) -> Result<Value, JsError> {
                     return Err(error);
                 }
             };
+        roots.root_value(key_value);
         let value =
             match crate::context::get_property(agent, &entry, &JsString::from_utf8("1"), entry) {
                 Ok(value) => value,
@@ -1700,13 +1758,15 @@ fn from_entries(agent: &mut Agent, iterable: &Value) -> Result<Value, JsError> {
                     return Err(error);
                 }
             };
-        let key = match crate::context::to_property_key(agent, &key) {
+        roots.root_value(value);
+        let key = match crate::context::to_property_key(agent, &key_value) {
             Ok(key) => key,
             Err(error) => {
                 let _ = crate::expr::iterator_close(agent, &iterator);
                 return Err(error);
             }
         };
+        roots.root(&key);
         obj.define_property_key(&key, &PropertyDescriptor::data(value))?;
     }
     Ok(Value::Object(obj))

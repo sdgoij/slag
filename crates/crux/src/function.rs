@@ -604,6 +604,10 @@ impl Function {
             },
             prototype,
         );
+        // The two boilerplate defines below can allocate (property vector, the
+        // name string box); the function is only a Rust local until they land.
+        let mut roots = crate::heap::RootScope::new();
+        roots.root_box(function);
         function.define_property_key(
             &boilerplate_key(&LENGTH_ATOM, "length"),
             &PropertyDescriptor {

@@ -107,6 +107,7 @@ fn resolve_plural_range(record: &PluralRulesRecord, x: &IntlMv, y: &IntlMv) -> P
 
 /// Install `Intl.PluralRules` onto `%Intl%`.
 pub fn install(realm: &Handle<Realm>, intl_value: &Value) -> Result<(), JsError> {
+    let mut roots = crux::heap::RootScope::new();
     let object_proto = realm
         .intrinsics
         .get("%Object.prototype%")
@@ -116,6 +117,7 @@ pub fn install(realm: &Handle<Realm>, intl_value: &Value) -> Result<(), JsError>
         .get("%Function.prototype%")
         .and_then(|value| as_object(&value));
     let proto = JsObject::ordinary_object_create(object_proto);
+    roots.root_box(proto);
     let ctor = Function::create_builtin(
         Some(JsString::from_utf8("PluralRules")),
         0,
@@ -123,6 +125,7 @@ pub fn install(realm: &Handle<Realm>, intl_value: &Value) -> Result<(), JsError>
         Some(placeholder("Intl.PluralRules")),
         function_proto,
     )?;
+    roots.root_box(ctor);
     proto.define_property(
         &JsString::from_utf8("constructor"),
         &PropertyDescriptor {
@@ -147,6 +150,7 @@ pub fn install(realm: &Handle<Realm>, intl_value: &Value) -> Result<(), JsError>
             None,
             function_proto,
         )?;
+        roots.root_box(func);
         realm.intrinsics.define(key, Value::Function(func));
         proto.define_property(
             &JsString::from_utf8(name),
@@ -193,6 +197,7 @@ pub fn install(realm: &Handle<Realm>, intl_value: &Value) -> Result<(), JsError>
         None,
         function_proto,
     )?;
+    roots.root_box(supported);
     realm
         .intrinsics
         .define(PR_SUPPORTED_LOCALES_OF, Value::Function(supported));
@@ -408,8 +413,13 @@ fn resolved_options_method(agent: &mut Agent, this: &Value) -> Result<Value, JsE
         .get("%Object.prototype%")
         .and_then(|value| as_object(&value));
     let options = JsObject::ordinary_object_create(object_proto);
+    // The options object and each value are Rust locals across the defines.
+    let mut options_roots = crux::heap::RootScope::new();
+    options_roots.root_box(options);
     let define = |name: &str, value: Option<Value>| -> Result<(), JsError> {
         if let Some(value) = value {
+            let mut roots = crux::heap::RootScope::new();
+            roots.root_value(value);
             options.define_property(
                 &JsString::from_utf8(name),
                 &PropertyDescriptor {
@@ -472,14 +482,13 @@ fn resolved_options_method(agent: &mut Agent, this: &Value) -> Result<Value, JsE
     }
     let base = nf.locale.split('-').next().unwrap_or("en");
     let categories = plural_data::plural_categories(base, record.ordinal);
-    let values: Vec<Value> = categories
-        .iter()
-        .map(|category| Value::String(Handle::new(JsString::from_utf8(category.name()))))
-        .collect();
-    define(
-        "pluralCategories",
-        Some(crate::builtins::array::array_from_values(agent, &values)?),
+    let plural_categories = crate::builtins::array::array_from_value_iter(
+        agent,
+        categories
+            .iter()
+            .map(|category| Value::String(Handle::new(JsString::from_utf8(category.name())))),
     )?;
+    define("pluralCategories", Some(plural_categories))?;
     define(
         "roundingIncrement",
         Some(Value::Number(nf.rounding_increment as f64)),

@@ -202,7 +202,9 @@ impl Session {
         // The points are the engine's compile; a registry that no client is
         // listening to does not need them yet (`Debugger.enable` fills them).
         let points = if self.enabled {
-            context.debug_points(source).map_err(|e| e.message)?
+            context
+                .debug_points(source)
+                .map_err(|e| e.message.clone())?
         } else {
             Vec::new()
         };
@@ -525,7 +527,7 @@ impl Session {
         if path.is_empty() {
             let scopes = context
                 .paused_scopes(level)
-                .map_err(|error| DispatchError::Protocol(error.message))?;
+                .map_err(|error| DispatchError::Protocol(error.message.clone()))?;
             let Some(scope) = scopes.get(index) else {
                 return Err(DispatchError::Protocol(format!(
                     "no scope {index} in call frame {level}"
@@ -563,7 +565,7 @@ impl Session {
             .map_err(DispatchError::Protocol)?;
         let properties = context
             .own_properties(value)
-            .map_err(|error| DispatchError::Protocol(error.message))?;
+            .map_err(|error| DispatchError::Protocol(error.message.clone()))?;
         let result: Vec<Json> = properties
             .iter()
             .map(|property| {
@@ -606,7 +608,7 @@ impl Session {
         };
         let scopes = context
             .paused_scopes(level)
-            .map_err(|error| error.message)?;
+            .map_err(|error| error.message.clone())?;
         let Some(scope) = scopes.get(index) else {
             return Err(format!("no scope {index} in call frame {level}"));
         };
@@ -622,7 +624,7 @@ impl Session {
             let key = JsValue::string(unescape(step));
             value = context
                 .get_property(value, key)
-                .map_err(|error| error.message)?;
+                .map_err(|error| error.message.clone())?;
         }
         Ok(value)
     }
@@ -674,7 +676,7 @@ impl Session {
                     target
                         .context
                         .set_debug_attached(true)
-                        .map_err(|error| DispatchError::Protocol(error.message))?;
+                        .map_err(|error| DispatchError::Protocol(error.message.clone()))?;
                 }
                 self.enabled = true;
                 // The points a breakpoint resolves against are the ones the run
@@ -698,7 +700,7 @@ impl Session {
                     target
                         .context
                         .set_debug_attached(false)
-                        .map_err(|error| DispatchError::Protocol(error.message))?;
+                        .map_err(|error| DispatchError::Protocol(error.message.clone()))?;
                     target.context.set_script_breakpoints(&[]);
                 }
                 self.enabled = false;
@@ -1348,7 +1350,10 @@ mod tests {
         // A resume finishes both activations.
         session.dispatch(&mut context, r#"{"id":3,"method":"Debugger.resume"}"#);
         assert_eq!(
-            context.eval("globalThis.v").err().map(|e| e.message),
+            context
+                .eval("globalThis.v")
+                .err()
+                .map(|e| e.message.clone()),
             None,
             "the run finished without a second stop"
         );

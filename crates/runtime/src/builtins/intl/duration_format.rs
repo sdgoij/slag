@@ -246,6 +246,7 @@ fn get_options_object(_agent: &mut Agent, options: &Value) -> Result<Value, JsEr
 }
 
 pub fn install(realm: &Handle<Realm>, intl_value: &Value) -> Result<(), JsError> {
+    let mut roots = crux::heap::RootScope::new();
     let object_proto = realm
         .intrinsics
         .get("%Object.prototype%")
@@ -255,6 +256,7 @@ pub fn install(realm: &Handle<Realm>, intl_value: &Value) -> Result<(), JsError>
         .get("%Function.prototype%")
         .and_then(|value| as_object(&value));
     let proto = JsObject::ordinary_object_create(object_proto);
+    roots.root_box(proto);
     let ctor = Function::create_builtin(
         Some(JsString::from_utf8("DurationFormat")),
         0,
@@ -262,6 +264,7 @@ pub fn install(realm: &Handle<Realm>, intl_value: &Value) -> Result<(), JsError>
         Some(placeholder("Intl.DurationFormat")),
         function_proto,
     )?;
+    roots.root_box(ctor);
     proto.define_property(
         &JsString::from_utf8("constructor"),
         &PropertyDescriptor {
@@ -286,6 +289,7 @@ pub fn install(realm: &Handle<Realm>, intl_value: &Value) -> Result<(), JsError>
             None,
             function_proto,
         )?;
+        roots.root_box(func);
         realm.intrinsics.define(key, Value::Function(func));
         proto.define_property(
             &JsString::from_utf8(name),
@@ -332,6 +336,7 @@ pub fn install(realm: &Handle<Realm>, intl_value: &Value) -> Result<(), JsError>
         None,
         function_proto,
     )?;
+    roots.root_box(supported);
     realm
         .intrinsics
         .define(DF_SUPPORTED_LOCALES_OF, Value::Function(supported));
@@ -495,9 +500,16 @@ fn format_to_parts_method(
         .get("%Object.prototype%")
         .and_then(|value| as_object(&value));
     let mut array = Vec::new();
+    // The parts array entries are Rust Vec values; root each part object for
+    // the whole build (a per-iteration scope would drop it into the Vec
+    // unrooted).
+    let mut array_roots = crux::heap::RootScope::new();
     for part in parts {
         let obj = JsObject::ordinary_object_create(object_proto);
+        array_roots.root_box(obj);
         let define = |name: &str, value: Value| -> Result<(), JsError> {
+            let mut roots = crux::heap::RootScope::new();
+            roots.root_value(value);
             obj.define_property(
                 &JsString::from_utf8(name),
                 &PropertyDescriptor {
@@ -806,7 +818,10 @@ fn format_numeric_second(
     };
     opts.push(("minimumFractionDigits", Value::Number(minimum)));
     opts.push(("maximumFractionDigits", Value::Number(maximum)));
-    opts.push(("roundingMode", str_value("trunc")));
+    let rounding = str_value("trunc");
+    let mut opts_roots = crux::heap::RootScope::new();
+    opts_roots.root_value(rounding);
+    opts.push(("roundingMode", rounding));
     let x = parse_string_intl_mv(seconds);
     parts.extend(number_format_parts(
         agent,
@@ -838,6 +853,9 @@ fn format_non_numeric_unit(
     sign_displayed: &mut bool,
 ) -> Result<Vec<Part>, JsError> {
     let mut opts: Vec<(&str, Value)> = Vec::new();
+    // Fresh option strings are Rust Vec entries the NumberFormat build reads
+    // later; root each as it is made.
+    let mut opts_roots = crux::heap::RootScope::new();
     if exact.is_some() {
         let (minimum, maximum) = match record.fractional_digits {
             Some(digits) => (digits as f64, digits as f64),
@@ -845,11 +863,19 @@ fn format_non_numeric_unit(
         };
         opts.push(("minimumFractionDigits", Value::Number(minimum)));
         opts.push(("maximumFractionDigits", Value::Number(maximum)));
-        opts.push(("roundingMode", str_value("trunc")));
+        let rounding = str_value("trunc");
+        opts_roots.root_value(rounding);
+        opts.push(("roundingMode", rounding));
     }
-    opts.push(("style", str_value("unit")));
-    opts.push(("unit", str_value(number_format_unit)));
-    opts.push(("unitDisplay", str_value(style)));
+    let style_value = str_value("unit");
+    opts_roots.root_value(style_value);
+    opts.push(("style", style_value));
+    let unit_value = str_value(number_format_unit);
+    opts_roots.root_value(unit_value);
+    opts.push(("unit", unit_value));
+    let display_value = str_value(style);
+    opts_roots.root_value(display_value);
+    opts.push(("unitDisplay", display_value));
     let x = if negative_zero {
         IntlMv::NegZero
     } else if let Some(text) = &exact {
@@ -883,7 +909,13 @@ fn number_format_parts(
     sign_displayed: bool,
 ) -> Result<Vec<Part>, JsError> {
     let options = JsObject::ordinary_object_create(None);
+    // The options object and each value are Rust locals across the defines and
+    // the NumberFormat initialize below.
+    let mut options_roots = crux::heap::RootScope::new();
+    options_roots.root_box(options);
     let define = |name: &str, value: Value| -> Result<(), JsError> {
+        let mut roots = crux::heap::RootScope::new();
+        roots.root_value(value);
         options.define_property(
             &JsString::from_utf8(name),
             &PropertyDescriptor {
@@ -971,7 +1003,12 @@ fn resolved_options_method(agent: &mut Agent, this: &Value) -> Result<Value, JsE
         .get("%Object.prototype%")
         .and_then(|value| as_object(&value));
     let options = JsObject::ordinary_object_create(object_proto);
+    // The options object and each value are Rust locals across the defines.
+    let mut options_roots = crux::heap::RootScope::new();
+    options_roots.root_box(options);
     let define = |name: &str, value: Value| -> Result<(), JsError> {
+        let mut roots = crux::heap::RootScope::new();
+        roots.root_value(value);
         options.define_property(
             &JsString::from_utf8(name),
             &PropertyDescriptor {
@@ -1025,10 +1062,14 @@ fn supported_locales_of(
     )?;
     let available = number_data::NUMBER_FORMAT_LOCALES;
     let mut subset = Vec::new();
+    // Each pushed value is a Rust-heap `Vec` entry across the next boxing.
+    let mut roots = crux::heap::RootScope::new();
     for locale in &requested {
         let base = crate::builtins::intl::number_format::strip_unicode_extension(locale);
         if crate::builtins::intl::number_format::best_fit(available, &base).is_some() {
-            subset.push(Value::String(Handle::new(JsString::from_utf8(locale))));
+            let value = Value::String(Handle::new(JsString::from_utf8(locale)));
+            roots.root_value(value);
+            subset.push(value);
         }
     }
     crate::builtins::array::array_from_values(agent, &subset)

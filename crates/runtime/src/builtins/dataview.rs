@@ -452,11 +452,13 @@ fn write_element(
 }
 
 pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
+    let mut roots = crux::heap::RootScope::new();
     let object_proto = realm
         .intrinsics
         .get("%Object.prototype%")
         .and_then(|value| as_object(&value));
     let dv_proto = JsObject::ordinary_object_create(object_proto);
+    roots.root_box(dv_proto);
     let dv_proto_value = Value::Object(dv_proto);
     let dv_ctor = Function::create_builtin(
         Some(JsString::from_utf8("DataView")),
@@ -465,6 +467,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
         Some(Box::new(placeholder("DataView"))),
         None,
     )?;
+    roots.root_box(dv_ctor);
     let dv_ctor_value = Value::Function(dv_ctor);
     realm.intrinsics.define(DATA_VIEW, dv_ctor_value);
     realm.intrinsics.define(DATA_VIEW_PROTO, dv_proto_value);
@@ -504,6 +507,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
             None,
             None,
         )?;
+        roots.root_box(func);
         realm.intrinsics.define(intrinsic, Value::Function(func));
         dv_proto.define_property(
             &JsString::from_utf8(name),
@@ -550,6 +554,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
             None,
             None,
         )?;
+        roots.root_box(func);
         realm.intrinsics.define(intrinsic, Value::Function(func));
         dv_proto.define_property(
             &JsString::from_utf8(name),

@@ -1669,6 +1669,11 @@ pub fn module_evaluation(
             });
             if let Some(error) = recorded {
                 let capability = crate::promise::new_promise_capability(agent, &promise_ctor())?;
+                // The promise is a Rust local while the reject builtin call (which
+                // allocates its frame) runs; an unrooted promise is swept and the
+                // rejection never settles.
+                let mut roots = crux::heap::RootScope::new();
+                roots.root(&capability);
                 crate::function::call(agent, &capability.reject, Value::Undefined, &[error])?;
                 return Ok(capability.promise);
             }
@@ -2104,6 +2109,10 @@ fn propagate_module_error(
     error: Value,
 ) -> Result<(), JsError> {
     let parents = std::mem::take(&mut *module.async_parents.borrow_mut());
+    // The parents left the module's traced field; the reject calls below
+    // allocate, so keep the taken list (and each parent's capability) alive.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root(&parents);
     for parent in parents {
         if *parent.status.borrow() != ModuleStatus::EvaluatingAsync {
             continue;
@@ -2136,6 +2145,8 @@ fn notify_async_parents_fulfilled(
     module: &Handle<SourceTextModule>,
 ) -> Result<(), JsError> {
     let parents = std::mem::take(&mut *module.async_parents.borrow_mut());
+    let mut roots = crux::heap::RootScope::new();
+    roots.root(&parents);
     for parent in parents {
         if *parent.status.borrow() != ModuleStatus::EvaluatingAsync {
             continue;
@@ -2377,6 +2388,10 @@ pub fn evaluate_for_import_defer(
         .get("%Promise%")
         .unwrap_or(Value::Undefined);
     let capability = crate::promise::new_promise_capability(agent, &promise_ctor)?;
+    // The capability is a Rust local across the namespace build and the
+    // resolve/aggregation calls below, all of which allocate.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root(&capability);
     if async_deps.is_empty() {
         let namespace = deferred_namespace(agent, module)?;
         crate::function::call(
@@ -2525,12 +2540,12 @@ fn create_namespace(
     // cannot see, held across the exported-names and resolve recursion that
     // allocates — suppress `--gc-stress` so their JsString/module handles
     // cannot be swept.
-    let _stress = crate::ir::StressSuppress::new();
     // GetExportedNames (spec 16.2.1.7.1.1): local + indirect names, then the
     // names of every star export, with a cycle guard so a self- or mutually
     // star-exporting module (`export * from` itself) terminates. The namespace
     // object is created only after the full list is known — the guard must
     // not rely on the cached namespace, which is set at the end.
+    let _stress = crate::ir::StressSuppress::new();
     let mut names: Vec<JsString> = Vec::new();
     let mut stack: Vec<Handle<SourceTextModule>> = Vec::new();
     if let Some(synthetic) = &module.synthetic {
@@ -2838,6 +2853,9 @@ fn rejected_promise(
         .get("%Promise%")
         .unwrap_or(Value::Undefined);
     let capability = crate::promise::new_promise_capability(agent, &promise_ctor)?;
+    // The promise is a Rust local while the reject call allocates its frame.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root(&capability);
     crate::function::call(agent, &capability.reject, Value::Undefined, &[value])?;
     Ok(capability.promise)
 }
@@ -3532,12 +3550,20 @@ pub fn dynamic_import(
     options: Option<&Value>,
     phase: ImportPhase,
 ) -> Result<Value, JsError> {
+    // Every value the caller passes is a Rust local (the import step popped
+    // them off the stack), and the capability creation below allocates.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_value(*specifier);
+    if let Some(options) = options {
+        roots.root_value(*options);
+    }
     let promise_ctor = agent
         .current_realm()?
         .intrinsics
         .get("%Promise%")
         .unwrap_or(Value::Undefined);
     let capability = crate::promise::new_promise_capability(agent, &promise_ctor)?;
+    roots.root(&capability);
     let resolve = capability.resolve;
     let reject = capability.reject;
     // ToString(specifier) abrupts reject the capability (spec 13.3.10.1
@@ -3698,6 +3724,11 @@ pub(crate) fn complete_dynamic_import(
     module_declaration_instantiation(agent, module)?;
     let namespace = module_namespace(agent, module)?;
     let evaluation = module_evaluation(agent, module)?;
+    // `module_evaluation` can answer a fresh capability's promise (the
+    // already-errored branch) that no traced structure holds; the `then`
+    // lookup and the resolver build below both allocate.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_value(evaluation);
     if is_promise_value(agent, &evaluation) {
         // Top-level await: resolve when the module finishes.
         let method = crate::context::get_property(
@@ -3706,6 +3737,7 @@ pub(crate) fn complete_dynamic_import(
             &JsString::from_utf8("then"),
             evaluation,
         )?;
+        roots.root_value(method);
         let then_resolve = make_namespace_resolver(agent, resolve, &namespace)?;
         crate::function::call(agent, &method, evaluation, &[then_resolve, *reject])?;
     } else {

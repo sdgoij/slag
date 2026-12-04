@@ -41,11 +41,13 @@ fn placeholder_ctor(name: &'static str) -> NativeCtor {
 /// Install the Proxy intrinsics and the global `Proxy` binding (spec
 /// 28.2.1-28.2.3).
 pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
+    let mut roots = crux::heap::RootScope::new();
     let object_proto = realm
         .intrinsics
         .get("%Object.prototype%")
         .and_then(|value| as_object(&value));
     let proxy_proto = JsObject::ordinary_object_create(object_proto);
+    roots.root_box(proxy_proto);
     let proxy_proto_value = Value::Object(proxy_proto);
 
     // %Proxy% (28.2.1): `new Proxy(target, handler)` creates the proxy; the
@@ -57,6 +59,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
         Some(placeholder_ctor("Proxy")),
         None,
     )?;
+    roots.root_box(proxy_ctor);
     let proxy_ctor_value = Value::Function(proxy_ctor);
 
     realm.intrinsics.define(PROXY, proxy_ctor_value);
@@ -90,6 +93,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
         None,
         None,
     )?;
+    roots.root_box(revocable);
     realm
         .intrinsics
         .define(REVOCABLE, Value::Function(revocable));
@@ -154,6 +158,11 @@ pub fn dispatch_construct(
     {
         let target = args.first().cloned().unwrap_or(Value::Undefined);
         let handler = args.get(1).cloned().unwrap_or(Value::Undefined);
+        // `target`/`handler` are Rust locals across the materialize and the
+        // proxy allocation; the proxy stores both, so root them until then.
+        let mut roots = crux::heap::RootScope::new();
+        roots.root_value(target);
+        roots.root_value(handler);
         // A trap-less proxy forwards its own-property ops to the target with
         // no runtime barrier in between, so a pending function target must be
         // materialized here (its `prototype` must already exist for the
@@ -183,6 +192,11 @@ pub fn dispatch_construct(
 fn proxy_revocable(agent: &mut Agent, args: &[Value]) -> Result<Value, JsError> {
     let target = args.first().cloned().unwrap_or(Value::Undefined);
     let handler = args.get(1).cloned().unwrap_or(Value::Undefined);
+    // `target`/`handler` are Rust locals across the materialize, the proxy
+    // allocation, and the define-below; the proxy stores both, so root them.
+    let mut input_roots = crux::heap::RootScope::new();
+    input_roots.root_value(target);
+    input_roots.root_value(handler);
     // As in the Proxy constructor: materialize a pending function target so
     // the trap-less forwards observe its real `prototype`.
     crate::function::materialize_deferred_own_value(agent, &target)?;
@@ -196,6 +210,12 @@ fn proxy_revocable(agent: &mut Agent, args: &[Value]) -> Result<Value, JsError> 
         ObjectKind::Proxy(slots) => *slots,
         _ => unreachable!("proxy_create returns a proxy object"),
     };
+    // The proxy (which roots `slots`), the revoke closure, and the result
+    // object are all Rust locals until the result's properties are defined;
+    // the closure captures `slots` as a bare handle the collector cannot see.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_box(proxy);
+    roots.root_box(slots);
     let revoke = Function::create_builtin(
         // spec 28.2.2.1.1: the revocation function is anonymous (name ""),
         // and its [[Prototype]] is %Function.prototype%.
@@ -212,12 +232,14 @@ fn proxy_revocable(agent: &mut Agent, args: &[Value]) -> Result<Value, JsError> 
             .get("%Function.prototype%")
             .and_then(|value| as_object(&value)),
     )?;
+    roots.root_box(revoke);
     let object_proto = agent
         .current_realm()?
         .intrinsics
         .get("%Object.prototype%")
         .and_then(|value| as_object(&value));
     let result = JsObject::ordinary_object_create(object_proto);
+    roots.root_box(result);
     result.create_data_property(&JsString::from_utf8("proxy"), Value::Object(proxy))?;
     result.create_data_property(&JsString::from_utf8("revoke"), Value::Function(revoke))?;
     Ok(Value::Object(result))

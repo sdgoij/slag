@@ -4741,8 +4741,14 @@ extern "C" fn args_base(ctx: *mut c_void) -> u64 {
 /// change) falls back to the full Get. The generic path is the existing
 /// `get_iterator`/`iterator_step` loop, unchanged.
 fn spread_elements(agent: &mut Agent, iterable: &Value) -> Result<Vec<Value>, JsError> {
+    // The iterator record and every collected element are Rust locals (the
+    // collection is a Rust-heap Vec the collector cannot see) across the
+    // user-code `next` calls below.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_value(*iterable);
     match crate::expr::for_of_begin(agent, iterable)? {
         crate::expr::ForOfState::FastArray(array) => {
+            roots.root_value(array);
             let length = Vm::array_length(agent, &array)?;
             let mut values = Vec::with_capacity(length as usize);
             for index in 0..length {
@@ -4753,6 +4759,7 @@ fn spread_elements(agent: &mut Agent, iterable: &Value) -> Result<Vec<Value>, Js
                         crate::context::get_property_key(agent, &array, &key, array)?
                     }
                 };
+                roots.root_value(value);
                 values.push(value);
             }
             Ok(values)
@@ -4762,10 +4769,14 @@ fn spread_elements(agent: &mut Agent, iterable: &Value) -> Result<Vec<Value>, Js
         // once (re-fetching would fire a getter twice, an observable
         // divergence).
         crate::expr::ForOfState::Generic(record) => {
+            roots.root(&record);
             let mut values = Vec::new();
             loop {
                 match crate::expr::iterator_step(agent, &record) {
-                    Ok(Some(value)) => values.push(value),
+                    Ok(Some(value)) => {
+                        roots.root_value(value);
+                        values.push(value);
+                    }
                     Ok(None) => return Ok(values),
                     Err(error) => return Err(error),
                 }
@@ -4786,8 +4797,11 @@ extern "C" fn args_spread(ctx: *mut c_void, iterable: u64) -> u64 {
     let agent = unsafe { &mut *ctx.agent };
     let vm = unsafe { &mut *ctx.vm };
     let iterable = Value::from_bits(iterable);
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_value(iterable);
     match spread_elements(agent, &iterable) {
         Ok(values) => {
+            roots.root(&values);
             vm.args.extend(values);
             0
         }
@@ -4912,10 +4926,10 @@ extern "C" fn tail_call_vector(ctx: *mut c_void, this: u64, callee: u64, direct_
     // GC-2: the argument copy is a local `Vec<Value>` the stack scan cannot
     // see, and the callee setup that follows allocates — suppress
     // `--gc-stress` collections for the window (mirror `tail_call_shared`).
-    let _stress = crate::ir::StressSuppress::new();
     // Direct eval in tail position, mirroring `tail_call`'s eval arm: the
     // eval'd script runs with the caller's environment, so the frame
     // replacement never applies.
+    let _stress = crate::ir::StressSuppress::new();
     if direct_eval != 0
         && match crate::ir::is_eval_function(agent, &callee) {
             Ok(eval) => eval,
@@ -4993,11 +5007,11 @@ extern "C" fn tail_call_self_vector(ctx: *mut c_void) -> u64 {
     let argc = args.len();
     // GC-2: the argument copy is a local `Vec<Value>` the stack scan cannot
     // see (mirror `tail_call_shared`'s suppression window).
-    let _stress = crate::ir::StressSuppress::new();
     // Rebind the frame IN PLACE: the JIT's frame pointer stays live across
     // the jump, so a `reset`/`setup_frame` (which can reallocate the buffer)
     // is out — the machine code's re-entry block re-seeds the per-run
     // variables instead, exactly like the fast-form self jump.
+    let _stress = crate::ir::StressSuppress::new();
     let frame = match &mut vm.frame {
         crate::ir::Frame::Inline(buf) => buf.as_mut_ptr(),
         crate::ir::Frame::Heap(vec) => vec.as_mut_ptr(),
@@ -5039,6 +5053,11 @@ extern "C" fn array_element(ctx: *mut c_void, array: u64, value: u64) -> u64 {
     let vm = unsafe { &mut *ctx.vm };
     let array = Value::from_bits(array);
     let value = Value::from_bits(value);
+    // The define can grow the dense buffer, and the operands are only Rust
+    // locals at this point.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_value(array);
+    roots.root_value(value);
     let index = match vm.array_index_stack.last_mut() {
         Some(index) => *index,
         None => {
@@ -5072,6 +5091,11 @@ extern "C" fn array_spread(ctx: *mut c_void, array: u64, iterable: u64) -> u64 {
     let vm = unsafe { &mut *ctx.vm };
     let array = Value::from_bits(array);
     let iterable = Value::from_bits(iterable);
+    // `spread_elements` runs user code and allocates while the array and the
+    // source are only Rust locals; the collected values are a Rust-heap Vec.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_value(array);
+    roots.root_value(iterable);
     let start = match vm.array_index_stack.last_mut() {
         Some(index) => *index,
         None => {
@@ -5088,6 +5112,7 @@ extern "C" fn array_spread(ctx: *mut c_void, array: u64, iterable: u64) -> u64 {
         Ok(values) => values,
         Err(error) => return slow_error(ctx, error),
     };
+    roots.root(&values);
     let mut index = start;
     for value in values {
         let result = match array.kind() {
@@ -5124,6 +5149,9 @@ extern "C" fn array_end(ctx: *mut c_void, array: u64) -> u64 {
     let ctx = unsafe { ctx_of(ctx) };
     let vm = unsafe { &mut *ctx.vm };
     let array = Value::from_bits(array);
+    // Setting `length` can allocate.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_value(array);
     let length = match vm.array_index_stack.pop() {
         Some(length) => length,
         None => {
@@ -5850,6 +5878,10 @@ extern "C" fn catch_bind(ctx: *mut c_void, step: u64) -> u64 {
         vm.restore_env(saved_env, depth);
     }
     let thrown = vm.thrown.take().unwrap_or(Value::Undefined);
+    // The value left the traced `thrown` slot; catch-env creation, parameter
+    // binding, and declaration instantiation all allocate before it is stored.
+    let mut thrown_roots = crux::heap::RootScope::new();
+    thrown_roots.root_value(thrown);
     let old_env = vm.lexical_env;
     let env = crate::env::new_declarative_environment(Some(old_env));
     // A certified body's closures resolve captures through the static
@@ -7776,8 +7808,6 @@ pub(crate) fn run_jit_body(
     // descend into the reserved bottom margin, throwing a catchable
     // RangeError instead of overflowing the native stack.
     crate::stack::enter_js()?;
-    // The value-stack side of the same guard (see `Vm::check_value_stack`).
-    vm.check_value_stack(ir.max_stack)?;
     let info_ptr = lookup_info_for(agent, hook, ir, agent.jit_depth > 0);
     if info_ptr.is_null() {
         return Ok(JitRunOutcome::Interp);
@@ -7786,6 +7816,12 @@ pub(crate) fn run_jit_body(
     // pointer the caller just obtained (with no frame in flight to evict)
     // is into the cache's own live entry.
     let info = unsafe { &*info_ptr };
+    // The value-stack side of the same guard (see `Vm::check_value_stack`).
+    // The compiled working area is `info.stack_usage` (the optimizing tier's
+    // GC-root spill slots included); the interpreter's `max_stack` is the
+    // conservative estimate. Reserve the larger of the two so neither the
+    // baseline nor the spilled optimizing body can overrun `vm.stack`.
+    vm.check_value_stack(ir.max_stack.max(info.stack_usage))?;
     // SAFETY: `info.entry` is a code pointer the cache owns; a fn pointer
     // is pointer-sized, so the integer cast is exact.
     let entry: JitEntry = unsafe { std::mem::transmute(info.entry) };

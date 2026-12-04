@@ -165,11 +165,11 @@ fn install_agent_api(
     hub: Arc<AgentHub>,
     init: Option<WorkerInit>,
 ) -> Result<(), String> {
-    let realm = agent.current_realm().map_err(|e| e.message)?;
+    let realm = agent.current_realm().map_err(|e| e.message.clone())?;
     let dollar_two_six_two = realm
         .global_object
         .get(&JsString::from_utf8("$262"))
-        .map_err(|e| e.message)?;
+        .map_err(|e| e.message.clone())?;
     let ValueKind::Object(dollar_two_six_two_obj) = dollar_two_six_two.kind() else {
         return Err("$262 is not an object".into());
     };
@@ -213,7 +213,7 @@ fn install_agent_api(
                 Ok(Value::Undefined)
             }),
         )
-        .map_err(|e| e.message)?;
+        .map_err(|e| e.message.clone())?;
 
     // `broadcast(sab, id)` (test262 host spec): deliver the block to all
     // concurrent agents and block until every one has retrieved the
@@ -299,7 +299,7 @@ fn install_agent_api(
             Ok(Value::Undefined)
         }),
     )
-    .map_err(|e| e.message)?;
+    .map_err(|e| e.message.clone())?;
 
     // `getReport()`: the next worker report, or null when none is
     // pending. A dead worker's error is returned once so the fixture's
@@ -331,10 +331,10 @@ fn install_agent_api(
             Ok(Value::Null)
         }),
     )
-    .map_err(|e| e.message)?;
+    .map_err(|e| e.message.clone())?;
 
-    let sleep = agent_sleep_builtin(agent).map_err(|e| e.message)?;
-    let monotonic_now = monotonic_now_builtin(agent, &hub).map_err(|e| e.message)?;
+    let sleep = agent_sleep_builtin(agent).map_err(|e| e.message.clone())?;
+    let monotonic_now = monotonic_now_builtin(agent, &hub).map_err(|e| e.message.clone())?;
     for (name, func) in [
         ("start", start),
         ("broadcast", broadcast),
@@ -344,7 +344,7 @@ fn install_agent_api(
     ] {
         agent_obj
             .create_data_property(&JsString::from_utf8(name), Value::Function(func))
-            .map_err(|e| e.message)?;
+            .map_err(|e| e.message.clone())?;
     }
     dollar_two_six_two_obj
         .set(
@@ -352,7 +352,7 @@ fn install_agent_api(
             Value::Object(agent_obj),
             true,
         )
-        .map_err(|e| e.message)?;
+        .map_err(|e| e.message.clone())?;
     Ok(())
 }
 
@@ -557,7 +557,7 @@ fn worker_main(hub: Arc<AgentHub>, index: usize, source: String, init: Option<Wo
             .workers
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        workers[index].error = Some(error.message);
+        workers[index].error = Some(error.message.clone());
         workers[index].done = true;
         hub.broadcast_cv.notify_all();
     }

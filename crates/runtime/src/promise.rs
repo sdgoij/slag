@@ -152,6 +152,11 @@ pub(crate) fn create_promise_object_bare(
     )?;
     let (promise, _data) = crux::object::JsObject::promise_object_create(Some(proto));
     let promise_value = Value::Object(promise);
+    // The promise pair is only two bare handles here; the init hook can
+    // allocate (a host hook or a map resolve), so root the object that owns
+    // the record for the window.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_value(promise_value);
     run_promise_hook(agent, PromiseHookKind::Init, &promise_value, None)?;
     Ok(promise_value)
 }
@@ -173,6 +178,11 @@ pub(crate) fn create_promise_object(
     )?;
     let (promise, data) = crux::object::JsObject::promise_object_create(Some(proto));
     let promise_value = Value::Object(promise);
+    // Building the two resolving functions allocates a box each, and the pair
+    // is reachable only from these Rust locals until the capability is
+    // returned. The object owns the record, so rooting it roots both.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_value(promise_value);
     let (resolve, reject) = create_resolving_functions(agent, data);
     run_promise_hook(agent, PromiseHookKind::Init, &promise_value, None)?;
     Ok((promise_value, resolve, reject))
@@ -237,6 +247,12 @@ pub fn new_promise_capability(
                 let resolve = args.first().cloned().unwrap_or(Value::Undefined);
                 let reject = args.get(1).cloned().unwrap_or(Value::Undefined);
                 *slot = Some((resolve, reject));
+                // Keep the resolving functions alive across the rest of the
+                // constructor body (the capture cell is a Rust heap buffer the
+                // precise collector cannot see) until `new_promise_capability`
+                // reads them back.
+                crux::heap::root_keep_alive(resolve);
+                crux::heap::root_keep_alive(reject);
                 Ok(Value::Undefined)
             }
         }),
@@ -245,23 +261,24 @@ pub fn new_promise_capability(
     )?;
     // GC-2: the executor writes the resolving functions into the native
     // `captured` cell while the (user-provided) constructor body still runs
-    // — the cell is a heap buffer the conservative stack scan cannot see,
-    // so a per-allocation `--gc-stress` collection fired by the rest of the
-    // body would sweep them. Suppress the construct window; the values
-    // move onto the stack (scan-visible) once `captured` is read back.
-    let _stress = crate::ir::StressSuppress::new();
+    // — the cell is a heap buffer the conservative stack scan cannot see, so
+    // the executor roots them via `root_keep_alive` (released below) until
+    // they are read back here.
     let promise = crate::function::construct(
         agent,
         constructor,
         &[Value::Function(executor)],
         constructor,
     )?;
-    let Some((resolve, reject)) = *captured.borrow() else {
+    let captured_value = *captured.borrow();
+    let Some((resolve, reject)) = captured_value else {
         return Err(JsError::new(
             ErrorKind::TypeError,
             "Promise executor did not call resolve or reject".into(),
         ));
     };
+    crux::heap::unroot_keep_alive(resolve);
+    crux::heap::unroot_keep_alive(reject);
     if !is_callable(&resolve) || !is_callable(&reject) {
         return Err(JsError::new(
             ErrorKind::TypeError,
@@ -314,6 +331,13 @@ pub fn create_resolving_functions(
     // resolver functions, so a dispatch needs no side table and the pair costs
     // no box of its own.
     let flag = crux::function::ResolverFlag::new();
+    // The pair is built one function at a time. Each `make` allocates a box,
+    // and the first resolver is reachable only from a Rust temporary while the
+    // second is built, so root it (and the record it settles) across the pair.
+    // The shared flag is likewise a bare handle until the first `set_resolver`.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_box(data);
+    roots.root_box(flag);
     let make = |is_reject: bool, name: &str| -> Value {
         // CreateBuiltinFunction with its boilerplate own properties (`length`
         // 1, `name` "") DEFERRED: a resolving function is built per
@@ -336,7 +360,10 @@ pub fn create_resolving_functions(
         resolver.set_resolver(flag, data, is_reject);
         Value::Function(resolver)
     };
-    (make(false, ""), make(true, ""))
+    let resolve = make(false, "");
+    roots.root_value(resolve);
+    let reject = make(true, "");
+    (resolve, reject)
 }
 
 /// The Promise Resolve Function algorithm (spec 27.2.1.3.2): resolve
@@ -346,6 +373,11 @@ pub fn resolve_promise(
     promise: &Value,
     resolution: Value,
 ) -> Result<(), JsError> {
+    // The resolve hook and the `then` lookup run user code that can allocate,
+    // while both values may be reachable only from this Rust frame.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_value(*promise);
+    roots.root_value(resolution);
     run_promise_hook(agent, PromiseHookKind::Resolve, promise, None)?;
     if crux::ops::same_value(&resolution, promise) {
         // spec 27.2.1.3.2 step 6: reject with a fresh TypeError object (the
@@ -403,6 +435,10 @@ pub fn reject_promise(agent: &mut Agent, promise: &Value, reason: Value) -> Resu
         };
         std::mem::take(reject_reactions)
     };
+    // The reactions' capabilities (and their promises) are only in this Rust
+    // Vec until the jobs are queued; the resolve hook below allocates.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root(&reactions);
     data.borrow_mut().state = PromiseState::Rejected(reason);
     // The record is a GC box now, so a settled value stored into an OLD
     // promise has to be remembered: nothing else roots the value.
@@ -436,6 +472,10 @@ pub fn fulfill_promise(agent: &mut Agent, promise: &Value, value: Value) -> Resu
         };
         std::mem::take(fulfill_reactions)
     };
+    // The reactions' capabilities (and their promises) are only in this Rust
+    // Vec until the jobs are queued; the resolve hook below allocates.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root(&reactions);
     data.borrow_mut().state = PromiseState::Fulfilled(value);
     crux::heap::write_barrier_box(&*data);
     run_promise_hook(agent, PromiseHookKind::Resolve, promise, None)?;
@@ -458,6 +498,20 @@ pub fn perform_promise_then(
     let result_promise = result_capability.as_ref().map(|c| c.promise);
     let on_fulfilled = on_fulfilled.filter(is_callable);
     let on_rejected = on_rejected.filter(is_callable);
+    // The reactions are built below; `make_job_callback` allocates a box per
+    // handler, and the capability (its result promise included) and the
+    // handlers are bare locals until the record stores them.
+    let mut roots = crux::heap::RootScope::new();
+    if let Some(capability) = &result_capability {
+        roots.root(capability);
+    }
+    if let Some(handler) = &on_fulfilled {
+        roots.root_value(*handler);
+    }
+    if let Some(handler) = &on_rejected {
+        roots.root_value(*handler);
+    }
+    roots.root(promise);
     let fulfill_reaction = PromiseReaction {
         capability: result_capability.clone(),
         kind: ReactionKind::Fulfill,
@@ -540,6 +594,12 @@ pub(crate) fn is_stock_promise(agent: &Agent, constructor: &Value) -> bool {
 
 /// PromiseResolve (spec 27.2.4.5.1): the static `Promise.resolve` core.
 pub fn promise_resolve(agent: &mut Agent, constructor: &Value, x: Value) -> Result<Value, JsError> {
+    // Creating the promise below allocates, and `x` (the awaited/thenable
+    // value) may be reachable only from this Rust frame; a sweep that recycles
+    // its slot into the new promise would make the resolve look like a
+    // self-resolution cycle.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_value(x);
     if is_promise(&x) {
         let ctor = crate::context::get_property(agent, &x, &JsString::from_utf8("constructor"), x)?;
         if crux::ops::same_value(&ctor, constructor) {
@@ -556,6 +616,10 @@ pub fn promise_resolve(agent: &mut Agent, constructor: &Value, x: Value) -> Resu
         return Ok(promise);
     }
     let capability = new_promise_capability(agent, constructor)?;
+    // Calling the resolve function is a general call: the capability's promise
+    // is only a Rust local until it is returned, and the call allocates.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root(&capability);
     crate::function::call(agent, &capability.resolve, Value::Undefined, &[x])?;
     Ok(capability.promise)
 }
@@ -685,6 +749,14 @@ fn enqueue_resolve_thenable_job(
     thenable: Value,
     then: Value,
 ) -> Result<(), JsError> {
+    // `create_resolving_functions` allocates two functions; without rooting, a
+    // `--gc-stress` collection there recycles the user `then`'s slot and the
+    // job below calls a resolver as `then` (observed as a two-argument
+    // dispatch into a resolver).
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_value(promise);
+    roots.root_value(thenable);
+    roots.root_value(then);
     let realm = agent.current_realm().ok();
     let Some(data) = promise_record(&promise) else {
         return Err(JsError::new(

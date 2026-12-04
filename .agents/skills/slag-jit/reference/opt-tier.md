@@ -492,3 +492,58 @@ Traps, all paid for in the 2026-12-01 arc:
   allocating a `Vec`, and only when its capacity covers the scope; the fill
   goes through `fill_frame_slots`, shared with `leaf_frame`. A frame over the
   inline size was 61% of a zlib run with the allocation.
+
+## 41. The optimizing tier roots register-held values in the traced working region
+
+The optimizing tier lifts operands into SSA registers, and a value held only
+in a register is invisible to a precise collector. Before this landed the tier
+produced Cranelift user stack maps (`Compiled::maps`) that **nothing consumed**,
+because a map is keyed by the safepoint's return PC and a Rust helper cannot
+recover the caller's return address portably — the machine code would have to
+publish its code offset and SP into `JitCallContext` before every helper call.
+The maps were inert; turning them on changed no sweep number.
+
+The mechanism that replaced them needs no consumer: `opt_lower::lower` spills
+every **heap-typed value live across a safepoint** into a slot in the **traced**
+working region (a segment of `vm.stack` that `with_jit_run` already traces via
+`Vm::trace`). Traps:
+
+- **The slots must sit above the operand/arg scratch and the helper slack.**
+  `spill_base = max_stack + runtime::jit::JIT_STACK_SLACK`; the operand/argument
+  buffers (`abi.work[0..n)`, whose top pointer is passed to `array_fast`/
+  `construct_args`) and the member-helper push slack live below it. `stack_usage`
+  returned from `lower` is `max_stack + SLACK + spill_count`, so
+  `run_jit_body`/`run_jit_leaf` size the region from it.
+- **The value-stack guard must reserve `max(ir.max_stack, info.stack_usage)`**,
+  not `info.stack_usage` alone. A *baseline* body's `info.stack_usage` (its
+  compiled working area) can be smaller than the interpreter's `ir.max_stack`
+  estimate; guarding at the smaller value lets the machine code write past
+  `vm.stack` and corrupt adjacent heap (a throw inside a compiled
+  `try`/`finally` surfaced as an out-of-bounds `try_stack.remove` in an
+  unoptimized build). The spill-inclusive `info.stack_usage` is still reserved
+  because it is the larger side for an optimizing body.
+- **A block parameter is live across the loop-header GC probe.** Spill the raw
+  block params *before* `emit_gc_probe`, not after: the probe can collect and
+  the parameter is only in a register there. The probe's `cont` params are the
+  same values, so the slot remains correct.
+- **`is_safepoint` must be conservative, not `Call | Intrinsic`.** A value live
+  across an allocating helper *inside* one op's lowering is not an IR value live
+  across a call. `NewArray`'s `array_fast` (and `NewObject`, `ConstructArgs`,
+  member/element slow paths) allocate; the `concat_small-typed-array` fixture
+  was exactly this — the concat result was live across the next `NewArray`'s
+  allocation and swept. `is_safepoint` is now "every op except a provable
+  register-only whitelist".
+- **`Number` and `Hole` are not GC references.** They are NaN-boxed inline
+  (a `Value::Number` stores the f64 bits; the hole is a reserved tag), never
+  heap pointers. Including them in the root set spills every numeric op and
+  measured ~9% on a numeric loop; `may_be_heap` is `Unknown | Object | String`.
+- **The spill is persistent, not per-safepoint.** A slot is written at the
+  value's definition (and block params at entry) and never cleared, so a slot
+  can still name a value that died at a later safepoint. That over-roots (it
+  retains, never frees a live value) and is far simpler than re-deriving the set
+  at every call site; the distinct-value count is bounded by the body.
+- **The spill mechanism is also `SLAG_OPT_ROOTS=0`-gated** (diagnostic A/B). It
+  only affects the optimizing tier; the per-step tier keeps operands on the
+  traced `vm.stack` and is already precise, so a body that bails to it needs no
+  change. Do not present "turned the maps on" as a fix — the maps are still
+  unread; the roots come from the work-region slots.

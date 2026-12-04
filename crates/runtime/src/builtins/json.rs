@@ -90,6 +90,9 @@ struct JsonParser<'a> {
     records: bool,
     /// Current JSONValue nesting, bounded by [`MAX_JSON_DEPTH`].
     depth: u32,
+    /// Roots the values built during the parse (and, because the parser lives
+    /// to the end of `json_parse`, through the reviver's internalize walk).
+    roots: crux::heap::RootScope,
 }
 
 impl<'a> JsonParser<'a> {
@@ -191,6 +194,7 @@ impl<'a> JsonParser<'a> {
         } else {
             None
         };
+        self.roots.root_value(value);
         Ok(ParseRecord {
             value,
             source,
@@ -204,6 +208,7 @@ impl<'a> JsonParser<'a> {
         let start = self.pos;
         self.eat(U_LBRACE);
         let object = JsObject::ordinary_object_create(self.object_proto());
+        self.roots.root_value(Value::Object(object));
         let mut entries = Vec::new();
         self.skip_ws();
         if self.eat(U_RBRACE) {
@@ -266,6 +271,7 @@ impl<'a> JsonParser<'a> {
         self.skip_ws();
         if self.eat(U_RBRACK) {
             let array = crate::builtins::array::array_create(self.agent, 0.0)?;
+            self.roots.root_value(Value::Object(array));
             return Ok(ParseRecord {
                 value: Value::Object(array),
                 source: None,
@@ -289,6 +295,7 @@ impl<'a> JsonParser<'a> {
             }
         }
         let array = crate::builtins::array::array_create(self.agent, values.len() as f64)?;
+        self.roots.root_value(Value::Object(array));
         for (index, value) in values.iter().enumerate() {
             array.create_data_property_index(index as u64, *value)?;
         }
@@ -511,6 +518,7 @@ fn json_primitive_value(agent: &mut Agent, text: &JsString) -> Result<Option<Val
         // A primitive-only parse; the record tree is unused beyond .value.
         records: false,
         depth: 0,
+        roots: crux::heap::RootScope::new(),
     };
     let record = match parser.parse_value() {
         Ok(record) => record,
@@ -549,6 +557,7 @@ pub(crate) fn validate_json(agent: &mut Agent, text: &str) -> Result<(), JsError
         // Validation only; the parsed value (and its record tree) is discarded.
         records: false,
         depth: 0,
+        roots: crux::heap::RootScope::new(),
     };
     parser.parse_value()?;
     parser.skip_ws();
@@ -561,11 +570,6 @@ pub(crate) fn validate_json(agent: &mut Agent, text: &str) -> Result<(), JsError
 /// JSON.parse (spec 26.6.2): parse the text, then internalize through the
 /// reviver with the ES2026 parse-record context.
 fn json_parse(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsError> {
-    // GC-2: the ParseRecord tree (and its per-element/per-entry record Vecs)
-    // sits in native heap buffers the stack scan cannot see while parsing
-    // and the reviver (user code) allocate — suppress `--gc-stress` for the
-    // whole operation so the records cannot be swept out from under the
-    // internalize recursion.
     let _stress = crate::ir::StressSuppress::new();
     let _ = this;
     let text_value = args.first().cloned().unwrap_or(Value::Undefined);
@@ -578,6 +582,7 @@ fn json_parse(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, 
         pos: 0,
         records: is_callable(&reviver),
         depth: 0,
+        roots: crux::heap::RootScope::new(),
     };
     let record = parser.parse_value()?;
     parser.skip_ws();
@@ -804,6 +809,10 @@ fn json_stringify(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Val
                 .get("%Object.prototype%")
                 .and_then(|value| as_object(&value)),
         );
+        // The wrapper is the replacer's `this` across the whole serialization,
+        // which runs user code.
+        let mut roots = crux::heap::RootScope::new();
+        roots.root_box(wrapper);
         wrapper.create_data_property_or_throw(&empty, value)?;
         serialize_json_property(
             agent,
@@ -962,6 +971,10 @@ fn serialize_json_value(
     receiver: Value,
     out: &mut Vec<u16>,
 ) -> Result<bool, JsError> {
+    // The value is a Rust local across the toJSON read, the replacer call, and
+    // the container recursion below; a replacer may return a fresh object.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_value(value);
     if matches!(
         value.kind(),
         ValueKind::Object(_) | ValueKind::Function(_) | ValueKind::BigInt(_)
@@ -974,12 +987,16 @@ fn serialize_json_value(
         )?;
         if is_callable(&to_json) {
             let name = strv(&json_key_text(key, key_text));
+            roots.root_value(name);
             value = crate::function::call(agent, &to_json, value, &[name])?;
+            roots.root_value(value);
         }
     }
     if let Some(replacer_function) = &state.replacer_function {
         let name = strv(&json_key_text(key, key_text));
+        roots.root_value(name);
         value = crate::function::call(agent, replacer_function, receiver, &[name, value])?;
+        roots.root_value(value);
     }
     if let ValueKind::Object(obj) = value.kind() {
         if is_raw_json(agent, &value) {
@@ -1362,13 +1379,15 @@ fn raw_json(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, Js
     // spec 26.6.5: a RawJSON object has a null prototype, an [[IsRawJSON]]
     // internal slot, a `rawJSON` data property, and is frozen.
     let object = JsObject::ordinary_object_create(None);
-    object.create_data_property_or_throw(
-        &JsString::from_utf8("rawJSON"),
-        str(&text.to_string_lossy()),
-    )?;
+    // The object and its raw text are Rust locals across the defines below.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_box(object);
+    let text_str = str(&text.to_string_lossy());
+    roots.root_value(text_str);
+    object.create_data_property_or_throw(&JsString::from_utf8("rawJSON"), text_str)?;
     object.prevent_extensions()?;
     let raw_json_prop = PropertyDescriptor {
-        value: Some(str(&text.to_string_lossy())),
+        value: Some(text_str),
         writable: Some(false),
         get: None,
         set: None,
@@ -1388,12 +1407,14 @@ fn is_raw_json_method(agent: &mut Agent, this: &Value, args: &[Value]) -> Result
 }
 
 pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
+    let mut roots = crux::heap::RootScope::new();
     let json_object = JsObject::ordinary_object_create(
         realm
             .intrinsics
             .get("%Object.prototype%")
             .and_then(|value| as_object(&value)),
     );
+    roots.root_box(json_object);
     realm.intrinsics.define(JSON_NS, Value::Object(json_object));
 
     let methods: [(&str, &str, u64); 4] = [
@@ -1410,6 +1431,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
             None,
             None,
         )?;
+        roots.root_box(func);
         realm.intrinsics.define(intrinsic, Value::Function(func));
         json_object.define_property(
             &JsString::from_utf8(name),

@@ -47,6 +47,7 @@ fn to_number_agent(agent: &mut crate::agent::Agent, value: &Value) -> Result<f64
 /// registration is what makes a reference to one resolvable in a realm that
 /// has bootstrapped rather than a value something has to carry.
 pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
+    let mut roots = crux::heap::RootScope::new();
     // CreateBuiltinFunction (spec 10.2.3 step 1): the [[Prototype]] defaults
     // to %Function.prototype%. The realm's post-pass only links intrinsics,
     // and these functions live on the global object, so set it here.
@@ -98,6 +99,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
             None,
             None,
         )?;
+        roots.root_box(function);
         if let Some(function_proto) = &function_proto {
             function.object.set_prototype_of(Some(*function_proto))?;
         }

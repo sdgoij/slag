@@ -1189,6 +1189,14 @@ pub(crate) fn dispose_env_resources(
         return completion;
     }
     let resources = env.drain_disposable_resources();
+    // The list is a local Vec, and the running completion's throw value is a
+    // bare `Value`; both must stay reachable across the user-code dispose calls
+    // and the SuppressedError allocations below.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root(&resources);
+    if let Ok(Completion::Throw(value)) = &completion {
+        roots.root_value(*value);
+    }
     let mut completion = completion;
     for resource in resources.iter().rev() {
         if resource.method.is_undefined() {
@@ -1226,6 +1234,9 @@ pub(crate) fn dispose_env_resources(
                     }
                 }
             }
+        }
+        if let Ok(Completion::Throw(value)) = &completion {
+            roots.root_value(*value);
         }
     }
     completion
@@ -2036,6 +2047,11 @@ fn for_binding_put(
     value: Value,
     strict: bool,
 ) -> Result<(Option<EnvRef>, Option<EnvRef>), JsError> {
+    // The loop value (a for-in key string / for-of element) and the fresh
+    // per-iteration environment are Rust locals across the allocating binding
+    // calls below.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_value(value);
     match left {
         ForBinding::Expr(expr) => {
             // Destructuring heads (`for ([a, b] of …)`) are assignment
@@ -2057,6 +2073,7 @@ fn for_binding_put(
             } else {
                 let outer = agent.running_context()?.lexical_environment;
                 let env = new_declarative_environment(Some(outer));
+                roots.root_box(env);
                 let mut names = Vec::new();
                 crate::script::bound_names(pattern, &mut names);
                 for name in &names {

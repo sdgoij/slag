@@ -30,6 +30,10 @@ pub fn binding_initialization(
     env: Option<&EnvRef>,
     strict: bool,
 ) -> Result<(), JsError> {
+    // The pattern's input is a bare Rust local across nested allocation (a
+    // getter, a default initializer, an env binding write).
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_value(value);
     match pattern {
         BindingPattern::Ident(name) => {
             let name = crux::lookup(*name);
@@ -99,6 +103,8 @@ fn bind_element(
     env: Option<&EnvRef>,
     strict: bool,
 ) -> Result<(), JsError> {
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_value(value);
     let name = binding_ident_name(&element.pattern);
     let value = apply_element_default(agent, value, element.init.as_ref(), name.as_ref(), strict)?;
     match &element.pattern {
@@ -136,6 +142,8 @@ fn bind_object_pattern(
     env: Option<&EnvRef>,
     strict: bool,
 ) -> Result<(), JsError> {
+    let mut roots = crux::heap::RootScope::new();
+    roots.root(value);
     let mut excluded: Vec<PropertyKey> = Vec::new();
     for prop in props {
         match prop {
@@ -162,6 +170,8 @@ fn keyed_binding_initialization(
     env: Option<&EnvRef>,
     strict: bool,
 ) -> Result<(), JsError> {
+    let mut roots = crux::heap::RootScope::new();
+    roots.root(value);
     // SingleNameBinding resolves its target before GetV (spec 13.2.3.7
     // steps 1-3): the binding's observable resolution (a `with` object's
     // HasBinding, a Proxy `has` trap) precedes the property read.
@@ -179,6 +189,8 @@ fn keyed_binding_initialization(
         _ => None,
     };
     let value = get_property_key(agent, value, key, *value)?;
+    let mut value_roots = crux::heap::RootScope::new();
+    value_roots.root_value(value);
     let name = binding_ident_name(&element.pattern);
     let value = apply_element_default(agent, value, element.init.as_ref(), name.as_ref(), strict)?;
     match resolved {
@@ -209,6 +221,11 @@ fn rest_binding_initialization(
     // CopyDataProperties (spec 13.2.3.6): the rest object is an ordinary
     // object with %Object.prototype% as its prototype.
     let rest_obj = rest_object(agent)?;
+    // Copying reads every remaining own property (getters run user code), and
+    // the new object is only a local until it is bound.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root(value);
+    roots.root_box(rest_obj);
     copy_data_properties_excluding(agent, &rest_obj, value, excluded)?;
     let BindingPattern::Ident(name) = &element.pattern else {
         return Err(JsError::new(
@@ -232,6 +249,12 @@ fn bind_array_pattern(
     strict: bool,
 ) -> Result<(), JsError> {
     let iterator = get_iterator(agent, &value)?;
+    // The record holds the iterator object and its `next` method as plain
+    // `Value`s. It lives only in this Rust frame while `iterator_step` runs
+    // user code and `bind_element` allocates, so root it for the whole bind.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_value(iterator.iterator);
+    roots.root_value(iterator.next);
     let mut done = false;
     let result = (|| -> Result<(), JsError> {
         for element in elements {
@@ -272,7 +295,10 @@ fn bind_array_pattern(
                     let mut collected = Vec::new();
                     while !done {
                         match iterator_step(agent, &iterator) {
-                            Ok(Some(next)) => collected.push(next),
+                            Ok(Some(next)) => {
+                                roots.root_value(next);
+                                collected.push(next);
+                            }
                             Ok(None) => {
                                 done = true;
                                 break;
@@ -453,6 +479,11 @@ fn array_assignment(
     strict: bool,
 ) -> Result<(), JsError> {
     let iterator = get_iterator(agent, &value)?;
+    // Same lifetime as `bind_array_pattern`: the record sits in a Rust slot
+    // across user-code steps and assignment, so it needs an explicit root.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_value(iterator.iterator);
+    roots.root_value(iterator.next);
     let mut done = false;
     let result = (|| -> Result<(), JsError> {
         for element in &lit.elements {
@@ -528,7 +559,10 @@ fn array_assignment(
                     let mut collected = Vec::new();
                     while !done {
                         match iterator_step(agent, &iterator) {
-                            Ok(Some(next)) => collected.push(next),
+                            Ok(Some(next)) => {
+                                roots.root_value(next);
+                                collected.push(next);
+                            }
                             Ok(None) => {
                                 done = true;
                                 break;

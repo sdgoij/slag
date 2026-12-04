@@ -19,15 +19,42 @@ pub enum ErrorKind {
 }
 
 /// An ECMAScript error before it is wrapped in a spec `Error` object.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub struct JsError {
     pub kind: ErrorKind,
     pub message: String,
     /// The thrown language value, when the error came from a user `throw`
     /// (promise rejections and `try`/`catch` of async throws need it).
+    ///
+    /// While this error (or any clone) is alive the value is registered as a
+    /// precise root: it crosses Rust `Result` frames that allocate, so a
+    /// precise-root collection would otherwise recycle it before the host reads
+    /// it. See [`crate::heap::root_throw_value`].
     pub value: Option<crate::value::Value>,
     /// The source span the error refers to, when known.
     pub span: Option<Span>,
+}
+
+impl Clone for JsError {
+    fn clone(&self) -> Self {
+        if let Some(value) = &self.value {
+            crate::heap::root_throw_value(*value);
+        }
+        Self {
+            kind: self.kind,
+            message: self.message.clone(),
+            value: self.value,
+            span: self.span,
+        }
+    }
+}
+
+impl Drop for JsError {
+    fn drop(&mut self) {
+        if let Some(value) = &self.value {
+            crate::heap::unroot_throw_value(*value);
+        }
+    }
 }
 
 impl JsError {
@@ -43,6 +70,10 @@ impl JsError {
     /// Attach the thrown language value (a user `throw` crossing a Rust
     /// boundary).
     pub fn with_value(mut self, value: crate::value::Value) -> Self {
+        if let Some(previous) = self.value {
+            crate::heap::unroot_throw_value(previous);
+        }
+        crate::heap::root_throw_value(value);
         self.value = Some(value);
         self
     }

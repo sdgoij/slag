@@ -140,6 +140,9 @@ pub fn create_iter_result_object(
     value: Value,
     done: bool,
 ) -> Result<Handle<JsObject>, JsError> {
+    // The result object's own creation allocates before `value` is stored.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_value(value);
     let realm = agent.current_realm().ok();
     let shape = iter_result_shape(agent, realm);
     let object = match shape {
@@ -362,6 +365,9 @@ pub fn to_object(agent: &mut Agent, value: &Value) -> Result<Value, JsError> {
                 .get("%Boolean.prototype%")
                 .and_then(|v| as_object(&v));
             let object = JsObject::ordinary_object_create(proto);
+            // The wrapper is only a Rust local across `insert`/boxing work.
+            let mut roots = crux::heap::RootScope::new();
+            roots.root_box(object);
             object
                 .boxed
                 .set(Some(crux::object::BoxedPrimitive::Boolean(b)));
@@ -374,6 +380,8 @@ pub fn to_object(agent: &mut Agent, value: &Value) -> Result<Value, JsError> {
                 .get("%Symbol.prototype%")
                 .and_then(|v| as_object(&v));
             let object = JsObject::ordinary_object_create(proto);
+            let mut roots = crux::heap::RootScope::new();
+            roots.root_box(object);
             agent.register_symbol(object.id(), symbol.as_ref().clone());
             Ok(Value::Object(object))
         }
@@ -383,6 +391,8 @@ pub fn to_object(agent: &mut Agent, value: &Value) -> Result<Value, JsError> {
                 .get("%Number.prototype%")
                 .and_then(|v| as_object(&v));
             let object = JsObject::ordinary_object_create(proto);
+            let mut roots = crux::heap::RootScope::new();
+            roots.root_box(object);
             object
                 .boxed
                 .set(Some(crux::object::BoxedPrimitive::Number(n)));
@@ -395,6 +405,11 @@ pub fn to_object(agent: &mut Agent, value: &Value) -> Result<Value, JsError> {
                 .get("%BigInt.prototype%")
                 .and_then(|v| as_object(&v));
             let object = JsObject::ordinary_object_create(proto);
+            // Boxing the primitive allocates a BigInt box, which would
+            // otherwise sweep the fresh wrapper before `register_bigint`
+            // reads its id.
+            let mut roots = crux::heap::RootScope::new();
+            roots.root_box(object);
             object
                 .boxed
                 .set(Some(crux::object::BoxedPrimitive::BigInt(Handle::new(

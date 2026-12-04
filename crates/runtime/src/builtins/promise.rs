@@ -197,12 +197,14 @@ impl Trace for FinallyState {
 }
 
 pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
+    let mut roots = crux::heap::RootScope::new();
     let object_proto = realm
         .intrinsics
         .get("%Object.prototype%")
         .and_then(|value| crate::context::as_object(&value));
 
     let promise_proto = JsObject::ordinary_object_create(object_proto);
+    roots.root_box(promise_proto);
     let promise_proto_value = Value::Object(promise_proto);
 
     let promise_ctor = Function::create_builtin(
@@ -212,6 +214,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
         Some(Box::new(placeholder("Promise"))),
         None,
     )?;
+    roots.root_box(promise_ctor);
     let promise_ctor_value = Value::Function(promise_ctor);
 
     realm.intrinsics.define(PROMISE, promise_ctor_value);
@@ -275,6 +278,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
             .get("%Function.prototype%")
             .and_then(|v| crate::context::as_object(&v)),
     )?;
+    roots.root_box(species_getter);
     promise_ctor.define_property_key(
         &PropertyKey::Symbol(crux::symbol::well_known("species")),
         &PropertyDescriptor {
@@ -550,6 +554,10 @@ fn promise_constructor(
     }
     let (promise_value, resolve, reject) =
         crate::promise::create_promise_object(agent, new_target)?;
+    // The executor is user code and may allocate; the promise is only a local
+    // until it is returned, and the resolving functions root only the record.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_value(promise_value);
     let result = crate::function::call(agent, &executor, Value::Undefined, &[resolve, reject]);
     if let Err(error) = result {
         let rejection = error_value(agent, &error);
@@ -635,41 +643,63 @@ fn promise_finally_method(
     }
     let constructor = species_constructor(agent, this)?;
     let on_finally = args.first().cloned().unwrap_or(Value::Undefined);
+    // The two handler closures and the species constructor are Rust locals
+    // while the `.then` lookup below allocates; their states are in the traced
+    // table, but the closure objects themselves are not, so a swept slot would
+    // dispatch to another chain's state.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_value(constructor);
+    roots.root_value(on_finally);
     let (then_finally, catch_finally) = if is_callable(&on_finally) {
         // The thenFinally/catchFinally closures are anonymous (their `name`
-        // is the empty string, spec 27.2.5.3 steps 7-8).
-        let make = |is_catch: bool| -> Result<Value, JsError> {
-            let closure = Function::create_builtin(
-                Some(JsString::from_utf8("")),
-                1,
-                Box::new(placeholder("finally closure")),
-                None,
-                None,
-            )?;
-            let state = if is_catch {
-                FinallyState::CatchFinally {
-                    on_finally,
-                    constructor,
-                }
-            } else {
-                FinallyState::ThenFinally {
-                    on_finally,
-                    constructor,
-                }
-            };
-            agent
-                .roots
-                .promise_finally
-                .borrow_mut()
-                .insert(closure.id(), Rc::new(RefCell::new(state)));
-            Ok(Value::Function(closure))
-        };
-        (make(false)?, make(true)?)
+        // is the empty string, spec 27.2.5.3 steps 7-8). Each is rooted as it
+        // is made: the second `create_builtin` allocates and would otherwise
+        // sweep the first, leaving a stale slot that dispatches to another
+        // chain's FinallyState.
+        let then_finally = make_finally_closure(agent, false, on_finally, constructor)?;
+        roots.root_value(then_finally);
+        let catch_finally = make_finally_closure(agent, true, on_finally, constructor)?;
+        roots.root_value(catch_finally);
+        (then_finally, catch_finally)
     } else {
         (on_finally, on_finally)
     };
     let method = crate::context::get_property(agent, this, &JsString::from_utf8(THEN), *this)?;
+    roots.root_value(method);
     crate::function::call(agent, &method, *this, &[then_finally, catch_finally])
+}
+
+/// One `Promise.prototype.finally` handler closure and its state.
+fn make_finally_closure(
+    agent: &mut Agent,
+    is_catch: bool,
+    on_finally: Value,
+    constructor: Value,
+) -> Result<Value, JsError> {
+    let closure = Function::create_builtin(
+        Some(JsString::from_utf8("")),
+        1,
+        Box::new(placeholder("finally closure")),
+        None,
+        None,
+    )?;
+    let state = if is_catch {
+        FinallyState::CatchFinally {
+            on_finally,
+            constructor,
+        }
+    } else {
+        FinallyState::ThenFinally {
+            on_finally,
+            constructor,
+        }
+    };
+    agent
+        .roots
+        .promise_finally
+        .borrow_mut()
+        .insert(closure.id(), Rc::new(RefCell::new(state)));
+    Ok(Value::Function(closure))
 }
 
 /// The thenFinally/catchFinally closure bodies (spec 27.2.5.3 steps 9-16).
@@ -696,6 +726,10 @@ fn dispatch_finally(
     };
     let result = crate::function::call(agent, &on_finally, Value::Undefined, &[])?;
     let promise = promise_resolve(agent, &constructor, result)?;
+    // `promise` is a Rust local across the thunk's creation below (which
+    // allocates) and the `.then` lookup; root it now.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_value(promise);
     let thunk_state = if kind {
         let value = args.first().cloned().unwrap_or(Value::Undefined);
         FinallyState::ValueThunk { value }
@@ -715,7 +749,11 @@ fn dispatch_finally(
         .promise_finally
         .borrow_mut()
         .insert(thunk.id(), Rc::new(RefCell::new(thunk_state)));
+    // `thunk` and the `then` method are Rust locals across the get_property/
+    // call below, each of which allocates.
+    roots.root_box(thunk);
     let then = crate::context::get_property(agent, &promise, &JsString::from_utf8(THEN), promise)?;
+    roots.root_value(then);
     crate::function::call(agent, &then, promise, &[Value::Function(thunk)])
 }
 
@@ -828,9 +866,14 @@ fn get_promise_resolve(
 
 fn promise_all(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsError> {
     let capability = new_promise_capability(agent, this)?;
+    // Root the capability before the first allocating call: `get_promise_resolve`
+    // and `get_iterator` run below, and the capability is only a Rust local.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root(&capability);
     let Some(promise_resolve_fn) = get_promise_resolve(agent, this, &capability.reject)? else {
         return Ok(capability.promise);
     };
+    roots.root_value(promise_resolve_fn);
     let iterable = args.first().cloned().unwrap_or(Value::Undefined);
     let iterator = match crate::expr::get_iterator(agent, &iterable) {
         Ok(iterator) => iterator,
@@ -840,6 +883,7 @@ fn promise_all(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value,
             return Ok(capability.promise);
         }
     };
+    roots.root(&iterator);
     let values = Rc::new(RefCell::new(Vec::<Value>::new()));
     let remaining = Rc::new(RefCell::new(1usize));
     let resolve = capability.resolve;
@@ -888,6 +932,7 @@ fn promise_all(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value,
                 return Ok(capability.promise);
             }
         };
+        roots.root_value(next_promise);
         let closure = Function::create_builtin(
             Some(JsString::from_utf8("")),
             1,
@@ -895,6 +940,7 @@ fn promise_all(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value,
             None,
             fn_proto,
         )?;
+        roots.root_box(closure);
         agent.roots.promise_compound.borrow_mut().insert(
             closure.id(),
             Rc::new(RefCell::new(CompoundState::All {
@@ -1270,6 +1316,9 @@ fn perform_all_keyed(
 /// null-prototype object with one data property per entry.
 fn keyed_result_object(entries: &Rc<RefCell<Vec<(PropertyKey, Value)>>>) -> Result<Value, JsError> {
     let object = JsObject::ordinary_object_create(None);
+    // The result object is a Rust local across each per-entry define.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_box(object);
     for (key, value) in entries.borrow().iter() {
         object.create_data_property_or_throw_key(key, *value)?;
     }
@@ -1389,14 +1438,19 @@ fn all_settled_keyed_handler(
         .get("%Object.prototype%")
         .and_then(|value| crate::context::as_object(&value));
     let entry = JsObject::ordinary_object_create(object_proto);
-    entry.create_data_property(
-        &JsString::from_utf8("status"),
-        Value::String(Handle::new(JsString::from_utf8(if fulfilled {
-            "fulfilled"
-        } else {
-            "rejected"
-        }))),
-    )?;
+    // Root the record before the status string's allocation, which would
+    // otherwise recycle the entry's slot; then the status and value across
+    // the two defines below.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_box(entry);
+    let status = Value::String(Handle::new(JsString::from_utf8(if fulfilled {
+        "fulfilled"
+    } else {
+        "rejected"
+    })));
+    roots.root_value(status);
+    roots.root_value(value);
+    entry.create_data_property(&JsString::from_utf8("status"), status)?;
     entry.create_data_property(
         &JsString::from_utf8(if fulfilled { "value" } else { "reason" }),
         value,
@@ -1418,6 +1472,9 @@ fn settle_keyed(
     if *remaining == 0 {
         drop(remaining);
         let result = keyed_result_object(entries)?;
+        // `result` is a fresh box across the resolve call's allocations.
+        let mut roots = crux::heap::RootScope::new();
+        roots.root_value(result);
         crate::function::call(agent, resolve, Value::Undefined, &[result])?;
     }
     Ok(Value::Undefined)
@@ -1426,9 +1483,13 @@ fn settle_keyed(
 /// Promise.any (spec 27.2.4.1.1).
 fn promise_any(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsError> {
     let capability = new_promise_capability(agent, this)?;
+    // Root the capability and the per-step values across the allocating calls.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root(&capability);
     let Some(promise_resolve_fn) = get_promise_resolve(agent, this, &capability.reject)? else {
         return Ok(capability.promise);
     };
+    roots.root_value(promise_resolve_fn);
     let iterable = args.first().cloned().unwrap_or(Value::Undefined);
     let iterator = match crate::expr::get_iterator(agent, &iterable) {
         Ok(iterator) => iterator,
@@ -1438,6 +1499,7 @@ fn promise_any(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value,
             return Ok(capability.promise);
         }
     };
+    roots.root(&iterator);
     let errors = Rc::new(RefCell::new(Vec::<Value>::new()));
     let remaining = Rc::new(RefCell::new(1usize));
     let resolve = capability.resolve;
@@ -1470,6 +1532,7 @@ fn promise_any(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value,
         };
         errors.borrow_mut().push(Value::Undefined);
         *remaining.borrow_mut() += 1;
+        roots.root_value(next);
         let next_promise = match crate::function::call(agent, &promise_resolve_fn, *this, &[next]) {
             Ok(promise) => promise,
             Err(error) => {
@@ -1479,6 +1542,7 @@ fn promise_any(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value,
                 return Ok(capability.promise);
             }
         };
+        roots.root_value(next_promise);
         let closure = Function::create_builtin(
             Some(JsString::from_utf8("")),
             1,
@@ -1501,6 +1565,7 @@ fn promise_any(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value,
         // the result capability's resolve itself (no [[AlreadyCalled]]
         // guard); only the rejected handler carries the per-element guard.
         let on_fulfilled = Some(resolve);
+        roots.root_box(closure);
         let on_rejected = Some(Value::Function(closure));
         if let Err(error) = invoke_then(agent, &next_promise, on_fulfilled, on_rejected) {
             let _ = crate::expr::iterator_close_throw(agent, &iterator);
@@ -1556,9 +1621,14 @@ fn any_rejected(
 /// Promise.race (spec 27.2.4.3.1).
 fn promise_race(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsError> {
     let capability = new_promise_capability(agent, this)?;
+    // The capability is a Rust local across `get_promise_resolve`/`get_iterator`
+    // and the per-step calls; root it and the values that ride along.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root(&capability);
     let Some(promise_resolve_fn) = get_promise_resolve(agent, this, &capability.reject)? else {
         return Ok(capability.promise);
     };
+    roots.root_value(promise_resolve_fn);
     let iterable = args.first().cloned().unwrap_or(Value::Undefined);
     let iterator = match crate::expr::get_iterator(agent, &iterable) {
         Ok(iterator) => iterator,
@@ -1568,6 +1638,7 @@ fn promise_race(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value
             return Ok(capability.promise);
         }
     };
+    roots.root(&iterator);
     let reject = capability.reject;
     loop {
         let next = match crate::expr::iterator_step(agent, &iterator) {
@@ -1580,6 +1651,7 @@ fn promise_race(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value
                 return Ok(capability.promise);
             }
         };
+        roots.root_value(next);
         let next_promise = match crate::function::call(agent, &promise_resolve_fn, *this, &[next]) {
             Ok(promise) => promise,
             Err(error) => {
@@ -1589,6 +1661,7 @@ fn promise_race(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value
                 return Ok(capability.promise);
             }
         };
+        roots.root_value(next_promise);
         if let Err(error) =
             invoke_then(agent, &next_promise, Some(capability.resolve), Some(reject))
         {
@@ -1607,12 +1680,17 @@ fn promise_with_resolvers(
     _args: &[Value],
 ) -> Result<Value, JsError> {
     let capability = new_promise_capability(agent, this)?;
+    // The capability and the result object are Rust locals across the three
+    // property defines below.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root(&capability);
     let object_proto = agent
         .current_realm()?
         .intrinsics
         .get("%Object.prototype%")
         .and_then(|value| crate::context::as_object(&value));
     let result = JsObject::ordinary_object_create(object_proto);
+    roots.root_box(result);
     result.create_data_property(&JsString::from_utf8("promise"), capability.promise)?;
     result.create_data_property(&JsString::from_utf8("resolve"), capability.resolve)?;
     result.create_data_property(&JsString::from_utf8("reject"), capability.reject)?;
@@ -1622,6 +1700,10 @@ fn promise_with_resolvers(
 /// Promise.try (spec 27.2.4.11).
 fn promise_try(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsError> {
     let capability = new_promise_capability(agent, this)?;
+    // The capability is a Rust local across the executor call and the
+    // resolve/reject dispatch below.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root(&capability);
     let function = args.first().cloned().unwrap_or(Value::Undefined);
     if !is_callable(&function) {
         crate::function::call(

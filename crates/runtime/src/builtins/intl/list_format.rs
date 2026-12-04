@@ -113,6 +113,7 @@ fn get_options_object(_agent: &mut Agent, options: &Value) -> Result<Value, JsEr
 
 /// Install `Intl.ListFormat` onto `%Intl%`.
 pub fn install(realm: &Handle<Realm>, intl_value: &Value) -> Result<(), JsError> {
+    let mut roots = crux::heap::RootScope::new();
     let object_proto = realm
         .intrinsics
         .get("%Object.prototype%")
@@ -122,6 +123,7 @@ pub fn install(realm: &Handle<Realm>, intl_value: &Value) -> Result<(), JsError>
         .get("%Function.prototype%")
         .and_then(|value| as_object(&value));
     let proto = JsObject::ordinary_object_create(object_proto);
+    roots.root_box(proto);
     let ctor = Function::create_builtin(
         Some(JsString::from_utf8("ListFormat")),
         0,
@@ -129,6 +131,7 @@ pub fn install(realm: &Handle<Realm>, intl_value: &Value) -> Result<(), JsError>
         Some(placeholder("Intl.ListFormat")),
         function_proto,
     )?;
+    roots.root_box(ctor);
     proto.define_property(
         &JsString::from_utf8("constructor"),
         &PropertyDescriptor {
@@ -153,6 +156,7 @@ pub fn install(realm: &Handle<Realm>, intl_value: &Value) -> Result<(), JsError>
             None,
             function_proto,
         )?;
+        roots.root_box(func);
         realm.intrinsics.define(key, Value::Function(func));
         proto.define_property(
             &JsString::from_utf8(name),
@@ -199,6 +203,7 @@ pub fn install(realm: &Handle<Realm>, intl_value: &Value) -> Result<(), JsError>
         None,
         function_proto,
     )?;
+    roots.root_box(supported);
     realm
         .intrinsics
         .define(LF_SUPPORTED_LOCALES_OF, Value::Function(supported));
@@ -439,12 +444,19 @@ fn format_to_parts_method(
         .get("%Object.prototype%")
         .and_then(|value| as_object(&value));
     let mut array = Vec::new();
+    // The parts array and each part object are Rust locals across the builds;
+    // each part's string values are across its defines.
+    let mut array_roots = crux::heap::RootScope::new();
     for (part_type, value) in parts {
         let obj = JsObject::ordinary_object_create(object_proto);
+        array_roots.root_box(obj);
+        let mut roots = crux::heap::RootScope::new();
+        let type_value = Value::String(Handle::new(JsString::from_utf8(&part_type)));
+        roots.root_value(type_value);
         obj.define_property(
             &JsString::from_utf8("type"),
             &PropertyDescriptor {
-                value: Some(Value::String(Handle::new(JsString::from_utf8(&part_type)))),
+                value: Some(type_value),
                 writable: Some(true),
                 get: None,
                 set: None,
@@ -452,10 +464,12 @@ fn format_to_parts_method(
                 configurable: Some(true),
             },
         )?;
+        let value_value = Value::String(Handle::new(JsString::from_utf8(&value)));
+        roots.root_value(value_value);
         obj.define_property(
             &JsString::from_utf8("value"),
             &PropertyDescriptor {
-                value: Some(Value::String(Handle::new(JsString::from_utf8(&value)))),
+                value: Some(value_value),
                 writable: Some(true),
                 get: None,
                 set: None,
@@ -477,7 +491,12 @@ fn resolved_options_method(agent: &mut Agent, this: &Value) -> Result<Value, JsE
         .get("%Object.prototype%")
         .and_then(|value| as_object(&value));
     let options = JsObject::ordinary_object_create(object_proto);
+    // The options object and each value are Rust locals across the defines.
+    let mut options_roots = crux::heap::RootScope::new();
+    options_roots.root_box(options);
     let define = |name: &str, value: Value| -> Result<(), JsError> {
+        let mut roots = crux::heap::RootScope::new();
+        roots.root_value(value);
         options.define_property(
             &JsString::from_utf8(name),
             &PropertyDescriptor {
@@ -517,10 +536,14 @@ fn supported_locales_of(
     )?;
     let available = crate::builtins::intl::number_data::NUMBER_FORMAT_LOCALES;
     let mut subset = Vec::new();
+    // Each pushed value is a Rust-heap `Vec` entry across the next boxing.
+    let mut roots = crux::heap::RootScope::new();
     for locale in &requested {
         let base = number_format::strip_unicode_extension(locale);
         if number_format::best_fit(available, &base).is_some() {
-            subset.push(Value::String(Handle::new(JsString::from_utf8(locale))));
+            let value = Value::String(Handle::new(JsString::from_utf8(locale)));
+            roots.root_value(value);
+            subset.push(value);
         }
     }
     crate::builtins::array::array_from_values(agent, &subset)

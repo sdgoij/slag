@@ -647,11 +647,14 @@ fn move_stack(
         data.disposed = true;
         std::mem::take(&mut data.resources)
     };
-    // GC-2: the moved resources sit in a local Vec the stack scan cannot
-    // see while the new stack object is built — suppress `--gc-stress` so
-    // the resource methods cannot be swept before they land in the new
-    // stack's traced data.
+    // The moved resources are a Rust local across building the new stack
+    // object (which allocates); root them until they land in the new stack's
+    // traced data.
     let _stress = crate::ir::StressSuppress::new();
+    let mut roots = crux::heap::RootScope::new();
+    for resource in &resources {
+        roots.root(resource);
+    }
     let proto = agent
         .current_realm()?
         .intrinsics
@@ -679,11 +682,14 @@ fn dispose_resources(agent: &mut Agent, id: u64) -> Result<Option<Value>, JsErro
             .ok_or_else(|| JsError::new(ErrorKind::TypeError, "not a stack".into()))?;
         data.borrow().resources.clone()
     };
-    // GC-2: the collected resources sit in a local Vec the stack scan cannot
-    // see while the next dispose call (user code) allocates — suppress
-    // `--gc-stress` for the loop so the not-yet-disposed entries cannot be
-    // swept.
+    // The collected resources sit in a local Vec while the next dispose call
+    // (user code) allocates, and the folded completion is a Rust local across
+    // those calls; root both.
     let _stress = crate::ir::StressSuppress::new();
+    let mut roots = crux::heap::RootScope::new();
+    for resource in &resources {
+        roots.root(resource);
+    }
     let mut completion: Option<Value> = None;
     for resource in resources.iter().rev() {
         if resource.method == Value::Undefined {
@@ -700,9 +706,14 @@ fn dispose_resources(agent: &mut Agent, id: u64) -> Result<Option<Value>, JsErro
             Err(error) => {
                 let new_error = crate::promise::error_value(agent, &error);
                 match completion.take() {
-                    None => completion = Some(new_error),
+                    None => {
+                        roots.root_value(new_error);
+                        completion = Some(new_error);
+                    }
                     Some(suppressed) => {
-                        completion = Some(make_suppressed_error(agent, new_error, suppressed)?);
+                        let folded = make_suppressed_error(agent, new_error, suppressed)?;
+                        roots.root_value(folded);
+                        completion = Some(folded);
                     }
                 }
             }
@@ -756,6 +767,12 @@ fn dispose_async_method(agent: &mut Agent, this: &Value) -> Result<Value, JsErro
         .get("%Promise%")
         .unwrap_or(Value::Undefined);
     let capability = crate::promise::new_promise_capability(agent, &promise_ctor)?;
+    // The capability (its promise and resolving functions) is a Rust local
+    // across the receiver check, the driver allocation, and the rejection /
+    // resolution calls below; root it so a collection cannot recycle any of
+    // the three.
+    let mut capability_roots = crux::heap::RootScope::new();
+    capability_roots.root(&capability);
     let result_promise = capability.promise;
     // RequireInternalSlot: a non-object or non-stack receiver rejects the
     // returned promise (spec 27.4.3.3 steps 1-2), it does not throw
@@ -941,6 +958,13 @@ fn drive_async_disposal(agent: &mut Agent, driver_id: u64) -> Result<Value, JsEr
             return drive_async_disposal(agent, driver_id);
         }
     };
+    // The dispose method's return (for an @@asyncDispose method, the promise it
+    // returned) and the resolved promise both cross the allocation-heavy
+    // `promise_resolve` / continuation build / `perform_promise_then` below; a
+    // Rust local here is invisible to precise roots, and the promise's rejection
+    // cell is the `PromiseData -> JsObject` audit miss.
+    let mut await_roots = crux::heap::RootScope::new();
+    await_roots.root_value(result);
     if !resource.hint {
         // Sync-hint resource (the method was found via @@dispose, even on an
         // async stack): DisposeResources discards its return value without an
@@ -962,6 +986,7 @@ fn drive_async_disposal(agent: &mut Agent, driver_id: u64) -> Result<Value, JsEr
         .get("%Promise%")
         .unwrap_or(Value::Undefined);
     let promise = crate::promise::promise_resolve(agent, &promise_ctor, result)?;
+    await_roots.root_value(promise);
     {
         let driver = agent
             .roots
@@ -1008,7 +1033,13 @@ fn make_async_disposal_continuations(
             .insert(closure.id(), (driver_id, is_reject));
         Ok(Value::Function(closure))
     };
-    Ok((make(false)?, make(true)?))
+    // The first closure is a Rust local across the second's (allocating)
+    // `Function::create_builtin` — root it so a collection there cannot sweep it.
+    let on_fulfilled = make(false)?;
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_value(on_fulfilled);
+    let on_rejected = make(true)?;
+    Ok((on_fulfilled, on_rejected))
 }
 
 /// The `disposeAsync` continuation: one resource's result settled; fold a
@@ -1059,6 +1090,11 @@ pub fn make_suppressed_error(
     error: Value,
     suppressed: Value,
 ) -> Result<Value, JsError> {
+    // Both values may be freshly created and are only Rust locals across the
+    // prototype lookup and the object's own allocations.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_value(error);
+    roots.root_value(suppressed);
     let proto = agent
         .current_realm()?
         .intrinsics
@@ -1068,6 +1104,7 @@ pub fn make_suppressed_error(
         })
         .and_then(|value| as_object(&value));
     let object = JsObject::ordinary_object_create(proto);
+    roots.root_box(object);
     object.create_data_property(&JsString::from_utf8("error"), error)?;
     object.create_data_property(&JsString::from_utf8("suppressed"), suppressed)?;
     Ok(Value::Object(object))

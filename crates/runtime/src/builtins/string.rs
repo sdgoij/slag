@@ -532,9 +532,15 @@ fn match_method(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value
     }
     let s = crate::context::to_string(agent, this)?;
     let rx = regexp_create(agent, &regexp, None)?;
+    // `rx` and `matcher` are Rust locals across the argument string's allocation.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_value(rx);
     let matcher = crate::expr::get_method(agent, &rx, "@@match")?
         .ok_or_else(|| JsError::new(ErrorKind::TypeError, "RegExp has no @@match".into()))?;
-    crate::function::call(agent, &matcher, rx, &[Value::String(Handle::new(s))])
+    roots.root_value(matcher);
+    let s_value = Value::String(Handle::new(s));
+    roots.root_value(s_value);
+    crate::function::call(agent, &matcher, rx, &[s_value])
 }
 
 /// spec 22.1.3.13 String.prototype.matchAll: `@@matchAll` delegation with the
@@ -562,9 +568,14 @@ fn match_all(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, J
     }
     let s = crate::context::to_string(agent, this)?;
     let rx = regexp_create(agent, &regexp, Some("g"))?;
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_value(rx);
     let matcher = crate::expr::get_method(agent, &rx, "@@matchAll")?
         .ok_or_else(|| JsError::new(ErrorKind::TypeError, "RegExp has no @@matchAll".into()))?;
-    crate::function::call(agent, &matcher, rx, &[Value::String(Handle::new(s))])
+    roots.root_value(matcher);
+    let s_value = Value::String(Handle::new(s));
+    roots.root_value(s_value);
+    crate::function::call(agent, &matcher, rx, &[s_value])
 }
 
 /// spec 22.1.3.17 String.prototype.normalize.
@@ -806,16 +817,22 @@ fn replace_all(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value,
     for match_position in match_positions {
         result.extend_from_slice(substring(&string, end_of_last_match, match_position).as_slice());
         let replacement = if functional {
+            // The two fresh argument strings are allocated one after the other;
+            // root each before the next allocation (the classic two-temporary
+            // bug) and root `replace_value` too.
+            let mut roots = crux::heap::RootScope::new();
+            roots.root_value(replace_value);
+            let match_arg = Value::String(Handle::new(search_string.clone()));
+            roots.root_value(match_arg);
+            let string_arg = Value::String(Handle::new(string.clone()));
+            roots.root_value(string_arg);
             let called = crate::function::call(
                 agent,
                 &replace_value,
                 Value::Undefined,
-                &[
-                    Value::String(Handle::new(search_string.clone())),
-                    Value::Number(match_position as f64),
-                    Value::String(Handle::new(string.clone())),
-                ],
+                &[match_arg, Value::Number(match_position as f64), string_arg],
             )?;
+            roots.root_value(called);
             crate::context::to_string(agent, &called)?
         } else {
             get_substitution(
@@ -851,9 +868,14 @@ fn search(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsEr
     }
     let s = crate::context::to_string(agent, this)?;
     let rx = regexp_create(agent, &regexp, None)?;
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_value(rx);
     let searcher = crate::expr::get_method(agent, &rx, "@@search")?
         .ok_or_else(|| JsError::new(ErrorKind::TypeError, "RegExp has no @@search".into()))?;
-    crate::function::call(agent, &searcher, rx, &[Value::String(Handle::new(s))])
+    roots.root_value(searcher);
+    let s_value = Value::String(Handle::new(s));
+    roots.root_value(s_value);
+    crate::function::call(agent, &searcher, rx, &[s_value])
 }
 
 /// spec 22.1.3.25 String.prototype.slice.
@@ -932,6 +954,8 @@ fn split(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsErr
         // it is created (a local `Vec<Value>` would be unrooted across the
         // boxings; see `array_from_list`).
         let array = crate::builtins::array::array_create(agent, head.len() as f64)?;
+        let mut roots = crux::heap::RootScope::new();
+        roots.root_box(array);
         for (index, &unit) in head.as_slice().iter().enumerate() {
             let value = Value::String(Handle::new(JsString::from_utf16(&[unit])));
             if !array.create_data_property_index(index as u64, value)? {
@@ -947,11 +971,11 @@ fn split(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsErr
         return array_from_list(agent, &[string]);
     }
     // Build the result array as the scan goes: each piece is boxed once and
-    // defined immediately into the (stack-rooted) array, so no
-    // `Vec<JsString>` intermediate holds 48-byte copies of the pieces, and no
-    // second pass copies them out again. The array is the root the scan's
-    // allocations need, exactly as `array_from_list` relied on.
+    // defined immediately into the array. The array is a Rust local across the
+    // piece boxings, so root it explicitly.
     let array = crate::builtins::array::array_create(agent, 0.0)?;
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_box(array);
     let mut count = 0u64;
     let mut search_start = 0usize;
     let mut match_index = string_index_of(&string, &separator_string, 0);
@@ -980,6 +1004,9 @@ fn split(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsErr
 /// the receiver declines the dense path.
 fn define_piece(array: &Handle<JsObject>, index: u64, piece: JsString) -> Result<(), JsError> {
     let value = Value::String(Handle::new(piece));
+    // The boxed piece is a Rust local across the fallback defines below.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_value(value);
     // The result array is fresh and unreachable: `dense_append_fresh` skips the
     // per-element length mirror and generation bump, which the caller publishes
     // once after the last piece.
@@ -1532,7 +1559,12 @@ fn string_iterator_next(
 
 /// CreateIterResultObject (spec 7.4.9).
 fn iter_result(value: Value, done: bool) -> Result<Value, JsError> {
+    // `value` is a just-boxed string and `object` is a fresh box; both are Rust
+    // locals across the result's own allocations under precise roots.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_value(value);
     let object = JsObject::ordinary_object_create(None);
+    roots.root_box(object);
     object.create_data_property(&JsString::from_utf8("value"), value)?;
     object.create_data_property(&JsString::from_utf8("done"), Value::Boolean(done))?;
     Ok(Value::Object(object))
@@ -1541,12 +1573,13 @@ fn iter_result(value: Value, done: bool) -> Result<Value, JsError> {
 /// CreateArrayFromList of strings.
 fn array_from_list(agent: &mut Agent, items: &[JsString]) -> Result<Value, JsError> {
     // GC-2: define each freshly-boxed string on the result array as it is
-    // created — a local `Vec<Value>` of the boxes would sit in a heap
-    // buffer the stack scan cannot see across the boxings (each
-    // `Handle::new` fires a per-allocation stress collection). The array
-    // handle is a stack local, so the scan roots it and its property
-    // vector keeps the defined elements.
+    // created; a local `Vec<Value>` of the boxes would sit in a heap buffer the
+    // collector cannot see across the boxings (each `Handle::new` fires a
+    // per-allocation stress collection). The array is a Rust local, so it must
+    // be rooted for the whole fill.
     let array = crate::builtins::array::array_create(agent, items.len() as f64)?;
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_box(array);
     for (index, item) in items.iter().enumerate() {
         // The dense index define (a fresh w/e/c element on the pre-sized
         // dense result) skips the per-element string-key allocation; a
@@ -1766,11 +1799,13 @@ fn eq_ascii(s: &JsString, text: &str) -> bool {
 /// during SetDefaultGlobalBindings. `%Object.prototype%` must exist first
 /// (`%String.prototype%` is a String exotic wrapping the empty string).
 pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
+    let mut roots = crux::heap::RootScope::new();
     let object_proto = realm
         .intrinsics
         .get("%Object.prototype%")
         .and_then(|value| as_object(&value));
     let string_proto = JsObject::string_create(JsString::from_utf8(""), object_proto)?;
+    roots.root_box(string_proto);
     let string_proto_value = Value::Object(string_proto);
 
     let string_ctor = Function::create_builtin(
@@ -1780,6 +1815,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
         Some(Box::new(placeholder("String"))),
         None,
     )?;
+    roots.root_box(string_ctor);
     let string_ctor_value = Value::Function(string_ctor);
 
     realm.intrinsics.define(STRING, string_ctor_value);
@@ -1828,6 +1864,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
             None,
             function_proto,
         )?;
+        roots.root_box(func);
         string_ctor.define_property(
             &JsString::from_utf8(name),
             &PropertyDescriptor {
@@ -1848,6 +1885,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
         None,
         None,
     )?;
+    roots.root_box(raw_func);
     realm.intrinsics.define(RAW, Value::Function(raw_func));
     string_ctor.define_property(
         &JsString::from_utf8("raw"),
@@ -1913,6 +1951,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
             None,
             None,
         )?;
+        roots.root_box(func);
         realm.intrinsics.define(key, Value::Function(func));
         string_proto.define_property(
             &JsString::from_utf8(name),
@@ -1961,6 +2000,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
             None,
             None,
         )?;
+        roots.root_box(func);
         realm.intrinsics.define(key, Value::Function(func));
         string_proto.define_property(
             &JsString::from_utf8(name),
@@ -1983,6 +2023,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
         None,
         None,
     )?;
+    roots.root_box(iterator_func);
     realm
         .intrinsics
         .define(ITERATOR, Value::Function(iterator_func));
@@ -2000,6 +2041,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
 
     // spec 22.1.5: %StringIteratorPrototype%.
     let iterator_proto = JsObject::ordinary_object_create(object_proto);
+    roots.root_box(iterator_proto);
     let iterator_proto_value = Value::Object(iterator_proto);
     realm
         .intrinsics
@@ -2011,6 +2053,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
         None,
         None,
     )?;
+    roots.root_box(next_func);
     realm
         .intrinsics
         .define(STRING_ITERATOR_NEXT, Value::Function(next_func));

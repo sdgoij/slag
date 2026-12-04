@@ -51,11 +51,13 @@ fn placeholder(name: &'static str) -> NativeFn {
 /// Install the Reflect intrinsics and the global `Reflect` binding (spec
 /// 28.1.1): an ordinary object carrying the 13 static methods.
 pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
+    let mut roots = crux::heap::RootScope::new();
     let object_proto = realm
         .intrinsics
         .get("%Object.prototype%")
         .and_then(|value| as_object(&value));
     let reflect = JsObject::ordinary_object_create(object_proto);
+    roots.root_box(reflect);
     let reflect_value = Value::Object(reflect);
     realm.intrinsics.define(REFLECT, reflect_value);
     // spec 28.1.3.2: Reflect[@@toStringTag] = "Reflect", non-writable,
@@ -79,6 +81,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
             None,
             None,
         )?;
+        roots.root_box(method);
         realm
             .intrinsics
             .define(&format!("%Reflect.{name}%"), Value::Function(method));

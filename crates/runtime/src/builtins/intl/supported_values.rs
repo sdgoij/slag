@@ -24,6 +24,7 @@ pub const SUPPORTED_VALUES_OF: &str = "%Intl.supportedValuesOf%";
 
 /// Install `Intl.supportedValuesOf` onto `%Intl%`.
 pub fn install(realm: &Handle<Realm>, intl_value: &Value) -> Result<(), JsError> {
+    let mut roots = crux::heap::RootScope::new();
     let function_proto = realm
         .intrinsics
         .get("%Function.prototype%")
@@ -35,6 +36,7 @@ pub fn install(realm: &Handle<Realm>, intl_value: &Value) -> Result<(), JsError>
         None,
         function_proto,
     )?;
+    roots.root_box(func);
     realm
         .intrinsics
         .define(SUPPORTED_VALUES_OF, Value::Function(func));
@@ -93,11 +95,12 @@ fn supported_values_of(agent: &mut Agent, key: Value) -> Result<Value, JsError> 
             .collect();
         names.sort_unstable();
         names.dedup();
-        let values: Vec<Value> = names
-            .iter()
-            .map(|s| Value::String(Handle::new(JsString::from_utf8(s))))
-            .collect();
-        return crate::builtins::array::array_from_values(agent, &values);
+        return crate::builtins::array::array_from_value_iter(
+            agent,
+            names
+                .iter()
+                .map(|s| Value::String(Handle::new(JsString::from_utf8(s)))),
+        );
     }
     let list: &[&str] = match key.as_str() {
         "calendar" => SUPPORTED_CALENDARS,
@@ -112,9 +115,9 @@ fn supported_values_of(agent: &mut Agent, key: Value) -> Result<Value, JsError> 
             ));
         }
     };
-    let values: Vec<Value> = list
-        .iter()
-        .map(|s| Value::String(Handle::new(JsString::from_utf8(s))))
-        .collect();
-    crate::builtins::array::array_from_values(agent, &values)
+    crate::builtins::array::array_from_value_iter(
+        agent,
+        list.iter()
+            .map(|s| Value::String(Handle::new(JsString::from_utf8(s)))),
+    )
 }

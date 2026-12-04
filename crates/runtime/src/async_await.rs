@@ -193,6 +193,15 @@ pub fn call_async_function(
             None => crate::promise::new_promise_capability(agent, &promise_ctor)?,
         }
     };
+    // The capability's promise and resolving functions, the pending context,
+    // and the function environment are only Rust locals/Rc payloads from here
+    // until the state is registered (or the promise settled); the completion
+    // path pops the context before settling, so root them for the call.
+    let mut call_roots = crux::heap::RootScope::new();
+    call_roots.root(&capability);
+    call_roots.root(&context);
+    call_roots.root_value(function_value);
+    call_roots.root_box(function_env);
     (|| -> Result<Value, JsError> {
         // Any failure — parameter binding (defaults may eval), the VM's
         // initial run, or a settle/attach hook — rejects the promise: an
@@ -258,10 +267,10 @@ pub fn call_async_function(
             if body.scope.is_some() {
                 agent.running_context_mut()?.lexical_environment = run_env;
             }
-            // GC-2: the state's `promise`/`resolve`/`reject` Values (and the
-            // compiled body's literals) sit in a local `Rc` until the run
-            // finishes and `attach_await` registers the state — suppress
-            // `--gc-stress` for the first-run window so they cannot be swept.
+            // The state's promise/resolve/reject and context are rooted by
+            // `call_roots`, and the compiled body's literals by the function
+            // registry's `ir` edge; the window is also suppressed for the
+            // first run until `attach_await` registers the state.
             let _stress = crate::ir::StressSuppress::new();
             let state = Rc::new(RefCell::new(AsyncFunctionState {
                 // The value stack comes from the agent's pool: the first JIT
@@ -354,6 +363,11 @@ pub fn call_async_function(
             Err(error) => {
                 agent.roots.execution_context_stack.pop();
                 let rejection = crate::promise::error_value(agent, &error);
+                // The reason is a bare Value across the reject dispatch, which
+                // allocates; a precise-root collection would sweep it before
+                // the promise record stores it.
+                let mut roots = crux::heap::RootScope::new();
+                roots.root_value(rejection);
                 crate::promise::reject_capability(agent, &capability, rejection)?;
                 Ok(capability.promise)
             }
@@ -425,6 +439,10 @@ pub(crate) fn attach_await(
         .promise_constructor()
         .unwrap_or(Value::Undefined);
     let promise = crate::promise::promise_resolve(agent, &promise_ctor, value)?;
+    // The intermediate promise and the first resume handler are only Rust
+    // locals across the handler allocations and `perform_promise_then`.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_value(promise);
     let cached = {
         let state = state.borrow();
         match (state.resume_ok, state.resume_err) {
@@ -436,6 +454,7 @@ pub(crate) fn attach_await(
         Some(pair) => pair,
         None => {
             let ok = make_resume_handler(agent, state.clone(), false);
+            roots.root_value(ok);
             let err = make_resume_handler(agent, state.clone(), true);
             let mut state = state.borrow_mut();
             state.resume_ok = Some(ok);
@@ -631,6 +650,25 @@ fn settle_async_completion(
     state: &Rc<RefCell<AsyncFunctionState>>,
     completion: Completion,
 ) -> Result<(), JsError> {
+    // The saved context/environment and the promise capability live only in
+    // this `Rc` here; the caller has already popped the running context.
+    let mut roots = crux::heap::RootScope::new();
+    {
+        let state = state.borrow();
+        roots.root_value(state.promise);
+        roots.root_value(state.resolve);
+        roots.root_value(state.reject);
+        roots.root(&state.context);
+        if let Some(vm) = state.vm.as_ref() {
+            roots.root_box(vm.lexical_env);
+        }
+    }
+    // The completion (a `throw`'s value, or a `return`'s) is a Rust local across
+    // `release_resume_handlers` and any `using` disposal below, both of which
+    // allocate; a heap completion (the thrown error) is otherwise swept and the
+    // promise then rejected with a dangling value — the `--gc-stress`
+    // `PromiseData -> JsObject` audit miss on `disposeAsync`.
+    roots.root(&completion);
     // The body has completed, so no await can resume it again: drop the two
     // `async_resume` entries this call built. `dispatch_resume` never removes
     // them, and each entry holds the whole state (Vm, promise, body,
@@ -736,6 +774,11 @@ pub fn async_from_sync_iterator(
     agent: &mut Agent,
     sync: &IteratorRecord,
 ) -> Result<Handle<JsObject>, JsError> {
+    // Root the record before the wrapper's own allocation: `ordinary_object_create`
+    // resolves the canonical map, which allocates and can sweep the record (it
+    // is only the caller's Rust local until the wrapper's table entry exists).
+    let mut roots = crux::heap::RootScope::new();
+    roots.root(sync);
     // AsyncFromSyncIterator inherits %AsyncIterator.prototype% (spec
     // 27.1.4.1) so the async iterator helpers are reachable on it.
     let proto = agent
@@ -744,6 +787,9 @@ pub fn async_from_sync_iterator(
         .and_then(|realm| realm.intrinsics.get("%AsyncIterator.prototype%"))
         .and_then(|value| crate::context::as_object(&value));
     let object = JsObject::ordinary_object_create(proto);
+    // The wrapper object is only a Rust local across the method closures'
+    // creation and the property defines.
+    roots.root_box(object);
     for method in [
         AsyncFromSyncMethod::Next,
         AsyncFromSyncMethod::Return,
@@ -828,8 +874,14 @@ fn run_async_from_sync(
         .promise_constructor()
         .unwrap_or(Value::Undefined);
     let capability = new_promise_capability(agent, &promise_ctor)?;
+    // The capability and the sync record are held only in this frame across
+    // the user-code `next`/`return`/`throw` calls below; the wrapper's table
+    // entry usually roots the record, but the capability has no other holder.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root(&capability);
     let promise = capability.promise;
     let sync = entry.sync.clone();
+    roots.root(&sync);
     let method = entry.method;
     let result = match method {
         AsyncFromSyncMethod::Next => {
@@ -849,6 +901,7 @@ fn run_async_from_sync(
                 // spec 27.1.5.2.2 steps 8-9: no return method resolves with
                 // `{ value: (the argument), done: true }` directly.
                 let result = JsObject::ordinary_object_create(None);
+                roots.root_box(result);
                 result.create_data_property(
                     &JsString::from_utf8("value"),
                     args.first().cloned().unwrap_or(Value::Undefined),
@@ -903,6 +956,9 @@ fn run_async_from_sync(
             return Ok(promise);
         }
     };
+    // The sync result is only a Rust local while its `done`/`value` properties
+    // are read (each may run a getter and allocate).
+    roots.root_value(result);
     if !matches!(result.kind(), ValueKind::Object(_) | ValueKind::Function(_)) {
         // spec 27.1.5.2.2/3: a non-object result rejects with a fresh
         // TypeError.
@@ -950,6 +1006,7 @@ fn run_async_from_sync(
             return Ok(promise);
         }
     };
+    roots.root_value(value_wrapper);
     // Steps 8-11: unwrap the value; on rejection, close the sync iterator
     // (spec 27.1.5.4 steps 10-11) when the result was not done.
     for is_reject in [false, true] {
@@ -1025,6 +1082,9 @@ fn resume_async_from_sync_continuation(
         return Ok(Value::Undefined);
     }
     let result = JsObject::ordinary_object_create(None);
+    // The fresh result object is a Rust local across its own property defines.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_box(result);
     result.create_data_property(&JsString::from_utf8("value"), value)?;
     result.create_data_property(&JsString::from_utf8("done"), Value::Boolean(entry.done))?;
     crate::function::call(

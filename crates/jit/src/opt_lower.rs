@@ -8,10 +8,9 @@
 
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::immediates::Offset32;
-use cranelift_codegen::ir::stackslot::{StackSlotData, StackSlotKind};
 use cranelift_codegen::ir::{
-    Block, BlockArg, Function, InstBuilder, MemFlagsData, SigRef, StackSlot, UserFuncName,
-    UserStackMapEntry, Value as ClifValue, types,
+    Block, BlockArg, Function, InstBuilder, MemFlagsData, SigRef, UserFuncName, Value as ClifValue,
+    types,
 };
 use cranelift_codegen::isa::{CallConv, TargetIsa};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
@@ -80,13 +79,16 @@ pub fn compile(
     let mut func =
         Function::with_name_signature(UserFuncName::testcase("jit_opt_body"), jit_sig(conv));
     let mut fctx = FunctionBuilderContext::new();
-    if let Err(reason) = lower(ir, helpers, &mut func, &mut fctx, conv) {
-        if std::env::var("JIT_DUMP_CLIF").is_ok() {
-            eprintln!("opt-lower bail: {reason:?}");
+    let stack_usage = match lower(ir, helpers, &mut func, &mut fctx, conv, max_stack) {
+        Ok(usage) => usage,
+        Err(reason) => {
+            if std::env::var("JIT_DUMP_CLIF").is_ok() {
+                eprintln!("opt-lower bail: {reason:?}");
+            }
+            return None;
         }
-        return None;
-    }
-    let compiled = match assemble(isa, func, max_stack, ir_has_deopt(ir)) {
+    };
+    let compiled = match assemble(isa, func, stack_usage, ir_has_deopt(ir)) {
         Some(compiled) => compiled,
         None => {
             if std::env::var("JIT_DUMP_CLIF").is_ok() {
@@ -134,7 +136,8 @@ fn lower(
     func: &mut Function,
     fctx: &mut FunctionBuilderContext,
     conv: CallConv,
-) -> Result<(), Unsupported> {
+    max_stack: usize,
+) -> Result<usize, Unsupported> {
     let mut builder = FunctionBuilder::new(func, fctx);
     // Cranelift forbids jumping to the entry block, so when anything targets IR
     // block 0 (a loop back to the body start) the function entry is a prologue
@@ -180,31 +183,24 @@ fn lower(
         sig_entry: builder.import_signature(helper_sig(&[types::I64; 3], conv)),
     };
     let undefined = JsValue::Undefined.bits() as i64;
-    // C2 (gated by `SLAG_STACKMAPS`): one sized slot per value a collection
-    // must be able to find, named in a stack map at every safepoint. The slot
-    // starts as `undefined`, so it is always a valid `Value` even before its
-    // definition runs, and it is written again at every definition and block
-    // parameter. Naming a value at a call it is not live at over-approximates
-    // the roots — sound, since the slot only ever holds a value that is dead
-    // there — and it is why this stays off by default until a measurement says
-    // the store traffic pays for itself.
-    let mut map_slots: Vec<(ValueId, StackSlot)> = Vec::new();
-    if std::env::var("SLAG_STACKMAPS").is_ok() {
+    // GC roots for the optimizing tier: every heap-typed value live across a
+    // call is mirrored into a slot in the **traced** working region (a segment
+    // of `vm.stack`), because the tier otherwise keeps it only in a register
+    // the precise collector cannot see. The slots start as `undefined` (always
+    // a valid `Value`), are written at the value's definition and at each
+    // block parameter, and are never cleared — so a slot may still name a value
+    // that is dead at a later safepoint, which retains it but can never free a
+    // live one. The slots sit above the operand/argument scratch (`max_stack`)
+    // and above the helper-push slack, so neither can overwrite a root.
+    let spill_base = max_stack + runtime::jit::JIT_STACK_SLACK;
+    let mut spill_slots: Vec<(ValueId, usize)> = Vec::new();
+    if !std::env::var("SLAG_OPT_ROOTS").is_ok_and(|v| v == "0") {
         let mut values_to_map = std::collections::BTreeSet::new();
         for site in crate::opt::live::safepoint_roots(ir) {
             values_to_map.extend(site.roots);
         }
         for value in values_to_map {
-            let slot = builder.create_sized_stack_slot(StackSlotData::new(
-                StackSlotKind::ExplicitSlot,
-                8,
-                0,
-            ));
-            map_slots.push((value, slot));
-        }
-        for &(_, slot) in &map_slots {
-            let empty = builder.ins().iconst(types::I64, undefined);
-            builder.ins().stack_store(types::I64, empty, slot, 0);
+            spill_slots.push((value, spill_slots.len()));
         }
     }
     if loops_to_entry {
@@ -244,24 +240,38 @@ fn lower(
     for b in 0..ir.block_count() as BlockId {
         let block = ir.block(b);
         builder.switch_to_block(clif[b as usize]);
-        let params = builder.block_params(clif[b as usize]).to_vec();
+        if b == 0 {
+            // Initialize the root slots in the entry block (not before the
+            // first `switch_to_block`: an instruction in the pre-switch block
+            // leaves it unfilled, which Cranelift rejects on the switch).
+            for &(_, index) in &spill_slots {
+                let empty = builder.ins().iconst(types::I64, undefined);
+                spill_store(&mut builder, &abi, spill_base, index, empty);
+            }
+        }
+        let raw_params = builder.block_params(clif[b as usize]).to_vec();
+        // A GC probe (or any helper) can collect, and a block parameter is
+        // live across it in a register, so mirror the heap-typed parameters
+        // into their root slots before the probe runs.
+        for (i, p) in block.params.iter().enumerate() {
+            if let Some(&(_, index)) = spill_slots.iter().find(|(v, _)| v == p) {
+                spill_store(&mut builder, &abi, spill_base, index, raw_params[i]);
+            }
+        }
         let params = if loop_headers.contains(&b) {
-            emit_gc_probe(&mut builder, &abi, helpers, &params)?
+            emit_gc_probe(&mut builder, &abi, helpers, &raw_params)?
         } else {
-            params
+            raw_params
         };
         for (i, p) in block.params.iter().enumerate() {
             values[*p as usize] = Some(params[i]);
-            if let Some(&(_, slot)) = map_slots.iter().find(|(v, _)| v == p) {
-                builder.ins().stack_store(types::I64, params[i], slot, 0);
-            }
         }
         for inst in &block.insts {
             let result = lower_inst(&mut builder, inst, &abi, helpers, &values, types)?;
             if let Some(id) = inst.result {
                 values[id as usize] = Some(result);
-                if let Some(&(_, slot)) = map_slots.iter().find(|(v, _)| *v == id) {
-                    builder.ins().stack_store(types::I64, result, slot, 0);
+                if let Some(&(_, index)) = spill_slots.iter().find(|(v, _)| *v == id) {
+                    spill_store(&mut builder, &abi, spill_base, index, result);
                 }
             }
         }
@@ -329,36 +339,28 @@ fn lower(
             _ => return Err(Unsupported::Step("opt:term")),
         }
     }
-    if !map_slots.is_empty() {
-        // Every call in the body is a safepoint, and the full slot set is named
-        // at each: the lowering's call sites (`call_helper`, the leaf-lane
-        // `call_indirect`s, `call_slow`) are too many separate funnels to
-        // thread a root set through, and an entry at a call the value is not
-        // live at is harmless. The instructions are collected first because
-        // appending borrows the DFG.
-        let mut safepoints = Vec::new();
-        for block in builder.func.layout.blocks() {
-            for inst in builder.func.layout.block_insts(block) {
-                if builder.func.dfg.insts[inst].opcode().is_safepoint() {
-                    safepoints.push(inst);
-                }
-            }
-        }
-        for inst in safepoints {
-            for &(_, slot) in &map_slots {
-                builder.func.dfg.append_user_stack_map_entry(
-                    inst,
-                    UserStackMapEntry {
-                        ty: types::I64,
-                        slot,
-                        offset: 0,
-                    },
-                );
-            }
-        }
-    }
     builder.seal_all_blocks();
-    Ok(())
+    Ok(if spill_slots.is_empty() {
+        max_stack
+    } else {
+        spill_base + spill_slots.len()
+    })
+}
+
+/// Mirror one GC root into its slot in the working region (see [`lower`]).
+fn spill_store(
+    builder: &mut FunctionBuilder,
+    abi: &Abi,
+    spill_base: usize,
+    index: usize,
+    value: ClifValue,
+) {
+    builder.ins().store(
+        MemFlagsData::new(),
+        value,
+        abi.work,
+        Offset32::new(((spill_base + index) * 8) as i32),
+    );
 }
 
 /// Resolve an edge's argument values to CLIF block arguments, converting an

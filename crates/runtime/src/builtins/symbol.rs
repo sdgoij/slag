@@ -62,6 +62,8 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
         .get("%Object.prototype%")
         .and_then(|value| as_object(&value));
     let symbol_proto = JsObject::ordinary_object_create(object_proto);
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_box(symbol_proto);
     let symbol_proto_value = Value::Object(symbol_proto);
 
     // %Symbol% (20.4.1): non-constructible when called with new (the body
@@ -80,6 +82,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
         })),
         None,
     )?;
+    roots.root_box(symbol_ctor);
     let symbol_ctor_value = Value::Function(symbol_ctor);
 
     realm.intrinsics.define(SYMBOL, symbol_ctor_value);

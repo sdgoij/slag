@@ -41,6 +41,11 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
         None,
         None,
     )?;
+    // The prototype and constructor are only Rust locals until they are
+    // defined into the intrinsic table; the set_prototype/constructor steps
+    // between them allocate.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_box(function_proto);
     let object_proto = realm
         .intrinsics
         .get("%Object.prototype%")
@@ -56,6 +61,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
         Some(Box::new(placeholder("Function"))),
         None,
     )?;
+    roots.root_box(function_ctor);
     let function_ctor_value = Value::Function(function_ctor);
 
     realm
@@ -256,6 +262,10 @@ fn install_methods(
             None,
             Some(proto),
         )?;
+        // The setter's creation below allocates; the getter is only a Rust
+        // local until it is defined into the intrinsic table.
+        let mut roots = crux::heap::RootScope::new();
+        roots.root_box(getter);
         let setter = Function::create_builtin(
             Some(JsString::from_utf8(&format!("set {name}"))),
             1,
@@ -263,6 +273,7 @@ fn install_methods(
             None,
             Some(proto),
         )?;
+        roots.root_box(setter);
         realm.intrinsics.define(get_key, Value::Function(getter));
         realm.intrinsics.define(set_key, Value::Function(setter));
     }
@@ -520,12 +531,10 @@ fn apply(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsErr
             None => crate::function::call(agent, &func, this_arg, &[]),
         };
     }
-    // GC-2: the collected argument list sits in a local Vec the stack scan
-    // cannot see while the callee (user code) allocates — suppress
-    // `--gc-stress` for the build and the call so the list cannot be swept
-    // out from under the callee's parameter binding.
-    let _stress = crate::ir::StressSuppress::new();
     let arg_list = create_list_from_array_like(agent, &arg_array)?;
+    // The list is a Rust local across the callee's allocation.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_slice(&arg_list);
     match try_fast_call(agent, &func, this_arg, &arg_list) {
         Some(result) => result,
         None => crate::function::call(agent, &func, this_arg, &arg_list),
@@ -1013,12 +1022,10 @@ pub(crate) fn create_list_from_array_like(
             }
         }
     }
-    // GC-2: the collected elements sit in a local Vec the stack scan cannot
-    // see while the next indexed `Get` allocates (a TypedArray element read
-    // boxes a fresh value; `to_string` boxes a key) — suppress `--gc-stress`
-    // for the loop so the half-built list cannot be swept (the caller roots
-    // it once it is passed to the call).
-    let _stress = crate::ir::StressSuppress::new();
+    // The collected elements sit in a local Vec while the next indexed `Get`
+    // allocates (a TypedArray element read boxes a fresh value; `to_string`
+    // boxes a key); root each as it is collected.
+    let mut roots = crux::heap::RootScope::new();
     let mut list = Vec::new();
     for index in 0..length {
         let item = get_property_key(
@@ -1027,6 +1034,7 @@ pub(crate) fn create_list_from_array_like(
             &PropertyKey::from_utf8(&index.to_string()),
             *value,
         )?;
+        roots.root_value(item);
         list.push(item);
     }
     Ok(list)

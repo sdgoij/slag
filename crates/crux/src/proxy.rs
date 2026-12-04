@@ -348,7 +348,13 @@ pub fn define_own_property(
         return value_define_property(&target, key, desc);
     };
     let desc_obj = from_property_descriptor(desc, None)?;
-    let result = value_call(&trap, handler, &[target, key_value(key), desc_obj])?;
+    // The descriptor object and the key value are young boxes only these
+    // locals name; the trap call allocates and may collect them.
+    let mut roots = crate::heap::RootScope::new();
+    roots.root_value(desc_obj);
+    let key_val = key_value(key);
+    roots.root_value(key_val);
+    let result = value_call(&trap, handler, &[target, key_val, desc_obj])?;
     if !crate::convert::to_boolean(&result) {
         return Ok(false);
     }
