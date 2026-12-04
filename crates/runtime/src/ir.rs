@@ -14251,13 +14251,15 @@ impl Vm {
         // async, generator, class constructor, proxy, cross-realm) takes the
         // normal call path — which does not recurse into `run_inner` for the
         // tail call itself — and completes the return.
-        // GC-2: the argument copy below is a local `Vec<Value>` the stack
-        // scan cannot see, and the callee setup that follows (declaration
-        // instantiation, the rest binding's `array_from_values`) allocates —
-        // suppress `--gc-stress` collections for the window so the copy
-        // cannot be swept out from under the callee.
-        let _stress = crate::ir::StressSuppress::new();
+        // The argument copy is a Rust `Vec` the collector cannot see, and the
+        // callee setup that follows (declaration instantiation, a rest
+        // binding's `array_from_values`) allocates: root the callee, receiver,
+        // and arguments for the window.
+        let mut roots = crux::heap::RootScope::new();
+        roots.root_value(this);
+        roots.root_value(callee);
         let args: Vec<Value> = self.stack[args_base..self.stack.len()].to_vec();
+        roots.root_slice(&args);
         if let ValueKind::Function(function) = callee.kind()
             && matches!(function.kind, crux::function::FunctionKind::EcmaScript)
             && agent.realm_count.get() == 1
@@ -14535,10 +14537,11 @@ impl Vm {
             .as_ref()
             .expect("the compiler emits the self-tail-call steps only for certified bodies");
         let env = agent.running_context()?.lexical_environment;
-        // GC-2: the argument copy is a local the stack scan cannot see, and
-        // `setup_frame` may allocate the heap frame — mirror
-        // `tail_call_shared`'s suppression window.
-        let _stress = crate::ir::StressSuppress::new();
+        // `setup_frame` may allocate the heap frame while `args` is a Rust
+        // buffer: root it (and the env it rebinds to) for the window.
+        let mut roots = crux::heap::RootScope::new();
+        roots.root(&env);
+        roots.root_slice(args);
         self.reset(env, body.strict);
         self.body_context = Some(env);
         if scope.frame_size > 0 {

@@ -783,18 +783,20 @@ misses the green audit did not hit are now rooted: the `Set` combinators'
 the `Intl.Locale` array builders whose one-element `string_value` was boxed
 before `array_create` allocated (`getCalendars`, `getCollations`,
 `getHourCycles`, `getNumberingSystems`). With those fixed, neutralizing the
-suppression gate still exposes, on a `built-ins --sample 3 --gc-stress` run
-at `--batch 1`, 7 fail / 2 crash: the four Map/Set iterator `next`
-"incompatible receiver" fixtures, the two `WeakMap`/`WeakSet`
-`empty-iterable` identity failures, one
-`AsyncIteratorPrototype/Symbol.asyncDispose` dispatch, and two
-`AsyncFromSyncIterator` crashes. The crashes are a write-barrier miss
-`EnvRecord -> EnvRecord` (`recycled = true`) collected during async-function
-resume frame setup (`dispatch_resume` -> `reset` -> `setup_frame` ->
-`ContextStack::push`): a young environment edge reachable from the suspended
-state is either unrooted or was stored into an old env without the barrier.
-That async env chain is the next target; the call-argument/tail-call windows
-and the iterator receivers follow.
+suppression gate exposed, on a `built-ins --sample 3 --gc-stress` run at
+`--batch 1`, 7 fail / 2 crash. Rooting the constructor/iterator ownership
+fixed all but three: the `Map`/`Set`/`WeakMap`/`WeakSet` constructors and
+the map/set iterator creators held the fresh object only in a Rust local
+across the side-table insert (`register_map`/`register_set`/
+`register_weak_map`/`register_weak_set`/`register_map_iter`/
+`register_set_iter`, none of which traces the object), and the tail-call
+lanes copied their arguments into a Rust `Vec` before the callee setup
+allocated. Remaining: `AsyncIteratorPrototype/Symbol.asyncDispose/
+invokes-return` (a resume handler dispatched to its placeholder) and the two
+`AsyncFromSyncIteratorPrototype/next/for-await-*-rejected-promise-close`
+crashes, still the `EnvRecord -> EnvRecord` (`recycled = true`) barrier miss
+collected during async-function resume frame setup (`dispatch_resume` ->
+`reset` -> `setup_frame` -> `ContextStack::push`).
 
 Validation for this landing: `cargo test --workspace`, `clippy -D warnings`
 and `fmt --check` are clean; the four test262 areas and their stress samples

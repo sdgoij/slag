@@ -817,6 +817,11 @@ fn create_map_iterator(
             )
         })?;
     let iterator = JsObject::ordinary_object_create(Some(proto));
+    // The record is keyed by the iterator's id but does not trace the iterator
+    // itself, and `register_map_iter` allocates: root the fresh object across
+    // it or its slot is recycled before `next` reads the id.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_box(iterator);
     agent.register_map_iter(iterator.id(), (Some(*map), 0usize, kind.code()));
     Ok(Value::Object(iterator))
 }
@@ -1004,6 +1009,11 @@ fn create_set_iterator(
         SetIterationKind::KeyValue => 0u8,
         SetIterationKind::Value => 1u8,
     };
+    // The record is keyed by the iterator's id but does not trace the iterator
+    // itself, and `register_set_iter` allocates: root the fresh object across
+    // it or its slot is recycled before `next` reads the id.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_box(iterator);
     agent.register_set_iter(iterator.id(), (Some(*set), 0usize, kind_code));
     Ok(Value::Object(iterator))
 }
@@ -1740,6 +1750,11 @@ fn map_group_by(agent: &mut Agent, _this: &Value, args: &[Value]) -> Result<Valu
 fn map_construct(agent: &mut Agent, args: &[Value], new_target: &Value) -> Result<Value, JsError> {
     let proto = get_prototype_from_constructor(agent, new_target, MAP_PROTO)?;
     let map = JsObject::ordinary_object_create(Some(proto));
+    // The collection is a side table keyed by id that does not trace the
+    // object, and building entries from the iterable runs user code: root it
+    // for the constructor.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_box(map);
     agent.register_map(map.id(), crate::agent::MapCollection::default());
     let map_value = Value::Object(map);
     let iterable = args.first().cloned().unwrap_or(Value::Undefined);
@@ -1760,6 +1775,11 @@ fn map_construct(agent: &mut Agent, args: &[Value], new_target: &Value) -> Resul
 fn set_construct(agent: &mut Agent, args: &[Value], new_target: &Value) -> Result<Value, JsError> {
     let proto = get_prototype_from_constructor(agent, new_target, SET_PROTO)?;
     let set = JsObject::ordinary_object_create(Some(proto));
+    // The collection is a side table keyed by id that does not trace the
+    // object, and building entries from the iterable runs user code: root it
+    // for the constructor.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_box(set);
     agent.register_set(set.id(), crate::agent::SetCollection::default());
     let set_value = Value::Object(set);
     let iterable = args.first().cloned().unwrap_or(Value::Undefined);
@@ -1794,6 +1814,10 @@ fn weak_map_construct(
 ) -> Result<Value, JsError> {
     let proto = get_prototype_from_constructor(agent, new_target, WEAK_MAP_PROTO)?;
     let map = JsObject::ordinary_object_create(Some(proto));
+    // The weak-map record is keyed by the object's id but does not trace the
+    // object, and `register_weak_map` allocates: root it across the insert.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_box(map);
     agent.register_weak_map(map.id(), crate::agent::MapCollection::default());
     let map_value = Value::Object(map);
     let iterable = args.first().cloned().unwrap_or(Value::Undefined);
@@ -1818,6 +1842,10 @@ fn weak_set_construct(
 ) -> Result<Value, JsError> {
     let proto = get_prototype_from_constructor(agent, new_target, WEAK_SET_PROTO)?;
     let set = JsObject::ordinary_object_create(Some(proto));
+    // The weak-set record is keyed by the object's id but does not trace the
+    // object, and `register_weak_set` allocates: root it across the insert.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_box(set);
     agent.register_weak_set(set.id(), crate::agent::SetCollection::default());
     let set_value = Value::Object(set);
     let iterable = args.first().cloned().unwrap_or(Value::Undefined);
