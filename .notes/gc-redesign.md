@@ -783,12 +783,18 @@ misses the green audit did not hit are now rooted: the `Set` combinators'
 the `Intl.Locale` array builders whose one-element `string_value` was boxed
 before `array_create` allocated (`getCalendars`, `getCollations`,
 `getHourCycles`, `getNumberingSystems`). With those fixed, neutralizing the
-suppression gate still exposes ~12 failures on a `built-ins --sample 3`
-stress run; the remaining window classes are the interpreter/JIT
-call-argument copies (`do_call`, the tail-call lanes), the Map/Set/Async
-iterator receivers, and the async-function construct path, several showing
-`(EnvRecord|JsObject) -> ...` recycling. Removing the gate is the iterative
-audit those windows stand in for; it does not gate the scan deletion.
+suppression gate still exposes, on a `built-ins --sample 3 --gc-stress` run
+at `--batch 1`, 7 fail / 2 crash: the four Map/Set iterator `next`
+"incompatible receiver" fixtures, the two `WeakMap`/`WeakSet`
+`empty-iterable` identity failures, one
+`AsyncIteratorPrototype/Symbol.asyncDispose` dispatch, and two
+`AsyncFromSyncIterator` crashes. The crashes are a write-barrier miss
+`EnvRecord -> EnvRecord` (`recycled = true`) collected during async-function
+resume frame setup (`dispatch_resume` -> `reset` -> `setup_frame` ->
+`ContextStack::push`): a young environment edge reachable from the suspended
+state is either unrooted or was stored into an old env without the barrier.
+That async env chain is the next target; the call-argument/tail-call windows
+and the iterator receivers follow.
 
 Validation for this landing: `cargo test --workspace`, `clippy -D warnings`
 and `fmt --check` are clean; the four test262 areas and their stress samples
