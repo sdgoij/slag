@@ -796,7 +796,14 @@ invokes-return` (a resume handler dispatched to its placeholder) and the two
 `AsyncFromSyncIteratorPrototype/next/for-await-*-rejected-promise-close`
 crashes, still the `EnvRecord -> EnvRecord` (`recycled = true`) barrier miss
 collected during async-function resume frame setup (`dispatch_resume` ->
-`reset` -> `setup_frame` -> `ContextStack::push`).
+`reset` -> `setup_frame` -> `ContextStack::push`). A field probe shows the
+holder and child are both `Declarative` envs, the child is a *live* young box
+at a recycled address allocated just before the holder, and the holder is old:
+the holder's edge names a slot that was freed and reused, so it is a dangling
+environment edge rather than a fresh unremembered one. `Gc::new` initializes
+the payload before the stress collection runs, so a create-time barrier is not
+the miss; the next probe is which edge reaches the child (`outer` vs a shared
+slot vs an `indirect` module binding) and what freed the original.
 
 Validation for this landing: `cargo test --workspace`, `clippy -D warnings`
 and `fmt --check` are clean; the four test262 areas and their stress samples
