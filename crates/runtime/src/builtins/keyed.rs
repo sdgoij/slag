@@ -1193,6 +1193,9 @@ fn set_intersection(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<V
     let id = object.id();
     let this_size = set_data_count(agent, id);
     let mut result: Vec<Option<Value>> = Vec::new();
+    // `result` (and the element just read) stay live across the `has` /
+    // iterator user calls below, which allocate and can collect.
+    let mut roots = crux::heap::RootScope::new();
     if this_size <= record.size {
         // spec 24.2.4.9 steps 6.a-6.d: walk the live [[SetData]] by index (a
         // `has` call can delete or re-add an element) and re-read the List
@@ -1203,6 +1206,7 @@ fn set_intersection(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<V
             let entry = set_data_entry(agent, id, index);
             index += 1;
             if let Some(value) = entry.flatten() {
+                roots.root_value(value);
                 let in_other = to_boolean(&crate::function::call(
                     agent,
                     &record.has,
@@ -1218,7 +1222,9 @@ fn set_intersection(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<V
     } else {
         let keys = get_iterator_from_method(agent, &record.object, &record.keys)?;
         while let Some(next) = crate::expr::iterator_step(agent, &keys)? {
+            roots.root_value(next);
             let value = canonicalize_key(next);
+            roots.root_value(value);
             // spec step 9.c.i: membership is tested against the *live* set.
             if set_data_contains(agent, id, &value) && find_set_index(&result, &value).is_none() {
                 result.push(Some(value));
@@ -1237,6 +1243,12 @@ fn set_difference(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Val
     let data = agent.set_entries(object.id()).unwrap();
     let this_size = data.iter().filter(|e| e.is_some()).count();
     let mut result = data.clone();
+    // The copied elements are a Rust buffer; they must survive the `has` /
+    // iterator user calls below.
+    let mut roots = crux::heap::RootScope::new();
+    for value in result.iter().flatten() {
+        roots.root_value(*value);
+    }
     if this_size <= record.size {
         let mut index = 0usize;
         while index < result.len() {
@@ -1257,7 +1269,9 @@ fn set_difference(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Val
     } else {
         let keys = get_iterator_from_method(agent, &record.object, &record.keys)?;
         while let Some(next) = crate::expr::iterator_step(agent, &keys)? {
+            roots.root_value(next);
             let value = canonicalize_key(next);
+            roots.root_value(value);
             if let Some(index) = find_set_index(&result, &value) {
                 result[index] = None;
             }
@@ -1281,8 +1295,16 @@ fn set_symmetric_difference(
     // user code) is obtained before [[SetData]] is copied.
     let keys = get_iterator_from_method(agent, &record.object, &record.keys)?;
     let mut result = agent.set_entries(id).unwrap();
+    // The set's own entries and every iterated key are a Rust buffer across
+    // the iterator `next` user calls.
+    let mut roots = crux::heap::RootScope::new();
+    for value in result.iter().flatten() {
+        roots.root_value(*value);
+    }
     while let Some(next) = crate::expr::iterator_step(agent, &keys)? {
+        roots.root_value(next);
         let value = canonicalize_key(next);
+        roots.root_value(value);
         if find_set_index(&result, &value).is_none() {
             result.push(Some(value));
         }

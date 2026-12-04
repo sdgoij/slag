@@ -774,12 +774,21 @@ fixed:
   unoptimized build). The guard is now
   `max(ir.max_stack, info.stack_usage)`.
 
-`StressSuppress` is deliberately **retained**. The bulk-removal experiment
-below measured ~700 failures under `--gc-stress`, and the suppression
-windows hide misses the green audit did not hit (the `Set` combinators'
-`Vec<Option<Value>>` and `Intl.Locale.getCollations` latent sites). Removing
-it needs the exhaustive root audit those windows stand in for, which is a
-separate pass and does not gate the scan deletion.
+`StressSuppress` is deliberately **retained** (its counter is the part of
+`is_compiling()` that skips collections inside a window). The bulk-removal
+experiment below measured ~700 failures under `--gc-stress`. Two latent
+misses the green audit did not hit are now rooted: the `Set` combinators'
+`Vec<Option<Value>>` of copied/iterated keys (`intersection`/`difference`/
+`symmetricDifference`, which run `has`/iterator user code between pushes) and
+the `Intl.Locale` array builders whose one-element `string_value` was boxed
+before `array_create` allocated (`getCalendars`, `getCollations`,
+`getHourCycles`, `getNumberingSystems`). With those fixed, neutralizing the
+suppression gate still exposes ~12 failures on a `built-ins --sample 3`
+stress run; the remaining window classes are the interpreter/JIT
+call-argument copies (`do_call`, the tail-call lanes), the Map/Set/Async
+iterator receivers, and the async-function construct path, several showing
+`(EnvRecord|JsObject) -> ...` recycling. Removing the gate is the iterative
+audit those windows stand in for; it does not gate the scan deletion.
 
 Validation for this landing: `cargo test --workspace`, `clippy -D warnings`
 and `fmt --check` are clean; the four test262 areas and their stress samples

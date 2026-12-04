@@ -357,6 +357,15 @@ fn array_of(agent: &mut Agent, items: impl Iterator<Item = Value>) -> Result<Val
     crate::builtins::array::array_from_value_iter(agent, items)
 }
 
+/// A one-element array whose value was boxed before the call: root it across
+/// `array_create` (the array is allocated before the iterator is consumed, so
+/// the eager `Value` would otherwise be an unrooted local).
+fn array_of_one(agent: &mut Agent, value: Value) -> Result<Value, JsError> {
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_value(value);
+    array_of(agent, std::iter::once(value))
+}
+
 /// An ordinary object with %Object.prototype% (the info-object shape the
 /// `getWeekInfo`/`getTextInfo` getters return).
 fn info_object(agent: &mut Agent) -> Result<Handle<JsObject>, JsError> {
@@ -388,7 +397,7 @@ fn get_calendars(agent: &mut Agent, this: &Value) -> Result<Value, JsError> {
     if let Some(calendar) =
         bcp47::unicode_extension_value(&record.locale, "ca").filter(|value| !value.is_empty())
     {
-        return array_of(agent, std::iter::once(string_value(&calendar)));
+        return array_of_one(agent, string_value(&calendar));
     }
     array_of(
         agent,
@@ -403,7 +412,7 @@ fn get_collations(agent: &mut Agent, this: &Value) -> Result<Value, JsError> {
     if let Some(collation) =
         bcp47::unicode_extension_value(&record.locale, "co").filter(|value| !value.is_empty())
     {
-        return array_of(agent, std::iter::once(string_value(&collation)));
+        return array_of_one(agent, string_value(&collation));
     }
     array_of(
         agent,
@@ -418,7 +427,7 @@ fn get_hour_cycles(agent: &mut Agent, this: &Value) -> Result<Value, JsError> {
     if let Some(hour_cycle) =
         bcp47::unicode_extension_value(&record.locale, "hc").filter(|value| !value.is_empty())
     {
-        return array_of(agent, std::iter::once(string_value(&hour_cycle)));
+        return array_of_one(agent, string_value(&hour_cycle));
     }
     array_of(
         agent,
@@ -433,7 +442,7 @@ fn get_numbering_systems(agent: &mut Agent, this: &Value) -> Result<Value, JsErr
     if let Some(system) = bcp47::unicode_extension_value(&record.locale, "nu")
         .filter(|value| !value.is_empty() && value != "true")
     {
-        return array_of(agent, std::iter::once(string_value(&system)));
+        return array_of_one(agent, string_value(&system));
     }
     let systems = locale_info::numbering_systems(&record.locale);
     array_of(agent, systems.iter().map(|system| string_value(system)))
