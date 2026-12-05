@@ -77,46 +77,84 @@ callee (the probe already can, `callee_environment`) rather than the record.
 
 ## Why member ops take the helper (the member lane)
 
-Reads: `Op::MemberLoad` → `emit_member_read_chained` (`compiler.rs:1547`) →
-`emit_member_cell_probe` (`compiler.rs:1586`, `~1739-1904`) → value cell →
-map/shape cell (inline field) → chain cell → `GetMemberName`. Stores:
-`Op::MemberStore` → `emit_member_store` (`opt_lower.rs:4210`) → shape store
-probe → inline deferred update : `SetMemberSlot` (shape hit, not eligible) :
-`SetMemberName` (shape miss).
+Reads: `Op::MemberLoad` → `emit_member_chain_read` (`compiler.rs:1547`, opt
+mirror `opt_lower.rs:5023`) → value cell → map/shape cell (inline field) →
+**prototype chain cell** (`emit_chain_cell_probe`, `compiler.rs:1920`) →
+`GetMemberName`. Stores: `Op::MemberStore` → `emit_member_store`
+(`opt_lower.rs:4210`) → shape store probe → inline deferred update :
+`SetMemberSlot` : `SetMemberName`.
 
-The machinery is already deep and has been tuned: `MEMBER_CELLS` is documented
-as the knee (256 measured -7.9% on construct_churn, 1024 "moved nothing
-further", `ir.rs:3468`), so the 15.8M read misses are **not** value-cell
-capacity: they are first reads of freshly constructed objects (each `Packet` is
-new, the per-object value cell is empty) and the map/shape cell either not
-covering the shape (dictionary mode / vector storage) or the receiver falling
-off to the chain. A capacity bump is ruled out; do not re-try it.
+`MEMBER_CELLS` is documented as the knee (256 measured -7.9% on construct_churn,
+1024 "moved nothing further", `ir.rs:3468`), so the read misses are not
+value-cell capacity.
 
-**Stage M1 (member): instrument the miss causes before changing anything.** The
-next session should add a census at the `emit_member_cell_probe` bail points
-(no map / map cell not recorded / recorded but hole / chain / non-plain
-receiver), and at `emit_member_store`'s `fast` vs `slow` split, run over
-richards. Without that split we are guessing between "the shape cell is not
-being populated for these fields" (a store-path bug: check that constructor
-`this.x = ...` goes through a path that records `member_map_cells`) and
-"the objects are in dictionary mode". The store path that populates the read
-shape cell is `ir.rs:~8077`; confirm the richards constructors reach it.
+### M1 result (instrumented 2026-12-05, `SLAG_MEMBER_STATS`)
 
-**Stage M2 (member): if the split says "shape cell not recorded for
-constructor stores", fix the store path so a `new Packet(...)` + `this.kind =`
-sequence warms `member_map_cells`. If it says "dictionary mode", the fix is
-shape/transition work on `JsObject`, a larger change.** Either way the target
-is: a fresh instance of a known shape should read its own fields with no helper
-(the shape cell serves every instance), which is already the design intent
-(`compiler.rs:1762-1777`).
+A runtime-side census in the member helper wrappers (`crates/runtime/src/jit.rs`,
+`member_stats`), classifying each miss by the same state the compiled probes
+test. richards, 200 iterations, 15.78M read misses:
+
+| bucket | count | share |
+|---|---|---|
+| read_proto | 14,808,100 | 93.84% |
+| read_own_unrecorded | 972,440 | 6.16% |
+| read_dict / read_hole / read_own_present / read_non_plain | 0 | 0% |
+
+So the member-read cost is **prototype reads**, full stop: dictionary mode and
+holes are zero, and own-property recording is minor. The proto misses split:
+
+| proto sub-bucket | count | share of proto |
+|---|---|---|
+| proto_noident_vector | 12,865,305 | 81.5% |
+| proto_noident_deferred | 1,484,065 | 9.4% |
+| proto_ident_other | 458,730 | 2.9% |
+| proto_gen_stale | 0 | 0% |
+
+`proto_noident_vector` = no identity chain cell for `(receiver id, name)` AND
+the receiver has a materialized property vector (`props_deferred == false`). The
+generation guard is **not** the cause (`proto_gen_stale` is 0: the identity cell
+is usually absent, not stale). The dominant case is the map-keyed chain arm
+(`compiler.rs:2093-2120`) refusing a vector receiver: its `own_free` gate only
+admits `props_deferred` or a short dense array, so a `TaskControlBlock` with a
+property vector never takes the shared `(map id, name)` chain cell even when it
+was recorded.
+
+Stores: 0 dictionary; 12.56M shape hits (`SetMemberSlot` — the shape cell hit
+but the inline deferred update declined) and 5.20M `SetMemberName` shape misses
+(map present, cell not recorded). Store cost is secondary to the read finding.
+
+### Revised plan for the member lane
+
+The lever is the prototype-chain cell for **materialized-vector receivers**, not
+the shape/value cell. Two changes, in order:
+
+1. **Soundness for the map-keyed arm on a vector receiver.** Today it proves
+   "the receiver owns no `name`" only for the vector-free / short-dense shapes.
+   For a general vector receiver the proof needs "no string-keyed define/delete
+   since the cell was recorded", i.e. a `named_version` recorded in the
+   `MemberChainCell` and checked against the live one (a vector-only own `name`
+   would have advanced it). That needs one new non-scalar field in
+   `MemberChainCell` and its two compiled-probe mirrors (`compiler.rs`,
+   `opt_lower.rs`) plus `resolve_chain_cell` (`ir.rs:7220`) — the ABI-mirror
+   discipline, so land it with the `slag-jit` and `slag-property-writes` skills
+   open. Gate: richards read-helper count must collapse; `objects/*` and the
+   `--gc-stress` member rows unchanged.
+2. **Identity-cell coverage** (the 9.4% deferred + the evicted-identity share):
+   either widen `member_chain_cells` or move the identity arm's receiver guard
+   from `generation` to a `(map id, named_version)` pair, which is stable under
+   the in-place field writes that bump generation. Measure after (1), since
+   (1) should absorb most of it.
 
 ## Order
 
-1. M1 first (instrumentation only, no behaviour change). It is cheap and it
-   decides whether the member lever is a bounded store-path fix or a shape
-   redesign.
-2. C1 is the bigger, independent lever and the larger share (54%); start it in
-   parallel once the environment-sourcing question above is answered.
+1. The member chain arm (1) above is now the highest-value bounded lever and is
+   independent of the calls. Do it first; it is ~10% of the total helper traffic
+   on richards and a well-scoped soundness argument.
+2. C1 (direct certified-callee lane) is the bigger share (54%) and larger work;
+   start it once (1) lands or in parallel if the environment-sourcing question
+   (`certified_lane_inline` swaps `lexical_env`/`body_context` to the callee's
+   per-closure environment, which a body-site-keyed record does not hold) is
+   answered.
 3. Do not start either without the interleaved same-session A/B protocol
    (`slag-perf-measurement`): richards rows move as a whole, so a 10-17%
    cross-binary layout swing is the noise floor.

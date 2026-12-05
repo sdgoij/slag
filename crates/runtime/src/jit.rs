@@ -2193,12 +2193,175 @@ extern "C" fn gc_safepoint(ctx: *mut c_void) -> u64 {
     0
 }
 
+/// M1 member-probe census (`SLAG_MEMBER_STATS`): a diagnostic that
+/// classifies, at the JIT's member helpers, why a compiled member read or store
+/// missed to the helper. Inert (a `OnceLock` read and a branch) unless the
+/// variable is set when the process starts. It answers the question in
+/// `.notes/perf-call-member.md`: is the member cost dictionary-mode objects (a
+/// shape redesign) or a shape cell that was never recorded (a bounded
+/// store-path fix)?
+mod member_stats {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    pub const READ_NON_PLAIN: usize = 0;
+    pub const READ_DICT: usize = 1;
+    pub const READ_OWN_UNRECORDED: usize = 2;
+    pub const READ_HOLE: usize = 3;
+    pub const READ_OWN_PRESENT: usize = 4;
+    pub const READ_PROTO: usize = 5;
+    pub const READ_TOTAL: usize = 6;
+    pub const STORE_SLOT: usize = 7;
+    pub const STORE_NON_PLAIN: usize = 8;
+    pub const STORE_DICT: usize = 9;
+    pub const STORE_UNRECORDED: usize = 10;
+    // Sub-buckets of `READ_PROTO` (a proto miss is also counted here once).
+    pub const PROTO_GEN: usize = 11;
+    pub const PROTO_IDENT_OTHER: usize = 12;
+    pub const PROTO_NOIDENT_DEFERRED: usize = 13;
+    pub const PROTO_NOIDENT_VECTOR: usize = 14;
+    pub const N: usize = 15;
+
+    static COUNTERS: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
+    // 0 = unknown, 1 = off, 2 = on. A relaxed load keeps the hot path free when
+    // the census is off (the engine runs helpers on one thread, so the benign
+    // init race is harmless).
+    static STATE: AtomicU64 = AtomicU64::new(0);
+
+    pub fn on() -> bool {
+        match STATE.load(Ordering::Relaxed) {
+            0 => {
+                let on = std::env::var("SLAG_MEMBER_STATS").is_ok_and(|value| value != "0");
+                STATE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+                on
+            }
+            1 => false,
+            _ => true,
+        }
+    }
+
+    pub fn bump(bucket: usize) {
+        COUNTERS[bucket].fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn dump() {
+        if !on() {
+            return;
+        }
+        const NAMES: [&str; N] = [
+            "read_non_plain",
+            "read_dict",
+            "read_own_unrecorded",
+            "read_hole",
+            "read_own_present",
+            "read_proto",
+            "read_total",
+            "store_slot",
+            "store_non_plain",
+            "store_dict",
+            "store_unrecorded",
+            "proto_gen_stale",
+            "proto_ident_other",
+            "proto_noident_deferred",
+            "proto_noident_vector",
+        ];
+        let total = COUNTERS[READ_TOTAL].load(Ordering::Relaxed);
+        for (bucket, name) in NAMES.iter().enumerate() {
+            let count = COUNTERS[bucket].load(Ordering::Relaxed);
+            let pct = if total == 0 {
+                0.0
+            } else {
+                100.0 * count as f64 / total as f64
+            };
+            eprintln!("member\t{name}\t{count}\t{pct:.2}");
+        }
+    }
+}
+
+/// Print the M1 member-probe census (`SLAG_MEMBER_STATS`); inert otherwise.
+pub fn dump_member_stats() {
+    member_stats::dump();
+}
+
+/// M1: classify a compiled member read that reached the helper (see
+/// `member_stats`). `described` mirrors the compiled shape probe's own test —
+/// the map-keyed cell names this `(map, name)` — so the buckets separate a
+/// dictionary-mode receiver, an own property the shape cell never recorded (a
+/// bounded store-path gap), a constructor-presize hole, a prototype read whose
+/// chain cell missed, and the case that should not occur (own and described).
+fn classify_member_read(agent: &crate::agent::Agent, object: Value, name: crux::AtomId) -> usize {
+    let Some(obj) = object.as_object() else {
+        return member_stats::READ_NON_PLAIN;
+    };
+    let Some(map) = obj.map.get() else {
+        return member_stats::READ_DICT;
+    };
+    let index = ((map.id() as usize) ^ (name as usize)) & (MEMBER_CELLS - 1);
+    let cell = &agent.member_map_cells[index];
+    let described = cell.map_id == map.id() && cell.name == name;
+    if obj.has_own_property_atom(name) {
+        if described {
+            member_stats::READ_OWN_PRESENT
+        } else {
+            member_stats::READ_OWN_UNRECORDED
+        }
+    } else if described {
+        member_stats::READ_HOLE
+    } else {
+        // A prototype read whose chain cell missed: split by whether an
+        // identity cell exists (and is only stale on generation) or none does.
+        member_stats::bump(classify_proto_miss(agent, &obj, name));
+        member_stats::READ_PROTO
+    }
+}
+
+/// M1: split a prototype-read miss by the chain cell's state. `ident` means the
+/// per-receiver identity cell exists; the compiled guard then needs `generation
+/// == recorded || named_version == 0`, so a stale generation is the identity
+/// arm's fault. No identity cell means the MAP-keyed arm should serve it, which
+/// only happens for a vector-free (`props_deferred`) or short dense-array
+/// receiver — so a vector receiver is excluded by that gate.
+fn classify_proto_miss(
+    agent: &crate::agent::Agent,
+    obj: &crux::object::JsObject,
+    name: crux::AtomId,
+) -> usize {
+    let index = ((obj.id() as usize) ^ (name as usize)) & (MEMBER_CELLS - 1);
+    let cell = &agent.member_chain_cells[index];
+    if cell.id == obj.id() && cell.name == name {
+        if cell.generation == obj.generation() || obj.named_version.get() == 0 {
+            member_stats::PROTO_IDENT_OTHER
+        } else {
+            member_stats::PROTO_GEN
+        }
+    } else if obj.props_deferred.get() {
+        member_stats::PROTO_NOIDENT_DEFERRED
+    } else {
+        member_stats::PROTO_NOIDENT_VECTOR
+    }
+}
+
+/// M1: classify a compiled member store that fell to the full `SetMemberName`
+/// (the shape store probe missed): a dictionary-mode receiver is a shape
+/// redesign, a map-carrying one is a store cell never recorded.
+fn classify_member_store(object: Value) -> usize {
+    match object.as_object() {
+        None => member_stats::STORE_NON_PLAIN,
+        Some(obj) if obj.map.get().is_none() => member_stats::STORE_DICT,
+        Some(_) => member_stats::STORE_UNRECORDED,
+    }
+}
+
 extern "C" fn get_member_name(ctx: *mut c_void, object: u64, name: u64) -> u64 {
     let ctx = unsafe { ctx_of(ctx) };
     let agent = unsafe { &mut *ctx.agent };
-    let vm = unsafe { &mut *ctx.vm };
     let object = Value::from_bits(object);
-    match vm.get_member_name(agent, object, name as crux::AtomId) {
+    let name = name as crux::AtomId;
+    if member_stats::on() {
+        member_stats::bump(member_stats::READ_TOTAL);
+        member_stats::bump(classify_member_read(agent, object, name));
+    }
+    let vm = unsafe { &mut *ctx.vm };
+    match vm.get_member_name(agent, object, name) {
         Ok(value) => value.bits(),
         Err(error) => slow_error(ctx, error),
     }
@@ -2253,6 +2416,9 @@ extern "C" fn set_member_name(ctx: *mut c_void, object: u64, name: u64, value: u
     let ctx = unsafe { ctx_of(ctx) };
     let object = Value::from_bits(object);
     let value = Value::from_bits(value);
+    if member_stats::on() {
+        member_stats::bump(classify_member_store(object));
+    }
     if object.is_undefined() || object.is_null() {
         return slow_error(
             ctx,
@@ -4202,6 +4368,9 @@ extern "C" fn assign_member_name(
 
 extern "C" fn set_member_slot(ctx: *mut c_void, object: u64, name: u64, value: u64) -> u64 {
     let ctx = unsafe { ctx_of(ctx) };
+    if member_stats::on() {
+        member_stats::bump(member_stats::STORE_SLOT);
+    }
     let agent = unsafe { &mut *ctx.agent };
     let vm = unsafe { &mut *ctx.vm };
     let object = Value::from_bits(object);

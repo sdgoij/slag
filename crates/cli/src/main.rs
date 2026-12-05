@@ -1115,6 +1115,9 @@ fn run_corpus(dir: &std::path::Path, jit: bool, options: &Options) -> Result<(),
     // The closure-creation phase instrument (`SLAG_CLOSURE_PHASES`); inert
     // unless the variable is set.
     runtime::jit::dump_closure_phases();
+    // The M1 member-probe census (`SLAG_MEMBER_STATS`): classifies why a
+    // compiled member read/store missed to the helper; inert unless set.
+    runtime::jit::dump_member_stats();
     // The I5a call-site probe runs in the INTERPRETER (`--jitless`), so it dumps
     // in either mode; inert unless `SLAG_FEEDBACK` is set.
     jit::dump_feedback_summary();
