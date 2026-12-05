@@ -174,6 +174,49 @@ small slice. Focus entirely on C1.
    (`slag-perf-measurement`): richards rows move as a whole, so a 10-17%
    cross-binary layout swing is the noise floor.
 
+### C1 first step: the per-call `ecma_function` lookup (analysis 2026-12-05)
+
+`certified_lane_inline` (`crates/runtime/src/jit.rs:2646`) calls
+`agent.ecma_function(function.id())` on every one of the 49.9M calls to obtain
+`(body, environment, strict, realm)` (`:2681`). That lookup is a `RefCell`
+borrow of `agent.roots.ecma_functions` plus a two-level slab index
+(`FunctionTable`: `chunks[id >> 8]`, `Function::ENVIRONMENT_OFFSET`…), and it
+clones the body `Rc`. `CertifiedInlineInfo` already caches the other body-static
+facts (`entry`, `stack_usage`, `frame_size`, `arity`, `this_slot`, `strict`,
+`tdz_mask`, `fill_ok`, `globals_unshadowed`, `has_call_apply/intrinsic`,
+`self_ok`, `callee_id`, `body_site`), so what the lookup is still needed for is
+narrow:
+
+- **environment** — per-closure; load from the live callee instead
+  (`Function::ENVIRONMENT_OFFSET`, the same load `crates/jit/src/cells.rs::
+  callee_environment` emits for the env lane; §26 of the `slag-jit` skill).
+- **strict** — already cached (`cached.strict`); the tuple re-reads it.
+- **realm / `global_object`** — body-static, but a `Handle`: caching it in the
+  record is a GC-rooting decision (the record is not traced). Same-realm calls
+  could use the caller's global, but the callee compiled under its own realm's
+  `globals_unshadowed`, so a cross-realm call must use the callee's.
+- **body** — needed for `handlers.is_empty()` (control isolation), `scope.
+  arguments_slot` (arguments), `is_generator`/`is_async`, `is_class_constructor`;
+  all body-static and cachable as flags, but `body_site` identity is already
+  cached and re-checked.
+
+So the step is: cache `has_handlers`/`has_arguments`/`is_generator`/`is_async`/
+`is_class_constructor` as flags in `CertifiedInlineInfo`, load the environment
+from the callee box, and source `global_object` without a per-call realm borrow
+(cache its bits with a documented rooting argument, or keep the ecma borrow for
+cross-realm only and take the caller's global otherwise). This removes the
+lookup but touches (a) the `CertifiedInlineInfo` ABI mirror in the two codegen
+probes, (b) GC rooting if `global_object` is cached, and (c) the §21 lane trap
+list (scratch save/reset, `nested_frame`, control-state, arguments cross-realm
+refusal). None of that is a one-shot patch; it is the C1 first stage and must
+land with `cargo test --workspace` plus the `installed_jit_*` behavioral suite
+and the §21 regression nets (`Iterator/zipKeyed`, `splay`, `head-let`).
+
+Note: the Windows sampler deadlocks with JIT code on this host (the plain
+`prof` binary runs richards in ~1 s; the `SLAG_SAMPLE` build hangs), so the
+per-phase split inside `certified_lane_inline` could not be profiled here — the
+49.9M count and the ~12 ns/helper figure are the ground truth to work from.
+
 ## Gates
 
 - richards JIT and `--jitless`, same-session A/B, per-tier, min-of-5.
