@@ -231,19 +231,38 @@ stays alive and the record can cache a bare pointer validated by `body_site`.
 Both are structural changes under the §21 trap list, not a field addition.
 
 So the honest C1 first stage is the ownership/rooting change above, and it wants
-a working steady-state profiler to justify it (see the sampler note below). It
+a working steady-state profiler to justify it (see the measurement below). It
 was not attempted as a blind patch: the failure mode of getting it wrong is a
 use-after-free of `ctx.body` inside a callee that allocates, which the debug
 suite can miss and which is worse than the status quo.
 
-Note: the Windows sampler starves/hangs on a long run on this host (5 richards
-iterations profile fine at ~26 ms, but 200 iterations with `SLAG_SAMPLE` set
-never finish, and a 5-iteration profile is dominated by Cranelift compile time
-rather than steady-state execution), so the per-phase split inside
-`certified_lane_inline` could not be obtained here — the 49.9M count and the
-~12 ns/helper figure are the ground truth to work from. Unblocking C1 needs
-either a fixed sampler for long runs or a built-in per-phase cycle counter in
-the lane.
+### C1 measured: the frame build is ~29% of richards execution
+
+The Windows watchdog sampler is unusable for this (5 richards iterations profile
+fine at ~26 ms but are dominated by Cranelift compile; 200 iterations with
+`SLAG_SAMPLE` set never finish). So `certified_lane_inline` carries a gated,
+sampled `rdtsc` timer instead (`SLAG_LANE_STATS`, `lane_stats` in
+`crates/runtime/src/jit.rs`): it times one call in 1024 from the function entry
+to just before `entry(...)` (the ecma-function lookup + eligibility + this bind
++ `save_scratch` + `vm.stack` resize + the frame-fill loop + the nested-context
+construction) and records the whole-execution window in the same TSC base, so
+the share is `sum(frame-build ticks) / elapsed ticks` and is independent of how
+many warmup/timed passes the harness runs. richards, stable over three runs:
+
+| metric | value |
+|---|---|
+| calls | 53.86M |
+| frame build per call | ~183-188 TSC ticks |
+| whole call incl. nested (not a denominator) | ~3270 ticks |
+| **frame build / execution** | **29.2-29.4%** |
+
+That is the number the earlier pessimistic read got wrong (it divided by the
+whole-call average, which includes the callee's nested calls and so is not a
+denominator). **The certified-lane frame build is ~29% of richards execution** —
+so C1 is the right lever after all, and the next step is a per-phase breakdown
+(split the ~185 ticks into lookup / scratch / resize / fill / ctx-build) to see
+which part the inline rework actually removes before committing to the
+`ctx.body` ownership change.
 
 ## Gates
 

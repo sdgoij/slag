@@ -1118,6 +1118,9 @@ fn run_corpus(dir: &std::path::Path, jit: bool, options: &Options) -> Result<(),
     // The M1 member-probe census (`SLAG_MEMBER_STATS`): classifies why a
     // compiled member read/store missed to the helper; inert unless set.
     runtime::jit::dump_member_stats();
+    // The C1 lane timer (`SLAG_LANE_STATS`): the certified-lane frame-build
+    // cost per call, to size the call-lane rework; inert unless set.
+    runtime::jit::dump_lane_stats();
     // The I5a call-site probe runs in the INTERPRETER (`--jitless`), so it dumps
     // in either mode; inert unless `SLAG_FEEDBACK` is set.
     jit::dump_feedback_summary();

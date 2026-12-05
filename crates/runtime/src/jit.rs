@@ -2282,6 +2282,113 @@ pub fn dump_member_stats() {
     member_stats::dump();
 }
 
+/// C1 measurement (`SLAG_LANE_STATS`): a gated, sampled timer around the
+/// certified-lane frame build. `certified_lane_inline` does the per-call work
+/// C1 would move into CLIF — the `ecma_function` lookup, the scratch save, the
+/// `vm.stack` resize, and the frame-fill loop — so this reports its average
+/// cost per call and, times the `CertifiedCall` count, its total share of a
+/// run. That is the number to justify (or rule out) the C1 rework before
+/// touching the §21 traps. Inert unless the variable is set; samples one call
+/// in `SAMPLE_INTERVAL` so the `Instant::now` cost does not move the reading.
+mod lane_stats {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    const SAMPLE_INTERVAL: u64 = 1024;
+
+    static STATE: AtomicU64 = AtomicU64::new(0); // 0 unknown, 1 off, 2 on
+    static START: AtomicU64 = AtomicU64::new(0);
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    static TICK: AtomicU64 = AtomicU64::new(0);
+    static SAMPLES: AtomicU64 = AtomicU64::new(0);
+    static PRE_CYCLES: AtomicU64 = AtomicU64::new(0);
+    static WHOLE_CYCLES: AtomicU64 = AtomicU64::new(0);
+
+    /// A cycle-accurate timestamp. `Instant` on Windows has ~100 ns ticks, too
+    /// coarse for a ~10 ns frame build; `rdtsc` resolves single cycles. On a
+    /// non-x86 target it reports 0, which makes the ratio meaningless but the
+    /// instrument inert (it only runs with the env var set).
+    #[inline]
+    pub fn now() -> u64 {
+        #[cfg(target_arch = "x86_64")]
+        {
+            // SAFETY: `rdtsc` is always available on x86-64 and reads a
+            // monotonically increasing counter; it has no memory effect.
+            unsafe { core::arch::x86_64::_rdtsc() }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            0
+        }
+    }
+
+    pub fn on() -> bool {
+        match STATE.load(Ordering::Relaxed) {
+            0 => {
+                let on = std::env::var("SLAG_LANE_STATS").is_ok_and(|value| value != "0");
+                STATE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+                on
+            }
+            1 => false,
+            _ => true,
+        }
+    }
+
+    /// Count every call (the denominator) and decide whether this one is timed.
+    pub fn tick() -> bool {
+        // Record the start of the measured window once (the first certified
+        // call, i.e. after the compile spike).
+        if START.load(Ordering::Relaxed) == 0 {
+            START.store(now(), Ordering::Relaxed);
+        }
+        CALLS.fetch_add(1, Ordering::Relaxed);
+        TICK.fetch_add(1, Ordering::Relaxed)
+            .is_multiple_of(SAMPLE_INTERVAL)
+    }
+
+    pub fn note_pre(cycles: u64) {
+        SAMPLES.fetch_add(1, Ordering::Relaxed);
+        PRE_CYCLES.fetch_add(cycles, Ordering::Relaxed);
+    }
+
+    pub fn note_whole(cycles: u64) {
+        WHOLE_CYCLES.fetch_add(cycles, Ordering::Relaxed);
+    }
+
+    pub fn dump() {
+        if !on() {
+            return;
+        }
+        let calls = CALLS.load(Ordering::Relaxed);
+        let samples = SAMPLES.load(Ordering::Relaxed).max(1);
+        let pre = PRE_CYCLES.load(Ordering::Relaxed) as f64 / samples as f64;
+        let whole = WHOLE_CYCLES.load(Ordering::Relaxed) as f64 / samples as f64;
+        // The clean share: total frame-build ticks (per-call mean x all calls)
+        // over the whole measured execution window, same TSC timebase. `whole`
+        // includes nested calls (a call's subtree), so it is not a denominator;
+        // this is.
+        let start = START.load(Ordering::Relaxed);
+        let elapsed = if start == 0 {
+            0
+        } else {
+            now().wrapping_sub(start)
+        };
+        let pre_all = pre * calls as f64;
+        let share = if elapsed == 0 {
+            0.0
+        } else {
+            100.0 * pre_all / elapsed as f64
+        };
+        eprintln!(
+            "lane\tcalls\t{calls}\n\tlane\tsamples\t{samples}\n\tlane\tpre_cyc\t{pre:.1}\n\tlane\twhole_cyc(incl nested)\t{whole:.1}\n\tlane\tframe_build_pct_of_exec\t{share:.2}"
+        );
+    }
+}
+
+/// Print the C1 lane timer (`SLAG_LANE_STATS`); inert otherwise.
+pub fn dump_lane_stats() {
+    lane_stats::dump();
+}
+
 /// M1: classify a compiled member read that reached the helper (see
 /// `member_stats`). `described` mirrors the compiled shape probe's own test —
 /// the map-keyed cell names this `(map, name)` — so the buckets separate a
@@ -2820,6 +2927,13 @@ fn certified_lane_inline(
     same_callee: bool,
     construct: bool,
 ) -> Result<Option<u64>, JsError> {
+    // C1 measurement: time the frame build (everything above `entry`) on a
+    // sampled basis. See `lane_stats`.
+    let sample_t0 = if lane_stats::on() && lane_stats::tick() {
+        Some(lane_stats::now())
+    } else {
+        None
+    };
     // A callee that is not an ECMAScript function — an engine builtin, a bound
     // function, a proxy — can never be a lane target, and the value decode is
     // the cheapest discriminator, so it comes before the depth/hook reads: the
@@ -3164,6 +3278,9 @@ fn certified_lane_inline(
         alloc_count: ctx.alloc_count,
     };
     agent.jit_depth += 1;
+    if let Some(t0) = sample_t0 {
+        lane_stats::note_pre(lane_stats::now().wrapping_sub(t0));
+    }
     // SAFETY: `nested` is the live per-call context the entry expects.
     let result = unsafe {
         entry(
@@ -3173,6 +3290,9 @@ fn certified_lane_inline(
         )
     };
     agent.jit_depth -= 1;
+    if let Some(t0) = sample_t0 {
+        lane_stats::note_whole(lane_stats::now().wrapping_sub(t0));
+    }
     unsafe {
         let vm = &mut *ctx.vm;
         vm.restore_nested_frame(saved_nested);
