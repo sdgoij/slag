@@ -389,6 +389,22 @@ Start with (1): it is the smallest change, it removes the boolean materializatio
 that both the instruction count and the live-range pressure come from, and it is
 measurable on richards' hot sites (41/48/57) with the A/B protocol.
 
+**Result of (1) (2026-12-05): tried and reverted — neutral.** Implemented the
+short-circuit guard for `Op::MemberGuard` (added
+`cells::member_value_cell_checks`, branched the four checks into the `slow`
+block in `opt_lower`). It compiled and passed jit 419/419, but it is not a win:
+`sete` fell (494 -> 446 across both dumps) while `jmp` rose (636 -> 672) and the
+body grew (+140 lines) — the short-circuit trades the `setcc` byte for extra
+branches and blocks. `SLAG_BODY_STATS` site-41 self cycles were 2418-2724 (old)
+vs 2378-2661 (new), a 2-4% apparent gain inside a ~13% run-to-run spread, i.e.
+unmeasurable on this host, and the whole-run A/B was within noise. Reverted
+(recorded so it is not re-derived). This is the same lesson as the member chain
+cell: the fragmentation is not fixed by moving a conjunction around — the blocks
+and the 535 spills come from the loop's live set across the per-op guard
+boundaries, which needs (2) block coalescing or (3) decode CSE, or a real
+type-narrowing that keeps the guard off the hot path (and the hoisted
+`HoistGuard` shape is already refused).
+
 ## Gates
 
 - richards JIT and `--jitless`, same-session A/B, per-tier, min-of-5.
