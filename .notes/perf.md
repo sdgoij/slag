@@ -2719,3 +2719,10 @@ then-dead `smi_from_f64`) moved the immediate-op rows ~10% in the same binary:
 (jitless, min of 5). `p_addreg`, with only one `BinImm`, stayed flat — the
 signature of a real per-`BinImm` saving rather than layout. Corpus values
 identical in both tiers; runtime 1220/1220.
+
+The same dead-smi block sat at the top of `binary_inline` (two `as_smi`
+checks per `BinReg`/`BinConst`/context op, never taken). Removing it is a
+smaller, mostly code-size cleanup: the same-binary delta was ~2-5% on the
+`BinReg` rows (`s+i`, `s&m`) and inside the run-to-run spread, since those
+checks were inline and predicted rather than a call setup like the `BinImm`
+case. Kept for consistency and a slightly leaner hot inline.

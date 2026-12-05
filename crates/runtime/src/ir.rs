@@ -13004,21 +13004,10 @@ impl Vm {
         left: &Value,
         right: &Value,
     ) -> Result<Value, JsError> {
-        // smi `+`/`-`/`*`: exact integer arithmetic when it does not overflow,
-        // so an integer loop's accumulator stays an inline integer instead of
-        // round-tripping f64. Everything else (div, bitwise, comparison) keeps
-        // the paths below.
-        if let (Some(a), Some(b)) = (left.as_smi(), right.as_smi()) {
-            let result = match op {
-                BinaryOp::Add => a.checked_add(b),
-                BinaryOp::Sub => a.checked_sub(b),
-                BinaryOp::Mul => a.checked_mul(b),
-                _ => None,
-            };
-            if let Some(result) = result {
-                return Ok(Value::smi(result));
-            }
-        }
+        // `as_number` covers both the double and (a future) smi tag, so one
+        // check per operand reaches every arithmetic/relational/bitwise shape.
+        // No smi is produced today (`Value::Number` is always a double, see
+        // `value.rs`), so a dedicated smi fast path here was dead weight.
         if let (Some(left), Some(right)) = (left.as_number(), right.as_number()) {
             let to_int32 = crux::convert::to_int32;
             let to_uint32 = |value: f64| crux::convert::to_int32(value) as u32;
