@@ -343,6 +343,52 @@ JIT_DUMP_SITE=41` dumps only body 41 (each dump labelled `--- site N ---`,
 otherwise it dumps every body a run compiles), so a hot body's IR + disasm can
 be read in isolation.
 
+### Site 41 dissection (2026-12-05): tag-guard fragmentation and spills
+
+The hottest compiled body (site 41, frame 6, 3.25M calls, 2460 self cyc/call)
+resolves to `jit_opt_body` — the optimizing tier did lift it. Its disasm
+(~3500 machine instructions) is dominated by the per-operand NaN-box guard, not
+by constant or helper bloat (`movabsq` only 75 — the egraph CSE'd the constants
+and the RIP-relative pool holds the tag/mask literals). The instruction mix is
+`movq` 1122, `jmp` 319, `movl` 263, `sete` 247, `cmpq` 209, `testb` 182,
+`jnz` 174, `andq`/`andl` 241, `movabsq` 75, `call` 30. Two things stand out:
+
+- **535 of the 1122 `movq` are `%rsp` spill traffic** (48%). The body is
+  register-pressure bound.
+- **The final layout is hundreds of tiny blocks** (2-26 instructions each): the
+  tag check for every operand is its own `brif`, so a straight-line method
+  becomes a chain of small blocks. Example (`site41.txt:4740`): a 4-way guard
+  compiles to `cmp/sete`×4 + `andl`×3 + `testb` + `jnz` (~11 instructions and a
+  byte of intermediate) for what are four compares. The member-value-cell probe
+  (`:4758`) is inline (`andq mask; shlq 4; load id; load gen@0x1b0; xor atom;
+  and 0xff; imul 0x18; 4 loads; 3 cmp/sete`) — no helper, but ~15 instructions
+  per read, and it repeats per member read in the loop.
+
+So the cost is the *shape* of the code, not a missing optimization pass: the
+opt tier keeps a block boundary per tag guard, and regalloc pays (535 spills) for
+the live values crossing those boundaries.
+
+Concrete candidate fixes, cheapest first (all need the `slag-jit` opt-tier skill
+and a same-session A/B — `register-tier-plan.md` already refused the loop-hoisted
+`HoistGuard` as 1.36-3.62x SLOWER, so do not resubmit that shape):
+
+1. **Lower multi-condition guards as short-circuit branches, not `setcc`+`and`.
+   When several validity checks all jump to the same miss block (`ok = c1 && c2
+   && c3 && c4` -> `brif !ok, miss`), emit `brif !c1, miss; brif !c2, miss; ...`
+   so operands stay in registers and the `sete`/`andl` byte-materialization (247
+   `sete` here) and its live range disappear. This is a local emit choice at each
+   guard site (member-cell validity, number-op guard), not a hoist.**
+2. **Coalesce adjacent single-successor blocks in the opt IR** so short
+   tag-check blocks merge into the surrounding straight-line region and fewer
+   live values cross a boundary (targets the 535 spills).
+3. **CSE the tag decode of a repeated operand** within a block (the `band mask /
+   ushr 44 / cmp` triple) — the egraph CSEs `icmp`/`band` but the per-op guard
+   re-reads `andq (%rip)`/`shrq` in the disasm on operands already decoded.
+
+Start with (1): it is the smallest change, it removes the boolean materialization
+that both the instruction count and the live-range pressure come from, and it is
+measurable on richards' hot sites (41/48/57) with the A/B protocol.
+
 ## Gates
 
 - richards JIT and `--jitless`, same-session A/B, per-tier, min-of-5.
