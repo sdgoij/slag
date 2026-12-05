@@ -150,6 +150,7 @@ impl JitEngine {
         body: &CompiledBody,
         helpers: &JitHelpers,
     ) -> (Option<Compiled>, bool) {
+        CURRENT_BODY_SITE.store(body.body_site, std::sync::atomic::Ordering::Relaxed);
         // The optimizing tier (I1): a body the lift accepts is lowered from the
         // SSA IR instead of the per-step pass. Gated by `SLAG_OPT`; a body the
         // lift refuses, or that the IR lowerer then declines, falls through to
@@ -224,17 +225,17 @@ impl JitEngine {
                         match crate::opt_lower::compile(&*self.isa, &ir, helpers, body.max_stack) {
                             Some(compiled) => return (Some(compiled), true),
                             None => {
-                                if std::env::var("JIT_DUMP_CLIF").is_ok() {
+                                if dump_wanted() {
                                     eprintln!("opt lower declined ({} steps)", body.steps.len());
                                 }
                             }
                         }
-                    } else if std::env::var("JIT_DUMP_CLIF").is_ok() {
+                    } else if dump_wanted() {
                         eprintln!("opt verify failed ({} steps)", body.steps.len());
                     }
                 }
                 Err(reason) => {
-                    if std::env::var("JIT_DUMP_CLIF").is_ok() {
+                    if dump_wanted() {
                         eprintln!("opt bail: {reason:?} ({} steps)", body.steps.len());
                     }
                     if std::env::var("JIT_DUMP_STEPS").is_ok() {
@@ -256,7 +257,7 @@ impl JitEngine {
             // `Unsupported`'s payload is the bailing step's name; the caller
             // only sees `None` (the body falls back to the interpreter), so the
             // reason only surfaces under the debug switch.
-            if std::env::var("JIT_DUMP_CLIF").is_ok() {
+            if dump_wanted() {
                 eprintln!("jit bail: {reason:?} ({} steps)", body.steps.len());
             }
             return (None, false);
@@ -276,6 +277,31 @@ impl JitEngine {
     }
 }
 
+/// The body currently being compiled (from `CompiledBody::body_site`), set by
+/// `compile_counted` so the CLIF dump (`assemble`) can label each dump and
+/// filter to one body via `JIT_DUMP_SITE`. Compilation is one body at a time per
+/// cache, so a single slot is enough for the debug path.
+pub(crate) static CURRENT_BODY_SITE: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Whether the CLIF dump is enabled for the body currently compiling:
+/// `JIT_DUMP_CLIF` must be set, and the optional `JIT_DUMP_SITE` (a numeric
+/// `body_site`) must name the live site — so `JIT_DUMP_CLIF=1 JIT_DUMP_SITE=41`
+/// dumps only body 41 and not every body a run compiles.
+pub(crate) fn dump_wanted() -> bool {
+    use std::sync::atomic::Ordering;
+    if std::env::var("JIT_DUMP_CLIF").is_err() {
+        return false;
+    }
+    match std::env::var("JIT_DUMP_SITE")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+    {
+        Some(want) => CURRENT_BODY_SITE.load(Ordering::Relaxed) == want,
+        None => true,
+    }
+}
+
 /// Assemble a lowered CLIF function into executable code. Shared by the
 /// per-step lowerer and the optimizing tier's `opt_lower` so both hand the
 /// runtime an identical `Compiled`. `deopts` records whether the code can
@@ -286,11 +312,16 @@ pub(crate) fn assemble(
     stack_usage: usize,
     deopts: bool,
 ) -> Option<Compiled> {
-    if std::env::var("JIT_DUMP_CLIF").is_ok() {
-        eprintln!("{} \n", func.display());
+    let dump = dump_wanted();
+    if dump {
+        eprintln!(
+            "--- site {} ---\n{} \n",
+            CURRENT_BODY_SITE.load(std::sync::atomic::Ordering::Relaxed),
+            func.display()
+        );
     }
     let mut ctx = Context::for_function(func);
-    if std::env::var("JIT_DUMP_CLIF").is_ok() {
+    if dump {
         ctx.set_disasm(true);
     }
     // Unlike the `Unsupported` bail above, a Cranelift rejection (a verifier
@@ -300,13 +331,13 @@ pub(crate) fn assemble(
     let compiled = match ctx.compile(isa, &mut ControlPlane::default()) {
         Ok(compiled) => compiled,
         Err(error) => {
-            if std::env::var("JIT_DUMP_CLIF").is_ok() {
+            if dump {
                 eprintln!("jit codegen error: {error:?}");
             }
             return None;
         }
     };
-    if let Some(disasm) = compiled.vcode.as_ref() {
+    if dump && let Some(disasm) = compiled.vcode.as_ref() {
         eprintln!("--- disasm ---\n{disasm}");
     }
     let code = ExecutableCode::new(compiled.code_buffer()).ok()?;

@@ -337,7 +337,11 @@ engine does not infer a name from the prototype store (only `runRichards` is
 named), so identity is `site` + frame size + call count. The next investigation
 is to read those bodies' generated CLIF / lifted op stream for redundant work
 (`DUP`/`I64` churn, missing inlining of element reads, per-op helper calls the
-opt lane did not lift).
+opt lane did not lift). To make that usable, `CompiledBody` now carries its
+`body_site`, and the CLIF dump honours a filter: `JIT_DUMP_CLIF=1
+JIT_DUMP_SITE=41` dumps only body 41 (each dump labelled `--- site N ---`,
+otherwise it dumps every body a run compiles), so a hot body's IR + disasm can
+be read in isolation.
 
 ## Gates
 

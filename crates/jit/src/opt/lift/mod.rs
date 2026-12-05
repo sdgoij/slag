@@ -3260,6 +3260,7 @@ mod tests {
         let max_stack = runtime::ir::max_stack_usage(&steps);
         CompiledBody {
             steps,
+            body_site: 0,
             handlers: Vec::new(),
             strict: false,
             script: std::cell::Cell::new(None),

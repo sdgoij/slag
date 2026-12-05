@@ -2113,6 +2113,11 @@ impl ScopeInfo {
 #[derive(Debug, Clone)]
 pub struct CompiledBody {
     pub steps: Vec<Step>,
+    /// The registration site id (`Function::body_site`): the shared body's
+    /// identity. Cached here so the compile path can label and filter the CLIF
+    /// dump (`JIT_DUMP_SITE`); `0` for a script/eval body, which is never a
+    /// callee and has no site.
+    pub body_site: u64,
     /// The source text this body was compiled from, as the engine's own
     /// identity for it (`.notes/chromium-facade.md` section 14.4): a
     /// breakpoint names one of these, so two scripts whose offsets happen to
@@ -28296,6 +28301,7 @@ fn leaf_op_reads_context(op: &LeafOp) -> bool {
 pub fn compile_body(
     function: &EcmaFunction,
     debug_points: bool,
+    body_site: u64,
 ) -> Result<(CompiledBody, (usize, [crux::AtomId; 4])), JsError> {
     let _guard = CompilingGuard::new();
     let scope = analyze_scope(function);
@@ -28453,6 +28459,7 @@ pub fn compile_body(
             steps: compiler.steps,
             handlers: compiler.handlers,
             strict: function.strict,
+            body_site,
             script: std::cell::Cell::new(None),
             scope: compiler.scope,
             env_constant,
@@ -28555,6 +28562,7 @@ pub fn compile_statements(
         env_constant: !compiler.env_changing,
         // Scripts are never the callee of a call, so the leaf-inline fast
         // path never sees them.
+        body_site: 0,
         leaf: false,
         leaf_needs_env: false,
         leaf_uses_env: false,
@@ -28615,6 +28623,7 @@ pub(crate) fn compile_eval_in_frame(
         scope: compiler.scope,
         env_constant: !compiler.env_changing,
         // An evaluation is never a callee.
+        body_site: 0,
         leaf: false,
         leaf_needs_env: false,
         leaf_uses_env: false,

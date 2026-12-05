@@ -82,7 +82,7 @@ pub fn compile(
     let stack_usage = match lower(ir, helpers, &mut func, &mut fctx, conv, max_stack) {
         Ok(usage) => usage,
         Err(reason) => {
-            if std::env::var("JIT_DUMP_CLIF").is_ok() {
+            if crate::compiler::dump_wanted() {
                 eprintln!("opt-lower bail: {reason:?}");
             }
             return None;
@@ -91,7 +91,7 @@ pub fn compile(
     let compiled = match assemble(isa, func, stack_usage, ir_has_deopt(ir)) {
         Some(compiled) => compiled,
         None => {
-            if std::env::var("JIT_DUMP_CLIF").is_ok() {
+            if crate::compiler::dump_wanted() {
                 eprintln!("opt assemble failed");
             }
             return None;

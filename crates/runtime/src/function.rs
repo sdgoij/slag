@@ -2432,11 +2432,12 @@ fn shared_compiled_body(
     {
         return Ok(entry.clone());
     }
-    let (compiled, this_writes) = crate::ir::compile_body(data, agent.debug_points())?;
+    let site_id = next_body_site();
+    let (compiled, this_writes) = crate::ir::compile_body(data, agent.debug_points(), site_id)?;
     let entry = CompiledBodyCacheEntry {
         compiled: std::rc::Rc::new(compiled),
         this_writes,
-        site_id: next_body_site(),
+        site_id,
         body: std::rc::Rc::downgrade(&data.body),
     };
     agent
