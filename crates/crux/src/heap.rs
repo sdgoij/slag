@@ -4171,16 +4171,18 @@ impl Heap {
         // incremental major would trace only the agent's own roots and sweep a
         // value the runtime held in a `RootScope` (the completion value at a
         // script boundary is exactly that), which the full collector never did.
-        let roots = pinned_roots(roots);
+        // A sweep slice consumes no roots, so this (and the agent-side root-set
+        // build) is skipped once the mark has finished.
+        let roots = (!sweeping_active()).then(|| pinned_roots(roots));
         if !marking_active() && !sweeping_active() {
             // A2 first, while the pre-cycle young bits still describe the heap.
-            self.verify_barrier(&roots);
+            self.verify_barrier(roots.as_deref().unwrap_or(&[]));
             MARK_ACTIVE.with(|active| active.set(true));
             MARK_WORK.with(|work| work.borrow_mut().clear());
             reset_sweep_state();
         }
         if marking_active() {
-            for &root in &roots {
+            for &root in roots.as_deref().unwrap_or(&[]) {
                 shade(root);
             }
             let mut drained = 0usize;

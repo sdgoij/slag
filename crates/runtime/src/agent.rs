@@ -4719,31 +4719,36 @@ impl Agent {
             crux::heap::note_aborted_trace();
         }
         let mut roots: Vec<GcAny> = Vec::new();
-        if let Some(extra) = extra {
-            roots.push(extra);
-        }
-        // Every live agent on the thread is a precise root: the crux heap is
-        // shared, but each agent's state is reachable only from its own
-        // Rust-heap tables, so a nested or sibling agent's boxes would be
-        // swept otherwise. `self` is traced below.
+        // A sweep slice consumes no roots: the mark is complete and the sweep
+        // keeps only boxes it already classified. Rebuilding the whole agent
+        // root set on every sweep safe point is pure overhead.
         let self_roots = Rc::as_ptr(&self.roots);
         let live = live_agent_roots();
-        for &agent_roots in &live {
-            if agent_roots == self_roots {
-                continue;
+        if !(incremental && crux::heap::sweeping_active()) {
+            if let Some(extra) = extra {
+                roots.push(extra);
             }
-            // SAFETY: a registered roots allocation is alive — registration is
-            // removed only in `Agent::drop`, which cannot run during a
-            // collection on this thread, and the allocation is owned by the
-            // agent.
-            unsafe {
-                (&*agent_roots).trace(&mut |any| roots.push(any));
-                (&*agent_roots).trace_active_run_state(&mut |any| roots.push(any));
+            // Every live agent on the thread is a precise root: the crux heap is
+            // shared, but each agent's state is reachable only from its own
+            // Rust-heap tables, so a nested or sibling agent's boxes would be
+            // swept otherwise. `self` is traced below.
+            for &agent_roots in &live {
+                if agent_roots == self_roots {
+                    continue;
+                }
+                // SAFETY: a registered roots allocation is alive — registration is
+                // removed only in `Agent::drop`, which cannot run during a
+                // collection on this thread, and the allocation is owned by the
+                // agent.
+                unsafe {
+                    (&*agent_roots).trace(&mut |any| roots.push(any));
+                    (&*agent_roots).trace_active_run_state(&mut |any| roots.push(any));
+                }
             }
+            self.roots.trace(&mut |any| roots.push(any));
+            self.roots
+                .trace_active_run_state(&mut |any| roots.push(any));
         }
-        self.roots.trace(&mut |any| roots.push(any));
-        self.roots
-            .trace_active_run_state(&mut |any| roots.push(any));
         // GC-3/GC-4: the compaction hook runs between the mark and the sweep
         // (the would-be-swept boxes are still allocated), dropping dead weak
         // entries and capturing FinalizationRegistry held values into

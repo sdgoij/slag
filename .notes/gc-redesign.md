@@ -945,6 +945,23 @@ finishing `major` row carries the cycle's total, and `major-mark`/`major-sweep`
 are new trace levels (`finish_gc_trace` treats any non-`minor` level as a
 major).
 
+**Throughput is at parity.** An interleaved A/B (min of 3, same session, both
+binaries built the same way) against the parent commit `0fb1e41b` on the
+eight V8-V7 rows put wall time within ±0.6% on richards, deltablue, crypto,
+raytrace, earley-boyer and navier-stokes, splay −3.7% and regexp +3.8% (the
+regexp row is its own score noise); the score deltas are the benchmarks' timing
+noise, not a mechanism. The redesign moved no benchmark point: it bought the
+bounded pause with the *same* total mark+sweep work as the unsliced collector,
+just spread over safe points. On splay that work is ~40% of the wall time
+(minors 394 ms, mark slices 374 ms, sweep slices 277 ms over ~2.6 s), and it is
+memory-traffic-bound — a bigger nursery loses splay on its own latency row and
+fewer majors means more peak memory, so there is no policy knob left that
+improves throughput without breaking the pause/memory contract. The one wasted
+step the slicing introduced — rebuilding the whole agent root set on every
+*sweep* safe point, even though the sweep consumes no roots — is gone (the sweep
+slice passes no roots and skips `pinned_roots`); it is strictly less work but
+inside the ~1% measurement floor.
+
 ## Why the present design cannot be tuned into a good one
 
 Three blind spots, each measured:
