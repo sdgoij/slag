@@ -212,10 +212,38 @@ refusal). None of that is a one-shot patch; it is the C1 first stage and must
 land with `cargo test --workspace` plus the `installed_jit_*` behavioral suite
 and the §21 regression nets (`Iterator/zipKeyed`, `splay`, `head-let`).
 
-Note: the Windows sampler deadlocks with JIT code on this host (the plain
-`prof` binary runs richards in ~1 s; the `SLAG_SAMPLE` build hangs), so the
-per-phase split inside `certified_lane_inline` could not be profiled here — the
-49.9M count and the ~12 ns/helper figure are the ground truth to work from.
+### The load-bearing reason the lookup cannot be dropped cheaply: `ctx.body`
+
+Reading the whole lane (2026-12-05) found the hard constraint. The lookup is not
+only for `environment`/`realm` — it is what yields the live `Rc<CompiledBody>`
+that the nested `JitCallContext` installs as `body: Rc::as_ptr(&body)`
+(`jit.rs:3144`), and dozens of runtime helpers dereference it as
+`unsafe { &*ctx.body }` (`:2706`, `:4624`, `:5154`, `:5502`, `:5525`, `:5551`,
+`:5583`, …). The callee's `Value` is passed to the lane as a bare `u64` and is
+**not** a GC root across the call, so the only thing keeping that `CompiledBody`
+alive while the callee runs (and allocates, which can collect) is the cloned
+`Rc`. Dropping the lookup therefore requires the record itself to own the body —
+i.e. `LeafCallRecord` goes from `Copy` (it is today, `LeafCallRecord::empty()` is
+`const`, the table is cleared with `.fill(empty())`) to a `Drop` type holding an
+`Option<Rc<CompiledBody>>`, with a non-trivial clear/evict path — or the callee
+must be rooted (pushed into a scanned `vm.stack` slot) so its `data.ir` `Rc`
+stays alive and the record can cache a bare pointer validated by `body_site`.
+Both are structural changes under the §21 trap list, not a field addition.
+
+So the honest C1 first stage is the ownership/rooting change above, and it wants
+a working steady-state profiler to justify it (see the sampler note below). It
+was not attempted as a blind patch: the failure mode of getting it wrong is a
+use-after-free of `ctx.body` inside a callee that allocates, which the debug
+suite can miss and which is worse than the status quo.
+
+Note: the Windows sampler starves/hangs on a long run on this host (5 richards
+iterations profile fine at ~26 ms, but 200 iterations with `SLAG_SAMPLE` set
+never finish, and a 5-iteration profile is dominated by Cranelift compile time
+rather than steady-state execution), so the per-phase split inside
+`certified_lane_inline` could not be obtained here — the 49.9M count and the
+~12 ns/helper figure are the ground truth to work from. Unblocking C1 needs
+either a fixed sampler for long runs or a built-in per-phase cycle counter in
+the lane.
 
 ## Gates
 
