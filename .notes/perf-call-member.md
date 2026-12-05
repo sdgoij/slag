@@ -300,9 +300,42 @@ structural, GC-risky piece). So **C1 is not worth that risk** — the 29% frame
 build is mostly necessary work, and richards' real cost is the compiled callee
 bodies (the opt-tier work that runs inside `entry`), not the lane overhead.
 
-Next: stop chasing the call lane. Profile the compiled body execution (needs a
-steady-state profiler — the sampler still hangs on long runs — or a per-body
-cycle counter) to see where the opt-tier codegen itself spends its time.
+Next: stop chasing the call lane. Profile the compiled body execution.
+
+### Per-body self-time profile (`SLAG_BODY_STATS`, 2026-12-05)
+
+The watchdog sampler cannot see this (a sample in JIT code lands "outside" the
+exe and resolves to no function), so `body_stats` keeps a nesting stack across
+`certified_lane_inline` and attributes each compiled body's **self** cycles —
+its `entry` time minus the nested lane calls it made — to its `body_site`. It
+tracks every call (nesting must be complete) so the run is slow (richards ~1.4 s
+→ the profiled run); `body_site` is opaque, so frame size and call count are the
+identity. richards, top sites by self time:
+
+| site | frame | calls | self % | self cyc/call |
+|---|---|---|---|---|
+| 37 | 1 | 1,393 | 28.9 | 9,024,288 |
+| 41 | 6 | 3.25M | 18.4 | 2,460 |
+| 48 | 2 | 9.20M | 18.0 | 851 |
+| 57 | 4 | 3.26M | 9.1 | 1,211 |
+| 53 | 3 | 3.89M | 5.7 | 633 |
+| 40 | 1 | 3.25M | 4.4 | 583 |
+| 45 | 1 | 14.94M | 4.2 | 122 |
+| 38/39/51 | | ~1.3M each | ~2.5 each | 750-835 |
+
+site 37 (few calls, ~9M self/call) is the outer/setup body — its self is the
+work and GC it triggers that is not a nested lane call (constructor setup,
+allocation collections), not steady-state; read it as "setup + GC", not a hot
+method. The steady-state hot bodies are **41, 48, 57, 53, 40, 45**: the compiled
+scheduler methods, at 122-2460 self cycles each and 3-15M calls. node runs the
+same 200x richards in 17.8 ms, so its equivalent methods are on the order of
+tens of cycles — slag's compiled bodies are ~10-60x that. **This is the
+remaining richards cost: opt-tier codegen quality of these few bodies, not the
+call lane and not the members.** The next investigation is to name sites 41/48/
+57/53/40/45 (add a compile-time print of the body_site and the function's
+`body_site`/name, or correlate frame size + call count) and read their generated
+CLIF / lifted op stream for the redundant work (`DUP`/`I64` churn, missing
+inlining of element reads, per-op helper calls that the opt lane did not lift).
 
 ## Gates
 

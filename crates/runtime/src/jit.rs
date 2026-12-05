@@ -2414,6 +2414,144 @@ pub fn dump_lane_stats() {
     lane_stats::dump();
 }
 
+/// Per-compiled-body self time (`SLAG_BODY_STATS`): the steady-state profile
+/// the watchdog sampler cannot give, because a sample in JIT-generated code
+/// lands "outside" the executable image and resolves to no function. This keeps
+/// a nesting stack across `certified_lane_inline` entries and attributes each
+/// body's **self** cycles (its own `entry` minus the nested calls it made) to
+/// its `body_site`, then dumps the top sites by self time. It runs on every
+/// certified call (the nesting must be complete to compute self time), so it is
+/// slow — a diagnostic run, not a timing one — and inert unless the variable is
+/// set. `body_site` is opaque (a registration id); the frame size and call
+/// count are printed to help identify the body.
+mod body_stats {
+    use std::cell::RefCell;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static STATE: AtomicU64 = AtomicU64::new(0); // 0 unknown, 1 off, 2 on
+
+    struct Frame {
+        site: u64,
+        frame: u32,
+        start: u64,
+        child: u64,
+    }
+
+    #[derive(Clone, Copy)]
+    struct Site {
+        site: u64,
+        frame: u32,
+        calls: u64,
+        self_c: u64,
+        total_c: u64,
+    }
+
+    #[derive(Default)]
+    struct State {
+        stack: Vec<Frame>,
+        sites: Vec<Site>,
+    }
+
+    thread_local! {
+        static ST: RefCell<State> = RefCell::new(State::default());
+    }
+
+    #[inline]
+    fn now() -> u64 {
+        #[cfg(target_arch = "x86_64")]
+        {
+            // SAFETY: `rdtsc` is always available on x86-64; no memory effect.
+            unsafe { core::arch::x86_64::_rdtsc() }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            0
+        }
+    }
+
+    pub fn on() -> bool {
+        match STATE.load(Ordering::Relaxed) {
+            0 => {
+                let on = std::env::var("SLAG_BODY_STATS").is_ok_and(|value| value != "0");
+                STATE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+                on
+            }
+            1 => false,
+            _ => true,
+        }
+    }
+
+    pub fn enter(site: u64, frame: u32) {
+        ST.with(|st| {
+            let mut st = st.borrow_mut();
+            st.stack.push(Frame {
+                site,
+                frame,
+                start: now(),
+                child: 0,
+            });
+        });
+    }
+
+    pub fn leave() {
+        ST.with(|st| {
+            let mut st = st.borrow_mut();
+            let now = now();
+            let Some(frame) = st.stack.pop() else {
+                return;
+            };
+            let total = now.wrapping_sub(frame.start);
+            let self_c = total.saturating_sub(frame.child);
+            if let Some(parent) = st.stack.last_mut() {
+                parent.child += total;
+            }
+            // A body has one site; linear over the (small) site list is fine.
+            if let Some(site) = st.sites.iter_mut().find(|s| s.site == frame.site) {
+                site.calls += 1;
+                site.self_c += self_c;
+                site.total_c += total;
+            } else if st.sites.len() < 4096 {
+                st.sites.push(Site {
+                    site: frame.site,
+                    frame: frame.frame,
+                    calls: 1,
+                    self_c,
+                    total_c: total,
+                });
+            }
+        });
+    }
+
+    pub fn dump() {
+        if !on() {
+            return;
+        }
+        ST.with(|st| {
+            let st = st.borrow();
+            let mut sites: Vec<Site> = st.sites.clone();
+            sites.sort_by_key(|a| std::cmp::Reverse(a.self_c));
+            let total_self: u64 = sites.iter().map(|s| s.self_c).sum();
+            for s in sites.iter().take(20) {
+                let share = if total_self == 0 {
+                    0.0
+                } else {
+                    100.0 * s.self_c as f64 / total_self as f64
+                };
+                let self_avg = s.self_c as f64 / s.calls as f64;
+                eprintln!(
+                    "body\tsite\t{}\tframe\t{}\tcalls\t{}\tself_pct\t{share:.2}\tself_avg_cyc\t{self_avg:.1}",
+                    s.site, s.frame, s.calls
+                );
+            }
+        });
+    }
+}
+
+/// Print the per-body self-time profile (`SLAG_BODY_STATS`); inert otherwise.
+pub fn dump_body_stats() {
+    body_stats::dump();
+}
+
 /// M1: classify a compiled member read that reached the helper (see
 /// `member_stats`). `described` mirrors the compiled shape probe's own test —
 /// the map-keyed cell names this `(map, name)` — so the buckets separate a
@@ -3313,6 +3451,9 @@ fn certified_lane_inline(
     if let Some(t0) = sample_t0 {
         lane_stats::note_pre(lane_stats::now().wrapping_sub(t0));
     }
+    if body_stats::on() {
+        body_stats::enter(function.body_site(), frame_len as u32);
+    }
     // SAFETY: `nested` is the live per-call context the entry expects.
     let result = unsafe {
         entry(
@@ -3324,6 +3465,9 @@ fn certified_lane_inline(
     agent.jit_depth -= 1;
     if let Some(t0) = sample_t0 {
         lane_stats::note_whole(lane_stats::now().wrapping_sub(t0));
+    }
+    if body_stats::on() {
+        body_stats::leave();
     }
     unsafe {
         let vm = &mut *ctx.vm;

@@ -1121,6 +1121,9 @@ fn run_corpus(dir: &std::path::Path, jit: bool, options: &Options) -> Result<(),
     // The C1 lane timer (`SLAG_LANE_STATS`): the certified-lane frame-build
     // cost per call, to size the call-lane rework; inert unless set.
     runtime::jit::dump_lane_stats();
+    // The per-compiled-body self-time profile (`SLAG_BODY_STATS`); inert
+    // unless set.
+    runtime::jit::dump_body_stats();
     // The I5a call-site probe runs in the INTERPRETER (`--jitless`), so it dumps
     // in either mode; inert unless `SLAG_FEEDBACK` is set.
     jit::dump_feedback_summary();
