@@ -5289,8 +5289,8 @@ fn emit_gc_probe(
             .store(MemFlagsData::new(), next, abi.vm, tick_off());
     }
     let ticks_due = builder.ins().icmp_imm_u(IntCC::Equal, next, 0);
-    let due = builder.ins().bor(alloc_due, ticks_due);
     let poll = builder.create_block();
+    let ticks_check = builder.create_block();
     let cont = builder.create_block();
     // `cont`'s parameters mirror the loop header's, representation included
     // (an `Int` parameter stays an i32 register across the probe).
@@ -5302,7 +5302,18 @@ fn emit_gc_probe(
         builder.append_block_param(cont, ty);
     }
     let args: Vec<BlockArg> = params.iter().map(|&p| p.into()).collect();
-    builder.ins().brif(due, poll, &[], cont, &args);
+    // Two branches, not one `bor` of two compares: materializing the conjunction
+    // costs `setae`/`sete`/`or`/`test` on the head of every loop, and on a pure
+    // loop that is most of the probe.
+    if split_probe() {
+        builder.ins().brif(alloc_due, poll, &[], ticks_check, &[]);
+        builder.switch_to_block(ticks_check);
+        builder.ins().brif(ticks_due, poll, &[], cont, &args);
+        builder.seal_block(ticks_check);
+    } else {
+        let due = builder.ins().bor(alloc_due, ticks_due);
+        builder.ins().brif(due, poll, &[], cont, &args);
+    }
     builder.switch_to_block(poll);
     let interval = builder
         .ins()
@@ -5322,6 +5333,18 @@ fn emit_gc_probe(
 /// The context offset of the loop tick counter.
 fn tick_off() -> Offset32 {
     Offset32::new(std::mem::offset_of!(JitCallContext, gc_ticks) as i32)
+}
+
+/// Whether the probe's two conditions branch separately instead of being
+/// combined with `bor` (`SLAG_SPLIT_PROBE=0` restores the combined form).
+fn split_probe() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("SLAG_SPLIT_PROBE")
+            .map(|value| value != "0")
+            .unwrap_or(true)
+    })
 }
 
 /// Whether the loop tick counter is carried in a CLIF variable instead of

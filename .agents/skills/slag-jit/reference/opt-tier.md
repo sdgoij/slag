@@ -629,3 +629,25 @@ on the pure-loop rows (`SLAG_TICK_REG=0` is the seam):
   **~47%** (`q_and` 1.79 → 2.63 ms) through added phi moves and an extra
   callee-saved register. The ticker hoist pays because it removes a *store*;
   the pointer hoist only removes a load that was not on a chain.
+
+### 43.1 Branch the probe's two conditions separately
+
+`bor(alloc_due, ticks_due)` then one `brif` materializes the conjunction on the
+head of **every** loop: `setae` + `sete` + `or` + `test` + `jcc`, eight
+instructions to combine two compares. Two `brif`s that both target the poll
+block — `brif alloc_due, poll, ticks_check` then `brif ticks_due, poll, cont` —
+collapse that to `jnb` + `jne`, and the `setcc` dependency chain (3 cycles
+before the branch resolves) disappears. `SLAG_SPLIT_PROBE=0` restores the
+combined form.
+
+Same binary, min-of-4: `p_twoslots` 1.53 → 1.20 ms (−22%), `p_addreg` 1.53 →
+1.20 (−22%), `micro_arith` 1.72 → 1.45 (−16%), `q_and` 1.61 → 1.42 (−12%),
+`q_shl` −12%, richards 1427 → 1326 (−7%). This is the same "short-circuit the
+conjunction" idea that was **neutral** for `Op::MemberGuard` (§1 of this file's
+`perf-call-member` note): there the operands stayed live across the extra
+blocks and the body grew; here the conjunction is two flag-producing compares
+in the hottest block, with no values to preserve.
+
+The lesson is not "short-circuit guards are good/bad" but **measure the shape
+the conjunction lowers to**: `setcc`+`or`+`test` is 4 instructions and a 3-cycle
+chain, which is free at a cold guard and expensive per loop iteration.
