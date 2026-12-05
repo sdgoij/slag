@@ -9,6 +9,15 @@ landed on `main`. Stage E (a moving young generation) is explicitly not planned;
 by accident. The remaining work is measurement against the exit criteria
 (large-heap pause/RSS on a real workload), not new collector structure.
 
+Stage A's accounting is completed too: `Trace::heap_size()` (with the vtable
+entry) reports a payload's out-of-line bytes — `JsString`'s `Arc<[u16]>` buffer
+and node flatten cache, a spilled property vector, dense-array and typed-array
+buffers, `Vec`/`VecDeque`/`HashMap`/`String` capacities. `Heap::payload_bytes()`
+sums it over live boxes and `Heap::heap_bytes()` is arena bytes plus that sum.
+The host near-limit callback and `--max-old-space` both measure `heap_bytes`, so
+a run whose live data (strings included) cannot fit under the ceiling now
+terminates instead of growing the arena forever.
+
 - `crux::heap::RootScope` (with `root_value` / `root_box`) roots a box
   explicitly; `trace_root_scopes` feeds the slots into every collection
   through `pinned_roots`, so no collection path can miss them.

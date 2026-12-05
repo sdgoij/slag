@@ -2045,6 +2045,11 @@ pub struct Agent {
     /// limit — is this engine's default, and what V8's own default maximum of 0
     /// spells.
     heap_limit: Option<usize>,
+    /// `--max-old-space`: a hard ceiling on [`crux::heap::Heap::heap_bytes`]
+    /// (arena plus out-of-line payload). Unlike the host's near-limit callback,
+    /// no host answers a larger limit here: a major that still leaves the heap
+    /// above it terminates the run at the next check point.
+    max_old_space: Option<usize>,
     /// The limit the host first asked for, which the callback is handed as
     /// V8's `initial_heap_limit`.
     initial_heap_limit: usize,
@@ -2889,6 +2894,13 @@ impl Agent {
         self.heap_limit
     }
 
+    /// `--max-old-space N`: bound the truthfully accounted heap. A collection
+    /// that cannot bring [`crux::heap::Heap::heap_bytes`] under `bytes`
+    /// terminates execution, which is this engine's out-of-memory.
+    pub fn set_max_old_space(&mut self, bytes: usize) {
+        self.max_old_space = (bytes > 0).then_some(bytes);
+    }
+
     /// Install the host's near-heap-limit callback
     /// (`v8::Isolate::AddNearHeapLimitCallback`). A replacement is the whole of
     /// "a second callback": see the field.
@@ -2914,13 +2926,21 @@ impl Agent {
     /// stops the run at the next check point; one that answers a larger limit
     /// keeps it going.
     fn check_heap_limit(&mut self) {
+        // `--max-old-space`: no host to ask for a larger limit, so exceeding the
+        // truthfully accounted heap terminates the run at the next check point.
+        if let Some(ceiling) = self.max_old_space
+            && crux::heap::with_heap(|heap| heap.heap_bytes()) > ceiling
+        {
+            self.request_termination();
+            return;
+        }
         let Some(limit) = self.heap_limit else {
             return;
         };
         let Some(callback) = self.near_heap_limit.as_mut() else {
             return;
         };
-        let live = crux::heap::with_heap(|heap| heap.allocated_bytes());
+        let live = crux::heap::with_heap(|heap| heap.heap_bytes());
         if live < limit {
             return;
         }
@@ -2938,6 +2958,7 @@ impl Agent {
         Self {
             termination: std::sync::Arc::clone(&termination),
             heap_limit: None,
+            max_old_space: None,
             initial_heap_limit: 0,
             near_heap_limit: None,
             global_cells: [None; crate::ir::GLOBAL_CELLS],

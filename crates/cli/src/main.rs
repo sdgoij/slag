@@ -41,8 +41,8 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 const RUNNER_STACK: usize = 16 * 1024 * 1024;
 
 /// CLI knobs. The performance flags are accepted for CLI compatibility; the
-/// GC knobs (`--gc-stress` is live since GC-1 slice 3; `--max-old-space` is
-/// still a no-op) are documented in `.notes/gc-plan.md`.
+/// GC knobs (`--gc-stress`, `--max-old-space`) are documented in
+/// `.notes/gc-plan.md`.
 #[derive(Debug, Default, Clone, PartialEq)]
 struct Options {
     dump_ast: bool,
@@ -278,7 +278,7 @@ fn run(command: Command) -> Result<(), u8> {
             );
             eprintln!("  --print-bytecode");
             eprintln!("  --stack-size N            (no-op)");
-            eprintln!("  --max-old-space N         (no-op)");
+            eprintln!("  --max-old-space N         bound the accounted heap at N bytes");
             eprintln!("  --gc-stress               collect both generations at every safe point");
             eprintln!("  --gc-verify               precise-mark check after every minor GC");
             eprintln!("  --nursery-stress          a minor GC at every safe point (barrier audit)");
@@ -752,6 +752,9 @@ fn apply_nursery_options(context: &mut Context, options: &Options) {
     context.set_nursery_stress(options.nursery_stress);
     if let Some(threshold) = options.nursery_threshold {
         context.set_nursery_threshold(threshold);
+    }
+    if let Some(bytes) = options.max_old_space {
+        context.set_max_old_space(bytes as usize);
     }
     context.set_gc_trace(options.gc_trace);
     if options.precise_roots {

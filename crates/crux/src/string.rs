@@ -158,6 +158,21 @@ impl Trace for JsString {
             }
         }
     }
+
+    fn heap_size(&self) -> usize {
+        // `Flat` owns its units (an `Arc<[u16]>` outside the arena); a rope's
+        // cached flatten buffer is the same. A shared buffer is counted per
+        // owner, which can over-report but never under-reports.
+        match self {
+            JsString::Flat(units) => units.len() * std::mem::size_of::<u16>(),
+            JsString::Small { .. } => 0,
+            JsString::ConsString { flat, .. }
+            | JsString::Rope { flat, .. }
+            | JsString::Sliced { flat, .. } => flat
+                .get()
+                .map_or(0, |units| units.len() * std::mem::size_of::<u16>()),
+        }
+    }
 }
 
 impl JsString {

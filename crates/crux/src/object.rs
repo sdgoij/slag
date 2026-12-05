@@ -344,6 +344,10 @@ impl Trace for Props {
         // working because the borrow is the same `RefMut`.
         self.inner.trace(visit);
     }
+
+    fn heap_size(&self) -> usize {
+        self.inner.try_borrow().map_or(0, |inner| inner.heap_size())
+    }
 }
 
 impl Default for SmallProps {
@@ -530,6 +534,12 @@ impl Trace for SmallProps {
         for entry in self.iter() {
             entry.trace(visit);
         }
+    }
+
+    fn heap_size(&self) -> usize {
+        // The inline array lives in the box; only a spilled vector is
+        // out-of-line.
+        self.heap.capacity() * std::mem::size_of::<(PropertyKey, Property)>()
     }
 }
 
@@ -775,6 +785,12 @@ impl Trace for TypedArraySlots {
         // not GC-managed); only the buffer language value has an edge.
         self.buffer_object.trace(visit);
     }
+
+    fn heap_size(&self) -> usize {
+        // The view's byte extent. Two views over one buffer each report it
+        // (conservative: over-reports a shared buffer, never under-reports).
+        self.byte_length
+    }
 }
 
 /// The Array exotic's dense element storage (spec 10.4.2). While `dense`
@@ -948,6 +964,12 @@ impl Trace for ArraySlots {
         for index in 0..len {
             unsafe { (*ptr.add(index)).trace(visit) };
         }
+    }
+
+    fn heap_size(&self) -> usize {
+        self.elements.try_borrow().map_or(0, |elements| {
+            elements.capacity() * std::mem::size_of::<Value>()
+        })
     }
 
     /// A5.1: record the element slot a young value landed in (the barrier's
@@ -1418,6 +1440,16 @@ impl Trace for JsObject {
         if let Some(fields) = self.internal_fields.get() {
             fields.trace(visit);
         }
+    }
+
+    fn heap_size(&self) -> usize {
+        // The out-of-line storage a JsObject owns: its property vector (once
+        // spilled), private elements and any boxed payload behind `kind`
+        // (which reports through its own box).
+        let private = self.private_elements.try_borrow().map_or(0, |elements| {
+            elements.capacity() * std::mem::size_of::<PrivateElement>()
+        });
+        self.properties.heap_size() + private
     }
 
     fn request_finalize(&self) {

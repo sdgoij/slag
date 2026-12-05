@@ -1271,6 +1271,13 @@ impl Context {
         crux::heap::set_precise_roots(enabled);
     }
 
+    /// `--max-old-space N`: bound the truthfully accounted heap (arena boxes
+    /// plus out-of-line payload). A collection that leaves it above the ceiling
+    /// terminates the run.
+    pub fn set_max_old_space(&mut self, bytes: usize) {
+        self.agent.set_max_old_space(bytes);
+    }
+
     /// The realm's global object.
     pub fn global(&self) -> Result<JsObject, JsError> {
         Ok(JsObject(self.agent.current_realm()?.global_object))
@@ -5252,6 +5259,18 @@ mod tests {
         let moved_ptr = moved.agent() as *const Agent;
         assert_eq!(ptr, moved_ptr, "the boxed agent must not move");
         assert!(crate::agent::is_live_agent(moved_ptr));
+    }
+
+    #[test]
+    fn max_old_space_terminates_a_run_that_cannot_fit() {
+        let mut context = Context::new().unwrap();
+        context.set_max_old_space(1 << 20);
+        let result =
+            context.eval("var a = []; for (var i = 0; i < 200000; i++) a.push({ i: i }); a.length");
+        assert!(
+            result.is_err(),
+            "a heap over the --max-old-space ceiling must terminate"
+        );
     }
 
     #[test]

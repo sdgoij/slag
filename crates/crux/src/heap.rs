@@ -56,6 +56,17 @@ pub trait Trace: 'static {
         self.trace(visit);
     }
 
+    /// Out-of-line payload bytes this value owns (an `Arc<[u16]>` string
+    /// buffer, a `Vec`'s capacity, …). The arena knows the box's footprint but
+    /// not the Rust-heap storage behind it; [`crate::heap::Heap::heap_bytes`]
+    /// sums this over every live box so a host's heap limit is enforced against
+    /// what the process actually holds. The default is zero: a payload with no
+    /// out-of-line storage pays nothing. A shared buffer is counted once per
+    /// owner (conservative: it may over-report, never under-report).
+    fn heap_size(&self) -> usize {
+        0
+    }
+
     /// Whether `drop` of this payload can release Rust-heap storage (a `Vec`,
     /// `HashMap`, `Box`, `Rc`, …) in some state the type can reach. The sweep
     /// calls the type-erased drop for every dead box; a payload that can cheaply
@@ -179,6 +190,19 @@ impl GcAny {
         }
     }
 
+    /// The box's out-of-line payload bytes (`Trace::heap_size`).
+    ///
+    /// # Safety
+    ///
+    /// The box must be live.
+    pub unsafe fn payload_bytes(self) -> usize {
+        // SAFETY: the caller guarantees a live box header.
+        unsafe {
+            let header = &*self.0;
+            (header.vtable.heap_size)(header.data_ptr(self.0))
+        }
+    }
+
     /// Drop the box's payload, the step the engine's sweep runs when it frees a
     /// cell: the payload records its death, and its destructor runs when it
     /// owns anything. A host collector that owns a `Gc::new_at` box calls this
@@ -247,6 +271,8 @@ pub(crate) struct VTable {
     /// A5.1: [`Trace::note_dirty_slot`] — the barrier's slot report on the
     /// old-target path.
     note_dirty: fn(*const u8, u32),
+    /// [`Trace::heap_size`] — the payload's out-of-line bytes.
+    heap_size: fn(*const u8) -> usize,
     drop: fn(*mut u8),
     /// The payload's offset within its box — fixed by the header layout (see
     /// [`GcHeader`]), so the walk reads it rather than assuming.
@@ -409,6 +435,10 @@ impl<T: Trace> GcBox<T> {
         note_dirty: |data, index| {
             // SAFETY: as above.
             unsafe { (*data.cast::<T>()).note_dirty_slot(index) }
+        },
+        heap_size: |data| {
+            // SAFETY: as above.
+            unsafe { (*data.cast::<T>()).heap_size() }
         },
         drop: |data| {
             // SAFETY: `data` points at this box's `T` payload, dropped once
@@ -854,6 +884,10 @@ impl<T: Trace> Trace for Option<T> {
             value.trace(visit);
         }
     }
+
+    fn heap_size(&self) -> usize {
+        self.as_ref().map_or(0, Trace::heap_size)
+    }
 }
 
 impl<T: Trace> Trace for Vec<T> {
@@ -862,6 +896,11 @@ impl<T: Trace> Trace for Vec<T> {
             value.trace(visit);
         }
     }
+
+    fn heap_size(&self) -> usize {
+        self.capacity() * std::mem::size_of::<T>()
+            + self.iter().map(Trace::heap_size).sum::<usize>()
+    }
 }
 
 impl<T: Trace> Trace for VecDeque<T> {
@@ -869,6 +908,11 @@ impl<T: Trace> Trace for VecDeque<T> {
         for value in self {
             value.trace(visit);
         }
+    }
+
+    fn heap_size(&self) -> usize {
+        self.capacity() * std::mem::size_of::<T>()
+            + self.iter().map(Trace::heap_size).sum::<usize>()
     }
 }
 
@@ -879,6 +923,11 @@ impl<K: Eq + std::hash::Hash + 'static, V: Trace, S: std::hash::BuildHasher + 's
         for value in self.values() {
             value.trace(visit);
         }
+    }
+
+    fn heap_size(&self) -> usize {
+        self.capacity() * (std::mem::size_of::<K>() + std::mem::size_of::<V>())
+            + self.values().map(Trace::heap_size).sum::<usize>()
     }
 }
 
@@ -893,6 +942,12 @@ impl<T: Trace> Trace for RefCell<T> {
             Err(_) => note_aborted_trace(),
         }
     }
+
+    fn heap_size(&self) -> usize {
+        // A borrowed cell reports nothing this instant; the next collection
+        // sees it unborrowed.
+        self.try_borrow().map_or(0, |value| value.heap_size())
+    }
 }
 
 impl<T: Trace + Copy> Trace for Cell<T> {
@@ -901,11 +956,27 @@ impl<T: Trace + Copy> Trace for Cell<T> {
         // mid-collection (unlike `RefCell`, no abort path needed).
         self.get().trace(visit);
     }
+
+    fn heap_size(&self) -> usize {
+        self.get().heap_size()
+    }
 }
 
 impl<T: Trace> Trace for Rc<T> {
     fn trace(&self, visit: &mut dyn FnMut(GcAny)) {
         self.as_ref().trace(visit);
+    }
+
+    fn heap_size(&self) -> usize {
+        self.as_ref().heap_size()
+    }
+}
+
+impl Trace for String {
+    fn trace(&self, _visit: &mut dyn FnMut(GcAny)) {}
+
+    fn heap_size(&self) -> usize {
+        self.capacity()
     }
 }
 
@@ -3191,6 +3262,25 @@ impl Heap {
         self.live_bytes
     }
 
+    /// The out-of-line payload bytes every live box reports through
+    /// [`Trace::heap_size`] (string buffers, spilled property vectors, dense
+    /// array element buffers). O(live): read after a collection by the heap
+    /// limit check, not on the hot path.
+    pub fn payload_bytes(&self) -> usize {
+        let mut payload = 0usize;
+        self.for_each_live(|header| {
+            // SAFETY: `header` is a live box for the duration of the walk.
+            payload += unsafe { GcAny(header).payload_bytes() };
+        });
+        payload
+    }
+
+    /// The truthfully accounted heap: arena box bytes plus out-of-line payload
+    /// bytes. This is the quantity a host's heap limit is enforced against.
+    pub fn heap_bytes(&self) -> usize {
+        self.live_bytes + self.payload_bytes()
+    }
+
     /// The young cohort's footprint in bytes: the quantity a minor is paced by,
     /// because a few large boxes are invisible to a count of boxes. Reset when
     /// the cohort is emptied.
@@ -4422,6 +4512,63 @@ mod tests {
         let gc = Gc::new(Node::default());
         gc.next.borrow_mut().replace(Gc::new(Node::default()));
         assert!(gc.next.borrow().is_some());
+    }
+
+    #[test]
+    fn a_400_x_1_mib_string_probe_stays_bounded() {
+        let text = "x".repeat(1 << 20);
+        for _ in 0..400 {
+            let _string = Gc::new(crate::string::JsString::from_utf8(&text));
+            with_heap_mut(|heap| {
+                heap.collect(&[]);
+            });
+            let bytes = with_heap(|heap| heap.heap_bytes());
+            assert!(
+                bytes <= 32 << 20,
+                "the accounted heap stayed at {bytes} bytes, over the 32 MiB probe budget"
+            );
+        }
+    }
+
+    #[test]
+    fn heap_bytes_counts_out_of_line_string_data() {
+        let text = "x".repeat(512);
+        let _units = Gc::new(crate::string::JsString::from_utf8(&text));
+        let box_bytes = with_heap(|heap| heap.allocated_bytes());
+        let total = with_heap(|heap| heap.heap_bytes());
+        assert!(
+            total >= box_bytes + text.len() * 2,
+            "heap_bytes {total} must include the 1024-byte string buffer over {box_bytes} box bytes"
+        );
+    }
+
+    #[test]
+    fn an_incremental_slice_stops_at_its_budget() {
+        let root = Gc::new(Node::default());
+        {
+            let mut current = root;
+            for _ in 0..200 {
+                let next = Gc::new(Node::default());
+                current.next.borrow_mut().replace(next);
+                current = next;
+            }
+        }
+        let roots = [root.as_any()];
+        let mut no_hook = |_dead: &[usize], _retain: &mut dyn FnMut(GcAny)| {};
+        // A budget of 8 cannot mark a 201-node chain: the cycle must stay
+        // active rather than drain the graph in one pause.
+        assert!(
+            with_heap_mut(|heap| heap.collect_incremental(&roots, 8, &mut no_hook)).is_none(),
+            "a budgeted slice must not finish a graph larger than the budget"
+        );
+        let mut slices = 0;
+        loop {
+            if with_heap_mut(|heap| heap.collect_incremental(&roots, 64, &mut no_hook)).is_some() {
+                break;
+            }
+            slices += 1;
+            assert!(slices < 64, "the slice loop must make progress");
+        }
     }
 
     #[test]
