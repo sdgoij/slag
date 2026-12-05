@@ -547,3 +547,28 @@ working region (a segment of `vm.stack` that `with_jit_run` already traces via
   traced `vm.stack` and is already precise, so a body that bails to it needs no
   change. Do not present "turned the maps on" as a fix — the maps are still
   unread; the roots come from the work-region slots.
+
+## 42. An `Int` operand of a comparison needs `icmp`, or the loop test converts per iteration
+
+`narrow` proves a value is an int32 (`Type::Int`) and `opt_lower` keeps it in an
+i32 register; the ordering/equality compares had no int lane, so they lowered
+through `emit_bare_numeric`, which `as_f64`s every operand. Two costs followed:
+
+- `narrow::restrict_int_to_arith_use` demotes an int32 whose uses are not
+  arithmetic. The comparisons were not in its `is_arith` set, so a loop bound's
+  integral constant — and an induction variable read only by the test — were
+  demoted to `Value` words, i.e. a `fcvt` per iteration on each side.
+- Even with both operands typed `Int`, the compare did `fcvt` + `fcmp`.
+
+Both are fixed: `emit_bare_numeric` emits `icmp` (`Signed…`/`Equal`) when both
+operand types are `Int` — exact, since an int32 is never `-0` and never NaN —
+and the comparisons joined `is_arith`. `census::preserves_int` mirrors the
+lowering, so it must check that *all* args are `Int` (a mixed compare still
+converts its int side). Same binary via `SLAG_INT_CMP=0`, min-of-3: `q_addimm`
+−20%, `q_and` −19%, `p_twoslots` −30%, `q_or` −23%, `q_shl` −21%,
+`arrays_index_loop` −10%; richards neutral (its loop counters were already int).
+
+The remaining conversion on `s = i + 1023` is `Add(int, int) -> f64`: JS `+`
+can exceed int32, so an int result needs a checked add that deopts on overflow.
+That is a separate, deopt-correctness-sensitive cut — not a typing fix, and the
+census (`int_widen` with `Cause::Compute`) is what sizes it.

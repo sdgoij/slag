@@ -211,9 +211,10 @@ fn tally(
         _ => {}
     }
     let cause = cause_of(inst.op);
+    let preserves = preserves_int(func, inst);
     for &arg in &inst.args {
         match func.value_type(arg) {
-            Type::Int if !preserves_int(inst.op) => {
+            Type::Int if !preserves => {
                 counts.int_widen += 1;
                 counts.by_cause[cause as usize] += 1;
             }
@@ -226,19 +227,26 @@ fn tally(
 }
 
 /// Whether the lowering keeps an `Int` operand in its i32 register.
-fn preserves_int(op: Op) -> bool {
-    matches!(
-        op,
+///
+/// The wrapping and bit ops take both operands in i32; the ordering and
+/// equality comparisons do so only when *every* operand is `Int` (they lower
+/// to `icmp` then, and to an f64 compare with a conversion otherwise).
+fn preserves_int(func: &Function, inst: &Inst) -> bool {
+    match inst.op {
         Op::IntAdd
-            | Op::IntSub
-            | Op::IntMul
-            | Op::BitAnd
-            | Op::BitOr
-            | Op::BitXor
-            | Op::Shl
-            | Op::Shr
-            | Op::UShr
-    )
+        | Op::IntSub
+        | Op::IntMul
+        | Op::BitAnd
+        | Op::BitOr
+        | Op::BitXor
+        | Op::Shl
+        | Op::Shr
+        | Op::UShr => true,
+        Op::Lt | Op::Le | Op::Gt | Op::Ge | Op::Eq => {
+            !inst.args.is_empty() && inst.args.iter().all(|a| func.value_type(*a) == Type::Int)
+        }
+        _ => false,
+    }
 }
 
 /// Whether the lowering feeds a raw f64 straight into the op, mirroring
@@ -551,20 +559,20 @@ mod tests {
         assert_eq!(census.blocks, 4);
         assert_eq!(census.loop_blocks, 2);
 
-        // Per iteration: the header's `Lt` has two `Int` operands (a compute
-        // conversion each, because comparisons have no int lane), and the
-        // body's frame store widens its `Int` value. `IntAdd` keeps both
-        // operands in i32, so it contributes nothing.
-        assert_eq!(census.looped.int_widen, 3);
+        // Per iteration: the header's `Lt` has two `Int` operands and lowers to
+        // an `icmp`, so it contributes no conversion; the body's frame store
+        // widens its `Int` value, the one remaining conversion. `IntAdd` keeps
+        // both operands in i32, so it contributes nothing either.
+        assert_eq!(census.looped.int_widen, 1);
         assert_eq!(census.looped.frame_stores, 1);
         assert_eq!(census.looped.frame_loads, 0);
         assert_eq!(census.looped.by_cause[Cause::Frame as usize], 1);
-        assert_eq!(census.looped.by_cause[Cause::Compute as usize], 2);
-        assert_eq!(census.looped.conversions(), 3);
-        assert_eq!(census.looped.avoidable(), 2);
+        assert_eq!(census.looped.by_cause[Cause::Compute as usize], 0);
+        assert_eq!(census.looped.conversions(), 1);
+        assert_eq!(census.looped.avoidable(), 0);
 
         // The entry and exit blocks add no conversion of their own.
-        assert_eq!(census.body.conversions(), 3);
+        assert_eq!(census.body.conversions(), 1);
         assert_eq!(census.body.int_widen, census.looped.int_widen);
     }
 

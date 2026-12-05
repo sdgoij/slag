@@ -312,6 +312,9 @@ fn run(command: Command) -> Result<(), u8> {
                     "  SLAG_WIDEN=0              disable narrow's effect widening (default: on)"
                 );
                 eprintln!(
+                    "  SLAG_INT_CMP=0            disable the int32 comparison lane (default: on)"
+                );
+                eprintln!(
                     "  SLAG_JIT_WORK=N           executed-work count that earns a compile (default: 16384)"
                 );
                 eprintln!(

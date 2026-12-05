@@ -193,6 +193,11 @@ fn is_int_inst(inst: &Inst, values: &[bool], slot_int: &[bool]) -> bool {
 /// loads feed its own `IntAdd`). `IntAdd`/`IntSub`/`IntMul` results are
 /// inherently i32 — their lowering emits an i32 op — and are always kept.
 fn restrict_int_to_arith_use(func: &Function, mut ints: Vec<bool>, slots: usize) -> Vec<bool> {
+    // The ordering and equality comparisons are here because an `Int` operand
+    // of one lowers to an `icmp` in its own register instead of a conversion
+    // (`opt_lower::emit_bare_numeric`). That matters most for a loop bound's
+    // constant or an induction variable that only the test reads: demoting
+    // either to a `Value` word puts the conversion back in the loop body.
     let is_arith = |op: Op| {
         matches!(
             op,
@@ -213,7 +218,8 @@ fn restrict_int_to_arith_use(func: &Function, mut ints: Vec<bool>, slots: usize)
                 | Op::IntAdd
                 | Op::IntSub
                 | Op::IntMul
-        )
+        ) || (crate::opt::int_cmp_enabled()
+            && matches!(op, Op::Lt | Op::Le | Op::Gt | Op::Ge | Op::Eq))
     };
     let mut arith = vec![false; ints.len()];
     for b in 0..func.block_count() as u32 {

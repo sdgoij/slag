@@ -20,3 +20,18 @@ pub mod print;
 pub mod verify;
 
 pub use ir::{BlockId, Effects, Function, Heap, Imm, Inst, Op, Term, Type, ValueId};
+
+/// Whether the int32 comparison lane runs: an ordering/equality compare whose
+/// operands are both `Int` lowers to an `icmp` instead of converting both to
+/// f64, and `narrow` keeps the operands typed `Int` so the lane can fire.
+/// `SLAG_INT_CMP=0` disables both halves — the same-binary seam for measuring
+/// the lane's marginal effect.
+pub(crate) fn int_cmp_enabled() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("SLAG_INT_CMP")
+            .map(|value| value != "0")
+            .unwrap_or(true)
+    })
+}

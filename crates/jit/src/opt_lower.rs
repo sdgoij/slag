@@ -6375,7 +6375,13 @@ fn emit_bare_numeric(
     let r = as_f64(builder, rhs, rhs_ty);
     match op {
         Op::Eq => {
-            let c = builder.ins().fcmp(FloatCC::Equal, l, r);
+            // Two i32s compare exactly in their own registers: no `-0` (only
+            // `0`), no NaN, so the f64 round trip would buy nothing.
+            let c = if lhs_ty == Type::Int && rhs_ty == Type::Int && crate::opt::int_cmp_enabled() {
+                builder.ins().icmp(IntCC::Equal, lhs, rhs)
+            } else {
+                builder.ins().fcmp(FloatCC::Equal, l, r)
+            };
             let t = builder
                 .ins()
                 .iconst(types::I64, JsValue::Boolean(true).bits() as i64);
@@ -6391,7 +6397,20 @@ fn emit_bare_numeric(
                 Op::Gt => FloatCC::GreaterThan,
                 _ => FloatCC::GreaterThanOrEqual,
             };
-            let c = builder.ins().fcmp(cc, l, r);
+            // A signed i32 comparison is the spec's ordering on two int32s (no
+            // NaN, no `-0`), so the loop test of an integer counter needs no
+            // conversion of either side.
+            let c = if lhs_ty == Type::Int && rhs_ty == Type::Int && crate::opt::int_cmp_enabled() {
+                let icc = match cc {
+                    FloatCC::LessThan => IntCC::SignedLessThan,
+                    FloatCC::LessThanOrEqual => IntCC::SignedLessThanOrEqual,
+                    FloatCC::GreaterThan => IntCC::SignedGreaterThan,
+                    _ => IntCC::SignedGreaterThanOrEqual,
+                };
+                builder.ins().icmp(icc, lhs, rhs)
+            } else {
+                builder.ins().fcmp(cc, l, r)
+            };
             let t = builder
                 .ins()
                 .iconst(types::I64, JsValue::Boolean(true).bits() as i64);
