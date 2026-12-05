@@ -156,38 +156,93 @@ fn lift_impl(body: &CompiledBody, guard_reads: bool) -> Result<Function, Unsuppo
     };
     let mut probed = false;
 
+    // Reachability over steps, so a dead tail the bytecode compiler left after a
+    // `return` (a trailing completion step, or a conditional inside that tail)
+    // cannot mint a block no edge enters. A block must be reachable: the depth
+    // fixpoint requires an entry depth and the IR verifier rejects an unreachable
+    // block. Reachability follows the jumps, so it is computed first.
+    let mut reachable = vec![false; n];
+    reachable[0] = true;
+    loop {
+        let mut changed = false;
+        for i in 0..n {
+            if !reachable[i] {
+                continue;
+            }
+            let step = &steps[i];
+            // A for-of/for-in fetch branches only to its `back`/`done` targets —
+            // it never falls through.
+            if let Some((back, done)) = for_fetch_targets(step) {
+                if back >= n || done >= n {
+                    return Err(Unsupported::Malformed("jump out of range"));
+                }
+                for t in [back, done] {
+                    if !reachable[t] {
+                        reachable[t] = true;
+                        changed = true;
+                    }
+                }
+                continue;
+            }
+            if let Some(t) = jump_target(step) {
+                if t >= n {
+                    return Err(Unsupported::Malformed("jump out of range"));
+                }
+                if !reachable[t] {
+                    reachable[t] = true;
+                    changed = true;
+                }
+            }
+            // `Return`/`Throw`/`Jump`/`Break`/`Continue` do not fall through.
+            let no_fall = matches!(
+                step,
+                Step::Return
+                    | Step::Throw { .. }
+                    | Step::Jump(_)
+                    | Step::Break { .. }
+                    | Step::Continue { .. }
+            );
+            if !no_fall && i + 1 < n && !reachable[i + 1] {
+                reachable[i + 1] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
     // A block starts at 0, at every jump target (forward or a back edge), and
-    // after every terminator.
+    // after every reachable conditional (whose fall-through it is).
     let mut starts = vec![false; n + 1];
     starts[0] = true;
-    for (i, step) in steps.iter().enumerate() {
-        // A for-of/for-in fetch branches only to its `back`/`done` targets — it
-        // never falls through (the interpreter always jumps), so `i + 1` is a
-        // block start only when it IS one of them.
+    for i in 0..n {
+        if !reachable[i] {
+            continue;
+        }
+        let step = &steps[i];
         if let Some((back, done)) = for_fetch_targets(step) {
-            if back >= n || done >= n {
-                return Err(Unsupported::Malformed("jump out of range"));
-            }
             starts[back] = true;
             starts[done] = true;
             continue;
         }
         if let Some(t) = jump_target(step) {
-            if t >= n {
-                return Err(Unsupported::Malformed("jump out of range"));
-            }
             starts[t] = true;
         }
-        // A block boundary is minted after a terminator only when control can
-        // fall through into it: a conditional (`JumpIfFalse`/`JumpIfTrue`, and
-        // the fused loop/hoist tests, whose `block_successors` shape is
-        // `[target, end]`). An unconditional `Jump` reaches only its target
-        // (recorded above) and a `Return`/`Throw` reaches nothing, so marking
-        // `i + 1` a start there mints a block no edge enters — the bytecode
-        // compiler leaves exactly such dead steps after a `return` (a trailing
-        // `ListEnd; Jump`), and the depth fixpoint would refuse the whole body
-        // as `Malformed("unreachable block")`.
-        if is_terminator(step) && !matches!(step, Step::Jump(_) | Step::Return | Step::Throw { .. })
+        // A block boundary is minted after a conditional (`JumpIfFalse`/
+        // `JumpIfTrue`, and the fused loop/hoist tests, whose `block_successors`
+        // shape is `[target, end]`). An unconditional `Jump`/`Break`/`Continue`
+        // reaches only its target and a `Return`/`Throw` reaches nothing, so a
+        // boundary there would mint a block no edge enters.
+        if is_terminator(step)
+            && !matches!(
+                step,
+                Step::Jump(_)
+                    | Step::Return
+                    | Step::Throw { .. }
+                    | Step::Break { .. }
+                    | Step::Continue { .. }
+            )
         {
             starts[i + 1] = true;
         }
@@ -381,6 +436,11 @@ fn lift_impl(body: &CompiledBody, guard_reads: bool) -> Result<Function, Unsuppo
                     TermRec::Ret(stack.pop().ok_or(Unsupported::Stack)?)
                 }
                 Step::Jump(_) => TermRec::Jump(stack),
+                // A `break`/`continue` routes through pending finallys before
+                // the jump, but a body with a try/finally has `EnterTry`, which
+                // the lift refuses outright — so in a liftable body the transfer
+                // is an unconditional jump to the explicit target.
+                Step::Break { .. } | Step::Continue { .. } => TermRec::Jump(stack),
                 Step::JumpIfFalse(_) | Step::JumpIfTrue(_) => {
                     TermRec::Branch(stack.pop().ok_or(Unsupported::Stack)?, stack)
                 }
@@ -871,8 +931,13 @@ fn block_successors(
     }
     if let Some(target) = jump_target(&steps[last]) {
         // An unconditional jump has one successor; every conditional (the
-        // `JumpIf*` pair and the fused loop test) also falls through.
-        return if matches!(steps[last], Step::Jump(_)) {
+        // `JumpIf*` pair and the fused loop test) also falls through. A
+        // `break`/`continue` transfers unconditionally like `Jump` (see the
+        // `TermRec` arm: no try/finally can be pending here).
+        return if matches!(
+            steps[last],
+            Step::Jump(_) | Step::Break { .. } | Step::Continue { .. }
+        ) {
             Ok(vec![target])
         } else if end >= n {
             Err(Unsupported::Malformed("conditional with no fall-through"))
@@ -942,7 +1007,12 @@ fn jump_target(step: &Step) -> Option<usize> {
         | Step::JumpIfFalse(t)
         | Step::JumpIfTrue(t)
         | Step::JumpIfFalseKeep(t)
-        | Step::JumpIfTrueKeep(t) => Some(*t),
+        | Step::JumpIfTrueKeep(t)
+        // A `break`/`continue` is a direct transfer; with no try/finally in the
+        // body (a body with one is refused via `EnterTry`) there is nothing to
+        // route, so it is a jump to its target.
+        | Step::Break { target: t }
+        | Step::Continue { target: t } => Some(*t),
         Step::JumpIfLtImm { target, .. }
         | Step::JumpIfLeImm { target, .. }
         | Step::JumpIfGtImm { target, .. }

@@ -3383,6 +3383,45 @@ mod tests {
     }
 
     #[test]
+    fn opt_tier_break_continue_matches_the_interpreter() {
+        // `break`/`continue` carry explicit targets and, in a body with no
+        // try/finally (`EnterTry` is refused), are plain jumps — so the lift
+        // accepts them instead of leaving the body on the per-step tier.
+        let source = "function f(n) { \
+                        var s = 0; var i = 0; \
+                        while (i < n) { \
+                          i = i + 1; \
+                          if (i % 2 === 0) continue; \
+                          if (i > 20) break; \
+                          s = s + i; \
+                        } \
+                        return s; } \
+                      var t = 0; \
+                      t += f(100); t += f(100); t += f(100); t += f(100); t += f(100); \
+                      t += f(100); t += f(100); t += f(100); t += f(100); t += f(100); \
+                      t += f(100); t += f(100); t += f(100); t += f(100); t += f(100); \
+                      t += f(100); t += f(100); t += f(100); t += f(100); t += f(100); \
+                      t;";
+        let interp = {
+            let mut agent = runtime::Agent::new();
+            agent.initialize_host_defined_realm().expect("realm");
+            agent.run_script(source).expect("interp runs")
+        };
+        let before = crate::opt_lower::OPT_COMPILED.load(Ordering::Relaxed);
+        let (value, compiled) = with_opt_jit_agent(|agent| agent.run_script(source).expect("runs"));
+        let lowered = crate::opt_lower::OPT_COMPILED.load(Ordering::Relaxed) - before;
+        assert_eq!(
+            value, interp,
+            "a `break`/`continue` body must match the interpreter"
+        );
+        assert!(compiled >= 1, "{compiled} bodies compiled");
+        assert!(
+            lowered >= 1,
+            "the `break`/`continue` body must enter the optimizing tier, lowered {lowered}"
+        );
+    }
+
+    #[test]
     fn installed_jit_runs_a_member_callee() {
         // `return o.f(1) + 1` — a member callee (plain `CallFast`), no loop.
         // Cut 69: both bodies are straight-line, so the call repeats 17×

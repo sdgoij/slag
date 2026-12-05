@@ -418,7 +418,7 @@ from `opt-blockers`:
 |---|---|---|---|
 | `Step("HoistGuard")` | 6 (`declarative_read`, `nested_read`, `object_read`, `own_read`, `proto_read`, `obj_prop`) |, (a terminator refusal) | the LICM hoist guard, refused **by design** (an always-miss opt body is a measured pessimization; `emit_fused_test`) |
 | `Step("RunRegBody")` | 6 (`json_roundtrip`, `many_objects_read`, `array_slice`, `array_to_sorted`, `prim_prop`, `split_join`) |, (a leaf-table refusal) | a `LeafOp` outside the lifted subset: `GetMemberNameLocal`/`GetMemberComputedLocal`, `BinStoreReg`/`StoreReg`, `PushAcc`, sometimes `CallFast` |
-| `Step("Switch")` | 1 (`switch_dispatch`) | `Break`, `SwitchDisc`, `SwitchTest` | the switch step family has no lift |
+| `Step("Switch")` | 1 (`switch_dispatch`) | `SwitchDisc`, `SwitchTest` | the switch step family has no lift (`break`/`continue` now lift, see below) |
 | `Step("Try")` | 1 (`try_catch_loop`) | `CatchBind`, `EnterTry`, `Exit`, `LeaveBlock` | the try/catch step family has no lift |
 | `Step("Generator")` + `Step("UpdateContextSlot")` | 1 (`generator_loop`) | `UpdateContextSlot`, `Yield` | generator suspension, and the captured-slot update |
 | `Step("FusedLoop")` | 1 (`search_slice`) |, (a shape refusal) | `BuilderBind { slot: Some(0) }`: the string-builder form, not the acc-path |
@@ -426,6 +426,8 @@ from `opt-blockers`:
 | `Step("RegExpLiteral")` | 1 (`regexp_test`) | `RegExpLiteral` | a regexp literal has no lift |
 
 Two things follow:
+
+**Landed 2026-12-05: `break`/`continue` and the dead-tail CFG.** `Break`/`Continue` carry explicit targets, and a body with a try/finally is already refused via `EnterTry`, so in a liftable body they are unconditional jumps — the lift now treats them as terminators (`jump_target`, `block_successors`, `TermRec::Jump`). The block-start pass also gained a step-reachability fixpoint: a dead tail the bytecode compiler leaves after a `return` (a trailing completion step, or a conditional inside that tail) no longer mints a block no edge enters. That dead-start was the `Malformed("unreachable block")`/`Invalid` refusal that hid bodies with no unsupported step at all (2 in splay, 4 in richards). The `switch_dispatch` row still blocks on `SwitchDisc`/`SwitchTest`; the regression is `opt_tier_break_continue_matches_the_interpreter`. Neither cut moved the Octane rows yet — their hot bodies are refused by `Throw`/`ResolveIdentStore`/`UpdateContextSlot`/`CallApply`, and the corpus rows by the by-design hoist-guard refusal — but both were prerequisites for lifting those.
 
 - **The largest bucket is a refusal, not a gap.** Six rows (`globals/*_read`,
   `objects/own_read`, `objects/proto_read`, `opcost/obj_prop`) are blocked on
