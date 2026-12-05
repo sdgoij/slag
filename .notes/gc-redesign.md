@@ -3,11 +3,11 @@
 ## Status (stages A-D landed)
 
 Stage A (accounting/policy), B (precise roots, scan and `StressSuppress`
-deleted), C (incremental marking) and D (geometric size-class ladder) are all
-landed on `main`. Stage E (a moving young generation) is explicitly not planned;
-`Handle<T>` is still a raw box pointer, so nothing that moves may be introduced
-by accident. The remaining work is measurement against the exit criteria
-(large-heap pause/RSS on a real workload), not new collector structure.
+deleted), C (incremental marking **and a sliced sweep**) and D (geometric
+size-class ladder) are all landed on `main`. Stage E (a moving young
+generation) is explicitly not planned; `Handle<T>` is still a raw box pointer,
+so nothing that moves may be introduced by accident. The remaining work is
+stage E's measurement and any follow-up tuning, not new collector structure.
 
 Stage A's accounting is completed too: `Trace::heap_size()` (with the vtable
 entry) reports a payload's out-of-line bytes — `JsString`'s `Arc<[u16]>` buffer
@@ -886,6 +886,52 @@ box; a chunk with no live box is still released whole (with its free-list
 entries purged). Unit tests cover the ladder and a 16-iteration 900 KB churn
 staying within one extra 2 MiB of committed arena.
 
+**Stage C completes: the major sweep is sliced too.** Marking was sliced at
+landing but the sweep still ran as one O(live) step, so the finishing slice was
+unbounded. `collect_incremental` now has a mark→sweep phase: once the worklist
+drains, `begin_incremental_sweep` prunes the untraced caches (and runs the
+weak-compaction hook, the one full O(live) step, only when a weak structure
+exists), then `sweep_incremental_slice` walks `SWEEP_SLICE_BYTES` (16 MiB) of
+arena chunks per safe point, accumulating the swept addresses and finishing
+weak handles, the young cohort and chunk release on the last slice. Mark slices
+call `reset_allocation_clock` (which clears only the allocation counter, not the
+growth backoff) so the next slice waits for a fresh allocation budget instead of
+firing at every loop back edge.
+
+Two rules make a sweep that continues while the program runs sound:
+
+- a box *allocated* after the mark finished was never shaded (the mark is off),
+  so `note_alloc` tags it with the grey bit and the sweep treats grey as a
+  survivor. The pre-cycle young cohort is **not** blanket-retained: the mark
+  already classified it, so an unmarked pre-cycle young box is swept like any
+  other white box (retaining it would pin chunks the sweep could release);
+- the finishing slice promotes the whole live cohort (clearing mark, grey and
+  young). Without this a box allocated into a chunk the cursor had already swept
+  kept its young bit, a later minor reached it through a remembered edge and
+  marked it but never swept it (it is not in `self.young`), and the stranded
+  mark made the next major skip tracing its children. That is the splay
+  corruption (`Key not found: undefined`), now covered by
+  `a_box_born_during_the_sweep_survives_and_is_promoted`.
+
+`maybe_collect` advances the in-flight cycle (instead of starting a minor) while
+`marking_active() || sweeping_active()`, and only a completed cycle moves the
+major's growth baseline. Minors stay disabled for the whole cycle, so a large
+arena's sweep window accrues some nursery; the 16 MiB slice keeps that small
+while the pause stays in single-digit milliseconds.
+
+Measured (release, `javascript-zoo/bench/splay.js`): major pause max **4.3 ms**
+(was **157 ms** with the unsliced sweep), peak arena **827 MB** against the
+previous commit's 812 MB (+2%, the accrued nursery), and the final live set is
+in the same range (2.3–2.6 M vs 2.6 M). Unit suite, `clippy -D warnings` and
+`fmt --check` are clean; `built-ins --sample 8` is 507/507, `language --sample
+16` is 408/408, `built-ins --sample 3 --gc-stress` is 186 pass / 0 fail / 0
+crash with only the known `decodeURI` throughput hangs, and `--gc-verify` on
+splay completes without an invariant break. Intermediate `major-sweep` rows
+report `swept=0` on purpose so the exit summary does not double count; the
+finishing `major` row carries the cycle's total, and `major-mark`/`major-sweep`
+are new trace levels (`finish_gc_trace` treats any non-`minor` level as a
+major).
+
 ## Why the present design cannot be tuned into a good one
 
 Three blind spots, each measured:
@@ -925,8 +971,9 @@ Precise roots are therefore the prerequisite, not an optimization.
 2. **Truthful byte accounting.** `Trace::heap_size()` reports out-of-line
    payload bytes; `heap_bytes = box bytes + payload bytes`; the heap limit is
    enforced against it.
-3. **Non-moving incremental mark-sweep.** Mark in bounded slices at existing
-   safe points; a write barrier maintains the tricolor invariant.
+3. **Non-moving incremental mark-sweep.** Mark and sweep in bounded slices at
+   existing safe points; a write barrier maintains the tricolor invariant, and a
+   box allocated after the mark is tagged so the continuing sweep keeps it.
 4. **Size-class ladder + large-object space.** Geometric classes past 4 KiB;
    boxes above the ladder release per object.
 5. **Moving young generation — only after 1-4, and only if measured to pay.**

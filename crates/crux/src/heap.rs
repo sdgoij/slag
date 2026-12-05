@@ -1017,6 +1017,14 @@ impl<T: Default> Default for GcCell<T> {
 /// moves, so box addresses stay stable across chunk growth.
 const ARENA_CHUNK_SIZE: usize = 1 << 20;
 
+/// Stage C: how many arena bytes one incremental sweep slice visits. A slice
+/// walks whole chunks (a chunk is 1 MiB by default, larger for a huge box), so
+/// the pause is a fixed number of chunk walks rather than the whole arena.
+/// Minors are disabled for the whole slice sequence, so a larger slice also
+/// shortens the window in which the nursery accrues uncollected; 16 MiB keeps
+/// the pause near 10 ms on splay while halving the arena's high-water growth.
+const SWEEP_SLICE_BYTES: usize = 16 << 20;
+
 /// The granularity every box's arena footprint is rounded up to. A fixed
 /// multiple keeps the bump pointer aligned for any box whose alignment is
 /// ≤ this value and makes the arena walk (step by `size`) exact.
@@ -1259,6 +1267,7 @@ impl HeapState {
         // different thread, where this thread-local says nothing about it).
         MARK_ACTIVE.with(|active| active.set(false));
         MARK_WORK.with(|work| work.borrow_mut().clear());
+        reset_sweep_state();
         Self {
             heap: RefCell::new(Heap::new()),
             alloc_since_collect: Cell::new(0),
@@ -1646,6 +1655,14 @@ pub fn reset_allocation_budget() {
     ALLOC_SINCE_COLLECT.with(|count| count.set(0));
     MAJOR_GROWTH.with(|growth| growth.set(MAJOR_GROWTH_BASE));
     MINOR_GROWTH.with(|growth| growth.set(MINOR_GROWTH_BASE));
+}
+
+/// Restart only the safe-point allocation clock, leaving the growth backoff
+/// untouched. An incremental marking slice is a collection step, so the slot
+/// between safe points must not stay exhausted; it is not a completed major, so
+/// it must not reset the growth factors either.
+pub fn reset_allocation_clock() {
+    ALLOC_SINCE_COLLECT.with(|count| count.set(0));
 }
 
 /// GC-5: record a collection that ran (any path — a script/job boundary, a
@@ -2229,6 +2246,27 @@ thread_local! {
 /// yet.
 pub fn marking_active() -> bool {
     MARK_ACTIVE.with(|active| active.get())
+}
+
+// The incremental major's *sweep* phase: after the mark drains, the arena is
+// swept over successive safe points instead of in one O(live) pause. The
+// accumulated swept addresses are kept here until the last slice, which is when
+// weak handles, the young cohort and the free chunks are finalized.
+thread_local! {
+    static SWEEP_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SWEEP_CURSOR: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SWEEP_SWEPT: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Whether an incremental major's sweep phase is in progress.
+pub fn sweeping_active() -> bool {
+    SWEEP_ACTIVE.with(|active| active.get())
+}
+
+fn reset_sweep_state() {
+    SWEEP_ACTIVE.with(|active| active.set(false));
+    SWEEP_CURSOR.with(|cursor| cursor.set(0));
+    SWEEP_SWEPT.with(|swept| swept.borrow_mut().clear());
 }
 
 /// Grey `any` for the incremental major, unless it is already marked or grey.
@@ -3506,16 +3544,27 @@ impl Heap {
     }
 
     /// Record a freshly allocated (young) box, which the collector cannot see
-    /// until it is rooted.
+    /// until it is rooted. A box born while an incremental sweep is running is
+    /// tagged with the grey bit: the mark phase is over, so the sweep would
+    /// otherwise see it as white and free a live allocation. The mark clears
+    /// every grey bit before the sweep starts, so the bit is free to mean
+    /// "born after the mark" there.
     fn note_alloc(&mut self, addr: usize, size: usize) {
         self.live_boxes += 1;
         self.live_bytes += size;
         self.young_bytes += size;
         self.young.push(addr);
+        if sweeping_active() {
+            // SAFETY: `addr` is this box's header, fully written by the
+            // constructor before it records the allocation.
+            unsafe { (*(addr as *mut GcHeader)).set_grey(true) };
+        }
     }
 
     /// Empty the young cohort, resetting its byte total with it. Called by each
-    /// collection once every young box is promoted or dead.
+    /// collection once every young box is promoted or dead. A collection must
+    /// clear the young bit on every cohort box itself (the box may not have been
+    /// visited by an incremental sweep's cursor); this only drops the list.
     fn clear_young(&mut self) {
         self.young.clear();
         self.young_bytes = 0;
@@ -4037,6 +4086,7 @@ impl Heap {
         let stale_marks = marking_active();
         MARK_ACTIVE.with(|active| active.set(false));
         MARK_WORK.with(|work| work.borrow_mut().clear());
+        reset_sweep_state();
         if stale_marks {
             self.for_each_live(|header| {
                 // SAFETY: `header` belongs to a live box.
@@ -4112,57 +4162,208 @@ impl Heap {
         &mut self,
         roots: &[GcAny],
         budget: usize,
+        weak_present: bool,
         compact: &mut CompactHook<'_>,
     ) -> Option<Vec<usize>> {
-        if !marking_active() {
+        let trace = self.trace_start();
+        if !marking_active() && !sweeping_active() {
             // A2 first, while the pre-cycle young bits still describe the heap.
             self.verify_barrier(roots);
             MARK_ACTIVE.with(|active| active.set(true));
             MARK_WORK.with(|work| work.borrow_mut().clear());
+            reset_sweep_state();
         }
-        for &root in roots {
-            shade(root);
-        }
-        let mut drained = 0usize;
-        loop {
-            if drained >= budget {
-                break;
+        if marking_active() {
+            for &root in roots {
+                shade(root);
             }
-            let Some(addr) = MARK_WORK.with(|work| work.borrow_mut().pop()) else {
-                break;
-            };
-            // SAFETY: a shaded address names a live box; the mark bit breaks
-            // cycles.
-            unsafe {
-                let any = GcAny(addr as *mut GcHeader);
-                (*any.0).set_grey(false);
-                if (*any.0).is_marked() {
-                    continue;
+            let mut drained = 0usize;
+            loop {
+                if drained >= budget {
+                    break;
                 }
-                (*any.0).set_marked(true);
-                any.trace(&mut |child| shade(child));
+                let Some(addr) = MARK_WORK.with(|work| work.borrow_mut().pop()) else {
+                    break;
+                };
+                // SAFETY: a shaded address names a live box; the mark bit breaks
+                // cycles.
+                unsafe {
+                    let any = GcAny(addr as *mut GcHeader);
+                    (*any.0).set_grey(false);
+                    if (*any.0).is_marked() {
+                        continue;
+                    }
+                    (*any.0).set_marked(true);
+                    any.trace(&mut |child| shade(child));
+                }
+                drained += 1;
             }
-            drained += 1;
-        }
-        if ABORT_SWEEP.with(|abort| abort.get()) {
-            ABORT_SWEEP.with(|abort| abort.set(false));
-            EPHEMERONS.with(|slot| slot.borrow_mut().clear());
-            MARK_ACTIVE.with(|active| active.set(false));
-            MARK_WORK.with(|work| work.borrow_mut().clear());
-            self.retain_everything(compact);
-            return Some(Vec::new());
-        }
-        let empty = MARK_WORK.with(|work| work.borrow().is_empty());
-        if empty {
-            resolve_ephemerons();
-            EPHEMERONS.with(|slot| slot.borrow_mut().clear());
-            let empty = MARK_WORK.with(|work| work.borrow().is_empty());
-            if empty {
+            if ABORT_SWEEP.with(|abort| abort.get()) {
+                ABORT_SWEEP.with(|abort| abort.set(false));
+                EPHEMERONS.with(|slot| slot.borrow_mut().clear());
                 MARK_ACTIVE.with(|active| active.set(false));
-                return Some(self.sweep_marked(compact));
+                MARK_WORK.with(|work| work.borrow_mut().clear());
+                self.retain_everything(compact);
+                self.trace_end("major-mark", trace, 0);
+                return Some(Vec::new());
+            }
+            let mut mark_done = false;
+            if MARK_WORK.with(|work| work.borrow().is_empty()) {
+                resolve_ephemerons();
+                EPHEMERONS.with(|slot| slot.borrow_mut().clear());
+                mark_done = MARK_WORK.with(|work| work.borrow().is_empty());
+            }
+            if !mark_done {
+                reset_allocation_clock();
+                self.trace_end("major-mark", trace, 0);
+                return None;
+            }
+            MARK_ACTIVE.with(|active| active.set(false));
+            self.begin_incremental_sweep(weak_present, compact);
+        }
+        debug_assert!(sweeping_active());
+        match self.sweep_incremental_slice(SWEEP_SLICE_BYTES) {
+            Some(swept) => {
+                self.trace_end("major", trace, swept.len());
+                Some(swept)
+            }
+            None => {
+                // A slice is a collection step: restart the safe-point
+                // allocation clock so the next slice waits for a fresh budget
+                // of allocations instead of running at every loop back edge.
+                // It is not a completed major, so the growth backoff is left
+                // alone.
+                reset_allocation_clock();
+                self.trace_end("major-sweep", trace, 0);
+                None
             }
         }
-        None
+    }
+
+    /// Start the incremental sweep: prune the untraced caches while the marks
+    /// are final, run the weak-compaction hook (which needs the whole dead set,
+    /// so it is the one full O(live) step and only runs when a weak structure
+    /// exists), then leave the arena walk to [`Heap::sweep_incremental_slice`].
+    fn begin_incremental_sweep(&mut self, weak_present: bool, compact: &mut CompactHook<'_>) {
+        crate::map::drop_unmarked_empty_maps();
+        if weak_present {
+            let mut dead: Vec<usize> = Vec::new();
+            self.for_each_live(|header| {
+                // SAFETY: `header` belongs to a live box.
+                if !unsafe { (*header).is_marked() } {
+                    dead.push(header as usize);
+                }
+            });
+            dead.sort_unstable();
+            let mut retained: Vec<GcAny> = Vec::new();
+            compact(&dead, &mut |any| retained.push(any));
+            while let Some(any) = retained.pop() {
+                let mut work = vec![any];
+                while let Some(any) = work.pop() {
+                    unsafe {
+                        if any.is_marked() {
+                            continue;
+                        }
+                        any.set_marked(true);
+                        any.trace(&mut |child| work.push(child));
+                    }
+                }
+                resolve_ephemerons();
+                EPHEMERONS.with(|slot| slot.borrow_mut().clear());
+            }
+        }
+        SWEEP_ACTIVE.with(|active| active.set(true));
+        SWEEP_CURSOR.with(|cursor| cursor.set(0));
+        SWEEP_SWEPT.with(|swept| swept.borrow_mut().clear());
+    }
+
+    /// Sweep arena chunks until `budget` bytes have been visited, or the arena
+    /// ends. `Some(swept)` on the final slice (after the weak-handle, young and
+    /// chunk finalization); `None` while more chunks remain.
+    fn sweep_incremental_slice(&mut self, budget: usize) -> Option<Vec<usize>> {
+        let mut visited = 0usize;
+        loop {
+            let index = SWEEP_CURSOR.with(|cursor| cursor.get());
+            if index >= self.chunks.len() {
+                break;
+            }
+            let (start, bump) = (self.chunks[index].start, self.chunks[index].bump);
+            let mut freshly = Vec::new();
+            let mut addr = start;
+            while addr + size_of::<GcHeader>() <= bump {
+                // SAFETY: `addr` is a slot start inside this chunk's allocated
+                // range; its header is valid.
+                let header = addr as *mut GcHeader;
+                unsafe {
+                    let size = (*header).size as usize;
+                    debug_assert!(size >= size_of::<GcHeader>());
+                    if (*header).is_live() {
+                        // `is_grey()` is the sweep's "born after the mark"
+                        // marker; a box the mark classified is otherwise either
+                        // marked (survivor) or white (dead). Testing
+                        // `is_young()` instead would also retain the pre-cycle
+                        // cohort the mark already judged, pinning chunks it
+                        // could release.
+                        if (*header).is_marked() || (*header).is_grey() {
+                            (*header).set_marked(false);
+                            (*header).set_grey(false);
+                            (*header).set_young(false);
+                        } else {
+                            (*header).set_live(false);
+                            ((*header).vtable.drop)((*header).data_ptr(header));
+                            if let Some(class) = free_index(size) {
+                                note_freed(addr);
+                                self.free[class].push(addr);
+                            }
+                            freshly.push(addr);
+                            self.live_boxes -= 1;
+                            self.live_bytes -= size;
+                        }
+                    }
+                    addr += size;
+                }
+            }
+            if !freshly.is_empty() {
+                SWEEP_SWEPT.with(|swept| swept.borrow_mut().extend(freshly));
+            }
+            SWEEP_CURSOR.with(|cursor| cursor.set(index + 1));
+            visited += bump.saturating_sub(start);
+            if visited >= budget {
+                break;
+            }
+        }
+        if SWEEP_CURSOR.with(|cursor| cursor.get()) < self.chunks.len() {
+            return None;
+        }
+        let swept = SWEEP_SWEPT.with(|swept| std::mem::take(&mut *swept.borrow_mut()));
+        sweep_weak_handles(&swept);
+        // No sweep-born box was freed (the grey marker keeps it), but one
+        // allocated into a chunk the cursor already passed was never visited,
+        // so its grey bit is still set. Promote the whole live cohort here: a
+        // later minor marks a young child through a remembered edge yet only
+        // sweeps `self.young`, so a leftover young box would strand its mark
+        // bit and make the next major skip tracing its children.
+        for &addr in &self.young {
+            // SAFETY: the cohort may name a pre-cycle young box the sweep just
+            // freed; its header survives (the arena walk steps through it), so
+            // the live-bit test is valid.
+            unsafe {
+                let header = addr as *mut GcHeader;
+                if (*header).is_live() {
+                    (*header).set_marked(false);
+                    (*header).set_grey(false);
+                    (*header).set_young(false);
+                }
+            }
+        }
+        self.clear_young();
+        self.debug_assert_young_drained();
+        self.drain_remembered();
+        self.verify_no_marks_left();
+        bump_collection_generation();
+        self.release_dead_chunks();
+        SWEEP_ACTIVE.with(|active| active.set(false));
+        Some(swept)
     }
 
     /// The EC-4 retention and the arena sweep after a completed mark. Shared by
@@ -4558,17 +4759,80 @@ mod tests {
         // A budget of 8 cannot mark a 201-node chain: the cycle must stay
         // active rather than drain the graph in one pause.
         assert!(
-            with_heap_mut(|heap| heap.collect_incremental(&roots, 8, &mut no_hook)).is_none(),
+            with_heap_mut(|heap| heap.collect_incremental(&roots, 8, false, &mut no_hook))
+                .is_none(),
             "a budgeted slice must not finish a graph larger than the budget"
         );
         let mut slices = 0;
         loop {
-            if with_heap_mut(|heap| heap.collect_incremental(&roots, 64, &mut no_hook)).is_some() {
+            if with_heap_mut(|heap| heap.collect_incremental(&roots, 64, false, &mut no_hook))
+                .is_some()
+            {
                 break;
             }
             slices += 1;
             assert!(slices < 64, "the slice loop must make progress");
         }
+    }
+
+    #[test]
+    fn a_box_born_during_the_sweep_survives_and_is_promoted() {
+        // A rooted box gives the mark a root other than the mid-sweep box, and
+        // the large unreachable cohort makes the arena span several 1 MiB
+        // chunks so the first sweep slice cannot finish it.
+        let root = Gc::new(Node::default());
+        let roots = [root.as_any()];
+        {
+            let mut garbage = Vec::new();
+            for _ in 0..800_000 {
+                garbage.push(Gc::new(Node::default()));
+            }
+        }
+        let live_before = with_heap(|heap| heap.live_count());
+        let mut no_hook = |_dead: &[usize], _retain: &mut dyn FnMut(GcAny)| {};
+        // One call with an unbounded mark budget finishes the mark, then walks
+        // only the first sweep slice's bytes.
+        assert!(
+            with_heap_mut(|heap| heap.collect_incremental(&roots, usize::MAX, false, &mut no_hook))
+                .is_none(),
+            "the arena must span more than one sweep slice"
+        );
+        assert!(sweeping_active(), "the cycle must be in its sweep phase");
+
+        // Born after the mark: the sweep would treat it as white unless the
+        // allocation tags it. The free list is LIFO, so this reuses a slot in a
+        // chunk the cursor already passed and no later slice visits it.
+        let probe = Gc::new(Node::default());
+        let roots = [root.as_any(), probe.as_any()];
+        let mut slices = 0;
+        loop {
+            if with_heap_mut(|heap| {
+                heap.collect_incremental(&roots, usize::MAX, false, &mut no_hook)
+            })
+            .is_some()
+            {
+                break;
+            }
+            slices += 1;
+            assert!(slices < 64, "the sweep loop must make progress");
+        }
+        assert!(!sweeping_active(), "the cycle must have completed");
+
+        let any = probe.as_any();
+        // SAFETY: `probe` names a box the cycle just kept alive.
+        unsafe {
+            assert!((*any.0).is_live(), "a box born during the sweep was freed");
+            assert!(!(*any.0).is_young(), "a survivor must be promoted");
+            assert!(!(*any.0).is_marked(), "a box must not leave a mark bit set");
+            assert!(!(*any.0).is_grey(), "the sweep-born marker must be cleared");
+        }
+        // The pre-cycle young cohort was classified by the mark, so it is the
+        // sweep's to reclaim; only the born box is floating garbage.
+        let live_after = with_heap(|heap| heap.live_count());
+        assert!(
+            live_after < live_before - 600_000,
+            "the pre-cycle young garbage must be swept, not promoted ({live_after} of {live_before})"
+        );
     }
 
     #[test]

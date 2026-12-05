@@ -4786,7 +4786,7 @@ impl Agent {
         };
         let mut swept_addrs = crux::heap::with_heap_mut(|heap| {
             if incremental {
-                heap.collect_incremental(&roots, MARK_SLICE_BUDGET, compact)
+                heap.collect_incremental(&roots, MARK_SLICE_BUDGET, has_weak, compact)
                     .unwrap_or_default()
             } else if minor {
                 heap.collect_minor_compacting(&roots, has_weak, compact)
@@ -4863,9 +4863,9 @@ impl Agent {
             }
         }
         *self.collection_observers.borrow_mut() = observers;
-        if incremental && crux::heap::marking_active() {
-            // The cycle is still marking: this slice swept nothing and the
-            // major's growth baseline must not move.
+        if incremental && (crux::heap::marking_active() || crux::heap::sweeping_active()) {
+            // The cycle is still marking or sweeping: this slice has not
+            // finished, and the major's growth baseline must not move.
             return;
         }
         if minor {
@@ -4929,7 +4929,10 @@ impl Agent {
         // Stage C: an incremental major is in flight. Advance it instead of
         // running a minor (which would sweep a white young box the major has
         // not reached) or re-deciding a major.
-        if !suppressed && !self.gc_stress.get() && crux::heap::marking_active() {
+        if !suppressed
+            && !self.gc_stress.get()
+            && (crux::heap::marking_active() || crux::heap::sweeping_active())
+        {
             self.collect_incremental_slice();
             self.check_heap_limit();
             return;
@@ -4978,6 +4981,7 @@ impl Agent {
         let young_byte_threshold = NURSERY_BYTES.saturating_mul(minor_growth);
         if !suppressed
             && !crux::heap::marking_active()
+            && !crux::heap::sweeping_active()
             && (self.gc_stress.get()
                 || young >= young_threshold
                 || young_bytes >= young_byte_threshold
