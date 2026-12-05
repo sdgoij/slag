@@ -683,3 +683,31 @@ Threading those values through the exit edge as parameters is the general fix;
 none of the loops this pass targets need it, so the guard stays conservative.
 Any future unroll (a factor of 4, or duplicating a two-block loop) inherits the
 same rule.
+
+### 44.1 The unroll factor is a knob, and 4 is not uniformly better
+
+`SLAG_UNROLL_N` sets the number of interleaved copies (clamped to 1..=4, default
+2); the copies chain along the back edge (`b → c1 → c2 → … → b`), so only the
+original carries a probe. Correctness does not depend on the factor — the
+`exit_is_self_contained` guard is evaluated once on the original and every copy
+exits to the same self-contained exit — and all 29 corpus rows return identical
+values at 1, 2, 3 and 4, as do the language/built-ins sweeps at 4.
+
+Speed does depend on it, and not on body size:
+
+| row | factor 2 | factor 4 |
+|---|---|---|
+| `q_and` | 0.99 ms | **0.81** |
+| `q_shl` | 1.01 | **0.82** |
+| `q_or` | 0.74 | **0.67** |
+| `q_addimm` | 1.39 | **1.13** |
+| `micro_arith` | 1.02 | **0.83** |
+| `p_addimm` | 1.21 | **0.81** |
+| `p_twoslots` | **0.99** | 1.12 |
+| `p_addreg` | **0.97** | 1.12 |
+
+`p_addreg`/`p_twoslots` have five-instruction bodies and the pure-arithmetic
+rows have three to four, but `micro_arith` (five) prefers 4, so a size threshold
+does not separate them — it is a register-allocation/code-placement effect.
+Keep 2 as the default (it is never the loser by more than ~12%, while 4
+quadruples the loop's code) and treat 4 as a per-workload experiment.

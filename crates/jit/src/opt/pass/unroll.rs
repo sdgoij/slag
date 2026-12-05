@@ -21,6 +21,10 @@ use crate::opt::ir::{BlockId, Function, Term, ValueId};
 /// small fraction of the loop, so the copy would buy little and cost code size.
 const MAX_BODY_INSTS: usize = 32;
 
+/// The largest unroll factor. The probe is amortized once per iteration, so the
+/// gain per extra copy shrinks while the body's code size grows linearly.
+const MAX_FACTOR: usize = 4;
+
 /// Whether the pass runs (`SLAG_UNROLL=1` disables it — the same-binary seam for
 /// measuring its marginal effect).
 fn enabled() -> bool {
@@ -35,6 +39,10 @@ pub fn run(func: &mut Function) -> bool {
     if !enabled() {
         return false;
     }
+    let factor = unroll_factor();
+    if factor < 2 {
+        return false;
+    }
     let blocks = func.block_count() as BlockId;
     let mut targets = Vec::new();
     for b in 0..blocks {
@@ -47,9 +55,23 @@ pub fn run(func: &mut Function) -> bool {
         }
     }
     for b in &targets {
-        duplicate(func, *b);
+        duplicate(func, *b, factor);
     }
     !targets.is_empty()
+}
+
+/// How many interleaved copies of a loop body to emit (the loop runs the body
+/// `factor` times per safepoint). `SLAG_UNROLL_N` overrides it, clamped to
+/// `1..=MAX_FACTOR`; a factor of 1 disables the pass.
+fn unroll_factor() -> usize {
+    static FACTOR: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *FACTOR.get_or_init(|| {
+        std::env::var("SLAG_UNROLL_N")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(2)
+            .clamp(1, MAX_FACTOR)
+    })
 }
 
 /// Whether the loop block's *exit* subgraph only reads values through its own
@@ -137,8 +159,21 @@ fn is_self_loop(func: &Function, b: BlockId) -> bool {
     }
 }
 
-/// Append a copy of `b`'s body and interleave the two along the back edge.
-fn duplicate(func: &mut Function, b: BlockId) {
+/// Append `factor - 1` copies of `b`'s body and interleave them along the back
+/// edge, so the loop runs `factor` bodies per safepoint at the header.
+fn duplicate(func: &mut Function, b: BlockId, factor: usize) {
+    let mut previous = b;
+    for _ in 1..factor {
+        let copy = clone_body(func, b);
+        // The previous element's continue edge enters the new copy; the copy's
+        // own continue edge already re-enters `b`, which closes the cycle.
+        redirect_continue(func, previous, copy);
+        previous = copy;
+    }
+}
+
+/// Append a copy of `b`'s body whose continue edge already targets `b`.
+fn clone_body(func: &mut Function, b: BlockId) -> BlockId {
     let copy = func.push_block();
     let params = func.block(b).params.clone();
     let mut rename: HashMap<ValueId, ValueId> = HashMap::new();
@@ -164,31 +199,46 @@ fn duplicate(func: &mut Function, b: BlockId) {
     }
     let Some(Term::Branch {
         cond,
-        then_block,
         then_args,
         else_block,
         else_args,
+        ..
     }) = func.block(b).term.clone()
     else {
         unreachable!("`is_self_loop` accepted a block without a branch");
     };
-    debug_assert_eq!(then_block, b);
-    // The original's continue edge enters the copy; the copy's re-enters the
-    // original with its own values, so the original stays the loop header (and
-    // the only block carrying a probe).
-    func.block_mut(b).term = Some(Term::Branch {
-        cond,
-        then_block: copy,
-        then_args: then_args.clone(),
-        else_block,
-        else_args: else_args.clone(),
-    });
+    // The copy's continue edge re-enters the original, with its own values, so
+    // the original stays the loop header (and the only block carrying a probe).
+    // Where the original's continue edge points is the caller's business: it
+    // targets the first copy, and each copy targets the next.
     let remap = |v: ValueId| rename.get(&v).copied().unwrap_or(v);
     let then_args = then_args.iter().map(|v| remap(*v)).collect();
     let else_args = else_args.iter().map(|v| remap(*v)).collect();
     func.block_mut(copy).term = Some(Term::Branch {
         cond: remap(cond),
         then_block: b,
+        then_args,
+        else_block,
+        else_args,
+    });
+    copy
+}
+
+/// Point `block`'s continue edge at `target` instead of wherever it went.
+fn redirect_continue(func: &mut Function, block: BlockId, target: BlockId) {
+    let Some(Term::Branch {
+        cond,
+        then_args,
+        else_block,
+        else_args,
+        ..
+    }) = func.block(block).term.clone()
+    else {
+        unreachable!("an unrolled body ends in a branch");
+    };
+    func.block_mut(block).term = Some(Term::Branch {
+        cond,
+        then_block: target,
         then_args,
         else_block,
         else_args,
