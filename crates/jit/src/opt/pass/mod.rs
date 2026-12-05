@@ -9,14 +9,12 @@
 //! pruning runs after narrowing because narrowing's numeric-slot proof *reads* a
 //! guard (a slot stored only a guarded value is numeric); running it before would
 //! let a store that feeds nothing type-sensitive lose the guard narrowing counted
-//! on. Trial inlining is the one pass that can *create* work for an earlier one
-//! (a cloned callee body may hold foldable arithmetic), so a body that inlines
-//! may benefit from a second round — a missed fold in the inlined region is a
-//! missed optimization, never a wrong program. Verified
-//! empirically (`.notes/archive/perf/pass-pipeline-fixpoint.md`): iterating the pipeline to a
-//! fixpoint performs no additional work on any sampled body, so the single round
-//! is kept. The caller re-verifies the graph after the pipeline, because a pass
-//! bug must be a refusal (the per-step path), never a wrong program.
+//! on. Two passes can *create* work for an earlier one, and each is re-run where
+//! that happens: trial inlining (a cloned callee body may hold foldable
+//! arithmetic; a missed fold in the inlined region is a missed optimization,
+//! never a wrong program) and frame-slot promotion (below). The caller
+//! re-verifies the graph after the pipeline, because a pass bug must be a
+//! refusal (the per-step path), never a wrong program.
 //!
 //! `mem2reg` runs on a callee's lifted IR inside the trial-inline resolver
 //! (I5c-2c-iii-b) — and, since `.notes/archive/perf/opt-per-op-overhead.md` §8, also on the
@@ -57,6 +55,15 @@ fn mem2reg_enabled() -> bool {
         .unwrap_or(true)
 }
 
+/// Whether the second `narrow` solve (over the promoted block-parameter form)
+/// runs. `SLAG_RENARROW=0` disables it — the same-binary seam for measuring
+/// its marginal effect.
+fn renarrow_enabled() -> bool {
+    std::env::var("SLAG_RENARROW")
+        .map(|v| v != "0")
+        .unwrap_or(true)
+}
+
 /// Whether the raw-f64 chain pass runs. On by default; `SLAG_UNBOX=0` disables
 /// it — the same-binary seam for measuring the pass's marginal effect.
 fn unbox_enabled() -> bool {
@@ -82,6 +89,15 @@ pub fn run(
     // guard's deopt path.
     let guarded = guard_enabled() && guard::run(func);
     let promoted = mem2reg_enabled() && promote_frame_slots(func);
+    // `promote_frame_slots` rewrites the body into block parameters, a form the
+    // first `narrow` could not see: a loop accumulator only becomes a param
+    // *after* the lattice was solved, so its bit op was typed `Number` and is
+    // materialized as a `Value` word on every iteration instead of staying in an
+    // i32 register. Re-solving over the promoted form is the one place a later
+    // pass demonstrably enables an earlier one (the pass is monotone: it widens
+    // effects and adds `Int`/`Number` types, and `verify` plus the per-step
+    // differential are the backstop).
+    let renarrowed = renarrow_enabled() && narrow::run(func);
     let inlined = inline::run(func, sites, resolve);
     let cse = cse::run(func);
     let licm = licm::run(func);
@@ -93,6 +109,7 @@ pub fn run(
     folded
         || narrowed
         || promoted
+        || renarrowed
         || guarded
         || inlined
         || cse

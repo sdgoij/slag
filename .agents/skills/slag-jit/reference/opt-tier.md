@@ -572,3 +572,28 @@ The remaining conversion on `s = i + 1023` is `Add(int, int) -> f64`: JS `+`
 can exceed int32, so an int result needs a checked add that deopts on overflow.
 That is a separate, deopt-correctness-sensitive cut — not a typing fix, and the
 census (`int_widen` with `Cause::Compute`) is what sizes it.
+
+### 42.1 `narrow` runs before the promotion that creates block params
+
+The int32 lattice is solved *before* `promote_frame_slots`, so at that point a
+loop accumulator is still a frame slot and the value's uses are a store and a
+load — boundary uses, which `restrict_int_to_arith_use` demotes. Promotion then
+turns the slot into a block parameter, and the demotion is already recorded:
+`v5:num = BitAnd(param, const)` with the `sextend`+`fcvt`+`bitcast` tail of
+`call_int_binary` inside the loop, where a `band` would do.
+
+The pipeline therefore runs `narrow` a second time immediately after promotion
+(`SLAG_RENARROW=0` disables it). Supporting changes in the pass:
+
+- `param_flags` is part of the fixpoint, in both lattices: a param is a member
+  when every incoming edge argument is. That is what makes `BitAnd(param, 1)`
+  provable at all — params have no defining instruction.
+- A **block-argument use is not a conversion**: `normalize_param_types` joins
+  the param to `Int` when every incoming arg is one, so keeping the value an
+  int32 moves the conversion from the loop body to the loop exit.
+
+Same binary via `SLAG_RENARROW=0`, min-of-3: `q_and` −17%, `q_or` −21%,
+`q_shl` −21%, `p_andimm` −14%; `q_addimm`/`p_addreg` neutral (their arithmetic
+is not a bit op); richards neutral within its noise. Cumulative with §42 over
+the original baseline: `q_and` 2.87 → 2.02 ms, `q_or` 2.94 → 1.86,
+`q_shl` 3.01 → 2.00.

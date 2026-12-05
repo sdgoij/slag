@@ -18,7 +18,7 @@
 //! values). A load of an `Int` slot is typed `Int`, so the lowering can skip the
 //! `|x| < 2^63` range guard on that operand (`opt_lower::call_int_binary`).
 
-use crate::opt::ir::{Effects, Function, Imm, Inst, Op, Type, ValueId};
+use crate::opt::ir::{Effects, Function, Imm, Inst, Op, Term, Type, ValueId};
 use std::collections::HashMap;
 
 /// Widen the provably-numeric arithmetic ops to `pure()`. Returns whether the
@@ -27,12 +27,26 @@ pub fn run(func: &mut Function) -> bool {
     let slots = slot_count(func);
     let mut slot_numeric = vec![true; slots];
     let mut slot_int = vec![true; slots];
+    // Block params are part of both lattices (see `param_flags`): they start
+    // optimistic and shrink, the same direction as the slot flags.
+    let mut param_numeric = vec![true; func.value_count() as usize];
+    let mut param_int = vec![true; func.value_count() as usize];
     loop {
-        let values = value_numerics(func, &slot_numeric);
-        let ints = restrict_int_to_arith_use(func, value_ints(func, &values, &slot_int), slots);
+        let values = value_numerics(func, &slot_numeric, &param_numeric);
+        let ints = restrict_int_to_arith_use(
+            func,
+            value_ints(func, &values, &slot_int, &param_int),
+            slots,
+        );
         let next = slot_flags(func, &values, slots);
         let next_int = slot_flags(func, &ints, slots);
-        if next == slot_numeric && next_int == slot_int {
+        let next_param_numeric = param_flags(func, &values);
+        let next_param_int = param_flags(func, &ints);
+        if next == slot_numeric
+            && next_int == slot_int
+            && next_param_numeric == param_numeric
+            && next_param_int == param_int
+        {
             return rewrite(
                 func,
                 &values,
@@ -44,6 +58,8 @@ pub fn run(func: &mut Function) -> bool {
         }
         slot_numeric = next;
         slot_int = next_int;
+        param_numeric = next_param_numeric;
+        param_int = next_param_int;
     }
 }
 
@@ -60,9 +76,11 @@ fn slot_count(func: &Function) -> usize {
     max
 }
 
-/// Each value's "is a Number" flag, given the current per-slot flags.
-fn value_numerics(func: &Function, slot_numeric: &[bool]) -> Vec<bool> {
-    let mut numeric = vec![false; func.value_count() as usize];
+/// Each value's "is a Number" flag, given the current per-slot and per-param
+/// flags. A block parameter has no defining instruction, so its membership
+/// comes from the previous round (`param_flags`).
+fn value_numerics(func: &Function, slot_numeric: &[bool], param_numeric: &[bool]) -> Vec<bool> {
+    let mut numeric = param_numeric.to_vec();
     for b in 0..func.block_count() as u32 {
         for inst in &func.block(b).insts {
             if let Some(r) = inst.result {
@@ -134,10 +152,15 @@ fn slot_flags(func: &Function, values: &[bool], slots: usize) -> Vec<bool> {
 }
 
 /// Each value's "is an int32" flag, given the numeric-value flags and the
-/// per-slot int flags. An int32 is a Number, so the numeric flags gate the
-/// bit-op case (`ToInt32` of a BigInt is a BigInt, not an int32).
-fn value_ints(func: &Function, values: &[bool], slot_int: &[bool]) -> Vec<bool> {
-    let mut ints = vec![false; func.value_count() as usize];
+/// per-slot/kper-param int flags. An int32 is a Number, so the numeric flags
+/// gate the bit-op case (`ToInt32` of a BigInt is a BigInt, not an int32).
+fn value_ints(
+    func: &Function,
+    values: &[bool],
+    slot_int: &[bool],
+    param_int: &[bool],
+) -> Vec<bool> {
+    let mut ints = param_int.to_vec();
     for b in 0..func.block_count() as u32 {
         for inst in &func.block(b).insts {
             if let Some(r) = inst.result {
@@ -146,6 +169,69 @@ fn value_ints(func: &Function, values: &[bool], slot_int: &[bool]) -> Vec<bool> 
         }
     }
     ints
+}
+
+/// Each block parameter's flag for one lattice: the param is a member when
+/// every incoming edge argument is (it is reached only through those edges).
+/// A param with no incoming edge is unproven — that covers the function entry
+/// and any block no edge enters, so the answer stays conservative.
+///
+/// Block params are why the lattice has to iterate: a loop accumulator is a
+/// param, and without its flag a `&`/`|` over the accumulator is not an int32,
+/// so its result is materialized as a `Value` **every iteration** (the
+/// `sextend`+`fcvt`+`bitcast` tail of `call_int_binary`) instead of once on the
+/// way out of the loop.
+fn param_flags(func: &Function, values: &[bool]) -> Vec<bool> {
+    let n = func.value_count() as usize;
+    let mut seen = vec![false; n];
+    let mut all = vec![true; n];
+    for b in 0..func.block_count() as u32 {
+        let params = &func.block(b).params;
+        if params.is_empty() {
+            continue;
+        }
+        for e in 0..func.block_count() as u32 {
+            let Some(term) = func.block(e).term.as_ref() else {
+                continue;
+            };
+            match term {
+                Term::Jump { target, args } if *target == b => {
+                    accumulate_edge(params, args, values, &mut seen, &mut all);
+                }
+                Term::Branch {
+                    then_block,
+                    then_args,
+                    else_block,
+                    else_args,
+                    ..
+                } => {
+                    if *then_block == b {
+                        accumulate_edge(params, then_args, values, &mut seen, &mut all);
+                    }
+                    if *else_block == b {
+                        accumulate_edge(params, else_args, values, &mut seen, &mut all);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    (0..n).map(|v| seen[v] && all[v]).collect()
+}
+
+/// Fold one incoming edge's arguments into its target block's param flags.
+fn accumulate_edge(
+    params: &[ValueId],
+    args: &[ValueId],
+    values: &[bool],
+    seen: &mut [bool],
+    all: &mut [bool],
+) {
+    for (i, &p) in params.iter().enumerate() {
+        let Some(&a) = args.get(i) else { break };
+        seen[p as usize] = true;
+        all[p as usize] &= values.get(a as usize).copied().unwrap_or(false);
+    }
 }
 
 /// Whether `imm` is an int32 — an `Imm::Int`, or an integral `f64` inside the
@@ -231,6 +317,31 @@ fn restrict_int_to_arith_use(func: &Function, mut ints: Vec<bool>, slots: usize)
                     }
                 }
             }
+        }
+    }
+    // A block-argument use is not a conversion either. `normalize_param_types`
+    // types the param as the join of its incoming args, so when every arg is
+    // `Int` the crossing is free — and for a value carried round a loop that is
+    // the difference between one conversion on exit and one per iteration.
+    for b in 0..func.block_count() as u32 {
+        let mut mark = |args: &[ValueId]| {
+            for &a in args {
+                if let Some(flag) = arith.get_mut(a as usize) {
+                    *flag = true;
+                }
+            }
+        };
+        match &func.block(b).term {
+            Some(Term::Jump { args, .. }) => mark(args),
+            Some(Term::Branch {
+                then_args,
+                else_args,
+                ..
+            }) => {
+                mark(then_args);
+                mark(else_args);
+            }
+            _ => {}
         }
     }
     // A slot is arith-read when one of its loads is used by an arithmetic/bit op.
