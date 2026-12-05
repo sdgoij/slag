@@ -123,39 +123,54 @@ Stores: 0 dictionary; 12.56M shape hits (`SetMemberSlot` — the shape cell hit
 but the inline deferred update declined) and 5.20M `SetMemberName` shape misses
 (map present, cell not recorded). Store cost is secondary to the read finding.
 
-### Revised plan for the member lane
+### M1 follow-up: the chain-cell guard fix is a measured negative (2026-12-05)
 
-The lever is the prototype-chain cell for **materialized-vector receivers**, not
-the shape/value cell. Two changes, in order:
+The obvious fix — record the receiver's `named_version` in `MemberChainCell`
+(appended, so offsets stay stable), OR it into the identity guard with the
+generation in both compiled probes, and drop the `named_version == 0` gate so
+the map-arm warm (`ir.rs:~7085`) records an identity cell for a vector
+receiver — was implemented and measured. It cut the member-read helper calls
+hard: `GetMemberName` 15.78M -> 4.55M (-71%), `read_proto` 14.8M -> 3.66M,
+`proto_noident_vector` 12.87M -> 1.40M. **And richards did not get faster.**
+Same-session interleaved A/B (min of 5), baseline = this commit's binary:
 
-1. **Soundness for the map-keyed arm on a vector receiver.** Today it proves
-   "the receiver owns no `name`" only for the vector-free / short-dense shapes.
-   For a general vector receiver the proof needs "no string-keyed define/delete
-   since the cell was recorded", i.e. a `named_version` recorded in the
-   `MemberChainCell` and checked against the live one (a vector-only own `name`
-   would have advanced it). That needs one new non-scalar field in
-   `MemberChainCell` and its two compiled-probe mirrors (`compiler.rs`,
-   `opt_lower.rs`) plus `resolve_chain_cell` (`ir.rs:7220`) — the ABI-mirror
-   discipline, so land it with the `slag-jit` and `slag-property-writes` skills
-   open. Gate: richards read-helper count must collapse; `objects/*` and the
-   `--gc-stress` member rows unchanged.
-2. **Identity-cell coverage** (the 9.4% deferred + the evicted-identity share):
-   either widen `member_chain_cells` or move the identity arm's receiver guard
-   from `generation` to a `(map id, named_version)` pair, which is stable under
-   the in-place field writes that bump generation. Measure after (1), since
-   (1) should absorb most of it.
+| tier | baseline | chain-fix | delta |
+|---|---|---|---|
+| JIT | 1034 ms | 1048 ms | +1.4% (noise) |
+| jitless | 2658 ms | 2701 ms | +1.6% (noise) |
+
+The change was reverted (a neutral result that adds a 64-byte field, a bigger
+256-entry table, and an unconditional warm store is not worth it).
+
+**What it proves:** `GetMemberName`'s miss path was already cheap — the wrapper
+calls `get_member_name`, which tries `member_chain_get` FIRST and its map-keyed
+arm *hits* (`ir.rs:7037`, a per-hit `has_own_property_atom` scan, not a full
+prototype walk), so the "miss" was ~3-4 ns of scan, not a 12 ns [[Get]]. The
+~12.7 ns/helper figure that framed this note was dominated by `CertifiedCall`,
+not the member helpers. Eliminating 71% of the member-read helper calls moved
+nothing, which means **the member lane is not a lever**; the only real lever on
+richards is the 54% call share.
+
+### Consequence for the plan
+
+Do not re-try the chain-cell guard / warm work (recorded here so it is not
+re-derived). The member helpers are cheap enough that no bounded change to them
+will move richards; a member change would only pay off if it removed the
+per-hit `has_own_property_atom` scan in the remaining hits, which is itself a
+small slice. Focus entirely on C1.
 
 ## Order
 
-1. The member chain arm (1) above is now the highest-value bounded lever and is
-   independent of the calls. Do it first; it is ~10% of the total helper traffic
-   on richards and a well-scoped soundness argument.
-2. C1 (direct certified-callee lane) is the bigger share (54%) and larger work;
-   start it once (1) lands or in parallel if the environment-sourcing question
-   (`certified_lane_inline` swaps `lexical_env`/`body_context` to the callee's
-   per-closure environment, which a body-site-keyed record does not hold) is
-   answered.
-3. Do not start either without the interleaved same-session A/B protocol
+1. **C1 (direct certified-callee machine-call lane) is the only richards lever.**
+   The 49.9M `CertifiedCall` round-trips are the cost: each one does
+   `ecma_function(id)`, `save_scratch`, an env swap, `vm.stack.resize`, a
+   `frame_len` fill loop in Rust, then the callee's `call entry`. Move that frame
+   build into emitted CLIF behind the record-identity gates the machine probe
+   already checks. Settle the environment-sourcing question first: the record is
+   body-site-keyed but `lexical_env`/`body_context` are per-closure, so the lane
+   must load the environment from the live callee (`callee_environment`), not the
+   cached record.
+2. Do not start without the interleaved same-session A/B protocol
    (`slag-perf-measurement`): richards rows move as a whole, so a 10-17%
    cross-binary layout swing is the noise floor.
 
