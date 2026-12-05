@@ -4166,15 +4166,21 @@ impl Heap {
         compact: &mut CompactHook<'_>,
     ) -> Option<Vec<usize>> {
         let trace = self.trace_start();
+        // Include the scope, pin, root-source and throw roots — the same set the
+        // full and minor paths reach through `pinned_roots`. Without this an
+        // incremental major would trace only the agent's own roots and sweep a
+        // value the runtime held in a `RootScope` (the completion value at a
+        // script boundary is exactly that), which the full collector never did.
+        let roots = pinned_roots(roots);
         if !marking_active() && !sweeping_active() {
             // A2 first, while the pre-cycle young bits still describe the heap.
-            self.verify_barrier(roots);
+            self.verify_barrier(&roots);
             MARK_ACTIVE.with(|active| active.set(true));
             MARK_WORK.with(|work| work.borrow_mut().clear());
             reset_sweep_state();
         }
         if marking_active() {
-            for &root in roots {
+            for &root in &roots {
                 shade(root);
             }
             let mut drained = 0usize;
@@ -4833,6 +4839,35 @@ mod tests {
             live_after < live_before - 600_000,
             "the pre-cycle young garbage must be swept, not promoted ({live_after} of {live_before})"
         );
+    }
+
+    #[test]
+    fn an_incremental_major_traces_root_scope_slots() {
+        // The full and minor paths reach the scope/pin/root-source roots through
+        // `pinned_roots`; the incremental path must too. A value held only in a
+        // `RootScope` (the shape of a script's completion value) has to survive.
+        let kept = Gc::new(Node::default());
+        let mut scope = RootScope::new();
+        scope.root_box(kept);
+        let mut no_hook = |_dead: &[usize], _retain: &mut dyn FnMut(GcAny)| {};
+        let mut slices = 0;
+        loop {
+            if with_heap_mut(|heap| heap.collect_incremental(&[], usize::MAX, false, &mut no_hook))
+                .is_some()
+            {
+                break;
+            }
+            slices += 1;
+            assert!(slices < 64, "the slice loop must make progress");
+        }
+        // SAFETY: `kept` is the box the scope named for the whole cycle.
+        unsafe {
+            assert!(
+                (*(kept.as_any().0)).is_live(),
+                "an incremental major swept a RootScope value"
+            );
+        }
+        drop(scope);
     }
 
     #[test]

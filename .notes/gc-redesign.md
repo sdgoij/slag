@@ -919,6 +919,19 @@ major's growth baseline. Minors stay disabled for the whole cycle, so a large
 arena's sweep window accrues some nursery; the 16 MiB slice keeps that small
 while the pause stays in single-digit milliseconds.
 
+**The incremental mark must also trace the scope roots.** `collect_incremental`
+re-seeded only the agent roots and never called `pinned_roots`, so a
+`RootScope`/pin/root-source/throw root was invisible to an incremental major
+while the full and minor paths reached it. A script boundary roots its
+completion value in a `RootScope` and then triggers the major, so that value was
+swept; the runtime unit tests share one thread heap, so a boundary major fires
+only once enough tests have grown it — which is why
+`typed_array::tests::uint8_hex_and_base64` failed only in the full run, and only
+for a string long enough to hold an out-of-line buffer (an inline `Small` string
+survives a swept payload until the slot is reused). The path now starts from
+`pinned_roots(roots)`, and `an_incremental_major_traces_root_scope_slots`
+guards it.
+
 Measured (release, `javascript-zoo/bench/splay.js`): major pause max **4.3 ms**
 (was **157 ms** with the unsliced sweep), peak arena **827 MB** against the
 previous commit's 812 MB (+2%, the accrued nursery), and the final live set is
