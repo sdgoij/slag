@@ -336,6 +336,27 @@ fn lower(
                     &else_vals,
                 );
             }
+            Some(Term::Throw { value, ip }) => {
+                let v = value_of(&values, *value)?;
+                let v = match ir.value_type(*value) {
+                    Type::Int => int_to_bits(&mut builder, v),
+                    Type::Float => builder.ins().bitcast(types::I64, MemFlagsData::new(), v),
+                    _ => v,
+                };
+                let ip = builder.ins().iconst(types::I64, *ip as i64);
+                // The machinery sets `ctx.pending` and signals propagation; the
+                // caller checks it before the returned word is read.
+                call_helper(
+                    &mut builder,
+                    helpers,
+                    &abi,
+                    abi.sig_unary,
+                    Helper::ThrowControl,
+                    &[ip, v],
+                )?;
+                let undef = builder.ins().iconst(types::I64, undefined);
+                builder.ins().return_(&[undef]);
+            }
             _ => return Err(Unsupported::Step("opt:term")),
         }
     }

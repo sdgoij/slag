@@ -365,7 +365,7 @@ fn apply(
                     *a = resolve(repl, *a);
                 }
             }
-            Some(Term::Return(Some(v)) | Term::Throw(v)) => *v = resolve(repl, *v),
+            Some(Term::Return(Some(v)) | Term::Throw { value: v, .. }) => *v = resolve(repl, *v),
             _ => {}
         }
         func.block_mut(b).insts.retain(|inst| {
@@ -471,7 +471,7 @@ fn term_successors(term: &Term) -> Vec<BlockId> {
             else_block,
             ..
         } => vec![*then_block, *else_block],
-        Term::Return(_) | Term::Throw(_) | Term::Unreachable => Vec::new(),
+        Term::Return(_) | Term::Throw { .. } | Term::Unreachable => Vec::new(),
     }
 }
 

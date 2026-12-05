@@ -169,7 +169,7 @@ pub fn run(func: &mut Function) -> bool {
                         *a = resolve(&subst, *a);
                     }
                 }
-                Term::Return(Some(v)) | Term::Throw(v) => *v = resolve(&subst, *v),
+                Term::Return(Some(v)) | Term::Throw { value: v, .. } => *v = resolve(&subst, *v),
                 _ => {}
             }
         }

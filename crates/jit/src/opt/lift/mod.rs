@@ -441,6 +441,13 @@ fn lift_impl(body: &CompiledBody, guard_reads: bool) -> Result<Function, Unsuppo
                 // the lift refuses outright — so in a liftable body the transfer
                 // is an unconditional jump to the explicit target.
                 Step::Break { .. } | Step::Continue { .. } => TermRec::Jump(stack),
+                // An uncaught `throw`: the runtime machinery has no in-body
+                // handler to dispatch to and always escapes. The ip is the step
+                // after the throw, which the escaping path uses to close any open
+                // for-of loop up to the throw site.
+                Step::Throw { .. } => {
+                    TermRec::Throw(stack.pop().ok_or(Unsupported::Stack)?, ti + 1)
+                }
                 Step::JumpIfFalse(_) | Step::JumpIfTrue(_) => {
                     TermRec::Branch(stack.pop().ok_or(Unsupported::Stack)?, stack)
                 }
@@ -468,6 +475,13 @@ fn lift_impl(body: &CompiledBody, guard_reads: bool) -> Result<Function, Unsuppo
         let rec = term_rec[bi].as_ref().ok_or(Unsupported::Invalid)?;
         match rec {
             TermRec::Ret(v) => builder.term(bi as BlockId, Term::Return(Some(*v))),
+            TermRec::Throw(v, ip) => builder.term(
+                bi as BlockId,
+                Term::Throw {
+                    value: *v,
+                    ip: *ip as u64,
+                },
+            ),
             TermRec::FallOff => {
                 let undefined = builder.emit(
                     bi as BlockId,
@@ -866,6 +880,10 @@ enum TermRec {
     FallOff,
     Jump(Vec<ValueId>),
     Branch(ValueId, Vec<ValueId>),
+    /// An uncaught throw: the thrown value plus the interpreter ip the escaping
+    /// machinery scans for open for-of loops. A liftable body has no try/finally
+    /// (a body with `EnterTry` is refused), so there is no in-body handler.
+    Throw(ValueId, usize),
     /// A fused test: the condition is emitted from the step at terminator time
     /// (it reads its operands itself), and the stack is passed to both edges.
     /// `counter` is captured here, in the first pass, because the fused-loop
@@ -947,7 +965,7 @@ fn block_successors(
     }
     match &steps[last] {
         Step::Return => Ok(Vec::new()),
-        Step::Throw { .. } => Err(Unsupported::step("Throw")),
+        Step::Throw { .. } => Ok(Vec::new()),
         _ => Err(Unsupported::Invalid),
     }
 }
@@ -3891,7 +3909,11 @@ mod tests {
     }
 
     #[test]
-    fn a_throw_is_unsupported() {
+    fn a_throw_lifts_to_an_uncaught_throw_terminator() {
+        // A body with a try/finally is refused via `EnterTry`, so a throw it sees
+        // has no in-body handler: it lowers to `Term::Throw`, carrying the step
+        // after the throw as the ip the escaping machinery uses to close any
+        // open for-of loop.
         let b = body(
             vec![
                 Step::Push(Value::Number(1.0)),
@@ -3901,7 +3923,11 @@ mod tests {
             ],
             0,
         );
-        assert_eq!(lift(&b).unwrap_err(), Unsupported::step("Throw"));
+        let func = lift(&b).expect("a throw lifts");
+        match &func.block(func.entry()).term {
+            Some(crate::opt::ir::Term::Throw { ip, .. }) => assert_eq!(*ip, 2),
+            other => panic!("expected a Throw terminator, got {other:?}"),
+        }
     }
 
     #[test]

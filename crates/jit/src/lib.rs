@@ -3422,6 +3422,34 @@ mod tests {
     }
 
     #[test]
+    fn opt_tier_throw_matches_the_interpreter() {
+        // A body whose `throw` has no in-body handler (the try/catch is in the
+        // caller) lifts as a `Term::Throw`; the escaping machinery must set the
+        // pending error and the caller must observe it exactly as the
+        // interpreter does. `f` also runs enough times to tier up.
+        let source = "function f(x) { if (x > 3) throw 7; return x; } \
+                      var out = 0; \
+                      for (var i = 0; i < 400; i++) { \
+                        try { out += f(i & 7); } catch (e) { out += e; } \
+                      } \
+                      out;";
+        let interp = {
+            let mut agent = runtime::Agent::new();
+            agent.initialize_host_defined_realm().expect("realm");
+            agent.run_script(source).expect("interp runs")
+        };
+        let before = crate::opt_lower::OPT_COMPILED.load(Ordering::Relaxed);
+        let (value, compiled) = with_opt_jit_agent(|agent| agent.run_script(source).expect("runs"));
+        let lowered = crate::opt_lower::OPT_COMPILED.load(Ordering::Relaxed) - before;
+        assert_eq!(value, interp, "a lifted `throw` must match the interpreter");
+        assert!(compiled >= 1, "{compiled} bodies compiled");
+        assert!(
+            lowered >= 1,
+            "the throwing body must enter the optimizing tier, lowered {lowered}"
+        );
+    }
+
+    #[test]
     fn installed_jit_runs_a_member_callee() {
         // `return o.f(1) + 1` — a member callee (plain `CallFast`), no loop.
         // Cut 69: both bodies are straight-line, so the call repeats 17×

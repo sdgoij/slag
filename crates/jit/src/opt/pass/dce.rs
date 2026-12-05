@@ -74,7 +74,7 @@ fn used_values(func: &Function) -> Vec<bool> {
                     used[arg as usize] = true;
                 }
             }
-            Some(Term::Return(Some(v)) | Term::Throw(v)) => used[*v as usize] = true,
+            Some(Term::Return(Some(v)) | Term::Throw { value: v, .. }) => used[*v as usize] = true,
             _ => {}
         }
     }

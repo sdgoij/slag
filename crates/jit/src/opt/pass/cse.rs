@@ -124,7 +124,7 @@ fn rewrite_uses(func: &mut Function, subst: &[Option<ValueId>]) {
                 then_args.iter_mut().for_each(map);
                 else_args.iter_mut().for_each(map);
             }
-            Some(Term::Return(Some(v)) | Term::Throw(v)) => map(v),
+            Some(Term::Return(Some(v)) | Term::Throw { value: v, .. }) => map(v),
             _ => {}
         }
     }

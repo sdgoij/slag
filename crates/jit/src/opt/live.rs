@@ -93,7 +93,7 @@ fn terminator_uses(term: Option<&Term>, out: &mut Vec<ValueId>) {
             out.extend_from_slice(then_args);
             out.extend_from_slice(else_args);
         }
-        Some(Term::Return(Some(value))) | Some(Term::Throw(value)) => out.push(*value),
+        Some(Term::Return(Some(value))) | Some(Term::Throw { value, .. }) => out.push(*value),
         _ => {}
     }
 }

@@ -162,7 +162,7 @@ pub fn run(func: &mut Function) -> bool {
         // `Value` boundary.
         let mut needs: Vec<ValueId> = Vec::new();
         match &func.block(b).term {
-            Some(Term::Return(Some(v))) | Some(Term::Throw(v)) => needs.push(*v),
+            Some(Term::Return(Some(v))) | Some(Term::Throw { value: v, .. }) => needs.push(*v),
             Some(Term::Branch { cond, .. }) => needs.push(*cond),
             _ => {}
         }
@@ -195,7 +195,7 @@ pub fn run(func: &mut Function) -> bool {
             }
         };
         match &mut func.block_mut(b).term {
-            Some(Term::Return(Some(v))) | Some(Term::Throw(v)) => replace(v),
+            Some(Term::Return(Some(v))) | Some(Term::Throw { value: v, .. }) => replace(v),
             Some(Term::Branch { cond, .. }) => replace(cond),
             _ => {}
         }

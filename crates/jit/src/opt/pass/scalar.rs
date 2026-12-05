@@ -517,7 +517,7 @@ fn terminator_args(block: &Block) -> Vec<ValueId> {
             .chain(then_args.iter().copied())
             .chain(else_args.iter().copied())
             .collect(),
-        Some(Term::Return(Some(v)) | Term::Throw(v)) => vec![*v],
+        Some(Term::Return(Some(v)) | Term::Throw { value: v, .. }) => vec![*v],
         _ => Vec::new(),
     }
 }
@@ -570,7 +570,7 @@ fn rewrite_uses(func: &mut Function, subst: &[Option<ValueId>]) {
                     resolve(arg);
                 }
             }
-            Some(Term::Return(Some(value)) | Term::Throw(value)) => resolve(value),
+            Some(Term::Return(Some(value)) | Term::Throw { value, .. }) => resolve(value),
             _ => {}
         }
     }

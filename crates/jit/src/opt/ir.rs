@@ -643,7 +643,13 @@ pub enum Term {
         else_args: Vec<ValueId>,
     },
     Return(Option<ValueId>),
-    Throw(ValueId),
+    /// An uncaught `throw`: the value plus the interpreter ip the throw site
+    /// reports (the escaping machinery closes open for-of iterators up to it).
+    /// A body with a try/finally never lifts, so no in-body handler exists.
+    Throw {
+        value: ValueId,
+        ip: u64,
+    },
     Unreachable,
 }
 

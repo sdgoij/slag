@@ -149,7 +149,7 @@ pub fn verify(func: &Function) -> Result<(), Error> {
             Some(Term::Return(Some(v))) => {
                 check_use(b, term_pos, *v, &def_block, &def_pos, &dom)?;
             }
-            Some(Term::Throw(v)) => {
+            Some(Term::Throw { value: v, .. }) => {
                 check_use(b, term_pos, *v, &def_block, &def_pos, &dom)?;
             }
             Some(Term::Return(None) | Term::Unreachable) => {}
@@ -231,7 +231,7 @@ fn successors(term: &Term) -> Vec<BlockId> {
             else_block,
             ..
         } => vec![*then_block, *else_block],
-        Term::Return(_) | Term::Throw(_) | Term::Unreachable => Vec::new(),
+        Term::Return(_) | Term::Throw { .. } | Term::Unreachable => Vec::new(),
     }
 }
 

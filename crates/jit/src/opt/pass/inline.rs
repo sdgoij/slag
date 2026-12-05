@@ -480,7 +480,7 @@ fn replace_uses(func: &mut Function, from: ValueId, to: ValueId) {
                     }
                 }
             }
-            Some(Term::Return(Some(v)) | Term::Throw(v)) if *v == from => *v = to,
+            Some(Term::Return(Some(v)) | Term::Throw { value: v, .. }) if *v == from => *v = to,
             _ => {}
         }
     }

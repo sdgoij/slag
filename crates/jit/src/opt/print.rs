@@ -60,7 +60,7 @@ fn term_line(term: Option<&Term>) -> String {
         ),
         Some(Term::Return(Some(v))) => format!("return v{v}"),
         Some(Term::Return(None)) => "return".to_string(),
-        Some(Term::Throw(v)) => format!("throw v{v}"),
+        Some(Term::Throw { value: v, .. }) => format!("throw v{v}"),
         Some(Term::Unreachable) => "unreachable".to_string(),
         None => "<no terminator>".to_string(),
     }
