@@ -211,8 +211,12 @@ impl JitEngine {
                         resolved
                     };
                     crate::opt::pass::run(&mut ir, Some(body), &sites, &mut resolve);
-                    if std::env::var("JIT_DUMP_IR").is_ok() {
-                        eprintln!("--- IR ---\n{}", crate::opt::print::dump(&ir));
+                    if std::env::var("JIT_DUMP_IR").is_ok() && site_wanted() {
+                        eprintln!(
+                            "--- site {} IR ---\n{}",
+                            CURRENT_BODY_SITE.load(std::sync::atomic::Ordering::Relaxed),
+                            crate::opt::print::dump(&ir)
+                        );
                         eprintln!("--- census ---\n{}", crate::opt::census::report(&ir));
                     }
                     // A body that lifted but that the IR lowerer declines falls
@@ -289,10 +293,14 @@ pub(crate) static CURRENT_BODY_SITE: std::sync::atomic::AtomicU64 =
 /// `body_site`) must name the live site — so `JIT_DUMP_CLIF=1 JIT_DUMP_SITE=41`
 /// dumps only body 41 and not every body a run compiles.
 pub(crate) fn dump_wanted() -> bool {
+    std::env::var("JIT_DUMP_CLIF").is_ok() && site_wanted()
+}
+
+/// Whether the optional `JIT_DUMP_SITE` filter names the body currently
+/// compiling (true when unset). Shared by the CLIF and opt-IR dumps so a hot
+/// body can be read in isolation.
+fn site_wanted() -> bool {
     use std::sync::atomic::Ordering;
-    if std::env::var("JIT_DUMP_CLIF").is_err() {
-        return false;
-    }
     match std::env::var("JIT_DUMP_SITE")
         .ok()
         .and_then(|value| value.trim().parse::<u64>().ok())

@@ -366,7 +366,9 @@ and the RIP-relative pool holds the tag/mask literals). The instruction mix is
 
 So the cost is the *shape* of the code, not a missing optimization pass: the
 opt tier keeps a block boundary per tag guard, and regalloc pays (535 spills) for
-the live values crossing those boundaries.
+the live values crossing those boundaries. (The second pass below overturns half
+of this: the block boundaries are emitted by `opt_lower`, not carried by the IR,
+and removing them does not move the benchmark.)
 
 Concrete candidate fixes, cheapest first (all need the `slag-jit` opt-tier skill
 and a same-session A/B — `register-tier-plan.md` already refused the loop-hoisted
@@ -404,6 +406,88 @@ and the 535 spills come from the loop's live set across the per-op guard
 boundaries, which needs (2) block coalescing or (3) decode CSE, or a real
 type-narrowing that keeps the guard off the hot path (and the hoisted
 `HoistGuard` shape is already refused).
+
+### Second pass (2026-12-05): the opt IR is already tiny — the bloat is `opt_lower`
+
+The candidate list above assumed the 990-block / ~3500-instruction body 41 came
+from a large SSA IR that a pass could compact. It does not. Dumping the IR
+itself settles it (`JIT_DUMP_IR=1 JIT_DUMP_SITE=41`, now labelled with the site;
+the IR dump used to print every body):
+
+| site | opt IR blocks | IR ops | emitted CLIF | emitted blocks |
+|---|---|---|---|---|
+| 41 | **3** | ~25 | 4628 lines | **990** |
+| 48 | **7** | | | |
+| 57 | **13** (1 loop) | | | |
+| 37 | **7** (1 loop) | | | |
+
+So (2) **block coalescing is inapplicable**: there is nothing to coalesce in a
+3-block IR. The hundreds of tiny blocks are *emitted* by `opt_lower`, one
+`brif` per tag check / probe gate / helper prologue. Site 41's whole body is
+six frame loads, four member reads, one element read, two member stores and one
+`Call`; the `Call` alone expands to ~650 blocks and 23 `call_indirect` sites
+(`emit_leaf_call` emits the record gate, the probe/restamp split, the in-frame
+fill, the env lane, the certified lane and `call_slow` for *every* call).
+
+And (3) **decode CSE has nothing to win**: a `ushr $44` tag decode appears ~11
+times in the 1122-`movq` disassembly; the instruction mass is register-move
+and block-boundary traffic, not repeated decodes. The 571-of-1138 `%rsp`
+moves reproduce the earlier spill count, but with a 3-block IR the cause cannot
+be IR-level fragmentation.
+
+**Direct test of the emitted-shape hypothesis (2026-12-05, reverted):** added
+`SLAG_CALL_SHAPE=outline`, replacing `emit_leaf_call` at an `Op::Call` with one
+`CertifiedCall` helper call plus the `CallSlow` fallback (semantically the
+`cert` lane, minus the inlined gate/probe/fill/env lanes). Same-binary,
+interleaved, 5 pairs on richards: the body shrank 990 -> 338 blocks and 4628 ->
+4242 CLIF lines (30 `call_indirect` -> 1), yet wall time was **neutral to ~3%
+slower** (1700/1733/1734/1677/1668 vs 1971/1571/1684/1705/1602 ms). Removing
+the cold call-lane blocks does not move richards: the unexecuted 90% of the
+body costs i-cache and compile time, not the hot path. Reverted.
+
+**Trial inlining is inert by default and a regression when forced.**
+`sites_from_feedback` reports `"N steps, no store"` for every richards body:
+`CompiledBody.feedback` is allocated lazily *only* when `SLAG_FEEDBACK` is set
+(`runtime/src/ir.rs`, the field's own doc), so with a default build the inliner
+never sees a monomorphic site — `SLAG_INLINE=1` alone is a no-op, and
+`SLAG_FEEDBACK=1 SLAG_INLINE=1` measures **~18% slower**
+(1799/1876/1876 vs 1576/1610/1560 ms). `SLAG_TRACE=inline` shows the sites
+splicing once feedback exists; the splice duplicates each callee's own
+`emit_leaf_call` expansion, so code size explodes faster than calls disappear.
+Do not revive it as a richards lever.
+
+**What the cost actually is.** With ~250k certified calls per `runRichards`
+(49.9M / 200) and 5.7 ms per iteration on a ~3.4 GHz core, the budget is ~78
+cycles per call *including the callee*. Node fits the same work in ~4 cycles
+per call only by inlining and specializing types. Per-call bookkeeping
+(`certified_lane_inline`: stack fill, `ecma_function` lookup, ctx build, scratch
+save) is measured at 29% of the run; the rest is the callee bodies' own
+inlined probes and helper calls. There is no remaining single pass-shaped
+lever here.
+
+Two concrete leads remain, both blocked by an invariant rather than by code
+shape:
+
+- **The per-call `vm.stack` fill.** `certified_lane_inline` does
+  `vm.stack.resize(base + buf_len, Undefined)` and `restore_scratch` truncates
+  it every call, so ~`frame + stack_usage + JIT_STACK_SLACK(16) +
+  JIT_INLINE_HEADROOM(4)` slots are re-written per call; `lane_stats` puts it
+  at the largest frame-build phase. It is GC-mandatory *as written* because
+  `impl Trace for Vm` traces `vm.stack` wholesale, so every traced slot must
+  hold a valid `Value`. It can be made amortized with a monotonic
+  initialized-length watermark *provided* the watermark is invalidated on every
+  reallocation (`as_ptr`/`capacity` both checked at entry, then `reserve`d to
+  `stack_cap` so no realloc can occur inside the lane). Any write above the
+  watermark must stay `Value::Undefined` — never stale heap pointers. Do not
+  land this without auditing every `vm.stack` mutation.
+- **The per-call `ecma_function` lookup.** A `RefCell` borrow plus a
+  `FunctionTable` hash per call. Caching the `EcmaFunction` contents (or a
+  pointer to it) in the call record is **unsound**: `reap_dead_functions`
+  removes records and `purge_compiled_bodies` documents box-address reuse, so
+  a recycled box at the same `body_site` passes every existing identity gate
+  while naming a *different* closure's environment. Caching the environment
+  bits would silently bind the wrong variables. The lookup stays unless the
+  record gains a generation that box reclamation bumps.
 
 ## Gates
 
