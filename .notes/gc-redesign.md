@@ -1,6 +1,13 @@
 # GC redesign: precise roots first, then incremental mark-sweep
 
-## Status (stage B started)
+## Status (stages A-D landed)
+
+Stage A (accounting/policy), B (precise roots, scan and `StressSuppress`
+deleted), C (incremental marking) and D (geometric size-class ladder) are all
+landed on `main`. Stage E (a moving young generation) is explicitly not planned;
+`Handle<T>` is still a raw box pointer, so nothing that moves may be introduced
+by accident. The remaining work is measurement against the exit criteria
+(large-heap pause/RSS on a real workload), not new collector structure.
 
 - `crux::heap::RootScope` (with `root_value` / `root_box`) roots a box
   explicitly; `trace_root_scopes` feeds the slots into every collection
@@ -839,6 +846,36 @@ Validation for the landing: `cargo test --workspace`, `clippy -D warnings`,
 (408), `annexB --sample 16` and `intl402 --sample 8` all **0 fail / 0 crash**
 under `--gc-stress --batch 1`, with only the known per-allocation-throughput
 hangs; `language --sample 32` at the normal cadence is 751/751.
+
+**Stage C lands: incremental marking.** The major mark is now a resumable
+cycle. A cycle starts at a safe point when the growth threshold fires, and each
+following safe point drains up to `MARK_SLICE_BUDGET` (32 768) marked boxes.
+`Heap::collect_incremental` keeps the grey worklist, re-seeds the precise roots
+at every slice (so a `RootScope`/pin/throw root registered mid-cycle is reached),
+and finishes with the same `sweep_marked` the full collector uses (ephemeron
+fixpoint, weak compaction, arena sweep). Two safety rules make it sound with the
+existing barrier:
+
+- a store during a cycle shades a white child whatever the target's colour;
+- a box allocated during a cycle is shaded at allocation, which also covers a
+  store that skips the barrier (the known young-value-into-old-cell shape).
+
+Minors are disabled while a cycle is active (a minor could sweep a white young
+box the major has not reached). A full collection (host `gc()`, stress mode)
+*abandons* a cycle in flight, so it first clears every mark and grey bit: the
+full mark skips a set bit without tracing its children, and a leftover grey from
+the abandoned cycle would otherwise be swept while reachable. That reset is what
+the sibling-context unit test caught. `--gc-stress` still takes the complete
+stop-the-world path, so the root audit is unchanged.
+
+**Stage D lands: size-class ladder + large-object reuse.** Free classes are the
+same 16-byte ladder to 4096 and then geometric (8192, 16384, … 2 GiB). A box's
+arena footprint is its class size (the header records it, so the arena walk
+stays exact), and a slot from a geometric class is reused by any request in that
+class. A large-box churn now recycles its chunk instead of bumping a new one per
+box; a chunk with no live box is still released whole (with its free-list
+entries purged). Unit tests cover the ladder and a 16-iteration 900 KB churn
+staying within one extra 2 MiB of committed arena.
 
 ## Why the present design cannot be tuned into a good one
 

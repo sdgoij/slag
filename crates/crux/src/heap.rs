@@ -234,6 +234,9 @@ const FLAG_REMEMBERED: u32 = 1 << 3;
 /// (thousands per minor, mostly duplicates of a few boxes) and measured as the
 /// dominant fixed cost of a minor on an allocation loop.
 const FLAG_MINOR_SEEN: u32 = 1 << 4;
+/// Incremental marking (stage C): the box is grey — reachable but its children
+/// have not been traced yet. Cleared when it is popped and marked black.
+const FLAG_GREY: u32 = 1 << 5;
 
 /// The per-type entry points stored in every box header, so the arena walk
 /// can trace and drop a box it only knows by address.
@@ -309,6 +312,21 @@ impl GcHeader {
             flags | FLAG_MARK
         } else {
             flags & !FLAG_MARK
+        });
+    }
+
+    #[inline]
+    fn is_grey(&self) -> bool {
+        self.flags.get() & FLAG_GREY != 0
+    }
+
+    #[inline]
+    fn set_grey(&self, grey: bool) {
+        let flags = self.flags.get();
+        self.flags.set(if grey {
+            flags | FLAG_GREY
+        } else {
+            flags & !FLAG_GREY
         });
     }
 
@@ -492,7 +510,7 @@ impl<T: Trace> Gc<T> {
     /// `Box::new` malloc with a bump + size-classed free-list reuse inside
     /// one heap borrow.
     pub fn new(value: T) -> Gc<T> {
-        let size = round_up(size_of::<GcBox<T>>(), ARENA_GRANULARITY);
+        let size = class_size(size_of::<GcBox<T>>());
         let (gc, stress) = with_alloc_state(|heap, state| {
             let raw = heap.alloc(size, align_of::<GcBox<T>>()) as *mut GcBox<T>;
             // SAFETY: `raw` is a fresh arena slot (bumped or reused) of at
@@ -523,6 +541,9 @@ impl<T: Trace> Gc<T> {
         if stress {
             maybe_stress_collect(gc.as_any());
         }
+        // Stage C: a box allocated during an incremental major is grey, so it is
+        // traced even if the store that makes it reachable skips the barrier.
+        shade(gc.as_any());
         gc
     }
 
@@ -578,7 +599,7 @@ impl<T: Trace> Gc<T> {
     /// `*T` before returning (the slot starts uninitialized); it must not
     /// allocate through the heap (the heap is mutably borrowed here).
     pub fn new_in_place(init: impl FnOnce(*mut T)) -> Gc<T> {
-        let size = round_up(size_of::<GcBox<T>>(), ARENA_GRANULARITY);
+        let size = class_size(size_of::<GcBox<T>>());
         let (gc, stress) = with_alloc_state(|heap, state| {
             let raw = heap.alloc(size, align_of::<GcBox<T>>()) as *mut GcBox<T>;
             // SAFETY: `raw` is a fresh arena slot (bumped or reused) of at
@@ -605,6 +626,7 @@ impl<T: Trace> Gc<T> {
         if stress {
             maybe_stress_collect(gc.as_any());
         }
+        shade(gc.as_any());
         gc
     }
 
@@ -634,7 +656,7 @@ impl<T: Trace> Gc<T> {
         );
         let payload_offset = std::mem::offset_of!(GcBox<T>, data);
         let tail_offset = align_up(payload_offset + std::mem::size_of::<T>(), tail_align);
-        let size = round_up(tail_offset.saturating_add(tail_bytes), ARENA_GRANULARITY);
+        let size = class_size(tail_offset.saturating_add(tail_bytes));
         debug_assert!(
             size <= u32::MAX as usize,
             "a tailed box must fit its header's size field"
@@ -667,6 +689,7 @@ impl<T: Trace> Gc<T> {
         if stress {
             maybe_stress_collect(gc.as_any());
         }
+        shade(gc.as_any());
         gc
     }
 
@@ -942,20 +965,46 @@ struct ArenaChunk {
     end: usize,
 }
 
-/// The number of free-list size classes: one per 16-byte rounded size from
-/// 16 to `FREE_CLASSES * 16` (4096). A direct-mapped array — the hot
-/// allocation path indexes by `size >> 4` instead of hashing (the FxHash
-/// HashMap lookup was ~10ns/alloc on the construct bench). Boxes larger
-/// than the last class bump-allocate and their slots are not reused (rare).
-const FREE_CLASSES: usize = 256;
+/// The number of free-list size classes. The first 256 are one per 16-byte
+/// rounded size from 16 to 4096 (`size >> 4` indexes them directly). Past
+/// 4096 the ladder is geometric — 8192, 16384, … — so a large-box churn (a
+/// compiler's emitted buffers, a repeated `ArrayBuffer`) reuses its slots
+/// instead of bumping a new chunk per box.
+const FREE_CLASSES: usize = 256 + 20;
 
-/// The free-list slot index for a rounded box size, or `None` when the
-/// size exceeds the classes (those boxes' slots are not reclaimed).
+/// The arena footprint a box of `size` bytes occupies: a 16-byte multiple up
+/// to 4096, then the next geometric class. The header records this class size,
+/// not the request, because the arena walk steps by it and a free-list slot may
+/// only be handed to a request of the same class.
+#[inline]
+fn class_size(size: usize) -> usize {
+    if size <= ARENA_GRANULARITY << 8 {
+        return round_up(size, ARENA_GRANULARITY);
+    }
+    let mut class = ARENA_GRANULARITY << 9;
+    while class < size {
+        class = class.saturating_mul(2);
+    }
+    class
+}
+
+/// The free-list slot index for a class size, or `None` when the size exceeds
+/// the ladder (those boxes' slots are not reclaimed).
 #[inline]
 fn free_index(size: usize) -> Option<usize> {
-    (ARENA_GRANULARITY..=FREE_CLASSES * ARENA_GRANULARITY)
-        .contains(&size)
-        .then(|| size / ARENA_GRANULARITY - 1)
+    if size <= ARENA_GRANULARITY << 8 {
+        return (size >= ARENA_GRANULARITY).then(|| size / ARENA_GRANULARITY - 1);
+    }
+    let mut class = ARENA_GRANULARITY << 9;
+    let mut index = 1 << 8;
+    while class < size {
+        class <<= 1;
+        index += 1;
+        if index >= FREE_CLASSES {
+            return None;
+        }
+    }
+    (size == class).then_some(index)
 }
 
 /// The mark-sweep heap. One per isolate, in a [`HeapState`]; a thread with no
@@ -1134,6 +1183,11 @@ impl HeapState {
 
     /// A fresh collector state: an empty arena, every table at its default.
     pub fn new() -> Self {
+        // A fresh heap has no boxes for a previous thread-local marking cycle to
+        // refer to; drop any stale worklist (an isolate can be entered on a
+        // different thread, where this thread-local says nothing about it).
+        MARK_ACTIVE.with(|active| active.set(false));
+        MARK_WORK.with(|work| work.borrow_mut().clear());
         Self {
             heap: RefCell::new(Heap::new()),
             alloc_since_collect: Cell::new(0),
@@ -2091,6 +2145,38 @@ fn barrier_target<T: Trace>(target: &T) -> GcAny {
     GcAny(addr as *mut GcHeader)
 }
 
+// The incremental major's mark state (stage C). The worklist holds grey box
+// base addresses; the write barrier shades a white value stored while a cycle
+// is active. Per thread, like the remembered set it complements.
+thread_local! {
+    static MARK_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static MARK_WORK: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Whether an incremental major marking cycle is in progress. A minor must not
+/// run while one is: it would sweep a white young box the major has not reached
+/// yet.
+pub fn marking_active() -> bool {
+    MARK_ACTIVE.with(|active| active.get())
+}
+
+/// Grey `any` for the incremental major, unless it is already marked or grey.
+#[inline]
+fn shade(any: GcAny) {
+    if !MARK_ACTIVE.with(|active| active.get()) {
+        return;
+    }
+    // SAFETY: every shaded box is a live box (a root or a traced child).
+    unsafe {
+        let header = any.0;
+        if !(*header).is_live() || (*header).is_marked() || (*header).is_grey() {
+            return;
+        }
+        (*header).set_grey(true);
+        MARK_WORK.with(|work| work.borrow_mut().push(any.addr()));
+    }
+}
+
 /// A5.1: whether `value` is a heap reference whose box is young. Read by the
 /// dirty-bound assertion (verify mode only).
 pub fn value_box_is_young(value: crate::value::Value) -> bool {
@@ -2105,6 +2191,11 @@ pub fn value_box_is_young(value: crate::value::Value) -> bool {
 /// dirty slot (A5.1) on that same path when the caller supplies one.
 #[inline]
 fn remember_if_young(target: GcAny, child: GcAny, dirty: Option<u32>) {
+    // Stage C: a store during an incremental major must shade a white child
+    // even when the target is young — the tricolor invariant is about the
+    // mark, not the generation. `shade` is a single thread-local check when no
+    // cycle is running.
+    shade(child);
     // SAFETY: both are live boxes (the rooting discipline).
     unsafe {
         let header = target.0;
@@ -3848,6 +3939,23 @@ impl Heap {
     /// [`Heap::collect_compacting`]: drain the roots iteratively, run the GC-4
     /// compaction hook, then sweep. Returns the addresses of the swept boxes.
     fn collect_from_work(&mut self, roots: &[GcAny], compact: &mut CompactHook<'_>) -> Vec<usize> {
+        // A full collection supersedes any incremental cycle in flight. The
+        // abandoned cycle may have left mark and grey bits on boxes, and the
+        // mark loop below skips a set bit without tracing that box's children —
+        // so clearing them is required, not cosmetic (a grey child would be
+        // swept while reachable).
+        let stale_marks = marking_active();
+        MARK_ACTIVE.with(|active| active.set(false));
+        MARK_WORK.with(|work| work.borrow_mut().clear());
+        if stale_marks {
+            self.for_each_live(|header| {
+                // SAFETY: `header` belongs to a live box.
+                unsafe {
+                    (*header).set_marked(false);
+                    (*header).set_grey(false);
+                }
+            });
+        }
         // A2: the barrier's exactness is only testable while the young bits
         // still describe the pre-collection heap, so it runs first.
         self.verify_barrier(roots);
@@ -3875,24 +3983,101 @@ impl Heap {
         // imprecise but safe. The next collection retries.
         let aborted = ABORT_SWEEP.with(|abort| abort.replace(false));
         if aborted {
-            // Reset the marks and promote every live box (the sweep is
-            // skipped, so nothing else is reclassified), keeping the young
-            // list drained. Retaining everything is imprecise but safe; the
-            // next collection retries.
-            self.for_each_live(|header| {
-                // SAFETY: `header` belongs to a live box.
-                unsafe {
-                    (*header).set_marked(false);
-                    (*header).set_young(false);
-                }
-            });
-            self.clear_young();
-            self.debug_assert_young_drained();
-            self.drain_remembered();
-            bump_collection_generation();
-            compact(&[], &mut |_| {});
+            self.retain_everything(compact);
             return Vec::new();
         }
+        self.sweep_marked(compact)
+    }
+
+    /// Abandon a collection before its sweep: reset every mark and promote
+    /// every live box, because the sweep is skipped and nothing else
+    /// reclassifies them. Retaining everything is imprecise but safe; the next
+    /// collection retries.
+    fn retain_everything(&mut self, compact: &mut CompactHook<'_>) {
+        self.for_each_live(|header| {
+            // SAFETY: `header` belongs to a live box.
+            unsafe {
+                (*header).set_marked(false);
+                (*header).set_grey(false);
+                (*header).set_young(false);
+            }
+        });
+        self.clear_young();
+        self.debug_assert_young_drained();
+        self.drain_remembered();
+        bump_collection_generation();
+        compact(&[], &mut |_| {});
+    }
+
+    /// Stage C: advance the incremental major's marking by up to `budget`
+    /// boxes, starting a cycle when none is active. `None` means the cycle is
+    /// still marking; `Some(swept)` means it finished (and swept) in this
+    /// slice.
+    ///
+    /// The roots are re-seeded every slice: a `RootScope`, pin or throw root
+    /// registered after the cycle began must still be reached, and re-seeding a
+    /// marked box is one flag test. A store into an already-marked box between
+    /// slices is covered by the write barrier's `shade`.
+    pub fn collect_incremental(
+        &mut self,
+        roots: &[GcAny],
+        budget: usize,
+        compact: &mut CompactHook<'_>,
+    ) -> Option<Vec<usize>> {
+        if !marking_active() {
+            // A2 first, while the pre-cycle young bits still describe the heap.
+            self.verify_barrier(roots);
+            MARK_ACTIVE.with(|active| active.set(true));
+            MARK_WORK.with(|work| work.borrow_mut().clear());
+        }
+        for &root in roots {
+            shade(root);
+        }
+        let mut drained = 0usize;
+        loop {
+            if drained >= budget {
+                break;
+            }
+            let Some(addr) = MARK_WORK.with(|work| work.borrow_mut().pop()) else {
+                break;
+            };
+            // SAFETY: a shaded address names a live box; the mark bit breaks
+            // cycles.
+            unsafe {
+                let any = GcAny(addr as *mut GcHeader);
+                (*any.0).set_grey(false);
+                if (*any.0).is_marked() {
+                    continue;
+                }
+                (*any.0).set_marked(true);
+                any.trace(&mut |child| shade(child));
+            }
+            drained += 1;
+        }
+        if ABORT_SWEEP.with(|abort| abort.get()) {
+            ABORT_SWEEP.with(|abort| abort.set(false));
+            EPHEMERONS.with(|slot| slot.borrow_mut().clear());
+            MARK_ACTIVE.with(|active| active.set(false));
+            MARK_WORK.with(|work| work.borrow_mut().clear());
+            self.retain_everything(compact);
+            return Some(Vec::new());
+        }
+        let empty = MARK_WORK.with(|work| work.borrow().is_empty());
+        if empty {
+            resolve_ephemerons();
+            EPHEMERONS.with(|slot| slot.borrow_mut().clear());
+            let empty = MARK_WORK.with(|work| work.borrow().is_empty());
+            if empty {
+                MARK_ACTIVE.with(|active| active.set(false));
+                return Some(self.sweep_marked(compact));
+            }
+        }
+        None
+    }
+
+    /// The EC-4 retention and the arena sweep after a completed mark. Shared by
+    /// the full collector and the incremental cycle's finishing slice.
+    fn sweep_marked(&mut self, compact: &mut CompactHook<'_>) -> Vec<usize> {
         // GC-4: the compaction hook sees the would-be-swept addresses while
         // the boxes are still allocated. Retained boxes are marked and
         // re-traced, and the ephemeron fixpoint re-runs (a retained
@@ -3948,6 +4133,7 @@ impl Heap {
                             // place (A1) — the young bit is what a minor
                             // collection partitions on.
                             (*header).set_marked(false);
+                            (*header).set_grey(false);
                             (*header).set_young(false);
                         } else {
                             // Dead: clear the live bit (the walk then skips the
@@ -4236,6 +4422,44 @@ mod tests {
         let gc = Gc::new(Node::default());
         gc.next.borrow_mut().replace(Gc::new(Node::default()));
         assert!(gc.next.borrow().is_some());
+    }
+
+    #[test]
+    fn the_size_ladder_rounds_large_boxes_geometrically() {
+        assert_eq!(class_size(16), 16);
+        assert_eq!(class_size(4000), 4000);
+        assert_eq!(class_size(4096), 4096);
+        assert_eq!(class_size(4097), 8192);
+        assert_eq!(class_size(8192), 8192);
+        assert_eq!(class_size(9001), 16384);
+        assert_eq!(free_index(8192), Some(256));
+        assert_eq!(free_index(16384), Some(257));
+        assert_eq!(free_index(9000), None);
+    }
+
+    #[test]
+    fn a_large_box_churn_reuses_its_class_slot() {
+        struct Marker;
+        impl Trace for Marker {
+            fn trace(&self, _visit: &mut dyn FnMut(GcAny)) {}
+        }
+        let collect = || with_heap_mut(|heap: &mut Heap| heap.collect(&[]));
+        let churn = || {
+            let _ = unsafe {
+                Gc::<Marker>::with_tail(900_000, 16, |payload, _tail| payload.write(Marker))
+            };
+            collect();
+        };
+        churn();
+        let committed_after_first = with_heap(|heap| heap.committed_bytes());
+        for _ in 0..16 {
+            churn();
+        }
+        let committed = with_heap(|heap| heap.committed_bytes());
+        assert!(
+            committed <= committed_after_first + (2 << 20),
+            "large-box churn grew the arena: {committed} vs {committed_after_first}"
+        );
     }
 
     #[test]

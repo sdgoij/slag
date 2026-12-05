@@ -2507,6 +2507,11 @@ const NURSERY_BYTES: usize = 16 * 1024 * 1024;
 /// near-empty heap would collect a major every few hundred KiB.
 const MIN_MAJOR_BYTES: usize = 512 * 1024;
 
+/// Stage C: how many boxes one incremental major marking slice traces. A safe
+/// point advances at most this many, so the marking pause is bounded by the
+/// budget rather than the live set; the final slice's sweep is still O(live).
+const MARK_SLICE_BUDGET: usize = 32_768;
+
 /// The error a check point throws when a termination request is outstanding:
 /// V8's termination exception, which is a plain `Error` and not a NativeError.
 pub fn termination_error() -> JsError {
@@ -4634,14 +4639,21 @@ impl Agent {
     /// [`Agent::collect_garbage`] with an extra root: the fresh box of the
     /// allocation that triggered a `--gc-stress` collection (GC-2).
     pub fn collect_garbage_with(&self, extra: Option<GcAny>) {
-        self.collect_with(extra, false);
+        self.collect_with(extra, false, false);
     }
 
     /// A3: a minor (young-generation) collection with an extra root. Only the
     /// boxes allocated since the last collection are at risk, so its cost is
     /// paced by the young cohort rather than the live set.
     pub fn collect_minor_garbage_with(&self, extra: Option<GcAny>) {
-        self.collect_with(extra, true);
+        self.collect_with(extra, true, false);
+    }
+
+    /// Stage C: one slice of an incremental major marking cycle. Starts the
+    /// cycle when none is active (the caller decides a major is due) and
+    /// finishes it — with the sweep — once the mark worklist drains.
+    pub fn collect_incremental_slice(&self) {
+        self.collect_with(None, false, true);
     }
 
     /// Register an observer of this agent's collections
@@ -4659,7 +4671,7 @@ impl Agent {
     /// The shared collection driver: the roots, the weak-compaction hook, and
     /// the abort conditions are identical for both generations; `minor` selects
     /// the young-only collector and its bookkeeping.
-    fn collect_with(&self, extra: Option<GcAny>, minor: bool) {
+    fn collect_with(&self, extra: Option<GcAny>, minor: bool, incremental: bool) {
         let generation = if minor {
             crux::heap::GcGeneration::Minor
         } else {
@@ -4674,8 +4686,10 @@ impl Agent {
         // must not be borrowed while that runs. A collection an observer
         // triggers therefore runs none of its own (see the field's note).
         let observers = std::mem::take(&mut *self.collection_observers.borrow_mut());
-        for observer in &observers {
-            observer.prologue(generation);
+        if !incremental {
+            for observer in &observers {
+                observer.prologue(generation);
+            }
         }
         // GC-2: a native build in progress (the class element build holds
         // `build_roots`) — abort the sweep (retain everything) so its local
@@ -4750,7 +4764,10 @@ impl Agent {
             Some(InstalledHeap)
         };
         let mut swept_addrs = crux::heap::with_heap_mut(|heap| {
-            if minor {
+            if incremental {
+                heap.collect_incremental(&roots, MARK_SLICE_BUDGET, compact)
+                    .unwrap_or_default()
+            } else if minor {
                 heap.collect_minor_compacting(&roots, has_weak, compact)
             } else {
                 heap.collect_compacting(&roots, compact)
@@ -4820,9 +4837,16 @@ impl Agent {
             }
         }
         for observer in &observers {
-            observer.epilogue(generation);
+            if !incremental {
+                observer.epilogue(generation);
+            }
         }
         *self.collection_observers.borrow_mut() = observers;
+        if incremental && crux::heap::marking_active() {
+            // The cycle is still marking: this slice swept nothing and the
+            // major's growth baseline must not move.
+            return;
+        }
         if minor {
             // A minor reclassifies only its own cohort, so the major's growth
             // baseline (the post-major live count) is deliberately untouched.
@@ -4881,6 +4905,14 @@ impl Agent {
         // buffers the collector cannot see; a safe-point collection inside the
         // compile would sweep them, so the compile suppresses this trigger.
         let suppressed = crate::ir::is_compiling();
+        // Stage C: an incremental major is in flight. Advance it instead of
+        // running a minor (which would sweep a white young box the major has
+        // not reached) or re-deciding a major.
+        if !suppressed && !self.gc_stress.get() && crux::heap::marking_active() {
+            self.collect_incremental_slice();
+            self.check_heap_limit();
+            return;
+        }
         let (young, young_bytes) =
             crux::heap::with_heap(|heap| (heap.young_count(), heap.young_bytes()));
         let base = self.last_collected_live.get().max(1024);
@@ -4924,6 +4956,7 @@ impl Agent {
         let young_threshold = self.nursery_threshold.get().saturating_mul(minor_growth);
         let young_byte_threshold = NURSERY_BYTES.saturating_mul(minor_growth);
         if !suppressed
+            && !crux::heap::marking_active()
             && (self.gc_stress.get()
                 || young >= young_threshold
                 || young_bytes >= young_byte_threshold
@@ -4958,7 +4991,15 @@ impl Agent {
                 || old_gen_bytes > major_threshold_bytes)
         {
             self.clear_derived_caches();
-            self.collect_garbage();
+            if self.gc_stress.get() {
+                // The stress mode is the audit: one complete collection per
+                // allocation/safe point, not a sliced one.
+                self.collect_garbage();
+            } else {
+                // Stage C: start or advance the incremental major. The sweep
+                // lands on the slice that drains the worklist.
+                self.collect_incremental_slice();
+            }
         }
         // Drain the promise ids the sweep reclaimed. The entry's traced
         // `PromiseData` holds the settled result and its reactions, which is
