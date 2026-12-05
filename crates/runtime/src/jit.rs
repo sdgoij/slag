@@ -2303,6 +2303,16 @@ mod lane_stats {
     static PRE_CYCLES: AtomicU64 = AtomicU64::new(0);
     static WHOLE_CYCLES: AtomicU64 = AtomicU64::new(0);
 
+    // Per-phase laps of the frame build (see `lap`).
+    pub const PH_LOOKUP: usize = 0;
+    pub const PH_THIS: usize = 1;
+    pub const PH_SCRATCH: usize = 2;
+    pub const PH_RESIZE: usize = 3;
+    pub const PH_FILL: usize = 4;
+    pub const PH_CTX: usize = 5;
+    pub const PH_COUNT: usize = 6;
+    static PHASES: [AtomicU64; PH_COUNT] = [const { AtomicU64::new(0) }; PH_COUNT];
+
     /// A cycle-accurate timestamp. `Instant` on Windows has ~100 ns ticks, too
     /// coarse for a ~10 ns frame build; `rdtsc` resolves single cycles. On a
     /// non-x86 target it reports 0, which makes the ratio meaningless but the
@@ -2354,6 +2364,16 @@ mod lane_stats {
         WHOLE_CYCLES.fetch_add(cycles, Ordering::Relaxed);
     }
 
+    /// Record the ticks since the previous lap into `phase` and advance the
+    /// mark. A no-op on an unsampled call (`mark` is `None`).
+    pub fn lap(mark: &mut Option<u64>, phase: usize) {
+        if let Some(prev) = *mark {
+            let now = now();
+            PHASES[phase].fetch_add(now.wrapping_sub(prev), Ordering::Relaxed);
+            *mark = Some(now);
+        }
+    }
+
     pub fn dump() {
         if !on() {
             return;
@@ -2381,6 +2401,11 @@ mod lane_stats {
         eprintln!(
             "lane\tcalls\t{calls}\n\tlane\tsamples\t{samples}\n\tlane\tpre_cyc\t{pre:.1}\n\tlane\twhole_cyc(incl nested)\t{whole:.1}\n\tlane\tframe_build_pct_of_exec\t{share:.2}"
         );
+        const NAMES: [&str; PH_COUNT] = ["lookup", "this", "scratch", "resize", "fill", "ctx"];
+        for (i, name) in NAMES.iter().enumerate() {
+            let cyc = PHASES[i].load(Ordering::Relaxed) as f64 / samples as f64;
+            eprintln!("\tlane\tphase_{name}\t{cyc:.1}");
+        }
     }
 }
 
@@ -2929,10 +2954,11 @@ fn certified_lane_inline(
 ) -> Result<Option<u64>, JsError> {
     // C1 measurement: time the frame build (everything above `entry`) on a
     // sampled basis. See `lane_stats`.
-    let sample_t0 = if lane_stats::on() && lane_stats::tick() {
-        Some(lane_stats::now())
+    let (sample_t0, mut mark) = if lane_stats::on() && lane_stats::tick() {
+        let first = lane_stats::now();
+        (Some(first), Some(first))
     } else {
-        None
+        (None, None)
     };
     // A callee that is not an ECMAScript function — an engine builtin, a bound
     // function, a proxy — can never be a lane target, and the value decode is
@@ -3049,6 +3075,7 @@ fn certified_lane_inline(
         let entry: JitEntry = unsafe { std::mem::transmute(info.entry) };
         (entry, info.stack_usage, scope.frame_size)
     };
+    lane_stats::lap(&mut mark, lane_stats::PH_LOOKUP);
     let argc = argc as usize;
     // SAFETY: the JIT passes a pointer into its own live stack buffer with
     // `argc` slots (the machine code is suspended for this synchronous call).
@@ -3093,6 +3120,7 @@ fn certified_lane_inline(
     } else {
         None
     };
+    lane_stats::lap(&mut mark, lane_stats::PH_THIS);
     // The nested run reads the callee's environment, function and strictness
     // from the shared `Vm`, and a *different* body may use the shared scratch
     // registers (the `switch` discriminant, the statement-completion register,
@@ -3153,6 +3181,7 @@ fn certified_lane_inline(
             vm.args_base_stack.len(),
         )
     };
+    lane_stats::lap(&mut mark, lane_stats::PH_SCRATCH);
     unsafe {
         let vm = &mut *ctx.vm;
         vm.stack.resize(buf_base + buf_len, Value::Undefined);
@@ -3160,6 +3189,7 @@ fn certified_lane_inline(
             .reserve(vm.stack_cap.saturating_sub(vm.stack.len()));
     }
     let buf_ptr = unsafe { (&mut *ctx.vm).stack.as_mut_ptr().add(buf_base) };
+    lane_stats::lap(&mut mark, lane_stats::PH_RESIZE);
     // The frame fill mirrors `setup_certified_frame` for a gated body: params
     // from the call's arguments (missing stay undefined), TDZ slots
     // uninitialized, `var`s undefined, and the bound `this`. `self_call_eligible`
@@ -3182,6 +3212,7 @@ fn certified_lane_inline(
     if let (Some(slot), Some(value)) = (this_slot, this_value) {
         unsafe { *buf_ptr.add(slot) = value };
     }
+    lane_stats::lap(&mut mark, lane_stats::PH_FILL);
     let frame_ptr = buf_ptr as *mut c_void;
     let stack_ptr = unsafe { buf_ptr.add(frame_len) } as *mut c_void;
     let (apply_builtin_bits, call_builtin_bits) =
@@ -3278,6 +3309,7 @@ fn certified_lane_inline(
         alloc_count: ctx.alloc_count,
     };
     agent.jit_depth += 1;
+    lane_stats::lap(&mut mark, lane_stats::PH_CTX);
     if let Some(t0) = sample_t0 {
         lane_stats::note_pre(lane_stats::now().wrapping_sub(t0));
     }

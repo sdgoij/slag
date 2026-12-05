@@ -259,10 +259,40 @@ many warmup/timed passes the harness runs. richards, stable over three runs:
 That is the number the earlier pessimistic read got wrong (it divided by the
 whole-call average, which includes the callee's nested calls and so is not a
 denominator). **The certified-lane frame build is ~29% of richards execution** —
-so C1 is the right lever after all, and the next step is a per-phase breakdown
-(split the ~185 ticks into lookup / scratch / resize / fill / ctx-build) to see
-which part the inline rework actually removes before committing to the
-`ctx.body` ownership change.
+so C1 is the right lever.
+
+### Per-phase breakdown (2026-12-05)
+
+The timer also laps six phases (each lap is one `rdtsc`, so the per-call total
+rises from ~185 to ~310 ticks with the instrument on; subtract ~20-25 ticks per
+phase for the clock read to read the net cost). richards, stable over three
+runs, raw ticks per call:
+
+| phase | what it covers | ticks |
+|---|---|---|
+| **resize** | `vm.stack.resize(buf_base + buf_len, Undefined)` + `reserve` | **~62-66** |
+| ctx build | the ~40-field nested `JitCallContext` construction | ~56-61 |
+| lookup | `ecma_function` + eligibility + scope + cached descriptor | ~50-54 |
+| scratch | `save_scratch` + the env/body/function swap | ~39 |
+| fill | the `frame_len` frame-fill loop + the `this` slot write | ~34 |
+| this | `OrdinaryCallBindThis` | ~33 |
+
+No single phase dominates; the cost is spread. The two largest are **`resize`**
+and the **nested-context construction**, both ~30-35 net ticks. `resize` grows
+`vm.stack` by `buf_len = frame_len + stack_usage + JIT_STACK_SLACK +
+JIT_INLINE_HEADROOM` and therefore writes `buf_len` `Undefined` slots on every
+call, while the frame fill then overwrites only `frame_len` of them — the slack
+and headroom are written but never used by the frame. That is the most
+attractive C1-adjacent target and the least structural (it is a stack-growth
+question, not the `ctx.body` ownership one), but it is unsafe-sensitive: the
+safe fix is not `set_len` over uninitialized slots unless every compiled body
+provably writes before it reads. `lookup` needs the `ctx.body` ownership change
+above. `ctx build` is ~40 field stores the callee genuinely needs, so moving it
+into CLIF saves little. `fill`/`this` are small.
+
+Next: price a safe `resize` change (grow the region once per outer call, or
+reuse the previous nested segment's tail so the `Undefined` fill is not
+repeated), then the `ctx.body` ownership change for `lookup`.
 
 ## Gates
 
