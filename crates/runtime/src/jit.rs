@@ -2432,18 +2432,17 @@ mod body_stats {
 
     struct Frame {
         site: u64,
-        frame: u32,
         start: u64,
         child: u64,
     }
 
-    #[derive(Clone, Copy)]
+    #[derive(Clone)]
     struct Site {
         site: u64,
         frame: u32,
+        name: String,
         calls: u64,
         self_c: u64,
-        total_c: u64,
     }
 
     #[derive(Default)]
@@ -2481,15 +2480,28 @@ mod body_stats {
         }
     }
 
-    pub fn enter(site: u64, frame: u32) {
+    pub fn enter(site: u64, frame: u32, name: Option<&crux::string::JsString>) {
         ST.with(|st| {
             let mut st = st.borrow_mut();
             st.stack.push(Frame {
                 site,
-                frame,
                 start: now(),
                 child: 0,
             });
+            // On the first visit only, resolve the display name (a String alloc
+            // per new body, not per call).
+            if !st.sites.iter().any(|s| s.site == site) && st.sites.len() < 4096 {
+                let name = name
+                    .map(|n| String::from_utf16_lossy(n.as_slice()))
+                    .unwrap_or_default();
+                st.sites.push(Site {
+                    site,
+                    frame,
+                    name,
+                    calls: 0,
+                    self_c: 0,
+                });
+            }
         });
     }
 
@@ -2505,19 +2517,10 @@ mod body_stats {
             if let Some(parent) = st.stack.last_mut() {
                 parent.child += total;
             }
-            // A body has one site; linear over the (small) site list is fine.
+            // A body has one site, pre-created by `enter`.
             if let Some(site) = st.sites.iter_mut().find(|s| s.site == frame.site) {
                 site.calls += 1;
                 site.self_c += self_c;
-                site.total_c += total;
-            } else if st.sites.len() < 4096 {
-                st.sites.push(Site {
-                    site: frame.site,
-                    frame: frame.frame,
-                    calls: 1,
-                    self_c,
-                    total_c: total,
-                });
             }
         });
     }
@@ -2537,10 +2540,11 @@ mod body_stats {
                 } else {
                     100.0 * s.self_c as f64 / total_self as f64
                 };
-                let self_avg = s.self_c as f64 / s.calls as f64;
+                let self_avg = s.self_c as f64 / s.calls.max(1) as f64;
+                let name: String = s.name.chars().take(40).collect();
                 eprintln!(
-                    "body\tsite\t{}\tframe\t{}\tcalls\t{}\tself_pct\t{share:.2}\tself_avg_cyc\t{self_avg:.1}",
-                    s.site, s.frame, s.calls
+                    "body\tsite\t{}\tframe\t{}\tname\t{}\tcalls\t{}\tself_pct\t{share:.2}\tself_avg_cyc\t{self_avg:.1}",
+                    s.site, s.frame, name, s.calls
                 );
             }
         });
@@ -3452,7 +3456,11 @@ fn certified_lane_inline(
         lane_stats::note_pre(lane_stats::now().wrapping_sub(t0));
     }
     if body_stats::on() {
-        body_stats::enter(function.body_site(), frame_len as u32);
+        body_stats::enter(
+            function.body_site(),
+            frame_len as u32,
+            function.name.as_ref(),
+        );
     }
     // SAFETY: `nested` is the live per-call context the entry expects.
     let result = unsafe {

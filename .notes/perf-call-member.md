@@ -331,11 +331,13 @@ scheduler methods, at 122-2460 self cycles each and 3-15M calls. node runs the
 same 200x richards in 17.8 ms, so its equivalent methods are on the order of
 tens of cycles — slag's compiled bodies are ~10-60x that. **This is the
 remaining richards cost: opt-tier codegen quality of these few bodies, not the
-call lane and not the members.** The next investigation is to name sites 41/48/
-57/53/40/45 (add a compile-time print of the body_site and the function's
-`body_site`/name, or correlate frame size + call count) and read their generated
-CLIF / lifted op stream for the redundant work (`DUP`/`I64` churn, missing
-inlining of element reads, per-op helper calls that the opt lane did not lift).
+call lane and not the members.** The `name` column is mostly empty: the hot
+methods are anonymous `X.prototype.y = function () {…}` assignments and the
+engine does not infer a name from the prototype store (only `runRichards` is
+named), so identity is `site` + frame size + call count. The next investigation
+is to read those bodies' generated CLIF / lifted op stream for redundant work
+(`DUP`/`I64` churn, missing inlining of element reads, per-op helper calls the
+opt lane did not lift).
 
 ## Gates
 
