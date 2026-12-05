@@ -2706,3 +2706,16 @@ over `+` went from ~6.1 ns to ~2.2 ns. `arrays/index_loop` (masked
 is unchanged (12.6 ms both), since the JIT has its own int conversion. The
 whole 83-row corpus returns identical values in both tiers against the
 pre-change binary; crux 302/302 and runtime 1220/1220 pass.
+
+A second, smaller win in the same arm: `LeafOp::BinImm` tried an `as_smi`
+branch before the real path, but no value is ever an smi (`Value::Number` is
+always a double; the three `Value::smi` callers are themselves behind
+`as_smi`-gated branches, so they never fire), so the branch only cost a tag
+check and a call setup before `reg_bin_imm` re-checked the tag. Replacing it
+with one `as_number` that feeds `imm_binary_inline` directly (and deleting the
+then-dead `smi_from_f64`) moved the immediate-op rows ~10% in the same binary:
+`micro_counter` (`s=(s+1)|0`, two `BinImm`/iter) 26.7 -> 24.1 ms,
+`micro_arith` 55.9 -> 50.6 ms, and `arrays/index_loop` 77.5 -> 69.0 ms
+(jitless, min of 5). `p_addreg`, with only one `BinImm`, stayed flat — the
+signature of a real per-`BinImm` saving rather than layout. Corpus values
+identical in both tiers; runtime 1220/1220.

@@ -12415,22 +12415,20 @@ impl Vm {
                     self.acc = Self::binary_inline(agent, *op, &self.acc, &right)?;
                 }
                 LeafOp::BinImm { op, imm } => {
-                    // The number-number arithmetic shape inlines
-                    // `apply_binary` (two tag checks + a direct op) — the
-                    // general evaluator adds a call and the RHS tag check
-                    // for no semantic gain (mirrors `Step::BinaryImm`).
-                    let smi_value = self.acc.as_smi().and_then(|a| {
-                        let b = Self::smi_from_f64(*imm)?;
-                        match op {
-                            BinaryOp::Add => a.checked_add(b).map(Value::smi),
-                            BinaryOp::Sub => a.checked_sub(b).map(Value::smi),
-                            BinaryOp::Mul => a.checked_mul(b).map(Value::smi),
-                            _ => None,
-                        }
-                    });
-                    self.acc = match smi_value {
+                    // One `as_number` tag check feeds the shared immediate
+                    // inline. The per-op smi branch this arm used to try first
+                    // was dead — `Value::Number` is always a double and nothing
+                    // ever produces an smi (`value.rs`) — so it only added a
+                    // tag check and a call before the real path.
+                    self.acc = match self
+                        .acc
+                        .as_number()
+                        .and_then(|num| imm_binary_inline(*op, num, *imm))
+                    {
                         Some(value) => value,
-                        None => reg_bin_imm(agent, *op, &self.acc, *imm)?,
+                        None => {
+                            crate::expr::apply_binary(agent, *op, &self.acc, &Value::Number(*imm))?
+                        }
                     };
                 }
                 LeafOp::BinConst { op, value } => {
@@ -13087,20 +13085,6 @@ impl Vm {
             }
         }
         crate::expr::apply_binary(agent, op, left, right)
-    }
-
-    /// The f64 as an inline i32, when it is a whole number in range and not
-    /// `-0.0` (the same rule `Value::Number` uses to choose a smi).
-    fn smi_from_f64(n: f64) -> Option<i32> {
-        if n.fract() == 0.0
-            && n >= i32::MIN as f64
-            && n <= i32::MAX as f64
-            && n.to_bits() != (-0.0f64).to_bits()
-        {
-            Some(n as i32)
-        } else {
-            None
-        }
     }
 
     /// The string-string `Add` fast path: the rope concat, kept out of the
