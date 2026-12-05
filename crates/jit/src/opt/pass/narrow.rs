@@ -306,6 +306,12 @@ fn restrict_int_to_arith_use(func: &Function, mut ints: Vec<bool>, slots: usize)
                 | Op::IntMul
         ) || (crate::opt::int_cmp_enabled()
             && matches!(op, Op::Lt | Op::Le | Op::Gt | Op::Ge | Op::Eq))
+            // An element *key* is consumed as an index, never materialized into a
+            // `Value` and re-canonicalized: keeping it an int32 turns the array
+            // read's canonical-index gate into a sign extension. (The store's key
+            // stays demoted — its slow path needs the word on several decline
+            // edges, so the int form is a separate cut.)
+            || (crate::opt::elem_int_enabled() && op == Op::ElementLoad)
     };
     let mut arith = vec![false; ints.len()];
     for b in 0..func.block_count() as u32 {

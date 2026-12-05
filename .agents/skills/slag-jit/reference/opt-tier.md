@@ -711,3 +711,44 @@ rows have three to four, but `micro_arith` (five) prefers 4, so a size threshold
 does not separate them — it is a register-allocation/code-placement effect.
 Keep 2 as the default (it is never the loser by more than ~12%, while 4
 quadruples the loop's code) and treat 4 as a per-workload experiment.
+
+## 45. An element key proven an int32 must reach the dense arm as its i32 register
+
+`emit_dense_element_read` started with `value_as_f64(key)` + `index_gate::canonical_index`
+— 7 instructions (two `cvtsi2sd`/`cvttsd2si` plus three compares and two ands) to
+prove a key is an integral index in range. `narrow`'s
+`restrict_int_to_arith_use` demoted the `& mask` that produces an element key,
+because `ElementLoad` was not in its `is_arith` set: the key's only use is a
+"boundary". So every iteration of an indexed loop materialized the int as a
+`Value` (`sextend`+`fcvt`+`bitcast`) and then canonicalized it back.
+
+`ElementLoad` now joins `is_arith` (`SLAG_ELEM_INT=0` disables both halves), and
+`emit_element_read` takes the key's *native* register plus a `key_int` flag. An
+int32 key is already integral and below `2^31`, so the gate collapses to
+`sextend`, and the existing **unsigned** bounds compare rejects a negative one
+(it becomes a huge `u64`, so it takes the slow path). Same binary, min-of-4:
+`arrays_index_loop` 12.19 → 9.05 ms (−26%), `real_index_loop` 12.07 → 9.14
+(−24%); the pure-arithmetic rows are unchanged.
+
+Traps:
+
+- **The cold paths need the `Value` word, and materializing it eagerly defeats
+  the change.** `is_string(key)`, the computed-read cell's key compare and the
+  `get_member_computed` helper all take the word. It is built inside the two
+  cold blocks (`non_object` for the tag failure, `cell` for the computed arm)
+  and passed into `slow` as a block parameter — building it in the entry block
+  puts three instructions on every iteration.
+- **An instruction emitted after a terminator lands in the wrong block** and
+  Cranelift panics in `blockorder` (`Option::unwrap` on a `None`) rather than
+  refusing the body. In the typed arm `base` must be computed *before* the
+  bounds branch, not after it.
+- **The store's key stays demoted.** `emit_element_store`'s dense/typed arms
+  decline straight to `slow` (unlike the read's `cell`), so every decline edge
+  would have to carry the word; that is a separate cut. Leaving the key demoted
+  keeps the store path byte-identical.
+
+`built-ins --sample 3 --gc-stress` reports two `decodeURIComponent`
+`S15.1.3.2_A1.11_*` hangs; they reproduce with `SLAG_ELEM_INT=0` and pass in a
+normal sweep, so they are a pre-existing `--gc-stress` deadline artefact (those
+fixtures build a large string with a major collection per allocation), not a
+regression from this lane.

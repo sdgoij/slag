@@ -1412,8 +1412,19 @@ fn lower_inst(
         // receiver, key, or a hole.
         Op::ElementLoad => {
             let object = arg!(0);
-            let key = arg!(1);
-            emit_element_read(builder, helpers, abi, object, key)?
+            // The key reaches the dense/typed arms as its native register when it
+            // is a proven int32 (the canonical-index gate collapses to a sign
+            // extension); every other type keeps the `Value` word the cold arms
+            // and the helper take.
+            let key_id = inst.args[1];
+            let key_ty = types.get(key_id as usize).copied().unwrap_or(Type::Unknown);
+            let key_int = key_ty == Type::Int && crate::opt::elem_int_enabled();
+            let key = if key_int {
+                value_of(values, key_id)?
+            } else {
+                arg!(1)
+            };
+            emit_element_read(builder, helpers, abi, object, key, key_int)?
         }
         // A lifted `a[k] = v`: the inline dense-Array element store (the write
         // mirror of `emit_element_read`), falling back to `set_member_computed`
@@ -2175,6 +2186,7 @@ fn emit_element_read(
     abi: &Abi,
     object: ClifValue,
     key: ClifValue,
+    key_int: bool,
 ) -> Result<ClifValue, Unsupported> {
     let value = builder.declare_var(types::I64);
     let kind = builder.create_block();
@@ -2183,8 +2195,14 @@ fn emit_element_read(
     let cell = builder.create_block();
     let probe = builder.create_block();
     let member = builder.create_block();
+    // The cold paths take the key as a `Value` word. When the key is proven an
+    // int32 the word is materialized *on those paths only*: building it in the
+    // entry block would run `sextend`+`fcvt`+`bitcast` on every iteration of an
+    // indexed loop, which is what the int key exists to avoid.
+    let non_object = builder.create_block();
     let slow = builder.create_block();
     let merge = builder.create_block();
+    builder.append_block_param(slow, types::I64);
 
     // Object tag: the top 20 bits equal the packed prefix+Object pattern, so
     // one compare checks the heap prefix and the Object tag.
@@ -2193,8 +2211,16 @@ fn emit_element_read(
     let obj_ok = builder
         .ins()
         .icmp_imm_u(IntCC::Equal, tag_bits, object_pattern as i64);
-    builder.ins().brif(obj_ok, kind, &[], slow, &[]);
+    builder.ins().brif(obj_ok, kind, &[], non_object, &[]);
     builder.seal_block(kind);
+    builder.switch_to_block(non_object);
+    let word = if key_int {
+        int_to_bits(builder, key)
+    } else {
+        key
+    };
+    builder.ins().jump(slow, &[word.into()]);
+    builder.seal_block(non_object);
 
     // The receiver pointer and the dense cursor: `array_dense` is non-null iff
     // the dense representation is active (a spill clears it), so it IS the
@@ -2216,8 +2242,26 @@ fn emit_element_read(
     builder.ins().brif(is_dense, dense, &[], typed, &[]);
     builder.seal_block(dense);
     builder.seal_block(typed);
-    emit_dense_element_read(builder, dense_base, key, dense, value, cell, merge);
-    emit_typed_element_read(builder, obj_ptr, key, typed, value, cell, merge);
+    emit_dense_element_read(
+        builder,
+        dense_base,
+        key,
+        key_int.then_some(key),
+        dense,
+        value,
+        cell,
+        merge,
+    );
+    emit_typed_element_read(
+        builder,
+        obj_ptr,
+        key,
+        key_int.then_some(key),
+        typed,
+        value,
+        cell,
+        merge,
+    );
 
     // G8: the computed-read key cache (the machine twin of the interpreter's
     // `get_member_computed` name resolution) plus the member-value cell. It
@@ -2227,8 +2271,17 @@ fn emit_element_read(
     // cell the store paths maintain.
     builder.seal_block(cell);
     builder.switch_to_block(cell);
+    // The cold arm needs the key as a `Value` word; an int32 key is materialized
+    // here rather than in the entry block (see `non_object`).
+    let key = if key_int {
+        int_to_bits(builder, key)
+    } else {
+        key
+    };
     let key_is_string = is_string(builder, key);
-    builder.ins().brif(key_is_string, probe, &[], slow, &[]);
+    builder
+        .ins()
+        .brif(key_is_string, probe, &[], slow, &[key.into()]);
     builder.seal_block(probe);
     builder.switch_to_block(probe);
     let cells = builder.ins().load(
@@ -2249,7 +2302,7 @@ fn emit_element_read(
         Offset32::new(std::mem::offset_of!(ComputedReadCell, key) as i32),
     );
     let key_ok = builder.ins().icmp(IntCC::Equal, cell_key, key);
-    builder.ins().brif(key_ok, member, &[], slow, &[]);
+    builder.ins().brif(key_ok, member, &[], slow, &[key.into()]);
     builder.seal_block(member);
     builder.switch_to_block(member);
     let atom = builder.ins().load(
@@ -2315,12 +2368,13 @@ fn emit_element_read(
     let id_name_ok = builder.ins().band(id_ok, name_ok);
     let ok = builder.ins().band(id_name_ok, gen_ok);
     builder.def_var(value, member_value);
-    builder.ins().brif(ok, merge, &[], slow, &[]);
+    builder.ins().brif(ok, merge, &[], slow, &[key.into()]);
 
     // The helper: the full `[[Get]]` interns the key, serves a prototype
     // element or accessor, and every other shape.
     builder.seal_block(slow);
     builder.switch_to_block(slow);
+    let key = builder.block_params(slow)[0];
     let res = call_helper(
         builder,
         helpers,
@@ -2357,10 +2411,12 @@ fn emit_computed_read_slot(builder: &mut FunctionBuilder, key: ClifValue) -> Cli
 /// `idx < elem_len` bound, and the hole decline to `slow`. A hole is
 /// spec-absent, so the chain may serve it — it must never be returned; a stored
 /// `undefined` IS a real value and is served.
+#[allow(clippy::too_many_arguments)]
 fn emit_dense_element_read(
     builder: &mut FunctionBuilder,
     dense_base: ClifValue,
     key: ClifValue,
+    int_key: Option<ClifValue>,
     entry: Block,
     value: Variable,
     slow: Block,
@@ -2370,11 +2426,21 @@ fn emit_dense_element_read(
     let load_blk = builder.create_block();
     let hit = builder.create_block();
 
-    // The canonical-index gate (see `index_gate::canonical_index`).
+    // The canonical-index gate (see `index_gate::canonical_index`). An int32 key
+    // is already an integral index below `2^31`, so the gate collapses to a
+    // sign extension, and the unsigned bounds compare below rejects a negative
+    // one (it becomes a huge `u64`).
     builder.switch_to_block(entry);
-    let num = value_as_f64(builder, key);
-    let (idx, key_ok) = crate::index_gate::canonical_index(builder, num);
-    builder.ins().brif(key_ok, in_len, &[], slow, &[]);
+    let idx = if let Some(int) = int_key {
+        let idx = builder.ins().sextend(types::I64, int);
+        builder.ins().jump(in_len, &[]);
+        idx
+    } else {
+        let num = value_as_f64(builder, key);
+        let (idx, ok) = crate::index_gate::canonical_index(builder, num);
+        builder.ins().brif(ok, in_len, &[], slow, &[]);
+        idx
+    };
     builder.seal_block(in_len);
 
     // The bounds gate: `elem_len` is the authoritative materialized length.
@@ -2517,10 +2583,12 @@ fn emit_array_at_inline(
 /// pointer declines before any load. `immutable` is deliberately NOT checked —
 /// reads of an immutable buffer are allowed. Float16 and the BigInt kinds are
 /// absent (a soft-float decode / a BigInt allocation) and decline.
+#[allow(clippy::too_many_arguments)]
 fn emit_typed_element_read(
     builder: &mut FunctionBuilder,
     obj_ptr: ClifValue,
     key: ClifValue,
+    int_key: Option<ClifValue>,
     entry: Block,
     value: Variable,
     slow: Block,
@@ -2662,12 +2730,20 @@ fn emit_typed_element_read(
     builder.seal_block(key_gate);
     // The key gate + bounds (the dense arm's gate, plus the element-count bound).
     builder.switch_to_block(key_gate);
-    let num = value_as_f64(builder, key);
-    let (idx, key_ok) = crate::index_gate::canonical_index(builder, num);
-    let in_bounds = builder.ins().icmp(IntCC::UnsignedLessThan, idx, arr_len);
-    let read_ok = builder.ins().band(key_ok, in_bounds);
     let base = builder.ins().iadd(data, byte_offset);
-    builder.ins().brif(read_ok, tests[0], &[], slow, &[]);
+    let idx = if let Some(int) = int_key {
+        let idx = builder.ins().sextend(types::I64, int);
+        let in_bounds = builder.ins().icmp(IntCC::UnsignedLessThan, idx, arr_len);
+        builder.ins().brif(in_bounds, tests[0], &[], slow, &[]);
+        idx
+    } else {
+        let num = value_as_f64(builder, key);
+        let (idx, key_ok) = crate::index_gate::canonical_index(builder, num);
+        let in_bounds = builder.ins().icmp(IntCC::UnsignedLessThan, idx, arr_len);
+        let read_ok = builder.ins().band(key_ok, in_bounds);
+        builder.ins().brif(read_ok, tests[0], &[], slow, &[]);
+        idx
+    };
     builder.seal_block(tests[0]);
     // The element-kind dispatch: one test per supported kind, chained; the last
     // kind's miss is `slow`.

@@ -21,6 +21,20 @@ pub mod verify;
 
 pub use ir::{BlockId, Effects, Function, Heap, Imm, Inst, Op, Term, Type, ValueId};
 
+/// Whether an element key proven an int32 rides in its i32 register into the
+/// dense/typed element read instead of being materialized as a `Value` and
+/// re-canonicalized. `SLAG_ELEM_INT=0` disables both halves (the key keeps its
+/// `Value` form) — the same-binary seam for measuring the lane.
+pub(crate) fn elem_int_enabled() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("SLAG_ELEM_INT")
+            .map(|value| value != "0")
+            .unwrap_or(true)
+    })
+}
+
 /// Whether the int32 comparison lane runs: an ordering/equality compare whose
 /// operands are both `Int` lowers to an `icmp` instead of converting both to
 /// f64, and `narrow` keeps the operands typed `Int` so the lane can fire.
