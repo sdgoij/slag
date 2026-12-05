@@ -752,3 +752,20 @@ Traps:
 normal sweep, so they are a pre-existing `--gc-stress` deadline artefact (those
 fixtures build a large string with a major collection per allocation), not a
 regression from this lane.
+
+### 45.1 The element store takes the same int32 key
+
+`emit_element_store`'s dense and typed arms decline *straight* to the slow
+block (the read funnels through `cell`), and that block needs the key as a
+`Value` word for `set_member_computed`. So every decline edge shares a `keyv`
+block: it materializes the word (only when the key is an int32) and jumps to the
+slow block, which takes it as a parameter. That is one cold conversion instead
+of one per iteration, and it is why the store could take the int key without
+threading the word through four decline sites.
+
+The two arms then use the same shape as the read — `sextend` instead of
+`canonical_index` under `key_int` — and `Op::ElementStore` joined `is_arith`
+under the same `SLAG_ELEM_INT` seam. A write loop (`a[i & mask] = i`, 3M
+iterations) measures 7.72 → 5.15 ms, **−33%**; `arrays_index_loop`,
+`real_index_loop`, `arrays_push_pop` and the arithmetic rows are unchanged, and
+all 29 corpus rows return identical values with the seam on and off.

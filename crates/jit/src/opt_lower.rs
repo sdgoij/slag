@@ -1432,9 +1432,19 @@ fn lower_inst(
         // value]`; effect-only.
         Op::ElementStore => {
             let object = arg!(0);
-            let key = arg!(1);
+            // The key rides in its own register when it is a proven int32 (see
+            // `Op::ElementLoad` and `emit_element_store`); every other type keeps
+            // the `Value` word the cold paths and the helper take.
+            let key_id = inst.args[1];
+            let key_ty = types.get(key_id as usize).copied().unwrap_or(Type::Unknown);
+            let key_int = key_ty == Type::Int && crate::opt::elem_int_enabled();
+            let key = if key_int {
+                value_of(values, key_id)?
+            } else {
+                arg!(1)
+            };
             let value = arg!(2);
-            emit_element_store(builder, helpers, abi, object, key, value)?;
+            emit_element_store(builder, helpers, abi, object, key, key_int, value)?;
             builder
                 .ins()
                 .iconst(types::I64, JsValue::Undefined.bits() as i64)
@@ -2793,10 +2803,12 @@ fn emit_typed_element_read(
 /// Number of the element kind (a fractional or out-of-range Number, a heap value
 /// needing ToNumber, NaN/Infinity into a float view), which the helper converts
 /// with the exact observable behavior.
+#[allow(clippy::too_many_arguments)]
 fn emit_typed_element_store(
     builder: &mut FunctionBuilder,
     obj_ptr: ClifValue,
     key: ClifValue,
+    key_int: bool,
     value: ClifValue,
     entry: Block,
     slow: Block,
@@ -2982,12 +2994,20 @@ fn emit_typed_element_store(
     // The canonical-index key gate (same as the dense arm's, plus the
     // element-count bound).
     builder.switch_to_block(key_gate);
-    let num = value_as_f64(builder, key);
-    let (idx, key_ok) = crate::index_gate::canonical_index(builder, num);
-    let in_bounds = builder.ins().icmp(IntCC::UnsignedLessThan, idx, arr_len);
-    let write_ok = builder.ins().band(key_ok, in_bounds);
     let base = builder.ins().iadd(data, byte_offset);
-    builder.ins().brif(write_ok, tests[0], &[], slow, &[]);
+    let idx = if key_int {
+        let idx = builder.ins().sextend(types::I64, key);
+        let in_bounds = builder.ins().icmp(IntCC::UnsignedLessThan, idx, arr_len);
+        builder.ins().brif(in_bounds, tests[0], &[], slow, &[]);
+        idx
+    } else {
+        let num = value_as_f64(builder, key);
+        let (idx, key_ok) = crate::index_gate::canonical_index(builder, num);
+        let in_bounds = builder.ins().icmp(IntCC::UnsignedLessThan, idx, arr_len);
+        let write_ok = builder.ins().band(key_ok, in_bounds);
+        builder.ins().brif(write_ok, tests[0], &[], slow, &[]);
+        idx
+    };
     builder.seal_block(tests[0]);
     // The element-kind dispatch: one test per supported kind, chained; the
     // last kind's miss is `slow`.
@@ -4163,6 +4183,7 @@ fn emit_dense_element_store_inline(
     dense_base: ClifValue,
     obj_ptr: ClifValue,
     key: ClifValue,
+    key_int: bool,
     value: ClifValue,
     entry: Block,
     slow: Block,
@@ -4174,9 +4195,16 @@ fn emit_dense_element_store_inline(
     let value_check = builder.create_block();
     let fast_write = builder.create_block();
     builder.switch_to_block(entry);
-    let num = value_as_f64(builder, key);
-    let (idx, key_ok) = crate::index_gate::canonical_index(builder, num);
-    builder.ins().brif(key_ok, bounds, &[], slow, &[]);
+    let idx = if key_int {
+        let idx = builder.ins().sextend(types::I64, key);
+        builder.ins().jump(bounds, &[]);
+        idx
+    } else {
+        let num = value_as_f64(builder, key);
+        let (idx, key_ok) = crate::index_gate::canonical_index(builder, num);
+        builder.ins().brif(key_ok, bounds, &[], slow, &[]);
+        idx
+    };
     builder.seal_block(key_ok_check);
     builder.switch_to_block(bounds);
     let slots_ptr = builder
@@ -4250,6 +4278,7 @@ fn emit_element_store(
     abi: &Abi,
     object: ClifValue,
     key: ClifValue,
+    key_int: bool,
     value: ClifValue,
 ) -> Result<(), Unsupported> {
     let slow = builder.create_block();
@@ -4257,13 +4286,19 @@ fn emit_element_store(
     let kind = builder.create_block();
     let dense = builder.create_block();
     let typed = builder.create_block();
+    // Both element arms decline to `slow`, and `slow` needs the key as a `Value`
+    // word, so a decline funnels through `keyv`, which materializes it on that
+    // cold path only (an int key built in the entry block would cost every
+    // iteration).
+    let keyv = builder.create_block();
+    builder.append_block_param(slow, types::I64);
     // Object tag: the top 20 bits equal the packed prefix+Object pattern.
     let object_pattern = (crux::TAG_PREFIX >> 44) | crux::TAG_OBJECT;
     let tag_bits = builder.ins().ushr_imm_u(object, 44);
     let obj_ok = builder
         .ins()
         .icmp_imm_u(IntCC::Equal, tag_bits, object_pattern as i64);
-    builder.ins().brif(obj_ok, kind, &[], slow, &[]);
+    builder.ins().brif(obj_ok, kind, &[], keyv, &[]);
     builder.seal_block(kind);
     // A non-null `array_dense` is the dense switch; otherwise the object may
     // be a numeric TypedArray.
@@ -4283,9 +4318,20 @@ fn emit_element_store(
     builder.ins().brif(is_dense, dense, &[], typed, &[]);
     builder.seal_block(dense);
     builder.seal_block(typed);
-    emit_dense_element_store_inline(builder, dense_base, obj_ptr, key, value, dense, slow, merge)?;
-    emit_typed_element_store(builder, obj_ptr, key, value, typed, slow, merge);
+    emit_dense_element_store_inline(
+        builder, dense_base, obj_ptr, key, key_int, value, dense, keyv, merge,
+    )?;
+    emit_typed_element_store(builder, obj_ptr, key, key_int, value, typed, keyv, merge);
+    builder.seal_block(keyv);
+    builder.switch_to_block(keyv);
+    let word = if key_int {
+        int_to_bits(builder, key)
+    } else {
+        key
+    };
+    builder.ins().jump(slow, &[word.into()]);
     builder.switch_to_block(slow);
+    let key = builder.block_params(slow)[0];
     call_helper(
         builder,
         helpers,
