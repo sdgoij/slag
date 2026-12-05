@@ -597,3 +597,35 @@ Same binary via `SLAG_RENARROW=0`, min-of-3: `q_and` −17%, `q_or` −21%,
 is not a bit op); richards neutral within its noise. Cumulative with §42 over
 the original baseline: `q_and` 2.87 → 2.02 ms, `q_or` 2.94 → 1.86,
 `q_shl` 3.01 → 2.00.
+
+## 43. The loop back edge's safepoint is the loop's only memory dependency
+
+Every loop header carries `emit_gc_probe`: it reads the heap's allocation
+counter and decrements a termination ticker, polling `GcSafepoint` when either
+is due. Both checks are load-bearing — the allocation counter is what paces a
+collection when a *short* loop is re-entered with a fresh context (each
+context seeds `gc_ticks` from `JIT_GC_PROBE_INTERVAL`), and the ticker is the
+only check point a host interrupt can reach in a non-allocating loop.
+
+The ticker used to be `load ctx.gc_ticks; sub; store ctx.gc_ticks` on **every
+iteration**, which is the loop's only store, and therefore its only
+loop-carried memory dependency. Carrying it in a CLIF `Variable` instead
+(seeded in the entry block, written back at every `Return`/`Throw`) is −11…15%
+on the pure-loop rows (`SLAG_TICK_REG=0` is the seam):
+
+- **Gate the seed and the write-back on the body having a loop header.** A
+  straight-line body never polls, so the seed load and the exit store are pure
+  overhead — unconditional, they cost ~5% on a call-heavy workload's hot
+  methods (richards), which swamps the loop win.
+- **Reset the variable in the poll block** to `JIT_GC_PROBE_INTERVAL`, not just
+  the context: otherwise the counter continues from zero and polls every
+  iteration.
+- **Every body exit must write it back.** A missed path leaves the *next* loop
+  starting from a stale count, and enough of them starve the interrupt ticker.
+  Returns from `call_helper`'s pending-error tail and the deopt tail are fine
+  (the body is abandoning, and the interpreter has its own budget).
+- **Do not also hoist the allocation-counter pointer.** It is immutable per
+  run, and hoisting it looked free, but the extra live value in the loop cost
+  **~47%** (`q_and` 1.79 → 2.63 ms) through added phi moves and an extra
+  callee-saved register. The ticker hoist pays because it removes a *store*;
+  the pointer hoist only removes a load that was not on a chain.

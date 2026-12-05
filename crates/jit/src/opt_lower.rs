@@ -209,6 +209,12 @@ fn lower(
 
     let mut values: Vec<Option<ClifValue>> = vec![None; ir.value_count() as usize];
     let types = ir.value_types();
+    // The GC/termination tick counter lives in the context, but a load + store
+    // of it on every loop iteration is the loop's only memory dependency (the
+    // rest is register work). Carry it in a variable inside the body, seeded
+    // from the context in the entry block and written back at every exit — see
+    // `emit_gc_probe` and `store_gc_ticks`.
+    let gc_ticks = builder.declare_var(types::I64);
     // A loop header is the target of a back edge (an edge to a block at or
     // before its own index). Each one carries a GC safe point: the optimizing
     // tier lowered none before 2026-10-10, so a lifted allocating loop never
@@ -237,6 +243,11 @@ fn lower(
             _ => {}
         }
     }
+    // Only a body with a loop header uses the counter: emitting the seed load and
+    // the exit write-back for every straight-line body would add a load and a
+    // store per call to bodies that never poll (measured as a ~5% loss on a
+    // call-heavy workload's hot methods).
+    let has_loop = !loop_headers.is_empty();
     for b in 0..ir.block_count() as BlockId {
         let block = ir.block(b);
         builder.switch_to_block(clif[b as usize]);
@@ -247,6 +258,12 @@ fn lower(
             for &(_, index) in &spill_slots {
                 let empty = builder.ins().iconst(types::I64, undefined);
                 spill_store(&mut builder, &abi, spill_base, index, empty);
+            }
+            if has_loop {
+                let ticks = builder
+                    .ins()
+                    .load(types::I64, MemFlagsData::new(), abi.vm, tick_off());
+                builder.def_var(gc_ticks, ticks);
             }
         }
         let raw_params = builder.block_params(clif[b as usize]).to_vec();
@@ -259,7 +276,7 @@ fn lower(
             }
         }
         let params = if loop_headers.contains(&b) {
-            emit_gc_probe(&mut builder, &abi, helpers, &raw_params)?
+            emit_gc_probe(&mut builder, &abi, helpers, &raw_params, gc_ticks)?
         } else {
             raw_params
         };
@@ -294,6 +311,9 @@ fn lower(
                     }
                     None => builder.ins().iconst(types::I64, undefined),
                 };
+                if has_loop {
+                    store_gc_ticks(&mut builder, &abi, gc_ticks, tick_off());
+                }
                 builder.ins().return_(&[v]);
             }
             Some(Term::Jump { target, args }) => {
@@ -355,6 +375,9 @@ fn lower(
                     &[ip, v],
                 )?;
                 let undef = builder.ins().iconst(types::I64, undefined);
+                if has_loop {
+                    store_gc_ticks(&mut builder, &abi, gc_ticks, tick_off());
+                }
                 builder.ins().return_(&[undef]);
             }
             _ => return Err(Unsupported::Step("opt:term")),
@@ -5211,7 +5234,7 @@ fn emit_shape_store_probe(
 
 /// The optimizing tier's compiled GC safe point — the `opt_lower` twin of
 /// `compiler.rs::emit_gc_probe`. Emitted at the top of a loop header: read the
-/// heap's allocation counter (its address is in the ctx) and call
+/// heap's allocation counter (its address is in the ctx) and poll
 /// `gc_safepoint` once it reaches `ALLOC_BUDGET`, which runs the collection
 /// trigger for whatever the budget bought. Collections ride the counter rather
 /// than an iteration countdown because a short loop is re-entered with a fresh
@@ -5223,11 +5246,19 @@ fn emit_shape_store_probe(
 /// balloons and one enormous collection follows. The block's parameters flow
 /// through the poll's continuation (the probe needs none of them; the loop body
 /// runs there).
+///
+/// The tick counter is carried in `tick` (a `Variable`), not re-loaded from the
+/// context: a load + store on every iteration is the loop's only memory
+/// dependency, and on a pure loop it dominates the body. `lower` seeds the
+/// variable in the entry block and [`store_gc_ticks`] writes it back at every
+/// exit, so a later loop in the run still starts from where this one stopped
+/// and the host-interrupt ticker still advances.
 fn emit_gc_probe(
     builder: &mut FunctionBuilder,
     abi: &Abi,
     helpers: &JitHelpers,
     params: &[ClifValue],
+    tick: Variable,
 ) -> Result<Vec<ClifValue>, Unsupported> {
     let counter_off = Offset32::new(std::mem::offset_of!(JitCallContext, alloc_count) as i32);
     let counter = builder
@@ -5242,14 +5273,21 @@ fn emit_gc_probe(
     let alloc_due = builder
         .ins()
         .icmp(IntCC::UnsignedGreaterThanOrEqual, allocated, budget);
-    let offset = Offset32::new(std::mem::offset_of!(JitCallContext, gc_ticks) as i32);
-    let ticks = builder
-        .ins()
-        .load(types::I64, MemFlagsData::new(), abi.vm, offset);
+    let ticks = if tick_in_register() {
+        builder.use_var(tick)
+    } else {
+        builder
+            .ins()
+            .load(types::I64, MemFlagsData::new(), abi.vm, tick_off())
+    };
     let next = builder.ins().iadd_imm_s(ticks, -1);
-    builder
-        .ins()
-        .store(MemFlagsData::new(), next, abi.vm, offset);
+    if tick_in_register() {
+        builder.def_var(tick, next);
+    } else {
+        builder
+            .ins()
+            .store(MemFlagsData::new(), next, abi.vm, tick_off());
+    }
     let ticks_due = builder.ins().icmp_imm_u(IntCC::Equal, next, 0);
     let due = builder.ins().bor(alloc_due, ticks_due);
     let poll = builder.create_block();
@@ -5271,13 +5309,46 @@ fn emit_gc_probe(
         .iconst(types::I64, JIT_GC_PROBE_INTERVAL as i64);
     builder
         .ins()
-        .store(MemFlagsData::new(), interval, abi.vm, offset);
+        .store(MemFlagsData::new(), interval, abi.vm, tick_off());
+    builder.def_var(tick, interval);
     let _ = call_helper(builder, helpers, abi, abi.sig_tdz, Helper::GcSafepoint, &[])?;
     builder.ins().jump(cont, &args);
     builder.seal_block(poll);
     builder.switch_to_block(cont);
     builder.seal_block(cont);
     Ok(builder.block_params(cont).to_vec())
+}
+
+/// The context offset of the loop tick counter.
+fn tick_off() -> Offset32 {
+    Offset32::new(std::mem::offset_of!(JitCallContext, gc_ticks) as i32)
+}
+
+/// Whether the loop tick counter is carried in a CLIF variable instead of
+/// being loaded and stored in the context on every back edge. `SLAG_TICK_REG=0`
+/// restores the memory form — the same-binary seam for the measurement, and
+/// with it off the exit write-back is skipped too (the memory form already
+/// stored the decremented value).
+fn tick_in_register() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("SLAG_TICK_REG")
+            .map(|value| value != "0")
+            .unwrap_or(true)
+    })
+}
+
+/// Write the loop tick counter back to the context. Every body exit must do
+/// this: the next loop (or the next run's resumed body) seeds its variable from
+/// the context value, and the counter is what bounds a non-allocating loop so a
+/// host interrupt can land.
+fn store_gc_ticks(builder: &mut FunctionBuilder, abi: &Abi, tick: Variable, off: Offset32) {
+    if !tick_in_register() {
+        return;
+    }
+    let t = builder.use_var(tick);
+    builder.ins().store(MemFlagsData::new(), t, abi.vm, off);
 }
 
 fn call_helper(
