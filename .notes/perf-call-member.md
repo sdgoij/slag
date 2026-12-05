@@ -278,21 +278,31 @@ runs, raw ticks per call:
 | this | `OrdinaryCallBindThis` | ~33 |
 
 No single phase dominates; the cost is spread. The two largest are **`resize`**
-and the **nested-context construction**, both ~30-35 net ticks. `resize` grows
-`vm.stack` by `buf_len = frame_len + stack_usage + JIT_STACK_SLACK +
-JIT_INLINE_HEADROOM` and therefore writes `buf_len` `Undefined` slots on every
-call, while the frame fill then overwrites only `frame_len` of them — the slack
-and headroom are written but never used by the frame. That is the most
-attractive C1-adjacent target and the least structural (it is a stack-growth
-question, not the `ctx.body` ownership one), but it is unsafe-sensitive: the
-safe fix is not `set_len` over uninitialized slots unless every compiled body
-provably writes before it reads. `lookup` needs the `ctx.body` ownership change
-above. `ctx build` is ~40 field stores the callee genuinely needs, so moving it
-into CLIF saves little. `fill`/`this` are small.
+and the **nested-context construction**, both ~30-35 net ticks.
 
-Next: price a safe `resize` change (grow the region once per outer call, or
-reuse the previous nested segment's tail so the `Undefined` fill is not
-repeated), then the `ctx.body` ownership change for `lookup`.
+**`resize` is not optimizable — the `Undefined` fill is GC-mandatory.** `impl
+Trace for Vm` (`ir.rs:5106`) calls `self.stack.trace(visit)` unconditionally, so
+every slot in `vm.stack[..len]` is scanned by the collector. `resize(buf_base +
+buf_len, Undefined)` exposes `buf_len = frame_len + stack_usage +
+JIT_STACK_SLACK + JIT_INLINE_HEADROOM` new slots and must initialize them to a
+scan-safe value: `set_len` over uninitialized memory would let the GC trace
+garbage bits as fake objects (crash), and re-exposing the previous callee's
+stale working-stack values would retain dead objects (a leak in the 16 slack
+slots that are never overwritten). So the `Undefined` fill stays. This
+contradicts the earlier guess in this note that a safe resize change existed.
+
+That bounds C1's removable share: `resize` (~44 net) is mandatory, `ctx build`
+(~37 net) is ~40 field stores the callee needs (CLIF saves little), and
+`fill`/`this` (~23 net) are real work. The only removable piece is `lookup`
+(~30 net) plus the helper-call transition itself, i.e. **C1's realistic ceiling
+is ~5-8% of richards**, and it needs the `ctx.body` ownership change (the one
+structural, GC-risky piece). So **C1 is not worth that risk** — the 29% frame
+build is mostly necessary work, and richards' real cost is the compiled callee
+bodies (the opt-tier work that runs inside `entry`), not the lane overhead.
+
+Next: stop chasing the call lane. Profile the compiled body execution (needs a
+steady-state profiler — the sampler still hangs on long runs — or a per-body
+cycle counter) to see where the opt-tier codegen itself spends its time.
 
 ## Gates
 
