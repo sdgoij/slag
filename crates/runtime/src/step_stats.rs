@@ -281,7 +281,7 @@ pub fn tag(step: &Step) -> Bucket {
 /// needs the per-variant counts per row, which the bucket histogram cannot
 /// give.
 #[cfg(feature = "step-stats")]
-pub const VARIANT_COUNT: usize = 233;
+pub const VARIANT_COUNT: usize = 236;
 
 /// The variant names, indexed like [`variant_index`].
 #[cfg(feature = "step-stats")]
@@ -519,6 +519,9 @@ pub const VARIANT_NAMES: [&str; VARIANT_COUNT] = [
     "AsyncYieldStarResume",
     "ImportCall",
     "ImportMeta",
+    "SuperThisCheck",
+    "GetSuperKeyComputed",
+    "PushSuperCtor",
 ];
 
 /// The index [`count_step`] counts `step` under. The match is exhaustive,
@@ -759,6 +762,9 @@ pub fn variant_index(step: &Step) -> usize {
         Step::AsyncYieldStarResume { .. } => 230,
         Step::ImportCall { .. } => 231,
         Step::ImportMeta => 232,
+        Step::SuperThisCheck => 233,
+        Step::GetSuperKeyComputed => 234,
+        Step::PushSuperCtor => 235,
     }
 }
 
