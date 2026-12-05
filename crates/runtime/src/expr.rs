@@ -1839,22 +1839,16 @@ pub(crate) fn number_exponentiate(base: f64, exponent: f64) -> f64 {
 }
 
 /// ToInt32 (spec 7.1.6): truncate toward zero, reduce modulo 2^32; NaN and
-/// the infinities map to 0 (Rust's `as` casts saturate instead).
+/// the infinities map to 0 (Rust's `as` casts saturate instead). Delegates to
+/// the shared conversion so the step path and the register lane share one
+/// implementation (and its in-range fast path).
 fn to_int32(n: f64) -> i32 {
-    if !n.is_finite() {
-        return 0;
-    }
-    let wrapped = n.trunc() % 4294967296.0;
-    (if wrapped < 0.0 {
-        wrapped + 4294967296.0
-    } else {
-        wrapped
-    }) as u32 as i32
+    crux::convert::to_int32(n)
 }
 
 /// ToUint32 (spec 7.1.7): like ToInt32, reinterpreting the low 32 bits.
 fn to_uint32(n: f64) -> u32 {
-    to_int32(n) as u32
+    crux::convert::to_uint32(n)
 }
 
 /// spec 13.9 shifts and 13.11 bitwise operators.

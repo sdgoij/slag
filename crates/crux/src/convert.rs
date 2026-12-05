@@ -667,7 +667,15 @@ pub fn to_index(value: &Value) -> Result<u64, JsError> {
 }
 
 /// ToUint32 (spec 7.1.7) on an already-converted Number.
+#[inline]
 pub fn to_uint32(number: f64) -> u32 {
+    // Fast path: a value already inside `[0, 2^32)` is its own ToUint32 — the
+    // truncation toward zero equals the modulo. The `rem_euclid` below is a
+    // libm call and dominates a bitwise op in a hot register body, so the
+    // common in-range case (a mask, an index, a shift count) must not reach it.
+    if (0.0..=4294967295.0).contains(&number) {
+        return number as u32;
+    }
     if !number.is_finite() || number == 0.0 {
         return 0;
     }
@@ -675,7 +683,14 @@ pub fn to_uint32(number: f64) -> u32 {
 }
 
 /// ToInt32 (spec 7.1.6) on an already-converted Number.
+#[inline]
 pub fn to_int32(number: f64) -> i32 {
+    // Fast path: an in-range value truncates toward zero to its ToInt32 result
+    // (the `as` cast saturates only outside the range, which the guard
+    // excludes; `-0.0` and `NaN` fall out — `NaN` fails both comparisons).
+    if (-2147483648.0..=2147483647.0).contains(&number) {
+        return number as i32;
+    }
     if !number.is_finite() || number == 0.0 {
         return 0;
     }

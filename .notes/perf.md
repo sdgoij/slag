@@ -2667,3 +2667,42 @@ locals (an `i`/`s` reload+store around the arithmetic) and call ABI, not
 dispatch. That splits the next work into two structural projects — a call-site
 inline cache, and registers for loop-carried locals — both multi-session, and
 neither of them GC.
+
+## 2026-12-05: ToInt32's modulo was a libm call in every bitwise op
+
+The interpreter's per-iteration floor was re-examined with fused-loop probes
+(all 2 dispatches/iteration, confirmed by the step census, so the cost is
+inside `run_leaf_ops`, not dispatch):
+empty loop 5.0 ns/iter, `s=(s+1)|0` 7.8, `s=i+1023` 9.9, but `s=i&1023`
+**16.3** and `(s+i)|0` vs `(i&1023)|0` differed by ~10 ns/iter. A real `&`
+was paying a conversion the `+` was not.
+
+Cause: `crux::convert::to_int32`/`to_uint32` ran `trunc().rem_euclid(2^32)` on
+every operand. `rem_euclid` is an `fmod` libm call, and a bitwise `BinImm` or
+`BinReg` calls it twice. Two things hid the fix:
+
+- the register lane's `BinImm`/`binary_inline` fast paths only cover
+  `+ - * / % **`; bitwise fell through to the out-of-line `apply_binary` (the
+  `BinImm` smi branch is dead — `Value::Number` is always a double, so nothing
+  ever produces an smi, see `value.rs`'s `Number` comment);
+- `to_int32`/`to_uint32` had no in-range fast path and were not `#[inline]`,
+  so every masked index or `|0` paid one or two real calls that LLVM could not
+  fold or hoist.
+
+Fix (all semantically identical — ToInt32 of an in-range value is its
+`trunc`, which `as i32`/`as u32` produce): an in-range fast path and
+`#[inline]` in both conversions; `expr.rs`'s private duplicates now delegate
+to `crux::convert` (one implementation for the step path and the register
+lane); and `binary_inline` gained the six bitwise/shift arms so a `BinReg`
+`&`/`|`/`<<` in a register body no longer calls `apply_binary`.
+
+The measurement that is trustworthy here is the *relative* cost within one
+binary, because cross-binary corpus A/B has a 10-17% noise floor from native
+layout (new-vs-new control showed 17% on `strings/concat_loop`). Comparing
+`q_and` (`s=i&1023`) against `q_addimm` (`s=i+1023`), both 3M iters, in each
+binary: the delta fell from **18.4 ms to 6.5 ms** — the per-bitwise-op penalty
+over `+` went from ~6.1 ns to ~2.2 ns. `arrays/index_loop` (masked
+`a[i&199999]`) measured jitless 89.6 → 75.2 ms (~16%); the same row's JIT tier
+is unchanged (12.6 ms both), since the JIT has its own int conversion. The
+whole 83-row corpus returns identical values in both tiers against the
+pre-change binary; crux 302/302 and runtime 1220/1220 pass.

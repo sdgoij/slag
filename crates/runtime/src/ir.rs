@@ -13022,6 +13022,8 @@ impl Vm {
             }
         }
         if let (Some(left), Some(right)) = (left.as_number(), right.as_number()) {
+            let to_int32 = crux::convert::to_int32;
+            let to_uint32 = |value: f64| crux::convert::to_int32(value) as u32;
             match op {
                 BinaryOp::Add => return Ok(Value::Number(left + right)),
                 BinaryOp::Sub => return Ok(Value::Number(left - right)),
@@ -13032,6 +13034,33 @@ impl Vm {
                 // exponent is NaN (and `1 ** NaN` is NaN, `NaN ** 0` is 1).
                 BinaryOp::Exp => {
                     return Ok(Value::Number(crate::expr::number_exponentiate(left, right)));
+                }
+                // Two Numbers: ToInt32/ToUint32 over the raw f64 — the same
+                // shape `bitwise_binary` runs, inlined so a masked index or an
+                // `| 0` int-coercion in a register body does not pay a call.
+                BinaryOp::LeftShift => {
+                    return Ok(Value::Number(
+                        (to_int32(left) << (to_uint32(right) & 0x1F)) as f64,
+                    ));
+                }
+                BinaryOp::RightShift => {
+                    return Ok(Value::Number(
+                        (to_int32(left) >> (to_uint32(right) & 0x1F)) as f64,
+                    ));
+                }
+                BinaryOp::UnsignedRightShift => {
+                    return Ok(Value::Number(
+                        (to_uint32(left) >> (to_uint32(right) & 0x1F)) as f64,
+                    ));
+                }
+                BinaryOp::BitAnd => {
+                    return Ok(Value::Number((to_int32(left) & to_int32(right)) as f64));
+                }
+                BinaryOp::BitXor => {
+                    return Ok(Value::Number((to_int32(left) ^ to_int32(right)) as f64));
+                }
+                BinaryOp::BitOr => {
+                    return Ok(Value::Number((to_int32(left) | to_int32(right)) as f64));
                 }
                 _ => {}
             }
