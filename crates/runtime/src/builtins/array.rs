@@ -316,7 +316,6 @@ pub fn array_from_values(agent: &Agent, values: &[Value]) -> Result<Value, JsErr
     // The caller's `values` slice may live in a native heap buffer the precise
     // collector cannot see (a freshly-built `Vec<Value>`); the array creation
     // and the extend below allocate.
-    let _stress = crate::ir::StressSuppress::new();
     let mut roots = crux::heap::RootScope::new();
     roots.root_slice(values);
     let array = array_create(agent, 0.0)?;
@@ -348,7 +347,6 @@ pub fn array_from_value_iter<I>(agent: &mut Agent, items: I) -> Result<Value, Js
 where
     I: IntoIterator<Item = Value>,
 {
-    let _stress = crate::ir::StressSuppress::new();
     let array = array_create(agent, 0.0)?;
     let mut roots = crux::heap::RootScope::new();
     roots.root_box(array);
@@ -2366,7 +2364,6 @@ fn sort_indexed_properties(
     // object elements (their `ToString` can mutate the array), symbols (the
     // throw order is observable) and a supplied `comparefn` keep the generic
     // path.
-    let _stress = crate::ir::StressSuppress::new();
     if matches!(comparefn.kind(), ValueKind::Undefined)
         && let ValueKind::Object(object_ref) = object.kind()
         && let crux::object::ObjectKind::Array(slots) = &object_ref.kind

@@ -4405,34 +4405,12 @@ thread_local! {
     /// the collector cannot see — a mid-compile collection would sweep them.
     /// The compiled body becomes a root once the run starts.
     static COMPILING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// A window where a local `Vec<Value>` holds unrooted handles across a
-    /// collection. Collections are suppressed (retain everything) for the
-    /// window's duration.
-    static SUPPRESS_STRESS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
-/// Whether a body is currently being compiled or a suppression window is open:
-/// a collection skips allocations inside the window so the handles a half-built
-/// buffer holds are not swept.
+/// Whether a body is currently being compiled: a collection then skips
+/// allocations so the half-built `steps` buffer's literals are not swept.
 pub(crate) fn is_compiling() -> bool {
     COMPILING.with(|compiling| compiling.get())
-        || SUPPRESS_STRESS.with(|suppress| suppress.get() > 0)
-}
-
-/// RAII: suppress collections for the duration of a window where unrooted
-/// handles sit in local heap buffers. Nests with the compile guard via the
-/// counter.
-pub(crate) struct StressSuppress;
-impl StressSuppress {
-    pub(crate) fn new() -> Self {
-        SUPPRESS_STRESS.with(|suppress| suppress.set(suppress.get() + 1));
-        StressSuppress
-    }
-}
-impl Drop for StressSuppress {
-    fn drop(&mut self) {
-        SUPPRESS_STRESS.with(|suppress| suppress.set(suppress.get() - 1));
-    }
 }
 
 /// RAII: suppress collections for the duration of a compile.
@@ -11906,7 +11884,6 @@ impl Vm {
         // instantiation, a rest binding's `array_from_values`) allocates —
         // suppress `--gc-stress` collections for the window so the copy
         // cannot be swept out from under the callee.
-        let _stress = crate::ir::StressSuppress::new();
         let args = self.args.split_off(base);
         let argc = args.len();
         // Rebuild the fast-form layout and route through the shared core
@@ -13588,7 +13565,6 @@ impl Vm {
             // happens only for the intrinsic the chain matches by identity),
             // and the single-realm guard preserves the cross-realm owning-
             // realm push.
-            let _stress = crate::ir::StressSuppress::new();
             return ctor(agent, &callee, args, &callee);
         }
         // A `new` of an ordinary function runs its body on a `Vm` of its own, so
@@ -13597,7 +13573,6 @@ impl Vm {
         if resumable {
             agent.set_pause_ticket(true);
         }
-        let _stress = crate::ir::StressSuppress::new();
         let result = crate::function::construct(agent, &callee, args, &callee);
         if resumable {
             agent.clear_pause_ticket();

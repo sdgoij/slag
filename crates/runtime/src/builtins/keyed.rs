@@ -1597,11 +1597,20 @@ fn add_entries_from_iterable(
     adder: &Value,
 ) -> Result<Value, JsError> {
     let iterator = crate::expr::get_iterator(agent, iterable)?;
+    // The target, the adder call's operands and the iterator record are Rust
+    // locals across the per-entry user code (the entry's `0`/`1` getters and
+    // the adder call), which allocates.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_value(*target);
+    roots.root_value(*iterable);
+    roots.root_value(*adder);
+    roots.root(&iterator);
     loop {
         let next = match crate::expr::iterator_step(agent, &iterator)? {
             Some(value) => value,
             None => return Ok(*target),
         };
+        roots.root_value(next);
         if !matches!(next.kind(), ValueKind::Object(_)) {
             let error = JsError::new(
                 ErrorKind::TypeError,
@@ -1619,6 +1628,7 @@ fn add_entries_from_iterable(
                 return Err(error);
             }
         };
+        roots.root_value(key);
         let value = match get(agent, &next, &JsString::from_utf8("1")) {
             Ok(value) => value,
             Err(error) => {
@@ -1626,6 +1636,7 @@ fn add_entries_from_iterable(
                 return Err(error);
             }
         };
+        roots.root_value(value);
         if let Err(error) = crate::function::call(agent, adder, *target, &[key, value]) {
             let _ = crate::expr::iterator_close(agent, &iterator);
             return Err(error);
@@ -1658,7 +1669,6 @@ where
     let iterator = crate::expr::get_iterator(agent, items)?;
     // The group keys and element Values accumulate in a local Vec while the
     // next iterator step / callback call allocates.
-    let _stress = crate::ir::StressSuppress::new();
     let mut roots = crux::heap::RootScope::new();
     let mut groups: Vec<(Value, Vec<Value>)> = Vec::new();
     let mut k = 0u64;
@@ -1721,7 +1731,6 @@ fn map_group_by(agent: &mut Agent, _this: &Value, args: &[Value]) -> Result<Valu
     })?;
     // The collected groups are a local Vec once `group_by` returns; root every
     // key and element across the map build below.
-    let _stress = crate::ir::StressSuppress::new();
     let mut roots = crux::heap::RootScope::new();
     for (key, elements) in &groups {
         roots.root_value(*key);
@@ -1794,11 +1803,14 @@ fn set_construct(agent: &mut Agent, args: &[Value], new_target: &Value) -> Resul
         ));
     }
     let iterator = crate::expr::get_iterator(agent, &iterable)?;
+    roots.root(&iterator);
+    roots.root_value(adder);
     loop {
         let next = match crate::expr::iterator_step(agent, &iterator)? {
             Some(value) => value,
             None => return Ok(set_value),
         };
+        roots.root_value(next);
         if let Err(error) = crate::function::call(agent, &adder, set_value, &[next]) {
             let _ = crate::expr::iterator_close(agent, &iterator);
             return Err(error);
@@ -1860,11 +1872,14 @@ fn weak_set_construct(
         ));
     }
     let iterator = crate::expr::get_iterator(agent, &iterable)?;
+    roots.root(&iterator);
+    roots.root_value(adder);
     loop {
         let next = match crate::expr::iterator_step(agent, &iterator)? {
             Some(value) => value,
             None => return Ok(set_value),
         };
+        roots.root_value(next);
         if let Err(error) = crate::function::call(agent, &adder, set_value, &[next]) {
             let _ = crate::expr::iterator_close(agent, &iterator);
             return Err(error);

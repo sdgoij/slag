@@ -1762,12 +1762,8 @@ pub(crate) fn for_in_key_levels(
     agent: &mut Agent,
     rhs: &Value,
 ) -> Result<Vec<(usize, Value)>, JsError> {
-    // GC-2: the keys are freshly-boxed `Value::String` handles collected
-    // into a local Vec the conservative stack scan cannot see, and each
-    // `Handle::new` fires a per-allocation stress collection — suppress the
-    // window so the half-built Vec cannot be swept (the caller roots it once
-    // it lands in the Vm's `for_in_stack`).
-    let _stress = crate::ir::StressSuppress::new();
+    // The keys are freshly-boxed `Value::String` handles collected into a
+    // local Vec; `for_in_key_levels_inner` roots each while it is built.
     for_in_key_levels_inner(agent, rhs)
 }
 
@@ -1801,6 +1797,7 @@ impl SeenKeys {
 }
 
 fn for_in_key_levels_inner(agent: &mut Agent, rhs: &Value) -> Result<Vec<(usize, Value)>, JsError> {
+    let mut roots = crux::heap::RootScope::new();
     let mut keys: Vec<(usize, Value)> = Vec::new();
     // ToObject of the enumerated value (spec step 2): functions box to
     // themselves, so a callable receiver enumerates its own properties too.
@@ -1825,7 +1822,9 @@ fn for_in_key_levels_inner(agent: &mut Agent, rhs: &Value) -> Result<Vec<(usize,
                             }
                         }
                         if enumerable {
-                            keys.push((level, key_value(agent, &key)));
+                            let value = key_value(agent, &key);
+                            roots.root_value(value);
+                            keys.push((level, value));
                         }
                     }
                 }
@@ -1852,7 +1851,9 @@ fn for_in_key_levels_inner(agent: &mut Agent, rhs: &Value) -> Result<Vec<(usize,
                                 crate::module::namespace_get(agent, &module, &crux::lookup(*id))?;
                             }
                             if property.enumerable {
-                                keys.push((level, key_value(agent, &key)));
+                                let value = key_value(agent, &key);
+                                roots.root_value(value);
+                                keys.push((level, value));
                             }
                         }
                     }
@@ -1864,10 +1865,9 @@ fn for_in_key_levels_inner(agent: &mut Agent, rhs: &Value) -> Result<Vec<(usize,
     } else if let Some(text) = rhs.as_string() {
         // ToObject of a primitive string: its own enumerable index keys.
         for index in 0..text.len() {
-            keys.push((
-                0,
-                Value::String(Handle::new(JsString::from_utf8(&index.to_string()))),
-            ));
+            let value = Value::String(Handle::new(JsString::from_utf8(&index.to_string())));
+            roots.root_value(value);
+            keys.push((0, value));
         }
     } else if matches!(rhs.kind(), ValueKind::Undefined | ValueKind::Null) {
         return Ok(Vec::new());
@@ -1976,12 +1976,14 @@ fn eval_for_in(
     let base_object = crate::context::as_object(&rhs);
     let keys = for_in_key_levels(agent, &rhs)?;
     let mut iteration_result = Value::Undefined;
-    // GC-2: the loop holds the keys Vec (a native heap buffer the stack
-    // scan cannot see) across the per-iteration binding and body evaluation,
-    // which allocate — suppress `--gc-stress` for the loop so the not-yet-
-    // consumed keys cannot be swept.
-    let _stress = crate::ir::StressSuppress::new();
-    for (_, key) in keys {
+    // The loop holds the keys Vec across the per-iteration binding and body
+    // evaluation, which allocate.
+    let mut roots = crux::heap::RootScope::new();
+    for (_, key) in &keys {
+        roots.root_value(*key);
+    }
+    for (_, key) in &keys {
+        let key = *key;
         if let Some(base) = &base_object
             && !for_in_key_still_visited(base, &key)?
         {

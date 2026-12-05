@@ -650,7 +650,6 @@ fn move_stack(
     // The moved resources are a Rust local across building the new stack
     // object (which allocates); root them until they land in the new stack's
     // traced data.
-    let _stress = crate::ir::StressSuppress::new();
     let mut roots = crux::heap::RootScope::new();
     for resource in &resources {
         roots.root(resource);
@@ -685,7 +684,6 @@ fn dispose_resources(agent: &mut Agent, id: u64) -> Result<Option<Value>, JsErro
     // The collected resources sit in a local Vec while the next dispose call
     // (user code) allocates, and the folded completion is a Rust local across
     // those calls; root both.
-    let _stress = crate::ir::StressSuppress::new();
     let mut roots = crux::heap::RootScope::new();
     for resource in &resources {
         roots.root(resource);

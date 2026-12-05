@@ -388,7 +388,6 @@ fn notify(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsEr
     // `agent.roots.wait_async` map into this local Vec; root each and also
     // suppress the window so a resolution call's allocation cannot sweep the
     // not-yet-resolved ones.
-    let _stress = crate::ir::StressSuppress::new();
     let mut roots = crux::heap::RootScope::new();
     let mut woken = 0usize;
     let mut same_thread: Vec<(u64, Value)> = Vec::new();
@@ -716,7 +715,6 @@ pub fn service_wait_async(agent: &mut Agent) -> Result<(), JsError> {
     // The collected resolve functions sit in a local Vec; root each and
     // suppress the window so a resolution call's allocation cannot sweep the
     // not-yet-resolved ones.
-    let _stress = crate::ir::StressSuppress::new();
     let mut roots = crux::heap::RootScope::new();
     let mut resolved: Vec<(u64, Value, usize, usize, &'static str)> = Vec::new();
     {

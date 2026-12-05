@@ -1123,11 +1123,9 @@ pub fn module_declaration_instantiation(
         }
         return Ok(());
     }
-    // GC-2: the resolved-imports Vec and the specifier/import-entry clones
-    // are local heap buffers the stack scan cannot see, held across the
-    // resolve/instantiate recursion that allocates — suppress `--gc-stress`
-    // for the link so their handles cannot be swept.
-    let _stress = crate::ir::StressSuppress::new();
+    // The resolved-imports Vec is a local heap buffer, held across the
+    // resolve/instantiate recursion that allocates.
+    let mut roots = crux::heap::RootScope::new();
     match *module.status.borrow() {
         // A module already on the link stack (cycle) or past linking returns
         // immediately (spec 16.2.1.6.1.2.1 step 6).
@@ -1161,6 +1159,7 @@ pub fn module_declaration_instantiation(
             &request.attributes,
         )?;
         resolved.push(imported);
+        roots.root_box(imported);
     }
     for imported in &resolved {
         module_declaration_instantiation(agent, imported)?;
@@ -1640,13 +1639,11 @@ pub fn module_evaluation(
     if module.synthetic.is_some() {
         return synthetic_module_evaluation(agent, module);
     }
-    // GC-2: the wave holds module handles and specifier JsStrings in local
-    // heap buffers (the dependency clone, the gathered async-dependency
-    // Vec) the conservative stack scan cannot see, across recursion that
-    // allocates — suppress `--gc-stress` for the window (the bodies run in
-    // traced Vms; the module records stay reachable through
-    // `loaded_modules`).
-    let _stress = crate::ir::StressSuppress::new();
+    // GC-2 note: the wave holds module handles and specifier JsStrings in
+    // local heap buffers (the dependency clone, the gathered async-dependency
+    // Vec) across recursion that allocates; module records stay reachable
+    // through `loaded_modules`, and the current module joins
+    // `module_eval_stack` below.
     let promise_ctor = || {
         module
             .realm
@@ -1905,11 +1902,9 @@ fn execute_module_body(
             })?;
         (capability.promise, capability.resolve, capability.reject)
     };
-    // GC-2: the state's `promise`/`resolve`/`reject` Values and the compiled
-    // body's literals sit in a local `Rc` until the run finishes and
-    // `attach_await` registers the state — suppress `--gc-stress` for the
-    // first-run window so they cannot be swept.
-    let _stress = crate::ir::StressSuppress::new();
+    // The state's promise/resolve/reject/context/body are a local `Rc` until
+    // the run finishes and `attach_await` registers the state; root it.
+    let mut state_roots = crux::heap::RootScope::new();
     let state = Rc::new(RefCell::new(AsyncFunctionState {
         vm: Some(agent.take_vm(env, strict)),
         body: Rc::new(body),
@@ -1921,6 +1916,7 @@ fn execute_module_body(
         resume_ok: None,
         resume_err: None,
     }));
+    state_roots.root(&state);
     let mut state_ref = state.borrow_mut();
     let body = state_ref.body.clone();
     let outcome = match state_ref.vm.as_mut() {
@@ -2283,11 +2279,6 @@ fn deferred_module_then(
     let realm = agent.current_realm()?;
     let module = *module;
     agent.enqueue_generic_job(Some(realm), move |agent| {
-        // GC-2: the async-dependency Vec is a local heap buffer the stack
-        // scan cannot see, held across the promise aggregation below that
-        // allocates — suppress `--gc-stress` for the job window so its
-        // module handles cannot be swept.
-        let _stress = crate::ir::StressSuppress::new();
         let result = (|| -> Result<(), JsError> {
             let async_deps = gather_async_transitive_dependencies(agent, &module, &mut Vec::new())?;
             if async_deps.is_empty() {
@@ -2376,11 +2367,8 @@ pub fn evaluate_for_import_defer(
     agent: &mut Agent,
     module: &Handle<SourceTextModule>,
 ) -> Result<Value, JsError> {
-    // GC-2: the gathered dependency handles sit in a local Vec the stack scan
-    // cannot see, held across the dependency evaluation below that allocates —
-    // suppress `--gc-stress` for the window, as the wave and the `.then` job
-    // do.
-    let _stress = crate::ir::StressSuppress::new();
+    // GC-2: the gathered dependency handles sit in a local Vec; the
+    // capability and the namespace are also local across the calls below.
     let async_deps = gather_async_transitive_dependencies(agent, module, &mut Vec::new())?;
     let promise_ctor = module
         .realm
@@ -2388,12 +2376,12 @@ pub fn evaluate_for_import_defer(
         .get("%Promise%")
         .unwrap_or(Value::Undefined);
     let capability = crate::promise::new_promise_capability(agent, &promise_ctor)?;
-    // The capability is a Rust local across the namespace build and the
-    // resolve/aggregation calls below, all of which allocate.
     let mut roots = crux::heap::RootScope::new();
     roots.root(&capability);
+    roots.root(&async_deps);
     if async_deps.is_empty() {
         let namespace = deferred_namespace(agent, module)?;
+        roots.root_value(namespace);
         crate::function::call(
             agent,
             &capability.resolve,
@@ -2536,16 +2524,11 @@ fn create_namespace(
     module: &Handle<SourceTextModule>,
     deferred: bool,
 ) -> Result<Value, JsError> {
-    // GC-2: the `names`/`stack` Vecs are local heap buffers the stack scan
-    // cannot see, held across the exported-names and resolve recursion that
-    // allocates — suppress `--gc-stress` so their JsString/module handles
-    // cannot be swept.
     // GetExportedNames (spec 16.2.1.7.1.1): local + indirect names, then the
     // names of every star export, with a cycle guard so a self- or mutually
     // star-exporting module (`export * from` itself) terminates. The namespace
     // object is created only after the full list is known — the guard must
     // not rely on the cached namespace, which is set at the end.
-    let _stress = crate::ir::StressSuppress::new();
     let mut names: Vec<JsString> = Vec::new();
     let mut stack: Vec<Handle<SourceTextModule>> = Vec::new();
     if let Some(synthetic) = &module.synthetic {
@@ -2745,10 +2728,9 @@ fn module_sync_ready(
     module: &Handle<SourceTextModule>,
     seen: &mut Vec<Handle<SourceTextModule>>,
 ) -> Result<bool, JsError> {
-    // GC-2: `seen` is a local heap buffer of module handles the stack scan
-    // cannot see, held across the recursion that allocates — suppress
-    // `--gc-stress` for the walk so its entries cannot be swept.
-    let _stress = crate::ir::StressSuppress::new();
+    // GC-2 note: `seen` is a local heap buffer of module handles held across
+    // the recursion that allocates; module records are reachable through
+    // `loaded_modules`.
     if seen.iter().any(|m| Handle::ptr_eq(*m, *module)) {
         return Ok(true);
     }
@@ -3225,10 +3207,9 @@ fn gather_async_transitive_dependencies(
     module: &Handle<SourceTextModule>,
     seen: &mut Vec<Handle<SourceTextModule>>,
 ) -> Result<Vec<Handle<SourceTextModule>>, JsError> {
-    // GC-2: `seen`/`result` are local heap buffers of module handles the
-    // stack scan cannot see, held across the recursion that allocates —
-    // suppress `--gc-stress` for the walk so their entries cannot be swept.
-    let _stress = crate::ir::StressSuppress::new();
+    // GC-2 note: `seen`/`result` are local heap buffers of module handles
+    // held across the recursion that allocates; module records are reachable
+    // through `loaded_modules`.
     let mut result = Vec::new();
     if seen.iter().any(|m| Handle::ptr_eq(*m, *module)) {
         return Ok(result);
@@ -3272,10 +3253,8 @@ fn collect_exported_names(
     stack: &mut Vec<Handle<SourceTextModule>>,
     out: &mut Vec<JsString>,
 ) -> Result<(), JsError> {
-    // GC-2: `stack`/`out` are local heap buffers the stack scan cannot see,
-    // held across the recursion — suppress `--gc-stress` for the walk so
-    // their handles cannot be swept.
-    let _stress = crate::ir::StressSuppress::new();
+    // GC-2 note: `stack`/`out` are local heap buffers held across the
+    // recursion; module records are reachable through `loaded_modules`.
     if stack.iter().any(|m| Handle::ptr_eq(*m, *module)) {
         return Ok(());
     }
@@ -3350,10 +3329,9 @@ fn resolve_export(
     name: &JsString,
     resolve_set: &mut Vec<(Handle<SourceTextModule>, JsString)>,
 ) -> Result<Option<ResolvedBinding>, JsError> {
-    // GC-2: `resolve_set` is a local heap buffer the stack scan cannot see,
-    // held across the recursion — suppress `--gc-stress` so its module/
-    // JsString handles cannot be swept.
-    let _stress = crate::ir::StressSuppress::new();
+    // GC-2 note: `resolve_set` is a local heap buffer of module handles held
+    // across the recursion; module records are reachable through
+    // `loaded_modules`.
     if resolve_set
         .iter()
         .any(|(m, n)| Handle::ptr_eq(*m, *module) && n == name)

@@ -741,6 +741,9 @@ fn iterate_source(
     items: &Value,
 ) -> Result<Value, JsError> {
     if let Some(method) = get_method(agent, items, "@@iterator")? {
+        let mut roots = crux::heap::RootScope::new();
+        roots.root_box(prototype);
+        roots.root_value(method);
         // The dense fast path: a plain dense Array whose @@iterator is the
         // stock `%Array.prototype.values%` iterates by index with no iterator
         // object or per-step protocol machinery (the fixture cost — a
@@ -750,12 +753,12 @@ fn iterate_source(
         // coercion's valueOf observes the source as it was before any element
         // was converted.
         if let Some(values) = typed_array_fast_source(agent, items, &method)? {
-            // GC-2: the collected element Values sit in a local Vec the stack
-            // scan cannot see while the destination allocation and the
-            // per-element coercions (user code) allocate — suppress
-            // `--gc-stress` so they cannot be swept.
-            let _stress = crate::ir::StressSuppress::new();
+            // The collected element Values sit in a local Vec while the
+            // destination allocation and the per-element coercions (user code)
+            // allocate.
+            roots.root(&values);
             let dst = allocate_typed_array_buffer(agent, prototype, element_type, values.len())?;
+            roots.root_value(dst);
             let dst_slots = typed_array_slots(&dst).expect("fresh typed array");
             for (k, value) in values.into_iter().enumerate() {
                 write_fresh_element(agent, &dst_slots, k as u64, value)?;
@@ -771,15 +774,16 @@ fn iterate_source(
             ));
         }
         let record = IteratorRecord { iterator, next };
-        // GC-2: the collected element Values sit in a local Vec the stack
-        // scan cannot see while the next iterator step (user code) allocates
-        // — suppress `--gc-stress` so the half-built Vec cannot be swept.
-        let _stress = crate::ir::StressSuppress::new();
+        // The collected element Values sit in a local Vec while the next
+        // iterator step (user code) allocates.
+        roots.root(&record);
         let mut values = Vec::new();
         while let Some(value) = crate::expr::iterator_step(agent, &record)? {
+            roots.root_value(value);
             values.push(value);
         }
         let dst = allocate_typed_array_buffer(agent, prototype, element_type, values.len())?;
+        roots.root_value(dst);
         let dst_slots = typed_array_slots(&dst).expect("fresh typed array");
         for (k, value) in values.into_iter().enumerate() {
             write_fresh_element(agent, &dst_slots, k as u64, value)?;
@@ -787,8 +791,12 @@ fn iterate_source(
         return Ok(dst);
     }
     let array_like = crate::context::to_object(agent, items)?;
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_value(array_like);
+    roots.root_box(prototype);
     let length = length_of_array_like(agent, &array_like)? as usize;
     let dst = allocate_typed_array_buffer(agent, prototype, element_type, length)?;
+    roots.root_value(dst);
     let dst_slots = typed_array_slots(&dst).expect("fresh typed array");
     for k in 0..length {
         let value = get(agent, &array_like, &key(k as u64))?;
@@ -1205,15 +1213,16 @@ fn filter(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsEr
         ));
     }
     let this_arg = args.get(1).cloned().unwrap_or(Value::Undefined);
-    // GC-2: the kept element Values sit in a local Vec the stack scan cannot
-    // see while the callback call allocates — suppress `--gc-stress` so the
-    // half-built Vec cannot be swept (the elements land on the species-created
-    // result after).
-    let _stress = crate::ir::StressSuppress::new();
+    // The kept element Values and the callback cross the callback call, which
+    // runs user code and allocates.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_value(callbackfn);
+    roots.root_value(this_arg);
     let mut kept = Vec::new();
     crate::builtins::function::CallbackVm::with(agent, |agent, callback| {
         for k in 0..typed_array_effective_length(&slots) as u64 {
             let k_value = element_read(this, &slots, k)?;
+            roots.root_value(k_value);
             let selected = callback.call(
                 agent,
                 &callbackfn,
@@ -1227,6 +1236,7 @@ fn filter(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsEr
         Ok(())
     })?;
     let result = typed_array_species_create(agent, this, kept.len())?;
+    roots.root_value(result);
     for (k, value) in kept.into_iter().enumerate() {
         set_property(&result, &key(k as u64), value)?;
     }
@@ -1925,15 +1935,15 @@ fn sort_indexed_properties(
     length: u64,
     comparefn: &Value,
 ) -> Result<(), JsError> {
-    // GC-2: the collected elements sit in a local Vec the stack scan cannot
-    // see across the collection and the comparator calls (user code that
-    // allocates) — suppress `--gc-stress` for the whole sort so the buffer
-    // cannot be swept out from under the comparisons.
-    let _stress = crate::ir::StressSuppress::new();
+    // The collected elements sit in a local Vec across the comparator calls
+    // (user code that allocates).
+    let mut roots = crux::heap::RootScope::new();
     let slots = typed_array_slots_required(object)?;
     let mut items: Vec<Value> = Vec::with_capacity(length as usize);
     for k in 0..length {
-        items.push(element_read(object, &slots, k)?);
+        let value = element_read(object, &slots, k)?;
+        roots.root_value(value);
+        items.push(value);
     }
     // A stable merge sort, not insertion sort: the spec's only ordering
     // constraint beyond the comparison itself is that a comparator's abrupt
@@ -2179,6 +2189,10 @@ fn from(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsErro
     let items = args.first().cloned().unwrap_or(Value::Undefined);
     let mapfn = args.get(1).cloned().unwrap_or(Value::Undefined);
     let this_arg = args.get(2).cloned().unwrap_or(Value::Undefined);
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_value(items);
+    roots.root_value(mapfn);
+    roots.root_value(this_arg);
     let mapping = !matches!(mapfn.kind(), ValueKind::Undefined);
     if mapping && !is_callable(&mapfn) {
         return Err(JsError::new(
@@ -2188,8 +2202,11 @@ fn from(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsErro
     }
     let using_iterator = get_method(agent, &items, "@@iterator")?;
     if let Some(method) = using_iterator {
+        roots.root_value(method);
         let iterator = crate::function::call_callback(agent, &method, items, &[])?;
+        roots.root_value(iterator);
         let next = get_property(agent, &iterator, &JsString::from_utf8("next"), iterator)?;
+        roots.root_value(next);
         if !is_callable(&next) {
             return Err(JsError::new(
                 ErrorKind::TypeError,
@@ -2197,17 +2214,18 @@ fn from(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsErro
             ));
         }
         let record = IteratorRecord { iterator, next };
-        // GC-2: the collected element Values sit in a local Vec the stack
-        // scan cannot see while the next iterator step / mapfn call (user
-        // code) allocates — suppress `--gc-stress` so the half-built Vec
-        // cannot be swept.
-        let _stress = crate::ir::StressSuppress::new();
+        // The collected element Values sit in a local Vec while the next
+        // iterator step / mapfn call (user code) allocates.
+        roots.root(&record);
         let mut values = Vec::new();
         while let Some(value) = crate::expr::iterator_step(agent, &record)? {
+            roots.root_value(value);
             values.push(value);
         }
         let target = typed_array_create(agent, this, values.len())?;
+        roots.root_value(target);
         for (k, value) in values.into_iter().enumerate() {
+            roots.root_value(value);
             let mapped = if mapping {
                 crate::function::call_callback(
                     agent,
@@ -2223,10 +2241,13 @@ fn from(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsErro
         return Ok(target);
     }
     let array_like = crate::context::to_object(agent, &items)?;
+    roots.root_value(array_like);
     let length = length_of_array_like(agent, &array_like)? as usize;
     let target = typed_array_create(agent, this, length)?;
+    roots.root_value(target);
     for k in 0..length {
         let value = get(agent, &array_like, &key(k as u64))?;
+        roots.root_value(value);
         let mapped = if mapping {
             crate::function::call_callback(
                 agent,

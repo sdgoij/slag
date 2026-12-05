@@ -294,16 +294,17 @@ fn reflect_method(agent: &mut Agent, name: &str, args: &[Value]) -> Result<Value
             crate::module::ensure_deferred_namespace_evaluation(agent, &obj)?;
             crate::function::materialize_deferred_own_value(agent, &arg(0))?;
             let keys = obj.own_property_keys()?;
-            // GC-2: the boxed keys accumulate in a native `Vec` the stack scan
-            // cannot see, and a box on a cache miss allocates — suppress the
-            // window and hand the whole list to one dense extend.
-            let _stress = crate::ir::StressSuppress::new();
+            // The boxed keys accumulate in a native `Vec`; each fresh string
+            // box allocates, so root every value as it is produced.
+            let mut roots = crux::heap::RootScope::new();
             let mut values: Vec<Value> = Vec::with_capacity(keys.len());
             for key in keys {
-                values.push(match key {
+                let value = match key {
                     PropertyKey::String(id) => agent.atom_string_value(id),
                     PropertyKey::Symbol(sym) => Value::Symbol(sym),
-                });
+                };
+                roots.root_value(value);
+                values.push(value);
             }
             crate::builtins::array::array_from_values(agent, &values)
         }

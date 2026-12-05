@@ -1011,16 +1011,18 @@ fn all_fulfilled(
 /// The `allSettled` per-element handler.
 /// Promise.allSettled (spec 27.2.4.3.1).
 fn promise_all_settled(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsError> {
-    // GC-2: the per-element handler closures live only in the local `handlers`
-    // buffer until `then` roots them, and the iterator/resolve calls below run
-    // user code that can allocate; suppress collections for the window so a
-    // mid-loop sweep cannot free a handler out from under the call.
-    let _stress = crate::ir::StressSuppress::new();
+    // The capability, the iterator record, each per-element handler (until the
+    // compound table takes it) and the shared result buffer are Rust locals
+    // across user code (iterator steps, resolve/then).
+    let mut roots = crux::heap::RootScope::new();
     let capability = new_promise_capability(agent, this)?;
+    roots.root(&capability);
     let Some(promise_resolve_fn) = get_promise_resolve(agent, this, &capability.reject)? else {
         return Ok(capability.promise);
     };
+    roots.root_value(promise_resolve_fn);
     let iterable = args.first().cloned().unwrap_or(Value::Undefined);
+    roots.root_value(iterable);
     let iterator = match crate::expr::get_iterator(agent, &iterable) {
         Ok(iterator) => iterator,
         Err(error) => {
@@ -1031,6 +1033,8 @@ fn promise_all_settled(agent: &mut Agent, this: &Value, args: &[Value]) -> Resul
     };
     let results = Rc::new(RefCell::new(Vec::<Value>::new()));
     let remaining = Rc::new(RefCell::new(1usize));
+    roots.root(&results);
+    roots.root(&iterator);
     let resolve = capability.resolve;
     let reject = capability.reject;
     let fn_proto = function_prototype(agent);
@@ -1060,6 +1064,7 @@ fn promise_all_settled(agent: &mut Agent, this: &Value, args: &[Value]) -> Resul
         };
         results.borrow_mut().push(Value::Undefined);
         *remaining.borrow_mut() += 1;
+        roots.root_value(next);
         let next_promise = match crate::function::call(agent, &promise_resolve_fn, *this, &[next]) {
             Ok(promise) => promise,
             Err(error) => {
@@ -1069,6 +1074,7 @@ fn promise_all_settled(agent: &mut Agent, this: &Value, args: &[Value]) -> Resul
                 return Ok(capability.promise);
             }
         };
+        roots.root_value(next_promise);
         let mut handlers = Vec::new();
         for fulfilled in [true, false] {
             let closure = Function::create_builtin(
@@ -1193,15 +1199,17 @@ fn promise_keyed(
     args: &[Value],
     variant: KeyedVariant,
 ) -> Result<Value, JsError> {
-    // GC-2: the per-element handler closures and the shared `entries` buffer
-    // are held in Rust locals while the loop runs user code (resolve/then),
-    // so suppress collections across the window.
-    let _stress = crate::ir::StressSuppress::new();
+    // The capability and the promises argument are Rust locals while
+    // `perform_all_keyed` runs per-element user code (getters and `then`).
+    let mut roots = crux::heap::RootScope::new();
     let capability = new_promise_capability(agent, this)?;
+    roots.root(&capability);
     let Some(promise_resolve_fn) = get_promise_resolve(agent, this, &capability.reject)? else {
         return Ok(capability.promise);
     };
+    roots.root_value(promise_resolve_fn);
     let promises = args.first().cloned().unwrap_or(Value::Undefined);
+    roots.root_value(promises);
     if !matches!(
         promises.kind(),
         ValueKind::Object(_) | ValueKind::Function(_)
@@ -1246,6 +1254,9 @@ fn perform_all_keyed(
     let all_keys = object.own_property_keys()?;
     let entries: Rc<RefCell<Vec<(PropertyKey, Value)>>> = Rc::new(RefCell::new(Vec::new()));
     let remaining = Rc::new(RefCell::new(1usize));
+    let mut roots = crux::heap::RootScope::new();
+    roots.root(&entries);
+    roots.root(&all_keys);
     let fn_proto = function_prototype(agent);
     let mut index = 0usize;
     for key in all_keys {
@@ -1256,9 +1267,11 @@ fn perform_all_keyed(
             continue;
         }
         let property_value = crate::context::get_property_key(agent, promises, &key, *promises)?;
+        roots.root_value(property_value);
         entries.borrow_mut().push((key, Value::Undefined));
         let next_promise =
             crate::function::call(agent, promise_resolve_fn, *this, &[property_value])?;
+        roots.root_value(next_promise);
         *remaining.borrow_mut() += 1;
         match variant {
             KeyedVariant::All => {

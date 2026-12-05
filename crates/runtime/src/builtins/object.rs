@@ -418,8 +418,8 @@ fn enumerable_string_keys(agent: &mut Agent, value: &Value) -> Result<Vec<Value>
         .ok_or_else(|| JsError::new(ErrorKind::TypeError, "value is not an object".into()))?;
     // The boxed keys accumulate in a native `Vec` while a box on a cache miss
     // allocates; root each as it is produced.
-    let _stress = crate::ir::StressSuppress::new();
     let mut roots = crux::heap::RootScope::new();
+    roots.root_value(object);
     let mut out = Vec::new();
     for key in obj.own_property_keys()? {
         let PropertyKey::String(id) = key else {
@@ -463,7 +463,6 @@ fn own_keys_of(agent: &mut Agent, value: &Value, want_symbols: bool) -> Result<V
     }
     let keys = obj.own_property_keys()?;
     // The boxed keys accumulate in a native `Vec`; root each as it is produced.
-    let _stress = crate::ir::StressSuppress::new();
     let mut roots = crux::heap::RootScope::new();
     let mut values: Vec<Value> = Vec::with_capacity(keys.len());
     for key in keys {
@@ -1098,8 +1097,8 @@ fn object_entries(agent: &mut Agent, args: &[Value]) -> Result<Value, JsError> {
         .ok_or_else(|| JsError::new(ErrorKind::TypeError, "value is not an object".into()))?;
     // The freshly-created pair objects accumulate in a local Vec; root each
     // as it is built (the next pair's creation allocates).
-    let _stress = crate::ir::StressSuppress::new();
     let mut roots = crux::heap::RootScope::new();
+    roots.root_value(object);
     let mut entries = Vec::new();
     for key in crate::ir::own_keys_cached(agent, &obj)?.iter() {
         // EnumerableOwnProperties (spec 7.3.26): the descriptor's
@@ -1134,8 +1133,8 @@ fn object_values(agent: &mut Agent, args: &[Value]) -> Result<Value, JsError> {
     let mut values = Vec::new();
     // The values (freshly-boxed for a primitive-string receiver) accumulate in
     // a local Vec; root each as it is read.
-    let _stress = crate::ir::StressSuppress::new();
     let mut roots = crux::heap::RootScope::new();
+    roots.root_value(object);
     for key in crate::ir::own_keys_cached(agent, &obj)?.iter() {
         // EnumerableOwnProperties re-reads each descriptor, so a
         // getter for an earlier key can hide a later one.
@@ -1588,7 +1587,6 @@ fn object_group_by(agent: &mut Agent, args: &[Value]) -> Result<Value, JsError> 
     })?;
     // The collected groups are a local Vec once `group_by` returns; root every
     // key and element across the result-object build below.
-    let _stress = crate::ir::StressSuppress::new();
     let mut roots = crux::heap::RootScope::new();
     for (key, elements) in &groups {
         roots.root_value(*key);

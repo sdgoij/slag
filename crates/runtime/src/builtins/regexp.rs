@@ -1107,19 +1107,20 @@ fn symbol_match(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value
         flags.as_slice().contains(&(b'u' as u16)) || flags.as_slice().contains(&(b'v' as u16));
     let this_obj = as_object(this).unwrap();
     this_obj.set(&JsString::from_utf8("lastIndex"), Value::Number(0.0), true)?;
-    // GC-2: the freshly-boxed match strings accumulate in a local Vec the
-    // stack scan cannot see while the next `regexp_exec`/`Handle::new`
-    // allocates — suppress `--gc-stress` for the loop so the half-built Vec
-    // cannot be swept (the elements land on the traced result array after).
-    let _stress = crate::ir::StressSuppress::new();
+    // The freshly-boxed match strings accumulate in a local Vec while the
+    // next `regexp_exec`/`Handle::new` allocates.
+    let mut roots = crux::heap::RootScope::new();
     let mut result: Vec<Value> = Vec::new();
     loop {
         match regexp_exec(agent, this, &string)? {
             None => break,
             Some(array) => {
+                roots.root_value(array);
                 let matched_value = get_property(agent, &array, &JsString::from_utf8("0"), array)?;
                 let matched = crate::context::to_string(agent, &matched_value)?;
-                result.push(Value::String(Handle::new(matched.clone())));
+                let value = Value::String(Handle::new(matched.clone()));
+                roots.root_value(value);
+                result.push(value);
                 if matched.is_empty() {
                     let this_index = to_length(to_number(&get_property(
                         agent,
@@ -1279,6 +1280,8 @@ fn symbol_split(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value
         ],
         &ctor,
     )?;
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_value(splitter);
     let limit = args.get(1).cloned().unwrap_or(Value::Undefined);
     let lim = if matches!(limit.kind(), ValueKind::Undefined) {
         u32::MAX
@@ -1286,10 +1289,8 @@ fn symbol_split(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value
         to_uint32(to_number(&limit)?)
     };
     let mut array: Vec<Value> = Vec::new();
-    // GC-2: the split segments/captures accumulate in a local Vec the stack
-    // scan cannot see while the next exec/substring boxes — suppress
-    // `--gc-stress` for the loop so the half-built Vec cannot be swept.
-    let _stress = crate::ir::StressSuppress::new();
+    // The split segments/captures accumulate in a local Vec while the next
+    // exec/substring boxes.
     let size = string.len();
     if lim == 0 {
         return array_from_values(agent, &[]);
@@ -1322,6 +1323,7 @@ fn symbol_split(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value
                 };
             }
             Some(match_result) => {
+                roots.root_value(match_result);
                 let match_end_value = get_property(
                     agent,
                     &splitter,
@@ -1338,7 +1340,9 @@ fn symbol_split(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value
                     };
                 } else {
                     let segment = substring(&string, last_match_end, search_index);
-                    array.push(Value::String(Handle::new(segment)));
+                    let value = Value::String(Handle::new(segment));
+                    roots.root_value(value);
+                    array.push(value);
                     if array.len() == lim as usize {
                         return array_from_values(agent, &array);
                     }
@@ -1352,6 +1356,7 @@ fn symbol_split(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value
                             &JsString::from_utf8(&i.to_string()),
                             match_result,
                         )?;
+                        roots.root_value(capture);
                         array.push(capture);
                         if array.len() == lim as usize {
                             return array_from_values(agent, &array);
@@ -1363,7 +1368,9 @@ fn symbol_split(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value
         }
     }
     let tail = substring(&string, last_match_end, size);
-    array.push(Value::String(Handle::new(tail)));
+    let value = Value::String(Handle::new(tail));
+    roots.root_value(value);
+    array.push(value);
     array_from_values(agent, &array)
 }
 
@@ -1489,16 +1496,15 @@ fn symbol_replace(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Val
         let obj = as_object(this).unwrap();
         obj.set(&JsString::from_utf8("lastIndex"), Value::Number(0.0), true)?;
     }
-    // GC-2: the per-match replacer argument vector and capture list are heap
-    // buffers the stack scan cannot see while the next exec or replacer call
-    // allocates — suppress `--gc-stress` for the whole replace.
     // spec 22.2.7.3 steps 10-16: collect every match first, then apply the
     // replacements. A replacer (or an accessor) that mutates `lastIndex` or
     // recompiles the RegExp therefore cannot change the match set; replacing
     // inline would re-exec from the reset index and never terminate.
-    let _stress = crate::ir::StressSuppress::new();
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_value(replace_value);
     let mut results: Vec<Value> = Vec::new();
     while let Some(result) = regexp_exec(agent, this, &string)? {
+        roots.root_value(result);
         if global {
             let matched_value = get_property(agent, &result, &JsString::from_utf8("0"), result)?;
             let matched = crate::context::to_string(agent, &matched_value)?;
@@ -1552,9 +1558,11 @@ fn symbol_replace(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Val
         for i in 1..=captures_count {
             let capture =
                 get_property(agent, &result, &JsString::from_utf8(&i.to_string()), result)?;
+            roots.root_value(capture);
             captures.push(capture);
         }
         let named_captures = get_property(agent, &result, &JsString::from_utf8("groups"), result)?;
+        roots.root_value(named_captures);
         let replacement_string = if functional {
             let mut replacer_args = vec![Value::String(Handle::new(matched.clone()))];
             replacer_args.extend(captures);
@@ -1563,6 +1571,7 @@ fn symbol_replace(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Val
             if !matches!(named_captures.kind(), ValueKind::Undefined) {
                 replacer_args.push(named_captures);
             }
+            roots.root_slice(&replacer_args);
             let called =
                 crate::function::call(agent, &replace_value, Value::Undefined, &replacer_args)?;
             crate::context::to_string(agent, &called)?

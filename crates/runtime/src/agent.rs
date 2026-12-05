@@ -3813,7 +3813,6 @@ impl Agent {
         // The newly boxed keys accumulate in a local `Vec` the precise
         // collector cannot see while the next `atom_string_value` allocates;
         // root each and suppress the window.
-        let _stress = crate::ir::StressSuppress::new();
         let mut roots = crux::heap::RootScope::new();
         let mut keys: Vec<Value> = Vec::new();
         for (key, enumerable) in props {

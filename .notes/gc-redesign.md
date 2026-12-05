@@ -809,6 +809,37 @@ Validation for this landing: `cargo test --workspace`, `clippy -D warnings`
 and `fmt --check` are clean; the four test262 areas and their stress samples
 are green (the only stress hangs are the throughput class above).
 
+**Stage B completes: `StressSuppress` is deleted.** Every window is now
+converted to explicit roots instead of a collection gate. The two remaining
+audit crashes were a dangling environment edge, not a create-time barrier:
+`resume_state`/`call_async_function` hold the `AsyncFunctionState` only in a
+Rust `Rc` until `attach_await` (or the resume table) registers it, and the
+state owns the suspended Vm's block-scope environment chain. A collection in
+that window swept a block env, and the saved `Vm.lexical_env`/`env_stack` then
+named a recycled slot — the `EnvRecord -> EnvRecord` (`recycled = true`) miss.
+Both entry points root the whole state across the run. The `asyncDispose`
+fixture was the same class one level up: the builtin's `PromiseCapability` was
+a bare local across the user `return` call and the promise allocations, so its
+resolve box was swept and a later `settle_capability` called the recycled box
+(the placeholder "async resume handler" error). `async_dispose` roots the
+capability, the receiver and the resolved `return` method.
+
+Every former suppression window now roots its buffer: the keyed-constructor
+iterable helper (its iterator record, target, adder and each entry value — a
+swept entry array made the array iterator's side-table lookup fail with
+"Incompatible receiver"), the promise combinators' capabilities/handlers/
+iterators, the string-method result buffers, the typed-array collectors,
+the for-in key buffers, JSON.parse's text/reviver/root, and the module
+link/evaluation/namespace walkers. `is_compiling()` is now only the
+compile-time guard (the `steps` literal buffer), and the suppression counter,
+struct and all call sites are gone.
+
+Validation for the landing: `cargo test --workspace`, `clippy -D warnings`,
+`fmt --check`; `built-ins --sample 8` (507 fixtures), `language --sample 16`
+(408), `annexB --sample 16` and `intl402 --sample 8` all **0 fail / 0 crash**
+under `--gc-stress --batch 1`, with only the known per-allocation-throughput
+hangs; `language --sample 32` at the normal cadence is 751/751.
+
 ## Why the present design cannot be tuned into a good one
 
 Three blind spots, each measured:

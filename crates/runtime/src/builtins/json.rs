@@ -570,11 +570,13 @@ pub(crate) fn validate_json(agent: &mut Agent, text: &str) -> Result<(), JsError
 /// JSON.parse (spec 26.6.2): parse the text, then internalize through the
 /// reviver with the ES2026 parse-record context.
 fn json_parse(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsError> {
-    let _stress = crate::ir::StressSuppress::new();
     let _ = this;
     let text_value = args.first().cloned().unwrap_or(Value::Undefined);
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_value(text_value);
     let text = to_string_arg(agent, &text_value)?;
     let reviver = args.get(1).cloned().unwrap_or(Value::Undefined);
+    roots.root_value(reviver);
     let units = text.as_slice();
     let mut parser = JsonParser {
         agent,
@@ -600,6 +602,7 @@ fn json_parse(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, 
             .and_then(|value| as_object(&value)),
     );
     root.create_data_property_or_throw(&JsString::from_utf8(""), record.value)?;
+    roots.root_box(root);
     let result = internalize_json_property(agent, &root, "", &reviver, Some(&record))?;
     Ok(result)
 }

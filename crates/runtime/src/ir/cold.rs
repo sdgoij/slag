@@ -598,15 +598,16 @@ impl Vm {
                         "SuperCall without an argument boundary".into(),
                     )
                 })?;
-                // GC-2: the argument copy below is a local `Vec<Value>`
-                // the stack scan cannot see, and the super constructor's
-                // setup allocates — suppress `--gc-stress` for the window
-                // (see the `Call` step).
-                let _stress = crate::ir::StressSuppress::new();
+                // The argument copy below is a local `Vec<Value>` and the
+                // super constructor's setup allocates.
+                let mut roots = crux::heap::RootScope::new();
                 let args = self.args.split_off(base);
+                roots.root(&args);
                 // The constructor pushed by `PushSuperCtor` before the args.
                 let super_ctor = self.pop();
+                roots.root_value(super_ctor);
                 let new_target = get_new_target(agent)?;
+                roots.root_value(new_target);
                 let result = crate::function::construct(agent, &super_ctor, &args, &new_target)?;
                 let this_env = get_this_environment(agent)?;
                 this_env.bind_this_value(result)?;
@@ -1588,9 +1589,11 @@ impl Vm {
                 // GC-2: the substitution Vec is unrooted while the tag
                 // invocation allocates — suppress `--gc-stress` for the
                 // window (see the tail-call dispatch).
-                let _stress = crate::ir::StressSuppress::new();
                 let substitutions = self.args.split_off(base);
+                let mut roots = crux::heap::RootScope::new();
+                roots.root(&substitutions);
                 let value = tagged_template(agent, self, this, tag, template, substitutions)?;
+                roots.root_value(value);
                 self.stack.push(value);
             }
             Step::TailTaggedTemplate(template) => {
@@ -1602,10 +1605,9 @@ impl Vm {
                         "TailTaggedTemplate without an argument boundary".into(),
                     )
                 })?;
-                // GC-2: borrow the substitutions from the traced
-                // `self.args` (see the `Construct` step) — the template
-                // object creation below allocates.
-                let _stress = crate::ir::StressSuppress::new();
+                // Borrow the substitutions from the traced `self.args` (see the
+                // `Construct` step) — the template object creation below
+                // allocates.
                 let substitutions = &self.args[base..];
                 // The tag invocation is the tail call: build the
                 // template object + substitution arguments, lay them out
@@ -1613,6 +1615,8 @@ impl Vm {
                 // frame-replace (or run a leaf in place) and complete the
                 // return.
                 let template_object = crate::expr::get_template_object(agent, template)?;
+                let mut roots = crux::heap::RootScope::new();
+                roots.root_value(template_object);
                 let mut args = vec![template_object];
                 args.extend_from_slice(substitutions);
                 let argc = args.len();

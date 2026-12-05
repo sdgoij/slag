@@ -477,6 +477,14 @@ fn async_dispose(agent: &mut Agent, this: &Value, _args: &[Value]) -> Result<Val
         .unwrap_or(Value::Undefined);
     let capability = new_promise_capability(agent, &promise_ctor)?;
     let promise = capability.promise;
+    // The capability's promise/resolving functions and the iterator's `return`
+    // method are Rust locals across the user call and the promise
+    // allocations below; the reaction stores the capability, so an unrooted
+    // resolve would be swept and a later `settle_capability` would call the
+    // recycled box.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root(&capability);
+    roots.root_value(*this);
     // spec 27.1.4.6 step 3: GetMethod(return) — a throwing `return` getter
     // rejects the promise (IfAbruptRejectPromise), never throws synchronously.
     let return_method =
@@ -498,6 +506,7 @@ fn async_dispose(agent: &mut Agent, this: &Value, _args: &[Value]) -> Result<Val
             ));
         }
     };
+    roots.root(&return_method);
     match return_method {
         None => {
             crate::function::call(

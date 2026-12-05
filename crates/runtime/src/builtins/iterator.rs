@@ -2200,7 +2200,6 @@ fn iterator_zip(
     // The opened column `IteratorRecord`s accumulate in a local Vec while the
     // next column's GetIterator allocates (the records become a traced root
     // once `create_helper` stores the `Zip` mode).
-    let _stress = crate::ir::StressSuppress::new();
     let mut roots = crux::heap::RootScope::new();
     let mut iterators = Vec::new();
     let mut keys = Vec::new();
@@ -2387,7 +2386,6 @@ fn build_padding(
             return Err(e);
         }
     };
-    let _stress = crate::ir::StressSuppress::new();
     let mut padding = Vec::with_capacity(iter_count);
     let mut active = true;
     let mut roots = crux::heap::RootScope::new();
@@ -2439,7 +2437,6 @@ fn build_keyed_padding(
     if matches!(padding_value.kind(), ValueKind::Undefined) {
         return Ok(Vec::new());
     }
-    let _stress = crate::ir::StressSuppress::new();
     let mut padding = Vec::with_capacity(keys.len());
     let mut roots = crux::heap::RootScope::new();
     for key in keys {

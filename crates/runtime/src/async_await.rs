@@ -271,7 +271,6 @@ pub fn call_async_function(
             // `call_roots`, and the compiled body's literals by the function
             // registry's `ir` edge; the window is also suppressed for the
             // first run until `attach_await` registers the state.
-            let _stress = crate::ir::StressSuppress::new();
             let state = Rc::new(RefCell::new(AsyncFunctionState {
                 // The value stack comes from the agent's pool: the first JIT
                 // entry reserves it to the VM's cap (512 KB), and an async
@@ -288,6 +287,10 @@ pub fn call_async_function(
                 resume_ok: None,
                 resume_err: None,
             }));
+            // Until `attach_await` (or settlement) registers the state in a
+            // traced table, this Rust `Rc` is the only reference to the Vm's
+            // block-scope environments, so root the whole state for the run.
+            call_roots.root(&state);
             if state.borrow().body.scope.is_some() {
                 // The saved context is re-pushed on resume — its lexical
                 // environment must be the capture context too.
@@ -554,6 +557,13 @@ fn resume_state(
     is_reject: bool,
     value: Value,
 ) -> Result<Value, JsError> {
+    // The state owns the suspended Vm (and with it the body's block-scope
+    // environments). Only the resume table roots it in the usual case; the
+    // hook-free shortcut can reach here with the entry already released, so
+    // root it for the whole resume.
+    let mut state_roots = crux::heap::RootScope::new();
+    state_roots.root(&state);
+    state_roots.root_value(value);
     let resume = if is_reject {
         Resume::Throw(value)
     } else {

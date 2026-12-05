@@ -4632,8 +4632,9 @@ extern "C" fn tagged_template(ctx: *mut c_void, tag: u64, this: u64, step: u64) 
             );
         }
     };
-    let _stress = crate::ir::StressSuppress::new();
     let substitutions = vm.args.split_off(base);
+    let mut roots = crux::heap::RootScope::new();
+    roots.root(&substitutions);
     match crate::ir::tagged_template(
         agent,
         vm,
@@ -4923,13 +4924,13 @@ extern "C" fn tail_call_vector(ctx: *mut c_void, this: u64, callee: u64, direct_
     let args = vm.args.split_off(base);
     let this = Value::from_bits(this);
     let callee = Value::from_bits(callee);
-    // GC-2: the argument copy is a local `Vec<Value>` the stack scan cannot
-    // see, and the callee setup that follows allocates — suppress
-    // `--gc-stress` collections for the window (mirror `tail_call_shared`).
+    let mut roots = crux::heap::RootScope::new();
+    roots.root(&args);
+    roots.root_value(this);
+    roots.root_value(callee);
     // Direct eval in tail position, mirroring `tail_call`'s eval arm: the
     // eval'd script runs with the caller's environment, so the frame
     // replacement never applies.
-    let _stress = crate::ir::StressSuppress::new();
     if direct_eval != 0
         && match crate::ir::is_eval_function(agent, &callee) {
             Ok(eval) => eval,
@@ -5005,13 +5006,10 @@ extern "C" fn tail_call_self_vector(ctx: *mut c_void) -> u64 {
     };
     let args = vm.args.split_off(base);
     let argc = args.len();
-    // GC-2: the argument copy is a local `Vec<Value>` the stack scan cannot
-    // see (mirror `tail_call_shared`'s suppression window).
     // Rebind the frame IN PLACE: the JIT's frame pointer stays live across
     // the jump, so a `reset`/`setup_frame` (which can reallocate the buffer)
     // is out — the machine code's re-entry block re-seeds the per-run
     // variables instead, exactly like the fast-form self jump.
-    let _stress = crate::ir::StressSuppress::new();
     let frame = match &mut vm.frame {
         crate::ir::Frame::Inline(buf) => buf.as_mut_ptr(),
         crate::ir::Frame::Heap(vec) => vec.as_mut_ptr(),
