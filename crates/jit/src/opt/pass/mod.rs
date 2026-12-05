@@ -37,6 +37,7 @@ pub mod mem2reg;
 pub mod narrow;
 pub mod scalar;
 pub mod unbox;
+pub mod unroll;
 
 /// Whether the read-guard pruning pass runs. On by default; `SLAG_GUARD=0`
 /// disables it — the same-binary seam for measuring the pass's marginal effect
@@ -104,6 +105,11 @@ pub fn run(
     let scalarized = body.is_some_and(|body| scalar::run(func, body));
     let dropped = dce::run(func);
     let counted = loop_counter::run(func);
+    // Duplicate a self-loop's body once: the safepoint sits on the loop header,
+    // so the copy halves its frequency. Runs after `loop_counter` (which shapes
+    // the loop) and before `normalize_param_types` (which re-types the copies'
+    // parameters).
+    let unrolled = unroll::run(func);
     let retyped = normalize_param_types(func);
     let unboxed = unbox_enabled() && unbox::run(func);
     folded
@@ -117,6 +123,7 @@ pub fn run(
         || scalarized
         || dropped
         || counted
+        || unrolled
         || retyped
         || unboxed
 }

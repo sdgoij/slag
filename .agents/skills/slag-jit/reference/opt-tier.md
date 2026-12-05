@@ -651,3 +651,35 @@ in the hottest block, with no values to preserve.
 The lesson is not "short-circuit guards are good/bad" but **measure the shape
 the conjunction lowers to**: `setcc`+`or`+`test` is 4 instructions and a 3-cycle
 chain, which is free at a cold guard and expensive per loop iteration.
+
+## 44. Unrolling a self-loop halves the safepoint, but the exit edge must not read the header by dominance
+
+`pass::unroll` duplicates a loop block whose continue edge is itself (the shape
+the lift and `loop_counter` produce for a test-at-the-bottom loop) and
+interleaves the two copies along the back edge. The duplicate is appended after
+the original, so the only remaining back edge is the duplicate's, and the
+original stays the loop header — which is where `emit_gc_probe` sits. The probe
+therefore runs once per two iterations. `SLAG_UNROLL=1` is the seam; `MAX_BODY_INSTS`
+(32) keeps large bodies from doubling.
+
+Same binary, min-of-4: `q_or` 1.19 → 0.70 ms (−41%), `p_addreg` 1.30 → 0.90
+(−31%), `q_and` 1.42 → 0.91 (−36%), `micro_arith` 1.46 → 0.92 (−37%),
+`p_twoslots` 1.19 → 0.96 (−19%), `q_addimm` 1.54 → 1.18 (−23%); the
+element-index rows and richards are neutral.
+
+**The trap (a real miscompile, caught by `opt_tier_bitwise_loop_matches_the_interpreter`):**
+the lift often lets the *exit* block read a value from the header **by
+dominance** instead of through an edge argument — `b1: …; branch c, b1(..), b2`;
+`b2(): return v8` where `v8` is defined in `b1`. That is sound only while `b1` is
+the exit's sole reaching definition. After duplication the copy reaches the same
+exit with *its own* values while the exit still names the original's, and
+`verify` accepts it because the original still dominates — a silently stale
+read (a linear-congruential loop returned the value from two iterations earlier).
+
+`exit_is_self_contained` therefore refuses to unroll when any block reachable
+from the exit edge (the exit block itself, its successors, and their
+terminators' conditions/arguments) names a value defined in the loop block.
+Threading those values through the exit edge as parameters is the general fix;
+none of the loops this pass targets need it, so the guard stays conservative.
+Any future unroll (a factor of 4, or duplicating a two-block loop) inherits the
+same rule.
