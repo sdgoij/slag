@@ -122,6 +122,39 @@ Two rules follow for anything a payload destructor touches:
   `crux::host::request_finalize` are all `try_with` for this reason; a dead id
   or a finalizer nobody will drain is the right outcome there.
 
+## The value stack's tail above `len` is a dangling-reference pocket
+
+`impl Trace for Vm` traces `stack` wholesale, i.e. `[0, len)`. A nested
+compiled run carves its frame and working region as a segment above the
+caller's top and truncates it afterwards with a bare `Vec::truncate` (see
+`Vm::save_scratch`/`restore_scratch`), so **the slots just above `len` keep
+the heap `Value`s that run wrote into them**. They are untraced, so a minor
+collection can sweep those boxes and hand the slots to a young allocation.
+
+Consequently the `resize(base + buf_len, Value::Undefined)` that every lane
+does before running is **a write barrier for the untraced tail, not just
+initialisation**. It is load-bearing: skipping it to re-expose slots that hold
+`Undefined` from an earlier, deeper fill is unsound even though the bits are a
+valid `Value` encoding — the encoding may name a swept-and-recycled box, and
+tracing it is type confusion.
+
+What follows for a change in this area:
+
+- **Do not amortise the fill with an "initialized high-water" watermark.** A
+  2026-12-05 attempt (measured 4% on richards, reverted) was exactly this: a
+  monotonic depth remembered per allocation, re-exposed with `set_len`. It
+  passes every GC mode because the hazard needs a sweep between two lane calls
+  at the same depth — a latent use-after-free, not a crash.
+- **Do not clear on truncate either**: that is the same writes the entry fill
+  does, and the tail is precisely the region that needs them.
+- The only sound ways to shrink the fill are to shrink `buf_len` itself (a
+  body that never carves an inline callee frame does not need
+  `JIT_INLINE_HEADROOM` + `JIT_STACK_SLACK`), or to make the collector treat the
+  tail as a root — which is strictly more work.
+- `push`-then-read is safe in the interpreter: a push writes the slot before it
+  is traced, so it decodes a live value. The hazard is only re-exposing a slot
+  *without* writing it.
+
 ## Tests that need a value to be *unreachable*
 
 With precise roots, a value is unreachable as soon as no traced root names it:

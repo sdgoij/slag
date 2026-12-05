@@ -457,11 +457,11 @@ splicing once feedback exists; the splice duplicates each callee's own
 Do not revive it as a richards lever.
 
 **What the cost actually is.** With ~250k certified calls per `runRichards`
-(49.9M / 200) and 5.7 ms per iteration on a ~3.4 GHz core, the budget is ~78
+(49.9M / 200) and ~6.6 ms per iteration on a ~3.4 GHz core, the budget is ~90
 cycles per call *including the callee*. Node fits the same work in ~4 cycles
 per call only by inlining and specializing types. Per-call bookkeeping
 (`certified_lane_inline`: stack fill, `ecma_function` lookup, ctx build, scratch
-save) is measured at 29% of the run; the rest is the callee bodies' own
+save) is measured at 26-29% of the run; the rest is the callee bodies' own
 inlined probes and helper calls. There is no remaining single pass-shaped
 lever here.
 
@@ -472,14 +472,20 @@ shape:
   `vm.stack.resize(base + buf_len, Undefined)` and `restore_scratch` truncates
   it every call, so ~`frame + stack_usage + JIT_STACK_SLACK(16) +
   JIT_INLINE_HEADROOM(4)` slots are re-written per call; `lane_stats` puts it
-  at the largest frame-build phase. It is GC-mandatory *as written* because
-  `impl Trace for Vm` traces `vm.stack` wholesale, so every traced slot must
-  hold a valid `Value`. It can be made amortized with a monotonic
-  initialized-length watermark *provided* the watermark is invalidated on every
-  reallocation (`as_ptr`/`capacity` both checked at entry, then `reserve`d to
-  `stack_cap` so no realloc can occur inside the lane). Any write above the
-  watermark must stay `Value::Undefined` — never stale heap pointers. Do not
-  land this without auditing every `vm.stack` mutation.
+  at the largest frame-build phase after ctx-build. Measured 2026-12-05: an
+  "initialized high-water" watermark (remember the depth each allocation has
+  filled, re-expose it with `set_len` instead of re-filling) is **4% faster on
+  richards** (1234/1288/1229/1266/1234 vs 1286/1298/1281/1329/1292 ms, same
+  binary via `SLAG_STACK_WM=0`), neutral on the corpus rows, gc-stress and
+  nursery-stress clean — **and unsound, so reverted**. The fill is a write
+  barrier for the untraced tail: `restore_scratch` is a bare
+  `Vec::truncate`, so the slots just above `len` keep the heap `Value`s the
+  previous run wrote, an untraced young box there is swept, and re-exposing the
+  slot without rewriting it resurrects a recycled box. The tests pass because
+  the hazard needs a sweep between two lane calls at the same depth. See
+  `slag-gc-rooting`'s value-stack section. Shrinking `buf_len` for a body that
+  never carves an inline callee frame is the only sound remnant (~1%),
+  and it is not worth it.
 - **The per-call `ecma_function` lookup.** A `RefCell` borrow plus a
   `FunctionTable` hash per call. Caching the `EcmaFunction` contents (or a
   pointer to it) in the call record is **unsound**: `reap_dead_functions`
@@ -488,6 +494,28 @@ shape:
   while naming a *different* closure's environment. Caching the environment
   bits would silently bind the wrong variables. The lookup stays unless the
   record gains a generation that box reclamation bumps.
+
+### Inherited-read probe order (2026-12-05): measured, reverted
+
+The reading of a prototype method is ~24 cycles while an own read is ~1.7
+(`objects_proto_read` 28.5 ms for 8M reads vs `objects_own_read` 3.9 ms for 8M).
+The slow path of `Op::MemberGuard` probed the per-shape map cell first and the
+chain cell last, and an inherited read has no own map descriptor, so that shape
+probe is a guaranteed miss on the way to the chain hit — which looked like ~12
+wasted instructions per inherited read (`emit_chain_probe`'s hit already proves
+the receiver owns no `name`, so the probes are value-equivalent). Reordering it
+(chain cell first, `SLAG_CHAIN_FIRST=0` for the A/B) measures **~2.7% slower on
+richards** (1269 -> 1303 ms median of 6 interleaved pairs): the opt tier's reads
+are own-heavy enough that the added chain probe on the shape-hit path costs more
+than the shape miss costs on the inherited path. Reverted.
+
+And the `objects_proto_read` row is not in the opt tier at all: its body carries
+a `HoistMemberGuard` step, which the lift refuses (`opt-refuse: HoistMemberGuard
+-> Step("HoistGuard")`, one body compiled by the per-step/register tier). So its
+24 cycles are the register tier's, and no `opt_lower` change can move that row.
+This is the register-tier `HoistGuard` shape the `.notes/register-tier-plan.md`
+already measured as 1.36-3.62x slower — a hot loop whose guard cannot be hoisted
+because its cell misses, exactly the inherited-read case.
 
 ## Gates
 
