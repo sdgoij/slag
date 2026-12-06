@@ -120,6 +120,39 @@ impl JitEngine {
         })
     }
 
+    /// Whether the trial inliner could splice `id`'s callee — the same test the
+    /// resolver applies, minus the compile. Used to decide whether a warm call
+    /// site is worth a whole-body recompile: a body whose *warm* site the splice
+    /// refuses would pay a second compile for nothing.
+    pub(crate) fn would_splice(&self, id: u64) -> bool {
+        if !self.opt || !runtime::feedback::inliner_wanted() {
+            return false;
+        }
+        let Some(callee) = runtime::jit::resolve_callee(id) else {
+            return false;
+        };
+        if !crate::opt::pass::inline::inline_leaf() && !body_has_call(&callee.body) {
+            return false;
+        }
+        let Ok(mut ir) = crate::opt::lift::lift(&callee.body) else {
+            return false;
+        };
+        crate::opt::pass::mem2reg::run_for_callee(&mut ir, callee.arity, callee.this_slot);
+        crate::opt::pass::optimize(&mut ir);
+        if crate::opt::verify::verify(&ir).is_err() {
+            return false;
+        }
+        let view = crate::opt::pass::inline::Callee {
+            ir: std::rc::Rc::new(ir),
+            arity: callee.arity,
+            this_slot: callee.this_slot,
+            globals_unshadowed: callee.globals_unshadowed,
+            sites: std::rc::Rc::new(Vec::new()),
+            steps: callee.body.steps.len(),
+        };
+        crate::opt::pass::inline::spliceable(&view).is_ok()
+    }
+
     /// Lower a hand-built IR function directly, bypassing the lift — the seam
     /// for tests that exercise an op no producer emits yet.
     #[cfg(test)]
@@ -335,7 +368,7 @@ impl JitEngine {
 /// the optimizing tier — the register tier loses badly on navier-stokes' grid
 /// loops. `SLAG_TIER_GATE=0` disables the gate, restoring the old
 /// lift-everything behavior for A/B measurement.
-fn prefer_register_tier(body: &CompiledBody) -> bool {
+pub(crate) fn prefer_register_tier(body: &CompiledBody) -> bool {
     tier_gate_enabled() && !body.has_loop && body_has_call(body) && body_has_member_op(body)
 }
 

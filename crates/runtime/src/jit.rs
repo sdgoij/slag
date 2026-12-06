@@ -9565,6 +9565,8 @@ mod tests {
             feedback: std::cell::RefCell::new(None),
             spec: std::cell::RefCell::new(None),
             respec: std::cell::Cell::new(0),
+            respec_step: std::cell::Cell::new(u32::MAX),
+            spec_budget: std::cell::Cell::new(u32::MAX),
         })
     }
 

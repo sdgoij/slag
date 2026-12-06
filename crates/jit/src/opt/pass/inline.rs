@@ -241,9 +241,10 @@ pub fn run(
     changed
 }
 
-/// Print one `icensus` line per monomorphic top-level site: body step, callee,
-/// weight (the calls the site served) and the verdict. stdout, like the other
-/// census counters (`helper`, `call`), because the tools parse it there.
+/// Print one `icensus` line per monomorphic top-level site: caller body site and
+/// step count, the site's step, callee, weight (the calls the site served) and
+/// the verdict. stdout, like the other census counters (`helper`, `call`),
+/// because the tools parse it there.
 fn report_census(sites: &[Option<InlineSite>]) {
     let verdicts = CENSUS.with(|c| std::mem::take(&mut *c.borrow_mut()));
     let site_id = crate::compiler::CURRENT_BODY_SITE.load(std::sync::atomic::Ordering::Relaxed);
@@ -252,8 +253,10 @@ fn report_census(sites: &[Option<InlineSite>]) {
             continue;
         };
         println!(
-            "icensus\t{site_id}\t{step}\t{}\t{}\t{verdict}",
-            site.callee_id, site.hits
+            "icensus\t{site_id}\t{}\t{step}\t{}\t{}\t{verdict}",
+            sites.len(),
+            site.callee_id,
+            site.hits
         );
     }
 }
@@ -557,7 +560,7 @@ fn try_inline(
 /// (the for-in `head-let-fresh-binding-per-iteration` fixture). `NewClosure`
 /// would capture the caller's environment; the loop, args-vector and string-
 /// builder ops use `Vm` state the callee's own run saves and restores.
-fn spliceable(callee: &Callee) -> Result<(), &'static str> {
+pub(crate) fn spliceable(callee: &Callee) -> Result<(), &'static str> {
     let mut returns_a_value = false;
     // Why a slot store survived promotion, for the census: a `TdzCheck` (a
     // lexical slot, never promoted) and an op that writes a slot *implicitly*

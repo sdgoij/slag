@@ -490,6 +490,49 @@ carry no measurable weight. Kept because it removes a refusal class, and because
 the remaining `FrameStore` sites are a different problem (a parameter slot read
 before its store, whose seed is the call's operand, not `undefined`).
 
+## S3-H: pricing the spliced region against the call (2026-12-06)
+
+richards lost 3-4% with the inliner on while deltablue gained 10-14%, so the
+question was whether the spliced *region* is worse code than the certified lane
+call it replaces. It is not.
+
+**The region is large.** `JIT_DUMP_CLIF` on richards' `run` body (85 steps):
+1641 CLIF blocks / 7848 disassembly instructions without the splice, 2045 /
+9593 with it. A 16-step callee becomes ~400 blocks / 1750 instructions, because
+the optimizing tier expands every member read into a cell probe plus its guard
+chain. That is the tier gate's known weakness, not a splice bug.
+
+**The loss was the machinery, not the splice.** `SLAG_INLINE_SITE=1` (the probe,
+`spec` recording and re-specialization all active; the splice disabled) measured
+*identical* to the default on richards (667 vs 667), while `SLAG_INLINE=0` read
+693. So the splice cost nothing; the cost was around it.
+
+**The machinery's cost was wasted recompiles.** richards re-specialized 12 bodies
+and produced exactly one splice, at a site with 4 hits — i.e. 12 whole-body
+recompiles (its `run` body is 8.9 ms, other bodies 14-17 ms) for no call lane
+removed. Compile time cannot separate that from a good rebuild: deltablue's
+winning bodies cost 3.5-20.6 ms and still pay. The discriminator is *benefit*:
+
+- the caller must be an optimizing-tier body at all — `prefer_register_tier`
+  routes a loop-free call+member body to the register tier, where the inline pass
+  never runs (this was 11 of richards' 12 wasted rebuilds);
+- the resolver's own `spliceable` must accept the callee that armed the rebuild
+  (`JitEngine::would_splice`: one callee lift, no codegen).
+
+`JitCache::respec_worth` applies both before paying for a compile; a body that
+fails is accepted as it is, once. With it richards re-specializes 0 bodies
+(`evicted` 1 → 0) and **deltablue's win rises to +14-15%** — the wasted rebuilds
+were crowding out its useful ones. The remaining per-call bookkeeping was then
+bounded too: `offer_spec_call` has a per-body observation budget (512 per step,
+spent in the first few thousand calls) and a single-load steady state.
+
+Same-binary, min-of-7, `SLAG_INLINE=0` as the control: deltablue +14.1%, splay
++4.3%, raytrace +2.7%, crypto −1.2%, richards −2.5%, earley −2.9%, regexp −0.7%
+(geomean **+1.8%**). Corpus results identical, gc smoke clean, 6172 tests green.
+
+`SLAG_JIT_COMPILE_MS=1` prints each body's compile time (`compile-ms` lines) —
+the instrument that showed a recompile of richards' `run` body spending 8.9 ms.
+
 ## What to stop doing
 
 - Stop tuning `SLAG_JIT_THRESHOLD`/`SLAG_JIT_WORK`/eager budgets: measured

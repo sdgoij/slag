@@ -2287,9 +2287,26 @@ pub struct CompiledBody {
     /// Nonzero also means "already re-specialized", which bounds a body to one
     /// extra compile.
     pub respec: std::cell::Cell<u32>,
+    /// The call step whose warmth armed the rebuild (`u32::MAX` = none). The
+    /// rebuild is only worth its compile when that site is one the splice can
+    /// actually take — a body whose warm site is refused would pay a whole
+    /// second compile for a cold splice (`richards` measured -3.8% that way).
+    pub respec_step: std::cell::Cell<u32>,
+    /// Observations left before this body stops recording call sites. A body
+    /// with no monomorphic site would otherwise pay the `offer_spec_call` check
+    /// on every certified-lane call forever; 512 per step is far past the
+    /// `SPEC_REBUILD_HITS` any hot site needs to arm.
+    pub spec_budget: std::cell::Cell<u32>,
 }
 
 impl CompiledBody {
+    /// The per-call observation budget for [`CompiledBody::offer_spec_call`]:
+    /// 512 per step, so a hot site still reaches `SPEC_REBUILD_HITS` while a
+    /// body with none stops paying the check early.
+    fn spec_budget_for(steps: usize) -> u32 {
+        (steps.max(1) as u32).saturating_mul(512)
+    }
+
     /// G21: whether a call to this body may take the runtime's compiled
     /// self-call fast path (`crate::jit::call_slow`). When the callee IS the
     /// running closure, the call runs this body's machine code directly with
@@ -2580,9 +2597,21 @@ impl CompiledBody {
     /// site map. A body re-specializes at most once (nonzero `respec`), and a
     /// run with the trial inliner off records nothing.
     pub(crate) fn offer_spec_call(&self, step: usize, callee: Value) -> bool {
-        if self.respec.get() != 0 || !crate::feedback::inliner_wanted() {
+        // The steady state of a body that will never arm is one load and a
+        // branch: its budget is spent, so check that before anything else.
+        let budget = self.spec_budget.get();
+        if budget == 0 || self.respec.get() != 0 {
             return false;
         }
+        if !crate::feedback::inliner_wanted() {
+            self.spec_budget.set(0);
+            return false;
+        }
+        self.spec_budget.set(if budget == u32::MAX {
+            Self::spec_budget_for(self.steps.len())
+        } else {
+            budget - 1
+        });
         let mut slot = self.spec.borrow_mut();
         let cells = slot.get_or_insert_with(|| {
             vec![crate::feedback::SpecCell::default(); self.steps.len()].into_boxed_slice()
@@ -2592,6 +2621,7 @@ impl CompiledBody {
         };
         if cell.observe(callee) {
             self.respec.set(1);
+            self.respec_step.set(step as u32);
             return true;
         }
         false
@@ -28590,6 +28620,8 @@ pub fn compile_body(
             feedback: std::cell::RefCell::new(None),
             spec: std::cell::RefCell::new(None),
             respec: std::cell::Cell::new(0),
+            respec_step: std::cell::Cell::new(u32::MAX),
+            spec_budget: std::cell::Cell::new(u32::MAX),
         },
         compiler.this_writes,
     ))
@@ -28692,6 +28724,8 @@ pub fn compile_statements(
         feedback: std::cell::RefCell::new(None),
         spec: std::cell::RefCell::new(None),
         respec: std::cell::Cell::new(0),
+        respec_step: std::cell::Cell::new(u32::MAX),
+        spec_budget: std::cell::Cell::new(u32::MAX),
     })
 }
 
@@ -28755,6 +28789,8 @@ pub(crate) fn compile_eval_in_frame(
         feedback: std::cell::RefCell::new(None),
         spec: std::cell::RefCell::new(None),
         respec: std::cell::Cell::new(0),
+        respec_step: std::cell::Cell::new(u32::MAX),
+        spec_budget: std::cell::Cell::new(u32::MAX),
     })
 }
 

@@ -382,7 +382,8 @@ impl JitCache {
         // retired, not freed, until a consult with nothing in flight proves no
         // frame can still be running it.
         let stale = self.entries.get(&key).is_some_and(|entry| {
-            entry.retries != body.deopt_retries.get() || entry.respec != body.respec.get()
+            entry.retries != body.deopt_retries.get()
+                || (entry.respec != body.respec.get() && self.respec_worth(body))
         });
         if stale && let Some(entry) = self.entries.remove(&key) {
             entry.body.jit_info.set(0);
@@ -390,12 +391,29 @@ impl JitCache {
                 self.retired.push(compiled);
             }
             runtime::jit::record_evicted();
+        } else if let Some(entry) = self.entries.get_mut(&key)
+            && entry.respec != body.respec.get()
+        {
+            // The warm site would not splice: accept the code as it is, once, so
+            // the consult does not re-test the decision on every call.
+            entry.respec = body.respec.get();
         }
         if let Some(entry) = self.entries.get_mut(&key) {
             entry.last_used = self.clock;
         } else {
             self.evict_if_needed(in_flight);
+            let started = std::time::Instant::now();
             let (compiled, used_opt) = self.engine.compile_counted(body, &self.helpers);
+            if std::env::var("SLAG_JIT_COMPILE_MS").is_ok() {
+                // Diagnostic (`SLAG_JIT_COMPILE_MS`): what one body's compile
+                // costs, the number a re-specialization spends a second time.
+                eprintln!(
+                    "compile-ms\t{}\t{}\t{:.3}",
+                    body.body_site,
+                    body.steps.len(),
+                    started.elapsed().as_secs_f64() * 1e3
+                );
+            }
             if used_opt {
                 self.opt_compiled += 1;
             }
@@ -416,6 +434,30 @@ impl JitCache {
             Some(compiled) => &compiled.info,
             None => std::ptr::null(),
         }
+    }
+
+    /// Whether a warm call site justifies rebuilding `body`. The site that armed
+    /// the rebuild must be one the splice can take: a body whose warm site is
+    /// refused would pay a whole second compile for a splice at some cold site
+    /// (`richards`: re-specializing a body for a site the splice refuses measured
+    /// -3.8%, while disabling only the splice changed nothing). Two cheap tests,
+    /// no codegen: the caller must be an optimizing-tier body at all (the tier
+    /// gate routes a loop-free call+member body to the register tier, where no
+    /// splice can happen), and the resolver's own `spliceable` must accept the
+    /// trigger callee.
+    fn respec_worth(&self, body: &runtime::ir::CompiledBody) -> bool {
+        if crate::compiler::prefer_register_tier(body) {
+            return false;
+        }
+        let step = body.respec_step.get();
+        if step == u32::MAX {
+            return false;
+        }
+        let sites = crate::opt::pass::inline::sites_from_feedback(body);
+        let Some(Some(site)) = sites.get(step as usize) else {
+            return false;
+        };
+        self.engine.would_splice(site.callee_id)
     }
 
     /// Evict the least-recently-*used* entry, unless a compiled frame is
@@ -858,6 +900,8 @@ mod tests {
             feedback: std::cell::RefCell::new(None),
             spec: std::cell::RefCell::new(None),
             respec: std::cell::Cell::new(0),
+            respec_step: std::cell::Cell::new(u32::MAX),
+            spec_budget: std::cell::Cell::new(u32::MAX),
         }
     }
 
