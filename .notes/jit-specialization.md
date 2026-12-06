@@ -307,17 +307,68 @@ inline, which is where the splice wins.
 
 Sound now, still **off by default**: once the allowlist is in, the splice is
 neutral (±1.5% Octane; same-binary corpus total 1590 → 1590-1610 ms, results
-identical across the 83 rows) because the callees it can safely splice are cheap
-ones. The win is in the env-reading callees, and that
-needs the callee's `[[Environment]]` threaded into the region (a
-`CalleeEnvironment` value plus env-relative `ContextLoad`/`IdentLoad`
-lowerings) — the same shape the certified lane already gets from
-`ecma_function`. That is the next cut.
+identical across the 83 rows) because the eagerly-compiled bodies it applies to
+have an empty site map.
 
 The probe now records during a JIT run only while `SLAG_INLINE` is on
 (`feedback::recording`), so a default run pays nothing; `SLAG_INLINE_SITE`
 restricts the splice to listed body sites for a same-binary A/B, and the
 `SLAG_TRACE=inline` metadata line now names the body site.
+
+## S3-D: env threading is NOT the unlock; re-specialization is (2026-12-06)
+
+The natural next step was to thread the callee's `[[Environment]]` into the
+spliced region so the env-reading callees (the ones refused in Bug 1) could
+splice. That premise is **falsified**: with the sound allowlist and the eager
+budget off, deltablue still reads **697/670/695** against **597/569/597** for
+the same two settings without the splice — **+17% survives without any
+env-reading callee**. richards is neutral either way. So the missing piece is
+not the environment; it is the *site map*: a body compiled at its first consult
+has none.
+
+That rules out four eager-budget knobs, each measured same-binary, min-of-3:
+
+| knob | deltablue | richards | raytrace | navier-stokes |
+|---|---:|---:|---:|---:|
+| `SLAG_JIT_EAGER_MS=0` (all deferral) | +17% | ±0 | −3% | **185 vs 7464** |
+| eager body-size floor (`MIN_STEPS` 40-200) | +17% | ±0 | ±0 | **~400 vs 7480** |
+| eager only for call-free bodies | +17% | −1% | ±0 | **323 vs 7588** |
+| eager only when nothing is in flight | +17% | +1% | **−7%** | **185 vs 7464** |
+
+navier-stokes is the constraint every time: its whole grid loop is **one body,
+entered once**, and it has call steps, and it is consulted with a frame in
+flight — so no rule that defers a call-bearing or in-flight consult can keep it.
+(The floor sweep confirms the body is 193-512 steps, so a size rule cannot
+separate it from deltablue's either.)
+
+### The cut that works: re-specialize an eagerly compiled body
+
+Compile at consult 1 as today, and **rebuild once a call site's record is warm**:
+
+1. Record per-step monomorphism from the certified lane, which already has the
+   callee identity and only lacks the step index. The cheapest channel is the
+   context, which is already `#[repr(C)]` with exported offsets and is
+   single-threaded per body: a `spec_step: u64` field written by one `store`
+   just before the `CertifiedCall` in each tier's `cert` block (no helper ABI
+   change), read by `certified_call`, which compares `ctx.body`'s per-step
+   `(callee bits, hits)` cell and freezes on a second identity.
+2. At the threshold, mark the body for rebuild: `body.jit_info.set(0)`,
+   `body.respec += 1`, and **bump `Agent::leaf_gen`**. The `leaf_gen` bump is
+   what makes this reachable at all: a body entered only from compiled code is
+   reached through a `LeafCallRecord`/`CertifiedInlineInfo` whose `entry` is
+   validated by `code_gen`, and it never calls `JitCache::lookup`. Invalidating
+   the records sends the next call through the probe, and the probe consults the
+   cache (`leaf_call_probe` → `lookup_info_for`), where a `respec` mismatch is a
+   stale entry that the existing retire-unless-nothing-is-in-flight path already
+   rebuilds — the same mechanism the deopt rebuild uses.
+3. `JitCache::Entry` gains `respec`; `sites_from_feedback` falls back to the
+   spec cells for steps whose interpreter record is empty.
+
+Cost on the common path is one store in the cert block plus ~4 cycles in
+`certified_call` (below the lane timer's ±4% resolution), and zero when
+`SLAG_INLINE` is off. The gate to judge it is deltablue (+17% available) **with
+navier-stokes unchanged** — the first cut in this arc whose gate is a row that
+currently regresses rather than one that does not move.
 
 ## What to stop doing
 
