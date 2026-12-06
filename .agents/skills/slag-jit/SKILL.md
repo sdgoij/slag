@@ -90,6 +90,10 @@ Each of these has a section in the file named; none is guessable from the code.
 - **The primitive-receiver read is a measured non-lever** (`member-reads.md`
   §36): a string's `.length` and a number's `.valueOf` are ~12% of their own
   row, and `opcost/*`'s node column is a folded loop.
+- **Inherited reads always miss the identity value cell** (`member-reads.md`
+  §38): it is warmed only for own data properties because `O.generation` cannot
+  see a prototype change. Warming it for inherited reads needs a link walk in
+  the guard (~50% of the read path saved; sized, not built).
 - **A register body can carry a read guard, but only on element reads**
   (`opt-tier.md` §37): the resume needs `Imm::RegResume` (a step *and* an op),
   an empty spill stack, and a restore of `Vm::loop_counter` — the field the

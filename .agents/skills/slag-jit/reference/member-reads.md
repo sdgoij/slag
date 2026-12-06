@@ -251,3 +251,59 @@ method read through the cell **1.41 ms**. So the whole primitive-read lane is a
 0.15 ms question on a 1.2 ms row. Do not re-derive it; the row's cost is the
 element read and the loop, not the read (`slag-perf-measurement` has the
 node-folds-`opcost` trap that made it look like an 18x gap).
+
+## 38. Sizing: a link-validated identity value cell (not built)
+
+The identity `MemberValueCell` is keyed by `(O.id, name)` and validated by
+`O.generation`. It is **only** warmed for own data properties, so an inherited
+read (`o.m`, `a.at`, `a.push`) always misses the identity probe and pays the
+chain probe — in both tiers (`emit_member_read_chained` in `compiler.rs`, the
+`MemberCellLoad`/`MemberGuard` pair in `opt_lower.rs`).
+
+The obvious idea is to warm the identity cell for inherited reads too, so the
+identity probe hits and the chain probe is skipped. The soundness gap: `O.gen`
+covers O's *own* changes but not a prototype's, so a cell validated only by
+`O.gen` would serve a stale `at` after `Array.prototype.at = f`. So the cell
+must also store the found link and validate it.
+
+Why that gap is small here: the identity cell is keyed by `O.id`, so it needs
+**no** shadow check — any own `name` appearing bumps `O.gen` and invalidates the
+cell. That is exactly the check the *map-keyed* chain arm needs (it is shared
+across instances and has no per-instance generation), and it is unnecessary for
+the identity cell. So the guard only adds a link walk:
+
+```
+cell O.id,name,O.gen,link_id,link_gen,link_count
+ <-> O.id, name, O.gen            (4 loads, 3 cmp)
+ <-> object.prototype[.prototype] (1-2 chases): id/gen vs link_id/link_gen
+```
+
+≈ 19 instructions with the value already in the cell, versus ≈ 41 for the
+chain probe (identity key + chain cell + link walk + value-cell re-read).
+Roughly a **~50% cut on the inherited-read path** for *stable* receivers.
+Fresh-per-iteration receivers keep needing the map-keyed chain arm (thrash),
+so this is a complement, not a replacement.
+
+Blast radius if built:
+
+- `MemberValueCell` grows `link_id: u64`, `link_gen: u32`, `link_count: u8`
+  (0 = own). `size_of` is the JIT stride, so it re-scales for free; every
+  fixed-offset access is via `offset_of!`.
+- ~10 construction sites: own-property warms set `link_count = 0`; the
+  inherited warm must land in the chain resolver (the one place that knows the
+  found link and its generation) — the risky edit.
+- `member_value_cell_valid` becomes a branchy guard on `link_count` (0/1/2),
+  and every caller (both tiers' probes, the chain value re-read, the validated
+  store, `string_proto_cell`) must agree.
+- GC unchanged: the cell still holds exactly one traced `Value`.
+
+Main risk is a staleness miss: warming with the wrong link, or a link walk that
+omits a hop, silently serves an old method. Mitigation is the existing
+link-generation invariant plus `--gc-stress` and a test262 pass on the
+prototype-assignment fixtures (`built-ins/Object/prototype/__proto__`,
+`Array.prototype/*` reassignment).
+
+Verdict: **worth a guarded pilot**, not a quick cut — target
+`objects_proto_read` (register tier, 28.9 ms, the largest absolute inherited
+row) and confirm with CLIF-count *and* interleaved wall clock, because the
+`opcost_*` inherited rows are ~1 ms and layout-noisy (see `opt-tier.md` §45.3).
