@@ -94,6 +94,11 @@ Each of these has a section in the file named; none is guessable from the code.
   (`opt-tier.md` §37): the resume needs `Imm::RegResume` (a step *and* an op),
   an empty spill stack, and a restore of `Vm::loop_counter` — the field the
   interpreter's back-edge tests, which compiled code never writes.
+- **A for-of element stays `Unknown` even inside a `RunRegBody`**
+  (`opt-tier.md` §46): the number specialization (`plan_loop_num`/
+  `plan_loop_int`) is tied to the counter-loop `FastLoop*` machinery, so a
+  for-of body's `s += v` never promotes `s` or guards `v`. Typing it needs a
+  number-slot fixpoint or a for-of number plan, not a `GuardType` alone.
 - **A `crux` payload layout change must update every fixed-offset load in
   `crates/jit/src/cells.rs`** (`member-reads.md` §35.2): a function's object part
   is now its box payload (no field load), and the failure signature for missing

@@ -810,3 +810,32 @@ edge cost more than the skipped tag check. The wall clock agrees on
 `opcost_array_at` gain was layout noise. Not adopted. The trap is the block
 parameter: a value flowing into a two-predecessor block is a phi Cranelift does
 not coalesce into the existing register, and it is on the hot edge.
+
+## 46. A for-of body is a `RunRegBody`, but nothing types its element or accumulator
+
+`arrays_for_of_dense` (`s += v` over a dense array) *does* lift to a
+`RunRegBody` — the certified for-of routes through `compile_certified_for_loop`,
+which segments the body — but the opt-tier lift of it (`emit_reg_body` →
+`emit_leaf_op`) keeps `s` in the frame and leaves both operands `Unknown`:
+
+```
+v13:? = FrameLoad() slot4   // v, the element
+v14:? = FrameLoad() slot2   // s
+v15:? = Add(v14, v13)       // generic slow Add
+FrameStore(v15) slot2
+```
+
+A `GuardType(v13, Number)` alone does **not** help: `Add(Unknown, Number)` is
+still `Unknown`, so `s` stays `Unknown` and its slot never promotes. Typing it
+needs *both* operands Number, i.e. a loop-carried number fixpoint (assume
+`s: Number`; the body yields `s + Number`; consistent) — which the tier has no
+pass for (`narrow` is the int lattice, `guard` is string propagation).
+
+The counter-loop rows (`arrays_index_loop`) get this for free because
+`compile_for` runs `plan_loop_num`/`plan_loop_int` over the `FastLoop*` body:
+the RMW slot is promoted to a register and the element read is guarded with
+`Imm::RegResume`. A for-of loop has no `FastLoop*` steps — it is
+`ForOfNextBindLocal` plus a plain `RunRegBody` — so `plan_loop_*` never runs on
+it and `s` stays a frame slot. Closing the gap is a new number-slot fixpoint or
+a for-of number plan, not a `GuardType` at the bind. (Not a priority row: 4.3×
+Node and not in the `ab-rows` timing loop.)
