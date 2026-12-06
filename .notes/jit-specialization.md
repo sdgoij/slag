@@ -425,6 +425,44 @@ env is a different box, which the guard rejects.
 `mem2reg` could not promote. `GuardType` (7) is the design's guard-free-callee
 rule and is not worth revisiting (its deopt would double a getter).
 
+## S3-F: the `IdentLoad` cut — splice the global-reading callee (2026-12-06)
+
+`Op::IdentLoad` was refused because the spliced region is re-lowered against the
+caller's state and the callee's `IdentLoad` resolves against the *callee's* env
+chain. The fix is a compile-time proof rather than a runtime mechanism, because
+the question is static: `resolve_callee` already reaches the callee's record,
+whose `environment` is the exact closure `Op::CalleeEq` pins (a different box is
+a different env and fails the guard), so
+`Vm::global_reads_are_unshadowed(callee_env, &callee.body.ident_names)` is
+answered once per compile and carried on `Callee::globals_unshadowed`.
+
+When true, every ident the callee reads resolves at the global environment, so
+the **env-independent** global read is the exact lowering: `spliceable` admits
+the op and the clone loop rewrites `Op::IdentLoad` into `Op::GlobalLoad`, whose
+helper (`load_global_value` → `global_reference`) resolves the name against the
+global object and throws the spec's `ReferenceError` for an absent one. No new
+IR op, no new helper, nothing baked into the machine code, no rooting argument.
+
+Measured, same binary, min-of-5, `SLAG_INLINE=0` as control: deltablue +11.1%,
+raytrace +3.5%, richards −1.7%, splay −3.2%; corpus geomean +0.3% with all 83
+row results identical. So the cut is **perf-neutral on top of S3-D** — the six
+sites it unlocks carry little weight — but it removes a whole refusal class and
+makes the census honest:
+
+| verdict | before | after |
+|---|---:|---:|
+| `spliced` | 18 | **24** |
+| `IdentLoad` | 28 | **0** |
+| `FrameStore` | 9 | 19 |
+| `ConstructArgs` | 0 | 11 |
+| `GuardType` | 7 | 8 |
+| `ContextLoad` | 2 | 2 |
+
+The sites that got past `IdentLoad` did not all splice: they hit the *next*
+blocker, which is what the census exists to reveal. The remaining weight is
+`FrameStore` (a `var`/`let` slot `mem2reg` could not promote — 19 sites) and
+`ConstructArgs` (11), then `GuardType` (8) which is not worth revisiting.
+
 ## What to stop doing
 
 - Stop tuning `SLAG_JIT_THRESHOLD`/`SLAG_JIT_WORK`/eager budgets: measured

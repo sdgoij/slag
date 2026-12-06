@@ -231,6 +231,7 @@ impl JitEngine {
                                 ir: std::rc::Rc::new(ir),
                                 arity: callee.arity,
                                 this_slot: callee.this_slot,
+                                globals_unshadowed: callee.globals_unshadowed,
                                 steps: callee.body.steps.len(),
                                 // I5c-2c-iv: the callee's own sites, so the
                                 // splice recurses into its calls.

@@ -8229,6 +8229,10 @@ pub struct ResolvedCallee {
     pub body: std::rc::Rc<CompiledBody>,
     pub arity: usize,
     pub this_slot: Option<usize>,
+    /// Whether every identifier `body` reads resolves at the global environment
+    /// from the callee's own `[[Environment]]` — the compile-time walk that lets
+    /// a splice re-lower its `IdentLoad`s as env-independent global reads.
+    pub globals_unshadowed: bool,
 }
 
 /// Resolve a call site's retained callee id through the agent on the
@@ -8244,12 +8248,21 @@ pub fn resolve_callee(id: u64) -> Option<ResolvedCallee> {
     // SAFETY: `with_agent` guarantees a live `&mut Agent` for the duration of
     // the enclosing run, which is where every compile happens; this only reads.
     let agent = unsafe { &*(agent as *const crate::agent::Agent) };
-    let body = agent.ecma_function(&id)?.ir.clone()?;
+    let (body, environment) = {
+        let data = agent.ecma_function(&id)?;
+        (data.ir.clone()?, data.environment)
+    };
     let scope = body.scope.as_ref()?;
+    // The callee's *own* chain is the one its ident reads resolve against, and
+    // `CalleeEq` pins exactly this closure (a different box, hence a different
+    // environment, fails the guard), so the verdict is stable for the code.
+    let globals_unshadowed = body.ident_names.is_empty()
+        || crate::ir::Vm::global_reads_are_unshadowed(environment, &body.ident_names);
     Some(ResolvedCallee {
         arity: scope.arity,
         this_slot: scope.this_slot,
         body,
+        globals_unshadowed,
     })
 }
 

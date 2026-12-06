@@ -35,6 +35,11 @@ pub struct Callee {
     pub arity: usize,
     /// The frame slot holding the call's receiver, if the body reads `this`.
     pub this_slot: Option<usize>,
+    /// Whether every identifier the body reads resolves at the *global*
+    /// environment from its own `[[Environment]]` (a compile-time walk of the
+    /// callee's chain). True is what lets the splice re-lower the callee's
+    /// `IdentLoad`s as env-independent global reads.
+    pub globals_unshadowed: bool,
     /// The callee's own monomorphic call sites, indexed by its step index, so the
     /// splice can recurse into the callee's calls (I5c-2c-iv).
     pub sites: Rc<Vec<Option<InlineSite>>>,
@@ -415,8 +420,18 @@ fn try_inline(
                 .iter()
                 .map(|&a| value_map[a as usize].expect("callee value cloned before use"))
                 .collect();
+            // An `IdentLoad` in the callee resolves against the CALLEE's env
+            // chain, which the region does not carry. `spliceable` admitted it
+            // only after proving every one of the callee's ident names resolves
+            // at the global environment (`Callee::globals_unshadowed`), so the
+            // env-independent global read is the exact lowering here.
+            let op = if inst.op == Op::IdentLoad {
+                Op::GlobalLoad
+            } else {
+                inst.op
+            };
             insts.push(Inst {
-                op: inst.op,
+                op,
                 args,
                 result,
                 ty: inst.ty,
@@ -557,8 +572,21 @@ fn spliceable(callee: &Callee) -> Result<(), &'static str> {
                         return Err("FrameLoad");
                     }
                 }
+                // A global read: exact only when every ident the callee reads
+                // resolves at the global environment from the CALLEE's chain
+                // (the compile-time walk `resolve_callee` reports), because the
+                // region is re-lowered against the caller's state. The clone
+                // loop then rewrites it to the env-independent global read.
+                Op::IdentLoad => {
+                    if !callee.globals_unshadowed {
+                        return Err("IdentLoad");
+                    }
+                }
                 Op::Const
                 | Op::Canon
+                // Already the env-independent global read (a spliced callee, or
+                // a nested splice's own rewrite).
+                | Op::GlobalLoad
                 | Op::Add
                 | Op::Sub
                 | Op::Mul
@@ -732,6 +760,7 @@ mod tests {
             ir: Rc::new(f),
             arity: 0,
             this_slot: None,
+            globals_unshadowed: true,
             sites: Rc::new(Vec::new()),
             steps: 1,
         }
@@ -771,6 +800,7 @@ mod tests {
             ir: Rc::new(f),
             arity: 1,
             this_slot: None,
+            globals_unshadowed: true,
             sites: Rc::new(Vec::new()),
             steps: 1,
         }
@@ -1013,6 +1043,7 @@ mod tests {
             ir: Rc::new(f),
             arity: 0,
             this_slot: None,
+            globals_unshadowed: true,
             sites: Rc::new(Vec::new()),
             steps: 1,
         };
@@ -1064,6 +1095,7 @@ mod tests {
             ir: Rc::new(f),
             arity: 0,
             this_slot: None,
+            globals_unshadowed: true,
             sites: Rc::new(Vec::new()),
             steps: 1,
         };
@@ -1116,6 +1148,7 @@ mod tests {
             ir: Rc::new(f),
             arity: 1,
             this_slot: None,
+            globals_unshadowed: true,
             sites: Rc::new(vec![Some(InlineSite {
                 callee_id: id,
                 callee_box: box_bits,
@@ -1194,6 +1227,7 @@ mod tests {
             ir: Rc::new(f),
             arity: 0,
             this_slot: None,
+            globals_unshadowed: true,
             sites: Rc::new(Vec::new()),
             steps: 1,
         };
@@ -1209,14 +1243,13 @@ mod tests {
     /// per-iteration` fixture called `undefined` through exactly this).
     #[test]
     fn leaves_an_environment_reading_callee_alone() {
-        for op in [Op::ContextLoad, Op::IdentLoad, Op::NewClosure] {
+        for op in [Op::ContextLoad, Op::PerIterLoad, Op::NewClosure] {
             let mut f = Function::new();
             let e = f.entry();
             {
                 let mut b = Builder::new(&mut f);
                 let imm = match op {
                     Op::ContextLoad => crate::opt::ir::Imm::Context { depth: 0, index: 0 },
-                    Op::IdentLoad => crate::opt::ir::Imm::Atom(1),
                     _ => crate::opt::ir::Imm::Int(0),
                 };
                 let v = b.emit(e, op, &[], Type::Unknown, Effects::call(), imm);
@@ -1226,6 +1259,7 @@ mod tests {
                 ir: Rc::new(f),
                 arity: 0,
                 this_slot: None,
+                globals_unshadowed: true,
                 sites: Rc::new(Vec::new()),
                 steps: 1,
             };
@@ -1237,5 +1271,51 @@ mod tests {
             );
             assert!(ops(&func).contains(&Op::Call));
         }
+    }
+
+    /// A `IdentLoad` callee is spliced only when the resolver's compile-time walk
+    /// proved its names resolve at the global environment, and the spliced op is
+    /// then the env-independent global read.
+    #[test]
+    fn a_global_reading_callee_splices_only_when_its_own_chain_is_unshadowed() {
+        let callee_with = |unshadowed: bool| {
+            let mut f = Function::new();
+            let e = f.entry();
+            {
+                let mut b = Builder::new(&mut f);
+                let v = b.emit(
+                    e,
+                    Op::IdentLoad,
+                    &[],
+                    Type::Unknown,
+                    Effects::call(),
+                    crate::opt::ir::Imm::Atom(1),
+                );
+                b.term(e, Term::Return(Some(v)));
+            }
+            Callee {
+                ir: Rc::new(f),
+                arity: 0,
+                this_slot: None,
+                globals_unshadowed: unshadowed,
+                sites: Rc::new(Vec::new()),
+                steps: 1,
+            }
+        };
+        let mut func = caller_ir();
+        let mut resolve = |_id: u64| Some(callee_with(false));
+        assert!(
+            !run(&mut func, &site(), &mut resolve),
+            "a shadowed chain keeps the refuse"
+        );
+        let mut func = caller_ir();
+        let mut resolve = |_id: u64| Some(callee_with(true));
+        assert!(run(&mut func, &site(), &mut resolve), "the site inlined");
+        assert!(
+            !ops(&func).contains(&Op::IdentLoad),
+            "the spliced read is the env-independent global read"
+        );
+        assert!(ops(&func).contains(&Op::GlobalLoad));
+        assert_eq!(verify(&func), Ok(()), "the spliced IR verifies");
     }
 }
