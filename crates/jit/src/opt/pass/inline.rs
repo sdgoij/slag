@@ -17,11 +17,13 @@ use std::rc::Rc;
 use crate::opt::ir::{BlockId, Effects, Function, Imm, Inst, Op, Term, Type, ValueId};
 
 /// A monomorphic call site's inline target: the callee's function id (the
-/// resolver's key) and its box (the `Op::CalleeEq` constant).
+/// resolver's key), its box (the `Op::CalleeEq` constant), and the observed call
+/// count at the site — the weight the refusal census reports.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InlineSite {
     pub callee_id: u64,
     pub callee_box: u64,
+    pub hits: u32,
 }
 
 /// A resolved callee: its lifted IR (its `var` slots promoted by
@@ -73,6 +75,7 @@ pub fn sites_from_feedback(body: &runtime::ir::CompiledBody) -> Vec<Option<Inlin
                 *site = Some(InlineSite {
                     callee_id: call.first_callee_id(),
                     callee_box: call.first_callee_box(),
+                    hits: call.hits().min(u64::from(u32::MAX)) as u32,
                 });
             }
         }
@@ -98,6 +101,7 @@ pub fn sites_from_feedback(body: &runtime::ir::CompiledBody) -> Vec<Option<Inlin
             sites[ip] = Some(InlineSite {
                 callee_id: id,
                 callee_box: cell.callee.bits(),
+                hits: cell.hits,
             });
         }
     }
@@ -129,6 +133,45 @@ thread_local! {
     /// and "the callee has no home for a slot" are different problems.
     static REFUSAL: std::cell::RefCell<&'static str> =
         const { std::cell::RefCell::new("no candidate call") };
+    /// The refusal census (`SLAG_INLINE_CENSUS`): one `(step, verdict)` per
+    /// *top-level* call site the pass considered, so a row can be priced by how
+    /// much call traffic sits in sites the splice refuses and why.
+    static CENSUS: std::cell::RefCell<Vec<(i32, &'static str)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Whether the refusal census runs (`SLAG_INLINE_CENSUS`). Cached: the pass is
+/// per compile, not hot, but a per-site env read here would be silly.
+fn census_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SLAG_INLINE_CENSUS").is_ok_and(|v| v != "0"))
+}
+
+/// Whether a callee with no call of its own may be spliced (`SLAG_INLINE_LEAF`,
+/// off by default). That shape is what the leaf lane inlines with its own fused
+/// sequence, and one such splice measured richards 38% slower.
+pub(crate) fn inline_leaf() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SLAG_INLINE_LEAF").is_ok_and(|v| v != "0"))
+}
+
+thread_local! {
+    /// Why the *resolver* declined the last callee, for the refusal census. The
+    /// resolver owns the call-free (leaf-shape) rule, so a bare `None` there
+    /// would otherwise be indistinguishable from "no compiled body".
+    static RESOLVER_NOTE: std::cell::RefCell<&'static str> =
+        const { std::cell::RefCell::new("refused:callee") };
+}
+
+/// Record why the resolver declined a callee (the census reads it).
+pub(crate) fn note_resolver_refusal(reason: &'static str) {
+    RESOLVER_NOTE.with(|slot| *slot.borrow_mut() = reason);
+}
+
+fn note_verdict(step: i32, verdict: &'static str) {
+    if census_on() {
+        CENSUS.with(|c| c.borrow_mut().push((step, verdict)));
+    }
 }
 
 fn refuse(reason: &'static str) -> bool {
@@ -159,13 +202,17 @@ pub fn run(
         );
     }
     let mut changed = false;
+    if census_on() {
+        CENSUS.with(|c| c.borrow_mut().clear());
+    }
     let blocks = func.block_count() as u32;
     for b in 0..blocks {
         // The budget is per top-level site; the recursion shares it, so a
         // self-recursive callee stops expanding and leaves a real call.
         let mut budget = inline_budget();
         REFUSAL.with(|slot| *slot.borrow_mut() = "no candidate call");
-        let spliced = try_inline(func, b, sites, resolve, &mut budget);
+        RESOLVER_NOTE.with(|slot| *slot.borrow_mut() = "refused:callee");
+        let spliced = try_inline(func, b, sites, resolve, &mut budget, true);
         if spliced {
             changed = true;
         }
@@ -183,7 +230,27 @@ pub fn run(
             );
         }
     }
+    if census_on() {
+        report_census(sites);
+    }
     changed
+}
+
+/// Print one `icensus` line per monomorphic top-level site: body step, callee,
+/// weight (the calls the site served) and the verdict. stdout, like the other
+/// census counters (`helper`, `call`), because the tools parse it there.
+fn report_census(sites: &[Option<InlineSite>]) {
+    let verdicts = CENSUS.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    let site_id = crate::compiler::CURRENT_BODY_SITE.load(std::sync::atomic::Ordering::Relaxed);
+    for (step, verdict) in verdicts {
+        let Some(site) = sites.get(step as usize).and_then(|site| *site) else {
+            continue;
+        };
+        println!(
+            "icensus\t{site_id}\t{step}\t{}\t{}\t{verdict}",
+            site.callee_id, site.hits
+        );
+    }
 }
 
 /// Splice the call at the end of block `b` if it has a spliceable site, then
@@ -197,6 +264,9 @@ fn try_inline(
     sites: &[Option<InlineSite>],
     resolve: &mut dyn FnMut(u64) -> Option<Callee>,
     budget: &mut usize,
+    // Whether this is the caller's own block (not a recursion into the callee's
+    // sites). Only the top level is reported by the refusal census.
+    top: bool,
 ) -> bool {
     // The splice is not restricted to a call that ends its block: a call whose
     // result feeds a later operation (`s += f(x)`) is the common shape, and the
@@ -231,6 +301,10 @@ fn try_inline(
         found
     };
     let Some(callee) = resolve(site.callee_id) else {
+        if top {
+            let note = RESOLVER_NOTE.with(|slot| *slot.borrow());
+            note_verdict(step, note);
+        }
         return refuse("callee unresolved");
     };
     // Every input slot must have a call operand to bind to, the callee must be
@@ -242,15 +316,27 @@ fn try_inline(
     // fallback call keeps the original operand list, which a callee that reads
     // `arguments.length` can tell apart.
     if args.len() < 2 {
+        if top {
+            note_verdict(step, "refused:arity");
+        }
         return refuse("arity");
     }
-    if !spliceable(&callee) {
+    if let Err(blocker) = spliceable(&callee) {
+        if top {
+            note_verdict(step, blocker);
+        }
         return refuse("not spliceable");
     }
     if callee.steps > *budget {
+        if top {
+            note_verdict(step, "refused:budget");
+        }
         return refuse("budget");
     }
     *budget -= callee.steps;
+    if top {
+        note_verdict(step, "spliced");
+    }
 
     // The call's result is now produced by the continuation, which every
     // successor of `b` passes through (its only edge is `b -> callee -> cont`).
@@ -429,7 +515,7 @@ fn try_inline(
 
     // I5c-2c-iv: recurse into the callee's own calls, under the shared budget.
     for &dst in &block_map {
-        try_inline(func, dst, callee.sites.as_slice(), resolve, budget);
+        try_inline(func, dst, callee.sites.as_slice(), resolve, budget, false);
     }
     true
 }
@@ -456,7 +542,7 @@ fn try_inline(
 /// (the for-in `head-let-fresh-binding-per-iteration` fixture). `NewClosure`
 /// would capture the caller's environment; the loop, args-vector and string-
 /// builder ops use `Vm` state the callee's own run saves and restores.
-fn spliceable(callee: &Callee) -> bool {
+fn spliceable(callee: &Callee) -> Result<(), &'static str> {
     let mut returns_a_value = false;
     for k in 0..callee.ir.block_count() as u32 {
         for inst in &callee.ir.block(k).insts {
@@ -464,11 +550,11 @@ fn spliceable(callee: &Callee) -> bool {
                 // An input-slot load is bound to the call's operand.
                 Op::FrameLoad => {
                     let Imm::Slot(slot) = inst.imm else {
-                        return false;
+                        return Err("FrameLoad");
                     };
                     let slot = slot as usize;
                     if slot >= callee.arity && Some(slot) != callee.this_slot {
-                        return false;
+                        return Err("FrameLoad");
                     }
                 }
                 Op::Const
@@ -522,7 +608,7 @@ fn spliceable(callee: &Callee) -> bool {
                 | Op::Intrinsic
                 | Op::CompletionReset
                 | Op::CompletionStore => {}
-                _ => return false,
+                _ => return Err(op_blocker(inst.op)),
             }
         }
         match callee.ir.block(k).term.as_ref() {
@@ -530,10 +616,55 @@ fn spliceable(callee: &Callee) -> bool {
             Some(Term::Jump { .. } | Term::Branch { .. }) => {}
             // `Return(None)` (undefined), a throw, and an unreachable point are
             // not handled by this cut.
-            _ => return false,
+            _ => return Err("terminator"),
         }
     }
-    returns_a_value
+    if returns_a_value {
+        Ok(())
+    } else {
+        Err("no-return-value")
+    }
+}
+
+/// The census label for the op that refused a splice. Only the ops outside the
+/// allowlist can reach it; the label is what `SLAG_INLINE_CENSUS` prices.
+fn op_blocker(op: Op) -> &'static str {
+    match op {
+        Op::IdentLoad => "IdentLoad",
+        Op::ContextLoad => "ContextLoad",
+        Op::ContextStore => "ContextStore",
+        Op::ContextInit => "ContextInit",
+        Op::NewClosure => "NewClosure",
+        Op::FunctionDecl => "FunctionDecl",
+        Op::PerIterEnter => "PerIterEnter",
+        Op::PerIterNext => "PerIterNext",
+        Op::PerIterLoad => "PerIterLoad",
+        Op::PerIterStore => "PerIterStore",
+        Op::LeaveBlock => "LeaveBlock",
+        Op::ForOfBegin => "ForOfBegin",
+        Op::ForOfNextBindLocal => "ForOfNextBindLocal",
+        Op::ForOfClose => "ForOfClose",
+        Op::ForInBegin => "ForInBegin",
+        Op::ForInNext => "ForInNext",
+        Op::ForOfBindLocal => "ForOfBindLocal",
+        Op::ArgsBase => "ArgsBase",
+        Op::ArgsPush => "ArgsPush",
+        Op::ArgsSpread => "ArgsSpread",
+        Op::StringPush => "StringPush",
+        Op::StringSub => "StringSub",
+        Op::StringTemplate => "StringTemplate",
+        Op::TaggedTemplate => "TaggedTemplate",
+        Op::Construct => "Construct",
+        Op::ConstructArgs => "ConstructArgs",
+        Op::FrameStore => "FrameStore",
+        Op::TdzCheck => "TdzCheck",
+        Op::Check => "Check",
+        Op::GuardType => "GuardType",
+        Op::GuardCallee => "GuardCallee",
+        Op::GlobalLoad => "GlobalLoad",
+        Op::GlobalStore => "GlobalStore",
+        _ => "op",
+    }
 }
 
 /// Redirect every use of `from` to `to` (the call's result to the
@@ -702,6 +833,7 @@ mod tests {
         vec![Some(InlineSite {
             callee_id: 7,
             callee_box: 0xabc,
+            hits: 1,
         })]
     }
 
@@ -987,6 +1119,7 @@ mod tests {
             sites: Rc::new(vec![Some(InlineSite {
                 callee_id: id,
                 callee_box: box_bits,
+                hits: 1,
             })]),
             steps: 3,
         }

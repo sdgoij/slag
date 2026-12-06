@@ -32,6 +32,7 @@ measurement and the knobs an embedder can experiment with; `SLAG_OPT` and
 | `SLAG_INLINE_LEAF` | off | non-`0` lets the splice take a **call-free** callee. Off by default: that shape is what the leaf lane inlines, and splicing it measures up to 38% slower. |
 | `SLAG_INLINE_BUDGET` | `256` | a positive integer bounding the inliner's code-growth and self-recursion budget. |
 | `SLAG_JIT_RESPEC_HITS` | `200` | the certified-lane call count at which a warm call site earns one recompile of its caller with the now-warm site map. A body re-specializes at most once; a higher value delays (or, on a short row, avoids) the extra compile. |
+| `SLAG_INLINE_CENSUS` | **off** | non-`0` prints one `icensus\t<body>\t<step>\t<callee>\t<hits>\t<verdict>` line per monomorphic call site the pass considered: `spliced`, `no-call`, `refused:callee`, or the op that blocked it (`IdentLoad`, `ContextLoad`, `FrameStore`…). The refusal census whose aggregation is `scratch/inline_census.py`; `hits` is the site's counter at compile time. |
 | `SLAG_FEEDBACK` | **off** | non-`0` turns the **call-site feedback probe** (`runtime/src/feedback.rs`) report on: the totals print at exit. The probe itself records whenever `SLAG_INLINE` is on (a `--jitless` run only when this variable asks for the diagnostic). |
 | `SLAG_GUARD` | on | `=0` disables the read-guard **pruning pass** (`pass/guard.rs`). |
 | `SLAG_MEM2REG` | on | `=0` disables top-level **frame-slot promotion** (`pass/mem2reg.rs`). |

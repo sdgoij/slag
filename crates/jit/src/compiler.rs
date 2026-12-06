@@ -209,7 +209,10 @@ impl JitEngine {
                             // leaf lane cannot inline, so the splice is the only
                             // way its call disappears. `SLAG_INLINE_LEAF=1`
                             // re-enables the call-free splice for measurement.
-                            if !inline_leaf() && !body_has_call(&callee.body) {
+                            if !crate::opt::pass::inline::inline_leaf()
+                                && !body_has_call(&callee.body)
+                            {
+                                crate::opt::pass::inline::note_resolver_refusal("no-call");
                                 return None;
                             }
                             let mut ir = crate::opt::lift::lift(&callee.body).ok()?;
@@ -371,14 +374,6 @@ fn tier_gate_enabled() -> bool {
             .map(|value| value != "0")
             .unwrap_or(true)
     })
-}
-
-/// Whether the trial inliner may splice a callee with no call step of its own
-/// (`SLAG_INLINE_LEAF`). Off by default: that callee shape is what the leaf lane
-/// inlines, so the splice competes with a tighter path.
-fn inline_leaf() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("SLAG_INLINE_LEAF").is_ok_and(|value| value != "0"))
 }
 
 /// Whether the compiled certified-call site should name its call step to the

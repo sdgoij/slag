@@ -386,9 +386,44 @@ measured no better on any row.
 
 What this does **not** fix: a callee that reads its environment (Bug 1's
 allowlist) is still refused, so the +17% the eager-off experiment showed is not
-all recovered — 12.8% of it is. Threading the callee's `[[Environment]]` is a
-separate cut, and it is only worth doing once a row's refused-site share is
-measured.
+all recovered — 12.8% of it is.
+
+## S3-E: the refusal census — what the next cut should be (2026-12-06)
+
+`SLAG_INLINE_CENSUS=1` (`scratch/inline_census.py`) prices every monomorphic
+site the pass considered by the op that blocked it. Over the eight Octane rows,
+**110 monomorphic sites**:
+
+| verdict | sites | share |
+|---|---:|---:|
+| `no-call` (leaf shape, refused by design) | 37 | 33.6% |
+| `IdentLoad` (a **global** read) | **28** | **25.5%** |
+| `spliced` | 18 | 16.4% |
+| `FrameStore` (a slot mem2reg could not promote) | 9 | 8.2% |
+| `refused:callee` (no compiled body / builtin) | 9 | 8.2% |
+| `GuardType` (the deopt-soundness refusal) | 7 | 6.4% |
+| `ContextLoad` (the closure read) | **2** | **1.8%** |
+
+So **environment threading would buy 1.8% of the sites** — it is the wrong next
+cut, for the second time. The weight is `IdentLoad`, and an `IdentLoad` is not
+environment-relative in the way `ContextLoad` is: it is a global-object read
+gated on `ctx.globals_unshadowed`, which is a per-*body* snapshot computed from
+the caller's `ident_names`. Unioning the callee's names into the caller's set is
+**not** sound (the callee's chain can be deeper, with an intervening record
+declaring that name).
+
+The sound version is available at compile time, because the guard's question is
+a static walk: `resolve_callee` already reaches the callee's record, whose
+`environment` is the exact closure the `CalleeEq` guard pins, so
+`Vm::global_reads_are_unshadowed(callee_env, &callee.body.ident_names)` can be
+answered once per compile. True → lower the spliced `IdentLoad` as an ungated
+global-object read (the compiled `gated: false` path already exists); false →
+keep refusing. A fresh closure at the same body site cannot break it: a different
+env is a different box, which the guard rejects.
+
+`FrameStore` (9 sites) is a smaller, separate question: a `var`/`let` slot that
+`mem2reg` could not promote. `GuardType` (7) is the design's guard-free-callee
+rule and is not worth revisiting (its deopt would double a getter).
 
 ## What to stop doing
 
