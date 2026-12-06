@@ -101,6 +101,10 @@ pub struct JitEngine {
     /// is enabled (`SLAG_OPT`). Off by default; a body the lift refuses falls
     /// through to the per-step path either way.
     opt: bool,
+    /// Whether the by-shape tier gate (`prefer_register_tier`) is consulted. On
+    /// in production; the opt-tier equivalence tests clear it so every body they
+    /// compile exercises the optimizing tier rather than the register tier.
+    tier_gate: bool,
 }
 
 impl JitEngine {
@@ -117,7 +121,23 @@ impl JitEngine {
         Ok(Self {
             isa: build_isa("speed")?,
             opt,
+            tier_gate: tier_gate_enabled(),
         })
+    }
+
+    /// Whether this body compiles in the register (per-step) tier by shape.
+    /// `false` when the gate is disabled, so the opt-tier tests always lower
+    /// through the optimizing tier.
+    pub(crate) fn prefers_register_tier(&self, body: &CompiledBody) -> bool {
+        self.tier_gate && prefer_register_tier(body)
+    }
+
+    /// Clear the by-shape tier gate so the opt-tier equivalence tests exercise
+    /// the optimizing tier for every body.
+    #[cfg(test)]
+    pub(crate) fn without_tier_gate(mut self) -> Self {
+        self.tier_gate = false;
+        self
     }
 
     /// Whether the trial inliner could splice `id`'s callee — the same test the
@@ -187,9 +207,9 @@ impl JitEngine {
         // The optimizing tier (I1): a body the lift accepts is lowered from the
         // SSA IR instead of the per-step pass. Gated by `SLAG_OPT`; a body the
         // lift refuses, or that the IR lowerer then declines, falls through to
-        // the per-step path unchanged. A loop-free call+member body skips the
+        // the per-step path unchanged. A body with at most one loop skips the
         // opt tier by shape (`prefer_register_tier`).
-        if self.opt && !prefer_register_tier(body) {
+        if self.opt && !self.prefers_register_tier(body) {
             match crate::opt::lift::lift(body) {
                 Ok(mut ir) => {
                     // The pass pipeline (fold + DCE) runs before lowering. A
@@ -358,18 +378,49 @@ impl JitEngine {
 /// Whether a body's shape favours the per-step register tier over the
 /// optimizing tier.
 ///
-/// The optimizing tier wins on loop and arithmetic bodies, but a *loop-free*
-/// body that both makes a call and touches a member is where `opt_lower` is
-/// weakest: each operand tag guard, member guard and call lane becomes its own
-/// block, and the register tier's fused `RunRegBody` measures faster on the
-/// Octane call/member rows (richards, deltablue, raytrace). The member-op term
-/// keeps a pure self-recursion body (`fib`: a call, no member) on the
-/// optimizing tier, where its self-call lane measures better. A loop body keeps
-/// the optimizing tier — the register tier loses badly on navier-stokes' grid
-/// loops. `SLAG_TIER_GATE=0` disables the gate, restoring the old
-/// lift-everything behavior for A/B measurement.
+/// The optimizing tier expands each operand tag guard, member guard and call
+/// lane into its own block, which the register body's fused `RunRegBody` beats
+/// on a **single-loop** body: richards, splay, raytrace and crypto all measure
+/// faster with `SLAG_OPT=0` (the register tier for everything). It wins on a
+/// **nested-loop** body (navier-stokes' grid stencils), where LICM hoists the
+/// invariant row bounds and the numeric typer unboxes the accumulator, so a
+/// body with more than one loop keeps the optimizing tier.
+///
+/// A body whose warm call site proves spliceable rebuilds into the optimizing
+/// tier regardless (see `CompiledBody::force_opt`), because only that tier can
+/// splice. `SLAG_TIER_GATE=0` disables the gate (lift everything);
+/// `SLAG_TIER_GATE_LOOPS=0` restores the pre-redesign narrow rule (only a
+/// loop-free call+member body), both for same-binary A/B measurement.
 pub(crate) fn prefer_register_tier(body: &CompiledBody) -> bool {
-    tier_gate_enabled() && !body.has_loop && body_has_call(body) && body_has_member_op(body)
+    // A body whose warm site proved spliceable must rebuild into the optimizing
+    // tier, because only that tier can splice; the flag is sticky so this also
+    // holds for a later deopt rebuild.
+    if body.force_opt.get() || !tier_gate_enabled() {
+        return false;
+    }
+    if !tier_gate_loops() {
+        // The pre-redesign gate: only a loop-free call+member body.
+        return !body.has_loop && body_has_call(body) && body_has_member_op(body);
+    }
+    // The optimizing tier's per-op guard blocks lose to the register body's
+    // fused `RunRegBody` on a *single*-loop body (richards, splay, raytrace,
+    // crypto all measure faster with `SLAG_OPT=0`). It wins on a *nested*-loop
+    // body (navier-stokes' grid stencils), where LICM hoists the invariant row
+    // bounds and the numeric typer unboxes the accumulator.
+    runtime::ir::body_loop_count(&body.steps) <= 1
+}
+
+/// Whether the register-tier gate uses the extended shape rule (every body with
+/// at most one loop) rather than the pre-redesign narrow rule (only a loop-free
+/// call+member body). On by default; `SLAG_TIER_GATE_LOOPS=0` restores the
+/// narrow rule as a same-binary A/B seam.
+///
+/// `respec_worth` rebuilds a register-tier body into the optimizing tier when a
+/// warm call site is spliceable, so a body that *needs* the splice (deltablue)
+/// still gets it.
+fn tier_gate_loops() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SLAG_TIER_GATE_LOOPS").map_or(true, |v| v != "0"))
 }
 
 /// Whether the body contains any call or construct step. `CallApply` is
@@ -378,9 +429,9 @@ fn body_has_call(body: &CompiledBody) -> bool {
     runtime::ir::body_has_call_step(&body.steps)
 }
 
-/// Whether the body reads or writes a member (including super/private). A
-/// plain property load/store is the op that `opt_lower`'s per-op guards expand
-/// most, so its presence is what selects the register tier for a call body.
+/// Whether the body reads or writes a member (including super/private). The
+/// pre-redesign gate used this to select the register tier for a loop-free call
+/// body; kept for the `SLAG_TIER_GATE_LOOPS=0` A/B seam.
 fn body_has_member_op(body: &CompiledBody) -> bool {
     body.steps.iter().any(|step| {
         matches!(
@@ -421,8 +472,17 @@ fn tier_gate_enabled() -> bool {
 /// Whether the compiled certified-call site should name its call step to the
 /// helper (`JitCallContext::spec_step`), which is what lets a body compiled at
 /// its first consult still earn a site map. Zero cost when the inliner is off.
+///
+/// `SLAG_INLINE_RECORD=0` keeps the splice but skips the recording, the
+/// same-binary seam for pricing the per-call store and the `offer_spec_call`
+/// consult against the splice itself.
 fn respec_wanted() -> bool {
-    runtime::feedback::inliner_wanted()
+    runtime::feedback::inliner_wanted() && inline_record_enabled()
+}
+
+fn inline_record_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SLAG_INLINE_RECORD").map_or(true, |v| v != "0"))
 }
 
 /// The body currently being compiled (from `CompiledBody::body_site`), set by

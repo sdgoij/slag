@@ -331,7 +331,7 @@ impl JitCache {
     #[cfg(test)]
     pub(crate) fn new_with_opt(helpers: JitHelpers) -> Result<Self, String> {
         let mut cache = Self::new(helpers)?;
-        cache.engine = JitEngine::with_opt(true)?;
+        cache.engine = JitEngine::with_opt(true)?.without_tier_gate();
         Ok(cache)
     }
 
@@ -441,14 +441,12 @@ impl JitCache {
     /// refused would pay a whole second compile for a splice at some cold site
     /// (`richards`: re-specializing a body for a site the splice refuses measured
     /// -3.8%, while disabling only the splice changed nothing). Two cheap tests,
-    /// no codegen: the caller must be an optimizing-tier body at all (the tier
-    /// gate routes a loop-free call+member body to the register tier, where no
-    /// splice can happen), and the resolver's own `spliceable` must accept the
-    /// trigger callee.
+    /// no codegen: the resolver's own `spliceable` must accept the trigger
+    /// callee, and — for a body whose *shape* routed it to the register tier —
+    /// the rebuild is only worth it if that tier is where the body should stay
+    /// or the splice applies, so the body records [`force_opt`] and the rebuild
+    /// compiles in the optimizing tier.
     fn respec_worth(&self, body: &runtime::ir::CompiledBody) -> bool {
-        if crate::compiler::prefer_register_tier(body) {
-            return false;
-        }
         let step = body.respec_step.get();
         if step == u32::MAX {
             return false;
@@ -457,7 +455,15 @@ impl JitCache {
         let Some(Some(site)) = sites.get(step as usize) else {
             return false;
         };
-        self.engine.would_splice(site.callee_id)
+        if !self.engine.would_splice(site.callee_id) {
+            return false;
+        }
+        // The body is register-tier only by shape; the warm site is spliceable,
+        // so mark it for the optimizing tier and let the rebuild through.
+        if self.engine.prefers_register_tier(body) {
+            body.force_opt.set(true);
+        }
+        true
     }
 
     /// Evict the least-recently-*used* entry, unless a compiled frame is
@@ -902,6 +908,7 @@ mod tests {
             respec: std::cell::Cell::new(0),
             respec_step: std::cell::Cell::new(u32::MAX),
             spec_budget: std::cell::Cell::new(u32::MAX),
+            force_opt: std::cell::Cell::new(false),
         }
     }
 
@@ -6239,7 +6246,7 @@ run(); run(); run(); run(); run(); run(); run(); run(); run();";
         extern "C" fn noop_drop(_cache: *mut c_void) {}
         let mut agent = runtime::Agent::new();
         agent.initialize_host_defined_realm().expect("realm");
-        let mut cache = JitCache::new(helpers).expect("isa");
+        let mut cache = JitCache::new_with_opt(helpers).expect("isa");
         agent.jit_hook = Some(runtime::jit::JitHook {
             cache: (&mut cache as *mut JitCache) as *mut c_void,
             lookup: jit_cache_lookup,

@@ -2297,6 +2297,12 @@ pub struct CompiledBody {
     /// on every certified-lane call forever; 512 per step is far past the
     /// `SPEC_REBUILD_HITS` any hot site needs to arm.
     pub spec_budget: std::cell::Cell<u32>,
+    /// Set when a warm site this body's register-tier code served is one the
+    /// splice can take: the rebuild must then compile in the optimizing tier
+    /// (only it can splice), so [`prefer_register_tier`](crate::jit) stops
+    /// routing this body there. Sticky — the body stays optimizing-tier for
+    /// the rest of its life, including a later deopt rebuild.
+    pub force_opt: std::cell::Cell<bool>,
 }
 
 impl CompiledBody {
@@ -25877,6 +25883,28 @@ pub(crate) fn body_has_loop(steps: &[Step]) -> bool {
     false
 }
 
+/// The number of distinct loop headers in the body: each back-edge target (and
+/// each implicit fused/register loop) counted once. Used by the tier gate to
+/// keep *nested* loops on the optimizing tier, where LICM can hoist the
+/// invariant row bounds and the numeric typer unboxes the accumulator, while a
+/// single-loop body runs faster on the register body's fused `RunRegBody`.
+pub fn body_loop_count(steps: &[Step]) -> usize {
+    let mut headers = std::collections::BTreeSet::new();
+    for (index, step) in steps.iter().enumerate() {
+        if matches!(step, Step::FastLoopHead { .. } | Step::RunRegBody { .. })
+            || is_self_tail_call(step)
+        {
+            headers.insert(index);
+        }
+        for target in step_targets(step) {
+            if target < index {
+                headers.insert(target);
+            }
+        }
+    }
+    headers.len()
+}
+
 /// Whether `step` is a self-tail-call — the callee is statically the running
 /// body itself. The interpreter's TCO loop re-enters the body's entry without
 /// re-consulting the JIT, so such a body's iterations are unbounded within ONE
@@ -28622,6 +28650,7 @@ pub fn compile_body(
             respec: std::cell::Cell::new(0),
             respec_step: std::cell::Cell::new(u32::MAX),
             spec_budget: std::cell::Cell::new(u32::MAX),
+            force_opt: std::cell::Cell::new(false),
         },
         compiler.this_writes,
     ))
@@ -28726,6 +28755,7 @@ pub fn compile_statements(
         respec: std::cell::Cell::new(0),
         respec_step: std::cell::Cell::new(u32::MAX),
         spec_budget: std::cell::Cell::new(u32::MAX),
+        force_opt: std::cell::Cell::new(false),
     })
 }
 
@@ -28791,6 +28821,7 @@ pub(crate) fn compile_eval_in_frame(
         respec: std::cell::Cell::new(0),
         respec_step: std::cell::Cell::new(u32::MAX),
         spec_budget: std::cell::Cell::new(u32::MAX),
+        force_opt: std::cell::Cell::new(false),
     })
 }
 

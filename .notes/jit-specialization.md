@@ -543,3 +543,53 @@ the instrument that showed a recompile of richards' `run` body spending 8.9 ms.
   `GetMemberName` 71% and moved richards nothing, because the helper's *work*
   stayed and the call transition was small. The win is replacing the operation,
   not rerouting it.
+
+## S8 (2026-12-07): the tier gate was protecting the wrong bodies
+
+The 2026-12-06 gate routed a *loop-free* call+member body to the register
+tier, on the theory that only guard-heavy loop-free bodies lost to `opt_lower`.
+Re-measuring with the same-binary seam `SLAG_OPT=0` (register/per-step tier for
+every body) showed the gate was far too narrow: richards, splay, raytrace and
+crypto all run **faster with the optimizing tier off** (opt-on minus opt-off:
+−5.0%, −5.5%, −5.9%, −1.2%), while deltablue (+7.8%) and navier-stokes (+41%)
+need it. The optimizing tier's per-op guard blocks lose to the register body's
+fused `RunRegBody` on a *single* loop, and win on a *nested* loop, where LICM
+hoists the invariant bounds and the numeric typer unboxes the accumulator.
+
+The gate now uses **loop nesting** instead of the call+member shape: a body with
+at most one loop takes the register tier, a nested-loop body keeps the
+optimizing tier. To keep the splice, a register-tier body whose *warm* call site
+passes `would_splice` sets `CompiledBody::force_opt` and is rebuilt into the
+optimizing tier (the existing re-specialization path), so deltablue still gets
+its +14% splice and richards/crypto keep the faster register code.
+
+Same-binary, interleaved, min-of-7, `SLAG_TIER_GATE_LOOPS=0` (the pre-redesign
+gate) as the control:
+
+| row | new | old | delta |
+|---|---:|---:|---:|
+| richards | 703 | 659 | +6.7% |
+| deltablue | 681 | 614 | +10.9% |
+| splay | 3670 | 3533 | +3.9% |
+| earley-boyer | 518 | 512 | +1.2% |
+| regexp | 40 | 39 | +1.3% |
+| crypto | 700 | 698 | +0.3% |
+| raytrace | 411 | 410 | +0.2% |
+| navier-stokes | 7143 | 7207 | −0.9% (9-round confirm) |
+
+Geomean **+2.7%** over the previous gate, **+2.1%** over lift-everything
+(`SLAG_TIER_GATE=0`). Corpus results identical 83/83, `cargo test --workspace`
+green, clippy clean.
+
+The same session priced the inliner's *recording*: `SLAG_INLINE_RECORD=0` (splice
+kept, `spec_step` store and `offer_spec_call` skipped) recovers richards +2.9%
+but costs deltablue −5%. The recording is net-positive because deltablue's warm
+sites are what earn its splice; it stays on, as a documented seam.
+
+The remaining work is not another refusal class (the inliner's `ConstructArgs`
+and `GuardType` blocks are 2 sites each at this HEAD). It is the optimizing
+tier's per-member-read expansion, which the loop-nesting gate now *avoids* for
+the shapes that lose to it rather than fixing. crypto and navier-stokes still
+route their element reads through `GetMemberComputed`/`SetMemberComputed`
+helpers (104M / 32M calls) because their hot bodies bail the lift on
+`Dup2`/`GetMemberComputedKeep`; lifting those is the next cut.

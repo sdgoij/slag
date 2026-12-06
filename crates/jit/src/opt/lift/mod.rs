@@ -3292,6 +3292,7 @@ mod tests {
             respec: std::cell::Cell::new(0),
             respec_step: std::cell::Cell::new(u32::MAX),
             spec_budget: std::cell::Cell::new(u32::MAX),
+            force_opt: std::cell::Cell::new(false),
         }
     }
 
