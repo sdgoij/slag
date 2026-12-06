@@ -249,6 +249,10 @@ pub struct CertifiedBodyEntry {
     pub body_site: u64,
     pub body: std::rc::Rc<CompiledBody>,
     pub environment: crate::env::EnvRef,
+    /// The callee's realm global object, cached so a warm call does not decode
+    /// `ctx.global_bits` per call. The realm roots the object, so holding the
+    /// handle adds no rooting obligation of its own.
+    pub global: crux::handle::Handle<crux::object::JsObject>,
 }
 
 /// S3-A: a certified verdict together with the body it was derived from, so a
@@ -273,6 +277,7 @@ impl CertifiedVerdict {
 /// environment cannot be resolved, publishes no side entry — the lane then
 /// falls back to the `ecma_functions` lookup rather than risk a wrong body.
 fn store_certified(
+    agent: &Agent,
     bodies: &std::cell::RefCell<Vec<Option<CertifiedBodyEntry>>>,
     record: &mut LeafCallRecord,
     slot: usize,
@@ -280,12 +285,14 @@ fn store_certified(
     environment: Option<crate::env::EnvRef>,
 ) {
     record.certified = verdict.info;
-    let entry = match (verdict.body, environment) {
-        (Some(body), Some(environment)) => Some(CertifiedBodyEntry {
+    let global = agent.current_realm().ok().map(|realm| realm.global_object);
+    let entry = match (verdict.body, environment, global) {
+        (Some(body), Some(environment), Some(global)) => Some(CertifiedBodyEntry {
             callee_id: verdict.info.callee_id,
             body_site: verdict.info.body_site,
             body,
             environment,
+            global,
         }),
         _ => None,
     };
@@ -294,14 +301,18 @@ fn store_certified(
     }
 }
 
-/// S3-A: the record-owned body and live environment for `function`, when the
-/// fresh descriptor and the side entry both still name it. Returns a clone of
-/// the cached `Rc` plus the entry's environment.
+/// S3-A: the record-owned body, live environment and realm global for
+/// `function`, when the fresh descriptor and the side entry both still name it.
+/// Returns a clone of the cached `Rc` plus the entry's environment and global.
 fn certified_body_for(
     agent: &Agent,
     function: &crux::function::Function,
     info: &CertifiedInlineInfo,
-) -> Option<(std::rc::Rc<CompiledBody>, crate::env::EnvRef)> {
+) -> Option<(
+    std::rc::Rc<CompiledBody>,
+    crate::env::EnvRef,
+    crux::handle::Handle<crux::object::JsObject>,
+)> {
     let id = function.id();
     let site = function.body_site();
     // `callee_id` is the discriminator the site alone cannot supply: a swept
@@ -315,7 +326,11 @@ fn certified_body_for(
     if entry.callee_id != id || entry.body_site != site {
         return None;
     }
-    Some((std::rc::Rc::clone(&entry.body), entry.environment))
+    Some((
+        std::rc::Rc::clone(&entry.body),
+        entry.environment,
+        entry.global,
+    ))
 }
 
 /// S3-A: the full callee resolution the lane needs from the side table — the
@@ -326,7 +341,6 @@ fn resolve_cached_callee(
     agent: &Agent,
     function: &crux::function::Function,
     info: &CertifiedInlineInfo,
-    global_bits: u64,
 ) -> Option<(
     std::rc::Rc<CompiledBody>,
     crate::env::EnvRef,
@@ -343,10 +357,7 @@ fn resolve_cached_callee(
     if lane_stats::on() {
         lane_stats::note_cached(resolved.is_some());
     }
-    let (body, environment) = resolved?;
-    let ValueKind::Object(global) = Value::from_bits(global_bits).kind() else {
-        return None;
-    };
+    let (body, environment, global) = resolved?;
     Some((body, environment, info.strict != 0, global))
 }
 
@@ -3303,7 +3314,7 @@ fn certified_lane_inline(
     let cached_callee = if construct {
         None
     } else {
-        cached.and_then(|info| resolve_cached_callee(agent, &function, info, ctx.global_bits))
+        cached.and_then(|info| resolve_cached_callee(agent, &function, info))
     };
     // Resolve the callee's registered record: a generator/async body's
     // call/construct produces an iterator or a promise rather than a run of
@@ -4089,7 +4100,14 @@ fn record_certified(ctx: &mut JitCallContext, callee: u64) -> Option<(CertifiedI
         let code_gen = ctx.leaf_gen;
         // SAFETY: the table outlives this run.
         let record = unsafe { &mut *ctx.leaf_records.add(slot) };
-        store_certified(&agent.certified_bodies, record, slot, verdict, environment);
+        store_certified(
+            agent,
+            &agent.certified_bodies,
+            record,
+            slot,
+            verdict,
+            environment,
+        );
         record.code_gen = code_gen;
     }
     if record.certified.entry == 0 || record.certified.fill_ok == 0 {
@@ -4309,6 +4327,7 @@ extern "C" fn leaf_call_probe(
     let verdict = certified_verdict(agent, &function);
     let environment = callee_environment(agent, &function);
     store_certified(
+        agent,
         &agent.certified_bodies,
         cache_entry,
         record_index,
