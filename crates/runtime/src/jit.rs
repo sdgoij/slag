@@ -339,7 +339,11 @@ fn resolve_cached_callee(
     if !agent.cached_body || agent.realm_count.get() != 1 {
         return None;
     }
-    let (body, environment) = certified_body_for(agent, function, info)?;
+    let resolved = certified_body_for(agent, function, info);
+    if lane_stats::on() {
+        lane_stats::note_cached(resolved.is_some());
+    }
+    let (body, environment) = resolved?;
     let ValueKind::Object(global) = Value::from_bits(global_bits).kind() else {
         return None;
     };
@@ -2456,6 +2460,8 @@ mod lane_stats {
     static SAMPLES: AtomicU64 = AtomicU64::new(0);
     static PRE_CYCLES: AtomicU64 = AtomicU64::new(0);
     static WHOLE_CYCLES: AtomicU64 = AtomicU64::new(0);
+    static CACHED_HITS: AtomicU64 = AtomicU64::new(0);
+    static CACHED_MISSES: AtomicU64 = AtomicU64::new(0);
 
     // Per-phase laps of the frame build (see `lap`).
     pub const PH_LOOKUP: usize = 0;
@@ -2514,6 +2520,16 @@ mod lane_stats {
         PRE_CYCLES.fetch_add(cycles, Ordering::Relaxed);
     }
 
+    /// Whether the S3-A side table served the callee (vs the `ecma_functions`
+    /// fallback). Only meaningful when the lane serves calls at all.
+    pub fn note_cached(hit: bool) {
+        if hit {
+            CACHED_HITS.fetch_add(1, Ordering::Relaxed);
+        } else {
+            CACHED_MISSES.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     pub fn note_whole(cycles: u64) {
         WHOLE_CYCLES.fetch_add(cycles, Ordering::Relaxed);
     }
@@ -2553,7 +2569,9 @@ mod lane_stats {
             100.0 * pre_all / elapsed as f64
         };
         eprintln!(
-            "lane\tcalls\t{calls}\n\tlane\tsamples\t{samples}\n\tlane\tpre_cyc\t{pre:.1}\n\tlane\twhole_cyc(incl nested)\t{whole:.1}\n\tlane\tframe_build_pct_of_exec\t{share:.2}"
+            "lane\tcalls\t{calls}\n\tlane\tsamples\t{samples}\n\tlane\tpre_cyc\t{pre:.1}\n\tlane\twhole_cyc(incl nested)\t{whole:.1}\n\tlane\tframe_build_pct_of_exec\t{share:.2}\n\tlane\tside_table_hit\t{}\n\tlane\tside_table_miss\t{}",
+            CACHED_HITS.load(Ordering::Relaxed),
+            CACHED_MISSES.load(Ordering::Relaxed)
         );
         const NAMES: [&str; PH_COUNT] = ["lookup", "this", "scratch", "resize", "fill", "ctx"];
         for (i, name) in NAMES.iter().enumerate() {
