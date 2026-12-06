@@ -293,6 +293,10 @@ struct Entry {
     /// The body's deopt generation when this code was built. A mismatch means
     /// the code deopted, and it is rebuilt without the speculation that failed.
     retries: u32,
+    /// The body's re-specialization generation when this code was built. A
+    /// mismatch means a call site became warm after the compile, and the body is
+    /// rebuilt with the site map the certified lane has since recorded (S7).
+    respec: u32,
 }
 
 /// The cache's capacity: beyond this many entries the least-used body is
@@ -377,10 +381,9 @@ impl JitCache {
         // replace the entry while in flight because the code being replaced is
         // retired, not freed, until a consult with nothing in flight proves no
         // frame can still be running it.
-        let stale = self
-            .entries
-            .get(&key)
-            .is_some_and(|entry| entry.retries != body.deopt_retries.get());
+        let stale = self.entries.get(&key).is_some_and(|entry| {
+            entry.retries != body.deopt_retries.get() || entry.respec != body.respec.get()
+        });
         if stale && let Some(entry) = self.entries.remove(&key) {
             entry.body.jit_info.set(0);
             if let Some(compiled) = entry.compiled {
@@ -404,6 +407,7 @@ impl JitCache {
                     compiled,
                     last_used: self.clock,
                     retries: body.deopt_retries.get(),
+                    respec: body.respec.get(),
                 },
             );
         }
@@ -852,6 +856,8 @@ mod tests {
             same_stack_gate: std::cell::Cell::new(None),
             certified_gate: std::cell::Cell::new(None),
             feedback: std::cell::RefCell::new(None),
+            spec: std::cell::RefCell::new(None),
+            respec: std::cell::Cell::new(0),
         }
     }
 
@@ -1078,6 +1084,7 @@ mod tests {
             resume_value: 0,
             gc_ticks: runtime::jit::JIT_GC_PROBE_INTERVAL,
             alloc_count: crux::heap::alloc_counter_ptr(),
+            spec_step: u64::MAX,
         };
         // Safety: the buffers outlive the call; `vm` is never dereferenced by
         // the scaffold's test helpers.
@@ -1513,6 +1520,7 @@ mod tests {
             resume_value: 0,
             gc_ticks: runtime::jit::JIT_GC_PROBE_INTERVAL,
             alloc_count: crux::heap::alloc_counter_ptr(),
+            spec_step: u64::MAX,
         };
         let result = unsafe {
             compiled.call(
@@ -1826,6 +1834,7 @@ mod tests {
             resume_value: 0,
             gc_ticks: runtime::jit::JIT_GC_PROBE_INTERVAL,
             alloc_count: crux::heap::alloc_counter_ptr(),
+            spec_step: u64::MAX,
         };
         let result = unsafe {
             compiled.call(
@@ -1924,6 +1933,7 @@ mod tests {
             resume_value: 0,
             gc_ticks: runtime::jit::JIT_GC_PROBE_INTERVAL,
             alloc_count: crux::heap::alloc_counter_ptr(),
+            spec_step: u64::MAX,
         };
         let result = unsafe {
             compiled.call(

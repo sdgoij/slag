@@ -788,7 +788,20 @@ pub struct JitCallContext {
     /// (`scratch/alloc_short.js`: 4M boxes, one ~100k-box minor per call, versus
     /// 785 small minors when interpreted).
     pub alloc_count: *const u64,
+    /// S7: the call step the running body's certified-lane site is dispatching,
+    /// written by machine code immediately before `certified_call`. The helper
+    /// keys the caller body's per-step monomorphism record by it, which is what
+    /// lets an eagerly compiled body (one the interpreter never ran) still earn
+    /// its call-site map. `u64::MAX` = no site (the interpreter funnel does not
+    /// write it).
+    pub spec_step: u64,
 }
+
+/// The offset of [`JitCallContext::spec_step`], stored by the compiled
+/// certified-call site. The store is emitted only while the trial inliner is
+/// armed (`feedback::inliner_wanted`), so a default build's call lane is
+/// unchanged.
+pub const CTX_SPEC_STEP_OFFSET: usize = std::mem::offset_of!(JitCallContext, spec_step);
 
 /// The number of loop-header visits between compiled safe-point polls for the
 /// termination request (see `JitCallContext::gc_ticks`). Collection pacing is
@@ -3648,6 +3661,7 @@ fn certified_lane_inline(
         resume_value: 0,
         gc_ticks: JIT_GC_PROBE_INTERVAL,
         alloc_count: ctx.alloc_count,
+        spec_step: u64::MAX,
     };
     agent.jit_depth += 1;
     lane_stats::lap(&mut mark, lane_stats::PH_CTX);
@@ -3760,6 +3774,21 @@ extern "C" fn certified_call(
         || cache_entry.certified.fill_ok == 0
     {
         return u64::MAX;
+    }
+    // S7: this site has just resolved `callee` from its record, so the caller
+    // body learns its per-step monomorphism here — the only place a body that
+    // never runs interpreted can be measured. Crossing the threshold marks the
+    // body for one recompile with the now-warm site map, and invalidating the
+    // call-site records (`leaf_gen`) is what routes the next call through the
+    // probe into `JitCache::lookup`, where the rebuild happens.
+    if ctx.spec_step != u64::MAX && !ctx.body.is_null() {
+        // SAFETY: `ctx.body` is the running body, held by its `Rc` for the run.
+        let running = unsafe { &*ctx.body };
+        if running.offer_spec_call(ctx.spec_step as usize, Value::from_bits(callee)) {
+            running.jit_info.set(0);
+            // SAFETY: the running agent is live for the run.
+            unsafe { &mut *ctx.agent }.bump_leaf_gen();
+        }
     }
     certified_lane_inline(
         ctx,
@@ -8636,6 +8665,7 @@ pub(crate) fn run_jit_body(
             resume_value: 0,
             gc_ticks: JIT_GC_PROBE_INTERVAL,
             alloc_count: crux::heap::alloc_counter_ptr(),
+            spec_step: u64::MAX,
         }
     };
     // Register the vm (its trace covers `vm.frame` and `vm.stack`, which
@@ -8971,6 +9001,7 @@ pub(crate) fn run_jit_resume(
         resume_value: resume_value.bits(),
         gc_ticks: JIT_GC_PROBE_INTERVAL,
         alloc_count: crux::heap::alloc_counter_ptr(),
+        spec_step: u64::MAX,
     };
     agent.jit_depth += 1;
     let result = crate::ir::with_jit_run(vm, ir, || unsafe {
@@ -9519,6 +9550,8 @@ mod tests {
             same_stack_gate: std::cell::Cell::new(None),
             certified_gate: std::cell::Cell::new(None),
             feedback: std::cell::RefCell::new(None),
+            spec: std::cell::RefCell::new(None),
+            respec: std::cell::Cell::new(0),
         })
     }
 
@@ -9528,6 +9561,53 @@ mod tests {
         // window; off that window (a bare test) there is no agent, so the
         // resolver declines rather than dereferencing a null pointer.
         assert!(resolve_callee(0).is_none());
+    }
+
+    #[test]
+    fn a_warm_call_site_marks_its_body_for_one_rebuild() {
+        // S7: the certified lane offers each call site's callee; the first one
+        // to cross the threshold marks the body for exactly one recompile, and
+        // the cell is per step, so a second step keeps counting. This is the
+        // only test that moves the process-global switch, so it checks the
+        // disabled path first.
+        crate::feedback::force_inliner_wanted(false);
+        let body = make_body(vec![crate::ir::Step::Return], false);
+        for _ in 0..(crate::feedback::SPEC_REBUILD_HITS + 3) {
+            assert!(!body.offer_spec_call(0, Value::Undefined));
+        }
+        assert_eq!(body.respec.get(), 0);
+        assert!(
+            body.spec.borrow().is_none(),
+            "a disabled inliner allocates nothing"
+        );
+        crate::feedback::force_inliner_wanted(true);
+        let body = make_body(
+            vec![
+                crate::ir::Step::Push(Value::Undefined),
+                crate::ir::Step::Return,
+            ],
+            false,
+        );
+        let callee = Value::Undefined;
+        let mut fired = 0;
+        for _ in 0..(crate::feedback::SPEC_REBUILD_HITS + 3) {
+            if body.offer_spec_call(0, callee) {
+                fired += 1;
+            }
+        }
+        assert_eq!(fired, 1, "one rebuild, then the body is frozen");
+        assert_eq!(body.respec.get(), 1);
+        assert!(!body.offer_spec_call(0, callee), "already re-specialized");
+        assert!(!body.offer_spec_call(1, callee), "never a second rebuild");
+        // A different identity at the same step is polymorphic: frozen, no
+        // rebuild.
+        let body = make_body(vec![crate::ir::Step::Return], false);
+        let other = Value::Number(1.0);
+        assert!(!body.offer_spec_call(0, callee));
+        for _ in 0..(crate::feedback::SPEC_REBUILD_HITS + 3) {
+            assert!(!body.offer_spec_call(0, other));
+        }
+        assert_eq!(body.respec.get(), 0, "a polymorphic site never rebuilds");
     }
 
     #[test]

@@ -3697,6 +3697,16 @@ impl Agent {
 
     /// The leaf-inline record for `id` (Cut 34): a direct-mapped cache over
     /// the `ecma_functions` map, so a hot leaf call skips the table lookup.
+    /// Invalidate every call-site record. A `LeafCallRecord`/`CertifiedInlineInfo`
+    /// is trusted only while its `code_gen` matches the run's `leaf_gen`, so this
+    /// sends the next call through the probe — which is the only route back into
+    /// `JitCache::lookup` for a body reached from compiled code. The inliner's
+    /// re-specialization trigger uses it so the body it just marked for a rebuild
+    /// is actually rebuilt.
+    pub(crate) fn bump_leaf_gen(&mut self) {
+        self.leaf_gen = self.leaf_gen.wrapping_add(1);
+    }
+
     /// A miss resolves from the map and caches the entry (only for a
     /// leaf-inlineable function); function ids are never reused, so a hit
     /// needs no generation check.

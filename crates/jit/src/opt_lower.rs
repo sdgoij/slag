@@ -1650,7 +1650,13 @@ fn lower_inst(
                 );
             }
             let argc_imm = builder.ins().iconst(types::I64, argc as i64);
-            emit_leaf_call(builder, helpers, abi, callee, this, abi.work, argc_imm)?
+            let step = match inst.imm {
+                Imm::Int(step) => step as u64,
+                _ => u64::MAX,
+            };
+            emit_leaf_call(
+                builder, helpers, abi, callee, this, abi.work, argc_imm, step,
+            )?
         }
         // A lifted `x.f(a, ...)` intrinsic (I4a): `args = [this, callee, a1..aN]`,
         // `imm` the `Intrinsic` discriminant. The lowering reproduces the
@@ -4138,7 +4144,16 @@ fn emit_intrinsic(
         );
     }
     let argc_imm = builder.ins().iconst(types::I64, args.len() as i64);
-    let res = emit_leaf_call(builder, helpers, abi, callee, this, abi.work, argc_imm)?;
+    let res = emit_leaf_call(
+        builder,
+        helpers,
+        abi,
+        callee,
+        this,
+        abi.work,
+        argc_imm,
+        u64::MAX,
+    )?;
     builder.def_var(value, res);
     builder.ins().jump(merge, &[]);
 
@@ -5948,6 +5963,7 @@ fn emit_leaf_result_tail(
 /// caller's working-region base (`args_ptr`) and the leaf frame carves above
 /// it; the call yields its result as an SSA value (the pending-byte check then
 /// the value — no sp restore).
+#[allow(clippy::too_many_arguments)]
 fn emit_leaf_call(
     builder: &mut FunctionBuilder,
     helpers: &JitHelpers,
@@ -5956,6 +5972,10 @@ fn emit_leaf_call(
     this: ClifValue,
     args_ptr: ClifValue,
     argc: ClifValue,
+    // S7: the call's step index, named to `certified_call` so it can record the
+    // site's monomorphism; `u64::MAX` for a fallback the inliner cannot splice
+    // (an intrinsic whose identity check missed).
+    step: u64,
 ) -> Result<ClifValue, Unsupported> {
     let value = builder.declare_var(types::I64);
     let slow = builder.create_block();
@@ -6299,6 +6319,17 @@ fn emit_leaf_call(
     let cert_run = builder.create_block();
     builder.ins().brif(has_cert, cert_run, &[], slow, &[]);
     builder.switch_to_block(cert_run);
+    // S7: name the call step for `certified_call`. Only while the inliner is
+    // armed; a fallback with no spliceable site writes the sentinel.
+    if runtime::feedback::inliner_wanted() {
+        let imm = builder.ins().iconst(types::I64, step as i64);
+        builder.ins().store(
+            MemFlagsData::new(),
+            imm,
+            abi.vm,
+            Offset32::new(runtime::jit::CTX_SPEC_STEP_OFFSET as i32),
+        );
+    }
     let result = call_helper(
         builder,
         helpers,

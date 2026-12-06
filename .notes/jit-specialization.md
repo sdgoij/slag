@@ -305,15 +305,7 @@ inline, which is where the splice wins.
 
 ### State
 
-Sound now, still **off by default**: once the allowlist is in, the splice is
-neutral (±1.5% Octane; same-binary corpus total 1590 → 1590-1610 ms, results
-identical across the 83 rows) because the eagerly-compiled bodies it applies to
-have an empty site map.
-
-The probe now records during a JIT run only while `SLAG_INLINE` is on
-(`feedback::recording`), so a default run pays nothing; `SLAG_INLINE_SITE`
-restricts the splice to listed body sites for a same-binary A/B, and the
-`SLAG_TRACE=inline` metadata line now names the body site.
+Sound, and **on by default** since the re-specialization cut below landed.
 
 ## S3-D: env threading is NOT the unlock; re-specialization is (2026-12-06)
 
@@ -341,17 +333,20 @@ flight — so no rule that defers a call-bearing or in-flight consult can keep i
 (The floor sweep confirms the body is 193-512 steps, so a size rule cannot
 separate it from deltablue's either.)
 
-### The cut that works: re-specialize an eagerly compiled body
+### The cut that landed: re-specialize an eagerly compiled body
 
 Compile at consult 1 as today, and **rebuild once a call site's record is warm**:
 
 1. Record per-step monomorphism from the certified lane, which already has the
-   callee identity and only lacks the step index. The cheapest channel is the
-   context, which is already `#[repr(C)]` with exported offsets and is
-   single-threaded per body: a `spec_step: u64` field written by one `store`
-   just before the `CertifiedCall` in each tier's `cert` block (no helper ABI
-   change), read by `certified_call`, which compares `ctx.body`'s per-step
-   `(callee bits, hits)` cell and freezes on a second identity.
+   callee identity and only lacks the step index. The channel is the context,
+   which is `#[repr(C)]` with exported offsets and is single-threaded per body:
+   a `spec_step: u64` field written by one `store` just before the
+   `CertifiedCall` in each tier's `cert` block (no helper ABI change), read by
+   `certified_call`, which compares the caller body's per-step
+   `(callee Value, hits)` cell (`CompiledBody::offer_spec_call`) and freezes on a
+   second identity. The cell holds a `Value`, not bits, and is traced — the
+   splice's `CalleeEq` constant must stay alive exactly as the interpreter
+   record's `first_callee` does.
 2. At the threshold, mark the body for rebuild: `body.jit_info.set(0)`,
    `body.respec += 1`, and **bump `Agent::leaf_gen`**. The `leaf_gen` bump is
    what makes this reachable at all: a body entered only from compiled code is
@@ -361,14 +356,39 @@ Compile at consult 1 as today, and **rebuild once a call site's record is warm**
    cache (`leaf_call_probe` → `lookup_info_for`), where a `respec` mismatch is a
    stale entry that the existing retire-unless-nothing-is-in-flight path already
    rebuilds — the same mechanism the deopt rebuild uses.
-3. `JitCache::Entry` gains `respec`; `sites_from_feedback` falls back to the
+3. `JitCache::Entry` gained `respec`; `sites_from_feedback` falls back to the
    spec cells for steps whose interpreter record is empty.
 
-Cost on the common path is one store in the cert block plus ~4 cycles in
-`certified_call` (below the lane timer's ±4% resolution), and zero when
-`SLAG_INLINE` is off. The gate to judge it is deltablue (+17% available) **with
-navier-stokes unchanged** — the first cut in this arc whose gate is a row that
-currently regresses rather than one that does not move.
+Measured, same binary, min-of-5, `SLAG_INLINE=0` as the control (deltablue
+reads +10 to +13 across runs; the other rows are inside their own spread):
+
+| row | slice on | slice off | delta |
+|---|---:|---:|---:|
+| DeltaBlue | 619 | 561 | **+10.3%** |
+| Splay | 3322 | 3275 | +1.4% |
+| RayTrace | 451 | 445 | +1.3% |
+| Richards | 662 | 676 | −2.1% |
+| Crypto | 720 | 732 | −1.6% |
+| NavierStokes | 7398 | 7493 | −1.3% |
+| EarleyBoyer | 506 | 523 | −3.3% |
+
+Octane geomean +0.6%, i.e. the win is one row and the cost is spread thin over
+the others.
+
+The corpus (83 rows, geomean of per-row ratios, results identical) is ±1%,
+i.e. noise; the win is concentrated in the call/object rows whose dispatch is
+polymorphic across the program but monomorphic per site. The cost is one extra
+compile per
+re-specialized body (deltablue: `compiled` 72 → 103, `evicted` 6 → 37, one per
+body, no storm) plus the probe's warm-up recording. `SLAG_JIT_RESPEC_HITS`
+(default 200) bounds how hot a site must be; raising it delays the recompile and
+measured no better on any row.
+
+What this does **not** fix: a callee that reads its environment (Bug 1's
+allowlist) is still refused, so the +17% the eager-off experiment showed is not
+all recovered — 12.8% of it is. Threading the callee's `[[Environment]]` is a
+separate cut, and it is only worth doing once a row's refused-site share is
+measured.
 
 ## What to stop doing
 

@@ -2272,8 +2272,21 @@ pub struct CompiledBody {
     pub certified_gate: std::cell::Cell<Option<bool>>,
     /// Stage O: the per-site feedback store (`.notes/archive/perf/optimizing-tier-plan.md`),
     /// keyed by step index. Allocated lazily and only when the probe
-    /// (`SLAG_FEEDBACK`) is enabled, so a default build allocates nothing.
+    /// The per-body feedback store (`SLAG_FEEDBACK`). Allocated on the first
+    /// write, so a default build allocates nothing.
     pub feedback: std::cell::RefCell<Option<crate::feedback::Feedback>>,
+    /// S7: the per-step monomorphic-callee record the **compiled** certified lane
+    /// fills (`crate::jit::certified_call`). The interpreter's [`feedback`] store
+    /// cannot serve an eagerly compiled body — it never runs interpreted — so the
+    /// lane records its own monomorphism here, and the body is recompiled once a
+    /// site is warm. Allocated on the first offer, and only while the trial
+    /// inliner is armed (`SLAG_INLINE`).
+    pub spec: std::cell::RefCell<Option<Box<[crate::feedback::SpecCell]>>>,
+    /// The re-specialization generation: `JitCache` treats an entry built from a
+    /// different value as stale and rebuilds it (with the now-warm site map).
+    /// Nonzero also means "already re-specialized", which bounds a body to one
+    /// extra compile.
+    pub respec: std::cell::Cell<u32>,
 }
 
 impl CompiledBody {
@@ -2560,6 +2573,30 @@ impl CompiledBody {
         verdict
     }
 
+    /// Offer the certified lane's observation that call step `step` invoked
+    /// `callee`. Returns whether this observation crossed
+    /// [`crate::feedback::SPEC_REBUILD_HITS`], in which case the caller must
+    /// invalidate this body's compiled entry so it is rebuilt with the now-warm
+    /// site map. A body re-specializes at most once (nonzero `respec`), and a
+    /// run with the trial inliner off records nothing.
+    pub(crate) fn offer_spec_call(&self, step: usize, callee: Value) -> bool {
+        if self.respec.get() != 0 || !crate::feedback::inliner_wanted() {
+            return false;
+        }
+        let mut slot = self.spec.borrow_mut();
+        let cells = slot.get_or_insert_with(|| {
+            vec![crate::feedback::SpecCell::default(); self.steps.len()].into_boxed_slice()
+        });
+        let Some(cell) = cells.get_mut(step) else {
+            return false;
+        };
+        if cell.observe(callee) {
+            self.respec.set(1);
+            return true;
+        }
+        false
+    }
+
     /// Stage O count probe: record the member read at step `ip` whose receiver
     /// had object map id `map` (`0` = a receiver with no speculatable shape).
     /// A no-op unless the probe is enabled; the store is allocated on the first
@@ -2644,6 +2681,16 @@ impl Trace for CompiledBody {
             && let Some(store) = feedback.as_ref()
         {
             store.trace(visit);
+        }
+        // The re-specialization record holds each warm site's callee for the
+        // same reason: the splice's `Op::CalleeEq` compares that box, and the
+        // cell must keep it alive until the code carrying the constant retires.
+        if let Ok(spec) = self.spec.try_borrow()
+            && let Some(cells) = spec.as_ref()
+        {
+            for cell in cells.iter() {
+                cell.callee.trace(visit);
+            }
         }
     }
 }
@@ -15388,6 +15435,7 @@ impl Vm {
             resume_value: 0,
             gc_ticks: crate::jit::JIT_GC_PROBE_INTERVAL,
             alloc_count: crux::heap::alloc_counter_ptr(),
+            spec_step: u64::MAX,
         };
         let frame_ptr = region_ptr as *mut std::os::raw::c_void;
         // SAFETY: the region has `frame_size + stack_usage + slack` slots, so
@@ -28540,6 +28588,8 @@ pub fn compile_body(
             same_stack_gate: std::cell::Cell::new(None),
             certified_gate: std::cell::Cell::new(None),
             feedback: std::cell::RefCell::new(None),
+            spec: std::cell::RefCell::new(None),
+            respec: std::cell::Cell::new(0),
         },
         compiler.this_writes,
     ))
@@ -28640,6 +28690,8 @@ pub fn compile_statements(
         same_stack_gate: std::cell::Cell::new(None),
         certified_gate: std::cell::Cell::new(None),
         feedback: std::cell::RefCell::new(None),
+        spec: std::cell::RefCell::new(None),
+        respec: std::cell::Cell::new(0),
     })
 }
 
@@ -28701,6 +28753,8 @@ pub(crate) fn compile_eval_in_frame(
         same_stack_gate: std::cell::Cell::new(None),
         certified_gate: std::cell::Cell::new(None),
         feedback: std::cell::RefCell::new(None),
+        spec: std::cell::RefCell::new(None),
+        respec: std::cell::Cell::new(0),
     })
 }
 

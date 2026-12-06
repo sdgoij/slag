@@ -363,15 +363,106 @@ static RESOLVE: std::sync::Once = std::sync::Once::new();
 /// recording costs a run that does not use it nothing.
 #[must_use]
 pub fn recording(has_jit_hook: bool) -> bool {
-    enabled() || (has_jit_hook && inline_requested())
+    enabled() || (has_jit_hook && inliner_wanted())
 }
 
 /// Whether the optimizing tier's trial-inline splice is enabled
-/// (`SLAG_INLINE`, off by default). Mirrors the jit crate's own read of the
-/// switch, because the *recorder* lives here and the *consumer* lives there.
-fn inline_requested() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("SLAG_INLINE").is_ok_and(|v| v != "0"))
+/// (`SLAG_INLINE`, off by default unless the cut's gate has been cleared). One
+/// cached read shared by the recorder here, the compiler that consumes the map,
+/// and the machine code that records a call site's callee
+/// (`CompiledBody::spec`).
+#[must_use]
+pub fn inliner_wanted() -> bool {
+    INLINER_RESOLVE.call_once(|| {
+        let on = std::env::var("SLAG_INLINE").map_or(true, |v| v != "0");
+        INLINER_ON.store(on, Ordering::Relaxed);
+    });
+    INLINER_ON.load(Ordering::Relaxed)
+}
+
+static INLINER_ON: AtomicBool = AtomicBool::new(false);
+static INLINER_RESOLVE: std::sync::Once = std::sync::Once::new();
+
+/// Force the inliner switch on/off (tests only). Marks the resolve as done so a
+/// later [`inliner_wanted`] does not override the forced value.
+#[cfg(test)]
+pub(crate) fn force_inliner_wanted(on: bool) {
+    INLINER_RESOLVE.call_once(|| {});
+    INLINER_ON.store(on, Ordering::Relaxed);
+}
+
+/// One call step's **compiled-lane** monomorphism record. The interpreter's
+/// [`CallSite`] cannot serve an eagerly compiled body: that body never runs
+/// interpreted, so the probe never sees its call sites. The certified lane does
+/// — it resolves the callee on every call — so it records here, and a body that
+/// crosses [`SPEC_REBUILD_HITS`] is recompiled with the now-warm map.
+#[derive(Clone, Copy, Debug)]
+pub struct SpecCell {
+    /// The callee as a GC `Value` (not its bits): the cell is a GC root, and the
+    /// splice's `Op::CalleeEq` constant must stay alive exactly as the
+    /// interpreter record's `first_callee` does.
+    pub callee: crux::Value,
+    pub hits: u32,
+    pub state: SpecState,
+}
+
+impl Default for SpecCell {
+    fn default() -> Self {
+        SpecCell {
+            callee: crux::Value::Undefined,
+            hits: 0,
+            state: SpecState::Empty,
+        }
+    }
+}
+
+/// [`SpecCell`]'s valve state. A second distinct callee freezes the cell (the
+/// site is polymorphic, and the splice guards a single identity).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SpecState {
+    #[default]
+    Empty,
+    Monomorphic,
+    Frozen,
+}
+
+/// The hit count at which a warm site earns one recompile of its caller. A body
+/// re-specializes at most once, so this trades a single compile (~0.4 ms) for
+/// the interpreted work below it. `SLAG_JIT_RESPEC_HITS` overrides it.
+pub const SPEC_REBUILD_HITS: u32 = 200;
+
+fn spec_rebuild_hits() -> u32 {
+    static VALUE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *VALUE.get_or_init(|| {
+        std::env::var("SLAG_JIT_RESPEC_HITS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(SPEC_REBUILD_HITS)
+    })
+}
+
+impl SpecCell {
+    /// Record one call of `callee`. Returns whether this observation crossed the
+    /// rebuild threshold (the caller then invalidates the body's compiled
+    /// entry). A frozen or empty-identity observation records nothing.
+    pub fn observe(&mut self, callee: crux::Value) -> bool {
+        if self.state == SpecState::Frozen {
+            return false;
+        }
+        if self.state == SpecState::Monomorphic {
+            if self.callee.bits() != callee.bits() {
+                self.state = SpecState::Frozen;
+                return false;
+            }
+            self.hits = self.hits.saturating_add(1);
+            return self.hits == spec_rebuild_hits();
+        }
+        self.callee = callee;
+        self.state = SpecState::Monomorphic;
+        self.hits = 1;
+        false
+    }
 }
 
 /// Force the probe on/off, bypassing the environment (tests only). Marks the
@@ -605,6 +696,38 @@ mod tests {
             site.fail();
         }
         assert!(site.over_budget());
+    }
+
+    #[test]
+    fn a_spec_cell_fires_its_rebuild_once_and_freezes_on_a_second_callee() {
+        let a = crux::Value::Number(1.0);
+        let b = crux::Value::Number(2.0);
+        let mut cell = SpecCell::default();
+        assert_eq!(cell.state, SpecState::Empty);
+        assert!(
+            !cell.observe(a),
+            "the first observation only opens the cell"
+        );
+        assert_eq!(cell.state, SpecState::Monomorphic);
+        assert_eq!(cell.callee.bits(), a.bits());
+        let mut fired = 0;
+        for _ in 1..SPEC_REBUILD_HITS - 1 {
+            if cell.observe(a) {
+                fired += 1;
+            }
+        }
+        assert_eq!(fired, 0, "below the threshold nothing fires");
+        assert!(cell.observe(a), "the threshold observation fires once");
+        assert!(!cell.observe(a), "and never again");
+        // A second identity at the same step is polymorphic: the splice guards
+        // one box, so the cell freezes instead of picking a winner.
+        let mut cell = SpecCell::default();
+        let _ = cell.observe(a);
+        assert!(!cell.observe(b));
+        assert_eq!(cell.state, SpecState::Frozen);
+        for _ in 0..SPEC_REBUILD_HITS {
+            assert!(!cell.observe(b));
+        }
     }
 
     #[test]

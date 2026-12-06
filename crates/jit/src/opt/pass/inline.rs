@@ -40,36 +40,64 @@ pub struct Callee {
     pub steps: usize,
 }
 
-/// The monomorphic call sites of `body`, indexed by step: a site whose
-/// `CallSite` is specialized and whose first callee had a compiled body. Reads
-/// only the feedback record (a plain u64 read — no agent), so it is called from
+/// The monomorphic call sites of `body`, indexed by step. Two sources, because a
+/// body can reach this point without ever having run interpreted:
+///
+/// - the interpreter's probe store (`SLAG_FEEDBACK`/the armed inliner), for a
+///   body that tiered up on the work gate;
+/// - the certified lane's per-step record (`CompiledBody::spec`), for a body
+///   compiled at its first consult — it never ran interpreted, so only the lane
+///   has seen its call sites. This is the source the re-specializing rebuild
+///   reads.
+///
+/// Reads plain counters and a `Value` — no agent — so it is called from
 /// `JitEngine::compile` before the resolver exists.
 #[must_use]
 pub fn sites_from_feedback(body: &runtime::ir::CompiledBody) -> Vec<Option<InlineSite>> {
     let mut sites = vec![None; body.steps.len()];
     let mut calls = 0usize;
     let mut with_callee = 0usize;
-    let Ok(feedback) = body.feedback.try_borrow() else {
-        runtime::diag!(Inline, "{} steps, record busy", body.steps.len());
-        return sites;
-    };
-    let Some(store) = feedback.as_ref() else {
-        runtime::diag!(Inline, "{} steps, no store", body.steps.len());
-        return sites;
-    };
-    for (ip, site) in sites.iter_mut().enumerate() {
-        let Some(runtime::feedback::SiteRecord::Call(call)) = store.site(ip) else {
-            continue;
-        };
-        calls += 1;
-        if call.first_callee_id() == 0 {
-            continue;
+    if let Ok(feedback) = body.feedback.try_borrow()
+        && let Some(store) = feedback.as_ref()
+    {
+        for (ip, site) in sites.iter_mut().enumerate() {
+            let Some(runtime::feedback::SiteRecord::Call(call)) = store.site(ip) else {
+                continue;
+            };
+            calls += 1;
+            if call.first_callee_id() == 0 {
+                continue;
+            }
+            with_callee += 1;
+            if call.state() == runtime::feedback::IcState::Specialized {
+                *site = Some(InlineSite {
+                    callee_id: call.first_callee_id(),
+                    callee_box: call.first_callee_box(),
+                });
+            }
         }
-        with_callee += 1;
-        if call.state() == runtime::feedback::IcState::Specialized {
-            *site = Some(InlineSite {
-                callee_id: call.first_callee_id(),
-                callee_box: call.first_callee_box(),
+    }
+    // The lane's record fills only the steps the interpreter never saw.
+    if let Ok(spec) = body.spec.try_borrow()
+        && let Some(cells) = spec.as_ref()
+    {
+        for (ip, cell) in cells.iter().enumerate() {
+            if sites[ip].is_some()
+                || cell.state != runtime::feedback::SpecState::Monomorphic
+                || cell.callee.bits() == 0
+            {
+                continue;
+            }
+            let Some(function) = cell.callee.as_function() else {
+                continue;
+            };
+            let id = function.id();
+            if id == 0 {
+                continue;
+            }
+            sites[ip] = Some(InlineSite {
+                callee_id: id,
+                callee_box: cell.callee.bits(),
             });
         }
     }

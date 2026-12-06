@@ -174,9 +174,7 @@ impl JitEngine {
                     // The resolver lifts the callee's body through the agent
                     // window a compile runs inside, caching per id for the
                     // compile.
-                    let inline_enabled = std::env::var("SLAG_INLINE")
-                        .map(|v| v != "0")
-                        .unwrap_or(false);
+                    let inline_enabled = runtime::feedback::inliner_wanted();
                     // `SLAG_INLINE_SITE` restricts the splice to the listed body
                     // sites, so a single caller's contribution can be A/B'd on the
                     // same binary. Diagnostic only; unset splices every site.
@@ -381,6 +379,13 @@ fn tier_gate_enabled() -> bool {
 fn inline_leaf() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("SLAG_INLINE_LEAF").is_ok_and(|value| value != "0"))
+}
+
+/// Whether the compiled certified-call site should name its call step to the
+/// helper (`JitCallContext::spec_step`), which is what lets a body compiled at
+/// its first consult still earn a site map. Zero cost when the inliner is off.
+fn respec_wanted() -> bool {
+    runtime::feedback::inliner_wanted()
 }
 
 /// The body currently being compiled (from `CompiledBody::body_site`), set by
@@ -6831,6 +6836,19 @@ impl<'a> Lowerer<'a> {
             let cert_run = self.builder.create_block();
             self.builder.ins().brif(has_cert, cert_run, &[], slow, &[]);
             self.builder.switch_to_block(cert_run);
+            // S7: name the call step for `certified_call`, which records the
+            // site's monomorphism into the caller body so the body can be
+            // recompiled with a warm site map. One store, and only while the
+            // trial inliner is armed.
+            if respec_wanted() {
+                let step = self.builder.ins().iconst(types::I64, index as i64);
+                self.builder.ins().store(
+                    MemFlagsData::new(),
+                    step,
+                    ctx,
+                    Offset32::new(runtime::jit::CTX_SPEC_STEP_OFFSET as i32),
+                );
+            }
             let result = self.emit_raw_call(
                 self.sig_call_slow,
                 Helper::CertifiedCall,
