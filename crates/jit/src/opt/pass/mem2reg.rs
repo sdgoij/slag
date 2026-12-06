@@ -10,11 +10,11 @@
 //! has no slot access left, so `pass/inline.rs` can splice it.
 //!
 //! Two guards keep it sound. A slot with a `TdzCheck` (a `let`/`const`) stays a
-//! frame slot — the lexical check has no promotion. And every `FrameLoad` must
-//! be **store-reached** (reachable only through a store), because a load that can
-//! observe the binding's initial `undefined` has no value to materialize. Either
-//! guard leaves the slot a frame slot, which makes the callee unspliceable —
-//! never a wrong program.
+//! frame slot — the lexical check has no promotion. And a load that can observe
+//! the binding's initial `undefined` is promoted only when the slot's frame word
+//! provably starts as `undefined` (see [`run_for_callee`]); otherwise the slot
+//! stays a frame slot, which makes the callee unspliceable — never a wrong
+//! program.
 //!
 //! Only frame slots are touched, and a captured binding lives in the capture
 //! context rather than the frame (`ScopeInfo::context_names`), so promotion
@@ -26,7 +26,27 @@ use crate::opt::ir::{BlockId, Effects, Function, Heap, Imm, Inst, Op, Term, Type
 
 /// Promote every storable frame slot in `func`. Returns whether the IR changed.
 pub fn run(func: &mut Function) -> bool {
-    promote(func, None)
+    promote(func, None, None)
+}
+
+/// Promote a *callee's* slots, seeding a slot whose frame word starts as
+/// `undefined` (anything but a parameter or the receiver) so a load that runs
+/// before any store promotes too (`var t; if (c) t = 1; return t;`). The splice
+/// re-lowers the region with no frame at all, so the seeded `const undefined`
+/// is exactly the value the callee's frame would have held; `pass/inline.rs`
+/// binds the parameter and receiver slots to the call's operands instead.
+/// `SLAG_INLINE_SEED=0` keeps the store-reached rule (the pre-seeding behaviour,
+/// the same-binary seam for pricing this).
+pub fn run_for_callee(func: &mut Function, arity: usize, this_slot: Option<usize>) -> bool {
+    if seed_disabled() {
+        return promote(func, None, None);
+    }
+    promote(func, None, Some((arity, this_slot)))
+}
+
+fn seed_disabled() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var("SLAG_INLINE_SEED").is_ok_and(|v| v == "0"))
 }
 
 /// Promote only the slots `allow` names (`.notes/archive/perf/opt-per-op-overhead.md` §8).
@@ -34,10 +54,16 @@ pub fn run(func: &mut Function) -> bool {
 /// to those that never hold a heap value: a frame slot is a GC root, so
 /// promoting a heap value into an untraced register would unroot it.
 pub fn run_restricted(func: &mut Function, allow: &HashSet<u32>) -> bool {
-    promote(func, Some(allow))
+    promote(func, Some(allow), None)
 }
 
-fn promote(func: &mut Function, allow: Option<&HashSet<u32>>) -> bool {
+fn promote(
+    func: &mut Function,
+    allow: Option<&HashSet<u32>>,
+    // `(arity, this_slot)` when the body is a splice callee: the slots at or
+    // beyond `arity` (and not the receiver) start their life as `undefined`.
+    seed: Option<(usize, Option<usize>)>,
+) -> bool {
     let n = func.block_count();
     if n == 0 {
         return false;
@@ -58,11 +84,36 @@ fn promote(func: &mut Function, allow: Option<&HashSet<u32>>) -> bool {
         {
             continue;
         }
-        if promote_slot(func, slot, &preds, &df, &children) {
+        // A parameter or receiver slot is filled by the caller before the
+        // body runs, so an unassigned read observes the argument, not
+        // `undefined` — only those slots keep the store-reached rule.
+        let seeded = seed.is_some_and(|(arity, this_slot)| {
+            slot as usize >= arity && Some(slot as usize) != this_slot
+        });
+        if promote_slot(func, slot, &preds, &df, &children, seeded) {
             changed = true;
         }
     }
     changed
+}
+
+/// The value a seeded slot holds before its first store: a `Const(undefined)` at
+/// the top of the entry block, which dominates every load the rename rewrites.
+fn entry_undefined(func: &mut Function) -> ValueId {
+    let value = func.push_value(Type::Undefined);
+    let entry = func.entry();
+    func.block_mut(entry).insts.insert(
+        0,
+        Inst {
+            op: Op::Const,
+            args: Vec::new(),
+            result: Some(value),
+            ty: Type::Undefined,
+            effects: Effects::pure(),
+            imm: Imm::U64(crux::Value::Undefined.bits()),
+        },
+    );
+    value
 }
 
 /// Every slot with a `FrameStore`, sorted, and the set of slots a `TdzCheck`
@@ -100,9 +151,17 @@ fn promote_slot(
     preds: &[Vec<BlockId>],
     df: &[Vec<BlockId>],
     children: &[Vec<BlockId>],
+    // The slot's frame word starts as `undefined`, so an unassigned read has a
+    // value to materialize: an entry `Const(undefined)` seeds the rename and
+    // reaches every merge edge that no store reaches.
+    seeded: bool,
 ) -> bool {
-    let reach_in = store_reach(func, slot, preds);
-    if !loads_are_store_reached(func, slot, &reach_in) {
+    let reach_in = if seeded {
+        vec![true; func.block_count()]
+    } else {
+        store_reach(func, slot, preds)
+    };
+    if !seeded && !loads_are_store_reached(func, slot, &reach_in) {
         return false;
     }
     let entry = func.entry();
@@ -151,6 +210,9 @@ fn promote_slot(
     }
 
     let mut state = Rename::default();
+    if seeded {
+        state.stack.push(entry_undefined(func));
+    }
     rename(func, entry, slot, &phi, children, &mut state);
     retype_phis(func, &phi, preds);
     let removed = apply(func, slot, &state.repl);
@@ -728,6 +790,105 @@ mod tests {
         assert_eq!(verify(&func), Ok(()));
         assert!(!has_slot_access(&func, 2));
         let phi = *func.block(join).params.first().expect("a phi at the join");
+        match func.block(join).term.as_ref() {
+            Some(Term::Return(Some(v))) => assert_eq!(*v, phi, "the join returns the phi"),
+            other => panic!("unexpected terminator {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_callee_slot_read_before_its_store_promotes_with_undefined() {
+        // `var t; if (c) t = 1; return t;` — the else path never stores, so the
+        // slot's frame word is still the initial `undefined`. A splice callee's
+        // frame is built by the caller with that value, so `run_for_callee`
+        // seeds the rename instead of refusing the slot.
+        let mut func = Function::new();
+        let e = func.entry();
+        let join;
+        {
+            let mut b = Builder::new(&mut func);
+            let cond = b.emit(
+                e,
+                Op::Const,
+                &[],
+                Type::Bool,
+                Effects::pure(),
+                Imm::Bool(true),
+            );
+            let then = b.block();
+            let els = b.block();
+            join = b.block();
+            b.term(
+                e,
+                Term::Branch {
+                    cond,
+                    then_block: then,
+                    then_args: vec![],
+                    else_block: els,
+                    else_args: vec![],
+                },
+            );
+            let one = b.emit(
+                then,
+                Op::Const,
+                &[],
+                Type::Number,
+                Effects::pure(),
+                Imm::Float(1.0),
+            );
+            store(&mut b, then, 2, one);
+            b.term(
+                then,
+                Term::Jump {
+                    target: join,
+                    args: vec![],
+                },
+            );
+            b.term(
+                els,
+                Term::Jump {
+                    target: join,
+                    args: vec![],
+                },
+            );
+            let t = load(&mut b, join, 2);
+            b.term(join, Term::Return(Some(t)));
+        }
+        // The pre-seeding behaviour refuses the slot (the store does not reach
+        // every load).
+        let mut strict = func.clone();
+        assert!(!run(&mut strict));
+        assert!(has_slot_access(&strict, 2));
+        // A callee's slot starts `undefined`, so the promotion is exact.
+        assert!(run_for_callee(&mut func, 0, None));
+        assert_eq!(verify(&func), Ok(()));
+        assert!(!has_slot_access(&func, 2));
+        let phi = *func.block(join).params.first().expect("a phi at the join");
+        // One incoming edge carries the stored constant, the other the seeded
+        // `undefined`.
+        let mut undefined_args = 0;
+        for p in 0..func.block_count() as u32 {
+            if let Some(Term::Jump { target, args }) = func.block(p).term.as_ref()
+                && *target == join
+            {
+                let arg = args[0];
+                // The seeded `undefined` is a `Const` in the entry block, which
+                // dominates the edge; match it by value id across every block.
+                let def = (0..func.block_count() as u32).find_map(|b| {
+                    func.block(b)
+                        .insts
+                        .iter()
+                        .find(|i| i.result == Some(arg))
+                        .cloned()
+                });
+                if let Some(def) = def
+                    && def.imm == Imm::U64(crux::Value::Undefined.bits())
+                {
+                    undefined_args += 1;
+                }
+            }
+        }
+        assert_eq!(undefined_args, 1, "the unassigned edge carries undefined");
         match func.block(join).term.as_ref() {
             Some(Term::Return(Some(v))) => assert_eq!(*v, phi, "the join returns the phi"),
             other => panic!("unexpected terminator {other:?}"),

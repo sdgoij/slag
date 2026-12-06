@@ -559,6 +559,30 @@ fn try_inline(
 /// builder ops use `Vm` state the callee's own run saves and restores.
 fn spliceable(callee: &Callee) -> Result<(), &'static str> {
     let mut returns_a_value = false;
+    // Why a slot store survived promotion, for the census: a `TdzCheck` (a
+    // lexical slot, never promoted) and an op that writes a slot *implicitly*
+    // (so the slot has no `FrameStore` to promote from) are different problems
+    // from a plain read-before-store slot.
+    let mut has_tdz = false;
+    let mut has_implicit_store = false;
+    for k in 0..callee.ir.block_count() as u32 {
+        for inst in &callee.ir.block(k).insts {
+            match inst.op {
+                Op::TdzCheck => has_tdz = true,
+                Op::FunctionDecl | Op::ForOfBindLocal | Op::ForOfNextBindLocal => {
+                    has_implicit_store = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    let frame_store_blocker = if has_tdz {
+        "FrameStore+tdz"
+    } else if has_implicit_store {
+        "FrameStore+implicit"
+    } else {
+        "FrameStore"
+    };
     for k in 0..callee.ir.block_count() as u32 {
         for inst in &callee.ir.block(k).insts {
             match inst.op {
@@ -572,6 +596,7 @@ fn spliceable(callee: &Callee) -> Result<(), &'static str> {
                         return Err("FrameLoad");
                     }
                 }
+                Op::FrameStore => return Err(frame_store_blocker),
                 // A global read: exact only when every ident the callee reads
                 // resolves at the global environment from the CALLEE's chain
                 // (the compile-time walk `resolve_callee` reports), because the

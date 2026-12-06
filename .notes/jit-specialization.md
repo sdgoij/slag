@@ -463,6 +463,33 @@ blocker, which is what the census exists to reveal. The remaining weight is
 `FrameStore` (a `var`/`let` slot `mem2reg` could not promote — 19 sites) and
 `ConstructArgs` (11), then `GuardType` (8) which is not worth revisiting.
 
+## S3-G: seed an unassigned callee slot with `undefined` (2026-12-06)
+
+`FrameStore` was the next blocker: `mem2reg` refused a slot whose load can run
+before any store (`var t; if (c) t = 1; return t;`), because the rename had no
+value to materialize on the unassigned path. For a splice *callee* that value is
+known: the caller builds the callee's frame with `setup_frame`, which fills every
+slot with `Undefined` and then overwrites the parameters and `this` — so any slot
+at or beyond `arity`, other than the receiver, starts as `undefined`.
+
+`mem2reg::run_for_callee` therefore seeds the rename with an entry
+`Const(undefined)` and treats every block as store-reached; the parameter and
+receiver slots keep the strict rule (their unassigned value is an argument, and
+the splice binds their loads to the call's operands instead). The top-level
+promotion (`run_restricted`) is unchanged. A `TdzCheck` slot is still never
+promoted (its initial value is the TDZ marker, not `undefined`).
+
+Census effect: deltablue `spliced` 9 → 11, `FrameStore` 7 → 6; overall
+`spliced` 24 → 26 with `FrameStore` re-labelled 19 → 25 (the sites that cleared
+`FrameStore` hit `ConstructArgs`/`GuardType`/`ContextLoad` instead, which is why
+the class counts move together).
+
+Priced with `SLAG_INLINE_SEED=0` on the same binary: deltablue 665 vs 661,
+richards 690 vs 693, raytrace 439 vs 437 — i.e. **neutral**; the two extra sites
+carry no measurable weight. Kept because it removes a refusal class, and because
+the remaining `FrameStore` sites are a different problem (a parameter slot read
+before its store, whose seed is the call's operand, not `undefined`).
+
 ## What to stop doing
 
 - Stop tuning `SLAG_JIT_THRESHOLD`/`SLAG_JIT_WORK`/eager budgets: measured

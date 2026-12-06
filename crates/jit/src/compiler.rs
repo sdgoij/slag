@@ -220,7 +220,15 @@ impl JitEngine {
                             // in the caller's frame, so promote them to SSA
                             // before the splice (a slot that cannot promote
                             // keeps its frame access and the splice refuses).
-                            crate::opt::pass::mem2reg::run(&mut ir);
+                            // The caller fills the parameter and receiver slots
+                            // from the call's operands, so a slot past them that
+                            // is read before its first store is seeded with the
+                            // `undefined` its frame word would have held.
+                            crate::opt::pass::mem2reg::run_for_callee(
+                                &mut ir,
+                                callee.arity,
+                                callee.this_slot,
+                            );
                             // Optimize the callee like the caller's body, so a
                             // prunable guard does not spuriously refuse it.
                             crate::opt::pass::optimize(&mut ir);
