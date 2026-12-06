@@ -60,6 +60,7 @@ Most write to **stderr**. The two census counters (`JIT_HELPER_STATS`, `SLAG_JIT
 | `SLAG_TRACE` | select **named diagnostic channels**: a comma-separated list of `inline` (the optimizing tier's inliner: sites it found, why it refused), `live` (the values live across each call) and `stackmap` (the user stack maps a body finalized), or `*` for all. Each channel is its own stream, the selection is resolved once, and a disabled channel costs a test with no formatting; an unknown name warns on stderr. Replaces the one-off switches these three used. |
 | `SLAG_JIT_DEOPT_PROBE=<step>` | force a deopt guard at that step in every eligible body — exercises the spill/resume path deterministically. |
 | `SLAG_JIT_DEOPT_TRACE` | trace each deopt (`jit-deopt step=<n> depth=<n>`). |
+| `SLAG_CACHED_BODY` | S3-A seam for the certified call lane: `=0` re-resolves the callee through `ecma_functions` on every visit instead of reading the record-owned body/environment side table. Only for a same-binary A/B (`tools/corpus/seam_ab.py`, `scratch/seam_cached.py`). |
 | `SLAG_JIT_STATS` | print one `jit-stats compiled=… refused=… evicted=… deopted=…` line at exit. `=2` also logs each compile's steps/work/calls, `=3` also logs the first 32 deferred consults. |
 
 A quick recipe for a body that runs slower than expected:

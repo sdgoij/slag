@@ -228,6 +228,154 @@ impl CertifiedInlineInfo {
     }
 }
 
+/// S3-A: the compiled body a record's certified verdict was derived from,
+/// cached in [`Agent::certified_bodies`](crate::agent::Agent) keyed by the
+/// record slot. The lane reads it to skip the per-call `ecma_functions`
+/// lookup and its `Rc` clone; the clone it hands out is what keeps the body
+/// alive across the nested frame (the lane allocates, and the GC may run
+/// while the body executes). `callee_id` is monotonic and never reused, so a
+/// recycled box cannot present the pair a stale entry holds.
+///
+/// The `environment` is stored here too: a closure's [[Environment]] is
+/// immutable, and `callee_id` names exactly one closure, so the entry's
+/// environment is correct for any visit whose callee carries that id. (The
+/// leaf lane cannot cache it — its records key on the shared `body_site` —
+/// which is why its env lane re-reads the box.) The closure's edge (or the
+/// realm's `global_env`) roots the box, so holding the handle adds no rooting
+/// obligation of its own.
+#[derive(Debug, Clone)]
+pub struct CertifiedBodyEntry {
+    pub callee_id: u64,
+    pub body_site: u64,
+    pub body: std::rc::Rc<CompiledBody>,
+    pub environment: crate::env::EnvRef,
+}
+
+/// S3-A: a certified verdict together with the body it was derived from, so a
+/// caller can publish both to the record and the side table in one step and
+/// the two can never disagree about which body a slot's descriptor names.
+struct CertifiedVerdict {
+    info: CertifiedInlineInfo,
+    body: Option<std::rc::Rc<CompiledBody>>,
+}
+
+impl CertifiedVerdict {
+    fn empty() -> Self {
+        Self {
+            info: CertifiedInlineInfo::empty(),
+            body: None,
+        }
+    }
+}
+
+/// Publish `verdict` to the slot's leaf record and the certified-body side
+/// table together. A verdict with no compiled body, or a callee whose
+/// environment cannot be resolved, publishes no side entry — the lane then
+/// falls back to the `ecma_functions` lookup rather than risk a wrong body.
+fn store_certified(
+    bodies: &std::cell::RefCell<Vec<Option<CertifiedBodyEntry>>>,
+    record: &mut LeafCallRecord,
+    slot: usize,
+    verdict: CertifiedVerdict,
+    environment: Option<crate::env::EnvRef>,
+) {
+    record.certified = verdict.info;
+    let entry = match (verdict.body, environment) {
+        (Some(body), Some(environment)) => Some(CertifiedBodyEntry {
+            callee_id: verdict.info.callee_id,
+            body_site: verdict.info.body_site,
+            body,
+            environment,
+        }),
+        _ => None,
+    };
+    if let Some(cell) = bodies.borrow_mut().get_mut(slot) {
+        *cell = entry;
+    }
+}
+
+/// S3-A: the record-owned body and live environment for `function`, when the
+/// fresh descriptor and the side entry both still name it. Returns a clone of
+/// the cached `Rc` plus the entry's environment.
+fn certified_body_for(
+    agent: &Agent,
+    function: &crux::function::Function,
+    info: &CertifiedInlineInfo,
+) -> Option<(std::rc::Rc<CompiledBody>, crate::env::EnvRef)> {
+    let id = function.id();
+    let site = function.body_site();
+    // `callee_id` is the discriminator the site alone cannot supply: a swept
+    // box recycled by another closure can present the same `body_site`.
+    if info.entry == 0 || info.callee_id != id || info.body_site != site {
+        return None;
+    }
+    let slot = leaf_record_slot(site) & (LEAF_CALL_RECORDS - 1);
+    let bodies = agent.certified_bodies.borrow();
+    let entry = bodies.get(slot)?.as_ref()?;
+    if entry.callee_id != id || entry.body_site != site {
+        return None;
+    }
+    Some((std::rc::Rc::clone(&entry.body), entry.environment))
+}
+
+/// S3-A: the full callee resolution the lane needs from the side table — the
+/// body plus the cached environment, strictness and global object — or `None`
+/// to fall back to the `ecma_functions` lookup. Every refusal here is a
+/// fallback, never a lane abandonment.
+fn resolve_cached_callee(
+    agent: &Agent,
+    function: &crux::function::Function,
+    info: &CertifiedInlineInfo,
+    global_bits: u64,
+) -> Option<(
+    std::rc::Rc<CompiledBody>,
+    crate::env::EnvRef,
+    bool,
+    crux::handle::Handle<crux::object::JsObject>,
+)> {
+    // The lane substitutes the caller's global object for the callee's, which
+    // is only the same object when one realm exists (the gate every record
+    // probe runs).
+    if !agent.cached_body || agent.realm_count.get() != 1 {
+        return None;
+    }
+    let (body, environment) = certified_body_for(agent, function, info)?;
+    let ValueKind::Object(global) = Value::from_bits(global_bits).kind() else {
+        return None;
+    };
+    Some((body, environment, info.strict != 0, global))
+}
+
+/// The live closure's [[Environment]] as an `EnvRef`. The box elides the edge
+/// (stores 0) when the closure's [[Environment]] is its realm's global
+/// environment (`register_function`), so reconstruct that from the single
+/// realm; a multi-realm run declines.
+fn callee_environment(
+    agent: &Agent,
+    function: &crux::function::Function,
+) -> Option<crate::env::EnvRef> {
+    let addr = function.environment_addr();
+    if addr != 0 {
+        // SAFETY: the word names the box's live [[Environment]] edge — the
+        // callee handle keeps the closure and the edge keeps the environment,
+        // and it was registered from an `EnvRef`, so the payload is an
+        // `EnvRecord`.
+        return unsafe { crux::heap::GcAny::from_addr(addr).cast::<EnvRecord>() };
+    }
+    if agent.realm_count.get() != 1 {
+        return None;
+    }
+    // The realm's global environment is fixed for the life of a single-realm
+    // agent, so cache the handle rather than re-read the running context on
+    // every call whose closure box elided the edge.
+    if let Some(environment) = agent.realm_global_env.get() {
+        return Some(environment);
+    }
+    let environment = agent.current_realm().ok()?.global_env;
+    agent.realm_global_env.set(Some(environment));
+    Some(environment)
+}
+
 /// G14: the `this_slot` sentinel for a leaf with no `this` slot, and the
 /// widest frame the record's `tdz_mask` can describe.
 pub const NO_THIS_SLOT: u32 = u32::MAX;
@@ -2189,6 +2337,12 @@ extern "C" fn gc_safepoint(ctx: *mut c_void) -> u64 {
     agent.maybe_collect();
     if crux::heap::take_swept_since_check() > 0 {
         agent.leaf_records.fill(LeafCallRecord::empty());
+        // The side table's identities are id-based and survive a sweep, but
+        // the record it shadows was just cleared, so keep the two in step and
+        // release the bodies a dead slot was pinning.
+        for cell in agent.certified_bodies.borrow_mut().iter_mut() {
+            *cell = None;
+        }
     }
     0
 }
@@ -3121,56 +3275,70 @@ fn certified_lane_inline(
     let Some(hook) = agent.jit_hook else {
         return Ok(None);
     };
-    // Resolve the callee's registered record in one scoped borrow: a
-    // generator/async body's call/construct produces an iterator or a promise
-    // rather than a run of the body. A class constructor cannot be CALLED at
-    // all (the call gate refuses it), but a base class constructor IS what the
-    // construct lane runs.
-    let (body, environment, strict, realm) = {
-        let Some(data) = agent.ecma_function(&function.id()) else {
-            return Ok(None);
-        };
-        if data.is_generator || data.is_async {
-            return Ok(None);
-        }
-        if construct {
-            // C2: the construct gate (base kind, no fields/private methods, a
-            // constructible definition with a non-lexical `this`, and the
-            // shared-lane eligibility) — a non-leaf certified base constructor
-            // is admitted here, unlike the leaf-only `construct_inline`.
-            if !data.certified_construct_eligible() {
+    // S3-A: the record's side table can hand back the compiled body its
+    // verdict was derived from, skipping the `ecma_functions` lookup and its
+    // `Rc` clone — the lane's per-call cost once the record is warm. Any
+    // refusal falls through to the derived lookup below, never abandons the
+    // lane.
+    let cached_callee = if construct {
+        None
+    } else {
+        cached.and_then(|info| resolve_cached_callee(agent, &function, info, ctx.global_bits))
+    };
+    // Resolve the callee's registered record: a generator/async body's
+    // call/construct produces an iterator or a promise rather than a run of
+    // the body. A class constructor cannot be CALLED at all (the call gate
+    // refuses it), but a base class constructor IS what the construct lane
+    // runs.
+    let (body, environment, strict, global) =
+        if let Some((body, environment, strict, global)) = cached_callee {
+            (body, environment, strict, global)
+        } else {
+            let Some(data) = agent.ecma_function(&function.id()) else {
+                return Ok(None);
+            };
+            if data.is_generator || data.is_async {
                 return Ok(None);
             }
-        } else if data.is_class_constructor {
-            return Ok(None);
-        }
-        let Some(body) = data.ir.clone() else {
-            return Ok(None);
+            if construct {
+                // C2: the construct gate (base kind, no fields/private methods, a
+                // constructible definition with a non-lexical `this`, and the
+                // shared-lane eligibility) — a non-leaf certified base constructor
+                // is admitted here, unlike the leaf-only `construct_inline`.
+                if !data.certified_construct_eligible() {
+                    return Ok(None);
+                }
+            } else if data.is_class_constructor {
+                return Ok(None);
+            }
+            let Some(body) = data.ir.clone() else {
+                return Ok(None);
+            };
+            let realm = data.realm;
+            // An unmapped-`arguments` object is built from the *current* realm's
+            // intrinsics (`%Object.prototype%`, `%ThrowTypeError%`), and a lane run
+            // pushes no context, so `current_realm` is the caller's: a cross-realm
+            // callee would build its object in the wrong realm. Refuse that case —
+            // the funnel pushes the callee's realm and is correct. The cached path
+            // skips this check: `certified_body_for` only serves one realm.
+            if body
+                .scope
+                .as_ref()
+                .is_some_and(|scope| scope.arguments_slot.is_some())
+                && !agent
+                    .current_realm()
+                    .is_ok_and(|current| current.as_ptr() == realm.as_ptr())
+            {
+                return Ok(None);
+            }
+            (body, data.environment, data.strict, realm.global_object)
         };
-        (body, data.environment, data.strict, data.realm)
-    };
-    let global = realm.global_object;
     // The lane's gate: the self gate minus the `this` requirement (bound
     // below) plus the super/`ThisValue` machinery it cannot install. The
     // call-site probe already ran it (cached); the derived path re-runs it. A
     // construct already ran it inside `certified_construct_eligible` above, so
     // it is not re-scanned here.
     if cached.is_none() && !construct && !body.certified_callee_eligible() {
-        return Ok(None);
-    }
-    // An unmapped-`arguments` object is built from the *current* realm's
-    // intrinsics (`%Object.prototype%`, `%ThrowTypeError%`), and a lane run
-    // pushes no context, so `current_realm` is the caller's: a cross-realm
-    // callee would build its object in the wrong realm. Refuse that case — the
-    // funnel pushes the callee's realm and is correct.
-    if body
-        .scope
-        .as_ref()
-        .is_some_and(|scope| scope.arguments_slot.is_some())
-        && !agent
-            .current_realm()
-            .is_ok_and(|current| current.as_ptr() == realm.as_ptr())
-    {
         return Ok(None);
     }
     let Some(scope) = body.scope.as_ref() else {
@@ -3897,10 +4065,11 @@ fn record_certified(ctx: &mut JitCallContext, callee: u64) -> Option<(CertifiedI
             return None;
         }
         let verdict = certified_verdict(agent, &function);
+        let environment = callee_environment(agent, &function);
         let code_gen = ctx.leaf_gen;
         // SAFETY: the table outlives this run.
         let record = unsafe { &mut *ctx.leaf_records.add(slot) };
-        record.certified = verdict;
+        store_certified(&agent.certified_bodies, record, slot, verdict, environment);
         record.code_gen = code_gen;
     }
     if record.certified.entry == 0 || record.certified.fill_ok == 0 {
@@ -3954,13 +4123,12 @@ extern "C" fn leaf_call_fill(
 /// when it is not a lane target. Mirrors the gate in `certified_call_inline`
 /// (minus the per-call `this`/realm checks, which the lane re-runs) and caches
 /// the callee-static work — the `ecma_functions` facts, the eligibility scan,
-/// the globals walk and the compiled entry — in the call-site record.
-fn certified_verdict(
-    agent: &mut Agent,
-    function: &crux::function::Function,
-) -> CertifiedInlineInfo {
+/// the globals walk and the compiled entry — in the call-site record. S3-A:
+/// also returns the compiled body so the caller can publish it to the side
+/// table and the lane can skip the `ecma_functions` lookup on later visits.
+fn certified_verdict(agent: &mut Agent, function: &crux::function::Function) -> CertifiedVerdict {
     let (Some(hook), depth) = (agent.jit_hook, agent.jit_depth) else {
-        return CertifiedInlineInfo::empty();
+        return CertifiedVerdict::empty();
     };
     // Resolve the callee-static facts in one scoped borrow. A generator/async
     // call produces an iterator or a promise rather than a run of the body, and
@@ -3969,27 +4137,27 @@ fn certified_verdict(
         Some(data) if !data.is_generator && !data.is_async && !data.is_class_constructor => {
             match data.ir.clone() {
                 Some(ir) => (ir, data.environment, data.strict),
-                None => return CertifiedInlineInfo::empty(),
+                None => return CertifiedVerdict::empty(),
             }
         }
-        _ => return CertifiedInlineInfo::empty(),
+        _ => return CertifiedVerdict::empty(),
     };
     if !ir.certified_callee_eligible() {
-        return CertifiedInlineInfo::empty();
+        return CertifiedVerdict::empty();
     }
     let Some(scope) = ir.scope.as_ref() else {
-        return CertifiedInlineInfo::empty();
+        return CertifiedVerdict::empty();
     };
     let info_ptr = lookup_info_for(agent, hook, &ir, depth > 0);
     if info_ptr.is_null() {
-        return CertifiedInlineInfo::empty();
+        return CertifiedVerdict::empty();
     }
     // SAFETY: `lookup_info` returned the cache's live entry.
     let compiled = unsafe { &*info_ptr };
     // A deopt-bearing callee must not be inlined by a compiled caller (the
     // caller's machine code has no deopt path); fall back to `call_slow`.
     if compiled.deopts {
-        return CertifiedInlineInfo::empty();
+        return CertifiedVerdict::empty();
     }
     let this_slot = scope.this_slot.map_or(NO_THIS_SLOT, |slot| slot as u32);
     let (tdz_mask, fill_ok) = if scope.frame_size > TDZ_MASK_SLOTS {
@@ -4003,7 +4171,7 @@ fn certified_verdict(
         }
         (tdz_mask, 1)
     };
-    CertifiedInlineInfo {
+    let info = CertifiedInlineInfo {
         entry: compiled.entry as u64,
         stack_usage: compiled.stack_usage as u64,
         frame_size: scope.frame_size as u32,
@@ -4021,6 +4189,10 @@ fn certified_verdict(
         self_ok: u32::from(ir.self_call_eligible()),
         callee_id: function.id(),
         body_site: function.body_site(),
+    };
+    CertifiedVerdict {
+        info,
+        body: Some(ir),
     }
 }
 
@@ -4069,7 +4241,8 @@ extern "C" fn leaf_call_probe(
     }
     // SAFETY: `record_slot_of` masks below `LEAF_CALL_RECORDS`, and
     // `leaf_records` is the running agent's table, live for this run.
-    let cache_entry = unsafe { &mut *ctx.leaf_records.add(record_slot_of(callee, slot)) };
+    let record_index = record_slot_of(callee, slot);
+    let cache_entry = unsafe { &mut *ctx.leaf_records.add(record_index) };
     // Record the record identity up front, before any rejection: the compiled
     // code reuses this record only when its code generation, the live leaf
     // epoch, and the callee's full NaN-box identity all match — so a cached
@@ -4111,8 +4284,17 @@ extern "C" fn leaf_call_probe(
     }
     // C1: the certified verdict is cached here too (the caller is at rest, the
     // precondition both nested lanes share), so a leaf-refusing site can fall
-    // to the certified helper without re-deriving it.
-    cache_entry.certified = certified_verdict(agent, &function);
+    // to the certified helper without re-deriving it. S3-A: the compiled body
+    // the verdict was derived from is cached alongside it in the side table.
+    let verdict = certified_verdict(agent, &function);
+    let environment = callee_environment(agent, &function);
+    store_certified(
+        &agent.certified_bodies,
+        cache_entry,
+        record_index,
+        verdict,
+        environment,
+    );
     let Some(entry) = agent.leaf_lookup(function.id()) else {
         reject!("leaf-lookup-miss")
     };

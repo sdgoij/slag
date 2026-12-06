@@ -133,7 +133,7 @@ selects them and an IC hit path that stays in machine code.
 | S0 | Normalize the instruments: "helpers per 1000 dynamic steps", "native share", "compiled-but-last-called-when". Add the executed-after-compile counter. | Dashboards on the 83-row corpus + 8 Octane rows. |
 | S1 | Feedback store for named/computed loads and stores; monomorphic IC hit path in the optimizing tier; helper moves to the miss stub. | `objects/*`, `opcost/prim_prop`, `warm_store` and Octane richards/deltablue; no corpus regression; `--gc-stress`. |
 | S2 | GC-visible `mark_active`; inline old→old store. **Measured negative — dropped (see below).** | `objects/warm_store`, richards; `--gc-stress`/`--nursery-stress`/`--gc-verify`. |
-| S3 | Call IC + inline frame (C1 ownership change). **First real cut.** | `calls/*`, richards, `--gc-stress` on the call rows. |
+| S3 | Call IC + inline frame (C1 ownership change). **S3-A landed (near-neutral; see below); C1 is next.** | `calls/*`, richards, `--gc-stress` on the call rows. |
 | S4 | Inlining (hot-path only) + unboxed numeric chains. | `control/nested_loops`, `arrays/index_loop`, typescript. |
 | S5 | Cost-model tier-up + OSR; delete the separate SSA generic tier. | typescript/regexp/zlib compile share; Splay jit ≥ jitless by a clear margin. |
 
@@ -170,6 +170,36 @@ direction — **the member helper is cheap; the call lane is the cost.** So S1/S
 for "prefix means heap" segfaulted deltablue on the first store of `undefined`
 (payload 0). Any JIT code that reads a value's box header must use the box-tag
 range — the same test `Value::encoded_box_address` makes — not the prefix.
+
+## S3-A measured near-neutral (2026-12-06)
+
+The first slice of S3: the call record owns the `Rc<CompiledBody>` **and** the
+closure's `[[Environment]]` in an agent-side side table keyed by the record
+slot, so `certified_lane_inline` skips the per-call `ecma_function(&id)`
+resolution. The environment is safe to cache: a closure's `[[Environment]]` is
+immutable and the entry is validated by `callee_id` (monotonic, never reused),
+which names exactly one closure — unlike the leaf lane's records, keyed by the
+shared `body_site`.
+
+Same-binary seam (`SLAG_CACHED_BODY=0` vs unset), min-of-11 interleaved:
+
+| row | off | on | delta |
+|---|---:|---:|---:|
+| Richards | 679 | 689 | +1.5% |
+| DeltaBlue | 533 | 546 | +2.4% |
+| Crypto | 740 | 735 | -0.7% |
+
+Corpus call rows that never enter the certified lane (`method_call`,
+`closure_capture`, `construct_churn`, `recursive_fib`) are ±1.3% — noise.
+
+**Verdict:** the `ecma_functions` lookup was *not* the ~5% the plan assumed; it
+is ~1–2% on the two rows that use this lane. The first form (body only) was
+*negative* — it rebuilt the environment per call through `GcAny::cast` (an
+indirect `TypeId` call), which cost more than the hashmap get it saved;
+caching the environment in the side entry removed that. Keep it because the
+record now owns what C1's machine frame build needs and it is not a
+regression, but **it is not the redesign's lever**: the helper round-trip and
+deopt cost in the compiled dynamic-op paths is where the time goes (S0).
 
 ## What to stop doing
 

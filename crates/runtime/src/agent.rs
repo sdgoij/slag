@@ -2163,6 +2163,14 @@ pub struct Agent {
     /// the start of every top-level JIT run (whose lookup may have evicted
     /// compiled code), so records left by an earlier run never match.
     pub(crate) leaf_gen: u32,
+    /// S3-A: the compiled body each leaf record's certified verdict was
+    /// derived from, keyed by the record slot. The call lane reads it to skip
+    /// the per-call `ecma_functions` lookup; an entry is only served when its
+    /// `callee_id`/`body_site` still name the live callee, so a collision or a
+    /// recycled box is a miss, not a wrong body. Boxed per the Cut 27 lesson on
+    /// the Agent's hot-field footprint.
+    pub(crate) certified_bodies:
+        Box<std::cell::RefCell<Vec<Option<crate::jit::CertifiedBodyEntry>>>>,
     /// The builtin-call verdict cache (Cut 81's handler cell, widened to the
     /// full direct-dispatch decision): function id → the handler to run, the
     /// crux-native "run its own closure" verdict, or neither. Filling it
@@ -2413,6 +2421,18 @@ pub struct Agent {
     /// so a count cell stays exact, and `Cell` permits the write through
     /// the `&Agent` like `RefCell` does.
     pub realm_count: std::cell::Cell<usize>,
+    /// S3-A: the single realm's global [[Environment]], cached for the
+    /// certified lane when a closure box elides the edge. `None` = not yet
+    /// resolved. Only read while `realm_count == 1`, and `realm_count` only ever
+    /// grows, so a second realm retires the cached value along with the lane
+    /// that used it. The realm's own `global_env` field is what roots the box,
+    /// so holding the handle here adds no rooting obligation.
+    pub(crate) realm_global_env: std::cell::Cell<Option<crate::env::EnvRef>>,
+    /// S3-A: whether the certified lane reads the record-owned body from
+    /// `certified_bodies` instead of re-resolving it through `ecma_functions`.
+    /// `SLAG_CACHED_BODY=0` disables it for a same-binary A/B; read once at
+    /// construction so the hot lane pays a plain load, not an atomic.
+    pub(crate) cached_body: bool,
     /// GC-1 slice 3: collect at every safe point when set (the `--gc-stress`
     /// mode; .notes/gc-plan.md GC-2 hardens the root audit under it).
     pub gc_stress: Cell<bool>,
@@ -2864,6 +2884,11 @@ impl Agent {
         self.debug_attached.set(attached);
         self.roots.compiled_bodies.borrow_mut().clear();
         self.roots.script_bodies.borrow_mut().clear();
+        // The recompile below replaces each record's `ir`; a side-table entry
+        // still names the old body, so drop them and let a probe re-derive.
+        for cell in self.certified_bodies.borrow_mut().iter_mut() {
+            *cell = None;
+        }
         let ids: Vec<u64> = self.roots.ecma_functions.borrow().keys().collect();
         for id in ids {
             crate::function::recompile_record(self, id)?;
@@ -3004,6 +3029,9 @@ impl Agent {
             leaf_records: Box::new(
                 [crate::jit::LeafCallRecord::empty(); crate::jit::LEAF_CALL_RECORDS],
             ),
+            certified_bodies: Box::new(std::cell::RefCell::new(
+                (0..crate::jit::LEAF_CALL_RECORDS).map(|_| None).collect(),
+            )),
             leaf_gen: 0,
             builtin_call_cells: Box::new(std::array::from_fn(|_| None)),
             builtin_ctor_cells: Box::new(std::array::from_fn(|_| None)),
@@ -3080,6 +3108,11 @@ impl Agent {
             wasm_extern_seq: 0,
             field_initializer_depth: 0,
             realm_count: std::cell::Cell::new(0),
+            realm_global_env: std::cell::Cell::new(None),
+            cached_body: match std::env::var_os("SLAG_CACHED_BODY") {
+                Some(value) => value.to_string_lossy() != "0",
+                None => true,
+            },
             gc_stress: Cell::new(false),
             nursery_threshold: Cell::new(DEFAULT_NURSERY_THRESHOLD),
             last_collected_live: Cell::new(0),
