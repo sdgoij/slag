@@ -46,7 +46,7 @@ measurement and the knobs an embedder can experiment with; `SLAG_OPT` and
 
 ## JIT diagnostics
 
-All write to **stderr**. They are for debugging a workload, not for production.
+Most write to **stderr**. The two census counters (`JIT_HELPER_STATS`, `SLAG_JIT_COVERAGE`) write to **stdout** because the corpus tools parse them there. They are for debugging a workload, not for production.
 
 | Variable | Effect |
 |---|---|
@@ -54,6 +54,7 @@ All write to **stderr**. They are for debugging a workload, not for production.
 | `JIT_DUMP_CLIF` | dump the Cranelift CLIF **and its disassembly** for every lowered body, plus the bail reasons: `opt bail:`, `jit bail:`, `jit skip:` (too large), `jit codegen error:`. |
 | `JIT_DUMP_STEPS` | on a lift refusal, dump the blocking step names (`opt-blockers:`) and a shape census (`opt-shapes:`). |
 | `JIT_HELPER_STATS` | the `slag` CLI prints per-helper call counts at exit (`helper <index> <count>`). |
+| `SLAG_JIT_COVERAGE` | print one `coverage bodies=… loop_bodies=… never_entered=… cold=… entries=…` line at exit (stdout), and at `=2` one `coverage-body site=… steps=… entries=…` line per compiled body. `entries` counts *dispatched* compiled activations, so it under-counts a body reached only by a self/direct compiled call. The S0 dashboard's source (`tools/corpus/coverage.py`). |
 | `JIT_LEAF_TRACE` | trace the first few leaf-probe rejections (`leaf-probe reject: <why>`). |
 | `SLAG_SLOW_TRACE` | trace the first few `call_slow` certified-lane outcomes (`slow: cached=<bool> served=<bool> err=<bool>`). |
 | `SLAG_TRACE` | select **named diagnostic channels**: a comma-separated list of `inline` (the optimizing tier's inliner: sites it found, why it refused), `live` (the values live across each call) and `stackmap` (the user stack maps a body finalized), or `*` for all. Each channel is its own stream, the selection is resolved once, and a disabled channel costs a test with no formatting; an unknown name warns on stderr. Replaces the one-off switches these three used. |

@@ -89,6 +89,14 @@ keep gating deferred work on.
   `--rounds 5` for anything worth writing down. `register/jit` is a coverage
   ratio, not a target: the register tier is slower on the loop-heavy rows, and
   that is expected (the default keeps loop bodies on the optimizing tier).
+- `coverage.py` — the S0 baseline dashboard (`.notes/jit-baseline.md`): one row
+  per process with `SLAG_JIT_COVERAGE` and `JIT_HELPER_STATS`, reporting
+  compiled bodies, cold/never-dispatched bodies, and helpers per `bench()`
+  call. Timing is taken from a clean run and the census from a second run, so
+  the helper counters do not inflate the timing column. `--scripts DIR --files
+  a.js,b.js` runs standalone scripts (the Octane protocol).
+- `helper_rows.py` — per-row `JIT_HELPER_STATS` histogram, one row per process;
+  the tool behind the helper-census tables in `.notes/perf.md`.
 - `census_probe.py` — the optimizing tier's materialization census
   (`.notes/register-tier-plan.md` §1.3): per row, the conversions per
   iteration that leave the `Int`/raw-f64 registers for a `Value` word, split

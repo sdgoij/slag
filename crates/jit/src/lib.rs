@@ -487,6 +487,72 @@ impl JitCache {
     pub fn opt_compiled_count(&self) -> usize {
         self.opt_compiled
     }
+
+    /// Every cached body that produced code, with its static size and how many
+    /// times it was entered after compilation. `entries == 0` is a body that
+    /// compiled and was never executed; the counter is the eviction policy's
+    /// per-body `jit_used`, halved once per cache turnover. This is the S0
+    /// dashboard's source (`.notes/jit-specialization.md`).
+    pub fn coverage(&self) -> Vec<CoverageSample> {
+        let mut samples: Vec<CoverageSample> = self
+            .entries
+            .values()
+            .filter(|entry| entry.compiled.is_some())
+            .map(|entry| CoverageSample {
+                body_site: entry.body.body_site,
+                steps: entry.body.steps.len(),
+                entries: entry.body.jit_used.get(),
+                consults: entry.body.jit_calls.get(),
+                has_loop: entry.body.has_loop,
+            })
+            .collect();
+        samples.sort_by_key(|sample| sample.body_site);
+        samples
+    }
+
+    /// Print the coverage summary, and one line per body at
+    /// `SLAG_JIT_COVERAGE=2`, to stdout.
+    pub fn dump_coverage(&self) {
+        let samples = self.coverage();
+        if samples.is_empty() {
+            return;
+        }
+        let bodies = samples.len() as u64;
+        let loop_bodies = samples.iter().filter(|sample| sample.has_loop).count() as u64;
+        let never_entered = samples.iter().filter(|sample| sample.entries == 0).count() as u64;
+        let cold = samples.iter().filter(|sample| sample.entries <= 1).count() as u64;
+        let entries: u64 = samples.iter().map(|sample| u64::from(sample.entries)).sum();
+        let compiled_steps: u64 = samples
+            .iter()
+            .map(|sample| u64::from(sample.entries) * sample.steps as u64)
+            .sum();
+        println!(
+            "coverage\tbodies={bodies}\tloop_bodies={loop_bodies}\tnever_entered={never_entered}\tcold={cold}\tentries={entries}\tcompiled_steps={compiled_steps}"
+        );
+        if std::env::var("SLAG_JIT_COVERAGE").is_ok_and(|level| level == "2") {
+            for sample in &samples {
+                println!(
+                    "coverage-body\tsite={}\tsteps={}\tentries={}\tconsults={}\tloop={}",
+                    sample.body_site,
+                    sample.steps,
+                    sample.entries,
+                    sample.consults,
+                    sample.has_loop
+                );
+            }
+        }
+    }
+}
+
+/// One compiled body's coverage sample (S0 dashboard).
+pub struct CoverageSample {
+    pub body_site: u64,
+    pub steps: usize,
+    /// Entries into the compiled code since it was built.
+    pub entries: u32,
+    /// Consults while the body was still below the tier-up thresholds.
+    pub consults: u32,
+    pub has_loop: bool,
 }
 
 /// The runtime's slow-path table as a [`JitHelpers`] table: every field is
@@ -669,6 +735,23 @@ pub fn dump_helper_counts() {
 /// — the corpus runner's closing dump. A no-op unless `SLAG_FEEDBACK` is set.
 pub fn dump_feedback_summary() {
     runtime::feedback::dump_call_summary();
+}
+
+/// Print the compiled-body coverage snapshot (`SLAG_JIT_COVERAGE`), the S0
+/// dashboard's source. A no-op unless the variable is set. `agent` must be the
+/// one the cache was installed into; the `--corpus` path dumps before its
+/// per-row context drops, and a script run dumps at exit.
+pub fn dump_coverage(agent: &runtime::Agent) {
+    if std::env::var_os("SLAG_JIT_COVERAGE").is_none() {
+        return;
+    }
+    let Some(hook) = agent.jit_hook else {
+        return;
+    };
+    // SAFETY: `install` stored this pointer and the agent frees it through
+    // `hook.drop_cache`; the agent is alive for the call.
+    let cache = unsafe { &*(hook.cache as *const JitCache) };
+    cache.dump_coverage();
 }
 
 /// Install a JIT cache into `agent`: the runtime's leaf-call path consults

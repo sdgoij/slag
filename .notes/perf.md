@@ -2881,5 +2881,6 @@ a hot interpreted tail, which is why it moves most.
 
 The structural conclusion of this arc — the JIT is "interpreter minus dispatch"
 because the optimizer has no feedback and leaves every dynamic op as a helper
-call — and the staged redesign are in `.notes/jit-specialization.md`. The tier
-gate above is a stopgap around that, not a substitute for it.
+call — and the staged redesign are in `.notes/jit-specialization.md`; the S0
+baseline dashboard the redesign is judged against is `.notes/jit-baseline.md`.
+The tier gate above is a stopgap around that, not a substitute for it.

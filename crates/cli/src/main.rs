@@ -518,6 +518,7 @@ fn run_file_inner(file: &str, args: &[String], options: &Options, source: &str) 
     }
     finish_gc_trace();
     dump_jit_stats();
+    dump_jit_diagnostics(&context);
     match result {
         // A script file's completion value is not printed (matching node et
         // al.); the REPL prints its own results.
@@ -543,6 +544,7 @@ fn run_module_file(file: &str, args: &[String], options: &Options, source: &str)
     }
     finish_gc_trace();
     dump_jit_stats();
+    dump_jit_diagnostics(&context);
     result.map_err(|error| {
         eprintln!("slag: {}", render_error(&mut context, &error));
         1
@@ -786,6 +788,20 @@ fn dump_jit_stats() {
         stats.compiled, stats.refused, stats.evicted, stats.deopted
     );
 }
+
+/// `SLAG_JIT_COVERAGE` / `JIT_HELPER_STATS`: the compiled-body coverage and
+/// helper histogram at exit, for the S0 dashboard. Both are no-ops unless the
+/// variable is set; the `--corpus` path takes its coverage snapshot in
+/// `bench_once` (per row, before the context drops) and dumps helpers at the
+/// end of the directory run.
+#[cfg(feature = "jit")]
+fn dump_jit_diagnostics(context: &Context) {
+    jit::dump_coverage(context.agent());
+    jit::dump_helper_counts();
+}
+
+#[cfg(not(feature = "jit"))]
+fn dump_jit_diagnostics(_context: &Context) {}
 
 fn finish_gc_trace() {
     if !crux::heap::gc_trace_enabled() {
@@ -1334,9 +1350,11 @@ fn bench_once(
     // time batches of `reps` calls instead so each sample clears the floor
     // (a warm batch also absorbs any steady-state transition).
     let mut reps: u64 = 1;
+    let mut calls: u64 = u64::from(WARMUP) + 1; // warm-up + the differential call
     if let Some(target) = batch_target {
         let probe = Instant::now();
         context.call(&bench_fn, &this, &args).map_err(report)?;
+        calls += 1;
         let single = probe.elapsed().as_nanos().max(1);
         if single < target.as_nanos() {
             reps = ((target.as_nanos() / single).clamp(1, MAX_REPS as u128)) as u64;
@@ -1345,6 +1363,7 @@ fn bench_once(
             for _ in 0..reps {
                 context.call(&bench_fn, &this, &args).map_err(report)?;
             }
+            calls += reps;
         }
     }
     // Timed samples: the MIN per-call time (the mean is skewed by the GC
@@ -1362,6 +1381,7 @@ fn bench_once(
             best = per_call;
         }
     }
+    calls += u64::from(TIMED) * reps;
     // Steps per call over the SAME window as the timed samples, so a caller
     // that reports a row's time also reports the step count that time covers.
     let steps_per_call = if runtime::step_stats::enabled() {
@@ -1379,6 +1399,16 @@ fn bench_once(
     } else {
         None
     };
+    // S0: the compiled-body coverage snapshot, taken before the per-row
+    // context (and its cache) drops. A no-op unless `SLAG_JIT_COVERAGE` is set.
+    if std::env::var_os("SLAG_JIT_COVERAGE").is_some() {
+        jit::dump_coverage(context.agent());
+        // The exact number of `bench()` calls this process made (warm-up,
+        // differential, batch probe, and timed); the helper histogram is
+        // process-wide, so `helpers / calls` is the row's per-iteration
+        // traffic.
+        println!("bench-calls\t{calls}");
+    }
     Ok((
         std::time::Duration::from_secs_f64(best),
         value.as_number(),
