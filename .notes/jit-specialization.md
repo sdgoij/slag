@@ -201,6 +201,35 @@ record now owns what C1's machine frame build needs and it is not a
 regression, but **it is not the redesign's lever**: the helper round-trip and
 deopt cost in the compiled dynamic-op paths is where the time goes (S0).
 
+## S3 frame-build measurement (2026-12-06)
+
+The C1 lane timer (`SLAG_LANE_STATS`) times the per-call frame build in
+`certified_lane_inline` — everything above the callee's `entry` — and reports
+its share of the execution window by phase. It settles the question the
+redesign was framed on: the call helper, not deopt or tier-up, is the lever.
+Release build, one Octane run per process:
+
+| row | calls | cycles/call | frame build % of run | lookup | this | scratch | resize | fill | ctx |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Richards | 14.57 M | 332 | **53.4%** | 62 | 33 | 56 | 44 | 35 | 70 |
+| DeltaBlue | 10.87 M | 368 | **44.1%** | 63 | 38 | 57 | 44 | 36 | 97 |
+| EarleyBoyer | 17.18 M | 363 | 6.9% | 70 | 33 | 58 | 52 | 42 | 76 |
+| Crypto | 2.83 M | 568 | 4.3% | 74 | 187 | 61 | 57 | 58 | 99 |
+
+Richards and DeltaBlue are exactly the rows where the JIT is only 1.7–2.6× the
+interpreter. **Half of those runs is the Rust frame build**, in six phases of
+33–97 cycles each. Crypto's 159 M helpers are elsewhere (BigInt/string): its
+certified lane is 4%.
+
+The S3-A side table does not move `lookup` (62.3 with `SLAG_CACHED_BODY=0` vs
+62.0 on): the phase is dominated by `callee_environment` and the descriptor
+work, not the `ecma_function` get — consistent with S3-A's ~1–2% overall.
+
+**Verdict:** C1 (emit the frame build in CLIF) is justified, and S3-A supplied
+its prerequisite — the record now owns the body and the environment. The
+per-phase split is the budget C1 has to reclaim. Micro-optimising a phase or
+two cannot move a 44–53% share.
+
 ## What to stop doing
 
 - Stop tuning `SLAG_JIT_THRESHOLD`/`SLAG_JIT_WORK`/eager budgets: measured

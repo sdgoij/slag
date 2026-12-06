@@ -798,6 +798,10 @@ fn dump_jit_stats() {
 fn dump_jit_diagnostics(context: &Context) {
     jit::dump_coverage(context.agent());
     jit::dump_helper_counts();
+    // The C1 lane timer (`SLAG_LANE_STATS`): the certified-lane frame-build
+    // cost per call, for a single-file run as well as the corpus. Inert unless
+    // the variable is set.
+    runtime::jit::dump_lane_stats();
 }
 
 #[cfg(not(feature = "jit"))]
