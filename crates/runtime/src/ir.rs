@@ -2605,9 +2605,6 @@ impl CompiledBody {
         certified: bool,
         steps: u32,
     ) {
-        if !crate::feedback::enabled() {
-            return;
-        }
         let mut slot = self.feedback.borrow_mut();
         let store = slot.get_or_insert_with(|| crate::feedback::Feedback::new(self.steps.len()));
         let Some(site) = store.call_site(ip) else {
@@ -6816,10 +6813,12 @@ impl Vm {
     }
 
     /// Record a call site for the I5a probe
-    /// (`.notes/archive/perf/optimizing-tier-impl.md`). A no-op unless the probe is enabled;
-    /// `body` is the caller's compiled body (the record key is `(body, ip)`).
+    /// (`.notes/archive/perf/optimizing-tier-impl.md`). A no-op unless the probe
+    /// wants the record (`feedback::recording`: the diagnostic switch, or a JIT
+    /// run whose trial inliner will read the map); `body` is the caller's
+    /// compiled body (the record key is `(body, ip)`).
     fn record_call_site(&self, agent: &Agent, body: &CompiledBody, callee: &Value) {
-        if !crate::feedback::enabled() {
+        if !crate::feedback::recording(agent.jit_hook.is_some()) {
             return;
         }
         let (identity, id, value, certified, steps) = Self::callee_call_info(agent, callee);
@@ -25820,6 +25819,28 @@ fn is_self_tail_call(step: &Step) -> bool {
 /// exists for bodies whose per-call benefit is bounded by their own size.
 pub(crate) fn body_has_self_tail_call(steps: &[Step]) -> bool {
     steps.iter().any(is_self_tail_call)
+}
+
+/// Whether the body contains a call or construct step. One definition shared by
+/// the JIT's tier gate (`prefer_register_tier` routes a loop-free call+member
+/// body to the per-step tier) and the trial inliner's callee filter, so the two
+/// cannot drift on which step variants count as a call.
+pub fn body_has_call_step(steps: &[Step]) -> bool {
+    steps.iter().any(|step| {
+        matches!(
+            step,
+            Step::Call { .. }
+                | Step::CallFast { .. }
+                | Step::CallIntrinsic { .. }
+                | Step::CallApply { .. }
+                | Step::CallFastGlobal { .. }
+                | Step::CallFastSlot { .. }
+                | Step::CallFastIdent { .. }
+                | Step::CallFastSlotStore { .. }
+                | Step::CallFastGlobalStore { .. }
+                | Step::Construct { .. }
+        )
+    })
 }
 
 /// Route B: whether `op` is one of the arithmetic shapes the register

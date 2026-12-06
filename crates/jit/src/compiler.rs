@@ -164,14 +164,25 @@ impl JitEngine {
                     // re-verify and bail to the per-step path on a violation (a
                     // pass bug is a refusal, never a wrong program).
                     let sites = crate::opt::pass::inline::sites_from_feedback(body);
-                    // I5c-2c-ii: the splice is gated until it is measured
-                    // (`SLAG_INLINE`), so a default build never resolves a callee
-                    // and the inline pass is inert. The resolver lifts the
-                    // callee's body through the agent window a compile runs
-                    // inside, caching per id for the compile.
+                    // I5c-2c-ii: the trial-inline splice. The site map comes from
+                    // the interpreter's call-site probe (`feedback`), which records
+                    // while this splice is enabled. Off by default: sound, but
+                    // measured neutral-to-1%-slower until a spliced region can
+                    // resolve the *callee's* environment (see
+                    // `.notes/jit-specialization.md`, S3-C). `SLAG_INLINE=0` is
+                    // therefore the default; set it non-`0` to enable the splice.
+                    // The resolver lifts the callee's body through the agent
+                    // window a compile runs inside, caching per id for the
+                    // compile.
                     let inline_enabled = std::env::var("SLAG_INLINE")
                         .map(|v| v != "0")
                         .unwrap_or(false);
+                    // `SLAG_INLINE_SITE` restricts the splice to the listed body
+                    // sites, so a single caller's contribution can be A/B'd on the
+                    // same binary. Diagnostic only; unset splices every site.
+                    let inline_sites: Option<Vec<u64>> = std::env::var("SLAG_INLINE_SITE")
+                        .ok()
+                        .map(|v| v.split(',').filter_map(|s| s.trim().parse().ok()).collect());
                     let mut lifted: std::collections::HashMap<
                         u64,
                         Option<crate::opt::pass::inline::Callee>,
@@ -180,10 +191,29 @@ impl JitEngine {
                         if !inline_enabled {
                             return None;
                         }
+                        if let Some(wanted) = inline_sites.as_ref()
+                            && !wanted.contains(
+                                &CURRENT_BODY_SITE.load(std::sync::atomic::Ordering::Relaxed),
+                            )
+                        {
+                            return None;
+                        }
                         if let Some(hit) = lifted.get(&id) {
                             return hit.clone();
                         }
                         let resolved = runtime::jit::resolve_callee(id).and_then(|callee| {
+                            // A call-free callee is the shape the leaf lane
+                            // inlines: its own fused sequence is tighter than the
+                            // optimizing tier's expansion of the same steps, so
+                            // splicing it competes with a better path (richards'
+                            // `run` loop measured 38% slower with one such site
+                            // spliced). A callee that itself calls is a body the
+                            // leaf lane cannot inline, so the splice is the only
+                            // way its call disappears. `SLAG_INLINE_LEAF=1`
+                            // re-enables the call-free splice for measurement.
+                            if !inline_leaf() && !body_has_call(&callee.body) {
+                                return None;
+                            }
                             let mut ir = crate::opt::lift::lift(&callee.body).ok()?;
                             // I5c-2c-iii-b: a callee's `var` slots have no home
                             // in the caller's frame, so promote them to SSA
@@ -302,21 +332,7 @@ fn prefer_register_tier(body: &CompiledBody) -> bool {
 /// Whether the body contains any call or construct step. `CallApply` is
 /// included: it lowers differently again, but it is still a call site.
 fn body_has_call(body: &CompiledBody) -> bool {
-    body.steps.iter().any(|step| {
-        matches!(
-            step,
-            Step::Call { .. }
-                | Step::CallFast { .. }
-                | Step::CallIntrinsic { .. }
-                | Step::CallApply { .. }
-                | Step::CallFastGlobal { .. }
-                | Step::CallFastSlot { .. }
-                | Step::CallFastIdent { .. }
-                | Step::CallFastSlotStore { .. }
-                | Step::CallFastGlobalStore { .. }
-                | Step::Construct { .. }
-        )
-    })
+    runtime::ir::body_has_call_step(&body.steps)
 }
 
 /// Whether the body reads or writes a member (including super/private). A
@@ -357,6 +373,14 @@ fn tier_gate_enabled() -> bool {
             .map(|value| value != "0")
             .unwrap_or(true)
     })
+}
+
+/// Whether the trial inliner may splice a callee with no call step of its own
+/// (`SLAG_INLINE_LEAF`). Off by default: that callee shape is what the leaf lane
+/// inlines, so the splice competes with a tighter path.
+fn inline_leaf() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SLAG_INLINE_LEAF").is_ok_and(|value| value != "0"))
 }
 
 /// The body currently being compiled (from `CompiledBody::body_site`), set by

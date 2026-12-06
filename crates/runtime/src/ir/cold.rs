@@ -204,7 +204,7 @@ impl Vm {
                 span,
             } => {
                 self.set_site(agent, *span);
-                if crate::feedback::enabled() {
+                if crate::feedback::recording(agent.jit_hook.is_some()) {
                     let callee = self.load_global_value(agent, *name)?;
                     self.record_call_site(agent, body, &callee);
                 }
@@ -236,7 +236,7 @@ impl Vm {
                 span,
             } => {
                 self.set_site(agent, *span);
-                if crate::feedback::enabled() {
+                if crate::feedback::recording(agent.jit_hook.is_some()) {
                     let callee = *self.frame_get(*callee_slot);
                     self.record_call_site(agent, body, &callee);
                 }
@@ -283,7 +283,7 @@ impl Vm {
                 span,
             } => {
                 self.set_site(agent, *span);
-                if crate::feedback::enabled() {
+                if crate::feedback::recording(agent.jit_hook.is_some()) {
                     let callee = self.load_global_value(agent, *name)?;
                     self.record_call_site(agent, body, &callee);
                 }

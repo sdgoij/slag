@@ -356,6 +356,24 @@ pub fn enabled() -> bool {
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static RESOLVE: std::sync::Once = std::sync::Once::new();
 
+/// Whether the caller should record a site: the explicit diagnostic switch, or a
+/// JIT run whose optimizing tier will consume the map (`SLAG_INLINE`). The
+/// probe's only consumer is the trial inliner's monomorphic call-site map, so a
+/// run with the inliner off — and any `--jitless` run — records nothing, and the
+/// recording costs a run that does not use it nothing.
+#[must_use]
+pub fn recording(has_jit_hook: bool) -> bool {
+    enabled() || (has_jit_hook && inline_requested())
+}
+
+/// Whether the optimizing tier's trial-inline splice is enabled
+/// (`SLAG_INLINE`, off by default). Mirrors the jit crate's own read of the
+/// switch, because the *recorder* lives here and the *consumer* lives there.
+fn inline_requested() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SLAG_INLINE").is_ok_and(|v| v != "0"))
+}
+
 /// Force the probe on/off, bypassing the environment (tests only). Marks the
 /// resolve as done so a later [`enabled`] does not override the forced value.
 #[cfg(test)]

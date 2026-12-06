@@ -256,6 +256,69 @@ This is the first piece of the ctx shrink C1 needs: the per-call context is now
 ~136 bytes smaller and no longer writes 17 words on the common (no-intrinsic)
 path.
 
+## S3-C: the trial inliner — what it measures, and the two bugs it had (2026-12-06)
+
+`pass/inline.rs` (I5c-2c) was inert in every default build: `SLAG_INLINE`
+was off, and even with it on the site map was empty because it is recorded by
+the *interpreter* and the call-bearing bodies are compiled at their first
+consult. Three measurements, same binary, interleaved, min-of-3
+(`scratch/ab_decompose.py`, `scratch/ab_inline_site.py`):
+
+- With the site map warm (eager budget off) and the opt tier forced everywhere,
+  the splice gave richards +17.5% and deltablue +21.8% over the same
+  configuration, and deltablue +23.8% over the default configuration.
+- With the tier gate on and the eager budget on, the splice was neutral on the
+  micro-corpus and ±1.5% on every Octane row.
+- **The eager budget is load-bearing and cannot be deferred for the inliner.**
+  `SLAG_JIT_EAGER_MS=0` (or any floor on the eager body size) collapses
+  navier-stokes from ~7500 to ~180, because its whole grid loop is one body
+  entered once. Every body-size/call-shape rule that frees deltablue's hot
+  method also disables navier's eager compile. Specializing a body that was
+  compiled before its call sites were hot needs *re-specialization* (rebuild the
+  entry once a site's record is warm), not `lookup_info` tuning.
+
+### Bug 1: the splice re-lowered environment-relative ops in the caller
+
+`SLAG_INLINE=1` over the corpus died at row 32 with
+`TypeError: undefined is not a function`. The dumped IR showed a spliced
+`sameValue` body whose `is(...)` callee came from `Op::ContextLoad ctx0:0`: the
+region is re-lowered against the *caller's* context, so the callee's closure
+bindings resolved in the caller's environment — `Call(undefined, ...)`. The same
+hole covered `Op::IdentLoad` (the compiled probe is gated on
+`globals_unshadowed`, a snapshot computed from the *caller's* `ident_names`),
+`Op::NewClosure` (would capture the caller's environment), and the block-scope,
+for-in/for-of, args-vector and string-builder ops (shared `Vm` state the
+callee's own run saves). `spliceable` is now an **allowlist** of ops that mean
+the same thing in the caller (constants, arithmetic/conversions, member and
+element access, allocation, calls); every other op refuses the splice, and a
+newly added op refuses by default.
+
+### Bug 2: a call-free callee splice loses to the leaf lane
+
+Splicing `run`'s `if (this.kind.bool())` into its loop measured richards 38%
+slower (`lane calls` 14.98M → 7.05M, so the splice was running). A call-free
+callee is the shape the leaf lane already inlines with its own fused sequence,
+so re-lowering it as opt IR competes with a tighter path. The resolver now
+refuses a call-free callee (`SLAG_INLINE_LEAF=1` re-enables it for
+measurement); a callee that itself calls is a body the leaf lane *cannot*
+inline, which is where the splice wins.
+
+### State
+
+Sound now, still **off by default**: once the allowlist is in, the splice is
+neutral (±1.5% Octane; same-binary corpus total 1590 → 1590-1610 ms, results
+identical across the 83 rows) because the callees it can safely splice are cheap
+ones. The win is in the env-reading callees, and that
+needs the callee's `[[Environment]]` threaded into the region (a
+`CalleeEnvironment` value plus env-relative `ContextLoad`/`IdentLoad`
+lowerings) — the same shape the certified lane already gets from
+`ecma_function`. That is the next cut.
+
+The probe now records during a JIT run only while `SLAG_INLINE` is on
+(`feedback::recording`), so a default run pays nothing; `SLAG_INLINE_SITE`
+restricts the splice to listed body sites for a same-binary A/B, and the
+`SLAG_TRACE=inline` metadata line now names the body site.
+
 ## What to stop doing
 
 - Stop tuning `SLAG_JIT_THRESHOLD`/`SLAG_JIT_WORK`/eager budgets: measured

@@ -802,6 +802,10 @@ fn dump_jit_diagnostics(context: &Context) {
     // cost per call, for a single-file run as well as the corpus. Inert unless
     // the variable is set.
     runtime::jit::dump_lane_stats();
+    // The I5a call-site probe (`SLAG_FEEDBACK`), the trial inliner's site map
+    // source. It records in the INTERPRETER, so a single-file run reports it
+    // here too; inert unless the variable is set.
+    jit::dump_feedback_summary();
 }
 
 #[cfg(not(feature = "jit"))]

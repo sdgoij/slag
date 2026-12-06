@@ -75,7 +75,8 @@ pub fn sites_from_feedback(body: &runtime::ir::CompiledBody) -> Vec<Option<Inlin
     }
     runtime::diag!(
         Inline,
-        "{} steps, {calls} call records, {with_callee} with a callee id",
+        "site {}: {} steps, {calls} call records, {with_callee} with a callee id",
+        body.body_site,
         body.steps.len()
     );
     sites
@@ -406,7 +407,8 @@ fn try_inline(
 }
 
 /// Whether this cut can splice `callee`: every remaining slot access is a load
-/// of an **input** slot (`< arity` or the `this` slot), and no guard. The
+/// of an **input** slot (`< arity` or the `this` slot), no guard, and every op
+/// is **self-contained** — it means the same thing in the caller's frame. The
 /// resolver promotes the callee's `var` slots to SSA first (`pass/mem2reg.rs`,
 /// I5c-2c-iii-b), so a `FrameStore`, a `TdzCheck`, or a load of any other slot
 /// means promotion could not lift it — refused.
@@ -417,12 +419,21 @@ fn try_inline(
 /// re-running the outer call to discard the region would fire it twice. An
 /// `Op::Call` is allowed: the splice recurses into it (I5c-2c-iv), and a call it
 /// declines simply stays a call.
+///
+/// The op list is an **allowlist**, because the region is re-lowered against the
+/// caller's state: an op that reads the running environment, a block scope or
+/// the shared `Vm` machinery resolves against the *caller's*, not the callee's.
+/// `Op::IdentLoad`/`Op::ContextLoad` were the live bug — a callee reading its
+/// closure's `is` resolved the caller's context instead and called `undefined`
+/// (the for-in `head-let-fresh-binding-per-iteration` fixture). `NewClosure`
+/// would capture the caller's environment; the loop, args-vector and string-
+/// builder ops use `Vm` state the callee's own run saves and restores.
 fn spliceable(callee: &Callee) -> bool {
     let mut returns_a_value = false;
     for k in 0..callee.ir.block_count() as u32 {
         for inst in &callee.ir.block(k).insts {
             match inst.op {
-                Op::FrameStore | Op::TdzCheck | Op::GuardType | Op::Check => return false,
+                // An input-slot load is bound to the call's operand.
                 Op::FrameLoad => {
                     let Imm::Slot(slot) = inst.imm else {
                         return false;
@@ -432,7 +443,58 @@ fn spliceable(callee: &Callee) -> bool {
                         return false;
                     }
                 }
-                _ => {}
+                Op::Const
+                | Op::Canon
+                | Op::Add
+                | Op::Sub
+                | Op::Mul
+                | Op::Div
+                | Op::Mod
+                | Op::Pow
+                | Op::IntAdd
+                | Op::IntSub
+                | Op::IntMul
+                | Op::BitAnd
+                | Op::BitOr
+                | Op::BitXor
+                | Op::Shl
+                | Op::Shr
+                | Op::UShr
+                | Op::Neg
+                | Op::BitNot
+                | Op::Not
+                | Op::Eq
+                | Op::StrictEq
+                | Op::Lt
+                | Op::Le
+                | Op::Gt
+                | Op::Ge
+                | Op::ToNumber
+                | Op::ToString
+                | Op::ToBoolean
+                | Op::ToObject
+                | Op::TypeofTop
+                | Op::MemberLoad
+                | Op::MemberStore
+                | Op::MemberUpdate
+                | Op::MemberCellLoad
+                | Op::MemberGuard
+                | Op::ElementLoad
+                | Op::ElementStore
+                | Op::NewObject
+                | Op::NewArray
+                | Op::ArrayBegin
+                | Op::ArrayElement
+                | Op::ArrayEnd
+                | Op::ObjectBegin
+                | Op::ObjectInitName
+                | Op::UpdateValue
+                | Op::CalleeEq
+                | Op::Call
+                | Op::Intrinsic
+                | Op::CompletionReset
+                | Op::CompletionStore => {}
+                _ => return false,
             }
         }
         match callee.ir.block(k).term.as_ref() {
@@ -978,5 +1040,41 @@ mod tests {
         let mut resolve = |_id: u64| Some(guarded.clone());
         assert!(!run(&mut func, &site(), &mut resolve));
         assert!(ops(&func).contains(&Op::Call));
+    }
+
+    /// A callee that reads its closure environment must not be spliced: the
+    /// region is re-lowered against the *caller's* context, so `ContextLoad`
+    /// would resolve the caller's binding (the for-in `head-let-fresh-binding-
+    /// per-iteration` fixture called `undefined` through exactly this).
+    #[test]
+    fn leaves_an_environment_reading_callee_alone() {
+        for op in [Op::ContextLoad, Op::IdentLoad, Op::NewClosure] {
+            let mut f = Function::new();
+            let e = f.entry();
+            {
+                let mut b = Builder::new(&mut f);
+                let imm = match op {
+                    Op::ContextLoad => crate::opt::ir::Imm::Context { depth: 0, index: 0 },
+                    Op::IdentLoad => crate::opt::ir::Imm::Atom(1),
+                    _ => crate::opt::ir::Imm::Int(0),
+                };
+                let v = b.emit(e, op, &[], Type::Unknown, Effects::call(), imm);
+                b.term(e, Term::Return(Some(v)));
+            }
+            let callee = Callee {
+                ir: Rc::new(f),
+                arity: 0,
+                this_slot: None,
+                sites: Rc::new(Vec::new()),
+                steps: 1,
+            };
+            let mut func = caller_ir();
+            let mut resolve = |_id: u64| Some(callee.clone());
+            assert!(
+                !run(&mut func, &site(), &mut resolve),
+                "{op:?} is environment-relative and must refuse the splice"
+            );
+            assert!(ops(&func).contains(&Op::Call));
+        }
     }
 }
