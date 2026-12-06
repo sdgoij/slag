@@ -49,3 +49,18 @@ pub(crate) fn int_cmp_enabled() -> bool {
             .unwrap_or(true)
     })
 }
+
+/// Whether the member guard's chain probe skips its object/function gate: the
+/// guard's slow path already proved `is_plain_object`, so the receiver cannot
+/// be a Function and the probe can start directly at the pointer it holds.
+/// `SLAG_CHAIN_SLIM=0` makes the probe rebuild the full gate — the same-binary
+/// seam for measuring the slim entry.
+pub(crate) fn chain_slim_enabled() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("SLAG_CHAIN_SLIM")
+            .map(|value| value != "0")
+            .unwrap_or(true)
+    })
+}

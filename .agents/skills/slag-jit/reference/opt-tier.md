@@ -769,3 +769,29 @@ under the same `SLAG_ELEM_INT` seam. A write loop (`a[i & mask] = i`, 3M
 iterations) measures 7.72 → 5.15 ms, **−33%**; `arrays_index_loop`,
 `real_index_loop`, `arrays_push_pop` and the arithmetic rows are unchanged, and
 all 29 corpus rows return identical values with the seam on and off.
+
+### 45.2 The member guard's chain probe skips a gate the guard already proved
+
+`Op::MemberGuard`'s slow path branches on `is_plain_object` and only the plain
+tag reaches `chain_entry`, where `emit_chain_probe` re-ran the same
+object/function/`props_pending` gate (`is_plain_object`, `is_function`,
+`function_own_props_ready`) — ~10 instructions on every inherited read
+(`a.at`, `a.push`). `emit_chain_probe` now takes an `Option<ClifValue>`: the
+member-guard call site passes `Some(obj_ptr)` (the pointer it already computed)
+and the probe jumps straight to `ptr_join`; the non-fused
+`emit_member_chain_read` call site passes `None` and keeps the full gate.
+`SLAG_CHAIN_SLIM=0` forces the gate back — the same-binary seam.
+
+Soundness: `is_plain_object` requires `TAG_OBJECT` (not `TAG_FUNCTION`), so a
+Function can never reach `plain_entry` and the function/`props_pending` arm is
+dead there. The dense/typed/`named_version`/`props_deferred` loads after
+`ptr_join` are **kept** — they drive the map cell's structural own-property
+proof, not the receiver-type gate.
+
+Same binary, min-of-4, seam on vs off: `arrays_push_pop` 1.478 → 1.398 ms
+(**−5.4%**; every on-run beat every off-run), `opcost_array_at` 0.987 → 0.959
+(−2.9%), `arrays_index_loop` 9.19 → 9.07 (−1.3%, mostly non-chain work). The
+accumulated-value output is identical across seam states, both test262 samples
+(`language`, `built-ins`, sample 2) pass 100%, and all GC modes run
+`richards3.js` clean. `objects_proto_read` is unaffected — it runs the register
+tier (`opt-refuse: HoistMemberGuard`), so `opt_lower` cannot move it.

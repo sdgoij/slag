@@ -1138,8 +1138,11 @@ fn lower_inst(
             // append updates it in machine code), so the own-property read
             // needs no helper and no generation-validated value cell.
             builder.switch_to_block(plain_entry);
+            // One data pointer for both arms and for the chain probe below: the
+            // tag was already checked here, so the probe can skip its own
+            // object/function gate.
+            let obj_ptr = crate::cells::object_data_ptr(builder, object);
             if *atom == crux::string::length_atom() {
-                let obj_ptr = crate::cells::object_data_ptr(builder, object);
                 let dense = builder.ins().load(
                     types::I64,
                     MemFlagsData::new(),
@@ -1180,7 +1183,6 @@ fn lower_inst(
             // entry. A hit needs no per-object identity or generation (a map
             // id pins the descriptor layout; a structural change transitions
             // or drops the object off the map).
-            let obj_ptr = crate::cells::object_data_ptr(builder, object);
             let map_handle = builder.ins().load(
                 types::I64,
                 MemFlagsData::new(),
@@ -1282,6 +1284,11 @@ fn lower_inst(
             // cell. Reached only after the own-shape probe declines (a method
             // read), so the object loops pay no chain-probe gate.
             builder.seal_block(chain_entry);
+            let ptr = if crate::opt::chain_slim_enabled() {
+                Some(obj_ptr)
+            } else {
+                None
+            };
             emit_chain_probe(
                 builder,
                 abi,
@@ -1291,6 +1298,7 @@ fn lower_inst(
                 merge,
                 fallback,
                 result,
+                ptr,
             );
             builder.switch_to_block(fallback);
             let res = call_helper(
@@ -4811,6 +4819,7 @@ fn emit_chain_probe(
     hit: Block,
     miss: Block,
     value: Variable,
+    ptr: Option<ClifValue>,
 ) {
     let map_gate = builder.create_block();
     let map_cell = builder.create_block();
@@ -4841,29 +4850,39 @@ fn emit_chain_probe(
     // `JsObject` first), so both are the same address. `f.apply`/`f.call` is
     // the shape, and `Vm::chain_object` keys those resolutions by the object
     // part.
-    let ptr_fn_gate = builder.create_block();
-    let ptr_fn = builder.create_block();
+    //
+    // `ptr` is `Some` when the caller already established the receiver is a
+    // plain Object (the member guard's slow path proved `is_plain_object`, so
+    // it cannot be a Function and has no deferred own properties): the whole
+    // object/function/`props_pending` gate is then redundant and the pointer
+    // is known.
     let ptr_join = builder.create_block();
     builder.append_block_param(ptr_join, types::I64);
-    let obj_direct = crate::cells::object_data_ptr(builder, object);
-    let obj_ok = crate::cells::is_plain_object(builder, object);
-    builder
-        .ins()
-        .brif(obj_ok, ptr_join, &[obj_direct.into()], ptr_fn_gate, &[]);
-    builder.seal_block(ptr_fn_gate);
-    builder.switch_to_block(ptr_fn_gate);
-    let fn_ok = crate::cells::is_function(builder, object);
-    builder.ins().brif(fn_ok, ptr_fn, &[], miss, &[]);
-    builder.seal_block(ptr_fn);
-    builder.switch_to_block(ptr_fn);
-    let fn_ptr = crate::cells::chain_object_ptr(builder, object);
-    // A deferred function has no own `length`/`name` yet, so a chain
-    // resolution recorded for it would answer the prototype's (e.g.
-    // `Function.prototype.name`). Decline; the helper materializes first.
-    let ready = crate::cells::function_own_props_ready(builder, fn_ptr);
-    builder
-        .ins()
-        .brif(ready, ptr_join, &[fn_ptr.into()], miss, &[]);
+    if let Some(obj_ptr) = ptr {
+        builder.ins().jump(ptr_join, &[obj_ptr.into()]);
+    } else {
+        let ptr_fn_gate = builder.create_block();
+        let ptr_fn = builder.create_block();
+        let obj_direct = crate::cells::object_data_ptr(builder, object);
+        let obj_ok = crate::cells::is_plain_object(builder, object);
+        builder
+            .ins()
+            .brif(obj_ok, ptr_join, &[obj_direct.into()], ptr_fn_gate, &[]);
+        builder.seal_block(ptr_fn_gate);
+        builder.switch_to_block(ptr_fn_gate);
+        let fn_ok = crate::cells::is_function(builder, object);
+        builder.ins().brif(fn_ok, ptr_fn, &[], miss, &[]);
+        builder.seal_block(ptr_fn);
+        builder.switch_to_block(ptr_fn);
+        let fn_ptr = crate::cells::chain_object_ptr(builder, object);
+        // A deferred function has no own `length`/`name` yet, so a chain
+        // resolution recorded for it would answer the prototype's (e.g.
+        // `Function.prototype.name`). Decline; the helper materializes first.
+        let ready = crate::cells::function_own_props_ready(builder, fn_ptr);
+        builder
+            .ins()
+            .brif(ready, ptr_join, &[fn_ptr.into()], miss, &[]);
+    }
     builder.seal_block(ptr_join);
     builder.switch_to_block(ptr_join);
     let obj_ptr = builder.block_params(ptr_join)[0];
@@ -5212,7 +5231,7 @@ fn emit_member_chain_read(
     let obj_ok = crate::cells::is_chain_receiver(builder, object);
     builder.ins().brif(obj_ok, entry, &[], slow, &[]);
     builder.seal_block(entry);
-    emit_chain_probe(builder, abi, object, name, entry, merge, slow, value);
+    emit_chain_probe(builder, abi, object, name, entry, merge, slow, value, None);
     builder.seal_block(slow);
     builder.switch_to_block(slow);
     let name_imm = builder.ins().iconst(types::I64, name as i64);
