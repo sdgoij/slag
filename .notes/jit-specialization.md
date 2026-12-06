@@ -230,6 +230,32 @@ its prerequisite — the record now owns the body and the environment. The
 per-phase split is the budget C1 has to reclaim. Micro-optimising a phase or
 two cannot move a 44–53% share.
 
+## S3-B stage 1: intrinsic words leave the per-call context (2026-12-06)
+
+The `ctx` phase wrote a 17-word `intrinsic_bits` array on every nested call,
+but only a body with a `CallIntrinsic` site reads it. The array now lives in
+the realm (`Intrinsics::intrinsic_bits_ptr`, filled once and stable because the
+realm box does not move) and the context stores one pointer; the compiled
+`CallIntrinsic` site loads the pointer, then indexes `kind as usize * 8`. A body
+without the site points at a static zeros array (never dereferenced).
+
+`SLAG_LANE_STATS`, same binary, before → after:
+
+| row | pre_cyc | phase_ctx |
+|---|---:|---:|
+| Richards | 322 → 298 | 65 → 39 |
+| DeltaBlue | 368 → 321 | 98 → 48 |
+
+Cross-binary Octane (min-of-5, layout-noisy): DeltaBlue +6%, Richards +2-5%.
+Gates: workspace tests, clippy, `--gc-stress --gc-verify` green. (construct_churn
+under `--gc-verify` is ~114 s on this host and trips the smoke script's 120 s
+timeout on a loaded machine; HEAD and this build time identically, so it is the
+budget, not the change.)
+
+This is the first piece of the ctx shrink C1 needs: the per-call context is now
+~136 bytes smaller and no longer writes 17 words on the common (no-intrinsic)
+path.
+
 ## What to stop doing
 
 - Stop tuning `SLAG_JIT_THRESHOLD`/`SLAG_JIT_WORK`/eager budgets: measured

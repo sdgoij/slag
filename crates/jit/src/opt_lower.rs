@@ -3907,13 +3907,17 @@ fn emit_intrinsic(
     // and index/`from` in the helper, so only the callee identity is guarded;
     // `Math` and `charCodeAt` need a Number argument, and `charCodeAt` a String
     // receiver.
-    let bit_offset = std::mem::offset_of!(JitCallContext, intrinsic_bits)
-        + kind as usize * std::mem::size_of::<u64>();
-    let expected = builder.ins().load(
+    let bits_ptr = builder.ins().load(
         types::I64,
         MemFlagsData::new(),
         abi.vm,
-        Offset32::new(bit_offset as i32),
+        Offset32::new(std::mem::offset_of!(JitCallContext, intrinsic_bits) as i32),
+    );
+    let expected = builder.ins().load(
+        types::I64,
+        MemFlagsData::new(),
+        bits_ptr,
+        Offset32::new((kind as usize * std::mem::size_of::<u64>()) as i32),
     );
     let non_zero = builder.ins().icmp_imm_u(IntCC::NotEqual, expected, 0);
     let callee_ok = builder.ins().icmp(IntCC::Equal, callee, expected);

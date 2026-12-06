@@ -35,7 +35,7 @@ use crate::agent::Agent;
 use crate::context::ReferenceBase;
 use crate::env::EnvRecord;
 use crate::ir::{
-    Builder, CompiledBody, EnvStack, INTRINSIC_COUNT, INTRINSICS, MEMBER_CELLS, MemberValueCell,
+    Builder, CompiledBody, EnvStack, INTRINSIC_COUNT, MEMBER_CELLS, MemberValueCell,
     PropertyKeyName, ScopeInfo, Vm,
 };
 use crux::error::{ErrorKind, JsError};
@@ -701,15 +701,17 @@ pub struct JitCallContext {
     /// realms, so a per-run snapshot is sound.
     pub apply_builtin_bits: u64,
     pub call_builtin_bits: u64,
-    /// The running realm's identity bits for each recognized Stage-B
-    /// intrinsic (index = `Intrinsic as usize`; 0 when the body has no
-    /// `CallIntrinsic` site or no realm/intrinsic is current). The compiled
-    /// `CallIntrinsic` site compares the resolved callee against its kind's
-    /// slot, and the identity check is the retirement — a reassigned
-    /// `Math.<name>` no longer matches. The intrinsics are stable for the
-    /// realm's life and a certified body's own statements never switch realms,
-    /// so a per-run snapshot is sound.
-    pub intrinsic_bits: [u64; INTRINSIC_COUNT],
+    /// The running realm's identity words for each recognized Stage-B
+    /// intrinsic, as a POINTER to the realm's lazily-filled `[u64;
+    /// INTRINSIC_COUNT]` (0 words when the body has no `CallIntrinsic` site).
+    /// The compiled `CallIntrinsic` site compares the resolved callee against
+    /// its kind's word, and the identity check is the retirement — a reassigned
+    /// `Math.<name>` no longer matches. A pointer rather than an inline array:
+    /// the words are realm-static, so the per-call nested context stores one
+    /// word instead of `INTRINSIC_COUNT`, and the array is filled once per
+    /// realm. Never null when the body has the site; may point at a static
+    /// zeros array for a body that does not.
+    pub intrinsic_bits: *const u64,
     /// The current realm's %String.prototype% as a NaN-boxed `Value` word (0
     /// when no realm is current), snapshotted at ctx setup. The compiled
     /// member read serves a primitive string's non-index members from the
@@ -3550,9 +3552,9 @@ fn certified_lane_inline(
             (0, 0)
         };
     let intrinsic_bits = if cached.map_or(body.has_call_intrinsic, |c| c.has_call_intrinsic != 0) {
-        intrinsic_bits(agent)
+        realm_intrinsic_bits_ptr(agent)
     } else {
-        [0; INTRINSIC_COUNT]
+        ZERO_INTRINSIC_BITS.as_ptr()
     };
     // The frame-reading Rust helpers (`builder_bind`/`builder_store`,
     // `create_function_decl`) resolve `frame_get` through `nested_frame`, so
@@ -8431,22 +8433,24 @@ pub(crate) fn string_prototype_bits(agent: &Agent) -> u64 {
         .unwrap_or(0)
 }
 
-/// The realm's identity bits for every recognized Stage-B intrinsic, indexed by
-/// `Intrinsic as usize` (all 0 when no realm is current — the identity checks
-/// then never match and the sites fall back to the general call).
-pub(crate) fn intrinsic_bits(agent: &Agent) -> [u64; INTRINSIC_COUNT] {
+/// A static all-zero intrinsic word array: the context pointer for a body with
+/// no `CallIntrinsic` site (never dereferenced, but non-null).
+static ZERO_INTRINSIC_BITS: [u64; INTRINSIC_COUNT] = [0; INTRINSIC_COUNT];
+
+/// A pointer to the current realm's `intrinsic_bits` array (filled once per
+/// realm), or the static zeros when no realm is current — the pointer the
+/// compiled `CallIntrinsic` site dereferences at `kind as usize * 8`.
+pub(crate) fn realm_intrinsic_bits_ptr(agent: &Agent) -> *const u64 {
     let Ok(realm) = agent.current_realm() else {
-        return [0; INTRINSIC_COUNT];
+        return ZERO_INTRINSIC_BITS.as_ptr();
     };
-    let mut bits = [0u64; INTRINSIC_COUNT];
-    for (slot, kind) in bits.iter_mut().zip(INTRINSICS) {
-        *slot = realm
-            .intrinsics
-            .intrinsic(kind)
-            .map(|value| value.bits())
-            .unwrap_or(0);
-    }
-    bits
+    realm.intrinsics.intrinsic_bits_ptr()
+}
+
+/// The static zeros pointer a context uses when the body has no
+/// `CallIntrinsic` site (never dereferenced).
+pub fn zero_intrinsic_bits_ptr() -> *const u64 {
+    ZERO_INTRINSIC_BITS.as_ptr()
 }
 
 pub(crate) fn run_jit_body(
@@ -8564,9 +8568,9 @@ pub(crate) fn run_jit_body(
         (0, 0)
     };
     let intrinsic_bits = if ir.has_call_intrinsic {
-        intrinsic_bits(agent)
+        realm_intrinsic_bits_ptr(agent)
     } else {
-        [0; INTRINSIC_COUNT]
+        ZERO_INTRINSIC_BITS.as_ptr()
     };
     drop(_prep);
     let mut ctx = {
@@ -8906,9 +8910,9 @@ pub(crate) fn run_jit_resume(
         (0, 0)
     };
     let intrinsic_bits = if ir.has_call_intrinsic {
-        intrinsic_bits(agent)
+        realm_intrinsic_bits_ptr(agent)
     } else {
-        [0; INTRINSIC_COUNT]
+        ZERO_INTRINSIC_BITS.as_ptr()
     };
     let mut ctx = JitCallContext {
         pending: false,

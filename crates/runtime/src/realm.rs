@@ -18,7 +18,7 @@ use crux::value::{Value, ValueKind};
 
 use crate::agent::Agent;
 use crate::env::{EnvRef, new_global_environment};
-use crate::ir::{INTRINSIC_COUNT, Intrinsic};
+use crate::ir::{INTRINSIC_COUNT, INTRINSICS, Intrinsic};
 
 /// A Realm Record (spec 9.3 table): the intrinsic registry, the global
 /// object, and the global environment.
@@ -253,6 +253,13 @@ pub struct Intrinsics {
     /// `CallIntrinsic` step compares the member-read result against its kind's
     /// slot per call, and the values are stable for the realm's life.
     intrinsic_cache: RefCell<[Option<Value>; INTRINSIC_COUNT]>,
+    /// The NaN-boxed words of `intrinsic_cache`, filled on first use. A per-call
+    /// JIT context points at this array (`ctx.intrinsic_bits`) instead of
+    /// copying `INTRINSIC_COUNT` words per call; the entries are stable for the
+    /// realm's life, so it never needs invalidation. The realm box does not
+    /// move, so the address is stable for the realm's life.
+    intrinsic_bits: Cell<[u64; INTRINSIC_COUNT]>,
+    intrinsic_bits_ready: Cell<bool>,
     /// The realm's %String.prototype% value, cached after the first
     /// resolution: primitive-string member reads resolve their chain
     /// directly against it instead of boxing a per-read String-exotic
@@ -511,6 +518,24 @@ impl Intrinsics {
         self.cache_barrier(value);
         self.intrinsic_cache.borrow_mut()[index] = Some(value);
         Some(value)
+    }
+
+    /// A pointer to the realm's `intrinsic_bits` array (the NaN-boxed word of
+    /// each `%`-named intrinsic, 0 when absent), filled on first use. A
+    /// compiled context points at it so a per-call nested context stores one
+    /// pointer instead of `INTRINSIC_COUNT` words per call. The intrinsic
+    /// values are stable for the realm's life, and the realm box does not move,
+    /// so the pointer is valid for every compiled run in this realm.
+    pub fn intrinsic_bits_ptr(&self) -> *const u64 {
+        if !self.intrinsic_bits_ready.get() {
+            let mut bits = [0u64; INTRINSIC_COUNT];
+            for (slot, kind) in bits.iter_mut().zip(INTRINSICS) {
+                *slot = self.intrinsic(kind).map(|value| value.bits()).unwrap_or(0);
+            }
+            self.intrinsic_bits.set(bits);
+            self.intrinsic_bits_ready.set(true);
+        }
+        self.intrinsic_bits.as_ptr() as *const u64
     }
 
     /// The realm's %String.prototype% value, cached after the first

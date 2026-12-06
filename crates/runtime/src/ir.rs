@@ -15345,9 +15345,9 @@ impl Vm {
             (0, 0)
         };
         let intrinsic_bits = if ir.has_call_intrinsic {
-            crate::jit::intrinsic_bits(agent)
+            crate::jit::realm_intrinsic_bits_ptr(agent)
         } else {
-            [0; INTRINSIC_COUNT]
+            crate::jit::zero_intrinsic_bits_ptr()
         };
         let mut ctx = crate::jit::JitCallContext {
             pending: false,
