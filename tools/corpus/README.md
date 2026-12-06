@@ -1,10 +1,13 @@
 # tools/corpus — cross-engine workload corpus (prototype)
 
 A small, engine-agnostic benchmark corpus plus the runners to execute it
-under slag (jit / `--jitless`) and node (jit / `--jitless`), verify all
-four modes produce the same result, and print per-workload + per-family
-gap tables. This is the slice-0 prototype of a broader corpus — the
-standing "corpus probe" the perf notes keep gating deferred work on.
+under slag (jit / register / `--jitless`) and node (jit / `--jitless`), verify
+all five modes produce the same result, and print per-workload + per-family
+gap tables. The register column forces every body onto the per-step tier
+(`SLAG_OPT=0`), so the fallback tier is value-checked on every corpus run
+rather than only when someone remembers the flag. This is the slice-0
+prototype of a broader corpus — the standing "corpus probe" the perf notes
+keep gating deferred work on.
 
 ## Layout
 
@@ -68,8 +71,9 @@ standing "corpus probe" the perf notes keep gating deferred work on.
 - `run_node.js` — the node-side runner (mirrors the CLI corpus mode's
   protocol: eval once, bind args once, 2 warm calls, 3 timed calls,
   report the min per-call time).
-- `bench.js` — the orchestrator: runs all four engine/mode combinations,
-  cross-checks results, prints the gap table and family summary.
+- `bench.js` — the orchestrator: runs all five engine/mode combinations
+  (including the register tier), cross-checks results, prints the gap table
+  and family summary.
 - `amplify.js` — turns plain test262 fixtures (no `negative`/`includes`/
   `features`/module/async gating) into corpus workloads: the body runs in
   an inner function per iteration so its `var`s cannot collide with the
@@ -77,12 +81,14 @@ standing "corpus probe" the perf notes keep gating deferred work on.
   ~50ms under node. Only fixtures that run cleanly under both node and
   slag are kept.
 - `measure.py` — the cross-engine timing table, but **interleaved**: rounds
-  run slag-jit / slag-jitless / node-jit with the order reversed each round
-  and the min kept per row, plus a result differential across the columns.
-  Use this rather than one sequential pass of the runners above: a corpus
-  total moves 15-25% between windows of the same session and it moves every
-  engine, so a single pass reads host load as an engine difference.
-  `--rounds 5` for anything worth writing down.
+  run slag-jit / slag-register / slag-jitless / node-jit with the order
+  reversed each round and the min kept per row, plus a result differential
+  across the columns. Use this rather than one sequential pass of the runners
+  above: a corpus total moves 15-25% between windows of the same session and it
+  moves every engine, so a single pass reads host load as an engine difference.
+  `--rounds 5` for anything worth writing down. `register/jit` is a coverage
+  ratio, not a target: the register tier is slower on the loop-heavy rows, and
+  that is expected (the default keeps loop bodies on the optimizing tier).
 - `census_probe.py` — the optimizing tier's materialization census
   (`.notes/register-tier-plan.md` §1.3): per row, the conversions per
   iteration that leave the `Int`/raw-f64 registers for a `Value` word, split
@@ -108,10 +114,12 @@ cargo build --release -p cli
 # run a single engine/mode (machine-readable lines, see run_node.js/CLI)
 target/release/slag.exe --corpus tools/corpus/workloads
 target/release/slag.exe --jitless --corpus tools/corpus/workloads
+# force the per-step/register tier for every body (the coverage column)
+SLAG_OPT=0 target/release/slag.exe --corpus tools/corpus/workloads
 node tools/corpus/run_node.js tools/corpus/workloads
 node --jitless tools/corpus/run_node.js tools/corpus/workloads
 
-# or the full four-mode comparison
+# or the full five-way comparison
 node tools/corpus/bench.js [--slag <path-to-slag>]
 
 # the interleaved table (min per row over rounds) and the two probes
@@ -122,7 +130,7 @@ python tools/corpus/ab_lift.py --rounds 5      # opt vs SLAG_OPT=0 per row
 ```
 
 `SLAG_BIN` also selects the slag binary. `bench.js` exits non-zero if any
-engine/mode run fails, and flags rows whose four results disagree.
+engine/mode run fails, and flags rows whose five results disagree.
 
 ## Workload format
 

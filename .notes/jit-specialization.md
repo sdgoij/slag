@@ -1,0 +1,152 @@
+# JIT redesign: from "interpreter minus dispatch" to feedback-directed specialization
+
+Written 2026-12-06 after the zoo Octane run. This is a design record, not a
+landed change. It exists because the measured ceiling of the current JIT is
+~1.1-2.6x over the interpreter, while node is 9-400x ahead, and the obvious
+knobs (tier-up, deopt, cold-compile policy) have now been measured to be noise.
+
+## The measurements that frame it
+
+Same session, Windows host, node 24.12, Octane's own throughput score:
+
+| row | slag jit | slag jitless | jit/jitless | node | node/slag-jit |
+|---|---:|---:|---:|---:|---:|
+| Richards | 698 | 270 | 2.6x | 60 935 | 87x |
+| DeltaBlue | 555 | 323 | 1.7x | 153 579 | 277x |
+| Crypto | 743 | 362 | 2.1x | 61 130 | 82x |
+| RayTrace | 430 | 377 | 1.14x | 117 510 | 273x |
+| EarleyBoyer | 516 | 419 | 1.23x | 112 941 | 219x |
+| RegExp | ~43 | ~43 | ~1.0x | 15 365 | 357x |
+| Splay | 3 360 | 3 605 | **0.93x** | 68 029 | 20x |
+| NavierStokes | 7 493 | 137 | 55x | 64 341 | 8.6x |
+
+Splay is the clear indictment: the compiled code is **slower than the
+interpreter**. RayTrace and EarleyBoyer are barely faster. The JIT only pays on
+the flat-numeric row.
+
+`SLAG_SAMPLE` profiles (release codegen + line tables), share of wall time:
+
+| row | JIT native | JIT helpers | interpreter | Cranelift | object | string/hash | heap |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| DeltaBlue | 34.9% | 24.3% | 7.1% | ~10% | 3.8% | 2% | ~2% |
+| RayTrace | 27.9% | 3.9% | 14.0% | ~7% | 15.1% | 3.9% | 7.7% |
+| EarleyBoyer | 13.4% | 8.1% | 14.6% | ~6% | 9.0% | ~20% | 7.7% |
+
+Generated code is only 13-35% of the run. The rest is Rust: helpers, object
+property machinery, string interning/hashing, allocation, and the interpreter
+running bodies that never tiered up.
+
+Richards helper census (`--corpus` over the 200x row, 964 ms, ~250k calls per
+`runRichards`):
+
+| helper | calls / run | per call of one body |
+|---|---:|---:|
+| `CertifiedCall` | 280k | every call |
+| `SetMemberSlot` | 86k | every member store |
+| `GetMemberName` | 78k | most member reads |
+| `CallSlow` | 3.3k | — |
+
+So the compiled code is, for most dynamic operations, a **call into Rust**. That
+is the whole 2x: it removes bytecode dispatch, but performs the same generic,
+boxed, helper-mediated work.
+
+## Premises, checked
+
+| premise | verdict |
+|---|---|
+| "JIT is only ~2x the interpreter" | **True**, and on Splay it is 0.93x. |
+| "much time is wasted in helpers" | **True.** 24.3% of DeltaBlue is `runtime::jit`; every call and most member ops cross the FFI boundary. |
+| "much time is wasted in deopt" | **False on these rows.** Deopts per whole Octane run: richards 0, deltablue 6, raytrace 2, earley 7, crypto 11, splay 2. It is real only on `app/frame_render` (the state-machine row), not the reason for the 2x. |
+| "code is compiled and never executed" | **Real but small here.** Tier-up threshold 16 → 256 is neutral on every row; eager-compile changes are ~2% (already recorded). It is a large-program problem: typescript compiles ~624 bodies at ~22 ms each and spends 50-62% of its time in Cranelift. |
+| "half-finished optimizations" | **True.** `SLAG_FEEDBACK` and `SLAG_INLINE` are off by default; forced inlining is ~18% slower because the splice duplicates the `emit_leaf_call` expansion; the optimizing tier is slower than the register tier on 6 of 8 rows; the store IC declines exactly the old-receiver/heap-value shape richards uses. |
+
+The honest summary: **tier-up, deopt and tier-shape tuning are not the levers.
+The lever is that the optimizer has no type/map feedback, so it cannot
+specialize a single dynamic operation.**
+
+## Root cause
+
+The existing tiers lower the interpreter's generic `Step` semantics. An
+`Op::MemberLoad` probes a value cell and, on a miss, calls `get_member_name`; a
+`Store` calls `SetMemberSlot`; a `Call` goes through `CertifiedCall`. The value
+representation is NaN-boxed, so arithmetic re-checks tags; the object model is
+map-based but the access still goes through a generic helper; the callee's frame
+is built in Rust on every call.
+
+A specializing JIT is different in kind, not degree:
+
+- **Feedback** recorded while the baseline runs: per call site, the receiver's
+  map; per property site, the map id and field offset; per add, the operand
+  representations; per call, the callee identity.
+- **Inline caches** emitted from that feedback: `if (map == K) load field@off
+  else stub`, `if (callee == f) call entry else stub`. The hit path is a compare
+  and a load, not an FFI call.
+- **Inlining** of small callees, with unboxed arguments.
+- **OSR** and a **cost model**: compile a body when expected future work exceeds
+  the compile, not at a fixed consult count; drop code that stops paying.
+
+The engine has the raw materials (maps, inline fields, `member_map_cells`,
+`LeafCallRecord`, the typer, an SSA IR). What it lacks is the feedback that
+selects them and an IC hit path that stays in machine code.
+
+## Target design
+
+1. **One baseline tier, one optimizing tier.** Keep the per-step/register tier as
+   the baseline (it is the complete, portable one, and it is currently faster on
+   the shapes the SSA tier loses). Retire the separate SSA tier as a *second
+   generic lowering*; the optimizing tier is the feedback-directed one.
+2. **A feedback store keyed by `(body_site, step_index)`** recording:
+   - receiver map id + generation,
+   - property slot/writability,
+   - callee function id / builtin handler,
+   - operand representation (smi/f64/heap tag),
+   - element kind for arrays/typed arrays.
+   One byte of "monomorphic / polymorphic / megamorphic" per site is the gate.
+3. **IC lowering** in the optimizing tier for the five hot ops: named load,
+   named store, computed load/store, call, and the arithmetic that consumes
+   their results. On a guard miss, jump to a stub that calls the existing helper
+   *and* updates feedback (the helper stays, it just stops being the hit path).
+4. **GC-visible barrier for store ICs.** The store's inline field write currently
+   declines an old receiver storing a heap value because the barrier may be
+   needed. Expose a per-run `mark_active` byte to the JIT; when no incremental
+   major is running, the generational barrier is only old-receiver→young-value,
+   so an old→old store can write inline. On an active major, fall back to the
+   barrier helper.
+5. **Call IC + inline frame.** Move `certified_lane_inline`'s frame build into
+   emitted CLIF behind the record-identity gate the machine probe already checks
+   (`perf-call-member.md`'s C1). The blocker is `ctx.body` ownership; the record
+   must own the `Rc<CompiledBody>` or the callee must be rooted, plus a
+   generation that box reuse bumps.
+6. **Inlining with a real budget.** Fix the splice so it does not duplicate the
+   whole call-lane expansion: inline the callee's *hot* path only, leave the
+   cold lanes out.
+7. **Tier policy by cost model.** Estimate a body's compile cost from its step
+   count and its future work from the observed call rate; compile only when
+   work/compile > a threshold. Add OSR at loop headers for one-shot loop bodies.
+   This is where typescript's 624 compiles and Splay's "compiled slower than
+   interpreted" get fixed.
+
+## Staged plan and gates
+
+| stage | work | gate |
+|---|---|---|
+| S0 | Normalize the instruments: "helpers per 1000 dynamic steps", "native share", "compiled-but-last-called-when". Add the executed-after-compile counter. | Dashboards on the 83-row corpus + 8 Octane rows. |
+| S1 | Feedback store for named/computed loads and stores; monomorphic IC hit path in the optimizing tier; helper moves to the miss stub. | `objects/*`, `opcost/prim_prop`, `warm_store` and Octane richards/deltablue; no corpus regression; `--gc-stress`. |
+| S2 | GC-visible `mark_active`; inline old→old store. | `objects/warm_store`, richards; `--gc-stress`/`--nursery-stress`/`--gc-verify`. |
+| S3 | Call IC + inline frame (C1 ownership change). | `calls/*`, richards, `--gc-stress` on the call rows. |
+| S4 | Inlining (hot-path only) + unboxed numeric chains. | `control/nested_loops`, `arrays/index_loop`, typescript. |
+| S5 | Cost-model tier-up + OSR; delete the separate SSA generic tier. | typescript/regexp/zlib compile share; Splay jit ≥ jitless by a clear margin. |
+
+Every stage is measured with the same-session, interleaved, min-of-N protocol in
+`slag-perf-measurement`; a stage that only moves native layout is not a stage.
+
+## What to stop doing
+
+- Stop tuning `SLAG_JIT_THRESHOLD`/`SLAG_JIT_WORK`/eager budgets: measured
+  neutral-to-2%.
+- Stop adding per-body tier gates. The 2026-12-06 gate is a stopgap that routes
+  around the optimizing tier's weakness; the redesign removes the need for it.
+- Stop counting helper eliminations as wins. The 2026-11 member-cell work cut
+  `GetMemberName` 71% and moved richards nothing, because the helper's *work*
+  stayed and the call transition was small. The win is replacing the operation,
+  not rerouting it.

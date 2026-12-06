@@ -1069,7 +1069,16 @@ fn run_corpus(dir: &std::path::Path, jit: bool, options: &Options) -> Result<(),
     const TIMING_FLOOR: std::time::Duration = std::time::Duration::from_millis(20);
     let mut files = Vec::new();
     collect_workloads(dir, &mut files)?;
-    let mode = if jit { "jit" } else { "jitless" };
+    let mode = if !jit {
+        "jitless"
+    } else if std::env::var("SLAG_OPT").is_ok_and(|value| value == "0") {
+        // `SLAG_OPT=0` runs every body on the per-step/register tier; label it
+        // so a corpus runner can hold that column separately from the gated
+        // default (which uses the register tier only for loop-free call bodies).
+        "register"
+    } else {
+        "jit"
+    };
     for path in &files {
         let source = std::fs::read_to_string(path).map_err(|e| {
             eprintln!("slag: {}: {e}", path.display());

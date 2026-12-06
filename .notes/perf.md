@@ -2726,3 +2726,160 @@ smaller, mostly code-size cleanup: the same-binary delta was ~2-5% on the
 `BinReg` rows (`s+i`, `s&m`) and inside the run-to-run spread, since those
 checks were inline and predicted rather than a call setup like the `BinImm`
 case. Kept for consistency and a slightly leaner hot inline.
+
+## 2026-12-06: the zoo Octane baseline, the tier split, and the O(globals) cell scan
+
+The `javascript-zoo` Octane rows (the eight V8 only, run directly on this
+Windows host because the harness imports POSIX `rusage`), node 24.12, one round
+per engine, release build from `main`. Octane's score is a throughput number
+(higher is better), so a row's ratio is the speed gap:
+
+| row | slag | node | gap |
+|---|---:|---:|---:|
+| Richards | 638 | 60 935 | 95x |
+| DeltaBlue | 539 | 153 579 | 285x |
+| Crypto | 679 | 61 130 | 90x |
+| RayTrace | 350 | 117 510 | 336x |
+| EarleyBoyer | 419 | 112 941 | 270x |
+| RegExp | 37.2 | 15 365 | 413x |
+| Splay (latency) | 3 227 | 68 029 | 21x |
+| NavierStokes | 7 221 | 64 341 | 8.9x |
+
+A single Octane score moves several percent between runs (EarleyBoyer read 419
+here and 472-487 in the same session's later rounds), so the table is the shape,
+not a precision number; the interleaved same-binary seam below is the measured
+A/B.
+
+The gap is not the corpus's 2.19x. Every row above the arithmetic ones is
+call-, member- and object-heavy, and those are the paths the corpus does not
+stress; `navier-stokes` (flat numeric arrays) is the only row near the corpus
+ratio. So the Octane numbers are a *shape* signal, not a contradiction.
+
+### Where the time goes
+
+`cargo build --profile prof -p cli` (release codegen + line tables) and
+`SLAG_SAMPLE=1000`, grouped by subsystem (`tools/profile.py --group`):
+
+| row | JIT native | JIT helpers | interpreter | Cranelift | object | string/hash | heap/GC |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| DeltaBlue | 34.9% | **24.3%** | 7.1% | ~10% | 3.8% | 2% | ~2% |
+| RayTrace | 27.9% | 3.9% | 14.0% | ~7% | **15.1%** | 3.9% | 7.7% |
+| EarleyBoyer | 13.4% | 8.1% | **14.6%** | ~6% | 9.0% | **~20%** | 7.7% |
+
+(`runtime::function` is a further 6-8% on RayTrace/EarleyBoyer — arguments
+objects and closure/constructor setup. The interpreter share is large because a
+benchmark driven a handful of times never tiers up its one-shot bodies; the JIT
+is only 1.09-1.17x faster than `--jitless` on RayTrace/EarleyBoyer.)
+
+Function level, the largest single items were `certified_lane_inline` (15.5% of
+DeltaBlue — the per-call frame build `perf-call-member.md` already prices at
+~29% of richards), `Vm::resolve_global_cell` (7.3% of EarleyBoyer),
+`Intrinsics::get` (~4%), `crux::string::{lookup,intern}` plus the `RandomState`
+hashes (~8-10%), and `JsObject::ordinary_property_lookup` /
+`get_own_property_key` (~6% of RayTrace).
+
+### The optimizing tier is slower than the register tier on these rows
+
+Same session, same binary, `SLAG_OPT=0` (per-step/register tier) against the
+default (optimizing tier):
+
+| row | default | `SLAG_OPT=0` | jitless |
+|---|---:|---:|---:|
+| Richards | 648 | **713** | 251 |
+| DeltaBlue | 542 | **594** | 314 |
+| RayTrace | 404 | **427** | 369 |
+| EarleyBoyer | 465 | **481** | 396 |
+| Splay | 3 319 | **3 462** | 3 491 |
+| Crypto | 735 | 737 | 352 |
+| RegExp | **41.7** | 39.3 | 41.2 |
+| NavierStokes | **7 354** | 5 663 | 123 |
+
+Forcing eager compiles (`SLAG_JIT_WORK=0 SLAG_JIT_THRESHOLD=1`) moved nothing, so
+this is steady-state code quality, not compile time landing in the timed window.
+The opt tier wins where the body is a numeric loop (NavierStokes) and loses on
+straight-line call/member method bodies, where `opt_lower` expands each op into
+its own tag-check block (the 990-block site 41 in `perf-call-member.md`). A
+per-body shape gate captures that split; it landed below.
+
+### Landed: the per-body tier gate (2026-12-06)
+
+`compiler.rs::prefer_register_tier` sends a **loop-free body that both makes a
+call and touches a member** to the per-step/register tier, and leaves every
+other body on the optimizing tier. The member-op term is load-bearing: a pure
+self-recursion body (`fib`) stays on opt, where its self-call lane is better
+(the first cut gated on the call alone and cost `calls/recursive_fib` ~1.9% and
+`calls/method_call` ~2%). Loop bodies stay on opt because the register tier
+loses there (`SLAG_OPT=0` takes navier-stokes 7 354 → 5 663). `SLAG_TIER_GATE=0`
+disables the gate for A/B.
+
+Same-binary, interleaved, `SLAG_TIER_GATE=0` (lift everything) vs unset (gated):
+
+| row | ungated | gated | delta |
+|---|---:|---:|---:|
+| Richards (4 rounds, median) | 631 | 697 | **+10.5%** |
+| RayTrace (3 rounds, median) | 416 | 437 | **+5.0%** |
+| Splay (3 rounds) | 3 522 | 3 600 | +2-3% |
+| Crypto (3 rounds) | 714 | 725 | +1.5% |
+| EarleyBoyer (2 rounds) | 512 | 519 | +1.4% |
+| DeltaBlue, NavierStokes, RegExp | neutral | | ~0 |
+
+The 83-row corpus total is neutral (gated 1 579 / 1 580 / 1 562 ms vs 1 574 /
+1 584 / 1 577, one session; all values identical), and the sharpened gate
+removed the `calls/*` regressions: `recursive_fib` +0.5%, `method_call` +0.2%,
+`construct_churn` / `direct_leaf` 0.0% (7-9 round seam).
+
+The corpus runners now carry a `SLAG_OPT=0` **register column** by default
+(`tools/corpus/bench.js`, `measure.py`), so the fallback tier is timed and
+value-checked on every run; `run_corpus` labels that mode `register`.
+
+### Landed: the global-cell slot is an index lookup, not a scan
+
+`Vm::resolve_global_cell` (the miss path of every global read's value cell) did
+`global.properties.iter().position(...)` — O(number of top-level names) per
+miss. `EarleyBoyer` has hundreds of globals, so its 14.6% interpreter share plus
+the compiled `LoadIdent` misses paid a linear scan per uncached read (7.3% of the
+run by itself). Above a 64-property crossover the slot now comes from
+`JsObject::property_slot` (the lazily built name→position index), with the same
+key/data-kind re-validation the scan performed; below it the short scan stays,
+because `Crypto`'s ~30-name global measures ~2% *slower* on the index (a key
+hash costs more than ~15 u32 compares). `SLAG_GLOBAL_INDEX=0` restores the scan
+as a same-binary seam.
+
+Interleaved, same binary, `SLAG_GLOBAL_INDEX=0` (scan) vs unset (index):
+
+| row | scan | index | delta |
+|---|---:|---:|---:|
+| EarleyBoyer (3 rounds) | 485/480/479 | 508/514/507 | **+6%** |
+| DeltaBlue (5 rounds, median) | 538 | 549 | +2% |
+| Richards (5 rounds) | neutral | | ~0 |
+| RayTrace (3 rounds) | neutral | | ~0 |
+| Crypto (3 rounds, below crossover) | neutral | | ~0 |
+| Splay (3 rounds) | neutral | | ~0 |
+
+EarleyBoyer's word/grammar code is the one row with both a large global set and
+a hot interpreted tail, which is why it moves most.
+
+### What is left
+
+- **The call frame build** (`certified_lane_inline`, 15.5% of DeltaBlue) and the
+  compiled bodies' own probes. `perf-call-member.md` prices the removable piece
+  at only ~5-8% and blocked it on the `ctx.body` ownership hazard; the larger
+  lever is the opt-tier code shape above.
+- **Object/property machinery** (~15% of RayTrace, ~9% of EarleyBoyer). The
+  reads are already cell-served in the compiled tiers; the cost is the
+  interpreter's share and the builtin-side `property_index`/`Map::find` scans,
+  both `RandomState` hash maps over `PropertyKey`. Fx-hashing them is the cheap
+  next experiment (the keys are internal atom ids / symbol pointers, not
+  attacker-controlled), followed by an inline cache so a compiled read does not
+  leave machine code.
+- **String interning/hashing** (~20% of EarleyBoyer). `crux::string::lookup`
+  linear-scans a ≤64-entry memo and the interner is a process-wide mutex; the
+  memo wants the same direct-mapped shape as `intern`'s table.
+- **RegExp** (413x, execution-bound in the regexp engine). It could not be
+  sampled on this host (`SLAG_SAMPLE` did not finish the row), so its split is
+  still the open item `perf.md` 2026-12-01 recorded.
+
+The structural conclusion of this arc — the JIT is "interpreter minus dispatch"
+because the optimizer has no feedback and leaves every dynamic op as a helper
+call — and the staged redesign are in `.notes/jit-specialization.md`. The tier
+gate above is a stopgap around that, not a substitute for it.

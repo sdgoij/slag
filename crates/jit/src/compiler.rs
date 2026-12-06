@@ -154,8 +154,9 @@ impl JitEngine {
         // The optimizing tier (I1): a body the lift accepts is lowered from the
         // SSA IR instead of the per-step pass. Gated by `SLAG_OPT`; a body the
         // lift refuses, or that the IR lowerer then declines, falls through to
-        // the per-step path unchanged.
-        if self.opt {
+        // the per-step path unchanged. A loop-free call+member body skips the
+        // opt tier by shape (`prefer_register_tier`).
+        if self.opt && !prefer_register_tier(body) {
             match crate::opt::lift::lift(body) {
                 Ok(mut ir) => {
                     // The pass pipeline (fold + DCE) runs before lowering. A
@@ -279,6 +280,83 @@ impl JitEngine {
             false,
         )
     }
+}
+
+/// Whether a body's shape favours the per-step register tier over the
+/// optimizing tier.
+///
+/// The optimizing tier wins on loop and arithmetic bodies, but a *loop-free*
+/// body that both makes a call and touches a member is where `opt_lower` is
+/// weakest: each operand tag guard, member guard and call lane becomes its own
+/// block, and the register tier's fused `RunRegBody` measures faster on the
+/// Octane call/member rows (richards, deltablue, raytrace). The member-op term
+/// keeps a pure self-recursion body (`fib`: a call, no member) on the
+/// optimizing tier, where its self-call lane measures better. A loop body keeps
+/// the optimizing tier — the register tier loses badly on navier-stokes' grid
+/// loops. `SLAG_TIER_GATE=0` disables the gate, restoring the old
+/// lift-everything behavior for A/B measurement.
+fn prefer_register_tier(body: &CompiledBody) -> bool {
+    tier_gate_enabled() && !body.has_loop && body_has_call(body) && body_has_member_op(body)
+}
+
+/// Whether the body contains any call or construct step. `CallApply` is
+/// included: it lowers differently again, but it is still a call site.
+fn body_has_call(body: &CompiledBody) -> bool {
+    body.steps.iter().any(|step| {
+        matches!(
+            step,
+            Step::Call { .. }
+                | Step::CallFast { .. }
+                | Step::CallIntrinsic { .. }
+                | Step::CallApply { .. }
+                | Step::CallFastGlobal { .. }
+                | Step::CallFastSlot { .. }
+                | Step::CallFastIdent { .. }
+                | Step::CallFastSlotStore { .. }
+                | Step::CallFastGlobalStore { .. }
+                | Step::Construct { .. }
+        )
+    })
+}
+
+/// Whether the body reads or writes a member (including super/private). A
+/// plain property load/store is the op that `opt_lower`'s per-op guards expand
+/// most, so its presence is what selects the register tier for a call body.
+fn body_has_member_op(body: &CompiledBody) -> bool {
+    body.steps.iter().any(|step| {
+        matches!(
+            step,
+            Step::GetMemberName { .. }
+                | Step::GetMemberComputed
+                | Step::GetMemberComputedKeep
+                | Step::GetSuperName { .. }
+                | Step::GetSuperComputed
+                | Step::GetSuperComputedKeep
+                | Step::GetPrivate { .. }
+                | Step::AssignMemberName { .. }
+                | Step::AssignMemberComputed { .. }
+                | Step::UpdateMemberName { .. }
+                | Step::UpdateMemberComputed { .. }
+                | Step::UpdateSuperName { .. }
+                | Step::UpdateSuperComputed { .. }
+                | Step::UpdatePrivate { .. }
+                | Step::DeleteMemberName { .. }
+                | Step::DeleteMemberComputed
+                | Step::DeleteSuper
+                | Step::PrivateIn { .. }
+        )
+    })
+}
+
+/// Cached `SLAG_TIER_GATE` seam; the gate is on by default. One env read per
+/// process, not per compile.
+fn tier_gate_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("SLAG_TIER_GATE")
+            .map(|value| value != "0")
+            .unwrap_or(true)
+    })
 }
 
 /// The body currently being compiled (from `CompiledBody::body_site`), set by

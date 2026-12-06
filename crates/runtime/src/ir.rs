@@ -6139,11 +6139,45 @@ impl Vm {
         else {
             return;
         };
+        // The global object holds one property per top-level name, so a
+        // linear scan here is O(globals) on every cell miss — a row with
+        // hundreds of globals pays it per uncached read. `property_slot`
+        // serves the same vector position from the lazily built name index;
+        // below the crossover a short scan is cheaper than the index's key
+        // hash (Crypto's ~30-name global reads ~2% faster on the scan).
+        // Re-validating the stored key and the data kind keeps the accessor
+        // rule (an accessor or inherited binding must stay on the resolve
+        // path).
+        const INDEX_CROSSOVER: usize = 64;
+        let use_index = Self::global_index_enabled() && {
+            let props = global.properties.borrow();
+            props.len() > INDEX_CROSSOVER
+        };
+        let slot = if use_index {
+            global.property_slot(&key)
+        } else {
+            let props = global.properties.borrow();
+            props.iter().position(|(stored, _)| *stored == key)
+        };
         let props = global.properties.borrow();
-        let slot = props.iter().position(|(stored, property)| {
-            *stored == key && matches!(property.kind, crux::object::PropertyKind::Data { .. })
+        let slot = slot.filter(|&slot| {
+            props.get(slot).is_some_and(|(stored, property)| {
+                *stored == key && matches!(property.kind, crux::object::PropertyKind::Data { .. })
+            })
         });
         agent.global_cells[index] = slot.map(|slot| (name, slot));
+    }
+
+    /// Seam for the indexed global-slot lookup (`SLAG_GLOBAL_INDEX=0` restores
+    /// the linear scan). Cached once: a per-call `std::env::var` would take the
+    /// environment lock inside a hot path.
+    fn global_index_enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            std::env::var("SLAG_GLOBAL_INDEX")
+                .map(|value| value != "0")
+                .unwrap_or(true)
+        })
     }
 
     /// Record the JIT's global-value cell for `name` under the version read
@@ -33881,6 +33915,58 @@ mod tests {
         assert!(
             matches!(agent.global_cells[Vm::global_cell_index(data)], Some((name, _)) if name == data),
             "a data property records its own slot"
+        );
+    }
+
+    /// Past the property-index crossover the slot comes from
+    /// `JsObject::property_slot` rather than the short scan. The data case must
+    /// still record the queried property's own slot, and an accessor past the
+    /// crossover must still clear the cell (the indexed path must not skip the
+    /// data-kind rule the scan applied).
+    #[test]
+    fn an_indexed_global_resolve_records_data_and_clears_an_accessor() {
+        let mut agent = Agent::new();
+        agent.initialize_host_defined_realm().unwrap();
+
+        let mut script = String::new();
+        for index in 0..80 {
+            script.push_str(&format!("var g{index} = {index};"));
+        }
+        script.push_str("var g_data = 7;");
+        script.push_str(
+            "Object.defineProperty(globalThis, 'g_acc', {
+                 get: function () { return 9; },
+                 configurable: true,
+             });",
+        );
+        agent.run_script(&script).expect("the global script");
+
+        let data = crux::intern_utf8("g_data");
+        Vm::resolve_global_cell(&mut agent, data);
+        let Some((name, slot)) = agent.global_cells[Vm::global_cell_index(data)] else {
+            panic!("an indexed resolve must record the data global");
+        };
+        assert_eq!(name, data);
+        let global = {
+            let Ok(context) = agent.running_context() else {
+                panic!("the running context");
+            };
+            context.realm.global_object
+        };
+        let props = global.properties.borrow();
+        let (key, property) = props.get(slot).expect("the recorded slot");
+        assert_eq!(*key, PropertyKey::String(data));
+        assert!(matches!(
+            property.kind,
+            crux::object::PropertyKind::Data { .. }
+        ));
+        drop(props);
+
+        let accessor = crux::intern_utf8("g_acc");
+        Vm::resolve_global_cell(&mut agent, accessor);
+        assert!(
+            agent.global_cells[Vm::global_cell_index(accessor)].is_none(),
+            "an accessor must not record a data cell on the indexed path"
         );
     }
 

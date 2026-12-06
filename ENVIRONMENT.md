@@ -24,7 +24,8 @@ measurement and the knobs an embedder can experiment with; `SLAG_OPT` and
 
 | Variable | Default | Effect |
 |---|---|---|
-| `SLAG_OPT` | on | `=0` disables the **optimizing tier** (the SSA/opt path). The interpreter and the per-step Cranelift tier are unaffected — a body the optimizing tier declines keeps the per-step path either way. |
+| `SLAG_OPT` | on | `=0` disables the **optimizing tier** (the SSA/opt path). The interpreter and the per-step Cranelift tier are unaffected — a body the optimizing tier declines keeps the per-step path either way. `--corpus` labels this mode `register`. |
+| `SLAG_TIER_GATE` | on | `=0` disables the per-body **tier gate**. By default a loop-free body that both makes a call and touches a member uses the per-step/register tier: the optimizing tier expands each operand/member guard and call lane into its own block and measures slower there (Octane richards +7-10%, raytrace +5%; the micro-corpus is neutral). A loop body always keeps the optimizing tier (the register tier loses on numeric grid loops). `=0` restores lift-everything for A/B measurement. |
 | `SLAG_TYPER` | on | `=0` disables the typer's **read guard** (`Op::GuardType` on a member/element read, which lets the arithmetic consuming it lower tag-free). Measured ~perf-neutral on the corpus (both directions within noise); kept on because it is free and can help hot numeric property loops. |
 | `SLAG_INLINE` | **off** | non-`0` enables the whole-body **trial-inline splice** (`pass/inline.rs`). Needs `SLAG_FEEDBACK` for its call-site map. |
 | `SLAG_INLINE_BUDGET` | `256` | a positive integer bounding the inliner's code-growth and self-recursion budget. |
@@ -33,6 +34,7 @@ measurement and the knobs an embedder can experiment with; `SLAG_OPT` and
 | `SLAG_MEM2REG` | on | `=0` disables top-level **frame-slot promotion** (`pass/mem2reg.rs`). |
 | `SLAG_UNBOX` | on | `=0` disables the **raw-f64 chain pass** (`pass/unbox.rs`): arithmetic results are then NaN-box canonicalized per operation instead of where the value leaves the chain. |
 | `SLAG_CHAIN_PROBE` | on | `=0` disables the **inline prototype-chain read probe** (`compiler.rs::emit_chain_cell_probe`): a named read then always takes the `get_member_name` helper, as before the cache was inlined. A same-binary seam, since the probe's effect across two binaries mixes in native layout. |
+| `SLAG_GLOBAL_INDEX` | on | `=0` restores the **linear scan** for a global cell's property slot (`Vm::resolve_global_cell`); the default serves the slot from the object's lazily built name index once the global object holds more than 64 properties. A same-binary seam: it helps rows with many top-level globals and changes no result. |
 | `SLAG_WIDEN` | on | `=0` disables `narrow`'s **effect widening**. |
 | `SLAG_JIT_THRESHOLD` | `16` | The consult count at which a body is compiled even if its executed-work count is low. |
 | `SLAG_JIT_WORK` | `16384` | The executed-work count (straight-line steps per consult plus one per interpreted loop back-edge) at which a body earns a compile. A script/module top-level body with a loop still compiles on its first consult. |
