@@ -132,13 +132,44 @@ selects them and an IC hit path that stays in machine code.
 |---|---|---|
 | S0 | Normalize the instruments: "helpers per 1000 dynamic steps", "native share", "compiled-but-last-called-when". Add the executed-after-compile counter. | Dashboards on the 83-row corpus + 8 Octane rows. |
 | S1 | Feedback store for named/computed loads and stores; monomorphic IC hit path in the optimizing tier; helper moves to the miss stub. | `objects/*`, `opcost/prim_prop`, `warm_store` and Octane richards/deltablue; no corpus regression; `--gc-stress`. |
-| S2 | GC-visible `mark_active`; inline old→old store. | `objects/warm_store`, richards; `--gc-stress`/`--nursery-stress`/`--gc-verify`. |
-| S3 | Call IC + inline frame (C1 ownership change). | `calls/*`, richards, `--gc-stress` on the call rows. |
+| S2 | GC-visible `mark_active`; inline old→old store. **Measured negative — dropped (see below).** | `objects/warm_store`, richards; `--gc-stress`/`--nursery-stress`/`--gc-verify`. |
+| S3 | Call IC + inline frame (C1 ownership change). **First real cut.** | `calls/*`, richards, `--gc-stress` on the call rows. |
 | S4 | Inlining (hot-path only) + unboxed numeric chains. | `control/nested_loops`, `arrays/index_loop`, typescript. |
 | S5 | Cost-model tier-up + OSR; delete the separate SSA generic tier. | typescript/regexp/zlib compile share; Splay jit ≥ jitless by a clear margin. |
 
 Every stage is measured with the same-session, interleaved, min-of-N protocol in
 `slag-perf-measurement`; a stage that only moves native layout is not a stage.
+
+## S2 measured negative (2026-12-06)
+
+The inline old→old member store was implemented fully: a live `mark_active`
+pointer in the JIT context (so a major started inside a nested helper is seen),
+a branchy barrier gate so only an old receiver holding a box pays the value-age
+and mark reads, and the same change in both tiers. It does **not** pay.
+
+Same-binary seam (`SLAG_INLINE_OLD_STORE=0` vs unset), interleaved:
+
+| row | gate off | inline | delta |
+|---|---:|---:|---:|
+| DeltaBlue | 552 | 560 | +1.5% |
+| EarleyBoyer | 504 | 512 | +1.5% |
+| Richards / RayTrace / Splay / Crypto / NavierStokes | — | — | noise |
+| `objects/warm_store` / `many_objects_read` | — | — | ~0 |
+| `objects/compound_assign` / `proto_read`, `calls/method_call` / `construct_churn` | — | — | -0.7 to -1.7% |
+
+The first (unconditional) form was -23% on `warm_store` — the two extra loads
+must sit behind the branch. The branchy form removed that, but there is no win
+left: this is the same verdict `perf-call-member.md` reached from the other
+direction — **the member helper is cheap; the call lane is the cost.** So S1/S2
+(member ICs) is not the first cut; **S3 (call IC) is.**
+
+**A trap found while implementing it:** `TAG_PREFIX` is not "is a heap box".
+`undefined`, `null`, the booleans, the hole sentinel and smis all carry
+`TAG_PREFIX` in the high 16 bits; the box tags are `TAG_BIGINT..=TAG_FUNCTION`
+(`TAG_PREFIX | (tag << 44)`). A generated load of `(value & PAYLOAD_MASK) << 4`
+for "prefix means heap" segfaulted deltablue on the first store of `undefined`
+(payload 0). Any JIT code that reads a value's box header must use the box-tag
+range — the same test `Value::encoded_box_address` makes — not the prefix.
 
 ## What to stop doing
 
