@@ -795,3 +795,18 @@ accumulated-value output is identical across seam states, both test262 samples
 (`language`, `built-ins`, sample 2) pass 100%, and all GC modes run
 `richards3.js` clean. `objects_proto_read` is unaffected — it runs the register
 tier (`opt-refuse: HoistMemberGuard`), so `opt_lower` cannot move it.
+
+### 45.3 Threading the guard's pointer into the chain path — rejected
+
+The member guard's value-cell miss falls through `slow`, which re-runs
+`is_plain_object`, and then `plain_entry` recomputes `object_data_ptr`. Threading
+`check`'s already-computed pointer into `plain_entry` as a block parameter (so a
+miss enters the shape probe directly) looked like a free ~9-instruction cut.
+
+Static CLIF count says otherwise: with the slim probe on, the opt body **grows**
+6473 → 6537 lines (+64) — the extra block parameter and the re-pointed `check`
+edge cost more than the skipped tag check. The wall clock agrees on
+`arrays_push_pop` (stable ~5% slower across 8 interleaved reps); the apparent
+`opcost_array_at` gain was layout noise. Not adopted. The trap is the block
+parameter: a value flowing into a two-predecessor block is a phi Cranelift does
+not coalesce into the existing register, and it is on the hot edge.
