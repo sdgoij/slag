@@ -108,3 +108,23 @@ conversions are where the flatten-cache trap lives.
   reports the shared buffer; counting it again over-reports per slice), and
   the cache length for a window copy. `heap_bytes` (and thus any
   `--max-old-space` accounting) relies on this.
+
+## 6. The optimizing tier's string `+` and `.length` go through helpers
+
+- A string-heavy body with one loop runs the optimizing tier, whose `Op::Add`
+  reaches `call_numeric_binary` and, for a non-proven-numeric pair, calls
+  `binary_slow`. The per-step tier (`emit_binary_known`) has a narrower
+  `concat_strings` branch; the optimizing tier does not.
+- **Adding that branch is measured ~neutral — do not re-propose it as a win.**
+  Emitting the runtime both-strings test and routing to `concat_strings`
+  measured ~+2% on `strings/concat_loop` (min-of-40, same-binary seam) but
+  ~-1% on `strings/coercion_concat` (its `+` also has a `String`-typed constant
+  operand, but the other side is a Number, so the test misses and the tag-check
+  is pure cost) — nets ~0. A helper-count drop is not a row win.
+- The actual `concat_loop` cost (54 ns/iter vs node's 5) is the **GC box
+  allocated per append** and the `s.length` `GetMemberName` helper, not the
+  concat dispatch. A real cut has to remove one of those.
+- Neither tier inlines `s.length`: it is a virtual own property with
+  variant-dependent storage (no single field offset), so it takes
+  `GetMemberName` in both tiers. A narrow `StringLength` helper (tag-check +
+  match `len`) is the shape a future cut would need to measure.
