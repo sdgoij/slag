@@ -548,3 +548,34 @@ over a ~10 ms run is ~1.4% even if every one disappeared. Combined with the
 measured richards negative above, the map-keyed-chain-arm / vector-receiver
 extension is not worth re-attempting. Deltablue's real gap to node is the same
 C1 call lane plus its own arithmetic, not the member probe.
+
+### C1 re-confirmed (2026-12-07): still not worth the ownership risk
+
+Re-measured on the current tree (tier-by-nesting + the compound-computed lift
+have landed since the C1 analysis above). `SLAG_LANE_STATS=1` on the Octane rows
+(single-file runs now dump it via `dump_jit_diagnostics`):
+
+| row | lane calls | frame build / exec | lookup | this | scratch | resize | fill | ctx |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| richards | 14.3M | 46% | 51 | 37 | 56 | 44 | 34 | 36 |
+| deltablue | 8.96M | 32% | 52 | 41 | 61 | 44 | 37 | 54 |
+| splay | 425K | 1.5% | 85 | 45 | 60 | 69 | 52 | 66 |
+
+(side-table hit 100%, miss 0 — S3-A is doing its job.) The per-call phase ticks
+match the 2026-12-05 table within noise (each `lap` is an `rdtsc`, so subtract
+~20-25 ticks per phase). Nothing changed the conclusion: `resize` is
+GC-mandatory, `ctx build` is ~40 needed field stores, `fill`/`this` are real
+work, and only `lookup` (~30 net ticks) plus the helper transition are
+removable — a ~5-8% ceiling on richards that needs the `ctx.body` ownership
+change (root the callee, or prove no mid-run eviction and cache a raw body
+pointer). Not worth the use-after-free risk in a callee that allocates.
+
+`SLAG_BODY_STATS` on the current binary confirms where the time actually is —
+the compiled bodies, not the lane. Top steady-state sites (frame / calls /
+cycles-per-call): site 50 (2 / 2.3M / 566), 59 (4 / 824K / 977), 43 (6 / 822K /
+750), 55 (3 / 983K / 578), 51 (5 / 822K / 565), 47 (1 / 3.76M / 116); site 39 is
+the one-shot setup+GC body (347 calls, 8.3M self/call). So the remaining cost
+is opt-tier code quality inside those bodies, and the next step is a per-op
+census *inside* one of them, not more lane work.
+
+Harness for that work: `scratch/ab_calls_richards.py CONTROL.exe VARIANT.exe`.
