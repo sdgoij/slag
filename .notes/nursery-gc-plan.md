@@ -1034,3 +1034,23 @@ unmeasurable in production.
   grows, and the major collection drops to a rare, bounded event; the young
   cohort's retained garbage (scan-pinned) is reclaimed one cycle later rather
   than surviving a full sweep.
+
+## 9. 2026-12-07: the scaling probe, and the pacing seam that was neutral
+
+A small probe set (2M-iteration loops, then a kept-object tree) localizes the remaining cost on a **growing live set**:
+
+| probe | slag | node | notes |
+|---|---:|---:|---|
+| `new C(i)` x2M | ~185 ms | ~13 ms | 44 ns alloc + 18 ns define + call machinery; the opt/inline/unbox knobs are all noise on it |
+| `{x: i}` x2M, discarded | ~125 ms | ~13 ms | |
+| `makeTree(18)` x10, kept | ~1 040 ms | ~170 ms | `--gc-trace`: 13 collections, 1 minor, 12 majors |
+| `makeTree(20)` x10, kept | ~4 000 ms | — | peak working set 2.35 GB |
+
+Two readings from `--gc-trace` on the kept-tree rows:
+
+- The **majors** are already sliced and cheap per step (~1.5 ms average), so the incremental major is not the problem.
+- The remaining wall time is **not** in the collector's self time either: a `SLAG_SAMPLE` profile of the tree probe puts ~21% in the allocation path, ~15% in `RootScope::root_value`, ~14% in `object_fast_create`, and under 2% in collection. The heap reaches 2.35 GB for ~2M live 448-byte objects plus the arena's retained chunks, so the cost is allocation + arena footprint, not pause.
+
+The proposed pacing cut (gate the `young_dominated` override so a fully-live cohort backs off instead of re-firing a minor) was implemented behind `SLAG_MINOR_RECLAIM` and A/B'd: **neutral** on every tree/alloc probe (within ±2%, and the collection counts identical), because the override is not what fires on these shapes. Reverted, not landed.
+
+What this leaves: the minor's O(young) mark is bounded per cohort and the major is sliced, so the next lever is the **allocation and retention** side (`RootScope` traffic per allocated object, arena chunk retention), and the age-based promotion question in §4.2 is unmeasured rather than refuted.
