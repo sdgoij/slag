@@ -2907,3 +2907,23 @@ any further field moves every object up a class. The size pin in
 
 Corpus differential identical in jit / register / jitless, `cargo test
 --workspace` green, clippy clean.
+
+## 2026-12-07: the `lookup` memo as a direct-mapped table — measured neutral, reverted
+
+`crux::string::lookup`'s per-thread memo is a linear scan over up to 64
+entries, and the 2026-12-06 "what is left" list proposed giving it the same
+direct-mapped shape as `intern`'s table. Implemented behind a same-binary
+seam (`SLAG_LOOKUP_DIRECT=0` restores the scan) and A/B'd on the Octane rows
+the notes attribute to string hashing, interleaved, best-of-8:
+
+| row | direct | scan | delta |
+|---|---:|---:|---:|
+| EarleyBoyer | 519 | 511 | +1.6% |
+| RayTrace | 422 | 427 | -1.2% |
+
+A first 4-round pass read EarleyBoyer +6.5%, which did not reproduce; the
+medians reverse between rows. Whole-corpus seam rows (`strings/*`,
+`objects/*`) read -1% to +3%, all inside noise. Neutral, so reverted rather
+than landed: the scan's few compares are not the cost the profile's
+`string/hash` share is made of (that is `intern`'s process-wide mutex and the
+`RandomState` hashes, and `lookup` hits are already cheap).
