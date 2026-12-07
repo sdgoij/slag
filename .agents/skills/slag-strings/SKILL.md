@@ -121,11 +121,18 @@ conversions are where the flatten-cache trap lives.
   ~-1% on `strings/coercion_concat` (its `+` also has a `String`-typed constant
   operand, but the other side is a Number, so the test misses and the tag-check
   is pure cost) — nets ~0. A helper-count drop is not a row win.
-- The actual `concat_loop` cost (54 ns/iter vs node's 5) is the **GC box
-  allocated per append** and the `s.length` `GetMemberName` helper, not the
-  concat dispatch. A real cut has to remove one of those.
-- The actual `concat_loop` cost is the **GC box allocated per append** and the
-  `s.length` read, not the concat dispatch. A real cut has to remove one of those.
+- The append (`s += "x"`) allocates **one in-place `ConsString` box** past 128
+  units — no buffer, `Arc`, or `Vec` copy — and both the interpreter
+  (`apply_binary`'s both-strings arm) and both compiled tiers reach a
+  both-strings fast path before `ToPrimitive`. So the append itself has no
+  tractable cut short of a **mutable string-builder** representation (a real
+  redesign). The dispatch routing (`binary_slow` -> `concat_strings`) was
+  measured net-neutral (the bullet above).
+- **Beware self-authored decomposition probes here**: `s += "x"` in a loop
+  whose result is only `s.length` is folded by the JIT (the append is dead), and
+  a `.length` read on a loop-invariant string is hoisted — both read as
+  sub-ns/iter and say nothing. Split cost with a seam on the *real* row
+  (`concat_loop`), not with a hand-written probe.
 - **`s.length` now lowers to a narrow `string_length` helper in BOTH tiers**
   (guarded by an `is_string` tag test, seam `SLAG_STRING_LENGTH`). It replaces
   the general `get_member_name`, whose dispatch was most of a per-read cost of
