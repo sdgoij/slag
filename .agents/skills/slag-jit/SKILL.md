@@ -138,7 +138,10 @@ Each of these has a section in the file named; none is guessable from the code.
   megamorphic dispatch). The call-lane mechanism itself is in
   `.notes/call-lane-diagnosis.md`: a leaf body compiles at the per-step tier
   with a guarded binary (`x+1` ~30 instructions + a call prologue), and the
-  existing feedback-driven inliner is off after a measured richards regression.
+  existing feedback-driven inliner is off after a measured richards regression —
+  and it sees **0 call records** for a statically-known local call (`bench`
+  compiles eagerly, before any probe records one), so `SLAG_INLINE`/`SLAG_INLINE_LEAF`
+  change nothing. The fix is static callee resolution, not a flag.
 
 ## 15. Validation
 

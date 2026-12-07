@@ -33,32 +33,47 @@ So the row is an **inlining + specialization** gap, not a call-convention
 micro-optimization: the only way to reach node's 0.58 ns is to splice `x+1` into
 the caller where `x = i` is a proven number, giving one tag-free `fadd`.
 
-## The inliner already exists and is deliberately off
+The inliner already exists and is deliberately off
 
-`crates/jit/src/opt/pass/inline.rs` has a trial-splice driven by interpreter
-call-site feedback (`sites_from_feedback`), gated by `SLAG_INLINE` (default on in
-`feedback::inliner_wanted`, but the splice also needs a resolvable callee and a
-`spliceable` verdict). A **call-free** callee (exactly `leaf`) needs
-`SLAG_INLINE_LEAF=1` *and* `SLAG_INLINE` to splice — and even then it did not
-engage on `direct_leaf` (measured: no change, no helper/IR change), so the
-feedback record or `spliceable` is refusing it, not just the flag.
+The decisive evidence (this pass):
 
-The reason it is off is a measured regression: splicing a call-free callee
-competes with the leaf lane's own fused sequence, and one such splice measured
-richards' `run` loop **38% slower**. That heuristic ("never splice call-free")
-is too broad — for `direct_leaf` the lane is clearly worse than a splice — but
-changing it needs the Octane regression rows in the same gate, which the corpus
-does not contain. This is why it was left for a dedicated pass rather than a
-quick flip.
+    $ SLAG_INLINE=1 SLAG_INLINE_LEAF=1 SLAG_TRACE=inline \
+        slag.exe tools/corpus/workloads/calls/direct_leaf.js
+    inline: site 1: 16 steps, 0 call records, 0 with a callee id
+    inline: 16 call sites, 0 monomorphic, 3 blocks
+    inline: b1 spliced=false ... why=call site not monomorphic
+
+So `sites_from_feedback(body)` finds **0 call records** for the `leaf(i)` site:
+the splice is driven by the interpreter's call-site probe (`body.feedback`), and
+`bench` is compiled eagerly (a script body) without ever running interpreted
+enough to record one. A statically-known local call (`leaf` is a hoisted
+function declaration) never gets a callee id this way. Enabling the splice with
+`SLAG_INLINE`/`SLAG_INLINE_LEAF` therefore changes nothing — the pass has no
+site to splice and emits no `icensus`.
+
+`crates/jit/src/opt/pass/inline.rs` also carries the reason it is off: splicing
+a call-free callee competes with the leaf lane's own fused sequence, and one
+such splice measured richards' `run` loop **38% slower**. `SLAG_INLINE_CENSUS=1`
+prices a run by call traffic stuck in refused sites; `SLAG_INLINE_SITE` restricts
+the splice to named body sites for a same-binary A/B.
 
 ## Next steps, in evidence order
 
-1. Find why the splice refuses `direct_leaf` (dump the `icensus` refusal
-   verdict; check `resolve_callee`/`spliceable`/feedback presence).
-2. Make the callee-free splice specialization-aware: splice only a tiny body
-   whose arguments the caller can type as numbers, and keep the leaf lane for
-   the rest. Gate on `direct_leaf` **and** richards (Octane) in the same session
-   before shipping.
+1. The real fix is **static callee resolution**: a direct call to a hoisted
+   function declaration whose binding is never reassigned has a compile-time
+   callee. Certify that (no assignment to `leaf` in scope), lift the callee's
+   body, specialize its parameters from the call's argument types, and splice
+   it. This does not depend on the runtime feedback the inliner currently needs.
+2. Keep the leaf lane for everything else. Gate any change on `direct_leaf` **and**
+   a richards (Octane) row in the same session — the corpus does not contain the
+   shape that regressed.
 3. `closure_capture` (16x) additionally needs the callee's environment resolved
    inside a spliced region (see `.notes/jit-specialization.md`, S3-C) — a bigger
    cut than the leaf case.
+
+`SLAG_TIER_GATE=0` (force loop bodies onto the opt tier) moved `direct_leaf`
+~7% and `closure_capture` ~7% in one noisy pass, but it is a global knob, the
+opt tier still guards a parameter it cannot type, and it cannot reach node's
+0.58 ns. Not a landable win on its own; it is a hint that the leaf's per-step
+lowering is looser than the opt tier's, worth re-measuring interleaved if
+picked up.
