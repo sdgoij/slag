@@ -1054,3 +1054,7 @@ Two readings from `--gc-trace` on the kept-tree rows:
 The proposed pacing cut (gate the `young_dominated` override so a fully-live cohort backs off instead of re-firing a minor) was implemented behind `SLAG_MINOR_RECLAIM` and A/B'd: **neutral** on every tree/alloc probe (within ±2%, and the collection counts identical), because the override is not what fires on these shapes. Reverted, not landed.
 
 What this leaves: the minor's O(young) mark is bounded per cohort and the major is sliced, so the next lever is the **allocation and retention** side (`RootScope` traffic per allocated object, arena chunk retention), and the age-based promotion question in §4.2 is unmeasured rather than refuted.
+
+### 2026-12-07: arena retention measured, no retained-pool defect
+
+The 2.35 GB peak on the 2M-object tree probe looked like chunks retained after their boxes died. It is not: the peak working set tracks the live set exactly at two sizes -- 655k objects peak at 302 MB (461 B/object) and 5.2M at 2.35 GB (449 B/object), which is the 448-byte `JsObject` payload plus rounding and nothing else. `Heap::release_dead_chunks` runs at the end of every successful major sweep and at the end of an incremental cycle (`chunks[index].start == 0` retires a chunk), gated on `committed <= live*2 + 4 MiB`, and nothing held those chunks alive. Closed: no retained-pool defect at this scale.
