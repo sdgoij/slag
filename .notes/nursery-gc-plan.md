@@ -1058,3 +1058,9 @@ What this leaves: the minor's O(young) mark is bounded per cohort and the major 
 ### 2026-12-07: arena retention measured, no retained-pool defect
 
 The 2.35 GB peak on the 2M-object tree probe looked like chunks retained after their boxes died. It is not: the peak working set tracks the live set exactly at two sizes -- 655k objects peak at 302 MB (461 B/object) and 5.2M at 2.35 GB (449 B/object), which is the 448-byte `JsObject` payload plus rounding and nothing else. `Heap::release_dead_chunks` runs at the end of every successful major sweep and at the end of an incremental cycle (`chunks[index].start == 0` retires a chunk), gated on `committed <= live*2 + 4 MiB`, and nothing held those chunks alive. Closed: no retained-pool defect at this scale.
+
+### 2026-12-07: age-2 promotion measured negative, not landed
+
+§4.2 left the age counter open ("Old is forever in v1"). Implemented behind `SLAG_AGE_PROMOTE`: a `FLAG_AGED` bit, survivors kept young for one extra minor (recorded in an `AGED` root list, since the remembered set naming their parent edges is drained each cycle), promoted on the second survival. Verified sound under `--gc-stress --gc-verify` on eight corpus rows and the construct/alloc/tree probes.
+
+Measured negative on exactly the shapes it targets (min of 3, same binary, seam on vs off): `tree10` +12.2%, `escape_keeponly` +21.6%, `alloc_loop` +1.2%, `construct_probe` 0. The reason is visible in the probes above: majors are already sliced and cheap (~1.5 ms), so halving promotion buys almost nothing, while every extra cycle a survivor stays young re-marks it in a minor whose cost is O(young reachable). Reverted.
