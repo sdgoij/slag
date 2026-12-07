@@ -21,15 +21,15 @@ use runtime::ir::{
     MemberValueCell,
 };
 use runtime::jit::{
-    AGENT_REALM_COUNT_OFFSET, CertifiedInlineInfo, DISPATCH_DEOPT, GlobalValueCell, HELPER_COUNT,
+    AGENT_REALM_COUNT_OFFSET, CertifiedInlineInfo, DISPATCH_DEOPT, ENV_DECL_RUN_LEN_OFFSET,
+    ENV_DECL_SLOTS_OFFSET, ENV_DECLARATIVE_TAG, ENV_TAG_OFFSET, GlobalValueCell, HELPER_COUNT,
     JIT_GC_PROBE_INTERVAL, JIT_HELPER_COUNTS, JitCallContext, LEAF_CALL_RECORD_SHIFT,
-    LeafCallRecord, LeafInlineInfo, SLOT_RUN_CURSOR_OFFSET, SLOT_RUN_KEY_OFFSET,
-    SLOT_RUN_LEN_OFFSET, VM_ARRAY_INDEX_STACK_LEN_OFFSET, VM_ASYNC_FOR_OF_STACK_LEN_OFFSET,
-    VM_BODY_CONTEXT_OFFSET, VM_COMPLETION_IS_EMPTY_OFFSET, VM_COMPLETION_OFFSET, VM_CTX_RUN_OFFSET,
-    VM_DESTRUCTURE_STACK_LEN_OFFSET, VM_ENV_STACK_LEN_OFFSET, VM_FOR_IN_STACK_LEN_OFFSET,
-    VM_FOR_OF_BOUNDARIES_LEN_OFFSET, VM_FOR_OF_STACK_LEN_OFFSET, VM_IP_OFFSET,
-    VM_LEXICAL_ENV_OFFSET, VM_LOOP_COUNTER_OFFSET, VM_PENDING_LEN_OFFSET, VM_STACK_LEN_OFFSET,
-    VM_TRY_STACK_LEN_OFFSET,
+    LeafCallRecord, LeafInlineInfo, VM_ARRAY_INDEX_STACK_LEN_OFFSET,
+    VM_ASYNC_FOR_OF_STACK_LEN_OFFSET, VM_BODY_CONTEXT_OFFSET, VM_COMPLETION_IS_EMPTY_OFFSET,
+    VM_COMPLETION_OFFSET, VM_DESTRUCTURE_STACK_LEN_OFFSET, VM_ENV_STACK_LEN_OFFSET,
+    VM_FOR_IN_STACK_LEN_OFFSET, VM_FOR_OF_BOUNDARIES_LEN_OFFSET, VM_FOR_OF_STACK_LEN_OFFSET,
+    VM_IP_OFFSET, VM_LEXICAL_ENV_OFFSET, VM_LOOP_COUNTER_OFFSET, VM_PENDING_LEN_OFFSET,
+    VM_STACK_LEN_OFFSET, VM_TRY_STACK_LEN_OFFSET,
 };
 use syntax::ast::{BinaryOp, UnaryOp, UpdateOp};
 
@@ -3418,9 +3418,9 @@ fn emit_global_read(
     Ok(builder.use_var(value))
 }
 
-/// The lifted depth-0 context-slot read: the Vm's resolved slot run when it still
-/// validates against the live capture context, else the shared env helper (which
-/// refreshes the run). The mirror of the per-step `emit_context_slot_read`.
+/// The lifted depth-0 context-slot read: an inline walk of the live capture
+/// context (the mirror of the per-step `emit_context_slot_read`), declining to
+/// the shared env helper for any record the walk cannot serve.
 fn emit_context_read(
     builder: &mut FunctionBuilder,
     helpers: &JitHelpers,
@@ -3434,82 +3434,85 @@ fn emit_context_read(
         abi.vm,
         Offset32::new(std::mem::offset_of!(JitCallContext, vm) as i32),
     );
-    let look = builder.create_block();
-    let probe = builder.create_block();
-    let deref = builder.create_block();
     let slow = builder.create_block();
     let merge = builder.create_block();
-    let has_vm = builder.ins().icmp_imm_u(IntCC::NotEqual, vm, 0);
-    builder.ins().brif(has_vm, look, &[], slow, &[]);
-    builder.seal_block(look);
-
-    builder.switch_to_block(look);
-    let lexical = builder.ins().load(
-        types::I64,
-        MemFlagsData::new(),
-        vm,
-        Offset32::new(VM_LEXICAL_ENV_OFFSET as i32),
-    );
-    let body = builder.ins().load(
-        types::I64,
-        MemFlagsData::new(),
-        vm,
-        Offset32::new(VM_BODY_CONTEXT_OFFSET as i32),
-    );
-    let present = builder.ins().icmp_imm_u(IntCC::NotEqual, body, 0);
-    let base = builder.ins().select(present, body, lexical);
-    let run = builder.ins().iadd_imm_s(vm, VM_CTX_RUN_OFFSET as i64);
-    let key = builder.ins().load(
-        types::I64,
-        MemFlagsData::new(),
-        run,
-        Offset32::new(SLOT_RUN_KEY_OFFSET as i32),
-    );
-    let cursor = builder.ins().load(
-        types::I64,
-        MemFlagsData::new(),
-        run,
-        Offset32::new(SLOT_RUN_CURSOR_OFFSET as i32),
-    );
-    let len = builder.ins().load(
-        types::I64,
-        MemFlagsData::new(),
-        run,
-        Offset32::new(SLOT_RUN_LEN_OFFSET as i32),
-    );
-    let same_env = builder.ins().icmp(IntCC::Equal, base, key);
-    let has_cursor = builder.ins().icmp_imm_u(IntCC::NotEqual, cursor, 0);
-    let in_bounds = builder
-        .ins()
-        .icmp_imm_u(IntCC::UnsignedGreaterThan, len, index as i64);
-    let ok = builder.ins().band(same_env, has_cursor);
-    let ok = builder.ins().band(ok, in_bounds);
-    builder.ins().brif(ok, probe, &[], slow, &[]);
-    builder.seal_block(probe);
-
-    builder.switch_to_block(probe);
-    let slots = builder
-        .ins()
-        .load(types::I64, MemFlagsData::new(), cursor, Offset32::new(0));
-    let has_run = builder.ins().icmp_imm_u(IntCC::NotEqual, slots, 0);
-    builder.ins().brif(has_run, deref, &[], slow, &[]);
-    builder.seal_block(deref);
-
-    builder.switch_to_block(deref);
-    let slot_value = builder.ins().load(
-        types::I64,
-        MemFlagsData::new(),
-        slots,
-        Offset32::new((index as usize * std::mem::size_of::<crux::Value>()) as i32),
-    );
-    let initialized = builder.ins().icmp_imm_u(
-        IntCC::NotEqual,
-        slot_value,
-        crux::value::UNINITIALIZED_BITS as i64,
-    );
-    builder.def_var(value, slot_value);
-    builder.ins().brif(initialized, merge, &[], slow, &[]);
-
+    if !crate::compiler::ctx_walk_enabled() {
+        builder.ins().jump(slow, &[]);
+    } else {
+        let look = builder.create_block();
+        let has_vm = builder.ins().icmp_imm_u(IntCC::NotEqual, vm, 0);
+        builder.ins().brif(has_vm, look, &[], slow, &[]);
+        builder.seal_block(look);
+        builder.switch_to_block(look);
+        let body = builder.ins().load(
+            types::I64,
+            MemFlagsData::new(),
+            vm,
+            Offset32::new(VM_BODY_CONTEXT_OFFSET as i32),
+        );
+        let present = builder.ins().icmp_imm_u(IntCC::NotEqual, body, 0);
+        let probe = builder.create_block();
+        builder.ins().brif(present, probe, &[], slow, &[]);
+        builder.seal_block(probe);
+        builder.switch_to_block(probe);
+        // `body` is a `Gc<EnvRecord>` box pointer; the record begins past the
+        // box header.
+        let record = builder
+            .ins()
+            .iadd_imm_s(body, runtime::jit::env_record_offset() as i64);
+        let tag = builder.ins().load(
+            types::I8,
+            MemFlagsData::new(),
+            record,
+            Offset32::new(ENV_TAG_OFFSET as i32),
+        );
+        let is_decl = builder
+            .ins()
+            .icmp_imm_u(IntCC::Equal, tag, ENV_DECLARATIVE_TAG as i64);
+        let deref = builder.create_block();
+        builder.ins().brif(is_decl, deref, &[], slow, &[]);
+        builder.seal_block(deref);
+        builder.switch_to_block(deref);
+        let decl = builder.ins().iadd_imm_s(
+            record,
+            runtime::jit::env_declarative_payload_offset() as i64,
+        );
+        let slots = builder.ins().load(
+            types::I64,
+            MemFlagsData::new(),
+            decl,
+            Offset32::new(ENV_DECL_SLOTS_OFFSET as i32),
+        );
+        let len32 = builder.ins().load(
+            types::I32,
+            MemFlagsData::new(),
+            decl,
+            Offset32::new(ENV_DECL_RUN_LEN_OFFSET as i32),
+        );
+        let len = builder.ins().uextend(types::I64, len32);
+        let has_slots = builder.ins().icmp_imm_u(IntCC::NotEqual, slots, 0);
+        let in_bounds = builder
+            .ins()
+            .icmp_imm_u(IntCC::UnsignedGreaterThan, len, index as i64);
+        let ok = builder.ins().band(has_slots, in_bounds);
+        let load = builder.create_block();
+        builder.ins().brif(ok, load, &[], slow, &[]);
+        builder.seal_block(load);
+        builder.switch_to_block(load);
+        let slot_value = builder.ins().load(
+            types::I64,
+            MemFlagsData::new(),
+            slots,
+            Offset32::new((index as usize * std::mem::size_of::<crux::Value>()) as i32),
+        );
+        let initialized = builder.ins().icmp_imm_u(
+            IntCC::NotEqual,
+            slot_value,
+            crux::value::UNINITIALIZED_BITS as i64,
+        );
+        builder.def_var(value, slot_value);
+        builder.ins().brif(initialized, merge, &[], slow, &[]);
+    }
     builder.seal_block(slow);
     builder.switch_to_block(slow);
     let depth = builder.ins().iconst(types::I64, 0);
@@ -3524,7 +3527,6 @@ fn emit_context_read(
     )?;
     builder.def_var(value, res);
     builder.ins().jump(merge, &[]);
-
     builder.seal_block(merge);
     builder.switch_to_block(merge);
     Ok(builder.use_var(value))

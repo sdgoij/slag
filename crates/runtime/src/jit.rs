@@ -557,6 +557,66 @@ pub const VM_LEX_RUN_OFFSET: usize = std::mem::offset_of!(Vm, lex_run);
 pub const SLOT_RUN_KEY_OFFSET: usize = std::mem::offset_of!(crate::ir::SlotRun, key);
 pub const SLOT_RUN_CURSOR_OFFSET: usize = std::mem::offset_of!(crate::ir::SlotRun, cursor);
 pub const SLOT_RUN_LEN_OFFSET: usize = std::mem::offset_of!(crate::ir::SlotRun, len);
+
+/// Inline capture-context read layout (see `emit_context_slot_read`): the
+/// `EnvRecord` tag lives at offset 0 as a `u8` (`#[repr(u8)]`), and a
+/// `Declarative` record's slots run is reached through its `DeclarativeEnv`
+/// payload. The payload offset is a property of the enum's layout, so it is
+/// measured once rather than assumed; the field offsets are compile-time
+/// `offset_of!`s.
+pub const ENV_TAG_OFFSET: usize = 0;
+pub const ENV_DECLARATIVE_TAG: u8 = 0;
+pub const ENV_DECL_SLOTS_OFFSET: usize = std::mem::offset_of!(crate::env::DeclarativeEnv, slots);
+pub const ENV_DECL_RUN_LEN_OFFSET: usize =
+    std::mem::offset_of!(crate::env::DeclarativeEnv, run_len);
+
+/// The byte offset from an `EnvRecord` value to its `Declarative` payload.
+///
+/// Measured from a stack value (the layout is a property of the type, the same
+/// on the GC heap); cached for the process. The compiled read validates the
+/// tag byte before treating a box as declarative, and declines to the helper
+/// when the tag does not match, so a layout surprise costs speed, never
+/// correctness.
+pub fn env_declarative_payload_offset() -> usize {
+    use std::sync::OnceLock;
+    static OFF: OnceLock<usize> = OnceLock::new();
+    *OFF.get_or_init(|| {
+        let record = crate::env::EnvRecord::Declarative(crate::env::DeclarativeEnv::new(None));
+        let base = std::ptr::from_ref(&record) as usize;
+        let payload = match &record {
+            crate::env::EnvRecord::Declarative(env) => std::ptr::from_ref(env) as usize,
+            _ => unreachable!(),
+        };
+        payload - base
+    })
+}
+
+/// The byte offset from a `Gc<EnvRecord>` box base (the value a
+/// `body_context`/`lexical_env` field stores) to the `EnvRecord` payload the
+/// handle derefs to. The compiled walk adds this before reading the tag.
+pub fn env_record_offset() -> usize {
+    use std::sync::OnceLock;
+    static OFF: OnceLock<usize> = OnceLock::new();
+    *OFF.get_or_init(crux::heap::gc_payload_offset::<crate::env::EnvRecord>)
+}
+
+/// Whether the inline capture-context read's layout assumptions hold on this
+/// build: the `EnvRecord` discriminant is a `u8` at offset 0 equal to
+/// `ENV_DECLARATIVE_TAG`, and the declarative payload sits past the tag. The
+/// compiled walk validates the tag before reading, so this is a belt-and-braces
+/// check: if it ever returns false the seam disables the walk and every read
+/// takes the helper (slower, still correct).
+pub fn env_layout_is_inline_readable() -> bool {
+    use std::sync::OnceLock;
+    static OK: OnceLock<bool> = OnceLock::new();
+    *OK.get_or_init(|| {
+        let record = crate::env::EnvRecord::Declarative(crate::env::DeclarativeEnv::new(None));
+        let base = std::ptr::from_ref(&record) as *const u8;
+        // SAFETY: the discriminant is the first byte of a `repr(C, u8)` enum.
+        let tag = unsafe { *base.add(ENV_TAG_OFFSET) };
+        tag == ENV_DECLARATIVE_TAG && env_declarative_payload_offset() >= 1
+    })
+}
 pub const VM_IP_OFFSET: usize = std::mem::offset_of!(Vm, ip);
 /// The fused loop's counter (`Vm::loop_counter`, a raw `f64`). A compiled
 /// counter loop keeps it in a register and never writes the field, so a guard

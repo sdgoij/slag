@@ -21,12 +21,13 @@ pub type EnvRef = Handle<EnvRecord>;
 
 /// The Environment Record type hierarchy (spec 9.2.1).
 #[derive(Debug)]
+#[repr(C, u8)]
 pub enum EnvRecord {
-    Declarative(DeclarativeEnv),
-    Object(ObjectEnv),
-    Function(FunctionEnv),
-    Global(GlobalEnv),
-    Module(ModuleEnv),
+    Declarative(DeclarativeEnv) = 0,
+    Object(ObjectEnv) = 1,
+    Function(FunctionEnv) = 2,
+    Global(GlobalEnv) = 3,
+    Module(ModuleEnv) = 4,
 }
 
 impl EnvRecord {
@@ -553,7 +554,12 @@ pub struct DeclarativeEnv {
     shared: std::cell::Cell<Option<Handle<EnvNames>>>,
     /// The first value of the trailing run (`shared`'s slot count of them), or
     /// null when the values live in `bindings`.
-    slots: std::cell::Cell<*mut Value>,
+    pub(crate) slots: std::cell::Cell<*mut Value>,
+    /// The width of the trailing run (`shared`'s slot count), 0 when the
+    /// values live in `bindings`. Mirrors `slots` so a compiled context read
+    /// can bounds-check the run through one fixed-offset load instead of
+    /// reaching the shared names table.
+    pub(crate) run_len: std::cell::Cell<u32>,
     /// `using` and Annex B state, allocated on first use. Ordinary scopes —
     /// every block, every per-iteration copy, every function record — carry
     /// neither, and the two vectors were half of the record's footprint; the
@@ -665,6 +671,7 @@ impl DeclarativeEnv {
             bindings: RefCell::new(Vec::new()),
             shared: std::cell::Cell::new(None),
             slots: std::cell::Cell::new(std::ptr::null_mut()),
+            run_len: std::cell::Cell::new(0),
             extras: RefCell::new(None),
             is_catch_param: std::cell::Cell::new(false),
             context_transparent: std::cell::Cell::new(false),
@@ -727,6 +734,7 @@ impl DeclarativeEnv {
         *self.bindings.borrow_mut() = bindings;
         self.shared.set(None);
         self.slots.set(std::ptr::null_mut());
+        self.run_len.set(0);
     }
 
     fn with_extras<R>(&self, f: impl FnOnce(&mut EnvExtras) -> R) -> R {
@@ -1679,6 +1687,7 @@ pub fn new_per_iteration_environment(
                 let declarative = DeclarativeEnv::new(outer);
                 declarative.shared.set(Some(shared));
                 declarative.slots.set(run);
+                declarative.run_len.set(names.len() as u32);
                 payload.write(EnvRecord::Declarative(declarative));
                 for (index, name) in names.iter().enumerate() {
                     match source.get_binding_value(name, false) {
@@ -1728,6 +1737,7 @@ pub fn new_fixed_environment(
                 let declarative = DeclarativeEnv::new(outer);
                 declarative.shared.set(Some(shared));
                 declarative.slots.set(run);
+                declarative.run_len.set(shared.len() as u32);
                 payload.write(EnvRecord::Declarative(declarative));
                 for index in 0..shared.len() {
                     run.add(index).write(value_at(index));

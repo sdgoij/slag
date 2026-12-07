@@ -491,6 +491,15 @@ pub const GC_FLAG_YOUNG: u32 = FLAG_YOUNG;
 /// Equality forwards to the pointee (like `Rc`), so `ValueKind`'s derived
 /// `PartialEq` keeps its old semantics: strings compare by content, objects
 /// by identity (their `PartialEq` is id-based).
+/// The byte offset from a `Gc` box base to the payload the handle derefs to.
+///
+/// A `Gc<T>` value stores the `GcBox` address; `deref` reaches `T` at
+/// `box + gc_payload_offset`. Compiled code that reads a `Gc`-typed field as a
+/// raw pointer must add this to reach the `T` the Rust side sees.
+pub fn gc_payload_offset<T: Trace>() -> usize {
+    std::mem::offset_of!(GcBox<T>, data)
+}
+
 pub struct Gc<T: ?Sized + Trace> {
     ptr: NonNull<GcBox<T>>,
     _not_send_sync: std::marker::PhantomData<*mut ()>,

@@ -122,6 +122,20 @@ Each of these has a section in the file named; none is guessable from the code.
   (`member-reads.md` §35.2): the chain probe must decline while
   `Function::props_pending` is set, or it serves the prototype's `name` for a
   pending function.
+- **A polymorphic closure site thrashed the single-entry context-run cache**
+  (`.notes/context-read-inline-walk.md`): 64 closures alternating
+  (`fns[i & 63](i)`) made the one-entry `ctx_run` cache miss on every read. A
+  depth-0 capture read is now an inline env walk (`emit_context_slot_read` /
+  `emit_context_read`; `SLAG_CTX_WALK` seam) that reads the `Declarative`
+  record's `slots`/`run_len` cells behind a tag check and declines to the
+  helper otherwise. It relies on `EnvRecord` being `#[repr(C, u8)]` (tag at
+  offset 0), the new `DeclarativeEnv::run_len`, and
+  `crux::heap::gc_payload_offset` (a `Gc<T>` stores the **box** pointer, not
+  `&*gc`). Measured ~6% on `calls/closure_capture`. But the helper is only
+  ~1.5 ns, so this proves the context read is **not** the closure-lane cost —
+  the ~24 ns/iteration there is the call/frame/env-setup machinery. Do not
+  re-derive a context-read win from a 1-vs-64-closure probe (it folds in
+  megamorphic dispatch).
 
 ## 15. Validation
 

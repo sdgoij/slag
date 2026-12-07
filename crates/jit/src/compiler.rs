@@ -45,10 +45,10 @@ use runtime::ir::{
 use runtime::jit::{
     AGENT_REALM_COUNT_OFFSET, BUILDER_BUF_OFFSET, BUILDER_CAP_OFFSET, BUILDER_ENABLED_OFFSET,
     BUILDER_LEN_OFFSET, BUILDER_OWNER_OFFSET, BUILDER_RHS_BITS_OFFSET, BUILDER_RHS_OK_OFFSET,
-    BUILDER_RHS_UNIT_OFFSET, CertifiedInlineInfo, DISPATCH_DEOPT, GlobalValueCell, HELPER_COUNT,
+    BUILDER_RHS_UNIT_OFFSET, CertifiedInlineInfo, DISPATCH_DEOPT, ENV_DECL_RUN_LEN_OFFSET,
+    ENV_DECL_SLOTS_OFFSET, ENV_DECLARATIVE_TAG, ENV_TAG_OFFSET, GlobalValueCell, HELPER_COUNT,
     JIT_DEOPT_PROBE, JIT_GC_PROBE_INTERVAL, JIT_HELPER_COUNTS, JitCallContext,
-    LEAF_CALL_RECORD_SHIFT, LeafCallRecord, LeafInlineInfo, SLOT_RUN_CURSOR_OFFSET,
-    SLOT_RUN_KEY_OFFSET, SLOT_RUN_LEN_OFFSET, TYPED_ARRAY_LENGTH_SENTINEL,
+    LEAF_CALL_RECORD_SHIFT, LeafCallRecord, LeafInlineInfo, TYPED_ARRAY_LENGTH_SENTINEL,
     VM_ARRAY_INDEX_STACK_LEN_OFFSET, VM_ASYNC_FOR_OF_STACK_LEN_OFFSET, VM_BODY_CONTEXT_OFFSET,
     VM_BUILDER_OFFSET, VM_COMPLETION_IS_EMPTY_OFFSET, VM_COMPLETION_OFFSET, VM_CTX_RUN_OFFSET,
     VM_DESTRUCTURE_STACK_LEN_OFFSET, VM_ENV_STACK_LEN_OFFSET, VM_FOR_IN_STACK_LEN_OFFSET,
@@ -635,6 +635,22 @@ fn chain_probe_enabled() -> bool {
         std::env::var("SLAG_CHAIN_PROBE")
             .map(|v| v != "0")
             .unwrap_or(true)
+    })
+}
+
+/// Whether the inline capture-context walk is emitted (`SLAG_CTX_WALK=0`
+/// disables it, forcing every context read through the `load_context` helper).
+/// A same-binary seam: on a polymorphic call site the walk replaces a helper
+/// call per read, and the delta is large enough that a cross-binary comparison
+/// would also mix in native layout.
+pub(crate) fn ctx_walk_enabled() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("SLAG_CTX_WALK")
+            .map(|v| v != "0")
+            .unwrap_or(true)
+            && runtime::jit::env_layout_is_inline_readable()
     })
 }
 
@@ -5594,112 +5610,136 @@ impl<'a> Lowerer<'a> {
 
     /// The compiled depth-0 context-slot read.
     ///
-    /// `run_offset` selects the Vm's resolved slot run (`VM_CTX_RUN_OFFSET` for a
-    /// capture-context read, `VM_LEX_RUN_OFFSET` for a per-iteration one) and
-    /// `key_from_body` says how the key is derived: the capture-context read
-    /// resolves from `body_context` when a body set one, else from
-    /// `lexical_env` (the `context_chain_env` base), while a per-iteration read
-    /// addresses `lexical_env` itself. The run serves the read only when the
-    /// live environment still IS the one it was resolved from, the slot is in
-    /// bounds, and the slot is initialized; everything else takes `helper`,
-    /// which re-resolves through the env machinery and refreshes the cache. A
-    /// miss must never produce a value.
+    /// The read walks the live environment record in machine code instead of
+    /// consulting a resolved-run cache: the environment a compiled body
+    /// addresses is its own fixed-shape capture context (a `Declarative`
+    /// `EnvRecord`), so the slot run is reached by fixed offsets from the box.
+    /// A polymorphic call site (many closures alternating) made the old
+    /// single-entry run cache thrash, taking the helper on every read. The walk
+    /// validates the record's tag and its `slots`/`run_len` cells, and declines
+    /// to `helper` whenever anything does not match — a non-declarative record,
+    /// a dynamic `bindings` record, a materialized run, an out-of-bounds slot,
+    /// or an uninitialized (TDZ) slot. A declined read must never produce a
+    /// value; the helper re-resolves through the env machinery.
+    ///
+    /// `key_from_body` selects the environment walked: a capture-context read
+    /// walks `body_context` (a null body context declines — the interpreter's
+    /// `context_chain_env` base is then a transparent lexical env this walk
+    /// does not model), while a per-iteration read walks `lexical_env` itself.
+    /// `run_offset` is retained for the callers' symmetry but is unused now.
     fn emit_context_slot_read(
         &mut self,
-        run_offset: usize,
+        _run_offset: usize,
         key_from_body: bool,
         index: usize,
         helper: Helper,
     ) -> Result<ClifValue, Unsupported> {
         let value_var = self.builder.declare_var(types::I64);
+        let base_var = self.builder.declare_var(types::I64);
         let vm_ptr = self.vm_ptr();
-        let look = self.builder.create_block();
-        let probe = self.builder.create_block();
         let slow = self.builder.create_block();
         let merge = self.builder.create_block();
-        // A null `vm` (the scaffold's bare ctx) has nothing to read: never
-        // dereference it — the helper answers for that harness.
-        let has_vm = self.builder.ins().icmp_imm_u(IntCC::NotEqual, vm_ptr, 0);
-        self.builder.ins().brif(has_vm, look, &[], slow, &[]);
-        self.builder.switch_to_block(look);
-        self.builder.seal_block(look);
-        let lexical = self.builder.ins().load(
-            types::I64,
-            MemFlagsData::new(),
-            vm_ptr,
-            Offset32::new(VM_LEXICAL_ENV_OFFSET as i32),
-        );
-        let base = if key_from_body {
-            let body = self.builder.ins().load(
+        if !ctx_walk_enabled() {
+            self.builder.ins().jump(slow, &[]);
+        } else {
+            let look = self.builder.create_block();
+            // A null `vm` (the scaffold's bare ctx) has nothing to read: never
+            // dereference it — the helper answers for that harness.
+            let has_vm = self.builder.ins().icmp_imm_u(IntCC::NotEqual, vm_ptr, 0);
+            self.builder.ins().brif(has_vm, look, &[], slow, &[]);
+            self.builder.switch_to_block(look);
+            self.builder.seal_block(look);
+            let pick = self.builder.create_block();
+            if key_from_body {
+                let body = self.builder.ins().load(
+                    types::I64,
+                    MemFlagsData::new(),
+                    vm_ptr,
+                    Offset32::new(VM_BODY_CONTEXT_OFFSET as i32),
+                );
+                let present = self.builder.ins().icmp_imm_u(IntCC::NotEqual, body, 0);
+                let cap = self.builder.create_block();
+                self.builder.ins().brif(present, cap, &[], slow, &[]);
+                self.builder.switch_to_block(cap);
+                self.builder.seal_block(cap);
+                self.builder.def_var(base_var, body);
+                self.builder.ins().jump(pick, &[]);
+            } else {
+                let lexical = self.builder.ins().load(
+                    types::I64,
+                    MemFlagsData::new(),
+                    vm_ptr,
+                    Offset32::new(VM_LEXICAL_ENV_OFFSET as i32),
+                );
+                self.builder.def_var(base_var, lexical);
+                self.builder.ins().jump(pick, &[]);
+            }
+            self.builder.switch_to_block(pick);
+            self.builder.seal_block(pick);
+            let base = self.builder.use_var(base_var);
+            // `base` is a `Gc<EnvRecord>` box pointer; the record begins past the
+            // box header.
+            let record = self
+                .builder
+                .ins()
+                .iadd_imm_s(base, runtime::jit::env_record_offset() as i64);
+            // The environment must be a `Declarative` record (the only shape a
+            // certified body's capture context takes). Anything else declines.
+            let tag = self.builder.ins().load(
+                types::I8,
+                MemFlagsData::new(),
+                record,
+                Offset32::new(ENV_TAG_OFFSET as i32),
+            );
+            let is_decl =
+                self.builder
+                    .ins()
+                    .icmp_imm_u(IntCC::Equal, tag, ENV_DECLARATIVE_TAG as i64);
+            let probe = self.builder.create_block();
+            self.builder.ins().brif(is_decl, probe, &[], slow, &[]);
+            self.builder.switch_to_block(probe);
+            self.builder.seal_block(probe);
+            let decl = self.builder.ins().iadd_imm_s(
+                record,
+                runtime::jit::env_declarative_payload_offset() as i64,
+            );
+            let slots = self.builder.ins().load(
                 types::I64,
                 MemFlagsData::new(),
-                vm_ptr,
-                Offset32::new(VM_BODY_CONTEXT_OFFSET as i32),
+                decl,
+                Offset32::new(ENV_DECL_SLOTS_OFFSET as i32),
             );
-            let present = self.builder.ins().icmp_imm_u(IntCC::NotEqual, body, 0);
-            self.builder.ins().select(present, body, lexical)
-        } else {
-            lexical
-        };
-        let run = self.builder.ins().iadd_imm_s(vm_ptr, run_offset as i64);
-        let key = self.builder.ins().load(
-            types::I64,
-            MemFlagsData::new(),
-            run,
-            Offset32::new(SLOT_RUN_KEY_OFFSET as i32),
-        );
-        let cursor = self.builder.ins().load(
-            types::I64,
-            MemFlagsData::new(),
-            run,
-            Offset32::new(SLOT_RUN_CURSOR_OFFSET as i32),
-        );
-        let len = self.builder.ins().load(
-            types::I64,
-            MemFlagsData::new(),
-            run,
-            Offset32::new(SLOT_RUN_LEN_OFFSET as i32),
-        );
-        let same_env = self.builder.ins().icmp(IntCC::Equal, base, key);
-        let same_env = self.bint(same_env);
-        let has_cursor = self.builder.ins().icmp_imm_u(IntCC::NotEqual, cursor, 0);
-        let has_cursor = self.bint(has_cursor);
-        let in_bounds =
-            self.builder
-                .ins()
-                .icmp_imm_u(IntCC::UnsignedGreaterThan, len, index as i64);
-        let in_bounds = self.bint(in_bounds);
-        let ok = self.builder.ins().band(same_env, has_cursor);
-        let ok = self.builder.ins().band(ok, in_bounds);
-        self.builder.ins().brif(ok, probe, &[], slow, &[]);
-        self.builder.switch_to_block(probe);
-        self.builder.seal_block(probe);
-        // The record's own `slots` cell, re-read: a record that materialized
-        // back into `bindings` nulls it, which must miss.
-        let slots =
-            self.builder
-                .ins()
-                .load(types::I64, MemFlagsData::new(), cursor, Offset32::new(0));
-        let has_run = self.builder.ins().icmp_imm_u(IntCC::NotEqual, slots, 0);
-        let has_run = self.bint(has_run);
-        let deref = self.builder.create_block();
-        self.builder.ins().brif(has_run, deref, &[], slow, &[]);
-        self.builder.switch_to_block(deref);
-        self.builder.seal_block(deref);
-        let value = self.builder.ins().load(
-            types::I64,
-            MemFlagsData::new(),
-            slots,
-            Offset32::new((index * std::mem::size_of::<Value>()) as i32),
-        );
-        let initialized = self.builder.ins().icmp_imm_u(
-            IntCC::NotEqual,
-            value,
-            crux::value::UNINITIALIZED_BITS as i64,
-        );
-        let initialized = self.bint(initialized);
-        self.builder.def_var(value_var, value);
-        self.builder.ins().brif(initialized, merge, &[], slow, &[]);
+            let len32 = self.builder.ins().load(
+                types::I32,
+                MemFlagsData::new(),
+                decl,
+                Offset32::new(ENV_DECL_RUN_LEN_OFFSET as i32),
+            );
+            let len = self.builder.ins().uextend(types::I64, len32);
+            let has_slots = self.builder.ins().icmp_imm_u(IntCC::NotEqual, slots, 0);
+            let in_bounds =
+                self.builder
+                    .ins()
+                    .icmp_imm_u(IntCC::UnsignedGreaterThan, len, index as i64);
+            let ok = self.builder.ins().band(has_slots, in_bounds);
+            let deref = self.builder.create_block();
+            self.builder.ins().brif(ok, deref, &[], slow, &[]);
+            self.builder.switch_to_block(deref);
+            self.builder.seal_block(deref);
+            let value = self.builder.ins().load(
+                types::I64,
+                MemFlagsData::new(),
+                slots,
+                Offset32::new((index * std::mem::size_of::<Value>()) as i32),
+            );
+            let initialized = self.builder.ins().icmp_imm_u(
+                IntCC::NotEqual,
+                value,
+                crux::value::UNINITIALIZED_BITS as i64,
+            );
+            self.builder.def_var(value_var, value);
+            self.builder.ins().brif(initialized, merge, &[], slow, &[]);
+        }
         self.builder.seal_block(slow);
         self.builder.switch_to_block(slow);
         let depth_imm = self.builder.ins().iconst(types::I64, 0);
