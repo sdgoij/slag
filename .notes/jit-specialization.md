@@ -622,3 +622,35 @@ green, clippy clean.
 navier-stokes now lifts every body. crypto has one body left bailing on
 `UpdateMemberComputed` (`a[k]++`); lifting it needs an `Op::ElementUpdate` whose
 slow path returns `ToNumeric(old)` for the postfix result, which is the next cut.
+
+## S10 (2026-12-07): lift `a[k]++` (UpdateMemberComputed) — crypto 2.8x
+
+The last blocker on crypto was one body that bailed the lift on
+`UpdateMemberComputed` (`a[k]++` / `a[k]--`). It is the bignum division loop
+(`bdiv`: `x_array[++j]++`), and it was hot: crypto's whole score sat on it. With
+the body lifted, **crypto goes ~825 -> ~2340 (+184%)** on the same Octane row.
+The benchmark validates its own output (RSA decrypt must round-trip to `TEXT`,
+else it throws `NotifyError`), so the score is a correct run, not a miscompile
+that skips work.
+
+The lift needs no new op or helper. `GetMemberComputedKeep` already read `old`
+and prepared the write-side key, so `UpdateMemberComputed` only has to (a)
+guard `old` is a `Number` and, on success, compute `old ± 1` through the
+tag-free float op and store through the inline element path, or (b) resume the
+interpreter at THIS step otherwise (BigInt, or a string/object needing
+`ToNumeric`). The deopt mirrors the whole operand stack (`args[1..]` still holds
+`object, key, old`), so the interpreter re-runs the update from the already-read
+`old` and the already-converted key — neither the read nor `ToPropertyKey`
+repeats. A non-number element therefore makes that one call interpret the rest
+of the body (a deopt), which is rare and correct; a numeric array never deopts.
+
+Dashboard after S8-S10 (min-of-5): richards 716, deltablue 665, crypto 2345,
+splay 3382, raytrace 433, earley 593, regexp 44.7, navier 7678; **geomean
+871.5**, up from ~731 at the start of the session (~+19%). Corpus results
+identical 83/83 opt-lift vs `SLAG_OPT=0`, `cargo test --workspace` green, clippy
+clean.
+
+Every Octane row now lifts every body it runs with the optimizing tier; the
+remaining big lever is the optimizing tier's per-member-read expansion
+(`MemberCellLoad` + `MemberGuard` probe the value cell twice and emit a large
+never-run slow path).

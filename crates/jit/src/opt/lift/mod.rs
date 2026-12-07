@@ -791,6 +791,9 @@ fn stack_delta(step: &Step) -> Result<i32, Unsupported> {
         // original key and pushes the prepared key and the read value (net -1),
         // leaving the original object below for the write.
         Step::GetMemberComputedKeep => -1,
+        // `UpdateMemberComputed` pops `(object, key, old)` and pushes the
+        // update's result (the new value for prefix, the old for postfix): -2.
+        Step::UpdateMemberComputed { .. } => -2,
         // The pause/step protocol's debug point (§14.4): a no-op on every
         // compiled tier for the same reason as `emit_step`'s arm. Refusing it
         // here does not just add a branch, it demotes the whole body from the
@@ -1397,6 +1400,68 @@ fn emit_step(
                 );
                 stack.push(new);
             }
+        }
+        // A computed member update (`a[k]++` / `a[k]--`, stack `[object, key,
+        // old]`; `key` was already prepared for the write by
+        // `GetMemberComputedKeep`). A Number old updates inline (`old_numeric ==
+        // old`): `old ± 1` through the tag-free float op, then the inline
+        // element store, and the result is the new value (prefix) or old
+        // (postfix). Any other old (a BigInt, or a string/object needing
+        // `ToNumeric`) resumes the interpreter at THIS step, which re-runs the
+        // update from the mirrored stack — the read and `ToPropertyKey` already
+        // ran once, so neither repeats.
+        Step::UpdateMemberComputed { op, prefix } => {
+            let n = stack.len();
+            if n < 3 {
+                return Err(Unsupported::Stack);
+            }
+            let old = stack[n - 1];
+            let one = builder.emit(
+                block,
+                Op::Const,
+                &[],
+                Type::Number,
+                Effects::pure(),
+                Imm::Float(1.0),
+            );
+            // Guard `old` is a Number; on failure the deopt mirrors the whole
+            // operand stack (`args[1..]`, which still holds object, key, old)
+            // and resumes this step.
+            let mut args = Vec::with_capacity(n + 1);
+            args.push(old);
+            args.extend(stack.iter().copied());
+            let guarded = builder.emit(
+                block,
+                Op::GuardType,
+                &args,
+                Type::Number,
+                Effects::pure(),
+                Imm::Int(index as i32),
+            );
+            let binop = if *op == UpdateOp::Increment {
+                Op::Add
+            } else {
+                Op::Sub
+            };
+            let new = builder.emit(
+                block,
+                binop,
+                &[guarded, one],
+                Type::Number,
+                binop.default_effects(),
+                Imm::None,
+            );
+            stack.pop();
+            let key = stack.pop().ok_or(Unsupported::Stack)?;
+            let object = stack.pop().ok_or(Unsupported::Stack)?;
+            builder.emit_void(
+                block,
+                Op::ElementStore,
+                &[object, key, new],
+                Op::ElementStore.default_effects(),
+                Imm::None,
+            );
+            stack.push(if *prefix { new } else { guarded });
         }
         // A global read through the global object (`LoadGlobal`); the same
         // opaque effect until proven data.
@@ -3756,6 +3821,37 @@ mod tests {
         assert!(all.contains(&Op::ElementLoad), "read half: {all:?}");
         assert!(all.contains(&Op::Add), "compound binary op: {all:?}");
         assert!(all.contains(&Op::ElementStore), "write half: {all:?}");
+    }
+
+    #[test]
+    fn lifts_a_computed_update() {
+        // `a[i]++`: object, key, `Dup2`, `GetMemberComputedKeep`,
+        // `UpdateMemberComputed`. The lift prepares the key once, reads through
+        // it, guards the old value `Number` (else resume the interpreter at the
+        // update step), and inlines `old ± 1` + the element store.
+        let b = body(
+            vec![
+                Step::Push(Value::Number(0.0)),
+                Step::Push(Value::Number(1.0)),
+                Step::Dup2,
+                Step::GetMemberComputedKeep,
+                Step::UpdateMemberComputed {
+                    op: UpdateOp::Increment,
+                    prefix: false,
+                },
+                Step::Return,
+            ],
+            4,
+        );
+        let func = lift(&b).expect("a computed update lifts");
+        let all: Vec<Op> = (0..func.block_count() as u32)
+            .flat_map(|k| ops(&func, k))
+            .collect();
+        assert!(all.contains(&Op::ElementKey), "{all:?}");
+        assert!(all.contains(&Op::ElementLoad), "{all:?}");
+        assert!(all.contains(&Op::GuardType), "number guard: {all:?}");
+        assert!(all.contains(&Op::Add), "increment: {all:?}");
+        assert!(all.contains(&Op::ElementStore), "{all:?}");
     }
 
     #[test]

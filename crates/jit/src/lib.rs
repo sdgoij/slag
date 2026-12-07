@@ -2639,6 +2639,41 @@ mod tests {
     }
 
     #[test]
+    fn opt_tier_computed_update_matches_the_interpreter() {
+        // `a[k]++` / `++a[k]` lifts with a Number guard on the old value: a
+        // numeric element updates inline, while a string or BigInt element
+        // resumes the interpreter at the update step (its `ToNumeric` runs once,
+        // from the already-read old). Both the inline and the deopt path must
+        // match the interpreter.
+        let source = "function postfix(o, k) { return o[k]++; } \
+                      function prefix(o, k) { return ++o[k]; } \
+                      var a = [10, 20]; \
+                      var r1 = postfix(a, 0); \
+                      var r2 = prefix(a, 1); \
+                      var s = ['5']; \
+                      var r3 = postfix(s, 0); \
+                      var bi = [5n]; \
+                      var r4 = postfix(bi, 0); \
+                      var r5 = prefix(bi, 0); \
+                      r1 + r2 + r3 + a[0] + a[1] + s[0] \
+                        + Number(r4) + Number(r5) + Number(bi[0]);";
+        let interp = {
+            let mut agent = runtime::Agent::new();
+            agent.initialize_host_defined_realm().expect("realm");
+            agent.run_script(source).expect("interp runs")
+        };
+        let before = crate::opt_lower::OPT_COMPILED.load(Ordering::Relaxed);
+        let (value, compiled) = with_opt_jit_agent(|agent| agent.run_script(source).expect("runs"));
+        let lowered = crate::opt_lower::OPT_COMPILED.load(Ordering::Relaxed) - before;
+        assert_eq!(
+            value, interp,
+            "a computed update must match the interpreter"
+        );
+        assert!(compiled >= 1, "{compiled} bodies compiled");
+        assert!(lowered >= 1, "the optimizing tier lowered {lowered} bodies");
+    }
+
+    #[test]
     fn opt_tier_member_reads_match_the_interpreter() {
         // The tier lifts a property read (`GetMemberName`) into `Op::MemberLoad`
         // and lowers it through the same `get_member_name` helper the per-step
