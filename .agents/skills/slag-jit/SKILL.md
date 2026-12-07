@@ -135,7 +135,10 @@ Each of these has a section in the file named; none is guessable from the code.
   ~1.5 ns, so this proves the context read is **not** the closure-lane cost —
   the ~24 ns/iteration there is the call/frame/env-setup machinery. Do not
   re-derive a context-read win from a 1-vs-64-closure probe (it folds in
-  megamorphic dispatch).
+  megamorphic dispatch). The call-lane mechanism itself is in
+  `.notes/call-lane-diagnosis.md`: a leaf body compiles at the per-step tier
+  with a guarded binary (`x+1` ~30 instructions + a call prologue), and the
+  existing feedback-driven inliner is off after a measured richards regression.
 
 ## 15. Validation
 
