@@ -2927,3 +2927,9 @@ medians reverse between rows. Whole-corpus seam rows (`strings/*`,
 than landed: the scan's few compares are not the cost the profile's
 `string/hash` share is made of (that is `intern`'s process-wide mutex and the
 `RandomState` hashes, and `lookup` hits are already cheap).
+
+## 2026-12-07: `script_globals` is atom-keyed, not `String`-keyed
+
+The EarleyBoyer profile (`--profile prof`, `SLAG_SAMPLE`) put ~5.6% of the run in SipHash of `String` keys plus 3.9% in `Intrinsics::get`. The only `String`-keyed set on a script's compile path is `CompiledBody::script_globals`, and `Compiler::binding` probed it per identifier with `globals.contains(&crux::lookup(name).to_string_lossy())` -- a `String` allocation and a SipHash for every identifier resolution, on names that are already interned `AtomId`s. The set is now `HashSet<AtomId>`, the same key type as its sibling `script_assigned`, so the probe is an integer compare. `analyze_script_scope` builds it as a clone of the `declared` atom set it already had.
+
+A/B against a control binary from the same tree (interleaved, alternating order, best-of and median of 10 rounds, Octane scores): DeltaBlue +4.9% (median +4.9%), EarleyBoyer +1.5%, RayTrace ~0. Corpus values identical in jit / register / jitless; workspace tests green; clippy clean.

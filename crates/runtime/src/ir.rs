@@ -2175,9 +2175,10 @@ pub struct CompiledBody {
     /// declared `var`/function names a script reads and writes directly on
     /// the global object, skipping the env-chain walk. `None` = the
     /// environment-machinery path (modules, eval bodies, uncertified
-    /// scripts). Keys are `String` (not `JsString`) so the set stays free of
-    /// interior-mutability lints.
-    pub script_globals: Option<HashSet<String>>,
+    /// scripts). Keyed by `AtomId` like `script_assigned`: the names are
+    /// already interned atoms, so a `String` key would make every identifier
+    /// resolution allocate a `String` just to probe the set.
+    pub script_globals: Option<HashSet<crux::AtomId>>,
     /// The JIT's compiled-info pointer for this body: `0` = not yet looked
     /// up, `1` = known non-compilable, otherwise a `*const
     /// crate::jit::JitCompiledInfo` owned by the installed jit cache. The
@@ -17999,7 +18000,7 @@ struct Compiler {
     /// declared `var`/function names read and written directly on the
     /// global object (`LoadGlobal`/`StoreGlobal`), skipping the env-chain
     /// walk. `None` (and `ScopeInfo` above) means the environment path.
-    script_globals: Option<HashSet<String>>,
+    script_globals: Option<HashSet<crux::AtomId>>,
     /// The certified script's assigned names (Cut 35 slice 4): the
     /// `CallFastGlobal` fuse requires the callee to be never-assigned (its
     /// global binding is then stable for the whole script — reading it
@@ -18211,7 +18212,7 @@ impl Compiler {
         } else if self
             .script_globals
             .as_ref()
-            .is_some_and(|globals| globals.contains(&crux::lookup(name).to_string_lossy()))
+            .is_some_and(|globals| globals.contains(&name))
         {
             BindingLoc::Global
         } else if let Some((depth, index)) = self.captured_per_iteration(name) {
@@ -28844,16 +28845,12 @@ pub fn debug_print_body(body: &CompiledBody) {
         }
     }
     if let Some(globals) = &body.script_globals {
-        let mut names: Vec<&String> = globals.iter().collect();
+        let mut names: Vec<String> = globals
+            .iter()
+            .map(|name| crux::lookup(*name).to_string_lossy())
+            .collect();
         names.sort();
-        println!(
-            "script globals: {}",
-            names
-                .iter()
-                .map(|name| name.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
+        println!("script globals: {}", names.join(", "))
     }
     println!("env_constant: {}", body.env_constant);
     for (index, step) in body.steps.iter().enumerate() {
@@ -28903,18 +28900,12 @@ pub fn debug_body_to_string(body: &CompiledBody) -> String {
         }
     }
     if let Some(globals) = &body.script_globals {
-        let mut names: Vec<&String> = globals.iter().collect();
+        let mut names: Vec<String> = globals
+            .iter()
+            .map(|name| crux::lookup(*name).to_string_lossy())
+            .collect();
         names.sort();
-        writeln!(
-            out,
-            "script globals: {}",
-            names
-                .iter()
-                .map(|name| name.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
-        )
-        .ok();
+        writeln!(out, "script globals: {}", names.join(", ")).ok();
     }
     writeln!(out, "env_constant: {}", body.env_constant).ok();
     for (index, step) in body.steps.iter().enumerate() {
@@ -33001,7 +32992,11 @@ fn block_decl_shadows_declared(stmts: &[Stmt], declared: &HashSet<crux::AtomId>)
 
 fn analyze_script_scope(
     stmts: &[Stmt],
-) -> Option<(Option<ScriptSlots>, HashSet<String>, HashSet<crux::AtomId>)> {
+) -> Option<(
+    Option<ScriptSlots>,
+    HashSet<crux::AtomId>,
+    HashSet<crux::AtomId>,
+)> {
     let mut names = Vec::new();
     for name in crate::script::top_level_var_declared_names(stmts) {
         names.push(crux::intern_utf8(&name.to_string_lossy()));
@@ -33017,10 +33012,7 @@ fn analyze_script_scope(
     if catch_params.iter().any(|param| names.contains(param)) {
         return None;
     }
-    let globals: HashSet<String> = names
-        .iter()
-        .map(|name| crux::lookup(*name).to_string_lossy())
-        .collect();
+    let globals: HashSet<crux::AtomId> = declared.clone();
     // Cut 35 slice 3: the assigned set is a prepass (the slot scan and the
     // certified-function analysis both need it), and the certified top-level
     // functions stay on the global object — their stable entry-instantiated
