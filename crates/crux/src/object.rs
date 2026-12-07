@@ -11,13 +11,14 @@
 
 use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::fmt;
+use std::hash::BuildHasherDefault;
 use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::{ErrorKind, JsError};
 use crate::function::call;
 use crate::handle::Handle;
-use crate::heap::{GcAny, Trace};
+use crate::heap::{FxHasher, GcAny, Trace};
 use crate::host::LookupPhase;
 use crate::host_array::HostArrayOps;
 use crate::map::canonical_empty_map;
@@ -1304,7 +1305,9 @@ pub struct JsObject {
     /// once the vector is large enough and invalidated by structural changes
     /// (insert/delete). Value updates in place keep it valid. The property
     /// order vector stays authoritative.
-    property_index: RefCell<Option<std::collections::HashMap<PropertyKey, usize>>>,
+    property_index: RefCell<
+        Option<std::collections::HashMap<PropertyKey, usize, BuildHasherDefault<FxHasher>>>,
+    >,
     /// [[PrivateElements]] (spec 10.1.4): private fields and methods added
     /// by InitializeInstanceElements.
     pub private_elements: RefCell<Vec<PrivateElement>>,
@@ -6809,12 +6812,13 @@ mod tests {
     #[test]
     #[cfg(target_pointer_width = "64")]
     fn the_internal_field_slot_costs_no_arena_bytes() {
-        // The `Props` length mirror is the payload's last addition: 432 B
-        // exactly, which is the old layout's padding. With the 16-byte
-        // `GcHeader` that is 448 — the arena's 448-byte class — so the mirror
-        // is free, and it is the LAST byte of headroom: any further field moves
-        // every object up a class.
-        assert_eq!(std::mem::size_of::<JsObject>(), 432);
+        // The `Props` length mirror is the payload's last addition: 416 B,
+        // which is 16 B of padding under the hasher change (the
+        // `property_index` map now uses the 8-byte `FxHasher` instead of the
+        // 16-byte `RandomState`). With the 16-byte `GcHeader` that is 432 —
+        // the arena's 448-byte class — so there is now 16 B of headroom before
+        // any further field moves every object up a class.
+        assert_eq!(std::mem::size_of::<JsObject>(), 416);
     }
 
     #[test]
@@ -7525,7 +7529,9 @@ mod tests {
         );
 
         let indexed = JsObject::ordinary_object_create(None);
-        *indexed.property_index.borrow_mut() = Some(std::collections::HashMap::new());
+        *indexed.property_index.borrow_mut() = Some(std::collections::HashMap::with_hasher(
+            BuildHasherDefault::default(),
+        ));
         assert!(
             (*indexed).drop_releases_heap(),
             "a built key index owns its table"

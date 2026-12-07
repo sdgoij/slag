@@ -2884,3 +2884,26 @@ because the optimizer has no feedback and leaves every dynamic op as a helper
 call — and the staged redesign are in `.notes/jit-specialization.md`; the S0
 baseline dashboard the redesign is judged against is `.notes/jit-baseline.md`.
 The tier gate above is a stopgap around that, not a substitute for it.
+
+## 2026-12-07: `property_index` is Fx-hashed, and the object shrinks 16 bytes
+
+`JsObject::property_index` (the lazy name→position index, built once a
+property vector crosses 16 entries) was the last hot `PropertyKey`-keyed map
+on the default `RandomState`; `Map::transitions` had already moved to
+`FxHasher` (Cut 66). Its keys are atom ids and symbol pointers, not
+attacker-controlled, so Fx is as sound here as there.
+
+The timing is **neutral within noise**: the 83-row corpus total read
+1597.4 ms (5 rounds, this session) against 1601.4 ms for a build from before
+the change, which is well inside the documented 15-25% cross-window drift and
+was NOT a same-session interleaved A/B, so it is not a speedup claim.
+
+The measured win is the layout: `RandomState`'s 16 bytes became `FxHasher`'s
+8, so `size_of::<JsObject>()` dropped 432 → 416. It stays in the same 448-byte
+arena class (16-byte `GcHeader`), which restores 16 bytes of headroom before
+any further field moves every object up a class. The size pin in
+`object::tests::the_internal_field_slot_costs_no_arena_bytes` was updated to
+416 with that reasoning.
+
+Corpus differential identical in jit / register / jitless, `cargo test
+--workspace` green, clippy clean.
