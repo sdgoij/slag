@@ -292,6 +292,26 @@ fn placeholder(name: &str) -> crux::function::NativeFn {
     })
 }
 
+/// The native handler for a Function prototype builtin, so a warm call
+/// dispatches in O(1) instead of running the identity chain in
+/// [`dispatch_call`]. Registered at `Intrinsics::define` time like the other
+/// builtins' handlers. `%Function%` itself has none: the handler ABI passes
+/// `this`, not the callee, and the constructor reads the callee. The chain
+/// stays as the fallback for a name with no handler (the legacy accessors).
+pub(crate) fn handler_for(name: &str) -> Option<crate::function::BuiltinHandler> {
+    match name {
+        APPLY => Some(apply),
+        CALL => Some(call_method),
+        BIND => Some(bind),
+        TO_STRING => Some(|agent, this, _| function_to_string(agent, this)),
+        HAS_INSTANCE => Some(|agent, this, args| {
+            let value = args.first().cloned().unwrap_or(Value::Undefined);
+            crate::expr::ordinary_has_instance(agent, this, &value)
+        }),
+        _ => None,
+    }
+}
+
 /// Route a call to the Function built-ins by intrinsic identity.
 pub fn dispatch_call(
     agent: &mut Agent,

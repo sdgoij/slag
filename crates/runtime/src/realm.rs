@@ -679,6 +679,7 @@ impl Intrinsics {
         // intrinsic-identity chain scan.
         if let Some(function) = value.as_function()
             && let Some(handler) = crate::builtins::array::handler_for(name)
+                .or_else(|| crate::builtins::function::handler_for(name))
                 .or_else(|| crate::builtins::regexp::handler_for(name))
                 .or_else(|| crate::builtins::string::handler_for(name))
                 .or_else(|| crate::builtins::number::handler_for(name))
