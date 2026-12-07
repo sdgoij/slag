@@ -1887,6 +1887,22 @@ impl<'a> Lowerer<'a> {
             let array_probe = self.builder.create_block();
             let array_hit = self.builder.create_block();
             self.builder.switch_to_block(len_miss);
+            // A String receiver's `length` is an own virtual property served
+            // from the box by the narrow helper; check that tag before the
+            // integer-indexed path, which would only answer its sentinel.
+            if crate::string_length_fast_enabled() {
+                let is_str = self.is_string(object);
+                let str_hit = self.builder.create_block();
+                let not_str = self.builder.create_block();
+                self.builder.ins().brif(is_str, str_hit, &[], not_str, &[]);
+                self.builder.seal_block(str_hit);
+                self.builder.switch_to_block(str_hit);
+                let len = self.emit_raw_call(self.sig_bool, Helper::StringLength, &[object])?;
+                self.builder.def_var(value_var, len);
+                self.builder.ins().jump(merge, &[]);
+                self.builder.seal_block(not_str);
+                self.builder.switch_to_block(not_str);
+            }
             // A non-Object receiver can never be IntegerIndexed, so the FFI
             // probe would answer its sentinel unconditionally — skip it.
             let plain = crate::cells::is_plain_object(&mut self.builder, object);
