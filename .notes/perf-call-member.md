@@ -579,3 +579,25 @@ is opt-tier code quality inside those bodies, and the next step is a per-op
 census *inside* one of them, not more lane work.
 
 Harness for that work: `scratch/ab_calls_richards.py CONTROL.exe VARIANT.exe`.
+
+### Identifying a body by what it reads (2026-12-07)
+
+`body_site` is opaque and `Function::name` is empty for richards' methods, so
+`body_stats` now prints `props` — the distinct member/ident names the body
+touches, rendered from their atoms. Each hot body names itself:
+
+| site | frame | calls | cyc/call | props | function |
+|---|---:|---:|---:|---|---|
+| 50 | 2 | 2.16M | 610 | state,STATE_SUSPENDED_RUNNABLE,queue,link,STATE_RUNNING,STATE_RUNABLE | `TaskControlBlock.prototype.run` |
+| 59 | 4 | 770K | 1000 | kind,KIND_WORK,addTo,v1,v2,a1,DATA_SIZE,link | `WorkerTask`/`HandlerTask.prototype.run` |
+| 43 | 6 | 769K | 793 | blocks,id,queueCount,link,currentId,checkPriorityAdd,currentTcb | `Scheduler.prototype.run` |
+| 47 | 1 | 3.5M | 117 | state,STATE_HELD,STATE_SUSPENDED | a `TaskControlBlock.markAs*` helper |
+
+`TaskControlBlock.prototype.run` (`richards.js:727`) is a few member ops
+(`this.state`/`this.queue`/`packet.link`) plus **one call**, `this.task.run()`.
+Its ~610 self cycles contain that call's certified-lane frame build: the build
+runs inside `certified_lane_inline` *before* the callee's `body_stats::enter`, so
+it lands in the caller's self time. `JIT_HELPER_STATS` confirms the call is the
+lane, not the funnel (`CertifiedCall` 14.2M vs `CallSlow` 149). So the hot-body
+cost is the same C1 frame build from the other side — and, as above, only its
+`lookup` slice (~5-8%, gated on the ownership change) is removable.

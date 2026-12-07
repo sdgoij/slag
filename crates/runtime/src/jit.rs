@@ -2639,6 +2639,9 @@ mod body_stats {
         site: u64,
         frame: u32,
         name: String,
+        /// The distinct member/ident names the body touches, rendered once, so
+        /// `body_site` (opaque) can be matched to source by its property set.
+        desc: String,
         calls: u64,
         self_c: u64,
     }
@@ -2678,7 +2681,47 @@ mod body_stats {
         }
     }
 
-    pub fn enter(site: u64, frame: u32, name: Option<&crux::string::JsString>) {
+    /// A compact identity for an opaque body: the distinct member/ident names
+    /// it touches (up to 8), rendered from their atoms. A richards method that
+    /// reads `link,id,kind` names itself this way where `Function::name` is
+    /// empty.
+    fn describe(steps: &[crate::ir::Step]) -> String {
+        use crate::ir::Step;
+        let mut names: Vec<crux::string::AtomId> = Vec::new();
+        for step in steps {
+            let name = match step {
+                Step::GetMemberName { name }
+                | Step::AssignMemberName { name, .. }
+                | Step::UpdateMemberName { name, .. }
+                | Step::LoadIdent { name }
+                | Step::StoreIdent { name }
+                | Step::ResolveIdentStore { name } => *name,
+                _ => continue,
+            };
+            if !names.contains(&name) {
+                names.push(name);
+                if names.len() >= 8 {
+                    break;
+                }
+            }
+        }
+        let mut out = String::new();
+        for (i, atom) in names.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            let text = crux::string::lookup(*atom);
+            out.push_str(&String::from_utf16_lossy(text.as_slice()));
+        }
+        out
+    }
+
+    pub fn enter(
+        site: u64,
+        frame: u32,
+        name: Option<&crux::string::JsString>,
+        steps: &[crate::ir::Step],
+    ) {
         ST.with(|st| {
             let mut st = st.borrow_mut();
             st.stack.push(Frame {
@@ -2692,10 +2735,12 @@ mod body_stats {
                 let name = name
                     .map(|n| String::from_utf16_lossy(n.as_slice()))
                     .unwrap_or_default();
+                let desc = describe(steps);
                 st.sites.push(Site {
                     site,
                     frame,
                     name,
+                    desc,
                     calls: 0,
                     self_c: 0,
                 });
@@ -2740,9 +2785,10 @@ mod body_stats {
                 };
                 let self_avg = s.self_c as f64 / s.calls.max(1) as f64;
                 let name: String = s.name.chars().take(40).collect();
+                let desc: String = s.desc.chars().take(64).collect();
                 eprintln!(
-                    "body\tsite\t{}\tframe\t{}\tname\t{}\tcalls\t{}\tself_pct\t{share:.2}\tself_avg_cyc\t{self_avg:.1}",
-                    s.site, s.frame, name, s.calls
+                    "body\tsite\t{}\tframe\t{}\tname\t{name}\tprops\t{desc}\tcalls\t{}\tself_pct\t{share:.2}\tself_avg_cyc\t{self_avg:.1}",
+                    s.site, s.frame, s.calls
                 );
             }
         });
@@ -3673,6 +3719,7 @@ fn certified_lane_inline(
             function.body_site(),
             frame_len as u32,
             function.name.as_ref(),
+            &body.steps,
         );
     }
     // SAFETY: `nested` is the live per-call context the entry expects.
