@@ -1164,8 +1164,10 @@ const fn align_up(n: usize, m: usize) -> usize {
 /// (`Map::transitions`) and the agent's `ecma_functions` table — their keys
 /// (atom ids, function ids) are not attacker-controlled either, and the
 /// closure-creation path hashes them per property append / per insert.
+/// `JsObject::property_index` and the realm's intrinsic registry use it for
+/// the same reason: the keys are the engine's own names, hashed per lookup.
 #[derive(Default)]
-pub(crate) struct FxHasher(u64);
+pub struct FxHasher(u64);
 
 impl std::hash::Hasher for FxHasher {
     fn write(&mut self, bytes: &[u8]) {

@@ -4,12 +4,13 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::hash::BuildHasherDefault;
 use std::rc::Rc;
 
 use crux::error::{ErrorKind, JsError};
 use crux::function::Function;
 use crux::handle::Handle;
-use crux::heap::{GcAny, Trace};
+use crux::heap::{FxHasher, GcAny, Trace};
 use crux::host::HostOps;
 use crux::object::{JsObject, PropertyKind};
 use crux::property::{PropertyDescriptor, PropertyKey};
@@ -194,7 +195,10 @@ pub struct Intrinsics {
     /// probe (`JsString` is UTF-16, so `from_utf8` allocates on every probe).
     /// The identity-chain dispatchers are the hot path:
     /// `temporal::shell::dispatch_call` alone probes up to 111 names per call.
-    entries: RefCell<HashMap<Rc<str>, Value>>,
+    /// Fx-hashed: the names are the engine's own fixed `%…%` spellings, not
+    /// attacker-controlled, and a probe is a full string compare plus a hash
+    /// on every dispatch.
+    entries: RefCell<HashMap<Rc<str>, Value, BuildHasherDefault<FxHasher>>>,
     /// Every name each entry was defined under, by function id: a function
     /// object can hold more than one name (spec aliases such as
     /// `%Array.prototype.values%` / `%Array.prototype[Symbol.iterator]%` are
@@ -210,7 +214,7 @@ pub struct Intrinsics {
     /// `%Array.prototype.constructor.from%` for a member that already has the
     /// declared spelling `%Array.from%`. Skipping them is what makes the pass
     /// idempotent, which the pass's own contract promises.
-    derived: RefCell<HashSet<Rc<str>>>,
+    derived: RefCell<HashSet<Rc<str>, BuildHasherDefault<FxHasher>>>,
     /// Cut 26: the realm's %Object.prototype% handle, cached after the first
     /// resolution — the intrinsics table is populated at bootstrap and never
     /// reassigned, so the handle is stable for the realm's life. Object

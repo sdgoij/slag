@@ -2933,3 +2933,9 @@ than landed: the scan's few compares are not the cost the profile's
 The EarleyBoyer profile (`--profile prof`, `SLAG_SAMPLE`) put ~5.6% of the run in SipHash of `String` keys plus 3.9% in `Intrinsics::get`. The only `String`-keyed set on a script's compile path is `CompiledBody::script_globals`, and `Compiler::binding` probed it per identifier with `globals.contains(&crux::lookup(name).to_string_lossy())` -- a `String` allocation and a SipHash for every identifier resolution, on names that are already interned `AtomId`s. The set is now `HashSet<AtomId>`, the same key type as its sibling `script_assigned`, so the probe is an integer compare. `analyze_script_scope` builds it as a clone of the `declared` atom set it already had.
 
 A/B against a control binary from the same tree (interleaved, alternating order, best-of and median of 10 rounds, Octane scores): DeltaBlue +4.9% (median +4.9%), EarleyBoyer +1.5%, RayTrace ~0. Corpus values identical in jit / register / jitless; workspace tests green; clippy clean.
+
+## 2026-12-07: the intrinsic registry is Fx-hashed
+
+The same EarleyBoyer profile that named the `String`-keyed `script_globals` set also put 3.9% in `Intrinsics::get`, which hashes its `%…%` name through SipHash on every probe (the identity-chain dispatchers probe many names per call). The registry's `entries` and `derived` maps now use `FxHasher` (made `pub` in `crux::heap` for this): the names are the engine's own fixed spellings, not attacker-controlled, exactly the argument `Map::transitions` already made.
+
+A/B against a control binary from the same tree (interleaved, alternating order, 14 rounds, Octane scores, best-of and median): RayTrace +2.9% / +3.2%, Richards and DeltaBlue neutral (within 1.5%), EarleyBoyer and Crypto neutral. The win is small and concentrated, so it is recorded as a cheap hasher swap rather than a lever. Corpus values identical in jit / register / jitless; workspace tests green; clippy clean.
