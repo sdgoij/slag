@@ -2939,3 +2939,11 @@ A/B against a control binary from the same tree (interleaved, alternating order,
 The same EarleyBoyer profile that named the `String`-keyed `script_globals` set also put 3.9% in `Intrinsics::get`, which hashes its `%…%` name through SipHash on every probe (the identity-chain dispatchers probe many names per call). The registry's `entries` and `derived` maps now use `FxHasher` (made `pub` in `crux::heap` for this): the names are the engine's own fixed spellings, not attacker-controlled, exactly the argument `Map::transitions` already made.
 
 A/B against a control binary from the same tree (interleaved, alternating order, 14 rounds, Octane scores, best-of and median): RayTrace +2.9% / +3.2%, Richards and DeltaBlue neutral (within 1.5%), EarleyBoyer and Crypto neutral. The win is small and concentrated, so it is recorded as a cheap hasher swap rather than a lever. Corpus values identical in jit / register / jitless; workspace tests green; clippy clean.
+
+## 2026-12-07: EarleyBoyer re-profile after the hasher swaps
+
+After the `script_globals` atom keying and the intrinsic-registry Fx hasher, the same `SLAG_SAMPLE` profile of EarleyBoyer puts `Intrinsics::get` at 13.2% of samples, `runtime::function::is_constructor` at ~4.5%, `to_boolean` at 4.8%, `Vm::setup_frame` at 7.0%, and `array_spread` at 2.3%.
+
+A `SLAG_INTRINSIC_COUNTS` census (per-name probe counts) attributes the `Intrinsics::get` share precisely: 16.7M probes each of `%Function%`, `%Function.prototype.toString%`, `.call%`, `.bind%`, `.apply%` and `@@hasInstance%` (all six with identical counts, so one path resolves them together), plus 333k each of `%Object.prototype%` and `%Array.prototype.values%`; every other name is noise (hundreds). The six-way group is the `Function` builtin dispatch (`builtins::function::dispatch_call` chains six identity probes per call) reached from `instanceof` (`get_method(constructor, "@@hasInstance")`) and from `f.apply`/`f.call`.
+
+Two cuts this points at, not yet landed: a per-realm cache of the intrinsic lookup the dispatch chains probe (the registry is immutable after bootstrap, so a warm cell is exact), and avoiding the `@@hasInstance` chain probe in `instance_of` when the constructor's own `@@hasInstance` is absent.
