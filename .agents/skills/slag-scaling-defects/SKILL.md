@@ -33,6 +33,28 @@ Real numbers from this procedure: 1.22 KB resident per *empty block* of a
 2^21-block program; 33 s to sort one 262 144-element `Int16Array`; 25.9 s to
 build a 100 000-entry `WeakMap`, 84 s for one collection, 12.4 s to walk it.
 
+## Off-arena payload is invisible to the arena byte counter
+
+`Heap::allocated_bytes` counts boxes in the arena. A dense array's element
+buffer (`ArraySlots`' `Vec<Value>`) and a string's `Arc<[u16]>` live on the Rust
+heap, so a loop that allocates and discards them keeps its box count and arena
+bytes low and **no collection trigger fires**. The tell is `--gc-trace` showing
+an arena of tens of MB beside GBs of RSS, and a `SLAG_MEM_STATS` breakdown
+(`Heap::payload_breakdown`, `Heap::string_histogram`, printed at
+`--max-old-space` termination) naming the box type.
+
+Three instances, three fixes, each a bound on a quantity one trigger now reads:
+
+- **`Sliced` strings copied their whole parent** (`typescript`, ~30 GB). Fixed in
+  `slag-strings` (copy only the window).
+- **Dead dense-array buffers accumulated** (a 2 000 x 100 000-element loop:
+  1.6 GB dead). Fixed by an O(1) `ArraySlots` payload account that a **minor** is
+  paced on (net growth since the last collection, `NURSERY_BYTES * minor_growth`,
+  seam `SLAG_PAYLOAD_PACING`). See `.notes/payload-pacing.md`.
+- The account is per-thread and adjusted from `Drop` on purpose: a payload's
+  `Drop` runs during a sweep with `&mut Heap` borrowed, so it must not touch the
+  heap state (`with_state` asserts that).
+
 ## Retention is not pacing
 
 Before concluding "leak", force a major collection periodically from the

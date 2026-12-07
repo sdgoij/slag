@@ -33,6 +33,15 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// `SLAG_PAYLOAD_PACING` seam (default on): whether the safe-point trigger also
+/// paces a minor on net off-arena payload growth. Read once per process — a
+/// `std::env::var` at the safe point would take the environment lock on the hot
+/// path.
+fn payload_pacing_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SLAG_PAYLOAD_PACING").map_or(true, |value| value != "0"))
+}
+
 /// One entry of a Map/WeakMap `[[*Data]]` List: `None` is the ~empty~
 /// (deleted) slot, `Some((key, value))` a live entry.
 pub type MapEntry = Option<(Value, Value)>;
@@ -5043,13 +5052,26 @@ impl Agent {
         let minor_growth = crux::heap::minor_growth();
         let young_threshold = self.nursery_threshold.get().saturating_mul(minor_growth);
         let young_byte_threshold = NURSERY_BYTES.saturating_mul(minor_growth);
+        // Pace a minor on the *net* off-arena payload grown since the last
+        // collection. A loop that allocates and discards large element buffers
+        // keeps its box count (and arena bytes) low, so none of the other arms
+        // fires and the buffers accumulate; measuring the delta rather than the
+        // total means a large but stable live payload does not re-arm minor
+        // every check. `minor_growth` widens the bound after an empty minor, so
+        // a fully-live growing set still backs off.
+        let payload_growth = if payload_pacing_on() {
+            crux::heap::off_heap_payload().saturating_sub(crux::heap::last_minor_payload())
+        } else {
+            0
+        };
         if !suppressed
             && !crux::heap::marking_active()
             && !crux::heap::sweeping_active()
             && (self.gc_stress.get()
                 || young >= young_threshold
                 || young_bytes >= young_byte_threshold
-                || young_dominated)
+                || young_dominated
+                || payload_growth >= young_byte_threshold)
         {
             self.clear_derived_caches();
             self.collect_minor_garbage_with(None);

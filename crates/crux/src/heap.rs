@@ -1224,6 +1224,7 @@ pub struct HeapState {
     alloc_since_collect: Cell<u64>,
     major_growth: Cell<usize>,
     minor_growth: Cell<usize>,
+    last_minor_payload: Cell<usize>,
     swept_since_check: Cell<usize>,
     gc_trace: Cell<bool>,
     gc_trace_records: RefCell<Vec<GcTraceRecord>>,
@@ -1275,6 +1276,7 @@ impl HeapState {
             alloc_since_collect: Cell::new(0),
             major_growth: Cell::new(MAJOR_GROWTH_BASE),
             minor_growth: Cell::new(MINOR_GROWTH_BASE),
+            last_minor_payload: Cell::new(0),
             swept_since_check: Cell::new(0),
             gc_trace: Cell::new(false),
             gc_trace_records: RefCell::new(Vec::new()),
@@ -1590,6 +1592,59 @@ per_heap!(
 );
 
 per_heap!(
+    /// The off-arena payload account (see [`off_heap_payload`]) as it stood at
+    /// the last collection. The minor trigger paces on the *growth* since this
+    /// value, so a large but stable live payload does not re-arm a minor every
+    /// check while a loop that discards large buffers still raises the delta.
+    LAST_MINOR_PAYLOAD = LastMinorPayload => last_minor_payload: Cell<usize>;
+);
+
+thread_local! {
+    /// An O(1) running account of off-arena payload bytes that a collection
+    /// trigger paces on. [`Heap::allocated_bytes`] counts only boxes in the
+    /// arena; the payload behind a box (notably a dense array's `Vec<Value>`
+    /// element buffer) is Rust-heap memory the arena's byte trigger cannot see.
+    /// A loop that allocates and discards large element buffers keeps its box
+    /// count low, so nothing of the existing triggers fires and the buffers
+    /// accumulate (Octane `typescript` was the string analogue; a synthetic
+    /// 2 000 x 100 000-element array loop held 1.6 GB of dead buffers).
+    ///
+    /// `ArraySlots` maintains it (delta on a capacity change, subtract on drop).
+    /// It is a pacing signal, not a statistic, and deliberately off the
+    /// `with_state` path so a payload's `Drop` — which runs during a sweep with
+    /// the heap borrowed — can adjust it.
+    static OFF_HEAP_PAYLOAD: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Adjust the off-arena payload account by `delta` signed bytes. Saturating and
+/// best-effort: a drop during thread teardown leaves nothing to update.
+pub fn note_off_heap_payload(delta: isize) {
+    if delta == 0 {
+        return;
+    }
+    let _ = OFF_HEAP_PAYLOAD.try_with(|cell| {
+        cell.set(cell.get().saturating_add_signed(delta));
+    });
+}
+
+/// The current off-arena payload account (see [`note_off_heap_payload`]).
+pub fn off_heap_payload() -> usize {
+    OFF_HEAP_PAYLOAD.try_with(|cell| cell.get()).unwrap_or(0)
+}
+
+/// The payload account as of the last collection (see
+/// [`LAST_MINOR_PAYLOAD`]).
+pub fn last_minor_payload() -> usize {
+    LAST_MINOR_PAYLOAD.with(|cell| cell.get())
+}
+
+/// Record the current payload account as the baseline for the next minor's
+/// growth comparison.
+pub fn set_last_minor_payload() {
+    LAST_MINOR_PAYLOAD.with(|cell| cell.set(off_heap_payload()));
+}
+
+per_heap!(
     /// A6: boxes the sweeps freed since the compiled safe point last asked (see
     /// [`take_swept_since_check`]). Accumulated by both levels' bookkeeping, so
     /// a sweep from any collection path — a compiled safe point, an interpreter
@@ -1683,6 +1738,7 @@ pub fn note_collection(swept: usize) {
         })
     });
     SWEPT_SINCE_CHECK.with(|count| count.set(count.get() + swept));
+    set_last_minor_payload();
 }
 
 /// A5: the multiple of the last major's live count the old generation must grow
@@ -1728,6 +1784,7 @@ pub fn note_minor_collection(swept: usize) {
         })
     });
     SWEPT_SINCE_CHECK.with(|count| count.set(count.get() + swept));
+    set_last_minor_payload();
 }
 
 /// A6: the boxes the sweeps freed since the last call, resetting the counter.

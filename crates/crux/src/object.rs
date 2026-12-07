@@ -843,6 +843,7 @@ impl ArraySlots {
         let mut elements = elements;
         let elem_ptr = elements.as_mut_ptr();
         let (elem_len, elem_cap) = (elements.len(), elements.capacity());
+        crate::heap::note_off_heap_payload((elem_cap * std::mem::size_of::<Value>()) as isize);
         Self {
             elements: RefCell::new(elements),
             length: Cell::new(length),
@@ -875,7 +876,7 @@ impl ArraySlots {
             unsafe { elements.set_len(len) };
         }
         self.elem_ptr.set(elements.as_mut_ptr());
-        self.elem_cap.set(elements.capacity());
+        self.account_capacity(elements.capacity());
     }
 
     /// Re-derive the cursor from the backing Vec (after a safe mutation or a
@@ -884,7 +885,23 @@ impl ArraySlots {
         let elements = self.elements.borrow();
         self.elem_ptr.set(elements.as_ptr() as *mut Value);
         self.elem_len.set(elements.len());
-        self.elem_cap.set(elements.capacity());
+        self.account_capacity(elements.capacity());
+    }
+
+    /// Keep the heap's off-arena payload account in step with the element
+    /// buffer's size. Capacity changes only on a `Vec` grow (rare, geometric),
+    /// so this is a compare on the hot path, not an atomic in the common case.
+    /// The account feeds minor-collection pacing: a loop that allocates large
+    /// element buffers it discards keeps its box count small, and the arena
+    /// byte trigger never sees the buffers.
+    fn account_capacity(&self, capacity: usize) {
+        let previous = self.elem_cap.get();
+        if capacity != previous {
+            let delta =
+                ((capacity as isize) - (previous as isize)) * std::mem::size_of::<Value>() as isize;
+            crate::heap::note_off_heap_payload(delta);
+            self.elem_cap.set(capacity);
+        }
     }
 
     pub fn elements(&self) -> Ref<'_, Vec<Value>> {
@@ -898,6 +915,16 @@ impl ArraySlots {
             slot: self,
             inner: Some(self.elements.borrow_mut()),
         }
+    }
+}
+
+impl Drop for ArraySlots {
+    fn drop(&mut self) {
+        // Subtract the *accounted* capacity (what `new`/`account_capacity`
+        // added), keeping the ledger balanced even if the buffer grew without a
+        // `sync` since. The `Vec` itself is freed here by its own `Drop`.
+        let bytes = self.elem_cap.get() * std::mem::size_of::<Value>();
+        crate::heap::note_off_heap_payload(-(bytes as isize));
     }
 }
 
@@ -6668,6 +6695,37 @@ mod tests {
         for id in 0..32 {
             assert_ne!(identity_hash(id), identity_hash(id + 1));
         }
+    }
+
+    #[test]
+    fn array_element_buffers_are_accounted_and_reclaimed_on_sweep() {
+        // The dense element buffer is a `Vec<Value>` on the Rust heap, invisible
+        // to the arena's byte counter. `ArraySlots` keeps it in the off-arena
+        // payload account so a minor can be paced on it, and releases it on the
+        // sweep that frees the array.
+        let before = crate::heap::off_heap_payload();
+        {
+            let array = JsObject::array_create(None, 0.0).unwrap();
+            for i in 0..10_000u64 {
+                array
+                    .array_element_write(i, Value::Number(i as f64))
+                    .unwrap();
+            }
+            assert!(
+                crate::heap::off_heap_payload() >= before + 10_000 * std::mem::size_of::<Value>(),
+                "the dense element buffer is accounted"
+            );
+        }
+        // The array is now unreachable; a full collection sweeps it and its
+        // `Drop` releases the buffer back to the account.
+        crate::heap::with_heap_mut(|heap| {
+            heap.collect(&[]);
+        });
+        assert_eq!(
+            crate::heap::off_heap_payload(),
+            before,
+            "sweeping the array released its element buffer"
+        );
     }
 
     #[test]
