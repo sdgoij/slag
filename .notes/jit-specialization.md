@@ -593,3 +593,32 @@ the shapes that lose to it rather than fixing. crypto and navier-stokes still
 route their element reads through `GetMemberComputed`/`SetMemberComputed`
 helpers (104M / 32M calls) because their hot bodies bail the lift on
 `Dup2`/`GetMemberComputedKeep`; lifting those is the next cut.
+
+## S9 (2026-12-07): lift `a[k] += v` (Dup2 + GetMemberComputedKeep)
+
+crypto and navier-stokes route ~104M / 32M computed element reads through
+`GetMemberComputed`/`SetMemberComputed` because their hot bodies bailed the lift
+on `Dup2` + `GetMemberComputedKeep` (the compound computed assignment
+`a[k] += v`, which the compiler emits as
+`object; key; Dup2; GetMemberComputedKeep; <value>; AssignMemberComputed`).
+
+The lift now takes the whole shape. `GetMemberComputedKeep` lowers to a new
+`Op::ElementKey` plus `Op::ElementLoad`: `ElementKey` prepares the ONE write-side
+key (nullish receiver throws first, spec 13.3.3 step 3; an Object/Function key
+runs `ToPropertyKey` once so a user `toString` fires exactly once; a primitive
+index stays raw so the read keeps the inline numeric path), and the covering
+`ElementLoad`/`ElementStore` share it. `AssignMemberComputed` now accepts the
+arithmetic compound ops through the matching binary op, mirroring the named
+compound form. `Dup2` is the pure stack duplicate it looks like.
+
+Cross-binary A/B against the S8 binary (interleaved, min-of-7; this is the noisy
+comparison the measurement skill warns about, so read it as a mechanism check):
+navier-stokes +3.4%, crypto +16.8%. earley-boyer — which has no compound computed
+assign — reads +18.6%, which is the cross-binary layout noise floor and bounds
+how much of the crypto number to trust. The stage is correct where it counts:
+corpus results identical 83/83 opt-lift vs `SLAG_OPT=0`, `cargo test --workspace`
+green, clippy clean.
+
+navier-stokes now lifts every body. crypto has one body left bailing on
+`UpdateMemberComputed` (`a[k]++`); lifting it needs an `Op::ElementUpdate` whose
+slow path returns `ToNumeric(old)` for the postfix result, which is the next cut.

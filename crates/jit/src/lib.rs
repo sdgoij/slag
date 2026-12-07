@@ -2599,6 +2599,46 @@ mod tests {
     }
 
     #[test]
+    fn opt_tier_compound_computed_assign_matches_the_interpreter() {
+        // `a[k] += v` compiles to `Dup2; GetMemberComputedKeep; <value>;
+        // AssignMemberComputed`, which the lift now takes: `ElementKey` converts
+        // the write-side key once (an Object key's `toString` runs exactly once),
+        // a primitive index stays raw for the inline element path, and a nullish
+        // receiver throws before any conversion. `a[k]++` still bails to the
+        // per-step tier (`UpdateMemberComputed`), so this also pins that the
+        // mixed-tier result is unchanged.
+        let source = "var trace = 0; \
+                      function bump(o, k) { o[k] += 2; return o[k]; } \
+                      function postfix(o, k) { return o[k]++; } \
+                      function prefix(o, k) { return ++o[k]; } \
+                      var a = [10, 20, 30]; \
+                      var s1 = bump(a, 0); \
+                      var s2 = postfix(a, 1); \
+                      var s3 = prefix(a, 2); \
+                      var key = { toString: function () { trace++; return 'k'; } }; \
+                      var o = { k: 5 }; \
+                      o[key] += 3; \
+                      var nullish; \
+                      try { null[key] += 1; nullish = -1; } \
+                      catch (e) { nullish = (e instanceof TypeError) ? 7 : 0; } \
+                      s1 + s2 + s3 + a[0] + a[1] + a[2] + o.k + trace + nullish;";
+        let interp = {
+            let mut agent = runtime::Agent::new();
+            agent.initialize_host_defined_realm().expect("realm");
+            agent.run_script(source).expect("interp runs")
+        };
+        let before = crate::opt_lower::OPT_COMPILED.load(Ordering::Relaxed);
+        let (value, compiled) = with_opt_jit_agent(|agent| agent.run_script(source).expect("runs"));
+        let lowered = crate::opt_lower::OPT_COMPILED.load(Ordering::Relaxed) - before;
+        assert_eq!(
+            value, interp,
+            "a compound computed assign must match the interpreter"
+        );
+        assert!(compiled >= 1, "{compiled} bodies compiled");
+        assert!(lowered >= 1, "the optimizing tier lowered {lowered} bodies");
+    }
+
+    #[test]
     fn opt_tier_member_reads_match_the_interpreter() {
         // The tier lifts a property read (`GetMemberName`) into `Op::MemberLoad`
         // and lowers it through the same `get_member_name` helper the per-step

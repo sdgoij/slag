@@ -650,6 +650,7 @@ pub(crate) fn spliceable(callee: &Callee) -> Result<(), &'static str> {
                 | Op::MemberCellLoad
                 | Op::MemberGuard
                 | Op::ElementLoad
+                | Op::ElementKey
                 | Op::ElementStore
                 | Op::NewObject
                 | Op::NewArray

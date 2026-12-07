@@ -391,6 +391,15 @@ pub enum Op {
     /// read; otherwise the full `get_member_name` helper serves it. Never traps.
     MemberGuard,
     ElementLoad,
+    /// Prepare the write-side key for a computed compound read/write
+    /// (`a[k] += v`, `a[k]++`): args `[object, key]`, result the key to use for
+    /// both the read and the write. A nullish receiver throws before any
+    /// conversion (spec 13.3.3 step 3 precedes step 6); an Object/Function key
+    /// is converted by `ToPropertyKey` exactly once (it may run user code); a
+    /// primitive key passes through raw so the element read keeps its inline
+    /// numeric-index path. The covering [`Op::ElementLoad`]/[`Op::ElementStore`]
+    /// consume the result, so the key's `ToPropertyKey` runs once.
+    ElementKey,
     ElementStore,
     NewObject,
     NewArray,
@@ -550,6 +559,8 @@ impl Op {
             Op::MemberCellLoad => E::read(Heap::Slots).union(E::read(Heap::Members)),
             Op::MemberGuard => E::call(),
             Op::ElementLoad => E::read(Heap::Elements),
+            // `ToPropertyKey` on an object key may run user code (toString).
+            Op::ElementKey => E::call(),
             Op::ElementStore => E::write(Heap::Elements).union(E::write(Heap::Members)),
             Op::CompletionReset | Op::CompletionStore => E::write(Heap::World),
             Op::Add

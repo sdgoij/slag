@@ -785,6 +785,12 @@ fn stack_delta(step: &Step) -> Result<i32, Unsupported> {
         | Step::TypeofTop => 0,
         Step::LoadPerIteration { .. } => 1,
         Step::StorePerIteration { .. } => -1,
+        // `Dup2` duplicates the top two values (`[a, b]` -> `[a, b, a, b]`).
+        Step::Dup2 => 2,
+        // `GetMemberComputedKeep` pops the duplicated `(object, key)` plus the
+        // original key and pushes the prepared key and the read value (net -1),
+        // leaving the original object below for the write.
+        Step::GetMemberComputedKeep => -1,
         // The pause/step protocol's debug point (§14.4): a no-op on every
         // compiled tier for the same reason as `emit_step`'s arm. Refusing it
         // here does not just add a branch, it demotes the whole body from the
@@ -1170,6 +1176,18 @@ fn emit_step(
             let top = *stack.last().ok_or(Unsupported::Stack)?;
             stack.push(top);
         }
+        // Duplicate the top two values (`a[k] += v`: the `(object, key)` pair is
+        // read through one copy and written through the other).
+        Step::Dup2 => {
+            let n = stack.len();
+            if n < 2 {
+                return Err(Unsupported::Stack);
+            }
+            let a = stack[n - 2];
+            let b = stack[n - 1];
+            stack.push(a);
+            stack.push(b);
+        }
         // A read of a name that resolves through the environment chain (a
         // global read from a function body, `BindingLoc::Env`): an opaque effect
         // like `LoadGlobal`, lowered through the same `load_ident` helper the
@@ -1240,6 +1258,37 @@ fn emit_step(
             };
             stack.push(value);
         }
+        // The read half of a computed compound assignment (`a[k] += v`, stack
+        // `[object, key, object, key]`). The pair was duplicated: read through
+        // the top copy, and leave the PREPARED key in place of the original
+        // key (below) so the write shares a single `ToPropertyKey`. A nullish
+        // receiver throws before the conversion (inside `ElementKey`), and only
+        // an Object/Function key is converted, so a primitive index keeps the
+        // inline element path.
+        Step::GetMemberComputedKeep => {
+            let key = stack.pop().ok_or(Unsupported::Stack)?;
+            let object = stack.pop().ok_or(Unsupported::Stack)?;
+            // The original key is the write copy: `ElementKey` replaces it.
+            stack.pop().ok_or(Unsupported::Stack)?;
+            let prepared = builder.emit(
+                block,
+                Op::ElementKey,
+                &[object, key],
+                Type::Unknown,
+                Op::ElementKey.default_effects(),
+                Imm::None,
+            );
+            let v = builder.emit(
+                block,
+                Op::ElementLoad,
+                &[object, prepared],
+                Type::Unknown,
+                Effects::call(),
+                Imm::None,
+            );
+            stack.push(prepared);
+            stack.push(v);
+        }
         // A plain member-name assignment (`o.x = v`, stack `[object, value]`)
         // and a compound one (`o.x += v`, stack `[object, old, value]`): the
         // validated `Op::MemberStore` after the matching binary op for the
@@ -1308,23 +1357,46 @@ fn emit_step(
             );
             stack.push(value);
         }
-        // A plain computed assignment (`o[k] = v`, stack `[object, key, value]`),
-        // the inline element store. The compound form is refused.
+        // A computed assignment, stack `[object, key, value]` (plain) or
+        // `[object, key, old, value]` (compound, where `GetMemberComputedKeep`
+        // read `old` through the duplicated pair). The plain form is the inline
+        // element store; the compound form computes `old <op> value` through the
+        // matching binary op first, exactly as the named compound form does.
         Step::AssignMemberComputed { op } => {
-            if *op != AssignOp::Assign {
-                return Err(Unsupported::step(step_name(step)));
-            }
             let value = stack.pop().ok_or(Unsupported::Stack)?;
-            let key = stack.pop().ok_or(Unsupported::Stack)?;
-            let object = stack.pop().ok_or(Unsupported::Stack)?;
-            builder.emit_void(
-                block,
-                Op::ElementStore,
-                &[object, key, value],
-                Op::ElementStore.default_effects(),
-                Imm::None,
-            );
-            stack.push(value);
+            if *op == AssignOp::Assign {
+                let key = stack.pop().ok_or(Unsupported::Stack)?;
+                let object = stack.pop().ok_or(Unsupported::Stack)?;
+                builder.emit_void(
+                    block,
+                    Op::ElementStore,
+                    &[object, key, value],
+                    Op::ElementStore.default_effects(),
+                    Imm::None,
+                );
+                stack.push(value);
+            } else {
+                let bin = assign_op_binop(*op).ok_or(Unsupported::step(step_name(step)))?;
+                let old = stack.pop().ok_or(Unsupported::Stack)?;
+                let key = stack.pop().ok_or(Unsupported::Stack)?;
+                let object = stack.pop().ok_or(Unsupported::Stack)?;
+                let new = builder.emit(
+                    block,
+                    bin,
+                    &[old, value],
+                    Type::Unknown,
+                    bin.default_effects(),
+                    Imm::None,
+                );
+                builder.emit_void(
+                    block,
+                    Op::ElementStore,
+                    &[object, key, new],
+                    Op::ElementStore.default_effects(),
+                    Imm::None,
+                );
+                stack.push(new);
+            }
         }
         // A global read through the global object (`LoadGlobal`); the same
         // opaque effect until proven data.
@@ -3654,6 +3726,36 @@ mod tests {
             lift(&b).is_err(),
             "the captured-slot update stays on the per-step path"
         );
+    }
+
+    #[test]
+    fn lifts_a_compound_computed_assign() {
+        // `a[k] += v`: object, key, `Dup2`, `GetMemberComputedKeep`, value,
+        // `AssignMemberComputed{AddAssign}`. The lift prepares the shared write
+        // key once (`ElementKey`), reads through it (`ElementLoad`), applies the
+        // compound binary op, and stores (`ElementStore`).
+        let b = body(
+            vec![
+                Step::Push(Value::Number(0.0)),
+                Step::Push(Value::Number(1.0)),
+                Step::Dup2,
+                Step::GetMemberComputedKeep,
+                Step::Push(Value::Number(2.0)),
+                Step::AssignMemberComputed {
+                    op: AssignOp::AddAssign,
+                },
+                Step::Return,
+            ],
+            4,
+        );
+        let func = lift(&b).expect("a compound computed assign lifts");
+        let all: Vec<Op> = (0..func.block_count() as u32)
+            .flat_map(|k| ops(&func, k))
+            .collect();
+        assert!(all.contains(&Op::ElementKey), "prepared key: {all:?}");
+        assert!(all.contains(&Op::ElementLoad), "read half: {all:?}");
+        assert!(all.contains(&Op::Add), "compound binary op: {all:?}");
+        assert!(all.contains(&Op::ElementStore), "write half: {all:?}");
     }
 
     #[test]

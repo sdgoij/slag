@@ -1415,6 +1415,70 @@ fn lower_inst(
             builder.seal_block(merge);
             builder.use_var(result)
         }
+        // The prepared write key for a computed compound read/write
+        // (`a[k] += v`, `a[k]++`): `args = [object, key]`, result the key shared
+        // by the covering `ElementLoad` and `ElementStore`. A nullish receiver
+        // throws before any conversion (spec 13.3.3 step 3 precedes step 6); an
+        // Object/Function key runs `ToPropertyKey` exactly once; a primitive key
+        // passes through raw so the read keeps its inline numeric-index path.
+        Op::ElementKey => {
+            let object = arg!(0);
+            let key = arg!(1);
+            let undef = builder
+                .ins()
+                .iconst(types::I64, JsValue::Undefined.bits() as i64);
+            let null = builder
+                .ins()
+                .iconst(types::I64, JsValue::Null.bits() as i64);
+            let is_undef = builder.ins().icmp(IntCC::Equal, object, undef);
+            let is_null = builder.ins().icmp(IntCC::Equal, object, null);
+            let nullish = builder.ins().bor(is_undef, is_null);
+            let ktest = builder.create_block();
+            let throw_blk = builder.create_block();
+            let convert = builder.create_block();
+            let prim = builder.create_block();
+            let merge = builder.create_block();
+            builder.append_block_param(merge, types::I64);
+            builder.ins().brif(nullish, throw_blk, &[], ktest, &[]);
+            // Nullish: the read helper raises the receiver's TypeError itself.
+            builder.switch_to_block(throw_blk);
+            let _ = call_helper(
+                builder,
+                helpers,
+                abi,
+                abi.sig_unary,
+                Helper::GetMemberComputed,
+                &[object, key],
+            )?;
+            // `call_helper` left us in its continuation; the helper always errors
+            // on a nullish receiver, so this edge is dead but needs a terminator.
+            let dead = builder
+                .ins()
+                .iconst(types::I64, JsValue::Undefined.bits() as i64);
+            builder.ins().jump(merge, &[dead.into()]);
+            builder.seal_block(throw_blk);
+            builder.switch_to_block(ktest);
+            let needs = is_object_or_function(builder, key);
+            builder.ins().brif(needs, convert, &[], prim, &[]);
+            builder.seal_block(ktest);
+            builder.switch_to_block(convert);
+            let converted = call_helper(
+                builder,
+                helpers,
+                abi,
+                abi.sig_bool,
+                Helper::ObjectKeyToPropertyKey,
+                &[key],
+            )?;
+            builder.ins().jump(merge, &[converted.into()]);
+            builder.seal_block(convert);
+            builder.switch_to_block(prim);
+            builder.ins().jump(merge, &[key.into()]);
+            builder.seal_block(prim);
+            builder.switch_to_block(merge);
+            builder.seal_block(merge);
+            builder.block_params(merge)[0]
+        }
         // A lifted `o[k]`: the inline dense element read (the read mirror of
         // the append), falling back to `get_member_computed` for every other
         // receiver, key, or a hole.
@@ -3881,6 +3945,26 @@ fn is_string(builder: &mut FunctionBuilder, bits: ClifValue) -> ClifValue {
         .ins()
         .icmp_imm_u(IntCC::Equal, tag, crux::TAG_STRING as i64);
     builder.ins().band(is_heap, is_str)
+}
+
+/// `is_heap && ((bits >> 44) & 0xF ∈ {TAG_OBJECT, TAG_FUNCTION})` — whether
+/// `bits` is an Object or a Function, the two key kinds whose `ToPropertyKey`
+/// may run user code (mirrors the per-step `is_object_or_function`).
+fn is_object_or_function(builder: &mut FunctionBuilder, bits: ClifValue) -> ClifValue {
+    let is_heap = builder.ins().band_imm_u(bits, crux::TAG_MASK as i64);
+    let is_heap = builder
+        .ins()
+        .icmp_imm_u(IntCC::Equal, is_heap, crux::TAG_PREFIX as i64);
+    let tag = builder.ins().ushr_imm_u(bits, 44);
+    let tag = builder.ins().band_imm_u(tag, 0xF);
+    let is_obj = builder
+        .ins()
+        .icmp_imm_u(IntCC::Equal, tag, crux::TAG_OBJECT as i64);
+    let is_fn = builder
+        .ins()
+        .icmp_imm_u(IntCC::Equal, tag, crux::TAG_FUNCTION as i64);
+    let either = builder.ins().bor(is_obj, is_fn);
+    builder.ins().band(is_heap, either)
 }
 
 /// The `Step::CallIntrinsic` fast path, mirroring the per-step `emit_step` arm:
