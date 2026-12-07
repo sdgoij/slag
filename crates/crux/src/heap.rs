@@ -3315,6 +3315,84 @@ impl Heap {
         payload
     }
 
+    /// Diagnostic (`SLAG_MEM_STATS`): live out-of-line payload bytes bucketed by
+    /// the payload's type name, heaviest first. O(live).
+    pub fn payload_breakdown(&self) -> Vec<(&'static str, usize, usize)> {
+        let mut by_name: std::collections::HashMap<&'static str, (usize, usize)> =
+            std::collections::HashMap::new();
+        self.for_each_live(|header| {
+            // SAFETY: `header` is a live box for the duration of the walk.
+            let header_ref = unsafe { &*header };
+            let name = (header_ref.vtable.name)();
+            let bytes = unsafe { GcAny(header).payload_bytes() };
+            let entry = by_name.entry(name).or_insert((0, 0));
+            entry.0 += bytes;
+            entry.1 += 1;
+        });
+        let mut out: Vec<(&'static str, usize, usize)> = by_name
+            .into_iter()
+            .map(|(name, (bytes, count))| (name, bytes, count))
+            .collect();
+        out.sort_by_key(|entry| std::cmp::Reverse(entry.1));
+        out
+    }
+
+    /// Diagnostic (`SLAG_MEM_STATS`): live `JsString` buffers by variant and size
+    /// bucket — many medium flat strings (a real live set) versus a few huge
+    /// parents over-counted through `Sliced` windows. O(live).
+    pub fn string_histogram(&self) -> Vec<(String, usize, usize, usize)> {
+        use std::collections::HashMap;
+        let mut buckets: HashMap<String, (usize, usize, usize)> = HashMap::new();
+        self.for_each_live(|header| {
+            // SAFETY: `header` is a live box for the duration of the walk.
+            let header_ref = unsafe { &*header };
+            if (header_ref.vtable.name)() != "crux::string::JsString" {
+                return;
+            }
+            let string =
+                unsafe { &*(header_ref.data_ptr(header) as *const crate::string::JsString) };
+            let (variant, bytes) = match string {
+                crate::string::JsString::Flat(units) => {
+                    ("Flat", units.len() * std::mem::size_of::<u16>())
+                }
+                crate::string::JsString::Small { .. } => ("Small", 0),
+                crate::string::JsString::ConsString { flat, .. } => (
+                    "Cons",
+                    flat.get()
+                        .map_or(0, |units| units.len() * std::mem::size_of::<u16>()),
+                ),
+                crate::string::JsString::Rope { flat, .. } => (
+                    "Rope",
+                    flat.get()
+                        .map_or(0, |units| units.len() * std::mem::size_of::<u16>()),
+                ),
+                crate::string::JsString::Sliced { flat, .. } => (
+                    "Sliced",
+                    flat.get()
+                        .map_or(0, |units| units.len() * std::mem::size_of::<u16>()),
+                ),
+            };
+            let size_bucket = match bytes {
+                0..=1024 => "<=1K",
+                1025..=65536 => "<=64K",
+                65537..=1_048_576 => "<=1M",
+                _ => ">1M",
+            };
+            let entry = buckets
+                .entry(format!("{variant} {size_bucket}"))
+                .or_insert((0, 0, 0));
+            entry.0 += 1;
+            entry.1 += bytes;
+            entry.2 = entry.2.max(bytes);
+        });
+        let mut out: Vec<(String, usize, usize, usize)> = buckets
+            .into_iter()
+            .map(|(name, (count, bytes, max))| (name, count, bytes, max))
+            .collect();
+        out.sort_by_key(|entry| std::cmp::Reverse(entry.2));
+        out
+    }
+
     /// The truthfully accounted heap: arena box bytes plus out-of-line payload
     /// bytes. This is the quantity a host's heap limit is enforced against.
     pub fn heap_bytes(&self) -> usize {

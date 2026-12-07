@@ -166,11 +166,18 @@ impl Trace for JsString {
         match self {
             JsString::Flat(units) => units.len() * std::mem::size_of::<u16>(),
             JsString::Small { .. } => 0,
-            JsString::ConsString { flat, .. }
-            | JsString::Rope { flat, .. }
-            | JsString::Sliced { flat, .. } => flat
+            JsString::ConsString { flat, .. } | JsString::Rope { flat, .. } => flat
                 .get()
                 .map_or(0, |units| units.len() * std::mem::size_of::<u16>()),
+            // A `Sliced` over a `Flat` parent shares the parent's buffer (the
+            // parent box reports it), so it owns no extra bytes; over any other
+            // parent the cache is a copy of just the window.
+            JsString::Sliced { parent, flat, .. } => match &**parent {
+                JsString::Flat(_) => 0,
+                _ => flat
+                    .get()
+                    .map_or(0, |units| units.len() * std::mem::size_of::<u16>()),
+            },
         }
     }
 }
@@ -357,6 +364,9 @@ impl JsString {
     /// The result is a [`JsString::Sliced`] node holding the parent handle;
     /// `len` and `as_slice` serve from the parent, and the parent is only
     /// materialized on a content read (never for `len`/equality of lengths).
+    /// A content read over a `Flat` parent shares its buffer (the window is an
+    /// index); over any other parent it copies only the window, never the whole
+    /// parent — a large rope sliced N times must not cost N parent buffers.
     /// Windows of at most [`SMALL_STRING_CAP`] units stay eager inline copies:
     /// a view that small would pay a node allocation plus a later parent
     /// materialization to serve content an inline copy already covers. `to`
@@ -408,9 +418,12 @@ impl JsString {
             JsString::ConsString { flat, .. } | JsString::Rope { flat, .. } => {
                 flat.get_or_init(|| self.flatten()).as_ref()
             }
-            // Materialize the PARENT once (an Arc clone for a Flat — O(1) —
-            // else a flatten) and window it; the cache is the whole parent so
-            // a Flat parent needs no range copy.
+            // A window is cached as either the whole parent buffer (a `Flat`
+            // parent's `Arc`, shared, so the window is just an index — no
+            // bytes) or the copied window itself (any other parent). It must
+            // never cache the whole non-Flat parent: a large rope sliced into N
+            // windows would copy the whole parent N times — Octane `typescript`
+            // sliced a ~2.4 MB rope ~12 000 times and held ~30 GB that way.
             JsString::Sliced {
                 parent,
                 offset,
@@ -419,9 +432,12 @@ impl JsString {
             } => {
                 let arc = flat.get_or_init(|| match &**parent {
                     JsString::Flat(units) => units.clone(),
-                    other => Arc::from(other.as_slice()),
+                    other => Arc::from(&other.as_slice()[*offset..*offset + *len]),
                 });
-                &arc[*offset..*offset + *len]
+                match &**parent {
+                    JsString::Flat(_) => &arc[*offset..*offset + *len],
+                    _ => &arc[..],
+                }
             }
         }
     }
@@ -447,8 +463,9 @@ impl JsString {
             // A non-leaf node (`ConsString`/`Rope`/`Sliced`) whose box cache may
             // be unseeded: flatten + cache in the box (once), clone (fresh
             // cache), then seed the copy from the boxed buffer so owned reads
-            // don't re-flatten. For a `Sliced` the boxed buffer is the whole
-            // parent materialization; the copy windows it the same way.
+            // don't re-flatten. For a `Sliced` the boxed buffer is the window
+            // (or a `Flat` parent's shared buffer); the copy reads it the same
+            // way.
             JsString::ConsString { .. } | JsString::Rope { .. } | JsString::Sliced { .. } => {
                 handle.as_slice();
                 let copy = (**handle).clone();
@@ -1349,6 +1366,46 @@ mod tests {
         let tail = Handle::new(JsString::from_utf16(&units[120..130]));
         let joined = JsString::concat(&inner, &tail);
         assert_eq!(joined.as_slice(), &units[60..130]);
+    }
+
+    #[test]
+    fn slicing_a_large_rope_many_times_charges_the_window_not_the_parent() {
+        // A `Sliced` over a non-Flat parent must cache only its own window. The
+        // old behaviour materialized the whole parent into each slice's cache,
+        // so N windows over one large rope cost N x parent size (Octane
+        // `typescript` held ~30 GB from ~12 000 slices of a ~2.4 MB rope).
+        let chunk = Handle::new(JsString::from_utf16(&[b'x' as u16; 64]));
+        let mut parent = Handle::new(JsString::from_utf8(""));
+        for _ in 0..16 {
+            parent = JsString::concat(&parent, &chunk);
+        }
+        assert!(parent.len() >= 1024, "parent is large: {}", parent.len());
+        // Ensure the parent is a non-Flat rope (concat builds one) so the
+        // non-Flat branch is exercised.
+        assert!(
+            matches!(
+                &*parent,
+                JsString::ConsString { .. } | JsString::Rope { .. }
+            ),
+            "parent must be a rope, not a leaf"
+        );
+
+        let window = 40usize;
+        let mut total = 0usize;
+        for i in 0..50 {
+            let view = JsString::slice_view(&parent, i * 8, i * 8 + window);
+            assert!(
+                matches!(&*view, JsString::Sliced { .. }),
+                "window > cap is a view"
+            );
+            view.as_slice(); // materialize the slice's cache
+            total += crate::heap::Trace::heap_size(&*view);
+        }
+        // Each window charges ~window units, never the ~1024-unit parent.
+        assert!(
+            total <= 50 * window * std::mem::size_of::<u16>() * 2,
+            "windows must not each copy the parent: total={total} bytes"
+        );
     }
 
     #[test]

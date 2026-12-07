@@ -1,6 +1,6 @@
 ---
 name: slag-strings
-description: "Load when working on Slag's string and rope machinery — crates/crux/src/string.rs (the JsString enum, concat/owned_of/as_slice, the flatten cache, Small/Flat/ConsString/Rope forms, thresholds) or the string builtins that convert `this` (crates/runtime/src/builtins/string.rs, crux convert::to_string). Documents the flatten-once cache trap — an owned JsString::clone of a rope gets a FRESH cache and re-flattens on every content access, so handle-to-owned conversions must go through JsString::owned_of — plus the leaf/rope thresholds that decide what concat produces and the arena-pointer lifetime rules."
+description: "Load when working on Slag's string and rope machinery — crates/crux/src/string.rs (the JsString enum, concat/owned_of/as_slice, the flatten cache, Small/Flat/ConsString/Rope/Sliced forms, thresholds) or the string builtins that convert `this` (crates/runtime/src/builtins/string.rs, crux convert::to_string). Documents the flatten-once cache trap — an owned JsString::clone of a rope gets a FRESH cache and re-flattens on every content access, so handle-to-owned conversions must go through JsString::owned_of — the Sliced memory trap (a window over a non-Flat parent must copy only the window, never the whole parent), plus the leaf/rope thresholds that decide what concat produces and the arena-pointer lifetime rules."
 ---
 
 # Slag string/rope machinery traps
@@ -87,3 +87,24 @@ conversions are where the flatten-cache trap lives.
 - `s.length` is an own *virtual* property of the string (never a prototype
   one). It must not go through the prototype cell: the probe would always miss
   and only add work before the helper's shortcut (measured +2.2 ns/iteration).
+
+## 5. A `Sliced` window over a non-Flat parent copies ONLY the window
+
+- `slice_view` builds a `JsString::Sliced { parent, offset, len, flat }`
+  (V8's SlicedString) for windows larger than `SMALL_STRING_CAP` (16). `len`
+  is O(1) from the node; content is materialized on first `as_slice`.
+- The `flat` cache stores either the WHOLE parent buffer (when the parent is
+  `Flat`: `units.clone()` shares its `Arc`, so the window is an *index* and
+  costs no bytes) or a COPY OF JUST THE WINDOW (any other parent).
+  `as_slice` then returns `&arc[offset..offset+len]` for the Flat case and
+  `&arc[..]` for the window-copy case.
+- **Never cache the whole parent for a non-Flat parent.** Doing so made N
+  windows over one large rope cost N x parent size: Octane `typescript`
+  sliced a ~2.4 MB rope ~12 000 times and held ~30 GB of duplicated buffers
+  (real RSS ~50 GB, `heap_bytes` ~30 GB). Copying only the window dropped
+  peak RSS to ~1.8 GB and the row from ~2000 to ~2850. Guarded by
+  `slicing_a_large_rope_many_times_charges_the_window_not_the_parent`.
+- `heap_size` for a `Sliced` must match: 0 for a Flat parent (the parent box
+  reports the shared buffer; counting it again over-reports per slice), and
+  the cache length for a window copy. `heap_bytes` (and thus any
+  `--max-old-space` accounting) relies on this.

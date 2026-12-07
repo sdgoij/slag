@@ -2956,6 +2956,22 @@ impl Agent {
         if let Some(ceiling) = self.max_old_space
             && crux::heap::with_heap(|heap| heap.heap_bytes()) > ceiling
         {
+            if std::env::var("SLAG_MEM_STATS").is_ok_and(|value| value != "0") {
+                crux::heap::with_heap(|heap| {
+                    let total = heap.heap_bytes();
+                    eprintln!(
+                        "mem-breakdown\theap_bytes={total}\tarena_live={}",
+                        heap.allocated_bytes(),
+                    );
+                    for (name, bytes, count) in heap.payload_breakdown().into_iter().take(12) {
+                        eprintln!("mem-breakdown\t{name}\tbytes={bytes}\tcount={count}");
+                    }
+                    for (bucket, count, bytes, max) in heap.string_histogram().into_iter().take(16)
+                    {
+                        eprintln!("mem-strings\t{bucket}\tcount={count}\tbytes={bytes}\tmax={max}");
+                    }
+                });
+            }
             self.request_termination();
             return;
         }
