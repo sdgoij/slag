@@ -1660,6 +1660,12 @@ pub struct JitSlowPaths {
     /// `get_member_name`). Pure — no user code, no Vm mutation — so it never
     /// sets the pending byte.
     pub typed_array_length: extern "C" fn(ctx: *mut c_void, object: u64) -> u64,
+    /// A compiled `GetMemberName` with the `length` atom on a String receiver:
+    /// the code-unit count as a Number, or the canonical-NaN sentinel for any
+    /// other receiver. A string's `length` is an own virtual property, so this
+    /// narrow helper replaces the general `get_member_name` in a string loop.
+    /// Pure — reads only the box.
+    pub string_length: extern "C" fn(ctx: *mut c_void, object: u64) -> u64,
     /// `Step::GetSuperBase` (Cut 61): the this-binding check + the base (the
     /// home object's [[Prototype]] for a certified body, the env walk
     /// otherwise).
@@ -1855,6 +1861,7 @@ pub static JIT_SLOW_PATHS: JitSlowPaths = JitSlowPaths {
     array_pop,
     array_reverse,
     typed_array_length,
+    string_length,
     get_super_base,
     this_value,
     get_super_name,
@@ -7659,6 +7666,26 @@ fn length_atom() -> crux::AtomId {
 /// the compiled comparison is exact). Shared with the compiler via
 /// `JitHelpers`-independent constants below.
 pub const TYPED_ARRAY_LENGTH_SENTINEL: u64 = 0x7FF9_0000_0000_0000;
+
+/// The string-length probe: a String receiver's code-unit count as a Number, or
+/// [`STRING_LENGTH_SENTINEL`] for any other receiver. A string's `length` is an
+/// own virtual property served straight from the box, so a compiled `s.length`
+/// does not need the general `get_member_name` — whose broad dispatch is most of
+/// a string loop's per-read cost (`s.length` measured ~10.5 ns/iter against a
+/// ~2.5 ns `+=`). The JIT enters this helper only behind an `is_string` tag
+/// test, so the receiver is a string on every hot call; the sentinel is the
+/// defensive answer for anything else. Pure: reads only the box, so it never
+/// sets the pending-error byte.
+extern "C" fn string_length(_ctx: *mut c_void, object: u64) -> u64 {
+    let ValueKind::String(handle) = Value::from_bits(object).kind() else {
+        return STRING_LENGTH_SENTINEL;
+    };
+    Value::Number(handle.len() as f64).bits()
+}
+
+/// [`string_length`]'s miss sentinel — the same canonical NaN the typed-array
+/// probe uses (a length is never NaN).
+pub const STRING_LENGTH_SENTINEL: u64 = TYPED_ARRAY_LENGTH_SENTINEL;
 
 // ----- Cut 61: super property access -----
 

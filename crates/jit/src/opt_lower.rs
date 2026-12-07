@@ -1062,14 +1062,22 @@ fn lower_inst(
             let result = builder.declare_var(types::I64);
             let check = builder.create_block();
             // `length` on a string is an own virtual property with no prototype
-            // cell, so it keeps the direct slow path.
+            // cell, so it takes the narrow string-length helper instead.
             let string = (*atom != crux::string::length_atom()).then(|| builder.create_block());
+            let mut string_len = None;
             let slow = builder.create_block();
             let merge = builder.create_block();
             let obj_ok = crate::cells::is_plain_object(builder, object);
-            builder
-                .ins()
-                .brif(obj_ok, check, &[], string.unwrap_or(slow), &[]);
+            let non_plain = match string {
+                Some(block) => block,
+                None if crate::string_length_fast_enabled() => {
+                    let block = builder.create_block();
+                    string_len = Some(block);
+                    block
+                }
+                None => slow,
+            };
+            builder.ins().brif(obj_ok, check, &[], non_plain, &[]);
             builder.switch_to_block(check);
             let ptr = crate::cells::object_data_ptr(builder, object);
             let live_id = builder.ins().load(
@@ -1130,6 +1138,27 @@ fn lower_inst(
                 builder.def_var(result, spec.unwrap_or(str_value));
                 builder.ins().brif(str_ok, merge, &[], slow, &[]);
                 builder.seal_block(string);
+            }
+            if let Some(string_len) = string_len {
+                // A String receiver serves `length` from the box through the
+                // narrow helper; any other receiver falls to the general path.
+                builder.switch_to_block(string_len);
+                let is_str = is_string(builder, object);
+                let str_len = builder.create_block();
+                builder.ins().brif(is_str, str_len, &[], slow, &[]);
+                builder.seal_block(str_len);
+                builder.switch_to_block(str_len);
+                let len = call_helper(
+                    builder,
+                    helpers,
+                    abi,
+                    abi.sig_bool,
+                    Helper::StringLength,
+                    &[object],
+                )?;
+                builder.def_var(result, len);
+                builder.ins().jump(merge, &[]);
+                builder.seal_block(string_len);
             }
             builder.switch_to_block(slow);
             // `slow` is reached both for a non-object receiver (the tag gate
@@ -5344,7 +5373,32 @@ fn emit_member_chain_read(
         builder.seal_block(obj_entry);
         builder.switch_to_block(obj_entry);
     } else {
-        builder.ins().jump(obj_entry, &[]);
+        // `s.length` on a String receiver: the narrow string-length helper,
+        // which reads the box's length directly. A string's `length` is an own
+        // virtual property (no prototype cell), and the general
+        // `get_member_name` dispatch is most of a string loop's per-read cost
+        // (`s.length` measured ~10.5 ns/iter against a ~2.5 ns `+=`). Any other
+        // receiver keeps the general path, so an Array/object `length` still
+        // resolves normally.
+        if crate::string_length_fast_enabled() {
+            let str_len = builder.create_block();
+            let is_str = is_string(builder, object);
+            builder.ins().brif(is_str, str_len, &[], obj_entry, &[]);
+            builder.seal_block(str_len);
+            builder.switch_to_block(str_len);
+            let len = call_helper(
+                builder,
+                helpers,
+                abi,
+                abi.sig_bool,
+                Helper::StringLength,
+                &[object],
+            )?;
+            builder.def_var(value, len);
+            builder.ins().jump(merge, &[]);
+        } else {
+            builder.ins().jump(obj_entry, &[]);
+        }
         builder.seal_block(obj_entry);
         builder.switch_to_block(obj_entry);
     }

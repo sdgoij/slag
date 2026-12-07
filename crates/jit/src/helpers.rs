@@ -212,6 +212,7 @@ pub enum Helper {
     ArrayPop,
     ArrayReverse,
     TypedArrayLength,
+    StringLength,
     GetSuperBase,
     ThisValue,
     GetSuperName,
@@ -375,6 +376,7 @@ impl Helper {
             Helper::ArrayPop => "array_pop",
             Helper::ArrayReverse => "array_reverse",
             Helper::TypedArrayLength => "typed_array_length",
+            Helper::StringLength => "string_length",
             Helper::GetSuperBase => "get_super_base",
             Helper::ThisValue => "this_value",
             Helper::GetSuperName => "get_super_name",
@@ -946,6 +948,11 @@ pub struct JitHelpers {
     /// `get_member_name`). Never errors, never disturbs the leaf-eligibility
     /// state.
     pub typed_array_length: Option<extern "C" fn(vm: *mut c_void, object: u64) -> u64>,
+    /// A compiled `GetMemberName` with the `length` atom on a String receiver:
+    /// the code-unit count, or a NaN sentinel for any other receiver. A
+    /// string's `length` is an own virtual property, so this narrow helper
+    /// replaces the general `get_member_name` in a string loop.
+    pub string_length: Option<extern "C" fn(vm: *mut c_void, object: u64) -> u64>,
     /// Super property steps (Cut 61): `GetSuperBase`/`ThisValue` (the base
     /// and receiver), `GetSuperName`/`GetSuperComputed`/`GetSuperComputedKeep`
     /// (reads), `AssignSuperName`/`AssignSuperComputed`/`UpdateSuperName`/
@@ -1124,6 +1131,7 @@ impl JitHelpers {
             array_pop: None,
             array_reverse: None,
             typed_array_length: None,
+            string_length: None,
             get_super_base: None,
             this_value: None,
             get_super_name: None,
@@ -1294,6 +1302,7 @@ impl JitHelpers {
             Helper::ArrayPop => self.array_pop.map(|f| f as usize as u64),
             Helper::ArrayReverse => self.array_reverse.map(|f| f as usize as u64),
             Helper::TypedArrayLength => self.typed_array_length.map(|f| f as usize as u64),
+            Helper::StringLength => self.string_length.map(|f| f as usize as u64),
             Helper::GetSuperBase => self.get_super_base.map(|f| f as usize as u64),
             Helper::ThisValue => self.this_value.map(|f| f as usize as u64),
             Helper::GetSuperName => self.get_super_name.map(|f| f as usize as u64),
@@ -2093,6 +2102,10 @@ pub extern "C" fn test_array_reverse(_vm: *mut c_void, _this: u64) -> u64 {
 /// The typed-array length probe double: the canonical-NaN sentinel (the
 /// scaffold never reads a real typed array).
 pub extern "C" fn test_typed_array_length(_vm: *mut c_void, _object: u64) -> u64 {
+    Value::Number(f64::NAN).bits()
+}
+
+pub extern "C" fn test_string_length(_vm: *mut c_void, _object: u64) -> u64 {
     Value::Number(f64::NAN).bits()
 }
 

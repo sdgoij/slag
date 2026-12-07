@@ -148,6 +148,14 @@ pub(crate) fn strict_eq_inline_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("SLAG_STRICT_EQ").is_none_or(|value| value != "0"))
 }
 
+/// `SLAG_STRING_LENGTH` seam (default on): whether a `length` read on a String
+/// receiver lowers to the narrow `string_length` helper instead of the general
+/// `get_member_name`. Read once per process.
+pub(crate) fn string_length_fast_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("SLAG_STRING_LENGTH").is_none_or(|value| value != "0"))
+}
+
 use std::collections::HashMap;
 use std::os::raw::c_void;
 use std::rc::Rc;
@@ -751,6 +759,7 @@ fn runtime_helpers() -> JitHelpers {
         array_pop: Some(rt.array_pop),
         array_reverse: Some(rt.array_reverse),
         typed_array_length: Some(rt.typed_array_length),
+        string_length: Some(rt.string_length),
         get_super_base: Some(rt.get_super_base),
         this_value: Some(rt.this_value),
         get_super_name: Some(rt.get_super_name),
@@ -1053,6 +1062,7 @@ mod tests {
             array_pop: Some(helpers::test_array_pop),
             array_reverse: Some(helpers::test_array_reverse),
             typed_array_length: Some(helpers::test_typed_array_length),
+            string_length: Some(helpers::test_string_length),
             get_super_base: Some(helpers::test_get_super_base),
             this_value: Some(helpers::test_this_value),
             get_super_name: Some(helpers::test_get_super_name),

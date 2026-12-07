@@ -124,7 +124,15 @@ conversions are where the flatten-cache trap lives.
 - The actual `concat_loop` cost (54 ns/iter vs node's 5) is the **GC box
   allocated per append** and the `s.length` `GetMemberName` helper, not the
   concat dispatch. A real cut has to remove one of those.
-- Neither tier inlines `s.length`: it is a virtual own property with
-  variant-dependent storage (no single field offset), so it takes
-  `GetMemberName` in both tiers. A narrow `StringLength` helper (tag-check +
-  match `len`) is the shape a future cut would need to measure.
+- The actual `concat_loop` cost is the **GC box allocated per append** and the
+  `s.length` read, not the concat dispatch. A real cut has to remove one of those.
+- **`s.length` now lowers to a narrow `string_length` helper** (opt tier,
+  guarded by an `is_string` tag test, seam `SLAG_STRING_LENGTH`). It replaces
+  the general `get_member_name`, whose dispatch was most of a per-read cost of
+  ~10.5 ns/iter (vs a ~2.5 ns `+=`). Measured same-binary seam, min-of-N: a
+  2M-iteration pure `.length` probe **-20%**, `strings/concat_loop` **-2.6%**,
+  `coercion_concat` **-2.1%**; controls (`recursive_fib`, `char_ops`) flat. A
+  `length` on a non-string receiver still takes the general path, so an
+  Array/object `length` is unaffected. The string `length` is read from the box
+  in the helper (variant-dependent storage, no uniform field offset to inline),
+  so a helper call remains; this removes the *dispatch*, not the call.
