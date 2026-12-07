@@ -654,3 +654,31 @@ Every Octane row now lifts every body it runs with the optimizing tier; the
 remaining big lever is the optimizing tier's per-member-read expansion
 (`MemberCellLoad` + `MemberGuard` probe the value cell twice and emit a large
 never-run slow path).
+
+## S11 (2026-12-07): fusing the member read — a clean win, but not the weight
+
+The handoff's "next lever" was the optimizing tier's per-member-read expansion:
+`emit_named_read` emits `MemberCellLoad` (a speculative value-cell load) then
+`MemberGuard` (which re-computes the cell address, validates id/name/generation,
+and re-checks the live value equals the speculative one). Nothing can run
+between them, so the load and its re-check are one probe.
+
+`pass/fuse_member_read.rs` now rewrites the adjacent pair (load used only by the
+guard, same object and atom) into a single `Op::MemberRead` that validates then
+loads, and the guard's slow path (map/chain/field/helper) is unchanged. The pair
+is left intact through the passes that match it for scalar replacement and
+read-guard pruning, and fused just before `dce` drops the dead load.
+
+Measured (cross-binary, interleaved, min-of-7 vs the S10 binary): deltablue
++0.3%, earley-boyer +0.3%, navier-stokes +0.1%, crypto +0.9%, richards +0.4%,
+splay -0.4%, raytrace +0.9%, regexp -1.6% — **geomean ~+0.1%, i.e. neutral**.
+Compile time is identical (deltablue 368 ms both). So the double value-cell
+probe was NOT a wall-clock bottleneck: the slow arms (map-keyed shape, chain,
+field) dominate when the value cell misses, and the value-cell probe's ~6 extra
+instructions are hidden by the core. The change is kept because it removes
+provably redundant work and the speculative-value concept (a simplification),
+but it is not a performance win and the handoff's hypothesis is falsified.
+
+Corpus results identical, `cargo test --workspace` green. The remaining cost in
+the opt member read is the *slow* path (value-cell miss -> map/chain/field), not
+its duplication.

@@ -291,6 +291,7 @@ fn cause_of(op: Op) -> Cause {
         | Op::MemberLoad
         | Op::MemberStore
         | Op::MemberCellLoad
+        | Op::MemberRead
         | Op::ElementLoad
         | Op::ElementStore
         | Op::ArrayElement

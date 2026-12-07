@@ -390,6 +390,14 @@ pub enum Op {
     /// name and generation AND holds the speculative value, that value is the
     /// read; otherwise the full `get_member_name` helper serves it. Never traps.
     MemberGuard,
+    /// The fused named read (`emit_named_read`'s `MemberCellLoad` + `MemberGuard`
+    /// after `pass/fuse_member_read`): `args = [object]`, `imm` the atom. Validates
+    /// the value cell for `(object, atom)` against the live id/name/generation and
+    /// serves the cell's live value; a miss takes the same map/chain/field/helper
+    /// chain the guard's slow path does. One probe instead of the pair's two, and
+    /// no speculative-versus-live value re-check (the value is loaded after the
+    /// validation, so it cannot be stale).
+    MemberRead,
     ElementLoad,
     /// Prepare the write-side key for a computed compound read/write
     /// (`a[k] += v`, `a[k]++`): args `[object, key]`, result the key to use for
@@ -557,7 +565,7 @@ impl Op {
                 .union(E::write(Heap::Elements))
                 .union(E::write(Heap::Members)),
             Op::MemberCellLoad => E::read(Heap::Slots).union(E::read(Heap::Members)),
-            Op::MemberGuard => E::call(),
+            Op::MemberGuard | Op::MemberRead => E::call(),
             Op::ElementLoad => E::read(Heap::Elements),
             // `ToPropertyKey` on an object key may run user code (toString).
             Op::ElementKey => E::call(),

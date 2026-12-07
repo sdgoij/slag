@@ -29,6 +29,7 @@ use crate::opt::ir::{BlockId, Function, Imm, Op, Term, Type, ValueId};
 pub mod cse;
 pub mod dce;
 pub mod fold;
+pub mod fuse_member_read;
 pub mod guard;
 pub mod inline;
 pub mod licm;
@@ -103,6 +104,9 @@ pub fn run(
     let cse = cse::run(func);
     let licm = licm::run(func);
     let scalarized = body.is_some_and(|body| scalar::run(func, body));
+    // After the passes that match the `MemberCellLoad` + `MemberGuard` pair
+    // (`scalar`, `guard`, `narrow`) and before `dce` drops the fused-away load.
+    let fused = fuse_member_read::run(func);
     let dropped = dce::run(func);
     let counted = loop_counter::run(func);
     // Duplicate a self-loop's body once: the safepoint sits on the loop header,
@@ -121,6 +125,7 @@ pub fn run(
         || cse
         || licm
         || scalarized
+        || fused
         || dropped
         || counted
         || unrolled

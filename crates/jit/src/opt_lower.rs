@@ -1039,12 +1039,19 @@ fn lower_inst(
         // still matches `object`'s live id, name and generation and holds the
         // speculative value (arg 1), that value is the read; otherwise the full
         // `get_member_name` helper serves it. Never traps.
-        Op::MemberGuard => {
+        Op::MemberGuard | Op::MemberRead => {
             let Imm::Atom(atom) = &inst.imm else {
                 return Err(Unsupported::Step("opt:member-guard"));
             };
             let object = arg!(0);
-            let spec = arg!(1);
+            // `MemberGuard` re-checks the speculative load's value; `MemberRead`
+            // (the fused load+guard) serves the validated cell's live value, so it
+            // has no speculative operand and no re-check.
+            let spec = if inst.op == Op::MemberGuard {
+                Some(arg!(1))
+            } else {
+                None
+            };
             let name = builder.ins().iconst(types::I64, *atom as i64);
             let cells = builder.ins().load(
                 types::I64,
@@ -1081,9 +1088,14 @@ fn lower_inst(
             let cell_ok =
                 crate::cells::member_value_cell_valid(builder, cell, live_id, *atom, live_gen);
             let cell_value = crate::cells::member_value_cell_value(builder, cell);
-            let value_ok = builder.ins().icmp(IntCC::Equal, cell_value, spec);
-            let ok = builder.ins().band(cell_ok, value_ok);
-            builder.def_var(result, spec);
+            let ok = match spec {
+                Some(spec) => {
+                    let value_ok = builder.ins().icmp(IntCC::Equal, cell_value, spec);
+                    builder.ins().band(cell_ok, value_ok)
+                }
+                None => cell_ok,
+            };
+            builder.def_var(result, spec.unwrap_or(cell_value));
             builder.ins().brif(ok, merge, &[], slow, &[]);
             builder.seal_block(check);
             // A primitive string re-validates the %String.prototype% cell the
@@ -1108,9 +1120,14 @@ fn lower_inst(
                 builder.switch_to_block(str_check);
                 let (str_value, str_cell_ok) =
                     crate::cells::string_proto_cell(builder, abi.vm, *atom, name);
-                let str_value_ok = builder.ins().icmp(IntCC::Equal, str_value, spec);
-                let str_ok = builder.ins().band(str_cell_ok, str_value_ok);
-                builder.def_var(result, spec);
+                let str_ok = match spec {
+                    Some(spec) => {
+                        let str_value_ok = builder.ins().icmp(IntCC::Equal, str_value, spec);
+                        builder.ins().band(str_cell_ok, str_value_ok)
+                    }
+                    None => str_cell_ok,
+                };
+                builder.def_var(result, spec.unwrap_or(str_value));
                 builder.ins().brif(str_ok, merge, &[], slow, &[]);
                 builder.seal_block(string);
             }
