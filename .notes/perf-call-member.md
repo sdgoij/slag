@@ -526,3 +526,25 @@ because its cell misses, exactly the inherited-read case.
 - `--gc-stress` on the call and member rows (the call lane carves `vm.stack` and
   the store lane writes GC-visible fields).
 - test262 `language`/`built-ins` samples unchanged (408/408, 507/507).
+
+### Deltablue confirmation (2026-12-07): same shape, same non-lever
+
+`SLAG_MEMBER_STATS=1` on deltablue (a single-file run now dumps the census too —
+see `dump_jit_diagnostics`). 8.65M classified reads:
+
+| bucket | count | share |
+|---|---|---|
+| read_proto | 7.84M | 90.7% |
+| read_non_plain | 0.76M | 8.8% |
+| read_own_unrecorded | 0.05M | 0.5% |
+| read_dict / read_hole / read_own_present | 0 | 0% |
+
+and of the proto misses, `proto_noident_vector` is 7.39M (85%) — the same
+"receiver has a property vector, so the map-keyed chain arm declines" case the
+richards M1 census found. So deltablue is *more* member-heavy than richards
+(CertifiedCall 3.8M vs GetMemberName 3.9M), but the ceiling is the same: the
+helper miss path is the cheap `member_chain_get` scan (~3-4 ns), and 3.9M of them
+over a ~10 ms run is ~1.4% even if every one disappeared. Combined with the
+measured richards negative above, the map-keyed-chain-arm / vector-receiver
+extension is not worth re-attempting. Deltablue's real gap to node is the same
+C1 call lane plus its own arithmetic, not the member probe.

@@ -798,6 +798,9 @@ fn dump_jit_stats() {
 fn dump_jit_diagnostics(context: &Context) {
     jit::dump_coverage(context.agent());
     jit::dump_helper_counts();
+    // The M1 member-probe census (`SLAG_MEMBER_STATS`): inert unless set. Dumped
+    // here too so a single-file run classifies its member-read misses.
+    runtime::jit::dump_member_stats();
     // The C1 lane timer (`SLAG_LANE_STATS`): the certified-lane frame-build
     // cost per call, for a single-file run as well as the corpus. Inert unless
     // the variable is set.
