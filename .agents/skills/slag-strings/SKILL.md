@@ -121,13 +121,22 @@ conversions are where the flatten-cache trap lives.
   ~-1% on `strings/coercion_concat` (its `+` also has a `String`-typed constant
   operand, but the other side is a Number, so the test misses and the tag-check
   is pure cost) — nets ~0. A helper-count drop is not a row win.
-- The append (`s += "x"`) allocates **one in-place `ConsString` box** past 128
-  units — no buffer, `Arc`, or `Vec` copy — and both the interpreter
-  (`apply_binary`'s both-strings arm) and both compiled tiers reach a
-  both-strings fast path before `ToPrimitive`. So the append itself has no
-  tractable cut short of a **mutable string-builder** representation (a real
-  redesign). The dispatch routing (`binary_slow` -> `concat_strings`) was
-  measured net-neutral (the bullet above).
+- **The string builder now handles append + `.length` loops.** Slag already had
+a per-Vm `Builder` (`BuilderBind`/`BuilderStore`/`BuilderAppend`, `RunRegBody`
+leaf ops) but `plan_builder` admitted only a body that is *exactly*
+`[<pure load>, BinStoreReg]`. It now also admits a loop that reads the
+accumulator's `.length` (rewritten to `LeafOp::BuilderLength`, served from the
+builder cursor) and carries slot-independent work, so
+`for (...) { s += x; n += s.length; }` appends into a native `Vec<u16>`
+(inlined 1-unit append) and materializes once at `BuilderStore` — no per-append
+box. Seam `SLAG_BUILDER_LENGTH`; `strings/concat_loop` measured **~48% faster**.
+- **Unwind safety is load-bearing:** the old plan's body could not throw, so an
+exception could not strand the unmaterialized accumulator. The generalized body
+can (a `BigInt + Number` add, a throwing getter in a sibling op), so both tiers
+flush the builder on the error path — the interpreter in the `run_leaf_ops`
+wrapper, the compiled tiers by a `builder_unwind` helper in every `call_slow`
+error block. Do not remove these: without them a `catch` sees `s` at its seed.
+A `BuilderLength` on a non-owned slot falls back to the exact `get_member_name`.
 - **Beware self-authored decomposition probes here**: `s += "x"` in a loop
   whose result is only `s.length` is folded by the JIT (the append is dead), and
   a `.length` read on a loop-invariant string is hoisted — both read as

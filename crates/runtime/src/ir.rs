@@ -1611,6 +1611,14 @@ pub enum LeafOp {
     /// operands are not both strings, falls back to the exact generic
     /// `slot = slot + acc` (materializing the builder first).
     BuilderAppend { slot: usize },
+    /// acc = the code-unit length of the string the builder owning `slot` is
+    /// accumulating (the planner rewrites an in-loop `slot.length` read into
+    /// this). While the builder is enabled the frame slot still holds the seed
+    /// (unmaterialized), so a real `.length` read would see the seed's length;
+    /// this serves the live cursor length instead. When the builder is not
+    /// owning the slot (disabled / a nested loop), it falls back to the exact
+    /// `get_member_name(slot_value, length)`.
+    BuilderLength { slot: usize },
     /// acc = acc op context[depth][slot].
     BinContext {
         op: BinaryOp,
@@ -8706,6 +8714,37 @@ impl Vm {
         Ok(())
     }
 
+    /// Flush the active append-loop builder on an exception unwinding out of the
+    /// loop body (see `run_leaf_ops` and the compiled tiers' error path): the
+    /// accumulator slot must hold the string built so far, not the
+    /// unmaterialized seed, when a `catch` observes it. A no-op when no builder
+    /// is active. Parked nested builders are dropped (their loops are abandoned
+    /// with the exception; their frames are not the one this Vm addresses).
+    pub(crate) fn builder_unwind(&mut self) {
+        if self.builder.owner != usize::MAX {
+            let owner = self.builder.owner;
+            self.builder_store(owner);
+        }
+        // Do NOT touch `saved_builders`: a nested run's `restore_scratch` pops
+        // from it, and clearing here would make that pop fail. Parked builders
+        // belong to outer frames; the unwind cleanup (`clean_after_leaf`) drops
+        // them, and their loops are abandoned with the exception anyway.
+    }
+
+    /// The code-unit length the builder owning `slot` is accumulating (see
+    /// [`LeafOp::BuilderLength`]). While the builder is enabled the frame slot
+    /// still holds the unmaterialized seed, so its own `.length` would read the
+    /// seed's length; this serves the live cursor instead. When the builder is
+    /// not owning the slot (disabled, or a nested loop), it falls back to the
+    /// exact `slot.length`.
+    pub(crate) fn builder_length(&self, agent: &mut Agent, slot: usize) -> Result<Value, JsError> {
+        if self.builder.owner == slot && self.builder.enabled {
+            return Ok(Value::Number(self.builder.len as f64));
+        }
+        let value = *self.frame_get(slot);
+        self.get_member_name(agent, value, crux::string::length_atom())
+    }
+
     /// Try to append `right` to the builder owning `slot`. Returns
     /// true when appended; otherwise (no builder, or a non-string operand) it
     /// materializes any partial build into `slot` and returns false so the
@@ -12412,6 +12451,30 @@ impl Vm {
         agent: &mut Agent,
         ops: &[LeafOp],
         start: usize,
+        caller: Option<&std::rc::Rc<CompiledBody>>,
+    ) -> Result<Completion, JsError> {
+        let result = self.run_leaf_ops_inner::<SUSPENDING, WHOLE_BODY>(agent, ops, start, caller);
+        // An exception unwinding out of a planned append loop must not leave the
+        // accumulator at its unmaterialized seed: `s` seen by a `catch` has to
+        // be the string built so far, not what it was at loop entry. The
+        // builder's active slot lives in the current frame (a nested run parks
+        // the outer builder), so materialize it here before the error
+        // propagates. The pre-generalization plan only admitted non-throwing
+        // bodies, so this is a new requirement of a body that also reads
+        // `s.length` or does other work.
+        if result.is_err() && self.builder.owner != usize::MAX {
+            let owner = self.builder.owner;
+            self.builder_store(owner);
+        }
+        result
+    }
+
+    #[inline(always)]
+    fn run_leaf_ops_inner<const SUSPENDING: bool, const WHOLE_BODY: bool>(
+        &mut self,
+        agent: &mut Agent,
+        ops: &[LeafOp],
+        start: usize,
         // The caller's own body when the driver owns it (see `run_body_segment`),
         // for the in-loop self-call lane. `None` everywhere else.
         caller: Option<&std::rc::Rc<CompiledBody>>,
@@ -12988,6 +13051,9 @@ impl Vm {
                 }
                 LeafOp::BuilderAppend { slot } => {
                     self.builder_append(agent, *slot)?;
+                }
+                LeafOp::BuilderLength { slot } => {
+                    self.acc = self.builder_length(agent, *slot)?;
                 }
                 LeafOp::BinStoreNum { op, rhs, .. } => {
                     // Route B: the loop-carried Number slot lives in
@@ -21228,24 +21294,58 @@ impl Compiler {
             } => *slot,
             _ => return,
         };
-        let slot = {
+        // Find the single append (`[<pure load>, BinStoreReg { Add, slot }]`)
+        // and every read of the accumulator slot. The builder is safe only when
+        // the append is the sole WRITE to the slot and the only other reads are
+        // `slot.length` (which becomes `BuilderLength`): then nothing in the
+        // loop observes `s` as a full string mid-build, so the frame slot can
+        // stay at its seed until `BuilderStore` materializes it on exit.
+        let (slot, append_idx, length_idxs) = {
             let Step::RunRegBody { ops } = &self.steps[body_start] else {
                 return;
             };
-            if ops.len() != 2 {
-                return;
+            let mut found = None;
+            for i in 1..ops.len() {
+                if let LeafOp::BinStoreReg {
+                    op: BinaryOp::Add,
+                    slot,
+                } = ops[i]
+                    && is_pure_load(&ops[i - 1])
+                    && !leaf_op_touches_slot(&ops[i - 1], slot)
+                {
+                    if found.is_some() {
+                        return;
+                    }
+                    found = Some((i, slot));
+                }
             }
-            let LeafOp::BinStoreReg {
-                op: BinaryOp::Add,
-                slot,
-            } = ops[1]
-            else {
+            let Some((append_idx, slot)) = found else {
                 return;
             };
-            if !is_pure_load(&ops[0]) || leaf_op_touches_slot(&ops[0], slot) {
+            let mut length_idxs = Vec::new();
+            for (j, op) in ops.iter().enumerate() {
+                if j == append_idx || !leaf_op_touches_slot(op, slot) {
+                    continue;
+                }
+                if let LeafOp::GetMemberNameLocal {
+                    object_slot, name, ..
+                } = op
+                    && *object_slot == slot
+                    && *name == crux::string::length_atom()
+                {
+                    length_idxs.push(j);
+                    continue;
+                }
+                // Any other read or write of `s` observes it as a value, which
+                // the unmaterialized builder cannot serve — decline.
                 return;
             }
-            slot
+            // The pre-generalization plan admitted exactly `<load>, BinStoreReg`.
+            // The seam keeps that shape as the control for A/B.
+            if !builder_length_enabled() && (ops.len() != 2 || !length_idxs.is_empty()) {
+                return;
+            }
+            (slot, append_idx, length_idxs)
         };
         // The counter's own slot is written back by `FastLoopStore` at the
         // exit, so a builder on it would be clobbered — never plan `s == i`.
@@ -21271,7 +21371,10 @@ impl Compiler {
         let Step::RunRegBody { ops } = &mut self.steps[body_start] else {
             return;
         };
-        ops[1] = LeafOp::BuilderAppend { slot };
+        ops[append_idx] = LeafOp::BuilderAppend { slot };
+        for j in length_idxs {
+            ops[j] = LeafOp::BuilderLength { slot };
+        }
     }
 
     /// Whether `slot`'s last write before `before` is a straight-line store
@@ -26390,6 +26493,17 @@ fn update_reg_int(value: RegInt) -> RegInt {
         RegInt::Unknown => RegInt::Unknown,
         _ => RegInt::Integer,
     }
+}
+
+/// `SLAG_BUILDER_LENGTH` seam (default on): whether a planned append loop may
+/// also read the accumulator's `.length` (lowered to `BuilderLength`) and carry
+/// other slot-independent work. That is what lets
+/// `for (...) { s += x; n += s.length; }` use the builder instead of boxing `s`
+/// per append. `=0` restores the exact `<load>, BinStoreReg` shape for A/B.
+fn builder_length_enabled() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("SLAG_BUILDER_LENGTH").is_none_or(|value| value != "0"))
 }
 
 /// A leaf op that only reads a value with no user-observable side

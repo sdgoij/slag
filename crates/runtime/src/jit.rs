@@ -1025,6 +1025,12 @@ pub struct JitSlowPaths {
     /// Append `right` to the builder owning `slot`; returns the new
     /// accumulator bits (the exact generic `+` on fallback).
     pub builder_append: extern "C" fn(ctx: *mut c_void, slot: u64, right: u64) -> u64,
+    /// The length the builder owning `slot` is accumulating (the in-loop
+    /// `s.length` of a planned append loop), or the exact `slot.length`.
+    pub builder_length: extern "C" fn(ctx: *mut c_void, slot: u64) -> u64,
+    /// Flush the active append-loop builder on a compiled error path (no-op
+    /// when none is active).
+    pub builder_unwind: extern "C" fn(ctx: *mut c_void) -> u64,
     /// JS relational semantics for a loop test on a non-Number; returns 1
     /// when the test holds.
     pub relational_slow: extern "C" fn(ctx: *mut c_void, op: u64, a: u64, b: u64) -> u64,
@@ -1728,6 +1734,8 @@ pub static JIT_SLOW_PATHS: JitSlowPaths = JitSlowPaths {
     builder_bind,
     builder_store,
     builder_append,
+    builder_length,
+    builder_unwind,
     relational_slow,
     update_value_slow,
     to_boolean_slow,
@@ -2297,6 +2305,35 @@ extern "C" fn builder_append(ctx: *mut c_void, slot: u64, right: u64) -> u64 {
         Ok(value) => value.bits(),
         Err(error) => slow_error(ctx, error),
     }
+}
+
+/// The compiled `BuilderLength` leaf: the length the builder owning `slot` is
+/// accumulating (the in-loop `s.length` of a planned append loop), or the exact
+/// `slot.length` when the builder is not owning it. Returns the length as a
+/// Number value.
+extern "C" fn builder_length(ctx: *mut c_void, slot: u64) -> u64 {
+    let ctx = unsafe { ctx_of(ctx) };
+    if ctx.vm.is_null() {
+        return Value::Number(f64::NAN).bits();
+    }
+    let agent = unsafe { &mut *ctx.agent };
+    let vm = unsafe { &mut *ctx.vm };
+    match vm.builder_length(agent, slot as usize) {
+        Ok(value) => value.bits(),
+        Err(error) => slow_error(ctx, error),
+    }
+}
+
+/// Flush the active append-loop builder on a compiled body's error path: the
+/// accumulator slot must hold the string built so far when a `catch` observes
+/// it. No-op when no builder is active.
+extern "C" fn builder_unwind(ctx: *mut c_void) -> u64 {
+    let ctx = unsafe { ctx_of(ctx) };
+    if !ctx.vm.is_null() {
+        let vm = unsafe { &mut *ctx.vm };
+        vm.builder_unwind();
+    }
+    0
 }
 
 extern "C" fn relational_slow(ctx: *mut c_void, op: u64, a: u64, b: u64) -> u64 {

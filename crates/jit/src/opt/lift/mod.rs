@@ -3267,6 +3267,7 @@ fn leaf_op_name(op: &LeafOp) -> &'static str {
         LeafOp::LoadConst(..) => "leaf:LoadConst",
         LeafOp::BinReg { .. } => "leaf:BinReg",
         LeafOp::BuilderAppend { .. } => "leaf:BuilderAppend",
+        LeafOp::BuilderLength { .. } => "leaf:BuilderLength",
         LeafOp::BinContext { .. } => "leaf:BinContext",
         LeafOp::BinPerIter { .. } => "leaf:BinPerIter",
         LeafOp::BinImm { .. } => "leaf:BinImm",

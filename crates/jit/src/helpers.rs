@@ -29,6 +29,8 @@ pub enum Helper {
     BuilderBind,
     BuilderStore,
     BuilderAppend,
+    BuilderLength,
+    BuilderUnwind,
     RelationalSlow,
     UpdateValueSlow,
     ToBooleanSlow,
@@ -243,6 +245,8 @@ impl Helper {
             Helper::BuilderBind => "builder_bind",
             Helper::BuilderStore => "builder_store",
             Helper::BuilderAppend => "builder_append",
+            Helper::BuilderLength => "builder_length",
+            Helper::BuilderUnwind => "builder_unwind",
             Helper::RelationalSlow => "relational_slow",
             Helper::UpdateValueSlow => "update_value_slow",
             Helper::ToBooleanSlow => "to_boolean_slow",
@@ -462,6 +466,12 @@ pub struct JitHelpers {
     /// Append to the builder owning `slot`, or the generic add;
     /// returns the accumulator bits.
     pub builder_append: Option<extern "C" fn(vm: *mut c_void, slot: u64, right: u64) -> u64>,
+    /// The length the builder owning `slot` is accumulating, or the exact
+    /// `slot.length`; returns the length as a Number value.
+    pub builder_length: Option<extern "C" fn(vm: *mut c_void, slot: u64) -> u64>,
+    /// Flush the active append-loop builder on a compiled error path (no-op
+    /// when none is active).
+    pub builder_unwind: Option<extern "C" fn(vm: *mut c_void) -> u64>,
     /// JS relational semantics for a loop test on a non-Number: `op` is a
     /// `BinaryOp` discriminant; returns 1 when the test holds, else 0.
     pub relational_slow: Option<extern "C" fn(vm: *mut c_void, op: u64, a: u64, b: u64) -> u64>,
@@ -998,6 +1008,8 @@ impl JitHelpers {
             builder_bind: None,
             builder_store: None,
             builder_append: None,
+            builder_length: None,
+            builder_unwind: None,
             relational_slow: None,
             update_value_slow: None,
             to_boolean_slow: None,
@@ -1157,6 +1169,8 @@ impl JitHelpers {
             Helper::BuilderBind => self.builder_bind.map(|f| f as usize as u64),
             Helper::BuilderStore => self.builder_store.map(|f| f as usize as u64),
             Helper::BuilderAppend => self.builder_append.map(|f| f as usize as u64),
+            Helper::BuilderLength => self.builder_length.map(|f| f as usize as u64),
+            Helper::BuilderUnwind => self.builder_unwind.map(|f| f as usize as u64),
             Helper::RelationalSlow => self.relational_slow.map(|f| f as usize as u64),
             Helper::UpdateValueSlow => self.update_value_slow.map(|f| f as usize as u64),
             Helper::ToBooleanSlow => self.to_boolean_slow.map(|f| f as usize as u64),
@@ -1357,6 +1371,14 @@ pub extern "C" fn test_builder_store(_vm: *mut c_void, _slot: u64) -> u64 {
 /// Test double: echoes the right operand as the accumulator bits.
 pub extern "C" fn test_builder_append(_vm: *mut c_void, _slot: u64, right: u64) -> u64 {
     right
+}
+
+pub extern "C" fn test_builder_length(_vm: *mut c_void, _slot: u64) -> u64 {
+    Value::Number(0.0).bits()
+}
+
+pub extern "C" fn test_builder_unwind(_vm: *mut c_void) -> u64 {
+    0
 }
 
 pub extern "C" fn test_relational_slow(_vm: *mut c_void, _op: u64, _a: u64, _b: u64) -> u64 {

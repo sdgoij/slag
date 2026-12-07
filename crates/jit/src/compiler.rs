@@ -5918,6 +5918,12 @@ impl<'a> Lowerer<'a> {
         let err = self.builder.create_block();
         self.builder.ins().brif(ok, cont, &[], err, &[]);
         self.builder.switch_to_block(err);
+        // Flush an active append-loop builder first so a `catch` observing the
+        // accumulator sees the string built so far, not the unmaterialized seed.
+        // A no-op when no builder is active (the common case), so every helper's
+        // error path can carry it. The materialize allocates, which is fine with
+        // the pending error already set.
+        self.emit_raw_call(self.sig_tdz, Helper::BuilderUnwind, &[])?;
         if self.has_try {
             // A register body's transient stack use is unwound to its entry
             // depth before the error propagates (the interpreter truncates
@@ -12098,6 +12104,15 @@ impl<'a> Lowerer<'a> {
                 self.builder.switch_to_block(merge);
                 let merged = self.builder.use_var(res_var);
                 self.set_acc_bits(merged);
+            }
+            // The in-loop `s.length` of a planned append loop: the builder
+            // owning `slot` serves its live cursor length (the frame slot still
+            // holds the unmaterialized seed); the helper falls back to the exact
+            // `slot.length` when the builder is not owning it.
+            LeafOp::BuilderLength { slot } => {
+                let slot_imm = self.builder.ins().iconst(types::I64, *slot as i64);
+                let len = self.call_slow(self.sig_bool, Helper::BuilderLength, &[slot_imm])?;
+                self.set_acc_bits(len);
             }
             LeafOp::BinStoreNum { op, rhs, slot } => {
                 // Route B: the loop-carried Number slot lives in an f64
