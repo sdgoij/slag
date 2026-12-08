@@ -73,19 +73,31 @@ tier still executes (the member-write inline is a shape-checked store, not a
 free bump write).
 
 This is the same lesson as the context-read cut: **count the helper's cost, not
-its count.** A dashcast changing the wrong helper bill reaches nothing.
+its count.** Cutting the wrong helper bill reaches nothing.
+
+## Two more hypotheses, measured and falsified
+
+- **GC pauses.** `--gc-trace` looked alarming on raytrace (323 minors at
+  ~1.5 ms each). But the minor+major pause total is ~480 ms against a ~7.7 s
+  wall time — **~6%**, not the cost. Always divide the pause total by the wall
+  time before acting on a `--gc-trace` that looks bad.
+- **Helper-call elimination.** See the fused-construct A/B above: removing ~18M
+  helper calls left the score unchanged.
+
+What is left is the plain work of the loop body — object/arithmetic execution —
+and that gap (~277x on raytrace) is not localised by helper counts, GC pause, or
+score ratios. The next step is a **sampling profile of the hot compiled code**
+(e.g. `perf`/ETW or a manual sampling build), not more census runs. Until a
+profile names a concrete site, do not start another helper or tier cut — both
+have now been measured neutral.
 
 ## Revised lever order (supersedes both earlier plans)
 
-1. **The object model: allocation cost and property-shape access.** This is where
-   raytrace/earley/splay actually spend time, and it is why the JIT cannot beat
-   the interpreter (both run the same alloc/shape Rust). Needs measurement: `new
-   Vector(...)` per-object cost (`--gc-trace`, alloc count) and `this.x = v`
-   shape-lookup cost, before designing. The likely answer is hidden-class /
-   shape-based fixed-offset access and a cheaper bump allocation — a deep,
-   architectural change, not a helper cut.
-2. **Call lane** — still real for richards/deltablue; diagnosis stands
-   (`.notes/call-lane-diagnosis.md`).
+1. **Profile raytrace/earley with a sampler** to find where the ~7 s actually
+   goes. Do this before any further JIT or GC work; two high-confidence
+   hypotheses already failed on measurement.
+2. **Call lane** — still real for richards/deltablue (jit/jitless 2.8x/2.3x);
+   diagnosis in `.notes/call-lane-diagnosis.md`.
 3. **regexp engine** — separate Rust subsystem, mode-independent.
 
 Do **not** judge a change on the geomean alone: navier-stokes is 66x jit/jitless
