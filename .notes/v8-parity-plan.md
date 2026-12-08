@@ -182,6 +182,23 @@ type change (number→string) bumps the generation the guard checks — read
 `crates/crux/src/object.rs` `MemberValueCell` and the write path; if not, add the
 bump first. Gate: raytrace/deltablue plus richards.
 
+**Measured verdict (C0 probe, `SLAG_MEMBER_TYPE_FEEDBACK`): not worth building as
+scoped.** The prerequisite is absent (a value *type* change at a fixed slot does
+not bump the generation — it is the no-bump+refresh discipline in
+`deferred_field_write_at`/`write_data_property_slot`), so a typed read would have
+to carry a value-tag guard and deopt. More decisively, the only cheap place to
+record the read's result type is the interpreter's `Step::GetMemberName`, and that
+step does **not** run for the reads 4.3 targets: the hot loops are compiled (JIT)
+or lowered to the register/leaf tier (`RunRegBody`, whose named read is a separate
+`LeafOp`), so the recorder is blind to exactly the hot compiled reads a typed read
+would optimize. Measured coverage of hot reads is ~0 on the default build; even the
+fully-interpreted ceiling (all reads at "consistently Number" sites) is only ~31%
+(raytrace), ~29% (deltablue), ~1.7% (earley-boyer) of reads, and >2/3 of reads
+sit at sites that latch non-Number. Recording itself is cheap on the compiled rows
+(~noise, <2%), but the coverage is the blocker. Reaching the hot tier would mean
+recording on the compiled inline read — a per-read cost, which is the cost 4.3 was
+meant to avoid. Detail: `.notes/member-type-feedback.md`.
+
 ### 4.4 Inlining (calls) — after 4.1–4.3
 
 Static callee resolution (certify an unassigned function-declaration binding) +

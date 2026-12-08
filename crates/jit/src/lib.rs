@@ -802,8 +802,11 @@ pub fn dump_helper_counts() {
 
 /// Print the I5a feedback call-site probe summary (`.notes/archive/perf/optimizing-tier-impl.md`)
 /// — the corpus runner's closing dump. A no-op unless `SLAG_FEEDBACK` is set.
+/// Also prints the C0 member-read value-type probe summary (gated separately on
+/// `SLAG_MEMBER_TYPE_FEEDBACK`).
 pub fn dump_feedback_summary() {
     runtime::feedback::dump_call_summary();
+    runtime::feedback::dump_member_type_summary();
 }
 
 /// Print the compiled-body coverage snapshot (`SLAG_JIT_COVERAGE`), the S0

@@ -38,8 +38,16 @@ pub const fn max_failures(stubs: usize) -> u32 {
     5 + 40 * stubs as u32
 }
 
+/// How many consecutive Number reads a site must serve before it counts as
+/// "consistently Number" for the C0 value-type probe. Kept small (4–8) so a
+/// typed read can be justified after a handful of warm-up iterations.
+pub const MEMBER_TYPE_SAMPLES: u8 = 6;
+
 /// A member-read site's record: the receiver maps it has served, in first-seen
-/// order (bounded by [`MAX_OPTIMIZED_STUBS`]), and the resulting valve state.
+/// order (bounded by [`MAX_OPTIMIZED_STUBS`]), the resulting valve state, and —
+/// for the C0 value-type probe — whether the read's *result* is consistently a
+/// `Number`. The type note is orthogonal to the shape log: they answer different
+/// questions ("which receiver shape?" vs "what value type?") at the same site.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MemberReadSite {
     maps: [u64; MAX_OPTIMIZED_STUBS],
@@ -47,6 +55,21 @@ pub struct MemberReadSite {
     generic: bool,
     hits: u64,
     failures: u32,
+    /// Number reads observed while the site is still Number-eligible, capped at
+    /// [`MEMBER_TYPE_SAMPLES`]. Being capped keeps the field one byte.
+    type_samples: u8,
+    /// The latch: the first non-Number result flips this and it stays set, so a
+    /// later deopt/re-warm can never re-type a site that once returned a
+    /// non-Number and loop the optimizer.
+    type_non_number: bool,
+    /// This site has reached [`MEMBER_TYPE_SAMPLES`] Number reads (and, if it
+    /// later flipped, was retracted). The C0 probe counts it as a Number site.
+    type_counted: bool,
+    /// Reads this site served *while* it was a counted Number site. On a flip
+    /// the coverage counter subtracts exactly this many, so the running
+    /// coverage total stays a true "reads served by Number sites" number
+    /// rather than over-counting a site's pre-flip traffic.
+    type_hits: u64,
 }
 
 impl MemberReadSite {
@@ -109,6 +132,67 @@ impl MemberReadSite {
     #[must_use]
     pub fn over_budget(&self) -> bool {
         self.failures > max_failures(self.distinct_maps())
+    }
+
+    /// Record the result type of one read at this site (`is_number` = the value
+    /// is a `Double`). The first non-Number result latches the site off forever
+    /// (`type_non_number`); a run of [`MEMBER_TYPE_SAMPLES`] Numbers makes it a
+    /// counted Number site. Also maintains the global coverage counters ([`MT_*`])
+    /// so a run can report how much read traffic a typed read would serve.
+    pub fn observe_value(&mut self, is_number: bool) {
+        MT_TOTAL.fetch_add(1, Ordering::Relaxed);
+        if self.type_non_number {
+            // Latched off: neither covered nor a new site.
+            return;
+        }
+        if !is_number {
+            self.type_non_number = true;
+            self.type_samples = 0;
+            // Retract a prior "counted Number" verdict: this site is not a
+            // Number site after all, and its already-counted reads must not be
+            // reported as covered.
+            if self.type_counted {
+                self.type_counted = false;
+                MT_COVERED.fetch_sub(self.type_hits, Ordering::Relaxed);
+                MT_NUMBER_SITES.fetch_sub(1, Ordering::Relaxed);
+            }
+            self.type_hits = 0;
+            MT_NOT_NUMBER_SITES.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        if self.type_samples < MEMBER_TYPE_SAMPLES {
+            self.type_samples += 1;
+        }
+        if self.type_samples >= MEMBER_TYPE_SAMPLES {
+            // A counted Number site: this read is covered traffic.
+            MT_COVERED.fetch_add(1, Ordering::Relaxed);
+            self.type_hits = self.type_hits.saturating_add(1);
+            if !self.type_counted {
+                self.type_counted = true;
+                MT_NUMBER_SITES.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Whether this site has served only Numbers and enough of them to be
+    /// considered consistently Number. A non-Number anytime flips this false for
+    /// good.
+    #[must_use]
+    pub fn is_consistently_number(&self) -> bool {
+        !self.type_non_number && self.type_samples >= MEMBER_TYPE_SAMPLES
+    }
+
+    /// Whether this site has reached the Number verdict (the `type_counted`
+    /// latch). The C0 coverage dump counts these sites.
+    #[must_use]
+    pub fn type_ready(&self) -> bool {
+        self.type_counted
+    }
+
+    /// The `Number` samples seen so far (capped at [`MEMBER_TYPE_SAMPLES`]).
+    #[must_use]
+    pub fn type_samples(&self) -> u8 {
+        self.type_samples
     }
 }
 
@@ -473,6 +557,30 @@ pub(crate) fn force_enabled(on: bool) {
     ENABLED.store(on, Ordering::Relaxed);
 }
 
+/// Whether the C0 member-read value-type probe is active
+/// (`SLAG_MEMBER_TYPE_FEEDBACK`, default off). Resolved once and cached like
+/// [`enabled`]; it is a *separate* switch from `SLAG_FEEDBACK` because it feeds
+/// a different consumer (a future typed read) and must be measurable on a build
+/// that records no map shapes at all.
+#[must_use]
+pub fn type_feedback_enabled() -> bool {
+    TYPE_RESOLVE.call_once(|| {
+        let on = std::env::var("SLAG_MEMBER_TYPE_FEEDBACK").is_ok_and(|v| v != "0");
+        TYPE_ENABLED.store(on, Ordering::Relaxed);
+    });
+    TYPE_ENABLED.load(Ordering::Relaxed)
+}
+
+static TYPE_ENABLED: AtomicBool = AtomicBool::new(false);
+static TYPE_RESOLVE: std::sync::Once = std::sync::Once::new();
+
+/// Force the value-type probe on/off, bypassing the environment (tests only).
+#[cfg(test)]
+pub(crate) fn force_type_enabled(on: bool) {
+    TYPE_RESOLVE.call_once(|| {});
+    TYPE_ENABLED.store(on, Ordering::Relaxed);
+}
+
 /// The count probe of stage O (`.notes/archive/perf/optimizing-tier-plan.md` §6): how many
 /// records were written, how many sites went polymorphic ("retirements that
 /// would fire" for a monomorphic guard built on the first shape), and how many
@@ -520,6 +628,62 @@ pub fn summary() -> Summary {
 #[must_use]
 pub fn writes() -> usize {
     summary().writes
+}
+
+/// The C0 value-type probe's running coverage totals, aggregated over every
+/// member-read site the recorder observed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MemberTypeSummary {
+    /// Every recorded member read (the denominator).
+    pub reads: u64,
+    /// Reads served by a site that was a counted Number site at the time.
+    pub covered: u64,
+    /// Distinct sites that reached the Number verdict.
+    pub number_sites: u64,
+    /// Distinct sites that latched off on a non-Number result.
+    pub not_number_sites: u64,
+}
+
+// Coverage counters for the value-type probe. They live as process-global
+// atomics because the per-site records are spread across every compiled body's
+// `Feedback` store; there is no global site registry to walk at exit, so the
+// record increments these as it observes. Relaxed ordering: the engine executes
+// on one thread, and even under a multi-agent race these are a diagnostic, not
+// a correctness input.
+static MT_TOTAL: AtomicU64 = AtomicU64::new(0);
+static MT_COVERED: AtomicU64 = AtomicU64::new(0);
+static MT_NUMBER_SITES: AtomicU64 = AtomicU64::new(0);
+static MT_NOT_NUMBER_SITES: AtomicU64 = AtomicU64::new(0);
+
+/// The value-type probe's running totals.
+#[must_use]
+pub fn member_type_summary() -> MemberTypeSummary {
+    MemberTypeSummary {
+        reads: MT_TOTAL.load(Ordering::Relaxed),
+        covered: MT_COVERED.load(Ordering::Relaxed),
+        number_sites: MT_NUMBER_SITES.load(Ordering::Relaxed),
+        not_number_sites: MT_NOT_NUMBER_SITES.load(Ordering::Relaxed),
+    }
+}
+
+/// Print the C0 value-type probe summary (the corpus runner's closing dump). A
+/// no-op unless the seam is enabled; one `mtype\t<key>\t<value>` line each so a
+/// corpus/shell parser is unaffected.
+pub fn dump_member_type_summary() {
+    if !type_feedback_enabled() {
+        return;
+    }
+    let s = member_type_summary();
+    let pct = if s.reads == 0 {
+        0.0
+    } else {
+        100.0 * s.covered as f64 / s.reads as f64
+    };
+    println!("mtype\treads\t{}", s.reads);
+    println!("mtype\tcovered\t{}", s.covered);
+    println!("mtype\tcovered_pct\t{pct:.2}");
+    println!("mtype\tnumber_sites\t{}", s.number_sites);
+    println!("mtype\tnot_number_sites\t{}", s.not_number_sites);
 }
 
 /// The provisional callee-size budget for the I5a probe
@@ -765,6 +929,112 @@ mod tests {
         assert!(matches!(feedback.site(2), Some(SiteRecord::MemberRead(_))));
         // A step index past the body is simply absent.
         assert!(feedback.member_read(9).is_none());
+    }
+
+    #[test]
+    fn member_type_counts_only_after_the_threshold() {
+        // Below MEMBER_TYPE_SAMPLES a site is still warming: a typed read built
+        // on it would have too little evidence.
+        let _guard = probe_guard();
+        let mut site = MemberReadSite::default();
+        for _ in 0..MEMBER_TYPE_SAMPLES - 1 {
+            site.observe_value(true);
+        }
+        assert!(!site.is_consistently_number(), "below the threshold");
+        assert!(!site.type_ready());
+        site.observe_value(true);
+        assert!(
+            site.is_consistently_number(),
+            "the threshold reaches the verdict"
+        );
+        assert!(site.type_ready());
+        assert_eq!(site.type_samples(), MEMBER_TYPE_SAMPLES);
+    }
+
+    #[test]
+    fn member_type_latches_off_on_the_first_non_number() {
+        // The latch is the whole soundness premise of a later typed read: once a
+        // site returns a non-Number it can never be re-typed, so a deopt cannot
+        // loop the optimizer by re-specializing the same site.
+        let _guard = probe_guard();
+        let mut site = MemberReadSite::default();
+        for _ in 0..MEMBER_TYPE_SAMPLES {
+            site.observe_value(true);
+        }
+        assert!(site.is_consistently_number());
+        assert!(site.type_ready());
+        site.observe_value(false);
+        assert!(!site.is_consistently_number(), "a non-Number latches off");
+        assert!(!site.type_ready());
+        for _ in 0..(MEMBER_TYPE_SAMPLES * 2) {
+            site.observe_value(true);
+        }
+        assert!(
+            !site.is_consistently_number(),
+            "the latch stays off forever"
+        );
+        assert!(!site.type_ready());
+    }
+
+    #[test]
+    fn the_type_probe_is_inert_when_the_seam_is_off() {
+        // Recording must be free when off: the counters do not move, even for a
+        // script whose reads DO reach `Step::GetMemberName` (the non-canonical
+        // `do`/`while` loop stays per-step).
+        let _guard = probe_guard();
+        force_type_enabled(false);
+        let before = member_type_summary();
+        let mut agent = crate::Agent::new();
+        agent.initialize_host_defined_realm().expect("realm");
+        let _ = agent
+            .run_script(
+                "function f(o, n) {\n\
+                   var s = 0;\n\
+                   var i = n;\n\
+                   do { s = s + o.a; i = i - 1; } while (i > 0);\n\
+                   return s;\n\
+                 }\n\
+                 f({ a: 1 }, 50);",
+            )
+            .expect("runs");
+        assert_eq!(
+            member_type_summary(),
+            before,
+            "the seam is off: nothing recorded"
+        );
+    }
+
+    #[test]
+    fn the_type_probe_counts_a_numeric_read_loop() {
+        // The interpreter wires `Step::GetMemberName` to `record_member_read_type`;
+        // with the seam on, a loop reading a numeric field must record reads and
+        // push its site to the Number verdict. The loop is a `do`/`while` (not a
+        // canonical `for`) because a canonical loop is lowered to the
+        // register/leaf tier, whose named read is a separate op (`RunRegBody`),
+        // so it never reaches `Step::GetMemberName` (see the C0 note).
+        let _guard = probe_guard();
+        force_type_enabled(true);
+        let before = member_type_summary();
+        let mut agent = crate::Agent::new();
+        agent.initialize_host_defined_realm().expect("realm");
+        let _ = agent
+            .run_script(
+                "function f(o, n) {\n\
+                   var s = 0;\n\
+                   var i = n;\n\
+                   do { s = s + o.a; i = i - 1; } while (i > 0);\n\
+                   return s;\n\
+                 }\n\
+                 f({ a: 1 }, 50);",
+            )
+            .expect("runs");
+        let after = member_type_summary();
+        force_type_enabled(false);
+        assert!(after.reads > before.reads, "reads recorded");
+        assert!(
+            after.number_sites > before.number_sites,
+            "a numeric site reached the Number verdict"
+        );
     }
 
     #[test]

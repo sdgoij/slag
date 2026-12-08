@@ -2707,6 +2707,23 @@ impl CompiledBody {
         }
     }
 
+    /// C0 value-type probe: record that the member read at step `ip` produced a
+    /// value of type `is_number` (a `Double` vs anything else). This is a
+    /// separate seam (`SLAG_MEMBER_TYPE_FEEDBACK`) with its own lazily allocated
+    /// store: a run that records no map shapes still records value types, and
+    /// vice versa. It answers "would a typed read pay?" before any lowering
+    /// consumes the note.
+    pub(crate) fn record_member_read_type(&self, ip: usize, is_number: bool) {
+        if !crate::feedback::type_feedback_enabled() {
+            return;
+        }
+        let mut slot = self.feedback.borrow_mut();
+        let store = slot.get_or_insert_with(|| crate::feedback::Feedback::new(self.steps.len()));
+        if let Some(site) = store.member_read(ip) {
+            site.observe_value(is_number);
+        }
+    }
+
     /// I5a count probe: record the call at step `ip` whose callee's encoded
     /// `Value` bits are `callee`. A no-op unless the probe is enabled; the store
     /// is allocated on the first write, and a site that has turned generic is
@@ -10433,6 +10450,7 @@ impl Vm {
                     let object = self.pop();
                     body.record_member_read(self.ip - 1, Self::member_read_map(&object));
                     let value = self.get_member_name(agent, object, *name)?;
+                    body.record_member_read_type(self.ip - 1, value.as_number().is_some());
                     self.stack.push(value);
                 }
                 Step::AssignMemberName { name, op } => {
