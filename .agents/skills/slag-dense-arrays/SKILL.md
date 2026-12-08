@@ -364,9 +364,22 @@ interpreter handler and by the JIT `array_fast(count, sp)` helper.
   first. A per-element define costs ~55 ns (its own barrier, borrow, mirror
   write and generation bump), which is invisible on a 3-element result and
   dominant on a hundred: `Object.keys` of a 100-key object 4.35 → 1.86 ms
-  (−57%). Do not "simplify" either call back to a loop of defines, and do not
+  Do not "simplify" either call back to a loop of defines, and do not
   fuse the empty case (see below) — the difference is per element, not per
   call.
+- **`map`/`filter` reach the same funnel.** When the receiver's species
+  resolves to the stock `%Array%` (`array_species_stock_proto`), the result is
+  an ordinary dense array the callback can never observe, so the per-index
+  `CreateDataPropertyOrThrow` loop becomes a rooted `Vec<Value>` run (each
+  callback result is `root_value`'d as it is produced — the buffer is invisible
+  to the precise collector) fed to `array_from_values`. `map` writes the hole
+  sentinel for a spec-absent index the prototype chain does not shadow;
+  `filter` skips it. A subclass or an own `constructor` (custom `@@species`)
+  keeps the exact per-index path. Measured same-binary seam
+  (`SLAG_HOF_BULK=0`): `arrays/hof_methods` 17.5 → 15.7 ms (11.5%). The
+  residual is the leaf callback call per element, not the result write — the
+  row is dominated by callback dispatch, which is the call lane's question, not
+  the builtin's.
 - **No write barrier, and that is correct here.** The target is a fresh YOUNG
   array, so it can hold no old->young edge; a young box is traced with the full
   `trace` (never `trace_dirty`), so its `dirty_from = (0,0)` from

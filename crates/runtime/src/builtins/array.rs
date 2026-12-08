@@ -95,6 +95,14 @@ pub(crate) fn key(index: u64) -> JsString {
     JsString::from_utf8(&index.to_string())
 }
 
+/// The HOF result bulk-extend seam (`SLAG_HOF_BULK=0` restores the per-index
+/// define loop). Read once per process: a per-call `std::env::var` would cost
+/// far more than the loop it guards.
+fn hof_bulk_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("SLAG_HOF_BULK").is_none_or(|v| v != "0"))
+}
+
 /// The own dense element at `index` when `value` is a dense Array whose
 /// buffer holds it below the current length — a canonical w/e/c own data
 /// element, so HasProperty and [[Get]] serve a present own element without
@@ -585,6 +593,64 @@ fn array_species_fast_resolve(
     Ok(Some(()))
 }
 
+/// The stock-species verdict: `Some(realm %Array.prototype%)` when
+/// `original_array` is a plain Array whose own proto is the CURRENT realm's
+/// %Array.prototype% (so the chain `constructor` resolves to this realm's
+/// %Array%, never a foreign-array collapse) and which has no own `constructor`
+/// — exactly the identity `array_species_create`'s fast tier proves, whose
+/// species resolution is that %Array% and whose construct is an ArrayCreate
+/// with that prototype. `None` means the caller must run the exact species
+/// machinery. The per-array cell (id, generation, realm prototype id) makes
+/// the hot result-building loop skip the own-property scan; the shared stock
+/// verdict's re-probe plus the realm-proto compare are the per-call cost
+/// after the first. The realm gate is exact because the species collapse
+/// (spec 9.4.2.3 steps 4-6) and the construct are realm-sensitive: a foreign
+/// realm's slice called on this array would create with THIS realm's
+/// prototype, so the fast tier only ever runs when the array's proto IS the
+/// current realm's %Array.prototype%.
+fn array_species_stock_proto(
+    agent: &mut Agent,
+    original_array: &Value,
+) -> Result<Option<Handle<JsObject>>, JsError> {
+    let ValueKind::Object(object) = original_array.kind() else {
+        return Ok(None);
+    };
+    if !matches!(object.kind, ObjectKind::Array(_)) {
+        return Ok(None);
+    }
+    let Some(realm_array_proto) = agent
+        .current_realm()
+        .ok()
+        .and_then(|realm| realm.intrinsics.array_prototype())
+        .and_then(|value| as_object(&value))
+    else {
+        return Ok(None);
+    };
+    let index = object.id() as usize & (crate::ir::MEMBER_CELLS - 1);
+    let realm_proto_id = realm_array_proto.id();
+    if let Some((cached_array, cached_generation, cached_proto)) = agent.species_array_cells[index]
+        && cached_array == object.id()
+        && cached_generation == object.generation()
+        && cached_proto == realm_proto_id
+        && array_species_fast_probe(agent, &realm_array_proto)
+    {
+        return Ok(Some(realm_array_proto));
+    }
+    let ctor_key = PropertyKey::String(species_ctor_atom());
+    if object.get_own_property_key(&ctor_key)?.is_none()
+        && object
+            .get_prototype_of()?
+            .as_ref()
+            .is_some_and(|proto| proto.id() == realm_proto_id)
+        && (array_species_fast_probe(agent, &realm_array_proto)
+            || array_species_fast_resolve(agent, &realm_array_proto)?.is_some())
+    {
+        agent.species_array_cells[index] = Some((object.id(), object.generation(), realm_proto_id));
+        return Ok(Some(realm_array_proto));
+    }
+    Ok(None)
+}
+
 /// ArraySpeciesCreate (spec 9.4.2.3): the species constructor of
 /// `original_array`, or a plain `%Array.prototype%`-linked ArrayCreate.
 /// A null or primitive `constructor` throws; an object's `@@species` of
@@ -598,51 +664,8 @@ fn array_species_create(
     if !is_array(original_array) {
         return array_create(agent, length);
     }
-    // Species fast verdict (this landing): a plain Array whose own proto is
-    // the CURRENT realm's %Array.prototype% (so the chain `constructor`
-    // resolves to this realm's %Array%, never a foreign-array collapse) and
-    // which has no own `constructor` resolves species to that %Array% and
-    // constructs it — exactly an ArrayCreate with that %Array.prototype%.
-    // The per-array cell (id, generation, realm prototype id) makes the hot
-    // result-building loop skip the own-property scan; the shared stock
-    // verdict's re-probe plus the realm-proto compare are the per-call cost
-    // after the first. The realm gate is exact because the species collapse
-    // (spec 9.4.2.3 steps 4-6) and the construct are realm-sensitive: a
-    // foreign realm's slice called on this array would create with THIS
-    // realm's prototype, so the fast tier only ever runs when the array's
-    // proto IS the current realm's %Array.prototype%.
-    if let ValueKind::Object(object) = original_array.kind()
-        && matches!(object.kind, ObjectKind::Array(_))
-        && let Some(realm_array_proto) = agent
-            .current_realm()
-            .ok()
-            .and_then(|realm| realm.intrinsics.array_prototype())
-            .and_then(|value| as_object(&value))
-    {
-        let index = object.id() as usize & (crate::ir::MEMBER_CELLS - 1);
-        let realm_proto_id = realm_array_proto.id();
-        if let Some((cached_array, cached_generation, cached_proto)) =
-            agent.species_array_cells[index]
-            && cached_array == object.id()
-            && cached_generation == object.generation()
-            && cached_proto == realm_proto_id
-            && array_species_fast_probe(agent, &realm_array_proto)
-        {
-            return JsObject::array_create(Some(realm_array_proto), length);
-        }
-        let ctor_key = PropertyKey::String(species_ctor_atom());
-        if object.get_own_property_key(&ctor_key)?.is_none()
-            && object
-                .get_prototype_of()?
-                .as_ref()
-                .is_some_and(|proto| proto.id() == realm_proto_id)
-            && (array_species_fast_probe(agent, &realm_array_proto)
-                || array_species_fast_resolve(agent, &realm_array_proto)?.is_some())
-        {
-            agent.species_array_cells[index] =
-                Some((object.id(), object.generation(), realm_proto_id));
-            return JsObject::array_create(Some(realm_array_proto), length);
-        }
+    if let Some(realm_array_proto) = array_species_stock_proto(agent, original_array)? {
+        return JsObject::array_create(Some(realm_array_proto), length);
     }
     let mut c = get(agent, original_array, &JsString::from_utf8("constructor"))?;
     // spec 9.4.2.3 steps 6-7: a constructor from another realm that *is*
@@ -1264,6 +1287,39 @@ fn filter(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsEr
         ));
     }
     let this_arg = args.get(1).cloned().unwrap_or(Value::Undefined);
+    // Stock species: the selected run is a plain dense array and the callback
+    // never sees it, so one bulk extend replaces the per-selected-index
+    // CreateDataPropertyOrThrow define. Any other species (a subclass, a user
+    // constructor) keeps the exact per-index path.
+    if hof_bulk_on() && array_species_stock_proto(agent, &object)?.is_some() {
+        let mut roots = crux::heap::RootScope::new();
+        let mut values: Vec<Value> = Vec::with_capacity(length.min(4096) as usize);
+        crate::builtins::function::CallbackVm::with(agent, |agent, callback| {
+            for k in 0..length {
+                let k_value = match dense_own_element(&object, k) {
+                    Some(value) => value,
+                    None => {
+                        if !has_property(&object, &key(k))? {
+                            continue;
+                        }
+                        get(agent, &object, &key(k))?
+                    }
+                };
+                roots.root_value(k_value);
+                let selected = callback.call(
+                    agent,
+                    &callbackfn,
+                    this_arg,
+                    &[k_value, Value::Number(k as f64), object],
+                )?;
+                if to_boolean(&selected) {
+                    values.push(k_value);
+                }
+            }
+            Ok(())
+        })?;
+        return array_from_values(agent, &values);
+    }
     let array = array_species_create(agent, &object, 0.0)?;
     let mut to_index = 0u64;
     crate::builtins::function::CallbackVm::with(agent, |agent, callback| {
@@ -1750,6 +1806,52 @@ fn map(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsError
         ));
     }
     let this_arg = args.get(1).cloned().unwrap_or(Value::Undefined);
+    // A plain Array whose species resolution is the stock %Array% allocates an
+    // ordinary dense result, and the callback can never observe that result
+    // array, so the per-index CreateDataPropertyOrThrow loop is the same array
+    // as one bulk extend. Building a value run keeps each callback result
+    // rooted and pays one elements borrow/grow/length update instead of a
+    // define per element (a define costs the dense store's barrier, length
+    // mirror and generation bump, ~55 ns; `slag-dense-arrays` §9). Any other
+    // species (a subclass, a user constructor, a foreign realm) keeps the
+    // exact per-index path.
+    if hof_bulk_on() && array_species_stock_proto(agent, &object)?.is_some() {
+        let mut roots = crux::heap::RootScope::new();
+        let mut values: Vec<Value> = Vec::with_capacity(length.min(4096) as usize);
+        crate::builtins::function::CallbackVm::with(agent, |agent, callback| {
+            for k in 0..length {
+                // A hole is spec-absent: the result gets a hole too unless the
+                // prototype chain shadows it, which is the only case that needs
+                // the HasProperty/[[Get]] fallback.
+                let present = match dense_own_element(&object, k) {
+                    Some(value) => Some(value),
+                    None => {
+                        if has_property(&object, &key(k))? {
+                            Some(get(agent, &object, &key(k))?)
+                        } else {
+                            None
+                        }
+                    }
+                };
+                match present {
+                    Some(k_value) => {
+                        roots.root_value(k_value);
+                        let mapped = callback.call(
+                            agent,
+                            &callbackfn,
+                            this_arg,
+                            &[k_value, Value::Number(k as f64), object],
+                        )?;
+                        roots.root_value(mapped);
+                        values.push(mapped);
+                    }
+                    None => values.push(Value::hole()),
+                }
+            }
+            Ok(())
+        })?;
+        return array_from_values(agent, &values);
+    }
     let array = array_species_create(agent, &object, length as f64)?;
     crate::builtins::function::CallbackVm::with(agent, |agent, callback| {
         let mut roots = crux::heap::RootScope::new();
@@ -4032,6 +4134,55 @@ mod tests {
             number(
                 "var o = {}; for (var i = 0; i < 100; i++) { o['k' + i] = i; } \
                     var ks = Object.keys(o); ks.length === 100 && ks[0] === 'k0' && ks[99] === 'k99' ? 1 : 0"
+            ),
+            1.0
+        );
+    }
+
+    #[test]
+    fn map_filter_bulk_path_preserves_semantics() {
+        // The stock-species fast path builds a value run and extends once; the
+        // result must still be exactly what the per-index define loop builds.
+        assert_eq!(
+            joined("[1, 2, 3].map(function (x) { return x * 2; })"),
+            "2,4,6"
+        );
+        assert_eq!(
+            joined("[1, 2, 3, 4].filter(function (x) { return x & 1; })"),
+            "1,3"
+        );
+        // A hole the prototype chain does not shadow stays a hole in the result.
+        assert_eq!(
+            number(
+                "var m = [1, , 3].map(function (x) { return x + 1; }); m.length === 3 && !(1 in m) && m[0] === 2 && m[2] === 4 ? 1 : 0"
+            ),
+            1.0
+        );
+        // A hole the prototype chain shadows is present, so the callback runs.
+        assert_eq!(
+            number(
+                "Array.prototype[1] = 99; var m = [1, , 3].map(function (x) { return x * 10; }); var ok = m[1] === 990; delete Array.prototype[1]; ok ? 1 : 0"
+            ),
+            1.0
+        );
+        // A subclass species keeps the exact per-index path and the subclass.
+        assert_eq!(
+            number(
+                "class A extends Array {}; var a = A.from([1, 2, 3]); var m = a.map(function (x) { return x + 1; }); m instanceof A && m.length === 3 && m[2] === 4 ? 1 : 0"
+            ),
+            1.0
+        );
+        // An own constructor with a custom @@species is honored, not overridden.
+        assert_eq!(
+            number(
+                "var a = [1, 2, 3]; a.constructor = { [Symbol.species]: function (n) { var r = []; r.tag = n; return r; } }; var r = a.map(function (x) { return x; }); r.tag === 3 && r[1] === 2 ? 1 : 0"
+            ),
+            1.0
+        );
+        // A callback that mutates a later element is observed by the iteration.
+        assert_eq!(
+            number(
+                "var seen = []; [1, 2, 3].map(function (x, i, a) { if (i === 0) { a[1] = 20; } seen.push(a[i]); return x; }); seen[0] === 1 && seen[1] === 20 && seen[2] === 3 ? 1 : 0"
             ),
             1.0
         );
