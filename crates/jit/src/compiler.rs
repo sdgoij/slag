@@ -8633,6 +8633,7 @@ impl<'a> Lowerer<'a> {
                     Intrinsic::ArrayIndexOf
                     | Intrinsic::MapGet
                     | Intrinsic::SetHas
+                    | Intrinsic::SetAdd
                     | Intrinsic::MapSet
                     | Intrinsic::ArrayAt
                     | Intrinsic::ArrayIncludes
@@ -8733,6 +8734,20 @@ impl<'a> Lowerer<'a> {
                             Helper::MapSet,
                             &[this, arg1, value],
                         )?;
+                        self.emit_intrinsic_hit(
+                            result,
+                            Value::hole().bits() as i64,
+                            slow,
+                            merge,
+                            this_ptr,
+                        );
+                    }
+                    Intrinsic::SetAdd => {
+                        // `(this, value)` is `sig_get_name` (ctx + 2 args). The
+                        // hole result routes a non-Set receiver to the general
+                        // call, which throws the spec's TypeError.
+                        let result =
+                            self.emit_raw_call(self.sig_get_name, Helper::SetAdd, &[this, arg1])?;
                         self.emit_intrinsic_hit(
                             result,
                             Value::hole().bits() as i64,

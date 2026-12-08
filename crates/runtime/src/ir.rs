@@ -83,11 +83,16 @@ pub enum Intrinsic {
     /// builtin dispatch, `to_object`, `length_of_array_like` and the pooled-Vm
     /// round trip the callback lane pays per call.
     ArrayForEach,
+    /// `%Set.prototype.add%`: append the element when absent and return the
+    /// Set. A unique member name (`add`), so the identity gate
+    /// (`callee == %Set.prototype.add%`) plus the receiver brand check fully
+    /// disambiguate it from any user `add`.
+    SetAdd,
 }
 
 /// The number of recognized intrinsics (a `Intrinsic` discriminant is an index
 /// into the per-run intrinsic-bit snapshot).
-pub const INTRINSIC_COUNT: usize = 17;
+pub const INTRINSIC_COUNT: usize = 18;
 
 /// A callback the fused array loop runs through the interpreter rather than the
 /// compiled lane: from a Rust caller the JIT entry point costs a code-cache
@@ -116,6 +121,7 @@ pub const INTRINSICS: [Intrinsic; INTRINSIC_COUNT] = [
     Intrinsic::ArrayReverse,
     Intrinsic::StringSplit,
     Intrinsic::ArrayForEach,
+    Intrinsic::SetAdd,
 ];
 
 impl Intrinsic {
@@ -139,6 +145,7 @@ impl Intrinsic {
             Intrinsic::ArrayReverse => "reverse",
             Intrinsic::StringSplit => "split",
             Intrinsic::ArrayForEach => "forEach",
+            Intrinsic::SetAdd => "add",
         }
     }
 
@@ -168,6 +175,7 @@ impl Intrinsic {
             Intrinsic::ArrayReverse => "%Array.prototype.reverse%",
             Intrinsic::StringSplit => "%String.prototype.split%",
             Intrinsic::ArrayForEach => "%Array.prototype.forEach%",
+            Intrinsic::SetAdd => "%Set.prototype.add%",
         }
     }
 }
@@ -13926,6 +13934,14 @@ impl Vm {
             Intrinsic::SetHas => {
                 match crate::builtins::keyed::set_has_fast(agent, &this, &self.stack[arg_start]) {
                     Some(has) => Value::Boolean(has),
+                    None => return Ok(false),
+                }
+            }
+            Intrinsic::SetAdd => {
+                // `add` returns the Set; a non-Set receiver falls back to the
+                // exact builtin, which throws the spec's TypeError.
+                match crate::builtins::keyed::set_add_fast(agent, &this, &self.stack[arg_start]) {
+                    Some(set) => set,
                     None => return Ok(false),
                 }
             }

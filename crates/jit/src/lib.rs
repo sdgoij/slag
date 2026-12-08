@@ -754,6 +754,7 @@ fn runtime_helpers() -> JitHelpers {
         array_index_of: Some(rt.array_index_of),
         map_get: Some(rt.map_get),
         set_has: Some(rt.set_has),
+        set_add: Some(rt.set_add),
         map_set: Some(rt.map_set),
         array_at: Some(rt.array_at),
         array_includes: Some(rt.array_includes),
@@ -1059,6 +1060,7 @@ mod tests {
             array_index_of: Some(helpers::test_array_index_of),
             map_get: Some(helpers::test_map_get),
             set_has: Some(helpers::test_set_has),
+            set_add: Some(helpers::test_set_add),
             map_set: Some(helpers::test_map_set),
             array_at: Some(helpers::test_array_at),
             array_includes: Some(helpers::test_array_includes),
@@ -4617,6 +4619,49 @@ mod tests {
         assert_eq!(
             value, interp,
             "the Map.get/Set.has intrinsic splices must match the interpreter"
+        );
+        assert!(compiled >= 1, "{compiled} bodies");
+    }
+
+    #[test]
+    fn installed_jit_set_add_intrinsic_matches_the_interpreter() {
+        // The Stage-B `Set.prototype.add` splice: a `.add(...)` call whose
+        // resolved callee is the realm's intrinsic and whose receiver is a Set
+        // appends in a helper and returns the Set. A shadowed method, an own
+        // `add`, and `Set.prototype.add.call(nonSet, ...)` (a TypeError) all
+        // make the helper decline to the general call, so each must agree with
+        // the interpreter.
+        let source = "var out = [];\n\
+                      function t(v) { out.push(String(v)); }\n\
+                      function tc(f) { try { f(); out.push('no-throw'); } catch (e) { out.push(e instanceof TypeError ? 'TypeError' : 'other'); } }\n\
+                      var s = new Set();\n\
+                      t(s.add(1) === s); t(s.has(1)); t(s.add(1) === s); t(s.size);\n\
+                      t(s.add('x') === s); t(s.has('x'));\n\
+                      t(s.add(NaN) === s); t(s.has(NaN)); t(s.add(NaN) === s); t(s.size);\n\
+                      t(s.add(-0) === s); t(s.has(0));\n\
+                      t(s.add() === s); t(s.has(undefined));\n\
+                      t(s.add(2, 3) === s); t(s.has(2)); t(s.has(3));\n\
+                      var saved = Set.prototype.add;\n\
+                      Set.prototype.add = function () { return 'nope'; };\n\
+                      t(s.add(9)); t(s.has(9));\n\
+                      Set.prototype.add = saved; t(s.add(9) === s); t(s.has(9));\n\
+                      t({ add: function (v) { return v * 2; } }.add(21));\n\
+                      tc(function () { Set.prototype.add.call({}, 1); });\n\
+                      function loop(n) {\n\
+                        var st = new Set(); var acc = 0;\n\
+                        for (var i = 0; i < n; i++) { st.add(i & 31); if (st.has(i & 31)) acc++; }\n\
+                        return acc;\n\
+                      }\n\
+                      t(loop(1000)); out.join(',');";
+        let interp = {
+            let mut agent = runtime::Agent::new();
+            agent.initialize_host_defined_realm().expect("realm");
+            agent.run_script(source).expect("interp runs")
+        };
+        let (value, compiled) = with_jit_agent(|agent| agent.run_script(source).expect("jit runs"));
+        assert_eq!(
+            value, interp,
+            "the Set.add intrinsic splice must match the interpreter"
         );
         assert!(compiled >= 1, "{compiled} bodies");
     }

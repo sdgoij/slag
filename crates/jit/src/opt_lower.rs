@@ -4085,6 +4085,7 @@ fn emit_intrinsic(
         Intrinsic::ArrayIndexOf
         | Intrinsic::MapGet
         | Intrinsic::SetHas
+        | Intrinsic::SetAdd
         | Intrinsic::MapSet
         | Intrinsic::ArrayAt
         | Intrinsic::ArrayIncludes
@@ -4203,6 +4204,14 @@ fn emit_intrinsic(
                     };
                     call_helper(builder, helpers, abi, abi.sig_unary, helper, &[this, arg1])?
                 }
+                Intrinsic::SetAdd => call_helper(
+                    builder,
+                    helpers,
+                    abi,
+                    abi.sig_unary,
+                    Helper::SetAdd,
+                    &[this, arg1],
+                )?,
                 Intrinsic::MapSet => {
                     let v = args.get(1).copied().unwrap_or(undefined);
                     call_helper(

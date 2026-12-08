@@ -207,6 +207,7 @@ pub enum Helper {
     ArrayIndexOf,
     MapGet,
     SetHas,
+    SetAdd,
     MapSet,
     ArrayAt,
     ArrayIncludes,
@@ -373,6 +374,7 @@ impl Helper {
             Helper::ArrayIndexOf => "array_index_of",
             Helper::MapGet => "map_get",
             Helper::SetHas => "set_has",
+            Helper::SetAdd => "set_add",
             Helper::MapSet => "map_set",
             Helper::ArrayAt => "array_at",
             Helper::ArrayIncludes => "array_includes",
@@ -432,6 +434,7 @@ impl Helper {
                 | Helper::ArrayIndexOf
                 | Helper::MapGet
                 | Helper::SetHas
+                | Helper::SetAdd
                 | Helper::ArrayAt
                 | Helper::ArrayIncludes
                 | Helper::TypedArrayLength
@@ -936,6 +939,9 @@ pub struct JitHelpers {
     /// `Step::CallIntrinsic` for `%Set.prototype.has%`: `(this, value)`; returns
     /// a Boolean or the `hole` fall-back sentinel. Never errors.
     pub set_has: Option<extern "C" fn(vm: *mut c_void, this: u64, value: u64) -> u64>,
+    /// `Step::CallIntrinsic` for `%Set.prototype.add%`: `(this, value)`; returns
+    /// the receiver or the `hole` fall-back sentinel. Never errors.
+    pub set_add: Option<extern "C" fn(vm: *mut c_void, this: u64, value: u64) -> u64>,
     /// `Step::CallIntrinsic` for `%Map.prototype.set%`: `(this, key, value)`;
     /// returns the receiver or the `hole` fall-back sentinel.
     pub map_set: Option<extern "C" fn(vm: *mut c_void, this: u64, key: u64, value: u64) -> u64>,
@@ -1136,6 +1142,7 @@ impl JitHelpers {
             array_index_of: None,
             map_get: None,
             set_has: None,
+            set_add: None,
             map_set: None,
             array_at: None,
             array_includes: None,
@@ -1309,6 +1316,7 @@ impl JitHelpers {
             Helper::ArrayIndexOf => self.array_index_of.map(|f| f as usize as u64),
             Helper::MapGet => self.map_get.map(|f| f as usize as u64),
             Helper::SetHas => self.set_has.map(|f| f as usize as u64),
+            Helper::SetAdd => self.set_add.map(|f| f as usize as u64),
             Helper::MapSet => self.map_set.map(|f| f as usize as u64),
             Helper::ArrayAt => self.array_at.map(|f| f as usize as u64),
             Helper::ArrayIncludes => self.array_includes.map(|f| f as usize as u64),
@@ -2090,6 +2098,10 @@ pub extern "C" fn test_map_get(_vm: *mut c_void, _this: u64, _key: u64) -> u64 {
 
 pub extern "C" fn test_set_has(_vm: *mut c_void, _this: u64, _value: u64) -> u64 {
     Value::Boolean(false).bits()
+}
+
+pub extern "C" fn test_set_add(_vm: *mut c_void, this: u64, _value: u64) -> u64 {
+    this
 }
 
 pub extern "C" fn test_map_set(_vm: *mut c_void, this: u64, _key: u64, _value: u64) -> u64 {

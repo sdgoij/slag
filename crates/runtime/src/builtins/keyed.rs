@@ -548,6 +548,21 @@ pub(crate) fn set_has_fast(agent: &Agent, this: &Value, value: &Value) -> Option
     Some(data.contains(&value))
 }
 
+/// The fast path of `Set.prototype.add`: `Some(this)` (the Set, the spec's
+/// return) for a Set receiver, `None` when the receiver is not a Set (the
+/// caller runs the exact builtin, which throws the TypeError). The collection
+/// record folds the brand check and the data lookup into one table probe, as
+/// `set_has_fast` does.
+pub(crate) fn set_add_fast(agent: &Agent, this: &Value, value: &Value) -> Option<Value> {
+    let ValueKind::Object(object) = this.kind() else {
+        return None;
+    };
+    let data = agent.set_collection(object.id())?;
+    let value = canonicalize_key(*value);
+    data.borrow_mut().add(value);
+    Some(*this)
+}
+
 /// The fast path of `Map.prototype.set`: `Some(this)` (the receiver, the
 /// spec's return) for a Map receiver, `None` when the receiver is not a Map
 /// (the caller runs the exact builtin). `this` must be rooted by the caller for
