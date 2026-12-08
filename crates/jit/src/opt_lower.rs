@@ -4061,6 +4061,7 @@ fn emit_intrinsic(
     let callee_ok = builder.ins().icmp(IntCC::Equal, callee, expected);
     let mut gate = builder.ins().band(non_zero, callee_ok);
     let mut map_has_ok: Option<ClifValue> = None;
+    let mut string_index_of_ok: Option<ClifValue> = None;
     match kind {
         Intrinsic::StringCharCodeAt => {
             let arg_ok = is_number(builder, arg1);
@@ -4084,6 +4085,22 @@ fn emit_intrinsic(
             let any = builder.ins().bor(callee_ok, map_ok);
             gate = builder.ins().band(non_zero, any);
         }
+        // `indexOf` is shared between Array and String: accept either identity
+        // and branch to the matching helper below.
+        Intrinsic::ArrayIndexOf => {
+            let str_bits = builder.ins().load(
+                types::I64,
+                MemFlagsData::new(),
+                bits_ptr,
+                Offset32::new(
+                    (Intrinsic::StringIndexOf as usize * std::mem::size_of::<u64>()) as i32,
+                ),
+            );
+            let str_ok = builder.ins().icmp(IntCC::Equal, callee, str_bits);
+            string_index_of_ok = Some(str_ok);
+            let any = builder.ins().bor(callee_ok, str_ok);
+            gate = builder.ins().band(non_zero, any);
+        }
         // `split`'s `this` and separator are both String primitives.
         Intrinsic::StringSplit => {
             let sep_ok = is_string(builder, arg1);
@@ -4099,9 +4116,9 @@ fn emit_intrinsic(
             let arg_ok = is_number(builder, arg1);
             gate = builder.ins().band(gate, arg_ok);
         }
-        Intrinsic::ArrayIndexOf
-        | Intrinsic::MapGet
+        Intrinsic::MapGet
         | Intrinsic::MapHas
+        | Intrinsic::StringIndexOf
         | Intrinsic::SetAdd
         | Intrinsic::MapSet
         | Intrinsic::ArrayAt
@@ -4247,19 +4264,55 @@ fn emit_intrinsic(
                 value,
             );
         }
+        Intrinsic::ArrayIndexOf => {
+            // `indexOf` is shared between Array and String: branch on which
+            // identity the gate matched and call the matching helper. Both
+            // return `undefined` (never a valid index) to fall back.
+            let from = args.get(1).copied().unwrap_or(undefined);
+            let str_ok =
+                string_index_of_ok.expect("the ArrayIndexOf gate set the String.indexOf identity");
+            let str_blk = builder.create_block();
+            let arr_blk = builder.create_block();
+            builder.ins().brif(str_ok, str_blk, &[], arr_blk, &[]);
+            builder.seal_block(str_blk);
+            builder.seal_block(arr_blk);
+            builder.switch_to_block(str_blk);
+            let str_result = call_helper(
+                builder,
+                helpers,
+                abi,
+                abi.sig_binary,
+                Helper::StringIndexOf,
+                &[this, arg1, from],
+            )?;
+            emit_intrinsic_sentinel(
+                builder,
+                str_result,
+                JsValue::Undefined.bits() as i64,
+                slow,
+                merge,
+                value,
+            );
+            builder.switch_to_block(arr_blk);
+            let arr_result = call_helper(
+                builder,
+                helpers,
+                abi,
+                abi.sig_binary,
+                Helper::ArrayIndexOf,
+                &[this, arg1, from],
+            )?;
+            emit_intrinsic_sentinel(
+                builder,
+                arr_result,
+                JsValue::Undefined.bits() as i64,
+                slow,
+                merge,
+                value,
+            );
+        }
         _ => {
             let result = match kind {
-                Intrinsic::ArrayIndexOf => {
-                    let from = args.get(1).copied().unwrap_or(undefined);
-                    call_helper(
-                        builder,
-                        helpers,
-                        abi,
-                        abi.sig_binary,
-                        Helper::ArrayIndexOf,
-                        &[this, arg1, from],
-                    )?
-                }
                 Intrinsic::MapGet => call_helper(
                     builder,
                     helpers,

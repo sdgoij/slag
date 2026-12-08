@@ -446,6 +446,30 @@ fn index_of(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, Js
     }
 }
 
+/// The `String.prototype.indexOf` intrinsic fast path: `Some(index or -1)` when
+/// `this` and `search` are both String primitives and `from` is a Number or
+/// absent, `None` when any of those needs the builtin's `ToString`/`ToNumber`
+/// (which can run user code). The scan is `string_index_of` on the two flat
+/// strings — no owned clones, no call funnel.
+pub(crate) fn index_of_fast(this: &Value, search: &Value, from: &Value) -> Option<f64> {
+    let ValueKind::String(s) = this.kind() else {
+        return None;
+    };
+    let ValueKind::String(needle) = search.kind() else {
+        return None;
+    };
+    let len = s.len();
+    let start = match from.kind() {
+        ValueKind::Number(x) => to_integer_or_infinity(x).clamp(0.0, len as f64),
+        ValueKind::Undefined => 0.0,
+        _ => return None,
+    } as usize;
+    Some(match string_index_of(&s, &needle, start) {
+        Some(i) => i as f64,
+        None => -1.0,
+    })
+}
+
 /// spec 22.1.3.10 String.prototype.isWellFormed.
 fn is_well_formed(agent: &mut Agent, this: &Value, _args: &[Value]) -> Result<Value, JsError> {
     require_object_coercible(this)?;

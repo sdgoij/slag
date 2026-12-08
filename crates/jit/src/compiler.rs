@@ -8627,12 +8627,12 @@ impl<'a> Lowerer<'a> {
                 let arg_ok = self.is_number(arg1);
                 let callee_gate = self.builder.ins().band(non_zero, callee_ok);
                 let mut set_has_map_ok = None;
+                let mut string_index_of_ok = None;
                 let gate = match kind {
-                    // `indexOf`/`get`/`set`/`at`/`includes` validate their
-                    // receiver (and `from`/the index) in the helper, so only the
-                    // callee identity is guarded here.
-                    Intrinsic::ArrayIndexOf
-                    | Intrinsic::MapGet
+                    // `get`/`set`/`at`/`includes` validate their receiver (and
+                    // the index/`from`) in the helper, so only the callee
+                    // identity is guarded here.
+                    Intrinsic::MapGet
                     | Intrinsic::SetAdd
                     | Intrinsic::MapSet
                     | Intrinsic::ArrayAt
@@ -8640,6 +8640,20 @@ impl<'a> Lowerer<'a> {
                     | Intrinsic::ArrayPush
                     | Intrinsic::ArrayPop
                     | Intrinsic::ArrayReverse => callee_gate,
+                    // `indexOf` is shared between Array and String: accept either
+                    // identity and branch to the matching helper below.
+                    Intrinsic::ArrayIndexOf => {
+                        let str_bits = self.builder.ins().load(
+                            types::I64,
+                            MemFlagsData::new(),
+                            bits_ptr,
+                            Offset32::new((Intrinsic::StringIndexOf as usize * 8) as i32),
+                        );
+                        let str_ok = self.builder.ins().icmp(IntCC::Equal, callee, str_bits);
+                        string_index_of_ok = Some(str_ok);
+                        let any = self.builder.ins().bor(callee_ok, str_ok);
+                        self.builder.ins().band(non_zero, any)
+                    }
                     // `has` is shared between Set and Map: accept either identity
                     // here and branch to the matching helper below. The
                     // `map_ok` value is reused in the fast block to pick the
@@ -8700,15 +8714,38 @@ impl<'a> Lowerer<'a> {
                                 .ins()
                                 .iconst(types::I64, Value::Undefined.bits() as i64)
                         };
-                        let result = self.emit_raw_call(
+                        // `indexOf` is shared between Array and String: branch on
+                        // which identity the gate matched and call the matching
+                        // helper. Both return `undefined` (never a valid index) to
+                        // fall back.
+                        let str_ok = string_index_of_ok
+                            .expect("the ArrayIndexOf gate set the String.indexOf identity");
+                        let str_blk = self.builder.create_block();
+                        let arr_blk = self.builder.create_block();
+                        self.builder.ins().brif(str_ok, str_blk, &[], arr_blk, &[]);
+                        self.builder.seal_block(str_blk);
+                        self.builder.seal_block(arr_blk);
+                        self.builder.switch_to_block(str_blk);
+                        let str_result = self.emit_raw_call(
+                            self.sig_binary,
+                            Helper::StringIndexOf,
+                            &[this, arg1, from],
+                        )?;
+                        self.emit_intrinsic_hit(
+                            str_result,
+                            Value::Undefined.bits() as i64,
+                            slow,
+                            merge,
+                            this_ptr,
+                        );
+                        self.builder.switch_to_block(arr_blk);
+                        let arr_result = self.emit_raw_call(
                             self.sig_binary,
                             Helper::ArrayIndexOf,
                             &[this, arg1, from],
                         )?;
-                        // `undefined` (never a valid index) is the fall-back
-                        // sentinel: route it to the general call.
                         self.emit_intrinsic_hit(
-                            result,
+                            arr_result,
                             Value::Undefined.bits() as i64,
                             slow,
                             merge,

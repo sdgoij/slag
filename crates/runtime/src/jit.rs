@@ -1687,6 +1687,11 @@ pub struct JitSlowPaths {
     /// as a Number, or `undefined` to fall back (a hole, a sparse or non-Array
     /// receiver, or a non-Number `from`). Never errors.
     pub array_index_of: extern "C" fn(ctx: *mut c_void, this: u64, search: u64, from: u64) -> u64,
+    /// `Step::CallIntrinsic` for `%String.prototype.indexOf%`: the String
+    /// receiver, the String search, and `from` (a Number or `undefined`).
+    /// Returns the index as a Number, or `undefined` (never a valid index) to
+    /// fall back — a non-String receiver/search or a non-Number `from`.
+    pub string_index_of: extern "C" fn(ctx: *mut c_void, this: u64, search: u64, from: u64) -> u64,
     /// `Step::CallIntrinsic` for `%Map.prototype.get%`: the receiver and the key;
     /// returns the value (or `undefined` for a missing key), or the hole
     /// sentinel when the receiver is not a Map (the compiled site takes the
@@ -1928,6 +1933,7 @@ pub static JIT_SLOW_PATHS: JitSlowPaths = JitSlowPaths {
     char_code_at,
     string_split,
     array_index_of,
+    string_index_of,
     map_get,
     set_has,
     map_has,
@@ -7600,6 +7606,22 @@ extern "C" fn array_index_of(ctx: *mut c_void, this: u64, search: u64, from: u64
         &Value::from_bits(this),
         &Value::from_bits(search),
         n,
+    ) {
+        Some(index) => Value::Number(index).bits(),
+        None => Value::Undefined.bits(),
+    }
+}
+
+/// `Step::CallIntrinsic` for `%String.prototype.indexOf%`: the String receiver,
+/// the String search, and `from` (a Number or `undefined`). Returns the index as
+/// a Number, or `undefined` (never a valid index) to fall back — a non-String
+/// receiver/search or a non-Number `from`.
+extern "C" fn string_index_of(ctx: *mut c_void, this: u64, search: u64, from: u64) -> u64 {
+    let _ = ctx;
+    match crate::builtins::string::index_of_fast(
+        &Value::from_bits(this),
+        &Value::from_bits(search),
+        &Value::from_bits(from),
     ) {
         Some(index) => Value::Number(index).bits(),
         None => Value::Undefined.bits(),

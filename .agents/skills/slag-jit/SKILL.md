@@ -79,7 +79,12 @@ Each of these has a section in the file named; none is guessable from the code.
   - The fast block's two branches each call `emit_intrinsic_hit` (baseline) /
     `emit_intrinsic_sentinel` (opt) to the shared `slow`/`merge`; seal each
     branch block right after the splitting `brif`, mirroring `ArrayAt`.
-  - `indexOf`/`slice` (Array+String) are the same shape but not yet done.
+  - `String.indexOf` landed the same way on the `ArrayIndexOf` slot
+    (`StringIndexOf` reserves the bits; the string helper declines a
+    non-String receiver/search or non-Number `from`, and also skips the two
+    `ToString` owned-clones the builtin paid): `strings/search_slice`
+    9.9 -> 7.1 ms (-28%), the indexOf-only probe -51%.
+  - `slice` (Array+String) is the same shape but not yet done.
 - **A body that bails the optimizing tier looks fine** (`opt-tier.md` §24,
   `call-lanes.md` §17): `JIT_DUMP_CLIF=1` prints `opt bail: Step("…")`, and a
   missing `emit_step`/lift arm is a silent 10-30% loss on exactly those rows.

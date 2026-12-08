@@ -752,6 +752,7 @@ fn runtime_helpers() -> JitHelpers {
         char_code_at: Some(rt.char_code_at),
         string_split: Some(rt.string_split),
         array_index_of: Some(rt.array_index_of),
+        string_index_of: Some(rt.string_index_of),
         map_get: Some(rt.map_get),
         set_has: Some(rt.set_has),
         map_has: Some(rt.map_has),
@@ -1059,6 +1060,7 @@ mod tests {
             char_code_at: Some(helpers::test_char_code_at),
             string_split: Some(helpers::test_string_split),
             array_index_of: Some(helpers::test_array_index_of),
+            string_index_of: Some(helpers::test_string_index_of),
             map_get: Some(helpers::test_map_get),
             set_has: Some(helpers::test_set_has),
             map_has: Some(helpers::test_map_has),
@@ -4518,6 +4520,49 @@ mod tests {
         assert_eq!(
             value, interp,
             "the charCodeAt intrinsic splice must match the interpreter"
+        );
+        assert!(compiled >= 1, "{compiled} bodies");
+    }
+
+    #[test]
+    fn installed_jit_string_index_of_intrinsic_matches_the_interpreter() {
+        // `String.indexOf` shares the `indexOf` member name with Array, so the
+        // compiled site is `CallIntrinsic{ArrayIndexOf}` and the JIT accepts
+        // EITHER identity, branching to the string helper. The helper declines
+        // (general call) for a non-String receiver/search or a non-Number
+        // `from`, so each must agree with the interpreter; an object search that
+        // needs `ToString` and a shadowed method fall back too.
+        let source = "var out = [];\n\
+                      function t(v) { out.push(String(v)); }\n\
+                      t('hello'.indexOf('l')); t('hello'.indexOf('lo')); t('hello'.indexOf('z'));\n\
+                      t('hello'.indexOf('l', 3)); t('hello'.indexOf('h', 1)); t('hello'.indexOf('h', -5));\n\
+                      t('hello'.indexOf('o', 100)); t('hello'.indexOf('', 2)); t('hello'.indexOf(''));\n\
+                      t('hello'.indexOf('l', -0)); t('hello'.indexOf('l', 1.9)); t('hello'.indexOf('l', NaN));\n\
+                      t('a1b'.indexOf(1)); t('a1b'.indexOf(1, 1));\n\
+                      t('héllo'.indexOf('l'));\n\
+                      var o = { toString: function () { return 'cd'; } };\n\
+                      t('abcd'.indexOf(o));\n\
+                      t(String.prototype.indexOf.call({ toString: function () { return 'xy'; } }, 'y'));\n\
+                      var saved = String.prototype.indexOf;\n\
+                      String.prototype.indexOf = function () { return 99; };\n\
+                      t('hello'.indexOf('l'));\n\
+                      String.prototype.indexOf = saved; t('hello'.indexOf('l'));\n\
+                      function loop(n) {\n\
+                        var h = ''; for (var i = 0; i < 200; i++) h += 'ab-cd-';\n\
+                        var s = 0;\n\
+                        for (var i = 0; i < n; i++) { s += h.indexOf('cd', i % 400); }\n\
+                        return s;\n\
+                      }\n\
+                      t(loop(1000)); out.join(',');";
+        let interp = {
+            let mut agent = runtime::Agent::new();
+            agent.initialize_host_defined_realm().expect("realm");
+            agent.run_script(source).expect("interp runs")
+        };
+        let (value, compiled) = with_jit_agent(|agent| agent.run_script(source).expect("jit runs"));
+        assert_eq!(
+            value, interp,
+            "the String.indexOf intrinsic splice must match the interpreter"
         );
         assert!(compiled >= 1, "{compiled} bodies");
     }

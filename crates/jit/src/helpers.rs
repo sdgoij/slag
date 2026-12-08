@@ -205,6 +205,7 @@ pub enum Helper {
     /// back to the general call.
     StringSplit,
     ArrayIndexOf,
+    StringIndexOf,
     MapGet,
     SetHas,
     MapHas,
@@ -373,6 +374,7 @@ impl Helper {
             Helper::CharCodeAt => "char_code_at",
             Helper::StringSplit => "string_split",
             Helper::ArrayIndexOf => "array_index_of",
+            Helper::StringIndexOf => "string_index_of",
             Helper::MapGet => "map_get",
             Helper::SetHas => "set_has",
             Helper::MapHas => "map_has",
@@ -434,6 +436,7 @@ impl Helper {
                 | Helper::TypeofTop
                 | Helper::CharCodeAt
                 | Helper::ArrayIndexOf
+                | Helper::StringIndexOf
                 | Helper::MapGet
                 | Helper::SetHas
                 | Helper::MapHas
@@ -936,6 +939,10 @@ pub struct JitHelpers {
     /// from)`; returns the index or the `undefined` fall-back sentinel.
     pub array_index_of:
         Option<extern "C" fn(vm: *mut c_void, this: u64, search: u64, from: u64) -> u64>,
+    /// `Step::CallIntrinsic` for `%String.prototype.indexOf%`: `(this, search,
+    /// from)`; returns the index or the `undefined` fall-back sentinel.
+    pub string_index_of:
+        Option<extern "C" fn(vm: *mut c_void, this: u64, search: u64, from: u64) -> u64>,
     /// `Step::CallIntrinsic` for `%Map.prototype.get%`: `(this, key)`; returns
     /// the value or the `hole` fall-back sentinel. Never errors.
     pub map_get: Option<extern "C" fn(vm: *mut c_void, this: u64, key: u64) -> u64>,
@@ -1146,6 +1153,7 @@ impl JitHelpers {
             char_code_at: None,
             string_split: None,
             array_index_of: None,
+            string_index_of: None,
             map_get: None,
             set_has: None,
             map_has: None,
@@ -1321,6 +1329,7 @@ impl JitHelpers {
             Helper::CharCodeAt => self.char_code_at.map(|f| f as usize as u64),
             Helper::StringSplit => self.string_split.map(|f| f as usize as u64),
             Helper::ArrayIndexOf => self.array_index_of.map(|f| f as usize as u64),
+            Helper::StringIndexOf => self.string_index_of.map(|f| f as usize as u64),
             Helper::MapGet => self.map_get.map(|f| f as usize as u64),
             Helper::SetHas => self.set_has.map(|f| f as usize as u64),
             Helper::MapHas => self.map_has.map(|f| f as usize as u64),
@@ -2092,6 +2101,15 @@ pub extern "C" fn test_string_split(_vm: *mut c_void, _this: u64, _separator: u6
 }
 
 pub extern "C" fn test_array_index_of(
+    _vm: *mut c_void,
+    _this: u64,
+    _search: u64,
+    _from: u64,
+) -> u64 {
+    Value::Number(-1.0).bits()
+}
+
+pub extern "C" fn test_string_index_of(
     _vm: *mut c_void,
     _this: u64,
     _search: u64,

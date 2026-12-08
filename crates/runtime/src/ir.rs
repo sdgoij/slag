@@ -93,11 +93,15 @@ pub enum Intrinsic {
     /// exists only to reserve an `intrinsic_bits` slot for the Map identity, so
     /// the `SetHas` lane can accept either callee and route on which matched.
     MapHas,
+    /// `%String.prototype.indexOf%`. Shares the member name `indexOf` with
+    /// `ArrayIndexOf`, so the compile-time kind is always `ArrayIndexOf`; this
+    /// variant only reserves an `intrinsic_bits` slot for the String identity.
+    StringIndexOf,
 }
 
 /// The number of recognized intrinsics (a `Intrinsic` discriminant is an index
 /// into the per-run intrinsic-bit snapshot).
-pub const INTRINSIC_COUNT: usize = 19;
+pub const INTRINSIC_COUNT: usize = 20;
 
 /// A callback the fused array loop runs through the interpreter rather than the
 /// compiled lane: from a Rust caller the JIT entry point costs a code-cache
@@ -128,6 +132,7 @@ pub const INTRINSICS: [Intrinsic; INTRINSIC_COUNT] = [
     Intrinsic::ArrayForEach,
     Intrinsic::SetAdd,
     Intrinsic::MapHas,
+    Intrinsic::StringIndexOf,
 ];
 
 impl Intrinsic {
@@ -155,6 +160,8 @@ impl Intrinsic {
             // Never selected (SetHas precedes it and shares the name); present
             // only so `intrinsic_name` can fill its `intrinsic_bits` slot.
             Intrinsic::MapHas => "has",
+            // Never selected (ArrayIndexOf precedes it and shares the name).
+            Intrinsic::StringIndexOf => "indexOf",
         }
     }
 
@@ -186,6 +193,7 @@ impl Intrinsic {
             Intrinsic::ArrayForEach => "%Array.prototype.forEach%",
             Intrinsic::SetAdd => "%Set.prototype.add%",
             Intrinsic::MapHas => "%Map.prototype.has%",
+            Intrinsic::StringIndexOf => "%String.prototype.indexOf%",
         }
     }
 }
@@ -13883,7 +13891,14 @@ impl Vm {
             .then(|| realm.intrinsics.intrinsic(Intrinsic::MapHas))
             .flatten()
             .is_some_and(|value| value == callee);
-        if Some(callee) != intrinsic && !map_has {
+        // `indexOf` is shared between Array and String, so the compile-time kind
+        // is always `ArrayIndexOf`; accept `%String.prototype.indexOf%` as the
+        // alternate identity.
+        let string_index_of = (kind == Intrinsic::ArrayIndexOf)
+            .then(|| realm.intrinsics.intrinsic(Intrinsic::StringIndexOf))
+            .flatten()
+            .is_some_and(|value| value == callee);
+        if Some(callee) != intrinsic && !map_has && !string_index_of {
             return Ok(false);
         }
         let result: Value = match kind {
@@ -13935,14 +13950,25 @@ impl Vm {
                     .get(arg_start + 1)
                     .copied()
                     .unwrap_or(Value::Undefined);
-                let n = match from.kind() {
-                    ValueKind::Number(x) => crux::convert::to_integer_or_infinity(x),
-                    ValueKind::Undefined => 0.0,
-                    _ => return Ok(false),
-                };
-                match crate::builtins::array::index_of_dense(&this, &self.stack[arg_start], n) {
-                    Some(index) => Value::Number(index),
-                    None => return Ok(false),
+                if string_index_of {
+                    match crate::builtins::string::index_of_fast(
+                        &this,
+                        &self.stack[arg_start],
+                        &from,
+                    ) {
+                        Some(index) => Value::Number(index),
+                        None => return Ok(false),
+                    }
+                } else {
+                    let n = match from.kind() {
+                        ValueKind::Number(x) => crux::convert::to_integer_or_infinity(x),
+                        ValueKind::Undefined => 0.0,
+                        _ => return Ok(false),
+                    };
+                    match crate::builtins::array::index_of_dense(&this, &self.stack[arg_start], n) {
+                        Some(index) => Value::Number(index),
+                        None => return Ok(false),
+                    }
                 }
             }
             Intrinsic::MapGet => {
@@ -13974,6 +14000,11 @@ impl Vm {
                 // Never emitted as a step kind (`SetHas` shadows the shared
                 // `has` name, so `try_compile_intrinsic` always yields `SetHas`).
                 // Present only to reserve its `intrinsic_bits` slot.
+                return Ok(false);
+            }
+            Intrinsic::StringIndexOf => {
+                // Never emitted (`ArrayIndexOf` shadows the shared `indexOf`
+                // name). Present only to reserve its `intrinsic_bits` slot.
                 return Ok(false);
             }
             Intrinsic::StringSplit => {
