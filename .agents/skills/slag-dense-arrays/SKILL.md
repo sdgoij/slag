@@ -298,7 +298,16 @@ holds no guard, so it needs no write barrier and no epoch check.
   below its byte range, and a non-resizable buffer's view is never auto-length
   — together `idx < array_length` is then `IsValidIntegerIndex` exactly.
   `immutable` is deliberately NOT checked: reads of an immutable buffer are
-  legal (only the store rejects them);
+  legal (only the store rejects them). The four flags (`detached`,
+  `immutable`, `resizable`, `is_shared`) are four contiguous bytes (byteblock
+  pins the layout with `#[repr(C)]` + const `offset_of!` asserts), so the gate
+  is ONE `i32` load + a zero test — masked to clear the `immutable` byte for a
+  read (reads ignore it), unmasked `== 0` for a write (all four must be clear).
+  This replaced four separate byte loads + four compares in the opt-tier gates
+  (`emit_typed_element_read`/`_store`); the per-step tier (`compiler.rs`) still
+  uses the byte loads (cold warmup only). `arrays/typed_array` ~-13%
+  (read-only ~-13%, write-only ~-17%; every other array row unchanged, so it is
+  a real instruction-count cut, not a native-layout artifact);
 - the key gate is the dense arm's, plus `idx < array_length`;
 - the element kind dispatches to one conversion block per supported kind: every
   integer width (sign- or zero-extended) plus Float32 (widened) and Float64

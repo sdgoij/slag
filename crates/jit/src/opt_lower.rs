@@ -3040,30 +3040,13 @@ fn emit_typed_element_read(
         state_addr,
         Offset32::new(std::mem::offset_of!(crux::typed_array::BlockState, data) as i32),
     );
-    let detached = builder.ins().load(
-        types::I8,
-        MemFlagsData::new(),
-        flags_addr,
-        Offset32::new(std::mem::offset_of!(crux::typed_array::BufferFlags, detached) as i32),
-    );
-    let resizable = builder.ins().load(
-        types::I8,
-        MemFlagsData::new(),
-        flags_addr,
-        Offset32::new(std::mem::offset_of!(crux::typed_array::BufferFlags, resizable) as i32),
-    );
-    // A SharedArrayBuffer's bytes may be touched by another agent thread, so
-    // its non-atomic inline access would race. The runtime's own `read`/`write`
-    // likewise fall back to per-byte relaxed atomics for a shared block; this
-    // arm declines it to the helper. Every other block takes the plain inline
-    // access in both builds (the single-agent `Vec` and the workers `Arc` of
-    // words are both byte-addressable through `data`).
-    let is_shared = builder.ins().load(
-        types::I8,
-        MemFlagsData::new(),
-        flags_addr,
-        Offset32::new(std::mem::offset_of!(crux::typed_array::BufferFlags, is_shared) as i32),
-    );
+    // The buffer flags are four contiguous bytes at the `detached` offset (see
+    // byteblock's layout assertion); a single masked `i32` load replaces the
+    // byte loads + compares. The READ arm ignores `immutable` (reads are legal
+    // on an immutable buffer), so its mask clears that byte; `detached`,
+    // `resizable` and `is_shared` must all be clear (a resizable/shared storage
+    // can move or be touched concurrently, which the plain inline read must not
+    // assume).
     let arr_len = builder.ins().load(
         types::I64,
         MemFlagsData::new(),
@@ -3076,13 +3059,9 @@ fn emit_typed_element_read(
         slots_ptr,
         Offset32::new(std::mem::offset_of!(crux::object::TypedArraySlots, byte_offset) as i32),
     );
-    let det_ok = builder.ins().icmp_imm_u(IntCC::Equal, detached, 0);
-    let res_ok = builder.ins().icmp_imm_u(IntCC::Equal, resizable, 0);
-    let shared_ok = builder.ins().icmp_imm_u(IntCC::Equal, is_shared, 0);
+    let flags_ok = emit_buffer_flags_ok(builder, flags_addr, true);
     let has_data = builder.ins().icmp_imm_u(IntCC::NotEqual, data, 0);
-    let geom_ok = builder.ins().band(det_ok, res_ok);
-    let geom_ok = builder.ins().band(geom_ok, shared_ok);
-    let geom_ok = builder.ins().band(geom_ok, has_data);
+    let geom_ok = builder.ins().band(flags_ok, has_data);
     builder.ins().brif(geom_ok, key_gate, &[], slow, &[]);
     builder.seal_block(key_gate);
     // The key gate + bounds (the dense arm's gate, plus the element-count bound).
@@ -3287,34 +3266,12 @@ fn emit_typed_element_store(
         state_addr,
         Offset32::new(std::mem::offset_of!(crux::typed_array::BlockState, data) as i32),
     );
-    let detached = builder.ins().load(
-        types::I8,
-        MemFlagsData::new(),
-        flags_addr,
-        Offset32::new(std::mem::offset_of!(crux::typed_array::BufferFlags, detached) as i32),
-    );
-    let immutable = builder.ins().load(
-        types::I8,
-        MemFlagsData::new(),
-        flags_addr,
-        Offset32::new(std::mem::offset_of!(crux::typed_array::BufferFlags, immutable) as i32),
-    );
-    let resizable = builder.ins().load(
-        types::I8,
-        MemFlagsData::new(),
-        flags_addr,
-        Offset32::new(std::mem::offset_of!(crux::typed_array::BufferFlags, resizable) as i32),
-    );
-    // A SharedArrayBuffer's bytes may be touched by another agent thread, so
-    // its non-atomic inline write would race; the helper does the atomic
-    // per-byte stores. Every other block takes the plain inline write in both
-    // builds (the runtime's own `write` does the same for a non-shared block).
-    let is_shared = builder.ins().load(
-        types::I8,
-        MemFlagsData::new(),
-        flags_addr,
-        Offset32::new(std::mem::offset_of!(crux::typed_array::BufferFlags, is_shared) as i32),
-    );
+    // The four buffer flags are four contiguous bytes at the `detached`
+    // offset (see byteblock's layout assertion); one `i32` load's zero test
+    // replaces four byte loads + compares. A write needs ALL four clear:
+    // detached/resizable/is_shared for the same reasons as the read, and
+    // `immutable` because a write through an immutable buffer must not bypass
+    // the TypeError the helper raises.
     let arr_len = builder.ins().load(
         types::I64,
         MemFlagsData::new(),
@@ -3327,13 +3284,7 @@ fn emit_typed_element_store(
         slots_ptr,
         Offset32::new(std::mem::offset_of!(crux::object::TypedArraySlots, byte_offset) as i32),
     );
-    let det_ok = builder.ins().icmp_imm_u(IntCC::Equal, detached, 0);
-    let imm_ok = builder.ins().icmp_imm_u(IntCC::Equal, immutable, 0);
-    let res_ok = builder.ins().icmp_imm_u(IntCC::Equal, resizable, 0);
-    let shared_ok = builder.ins().icmp_imm_u(IntCC::Equal, is_shared, 0);
-    let clear_ok = builder.ins().band(det_ok, imm_ok);
-    let clear_ok = builder.ins().band(clear_ok, res_ok);
-    let clear_ok = builder.ins().band(clear_ok, shared_ok);
+    let clear_ok = emit_buffer_flags_ok(builder, flags_addr, false);
     let has_data = builder.ins().icmp_imm_u(IntCC::NotEqual, data, 0);
     let geom_ok = builder.ins().band(clear_ok, has_data);
     builder.ins().brif(geom_ok, key_gate, &[], slow, &[]);
@@ -3469,6 +3420,33 @@ fn typed_element_addr(
         builder.ins().ishl_imm_u(idx, shift)
     };
     builder.ins().iadd(base, scaled)
+}
+
+/// Whether a plain inline TypedArray element access is safe: the buffer flags
+/// word is clear. `detached`, `resizable`, `is_shared` must be clear always, and
+/// `immutable` too for a write (`ignore_immutable` is the read arm, which the
+/// spec allows on an immutable buffer). The four flags are four contiguous
+/// bytes at the `detached` offset (byteblock asserts it), so one masked `i32`
+/// load + zero test replaces four byte loads and compares.
+fn emit_buffer_flags_ok(
+    builder: &mut FunctionBuilder,
+    flags_addr: ClifValue,
+    ignore_immutable: bool,
+) -> ClifValue {
+    let word = builder.ins().load(
+        types::I32,
+        MemFlagsData::new(),
+        flags_addr,
+        Offset32::new(std::mem::offset_of!(crux::typed_array::BufferFlags, detached) as i32),
+    );
+    if ignore_immutable {
+        // little-endian: detached@0..7, immutable@8..15, resizable@16..23,
+        // is_shared@24..31. Keep every byte but clear `immutable` from the test.
+        let masked = builder.ins().band_imm_u(word, 0xFFFF_00FFu32 as i64);
+        builder.ins().icmp_imm_u(IntCC::Equal, masked, 0)
+    } else {
+        builder.ins().icmp_imm_u(IntCC::Equal, word, 0)
+    }
 }
 
 /// Load a numeric TypedArray element at `addr` and convert it to NaN-boxed

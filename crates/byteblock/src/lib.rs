@@ -113,6 +113,7 @@ impl BlockState {
 /// it, because crux's integer-indexed access and the JIT's inline element store
 /// read them without reaching the agent.
 #[derive(Debug)]
+#[repr(C)]
 pub struct BufferFlags {
     /// Whether the owning ArrayBuffer has been detached (spec 25.1.2.5).
     #[cfg(not(feature = "workers"))]
@@ -141,6 +142,19 @@ pub struct BufferFlags {
     #[cfg(feature = "workers")]
     pub is_shared: std::sync::atomic::AtomicBool,
 }
+
+// The JIT reads the four flags as ONE packed word (a single `i32` load whose
+// zero test replaces four byte loads + compares) at the `detached` offset. That
+// is only valid if the four bools are contiguous, 1 byte each, in this order
+// (both the `Cell<bool>` and `AtomicBool` forms are 1 byte). Pin it.
+const _: () = {
+    use std::mem::{offset_of, size_of};
+    assert!(offset_of!(BufferFlags, detached) == 0);
+    assert!(offset_of!(BufferFlags, immutable) == 1);
+    assert!(offset_of!(BufferFlags, resizable) == 2);
+    assert!(offset_of!(BufferFlags, is_shared) == 3);
+    assert!(size_of::<BufferFlags>() == 4);
+};
 
 impl Default for BufferFlags {
     fn default() -> Self {
