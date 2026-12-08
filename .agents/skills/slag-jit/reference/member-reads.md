@@ -294,3 +294,40 @@ Measurement note: this was sized as a positive pilot before the L1c discipline
 was checked end to end; the earlier claim of a ~50% read-path cut was wrong
 precisely because it assumed a cached value could be link-validated. Do not
 re-derive the positive version.
+
+## 39. The `SLAG_PROP_IC` per-site read record (opt tier) and its two traps
+
+The opt tier's lifted `Op::MemberRead` now also carries a per-site
+`MemberReadRecord { map_id, name, slot }` (a process-global counter bakes ONE
+index into `Agent::member_read_records`; a collision is sound — validated by
+map id + name, costs a refill). The probe is a direct `record.map_id ==
+obj.map.id` compare with **no hash**, then `slot < INLINE_FIELDS` and a live
+`in_fields[slot]` load. It is a `(map id, name) -> slot` FACT about an
+immutable map, so a hit is the object's own current data value; the guard set
+is: object tag (checked by `obj_ok`), non-null `obj.map`, `record.map_id ==
+obj.map.id`, `record.name == atom`, `slot < INLINE_FIELDS`,
+`in_fields[slot]` not the uninitialized hole. Any miss falls to the unchanged
+value-cell / shape / chain / `get_member_name` path.
+
+Two traps, both paid for:
+
+- **An inline `store` trip a Cranelift egraph bug**
+  (`egraph/elaborate.rs`: "something has gone very wrong if we are elaborating
+  effectful instructions"). A `store` — or any call whose argument is a value
+  carried from the probe block — in the deep `fill` block panics at compile
+  time. The fill therefore goes through the cold `fill_member_read_record`
+  helper, and its record address is a **fresh local load**, not a value carried
+  across the slow path. Do not move the record fill inline into the opt body.
+- **The probe must sit AFTER the value cell, not before it.** The per-object
+  value cell is pre-warmed by the per-step tier and by every store, so for a
+  single hot object it hits forever and the L0 record never fills (its fill is
+  downstream, only reached on a value-cell miss). An L0-first probe there is a
+  guaranteed miss every read and regressed `compound_assign`/`warm_store` ~10%.
+  Placed after the value cell, a value-cell hit never touches L0, and a
+  many-distinct-object read (whose id-keyed value cell thrashes past its 256
+  entries) reaches L0 and hits its map-keyed record. Measured (same-binary
+  seam): `objects/many_objects_read` ~13% faster; every other objects row
+  neutral. A warm-gated L0-first (dispatch only when `record.map_id != 0`) was
+  tried too: it recovers more of the many-object win (skips the value-cell
+  probe) but taxes the single-object rows by the per-read warm check (~5%), so
+  the after-value-cell placement is the no-regression choice.

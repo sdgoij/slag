@@ -725,6 +725,11 @@ pub struct JitCallContext {
     /// array, so a context — created once per JIT run, including the hot leaf
     /// path — costs nothing to set up regardless of the table size.
     pub leaf_records: *mut LeafCallRecord,
+    /// The running agent's per-site monomorphic named-read records
+    /// (`Agent::member_read_records`, the `SLAG_PROP_IC` L0 cache). The compiled
+    /// `Op::MemberRead` sites bake a table index and address this base directly;
+    /// as with `leaf_records`, a per-run pointer keeps the context cheap.
+    pub member_read_records: *mut crate::ir::MemberReadRecord,
     /// G15: the code generation this run's records carry (see `Agent::leaf_gen`).
     /// The record table is shared across runs, so a record is trusted only
     /// while its `code_gen` matches: a run whose start could have evicted compiled
@@ -1116,6 +1121,11 @@ pub struct JitSlowPaths {
     /// `slot` is the map cell's recorded vector slot.
     pub get_member_map_slot:
         extern "C" fn(ctx: *mut c_void, object: u64, name: u64, slot: u64) -> u64,
+    /// The `SLAG_PROP_IC` L0 record fill: writes `(map_id, slot, name)` into the
+    /// per-site record at `record`. Cold (runs only on the shape-resolve slow
+    /// path). Returns an unused zero.
+    pub fill_member_read_record:
+        extern "C" fn(ctx: *mut c_void, record: u64, map_id: u64, slot: u64, name: u64) -> u64,
     /// `Get(o, key)` with a computed key.
     pub get_member_computed: extern "C" fn(ctx: *mut c_void, object: u64, key: u64) -> u64,
     /// `Set(o, name, v)` (plain assignment); returns the stored value.
@@ -1821,6 +1831,7 @@ pub static JIT_SLOW_PATHS: JitSlowPaths = JitSlowPaths {
     gc_safepoint,
     get_member_name,
     get_member_map_slot,
+    fill_member_read_record,
     get_member_computed,
     set_member_name,
     set_member_computed,
@@ -3044,6 +3055,27 @@ extern "C" fn get_member_map_slot(ctx: *mut c_void, object: u64, name: u64, slot
     }
 }
 
+extern "C" fn fill_member_read_record(
+    _ctx: *mut c_void,
+    record: u64,
+    map_id: u64,
+    slot: u64,
+    name: u64,
+) -> u64 {
+    // SAFETY: `record` is a `MemberReadRecord` address baked by a compiled
+    // `Op::MemberRead` site into `Agent::member_read_records` (valid for the
+    // agent's lifetime); the site calls this only after resolving the shape on
+    // its slow path. The record is a `(map id, name) -> in-fields slot` FACT
+    // about an immutable map, so a torn or stale write only costs a miss.
+    let rec = record as *mut crate::ir::MemberReadRecord;
+    unsafe {
+        (*rec).map_id = map_id;
+        (*rec).name = name as u32;
+        (*rec).slot = slot as u32;
+    }
+    0
+}
+
 extern "C" fn get_member_computed(ctx: *mut c_void, object: u64, key: u64) -> u64 {
     let ctx = unsafe { ctx_of(ctx) };
     let agent = unsafe { &mut *ctx.agent };
@@ -3811,6 +3843,7 @@ fn certified_lane_inline(
         buf_end: (buf_ptr as usize + buf_len * std::mem::size_of::<Value>()) as *mut c_void,
         leaf_epoch: 0,
         leaf_records: ctx.leaf_records,
+        member_read_records: ctx.member_read_records,
         leaf_gen: ctx.leaf_gen,
         body: std::rc::Rc::as_ptr(&body),
         tail: false,
@@ -8911,6 +8944,7 @@ pub(crate) fn run_jit_body(
             buf_end: (work_ptr as usize + work_len * std::mem::size_of::<Value>()) as *mut c_void,
             leaf_epoch: 0,
             leaf_records: agent.leaf_records.as_mut_ptr(),
+            member_read_records: agent.member_read_records.as_mut_ptr(),
             leaf_gen: agent.leaf_gen,
             body: std::rc::Rc::as_ptr(ir),
             tail: false,
@@ -9247,6 +9281,7 @@ pub(crate) fn run_jit_resume(
         buf_end: (work_ptr as usize + work_len * std::mem::size_of::<Value>()) as *mut c_void,
         leaf_epoch: 0,
         leaf_records: agent.leaf_records.as_mut_ptr(),
+        member_read_records: agent.member_read_records.as_mut_ptr(),
         leaf_gen: agent.leaf_gen,
         body: std::rc::Rc::as_ptr(ir),
         tail: false,

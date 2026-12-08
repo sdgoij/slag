@@ -635,6 +635,7 @@ fn runtime_helpers() -> JitHelpers {
         gc_safepoint: Some(rt.gc_safepoint),
         get_member_name: Some(rt.get_member_name),
         get_member_map_slot: Some(rt.get_member_map_slot),
+        fill_member_read_record: Some(rt.fill_member_read_record),
         get_member_computed: Some(rt.get_member_computed),
         set_member_name: Some(rt.set_member_name),
         set_member_computed: Some(rt.set_member_computed),
@@ -944,6 +945,7 @@ mod tests {
             gc_safepoint: Some(helpers::test_gc_safepoint),
             get_member_name: Some(helpers::test_get_member_name),
             get_member_map_slot: Some(helpers::test_get_member_map_slot),
+            fill_member_read_record: Some(helpers::test_fill_member_read_record),
             get_member_computed: Some(helpers::test_get_member_computed),
             set_member_name: Some(helpers::test_set_member_name),
             set_member_computed: Some(helpers::test_set_member_computed),
@@ -1106,6 +1108,17 @@ mod tests {
         .as_mut_ptr()
     }
 
+    /// The per-site read-record table for the bare test contexts (leaked so a
+    /// compiled body's inline `Op::MemberRead` L0 probe has a valid base to read
+    /// and fill; the doubles never populate it, so every probe misses to the
+    /// helper exactly as before).
+    fn test_member_read_records() -> *mut runtime::ir::MemberReadRecord {
+        Box::leak(Box::new(
+            [runtime::ir::MemberReadRecord::empty(); runtime::ir::MEMBER_READ_RECORDS],
+        ))
+        .as_mut_ptr()
+    }
+
     /// Run a compiled body against a fresh frame + stack and return the
     /// completion value. Canary slots around both buffers catch out-of-bounds
     /// writes from the compiled code. A real per-call context is passed (the
@@ -1136,6 +1149,7 @@ mod tests {
             buf_end: std::ptr::null_mut(),
             leaf_epoch: 0,
             leaf_records: test_leaf_records(),
+            member_read_records: test_member_read_records(),
             leaf_gen: 0,
             body: std::ptr::null(),
             tail: false,
@@ -1572,6 +1586,7 @@ mod tests {
             buf_end: std::ptr::null_mut(),
             leaf_epoch: 0,
             leaf_records: test_leaf_records(),
+            member_read_records: test_member_read_records(),
             leaf_gen: 0,
             body: std::ptr::null(),
             tail: false,
@@ -1886,6 +1901,7 @@ mod tests {
             buf_end: std::ptr::null_mut(),
             leaf_epoch: 0,
             leaf_records: test_leaf_records(),
+            member_read_records: test_member_read_records(),
             leaf_gen: 0,
             body: std::ptr::null(),
             tail: false,
@@ -1985,6 +2001,7 @@ mod tests {
             buf_end: std::ptr::null_mut(),
             leaf_epoch: 0,
             leaf_records: test_leaf_records(),
+            member_read_records: test_member_read_records(),
             leaf_gen: 0,
             body: std::ptr::null(),
             tail: false,
@@ -4709,6 +4726,56 @@ mod tests {
         assert_eq!(
             value, interp,
             "the Map.get/Set.has intrinsic splices must match the interpreter"
+        );
+        assert!(compiled >= 1, "{compiled} bodies");
+    }
+
+    #[test]
+    fn installed_jit_prop_read_ic_matches_the_interpreter() {
+        // The `SLAG_PROP_IC` L0 per-site read record must agree with the
+        // interpreter across every one of its guard rows. Each gate that the
+        // fast path cannot prove (accessor, inherited, hole, proxy, dictionary
+        // mode, non-object receiver, overflow slot) must fall back, never serve
+        // a wrong value.
+        let source = "var out = [];\n\
+                      function t(v){ out.push(String(v)); }\n\
+                      function tc(f){ try { f(); out.push('no-throw'); } catch(e){ out.push(e instanceof TypeError ? 'TypeError' : 'other'); } }\n\
+                      function mono(n){ var o={x:0,y:0}; var s=0; for(var i=0;i<n;i++){ o.x=i; s += o.x + o.y; } return s; }\n\
+                      t(mono(3000));\n\
+                      function many(n){ var os=[]; for(var i=0;i<1024;i++) os.push({x:i,y:i,z:i,w:i}); var s=0; for(var i=0;i<n;i++){ s += os[i & 1023].w; } return s; }\n\
+                      t(many(3000));\n\
+                      function poly(n){ var s=0; for(var i=0;i<n;i++){ var o=(i&1)?{v:i}:{v:i, extra:1}; s += o.v; } return s; }\n\
+                      t(poly(3000));\n\
+                      function proto(n){ var base={proto:7}; var o=Object.create(base); o.own=1; var s=0; for(var i=0;i<n;i++){ s += o.proto + o.own; } return s; }\n\
+                      t(proto(2000));\n\
+                      function getter(n){ var o={ _v:0, get g(){ return this._v; } }; var s=0; for(var i=0;i<n;i++){ o._v=i; s += o.g; } return s; }\n\
+                      t(getter(2000));\n\
+                      function frozen(n){ var o=Object.freeze({x:5}); var s=0; for(var i=0;i<n;i++){ s += o.x; } return s; }\n\
+                      t(frozen(2000));\n\
+                      function dict(n){ var o={a:1,b:2}; delete o.a; o.c=3; var s=0; for(var i=0;i<n;i++){ s += o.c + o.b; } return s; }\n\
+                      t(dict(2000));\n\
+                      function wide(n){ var o={a:0,b:1,c:2,d:3,e:4,f:5,g:6,h:7,i:8,j:9,k:10,l:11}; var s=0; for(var i=0;i<n;i++){ o.a=i; s += o.a + o.l; } return s; }\n\
+                      t(wide(2000));\n\
+                      function holey(n){ var o={a:1,b:2,c:3}; var s=0; for(var i=0;i<n;i++){ s += o.a + o.c; } return s; }\n\
+                      t(holey(2000));\n\
+                      function viaProxy(n){ var p=new Proxy({x:3},{get:function(t,k){ return t[k]; }}); var s=0; for(var i=0;i<n;i++){ s += p.x; } return s; }\n\
+                      t(viaProxy(2000));\n\
+                      tc(function(){ var o=null; return o.x; });\n\
+                      tc(function(){ var u; return u.y; });\n\
+                      out.join(',');";
+        let interp = {
+            let mut agent = runtime::Agent::new();
+            agent.initialize_host_defined_realm().expect("realm");
+            agent.run_script(source).expect("interp runs")
+        };
+        // The normal tier-up harness (not `new_with_opt`) so this matches the
+        // production engine path; the long loops lift to the opt tier where the
+        // L0 probe lives, but a forced-opt build diverges on an unrelated
+        // pre-existing construct, so do not force it here.
+        let (value, compiled) = with_jit_agent(|agent| agent.run_script(source).expect("jit runs"));
+        assert_eq!(
+            value, interp,
+            "the per-site read IC must match the interpreter across every guard row"
         );
         assert!(compiled >= 1, "{compiled} bodies");
     }

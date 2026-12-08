@@ -2168,6 +2168,13 @@ pub struct Agent {
     /// entry; a sweeping collection clears the table (a recycled box address
     /// could otherwise match a record's identity).
     pub(crate) leaf_records: Box<[crate::jit::LeafCallRecord; crate::jit::LEAF_CALL_RECORDS]>,
+    /// The per-site monomorphic named-read records (the `SLAG_PROP_IC` L0
+    /// cache): one `(map id, name, slot)` record per compiled `Op::MemberRead`
+    /// site, indexed by the site's baked index. Read and written by compiled
+    /// code through [`JitCallContext::member_read_records`], so it is a plain
+    /// heap array like `leaf_records`. All-zero (`map_id == 0`) is cold.
+    pub(crate) member_read_records:
+        Box<[crate::ir::MemberReadRecord; crate::ir::MEMBER_READ_RECORDS]>,
     /// G15: the code generation the agent's leaf-call records carry. Bumped at
     /// the start of every top-level JIT run (whose lookup may have evicted
     /// compiled code), so records left by an earlier run never match.
@@ -3053,6 +3060,9 @@ impl Agent {
             species_array_cells: Box::new([None; crate::ir::MEMBER_CELLS]),
             leaf_records: Box::new(
                 [crate::jit::LeafCallRecord::empty(); crate::jit::LEAF_CALL_RECORDS],
+            ),
+            member_read_records: Box::new(
+                [crate::ir::MemberReadRecord::empty(); crate::ir::MEMBER_READ_RECORDS],
             ),
             certified_bodies: Box::new(std::cell::RefCell::new(
                 (0..crate::jit::LEAF_CALL_RECORDS).map(|_| None).collect(),

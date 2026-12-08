@@ -38,6 +38,11 @@ pub enum Helper {
     GcSafepoint,
     GetMemberName,
     GetMemberMapSlot,
+    /// Fills a `SLAG_PROP_IC` per-site read record from a resolved shape: writes
+    /// `(map_id, slot, name)` into the record at the passed address. A cold
+    /// slow-path helper (the compiled site emits no store itself — a store in
+    /// the opt tier trips a Cranelift egraph bug). Returns an unused zero.
+    FillMemberReadRecord,
     GetMemberComputed,
     SetMemberName,
     SetMemberComputed,
@@ -258,6 +263,7 @@ impl Helper {
             Helper::GcSafepoint => "gc_safepoint",
             Helper::GetMemberName => "get_member_name",
             Helper::GetMemberMapSlot => "get_member_map_slot",
+            Helper::FillMemberReadRecord => "fill_member_read_record",
             Helper::GetMemberComputed => "get_member_computed",
             Helper::SetMemberName => "set_member_name",
             Helper::SetMemberComputed => "set_member_computed",
@@ -446,6 +452,7 @@ impl Helper {
                 | Helper::ArrayAt
                 | Helper::ArrayIncludes
                 | Helper::TypedArrayLength
+                | Helper::FillMemberReadRecord
         )
     }
 }
@@ -510,6 +517,11 @@ pub struct JitHelpers {
     /// falls back to the full `Get`. `slot` is the recorded vector slot.
     pub get_member_map_slot:
         Option<extern "C" fn(vm: *mut c_void, object: u64, name: u64, slot: u64) -> u64>,
+    /// The `SLAG_PROP_IC` L0 record fill: `(record, map_id, slot, name)`; writes
+    /// the three fields into the per-site record. A cold slow-path helper.
+    pub fill_member_read_record: Option<
+        extern "C" fn(vm: *mut c_void, record: u64, map_id: u64, slot: u64, name: u64) -> u64,
+    >,
     /// `Get(o, key)` with a computed key value.
     pub get_member_computed: Option<extern "C" fn(vm: *mut c_void, object: u64, key: u64) -> u64>,
     /// `Set(o, name, v)` (plain assignment); returns the stored value.
@@ -1042,6 +1054,7 @@ impl JitHelpers {
             gc_safepoint: None,
             get_member_name: None,
             get_member_map_slot: None,
+            fill_member_read_record: None,
             get_member_computed: None,
             set_member_name: None,
             set_member_computed: None,
@@ -1207,6 +1220,7 @@ impl JitHelpers {
             Helper::GcSafepoint => self.gc_safepoint.map(|f| f as usize as u64),
             Helper::GetMemberName => self.get_member_name.map(|f| f as usize as u64),
             Helper::GetMemberMapSlot => self.get_member_map_slot.map(|f| f as usize as u64),
+            Helper::FillMemberReadRecord => self.fill_member_read_record.map(|f| f as usize as u64),
             Helper::GetMemberComputed => self.get_member_computed.map(|f| f as usize as u64),
             Helper::SetMemberName => self.set_member_name.map(|f| f as usize as u64),
             Helper::SetMemberComputed => self.set_member_computed.map(|f| f as usize as u64),
@@ -1445,6 +1459,16 @@ pub extern "C" fn test_get_member_map_slot(
     _slot: u64,
 ) -> u64 {
     Value::Undefined.bits()
+}
+
+pub extern "C" fn test_fill_member_read_record(
+    _vm: *mut c_void,
+    _record: u64,
+    _map_id: u64,
+    _slot: u64,
+    _name: u64,
+) -> u64 {
+    0
 }
 
 pub extern "C" fn test_get_member_computed(_vm: *mut c_void, _object: u64, _key: u64) -> u64 {

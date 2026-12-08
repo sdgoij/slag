@@ -18,7 +18,7 @@ use crux::Value as JsValue;
 use runtime::ir::{
     COMPUTED_READ_CELLS, COMPUTED_READ_INDEX_MUL, COMPUTED_READ_INDEX_SHIFT, ComputedReadCell,
     GLOBAL_CELLS, INTRINSICS, Intrinsic, MEMBER_CELLS, MemberChainCell, MemberMapCell,
-    MemberValueCell,
+    MemberReadRecord, MemberValueCell,
 };
 use runtime::jit::{
     AGENT_REALM_COUNT_OFFSET, CertifiedInlineInfo, DISPATCH_DEOPT, ENV_DECL_RUN_LEN_OFFSET,
@@ -121,6 +121,8 @@ struct Abi {
     sig_binary: SigRef,
     sig_unary: SigRef,
     sig_bool: SigRef,
+    /// `(vm, record, map_id, slot, name)` — the `SLAG_PROP_IC` L0 record fill.
+    sig_record_fill: SigRef,
     sig_tdz: SigRef,
     /// The `(vm, callee, this, argc, args, direct_eval)` signature of the
     /// general `call_slow` helper.
@@ -178,6 +180,7 @@ fn lower(
         sig_binary: builder.import_signature(helper_sig(&[types::I64; 4], conv)),
         sig_unary: builder.import_signature(helper_sig(&[types::I64; 3], conv)),
         sig_bool: builder.import_signature(helper_sig(&[types::I64; 2], conv)),
+        sig_record_fill: builder.import_signature(helper_sig(&[types::I64; 5], conv)),
         sig_tdz: builder.import_signature(helper_sig(&[types::I64; 1], conv)),
         sig_call_slow: builder.import_signature(helper_sig(&[types::I64; 6], conv)),
         sig_entry: builder.import_signature(helper_sig(&[types::I64; 3], conv)),
@@ -451,6 +454,145 @@ fn ir_has_deopt(ir: &IrFunction) -> bool {
             .iter()
             .any(|inst| matches!(inst.op, Op::GuardType | Op::Check))
     })
+}
+
+/// Whether the per-site monomorphic read IC (L0) is enabled (`SLAG_PROP_IC=0`
+/// restores the object-id value-cell probe). Read once per process.
+fn prop_ic_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("SLAG_PROP_IC").is_none_or(|v| v != "0"))
+}
+
+/// Allocate a fresh per-site read-record index (masked into the table). A
+/// process-global counter so each compiled `Op::MemberRead` site bakes a
+/// distinct index; a collision after the table wraps is sound (the record is
+/// validated by map id + name) and only costs a miss-and-refill.
+fn alloc_member_read_site() -> usize {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed) & (runtime::ir::MEMBER_READ_RECORDS - 1)
+}
+
+/// Emit the `SLAG_PROP_IC` L0 per-site record probe for a fused `Op::MemberRead`
+/// on `object`. Enters at `entry` (reached from the `check` value-cell miss),
+/// falls to `miss` (the slow path) on any record miss, and serves a hit into
+/// `merge`/`result`. The guard set, all required for the inline
+/// `in_fields[slot]` load:
+/// receiver tag is Object; `obj.map` is present; `record.map_id == obj.map.id`;
+/// `record.name == atom`; `slot < INLINE_FIELDS`; `in_fields[slot]` is not the
+/// uninitialized hole. The record is only ever filled for a map-described DATA
+/// property (map ids are immutable, and `map_field` declines accessors and
+/// holes before the fill), so a hit is a data-property value from the object's
+/// own storage.
+/// Returns the record's per-site `index` so the slow path can recompute the
+/// record address locally (carrying the address across the whole slow path
+/// trips a Cranelift egraph bug).
+#[allow(clippy::too_many_arguments)]
+fn emit_member_read_l0(
+    builder: &mut FunctionBuilder,
+    abi: &Abi,
+    object: ClifValue,
+    atom: crux::AtomId,
+    index: usize,
+    entry: Block,
+    miss: Block,
+    merge: Block,
+    result: Variable,
+) -> usize {
+    builder.switch_to_block(entry);
+    let obj_ptr = crate::cells::object_data_ptr(builder, object);
+    let table = builder.ins().load(
+        types::I64,
+        MemFlagsData::new(),
+        abi.vm,
+        Offset32::new(std::mem::offset_of!(JitCallContext, member_read_records) as i32),
+    );
+    let rec = builder.ins().iadd_imm_s(
+        table,
+        (index * std::mem::size_of::<MemberReadRecord>()) as i64,
+    );
+    let map_handle = builder.ins().load(
+        types::I64,
+        MemFlagsData::new(),
+        obj_ptr,
+        Offset32::new(std::mem::offset_of!(crux::JsObject, map) as i32),
+    );
+    let has_map = builder.ins().icmp_imm_u(IntCC::NotEqual, map_handle, 0);
+    let map_blk = builder.create_block();
+    builder.ins().brif(has_map, map_blk, &[], miss, &[]);
+    builder.seal_block(entry);
+    builder.switch_to_block(map_blk);
+    let map_data = builder
+        .ins()
+        .iadd_imm_s(map_handle, crux::heap::GCBOX_DATA_OFFSET as i64);
+    let map_id = builder.ins().load(
+        types::I64,
+        MemFlagsData::new(),
+        map_data,
+        Offset32::new(crux::map::MAP_ID_OFFSET as i32),
+    );
+    let rec_map = builder.ins().load(
+        types::I64,
+        MemFlagsData::new(),
+        rec,
+        Offset32::new(std::mem::offset_of!(MemberReadRecord, map_id) as i32),
+    );
+    let rec_name = builder.ins().load(
+        types::I32,
+        MemFlagsData::new(),
+        rec,
+        Offset32::new(std::mem::offset_of!(MemberReadRecord, name) as i32),
+    );
+    let map_ok = builder.ins().icmp(IntCC::Equal, rec_map, map_id);
+    let name_ok = builder
+        .ins()
+        .icmp_imm_u(IntCC::Equal, rec_name, atom as i64);
+    let hit = builder.ins().band(map_ok, name_ok);
+    let slot_blk = builder.create_block();
+    builder.ins().brif(hit, slot_blk, &[], miss, &[]);
+    builder.seal_block(map_blk);
+    builder.switch_to_block(slot_blk);
+    let slot = builder.ins().load(
+        types::I32,
+        MemFlagsData::new(),
+        rec,
+        Offset32::new(std::mem::offset_of!(MemberReadRecord, slot) as i32),
+    );
+    let slot_ok = builder.ins().icmp_imm_u(
+        IntCC::UnsignedLessThan,
+        slot,
+        crux::object::INLINE_FIELDS as i64,
+    );
+    let field_blk = builder.create_block();
+    builder.ins().brif(slot_ok, field_blk, &[], miss, &[]);
+    builder.seal_block(slot_blk);
+    builder.switch_to_block(field_blk);
+    let slot64 = builder.ins().uextend(types::I64, slot);
+    let field_bytes = builder.ins().ishl_imm_u(slot64, 3);
+    let field_base = builder.ins().iadd_imm_s(
+        obj_ptr,
+        std::mem::offset_of!(crux::JsObject, in_fields) as i64,
+    );
+    let field_addr = builder.ins().iadd(field_base, field_bytes);
+    let value = builder.ins().load(
+        types::I64,
+        MemFlagsData::new(),
+        field_addr,
+        Offset32::new(0),
+    );
+    let not_hole = builder.ins().icmp_imm_u(
+        IntCC::NotEqual,
+        value,
+        crux::value::UNINITIALIZED_BITS as i64,
+    );
+    let hit_blk = builder.create_block();
+    builder.ins().brif(not_hole, hit_blk, &[], miss, &[]);
+    builder.seal_block(field_blk);
+    builder.switch_to_block(hit_blk);
+    builder.def_var(result, value);
+    builder.ins().jump(merge, &[]);
+    builder.seal_block(hit_blk);
+    index
 }
 
 fn lower_inst(
@@ -1067,6 +1209,12 @@ fn lower_inst(
             let mut string_len = None;
             let slow = builder.create_block();
             let merge = builder.create_block();
+            // The per-site L0 record probe (fused `MemberRead` only): a direct
+            // map-id record compare tried on a value-cell miss (see below),
+            // before the shape/chain slow path.
+            let l0_index =
+                (inst.op == Op::MemberRead && prop_ic_enabled()).then(alloc_member_read_site);
+            let l0_entry = l0_index.map(|_| builder.create_block());
             let obj_ok = crate::cells::is_plain_object(builder, object);
             let non_plain = match string {
                 Some(block) => block,
@@ -1077,6 +1225,10 @@ fn lower_inst(
                 }
                 None => slow,
             };
+            // The probe is placed AFTER the value cell (see the `check` miss
+            // below), so it never taxes a warm single-object read; a
+            // many-distinct-object read thrashes the object-id value cell, so it
+            // reaches the probe and hits its map-keyed record with no hash.
             builder.ins().brif(obj_ok, check, &[], non_plain, &[]);
             builder.switch_to_block(check);
             let ptr = crate::cells::object_data_ptr(builder, object);
@@ -1104,8 +1256,21 @@ fn lower_inst(
                 None => cell_ok,
             };
             builder.def_var(result, spec.unwrap_or(cell_value));
-            builder.ins().brif(ok, merge, &[], slow, &[]);
+            // On a value-cell miss, try the per-site L0 record BEFORE the slow
+            // shape machinery. It lives after the value cell (not before) so a
+            // warm single-object read never pays a doomed L0 probe: the value
+            // cell is pre-warmed by the per-step tier, so an L0-first probe
+            // would miss and never fill (its fill is downstream of the value
+            // cell). Many-distinct-object reads thrash the object-id value cell,
+            // so they reach L0 and hit its map-keyed record with no hash.
+            let cell_miss = l0_entry.unwrap_or(slow);
+            builder.ins().brif(ok, merge, &[], cell_miss, &[]);
             builder.seal_block(check);
+            if let (Some(entry), Some(index)) = (l0_entry, l0_index) {
+                emit_member_read_l0(
+                    builder, abi, object, *atom, index, entry, slow, merge, result,
+                );
+            }
             // A primitive string re-validates the %String.prototype% cell the
             // speculative load read; a still-valid cell that holds the
             // speculative value is the read (see `string_proto_cell`).
@@ -1310,10 +1475,58 @@ fn lower_inst(
                 field_value,
                 crux::value::UNINITIALIZED_BITS as i64,
             );
-            builder
-                .ins()
-                .brif(is_hole, chain_entry, &[], shape_done, &[field_value.into()]);
-            builder.seal_block(field);
+            match l0_index {
+                Some(index) => {
+                    // Fill the L0 record from the resolved shape so the next
+                    // same-shape read is served by the direct record compare. A
+                    // hole is not a written data field, so it skips the fill and
+                    // keeps the chain fallback (a filled hole would only thrash).
+                    // The write goes through a cold helper: an inline `store` in
+                    // this branch trips a Cranelift egraph bug (`elaborate.rs`
+                    // "elaborating effectful instructions").
+                    let fill = builder.create_block();
+                    builder.ins().brif(is_hole, chain_entry, &[], fill, &[]);
+                    builder.seal_block(field);
+                    builder.switch_to_block(fill);
+                    // A FRESH local record address, not one carried across the
+                    // slow path from the probe block: using a value that flows
+                    // from the probe into this deep call-bearing block trips a
+                    // Cranelift egraph bug.
+                    let table = builder.ins().load(
+                        types::I64,
+                        MemFlagsData::new(),
+                        abi.vm,
+                        Offset32::new(
+                            std::mem::offset_of!(JitCallContext, member_read_records) as i32
+                        ),
+                    );
+                    let rec = builder.ins().iadd_imm_s(
+                        table,
+                        (index * std::mem::size_of::<MemberReadRecord>()) as i64,
+                    );
+                    let name64 = builder.ins().iconst(types::I64, *atom as i64);
+                    let _ = call_helper(
+                        builder,
+                        helpers,
+                        abi,
+                        abi.sig_record_fill,
+                        Helper::FillMemberReadRecord,
+                        &[rec, map_id, field_slot, name64],
+                    )?;
+                    builder.ins().jump(shape_done, &[field_value.into()]);
+                    builder.seal_block(fill);
+                }
+                None => {
+                    builder.ins().brif(
+                        is_hole,
+                        chain_entry,
+                        &[],
+                        shape_done,
+                        &[field_value.into()],
+                    );
+                    builder.seal_block(field);
+                }
+            }
             builder.switch_to_block(overflow);
             let slot_value = call_helper(
                 builder,

@@ -3595,6 +3595,39 @@ mod value_stack_tests {
 /// nothing further, so 256 is the knee.
 pub const MEMBER_CELLS: usize = 256;
 
+/// The per-site monomorphic named-read record (the `SLAG_PROP_IC` L0 cache).
+/// Each compiled `Op::MemberRead` site bakes ONE index into
+/// [`Agent::member_read_records`] (a process-global counter, `& (MEMBER_READ_RECORDS-1)`),
+/// so the site's probe is a direct `record.map_id == obj.map.id` compare with
+/// no runtime hash. A record is a `(map id, name) -> in-fields slot` FACT about
+/// an immutable map, so any hit is correct regardless of which site wrote it;
+/// a collision only costs a miss-and-refill. `map_id == 0` is the cold/invalid
+/// sentinel (map ids start at 1). `slot` is only ever recorded below
+/// `INLINE_FIELDS` (the L0 probe serves `in_fields[slot]` inline; overflow
+/// slots stay on the existing map-cell path).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MemberReadRecord {
+    pub map_id: u64,
+    pub name: crux::AtomId,
+    pub slot: u32,
+}
+
+impl MemberReadRecord {
+    pub const fn empty() -> Self {
+        Self {
+            map_id: 0,
+            name: 0,
+            slot: 0,
+        }
+    }
+}
+
+/// The per-site read-record table size (power of two; the baked site index is
+/// masked by this). A large table keeps cross-site collisions rare; a collision
+/// is sound (validated by map id + name) and merely thrashes one slot.
+pub const MEMBER_READ_RECORDS: usize = 1024;
+
 /// The write-side store-cell table size (L1a warm-store cell): a SEPARATE,
 /// larger direct-mapped table than the read cells, because a store-cell
 /// miss falls back to the full [[Set]] (~140ns) while a read-cell miss
@@ -15615,6 +15648,7 @@ impl Vm {
                 as *mut std::os::raw::c_void,
             leaf_epoch: 0,
             leaf_records: agent.leaf_records.as_mut_ptr(),
+            member_read_records: agent.member_read_records.as_mut_ptr(),
             leaf_gen: agent.leaf_gen,
             body: std::rc::Rc::as_ptr(ir),
             tail: false,
