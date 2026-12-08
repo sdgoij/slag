@@ -2175,6 +2175,12 @@ pub struct Agent {
     /// heap array like `leaf_records`. All-zero (`map_id == 0`) is cold.
     pub(crate) member_read_records:
         Box<[crate::ir::MemberReadRecord; crate::ir::MEMBER_READ_RECORDS]>,
+    /// The per-site named-store records (the `SLAG_PROP_IC` write half): one
+    /// `(map id, slot)` record per compiled named store, indexed by the site's
+    /// baked index. Plain heap array like `member_read_records`. All-zero
+    /// (`map_id == 0`) is cold.
+    pub(crate) member_store_records:
+        Box<[crate::ir::MemberStoreRecord; crate::ir::MEMBER_STORE_RECORDS]>,
     /// G15: the code generation the agent's leaf-call records carry. Bumped at
     /// the start of every top-level JIT run (whose lookup may have evicted
     /// compiled code), so records left by an earlier run never match.
@@ -3063,6 +3069,9 @@ impl Agent {
             ),
             member_read_records: Box::new(
                 [crate::ir::MemberReadRecord::empty(); crate::ir::MEMBER_READ_RECORDS],
+            ),
+            member_store_records: Box::new(
+                [crate::ir::MemberStoreRecord::empty(); crate::ir::MEMBER_STORE_RECORDS],
             ),
             certified_bodies: Box::new(std::cell::RefCell::new(
                 (0..crate::jit::LEAF_CALL_RECORDS).map(|_| None).collect(),

@@ -43,6 +43,10 @@ pub enum Helper {
     /// slow-path helper (the compiled site emits no store itself — a store in
     /// the opt tier trips a Cranelift egraph bug). Returns an unused zero.
     FillMemberReadRecord,
+    /// Fills a `SLAG_PROP_IC` per-site store record from the resolved shape:
+    /// writes `(map_id, slot)` into the record at the passed address. A cold
+    /// helper (the first warm store after a shape resolves). Returns zero.
+    FillMemberStoreRecord,
     GetMemberComputed,
     SetMemberName,
     SetMemberComputed,
@@ -264,6 +268,7 @@ impl Helper {
             Helper::GetMemberName => "get_member_name",
             Helper::GetMemberMapSlot => "get_member_map_slot",
             Helper::FillMemberReadRecord => "fill_member_read_record",
+            Helper::FillMemberStoreRecord => "fill_member_store_record",
             Helper::GetMemberComputed => "get_member_computed",
             Helper::SetMemberName => "set_member_name",
             Helper::SetMemberComputed => "set_member_computed",
@@ -453,6 +458,7 @@ impl Helper {
                 | Helper::ArrayIncludes
                 | Helper::TypedArrayLength
                 | Helper::FillMemberReadRecord
+                | Helper::FillMemberStoreRecord
         )
     }
 }
@@ -522,6 +528,10 @@ pub struct JitHelpers {
     pub fill_member_read_record: Option<
         extern "C" fn(vm: *mut c_void, record: u64, map_id: u64, slot: u64, name: u64) -> u64,
     >,
+    /// The `SLAG_PROP_IC` write-record fill: `(record, map_id, slot)`; writes the
+    /// per-site store record. A cold helper.
+    pub fill_member_store_record:
+        Option<extern "C" fn(vm: *mut c_void, record: u64, map_id: u64, slot: u64) -> u64>,
     /// `Get(o, key)` with a computed key value.
     pub get_member_computed: Option<extern "C" fn(vm: *mut c_void, object: u64, key: u64) -> u64>,
     /// `Set(o, name, v)` (plain assignment); returns the stored value.
@@ -1055,6 +1065,7 @@ impl JitHelpers {
             get_member_name: None,
             get_member_map_slot: None,
             fill_member_read_record: None,
+            fill_member_store_record: None,
             get_member_computed: None,
             set_member_name: None,
             set_member_computed: None,
@@ -1221,6 +1232,9 @@ impl JitHelpers {
             Helper::GetMemberName => self.get_member_name.map(|f| f as usize as u64),
             Helper::GetMemberMapSlot => self.get_member_map_slot.map(|f| f as usize as u64),
             Helper::FillMemberReadRecord => self.fill_member_read_record.map(|f| f as usize as u64),
+            Helper::FillMemberStoreRecord => {
+                self.fill_member_store_record.map(|f| f as usize as u64)
+            }
             Helper::GetMemberComputed => self.get_member_computed.map(|f| f as usize as u64),
             Helper::SetMemberName => self.set_member_name.map(|f| f as usize as u64),
             Helper::SetMemberComputed => self.set_member_computed.map(|f| f as usize as u64),
@@ -1467,6 +1481,15 @@ pub extern "C" fn test_fill_member_read_record(
     _map_id: u64,
     _slot: u64,
     _name: u64,
+) -> u64 {
+    0
+}
+
+pub extern "C" fn test_fill_member_store_record(
+    _vm: *mut c_void,
+    _record: u64,
+    _map_id: u64,
+    _slot: u64,
 ) -> u64 {
     0
 }

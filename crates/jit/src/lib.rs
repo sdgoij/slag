@@ -636,6 +636,7 @@ fn runtime_helpers() -> JitHelpers {
         get_member_name: Some(rt.get_member_name),
         get_member_map_slot: Some(rt.get_member_map_slot),
         fill_member_read_record: Some(rt.fill_member_read_record),
+        fill_member_store_record: Some(rt.fill_member_store_record),
         get_member_computed: Some(rt.get_member_computed),
         set_member_name: Some(rt.set_member_name),
         set_member_computed: Some(rt.set_member_computed),
@@ -946,6 +947,7 @@ mod tests {
             get_member_name: Some(helpers::test_get_member_name),
             get_member_map_slot: Some(helpers::test_get_member_map_slot),
             fill_member_read_record: Some(helpers::test_fill_member_read_record),
+            fill_member_store_record: Some(helpers::test_fill_member_store_record),
             get_member_computed: Some(helpers::test_get_member_computed),
             set_member_name: Some(helpers::test_set_member_name),
             set_member_computed: Some(helpers::test_set_member_computed),
@@ -1119,6 +1121,13 @@ mod tests {
         .as_mut_ptr()
     }
 
+    fn test_member_store_records() -> *mut runtime::ir::MemberStoreRecord {
+        Box::leak(Box::new(
+            [runtime::ir::MemberStoreRecord::empty(); runtime::ir::MEMBER_STORE_RECORDS],
+        ))
+        .as_mut_ptr()
+    }
+
     /// Run a compiled body against a fresh frame + stack and return the
     /// completion value. Canary slots around both buffers catch out-of-bounds
     /// writes from the compiled code. A real per-call context is passed (the
@@ -1150,6 +1159,7 @@ mod tests {
             leaf_epoch: 0,
             leaf_records: test_leaf_records(),
             member_read_records: test_member_read_records(),
+            member_store_records: test_member_store_records(),
             leaf_gen: 0,
             body: std::ptr::null(),
             tail: false,
@@ -1587,6 +1597,7 @@ mod tests {
             leaf_epoch: 0,
             leaf_records: test_leaf_records(),
             member_read_records: test_member_read_records(),
+            member_store_records: test_member_store_records(),
             leaf_gen: 0,
             body: std::ptr::null(),
             tail: false,
@@ -1902,6 +1913,7 @@ mod tests {
             leaf_epoch: 0,
             leaf_records: test_leaf_records(),
             member_read_records: test_member_read_records(),
+            member_store_records: test_member_store_records(),
             leaf_gen: 0,
             body: std::ptr::null(),
             tail: false,
@@ -2002,6 +2014,7 @@ mod tests {
             leaf_epoch: 0,
             leaf_records: test_leaf_records(),
             member_read_records: test_member_read_records(),
+            member_store_records: test_member_store_records(),
             leaf_gen: 0,
             body: std::ptr::null(),
             tail: false,
@@ -4776,6 +4789,42 @@ mod tests {
         assert_eq!(
             value, interp,
             "the per-site read IC must match the interpreter across every guard row"
+        );
+        assert!(compiled >= 1, "{compiled} bodies");
+    }
+
+    #[test]
+    fn installed_jit_prop_store_ic_matches_the_interpreter() {
+        // The `SLAG_PROP_IC` per-site store record must agree with the
+        // interpreter across every guard row. Its fast path writes an own
+        // writable inline data field in place; a setter (must run, not be
+        // written through), a read-only / frozen property, a Proxy, a
+        // dictionary-mode object, and a shape change (add/delete) must all
+        // decline to the exact [[Set]] machinery, never write a wrong field.
+        let source = "var out = [];\n\
+                      function t(v){ out.push(String(v)); }\n\
+                      function tc(f){ try { f(); out.push('no-throw'); } catch(e){ out.push(e instanceof TypeError ? 'TypeError' : 'other'); } }\n\
+                      function mono(n){ var o={x:0}; var s=0; for(var i=0;i<n;i++){ o.x=i; s+=o.x; } return s; } t(mono(4000));\n\
+                      function poly(n){ var a={p:0}, b={p:0,q:0}; var s=0; for(var i=0;i<n;i++){ var o=(i&1)?b:a; o.p=i; s+=o.p; } return s; } t(poly(4000));\n\
+                      function setter(n){ var o={_v:0, set x(v){ this._v=v+1; }, get x(){ return this._v; } }; var s=0; for(var i=0;i<n;i++){ o.x=i; s+=o.x; } return s; } t(setter(2000));\n\
+                      function froz(n){ var o=Object.freeze({y:5}); var s=0; for(var i=0;i<n;i++){ o.y=i; s+=o.y; } return s; } t(froz(2000));\n\
+                      function ro(n){ var o={}; Object.defineProperty(o,'r',{value:7,writable:false,configurable:true}); var s=0; for(var i=0;i<n;i++){ o.r=i; s+=o.r; } return s; } t(ro(2000));\n\
+                      function prox(n){ var p=new Proxy({z:1},{set:function(t,k,v){t[k]=v;return true;},get:function(t,k){return t[k];}}); var s=0; for(var i=0;i<n;i++){ p.z=i; s+=p.z; } return s; } t(prox(2000));\n\
+                      function dict(n){ var o={a:1,b:2}; delete o.a; o.c=3; var s=0; for(var i=0;i<n;i++){ o.b=i; s+=o.b; } return s; } t(dict(2000));\n\
+                      function typed(n){ var o={v:0}; var last=''; for(var i=0;i<n;i++){ o.v=(i&1)?i:'s'+i; last=''+o.v; } return last; } t(typed(2000));\n\
+                      function adddel(n){ var o={k:1}; var s=0; for(var i=0;i<n;i++){ o.k=i; s+=o.k; if(i%3===0) o.extra=i; if(i%5===0 && 'extra' in o) delete o.extra; } return s; } t(adddel(2000));\n\
+                      tc(function(){ var o=null; o.x=1; });\n\
+                      tc(function(){ var u; u.y=2; });\n\
+                      out.join(',');";
+        let interp = {
+            let mut agent = runtime::Agent::new();
+            agent.initialize_host_defined_realm().expect("realm");
+            agent.run_script(source).expect("interp runs")
+        };
+        let (value, compiled) = with_jit_agent(|agent| agent.run_script(source).expect("jit runs"));
+        assert_eq!(
+            value, interp,
+            "the per-site store IC must match the interpreter across every guard row"
         );
         assert!(compiled >= 1, "{compiled} bodies");
     }

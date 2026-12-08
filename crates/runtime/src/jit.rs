@@ -730,6 +730,10 @@ pub struct JitCallContext {
     /// `Op::MemberRead` sites bake a table index and address this base directly;
     /// as with `leaf_records`, a per-run pointer keeps the context cheap.
     pub member_read_records: *mut crate::ir::MemberReadRecord,
+    /// The running agent's per-site named-store records
+    /// (`Agent::member_store_records`, the `SLAG_PROP_IC` write half). The
+    /// compiled named-store sites bake a table index and address this base.
+    pub member_store_records: *mut crate::ir::MemberStoreRecord,
     /// G15: the code generation this run's records carry (see `Agent::leaf_gen`).
     /// The record table is shared across runs, so a record is trusted only
     /// while its `code_gen` matches: a run whose start could have evicted compiled
@@ -942,7 +946,7 @@ impl crux::heap::Trace for GlobalValueCell {
 /// `Helper` variant fits, so the array can never be indexed out of bounds in a
 /// release build. `runtime` cannot name the enum (`jit` depends on `runtime`,
 /// not the reverse), hence the literal with headroom.
-pub const HELPER_COUNT: usize = 160;
+pub const HELPER_COUNT: usize = 176;
 
 /// Temporary instrumentation: how many times each slow-path helper entry point
 /// ran, indexed by `Helper as usize` (`crates/jit/src/helpers.rs` defines the
@@ -1126,6 +1130,11 @@ pub struct JitSlowPaths {
     /// path). Returns an unused zero.
     pub fill_member_read_record:
         extern "C" fn(ctx: *mut c_void, record: u64, map_id: u64, slot: u64, name: u64) -> u64,
+    /// The `SLAG_PROP_IC` write-record fill: writes `(map_id, slot)` into the
+    /// per-site store record at `record`. Cold (the first store after a shape
+    /// resolves). Returns an unused zero.
+    pub fill_member_store_record:
+        extern "C" fn(ctx: *mut c_void, record: u64, map_id: u64, slot: u64) -> u64,
     /// `Get(o, key)` with a computed key.
     pub get_member_computed: extern "C" fn(ctx: *mut c_void, object: u64, key: u64) -> u64,
     /// `Set(o, name, v)` (plain assignment); returns the stored value.
@@ -1832,6 +1841,7 @@ pub static JIT_SLOW_PATHS: JitSlowPaths = JitSlowPaths {
     get_member_name,
     get_member_map_slot,
     fill_member_read_record,
+    fill_member_store_record,
     get_member_computed,
     set_member_name,
     set_member_computed,
@@ -3076,6 +3086,26 @@ extern "C" fn fill_member_read_record(
     0
 }
 
+extern "C" fn fill_member_store_record(
+    _ctx: *mut c_void,
+    record: u64,
+    map_id: u64,
+    slot: u64,
+) -> u64 {
+    // The `SLAG_PROP_IC` write-record fill: the compiled named store resolved
+    // `(map_id, slot)` from the map cell on its cold update path; cache it
+    // per-site so the next store is a hash-free map-id compare. The record is a
+    // `(map id, slot)` FACT about an immutable map, so a torn write only misses.
+    // SAFETY: `record` points into `Agent::member_store_records` (valid for the
+    // agent's lifetime).
+    let rec = record as *mut crate::ir::MemberStoreRecord;
+    unsafe {
+        (*rec).map_id = map_id;
+        (*rec).slot = slot as u32;
+    }
+    0
+}
+
 extern "C" fn get_member_computed(ctx: *mut c_void, object: u64, key: u64) -> u64 {
     let ctx = unsafe { ctx_of(ctx) };
     let agent = unsafe { &mut *ctx.agent };
@@ -3844,6 +3874,7 @@ fn certified_lane_inline(
         leaf_epoch: 0,
         leaf_records: ctx.leaf_records,
         member_read_records: ctx.member_read_records,
+        member_store_records: ctx.member_store_records,
         leaf_gen: ctx.leaf_gen,
         body: std::rc::Rc::as_ptr(&body),
         tail: false,
@@ -8945,6 +8976,7 @@ pub(crate) fn run_jit_body(
             leaf_epoch: 0,
             leaf_records: agent.leaf_records.as_mut_ptr(),
             member_read_records: agent.member_read_records.as_mut_ptr(),
+            member_store_records: agent.member_store_records.as_mut_ptr(),
             leaf_gen: agent.leaf_gen,
             body: std::rc::Rc::as_ptr(ir),
             tail: false,
@@ -9282,6 +9314,7 @@ pub(crate) fn run_jit_resume(
         leaf_epoch: 0,
         leaf_records: agent.leaf_records.as_mut_ptr(),
         member_read_records: agent.member_read_records.as_mut_ptr(),
+        member_store_records: agent.member_store_records.as_mut_ptr(),
         leaf_gen: agent.leaf_gen,
         body: std::rc::Rc::as_ptr(ir),
         tail: false,

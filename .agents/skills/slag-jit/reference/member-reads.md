@@ -331,3 +331,39 @@ Two traps, both paid for:
   tried too: it recovers more of the many-object win (skips the value-cell
   probe) but taxes the single-object rows by the per-read warm check (~5%), so
   the after-value-cell placement is the no-regression choice.
+
+## 40. The `SLAG_PROP_IC` per-site store record (opt tier)
+
+The write half: a `MemberStoreRecord { map_id, slot }` (its own per-agent table,
+its own baked site index) fronts the in-place UPDATE of a lifted named store /
+compound store (`o.x = v`, `o.x += v`, `o.x++`). Probed FIRST — `record.map_id
+== obj.map.id` with NO hash — then the store preconditions that are NOT a
+function of the immutable map: `props_deferred` (the receiver must be in the
+vector-free state, so `in_fields` is authoritative — never call `property_slot`,
+which materializes), `in_fields[slot]` not a hole, no-barrier-needed (a young
+receiver or a non-heap value, so a heap `write_barrier` is never needed on the
+fast path), and not the global object. Then `in_fields[slot] = value` plus the
+L1c **no-bump + refresh**: front the read-side `member_value_cells` entry at the
+UNCHANGED generation (the shared `emit_value_cell_refresh`). Any miss falls to
+the unchanged map-cell shape probe / `set_member_slot` / `set_member_name`.
+
+- **A map id pins writability and the slot.** The record is filled ONLY from
+the map cell's in-place *update* arm (a written, writable, inline data field),
+so a `map_id` match means the descriptor is a writable data property at `slot` —
+the same assumption `emit_deferred_update_store` already makes on
+`MemberMapCell::writable`. Freeze / a writable→non-writable define either
+changes the map id (attrs are part of the transition key) or materializes the
+receiver (breaking the `props_deferred` gate); a delete/re-add changes the map
+id. A value OR type change at a fixed slot keeps the map id — the value is
+written/read live, so that is correct, and the no-bump refresh keeps the value
+cell honest for a later read.
+- **The fill is a cold helper, not an inline store.** `fill_member_store_record`
+writes `(map_id, slot)` from the map-cell update path (once per site, then the
+record probe serves). An inline `store` in the opt body trips the same Cranelift
+`egraph/elaborate.rs` bug as the read record.
+- **It is a genuine win, unlike the read half's single-object case**: the store
+row is dominated by the store, and the hash-free probe (plus skipping the
+map-cell `writable`/`count` loads) is measurable. Same-binary seam:
+`objects/compound_assign` ~9%, `objects/warm_store` ~12% faster; Octane
+`raytrace`/`deltablue`/`earley` neutral. The read half stays after the value
+cell (§39); only the STORE record is probed first.

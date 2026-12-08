@@ -18,7 +18,7 @@ use crux::Value as JsValue;
 use runtime::ir::{
     COMPUTED_READ_CELLS, COMPUTED_READ_INDEX_MUL, COMPUTED_READ_INDEX_SHIFT, ComputedReadCell,
     GLOBAL_CELLS, INTRINSICS, Intrinsic, MEMBER_CELLS, MemberChainCell, MemberMapCell,
-    MemberReadRecord, MemberValueCell,
+    MemberReadRecord, MemberStoreRecord, MemberValueCell,
 };
 use runtime::jit::{
     AGENT_REALM_COUNT_OFFSET, CertifiedInlineInfo, DISPATCH_DEOPT, ENV_DECL_RUN_LEN_OFFSET,
@@ -471,6 +471,14 @@ fn alloc_member_read_site() -> usize {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     NEXT.fetch_add(1, Ordering::Relaxed) & (runtime::ir::MEMBER_READ_RECORDS - 1)
+}
+
+/// Allocate a fresh per-site store-record index (the write half). A collision is
+/// sound (validated by map id) and only costs a miss-and-refill.
+fn alloc_member_store_site() -> usize {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed) & (runtime::ir::MEMBER_STORE_RECORDS - 1)
 }
 
 /// Emit the `SLAG_PROP_IC` L0 per-site record probe for a fused `Op::MemberRead`
@@ -1614,7 +1622,8 @@ fn lower_inst(
             };
             let object = arg!(0);
             let value = arg!(1);
-            emit_member_store(builder, helpers, abi, object, value, *atom)?;
+            let store_site = prop_ic_enabled().then(alloc_member_store_site);
+            emit_member_store(builder, helpers, abi, object, value, *atom, store_site)?;
             builder
                 .ins()
                 .iconst(types::I64, JsValue::Undefined.bits() as i64)
@@ -1650,7 +1659,8 @@ fn lower_inst(
                 .ins()
                 .bitcast(types::I64, MemFlagsData::new(), new_f);
             let new = canon_double(builder, bits);
-            emit_member_store(builder, helpers, abi, object, new, name)?;
+            let store_site = prop_ic_enabled().then(alloc_member_store_site);
+            emit_member_store(builder, helpers, abi, object, new, name, store_site)?;
             let fast_result = if prefix { new } else { old };
             builder.def_var(result, fast_result);
             builder.ins().jump(merge, &[]);
@@ -4880,6 +4890,7 @@ fn emit_member_store(
     object: ClifValue,
     value: ClifValue,
     name: crux::AtomId,
+    store_site: Option<usize>,
 ) -> Result<(), Unsupported> {
     let name_imm = builder.ins().iconst(types::I64, name as i64);
     let obj_ok = crate::cells::is_plain_object(builder, object);
@@ -4888,7 +4899,134 @@ fn emit_member_store(
     let fast = builder.create_block();
     let slow = builder.create_block();
     let merge = builder.create_block();
-    builder.ins().brif(obj_ok, validate, &[], slow, &[]);
+    // The per-site `SLAG_PROP_IC` store record: a hash-free `record.map_id ==
+    // obj.map.id` compare that serves the in-place UPDATE of a written, writable
+    // inline data field. On any miss it falls to `validate` (the map-cell shape
+    // probe), which re-resolves and fills the record on the update path.
+    match store_site {
+        Some(index) => {
+            let probe = builder.create_block();
+            builder.ins().brif(obj_ok, probe, &[], slow, &[]);
+            builder.switch_to_block(probe);
+            let obj_ptr = crate::cells::object_data_ptr(builder, object);
+            let map_handle = builder.ins().load(
+                types::I64,
+                MemFlagsData::new(),
+                obj_ptr,
+                Offset32::new(std::mem::offset_of!(crux::JsObject, map) as i32),
+            );
+            let has_map = builder.ins().icmp_imm_u(IntCC::NotEqual, map_handle, 0);
+            let check = builder.create_block();
+            builder.ins().brif(has_map, check, &[], validate, &[]);
+            builder.seal_block(probe);
+            builder.switch_to_block(check);
+            let map_data = builder
+                .ins()
+                .iadd_imm_s(map_handle, crux::heap::GCBOX_DATA_OFFSET as i64);
+            let map_id = builder.ins().load(
+                types::I64,
+                MemFlagsData::new(),
+                map_data,
+                Offset32::new(crux::map::MAP_ID_OFFSET as i32),
+            );
+            let table = builder.ins().load(
+                types::I64,
+                MemFlagsData::new(),
+                abi.vm,
+                Offset32::new(std::mem::offset_of!(JitCallContext, member_store_records) as i32),
+            );
+            let rec = builder.ins().iadd_imm_s(
+                table,
+                (index * std::mem::size_of::<MemberStoreRecord>()) as i64,
+            );
+            let rec_map = builder.ins().load(
+                types::I64,
+                MemFlagsData::new(),
+                rec,
+                Offset32::new(std::mem::offset_of!(MemberStoreRecord, map_id) as i32),
+            );
+            let matched = builder.ins().icmp(IntCC::Equal, rec_map, map_id);
+            let hit = builder.create_block();
+            builder.ins().brif(matched, hit, &[], validate, &[]);
+            builder.seal_block(check);
+            builder.switch_to_block(hit);
+            // The record pins `(map_id, slot)` for a written writable inline
+            // data field. Re-validate the store preconditions that are NOT a
+            // function of the immutable map: the receiver is vector-free (its
+            // `in_fields` is authoritative), the field is still written (not a
+            // hole), the store needs no barrier, and it is not the global object
+            // (a no-bump write cannot refresh the name-keyed global cell).
+            let slot = builder.ins().load(
+                types::I32,
+                MemFlagsData::new(),
+                rec,
+                Offset32::new(std::mem::offset_of!(MemberStoreRecord, slot) as i32),
+            );
+            let slot_inline = builder.ins().icmp_imm_u(
+                IntCC::UnsignedLessThan,
+                slot,
+                crux::object::INLINE_FIELDS as i64,
+            );
+            let slot64 = builder.ins().uextend(types::I64, slot);
+            let field_bytes = builder.ins().ishl_imm_u(slot64, 3);
+            let field_base = builder.ins().iadd_imm_s(
+                obj_ptr,
+                std::mem::offset_of!(crux::JsObject, in_fields) as i64,
+            );
+            let field_addr = builder.ins().iadd(field_base, field_bytes);
+            let field_bits = builder.ins().load(
+                types::I64,
+                MemFlagsData::new(),
+                field_addr,
+                Offset32::new(0),
+            );
+            let not_hole = builder.ins().icmp_imm_u(
+                IntCC::NotEqual,
+                field_bits,
+                crux::value::UNINITIALIZED_BITS as i64,
+            );
+            let deferred_bit = builder.ins().load(
+                types::I8,
+                MemFlagsData::new(),
+                obj_ptr,
+                Offset32::new(std::mem::offset_of!(crux::JsObject, props_deferred) as i32),
+            );
+            let deferred_ok = builder.ins().icmp_imm_u(IntCC::NotEqual, deferred_bit, 0);
+            let box_ptr = builder.ins().band_imm_u(object, crux::PAYLOAD_MASK as i64);
+            let box_ptr = builder.ins().ishl_imm_u(box_ptr, 4);
+            let young = box_ptr_is_young(builder, box_ptr);
+            let value_tag = builder.ins().band_imm_u(value, crux::TAG_MASK as i64);
+            let value_not_heap =
+                builder
+                    .ins()
+                    .icmp_imm_u(IntCC::NotEqual, value_tag, crux::TAG_PREFIX as i64);
+            let barrier_ok = builder.ins().bor(young, value_not_heap);
+            let global = builder.ins().load(
+                types::I64,
+                MemFlagsData::new(),
+                abi.vm,
+                Offset32::new(std::mem::offset_of!(JitCallContext, global_object) as i32),
+            );
+            let not_global = builder.ins().icmp(IntCC::NotEqual, obj_ptr, global);
+            let mut gate = builder.ins().band(deferred_ok, slot_inline);
+            gate = builder.ins().band(gate, not_hole);
+            gate = builder.ins().band(gate, barrier_ok);
+            gate = builder.ins().band(gate, not_global);
+            let write = builder.create_block();
+            builder.ins().brif(gate, write, &[], validate, &[]);
+            builder.seal_block(hit);
+            builder.switch_to_block(write);
+            builder
+                .ins()
+                .store(MemFlagsData::new(), value, field_addr, Offset32::new(0));
+            emit_value_cell_refresh(builder, abi, obj_ptr, name, name_imm, value);
+            builder.ins().jump(merge, &[]);
+            builder.seal_block(write);
+        }
+        None => {
+            builder.ins().brif(obj_ok, validate, &[], slow, &[]);
+        }
+    }
     builder.switch_to_block(validate);
     // The map-keyed shape cell pins the descriptor ordinal and writability for
     // every instance of the shape, so one probe serves both a cold value cell
@@ -4897,7 +5035,9 @@ fn emit_member_store(
     // helper (whose writable check is the authoritative backstop).
     emit_shape_store_probe(builder, abi, object, name_imm, deferred, slow);
     builder.switch_to_block(deferred);
-    emit_deferred_update_store(builder, abi, object, name_imm, value, name, fast, merge);
+    emit_deferred_update_store(
+        builder, helpers, abi, object, name_imm, value, name, store_site, fast, merge,
+    )?;
     builder.switch_to_block(fast);
     call_helper(
         builder,
@@ -4923,6 +5063,69 @@ fn emit_member_store(
     Ok(())
 }
 
+/// Front the read-side value cell for `(obj, name)` with `value` at the
+/// receiver's CURRENT generation — the L1c no-bump + refresh discipline every
+/// in-place value write shares (the compiled store and the map-cell update both
+/// do exactly this), so a read after the store stays warm.
+fn emit_value_cell_refresh(
+    builder: &mut FunctionBuilder,
+    abi: &Abi,
+    obj_ptr: ClifValue,
+    name: crux::AtomId,
+    name_imm: ClifValue,
+    value: ClifValue,
+) {
+    let live_id = builder.ins().load(
+        types::I64,
+        MemFlagsData::new(),
+        obj_ptr,
+        Offset32::new(std::mem::offset_of!(crux::JsObject, id) as i32),
+    );
+    let live_gen = builder.ins().load(
+        types::I32,
+        MemFlagsData::new(),
+        obj_ptr,
+        Offset32::new(std::mem::offset_of!(crux::JsObject, generation) as i32),
+    );
+    let cells = builder.ins().load(
+        types::I64,
+        MemFlagsData::new(),
+        abi.vm,
+        Offset32::new(std::mem::offset_of!(JitCallContext, member_value_cells) as i32),
+    );
+    let vindex = builder.ins().bxor(live_id, name_imm);
+    let vindex = builder.ins().band_imm_u(vindex, (MEMBER_CELLS - 1) as i64);
+    let vindex = builder
+        .ins()
+        .imul_imm_s(vindex, std::mem::size_of::<MemberValueCell>() as i64);
+    let vcell = builder.ins().iadd(cells, vindex);
+    builder.ins().store(
+        MemFlagsData::new(),
+        live_id,
+        vcell,
+        Offset32::new(std::mem::offset_of!(MemberValueCell, id) as i32),
+    );
+    let name32 = builder.ins().iconst(types::I32, name as i64);
+    builder.ins().store(
+        MemFlagsData::new(),
+        name32,
+        vcell,
+        Offset32::new(std::mem::offset_of!(MemberValueCell, name) as i32),
+    );
+    builder.ins().store(
+        MemFlagsData::new(),
+        live_gen,
+        vcell,
+        Offset32::new(std::mem::offset_of!(MemberValueCell, generation) as i32),
+    );
+    builder.ins().store(
+        MemFlagsData::new(),
+        value,
+        vcell,
+        Offset32::new(std::mem::offset_of!(MemberValueCell, value) as i32),
+    );
+}
+
 /// The in-place UPDATE of a written, writable map field on a vector-free
 /// receiver (the opt-tier mirror of the per-step deferred store's update arm).
 /// Entry: the current block is a validated shape-cell hit, so the cell's map
@@ -4935,14 +5138,16 @@ fn emit_member_store(
 #[allow(clippy::too_many_arguments)]
 fn emit_deferred_update_store(
     builder: &mut FunctionBuilder,
+    helpers: &JitHelpers,
     abi: &Abi,
     object: ClifValue,
     name_imm: ClifValue,
     value: ClifValue,
     name: crux::AtomId,
+    store_site: Option<usize>,
     fallback: Block,
     ok: Block,
-) {
+) -> Result<(), Unsupported> {
     let obj_ptr = crate::cells::object_data_ptr(builder, object);
     let deferred_bit = builder.ins().load(
         types::I8,
@@ -5303,8 +5508,32 @@ fn emit_deferred_update_store(
         vcell,
         Offset32::new(std::mem::offset_of!(MemberValueCell, value) as i32),
     );
+    // Warm the per-site store record from the resolved shape, so the next store
+    // is a hash-free map-id compare. Cold: this update path runs only while the
+    // record is cold (the first store after a shape resolves, or a refill).
+    if let Some(index) = store_site {
+        let table = builder.ins().load(
+            types::I64,
+            MemFlagsData::new(),
+            abi.vm,
+            Offset32::new(std::mem::offset_of!(JitCallContext, member_store_records) as i32),
+        );
+        let rec = builder.ins().iadd_imm_s(
+            table,
+            (index * std::mem::size_of::<MemberStoreRecord>()) as i64,
+        );
+        let _ = call_helper(
+            builder,
+            helpers,
+            abi,
+            abi.sig_binary,
+            Helper::FillMemberStoreRecord,
+            &[rec, map_id, field_slot],
+        )?;
+    }
     builder.ins().jump(ok, &[]);
     builder.seal_block(fill);
+    Ok(())
 }
 
 /// The compiled prototype-chain probe: an ordinary object receiver whose

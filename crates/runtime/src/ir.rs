@@ -3628,6 +3628,33 @@ impl MemberReadRecord {
 /// is sound (validated by map id + name) and merely thrashes one slot.
 pub const MEMBER_READ_RECORDS: usize = 1024;
 
+/// The per-site named-store record (the `SLAG_PROP_IC` write half). Each
+/// compiled named store (`o.x = v`, `o.x += v`) bakes ONE index into
+/// [`Agent::member_store_records`], so its fast path is a hash-free
+/// `record.map_id == obj.map.id` compare into the inline field update instead
+/// of the map-cell hash probe. A record is only ever filled for a WRITTEN,
+/// WRITABLE, inline DATA field (a `(map id, slot)` fact about an immutable
+/// map), so a map id match pins that `slot < INLINE_FIELDS` is an own writable
+/// data property on this shape. `map_id == 0` is the cold sentinel. The value
+/// is written/read live, so a value (and type) change at a fixed slot keeps the
+/// record valid; only a shape change (which changes the map id) invalidates it.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MemberStoreRecord {
+    pub map_id: u64,
+    pub slot: u32,
+}
+
+impl MemberStoreRecord {
+    pub const fn empty() -> Self {
+        Self { map_id: 0, slot: 0 }
+    }
+}
+
+/// The per-site store-record table size (power of two; the baked site index is
+/// masked by this). Collisions are sound (validated by map id) and merely miss.
+pub const MEMBER_STORE_RECORDS: usize = 1024;
+
 /// The write-side store-cell table size (L1a warm-store cell): a SEPARATE,
 /// larger direct-mapped table than the read cells, because a store-cell
 /// miss falls back to the full [[Set]] (~140ns) while a read-cell miss
@@ -15649,6 +15676,7 @@ impl Vm {
             leaf_epoch: 0,
             leaf_records: agent.leaf_records.as_mut_ptr(),
             member_read_records: agent.member_read_records.as_mut_ptr(),
+            member_store_records: agent.member_store_records.as_mut_ptr(),
             leaf_gen: agent.leaf_gen,
             body: std::rc::Rc::as_ptr(ir),
             tail: false,
