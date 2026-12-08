@@ -972,7 +972,8 @@ fn split(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsErr
     }
     // Build the result array as the scan goes: each piece is boxed once and
     // defined immediately into the array. The array is a Rust local across the
-    // piece boxings, so root it explicitly.
+    // piece boxings, so root it explicitly. (A collect-then-extend was measured
+    // neutral here — the piece boxing dominates, not the per-piece define.)
     let array = crate::builtins::array::array_create(agent, 0.0)?;
     let mut roots = crux::heap::RootScope::new();
     roots.root_box(array);

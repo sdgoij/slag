@@ -54,6 +54,14 @@ conversions are where the flatten-cache trap lives.
   paths.
 - A box flattened through `owned_of` keeps its buffer for life (flatten on
   first use, retain) — the intended V8-style behavior, not a leak.
+- **A consumer that only READS the content should skip the conversion**
+  rather than take an `owned_of` copy at all. `Array.prototype.join` appends a
+  String element's units straight from `value.as_string().as_slice()`; a
+  `to_string` round trip here would clone the JsString (a fresh flatten cache
+  on a rope) just to read it, and measured ~35% on the join half of
+  `strings/split_join` (16.9 -> 10.9 ms). A nullish/hole element still
+  contributes the empty string with its separator, and a non-String element
+  still goes through `ToString`.
 - Do NOT re-propose sharing the cache across clones
   (`Rc<OnceLock<...>>` per node): it was tried and reverted — the extra
   allocation per `ConsString` node cost ~2x on append loops

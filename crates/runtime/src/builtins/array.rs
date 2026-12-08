@@ -1725,6 +1725,12 @@ fn join(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsErro
             Some(value) => value,
             None => get(agent, &object, &key(k))?,
         };
+        // A String element appends its units directly: `to_string` would hand
+        // back an owned clone (a fresh flatten cache on a rope) just to read it.
+        if let Some(text) = element.as_string() {
+            append_units(&mut result, text.as_slice())?;
+            continue;
+        }
         if matches!(element.kind(), ValueKind::Undefined | ValueKind::Null) {
             continue;
         }
@@ -4349,6 +4355,21 @@ mod tests {
         assert_eq!(text("[].toString()"), "");
         assert_eq!(text("[1, 2, 3] + \"\""), "1,2,3");
         assert_eq!(text("String([1, 2, 3])"), "1,2,3");
+    }
+
+    #[test]
+    fn join_appends_string_elements_directly_and_empty_for_nullish() {
+        // A String element appends its units without a ToString round trip; a
+        // nullish or hole element contributes the empty string but keeps its
+        // separator; any other element still goes through ToString.
+        assert_eq!(text("[\"a\", \"b\", \"c\"].join(\"-\")"), "a-b-c");
+        assert_eq!(text("[1, null, 2, undefined, 3].join(\",\")"), "1,,2,,3");
+        assert_eq!(text("[1, , 3].join(\"-\")"), "1--3");
+        assert_eq!(
+            text("var o = { toString: function () { return 'Z'; } }; [o, 'q'].join('/')"),
+            "Z/q"
+        );
+        assert_eq!(text("[\"é\", \"è\"].join(\"\")"), "éè");
     }
 
     #[test]
