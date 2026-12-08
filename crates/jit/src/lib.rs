@@ -753,6 +753,7 @@ fn runtime_helpers() -> JitHelpers {
         string_split: Some(rt.string_split),
         array_index_of: Some(rt.array_index_of),
         string_index_of: Some(rt.string_index_of),
+        string_slice: Some(rt.string_slice),
         map_get: Some(rt.map_get),
         set_has: Some(rt.set_has),
         map_has: Some(rt.map_has),
@@ -1061,6 +1062,7 @@ mod tests {
             string_split: Some(helpers::test_string_split),
             array_index_of: Some(helpers::test_array_index_of),
             string_index_of: Some(helpers::test_string_index_of),
+            string_slice: Some(helpers::test_string_slice),
             map_get: Some(helpers::test_map_get),
             set_has: Some(helpers::test_set_has),
             map_has: Some(helpers::test_map_has),
@@ -4563,6 +4565,47 @@ mod tests {
         assert_eq!(
             value, interp,
             "the String.indexOf intrinsic splice must match the interpreter"
+        );
+        assert!(compiled >= 1, "{compiled} bodies");
+    }
+
+    #[test]
+    fn installed_jit_string_slice_intrinsic_matches_the_interpreter() {
+        // `slice` is a unique intrinsic member name here (Array.slice is not
+        // intrinsically handled), so an Array `.slice(...)` compiles to this
+        // kind and the helper declines it to the general call. The helper also
+        // declines a non-String receiver or a non-Number bound, so an object
+        // receiver (whose `toString` runs) and a string bound agree with the
+        // interpreter, as does a shadowed method.
+        let source = "var out = [];\n\
+                      function t(v) { out.push(String(v)); }\n\
+                      t('hello'.slice(1, 3)); t('hello'.slice(1)); t('hello'.slice(-3)); t('hello'.slice(-3, -1));\n\
+                      t('hello'.slice(0, 0)); t('hello'.slice(3, 1)); t('hello'.slice(10)); t('hello'.slice(-100, 2));\n\
+                      t('hello'.slice(1.9, 3.9)); t('hello'.slice(NaN, 2)); t('hello'.slice(-0));\n\
+                      t('a1b'.slice('1'));\n\
+                      t([1, 2, 3, 4].slice(1, 3).join('-')); t([1, 2, 3].slice(-1).join('-'));\n\
+                      t(String.prototype.slice.call({ toString: function () { return 'xyz'; } }, 1));\n\
+                      var saved = String.prototype.slice;\n\
+                      String.prototype.slice = function () { return 'sh'; };\n\
+                      t('hello'.slice(1));\n\
+                      String.prototype.slice = saved; t('hello'.slice(1));\n\
+                      t('héllo'.slice(0, 2)); t(''.slice(0));\n\
+                      function loop(n) {\n\
+                        var h = ''; for (var i = 0; i < 200; i++) h += 'ab-cd-';\n\
+                        var s = 0;\n\
+                        for (var i = 0; i < n; i++) { s += h.slice(0, (i % 400) + 1).length; }\n\
+                        return s;\n\
+                      }\n\
+                      t(loop(1000)); out.join(',');";
+        let interp = {
+            let mut agent = runtime::Agent::new();
+            agent.initialize_host_defined_realm().expect("realm");
+            agent.run_script(source).expect("interp runs")
+        };
+        let (value, compiled) = with_jit_agent(|agent| agent.run_script(source).expect("jit runs"));
+        assert_eq!(
+            value, interp,
+            "the String.slice intrinsic splice must match the interpreter"
         );
         assert!(compiled >= 1, "{compiled} bodies");
     }

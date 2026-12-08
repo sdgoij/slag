@@ -206,6 +206,7 @@ pub enum Helper {
     StringSplit,
     ArrayIndexOf,
     StringIndexOf,
+    StringSlice,
     MapGet,
     SetHas,
     MapHas,
@@ -375,6 +376,7 @@ impl Helper {
             Helper::StringSplit => "string_split",
             Helper::ArrayIndexOf => "array_index_of",
             Helper::StringIndexOf => "string_index_of",
+            Helper::StringSlice => "string_slice",
             Helper::MapGet => "map_get",
             Helper::SetHas => "set_has",
             Helper::MapHas => "map_has",
@@ -943,6 +945,10 @@ pub struct JitHelpers {
     /// from)`; returns the index or the `undefined` fall-back sentinel.
     pub string_index_of:
         Option<extern "C" fn(vm: *mut c_void, this: u64, search: u64, from: u64) -> u64>,
+    /// `Step::CallIntrinsic` for `%String.prototype.slice%`: `(this, start, end)`;
+    /// returns the sliced String or the `undefined` fall-back sentinel.
+    pub string_slice:
+        Option<extern "C" fn(vm: *mut c_void, this: u64, start: u64, end: u64) -> u64>,
     /// `Step::CallIntrinsic` for `%Map.prototype.get%`: `(this, key)`; returns
     /// the value or the `hole` fall-back sentinel. Never errors.
     pub map_get: Option<extern "C" fn(vm: *mut c_void, this: u64, key: u64) -> u64>,
@@ -1154,6 +1160,7 @@ impl JitHelpers {
             string_split: None,
             array_index_of: None,
             string_index_of: None,
+            string_slice: None,
             map_get: None,
             set_has: None,
             map_has: None,
@@ -1330,6 +1337,7 @@ impl JitHelpers {
             Helper::StringSplit => self.string_split.map(|f| f as usize as u64),
             Helper::ArrayIndexOf => self.array_index_of.map(|f| f as usize as u64),
             Helper::StringIndexOf => self.string_index_of.map(|f| f as usize as u64),
+            Helper::StringSlice => self.string_slice.map(|f| f as usize as u64),
             Helper::MapGet => self.map_get.map(|f| f as usize as u64),
             Helper::SetHas => self.set_has.map(|f| f as usize as u64),
             Helper::MapHas => self.map_has.map(|f| f as usize as u64),
@@ -2116,6 +2124,10 @@ pub extern "C" fn test_string_index_of(
     _from: u64,
 ) -> u64 {
     Value::Number(-1.0).bits()
+}
+
+pub extern "C" fn test_string_slice(_vm: *mut c_void, _this: u64, _start: u64, _end: u64) -> u64 {
+    Value::Undefined.bits()
 }
 
 pub extern "C" fn test_map_get(_vm: *mut c_void, _this: u64, _key: u64) -> u64 {

@@ -97,11 +97,16 @@ pub enum Intrinsic {
     /// `ArrayIndexOf`, so the compile-time kind is always `ArrayIndexOf`; this
     /// variant only reserves an `intrinsic_bits` slot for the String identity.
     StringIndexOf,
+    /// `%String.prototype.slice%`: a String primitive receiver with Number/absent
+    /// bounds takes a `slice_view` helper. `slice` is a unique member name here
+    /// (Array.slice is not intrinsically handled), so an Array `.slice(...)`
+    /// compiles to this kind and simply declines to the general call.
+    StringSlice,
 }
 
 /// The number of recognized intrinsics (a `Intrinsic` discriminant is an index
 /// into the per-run intrinsic-bit snapshot).
-pub const INTRINSIC_COUNT: usize = 20;
+pub const INTRINSIC_COUNT: usize = 21;
 
 /// A callback the fused array loop runs through the interpreter rather than the
 /// compiled lane: from a Rust caller the JIT entry point costs a code-cache
@@ -133,6 +138,7 @@ pub const INTRINSICS: [Intrinsic; INTRINSIC_COUNT] = [
     Intrinsic::SetAdd,
     Intrinsic::MapHas,
     Intrinsic::StringIndexOf,
+    Intrinsic::StringSlice,
 ];
 
 impl Intrinsic {
@@ -162,6 +168,7 @@ impl Intrinsic {
             Intrinsic::MapHas => "has",
             // Never selected (ArrayIndexOf precedes it and shares the name).
             Intrinsic::StringIndexOf => "indexOf",
+            Intrinsic::StringSlice => "slice",
         }
     }
 
@@ -194,6 +201,7 @@ impl Intrinsic {
             Intrinsic::SetAdd => "%Set.prototype.add%",
             Intrinsic::MapHas => "%Map.prototype.has%",
             Intrinsic::StringIndexOf => "%String.prototype.indexOf%",
+            Intrinsic::StringSlice => "%String.prototype.slice%",
         }
     }
 }
@@ -14006,6 +14014,18 @@ impl Vm {
                 // Never emitted (`ArrayIndexOf` shadows the shared `indexOf`
                 // name). Present only to reserve its `intrinsic_bits` slot.
                 return Ok(false);
+            }
+            Intrinsic::StringSlice => {
+                let start = self.stack[arg_start];
+                let end = self
+                    .stack
+                    .get(arg_start + 1)
+                    .copied()
+                    .unwrap_or(Value::Undefined);
+                match crate::builtins::string::slice_fast(&this, &start, &end) {
+                    Some(value) => value,
+                    None => return Ok(false),
+                }
             }
             Intrinsic::StringSplit => {
                 match crate::builtins::string::split_intrinsic(

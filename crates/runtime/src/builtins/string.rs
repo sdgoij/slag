@@ -922,6 +922,45 @@ fn slice(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsErr
     Ok(Value::String(JsString::slice_view(&parent, from, to)))
 }
 
+/// ToIntegerOrInfinity (of a Number) with the negative-relative and `[0, len]`
+/// clamp `to_clamped_index` applies.
+fn clamped_from_number(number: f64, len: usize) -> usize {
+    let int = to_integer_or_infinity(number);
+    let index = if int.is_finite() && int < 0.0 {
+        len as f64 + int
+    } else {
+        int
+    };
+    index.clamp(0.0, len as f64) as usize
+}
+
+/// The `String.prototype.slice` intrinsic fast path: `Some(result)` when `this`
+/// is a String primitive and `start`/`end` are Numbers or absent, `None` when
+/// any of those needs the builtin's `ToNumber` (which can run user code). The
+/// result is the same `slice_view` the builtin returns, without the call funnel
+/// or the per-call `this_string_box`; a `slice` on a non-String receiver (an
+/// Array, say) declines to the general call.
+pub(crate) fn slice_fast(this: &Value, start: &Value, end: &Value) -> Option<Value> {
+    let ValueKind::String(parent) = this.kind() else {
+        return None;
+    };
+    let len = parent.len();
+    let from = match start.kind() {
+        ValueKind::Number(n) => clamped_from_number(n, len),
+        ValueKind::Undefined => 0,
+        _ => return None,
+    };
+    let to = match end.kind() {
+        ValueKind::Number(n) => clamped_from_number(n, len),
+        ValueKind::Undefined => len,
+        _ => return None,
+    };
+    if from >= to {
+        return Some(Value::String(Handle::new(JsString::from_utf8(""))));
+    }
+    Some(Value::String(JsString::slice_view(&parent, from, to)))
+}
+
 /// The `%String.prototype.split%` intrinsic lane (the `Step::CallIntrinsic`
 /// fast path): the separator-only call on a String primitive with a String
 /// separator. Every shape the general path could observe differently — an

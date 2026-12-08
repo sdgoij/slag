@@ -4119,6 +4119,7 @@ fn emit_intrinsic(
         Intrinsic::MapGet
         | Intrinsic::MapHas
         | Intrinsic::StringIndexOf
+        | Intrinsic::StringSlice
         | Intrinsic::SetAdd
         | Intrinsic::MapSet
         | Intrinsic::ArrayAt
@@ -4305,6 +4306,28 @@ fn emit_intrinsic(
             emit_intrinsic_sentinel(
                 builder,
                 arr_result,
+                JsValue::Undefined.bits() as i64,
+                slow,
+                merge,
+                value,
+            );
+        }
+        Intrinsic::StringSlice => {
+            // `slice_fast` returns `undefined` (never a slice result) for a
+            // non-String receiver or a non-Number bound, so an Array `.slice`
+            // routes to the general call.
+            let end = args.get(1).copied().unwrap_or(undefined);
+            let result = call_helper(
+                builder,
+                helpers,
+                abi,
+                abi.sig_binary,
+                Helper::StringSlice,
+                &[this, arg1, end],
+            )?;
+            emit_intrinsic_sentinel(
+                builder,
+                result,
                 JsValue::Undefined.bits() as i64,
                 slow,
                 merge,

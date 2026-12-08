@@ -8639,7 +8639,8 @@ impl<'a> Lowerer<'a> {
                     | Intrinsic::ArrayIncludes
                     | Intrinsic::ArrayPush
                     | Intrinsic::ArrayPop
-                    | Intrinsic::ArrayReverse => callee_gate,
+                    | Intrinsic::ArrayReverse
+                    | Intrinsic::StringSlice => callee_gate,
                     // `indexOf` is shared between Array and String: accept either
                     // identity and branch to the matching helper below.
                     Intrinsic::ArrayIndexOf => {
@@ -8948,6 +8949,36 @@ impl<'a> Lowerer<'a> {
                         self.emit_intrinsic_hit(
                             result,
                             Value::hole().bits() as i64,
+                            slow,
+                            merge,
+                            this_ptr,
+                        );
+                    }
+                    Intrinsic::StringSlice => {
+                        // `(this, start, end)` is `sig_binary` (ctx + 3 args).
+                        // The helper declines a non-String receiver or a
+                        // non-Number bound, so `undefined` (never a slice result)
+                        // routes it to the general call (an Array `.slice`).
+                        let end = if *argc >= 2 {
+                            self.builder.ins().load(
+                                types::I64,
+                                MemFlagsData::new(),
+                                args_ptr,
+                                Offset32::new(8),
+                            )
+                        } else {
+                            self.builder
+                                .ins()
+                                .iconst(types::I64, Value::Undefined.bits() as i64)
+                        };
+                        let result = self.emit_raw_call(
+                            self.sig_binary,
+                            Helper::StringSlice,
+                            &[this, arg1, end],
+                        )?;
+                        self.emit_intrinsic_hit(
+                            result,
+                            Value::Undefined.bits() as i64,
                             slow,
                             merge,
                             this_ptr,

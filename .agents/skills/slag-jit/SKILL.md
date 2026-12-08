@@ -84,7 +84,13 @@ Each of these has a section in the file named; none is guessable from the code.
     non-String receiver/search or non-Number `from`, and also skips the two
     `ToString` owned-clones the builtin paid): `strings/search_slice`
     9.9 -> 7.1 ms (-28%), the indexOf-only probe -51%.
-  - `slice` (Array+String) is the same shape but not yet done.
+  - `String.slice` is a single-identity lane (its name is unique — Array.slice
+    is not intrinsically handled, so an Array `.slice` compiles to the kind and
+    simply declines to the general call, unchanged): `StringSlice` returns the
+    same `slice_view`, declining a non-String receiver or non-Number bound.
+    `strings/search_slice` 7.1 -> 5.7 ms (9.9 -> 5.7 ms, -43% over both lanes);
+    `arrays/slice_concat` unchanged (Array.slice's extra identity compare is
+    negligible).
 - **A body that bails the optimizing tier looks fine** (`opt-tier.md` §24,
   `call-lanes.md` §17): `JIT_DUMP_CLIF=1` prints `opt bail: Step("…")`, and a
   missing `emit_step`/lift arm is a silent 10-30% loss on exactly those rows.

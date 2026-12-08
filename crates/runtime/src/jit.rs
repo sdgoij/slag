@@ -1692,6 +1692,11 @@ pub struct JitSlowPaths {
     /// Returns the index as a Number, or `undefined` (never a valid index) to
     /// fall back — a non-String receiver/search or a non-Number `from`.
     pub string_index_of: extern "C" fn(ctx: *mut c_void, this: u64, search: u64, from: u64) -> u64,
+    /// `Step::CallIntrinsic` for `%String.prototype.slice%`: the String receiver
+    /// and the start/end bounds (Numbers or `undefined`). Returns the sliced
+    /// String, or `undefined` (never a valid slice result) to fall back — a
+    /// non-String receiver or a non-Number bound.
+    pub string_slice: extern "C" fn(ctx: *mut c_void, this: u64, start: u64, end: u64) -> u64,
     /// `Step::CallIntrinsic` for `%Map.prototype.get%`: the receiver and the key;
     /// returns the value (or `undefined` for a missing key), or the hole
     /// sentinel when the receiver is not a Map (the compiled site takes the
@@ -1934,6 +1939,7 @@ pub static JIT_SLOW_PATHS: JitSlowPaths = JitSlowPaths {
     string_split,
     array_index_of,
     string_index_of,
+    string_slice,
     map_get,
     set_has,
     map_has,
@@ -7624,6 +7630,21 @@ extern "C" fn string_index_of(ctx: *mut c_void, this: u64, search: u64, from: u6
         &Value::from_bits(from),
     ) {
         Some(index) => Value::Number(index).bits(),
+        None => Value::Undefined.bits(),
+    }
+}
+
+/// `Step::CallIntrinsic` for `%String.prototype.slice%`: the String receiver and
+/// the start/end bounds (Numbers or `undefined`). Returns the sliced String, or
+/// `undefined` (never a valid slice result) to fall back.
+extern "C" fn string_slice(ctx: *mut c_void, this: u64, start: u64, end: u64) -> u64 {
+    let _ = ctx;
+    match crate::builtins::string::slice_fast(
+        &Value::from_bits(this),
+        &Value::from_bits(start),
+        &Value::from_bits(end),
+    ) {
+        Some(value) => value.bits(),
         None => Value::Undefined.bits(),
     }
 }
