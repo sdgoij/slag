@@ -48,23 +48,46 @@ allocation/construct/args-bound, **not** call-bound.
 regexp is its own thing: the time is in the Rust regex engine, identical under
 `--jitless`, so the 343x is a regex-engine gap, not a JIT one.
 
-## Revised lever order (supersedes the call-lane-first plan)
+## What was tried and came back negative
 
-1. **Object construction + argument + property-write path** — `Construct`,
-   `ArgsBase`/`ArgsPush`, `ObjectFast`, `ArrayFast`, `SetMemberSlot`. This is the
-   common cause of splay/raytrace/earley (3 of the 4 JIT-dead rows) and also
-   deltablue. The fused-construct-argument run already exists (see the
-   `slag-jit` skill's "no deopt inside a fused construct run"); the question is
-   whether the fused run can skip the `ArgsBase`/`ArgsPush` vector entirely for a
-   fixed-arity `new Foo(a, b)` and whether `ObjectFast`/`ArrayFast` can inline
-   young-gen bump allocation.
-2. **Call lane** (richards, deltablue) — still worth it, but it moves fewer rows
-   than the allocation path. The diagnosis stands (`.notes/call-lane-diagnosis.md`):
-   feedback-driven inliner sees 0 call records for a statically-known local call;
-   the fix is static callee resolution + specialization, gated on richards.
-3. **regexp engine** — isolated, worst ratio, but a separate subsystem (Rust
-   regex matching), not the JIT.
+The first proposed lever was the fixed-arity construct/args path (fuse
+`ArgsBase; ArgsPush*; Construct` so the argument vector disappears). It is
+already implemented: the opt tier lifts that run to `Op::ConstructArgs` (no
+vector). Forcing raytrace onto the opt tier (`SLAG_TIER_GATE=0`) does engage it
+and drops the helper traffic hard:
+
+| helper | per-step | opt tier |
+|---|---|---|
+| `ArgsPush` (58) | 6.1M | 2.3k |
+| `ConstructArgs` (154) | 0 | 2.46M |
+| `AssignMemberName` (35) | 7.5M | 29 |
+| `GetMemberName` (13) | 2.9M | (inlined) |
+
+~18M helper calls/run vanish — and the interleaved score does not move:
+`raytrace` per-step 362/394/396 vs opt 372/392/397. So **helper-call elimination
+is net-neutral on this row.** The overhead of a helper call is small (the
+context-read seam measured ~1.5 ns), and ~18M of them is a few percent; what
+dominates is the *work inside* each operation — young-gen allocation and the
+property-shape machinery a `this.x = v` or `new Vector(...)` runs — which the opt
+tier still executes (the member-write inline is a shape-checked store, not a
+free bump write).
+
+This is the same lesson as the context-read cut: **count the helper's cost, not
+its count.** A dashcast changing the wrong helper bill reaches nothing.
+
+## Revised lever order (supersedes both earlier plans)
+
+1. **The object model: allocation cost and property-shape access.** This is where
+   raytrace/earley/splay actually spend time, and it is why the JIT cannot beat
+   the interpreter (both run the same alloc/shape Rust). Needs measurement: `new
+   Vector(...)` per-object cost (`--gc-trace`, alloc count) and `this.x = v`
+   shape-lookup cost, before designing. The likely answer is hidden-class /
+   shape-based fixed-offset access and a cheaper bump allocation — a deep,
+   architectural change, not a helper cut.
+2. **Call lane** — still real for richards/deltablue; diagnosis stands
+   (`.notes/call-lane-diagnosis.md`).
+3. **regexp engine** — separate Rust subsystem, mode-independent.
 
 Do **not** judge a change on the geomean alone: navier-stokes is 66x jit/jitless
 and will swamp a row that did not move. Look at the jit/jitless column to see
-whether a change reached the JIT-dead rows at all.
+whether a change reached the JIT-dead rows at all, and at helper *cost* not count.

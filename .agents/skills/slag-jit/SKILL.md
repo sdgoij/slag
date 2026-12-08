@@ -142,6 +142,14 @@ Each of these has a section in the file named; none is guessable from the code.
   and it sees **0 call records** for a statically-known local call (`bench`
   compiles eagerly, before any probe records one), so `SLAG_INLINE`/`SLAG_INLINE_LEAF`
   change nothing. The fix is static callee resolution, not a flag.
+- **A helper's call count is not its cost.** Counting helpers names *who pays*
+  a budget, not the budget. Forcing raytrace onto the opt tier removed ~18M
+  helper calls per run (`AssignMemberName` 7.5M->29, `ArgsPush` 6.1M->2k via the
+  fused `ConstructArgs`) and the interleaved score did not move (362/394/396 vs
+  372/392/397): the cost is the work *inside* each op — allocation and the
+  property-shape machinery — not the call overhead (~1.5 ns). Before cutting a
+  helper, price one call on the real row (a seam) or check that the helpers
+  removed are on the critical path. See `.notes/octane-dashboard.md`.
 
 ## 15. Validation
 
