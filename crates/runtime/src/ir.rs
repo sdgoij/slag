@@ -6587,18 +6587,34 @@ impl Vm {
                 return Ok(value);
             }
         }
-        let reference = self.global_reference(agent, name)?;
+        let name_string = crux::lookup(name);
+        let reference = match self.global_env_record() {
+            // A global identifier read resolves at the global environment: an
+            // OBJECT-record binding (var/function) is a global-object property,
+            // but a DECLARATIVE-record binding (a top-level let/const/class) is
+            // not on the object at all. The old fallback read the object only,
+            // so the optimizing tier's env-independent `GlobalLoad` returned
+            // `undefined` for a spliced `IdentLoad` of a lexical global.
+            Some(env) => crate::context::resolve_binding_from(env, &name_string, self.strict)?,
+            None => self.global_reference(agent, name)?,
+        };
         let value = crate::context::get_value(agent, &reference)?;
-        Self::resolve_global_cell(agent, name);
-        // The version read AFTER the value: a getter that mutated the global
-        // during `get_value` bumps the generation, so the recorded cell is
-        // either current or never matched by the JIT's live check. Record
-        // only an own data property (an accessor or inherited binding could
-        // change without the global's generation bumping — see
-        // `warm_global_cell`).
-        if let Some((_, slot)) = agent.global_cells[Self::global_cell_index(name)] {
-            let global = self.global_object(agent)?;
-            Self::record_global_cell(agent, name, value, &global, Some(slot));
+        // Warm the JIT's global cell the same way `load_ident` does: an OBJECT
+        // binding records its property slot (writable through the cell), a
+        // DECLARATIVE binding records its binding index load-only, and the
+        // global env's generation bump invalidates it on every mutation.
+        if let crate::context::ReferenceBase::Environment(env) = &reference.base
+            && let crate::env::EnvRecord::Global(global_env) = &**env
+        {
+            if env.has_lexical_declaration(&name_string) {
+                if let Some(index) = global_env.declarative.index_of(&name_string) {
+                    self.warm_global_cell(agent, name, value, Some(index));
+                }
+            } else {
+                self.warm_global_cell(agent, name, value, None);
+            }
+        } else {
+            Self::resolve_global_cell(agent, name);
         }
         Ok(value)
     }

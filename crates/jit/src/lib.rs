@@ -2516,6 +2516,46 @@ mod tests {
     }
 
     #[test]
+    fn opt_tier_spliced_lexical_global_branch_matches_the_interpreter() {
+        // A callee with an early `return 0` behind a top-level lexical binding
+        // (`const`/`let`), spliced into a caller, takes the early return: the
+        // inlined read of the lexical binding sees false. A `var` flag does not
+        // reproduce (it is a global-object property), so this is the lexical
+        // binding's splice path, not the branch itself. The goats game's
+        // `terrainHeight` is exactly this shape (`const TERRAIN_MESH_OK`, then
+        // `if (!TERRAIN_MESH_OK) return 0`), and on `ad552a91` a spliced copy
+        // keeps returning 0 after the mesh is up, drawing the herd at y = 0.
+        // `SLAG_INLINE=0` and `SLAG_OPT=0` pass; `SLAG_INLINE_RECORD=0` passes
+        // too because the register-tier caller is never rebuilt.
+        let source = "\
+function baseA(x, z) { return x * 0.01; } \
+const OK = true; \
+function terrainHeight(x, z) { if (!OK) return 0; return baseA(x, z); } \
+function botGroundY(b) { return terrainHeight(b.x, b.z); } \
+function drawBots(bots) { \
+    var s = 0; \
+    for (var i = 0; i < bots.length; i++) s += botGroundY(bots[i]); \
+    return s; \
+} \
+var bots = []; \
+for (var i = 0; i < 7; i++) bots.push({ x: i * 3.7, z: i * 1.3 }); \
+var total = 0; \
+for (var f = 1; f <= 400; f++) { total += drawBots(bots); } \
+total;";
+        let interp = {
+            let mut agent = runtime::Agent::new();
+            agent.initialize_host_defined_realm().expect("realm");
+            agent.run_script(source).expect("interp runs")
+        };
+        let (value, compiled) = with_jit_agent(|agent| agent.run_script(source).expect("runs"));
+        assert_eq!(
+            value, interp,
+            "the spliced global branch must match the interpreter"
+        );
+        assert!(compiled >= 1, "{compiled} bodies compiled");
+    }
+
+    #[test]
     fn opt_tier_construct_args_match_the_interpreter() {
         // The lift fuses a plain `new` argument run (`ArgsBase; ArgsPush*;
         // Construct`) into `Op::ConstructArgs`, whose arguments ride the
