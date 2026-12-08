@@ -4060,12 +4060,29 @@ fn emit_intrinsic(
     let non_zero = builder.ins().icmp_imm_u(IntCC::NotEqual, expected, 0);
     let callee_ok = builder.ins().icmp(IntCC::Equal, callee, expected);
     let mut gate = builder.ins().band(non_zero, callee_ok);
+    let mut map_has_ok: Option<ClifValue> = None;
     match kind {
         Intrinsic::StringCharCodeAt => {
             let arg_ok = is_number(builder, arg1);
             gate = builder.ins().band(gate, arg_ok);
             let this_ok = is_string(builder, this);
             gate = builder.ins().band(gate, this_ok);
+        }
+        // `has` is shared between `Set` and `Map`: accept either identity here
+        // and branch to the matching helper below. A callee-driven check is
+        // required (a `Set.has` callee on a Map receiver must still throw), so
+        // the two helpers each decline a receiver of the other kind.
+        Intrinsic::SetHas => {
+            let map_bits = builder.ins().load(
+                types::I64,
+                MemFlagsData::new(),
+                bits_ptr,
+                Offset32::new((Intrinsic::MapHas as usize * std::mem::size_of::<u64>()) as i32),
+            );
+            let map_ok = builder.ins().icmp(IntCC::Equal, callee, map_bits);
+            map_has_ok = Some(map_ok);
+            let any = builder.ins().bor(callee_ok, map_ok);
+            gate = builder.ins().band(non_zero, any);
         }
         // `split`'s `this` and separator are both String primitives.
         Intrinsic::StringSplit => {
@@ -4084,7 +4101,7 @@ fn emit_intrinsic(
         }
         Intrinsic::ArrayIndexOf
         | Intrinsic::MapGet
-        | Intrinsic::SetHas
+        | Intrinsic::MapHas
         | Intrinsic::SetAdd
         | Intrinsic::MapSet
         | Intrinsic::ArrayAt
@@ -4183,6 +4200,53 @@ fn emit_intrinsic(
             // what keeps this from costing the caller its tier.
             builder.ins().jump(slow, &[]);
         }
+        Intrinsic::SetHas => {
+            // `has` is shared between Set and Map: branch on which identity
+            // matched (`map_has_ok` from the gate) and call the matching
+            // helper. Each helper declines a receiver of the other kind, so the
+            // aliasing case (a `Set.has` callee on a Map) still falls back and
+            // throws.
+            let map_ok = map_has_ok.expect("the SetHas gate set the Map.has identity");
+            let set_blk = builder.create_block();
+            let map_blk = builder.create_block();
+            builder.ins().brif(map_ok, map_blk, &[], set_blk, &[]);
+            builder.seal_block(map_blk);
+            builder.seal_block(set_blk);
+            builder.switch_to_block(set_blk);
+            let set_result = call_helper(
+                builder,
+                helpers,
+                abi,
+                abi.sig_unary,
+                Helper::SetHas,
+                &[this, arg1],
+            )?;
+            emit_intrinsic_sentinel(
+                builder,
+                set_result,
+                JsValue::hole().bits() as i64,
+                slow,
+                merge,
+                value,
+            );
+            builder.switch_to_block(map_blk);
+            let map_result = call_helper(
+                builder,
+                helpers,
+                abi,
+                abi.sig_unary,
+                Helper::MapHas,
+                &[this, arg1],
+            )?;
+            emit_intrinsic_sentinel(
+                builder,
+                map_result,
+                JsValue::hole().bits() as i64,
+                slow,
+                merge,
+                value,
+            );
+        }
         _ => {
             let result = match kind {
                 Intrinsic::ArrayIndexOf => {
@@ -4196,14 +4260,14 @@ fn emit_intrinsic(
                         &[this, arg1, from],
                     )?
                 }
-                Intrinsic::MapGet | Intrinsic::SetHas => {
-                    let helper = if kind == Intrinsic::SetHas {
-                        Helper::SetHas
-                    } else {
-                        Helper::MapGet
-                    };
-                    call_helper(builder, helpers, abi, abi.sig_unary, helper, &[this, arg1])?
-                }
+                Intrinsic::MapGet => call_helper(
+                    builder,
+                    helpers,
+                    abi,
+                    abi.sig_unary,
+                    Helper::MapGet,
+                    &[this, arg1],
+                )?,
                 Intrinsic::SetAdd => call_helper(
                     builder,
                     helpers,

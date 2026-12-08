@@ -8626,13 +8626,13 @@ impl<'a> Lowerer<'a> {
                 );
                 let arg_ok = self.is_number(arg1);
                 let callee_gate = self.builder.ins().band(non_zero, callee_ok);
+                let mut set_has_map_ok = None;
                 let gate = match kind {
-                    // `indexOf`/`get`/`has`/`set`/`at`/`includes` validate their
+                    // `indexOf`/`get`/`set`/`at`/`includes` validate their
                     // receiver (and `from`/the index) in the helper, so only the
                     // callee identity is guarded here.
                     Intrinsic::ArrayIndexOf
                     | Intrinsic::MapGet
-                    | Intrinsic::SetHas
                     | Intrinsic::SetAdd
                     | Intrinsic::MapSet
                     | Intrinsic::ArrayAt
@@ -8640,6 +8640,22 @@ impl<'a> Lowerer<'a> {
                     | Intrinsic::ArrayPush
                     | Intrinsic::ArrayPop
                     | Intrinsic::ArrayReverse => callee_gate,
+                    // `has` is shared between Set and Map: accept either identity
+                    // here and branch to the matching helper below. The
+                    // `map_ok` value is reused in the fast block to pick the
+                    // branch.
+                    Intrinsic::SetHas => {
+                        let map_bits = self.builder.ins().load(
+                            types::I64,
+                            MemFlagsData::new(),
+                            bits_ptr,
+                            Offset32::new((Intrinsic::MapHas as usize * 8) as i32),
+                        );
+                        let map_ok = self.builder.ins().icmp(IntCC::Equal, callee, map_bits);
+                        set_has_map_ok = Some(map_ok);
+                        let any = self.builder.ins().bor(callee_ok, map_ok);
+                        self.builder.ins().band(non_zero, any)
+                    }
                     // A `this`-reading string method also needs a String
                     // primitive receiver and a Number position.
                     Intrinsic::StringCharCodeAt => {
@@ -8699,15 +8715,11 @@ impl<'a> Lowerer<'a> {
                             this_ptr,
                         );
                     }
-                    Intrinsic::MapGet | Intrinsic::SetHas => {
-                        let helper = match kind {
-                            Intrinsic::SetHas => Helper::SetHas,
-                            _ => Helper::MapGet,
-                        };
+                    Intrinsic::MapGet => {
                         let result =
-                            self.emit_raw_call(self.sig_get_name, helper, &[this, arg1])?;
-                        // The hole (never a valid map value or Boolean) is the
-                        // fall-back sentinel for a non-collection receiver.
+                            self.emit_raw_call(self.sig_get_name, Helper::MapGet, &[this, arg1])?;
+                        // The hole (never a valid map value) is the fall-back
+                        // sentinel for a non-Map receiver.
                         self.emit_intrinsic_hit(
                             result,
                             Value::hole().bits() as i64,
@@ -8750,6 +8762,40 @@ impl<'a> Lowerer<'a> {
                             self.emit_raw_call(self.sig_get_name, Helper::SetAdd, &[this, arg1])?;
                         self.emit_intrinsic_hit(
                             result,
+                            Value::hole().bits() as i64,
+                            slow,
+                            merge,
+                            this_ptr,
+                        );
+                    }
+                    Intrinsic::SetHas => {
+                        // `has` is shared between Set and Map: branch on which
+                        // identity the gate matched and call the matching
+                        // helper. Each declines a receiver of the other kind, so
+                        // the aliasing case (a `Set.has` callee on a Map)
+                        // falls back and throws.
+                        let map_ok =
+                            set_has_map_ok.expect("the SetHas gate set the Map.has identity");
+                        let set_blk = self.builder.create_block();
+                        let map_blk = self.builder.create_block();
+                        self.builder.ins().brif(map_ok, map_blk, &[], set_blk, &[]);
+                        self.builder.seal_block(map_blk);
+                        self.builder.seal_block(set_blk);
+                        self.builder.switch_to_block(set_blk);
+                        let set_result =
+                            self.emit_raw_call(self.sig_get_name, Helper::SetHas, &[this, arg1])?;
+                        self.emit_intrinsic_hit(
+                            set_result,
+                            Value::hole().bits() as i64,
+                            slow,
+                            merge,
+                            this_ptr,
+                        );
+                        self.builder.switch_to_block(map_blk);
+                        let map_result =
+                            self.emit_raw_call(self.sig_get_name, Helper::MapHas, &[this, arg1])?;
+                        self.emit_intrinsic_hit(
+                            map_result,
                             Value::hole().bits() as i64,
                             slow,
                             merge,

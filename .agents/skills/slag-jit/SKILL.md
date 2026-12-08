@@ -58,15 +58,28 @@ Each of these has a section in the file named; none is guessable from the code.
   at compile time in `ssa::declare_block_predecessor`, and the *block name* you
   reuse is often the culprit (a duplicate `gated` did exactly that).
 - **An intrinsic is selected by member NAME, and its runtime identity gate is
-  ONE `%`-name**, so two intrinsics that share a name cannot both get a lane:
-  the compile-time `find` in `compile_expr`'s `try_compile_intrinsic` picks the
-  first `INTRINSICS` entry, and the JIT's `intrinsic_bits[kind]` holds a single
-  expected callee. `has` (Set+Map) and `indexOf`/`slice` (Array+String) are
-  therefore stuck on one side; only a UNIQUE method name is a clean lane —
-  `Set.add` landed this way (`"add"`, identity `%Set.prototype.add%`, receiver
-  brand check in the helper): `set_churn` 27.3 -> 21.6 ms (-21%). A shared name
-  needs a two-identity gate (two `intrinsic_bits` slots, the helper branching on
-  which matched), which is a larger change.
+  ONE `%`-name**, so two intrinsics that share a name need a deliberate
+  two-identity gate: the compile-time `find` in `compile_expr`'s
+  `try_compile_intrinsic` picks the first `INTRINSICS` entry, and the JIT's
+  `intrinsic_bits[kind]` holds a single expected callee. `has` is the worked
+  case (`set_churn`/`map_churn`):
+  - A UNIQUE name (`add`, `charCodeAt`, `split`, `forEach`) is a clean lane —
+    `Set.add` landed this way (`"add"`, identity `%Set.prototype.add%`,
+    receiver brand check in the helper): `set_churn` 27.3 -> 21.6 ms (-21%).
+  - A SHARED name needs a second `Intrinsic` variant that is never
+    name-selected (it reserves an `intrinsic_bits` slot via `intrinsic_name`),
+    a gate `non_zero && (callee == bits[A] || callee == bits[B])`, and a fast
+    block that BRANCHES on which matched to the matching helper. `Map.has`
+    landed this way on the `SetHas` slot (`MapHas` reserves the bits): the two
+    helpers each decline the other kind's receiver, so the callee-driven check
+    is load-bearing — aliasing `Map.prototype.has = Set.prototype.has` makes
+    `map.has(k)` a Set callee on a Map, which must still throw (the test
+    `installed_jit_map_has_intrinsic_matches_the_interpreter` covers both
+    directions). `map_churn` 20.7 -> 17.2 ms (-17%); `set_churn` unchanged.
+  - The fast block's two branches each call `emit_intrinsic_hit` (baseline) /
+    `emit_intrinsic_sentinel` (opt) to the shared `slow`/`merge`; seal each
+    branch block right after the splitting `brif`, mirroring `ArrayAt`.
+  - `indexOf`/`slice` (Array+String) are the same shape but not yet done.
 - **A body that bails the optimizing tier looks fine** (`opt-tier.md` §24,
   `call-lanes.md` §17): `JIT_DUMP_CLIF=1` prints `opt bail: Step("…")`, and a
   missing `emit_step`/lift arm is a silent 10-30% loss on exactly those rows.

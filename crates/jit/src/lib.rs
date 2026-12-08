@@ -754,6 +754,7 @@ fn runtime_helpers() -> JitHelpers {
         array_index_of: Some(rt.array_index_of),
         map_get: Some(rt.map_get),
         set_has: Some(rt.set_has),
+        map_has: Some(rt.map_has),
         set_add: Some(rt.set_add),
         map_set: Some(rt.map_set),
         array_at: Some(rt.array_at),
@@ -1060,6 +1061,7 @@ mod tests {
             array_index_of: Some(helpers::test_array_index_of),
             map_get: Some(helpers::test_map_get),
             set_has: Some(helpers::test_set_has),
+            map_has: Some(helpers::test_map_has),
             set_add: Some(helpers::test_set_add),
             map_set: Some(helpers::test_map_set),
             array_at: Some(helpers::test_array_at),
@@ -4662,6 +4664,55 @@ mod tests {
         assert_eq!(
             value, interp,
             "the Set.add intrinsic splice must match the interpreter"
+        );
+        assert!(compiled >= 1, "{compiled} bodies");
+    }
+
+    #[test]
+    fn installed_jit_map_has_intrinsic_matches_the_interpreter() {
+        // `Map.has` and `Set.has` share the member name `has`, so the compiled
+        // site is `CallIntrinsic{SetHas}` and the JIT accepts EITHER intrinsic
+        // identity, branching to the matching helper. The check must be
+        // callee-driven: aliasing the prototypes (`Map.prototype.has =
+        // Set.prototype.has`) makes `map.has(k)` a `Set.has` callee on a Map,
+        // which must still throw — the helper declines the wrong receiver kind.
+        let source = "var out = [];\n\
+                      function t(v) { out.push(String(v)); }\n\
+                      function tc(f) { try { f(); out.push('no-throw'); } catch (e) { out.push(e instanceof TypeError ? 'TypeError' : 'other'); } }\n\
+                      var m = new Map(); m.set(1, 'a'); m.set('k', 2); m.set(NaN, 3); m.set(0, 'z');\n\
+                      t(m.has(1)); t(m.has('k')); t(m.has(NaN)); t(m.has(9)); t(m.has(-0));\n\
+                      var set = new Set(); set.add(1); set.add('k'); set.add(NaN);\n\
+                      t(set.has(1)); t(set.has('k')); t(set.has(NaN)); t(set.has(9));\n\
+                      tc(function () { Map.prototype.has.call({}, 1); });\n\
+                      tc(function () { Set.prototype.has.call(m, 1); });\n\
+                      var savedMapHas = Map.prototype.has;\n\
+                      Map.prototype.has = Set.prototype.has;\n\
+                      tc(function () { m.has(1); });\n\
+                      Map.prototype.has = savedMapHas; t(m.has(1));\n\
+                      var savedSetHas = Set.prototype.has;\n\
+                      Set.prototype.has = Map.prototype.has;\n\
+                      tc(function () { set.has(1); });\n\
+                      Set.prototype.has = savedSetHas; t(set.has(1));\n\
+                      var saved2 = Set.prototype.has; Set.prototype.has = function () { return 'shadow'; };\n\
+                      t(set.has(1));\n\
+                      Set.prototype.has = saved2; t(set.has(1));\n\
+                      function loop(n) {\n\
+                        var mm = new Map(); for (var i = 0; i < 1024; i++) mm.set(i, i);\n\
+                        var ss = new Set(); for (var i = 0; i < 1024; i++) ss.add(i);\n\
+                        var c = 0;\n\
+                        for (var i = 0; i < n; i++) { var k = i & 1023; c = (c + (mm.has(k) ? 1 : 0) + (ss.has(k) ? 1 : 0)) | 0; }\n\
+                        return c;\n\
+                      }\n\
+                      t(loop(1000)); out.join(',');";
+        let interp = {
+            let mut agent = runtime::Agent::new();
+            agent.initialize_host_defined_realm().expect("realm");
+            agent.run_script(source).expect("interp runs")
+        };
+        let (value, compiled) = with_jit_agent(|agent| agent.run_script(source).expect("jit runs"));
+        assert_eq!(
+            value, interp,
+            "the Map.has/Set.has shared-`has` intrinsic splice must match the interpreter"
         );
         assert!(compiled >= 1, "{compiled} bodies");
     }

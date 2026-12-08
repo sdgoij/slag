@@ -563,6 +563,20 @@ pub(crate) fn set_add_fast(agent: &Agent, this: &Value, value: &Value) -> Option
     Some(*this)
 }
 
+/// The fast path of `Map.prototype.has`: `Some(has)` for a Map receiver, `None`
+/// when the receiver is not a Map (the caller runs the exact builtin, which
+/// throws the spec's TypeError). The `SetHas` intrinsic lane recognizes
+/// `%Map.prototype.has%` as its alternate identity and routes here.
+pub(crate) fn map_has_fast(agent: &Agent, this: &Value, key: &Value) -> Option<bool> {
+    let ValueKind::Object(object) = this.kind() else {
+        return None;
+    };
+    let data = agent.map_collection(object.id())?;
+    let key = canonicalize_key(*key);
+    let data = data.borrow();
+    Some(data.contains(&key))
+}
+
 /// The fast path of `Map.prototype.set`: `Some(this)` (the receiver, the
 /// spec's return) for a Map receiver, `None` when the receiver is not a Map
 /// (the caller runs the exact builtin). `this` must be rooted by the caller for

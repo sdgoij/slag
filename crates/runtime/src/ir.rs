@@ -88,11 +88,16 @@ pub enum Intrinsic {
     /// (`callee == %Set.prototype.add%`) plus the receiver brand check fully
     /// disambiguate it from any user `add`.
     SetAdd,
+    /// `%Map.prototype.has%`. It shares the member name `has` with `SetHas`, so
+    /// the compile-time name selection always yields `SetHas`; this variant
+    /// exists only to reserve an `intrinsic_bits` slot for the Map identity, so
+    /// the `SetHas` lane can accept either callee and route on which matched.
+    MapHas,
 }
 
 /// The number of recognized intrinsics (a `Intrinsic` discriminant is an index
 /// into the per-run intrinsic-bit snapshot).
-pub const INTRINSIC_COUNT: usize = 18;
+pub const INTRINSIC_COUNT: usize = 19;
 
 /// A callback the fused array loop runs through the interpreter rather than the
 /// compiled lane: from a Rust caller the JIT entry point costs a code-cache
@@ -122,6 +127,7 @@ pub const INTRINSICS: [Intrinsic; INTRINSIC_COUNT] = [
     Intrinsic::StringSplit,
     Intrinsic::ArrayForEach,
     Intrinsic::SetAdd,
+    Intrinsic::MapHas,
 ];
 
 impl Intrinsic {
@@ -146,6 +152,9 @@ impl Intrinsic {
             Intrinsic::StringSplit => "split",
             Intrinsic::ArrayForEach => "forEach",
             Intrinsic::SetAdd => "add",
+            // Never selected (SetHas precedes it and shares the name); present
+            // only so `intrinsic_name` can fill its `intrinsic_bits` slot.
+            Intrinsic::MapHas => "has",
         }
     }
 
@@ -176,6 +185,7 @@ impl Intrinsic {
             Intrinsic::StringSplit => "%String.prototype.split%",
             Intrinsic::ArrayForEach => "%Array.prototype.forEach%",
             Intrinsic::SetAdd => "%Set.prototype.add%",
+            Intrinsic::MapHas => "%Map.prototype.has%",
         }
     }
 }
@@ -13862,8 +13872,18 @@ impl Vm {
         let arg_start = n - argc;
         let callee = self.stack[arg_start - 1];
         let this = self.stack[arg_start - 2];
-        let intrinsic = agent.current_realm()?.intrinsics.intrinsic(kind);
-        if Some(callee) != intrinsic {
+        let realm = agent.current_realm()?;
+        let intrinsic = realm.intrinsics.intrinsic(kind);
+        // `has` shares its member name between `Set` and `Map`, so the
+        // compile-time kind is always `SetHas`; accept `%Map.prototype.has%`
+        // as the alternate identity and remember which matched so the arm can
+        // route to the right collection (a callee-driven check is required: a
+        // `Set.has` callee on a Map receiver must still throw).
+        let map_has = (kind == Intrinsic::SetHas)
+            .then(|| realm.intrinsics.intrinsic(Intrinsic::MapHas))
+            .flatten()
+            .is_some_and(|value| value == callee);
+        if Some(callee) != intrinsic && !map_has {
             return Ok(false);
         }
         let result: Value = match kind {
@@ -13932,7 +13952,12 @@ impl Vm {
                 }
             }
             Intrinsic::SetHas => {
-                match crate::builtins::keyed::set_has_fast(agent, &this, &self.stack[arg_start]) {
+                let checked = if map_has {
+                    crate::builtins::keyed::map_has_fast(agent, &this, &self.stack[arg_start])
+                } else {
+                    crate::builtins::keyed::set_has_fast(agent, &this, &self.stack[arg_start])
+                };
+                match checked {
                     Some(has) => Value::Boolean(has),
                     None => return Ok(false),
                 }
@@ -13944,6 +13969,12 @@ impl Vm {
                     Some(set) => set,
                     None => return Ok(false),
                 }
+            }
+            Intrinsic::MapHas => {
+                // Never emitted as a step kind (`SetHas` shadows the shared
+                // `has` name, so `try_compile_intrinsic` always yields `SetHas`).
+                // Present only to reserve its `intrinsic_bits` slot.
+                return Ok(false);
             }
             Intrinsic::StringSplit => {
                 match crate::builtins::string::split_intrinsic(

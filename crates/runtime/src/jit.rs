@@ -1696,6 +1696,10 @@ pub struct JitSlowPaths {
     /// value; returns a Boolean, or the hole sentinel when the receiver is not a
     /// Set. Never errors.
     pub set_has: extern "C" fn(ctx: *mut c_void, this: u64, value: u64) -> u64,
+    /// `Step::CallIntrinsic` for `%Map.prototype.has%`: the receiver and the
+    /// key; returns a Boolean, or the hole sentinel when the receiver is not a
+    /// Map. Never errors.
+    pub map_has: extern "C" fn(ctx: *mut c_void, this: u64, key: u64) -> u64,
     /// `Step::CallIntrinsic` for `%Set.prototype.add%`: the receiver and the
     /// value; returns the receiver (the spec's return), or the hole sentinel
     /// when the receiver is not a Set. Never errors.
@@ -1926,6 +1930,7 @@ pub static JIT_SLOW_PATHS: JitSlowPaths = JitSlowPaths {
     array_index_of,
     map_get,
     set_has,
+    map_has,
     set_add,
     map_set,
     array_at,
@@ -7628,6 +7633,21 @@ extern "C" fn set_has(ctx: *mut c_void, this: u64, value: u64) -> u64 {
         agent,
         &Value::from_bits(this),
         &Value::from_bits(value),
+    ) {
+        Some(has) => Value::Boolean(has).bits(),
+        None => Value::hole().bits(),
+    }
+}
+
+/// `Step::CallIntrinsic` for `%Map.prototype.has%`: the receiver and the key;
+/// returns a Boolean, or the hole sentinel when the receiver is not a Map.
+extern "C" fn map_has(ctx: *mut c_void, this: u64, key: u64) -> u64 {
+    let ctx = unsafe { ctx_of(ctx) };
+    let agent = unsafe { &mut *ctx.agent };
+    match crate::builtins::keyed::map_has_fast(
+        agent,
+        &Value::from_bits(this),
+        &Value::from_bits(key),
     ) {
         Some(has) => Value::Boolean(has).bits(),
         None => Value::hole().bits(),
