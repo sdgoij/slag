@@ -5213,6 +5213,42 @@ extern "C" fn assign_member_name(
     }
 }
 
+/// Whether the vector-only pinned-slot store is enabled
+/// (`SLAG_STORE_PINNED=0` restores the two scans).
+fn store_pinned_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SLAG_STORE_PINNED").map_or(true, |v| v != "0"))
+}
+
+/// The O(1) vector-only write behind `set_member_slot`: the compiled shape
+/// probe validated the shared `(map id, name)` read cell, whose `slot` is the
+/// descriptor offset. A key at or above `INLINE_FIELDS` lives in the property
+/// vector at exactly that offset, so the store indexes it directly instead of
+/// the two scans `write_data_property` runs (the vector lookup and the
+/// `map_set` mirror's descriptor scan, a no-op for a vector-only key). The
+/// slot/key and writability checks inside `write_data_property_slot` are the
+/// backstop for a stale cell, a hole, or a shifted vector.
+fn store_pinned_vector_slot(
+    agent: &mut crate::agent::Agent,
+    obj: &crux::object::JsObject,
+    name: crux::AtomId,
+    key: &crux::property::PropertyKey,
+    value: Value,
+) -> bool {
+    if !store_pinned_enabled() {
+        return false;
+    }
+    let Some(map) = obj.map.get() else {
+        return false;
+    };
+    let index = ((map.id() as usize) ^ (name as usize)) & (MEMBER_CELLS - 1);
+    let cell = agent.member_map_cells[index];
+    if cell.map_id != map.id() || cell.name != name || cell.slot < crux::object::INLINE_FIELDS {
+        return false;
+    }
+    obj.write_data_property_slot(key, cell.slot, value, Some((map.id(), cell.slot)))
+}
+
 extern "C" fn set_member_slot(ctx: *mut c_void, object: u64, name: u64, value: u64) -> u64 {
     let ctx = unsafe { ctx_of(ctx) };
     if member_stats::on() {
@@ -5233,22 +5269,25 @@ extern "C" fn set_member_slot(ctx: *mut c_void, object: u64, name: u64, value: u
     // property, a shape change, an exotic receiver) falls back to the full
     // [[Set]] — which mirrors the cell on the paths that bump the
     // generation, keeping the fast path warm next time.
-    if let Some(obj) = object.as_object()
-        && obj.write_data_property(&key, value)
-    {
-        agent.roots.member_value_cells[(obj.id() as usize ^ name as usize) & (MEMBER_CELLS - 1)]
-            .set(MemberValueCell {
-                id: obj.id(),
-                name,
-                generation: obj.generation(),
-                value,
-            });
-        // A GLOBAL object is additionally read through the name-keyed
-        // global-value cell, which validates by this same generation — the one
-        // thing this in-place store deliberately does not bump (see
-        // `Vm::refresh_global_read_cell`).
-        Vm::refresh_global_read_cell(agent, &obj, name, value);
-        return value.bits();
+    if let Some(obj) = object.as_object() {
+        let wrote = store_pinned_vector_slot(agent, &obj, name, &key, value)
+            || obj.write_data_property(&key, value);
+        if wrote {
+            agent.roots.member_value_cells
+                [(obj.id() as usize ^ name as usize) & (MEMBER_CELLS - 1)]
+                .set(MemberValueCell {
+                    id: obj.id(),
+                    name,
+                    generation: obj.generation(),
+                    value,
+                });
+            // A GLOBAL object is additionally read through the name-keyed
+            // global-value cell, which validates by this same generation — the
+            // one thing this in-place store deliberately does not bump (see
+            // `Vm::refresh_global_read_cell`).
+            Vm::refresh_global_read_cell(agent, &obj, name, value);
+            return value.bits();
+        }
     }
     // The narrow write declined. The common case on a FRESH constructor
     // `this` is a map-described hole (the shape gate hit pins the map, not

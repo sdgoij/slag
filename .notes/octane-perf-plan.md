@@ -552,6 +552,22 @@ invalidates on a map change (the same invalidation family as the read side).
 This removes the helper-call + lane overhead per store, which is the 4.87% of
 gbemu's profile.
 
+**Measured (2026-12-11): the inline field store already exists; the helper's
+two scans were the residual.** `emit_deferred_field_store` already writes a
+vector-free receiver's inline field in machine code, and the compiled shape
+probe (`member_map_cells`) validates `(map id, name)`. The 4.81M gbemu / 1.95M
+splay `store_slot` calls are the receivers whose key lives at or above
+`INLINE_FIELDS` (in the property vector), so they fall to `set_member_slot`,
+which ran `write_data_property`'s two scans: the vector `position` lookup and
+the `map_set` mirror's descriptor scan (a no-op for a vector-only key). The
+read cell's `slot` is the descriptor offset, and for a vector-only key that
+offset IS the vector slot, so `set_member_slot` now indexes the vector directly
+(`write_data_property_slot` with the pinned field; its slot/key/writability
+checks are the backstop for a stale cell). Same-binary A/B
+(`SLAG_STORE_PINNED=0` vs `1`, five interleaved rounds): gbemu **+3.3%**, splay
++2.3%, regexp +1.3%; the corpus store rows are neutral-to-better with identical
+values. Kept.
+
 ### 2.3 The typed store (the Int/Float lane)
 
 gbemu's stores are i32/f32 (VRAM writes); splay's are tagged pointers/ints. The
