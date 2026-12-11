@@ -2717,21 +2717,26 @@ mod tests {
     /// fewer levels — the mutation-catcher for the opposite mutation
     /// (withdrawing every builtin again would make the depths equal).
     ///
-    /// The margin is two thirds rather than a half on purpose. Keeping the
-    /// dispatch frame live costs about as much as the rest of the cycle, so
-    /// the ratio between the two ladders sits at ~2 by construction: a8c90621
-    /// reached 409 against 203, and the M-1 slices (~5% more per-cycle stack)
-    /// moved that to 375 against 191. A half sat within 0.5% of failing on the
-    /// first of those numbers. The mutation this test catches — withdrawing
-    /// every builtin, or none — makes the depths *equal*, which is still far
-    /// below two thirds.
+    /// The margin is five sixths on purpose. It only has to sit above the
+    /// ladder ratio and below the equal depths the mutations produce.
+    /// Pre-split the dispatch frame was about as large as the rest of the
+    /// cycle, so the marked ladder reached ~2x the unmarked one by
+    /// construction: a8c90621 reached 409 against 203, the M-1 slices (~5%
+    /// more per-cycle stack) moved that to 375 against 191, and a half sat
+    /// within 0.5% of failing on the first of those numbers. The dispatch
+    /// split (129640d4, hot core + ten cold handlers) shrank the frame the
+    /// in-place ladder pays per cycle — 399 against 275 at the split, 343
+    /// against 239 now — and the ratio with it to ~0.70, stable across the
+    /// commits since and on both platforms. Five sixths keeps ~18% of
+    /// headroom above the ratio; the equal-depths mutations (withdrawing
+    /// every builtin, or none) still sit ~17% above the margin.
     #[test]
     fn an_unmarked_builtin_runs_in_place_under_the_dispatch_frame() {
         let marked = host_reentry_depth(ReentryArm::MarkedNative);
         for arm in [ReentryArm::PlainNative, ReentryArm::PlainHandler] {
             let plain = host_reentry_depth(arm);
             assert!(
-                plain * 3.0 < marked * 2.0,
+                plain * 6.0 < marked * 5.0,
                 "an unmarked engine builtin ({arm:?}) must run in place: the marked \
                  ladder reached {marked} and the unmarked one {plain}"
             );
