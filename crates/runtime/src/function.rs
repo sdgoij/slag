@@ -163,6 +163,56 @@ fn next_body_site() -> u64 {
     if site == 0 { next_body_site() } else { site }
 }
 
+thread_local! {
+    /// `site_id` -> display label, recorded at registration (once per site)
+    /// for the JIT's compile/defer logs. Diagnostics only: the map is filled
+    /// while `SLAG_JIT_STATS` is set and read back by the `jit` log lines.
+    static BODY_SITE_LABELS: std::cell::RefCell<std::collections::HashMap<u64, String>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+    /// Whether `SLAG_JIT_STATS` is armed (the label registry's only reason
+    /// to exist), resolved once per thread.
+    static LABELS_WANTED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+fn labels_wanted() -> bool {
+    LABELS_WANTED.with(|cell| {
+        cell.get().unwrap_or_else(|| {
+            let wanted = std::env::var("SLAG_JIT_STATS").is_ok();
+            cell.set(Some(wanted));
+            wanted
+        })
+    })
+}
+
+/// Record a body site's label at registration: the function's display name,
+/// or (anonymous) the head of its definition text. The `jit` module reads it
+/// back by [`CompiledBody::body_site`](crate::ir::CompiledBody::body_site)
+/// for its compile/defer logs.
+pub(crate) fn note_body_site_label(site: u64, name: Option<&JsString>, source: Option<&JsString>) {
+    if site == 0 || !labels_wanted() {
+        return;
+    }
+    let label = match name {
+        Some(name) => name.to_string_lossy(),
+        None => match source {
+            Some(slice) => {
+                let text = slice.to_string_lossy();
+                let head: String = text.chars().take(48).collect();
+                format!("\"{}\"", head.replace(['\n', '\r', '\t'], " "))
+            }
+            None => String::new(),
+        },
+    };
+    BODY_SITE_LABELS.with(|labels| {
+        labels.borrow_mut().insert(site, label);
+    });
+}
+
+/// A body site's label for the JIT logs (empty when unrecorded).
+pub(crate) fn body_site_label(site: u64) -> String {
+    BODY_SITE_LABELS.with(|labels| labels.borrow().get(&site).cloned().unwrap_or_default())
+}
+
 /// The site-static facts of a closure creation site: the shared body, params and
 /// source texts, the body-directive strictness and the compiled body. Every
 /// closure from one site resolves the same values, so the site's first creation
@@ -2667,6 +2717,7 @@ fn register_function(
     };
     let this_writes = entry.this_writes;
     function.set_body_site(entry.site_id);
+    note_body_site_label(entry.site_id, name.as_ref(), data.source());
     data.set_compiled(std::rc::Rc::clone(&entry.compiled));
     // The site's first creation resolves and stores the per-site facts; every
     // later closure from the same site reads them instead of re-probing the
@@ -3149,6 +3200,7 @@ pub fn instantiate_arrow(
     };
     let this_writes = entry.this_writes;
     function.set_body_site(entry.site_id);
+    note_body_site_label(entry.site_id, display.as_ref(), data.source());
     data.set_compiled(std::rc::Rc::clone(&entry.compiled));
     if let (None, Some(cell), Some((body, params, source_info))) =
         (template.as_deref(), site, template_facts)

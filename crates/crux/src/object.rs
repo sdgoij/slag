@@ -967,6 +967,10 @@ impl Drop for DenseElementsMut<'_> {
 /// otherwise allocate billions of `None` slots and hang the process.
 const DENSE_HOLE_SPILL_CAP: usize = 65536;
 
+/// `SLAG_JIT_SPILL_TRACE`: dump the array state when the dense representation
+/// spills. Diagnostic only; resolved once.
+static SPILL_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
 impl Trace for ArraySlots {
     fn trace(&self, visit: &mut dyn FnMut(GcAny)) {
         let len = self.elem_len.get();
@@ -3548,9 +3552,18 @@ impl JsObject {
     /// rare (a non-w/e/c element define, a non-writable length define) and
     /// O(n); while dense the element attributes are always the canonical
     /// w/e/c data, which is what the materialized entries restore.
-    fn spill_dense_array(&self, slots: &Handle<ArraySlots>) {
+    fn spill_dense_array(&self, slots: &Handle<ArraySlots>, reason: &'static str) {
         if !slots.dense.get() {
             return;
+        }
+        if *SPILL_TRACE.get_or_init(|| std::env::var_os("SLAG_JIT_SPILL_TRACE").is_some()) {
+            eprintln!(
+                "dense-spill obj={} reason={reason} elem_len={} elems={} length={}",
+                self.id,
+                slots.elem_len.get(),
+                slots.elements().len(),
+                slots.length.get()
+            );
         }
         let elements = std::mem::take(&mut *slots.elements_mut());
         slots.dense.set(false);
@@ -5827,17 +5840,27 @@ fn array_define_own_property(
     };
     // Dense: a canonical w/e/c data descriptor writes the buffer — an
     // append, an in-place update, or a grow (a canonical define on a fresh
-    // index is exactly CreateDataProperty). Anything else spills and runs
-    // the generic index define below, which then sees the materialized
-    // elements.
+    // index is exactly CreateDataProperty). A value-only descriptor is
+    // equally safe: the [[Set]] re-define path (receiver_data_write, spec
+    // 10.1.3.3 — reached by every compound assignment whose store lands on
+    // the generic member path) writes `{value}` with the attributes absent,
+    // and dense elements are canonical w/e/c data by the representation
+    // invariant, while a value-only define on an absent index completes to
+    // canonical w/e/c (spec 6.2.6 CompletePropertyDescriptor). Both are
+    // exactly a plain element write, so `dense_index_define` serves them.
+    // Anything else spills and runs the generic index define below, which
+    // then sees the materialized elements.
     if let ObjectKind::Array(slots) = &array.kind
         && slots.dense.get()
         && desc.value.is_some()
-        && desc.writable == Some(true)
-        && desc.enumerable == Some(true)
-        && desc.configurable == Some(true)
         && !desc.is_accessor_descriptor()
         && let Some(value) = desc.value
+        && ((desc.writable == Some(true)
+            && desc.enumerable == Some(true)
+            && desc.configurable == Some(true))
+            || (desc.writable.is_none()
+                && desc.enumerable.is_none()
+                && desc.configurable.is_none()))
     {
         // The shared dense store: `None` (a huge hole span) spills and runs
         // the generic index define below, which then sees the materialized
@@ -5849,7 +5872,18 @@ fn array_define_own_property(
     if let ObjectKind::Array(slots) = &array.kind
         && slots.dense.get()
     {
-        array.spill_dense_array(slots);
+        if *SPILL_TRACE.get_or_init(|| std::env::var_os("SLAG_JIT_SPILL_TRACE").is_some()) {
+            eprintln!(
+                "define-spill obj={} index={} w={:?} e={:?} c={:?} accessor={}",
+                array.id,
+                index,
+                desc.writable,
+                desc.enumerable,
+                desc.configurable,
+                desc.is_accessor_descriptor()
+            );
+        }
+        array.spill_dense_array(slots, "define");
     }
     {
         let length_desc = array
@@ -5955,7 +5989,7 @@ fn array_set_length(array: &JsObject, desc: &PropertyDescriptor) -> Result<bool,
             && slots.dense.get()
             && desc.writable == Some(false)
         {
-            array.spill_dense_array(slots);
+            array.spill_dense_array(slots, "len-nonwritable");
         }
         return array.ordinary_define_own_property(&length_key(), desc);
     };
@@ -6004,7 +6038,7 @@ fn array_set_length(array: &JsObject, desc: &PropertyDescriptor) -> Result<bool,
         if let ObjectKind::Array(slots) = &array.kind
             && slots.dense.get()
         {
-            array.spill_dense_array(slots);
+            array.spill_dense_array(slots, "len-desc");
         }
         return array.ordinary_define_own_property(&length_key(), &new_length_desc);
     }
@@ -6026,7 +6060,7 @@ fn array_set_length(array: &JsObject, desc: &PropertyDescriptor) -> Result<bool,
         && slots.dense.get()
     {
         if !new_writable {
-            array.spill_dense_array(slots);
+            array.spill_dense_array(slots, "len-attr");
         } else if new_length_desc.configurable != Some(true)
             && new_length_desc.enumerable != Some(true)
             && !new_length_desc.is_accessor_descriptor()
@@ -8880,6 +8914,58 @@ mod tests {
             "a non-writable element must reject the in-place write"
         );
         assert_eq!(array.get(&key("0")).unwrap(), Value::Number(1.0));
+    }
+
+    #[test]
+    fn dense_buffer_value_only_define_stays_dense() {
+        // The [[Set]] re-define path (receiver_data_write, spec 10.1.3.3 —
+        // every compound assignment whose store lands on the generic member
+        // path, e.g. `a[i] -= dt`) writes a value-only descriptor: the
+        // attributes are absent because the existing element's canonical
+        // w/e/c attributes are preserved. That define must not spill the
+        // buffer — on a dense array it is exactly a plain element write.
+        let array = JsObject::array_create(None, 0.0).unwrap();
+        for i in 0..4u64 {
+            array
+                .array_element_write(i, Value::Number(i as f64))
+                .unwrap();
+        }
+        let value_only = PropertyDescriptor {
+            value: Some(Value::Number(99.0)),
+            writable: None,
+            get: None,
+            set: None,
+            enumerable: None,
+            configurable: None,
+        };
+        assert!(array.define_property(&key("2"), &value_only).unwrap());
+        assert_eq!(array.get(&key("2")).unwrap(), Value::Number(99.0));
+        assert_eq!(array.get(&key("length")).unwrap(), Value::Number(4.0));
+        let ObjectKind::Array(slots) = &array.kind else {
+            panic!("the array lost its Array kind");
+        };
+        assert!(
+            slots.dense.get(),
+            "a value-only define on a dense element must not spill"
+        );
+        // A value-only define past the end grows the array exactly like a
+        // canonical one (spec 6.2.6: a value-only descriptor on an absent
+        // index completes to canonical w/e/c).
+        let grow = PropertyDescriptor {
+            value: Some(Value::Number(55.0)),
+            writable: None,
+            get: None,
+            set: None,
+            enumerable: None,
+            configurable: None,
+        };
+        assert!(array.define_property(&key("5"), &grow).unwrap());
+        assert_eq!(array.get(&key("length")).unwrap(), Value::Number(6.0));
+        assert_eq!(array.get(&key("5")).unwrap(), Value::Number(55.0));
+        let ObjectKind::Array(slots) = &array.kind else {
+            panic!("the array lost its Array kind");
+        };
+        assert!(slots.dense.get(), "the grow define must not spill either");
     }
 
     #[test]

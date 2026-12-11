@@ -3106,12 +3106,56 @@ extern "C" fn fill_member_store_record(
     0
 }
 
+/// `SLAG_JIT_SLOWCLASS`: classify the first slow-path computed-member calls —
+/// the array state that made the compiled dense probe decline (dense flag,
+/// `elem_len` vs `elements` length, hole at the key). Diagnostic only.
+fn slowclass_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("SLAG_JIT_SLOWCLASS").is_some())
+}
+
+fn classify_slow_computed(op: &str, object: Value, key: Value) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    let n = SEEN.fetch_add(1, Ordering::Relaxed);
+    // The first 2000 calls in full, then a sample across the whole run.
+    if n >= 2000 && !n.is_multiple_of(200_000) {
+        return;
+    }
+    let ValueKind::Object(obj) = object.kind() else {
+        eprintln!("slowclass-{op}: non-object receiver");
+        return;
+    };
+    let dense_set = obj.array_dense.get().is_some();
+    match &obj.kind {
+        crux::object::ObjectKind::Array(slots) => {
+            let elements = slots.elements();
+            let idx = key.as_number().map(|n| n as isize);
+            let in_elems = idx.map(|i| i >= 0 && (i as usize) < elements.len());
+            let hole = idx
+                .map(|i| i >= 0 && (i as usize) < elements.len() && elements[i as usize].is_hole())
+                .unwrap_or(true);
+            eprintln!(
+                "slowclass-{op}: obj={} dense={dense_set} elem_len={} elems={} length={} key={idx:?} in_elems={in_elems:?} hole={hole}",
+                obj.id,
+                slots.elem_len.get(),
+                elements.len(),
+                slots.length.get(),
+            );
+        }
+        _ => eprintln!("slowclass-{op}: obj={} dense={dense_set} non-array", obj.id),
+    }
+}
+
 extern "C" fn get_member_computed(ctx: *mut c_void, object: u64, key: u64) -> u64 {
     let ctx = unsafe { ctx_of(ctx) };
     let agent = unsafe { &mut *ctx.agent };
     let vm = unsafe { &mut *ctx.vm };
     let object = Value::from_bits(object);
     let key = Value::from_bits(key);
+    if slowclass_enabled() {
+        classify_slow_computed("read", object, key);
+    }
     match vm.get_member_computed(agent, object, key) {
         Ok(value) => value.bits(),
         Err(error) => slow_error(ctx, error),
@@ -3154,11 +3198,14 @@ extern "C" fn set_member_name(ctx: *mut c_void, object: u64, name: u64, value: u
 
 extern "C" fn set_member_computed(ctx: *mut c_void, object: u64, key: u64, value: u64) -> u64 {
     let ctx = unsafe { ctx_of(ctx) };
+    let agent = unsafe { &mut *ctx.agent };
+    let vm = unsafe { &mut *ctx.vm };
     let object = Value::from_bits(object);
     let key = Value::from_bits(key);
     let value = Value::from_bits(value);
-    let agent = unsafe { &mut *ctx.agent };
-    let vm = unsafe { &mut *ctx.vm };
+    if slowclass_enabled() {
+        classify_slow_computed("write", object, key);
+    }
     match vm.assign_computed_plain(agent, object, key, value) {
         Ok(()) => match vm.stack.pop() {
             Some(result) => result.bits(),
@@ -8700,9 +8747,11 @@ pub(crate) fn lookup_info(
             if std::env::var("SLAG_JIT_STATS").is_ok_and(|level| level == "3") {
                 use std::sync::atomic::{AtomicUsize, Ordering};
                 static SEEN: AtomicUsize = AtomicUsize::new(0);
-                if SEEN.fetch_add(1, Ordering::Relaxed) < 32 {
+                if SEEN.fetch_add(1, Ordering::Relaxed) < 512 {
                     eprintln!(
-                        "jit-defer steps={} work={} calls={} loop={} script={}",
+                        "jit-defer site={} label={} steps={} work={} calls={} loop={} script={}",
+                        ir.body_site,
+                        crate::function::body_site_label(ir.body_site),
                         ir.steps.len(),
                         ir.jit_work.get(),
                         calls,
@@ -8718,7 +8767,9 @@ pub(crate) fn lookup_info(
         // the call.
         if std::env::var("SLAG_JIT_STATS").is_ok_and(|level| level == "2" || level == "3") {
             eprintln!(
-                "jit-compile steps={} work={} calls={} loop={} script={}",
+                "jit-compile site={} label={} steps={} work={} calls={} loop={} script={}",
+                ir.body_site,
+                crate::function::body_site_label(ir.body_site),
                 ir.steps.len(),
                 ir.jit_work.get(),
                 calls,
