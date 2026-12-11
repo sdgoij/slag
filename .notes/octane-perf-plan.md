@@ -357,6 +357,20 @@ Compile time over the eight large-body rows 27.4→27.2 s. Corpus at nine rounds
 `async_churn` −0.5%, `frame_render` −2.0%, and `promise_churn` noise (its
 nine-round +13.2% reversed to −3.0% at 31 rounds). The default is 320.
 
+**Measured negative (2026-12-11): reusing the Cranelift `Context` does not
+pay.** Cranelift's `Context` is built to be reused (`Context::clear` keeps the
+CFG, domtree, loop-analysis and the `regalloc2::Ctx` buffers the allocator
+preallocates), but `assemble` built a one-shot `Context::for_function` per
+compile. A thread-local reused `Context` (same-binary A/B,
+`SLAG_REUSE_CODEGEN_CTX=0` vs `1`, nine interleaved rounds on the compile-dense
+rows) is a **no-op**: gbemu 0.998x, box2d 1.009x, crypto 0.996x, compile total
+6451→6489 ms. The "bundle alloc" share of regalloc2 is the algorithm building
+bundles inside `Env::run`, not Rust allocation, and `Context::clear` walks the
+previous function's DFG (O(n)) where the one-shot path just drops it, so the
+retained capacity is offset. Reverted. The remaining large-body cost is the
+allocation algorithm and the size of the CLIF — §1.2(b) (shrink the IR) or
+avoiding the compile, not recycling allocator state.
+
 ### 1.3 The cache churn (gbemu's 27 evictions)
 
 gbemu: 305 codegens, 27 evicted, 5 deopted against a 1024-entry cache
