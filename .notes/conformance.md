@@ -328,6 +328,21 @@ Fixes across `crates/crux` and `crates/runtime`:
   parsed exactly one declarator, so `for (var i = 0, len = n; …)` was a
   SyntaxError; it now loops over comma-separated declarators (keeping the
   `[~In]` initializer restriction).
+- **A value-only `[[DefineOwnProperty]]` on an absent dense index is a
+  *create*, not an element write:** spec 6.2.6 CompletePropertyDescriptor
+  completes the missing attributes to `false`, so
+  `Object.defineProperty(arr, "0", { value })` on a fresh array must create
+  a non-w/e/c data property. The dense arm accepted the value-only shape for
+  an index at or past `elem_len` (and for a hole) and wrote a canonical
+  w/e/c element, which made that property *writable* — so a later same-index
+  define that must throw `TypeError` on the non-writable, non-configurable
+  property succeeded instead. `array_define_own_property` now takes the
+  dense value-only path only for a **present** element
+  (`dense_element_present`); the create spills and the generic index define
+  completes the attributes to false. Introduced by the [[Set]] re-define
+  dense fast path (`receiver_data_write`'s `{value}` descriptor); the
+  `defineProperties` half of the built-ins sweep caught it (30 fixtures in
+  `Object/defineProperty*` + `Object/defineProperties*`).
 
 ### String.prototype cluster sweep (Phase 18 conformance)
 

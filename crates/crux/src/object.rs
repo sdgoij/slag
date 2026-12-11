@@ -5788,6 +5788,14 @@ fn receiver_define_property(
     }
 }
 
+/// Whether a dense array's buffer holds a materialized (non-hole) element at
+/// `index` — the only state in which a value-only descriptor preserves the
+/// canonical w/e/c attributes (see `array_define_own_property`).
+fn dense_element_present(slots: &ArraySlots, index: u64) -> bool {
+    let elements = slots.elements();
+    matches!(elements.get(index as usize), Some(value) if !value.is_hole())
+}
+
 /// The shared dense index store: store `value` at `index` on a dense array
 /// (an append, an in-place update, or a grow). `Some(true)` stored,
 /// `Some(false)` rejected (a grow beyond `length` on a non-extensible
@@ -5840,16 +5848,17 @@ fn array_define_own_property(
     };
     // Dense: a canonical w/e/c data descriptor writes the buffer — an
     // append, an in-place update, or a grow (a canonical define on a fresh
-    // index is exactly CreateDataProperty). A value-only descriptor is
-    // equally safe: the [[Set]] re-define path (receiver_data_write, spec
-    // 10.1.3.3 — reached by every compound assignment whose store lands on
-    // the generic member path) writes `{value}` with the attributes absent,
-    // and dense elements are canonical w/e/c data by the representation
-    // invariant, while a value-only define on an absent index completes to
-    // canonical w/e/c (spec 6.2.6 CompletePropertyDescriptor). Both are
-    // exactly a plain element write, so `dense_index_define` serves them.
-    // Anything else spills and runs the generic index define below, which
-    // then sees the materialized elements.
+    // index is exactly CreateDataProperty). A value-only descriptor is a
+    // plain element write only when the element already exists: the [[Set]]
+    // re-define path (receiver_data_write, spec 10.1.3.3 — reached by every
+    // compound assignment whose store lands on the generic member path)
+    // writes `{value}` with the attributes absent, and the existing dense
+    // element's canonical w/e/c attributes are preserved. On an absent index
+    // (past `elem_len`, or a hole) spec 6.2.6 CompletePropertyDescriptor
+    // completes the missing attributes to *false*, so that create is a
+    // non-w/e/c property and must run the generic index define. Anything
+    // else spills and runs the generic index define below, which then sees
+    // the materialized elements.
     if let ObjectKind::Array(slots) = &array.kind
         && slots.dense.get()
         && desc.value.is_some()
@@ -5860,7 +5869,8 @@ fn array_define_own_property(
             && desc.configurable == Some(true))
             || (desc.writable.is_none()
                 && desc.enumerable.is_none()
-                && desc.configurable.is_none()))
+                && desc.configurable.is_none()
+                && dense_element_present(slots, index)))
     {
         // The shared dense store: `None` (a huge hole span) spills and runs
         // the generic index define below, which then sees the materialized
@@ -8948,9 +8958,10 @@ mod tests {
             slots.dense.get(),
             "a value-only define on a dense element must not spill"
         );
-        // A value-only define past the end grows the array exactly like a
-        // canonical one (spec 6.2.6: a value-only descriptor on an absent
-        // index completes to canonical w/e/c).
+        // A value-only define past the end is a *create*, not an element
+        // write: spec 6.2.6 CompletePropertyDescriptor completes the absent
+        // attributes to false, so the new index is non-w/e/c and the buffer
+        // spills.
         let grow = PropertyDescriptor {
             value: Some(Value::Number(55.0)),
             writable: None,
@@ -8962,10 +8973,40 @@ mod tests {
         assert!(array.define_property(&key("5"), &grow).unwrap());
         assert_eq!(array.get(&key("length")).unwrap(), Value::Number(6.0));
         assert_eq!(array.get(&key("5")).unwrap(), Value::Number(55.0));
+        let prop = array.get_own_property(&key("5")).unwrap().unwrap();
+        assert_eq!(prop.writable(), Some(false));
+        assert!(!prop.enumerable);
+        assert!(!prop.configurable);
         let ObjectKind::Array(slots) = &array.kind else {
             panic!("the array lost its Array kind");
         };
-        assert!(slots.dense.get(), "the grow define must not spill either");
+        assert!(
+            !slots.dense.get(),
+            "a value-only create must spill (its attributes are not w/e/c)"
+        );
+    }
+
+    #[test]
+    fn dense_buffer_value_only_define_on_hole_spills() {
+        // A hole is an absent element: the value-only define there completes
+        // the attributes to false, so it takes the generic define and spills.
+        let array = JsObject::array_create(None, 0.0).unwrap();
+        array.array_element_write(0, Value::Number(1.0)).unwrap();
+        array.array_element_write(2, Value::Number(3.0)).unwrap();
+        let value_only = PropertyDescriptor {
+            value: Some(Value::Number(42.0)),
+            writable: None,
+            get: None,
+            set: None,
+            enumerable: None,
+            configurable: None,
+        };
+        assert!(array.define_property(&key("1"), &value_only).unwrap());
+        assert_eq!(array.get(&key("1")).unwrap(), Value::Number(42.0));
+        let prop = array.get_own_property(&key("1")).unwrap().unwrap();
+        assert_eq!(prop.writable(), Some(false));
+        assert!(!prop.enumerable);
+        assert!(!prop.configurable);
     }
 
     #[test]

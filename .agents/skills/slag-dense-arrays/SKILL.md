@@ -212,6 +212,30 @@ must instead refresh every generation-keyed cache that can observe an array
 (`array_element_value_cells`, `array_length_cells`, the `member_value_cells`
 entry for `length`, the for-of verdicts).
 
+## 6b. A value-only descriptor is a plain element write only on a present element
+
+`array_define_own_property`'s dense arm accepts two shapes: the canonical
+w/e/c descriptor (a create — CreateDataProperty is exactly that) and a
+*value-only* descriptor, `{value}` with the attributes absent. The second is
+the [[Set]] re-define path (`receiver_data_write`, spec 10.1.3.3 — every
+compound assignment whose store lands on the generic member path), and it is
+a plain element write only when the element **already exists**: the dense
+buffer's canonical w/e/c attributes are what the absent [[Writable]]/
+[[Enumerable]]/[[Configurable]] inherit.
+
+On an absent index — at or past `elem_len`, or a hole — spec 6.2.6
+CompletePropertyDescriptor completes the missing attributes to *false*, not
+true, so the define creates a non-w/e/c data property. That must spill and
+run the generic index define, never `dense_index_define`, which writes a
+canonical element. Accepting the absent case made
+`Object.defineProperty(a, "0", { value })` on a fresh array create a
+*writable* element, so a later define that must throw `TypeError` on the
+non-writable, non-configurable property succeeded instead — the ES5
+`Object/defineProperty*` and `Object/defineProperties*` `15.2.3.x` clusters
+(the `defineProperties` half of the built-ins sweep) went red.
+`dense_element_present` is the gate; the canonical arm keeps the
+append/update/grow behavior.
+
 ## 7. Validating a change here
 
 This area is GC- and semantics-sensitive; a gate change can silently bypass
@@ -226,6 +250,9 @@ an exotic intercept.
 - For the read gate: in-bounds, a stored `undefined`, a hole with an
   `Array.prototype` element behind it, an out-of-range index, a string key, a
   `Uint8Array` (its own representation), and a non-Array receiver.
+- For a define fast path: a value-only `{value}` define on a present
+  element (stays dense, attributes preserved), on a hole and past the end
+  (spills, attributes complete to false).
 - Rebuild `sweep.exe` and run all three areas (the append gate and the
   length probe are on shared read/store paths).
 

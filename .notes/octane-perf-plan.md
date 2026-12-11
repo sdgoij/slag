@@ -675,6 +675,17 @@ sampler (after §6 lands, or with the `ghost_forensics.py` probe), trace with
 `SLAG_JIT_DEOPT_TRACE`, find the null read, fix it. The row must score in jit
 mode.
 
+**Correction to the dense define arm.** Accepting a value-only descriptor
+densely is sound only for a **present** element: the element's canonical w/e/c
+attributes are what the absent attributes inherit. On an absent index (past
+`elem_len`, or a hole) spec 6.2.6 completes them to *false*, so the define is a
+non-w/e/c create and must spill — the arm as first landed accepted the absent
+case and turned `Object.defineProperty(a, "0", { value })` on a fresh array
+into a writable element, reddening 30 ES5 `Object/defineProperty*` fixtures in
+the built-ins sweep. `dense_element_present` is the gate (see the
+`slag-dense-arrays` skill §6b). The perf claim is unaffected: the
+navier-stokes store is a value-only re-define of an existing element.
+
 **Baseline did not reproduce on an idle run (2026-12-11, §1.4).** At HEAD
 `bcd89249` the jit row scored in 2/2 census runs and 5/5 direct sequential
 runs (842-922, no `TypeError`). But under `SLAG_SAMPLE=500` it appears in 3/4
