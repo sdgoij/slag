@@ -79,6 +79,7 @@ pub fn compile(
     let mut func =
         Function::with_name_signature(UserFuncName::testcase("jit_opt_body"), jit_sig(conv));
     let mut fctx = FunctionBuilderContext::new();
+    let lower_start = std::time::Instant::now();
     let stack_usage = match lower(ir, helpers, &mut func, &mut fctx, conv, max_stack) {
         Ok(usage) => usage,
         Err(reason) => {
@@ -88,6 +89,8 @@ pub fn compile(
             return None;
         }
     };
+    let lower_ms = lower_start.elapsed().as_secs_f64() * 1e3;
+    let assemble_start = std::time::Instant::now();
     let compiled = match assemble(isa, func, stack_usage, ir_has_deopt(ir)) {
         Some(compiled) => compiled,
         None => {
@@ -97,6 +100,14 @@ pub fn compile(
             return None;
         }
     };
+    if crate::compiler::breakdown_enabled() {
+        eprintln!(
+            "jit-breakdown stage=opt site={} lower_ms={:.3} assemble_ms={:.3}",
+            crate::compiler::CURRENT_BODY_SITE.load(std::sync::atomic::Ordering::Relaxed),
+            lower_ms,
+            assemble_start.elapsed().as_secs_f64() * 1e3
+        );
+    }
     #[cfg(test)]
     OPT_COMPILED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     Some(compiled)

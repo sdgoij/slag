@@ -124,6 +124,26 @@ pub fn sites_from_feedback(body: &runtime::ir::CompiledBody) -> Vec<Option<Inlin
 /// overrides it.
 const DEFAULT_INLINE_BUDGET: usize = 256;
 
+/// The total callee steps one caller's resolver may lift while looking for
+/// spliceable sites. The splice budget above bounds the *spliced* code, but the
+/// resolver lifts (and walks) a callee before the splice budget is consulted;
+/// an Emscripten-shaped caller with hundreds of large callees spent seconds
+/// there (zlib's 312-step site 138: 28,379 lifted steps, 4-5 s of `pass::run`;
+/// this bound stops at 7,725 and ~80 ms). The largest legitimate total measured
+/// across the Octane rows is 3,964 (typescript), so 8,192 leaves headroom.
+/// `SLAG_INLINE_LIFT_STEPS` overrides it; 0 disables the bound.
+const DEFAULT_INLINE_LIFT_STEPS: usize = 8192;
+
+pub(crate) fn inline_lift_steps() -> usize {
+    static VALUE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *VALUE.get_or_init(|| {
+        std::env::var("SLAG_INLINE_LIFT_STEPS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(DEFAULT_INLINE_LIFT_STEPS)
+    })
+}
+
 fn inline_budget() -> usize {
     std::env::var("SLAG_INLINE_BUDGET")
         .ok()

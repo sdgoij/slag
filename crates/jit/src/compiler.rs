@@ -210,13 +210,17 @@ impl JitEngine {
         // the per-step path unchanged. A body with at most one loop skips the
         // opt tier by shape (`prefer_register_tier`).
         if self.opt && !self.prefers_register_tier(body) {
+            let lift_started = std::time::Instant::now();
             match crate::opt::lift::lift(body) {
                 Ok(mut ir) => {
+                    let lift_ms = lift_started.elapsed().as_secs_f64() * 1e3;
+                    let sites_started = std::time::Instant::now();
                     // The pass pipeline (fold + DCE) runs before lowering. A
                     // pass is allowed to change the IR but not to break it, so
                     // re-verify and bail to the per-step path on a violation (a
                     // pass bug is a refusal, never a wrong program).
                     let sites = crate::opt::pass::inline::sites_from_feedback(body);
+                    let sites_ms = sites_started.elapsed().as_secs_f64() * 1e3;
                     // I5c-2c-ii: the trial-inline splice. The site map comes from
                     // the interpreter's call-site probe (`feedback`), which records
                     // while this splice is enabled. Off by default: sound, but
@@ -238,6 +242,12 @@ impl JitEngine {
                         u64,
                         Option<crate::opt::pass::inline::Callee>,
                     > = std::collections::HashMap::new();
+                    // The resolver lifts and walks a callee before the splice's
+                    // own step budget applies, so bound the lifting here: a
+                    // caller with hundreds of large callees otherwise spends
+                    // seconds in `pass::run` (zlib site 138 measured 7.5 s).
+                    let mut lift_budget = crate::opt::pass::inline::inline_lift_steps();
+                    let lifted_steps = std::cell::Cell::new(0usize);
                     let mut resolve = |id: u64| -> Option<crate::opt::pass::inline::Callee> {
                         if !inline_enabled {
                             return None;
@@ -268,6 +278,15 @@ impl JitEngine {
                                 crate::opt::pass::inline::note_resolver_refusal("no-call");
                                 return None;
                             }
+                            let steps = callee.body.steps.len();
+                            if lift_budget > 0 {
+                                if steps > lift_budget {
+                                    crate::opt::pass::inline::note_resolver_refusal("lift-budget");
+                                    return None;
+                                }
+                                lift_budget -= steps;
+                            }
+                            lifted_steps.set(lifted_steps.get().saturating_add(steps));
                             let mut ir = crate::opt::lift::lift(&callee.body).ok()?;
                             // I5c-2c-iii-b: a callee's `var` slots have no home
                             // in the caller's frame, so promote them to SSA
@@ -305,6 +324,7 @@ impl JitEngine {
                         resolved
                     };
                     crate::opt::pass::run(&mut ir, Some(body), &sites, &mut resolve);
+                    let pass_ms = sites_started.elapsed().as_secs_f64() * 1e3 - sites_ms;
                     if std::env::var("JIT_DUMP_IR").is_ok() && site_wanted() {
                         eprintln!(
                             "--- site {} IR ---\n{}",
@@ -319,7 +339,21 @@ impl JitEngine {
                     // how a body can be absent from the IR dump, absent from the
                     // bail census, and still cost the optimizing tier (a helper
                     // arity slip, or a shape `opt_lower` has no arm for).
-                    if crate::opt::verify::verify(&ir).is_ok() {
+                    let verify_started = std::time::Instant::now();
+                    let verified = crate::opt::verify::verify(&ir).is_ok();
+                    let verify_ms = verify_started.elapsed().as_secs_f64() * 1e3;
+                    if breakdown_enabled() {
+                        eprintln!(
+                            "jit-breakdown stage=front site={} lift_ms={:.3} sites_ms={:.3} pass_ms={:.3} verify_ms={:.3} lifted={}",
+                            CURRENT_BODY_SITE.load(std::sync::atomic::Ordering::Relaxed),
+                            lift_ms,
+                            sites_ms,
+                            pass_ms,
+                            verify_ms,
+                            lifted_steps.get()
+                        );
+                    }
+                    if verified {
                         match crate::opt_lower::compile(&*self.isa, &ir, helpers, body.max_stack) {
                             Some(compiled) => return (Some(compiled), true),
                             None => {
@@ -333,6 +367,14 @@ impl JitEngine {
                     }
                 }
                 Err(reason) => {
+                    let lift_ms = lift_started.elapsed().as_secs_f64() * 1e3;
+                    if breakdown_enabled() {
+                        eprintln!(
+                            "jit-breakdown stage=front site={} lift_ms={:.3} refused",
+                            CURRENT_BODY_SITE.load(std::sync::atomic::Ordering::Relaxed),
+                            lift_ms
+                        );
+                    }
                     if dump_wanted() {
                         eprintln!("opt bail: {reason:?} ({} steps)", body.steps.len());
                     }
@@ -492,6 +534,13 @@ fn inline_record_enabled() -> bool {
 pub(crate) static CURRENT_BODY_SITE: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
+/// `SLAG_JIT_COMPILE_BREAKDOWN`: one timing line per codegen, split into the
+/// lowering and Cranelift's pipeline. Diagnostic only.
+pub(crate) fn breakdown_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("SLAG_JIT_COMPILE_BREAKDOWN").is_some())
+}
+
 /// Whether the CLIF dump is enabled for the body currently compiling:
 /// `JIT_DUMP_CLIF` must be set, and the optional `JIT_DUMP_SITE` (a numeric
 /// `body_site`) must name the live site — so `JIT_DUMP_CLIF=1 JIT_DUMP_SITE=41`
@@ -532,6 +581,7 @@ pub(crate) fn assemble(
             func.display()
         );
     }
+    let total_start = std::time::Instant::now();
     let mut ctx = Context::for_function(func);
     if dump {
         ctx.set_disasm(true);
@@ -540,6 +590,7 @@ pub(crate) fn assemble(
     // error, a codegen failure) is not a step the compiler chose to skip — it
     // is a bug in the emit — so surface it under the same debug switch instead
     // of swallowing it into the `None` fallback.
+    let compile_start = std::time::Instant::now();
     let compiled = match ctx.compile(isa, &mut ControlPlane::default()) {
         Ok(compiled) => compiled,
         Err(error) => {
@@ -549,6 +600,7 @@ pub(crate) fn assemble(
             return None;
         }
     };
+    let clif_ms = compile_start.elapsed().as_secs_f64() * 1e3;
     if dump && let Some(disasm) = compiled.vcode.as_ref() {
         eprintln!("--- disasm ---\n{disasm}");
     }
@@ -587,6 +639,14 @@ pub(crate) fn assemble(
         stack_usage,
         deopts,
     };
+    if breakdown_enabled() {
+        eprintln!(
+            "jit-breakdown stage=assemble site={} clif_ms={:.3} total_ms={:.3}",
+            CURRENT_BODY_SITE.load(std::sync::atomic::Ordering::Relaxed),
+            clif_ms,
+            total_start.elapsed().as_secs_f64() * 1e3
+        );
+    }
     Some(Compiled { code, info, maps })
 }
 

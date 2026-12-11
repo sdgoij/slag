@@ -304,8 +304,23 @@ compile-heavy rows. It is cranelift-codegen internals, so the levers are
 body: it measures 12.5 ms/body on gbemu, 22.4 on box2d, 27.0 on typescript,
 36.6 on mandreel and 173.4 on zlib, and one zlib body (site 138, 312 steps,
 3 loops) takes **3.4-3.9 s** reproducibly. The 0.4-1 ms figure describes only
-small bodies; (b) pays most exactly where a body is large, and the site-138
-outlier is the first thing to read under `JIT_DUMP_CLIF`.
+small bodies; (b) pays most exactly where a body is large.
+
+**Root cause and fix (2026-12-11): the inliner's callee lifting, not regalloc.**
+`SLAG_JIT_COMPILE_BREAKDOWN` splits a compile into lift / pass / verify / lower /
+Cranelift (`clif_ms`). Site 138 measures lift 0.1 ms, verify 0.02 ms, lowering
+1.1 ms, Cranelift 15-18 ms, and `pass::run` **4-7.5 s**. `SLAG_INLINE=0` drops
+the pass to 0.3 ms, so the cost is the resolver lifting and walking callees
+before the splice's own 256-step budget applies. That one caller lifted
+**28,379 callee steps**; the largest legitimate totals on the other Octane rows
+are 3,964 (typescript), 2,303 (box2d), 1,243 (mandreel), 912 (gbemu).
+`SLAG_INLINE_LIFT_STEPS` (default 8,192) caps it: site 138 lifts 7,725 and
+spends ~80 ms (compile 80-87 ms instead of 4-5 s), every legitimate body stays
+under the cap, and zlib measures **+6%** interleaved against the previous
+binary. The earlier "read `JIT_DUMP_CLIF`" instinct would not have found this:
+the lowering and Cranelift together are only ~17 ms. Regalloc2 remains the cost
+for the *normal* large bodies (sites 147/152: ~0.6 s each), which is the next
+§1.2 target.
 
 ### 1.3 The cache churn (gbemu's 27 evictions)
 
