@@ -511,9 +511,44 @@ pub enum SpecState {
 }
 
 /// The hit count at which a warm site earns one recompile of its caller. A body
-/// re-specializes at most once, so this trades a single compile (~0.4 ms) for
-/// the interpreted work below it. `SLAG_JIT_RESPEC_HITS` overrides it.
-pub const SPEC_REBUILD_HITS: u32 = 200;
+/// re-specializes at most once, so this trades a single compile for the
+/// interpreted work below it. Measured on the Octane churn rows (three-round
+/// interleaved same-binary A/B): raising 200 to 1000 cut codegens 1656 -> 1623
+/// and stale rebuilds 207 -> 172, with every row neutral-to-better (typescript
+/// +1.4%, gbemu +2.1%, box2d +1.9%, pdfjs +3.1%); 10 000 loses deltablue's
+/// splice (~-14%), so 1000 is the knee. `SLAG_JIT_RESPEC_HITS` overrides it.
+pub const SPEC_REBUILD_HITS: u32 = 1000;
+
+/// Extra hit count per body step. A larger body costs more to recompile, so a
+/// warm site in one must serve proportionally more calls before the recompile
+/// repays. The base (`SPEC_REBUILD_HITS`) covers a small body (~125 steps at
+/// this rate); larger bodies wait longer. `SLAG_JIT_RESPEC_PER_STEP=0` restores
+/// the flat threshold as a same-binary seam.
+pub const SPEC_REBUILD_HITS_PER_STEP: u32 = 8;
+
+/// The hit count a body of `steps` needs: the flat base, raised by the size
+/// term. The per-body observation budget (`CompiledBody::spec_budget`, 512 per
+/// step) is far above the size term, so a multi-step body can always reach it.
+pub fn spec_rebuild_hits_for(steps: usize) -> u32 {
+    let base = spec_rebuild_hits();
+    if base == 0 {
+        return 0;
+    }
+    let scaled = (steps as u64)
+        .saturating_mul(spec_rebuild_per_step() as u64)
+        .min(u32::MAX as u64) as u32;
+    base.max(scaled)
+}
+
+fn spec_rebuild_per_step() -> u32 {
+    static VALUE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *VALUE.get_or_init(|| {
+        std::env::var("SLAG_JIT_RESPEC_PER_STEP")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(SPEC_REBUILD_HITS_PER_STEP)
+    })
+}
 
 fn spec_rebuild_hits() -> u32 {
     static VALUE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
@@ -527,10 +562,10 @@ fn spec_rebuild_hits() -> u32 {
 }
 
 impl SpecCell {
-    /// Record one call of `callee`. Returns whether this observation crossed the
-    /// rebuild threshold (the caller then invalidates the body's compiled
-    /// entry). A frozen or empty-identity observation records nothing.
-    pub fn observe(&mut self, callee: crux::Value) -> bool {
+    /// Record one call of `callee`. Returns whether this observation crossed
+    /// `threshold` (the caller then invalidates the body's compiled entry). A
+    /// frozen or empty-identity observation records nothing.
+    pub fn observe(&mut self, callee: crux::Value, threshold: u32) -> bool {
         if self.state == SpecState::Frozen {
             return false;
         }
@@ -540,7 +575,7 @@ impl SpecCell {
                 return false;
             }
             self.hits = self.hits.saturating_add(1);
-            return self.hits == spec_rebuild_hits();
+            return self.hits == threshold;
         }
         self.callee = callee;
         self.state = SpecState::Monomorphic;
@@ -869,28 +904,31 @@ mod tests {
         let mut cell = SpecCell::default();
         assert_eq!(cell.state, SpecState::Empty);
         assert!(
-            !cell.observe(a),
+            !cell.observe(a, SPEC_REBUILD_HITS),
             "the first observation only opens the cell"
         );
         assert_eq!(cell.state, SpecState::Monomorphic);
         assert_eq!(cell.callee.bits(), a.bits());
         let mut fired = 0;
         for _ in 1..SPEC_REBUILD_HITS - 1 {
-            if cell.observe(a) {
+            if cell.observe(a, SPEC_REBUILD_HITS) {
                 fired += 1;
             }
         }
         assert_eq!(fired, 0, "below the threshold nothing fires");
-        assert!(cell.observe(a), "the threshold observation fires once");
-        assert!(!cell.observe(a), "and never again");
+        assert!(
+            cell.observe(a, SPEC_REBUILD_HITS),
+            "the threshold observation fires once"
+        );
+        assert!(!cell.observe(a, SPEC_REBUILD_HITS), "and never again");
         // A second identity at the same step is polymorphic: the splice guards
         // one box, so the cell freezes instead of picking a winner.
         let mut cell = SpecCell::default();
-        let _ = cell.observe(a);
-        assert!(!cell.observe(b));
+        let _ = cell.observe(a, SPEC_REBUILD_HITS);
+        assert!(!cell.observe(b, SPEC_REBUILD_HITS));
         assert_eq!(cell.state, SpecState::Frozen);
         for _ in 0..SPEC_REBUILD_HITS {
-            assert!(!cell.observe(b));
+            assert!(!cell.observe(b, SPEC_REBUILD_HITS));
         }
     }
 

@@ -6,8 +6,11 @@
 //!
 //! Enabled with `SLAG_SAMPLE=<interval-µs>` (e.g. `SLAG_SAMPLE=500`). A
 //! watchdog thread periodically suspends the engine thread, reads its
-//! instruction pointer, and resumes it. The recorded addresses are image
-//! offsets (module base subtracted), printed to stderr at exit as
+//! instruction pointer, and resumes it. A second guard thread resumes the
+//! engine thread if the sampler is blocked in `GetThreadContext` — a blocked
+//! fetch used to leave the engine thread suspended and freeze the process.
+//! The recorded addresses are image offsets (module base subtracted), printed
+//! to stderr at exit as
 //!
 //! ```text
 //! profile <rva-hex> <count>
@@ -63,8 +66,8 @@ impl Drop for Profiler {
 mod imp {
     use std::collections::HashMap;
     use std::ffi::c_void;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::thread::JoinHandle;
     use std::time::{Duration, Instant};
 
@@ -85,6 +88,12 @@ mod imp {
     const CONTEXT_CONTROL: u32 = 0x0010_0001;
     const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x0000_0004;
     const GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT: u32 = 0x0000_0002;
+    /// The guard's poll period and the age at which an in-flight sample is
+    /// treated as stuck. `GetThreadContext` normally returns in microseconds;
+    /// 100 ms cannot be a healthy sample, and a blocked one leaves the engine
+    /// thread suspended forever (the hang this guard exists for).
+    const GUARD_POLL_MS: u32 = 10;
+    const STUCK_NANOS: u64 = 100_000_000;
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -141,9 +150,34 @@ mod imp {
         }
     }
 
+    /// State shared by the sampler, the guard and `finish`. The histogram is
+    /// shared rather than returned by the worker: a worker blocked in
+    /// `GetThreadContext` must not prevent `finish` from printing the samples
+    /// collected so far.
+    struct Shared {
+        stop: AtomicBool,
+        in_sample: AtomicBool,
+        sample_start: AtomicU64,
+        done: AtomicBool,
+        histogram: Mutex<Histogram>,
+    }
+
+    impl Shared {
+        fn new() -> Self {
+            Self {
+                stop: AtomicBool::new(false),
+                in_sample: AtomicBool::new(false),
+                sample_start: AtomicU64::new(0),
+                done: AtomicBool::new(false),
+                histogram: Mutex::new(Histogram::new()),
+            }
+        }
+    }
+
     pub struct Sampler {
-        stop: Arc<AtomicBool>,
-        worker: Option<JoinHandle<Histogram>>,
+        shared: Arc<Shared>,
+        worker: Option<JoinHandle<()>>,
+        guard: Option<JoinHandle<()>>,
     }
 
     /// `Self`-time histogram: image offset -> samples, plus the raw addresses of
@@ -158,74 +192,154 @@ mod imp {
         pub outside_rips: HashMap<usize, u64>,
     }
 
+    impl Histogram {
+        fn new() -> Self {
+            Self {
+                samples: 0,
+                outside: 0,
+                by_offset: HashMap::new(),
+                outside_rips: HashMap::new(),
+            }
+        }
+    }
+
     impl Sampler {
         pub fn start(interval_micros: u64) -> Option<Self> {
             let thread_id = unsafe { GetCurrentThreadId() };
             // `SuspendThread` cannot take the pseudo-handle `GetCurrentThread`
-            // returns, so open the real one.
-            let handle = unsafe {
+            // returns, so open the real one. The guard needs its own handle: it
+            // may resume the engine thread while the sampler is still inside
+            // `GetThreadContext`, and each thread closes only its own handle.
+            let sampler_handle = unsafe {
                 OpenThread(
                     THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION,
                     0,
                     thread_id,
                 )
             };
-            if handle.is_null() {
+            if sampler_handle.is_null() {
+                return None;
+            }
+            let guard_handle = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, thread_id) };
+            if guard_handle.is_null() {
+                unsafe { CloseHandle(sampler_handle) };
                 return None;
             }
             let base = unsafe { GetModuleHandleW(std::ptr::null()) } as usize;
             let size = image_size(base);
             if size == 0 {
-                unsafe { CloseHandle(handle) };
+                unsafe {
+                    CloseHandle(sampler_handle);
+                    CloseHandle(guard_handle);
+                }
                 return None;
             }
             unsafe { timeBeginPeriod(1) };
-            let stop = Arc::new(AtomicBool::new(false));
-            let flag = Arc::clone(&stop);
-            let thread = ThreadHandle(handle);
-            let worker = std::thread::Builder::new()
+            let shared = Arc::new(Shared::new());
+            let origin = Instant::now();
+            let guard_shared = Arc::clone(&shared);
+            let guard_thread = ThreadHandle(guard_handle);
+            let guard = match std::thread::Builder::new()
+                .name("slag-sampler-guard".to_string())
+                .spawn(move || guard(guard_thread, &guard_shared, origin))
+            {
+                Ok(guard) => guard,
+                Err(_) => {
+                    unsafe {
+                        timeEndPeriod(1);
+                        CloseHandle(sampler_handle);
+                        CloseHandle(guard_handle);
+                    }
+                    return None;
+                }
+            };
+            let worker_shared = Arc::clone(&shared);
+            let worker_thread = ThreadHandle(sampler_handle);
+            let worker = match std::thread::Builder::new()
                 .name("slag-sampler".to_string())
-                .spawn(move || sample(thread, &flag, interval_micros, base, size))
-                .ok()?;
+                .spawn(move || {
+                    sample(
+                        worker_thread,
+                        &worker_shared,
+                        interval_micros,
+                        base,
+                        size,
+                        origin,
+                    )
+                }) {
+                Ok(worker) => worker,
+                Err(_) => {
+                    shared.stop.store(true, Ordering::SeqCst);
+                    let _ = guard.join();
+                    unsafe {
+                        timeEndPeriod(1);
+                        CloseHandle(sampler_handle);
+                    }
+                    return None;
+                }
+            };
             Some(Self {
-                stop,
+                shared,
                 worker: Some(worker),
+                guard: Some(guard),
             })
         }
 
         pub fn finish(mut self) {
-            self.stop.store(true, Ordering::Relaxed);
-            let histogram = match self.worker.take().and_then(|worker| worker.join().ok()) {
-                Some(histogram) => histogram,
-                None => return,
-            };
+            self.shared.stop.store(true, Ordering::SeqCst);
+            // Wait for the worker, but never indefinitely: a worker blocked in
+            // `GetThreadContext` is the hang the guard breaks, and `finish`
+            // must still print the samples collected before the block.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !self.shared.done.load(Ordering::SeqCst) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
             unsafe { timeEndPeriod(1) };
+            if let Some(guard) = self.guard.take() {
+                let _ = guard.join();
+            }
+            let histogram = self
+                .shared
+                .histogram
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
             print(&histogram);
+            drop(histogram);
+            if self.shared.done.load(Ordering::SeqCst)
+                && let Some(worker) = self.worker.take()
+            {
+                let _ = worker.join();
+            }
+            // A worker still inside `GetThreadContext` is detached; it dies
+            // with the process, and its samples are already in the histogram.
         }
     }
 
     fn sample(
         handle: ThreadHandle,
-        stop: &AtomicBool,
+        shared: &Shared,
         interval_micros: u64,
         base: usize,
         size: usize,
-    ) -> Histogram {
+        origin: Instant,
+    ) {
         let handle = handle.0;
-        let mut histogram = Histogram {
-            samples: 0,
-            outside: 0,
-            by_offset: HashMap::new(),
-            outside_rips: HashMap::new(),
-        };
         let interval = Duration::from_micros(interval_micros);
         let mut deadline = Instant::now();
-        while !stop.load(Ordering::Relaxed) {
+        while !shared.stop.load(Ordering::SeqCst) {
             // `u32::MAX` is the documented failure return of `SuspendThread`.
             if unsafe { SuspendThread(handle) } != u32::MAX {
+                shared
+                    .sample_start
+                    .store(origin.elapsed().as_nanos() as u64, Ordering::SeqCst);
+                shared.in_sample.store(true, Ordering::SeqCst);
                 let mut context = Context::control();
                 if unsafe { GetThreadContext(handle, &mut context) } != 0 {
                     let rip = context.rip() as usize;
+                    let mut histogram = shared
+                        .histogram
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner());
                     histogram.samples += 1;
                     if rip >= base && rip - base < size {
                         *histogram.by_offset.entry((rip - base) as u64).or_insert(0) += 1;
@@ -234,6 +348,7 @@ mod imp {
                         *histogram.outside_rips.entry(rip).or_insert(0) += 1;
                     }
                 }
+                shared.in_sample.store(false, Ordering::SeqCst);
                 unsafe { ResumeThread(handle) };
             }
             deadline += interval;
@@ -254,7 +369,41 @@ mod imp {
             }
         }
         unsafe { CloseHandle(handle) };
-        histogram
+        shared.done.store(true, Ordering::SeqCst);
+    }
+
+    /// A second thread whose only job is to break a blocked sample. The
+    /// sampler suspends the engine thread and then calls `GetThreadContext`,
+    /// which can block with the engine thread still at suspend count 1 — the
+    /// process-wide freeze this guard was added for. Resuming from another
+    /// thread is safe: a second `ResumeThread` at count 0 fails without
+    /// decrementing, so it races benignly with the sampler's own resume.
+    fn guard(handle: ThreadHandle, shared: &Shared, origin: Instant) {
+        let handle = handle.0;
+        loop {
+            unsafe { Sleep(GUARD_POLL_MS) };
+            if shared.stop.load(Ordering::SeqCst) {
+                // The worker may have entered a sample it started before it
+                // observed `stop`; a few polls cover that window without
+                // resuming a healthy (already-resumed) thread.
+                for _ in 0..3 {
+                    if shared.in_sample.load(Ordering::SeqCst) {
+                        unsafe { ResumeThread(handle) };
+                    }
+                    unsafe { Sleep(GUARD_POLL_MS) };
+                }
+                break;
+            }
+            if !shared.in_sample.load(Ordering::SeqCst) {
+                continue;
+            }
+            let started = shared.sample_start.load(Ordering::SeqCst);
+            let now = origin.elapsed().as_nanos() as u64;
+            if now.saturating_sub(started) >= STUCK_NANOS {
+                unsafe { ResumeThread(handle) };
+            }
+        }
+        unsafe { CloseHandle(handle) };
     }
 
     /// The `(file name, address - module base)` of the module containing
@@ -332,5 +481,29 @@ mod imp {
             );
         }
         eprintln!("profile end");
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn sampler_records_samples_and_stops() {
+            let sampler = Sampler::start(1_000).expect("sampler starts");
+            let until = Instant::now() + Duration::from_millis(80);
+            let mut spin = 0u64;
+            while Instant::now() < until {
+                spin = spin.wrapping_add(1);
+                std::hint::black_box(spin);
+            }
+            let samples = sampler
+                .shared
+                .histogram
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .samples;
+            assert!(samples > 0, "the sampler recorded no samples");
+            sampler.finish();
+        }
     }
 }

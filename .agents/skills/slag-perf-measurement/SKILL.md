@@ -1,6 +1,6 @@
 ---
 name: slag-perf-measurement
-description: Measure and A/B a Slag interpreter/JIT performance change without fooling yourself. Load before claiming any speedup or regression from wall-clock numbers, comparing two binaries, or reporting a benchmark row. Covers the same-session interleaved control protocol, the same-binary env seam for rows under 5 ms, `ir_diff.py` to bound a change's blast radius, the helper census (`helper_rows.py`), dependency-provenance and native-layout swings (git vs path dep, `-align-all-functions`), representation changes that are free in one tier and paid in the other, the global-loop-bound confound, jitless vs JIT mode checks, the step census (--features step-stats) and how to read its bucket totals, and the traps that produced a false "minus 19 percent".
+description: Measure and A/B a Slag interpreter/JIT performance change without fooling yourself. Load before claiming any speedup or regression from wall-clock numbers, comparing two binaries, or reporting a benchmark row. Covers the same-session interleaved control protocol, the same-binary env seam for rows under 5 ms, `ir_diff.py` to bound a change's blast radius, the helper census (`helper_rows.py`), dependency-provenance and native-layout swings (git vs path dep, `-align-all-functions`), representation changes that are free in one tier and paid in the other, the global-loop-bound confound, jitless vs JIT mode checks, the step census (--features step-stats) and how to read its bucket totals, the tier-split verdict table, the sampling-profile driver for whole benchmark rows, its lost-resume hangs and how to cure them, and the traps that produced a false "minus 19 percent".
 ---
 
 # Measuring a Slag performance change
@@ -298,3 +298,61 @@ by its back edge and read the hot block, not the entry.
   A row whose cost is ~4-5 cycles above the arithmetic it performs is a
   frame-slot/lowering question (the register tier), not a missing fast path — do
   not go looking for another op to inline.
+
+## The tier split before you profile
+
+`jit` (default) vs `SLAG_OPT=0` (register tier) vs `--jitless` (interpreter),
+two rounds, mode order rotated per row (the producer's shape is in
+`javascript-zoo/tier-split.json`). The ratio column decides where the problem
+lives before a single profile is read:
+
+- `jit/reg < 0.9` — the optimizing tier is a net loss on that row: compile cost
+  not amortized, cache churn, or a deopt storm. Profile the register tier's win
+  first; the opt tier's compile share (regalloc2, egraph) is usually visible.
+- `jit/reg ≈ 1` with a huge node gap — the JIT engages but the compiled code is
+  no faster: the cost sits in the member/lane/runtime path both tiers share.
+- `jitless ≈ register` — the baseline JIT adds nothing on that row; the gap is
+  per-op engine cost.
+
+The 2026-12-11 survey: opt tier flat-or-worse on 13/15 Octane rows, beating the
+register tier only on navier (1.32x); gbemu/box2d jitless score 2x/2.1x the full
+JIT. A row-level "JIT is slow" claim without this table is a guess about which
+tier is at fault.
+
+## The sampling-profile driver for whole rows
+
+One row per process: `SLAG_SAMPLE=<µs>` plus the census seams (`JIT_HELPER_STATS`,
+`SLAG_LANE_STATS`, `SLAG_MEMBER_STATS`, `SLAG_JIT_COVERAGE`, `SLAG_JIT_STATS`),
+stdout AND stderr to files (not pipes), a per-row timeout guard, then
+`tools/profile.py` for symbolization. `--gc-trace` for the collection cadence.
+Read the census lines for the member/lane shape (`store_slot` >> reads means a
+store-dominated row; `read_own_unrecorded` high means own reads that fill no
+side-table record and feed no JIT feedback).
+
+**`outside <unknown> 0x0` is the JIT code, not a null RIP.** `module_of`
+returns `("<unknown>", 0)` for every address no loaded module owns, so JIT
+generated code collapses into that one bucket — navier's 84.8% "outside" is
+84.8% JIT code. `profile.py`'s `[jit/native code]` category is the same
+outside-everything catch-all; read the per-module lines (ntdll/VCRUNTIME) for
+the syscall share and the `<unknown>` line for the JIT share.
+
+**The sampler can freeze the row (lost resume).** The watchdog loop
+(`sampler.rs`) is linear — `SuspendThread → GetThreadContext → ResumeThread` —
+so a freeze leaves the engine thread at suspend count 1 with the watchdog
+blocked in `GetThreadContext`, the only blocking call between suspend and
+resume. Six of fifteen rows hung this way under the driver (all compile-storm
+rows; pdfjs/box2d held hundreds of MB of non-GC code pages before their first
+collection). Diagnosis and cure, both cheap:
+
+- `NtResumeThread` per thread returns the previous suspend count — one thread at
+  count 1 is the signature (probe: `scratch/prof-1211/ghost_forensics.py`).
+- Resuming it lets the row finish (code-load completed 4 s after the probe).
+- A frozen child shows 0 CPU, alive, and a histogram whose sample count equals
+  `interval × time-before-the-freeze` — the watchdog stopped sampling exactly
+  when the engine froze.
+- The driver's 900 s timeout + file stdout is the standing mitigation; a
+  cooperative self-sampler (the engine records its own RIP) is the real fix.
+
+A histogram with zero samples plus a non-zero child means the freeze happened
+before the first sample landed — check the child's thread suspend counts before
+blaming the workload.

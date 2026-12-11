@@ -2337,8 +2337,11 @@ pub struct CompiledBody {
     pub respec_step: std::cell::Cell<u32>,
     /// Observations left before this body stops recording call sites. A body
     /// with no monomorphic site would otherwise pay the `offer_spec_call` check
-    /// on every certified-lane call forever; 512 per step is far past the
-    /// `SPEC_REBUILD_HITS` any hot site needs to arm.
+    /// on every certified-lane call forever. 512 per step leaves a hot site
+    /// ample room to reach `SPEC_REBUILD_HITS` across a multi-step body; a
+    /// one-step body is bounded below that threshold by this budget, which is
+    /// the conservative direction (the extra compile stays off the smallest
+    /// callers).
     pub spec_budget: std::cell::Cell<u32>,
     /// Set when a warm site this body's register-tier code served is one the
     /// splice can take: the rebuild must then compile in the optimizing tier
@@ -2350,8 +2353,10 @@ pub struct CompiledBody {
 
 impl CompiledBody {
     /// The per-call observation budget for [`CompiledBody::offer_spec_call`]:
-    /// 512 per step, so a hot site still reaches `SPEC_REBUILD_HITS` while a
-    /// body with none stops paying the check early.
+    /// 512 per step, so a hot site still reaches `SPEC_REBUILD_HITS` across a
+    /// multi-step body while a body with none stops paying the check early.
+    /// The budget is a second, conservative bound on re-specialization: a
+    /// one-step body never reaches a threshold above 512.
     fn spec_budget_for(steps: usize) -> u32 {
         (steps.max(1) as u32).saturating_mul(512)
     }
@@ -2668,7 +2673,8 @@ impl CompiledBody {
         let Some(cell) = cells.get_mut(step) else {
             return false;
         };
-        if cell.observe(callee) {
+        let threshold = crate::feedback::spec_rebuild_hits_for(self.steps.len());
+        if cell.observe(callee, threshold) {
             self.respec.set(1);
             self.respec_step.set(step as u32);
             return true;

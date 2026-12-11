@@ -318,7 +318,7 @@ fn run(command: Command) -> Result<(), u8> {
                     "  SLAG_JIT_WORK=N           executed-work count that earns a compile (default: 16384)"
                 );
                 eprintln!(
-                    "  SLAG_JIT_THRESHOLD=N      consult count that earns a compile (default: 16)"
+                    "  SLAG_JIT_THRESHOLD=N      consult count that earns a compile (default: 256)"
                 );
                 eprintln!(
                     "  SLAG_JIT_VERIFY=1         keep Cranelift's IR verifier in release (default: off)"

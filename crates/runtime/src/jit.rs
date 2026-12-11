@@ -2014,7 +2014,16 @@ pub const MAX_JIT_DEPTH: usize = 128;
 /// promoted to compiled code, regardless of how much work it has run. This
 /// is the second half of the tier-up gate; [`JIT_WORK_THRESHOLD`] is the
 /// first. See `.notes/archive/perf/jit-compile-threshold.md`.
-pub(crate) const JIT_COMPILE_THRESHOLD: u32 = 16;
+///
+/// Measured (2026-12-11): a real compile costs 12-173 ms per body, not the
+/// ~0.4 ms this floor was priced for, so a body promoted on its 16th consult
+/// almost never repaid one. Raising the floor to 256 (work threshold
+/// unchanged) cut ~260 codegens across the Octane churn rows and measured
+/// pdfjs +20%, gbemu +6%, code-load +6%, with richards/navier/deltablue/
+/// typescript neutral and crypto -5% (its helpers are call-hot, and the extra
+/// 240 calls delay their compile). The compile-bound rows gain more than the
+/// call-hot row loses.
+pub(crate) const JIT_COMPILE_THRESHOLD: u32 = 256;
 
 /// The executed-work count a body must reach before it is compiled. A
 /// consult contributes the body's straight-line step count and each

@@ -536,7 +536,10 @@ the instrument that showed a recompile of richards' `run` body spending 8.9 ms.
 ## What to stop doing
 
 - Stop tuning `SLAG_JIT_THRESHOLD`/`SLAG_JIT_WORK`/eager budgets: measured
-  neutral-to-2%.
+  neutral-to-2%. (Superseded 2026-12-11: the consult floor was re-priced against
+  the measured 12-173 ms compile and raised 16→256, Octane geomean +3.1% /
+  codegens −21%; see `.notes/octane-perf-plan.md` §1.1. The work threshold and
+  eager budgets remain untuned.)
 - Stop adding per-body tier gates. The 2026-12-06 gate is a stopgap that routes
   around the optimizing tier's weakness; the redesign removes the need for it.
 - Stop counting helper eliminations as wins. The 2026-11 member-cell work cut

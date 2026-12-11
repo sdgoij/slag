@@ -2953,3 +2953,138 @@ Two cuts this points at, not yet landed: a per-realm cache of the intrinsic look
 The intrinsic census showed 16.7M probes each of `%Function%` and the five `%Function.prototype%` methods, because `builtins::function::dispatch_call` is a six-arm identity chain and `builtins::function::handler_for` did not exist -- so every `instanceof` (which runs `@@hasInstance`) and every `f.apply`/`f.call`/`f.bind` walked it. `handler_for` now registers `apply`/`call`/`bind`/`toString`/`@@hasInstance` as native handlers at `Intrinsics::define` time, so a warm call takes the O(1) `builtin_handler` path the other builtins already use. `%Function%` itself keeps the chain: the handler ABI passes `this`, not the callee, and the constructor reads the callee.
 
 A/B against a same-tree control binary (interleaved, alternating order, 10 rounds, Octane scores): EarleyBoyer +13.6% best-of / +15.9% median, RayTrace +3.0% / +1.4%, DeltaBlue neutral. EarleyBoyer is the row whose unifier does `instanceof` in its inner loop, which is why it moves most. Corpus values identical in jit and jitless; `cargo test -p runtime` green; clippy clean.
+
+## 2026-12-11: the Octane bottleneck survey (javascript-zoo, 15 rows)
+
+The full Octane suite through `harness/bench.py` (slag.exe vs node 22.23.1, two
+reps, `-t 600`, WSL), a tier split of every row (default opt tier vs `SLAG_OPT=0`
+register tier vs `--jitless`, two rounds, rotated order), and sampling profiles
+(`SLAG_SAMPLE` + `tools/profile.py` + the five census seams) of every row. Best
+of rounds; the geomean node/jit gap over the 14 scored rows is **64.5x**. The
+ slag column is the harness bench, the tier columns the tier split (separate
+runs, same binary).
+
+| Row | node | slag jit | gap | register | jitless | jit/reg | verdict |
+|---|---|---|---|---|---|---|---|
+| richards | 20916 | 249 | 84x | 275 | 90 | 1.03 | opt flat; register 3.1x jitless |
+| deltablue | 47651 | 180 | 265x | 304 | 143 | 0.95 | opt flat |
+| crypto | 31458 | 1443 | 22x | 1496 | 351 | 1.00 | opt flat |
+| raytrace | 83101 | 342 | 243x | 246 | 260 | 1.09 | opt flat; jitless ties |
+| earley-boyer | 40570 | 254 | 160x | 369 | 294 | 0.99 | opt flat |
+| regexp | 5941 | 27 | 218x | 28 | 27 | 0.99 | opt flat; jitless ties |
+| splay | 9125 | 790 | 12x | 912 | 465 | 0.69 | **opt hurts** |
+| navier-stokes | 40917 | 4082 | 10x | 4471 | 461 | 1.32 | opt helps (best row) |
+| pdfjs | 36450 | TypeError | — | 538 | 649 | — | **opt-tier TypeError** |
+| mandreel | 31633 | 400 | 79x | 470 | 262 | 0.85 | **opt hurts** |
+| gbemu | 44601 | 840 | 53x | 1441 | 1661 | 0.61 | **opt hurts; jitless 2x** |
+| code-load | 28108 | 1016 | 28x | 1009 | 1044 | 1.02 | opt flat |
+| box2d | 72256 | 380 | 190x | 521 | 796 | 0.66 | **opt hurts; jitless 2.1x** |
+| zlib | 115245 | 1974 | 58x | 2138 | 500 | 0.78 | **opt hurts** |
+| typescript | 90494 | 2580 | 35x | 3440 | 3366 | 0.82 | **opt hurts** |
+
+The optimizing tier beats the register tier on exactly one row (navier, 1.32x),
+ties on seven, and loses on six (gbemu 0.61, box2d 0.66, splay 0.69, zlib 0.78,
+typescript 0.82, mandreel 0.85) plus pdfjs, where jit mode dies with
+`TypeError: Cannot read properties of null` and scores nothing (tier split:
+rc=0, no score line, both rounds). "Even pure interpreters outperform Slag" is
+literal on gbemu and box2d: their jitless rows score 2x and 2.1x the full JIT.
+
+### Where the compile time goes
+
+The opt tier's compile cost is not amortized on the rows that compile the most
+bodies. **gbemu**: 297 bodies compiled, 26 evicted, 5 deopted — the cache
+churns — and the profile puts regalloc2 at 26.2% with egraph+machinst+isa+ir
+another ~10%: ~36% of the run is compilation while JIT code is 15.7%.
+**mandreel**: 147 compiled; regalloc2 16.3% (Env::run 6.3, bundle alloc 4.0,
+init 2.6), total Cranelift ~24% of the run, JIT winning only 1.5x. **zlib**:
+58.3% JIT code, 17.0% interpreter (`runtime::ir`), 6.8% `jit::opt`. **deltablue**:
+regalloc2 ~10%, the same family. regalloc2 is the biggest compiler component on
+every compile-heavy row; the tier gate compiles bodies whose lifetime does not
+pay for ~0.4-1 ms of Cranelift.
+
+### Where the runtime time goes (census)
+
+| Row | compiled | ev/deopt | member reads | store_slot | lane calls | frame_build |
+|---|---|---|---|---|---|---|
+| raytrace | 53 | 0/0 | 2.22M (35.5% own_unrec, 16.0% proto) | 92.6K | 4.28M | 7.30% |
+| regexp | 33 | 0/0 | 935K (**97.9% proto**) | 1.35M | 1.48M | 0.49% |
+| splay | 30 | 1/0 | 256K | **1.67M** | 345K | 1.67% |
+| navier | 22 | 0/0 | 24 | 0 | 4.7K | 0.06% |
+| mandreel | 147 | 0/0 | 292 | 0 | 2.43M | 2.54% |
+| gbemu | 297 | 26/5 | 824K (39.2% own_unrec) | **4.87M** | 549K | 0.99% |
+| zlib | 37 | 0/0 | 113 | 10 | **4.41M** | 1.53% |
+| code-load | 89 | 0/2 | 1.5K | 0 | 931 | 0.00% |
+
+- **regexp** (218x, JIT flat): 97.9% of member reads walk the prototype chain
+  (915K proto reads) plus 1.35M `store_slot` — the regex glue pays a proto walk
+  and a store per match. The JIT compiles 33 bodies with zero deopts; the code
+  is fine, the member path under it is the cost.
+- **gbemu/box2d/splay** (the opt-hurts family): store-dominated — 4.87M / 1.67M
+  `store_slot` calls against a fraction of the reads. The store path is the hot
+  path and the opt tier's compile+evict+deopt churn sits on top of it.
+- **raytrace** (243x, JIT flat): 4.28M lane calls (frame_build 7.3% of exec) and
+  2.22M member reads of which 35.5% are `read_own_unrecorded` — own reads that
+  never fill the side-table record, so they feed no JIT feedback.
+- **zlib** (58x): 4.41M lane calls — the typed-array element path rides the
+  lane; one GC collection in 106 s (buffers pre-allocated).
+- **navier** (10x, the best row): 84.8% of samples in JIT code — the
+  `outside <unknown> 0x0` bucket, because `module_of` collapses every
+  non-module address to `<unknown>` rva 0, so that bucket IS the JIT code —
+  22 bodies, near-zero member traffic. The row the tier system was built for.
+
+GC is secondary on these rows: minor pauses 0.3-6.4 ms (3-10x V8's per pause,
+but small live sets and few collections — raytrace ~25 collections is ~0.8% of
+the run); the heap/object/map subsystems are 2-3% each in the profiles.
+
+### The sampler hangs (root-caused)
+
+Six of fifteen rows hung under the profiling driver (earley, splay, pdfjs,
+box2d, typescript, code-load) at a 900 s timeout with the child alive at 0 CPU.
+code-load was caught live and cured:
+
+- `NtResumeThread` returns the previous suspend count, and each frozen child had
+  **exactly one thread at count 1** — a suspended engine thread whose
+  `ResumeThread` never ran. Specimens: code-load 16628, and a harness-era ghost
+  22572 with no sampler at all showing the same signature.
+- The watchdog loop (`sampler.rs`) is linear — `SuspendThread → GetThreadContext
+  → ResumeThread` — so the only blocking call between suspend and resume is
+  `GetThreadContext`: the watchdog is stuck there with the engine thread
+  suspended. No panic message; the watchdog is alive, blocked.
+- code-load's histogram holds 2039 samples ≈ 1.02 s of sampling at the 500 µs
+  interval — the watchdog stopped sampling exactly when the freeze started.
+  Resuming the thread (`scratch/prof-1211/ghost_forensics.py`, an
+  `NtResumeThread`-per-thread probe) let code-load finish 4 s later
+  (rc=0, 718.6 s wall).
+- The hang rows are the compile-storm rows: pdfjs and box2d held 450 MB / 86 MB
+  of *non-GC* memory (code pages) before their first collection — the
+  deopt/rebuild/evict storm, consistent with the pdfjs TypeError.
+
+Mitigation in the driver: 900 s timeout, file stdout, and the probe. The real
+fix is cooperative self-sampling (the engine records its own RIP) or a watchdog
+that cannot block between suspend and resume.
+
+### Ranked bottlenecks
+
+1. **The opt tier's price/benefit model** — flat-or-worse on 13/15 rows; the
+   tier gate compiles short-lived bodies (gbemu 297, mandreel 147) whose compile
+   is not amortized; regalloc2 is 10-26% of the run on compile-heavy rows.
+   Direction: body-lifetime-aware gating, cache sizing (gbemu's 26 evictions),
+   regalloc cost.
+2. **The store/member path** — `store_slot` is the hot path on gbemu/splay
+   (4.87M/1.67M), proto-chain reads on regexp (97.9%), lane frame_build 7.3% on
+   raytrace, `read_own_unrecorded` 35.5% on raytrace feeding no feedback.
+3. **The opt tier's correctness on pdfjs** — `TypeError: Cannot read properties
+   of null` (the [[Set]] re-define row); jit mode scores nothing.
+4. **The baseline per-op cost** — the register tier beats jitless 2-10x on the
+   good rows, but the whole engine is 10-265x node per row; `runtime::ir` is
+   17-21% of the mixed rows (zlib, gbemu).
+5. **GC pause size** — 0.3-6.4 ms minors, 3-10x V8 per pause (secondary here;
+   small live sets).
+
+Data: `scratch/prof-1211/` (profiles, census, summary.json, gap_table.py,
+gap-table.txt), `scratch/prof-census/` (raytrace/regexp with all seams),
+`javascript-zoo/tier-split.json`, `javascript-zoo/{slag,node}.bench`.
+
+The plan of record for these rows is `.notes/octane-perf-plan.md` (2026-12-11):
+the compile/benefit model, the member paths, the two correctness hangs, and the
+sampler — ordered in five phases against the corpus as the regression gate.
