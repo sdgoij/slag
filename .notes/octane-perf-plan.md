@@ -584,6 +584,21 @@ proto-identity gap (the proto object's identity is not stable enough to key the
 record). Close that gap; the `read_proto` bucket should fall to ~0 after the
 first walk per (map, name).
 
+**Measured negative (2026-12-11): the proto helper call is not the regexp
+bottleneck.** The 915K proto reads (`proto_noident_vector` 97.9%) are
+`re.exec`/`test` on a RegExp that owns `lastIndex`, rewritten every iteration:
+the receiver's generation cannot validate an identity cell, and the compiled
+probe is identity-only. Warming the identity cell for a named-property owner
+(the runtime map arm already serves the read; seam `SLAG_CHAIN_WARM_NAMED`) cut
+`read_total` **934K→197K (−79%)** and `read_proto` 915K→177K (the record
+validated on the stable receivers; `proto_gen_stale` 33K of 197K), but the
+regexp score was **1.000x over five interleaved rounds**. The map-keyed arm had
+already turned the "proto walk" into a cached resolution, so replacing its
+helper call with the inline identity probe moves no time — the row is the regex
+engine and the 1.35M `store_slot`, not the read path. Reverted. This demotes
+§3.1: a proto read is already ~one cache lookup, and only a row that *misses*
+the map arm (a new map per read) could gain.
+
 ### 3.2 The own-read recording (raytrace, 35.5%)
 
 raytrace: 2.22M member reads, **35.5% `read_own_unrecorded`** — own reads that
