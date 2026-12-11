@@ -346,6 +346,17 @@ nine rounds: `construct_churn` +1.3%, `object_keys` −1.5%, `promise_churn`
 −24.5%, `async_churn` −6.5%, `recursive_fib` −0.0% (the two-round +10.9% on
 `construct_churn` was noise). Kept.
 
+**Refined (2026-12-11): cap 320.** The only opt-tier Octane winner,
+navier-stokes' stencil body, peaks at 315 steps, so the 512 cap left bodies in
+321-512 on the losing tier. An A/B of `512` vs `320` (three interleaved rounds,
+all 15 scored rows) keeps navier-stokes (13 codegens both sides) and measures
+box2d **+10.6%**, pdfjs +2.7%, code-load +2.7%, crypto +2.5%, zlib +0.9%, with
+richards −1.4%, gbemu −1.3% and the rest within noise — no row worse than 2%.
+Compile time over the eight large-body rows 27.4→27.2 s. Corpus at nine rounds:
+`construct_churn` +0.1%, `object_keys` +0.1%, `recursive_fib` +1.3%,
+`async_churn` −0.5%, `frame_render` −2.0%, and `promise_churn` noise (its
+nine-round +13.2% reversed to −3.0% at 31 rounds). The default is 320.
+
 ### 1.3 The cache churn (gbemu's 27 evictions)
 
 gbemu: 305 codegens, 27 evicted, 5 deopted against a 1024-entry cache

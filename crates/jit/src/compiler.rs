@@ -448,9 +448,9 @@ pub(crate) fn prefer_register_tier(body: &CompiledBody) -> bool {
     }
     // A large body pays a second compile cost in the optimizing tier and its
     // per-op guard blocks buy less than the register tier's fused loop. The
-    // opt tier's measured wins are all on small bodies (navier max 315 steps,
-    // crypto 411, deltablue 180); the large bodies belong to rows where the
-    // register tier wins (zlib, typescript, gbemu, box2d, mandreel).
+    // opt tier's measured win is the nested-loop stencil body (navier-stokes,
+    // max 315 steps); the large bodies belong to rows where the register tier
+    // wins (zlib, typescript, gbemu, box2d, mandreel).
     let cap = opt_max_steps();
     if cap > 0 && body.steps.len() > cap {
         return true;
@@ -472,8 +472,11 @@ fn tier_gate_loops() -> bool {
 }
 
 /// The body size above which the optimizing tier is skipped even for a nested
-/// loop. `SLAG_OPT_MAX_STEPS` overrides it; 0 disables the cap.
-const OPT_MAX_STEPS: usize = 512;
+/// loop. The only opt-tier winner measured on the Octane rows (navier-stokes)
+/// peaks at 315 steps, so 320 keeps it while sending the larger bodies of the
+/// register-tier rows to the per-step path. `SLAG_OPT_MAX_STEPS` overrides it;
+/// 0 disables the cap.
+const OPT_MAX_STEPS: usize = 320;
 
 fn opt_max_steps() -> usize {
     static VALUE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
