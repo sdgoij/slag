@@ -322,6 +322,30 @@ the lowering and Cranelift together are only ~17 ms. Regalloc2 remains the cost
 for the *normal* large bodies (sites 147/152: ~0.6 s each), which is the next
 §1.2 target.
 
+**Measured (2026-12-11): the optimizing tier declines a large body.** The gate
+routes a nested-loop body to the optimizing tier, but its measured wins are all
+on *small* bodies (navier max 315 steps, crypto 411, deltablue 180); the large
+bodies belong to the rows where the register tier wins (zlib, typescript,
+gbemu, box2d, mandreel). `OPT_MAX_STEPS` (`compiler.rs`
+`prefer_register_tier`, `SLAG_OPT_MAX_STEPS`, default 512, `0` disables) sends a
+body over 512 steps to the register tier even when it has nested loops,
+skipping the optimizing tier's second compile. Same-binary A/B (`0` vs `512`,
+three interleaved rounds):
+
+| row | cap 0 | cap 512 | ratio | compile ms |
+|---|---|---|---|---|
+| box2d | 613 | 753 | **1.228x** | 5632→3906 |
+| gbemu | 1609 | 1831 | **1.138x** | 3655→2096 |
+| zlib | 1908 | 2005 | 1.051x | 2128→2156 |
+| typescript | 2515 | 2625 | 1.044x | 17720→15805 |
+
+Compile total over the four rows 29.1→24.0 s (−18%), evictions 117→105, and
+deopts fell on every row that had them (box2d 17→12, gbemu 5→3, typescript
+33→29) — the cap removes opt-tier rebuilds as well as compiles. Corpus gate at
+nine rounds: `construct_churn` +1.3%, `object_keys` −1.5%, `promise_churn`
+−24.5%, `async_churn` −6.5%, `recursive_fib` −0.0% (the two-round +10.9% on
+`construct_churn` was noise). Kept.
+
 ### 1.3 The cache churn (gbemu's 27 evictions)
 
 gbemu: 305 codegens, 27 evicted, 5 deopted against a 1024-entry cache

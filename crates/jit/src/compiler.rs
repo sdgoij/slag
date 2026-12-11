@@ -426,7 +426,9 @@ impl JitEngine {
 /// faster with `SLAG_OPT=0` (the register tier for everything). It wins on a
 /// **nested-loop** body (navier-stokes' grid stencils), where LICM hoists the
 /// invariant row bounds and the numeric typer unboxes the accumulator, so a
-/// body with more than one loop keeps the optimizing tier.
+/// body with more than one loop keeps the optimizing tier — unless it is larger
+/// than `SLAG_OPT_MAX_STEPS`, where the second compile is not repaid and the
+/// register tier wins anyway.
 ///
 /// A body whose warm call site proves spliceable rebuilds into the optimizing
 /// tier regardless (see `CompiledBody::force_opt`), because only that tier can
@@ -444,11 +446,15 @@ pub(crate) fn prefer_register_tier(body: &CompiledBody) -> bool {
         // The pre-redesign gate: only a loop-free call+member body.
         return !body.has_loop && body_has_call(body) && body_has_member_op(body);
     }
-    // The optimizing tier's per-op guard blocks lose to the register body's
-    // fused `RunRegBody` on a *single*-loop body (richards, splay, raytrace,
-    // crypto all measure faster with `SLAG_OPT=0`). It wins on a *nested*-loop
-    // body (navier-stokes' grid stencils), where LICM hoists the invariant row
-    // bounds and the numeric typer unboxes the accumulator.
+    // A large body pays a second compile cost in the optimizing tier and its
+    // per-op guard blocks buy less than the register tier's fused loop. The
+    // opt tier's measured wins are all on small bodies (navier max 315 steps,
+    // crypto 411, deltablue 180); the large bodies belong to rows where the
+    // register tier wins (zlib, typescript, gbemu, box2d, mandreel).
+    let cap = opt_max_steps();
+    if cap > 0 && body.steps.len() > cap {
+        return true;
+    }
     runtime::ir::body_loop_count(&body.steps) <= 1
 }
 
@@ -463,6 +469,20 @@ pub(crate) fn prefer_register_tier(body: &CompiledBody) -> bool {
 fn tier_gate_loops() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("SLAG_TIER_GATE_LOOPS").map_or(true, |v| v != "0"))
+}
+
+/// The body size above which the optimizing tier is skipped even for a nested
+/// loop. `SLAG_OPT_MAX_STEPS` overrides it; 0 disables the cap.
+const OPT_MAX_STEPS: usize = 512;
+
+fn opt_max_steps() -> usize {
+    static VALUE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *VALUE.get_or_init(|| {
+        std::env::var("SLAG_OPT_MAX_STEPS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(OPT_MAX_STEPS)
+    })
 }
 
 /// Whether the body contains any call or construct step. `CallApply` is
