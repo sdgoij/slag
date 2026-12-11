@@ -3553,6 +3553,14 @@ fn self_call_inline(ctx: &mut JitCallContext, args: *mut u64, argc: u64) -> Opti
     Some(result)
 }
 
+/// Whether the lane frame fill writes only the slots that differ from the
+/// `Undefined` the stack resize already wrote (`SLAG_LANE_SPARSE_FILL=0`
+/// restores the fill-every-slot loop).
+fn lane_sparse_fill() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SLAG_LANE_SPARSE_FILL").map_or(true, |v| v != "0"))
+}
+
 /// The shared certified-body lane: a call (`construct == false`) or a base
 /// constructor (`construct == true`) to a *different* certified body runs its
 /// machine code directly on this ctx, with a nested frame carved from
@@ -3838,20 +3846,59 @@ fn certified_lane_inline(
     // from the call's arguments (missing stay undefined), TDZ slots
     // uninitialized, `var`s undefined, and the bound `this`. `self_call_eligible`
     // guarantees no per-call capture context.
-    for slot in 0..frame_len {
-        let value = if slot < arity {
-            args.get(slot).copied().unwrap_or(Value::Undefined)
-        } else if match cached {
-            Some(cached) => cached.tdz_mask >> slot & 1 == 1,
-            None => scope.tdz_store.get(slot).copied().unwrap_or(false),
-        } {
-            Value::uninitialized()
-        } else {
-            Value::Undefined
-        };
-        // SAFETY: `buf_ptr` points at a `frame_len + stack_usage + slack`
-        // segment on `vm.stack`.
-        unsafe { *buf_ptr.add(slot) = value };
+    // The `resize` above filled the whole segment with `Undefined`, so only
+    // the slots whose value differs need a store: the provided arguments, the
+    // TDZ slots (`uninitialized`), and `this`. Re-writing every slot restored
+    // the `Undefined`s for nothing.
+    if lane_sparse_fill() {
+        let provided = arity.min(argc).min(frame_len);
+        for (slot, arg) in args.iter().take(provided).enumerate() {
+            // SAFETY: `buf_ptr` points at a `frame_len + stack_usage + slack`
+            // segment on `vm.stack`, and `slot < provided <= frame_len`.
+            unsafe { *buf_ptr.add(slot) = *arg };
+        }
+        match cached {
+            // `fill_ok` guarantees the mask covers the whole frame, and a
+            // parameter is never TDZ (`slot < arity` wins in the full fill),
+            // so only the mask bits above the parameters matter.
+            Some(cached) => {
+                let param_mask = if arity >= u64::BITS as usize {
+                    u64::MAX
+                } else {
+                    (1u64 << arity) - 1
+                };
+                let mut mask = cached.tdz_mask & !param_mask;
+                while mask != 0 {
+                    let slot = mask.trailing_zeros() as usize;
+                    // SAFETY: the mask is built from slots `< frame_size`.
+                    unsafe { *buf_ptr.add(slot) = Value::uninitialized() };
+                    mask &= mask - 1;
+                }
+            }
+            None => {
+                for slot in arity..frame_len {
+                    if scope.tdz_store.get(slot).copied().unwrap_or(false) {
+                        unsafe { *buf_ptr.add(slot) = Value::uninitialized() };
+                    }
+                }
+            }
+        }
+    } else {
+        for slot in 0..frame_len {
+            let value = if slot < arity {
+                args.get(slot).copied().unwrap_or(Value::Undefined)
+            } else if match cached {
+                Some(cached) => cached.tdz_mask >> slot & 1 == 1,
+                None => scope.tdz_store.get(slot).copied().unwrap_or(false),
+            } {
+                Value::uninitialized()
+            } else {
+                Value::Undefined
+            };
+            // SAFETY: `buf_ptr` points at a `frame_len + stack_usage + slack`
+            // segment on `vm.stack`.
+            unsafe { *buf_ptr.add(slot) = value };
+        }
     }
     if let (Some(slot), Some(value)) = (this_slot, this_value) {
         unsafe { *buf_ptr.add(slot) = value };

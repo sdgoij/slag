@@ -634,6 +634,20 @@ The per-call lane frame construction is the cost. **Cut:** reuse the frame
 common shapes, or inline the frame build for the shapes the side table already
 proves. Measure `frame_build_pct_of_exec` before and after.
 
+**Measured (2026-12-11): the fill loop rewrote the resize's `Undefined`s.** The
+`resize` that grows `vm.stack` already fills the whole callee segment with
+`Undefined`, but the fill loop then wrote every one of the `frame_len` slots —
+including the non-parameter, non-TDZ ones whose value is that same `Undefined`.
+The fill now writes only the provided arguments, the TDZ slots
+(`uninitialized`) and `this`; on the cached path the TDZ slots come from the
+`u64` mask by iterating its set bits. `SLAG_LANE_SPARSE_FILL=0` restores the old
+loop. Per-phase (`SLAG_LANE_STATS`, raytrace): `phase_fill` 117→64 cycles and
+`frame_build_pct_of_exec` 7.8%→6.4%. Same-binary A/B (five interleaved rounds):
+raytrace **+5.8%**, zlib +1.9%, mandreel neutral; the corpus call rows are
+within noise with identical values. Kept. The remaining frame-build phases are
+`lookup` (~100 cyc), `scratch` (~100), `ctx` (~100) and `resize` (~75), each a
+separate cut.
+
 **Protocol.** The member census + the helper census + the lane stats
 (`frame_build_pct`, `side_table_hit`/`miss`) + the zoo rows regexp/raytrace/zlib,
 corpus as the gate. **Gates.** `read_proto` ~0 after the first walk (regexp);
