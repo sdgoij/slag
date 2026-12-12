@@ -57,6 +57,10 @@ Positive and negative. The cost that was accepted, and what it rules out.
 | [004](004-arena-heap.md) | GC boxes live at rounded size classes in a free-list arena | Accepted |
 | [005](005-nursery-collection.md) | The young generation is collected in place behind a per-box generation bit | Accepted |
 | [006](006-weakness-and-ephemerons.md) | Weakness is a tracing property, not a storage shape | Accepted |
+| [007](007-fat-step-bytecode.md) | One `Step` stream is the IR for the interpreter and the JIT; the register lane is an optional lowering | Accepted |
+| [008](008-optimizing-tier.md) | Specialize on feedback, retire on contradiction, never deopt | Accepted (retire/recompile landed; the feedback half is staged) |
+| [009](009-dense-arrays.md) | Arrays keep elements in a dense `ArraySlots` buffer behind validation gates | Accepted |
+| [010](010-strings.md) | Strings are five-form nodes flattened once; a slice windows its parent | Accepted |
 
 The rest are being extracted from the archived `../../../.notes/` (see its
 `README.md`). Add a row here as each one lands.
@@ -70,10 +74,6 @@ before it.
 
 | Candidate | Source notes |
 |-----------|--------------|
-| Fat `Step` bytecode (184 B) plus the register lane | `.notes/bytecode-plan.md`, `.notes/design-audit.md` #1 |
-| Feedback-directed optimizing tier: specialize and retire, never deopt | `.notes/jit-specialization.md`, `.notes/register-tier-plan.md`, `.notes/archive/perf/optimizing-tier-plan.md` |
-| Dense array storage with the hole sentinel | skill `slag-dense-arrays`, `.notes/archive/perf/dense-store-redesign.md` |
-| Rope / small / sliced strings with a flatten cache | `.notes/string-slice-memory.md`, skill `slag-strings` |
 | RegExp: backtracking AST walker to a bytecode VM | `.notes/regexp.md`, `.notes/regexp-vm-program.md`, `.notes/design-audit.md` #8 |
 | Member lookups: linear shape scans and the IC direction | `.notes/design-audit.md` #3, `.notes/member-type-feedback.md`, `.notes/perf-call-member.md`, skill `slag-property-writes` |
 | Single-threaded engine and the process-global interner | `.notes/design-audit.md` #9–#10, skill `slag-bytecode-vm` |
