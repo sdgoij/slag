@@ -676,15 +676,19 @@ time (`crates/runtime/src/builtins/array.rs` is the model) and need nothing.
 
 ## Documentation
 
+- `AGENTS.md` — the working agreement: gates, workflow, and invariants
 - `ENVIRONMENT.md` — every environment variable (engine tuning, JIT diagnostics, tooling) and the CLI-flag knobs
 - `PLAN.md` — the implementation plan, per-phase spec coverage, and status
-- `.notes/conformance.md` — conformance methodology, results, and triage
-- `.notes/gc-plan.md` — the GC milestone plan (arena heap + mark-sweep, cut-by-cut)
-- `.notes/barrier-uaf.md` — open: a write-barrier miss / suspected use-after-free in the promise/arguments path under `--gc-stress`
-- `.notes/intl-plan.md` — the ECMA-402 (Intl) implementation plan and cut status
-- `.notes/perf.md` — performance: the current numbers, the gates, and the measuring protocol
-- `.notes/register-tier-plan.md` — the plan of record for closing the gap to V8 (function-object creation, then inlining and the typed value)
-- `.notes/archive/perf/` — the closed performance history (its `README.md` indexes the log and the per-arc notes)
+- `.agents/notes/adr/` — architecture decision records (the live decisions)
+- `.agents/notes/` — design notes and the live performance journal
+- `.notes/` — **archived** (frozen journals, plans, and measurements; see `.notes/README.md`). The historical detail is still there, including:
+  - `.notes/conformance.md` — conformance methodology, results, and triage
+  - `.notes/gc-plan.md` — the GC milestone plan (arena heap + mark-sweep, cut-by-cut)
+  - `.notes/barrier-uaf.md` — open: a write-barrier miss / suspected use-after-free in the promise/arguments path under `--gc-stress`
+  - `.notes/intl-plan.md` — the ECMA-402 (Intl) implementation plan and cut status
+  - `.notes/perf.md` — the performance journal up to 2026-12-12
+  - `.notes/register-tier-plan.md` — the plan of record for closing the gap to V8 (function-object creation, then inlining and the typed value)
+  - `.notes/archive/perf/` — the closed performance history (its `README.md` indexes the log and the per-arc notes)
 
 ## License
 

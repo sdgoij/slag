@@ -1,0 +1,80 @@
+# Architecture Decision Records
+
+Short records of decisions that are expensive to reverse. The full reasoning
+lives in the cited note (often in the archived `../../../.notes/`); each ADR here
+captures the decision, its context, and what it costs.
+
+## Conventions
+
+- Files are numbered sequentially: `NNN-kebab-title.md` (`001-...`, `002-...`).
+- One decision per file. Do not edit an **Accepted** decision's meaning; write a
+  new ADR that supersedes it and update the old one's status.
+- Status is one of `Proposed`, `Accepted`, `Rejected`, or
+  `Superseded by NNN`.
+- Cite the archived note and the code paths the decision controls, so a reader
+  can check that the code still matches the decision.
+
+## Template
+
+```md
+# ADR NNN — <decision, as a sentence>
+
+- Date: <YYYY-MM-DD>
+- Status: Proposed | Accepted | Rejected | Superseded by NNN
+
+## Context
+
+The forces at play: the measurement, the constraint, or the gap that forced a
+choice. Link the archived note.
+
+## Decision
+
+What was decided, stated so a reviewer can check the code against it.
+
+## Consequences
+
+Positive and negative. The cost that was accepted, and what it rules out.
+
+## Alternatives considered
+
+| Alternative | Why not |
+|-------------|---------|
+| ...         | ...     |
+
+## References
+
+- `../../../.notes/<note>.md` — the original argument and measurements.
+- `crates/<crate>/src/<file>.rs` — where the decision is implemented.
+```
+
+## Index
+
+_No ADRs are recorded yet._ The records are being extracted from the archived
+`../../.notes/` (see its `README.md`). Add a row here as each one lands.
+
+## Extraction candidates
+
+These are the durable decisions the archive records, with their source notes.
+They are **candidates**, not yet accepted: some will merge into one ADR, some may
+be rejected once re-read. Extract in dependency order, so an ADR can cite the ones
+before it.
+
+| Candidate | Source notes |
+|-----------|--------------|
+| NaN-boxed `Value` and the handle/`Gc` split | `.notes/memory-model.md`, `.notes/archive/perf/` |
+| Arena heap with size classes | `.notes/gc-plan.md`, `.notes/gc-redesign.md`, skill `slag-object-layout` |
+| Precise roots; the conservative stack scan removed | `.notes/gc-redesign.md` |
+| Nursery collection / semi-space scavenge | `.notes/nursery-gc-plan.md`, `.notes/scavenge-plan.md` |
+| Weakness as a tracing property; ephemerons | `.notes/host-object-gc.md`, skill `slag-weak-tables` |
+| Fat `Step` bytecode (184 B) plus the register lane | `.notes/bytecode-plan.md`, `.notes/design-audit.md` #1 |
+| Feedback-directed optimizing tier: specialize and retire, never deopt | `.notes/jit-specialization.md`, `.notes/register-tier-plan.md`, `.notes/archive/perf/optimizing-tier-plan.md` |
+| Dense array storage with the hole sentinel | skill `slag-dense-arrays`, `.notes/archive/perf/dense-store-redesign.md` |
+| Rope / small / sliced strings with a flatten cache | `.notes/string-slice-memory.md`, skill `slag-strings` |
+| RegExp: backtracking AST walker to a bytecode VM | `.notes/regexp.md`, `.notes/regexp-vm-program.md`, `.notes/design-audit.md` #8 |
+| Member lookups: linear shape scans and the IC direction | `.notes/design-audit.md` #3, `.notes/member-type-feedback.md`, `.notes/perf-call-member.md`, skill `slag-property-writes` |
+| Single-threaded engine, thread-per-agent, one interner | `.notes/memory-model.md`, `.notes/design-audit.md` #9–#10 |
+| WebAssembly: interpreter as oracle plus lazy Cranelift (Cut 11) | `.notes/wasm-plan.md`, `.notes/wasm-analysis.md`, skill `slag-wasm` |
+| Drop-in JSC C API and the `v8` stand-in for Deno/celld | `.notes/chromium-facade.md`, `.notes/quickjs-facade.md`, `README.md` |
+| The tier gate and the per-row performance gate | skills `structural-programs`, `slag-perf-measurement`, `.notes/octane-perf-plan.md` |
+| Portability: std-only runtime with opt-in feature exceptions | `README.md`, `PLAN.md` §4.10 |
+| Unicode property tables generated from the pinned fixtures | `README.md`, `crates/unicode/` |

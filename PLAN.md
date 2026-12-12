@@ -2142,7 +2142,7 @@ Percentages are planning estimates; the exit criteria in each phase are authorit
 - **Performance** (Phase 18): NaN-boxing, bytecode VM, hidden classes/ICs; each gated by
   benchmarks with saved baselines.
 - **Embedding** (`HostHooks` trait): designed in Phase 4, filled out per phase, stabilized in 18.
-- **Docs:** `.notes/` for conformance, perf, memory model; every phase updates the milestone table.
+- **Docs:** `.agents/notes/` for conformance, perf, memory model; every phase updates the milestone table. (`.notes/` is the archived predecessor.)
 
 ## 9. Risks and mitigations
 

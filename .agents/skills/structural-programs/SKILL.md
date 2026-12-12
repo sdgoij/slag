@@ -37,7 +37,7 @@ it), so it was a spike, not a cut — found only after it was built
 
 ## 2. Write the program down
 
-Create `.notes/<program>.md` before the first commit:
+Create `.agents/notes/programs/<program>.md` before the first commit:
 
 - **Target metric**: one number, one row family (e.g. "the corpus `regexp` row
   from 25x to 3x of node").
@@ -60,7 +60,7 @@ Never waived, at every commit:
   jitless / node);
 - the affected test262 areas at 0 fail;
 - `cargo test --workspace`, `clippy -D warnings`, `fmt --check`;
-- the docs (the `.notes/` entry, the area doc) in the same commit.
+- the docs (the `.agents/notes/` entry, the area doc) in the same commit.
 
 Re-scoped: the **per-commit row gate**. For a program it moves to the phase
 boundary:
