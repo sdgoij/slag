@@ -24,14 +24,21 @@ conversions are where the flatten-cache trap lives.
   balanced `Rope`. The first ~128 units of a `+=` loop stay leaf, so short
   build loops never rope — a probe/test that needs a real `ConsString`
   must accumulate well past 128 units.
-- `depth` is folded at the cap: an over-deep left side is collapsed into a
-  single shared flat child, so arbitrarily long append chains stay linear.
+- Deep append chains are tamed by *iterative* flattening, not folding: the
+  node has no `depth` field and nothing is collapsed. `ConsString` is
+  left-leaning (`left + right`), and `flatten_into` materializes the tree with
+  an explicit stack (`Vec<FlattenLeaf>`), pushing `right` before `left` so
+  leaves emit in order. Because the walk is a loop, not recursion, a chain
+  hundreds of thousands of appends deep flattens in O(total) without a stack
+  overflow (`deep_append_chain_drops_and_flattens_iteratively` runs a 200k-deep
+  chain both left- and right-leaning).
 
 ## 2. The flatten-cache trap: owned clones re-flatten per access
 
-- The materialized buffer cache (`OnceLock<Arc<[u16]>>`) is INLINE in the
-  `ConsString`/`Rope` data. `as_slice` on a boxed rope (deref'd `Handle`)
-  flattens once and caches for that box's lifetime.
+- The materialized buffer cache is a `std::cell::OnceCell<Arc<[u16]>>` (a
+  `OnceCell`, not a `OnceLock`) held INLINE in each non-leaf
+  `ConsString`/`Rope`/`Sliced` node. `as_slice` on a boxed rope (deref'd
+  `Handle`) flattens once and caches for that box's lifetime.
 - `JsString::clone` of a rope returns an owned STRUCT COPY with a FRESH
   empty cache (children shared, content identical). Any content read on
   that copy — `as_slice`, `code_unit`, `PartialEq`, `Hash` — re-flattens
@@ -62,8 +69,8 @@ conversions are where the flatten-cache trap lives.
   `strings/split_join` (16.9 -> 10.9 ms). A nullish/hole element still
   contributes the empty string with its separator, and a non-String element
   still goes through `ToString`.
-- Do NOT re-propose sharing the cache across clones
-  (`Rc<OnceLock<...>>` per node): it was tried and reverted — the extra
+- Do NOT re-propose sharing the cache across clones (an `Rc`-wrapped
+  per-node cache): it was tried and reverted — the extra
   allocation per `ConsString` node cost ~2x on append loops
   (`.notes/archive/perf/perf.md`, Failed experiments).
 

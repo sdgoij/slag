@@ -2032,9 +2032,11 @@ pub(crate) const JIT_COMPILE_THRESHOLD: u32 = 256;
 /// while a body with a short loop stays interpreted: the previous policy
 /// compiled every loop body on its first consult, so whole programs made of
 /// thousands of short-lived functions paid a Cranelift compile each
-/// (`typescript` spent ~62% of its run in codegen). A small body compiles in
-/// ~0.4 ms, so ~16k interpreted steps is the point where the compile has a
-/// chance to pay for itself.
+/// (`typescript` spent ~62% of its run in codegen). A compile's cost varies
+/// widely: the measurement recorded on [`JIT_COMPILE_THRESHOLD`] is 12-173 ms
+/// per body, not the ~0.4 ms this work count was originally priced against,
+/// so the work count alone cannot show that a compile repays. The 256-consult
+/// floor is the compensating control for that under-charge (ADR 016).
 pub(crate) const JIT_WORK_THRESHOLD: u32 = 16_384;
 
 /// Read a u32 tuning knob once, so a hot path never takes the environment

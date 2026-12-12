@@ -98,8 +98,9 @@ fn build_isa(opt_level: &str) -> Result<Arc<dyn TargetIsa>, String> {
 pub struct JitEngine {
     isa: Arc<dyn TargetIsa>,
     /// Whether the optimizing-tier IR lowering (`.notes/archive/perf/optimizing-tier-impl.md`)
-    /// is enabled (`SLAG_OPT`). Off by default; a body the lift refuses falls
-    /// through to the per-step path either way.
+    /// is enabled (`SLAG_OPT`, on by default — `SLAG_OPT=0` disables it, and any
+    /// other value, or an unset variable, leaves it on); a body the lift refuses
+    /// falls through to the per-step path either way.
     opt: bool,
     /// Whether the by-shape tier gate (`prefer_register_tier`) is consulted. On
     /// in production; the opt-tier equivalence tests clear it so every body they

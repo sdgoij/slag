@@ -52,16 +52,19 @@ embedding API, and drop-in JavaScriptCore C-API bindings.
   run unless `--jitless` disables it; `--jit-bench` times JIT vs
   interpreter. Design and status: `.notes/archive/perf/jit-report.md`; the
   plan of record: `.notes/register-tier-plan.md`.
-- **Portable** — no third-party runtime dependencies beyond the Rust
-  standard library (see `PLAN.md` §4.10), with opt-in exceptions: the
-  experimental JIT (`crates/jit`) pulls in Cranelift and `region` when the
-  `jit` feature is enabled (on by default in the CLI; the embed crate opts
-  in with `--features slag/jit`), the `raylib` feature
-  (`crates/runtime/src/raylib.rs`) compiles raylib's C library for the `rl`
-  host module, and the `jsc` drop-in is a separate on-request build
-  (below). The Unicode property
-  tables are generated at compile time from the pinned corpus fixtures,
-  so they can never drift from what the tests assert.
+- **Portable** — the executing engine sits on the Rust standard library
+  plus a small audited set of leaf crates (`PLAN.md` §4.10): `num-bigint`,
+  `num-traits`, `ryu`, `half` for numbers, the `unicode-*` crates in
+  `crates/unicode` for text, and `libc` as a platform shim. Heavier
+  dependencies are opt-in exceptions: the experimental JIT (`crates/jit`)
+  pulls in Cranelift and `region` when the `jit` feature is enabled (on by
+  default in the CLI; the embed crate opts in with `--features slag/jit`),
+  the `raylib` feature (`crates/runtime/src/raylib.rs`) compiles raylib's C
+  library for the `rl` host module, and the `jsc` drop-in is a separate
+  on-request build (below). The Unicode property-escape tables are a
+  checked-in generated file (`crates/unicode/src/derived_regexp_tables.rs`),
+  regenerated offline from the pinned corpus fixtures (see Quick start), so
+  they can never drift from what the tests assert.
 - **Embeddable** — the `slag` crate exposes the Rust embedding API
   (`Context`, `JsValue`/`JsObject`, `HostCallbacks`, optional Cranelift JIT
   hook), plus a drop-in JavaScriptCore C API (`crates/jsc`) built on
