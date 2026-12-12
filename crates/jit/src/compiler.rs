@@ -5150,13 +5150,103 @@ impl<'a> Lowerer<'a> {
         legacy: Block,
         merge: Block,
     ) -> Result<(), Unsupported> {
+        // (discriminant, element width in bytes, signed, float, min, max) —
+        // the same table the optimizing tier's store and the read's
+        // `emit_typed_array_read_into` use, so both tiers cover the same Number
+        // element kinds. An integer kind inlines only an integral value inside
+        // [min, max] (the helper wraps otherwise); a float kind inlines a
+        // finite Number (the helper handles NaN/inf and a non-Number's
+        // coercion).
+        const KINDS: [(u8, u8, bool, bool, f64, f64); 9] = [
+            (
+                crux::typed_array::ElementType::Uint8 as u8,
+                1,
+                false,
+                false,
+                0.0,
+                255.0,
+            ),
+            (
+                crux::typed_array::ElementType::Uint8Clamped as u8,
+                1,
+                false,
+                false,
+                0.0,
+                255.0,
+            ),
+            (
+                crux::typed_array::ElementType::Int8 as u8,
+                1,
+                true,
+                false,
+                -128.0,
+                127.0,
+            ),
+            (
+                crux::typed_array::ElementType::Int16 as u8,
+                2,
+                true,
+                false,
+                -32768.0,
+                32767.0,
+            ),
+            (
+                crux::typed_array::ElementType::Uint16 as u8,
+                2,
+                false,
+                false,
+                0.0,
+                65535.0,
+            ),
+            (
+                crux::typed_array::ElementType::Int32 as u8,
+                4,
+                true,
+                false,
+                -2147483648.0,
+                2147483647.0,
+            ),
+            (
+                crux::typed_array::ElementType::Uint32 as u8,
+                4,
+                false,
+                false,
+                0.0,
+                4294967295.0,
+            ),
+            (
+                crux::typed_array::ElementType::Float32 as u8,
+                4,
+                false,
+                true,
+                f64::NEG_INFINITY,
+                f64::INFINITY,
+            ),
+            (
+                crux::typed_array::ElementType::Float64 as u8,
+                8,
+                false,
+                true,
+                f64::NEG_INFINITY,
+                f64::INFINITY,
+            ),
+        ];
         let tag = self.builder.create_block();
         let probe = self.builder.create_block();
         let loads = self.builder.create_block();
-        let key_range = self.builder.create_block();
-        let val_range = self.builder.create_block();
-        let ints = self.builder.create_block();
-        let store = self.builder.create_block();
+        let key_gate = self.builder.create_block();
+        // `SLAG_TA_STORE_ALL_KINDS=0` restores the pre-extension Uint8-only gate
+        // for a same-binary A/B (the dispatch then only ever admits Uint8).
+        let all_kinds = {
+            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *ON.get_or_init(|| std::env::var("SLAG_TA_STORE_ALL_KINDS").map_or(true, |v| v != "0"))
+        };
+        let mut tests = Vec::with_capacity(KINDS.len());
+        let mut bodies = Vec::with_capacity(KINDS.len());
+        for _ in 0..KINDS.len() {
+            tests.push(self.builder.create_block());
+            bodies.push(self.builder.create_block());
+        }
         self.builder.ins().jump(tag, &[]);
         // Object tag: heap prefix + Object tag (same gate as the dense
         // append — the object here may be a plain value).
@@ -5218,11 +5308,7 @@ impl<'a> Lowerer<'a> {
             slots_ptr,
             Offset32::new(std::mem::offset_of!(crux::object::TypedArraySlots, element_type) as i32),
         );
-        let is_u8 = self.builder.ins().icmp_imm_u(
-            IntCC::Equal,
-            etype,
-            crux::typed_array::ElementType::Uint8 as u8 as i64,
-        );
+        // `etype` feeds the element-kind dispatch below.
         const STATE_OFFSET: usize = std::mem::offset_of!(crux::object::TypedArraySlots, buffer)
             + std::mem::offset_of!(crux::typed_array::SharedBuffer, state);
         const FLAGS_OFFSET: usize = std::mem::offset_of!(crux::object::TypedArraySlots, buffer)
@@ -5293,79 +5379,138 @@ impl<'a> Lowerer<'a> {
         let clear_ok = self.builder.ins().band(clear_ok, res_ok);
         let clear_ok = self.builder.ins().band(clear_ok, shared_ok);
         let has_data = self.builder.ins().icmp_imm_u(IntCC::NotEqual, data, 0);
-        let geom_ok = self.builder.ins().band(is_u8, clear_ok);
-        let geom_ok = self.builder.ins().band(geom_ok, has_data);
-        self.builder
-            .ins()
-            .brif(geom_ok, key_range, &[], legacy, &[]);
+        let geom_ok = self.builder.ins().band(clear_ok, has_data);
+        let geom_ok = if all_kinds {
+            geom_ok
+        } else {
+            let is_u8 = self
+                .builder
+                .ins()
+                .icmp_imm_u(IntCC::Equal, etype, KINDS[0].0 as i64);
+            self.builder.ins().band(geom_ok, is_u8)
+        };
+        self.builder.ins().brif(geom_ok, key_gate, &[], legacy, &[]);
         self.builder.seal_block(loads);
-        // The key must be a real double in the canonical index range BEFORE
-        // any float-to-int conversion: the conversion would trap on the
-        // NaN-boxed bits of a heap value (a string key), so the range gate
-        // (which only a real f64 can pass — a heap value's bits decode as
-        // NaN) runs first, in its own block, before the fcvt in `ints`.
-        self.builder.switch_to_block(key_range);
+        // The canonical-index key gate (the same as the dense arm's, plus the
+        // element-count bound). `canonical_index` rejects a non-integral or
+        // out-of-range Number (a heap key's bits decode as NaN, which also
+        // fails), so no float-to-int conversion runs on a non-Number.
+        self.builder.switch_to_block(key_gate);
+        let base = self.builder.ins().iadd(data, byte_offset);
         let num = self.value_as_f64(key);
-        let zero = self.builder.ins().f64const(0.0);
-        let max = self.builder.ins().f64const(4294967295.0);
-        let ge0 = self
-            .builder
-            .ins()
-            .fcmp(FloatCC::GreaterThanOrEqual, num, zero);
-        let lt_max = self.builder.ins().fcmp(FloatCC::LessThan, num, max);
-        let key_rng = self.builder.ins().band(ge0, lt_max);
-        self.builder
-            .ins()
-            .brif(key_rng, val_range, &[], legacy, &[]);
-        self.builder.seal_block(key_range);
-        // The value must be a real f64 in [0, 255] (a byte-valued Number).
-        // Object/Function/String values would run user code or a conversion
-        // in the coercion — the legacy helper performs those with the exact
-        // observable behavior. The range gate doubles as the is-double gate:
-        // non-double bits decode as NaN, which fails the range.
-        self.builder.switch_to_block(val_range);
-        let vnum = self.value_as_f64(value);
-        let v255 = self.builder.ins().f64const(255.0);
-        let vge0 = self
-            .builder
-            .ins()
-            .fcmp(FloatCC::GreaterThanOrEqual, vnum, zero);
-        let vle255 = self
-            .builder
-            .ins()
-            .fcmp(FloatCC::LessThanOrEqual, vnum, v255);
-        let vrange = self.builder.ins().band(vge0, vle255);
-        self.builder.ins().brif(vrange, ints, &[], legacy, &[]);
-        self.builder.seal_block(val_range);
-        // The conversions + the final combine: the key/value integrality
-        // round trips (they reject 3.5 etc. — the conversions are trap-free
-        // here, the range gates already passed) and the index-vs-fixed-
-        // length bound.
-        self.builder.switch_to_block(ints);
-        let idx = crate::index_gate::index_from_number(&mut self.builder, num);
-        let back = crate::index_gate::number_from_index(&mut self.builder, idx);
-        let key_int = self.builder.ins().fcmp(FloatCC::Equal, back, num);
-        let vbyte = crate::index_gate::index_from_number(&mut self.builder, vnum);
-        let vback = crate::index_gate::number_from_index(&mut self.builder, vbyte);
-        let val_int = self.builder.ins().fcmp(FloatCC::Equal, vback, vnum);
-        let len_ok = self
+        let (idx, key_ok) = crate::index_gate::canonical_index(&mut self.builder, num);
+        let in_bounds = self
             .builder
             .ins()
             .icmp(IntCC::UnsignedLessThan, idx, arr_len);
-        let ok = self.builder.ins().band(key_int, val_int);
-        let ok = self.builder.ins().band(ok, len_ok);
-        self.builder.ins().brif(ok, store, &[], legacy, &[]);
-        self.builder.seal_block(ints);
-        // The store: one byte at data + byte_offset + index.
-        self.builder.switch_to_block(store);
-        let base = self.builder.ins().iadd(data, byte_offset);
-        let addr = self.builder.ins().iadd(base, idx);
-        let byte = self.builder.ins().ireduce(types::I8, vbyte);
+        let write_ok = self.builder.ins().band(key_ok, in_bounds);
         self.builder
             .ins()
-            .store(MemFlagsData::new(), byte, addr, Offset32::new(0));
-        self.builder.ins().jump(merge, &[]);
-        self.builder.seal_block(store);
+            .brif(write_ok, tests[0], &[], legacy, &[]);
+        // The element-kind dispatch: one test per supported kind, chained; the
+        // last kind's miss is `legacy`.
+        self.builder.seal_block(tests[0]);
+        for i in 0..KINDS.len() {
+            self.builder.switch_to_block(tests[i]);
+            let matches = self
+                .builder
+                .ins()
+                .icmp_imm_u(IntCC::Equal, etype, KINDS[i].0 as i64);
+            let next = if i + 1 < KINDS.len() {
+                tests[i + 1]
+            } else {
+                legacy
+            };
+            self.builder.ins().brif(matches, bodies[i], &[], next, &[]);
+            self.builder.seal_block(bodies[i]);
+            if i + 1 < KINDS.len() {
+                self.builder.seal_block(tests[i + 1]);
+            }
+        }
+        // The value gate + store, one body per kind. A Number's bits decode as
+        // an f64; a non-Number's bits decode as NaN, which every gate below
+        // rejects (the finite-range float test and the integer round trip), so
+        // the helper keeps the coercion of a true non-Number value.
+        for (i, &(_, width, signed, float, vmin, vmax)) in KINDS.iter().enumerate() {
+            self.builder.switch_to_block(bodies[i]);
+            let vnum = self.value_as_f64(value);
+            let lo = self.builder.ins().f64const(vmin);
+            let hi = self.builder.ins().f64const(vmax);
+            let write = self.builder.create_block();
+            let mut int_conv: Option<ClifValue> = None;
+            if float {
+                // A finite Number only: an ordered comparison is false for NaN
+                // (also how a heap value's bits decode) and the infinities, so
+                // those go to the helper.
+                let gt = self.builder.ins().fcmp(FloatCC::GreaterThan, vnum, lo);
+                let lt = self.builder.ins().fcmp(FloatCC::LessThan, vnum, hi);
+                let ok = self.builder.ins().band(gt, lt);
+                self.builder.ins().brif(ok, write, &[], legacy, &[]);
+            } else {
+                let ge = self
+                    .builder
+                    .ins()
+                    .fcmp(FloatCC::GreaterThanOrEqual, vnum, lo);
+                let le = self.builder.ins().fcmp(FloatCC::LessThanOrEqual, vnum, hi);
+                // The saturating conversion never traps on a heap value's NaN
+                // bits; the round trip then rejects them, and an out-of-range
+                // or fractional value declines to the helper (which wraps).
+                let conv = if signed {
+                    self.builder.ins().fcvt_to_sint_sat(types::I64, vnum)
+                } else {
+                    crate::index_gate::index_from_number(&mut self.builder, vnum)
+                };
+                int_conv = Some(conv);
+                let vback = crate::index_gate::number_from_index(&mut self.builder, conv);
+                let integral = self.builder.ins().fcmp(FloatCC::Equal, vback, vnum);
+                let in_range = self.builder.ins().band(ge, le);
+                let ok = self.builder.ins().band(in_range, integral);
+                self.builder.ins().brif(ok, write, &[], legacy, &[]);
+            }
+            self.builder.seal_block(write);
+            self.builder.switch_to_block(write);
+            let shift = match width {
+                1 => 0,
+                2 => 1,
+                4 => 2,
+                _ => 3,
+            };
+            let scaled = if shift == 0 {
+                idx
+            } else {
+                self.builder.ins().ishl_imm_u(idx, shift)
+            };
+            let addr = self.builder.ins().iadd(base, scaled);
+            if float {
+                if width == 4 {
+                    let narrow = self.builder.ins().fdemote(types::F32, vnum);
+                    let bits = self
+                        .builder
+                        .ins()
+                        .bitcast(types::I32, MemFlagsData::new(), narrow);
+                    self.builder
+                        .ins()
+                        .store(MemFlagsData::new(), bits, addr, Offset32::new(0));
+                } else {
+                    self.builder
+                        .ins()
+                        .store(MemFlagsData::new(), value, addr, Offset32::new(0));
+                }
+            } else {
+                // The conversion is defined in the `bodies[i]` block above,
+                // which dominates this `write` block.
+                let conv = int_conv.expect("integer element kind converts");
+                let narrowed = match width {
+                    1 => self.builder.ins().ireduce(types::I8, conv),
+                    2 => self.builder.ins().ireduce(types::I16, conv),
+                    _ => self.builder.ins().ireduce(types::I32, conv),
+                };
+                self.builder
+                    .ins()
+                    .store(MemFlagsData::new(), narrowed, addr, Offset32::new(0));
+            }
+            self.builder.ins().jump(merge, &[]);
+        }
         Ok(())
     }
 

@@ -568,6 +568,21 @@ checks are the backstop for a stale cell). Same-binary A/B
 +2.3%, regexp +1.3%; the corpus store rows are neutral-to-better with identical
 values. Kept.
 
+**Measured (2026-12-11): the register tier's typed-array store covered only
+Uint8.** The optimizing tier already inlined every Number element kind, but the
+per-step/register tier (`emit_typed_array_store_inline`, the tier most small hot
+loops use after the 320-step cap) gated on `etype == Uint8`, so Int8/16/32,
+Uint16/32 and Float32/64 stores fell to `encode_element_into` +
+`typed_array_element_set` — 5.1% of the zlib profile (2.9 + 2.2). Porting the
+opt tier's per-kind dispatch to the register tier (an in-range integral gate +
+`fcvt_to_sint_sat` + `ireduce` for the integer kinds, `fdemote` for Float32,
+a finite-Number gate for the float kinds; the key gate becomes the shared
+`canonical_index`) measures zlib **+12.6%** (five interleaved rounds; gbemu
+neutral). The win exceeds the helper share because the inline store also
+removes the surrounding `SetMemberComputed` call. Corpus typed-array rows are
+neutral with identical values; test262 `built-ins/*TypedArray*` 2191/2191.
+`SLAG_TA_STORE_ALL_KINDS=0` restores the Uint8-only gate for a same-binary A/B.
+
 ### 2.3 The typed store (the Int/Float lane)
 
 gbemu's stores are i32/f32 (VRAM writes); splay's are tagged pointers/ints. The
