@@ -49,8 +49,13 @@ Positive and negative. The cost that was accepted, and what it rules out.
 
 ## Index
 
-_No ADRs are recorded yet._ The records are being extracted from the archived
-`../../.notes/` (see its `README.md`). Add a row here as each one lands.
+| ADR | Decision | Status |
+|-----|----------|--------|
+| [001](001-nan-boxed-values.md) | A JavaScript value is one NaN-boxed machine word | Accepted |
+| [002](002-shared-memory-model.md) | SharedArrayBuffer is an Rc block for one agent and SeqCst atomics for many | Accepted |
+
+The rest are being extracted from the archived `../../../.notes/` (see its
+`README.md`). Add a row here as each one lands.
 
 ## Extraction candidates
 
@@ -61,7 +66,6 @@ before it.
 
 | Candidate | Source notes |
 |-----------|--------------|
-| NaN-boxed `Value` and the handle/`Gc` split | `.notes/memory-model.md`, `.notes/archive/perf/` |
 | Arena heap with size classes | `.notes/gc-plan.md`, `.notes/gc-redesign.md`, skill `slag-object-layout` |
 | Precise roots; the conservative stack scan removed | `.notes/gc-redesign.md` |
 | Nursery collection / semi-space scavenge | `.notes/nursery-gc-plan.md`, `.notes/scavenge-plan.md` |
@@ -72,7 +76,7 @@ before it.
 | Rope / small / sliced strings with a flatten cache | `.notes/string-slice-memory.md`, skill `slag-strings` |
 | RegExp: backtracking AST walker to a bytecode VM | `.notes/regexp.md`, `.notes/regexp-vm-program.md`, `.notes/design-audit.md` #8 |
 | Member lookups: linear shape scans and the IC direction | `.notes/design-audit.md` #3, `.notes/member-type-feedback.md`, `.notes/perf-call-member.md`, skill `slag-property-writes` |
-| Single-threaded engine, thread-per-agent, one interner | `.notes/memory-model.md`, `.notes/design-audit.md` #9–#10 |
+| Single-threaded engine and the process-global interner | `.notes/design-audit.md` #9–#10, skill `slag-bytecode-vm` |
 | WebAssembly: interpreter as oracle plus lazy Cranelift (Cut 11) | `.notes/wasm-plan.md`, `.notes/wasm-analysis.md`, skill `slag-wasm` |
 | Drop-in JSC C API and the `v8` stand-in for Deno/celld | `.notes/chromium-facade.md`, `.notes/quickjs-facade.md`, `README.md` |
 | The tier gate and the per-row performance gate | skills `structural-programs`, `slag-perf-measurement`, `.notes/octane-perf-plan.md` |
