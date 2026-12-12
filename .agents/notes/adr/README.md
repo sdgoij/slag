@@ -61,6 +61,10 @@ Positive and negative. The cost that was accepted, and what it rules out.
 | [008](008-optimizing-tier.md) | Specialize on feedback, retire on contradiction, never deopt | Accepted (retire/recompile landed; the feedback half is staged) |
 | [009](009-dense-arrays.md) | Arrays keep elements in a dense `ArraySlots` buffer behind validation gates | Accepted |
 | [010](010-strings.md) | Strings are five-form nodes flattened once; a slice windows its parent | Accepted |
+| [011](011-regexp-vm.md) | RegExp stays a backtracking `Node` walk; the scoped bytecode VM was never built | Accepted |
+| [012](012-member-lookups.md) | Own properties are a shape descriptor vector plus inline fields and a property vector, served by member cells | Accepted (cells landed; a shape index and typed reads are open) |
+| [013](013-single-threaded-interner.md) | An agent is confined to one thread; the global interner and global reload are recorded defects | Accepted (thread model landed; the interner fix is open) |
+| [014](014-wasm-backend.md) | Wasm is a from-scratch decoder/validator/interpreter with a lazy, native-only Cranelift backend | Accepted |
 
 The rest are being extracted from the archived `../../../.notes/` (see its
 `README.md`). Add a row here as each one lands.
@@ -74,10 +78,6 @@ before it.
 
 | Candidate | Source notes |
 |-----------|--------------|
-| RegExp: backtracking AST walker to a bytecode VM | `.notes/regexp.md`, `.notes/regexp-vm-program.md`, `.notes/design-audit.md` #8 |
-| Member lookups: linear shape scans and the IC direction | `.notes/design-audit.md` #3, `.notes/member-type-feedback.md`, `.notes/perf-call-member.md`, skill `slag-property-writes` |
-| Single-threaded engine and the process-global interner | `.notes/design-audit.md` #9–#10, skill `slag-bytecode-vm` |
-| WebAssembly: interpreter as oracle plus lazy Cranelift (Cut 11) | `.notes/wasm-plan.md`, `.notes/wasm-analysis.md`, skill `slag-wasm` |
 | Drop-in JSC C API and the `v8` stand-in for Deno/celld | `.notes/chromium-facade.md`, `.notes/quickjs-facade.md`, `README.md` |
 | The tier gate and the per-row performance gate | skills `structural-programs`, `slag-perf-measurement`, `.notes/octane-perf-plan.md` |
 | Portability: std-only runtime with opt-in feature exceptions | `README.md`, `PLAN.md` §4.10 |
