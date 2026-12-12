@@ -772,8 +772,10 @@ before the op, but a Number operand is not a GC edge and a numeric op allocates
 nothing (ToPrimitive/ToString, the reason for the scope, cannot run). Skipping
 the scope when the operands are Numbers (`SLAG_SKIP_NUMERIC_ROOTS`) measures
 zlib **+1.8%** for `Binary`/`Unary`; the `BinaryImm` shape (`i < N`, `i + 1`)
-was the same cut and adds **+2.6%** more (zlib +4.4% cumulative, gbemu within
-noise). The corpus arithmetic rows are neutral with identical values. Kept.
+adds **+2.6%** more, and the computed-store helper `assign_computed_plain`
+(where `key` and `value` are often Numbers) a further **+1.3%** — zlib **+5.7%**
+cumulative, gbemu +1.2%. The corpus rows are neutral-to-better
+(`arrays/index_loop` −6.6%) with identical values. Kept.
 
 ### 5.2 The GC pause size (secondary)
 

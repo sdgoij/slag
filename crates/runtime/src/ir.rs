@@ -11354,10 +11354,18 @@ impl Vm {
         // `key` and `value` are Rust locals; the property-define below and the
         // key's to-property-key conversion may allocate, so under precise roots
         // a `--gc-stress` collection would sweep them before they are stored.
-        // (The root audit's dangling-store probe.)
-        let mut roots = crux::heap::RootScope::new();
-        roots.root_value(key);
-        roots.root_value(value);
+        // (The root audit's dangling-store probe.) A Number key and value are
+        // not GC edges and the conversion/[[Set]] allocate nothing for them, so
+        // that path skips the scope (`SLAG_SKIP_NUMERIC_ROOTS`).
+        let _roots =
+            if skip_numeric_roots() && key.as_number().is_some() && value.as_number().is_some() {
+                None
+            } else {
+                let mut roots = crux::heap::RootScope::new();
+                roots.root_value(key);
+                roots.root_value(value);
+                Some(roots)
+            };
         if is_nullish(&object) {
             return Err(nullish_error("Cannot set properties of null"));
         }
