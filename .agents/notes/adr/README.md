@@ -65,20 +65,18 @@ Positive and negative. The cost that was accepted, and what it rules out.
 | [012](012-member-lookups.md) | Own properties are a shape descriptor vector plus inline fields and a property vector, served by member cells | Accepted (cells landed; a shape index and typed reads are open) |
 | [013](013-single-threaded-interner.md) | An agent is confined to one thread; the global interner and global reload are recorded defects | Accepted (thread model landed; the interner fix is open) |
 | [014](014-wasm-backend.md) | Wasm is a from-scratch decoder/validator/interpreter with a lazy, native-only Cranelift backend | Accepted |
+| [015](015-jsc-v8-facades.md) | Drop-in JSC, `v8`, and QuickJS facades ride on a shared `ffi` layer and build on request | Accepted |
+| [016](016-tier-and-perf-gate.md) | A body compiles past a work gate and within a step cap; a perf change is judged per row against a referee | Accepted (gate and router landed; lifetime admission is open) |
+| [017](017-portability.md) | The engine is std plus audited leaf crates; heavier dependencies are opt-in, gated by `deny.toml` | Accepted |
+| [018](018-unicode-tables.md) | The RegExp property tables are generated from `test262` and checked in, not built at compile time | Accepted |
 
-The rest are being extracted from the archived `../../../.notes/` (see its
-`README.md`). Add a row here as each one lands.
+The initial extraction from the archived `../../../.notes/` is complete. A new
+decision that is expensive to reverse takes the next number; a decision that
+changes an accepted one is superseded by a new record, never edited in place.
 
-## Extraction candidates
+## Adding a record
 
-These are the durable decisions the archive records, with their source notes.
-They are **candidates**, not yet accepted: some will merge into one ADR, some may
-be rejected once re-read. Extract in dependency order, so an ADR can cite the ones
-before it.
-
-| Candidate | Source notes |
-|-----------|--------------|
-| Drop-in JSC C API and the `v8` stand-in for Deno/celld | `.notes/chromium-facade.md`, `.notes/quickjs-facade.md`, `README.md` |
-| The tier gate and the per-row performance gate | skills `structural-programs`, `slag-perf-measurement`, `.notes/octane-perf-plan.md` |
-| Portability: std-only runtime with opt-in feature exceptions | `README.md`, `PLAN.md` §4.10 |
-| Unicode property tables generated from the pinned fixtures | `README.md`, `crates/unicode/` |
+Use the template above, the next free number, and `Status: Proposed` until the
+change that implements the decision lands with it. A record that turns out to be
+wrong is superseded, not rewritten; the index is the map of what the engine
+currently promises.
