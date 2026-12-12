@@ -648,6 +648,13 @@ within noise with identical values. Kept. The remaining frame-build phases are
 `lookup` (~100 cyc), `scratch` (~100), `ctx` (~100) and `resize` (~75), each a
 separate cut.
 
+**Determined (2026-12-11): the `resize` fill cannot be skipped.** `phase_resize`
+(~75 cycles) is the `vm.stack.resize(.., Undefined)` that initializes the callee
+segment. `impl Trace for Vm` traces `self.stack[..len]`, so every slot in the
+segment — the working area and slack as well as the frame — must hold a valid
+`Value`; leaving it uninitialized would trace garbage. The sparse fill removed
+the redundant re-write of those `Undefined`s; the initial fill stays.
+
 **Protocol.** The member census + the helper census + the lane stats
 (`frame_build_pct`, `side_table_hit`/`miss`) + the zoo rows regexp/raytrace/zlib,
 corpus as the gate. **Gates.** `read_proto` ~0 after the first walk (regexp);
@@ -730,6 +737,18 @@ member glue, or the lane calls? Attack the top bucket. (The C0 verdict already
 bounds the fully-interpreted ceiling: ~31% raytrace, ~29% deltablue, ~1.7%
 earley-boyer — so the baseline is not where the big multipliers live, but it is
 the floor the member-path and tier cuts land on.)
+
+**Measured (2026-12-11): the canonical loop is already fully fused.** The step
+census on `arrays/index_loop`, `objects/warm_store` and `control/nested_loops`
+(`--jitless`) is ~100% `FastLoopHead` + `RunRegBody` — **2 dispatches per
+iteration**, the design's fused state, with no dispatch redundancy left to cut.
+Those loops run compiled in default mode, so this only bounds the `--jitless`
+floor. The recorder that runs on every interpreted member read is off by default
+(`feedback::enabled()` requires `SLAG_FEEDBACK`), so it is not a per-read tax.
+The mixed rows' 17–21% `runtime::ir` is therefore non-loop interpreted work
+(builtins, helpers, setup) spread across many arms, not one hot step: a cut
+there needs the mixed rows' own step census (they do not expose a corpus
+`bench()`), not a micro-optimisation of a canonical-loop arm.
 
 ### 5.2 The GC pause size (secondary)
 
