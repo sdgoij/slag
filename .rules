@@ -39,6 +39,7 @@ See the following skills for full details:
 - **GC rooting of GC values held in runtime/builtin locals**: `slag-gc-rooting` skill
 - **Weak collections, ephemerons, weak compaction**: `slag-weak-tables` skill
 - **A fixture that times out, OOMs, or grows without bound**: `slag-scaling-defects` skill
+- **A structural change that cannot be one measured cut (programs, phase gates, pricing a target)**: `structural-programs` skill
 
 ## Sweep timeouts
 
