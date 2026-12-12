@@ -10475,20 +10475,41 @@ impl Vm {
                 }
                 Step::BinaryImm { op, imm } => {
                     let left = self.pop();
-                    let mut roots = crux::heap::RootScope::new();
-                    roots.root_value(left);
-                    // The number-number arithmetic shape inlines `apply_binary`
-                    // (two tag checks + a direct op) — the general evaluator
-                    // adds a call and the RHS tag check for no semantic gain.
-                    let value = if let Some(num) = left.as_number() {
-                        match imm_binary_inline(*op, num, *imm) {
-                            Some(value) => value,
-                            None => {
+                    // A Number left operand is not a GC edge, and the imm op
+                    // allocates nothing, so the root scope is skipped on that
+                    // path (it only preserves a heap operand across the
+                    // ToPrimitive the general evaluator can run). The
+                    // number-number arithmetic shape inlines `imm_binary_inline`
+                    // — the general evaluator adds a call for no semantic gain.
+                    let value = match left.as_number() {
+                        Some(num) if skip_numeric_roots() => {
+                            match imm_binary_inline(*op, num, *imm) {
+                                Some(value) => value,
+                                None => crate::expr::apply_binary(
+                                    agent,
+                                    *op,
+                                    &left,
+                                    &Value::Number(*imm),
+                                )?,
+                            }
+                        }
+                        _ => {
+                            let mut roots = crux::heap::RootScope::new();
+                            roots.root_value(left);
+                            if let Some(num) = left.as_number() {
+                                match imm_binary_inline(*op, num, *imm) {
+                                    Some(value) => value,
+                                    None => crate::expr::apply_binary(
+                                        agent,
+                                        *op,
+                                        &left,
+                                        &Value::Number(*imm),
+                                    )?,
+                                }
+                            } else {
                                 crate::expr::apply_binary(agent, *op, &left, &Value::Number(*imm))?
                             }
                         }
-                    } else {
-                        crate::expr::apply_binary(agent, *op, &left, &Value::Number(*imm))?
                     };
                     self.stack.push(value);
                 }

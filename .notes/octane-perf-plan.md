@@ -771,9 +771,9 @@ every interpreted `Binary`/`Unary` opens a `RootScope` and roots its operands
 before the op, but a Number operand is not a GC edge and a numeric op allocates
 nothing (ToPrimitive/ToString, the reason for the scope, cannot run). Skipping
 the scope when the operands are Numbers (`SLAG_SKIP_NUMERIC_ROOTS`) measures
-zlib **+1.8%**, gbemu neutral; the corpus arithmetic rows are neutral with
-identical values. Kept. `BinaryImm` still roots unconditionally — the next
-slice of the same cut.
+zlib **+1.8%** for `Binary`/`Unary`; the `BinaryImm` shape (`i < N`, `i + 1`)
+was the same cut and adds **+2.6%** more (zlib +4.4% cumulative, gbemu within
+noise). The corpus arithmetic rows are neutral with identical values. Kept.
 
 ### 5.2 The GC pause size (secondary)
 
