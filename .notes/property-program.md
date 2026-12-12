@@ -83,6 +83,41 @@ seam is the A/B.
 - **Phase 3:** if `intern` does not fall by half, stop (3.6% ceiling is already
   small).
 
+## Phase 1 result (landed)
+
+**Change.** `fast_fresh_store`'s existing-property check scanned the map
+(`field_offset`) and, on a miss, scanned the property vector again
+(`get_own_property_key`). For a vector-free receiver the map **is** the own
+property set (Option-3), so a map miss is an absence: the re-scan repeats the
+same miss. The check now short-circuits to "absent" when `props_deferred` is
+set; `SLAG_DEFINE_FAST=0` restores the scan for a same-binary A/B.
+
+**Measured (same binary, seam A/B, alternating order, min of N):**
+
+| row | jitless | jit |
+|---|---|---|
+| `def4` probe (`{}` + 4 defines, 500k) | **−7.7%** | **−6.9%** |
+| `construct_churn` amplified (5M, 2-property ctor) | +0.5% (neutral) | −0.8% (neutral) |
+| corpus total (7 rounds) | **−1.16%** | +0.23% (noise) |
+| `builtins/json_roundtrip` | −9.8% / −10.5% (7r / 3r) | −4.3% (3r), +2.6% (7r) — noisy |
+| `builtins/object_keys` | −7.5% / −4.2% | −4.8% (5r) |
+| `objects/spread_assign` | −7.9% (5r) | −1.8% (7r) |
+
+The stable sign is on the define-heavy rows (json_roundtrip, object_keys,
+spread_assign, the probe); the jit total is noise because the largest rows are
+unaffected. Two entries for the skill's "measurement that survives layout": a
+5-round run that did **not** rotate the arm order reported +1.25% on the jit
+total and +6.5% on `construct_churn`, both of which vanished when the order was
+alternated and the row amplified — a same-binary seam still needs the arms
+rotated.
+
+**Gate.** runtime 1230/1230, jit 434/434, `built-ins '*Object*'` 3411/3411,
+`language '*assign*'` 1803/1803, corpus differential exact (83 rows, four
+modes), clippy `-D warnings`, fmt.
+
+**Kill criterion check.** Define-path share on the probe fell 7%, so the scan
+was (part of) the cost; phase 2 (the shape descriptor index) continues.
+
 ## Referee commands
 
 ```sh

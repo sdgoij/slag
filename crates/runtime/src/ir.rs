@@ -5475,6 +5475,14 @@ fn skip_numeric_roots() -> bool {
     *ON.get_or_init(|| std::env::var("SLAG_SKIP_NUMERIC_ROOTS").map_or(true, |v| v != "0"))
 }
 
+/// Whether `fast_fresh_store` may answer "absent" from a vector-free
+/// receiver's shape alone (`SLAG_DEFINE_FAST=0` restores the property-vector
+/// re-scan for a same-binary A/B; see `.notes/property-program.md`).
+fn define_fast() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SLAG_DEFINE_FAST").map_or(true, |v| v != "0"))
+}
+
 impl Vm {
     pub fn new(lexical_env: EnvRef, strict: bool) -> Self {
         Self {
@@ -7782,10 +7790,17 @@ impl Vm {
         // the property vector holds the key (every mapped write mirrors
         // both, and a delete drops the object to dictionary mode), so the
         // property-vector scan is skipped.
-        let existing = if let Some(map) = receiver.map.get()
-            && let Some(offset) = map.field_offset(&property_key)
-        {
-            receiver.map_field(offset).is_some()
+        let existing = if let Some(map) = receiver.map.get() {
+            match map.field_offset(&property_key) {
+                Some(offset) => receiver.map_field(offset).is_some(),
+                // A vector-free object's own properties ARE the map's
+                // descriptors (Option-3), so a key the map does not describe
+                // is absent and the property-vector scan below would repeat
+                // the same miss. `SLAG_DEFINE_FAST=0` restores the scan for a
+                // same-binary A/B.
+                None if define_fast() && receiver.props_deferred.get() => false,
+                None => receiver.get_own_property_key(&property_key)?.is_some(),
+            }
         } else {
             receiver.get_own_property_key(&property_key)?.is_some()
         };
