@@ -51,8 +51,12 @@ Positive and negative. The cost that was accepted, and what it rules out.
 
 | ADR | Decision | Status |
 |-----|----------|--------|
-| [001](001-nan-boxed-values.md) | A JavaScript value is one NaN-boxed machine word | Accepted |
+| [001](001-nan-boxed-values.md) | A JavaScript value is one NaN-boxed machine word | Accepted (the `Rc` handle was later replaced by `Gc<T>` in 004) |
 | [002](002-shared-memory-model.md) | SharedArrayBuffer is an Rc block for one agent and SeqCst atomics for many | Accepted |
+| [003](003-precise-roots.md) | Every live GC value is reachable from a precise root; the conservative scan is gone | Accepted |
+| [004](004-arena-heap.md) | GC boxes live at rounded size classes in a free-list arena | Accepted |
+| [005](005-nursery-collection.md) | The young generation is collected in place behind a per-box generation bit | Accepted |
+| [006](006-weakness-and-ephemerons.md) | Weakness is a tracing property, not a storage shape | Accepted |
 
 The rest are being extracted from the archived `../../../.notes/` (see its
 `README.md`). Add a row here as each one lands.
@@ -66,10 +70,6 @@ before it.
 
 | Candidate | Source notes |
 |-----------|--------------|
-| Arena heap with size classes | `.notes/gc-plan.md`, `.notes/gc-redesign.md`, skill `slag-object-layout` |
-| Precise roots; the conservative stack scan removed | `.notes/gc-redesign.md` |
-| Nursery collection / semi-space scavenge | `.notes/nursery-gc-plan.md`, `.notes/scavenge-plan.md` |
-| Weakness as a tracing property; ephemerons | `.notes/host-object-gc.md`, skill `slag-weak-tables` |
 | Fat `Step` bytecode (184 B) plus the register lane | `.notes/bytecode-plan.md`, `.notes/design-audit.md` #1 |
 | Feedback-directed optimizing tier: specialize and retire, never deopt | `.notes/jit-specialization.md`, `.notes/register-tier-plan.md`, `.notes/archive/perf/optimizing-tier-plan.md` |
 | Dense array storage with the hole sentinel | skill `slag-dense-arrays`, `.notes/archive/perf/dense-store-redesign.md` |
