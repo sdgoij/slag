@@ -789,6 +789,20 @@ against V8's. **Gates.** `runtime::ir` ≤ 10% on the mixed rows; the GC work is
 aspirational (a pause-size number attached, per register-tier-plan's "the
 remaining distance is written down with a number").
 
+### 5.3 The superinstruction pass (scoped and refused)
+
+A fragmented loop body (`opcost/proto_method_call` dispatches ~10 steps per
+iteration against the canonical loop's 2) looked like the pass's reason to
+exist. It isn't. The blocker is `Step::CallIntrinsic` (emitted by *name*
+recognition, so `obj.get(...)` on an ordinary class takes it and misses), which
+`lower_step` cannot lower; but a same-binary three-arm A/B on a 10M-iteration
+loop (`.notes/superinstruction-scope.md`) shows the fragmented step path is
+**1.7 ns/iter faster** than the register run on that shape, and the entire
+4.3 ns/iter gap is the **intrinsic identity check** — 5.95 ns/call interpreted,
+~0 compiled (`intrinsic_bits`). Adding the op (check kept) would be 2.4% worse
+in `--jitless` and +1.4% compiled: it fails its own gate. Refused; the lever it
+exposed is the interpreter's check (scope in the same document).
+
 ---
 
 ## 6. The sampler — cooperative self-sampling (methodology)
