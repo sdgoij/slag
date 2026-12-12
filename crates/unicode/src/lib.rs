@@ -8,7 +8,10 @@
 
 use unicode_normalization::UnicodeNormalization;
 
-#[allow(clippy::unreadable_literal)]
+// Generated names keep the test262 property-name separator (`General_Category=`
+// `Cased_Letter` -> `GENERAL_CATEGORY___CASED_LETTER`), so the triple underscore
+// is data; allow the case lint for the whole generated module.
+#[allow(clippy::unreadable_literal, non_upper_case_globals)]
 #[rustfmt::skip]
 mod derived_regexp_tables;
 pub mod tz;
