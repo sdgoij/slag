@@ -5466,6 +5466,15 @@ pub enum DisposalResume {
     DeliverCatch { saved_env: EnvRef, env_depth: usize },
 }
 
+/// Whether a binary/unary step whose operand(s) are Numbers skips the
+/// `RootScope`: a Number is not a GC edge, and no numeric op allocates it
+/// away, so the scope would preserve nothing. `SLAG_SKIP_NUMERIC_ROOTS=0`
+/// restores the unconditional root for a same-binary A/B.
+fn skip_numeric_roots() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SLAG_SKIP_NUMERIC_ROOTS").map_or(true, |v| v != "0"))
+}
+
 impl Vm {
     pub fn new(lexical_env: EnvRef, strict: bool) -> Self {
         Self {
@@ -10432,21 +10441,36 @@ impl Vm {
                 }
                 Step::Unary(op) => {
                     let operand = self.pop();
-                    // The operand was popped off the traced stack; the
-                    // conversion allocates (a user `valueOf`/`toString`).
-                    let mut roots = crux::heap::RootScope::new();
-                    roots.root_value(operand);
-                    let value = crate::expr::eval_unary_value(agent, op, operand)?;
+                    // A Number operand is not a GC edge, and no unary op
+                    // allocates it away, so the root scope is skipped on the
+                    // numeric path (it is only needed to preserve a heap
+                    // operand across a ToPrimitive allocation).
+                    let value = if skip_numeric_roots() && operand.as_number().is_some() {
+                        crate::expr::eval_unary_value(agent, op, operand)?
+                    } else {
+                        let mut roots = crux::heap::RootScope::new();
+                        roots.root_value(operand);
+                        crate::expr::eval_unary_value(agent, op, operand)?
+                    };
                     self.stack.push(value);
                 }
                 Step::Binary(op) => {
                     let right = self.pop();
                     let left = self.pop();
-                    // ToPrimitive/ToString below run user code and allocate.
-                    let mut roots = crux::heap::RootScope::new();
-                    roots.root_value(left);
-                    roots.root_value(right);
-                    let value = Self::binary_inline(agent, *op, &left, &right)?;
+                    let value = if skip_numeric_roots()
+                        && left.as_number().is_some()
+                        && right.as_number().is_some()
+                    {
+                        // Two Numbers are not GC edges and the numeric op
+                        // allocates nothing; ToPrimitive/ToString (the reason
+                        // for the root scope) cannot run.
+                        Self::binary_inline(agent, *op, &left, &right)?
+                    } else {
+                        let mut roots = crux::heap::RootScope::new();
+                        roots.root_value(left);
+                        roots.root_value(right);
+                        Self::binary_inline(agent, *op, &left, &right)?
+                    };
                     self.stack.push(value);
                 }
                 Step::BinaryImm { op, imm } => {

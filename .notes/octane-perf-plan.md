@@ -750,6 +750,16 @@ The mixed rows' 17–21% `runtime::ir` is therefore non-loop interpreted work
 there needs the mixed rows' own step census (they do not expose a corpus
 `bench()`), not a micro-optimisation of a canonical-loop arm.
 
+**Measured (2026-12-11): the numeric-operand root scope was free to skip.** On
+zlib's profile `run_inner_inner` is 14.2% and `RootScope::root_value` 2.0%:
+every interpreted `Binary`/`Unary` opens a `RootScope` and roots its operands
+before the op, but a Number operand is not a GC edge and a numeric op allocates
+nothing (ToPrimitive/ToString, the reason for the scope, cannot run). Skipping
+the scope when the operands are Numbers (`SLAG_SKIP_NUMERIC_ROOTS`) measures
+zlib **+1.8%**, gbemu neutral; the corpus arithmetic rows are neutral with
+identical values. Kept. `BinaryImm` still roots unconditionally — the next
+slice of the same cut.
+
 ### 5.2 The GC pause size (secondary)
 
 Minor pauses 0.3–6.4 ms, 3–10x V8's per pause, but small live sets and few
