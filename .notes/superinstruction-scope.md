@@ -130,22 +130,56 @@ because it compares the callee's raw bits against the realm's
 The interpreter's `do_call_intrinsic` instead goes through
 `Agent::current_realm()` (agent.rs 4183 — a `Handle<Realm>` clone and drop),
 then `Intrinsics::intrinsic` (realm.rs 516 — a `RefCell` borrow plus an
-`Option<Value>`), then the identity compares. That is the whole 5.95 ns.
+`Option<Value>`), then the identity compares. A level-bisect of the seam (0 =
+skip the whole body, 1 = after the stack loads, 2 = after `callee.bits()`,
+3 = after the word lookup) puts the entire cost in the **word lookup**: the
+stack loads and the compare are free, and forcing the function inline did not
+move it. That is the 5.95 ns.
 
-**Scoped replacement cut (not built):** resolve the check against the same
-`intrinsic_bits` array the JIT uses, through a pointer cached on the `Vm` and
-revalidated by the realm's identity (the array is stable for the realm's
-life). The three alternate-identity compares (`map_has`, `string_index_of`)
-read two more slots; the hit arms need no `Value`. Expected ceiling: 4–5 of
-the 5.95 ns, i.e. up to ~0.6% on a row that spends 6% of its interpreted time
-in the check, more on `--jitless` rows that hammer an intrinsic-named method
-with a miss.
+### 4.1 The replacement cut — built, measured, refused
 
-Gate: same-binary seam A/B on `frag_a10` (the check is 8.4% of that row's
-jitless time), the corpus differential exact, and no scored row worse by >2%.
-Do it only as its own cut, with its own `.notes/perf.md` entry.
+Resolve the check against the same `intrinsic_bits` array the JIT uses, with a
+one-entry cache validated by the ambient realm signifier
+(`crux::object::current_realm`, which the execution-context stack mirrors on
+every push/pop). Two cache homes were built and measured — an `Agent` field and
+a thread-local in `ir.rs` — with identical results:
+
+| measurement | before | after |
+|---|---|---|
+| check cost, within-binary seam (10M calls) | 5.95 ns/call | **2.97 ns/call** |
+| amplified probe, 25M calls, jitless | — | **−5.2% (−2.93 ns/call)** |
+| amplified probe, jit mode | — | −0.07% (flat, as expected: the compiled lane never calls it) |
+| full corpus, 5 rounds, jitless total | — | **+1.49%** |
+
+So the mechanism works exactly as scoped — and it is still refused, because of
+the release-layout consequence. The +1.49% is not the check: it comes from
+rows that execute **byte-identical step streams** (the step census matches
+exactly — `control/nested_loops` is 8,008,013 steps per call in both binaries)
+and never reach `do_call_intrinsic`. The same rows run *faster* in the new
+binary when amplified standalone (`declarative_read` −10% at 20M iterations,
+`nested_read` −7%), and `nested_loops` flips to −9.5% in a `--features
+step-stats` build. Their two-binary numbers are placement, not mechanism:
++nested_loops +17% (scaling with the iteration count), hoisted_local +20%,
+declarative_read +15%, object_alloc +17% in the release layout of that build.
+
+The project's gate is the measured row cost, so the cut is refused and
+reverted (the tree is byte-identical to `179a36a7`). The measurement stands for
+a future attempt: if the interpreter's release layout is ever stabilised (an
+alignment pass, `-align-all-functions`), the 3 ns/call is there to take — and
+the amplified probe (25M intrinsic-name calls) is the check's price.
+
+A `LeafOp`-style op would have to keep the check, so it would land at
+`B + 2.97 ns` — still above the fragmented step path; that part of §3 is
+unaffected.
 
 ## 5. What this means for future scoping
+
+- **A two-binary A/B cannot price a change smaller than the release layout.**
+  For this cut the sign of the corpus result flipped between builds of the
+  same source (release vs `--features step-stats`), on rows whose executed
+  step streams are identical. Price small cuts with the within-binary seam;
+  treat the two-binary corpus delta as a gate only after the row's own
+  amplified standalone measurement agrees with it.
 
 - **A dispatch-removal proposal must come with a row where the dispatch is
   measurably more than noise.** The marginal cost of one extra step on a hot

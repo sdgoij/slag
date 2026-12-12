@@ -803,6 +803,15 @@ loop (`.notes/superinstruction-scope.md`) shows the fragmented step path is
 in `--jitless` and +1.4% compiled: it fails its own gate. Refused; the lever it
 exposed is the interpreter's check (scope in the same document).
 
+**Measured and refused (2026-12-12).** The check's replacement (the realm's
+`intrinsic_bits` word behind a signifier-validated cache) does what it was
+scoped to: 5.95 → 2.97 ns/call within-binary, −5.2% on a 25M-call probe, jit
+mode flat. It is still refused: the full corpus's jitless total moves +1.49%
+because unrelated rows (identical step streams, never reaching the check) land
+in a worse release layout, and `control/nested_loops` flips to −9.5% under
+`--features step-stats`. Reverted; the numbers are in the scope document for a
+future attempt on a layout-stabilised interpreter.
+
 ---
 
 ## 6. The sampler — cooperative self-sampling (methodology)
