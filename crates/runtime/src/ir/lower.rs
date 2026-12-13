@@ -57,18 +57,26 @@
 //! Atom and slot operands are narrow (`u16`/`u8`) in the encoding; a payload
 //! that does not fit, or a core op that does not exist for a `Step`, lowers to
 //! [`Op::Trap`]. The notable families are named at the arm that emits the trap.
-//! A `Trap` is also the conservative answer for a payload the core set addresses
-//! only through a pool/side table the pass cannot build: `Push`, `PushStr`,
-//! `CreateFunction`, `CreateArrow`, `TemplateJoin`, object/class method ASTs,
-//! declaration lists, `ForBinding` nodes, destructure patterns, hoist guards and
-//! the register-lane (`RunRegBody`, `FastLoop*`, accumulator counter) steps.
-//! The body's existing constant pool is consulted for a literal; only an
-//! entry that already exists can be referenced, since `lower_body` cannot extend it.
+//!
+//! # Storage
+//!
+//! [`lower_body`] builds a [`CoreBody`]: the instruction stream plus the pools
+//! its operands index. Literals (`Push`, `PushStr`, `BinaryImm` and the
+//! `JumpIf*Imm` family) are interned into `consts`, seeded with the source
+//! body's pool so an existing `PushConst` index stays valid. Family payloads
+//! are stored in [`SideTables`] and addressed by the `imm` field the op
+//! documents: `CreateClosure`/`CreateArrow` (closure sites), `EnterBlock`
+//! (declaration sites) and `PerIteration` (name lists). Families the core set
+//! still has no op for — destructure patterns, for-head bindings, tagged
+//! templates, regexp literals, object/class method ASTs, hoist guards, the
+//! pre-resolved-reference machinery and the register lane — remain [`Op::Trap`].
 #![allow(dead_code)]
 
+use crux::handle::Handle;
 use crux::value::Value;
 use syntax::ast::{AssignOp, BinaryOp, UpdateOp};
 
+use super::core_body::{ClosureSite, CoreBody, DeclSite, SideTables};
 use super::isa::{Inst, NONE, NONE_B, Op};
 use super::{CompiledBody, CompoundRhs, FastLoopVar, RelLimit, Step};
 
@@ -100,11 +108,13 @@ const SWITCH_TEST: u8 = 1;
 /// `ForOfNext`'s `a` when the element stays on the value stack.
 const NO_FOR_OF_BIND: u8 = 0xFF;
 
-/// Translate a whole `Step` body into core instructions.
-pub fn lower_body(body: &CompiledBody) -> Vec<Inst> {
+/// Translate a whole `Step` body into a [`CoreBody`]: the core instructions
+/// plus the constant pool and side tables their operands index.
+pub fn lower_body(body: &CompiledBody) -> CoreBody {
     let mut lower = Lowerer {
-        consts: &body.consts,
+        consts: body.consts.clone(),
         out: Vec::with_capacity(body.steps.len()),
+        side: SideTables::default(),
         step_start: vec![0; body.steps.len() + 1],
         patches: Vec::new(),
     };
@@ -114,7 +124,11 @@ pub fn lower_body(body: &CompiledBody) -> Vec<Inst> {
     }
     lower.step_start[body.steps.len()] = lower.out.len();
     lower.patch();
-    lower.out
+    CoreBody {
+        code: lower.out,
+        consts: lower.consts,
+        side: lower.side,
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -133,14 +147,15 @@ struct Patch {
     target: usize,
 }
 
-struct Lowerer<'a> {
-    consts: &'a [Value],
+struct Lowerer {
+    consts: Vec<Value>,
     out: Vec<Inst>,
+    side: SideTables,
     step_start: Vec<usize>,
     patches: Vec<Patch>,
 }
 
-impl Lowerer<'_> {
+impl Lowerer {
     fn op(&mut self, op: Op) {
         self.out.push(Inst::new(op));
     }
@@ -250,58 +265,63 @@ impl Lowerer<'_> {
         }
     }
 
-    fn const_index(&self, value: Value) -> Option<u32> {
+    /// Intern a value into the constant pool, reusing an entry with identical
+    /// bits.
+    fn intern(&mut self, value: Value) -> u32 {
         let bits = value.bits();
-        self.consts
-            .iter()
-            .position(|pooled| pooled.bits() == bits)
-            .map(|index| index as u32)
-    }
-
-    fn number_const_index(&self, number: f64) -> Option<u32> {
-        self.const_index(Value::Number(number))
-    }
-
-    fn push_value(&mut self, value: Value) {
-        match self.const_index(value) {
-            Some(index) => self.op_imm(Op::Const, index),
-            None => self.trap(),
+        if let Some(index) = self.consts.iter().position(|pooled| pooled.bits() == bits) {
+            return index as u32;
         }
+        let index = self.consts.len() as u32;
+        self.consts.push(value);
+        index
+    }
+
+    /// Push a pooled constant.
+    fn push_value(&mut self, value: Value) {
+        let index = self.intern(value);
+        self.op_imm(Op::Const, index);
     }
 
     /// Push a relational loop limit: a pooled literal, a frame slot or a
     /// declared global.
     fn push_limit(&mut self, limit: RelLimit) {
         match limit {
-            RelLimit::Imm(number) => match self.number_const_index(number) {
-                Some(index) => self.op_imm(Op::Const, index),
-                None => self.trap(),
-            },
+            RelLimit::Imm(number) => self.push_value(Value::Number(number)),
             RelLimit::Slot(slot) => self.slot_op(Op::LoadLocal, slot),
             RelLimit::Global(name) => self.atom_op(Op::LoadGlobal, name),
         }
     }
 
+    /// Compare the value on the stack against `imm`, jumping over the following
+    /// unconditional jump when `op` holds and to `target` when it does not.
+    fn compare_imm_jump(&mut self, op: BinaryOp, imm: f64, target: usize) {
+        let index = self.intern(Value::Number(imm));
+        let Ok(b) = u16::try_from(index) else {
+            self.trap();
+            return;
+        };
+        let at = self.out.len();
+        let skip = at + 2;
+        self.out.push(
+            Inst::new(Op::JumpIfCompareImm)
+                .with_a(op as u8)
+                .with_b(b)
+                .with_jump(at, skip),
+        );
+        self.jump(Op::Jump, target);
+    }
+
     /// `slot <op> imm`, jumping to `target` when the test is false.
     fn compare_slot_imm(&mut self, slot: usize, op: BinaryOp, imm: f64, target: usize) {
         self.slot_op(Op::LoadLocal, slot);
-        match self.number_const_index(imm) {
-            Some(index) => self.op_imm(Op::Const, index),
-            None => self.trap(),
-        }
-        self.op_a(Op::Compare, op as u8);
-        self.jump(Op::JumpIfFalse, target);
+        self.compare_imm_jump(op, imm, target);
     }
 
     /// `name <op> imm`, jumping to `target` when the test is false.
     fn compare_global_imm(&mut self, name: u32, op: BinaryOp, imm: f64, target: usize) {
         self.atom_op(Op::LoadGlobal, name);
-        match self.number_const_index(imm) {
-            Some(index) => self.op_imm(Op::Const, index),
-            None => self.trap(),
-        }
-        self.op_a(Op::Compare, op as u8);
-        self.jump(Op::JumpIfFalse, target);
+        self.compare_imm_jump(op, imm, target);
     }
 
     fn assign_ident(&mut self, name: u32, op: AssignOp, set_name: bool) {
@@ -369,13 +389,7 @@ impl Lowerer<'_> {
 
     fn inc_global(&mut self, name: u32, op: BinaryOp) {
         self.atom_op(Op::LoadGlobal, name);
-        match self.number_const_index(1.0) {
-            Some(index) => self.op_imm(Op::Const, index),
-            None => {
-                self.trap();
-                return;
-            }
-        }
+        self.push_value(Value::Number(1.0));
         self.op_a(Op::Binary, op as u8);
         self.atom_op(Op::StoreGlobal, name);
     }
@@ -448,10 +462,10 @@ impl Lowerer<'_> {
 
             Step::Unary(op) => self.op_a(Op::Unary, *op as u8),
             Step::Binary(op) => self.op_a(Op::Binary, *op as u8),
-            Step::BinaryImm { op, imm } => match self.number_const_index(*imm) {
-                Some(index) => self.op_a_imm(Op::BinaryImm, *op as u8, index),
-                None => self.trap(),
-            },
+            Step::BinaryImm { op, imm } => {
+                let index = self.intern(Value::Number(*imm));
+                self.op_a_imm(Op::BinaryImm, *op as u8, index);
+            }
 
             Step::GetMemberName { name } => self.atom_op(Op::GetMember, *name),
             Step::GetMemberComputed => self.op_ab(Op::GetMember, 1, NONE_B),
@@ -484,10 +498,7 @@ impl Lowerer<'_> {
                 match rhs {
                     CompoundRhs::Slot(rhs_slot) => self.slot_op(Op::LoadLocal, *rhs_slot),
                     CompoundRhs::Global(name) => self.atom_op(Op::LoadGlobal, *name),
-                    CompoundRhs::Imm(imm) => match self.number_const_index(*imm) {
-                        Some(index) => self.op_imm(Op::Const, index),
-                        None => self.trap(),
-                    },
+                    CompoundRhs::Imm(imm) => self.push_value(Value::Number(*imm)),
                     CompoundRhs::Counter => self.trap(),
                 }
                 self.op_a(Op::Binary, *op as u8);
@@ -608,9 +619,48 @@ impl Lowerer<'_> {
             | Step::TaggedTemplate(_) => self.trap(),
             Step::PushSuperCtor | Step::SuperCall | Step::Construct { .. } => self.trap(),
 
-            // Closures and regexp literals need side-table templates.
-            Step::CreateFunction { .. } | Step::CreateArrow { .. } | Step::RegExpLiteral { .. } => {
-                self.trap();
+            Step::RegExpLiteral { .. } => self.trap(),
+            Step::CreateFunction {
+                function,
+                strict,
+                named,
+                outer_chain,
+                per_iteration_chain,
+                site,
+            } => {
+                let index = self.side.push_closure(ClosureSite::Function {
+                    function: function.clone(),
+                    strict: *strict,
+                    named: named.clone(),
+                    outer_chain: outer_chain.clone(),
+                    per_iteration_chain: per_iteration_chain.clone(),
+                    site: site.clone(),
+                });
+                self.op_imm(Op::CreateClosure, index);
+            }
+            Step::CreateArrow {
+                is_async,
+                params,
+                body,
+                strict,
+                named,
+                outer_chain,
+                per_iteration_chain,
+                span,
+                site,
+            } => {
+                let index = self.side.push_closure(ClosureSite::Arrow {
+                    is_async: *is_async,
+                    params: params.clone(),
+                    body: body.clone(),
+                    strict: *strict,
+                    named: named.clone(),
+                    outer_chain: outer_chain.clone(),
+                    per_iteration_chain: per_iteration_chain.clone(),
+                    span: *span,
+                    site: site.clone(),
+                });
+                self.op_imm(Op::CreateArrow, index);
             }
             Step::NewTarget => self.op(Op::NewTarget),
 
@@ -650,7 +700,9 @@ impl Lowerer<'_> {
             | Step::ObjectAccessorComputed { .. } => self.trap(),
             Step::ObjectSpread => self.op(Op::ObjectSpread),
 
-            Step::PushStr(_) => self.trap(),
+            Step::PushStr(text) => {
+                self.push_value(Value::String(Handle::new(text.clone())));
+            }
             Step::PushConst(index) => self.op_imm(Op::Const, *index),
             Step::TemplateSub => self.trap(),
             Step::TemplateJoin { .. } => self.trap(),
@@ -658,7 +710,10 @@ impl Lowerer<'_> {
             Step::ArgsBase | Step::ArgsPush => self.op(Op::Nop),
             Step::ArgsSpread => self.trap(),
 
-            Step::EnterBlock { .. } => self.trap(),
+            Step::EnterBlock { decls } => {
+                let index = self.side.push_declaration(DeclSite::Block(decls.clone()));
+                self.op_imm(Op::EnterBlock, index);
+            }
             Step::LeaveBlock => self.op(Op::LeaveBlock),
             Step::FunctionDecl { .. } => self.trap(),
             Step::FunctionDeclInit { .. } => self.trap(),
@@ -681,7 +736,11 @@ impl Lowerer<'_> {
             Step::FinallyEnd => self.op(Op::FinallyEnd),
             Step::EnterWith => self.trap(),
 
-            Step::PerIteration { .. } | Step::EnterPerIteration { .. } => self.trap(),
+            Step::PerIteration { names } => {
+                let index = self.side.push_name_list(names.clone());
+                self.op_imm(Op::PerIteration, index);
+            }
+            Step::EnterPerIteration { .. } => self.trap(),
             Step::EnterLoopEnv { .. } => self.trap(),
             Step::EnterIterTdzEnv { .. } => self.trap(),
             // Popping a TDZ env matches the block leave's stack effect.

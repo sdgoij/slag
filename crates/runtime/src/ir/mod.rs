@@ -29,6 +29,7 @@ mod bytecode;
 mod cells;
 mod cold;
 mod compile;
+mod core_body;
 mod debug;
 mod exec;
 pub mod isa;

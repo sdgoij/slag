@@ -1,0 +1,389 @@
+//! The lowered core body: fixed-width instructions plus the pools and side
+//! tables their operands address.
+//!
+//! [`super::lower::lower_body`] produces this from a [`CompiledBody`]. The
+//! instruction stream is payload-free: every literal value lives in `consts`,
+//! and every structured payload the core ops address by index lives in
+//! [`SideTables`]. The pools are owned here so the lowering can append to them,
+//! unlike a `Step` body that may only reference its existing `consts`.
+//!
+//! GC values held by the pools (the constant pool, regexp pattern/flags,
+//! template quasis, closure `named` strings, runtime name lists, symbol
+//! property keys, and register-leaf literals) are traced by [`CoreBody`]'s
+//! `Trace` impl.
+#![allow(dead_code)]
+
+use crux::heap::{GcAny, Trace};
+use crux::property::PropertyKey;
+use crux::string::JsString;
+use crux::value::Value;
+use crux::{AtomId, Span};
+use syntax::ast::{
+    ArrowBody, BinaryOp, BindingElement, BindingPattern, Block, Class, ForBinding, Function, Stmt,
+    TemplateLiteral, UpdateOp, VarDeclKind, VarDeclarator,
+};
+
+use super::isa::Inst;
+use super::{CompoundRhs, FastLoopVar, LeafOp, RegOperand, RelLimit};
+use crate::function::{OuterChain, PerIterationChain, SiteCell};
+
+/// A lowered function body: the instruction stream, its constant pool, and the
+/// side tables the op operands index.
+pub struct CoreBody {
+    pub code: Vec<Inst>,
+    pub consts: Vec<Value>,
+    pub side: SideTables,
+}
+
+/// A `RegExp` literal site: the pattern and flags of a `Step::RegExpLiteral`.
+pub struct RegexpSite {
+    pub pattern: JsString,
+    pub flags: JsString,
+}
+
+/// A clause-creation site shared by `Step::CreateFunction`, `Step::CreateArrow`
+/// and `Step::FunctionDeclInit`, and by the object-literal method/accessor
+/// sites (`ObjectMethodName`, `ObjectMethodComputed`, `ObjectAccessorName`,
+/// `ObjectAccessorComputed`).
+pub enum ClosureSite {
+    Function {
+        function: Box<Function>,
+        strict: bool,
+        named: Option<JsString>,
+        outer_chain: OuterChain,
+        per_iteration_chain: PerIterationChain,
+        site: SiteCell,
+    },
+    Arrow {
+        is_async: bool,
+        params: Vec<BindingElement>,
+        body: ArrowBody,
+        strict: bool,
+        named: Option<JsString>,
+        outer_chain: OuterChain,
+        per_iteration_chain: PerIterationChain,
+        span: Span,
+        site: SiteCell,
+    },
+    Declaration {
+        name: AtomId,
+        function: Box<Function>,
+        frame_slot: Option<usize>,
+        context_slot: Option<usize>,
+        outer_chain: OuterChain,
+        per_iteration_chain: PerIterationChain,
+    },
+    MethodName {
+        name: AtomId,
+        function: Function,
+    },
+    MethodComputed {
+        function: Function,
+    },
+    AccessorName {
+        name: AtomId,
+        get: bool,
+        param: Option<BindingElement>,
+        body: Block,
+        span: Span,
+    },
+    AccessorComputed {
+        get: bool,
+        param: Option<BindingElement>,
+        body: Block,
+        span: Span,
+    },
+}
+
+/// A declaration/environment site shared by `Step::FunctionDecl`,
+/// `Step::EnterBlock`, `Step::CatchBind`, `Step::EnterLoopEnv`,
+/// `Step::ClassBegin` and `Step::ClassFinish`.
+pub enum DeclSite {
+    Function(Box<Stmt>),
+    Block(Vec<Stmt>),
+    Catch {
+        param: Option<BindingPattern>,
+        decls: Vec<Stmt>,
+    },
+    Loop {
+        kind: VarDeclKind,
+        decls: Vec<VarDeclarator>,
+    },
+    ClassBegin {
+        class: Box<Class>,
+        key_count: usize,
+    },
+    ClassFinish {
+        class: Box<Class>,
+        binding: Option<AtomId>,
+        key_count: usize,
+    },
+}
+
+/// A fused canonical loop head (`Step::FastLoopHead`).
+pub struct LoopHead {
+    pub var: FastLoopVar,
+    pub op: BinaryOp,
+    pub limit: RelLimit,
+    pub inc: UpdateOp,
+    pub body_start: usize,
+    pub after: usize,
+}
+
+/// A general loop-invariant member-read guard (`Step::HoistMemberGuard`).
+pub struct MemberGuard {
+    pub reads: Vec<(usize, AtomId, usize, bool)>,
+    pub prim_slots: Vec<usize>,
+    pub numbers: bool,
+    pub int_slots: Vec<usize>,
+    pub target: usize,
+}
+
+/// An invariant-global read guard (`Step::HoistGlobalGuard`).
+pub struct GlobalGuard {
+    pub reads: Vec<(AtomId, usize)>,
+    pub env: bool,
+    pub target: usize,
+}
+
+/// The structured payloads a core op addresses by an `imm`/`b` index.
+#[derive(Default)]
+pub struct SideTables {
+    pub regexps: Vec<RegexpSite>,
+    pub templates: Vec<Vec<JsString>>,
+    pub template_literals: Vec<TemplateLiteral>,
+    pub closures: Vec<ClosureSite>,
+    pub declarations: Vec<DeclSite>,
+    pub patterns: Vec<BindingPattern>,
+    pub for_bindings: Vec<ForBinding>,
+    pub name_lists: Vec<Vec<JsString>>,
+    pub name_slices: Vec<Box<[AtomId]>>,
+    pub excluded_keys: Vec<Vec<PropertyKey>>,
+    pub property_keys: Vec<PropertyKey>,
+    pub global_pairs: Vec<Box<[(usize, AtomId)]>>,
+    pub member_guards: Vec<MemberGuard>,
+    pub global_guards: Vec<GlobalGuard>,
+    pub reg_bodies: Vec<Box<[LeafOp]>>,
+    pub arg_slot_lists: Vec<Vec<usize>>,
+    pub compound_rhs: Vec<CompoundRhs>,
+    pub rel_limits: Vec<RelLimit>,
+    pub loop_heads: Vec<LoopHead>,
+    pub loop_vars: Vec<FastLoopVar>,
+}
+
+impl SideTables {
+    pub fn push_regexp(&mut self, pattern: JsString, flags: JsString) -> u32 {
+        let index = self.regexps.len() as u32;
+        self.regexps.push(RegexpSite { pattern, flags });
+        index
+    }
+
+    pub fn push_template(&mut self, quasis: Vec<JsString>) -> u32 {
+        let index = self.templates.len() as u32;
+        self.templates.push(quasis);
+        index
+    }
+
+    pub fn push_template_literal(&mut self, literal: TemplateLiteral) -> u32 {
+        let index = self.template_literals.len() as u32;
+        self.template_literals.push(literal);
+        index
+    }
+
+    pub fn push_closure(&mut self, site: ClosureSite) -> u32 {
+        let index = self.closures.len() as u32;
+        self.closures.push(site);
+        index
+    }
+
+    pub fn push_declaration(&mut self, site: DeclSite) -> u32 {
+        let index = self.declarations.len() as u32;
+        self.declarations.push(site);
+        index
+    }
+
+    pub fn push_pattern(&mut self, pattern: BindingPattern) -> u32 {
+        let index = self.patterns.len() as u32;
+        self.patterns.push(pattern);
+        index
+    }
+
+    pub fn push_for_binding(&mut self, binding: ForBinding) -> u32 {
+        let index = self.for_bindings.len() as u32;
+        self.for_bindings.push(binding);
+        index
+    }
+
+    pub fn push_name_list(&mut self, names: Vec<JsString>) -> u32 {
+        let index = self.name_lists.len() as u32;
+        self.name_lists.push(names);
+        index
+    }
+
+    pub fn push_name_slice(&mut self, names: Box<[AtomId]>) -> u32 {
+        let index = self.name_slices.len() as u32;
+        self.name_slices.push(names);
+        index
+    }
+
+    pub fn push_excluded_keys(&mut self, keys: Vec<PropertyKey>) -> u32 {
+        let index = self.excluded_keys.len() as u32;
+        self.excluded_keys.push(keys);
+        index
+    }
+
+    pub fn push_property_key(&mut self, key: PropertyKey) -> u32 {
+        let index = self.property_keys.len() as u32;
+        self.property_keys.push(key);
+        index
+    }
+
+    pub fn push_global_pairs(&mut self, pairs: Box<[(usize, AtomId)]>) -> u32 {
+        let index = self.global_pairs.len() as u32;
+        self.global_pairs.push(pairs);
+        index
+    }
+
+    pub fn push_member_guard(&mut self, guard: MemberGuard) -> u32 {
+        let index = self.member_guards.len() as u32;
+        self.member_guards.push(guard);
+        index
+    }
+
+    pub fn push_global_guard(&mut self, guard: GlobalGuard) -> u32 {
+        let index = self.global_guards.len() as u32;
+        self.global_guards.push(guard);
+        index
+    }
+
+    pub fn push_reg_body(&mut self, ops: Box<[LeafOp]>) -> u32 {
+        let index = self.reg_bodies.len() as u32;
+        self.reg_bodies.push(ops);
+        index
+    }
+
+    pub fn push_arg_slot_list(&mut self, slots: Vec<usize>) -> u32 {
+        let index = self.arg_slot_lists.len() as u32;
+        self.arg_slot_lists.push(slots);
+        index
+    }
+
+    pub fn push_compound_rhs(&mut self, rhs: CompoundRhs) -> u32 {
+        let index = self.compound_rhs.len() as u32;
+        self.compound_rhs.push(rhs);
+        index
+    }
+
+    pub fn push_rel_limit(&mut self, limit: RelLimit) -> u32 {
+        let index = self.rel_limits.len() as u32;
+        self.rel_limits.push(limit);
+        index
+    }
+
+    pub fn push_loop_head(&mut self, head: LoopHead) -> u32 {
+        let index = self.loop_heads.len() as u32;
+        self.loop_heads.push(head);
+        index
+    }
+
+    pub fn push_loop_var(&mut self, var: FastLoopVar) -> u32 {
+        let index = self.loop_vars.len() as u32;
+        self.loop_vars.push(var);
+        index
+    }
+}
+
+impl Trace for CoreBody {
+    fn trace(&self, visit: &mut dyn FnMut(GcAny)) {
+        for value in &self.consts {
+            value.trace(visit);
+        }
+        self.side.trace(visit);
+    }
+}
+
+impl Trace for SideTables {
+    fn trace(&self, visit: &mut dyn FnMut(GcAny)) {
+        for regexp in &self.regexps {
+            regexp.pattern.trace(visit);
+            regexp.flags.trace(visit);
+        }
+        for template in &self.templates {
+            for quasi in template {
+                quasi.trace(visit);
+            }
+        }
+        for closure in &self.closures {
+            closure.trace(visit);
+        }
+        for names in &self.name_lists {
+            for name in names {
+                name.trace(visit);
+            }
+        }
+        for keys in &self.excluded_keys {
+            trace_keys(keys, visit);
+        }
+        trace_keys(&self.property_keys, visit);
+        for ops in &self.reg_bodies {
+            for op in ops.iter() {
+                trace_leaf_op(op, visit);
+            }
+        }
+    }
+}
+
+impl Trace for ClosureSite {
+    fn trace(&self, visit: &mut dyn FnMut(GcAny)) {
+        match self {
+            ClosureSite::Function {
+                named: Some(name), ..
+            }
+            | ClosureSite::Arrow {
+                named: Some(name), ..
+            } => name.trace(visit),
+            _ => {}
+        }
+    }
+}
+
+fn trace_keys(keys: &[PropertyKey], visit: &mut dyn FnMut(GcAny)) {
+    for key in keys {
+        if let PropertyKey::Symbol(symbol) = key {
+            symbol.trace(visit);
+        }
+    }
+}
+
+/// Trace a register op's literal heap values, mirroring the `Step` body's
+/// `RunRegBody` arm.
+fn trace_leaf_op(op: &LeafOp, visit: &mut dyn FnMut(GcAny)) {
+    let operand = |operand: &RegOperand, visit: &mut dyn FnMut(GcAny)| {
+        if let RegOperand::Const(value) = operand {
+            value.trace(visit);
+        }
+    };
+    match op {
+        LeafOp::LoadConst(value) | LeafOp::BinConst { value, .. } => value.trace(visit),
+        LeafOp::StoreMemberName { value, .. } => operand(value, visit),
+        LeafOp::StoreMemberComputed { key, value } => {
+            operand(key, visit);
+            operand(value, visit);
+        }
+        LeafOp::StoreMemberComputedSlot { key, value, .. } => {
+            operand(key, visit);
+            operand(value, visit);
+        }
+        LeafOp::StoreMemberComputedLocal { key, .. } => operand(key, visit),
+        LeafOp::CompoundMemberComputedLocal { key, rhs, .. } => {
+            operand(key, visit);
+            operand(rhs, visit);
+        }
+        LeafOp::CompoundMemberNameLocal { rhs, .. } => operand(rhs, visit),
+        LeafOp::UpdateMemberComputedLocal { key, .. } => operand(key, visit),
+        LeafOp::GetMemberComputed { key, .. } | LeafOp::GetMemberComputedLocal { key, .. } => {
+            operand(key, visit);
+        }
+        _ => {}
+    }
+}
