@@ -21,7 +21,9 @@ trap is a skill, not a note; a decision is an ADR.
 `../../.notes/` is the **archived** build-out record — forty-odd overlapping
 plans, frozen on 2026-12-12. It is still cited by code comments and skills for
 provenance, and it is the raw material for the ADR extraction. Do not add to it;
-new text lands here.
+new text lands here. Do not read it in a session unless the user explicitly asks
+you to dive into the archive: it is frozen history, not a plan of record, and a
+match there does not make a decision or a number current.
 
 ## Conventions
 

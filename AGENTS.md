@@ -19,7 +19,8 @@ Where the rest lives:
 - `.agents/notes/` — design notes and the live performance journal.
 - `.agents/skills/<name>/SKILL.md` — procedures and subsystem traps, loaded on demand.
 - `.notes/` — **archived** (frozen journals, plans, and measurements; see
-  `.notes/README.md`). Do not add to it, and do not take a current number from it.
+  `.notes/README.md`). Do not add to it, do not take a current number from it, and
+  do not read it unless the user explicitly asks you to dive into the archive.
 
 ## The iron rule
 
@@ -274,9 +275,12 @@ tests pass.
   `.agents/skills/<name>/SKILL.md`; the user-facing surface in `README.md`, the
   plan and status in `PLAN.md`, the knobs in `ENVIRONMENT.md`.
 - `.notes/` is **archived**: frozen, unmaintained, and the source for the ADR
-  extraction. Do not add to it; new text goes to `.agents/notes/`. Historical
-  citations from code and skills that point at `.notes/` stay valid — the files
-  are frozen, so do not rewrite them.
+  extraction. Do not add to it; new text goes to `.agents/notes/`. Do not read or
+  cite it in a session unless the user explicitly asks you to dive into the
+  archive: it is frozen history, not a plan of record, and finding something there
+  is not evidence that a decision or a number is current. Historical citations
+  from code and skills that point at `.notes/` stay valid — the files are frozen,
+  so do not rewrite them.
 - A change's documentation ships in the same commit. A change that moves a rule
   moves the paragraph that explains it.
 - **A rule is a trap a change must avoid or follow**, non-obvious, repeatedly
