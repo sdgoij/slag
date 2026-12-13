@@ -13,6 +13,11 @@
 //! `Trace` impl.
 #![allow(dead_code)]
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::OnceLock;
+
 use crux::heap::{GcAny, Trace};
 use crux::property::PropertyKey;
 use crux::string::JsString;
@@ -24,7 +29,7 @@ use syntax::ast::{
 };
 
 use super::isa::Inst;
-use super::{CompoundRhs, FastLoopVar, LeafOp, RegOperand, RelLimit};
+use super::{CompiledBody, CompoundRhs, FastLoopVar, Handler, LeafOp, RegOperand, RelLimit};
 use crate::function::{OuterChain, PerIterationChain, SiteCell};
 
 /// A lowered function body: the instruction stream, its constant pool, and the
@@ -33,6 +38,12 @@ pub struct CoreBody {
     pub code: Vec<Inst>,
     pub consts: Vec<Value>,
     pub side: SideTables,
+    /// The `try` handler table with its ranges and targets translated from
+    /// `Step` indices to instruction indices. The control machinery
+    /// (`control_transfer`, `throw_machinery`) compares them against the core
+    /// instruction pointer, so the tuple the caller supplies must already be in
+    /// that space.
+    pub handlers: Vec<Handler>,
 }
 
 /// A `RegExp` literal site: the pattern and flags of a `Step::RegExpLiteral`.
@@ -386,4 +397,72 @@ fn trace_leaf_op(op: &LeafOp, visit: &mut dyn FnMut(GcAny)) {
         }
         _ => {}
     }
+}
+
+/// Whether the core-ISA interpreter is selected (`SLAG_IR=core`).
+///
+/// The environment is read once into a `OnceLock`, so a body dispatch pays a
+/// single atomic load and never an `env::var` call on the hot path. Unset (or
+/// any other value) keeps the existing `Step` interpreter.
+pub(crate) fn core_selected() -> bool {
+    static SELECTED: OnceLock<bool> = OnceLock::new();
+    *SELECTED.get_or_init(|| matches!(std::env::var("SLAG_IR").as_deref(), Ok("core")))
+}
+
+thread_local! {
+    /// One lowered body per live `CompiledBody`, keyed by the identity of its
+    /// step buffer. Thread-local because a `CompiledBody` is `Rc`-owned and can
+    /// only be traced on the thread that owns it.
+    static CORE_BODIES: RefCell<HashMap<(usize, usize), Rc<CoreBody>>> =
+        RefCell::new(HashMap::new());
+}
+
+/// The step buffer is owned by the body and never reallocated after compile, so
+/// its `(address, len)` is a stable identity across a move of the
+/// `CompiledBody` struct (which the GC address is not). Two empty step buffers
+/// share Rust's dangling pointer but both lower to an empty program.
+fn core_key(body: &CompiledBody) -> (usize, usize) {
+    (body.steps.as_ptr() as usize, body.steps.len())
+}
+
+fn lookup(body: &CompiledBody) -> Option<Rc<CoreBody>> {
+    let key = core_key(body);
+    CORE_BODIES.with(|table| table.borrow().get(&key).cloned())
+}
+
+/// The core body for `body`, lowering it on first use and reusing the result
+/// for the body's lifetime.
+pub(crate) fn core_body_for(body: &CompiledBody) -> Rc<CoreBody> {
+    if let Some(cached) = lookup(body) {
+        return cached;
+    }
+    let lowered = Rc::new(super::lower::lower_body(body));
+    let key = core_key(body);
+    CORE_BODIES.with(|table| {
+        table.borrow_mut().insert(key, lowered.clone());
+    });
+    lowered
+}
+
+/// Trace a body's cached core body. A no-op unless the seam is on and the body
+/// has actually been lowered, so the `Step`-path trace is unchanged.
+pub(crate) fn trace_core_body(body: &CompiledBody, visit: &mut dyn FnMut(GcAny)) {
+    if !core_selected() {
+        return;
+    }
+    if let Some(cached) = lookup(body) {
+        CoreBody::trace(&cached, visit);
+    }
+}
+
+/// Drop a body's cached core body (from `CompiledBody::drop`), so a recycled
+/// step buffer cannot serve a stale program.
+pub(crate) fn forget_core_body(body: &CompiledBody) {
+    if !core_selected() {
+        return;
+    }
+    let key = core_key(body);
+    CORE_BODIES.with(|table| {
+        table.borrow_mut().remove(&key);
+    });
 }

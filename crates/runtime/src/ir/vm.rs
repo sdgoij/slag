@@ -5423,6 +5423,9 @@ impl Vm {
         body: &CompiledBody,
         caller: Option<&std::rc::Rc<CompiledBody>>,
     ) -> Result<VmOutcome, JsError> {
+        if super::core_body::core_selected() {
+            return self.run_core_segment(agent, body);
+        }
         let Some(ops) = body.reg_ops.as_deref() else {
             return self.run_inner_inner(agent, body);
         };
@@ -5446,6 +5449,25 @@ impl Vm {
                 Err(error)
             }
         }
+    }
+
+    /// Run one segment of the current body on the core-ISA interpreter. The
+    /// outcome vocabulary is the driver's: a withdrawn call, tail call,
+    /// suspension or pending control is returned unperformed, exactly as
+    /// `run_inner_inner` returns it, so the driver's handoff is shared rather
+    /// than forked.
+    fn run_core_segment(
+        &mut self,
+        agent: &mut Agent,
+        body: &CompiledBody,
+    ) -> Result<VmOutcome, JsError> {
+        let core = super::core_body::core_body_for(body);
+        let run = super::exec::CoreRun {
+            scope: body.scope.as_ref(),
+            env_constant: body.env_constant,
+            handlers: &core.handlers,
+        };
+        super::exec::run_core(self, agent, core.as_ref(), &run)
     }
 
     fn run_inner_impl(

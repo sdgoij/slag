@@ -107,7 +107,7 @@ use syntax::ast::{AssignOp, BinaryOp, UpdateOp};
 
 use super::core_body::{ClosureSite, CoreBody, DeclSite, GlobalGuard, MemberGuard, SideTables};
 use super::isa::{Inst, NONE, NONE_A, NONE_B, Op};
-use super::{CompiledBody, CompoundRhs, FastLoopVar, RelLimit, Step};
+use super::{CatchHandler, CompiledBody, CompoundRhs, FastLoopVar, Handler, RelLimit, Step};
 
 const COMPLETION_SET: u8 = 0;
 const COMPLETION_RESET: u8 = 1;
@@ -180,10 +180,31 @@ pub fn lower_body(body: &CompiledBody) -> CoreBody {
     }
     lower.step_start[body.steps.len()] = lower.out.len();
     lower.patch();
+    let end = lower.out.len();
+    let step_start = std::mem::take(&mut lower.step_start);
+    let at = |step: usize| step_start.get(step).copied().unwrap_or(end);
+    // The handler table moves into instruction-index space with the rest of the
+    // program: `run_core` keeps `Vm::ip` as an instruction index, so the try
+    // machinery's ranges and catch/finally targets must share that space.
+    let handlers: Vec<Handler> = body
+        .handlers
+        .iter()
+        .map(|handler| Handler {
+            start: at(handler.start),
+            try_end: at(handler.try_end),
+            catch: handler.catch.map(|catch| CatchHandler {
+                start: at(catch.start),
+                end: at(catch.end),
+            }),
+            finally: handler.finally.map(&at),
+            finally_end: at(handler.finally_end),
+        })
+        .collect();
     CoreBody {
         code: lower.out,
         consts: lower.consts,
         side: lower.side,
+        handlers,
     }
 }
 

@@ -2767,6 +2767,18 @@ impl Trace for CompiledBody {
                 cell.callee.trace(visit);
             }
         }
+        // The lowered core body owns its own pool/side-table copies of the
+        // literal heap values; trace them where they live. A no-op unless the
+        // `SLAG_IR=core` seam is on and the body has been lowered.
+        super::core_body::trace_core_body(self, visit);
+    }
+}
+
+impl Drop for CompiledBody {
+    fn drop(&mut self) {
+        // Evict the side-table entry for the `SLAG_IR=core` seam so a recycled
+        // step buffer cannot serve a stale program.
+        super::core_body::forget_core_body(self);
     }
 }
 
