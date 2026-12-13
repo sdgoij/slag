@@ -4770,6 +4770,12 @@ impl Vm {
         })
     }
 
+    /// The statement-list completion saves (see `list_stack`), exposed for the
+    /// core interpreter's `Op::Completion` list sub-cases.
+    pub(crate) fn list_stack_mut(&mut self) -> &mut Vec<(Value, bool)> {
+        &mut self.list_stack
+    }
+
     pub(crate) fn restore_env(&mut self, env: EnvRef, depth: usize) {
         // A control transfer's leave_scopes may have pre-popped envs a
         // finally's frame restore must re-establish: the finally body runs

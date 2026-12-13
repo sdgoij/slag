@@ -33,6 +33,13 @@ pub const NONE: u32 = u32::MAX;
 /// Operand sentinel for the 16-bit `b` field.
 pub const NONE_B: u16 = u16::MAX;
 
+/// Operand sentinel for the 8-bit `a` field: "argument count is dynamic". A
+/// call-family op whose arguments were built by `ArgsSpread` reads the argument
+/// base from `Vm::args_base_stack` and uses `stack.len() - base` as the count.
+/// A static count can never be 255 (`FAST_CALL_MAX_ARGS` is 64), so the value is
+/// unambiguous.
+pub const NONE_A: u8 = u8::MAX;
+
 /// Opcodes. Family sub-cases live in the `a` field, so the table stays small
 /// and every arm of the interpreter is the same shape.
 #[allow(dead_code)]
@@ -54,7 +61,8 @@ pub enum Op {
     StoreContext,
     LoadPerIteration,
     StorePerIteration,
-    /// `b` = atom id.
+    /// `a` = 0 reads/writes `b` (an atom id); `a` = 1 flushes/reloads the
+    /// `global_pairs` list in `imm` (`b` is `NONE_B`).
     LoadGlobal,
     StoreGlobal,
     /// `a` = flags (typeof, delete, declaration form), `b` = atom id.
@@ -74,7 +82,8 @@ pub enum Op {
     NewTarget,
     /// `a` = operation.
     Unary,
-    /// `a` = operation.
+    /// `a` = operation. `b` = [`NONE_B`] selects the fused compound form: the
+    /// right operand is `SideTables::compound_rhs[imm]` instead of the stack.
     Binary,
     /// `a` = operation, `imm` = constant pool index.
     BinaryImm,
@@ -85,30 +94,42 @@ pub enum Op {
     /// `imm` = relative displacement.
     Jump,
     JumpIfTrue,
+    /// `a` = 0 tests the popped value; `a` = 1/2 is a loop-invariant-read guard
+    /// (`b` = `SideTables::member_guards`/`global_guards` index) that jumps when
+    /// the guard misses and leaves the value stack untouched.
     JumpIfFalse,
     JumpIfTrueKeep,
     JumpIfFalseKeep,
     JumpIfNullish,
     JumpIfNotNullish,
-    /// `a` = comparison, `imm` = relative displacement.
+    /// `a` = comparison; the right operand is `SideTables::rel_limits[b]` and
+    /// the left is popped from the stack; `imm` = relative displacement.
     JumpIfCompare,
     /// `a` = comparison, `b` = constant pool index, `imm` = displacement.
     JumpIfCompareImm,
-    /// `a` = argument count, `b` = callee slot or NONE_B (accumulator).
+    /// `a` = argument count or [`NONE_A`] (dynamic, from `args_base_stack`);
+    /// `b` = callee slot or NONE_B (accumulator); `imm` = 1 for a direct eval.
     Call,
-    /// `a` = argument count, `b` = atom id.
+    /// `a` = argument count, `b` = atom id; `imm` = an
+    /// `arg_slot_lists` index when the fused store form supplies its arguments
+    /// from frame slots, else [`NONE`].
     CallGlobal,
-    /// `a` = argument count, `b` = callee slot.
+    /// `a` = argument count, `b` = callee slot; `imm` = an
+    /// `arg_slot_lists` index when the fused store form supplies its arguments
+    /// from frame slots, else [`NONE`].
     CallSlot,
     /// `a` = intrinsic kind, `b` = argument count.
     CallIntrinsic,
-    /// `a` = argument count.
+    /// `a` = argument count or [`NONE_A`] (dynamic, from `args_base_stack`).
     Construct,
-    /// `a` = argument count.
+    /// `a` = argument count or [`NONE_A`] (dynamic, from `args_base_stack`);
+    /// `imm` = 1 for a direct eval.
     TailCall,
     Return,
     ReturnUndefined,
-    /// `imm` = descriptor pool index.
+    /// `a` selects the form: 0 = ordinary object (`imm` = [`NONE`]); 1 = the
+    /// whole-literal fast create over `name_slices[imm]`; 4 = the arguments
+    /// object (`b` = frame slot, `imm` = `name_slices` of the mapped formals).
     NewObject,
     /// `b` = atom id, `a` = attributes.
     ObjectKey,
@@ -141,12 +162,68 @@ pub enum Op {
     YieldStar,
     /// `a` = sub-case (save, restore, set, reset, normalize).
     Completion,
-    /// `a` = sub-case (begin, next, rest, close, key, value).
+    /// `a` = sub-case: begin 0, next 1, rest 2, close 3, undef 6,
+    /// object-coercible 7, object-key 8, object-key-computed 9,
+    /// object-key-store 10, object-key-get 11, object-rest 12, object-end 13,
+    /// pattern 14, decl-init 15. `imm` is a side-table index (a jump target for
+    /// undef).
     Destructure,
     /// `a` = sub-case (begin, heritage, finish).
     Class,
     /// `a` = sub-case (discriminant, test).
     Switch,
+    /// `imm` = regular-expression site.
+    NewRegExp,
+    /// `imm` = template quasi list.
+    TemplateJoin,
+    /// The `a` field is unused; the top of the stack is the substitution.
+    TemplateSub,
+    /// `a` = substitution count, `imm` = tagged-template site.
+    TaggedTemplate,
+    /// `a` = 0 local (`b` = slot), 1 global (`b` = atom), 2 pattern (`imm` = site).
+    ForInBind,
+    /// Ends the iteration environment.
+    ForInRestore,
+    /// Same encoding as `ForInBind`.
+    ForOfBind,
+    ForOfRestore,
+    /// Pushes the super constructor.
+    SuperCtor,
+    /// `a` = [`NONE_A`] (the argument base is in `args_base_stack`); `imm` = 1
+    /// for the construct call.
+    SuperCall,
+    /// `a` = argument count, `b` = atom id.
+    CallIdent,
+    /// `a` = argument count, `b` = atom id.
+    TailCallGlobal,
+    /// `a` = argument count, `b` = slot.
+    TailCallSlot,
+    /// `imm` = absolute instruction target.
+    Break,
+    /// `imm` = absolute instruction target.
+    Continue,
+    /// Enters a `with` scope over the value on the stack.
+    EnterWith,
+    /// `imm` = absolute instruction target.
+    TypedArrayLengthHoist,
+    /// Converts the accumulator's key to a property key.
+    ObjectKeyToPropertyKey,
+    /// `a` = 0 begins an argument build (push `stack.len()` onto
+    /// `args_base_stack`); `a` = 1 pops the iterable on top and spreads its
+    /// elements onto the value stack.
+    ArgsSpread,
+    /// `a` = argument count (1 specifier, 2 with options); `imm` = the
+    /// `syntax::ast::ImportPhase` discriminant.
+    ImportCall,
+    ImportMeta,
+    /// `b` = private name atom.
+    GetPrivate,
+    /// `b` = private name atom, `a` = assigned operation.
+    AssignPrivate,
+    /// `b` = private name atom, `a` = update operation and prefix bit.
+    UpdatePrivate,
+    /// `b` = private name atom.
+    PrivateIn,
     DebugCheck,
     Nop,
     /// Reached on an invalid opcode byte, never emitted.
@@ -230,6 +307,31 @@ impl Op {
         Op::Destructure,
         Op::Class,
         Op::Switch,
+        Op::NewRegExp,
+        Op::TemplateJoin,
+        Op::TemplateSub,
+        Op::TaggedTemplate,
+        Op::ForInBind,
+        Op::ForInRestore,
+        Op::ForOfBind,
+        Op::ForOfRestore,
+        Op::SuperCtor,
+        Op::SuperCall,
+        Op::CallIdent,
+        Op::TailCallGlobal,
+        Op::TailCallSlot,
+        Op::Break,
+        Op::Continue,
+        Op::EnterWith,
+        Op::TypedArrayLengthHoist,
+        Op::ObjectKeyToPropertyKey,
+        Op::ArgsSpread,
+        Op::ImportCall,
+        Op::ImportMeta,
+        Op::GetPrivate,
+        Op::AssignPrivate,
+        Op::UpdatePrivate,
+        Op::PrivateIn,
         Op::DebugCheck,
         Op::Nop,
         Op::Trap,

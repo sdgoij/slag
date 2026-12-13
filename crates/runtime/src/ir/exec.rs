@@ -14,15 +14,20 @@
 //! * Atom operands are raw: the lowering stores the `AtomId` in `b` and traps
 //!   when it does not fit `u16`, so there is no atom side table.
 //! * `imm` jump displacements are relative to the instruction (`Inst::jump_target`);
-//!   `imm` pool indices address [`CoreMeta::constants`] or a [`CoreTables`] side
-//!   table; the loop targets in `ForIn*`/`ForOf*` and `Op::Switch`'s test
-//!   target are absolute instruction indices.
-//! * [`CoreTables::handlers`] is indexed by instruction, so the `try` machinery
+//!   `imm` pool indices address [`CoreBody::consts`] or a
+//!   [`super::core_body::SideTables`] table; the loop targets in `ForIn*`/`ForOf*`
+//!   and `Op::Switch`'s test target are absolute instruction indices.
+//! * [`CoreRun::handlers`] is indexed by instruction, so the `try` machinery
 //!   (`control_transfer`, `throw_machinery`) resumes at instruction boundaries.
 //! * Call ops keep the VM's layouts: `Call`/`CallSlot`/`CallGlobal` take their
 //!   arguments on the stack with an `undefined` receiver (slot/global callee) or
 //!   `[this, callee, args..]` (accumulator callee); `Construct` takes
 //!   `[callee, args..]`; `TailCall` takes `[this, callee, args..]`.
+//! * `ArgsSpread a=0` records the current stack length on
+//!   `Vm::args_base_stack`; `a=1` spreads the top iterable onto the value stack.
+//!   A call-family op whose `a` is [`super::isa::NONE_A`] pops that base and uses
+//!   `stack.len() - base` as its argument count, so a spread argument list needs
+//!   no static count.
 #![allow(dead_code)]
 
 use crux::error::{ErrorKind, JsError};
@@ -30,9 +35,13 @@ use crux::handle::Handle;
 use crux::property::PropertyKey;
 use crux::string::JsString;
 use crux::value::{Value, ValueKind};
-use syntax::ast::{AssignOp, BinaryOp, PropertyName, Stmt, UnaryOp, UpdateOp};
+use syntax::ast::{
+    AssignOp, BinaryOp, BindingPattern, Class, PropertyName, Stmt, StmtKind, UnaryOp, UpdateOp,
+    VarDeclKind, VarDeclarator,
+};
 
-use super::isa::{Inst, NONE, NONE_B, Op};
+use super::core_body::{ClosureSite, CoreBody, DeclSite, GlobalGuard, MemberGuard};
+use super::isa::{NONE, NONE_A, NONE_B, Op};
 use super::*;
 use crate::agent::Agent;
 use crate::context::{Reference, ReferenceBase, get_new_target, resolve_binding, to_property_key};
@@ -43,33 +52,53 @@ use crate::flow::Completion;
 /// `ForOfNext`'s `a` when the element stays on the value stack.
 const NO_FOR_OF_BIND: u8 = 0xFF;
 
-/// Lowering-provided side tables. Each pool is addressed by an `imm` field of
-/// the matching op; the interpreter never synthesizes one. Atom operands are
-/// not pooled: the lowering stores the `AtomId` directly in `b` (trapping when
-/// it does not fit), so there is no atom table.
-#[derive(Debug, Default, Clone)]
-pub struct CoreTables {
-    /// `Op::PerIteration` name lists.
-    pub name_lists: Vec<Vec<JsString>>,
-    /// `Op::EnterBlock` declaration sets.
-    pub blocks: Vec<Vec<Stmt>>,
-    /// `try` handlers, **indexed by instruction**: `Op::EnterTry`'s `imm` and
-    /// the `ip` values `control_transfer`/`throw_machinery` compare against are
-    /// instruction indices.
-    pub handlers: Vec<Handler>,
-}
+/// `ArgsSpread`'s `a`: 0 begins the argument build, 1 spreads the top value.
+const ARGS_BEGIN: u8 = 0;
+const ARGS_SPREAD: u8 = 1;
 
-/// The per-body metadata a core run needs: the constant pool, the certified
-/// frame layout, the side tables, and whether the lexical environment is fixed.
+/// `JumpIfFalse`'s `a` when it is a loop-invariant-read guard.
+const GUARD_MEMBER: u8 = 1;
+const GUARD_GLOBAL: u8 = 2;
+
+/// `LoadGlobal`/`StoreGlobal`'s `a` when `imm` addresses a `global_pairs` list.
+const GLOBAL_PAIRS: u8 = 1;
+
+/// `Op::Destructure` sub-cases. These mirror the lowering's constants: `4` and
+/// `5` are unused, and the whole-pattern forms live at `14`/`15`.
+const DESTRUCTURE_BEGIN: u8 = 0;
+const DESTRUCTURE_NEXT: u8 = 1;
+const DESTRUCTURE_REST: u8 = 2;
+const DESTRUCTURE_CLOSE: u8 = 3;
+const DESTRUCTURE_UNDEF: u8 = 6;
+const DESTRUCTURE_OBJ_COERCIBLE: u8 = 7;
+const DESTRUCTURE_OBJ_KEY: u8 = 8;
+const DESTRUCTURE_OBJ_KEY_COMPUTED: u8 = 9;
+const DESTRUCTURE_OBJ_KEY_STORE: u8 = 10;
+const DESTRUCTURE_OBJ_KEY_GET: u8 = 11;
+const DESTRUCTURE_OBJ_REST: u8 = 12;
+const DESTRUCTURE_OBJ_END: u8 = 13;
+const DESTRUCTURE_PATTERN: u8 = 14;
+const DESTRUCTURE_DECL_INIT: u8 = 15;
+
+/// `Op::Class` sub-cases. `1` and `2` are the lowering's heritage and key
+/// conversion; `0` and `3` are the class-begin/class-finish declaration forms.
+const CLASS_BEGIN: u8 = 0;
+const CLASS_HERITAGE: u8 = 1;
+const CLASS_KEY: u8 = 2;
+const CLASS_FINISH: u8 = 3;
+
+/// The run-scoped metadata a [`CoreBody`] does not carry: the certified scope
+/// (for block-environment transparency), whether the lexical environment is
+/// fixed for the whole run, and the `try` handler table the control machinery
+/// indexes by instruction.
 #[derive(Clone, Copy)]
-pub struct CoreMeta<'a> {
-    pub constants: &'a [Value],
+pub struct CoreRun<'a> {
     pub scope: Option<&'a ScopeInfo>,
-    pub tables: &'a CoreTables,
     pub env_constant: bool,
+    pub handlers: &'a [Handler],
 }
 
-/// Execute `code` against the VM's current activation (frame, context chain,
+/// Execute `body` against the VM's current activation (frame, context chain,
 /// value stack), returning the same outcome vocabulary `Vm::run_inner` uses.
 ///
 /// The caller owns body entry/exit: the frame must already be set up and the
@@ -79,10 +108,11 @@ pub struct CoreMeta<'a> {
 pub fn run_core(
     vm: &mut Vm,
     agent: &mut Agent,
-    code: &[Inst],
-    meta: &CoreMeta<'_>,
+    body: &CoreBody,
+    run: &CoreRun<'_>,
 ) -> Result<VmOutcome, JsError> {
-    let carrier = make_carrier(meta);
+    let carrier = make_carrier(body, run);
+    let code = &body.code;
     loop {
         let at = vm.ip;
         let Some(inst) = code.get(at).copied() else {
@@ -93,7 +123,7 @@ pub fn run_core(
             }));
         };
         vm.ip += 1;
-        if !meta.env_constant
+        if !run.env_constant
             && let Ok(mut context) = agent.running_context_mut()
             && !Handle::ptr_eq(context.lexical_environment, vm.lexical_env)
         {
@@ -102,7 +132,7 @@ pub fn run_core(
         match inst.op() {
             // ----- stack / constants -----
             Op::Const => vm.stack.push(
-                meta.constants
+                body.consts
                     .get(inst.imm() as usize)
                     .copied()
                     .unwrap_or(Value::Undefined),
@@ -191,23 +221,59 @@ pub fn run_core(
 
             // ----- globals and identifiers -----
             Op::LoadGlobal => {
-                let name = atom(meta, inst.b())?;
-                let value = vm.load_global_value(agent, name)?;
-                vm.stack.push(value);
+                if inst.a() == GLOBAL_PAIRS {
+                    let pairs = body
+                        .side
+                        .global_pairs
+                        .get(inst.imm() as usize)
+                        .ok_or_else(|| internal(Op::LoadGlobal, "global pairs out of range"))?;
+                    for &(slot, name) in pairs.iter() {
+                        let value = match vm.try_global_var_cell_read(agent, name) {
+                            Some(value) => value,
+                            None => vm.load_global_value(agent, name)?,
+                        };
+                        *vm.frame_get_mut(slot) = value;
+                    }
+                } else {
+                    let name = atom(inst.b());
+                    let value = vm.load_global_value(agent, name)?;
+                    vm.stack.push(value);
+                }
             }
             Op::StoreGlobal => {
-                let name = atom(meta, inst.b())?;
-                let value = vm.pop();
-                vm.store_global_value(agent, name, value)?;
+                if inst.a() == GLOBAL_PAIRS {
+                    let pairs = body
+                        .side
+                        .global_pairs
+                        .get(inst.imm() as usize)
+                        .ok_or_else(|| internal(Op::StoreGlobal, "global pairs out of range"))?;
+                    for &(slot, name) in pairs.iter() {
+                        let value = *vm.frame_get(slot);
+                        if value.is_uninitialized() {
+                            return Err(uninitialized());
+                        }
+                        if !vm.strict
+                            && let Some(current) = vm.try_global_var_cell_read(agent, name)
+                            && current.bits() == value.bits()
+                        {
+                            continue;
+                        }
+                        vm.store_global_value(agent, name, value)?;
+                    }
+                } else {
+                    let name = atom(inst.b());
+                    let value = vm.pop();
+                    vm.store_global_value(agent, name, value)?;
+                }
             }
             Op::LoadIdent => {
-                let name = atom(meta, inst.b())?;
+                let name = atom(inst.b());
                 let reference = resolve_binding(agent, &crux::lookup(name), vm.strict)?;
                 let value = crate::context::get_value(agent, &reference)?;
                 vm.stack.push(value);
             }
             Op::StoreIdent => {
-                let name = atom(meta, inst.b())?;
+                let name = atom(inst.b());
                 let value = vm.pop();
                 let reference = resolve_binding(agent, &crux::lookup(name), vm.strict)?;
                 crate::context::put_value(agent, &reference, value)?;
@@ -215,7 +281,7 @@ pub fn run_core(
             }
             Op::Delete => match inst.a() {
                 0 => {
-                    let name = atom(meta, inst.b())?;
+                    let name = atom(inst.b());
                     let reference = resolve_binding(agent, &crux::lookup(name), vm.strict)?;
                     let deleted = crate::context::delete_property_or_throw(agent, &reference)?;
                     vm.stack.push(Value::Boolean(deleted));
@@ -232,7 +298,7 @@ pub fn run_core(
                     }
                     let name = match key {
                         Some(key) => to_property_key(agent, &key)?,
-                        None => PropertyKey::from_js_string(&crux::lookup(atom(meta, inst.b())?)),
+                        None => PropertyKey::from_js_string(&crux::lookup(atom(inst.b()))),
                     };
                     let reference = Reference {
                         base: ReferenceBase::Value(object),
@@ -254,7 +320,7 @@ pub fn run_core(
             },
             Op::Typeof => {
                 let value = if inst.a() == 1 {
-                    let name = atom(meta, inst.b())?;
+                    let name = atom(inst.b());
                     let reference = resolve_binding(agent, &crux::lookup(name), vm.strict)?;
                     match &reference.base {
                         ReferenceBase::Unresolvable => Value::Undefined,
@@ -274,7 +340,7 @@ pub fn run_core(
                     let value = vm.get_member_computed(agent, object, key)?;
                     vm.stack.push(value);
                 } else {
-                    let name = atom(meta, inst.b())?;
+                    let name = atom(inst.b());
                     let object = vm.pop();
                     let value = vm.get_member_name(agent, object, name)?;
                     vm.stack.push(value);
@@ -287,7 +353,7 @@ pub fn run_core(
                     let object = vm.pop();
                     vm.assign_computed_plain(agent, object, key, value)?;
                 } else {
-                    let name = atom(meta, inst.b())?;
+                    let name = atom(inst.b());
                     let value = vm.pop();
                     let object = vm.pop();
                     if is_nullish(&object) {
@@ -312,7 +378,7 @@ pub fn run_core(
                     let value = crate::context::get_property_key(agent, &base, &key, this)?;
                     vm.stack.push(value);
                 } else {
-                    let name = atom(meta, inst.b())?;
+                    let name = atom(inst.b());
                     let base = vm.pop();
                     let this = vm.vm_this_binding(agent)?;
                     let value =
@@ -335,7 +401,7 @@ pub fn run_core(
                         AssignOp::Assign,
                     )?;
                 } else {
-                    let name = atom(meta, inst.b())?;
+                    let name = atom(inst.b());
                     let base = vm.pop();
                     vm.assign_super(
                         agent,
@@ -375,11 +441,39 @@ pub fn run_core(
                 let value = crate::expr::eval_unary_value(agent, &op, operand)?;
                 vm.stack.push(value);
             }
-            Op::Binary | Op::Compare => {
+            Op::Binary => {
+                let (left, right) = if inst.b() == NONE_B {
+                    let left = vm.pop();
+                    let rhs = body
+                        .side
+                        .compound_rhs
+                        .get(inst.imm() as usize)
+                        .ok_or_else(|| internal(Op::Binary, "compound rhs out of range"))?;
+                    let right = match rhs {
+                        CompoundRhs::Imm(number) => Value::Number(*number),
+                        CompoundRhs::Slot(slot) => *vm.frame_get(*slot),
+                        CompoundRhs::Global(name) => vm.load_global_value(agent, *name)?,
+                        CompoundRhs::Counter => Value::Number(vm.loop_counter),
+                    };
+                    (left, right)
+                } else {
+                    let right = vm.pop();
+                    let left = vm.pop();
+                    (left, right)
+                };
+                let op = binary_op(inst.a())
+                    .ok_or_else(|| internal(Op::Binary, "unknown binary operation"))?;
+                let mut roots = crux::heap::RootScope::new();
+                roots.root_value(left);
+                roots.root_value(right);
+                let value = Vm::binary_inline(agent, op, &left, &right)?;
+                vm.stack.push(value);
+            }
+            Op::Compare => {
                 let right = vm.pop();
                 let left = vm.pop();
                 let op = binary_op(inst.a())
-                    .ok_or_else(|| internal(inst.op(), "unknown binary operation"))?;
+                    .ok_or_else(|| internal(Op::Compare, "unknown binary operation"))?;
                 let mut roots = crux::heap::RootScope::new();
                 roots.root_value(left);
                 roots.root_value(right);
@@ -388,8 +482,8 @@ pub fn run_core(
             }
             Op::BinaryImm => {
                 let left = vm.pop();
-                let right = meta
-                    .constants
+                let right = body
+                    .consts
                     .get(inst.imm() as usize)
                     .copied()
                     .unwrap_or(Value::Undefined);
@@ -432,14 +526,37 @@ pub fn run_core(
                     vm.ip = target;
                 }
             }
-            Op::JumpIfFalse => {
-                let value = vm.pop();
-                if !truthy(&value) {
-                    let target = inst.jump_target(at);
-                    backward_edge(agent, target, vm.ip)?;
-                    vm.ip = target;
+            Op::JumpIfFalse => match inst.a() {
+                0 => {
+                    let value = vm.pop();
+                    if !truthy(&value) {
+                        let target = inst.jump_target(at);
+                        backward_edge(agent, target, vm.ip)?;
+                        vm.ip = target;
+                    }
                 }
-            }
+                GUARD_MEMBER => {
+                    let guard = body
+                        .side
+                        .member_guards
+                        .get(inst.b() as usize)
+                        .ok_or_else(|| internal(Op::JumpIfFalse, "member guard out of range"))?;
+                    if !member_guard_holds(vm, agent, guard) {
+                        vm.ip = inst.jump_target(at);
+                    }
+                }
+                GUARD_GLOBAL => {
+                    let guard = body
+                        .side
+                        .global_guards
+                        .get(inst.b() as usize)
+                        .ok_or_else(|| internal(Op::JumpIfFalse, "global guard out of range"))?;
+                    if !global_guard_holds(vm, agent, guard) {
+                        vm.ip = inst.jump_target(at);
+                    }
+                }
+                _ => return Err(internal(Op::JumpIfFalse, "unknown guard kind")),
+            },
             Op::JumpIfTrueKeep => {
                 let value = vm.pop();
                 vm.stack.push(value);
@@ -477,8 +594,16 @@ pub fn run_core(
                 }
             }
             Op::JumpIfCompare => {
-                let right = vm.pop();
                 let left = vm.pop();
+                let limit =
+                    body.side.rel_limits.get(inst.b() as usize).ok_or_else(|| {
+                        internal(Op::JumpIfCompare, "relational limit out of range")
+                    })?;
+                let right = match limit {
+                    RelLimit::Imm(number) => Value::Number(*number),
+                    RelLimit::Slot(slot) => *vm.frame_get(*slot),
+                    RelLimit::Global(name) => vm.load_global_value(agent, *name)?,
+                };
                 let op = binary_op(inst.a())
                     .ok_or_else(|| internal(Op::JumpIfCompare, "unknown comparison"))?;
                 let mut roots = crux::heap::RootScope::new();
@@ -493,8 +618,8 @@ pub fn run_core(
             }
             Op::JumpIfCompareImm => {
                 let left = vm.pop();
-                let right = meta
-                    .constants
+                let right = body
+                    .consts
                     .get(inst.b() as usize)
                     .copied()
                     .unwrap_or(Value::Undefined);
@@ -512,9 +637,10 @@ pub fn run_core(
 
             // ----- calls -----
             Op::Call => {
-                let argc = inst.a() as usize;
+                let argc = argument_count(vm, inst.a())?;
+                let direct_eval = inst.imm() != NONE;
                 if inst.b() == NONE_B {
-                    vm.do_call_fast(agent, argc, false)?;
+                    vm.do_call_fast(agent, argc, direct_eval)?;
                 } else {
                     vm.do_call_fast_slot(agent, inst.b() as usize, None, argc)?;
                 }
@@ -524,7 +650,10 @@ pub fn run_core(
             }
             Op::CallGlobal => {
                 let argc = inst.a() as usize;
-                let name = atom(meta, inst.b())?;
+                let name = atom(inst.b());
+                if inst.imm() != NONE {
+                    push_arg_slots(vm, body, inst.imm())?;
+                }
                 vm.do_call_fast_global(agent, name, None, argc, false)?;
                 if let Some(outcome) = vm.withdrawn_call_outcome() {
                     return Ok(outcome);
@@ -532,6 +661,9 @@ pub fn run_core(
             }
             Op::CallSlot => {
                 let argc = inst.a() as usize;
+                if inst.imm() != NONE {
+                    push_arg_slots(vm, body, inst.imm())?;
+                }
                 vm.do_call_fast_slot(agent, inst.b() as usize, None, argc)?;
                 if let Some(outcome) = vm.withdrawn_call_outcome() {
                     return Ok(outcome);
@@ -551,7 +683,7 @@ pub fn run_core(
                 }
             }
             Op::Construct => {
-                let argc = inst.a() as usize;
+                let argc = argument_count(vm, inst.a())?;
                 let n = vm.stack.len();
                 if n < argc {
                     return Err(JsError::new(
@@ -582,8 +714,9 @@ pub fn run_core(
                 }
             }
             Op::TailCall => {
-                let argc = inst.a() as usize;
-                return vm.tail_call_fast(agent, argc, false, &carrier);
+                let argc = argument_count(vm, inst.a())?;
+                let direct_eval = inst.imm() != NONE;
+                return vm.tail_call_fast(agent, argc, direct_eval, &carrier);
             }
             Op::Return => {
                 let value = vm.pop();
@@ -604,21 +737,78 @@ pub fn run_core(
             },
 
             // ----- object / array literals -----
-            Op::NewObject => {
-                if inst.imm() != NONE {
-                    return Err(internal(
-                        Op::NewObject,
-                        "the descriptor-pool form has no interpreter model",
-                    ));
+            Op::NewObject => match inst.a() {
+                0 => {
+                    let proto = agent
+                        .current_realm()?
+                        .intrinsics
+                        .object_prototype()
+                        .and_then(|value| crate::context::as_object(&value));
+                    let object = crux::object::JsObject::ordinary_object_create(proto);
+                    vm.stack.push(Value::Object(object));
                 }
-                let proto = agent
-                    .current_realm()?
-                    .intrinsics
-                    .object_prototype()
-                    .and_then(|value| crate::context::as_object(&value));
-                let object = crux::object::JsObject::ordinary_object_create(proto);
-                vm.stack.push(Value::Object(object));
-            }
+                1 => {
+                    // The whole-literal fast create: `imm` addresses a static
+                    // key slice and the matching values are already on the
+                    // stack in source order.
+                    let names = body
+                        .side
+                        .name_slices
+                        .get(inst.imm() as usize)
+                        .ok_or_else(|| internal(Op::NewObject, "name slice out of range"))?;
+                    let count = names.len();
+                    if vm.stack.len() < count {
+                        return Err(JsError::new(
+                            ErrorKind::SyntaxError,
+                            "NewObject underflowed the value stack".into(),
+                        ));
+                    }
+                    let base = vm.stack.len() - count;
+                    let object = object_fast_create(agent, names.as_ref(), &vm.stack[base..])?;
+                    vm.stack.truncate(base);
+                    vm.stack.push(object);
+                }
+                4 => {
+                    let slot = inst.b() as usize;
+                    let formals =
+                        body.side
+                            .name_slices
+                            .get(inst.imm() as usize)
+                            .ok_or_else(|| {
+                                internal(Op::NewObject, "arguments name slice out of range")
+                            })?;
+                    let value = if formals.is_empty() {
+                        crate::function::create_unmapped_arguments_object(agent, &vm.call_args)?
+                    } else {
+                        let func = agent
+                            .running_context()?
+                            .function
+                            .unwrap_or(Value::Undefined);
+                        let names: Vec<JsString> =
+                            formals.iter().map(|id| crux::lookup(*id)).collect();
+                        crate::function::create_mapped_arguments_object(
+                            agent,
+                            func,
+                            &vm.call_args,
+                            &names,
+                            vm.lexical_env,
+                        )?
+                    };
+                    *vm.frame_get_mut(slot) = value;
+                    let owns_context = vm.current_function.is_some_and(|current| {
+                        agent
+                            .running_context()
+                            .ok()
+                            .and_then(|context| context.function)
+                            .is_some_and(|function| crux::ops::same_value(&function, &current))
+                    });
+                    if owns_context {
+                        let context = agent.running_context_mut()?;
+                        *context.arguments_object.borrow_mut() = Some(value);
+                    }
+                }
+                _ => return Err(internal(Op::NewObject, "unknown new-object form")),
+            },
             Op::ObjectKey => {
                 let attributes = inst.a();
                 let computed = attributes & 1 != 0;
@@ -637,10 +827,29 @@ pub fn run_core(
                     let key = to_property_key(agent, &key)?;
                     object_init_key(&obj, key, value, set_name)?;
                     vm.stack.push(object);
+                } else if inst.b() == NONE_B {
+                    // A pooled `PropertyKey` (`imm`): the atom field cannot carry
+                    // a symbol or a pre-resolved key.
+                    let key = body
+                        .side
+                        .property_keys
+                        .get(inst.imm() as usize)
+                        .ok_or_else(|| internal(Op::ObjectKey, "property key out of range"))?
+                        .clone();
+                    let value = vm.pop();
+                    let object = vm.pop();
+                    let mut roots = crux::heap::RootScope::new();
+                    roots.root_value(object);
+                    roots.root_value(value);
+                    let ValueKind::Object(obj) = object.kind() else {
+                        return Err(JsError::new(ErrorKind::TypeError, "not an object".into()));
+                    };
+                    object_init_key(&obj, key, value, set_name)?;
+                    vm.stack.push(object);
                 } else {
                     let value = vm.pop();
                     let object = vm.pop();
-                    let name = atom(meta, inst.b())?;
+                    let name = atom(inst.b());
                     object_init(
                         &object,
                         &PropertyName::Ident(name),
@@ -727,29 +936,77 @@ pub fn run_core(
 
             // ----- closures -----
             Op::CreateClosure | Op::CreateArrow => {
-                return Err(internal(
-                    inst.op(),
-                    "the function-template pool is lowering-provided and has no interpreter model",
-                ));
+                let site = body
+                    .side
+                    .closures
+                    .get(inst.imm() as usize)
+                    .ok_or_else(|| internal(inst.op(), "closure site out of range"))?;
+                let env = agent.running_context()?.lexical_environment;
+                let value = match site {
+                    ClosureSite::Function {
+                        function,
+                        strict,
+                        named,
+                        outer_chain,
+                        per_iteration_chain,
+                        site,
+                    } => crate::function::instantiate_function_expression(
+                        agent,
+                        function,
+                        env,
+                        *strict,
+                        outer_chain.clone(),
+                        per_iteration_chain.clone(),
+                        named.clone(),
+                        Some(site),
+                    )?,
+                    ClosureSite::Arrow {
+                        is_async,
+                        params,
+                        body: arrow_body,
+                        strict,
+                        named,
+                        outer_chain,
+                        per_iteration_chain,
+                        span,
+                        site,
+                    } => crate::function::instantiate_arrow(
+                        agent,
+                        *is_async,
+                        params.as_slice(),
+                        arrow_body,
+                        env,
+                        *strict,
+                        outer_chain.clone(),
+                        per_iteration_chain.clone(),
+                        *span,
+                        named.clone(),
+                        Some(site),
+                    )?,
+                    ClosureSite::Declaration { .. }
+                    | ClosureSite::MethodName { .. }
+                    | ClosureSite::MethodComputed { .. }
+                    | ClosureSite::AccessorName { .. }
+                    | ClosureSite::AccessorComputed { .. } => {
+                        return Err(internal(
+                            inst.op(),
+                            "closure site is a declaration or object-literal form, not closure creation",
+                        ));
+                    }
+                };
+                vm.stack.push(value);
             }
 
             // ----- blocks / per-iteration environments -----
             Op::EnterBlock => {
-                let decls = meta
-                    .tables
-                    .blocks
+                let site = body
+                    .side
+                    .declarations
                     .get(inst.imm() as usize)
-                    .ok_or_else(|| internal(Op::EnterBlock, "block index out of range"))?;
-                let old_env = vm.lexical_env;
-                let env = crate::env::new_declarative_environment(Some(old_env));
-                crate::eval::block_declaration_instantiation(agent, decls, &env, vm.strict)?;
-                if meta.scope.is_some()
-                    && let EnvRecord::Declarative(declarative) = &*env
-                {
-                    declarative.mark_context_transparent();
+                    .ok_or_else(|| internal(Op::EnterBlock, "declaration site out of range"))?;
+                if let Some(outcome) = enter_declaration(vm, agent, &carrier, run, site, at)? {
+                    return Ok(outcome);
                 }
-                vm.lexical_env = env;
-                vm.env_stack.push(env);
             }
             Op::LeaveBlock => {
                 let popped = vm.env_stack.pop().ok_or_else(|| {
@@ -772,8 +1029,8 @@ pub fn run_core(
                 }
             }
             Op::PerIteration => {
-                let names = meta
-                    .tables
+                let names = body
+                    .side
                     .name_lists
                     .get(inst.imm() as usize)
                     .ok_or_else(|| internal(Op::PerIteration, "name list out of range"))?;
@@ -1055,37 +1312,266 @@ pub fn run_core(
                             }
                         }
                     }
-                    // list-begin / list-end use `Vm::list_stack`, which is
-                    // private to `vm.rs`; see the report.
+                    // list-begin / list-end: the statement-list completion
+                    // saves (`Vm::list_stack`).
                     5 => {
-                        return Err(internal(
-                            Op::Completion,
-                            "list-begin needs Vm::list_stack, which is private",
-                        ));
+                        let saved = (vm.completion, vm.completion_is_empty);
+                        vm.list_stack_mut().push(saved);
+                        vm.completion = Value::Undefined;
+                        vm.completion_is_empty = true;
                     }
                     6 => {
-                        return Err(internal(
-                            Op::Completion,
-                            "list-end needs Vm::list_stack, which is private",
-                        ));
+                        if let Some((value, empty)) = vm.list_stack_mut().pop()
+                            && vm.completion_is_empty
+                        {
+                            vm.completion = value;
+                            vm.completion_is_empty = empty;
+                        }
                     }
                     _ => return Err(internal(Op::Completion, "unknown completion sub-case")),
                 }
             }
 
-            // ----- families with no interpreter model -----
-            Op::Destructure => {
-                return Err(internal(
-                    Op::Destructure,
-                    "destructuring state (patterns, iterator records) has no interpreter model",
-                ));
-            }
-            Op::Class => {
-                return Err(internal(
-                    Op::Class,
-                    "class definitions need the class AST, which the op does not carry",
-                ));
-            }
+            // ----- destructuring -----
+            Op::Destructure => match inst.a() {
+                DESTRUCTURE_BEGIN => {
+                    let value = vm.pop();
+                    let iterator = get_iterator(agent, &value)?;
+                    vm.destructure_stack.push(iterator);
+                    vm.destructure_done.push(false);
+                }
+                DESTRUCTURE_NEXT => {
+                    let index = vm.destructure_stack.len().checked_sub(1).ok_or_else(|| {
+                        JsError::new(
+                            ErrorKind::SyntaxError,
+                            "DestructureNext without a destructure".into(),
+                        )
+                    })?;
+                    if vm.destructure_done.get(index).copied().unwrap_or(false) {
+                        vm.stack.push(Value::Undefined);
+                    } else {
+                        let iterator = vm.destructure_stack[index].clone();
+                        vm.destructure_stepping = true;
+                        match iterator_step(agent, &iterator) {
+                            Ok(Some(value)) => {
+                                vm.destructure_stepping = false;
+                                vm.stack.push(value);
+                            }
+                            Ok(None) => {
+                                vm.destructure_stepping = false;
+                                vm.destructure_done[index] = true;
+                                vm.stack.push(Value::Undefined);
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    }
+                }
+                DESTRUCTURE_REST => {
+                    let index = vm.destructure_stack.len().checked_sub(1).ok_or_else(|| {
+                        JsError::new(
+                            ErrorKind::SyntaxError,
+                            "DestructureRest without a destructure".into(),
+                        )
+                    })?;
+                    let iterator = vm.destructure_stack[index].clone();
+                    let mut collected = Vec::new();
+                    let stepped = if vm.destructure_done.get(index).copied().unwrap_or(false) {
+                        Ok(())
+                    } else {
+                        vm.destructure_stepping = true;
+                        loop {
+                            match iterator_step(agent, &iterator) {
+                                Ok(Some(value)) => collected.push(value),
+                                Ok(None) => break Ok(()),
+                                Err(error) => break Err(error),
+                            }
+                        }
+                    };
+                    match stepped {
+                        Ok(()) => vm.destructure_stepping = false,
+                        Err(error) => return Err(error),
+                    }
+                    vm.destructure_stack.pop();
+                    vm.destructure_done.pop();
+                    let array = crate::builtins::array::array_from_values(agent, &collected)?;
+                    vm.stack.push(array);
+                }
+                DESTRUCTURE_CLOSE => {
+                    if let Some(index) = vm.destructure_stack.len().checked_sub(1) {
+                        let done = vm.destructure_done.get(index).copied().unwrap_or(false);
+                        let iterator = vm.destructure_stack.pop().ok_or_else(|| {
+                            JsError::new(
+                                ErrorKind::SyntaxError,
+                                "DestructureClose without a destructure".into(),
+                            )
+                        })?;
+                        vm.destructure_done.pop();
+                        if !done {
+                            iterator_close(agent, &iterator)?;
+                        }
+                    }
+                }
+                DESTRUCTURE_PATTERN => {
+                    let pattern = body
+                        .side
+                        .patterns
+                        .get(inst.imm() as usize)
+                        .ok_or_else(|| internal(Op::Destructure, "pattern out of range"))?;
+                    let value = vm.pop();
+                    crate::binding::binding_initialization(agent, pattern, value, None, vm.strict)?;
+                    vm.stack.push(value);
+                }
+                DESTRUCTURE_DECL_INIT => {
+                    let pattern = body
+                        .side
+                        .patterns
+                        .get(inst.imm() as usize)
+                        .ok_or_else(|| internal(Op::Destructure, "pattern out of range"))?;
+                    let value = vm.pop();
+                    crate::binding::binding_initialization(
+                        agent,
+                        pattern,
+                        value,
+                        Some(&vm.lexical_env),
+                        vm.strict,
+                    )?;
+                    vm.stack.push(value);
+                }
+                DESTRUCTURE_OBJ_KEY => {
+                    let key = body
+                        .side
+                        .property_keys
+                        .get(inst.imm() as usize)
+                        .ok_or_else(|| internal(Op::Destructure, "property key out of range"))?;
+                    let object = vm.destructure_obj_stack.last().cloned().ok_or_else(|| {
+                        JsError::new(
+                            ErrorKind::SyntaxError,
+                            "DestructureObjKey without an object".into(),
+                        )
+                    })?;
+                    let value = crate::context::get_property_key(agent, &object, key, object)?;
+                    vm.stack.push(value);
+                }
+                DESTRUCTURE_UNDEF => {
+                    let value = vm.pop();
+                    if matches!(value.kind(), ValueKind::Undefined) {
+                        vm.ip = inst.jump_target(at);
+                    } else {
+                        vm.stack.push(value);
+                    }
+                }
+                DESTRUCTURE_OBJ_COERCIBLE => {
+                    let value = vm.pop();
+                    if matches!(value.kind(), ValueKind::Undefined | ValueKind::Null) {
+                        return Err(JsError::new(
+                            ErrorKind::TypeError,
+                            "Cannot destructure null or undefined".into(),
+                        ));
+                    }
+                    vm.destructure_obj_stack.push(value);
+                    vm.destructure_excluded.push(Vec::new());
+                }
+                DESTRUCTURE_OBJ_REST => {
+                    let excluded = body
+                        .side
+                        .excluded_keys
+                        .get(inst.imm() as usize)
+                        .ok_or_else(|| internal(Op::Destructure, "excluded keys out of range"))?;
+                    let object = vm.destructure_obj_stack.last().cloned().ok_or_else(|| {
+                        JsError::new(
+                            ErrorKind::SyntaxError,
+                            "DestructureObjRest without an object".into(),
+                        )
+                    })?;
+                    let mut all = excluded.clone();
+                    if let Some(frame) = vm.destructure_excluded.last() {
+                        all.extend(frame.iter().cloned());
+                    }
+                    let rest = crate::binding::rest_object(agent)?;
+                    let mut roots = crux::heap::RootScope::new();
+                    roots.root_box(rest);
+                    crate::binding::copy_data_properties_excluding(agent, &rest, &object, &all)?;
+                    vm.stack.push(Value::Object(rest));
+                }
+                DESTRUCTURE_OBJ_KEY_COMPUTED => {
+                    let key = vm.pop();
+                    let object = vm.destructure_obj_stack.last().cloned().ok_or_else(|| {
+                        JsError::new(
+                            ErrorKind::SyntaxError,
+                            "DestructureObjKeyComputed without an object".into(),
+                        )
+                    })?;
+                    let key = crate::context::to_property_key(agent, &key)?;
+                    if let Some(frame) = vm.destructure_excluded.last_mut() {
+                        frame.push(key.clone());
+                    }
+                    let value = crate::context::get_property_key(agent, &object, &key, object)?;
+                    vm.stack.push(value);
+                }
+                DESTRUCTURE_OBJ_KEY_STORE => {
+                    let key = vm.pop();
+                    vm.destructure_assign_keys.push(key);
+                }
+                DESTRUCTURE_OBJ_KEY_GET => {
+                    let key = vm.destructure_assign_keys.pop().ok_or_else(|| {
+                        JsError::new(
+                            ErrorKind::SyntaxError,
+                            "DestructureObjKeyGet without a stored key".into(),
+                        )
+                    })?;
+                    let object = vm.destructure_obj_stack.last().cloned().ok_or_else(|| {
+                        JsError::new(
+                            ErrorKind::SyntaxError,
+                            "DestructureObjKeyGet without an object".into(),
+                        )
+                    })?;
+                    let key = crate::context::to_property_key(agent, &key)?;
+                    if let Some(frame) = vm.destructure_excluded.last_mut() {
+                        frame.push(key.clone());
+                    }
+                    let value = crate::context::get_property_key(agent, &object, &key, object)?;
+                    vm.stack.push(value);
+                }
+                DESTRUCTURE_OBJ_END => {
+                    vm.destructure_obj_stack.pop();
+                    vm.destructure_excluded.pop();
+                }
+                _ => return Err(internal(Op::Destructure, "unknown destructure sub-case")),
+            },
+            Op::Class => match inst.a() {
+                CLASS_BEGIN | CLASS_FINISH => {
+                    let site =
+                        body.side
+                            .declarations
+                            .get(inst.imm() as usize)
+                            .ok_or_else(|| {
+                                internal(Op::Class, "class declaration site out of range")
+                            })?;
+                    if let Some(outcome) = enter_declaration(vm, agent, &carrier, run, site, at)? {
+                        return Ok(outcome);
+                    }
+                }
+                CLASS_HERITAGE => {
+                    let value = vm.pop();
+                    let Some(state) = vm.class_stack.last_mut() else {
+                        return Err(JsError::new(
+                            ErrorKind::SyntaxError,
+                            "ClassHeritage without a pending class".into(),
+                        ));
+                    };
+                    state.heritage = Some(value);
+                }
+                CLASS_KEY => {
+                    let value = vm.pop();
+                    let key = to_property_key(agent, &value)?;
+                    let key = match key {
+                        PropertyKey::String(id) => Value::String(Handle::new(crux::lookup(id))),
+                        PropertyKey::Symbol(symbol) => Value::Symbol(symbol),
+                    };
+                    vm.stack.push(key);
+                }
+                _ => return Err(internal(Op::Class, "unknown class sub-case")),
+            },
             Op::Switch => match inst.a() {
                 0 => {
                     let discriminant = vm.pop();
@@ -1107,6 +1593,258 @@ pub fn run_core(
                 _ => return Err(internal(Op::Switch, "unknown switch sub-case")),
             },
 
+            // ----- dedicated family ops -----
+            Op::NewRegExp => {
+                let site = body
+                    .side
+                    .regexps
+                    .get(inst.imm() as usize)
+                    .ok_or_else(|| internal(Op::NewRegExp, "regexp site out of range"))?;
+                let value = crate::expr::eval_regexp_literal(agent, &site.pattern, &site.flags)?;
+                vm.stack.push(value);
+            }
+            Op::TemplateJoin => {
+                let quasis = body
+                    .side
+                    .templates
+                    .get(inst.imm() as usize)
+                    .ok_or_else(|| internal(Op::TemplateJoin, "template out of range"))?;
+                let subs = quasis.len().saturating_sub(1);
+                let base = vm.stack.len().saturating_sub(subs);
+                let out = template_join(agent, quasis, &vm.stack[base..])?;
+                vm.stack.truncate(base);
+                vm.stack.push(out);
+            }
+            Op::TemplateSub => {
+                let value = vm.pop();
+                let out = template_sub(agent, &value)?;
+                vm.stack.push(out);
+            }
+            Op::TaggedTemplate => {
+                let site = body
+                    .side
+                    .template_literals
+                    .get(inst.imm() as usize)
+                    .ok_or_else(|| internal(Op::TaggedTemplate, "template literal out of range"))?;
+                let base = vm.args_base_stack.pop().ok_or_else(|| {
+                    JsError::new(
+                        ErrorKind::SyntaxError,
+                        "TaggedTemplate without an argument base".into(),
+                    )
+                })?;
+                let substitutions: Vec<Value> = vm.stack.split_off(base);
+                let tag = vm.pop();
+                let this = vm.pop();
+                let mut roots = crux::heap::RootScope::new();
+                roots.root(&substitutions);
+                roots.root_value(tag);
+                roots.root_value(this);
+                let value = tagged_template(agent, vm, this, tag, site, substitutions)?;
+                vm.stack.push(value);
+            }
+            Op::ForInBind | Op::ForOfBind => {
+                let value = vm.pop();
+                match inst.a() {
+                    0 => *vm.frame_get_mut(inst.b() as usize) = value,
+                    1 => vm.store_global_value(agent, atom(inst.b()), value)?,
+                    2 => {
+                        let binding = body
+                            .side
+                            .for_bindings
+                            .get(inst.imm() as usize)
+                            .ok_or_else(|| internal(inst.op(), "for binding out of range"))?;
+                        vm.for_binding_put(agent, binding, value)?;
+                    }
+                    _ => return Err(internal(inst.op(), "unknown for-binding kind")),
+                }
+            }
+            Op::ForInRestore | Op::ForOfRestore => {
+                vm.restore_per_iteration(agent)?;
+            }
+            Op::SuperCtor => {
+                let super_ctor = get_super_constructor(agent)?;
+                vm.stack.push(super_ctor);
+            }
+            Op::SuperCall => {
+                let base = vm.args_base_stack.pop().ok_or_else(|| {
+                    JsError::new(
+                        ErrorKind::SyntaxError,
+                        "SuperCall without an argument base".into(),
+                    )
+                })?;
+                let mut roots = crux::heap::RootScope::new();
+                let args = vm.stack.split_off(base);
+                roots.root(&args);
+                let super_ctor = vm.pop();
+                roots.root_value(super_ctor);
+                let new_target = get_new_target(agent)?;
+                roots.root_value(new_target);
+                let result = crate::function::construct(agent, &super_ctor, &args, &new_target)?;
+                let this_env = get_this_environment(agent)?;
+                this_env.bind_this_value(result)?;
+                if let Some(slot) = run.scope.and_then(|scope| scope.this_slot) {
+                    *vm.frame_get_mut(slot) = result;
+                }
+                let function_value = agent.running_context()?.function;
+                if let Some(function_value) = function_value {
+                    crate::function::initialize_instance_elements(agent, &result, &function_value)?;
+                }
+                vm.stack.push(result);
+            }
+            Op::CallIdent => {
+                let argc = inst.a() as usize;
+                vm.do_call_fast_ident(agent, atom(inst.b()), argc, run.env_constant)?;
+                if let Some(outcome) = vm.withdrawn_call_outcome() {
+                    return Ok(outcome);
+                }
+            }
+            Op::TailCallGlobal => {
+                return vm.do_tail_call_global(agent, atom(inst.b()), inst.a() as usize, &carrier);
+            }
+            Op::TailCallSlot => {
+                return vm.do_tail_call_slot(agent, inst.b() as usize, inst.a() as usize, &carrier);
+            }
+            Op::Break => {
+                match vm.control_transfer(
+                    agent,
+                    &carrier,
+                    Ctl::Break {
+                        target: inst.imm() as usize,
+                    },
+                )? {
+                    CtlResult::Continue => {}
+                    CtlResult::Done(outcome) => return Ok(outcome),
+                }
+            }
+            Op::Continue => {
+                match vm.control_transfer(
+                    agent,
+                    &carrier,
+                    Ctl::Continue {
+                        target: inst.imm() as usize,
+                    },
+                )? {
+                    CtlResult::Continue => {}
+                    CtlResult::Done(outcome) => return Ok(outcome),
+                }
+            }
+            Op::EnterWith => {
+                let object = vm.pop();
+                let object_value = crate::context::to_object(agent, &object)?;
+                let obj = crate::context::as_object(&object_value).ok_or_else(|| {
+                    JsError::new(
+                        ErrorKind::TypeError,
+                        "Cannot use 'with' on a non-object value".into(),
+                    )
+                })?;
+                let with_env = crate::env::new_object_environment(obj, true, Some(vm.lexical_env));
+                vm.lexical_env = with_env;
+                vm.env_stack.push(with_env);
+            }
+            Op::TypedArrayLengthHoist => {
+                let receiver = vm.pop();
+                if let ValueKind::Object(object_ref) = receiver.kind()
+                    && let crux::object::ObjectKind::IntegerIndexed(slots) = &object_ref.kind
+                    && !object_ref.has_own_property_atom(Vm::length_atom())
+                {
+                    vm.stack.push(Value::Number(
+                        crux::object::typed_array_effective_length(slots) as f64,
+                    ));
+                } else {
+                    vm.ip = inst.imm() as usize;
+                }
+            }
+            Op::ObjectKeyToPropertyKey => {
+                let key = vm.pop();
+                let key = to_property_key(agent, &key)?;
+                let key = match key {
+                    PropertyKey::String(id) => Value::String(Handle::new(crux::lookup(id))),
+                    PropertyKey::Symbol(symbol) => Value::Symbol(symbol),
+                };
+                vm.stack.push(key);
+            }
+            Op::ArgsSpread => match inst.a() {
+                ARGS_BEGIN => vm.args_base_stack.push(vm.stack.len()),
+                ARGS_SPREAD => {
+                    let iterable = vm.pop();
+                    let mut roots = crux::heap::RootScope::new();
+                    roots.root_value(iterable);
+                    let iterator = get_iterator(agent, &iterable)?;
+                    roots.root(&iterator);
+                    while let Some(value) = iterator_step(agent, &iterator)? {
+                        vm.stack.push(value);
+                    }
+                }
+                _ => return Err(internal(Op::ArgsSpread, "unknown argument sub-case")),
+            },
+            Op::ImportCall => {
+                let has_options = inst.a() >= 2;
+                let phase = import_phase(inst.imm() as u8)?;
+                let options = if has_options { Some(vm.pop()) } else { None };
+                let specifier = vm.pop();
+                let promise =
+                    crate::module::dynamic_import(agent, &specifier, options.as_ref(), phase)?;
+                vm.stack.push(promise);
+            }
+            Op::ImportMeta => {
+                let meta = crate::module::import_meta(agent)?;
+                vm.stack.push(meta);
+            }
+            Op::GetPrivate => {
+                let object = vm.pop();
+                let name_id = crate::context::resolve_private_name(agent, atom(inst.b()))?.id;
+                let value = crate::context::private_get(agent, &object, name_id)?;
+                vm.stack.push(value);
+            }
+            Op::AssignPrivate => {
+                let value = vm.pop();
+                let object = vm.pop();
+                let mut roots = crux::heap::RootScope::new();
+                roots.root_value(value);
+                roots.root_value(object);
+                let name_id = crate::context::resolve_private_name(agent, atom(inst.b()))?.id;
+                let op = assign_op(inst.a())
+                    .ok_or_else(|| internal(Op::AssignPrivate, "unknown assign op"))?;
+                let new = match op {
+                    AssignOp::Assign
+                    | AssignOp::AndAssign
+                    | AssignOp::OrAssign
+                    | AssignOp::NullishAssign => value,
+                    _ => {
+                        let old = crate::context::private_get(agent, &object, name_id)?;
+                        roots.root_value(old);
+                        crate::expr::apply_compound(agent, op, &old, &value)?
+                    }
+                };
+                roots.root_value(new);
+                crate::context::private_set(agent, &object, name_id, new)?;
+                vm.stack.push(new);
+            }
+            Op::UpdatePrivate => {
+                let old = vm.pop();
+                let object = vm.pop();
+                let op = update_op(inst.a() & 1)
+                    .ok_or_else(|| internal(Op::UpdatePrivate, "unknown update op"))?;
+                let prefix = inst.a() & 2 != 0;
+                let (old_numeric, new) = update_value(agent, &op, &old)?;
+                let name_id = crate::context::resolve_private_name(agent, atom(inst.b()))?.id;
+                crate::context::private_set(agent, &object, name_id, new)?;
+                vm.stack.push(if prefix { new } else { old_numeric });
+            }
+            Op::PrivateIn => {
+                let object = vm.pop();
+                if !matches!(object.kind(), ValueKind::Object(_) | ValueKind::Function(_)) {
+                    return Err(JsError::new(
+                        ErrorKind::TypeError,
+                        "Cannot use 'in' operator to search for a property in a non-object".into(),
+                    ));
+                }
+                let name_id = crate::context::resolve_private_name(agent, atom(inst.b()))?.id;
+                vm.stack.push(Value::Boolean(crate::context::private_in(
+                    &object, name_id,
+                )?));
+            }
+
             // ----- no-ops / trap -----
             Op::DebugCheck => {}
             Op::Nop => {}
@@ -1124,16 +1862,16 @@ pub fn run_core(
 /// Only its `handlers`, `scope`, `consts`, and `env_constant` are read by the
 /// helpers `run_core` calls; `steps` is intentionally empty because the run is
 /// driven by `code`, not the `Step` stream.
-fn make_carrier(meta: &CoreMeta<'_>) -> CompiledBody {
+fn make_carrier(body: &CoreBody, run: &CoreRun<'_>) -> CompiledBody {
     CompiledBody {
         steps: Vec::new(),
-        consts: meta.constants.to_vec(),
+        consts: body.consts.clone(),
         body_site: 0,
         script: std::cell::Cell::new(None),
-        handlers: meta.tables.handlers.clone(),
+        handlers: run.handlers.to_vec(),
         strict: false,
-        scope: meta.scope.cloned(),
-        env_constant: meta.env_constant,
+        scope: run.scope.cloned(),
+        env_constant: run.env_constant,
         leaf: false,
         leaf_needs_env: false,
         leaf_uses_env: false,
@@ -1166,8 +1904,468 @@ fn make_carrier(meta: &CoreMeta<'_>) -> CompiledBody {
 
 /// The lowering stores an `AtomId` directly in `b` (trapping when it does not
 /// fit), so the operand is the atom itself, not a side-table index.
-fn atom(_meta: &CoreMeta<'_>, index: u16) -> Result<crux::AtomId, JsError> {
-    Ok(index as crux::AtomId)
+fn atom(index: u16) -> crux::AtomId {
+    index as crux::AtomId
+}
+
+/// Execute the declaration/environment form a [`DeclSite`] names. Returns
+/// `Some(outcome)` when the form suspended (a catch whose `using` resources
+/// dispose asynchronously); the caller returns it to the driver.
+fn enter_declaration(
+    vm: &mut Vm,
+    agent: &mut Agent,
+    carrier: &CompiledBody,
+    run: &CoreRun<'_>,
+    site: &DeclSite,
+    at: usize,
+) -> Result<Option<VmOutcome>, JsError> {
+    match site {
+        DeclSite::Block(decls) => {
+            let old_env = vm.lexical_env;
+            let env = crate::env::new_declarative_environment(Some(old_env));
+            crate::eval::block_declaration_instantiation(agent, decls, &env, vm.strict)?;
+            if run.scope.is_some()
+                && let EnvRecord::Declarative(declarative) = &*env
+            {
+                declarative.mark_context_transparent();
+            }
+            vm.lexical_env = env;
+            vm.env_stack.push(env);
+            Ok(None)
+        }
+        DeclSite::Function(stmt) => {
+            let StmtKind::FunctionDecl(function) = &stmt.kind else {
+                return Err(internal(
+                    Op::EnterBlock,
+                    "declaration site is not a function declaration",
+                ));
+            };
+            if function.statement_position && !vm.strict {
+                crate::eval::eval_statement_position_function(agent, function, stmt, vm.strict)?;
+            } else {
+                crate::eval::eval_function_declaration(agent, function, vm.strict)?;
+            }
+            Ok(None)
+        }
+        DeclSite::Catch { param, decls } => {
+            catch_bind(vm, agent, carrier, run, param.as_ref(), decls, at)
+        }
+        DeclSite::Loop { kind, decls } => {
+            enter_loop_env(vm, agent, *kind, decls)?;
+            Ok(None)
+        }
+        DeclSite::ClassBegin { class, .. } => {
+            class_begin(vm, agent, class)?;
+            Ok(None)
+        }
+        DeclSite::ClassFinish {
+            class,
+            binding,
+            key_count,
+        } => {
+            class_finish(vm, agent, class, *binding, *key_count)?;
+            Ok(None)
+        }
+    }
+}
+
+/// The catch clause's environment chain and parameter binding (spec 15.1.7),
+/// including the `using` disposal of the try block's discarded environments.
+fn catch_bind(
+    vm: &mut Vm,
+    agent: &mut Agent,
+    carrier: &CompiledBody,
+    run: &CoreRun<'_>,
+    param: Option<&BindingPattern>,
+    decls: &[Stmt],
+    at: usize,
+) -> Result<Option<VmOutcome>, JsError> {
+    let mut thrown_roots = crux::heap::RootScope::new();
+    if let Some(thrown) = vm.thrown {
+        thrown_roots.root_value(thrown);
+    }
+    if let Some((saved_env, depth)) = vm.pending_catch_disposal.take() {
+        let mut resources = Vec::new();
+        for index in (depth..vm.env_stack.len()).rev() {
+            if let Some(env) = vm.env_stack.get(index) {
+                resources.extend(env.drain_disposable_resources().into_iter().rev());
+            }
+        }
+        vm.env_stack.truncate(depth);
+        if !resources.is_empty() {
+            let thrown = vm.thrown.take().unwrap_or(Value::Undefined);
+            let completion = Completion::Throw(thrown);
+            if let Some(outcome) = vm.start_scope_disposal(
+                agent,
+                carrier,
+                resources,
+                completion,
+                DisposalResume::DeliverCatch {
+                    saved_env,
+                    env_depth: depth,
+                },
+            )? {
+                vm.ip = at;
+                return Ok(Some(outcome));
+            }
+        } else {
+            vm.restore_env(saved_env, depth);
+        }
+    }
+    let thrown = vm.thrown.take().unwrap_or(Value::Undefined);
+    thrown_roots.root_value(thrown);
+    let old_env = vm.lexical_env;
+    let env = crate::env::new_declarative_environment(Some(old_env));
+    if run.scope.is_some()
+        && let EnvRecord::Declarative(declarative) = &*env
+    {
+        declarative.mark_context_transparent();
+    }
+    let body_env = match param {
+        Some(param) => {
+            let param_env = crate::env::new_declarative_environment(Some(env));
+            param_env.mark_catch_param_env();
+            if run.scope.is_some()
+                && let EnvRecord::Declarative(declarative) = &*param_env
+            {
+                declarative.mark_context_transparent();
+            }
+            vm.env_stack.push(env);
+            let mut names = Vec::new();
+            crate::script::bound_names(param, &mut names);
+            for name in &names {
+                param_env.create_mutable_binding(name, false)?;
+            }
+            if let Ok(mut context) = agent.running_context_mut() {
+                context.lexical_environment = param_env;
+            }
+            crate::binding::binding_initialization(
+                agent,
+                param,
+                thrown,
+                Some(&param_env),
+                vm.strict,
+            )?;
+            vm.env_stack.push(param_env);
+            crate::env::new_declarative_environment(Some(param_env))
+        }
+        None => env,
+    };
+    if run.scope.is_some()
+        && let EnvRecord::Declarative(declarative) = &*body_env
+    {
+        declarative.mark_context_transparent();
+    }
+    crate::eval::block_declaration_instantiation(agent, decls, &body_env, vm.strict)?;
+    vm.lexical_env = body_env;
+    vm.env_stack.push(body_env);
+    if let Some(scope) = run.scope
+        && let Some(param) = param
+        && let BindingPattern::Ident(name) = param
+        && !scope.shadowed_catch_params.contains(name)
+        && let Some(slot) = scope.slots.get(name)
+    {
+        *vm.frame_get_mut(*slot) = thrown;
+    }
+    Ok(None)
+}
+
+/// The loop head's own environment (spec 14.7.4.2): its declarations bind
+/// before the first iteration and a throwing head disposes its resources.
+fn enter_loop_env(
+    vm: &mut Vm,
+    agent: &mut Agent,
+    kind: VarDeclKind,
+    decls: &[VarDeclarator],
+) -> Result<(), JsError> {
+    let old_env = vm.lexical_env;
+    let env = crate::env::new_declarative_environment(Some(old_env));
+    vm.lexical_env = env;
+    vm.env_stack.push(env);
+    if let Ok(mut context) = agent.running_context_mut() {
+        context.lexical_environment = env;
+    }
+    let head = (|| -> Result<(), JsError> {
+        for decl in decls {
+            let mut names = Vec::new();
+            crate::script::bound_names(&decl.pattern, &mut names);
+            for name in &names {
+                if kind == VarDeclKind::Const
+                    || matches!(kind, VarDeclKind::Using | VarDeclKind::AwaitUsing)
+                {
+                    env.create_immutable_binding(name, true)?;
+                } else {
+                    env.create_mutable_binding(name, false)?;
+                }
+            }
+            let value = match &decl.init {
+                Some(init) => crate::expr::eval_expr(agent, init, vm.strict)?,
+                None => Value::Undefined,
+            };
+            if matches!(kind, VarDeclKind::Using | VarDeclKind::AwaitUsing) {
+                let disposal_kind = if kind == VarDeclKind::AwaitUsing {
+                    crate::eval::DisposalKind::Async
+                } else {
+                    crate::eval::DisposalKind::Sync
+                };
+                let resource =
+                    crate::eval::create_disposable_resource(agent, &value, disposal_kind)?;
+                env.add_disposable_resource(resource);
+            }
+            crate::binding::binding_initialization(
+                agent,
+                &decl.pattern,
+                value,
+                Some(&env),
+                vm.strict,
+            )?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = head {
+        return Err(
+            match crate::eval::dispose_env_resources(agent, &env, Err(error)) {
+                Ok(Completion::Throw(value)) => crate::flow::uncaught_error(value),
+                Ok(_) => JsError::new(ErrorKind::TypeError, "Uncaught disposal error".into()),
+                Err(error) => error,
+            },
+        );
+    }
+    Ok(())
+}
+
+/// Create and activate the class scope and private environment (spec 15.7.14
+/// steps 2-11), so the heritage and computed names run with the class name in
+/// the TDZ and `super`/private names visible.
+fn class_begin(vm: &mut Vm, agent: &mut Agent, class: &Class) -> Result<(), JsError> {
+    let outer_env = vm.lexical_env;
+    let class_env = crate::env::new_declarative_environment(Some(outer_env));
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_box(outer_env);
+    roots.root_box(class_env);
+    if let Some(name) = class.name.map(crux::lookup) {
+        class_env.create_immutable_binding(&name, true)?;
+    }
+    let outer_private_env = agent.running_context()?.private_environment;
+    let class_private_env = crate::context::new_private_environment(outer_private_env);
+    roots.root_box(class_private_env);
+    {
+        let mut names = class_private_env.names.borrow_mut();
+        for element in &class.elements {
+            let Some(atom) = crate::class::private_element_name(element) else {
+                continue;
+            };
+            let description =
+                JsString::from_utf8(&format!("#{}", crux::lookup(atom).to_string_lossy()));
+            if !names.iter().any(|name| name.description == description) {
+                names.push(crate::context::new_private_name(description));
+            }
+        }
+    }
+    if let Ok(mut context) = agent.running_context_mut() {
+        context.lexical_environment = class_env;
+        context.private_environment = Some(class_private_env);
+    }
+    vm.lexical_env = class_env;
+    let saved_strict = vm.strict;
+    vm.strict = true;
+    vm.class_stack.push(ClassEvalState {
+        class_env,
+        class_private_env,
+        outer_private_env,
+        outer_env,
+        heritage: None,
+        saved_strict,
+    });
+    Ok(())
+}
+
+/// Bind the class definition (spec 15.7.14 tail): the collected computed keys
+/// and heritage, the surrounding scope restored, and the class value pushed.
+fn class_finish(
+    vm: &mut Vm,
+    agent: &mut Agent,
+    class: &Class,
+    binding: Option<crux::AtomId>,
+    key_count: usize,
+) -> Result<(), JsError> {
+    let mut keys: Vec<Option<PropertyKey>> = Vec::with_capacity(key_count);
+    for _ in 0..key_count {
+        let value = vm.pop();
+        let key = crate::context::to_property_key(agent, &value)?;
+        keys.push(Some(key));
+    }
+    keys.reverse();
+    let state = vm.class_stack.pop().ok_or_else(|| {
+        JsError::new(
+            ErrorKind::SyntaxError,
+            "ClassFinish without a pending class".into(),
+        )
+    })?;
+    vm.lexical_env = state.outer_env;
+    vm.strict = state.saved_strict;
+    if let Ok(mut context) = agent.running_context_mut() {
+        context.lexical_environment = state.outer_env;
+        context.private_environment = state.outer_private_env;
+    }
+    let class_value = crate::class::class_definition_evaluation_with_scope(
+        agent,
+        class,
+        binding,
+        state.class_env,
+        state.class_private_env,
+        state.outer_private_env,
+        state.outer_env,
+        state.heritage,
+        &keys,
+    )?;
+    vm.stack.push(class_value);
+    Ok(())
+}
+
+/// Resolve the argument count of a call-family op: a static `a`, or the
+/// dynamic count read from the argument base recorded by `ArgsSpread`.
+fn argument_count(vm: &mut Vm, a: u8) -> Result<usize, JsError> {
+    if a == NONE_A {
+        let base = vm.args_base_stack.pop().ok_or_else(|| {
+            JsError::new(
+                ErrorKind::SyntaxError,
+                "call without an argument base".into(),
+            )
+        })?;
+        vm.stack.len().checked_sub(base).ok_or_else(|| {
+            JsError::new(
+                ErrorKind::SyntaxError,
+                "call argument base past the value stack".into(),
+            )
+        })
+    } else {
+        Ok(a as usize)
+    }
+}
+
+/// Materialize a fused call-store's argument slots onto the value stack, with
+/// the TDZ check the slots' `LoadLocal` would run.
+fn push_arg_slots(vm: &mut Vm, body: &CoreBody, index: u32) -> Result<(), JsError> {
+    let slots = body
+        .side
+        .arg_slot_lists
+        .get(index as usize)
+        .ok_or_else(|| internal(Op::CallSlot, "argument slot list out of range"))?;
+    for &slot in slots.iter() {
+        let value = *vm.frame_get(slot);
+        if value.is_uninitialized() {
+            return Err(uninitialized());
+        }
+        vm.stack.push(value);
+    }
+    Ok(())
+}
+
+/// The loop-invariant member-read guard (`Step::HoistMemberGuard`).
+fn member_guard_holds(vm: &mut Vm, agent: &mut Agent, guard: &MemberGuard) -> bool {
+    let mut ok = guard.prim_slots.iter().all(|slot| {
+        let value = *vm.frame_get(*slot);
+        if guard.numbers {
+            value.as_number().is_some()
+        } else {
+            !value.is_object() && !value.is_function()
+        }
+    }) && guard.int_slots.iter().all(|slot| {
+        vm.frame_get(*slot)
+            .as_number()
+            .is_some_and(|n| n.trunc() == n && (-2147483648.0..=2147483647.0).contains(&n))
+    });
+    if ok {
+        for (recv_slot, name, hoist_slot, strict) in &guard.reads {
+            let object = *vm.frame_get(*recv_slot);
+            let hit = if object.is_uninitialized() {
+                None
+            } else {
+                Vm::cell_object(&object)
+                    .and_then(|cell| Vm::member_cell_warm_probe(agent, &cell, *name))
+                    .filter(|value| {
+                        !value.is_object()
+                            && !value.is_function()
+                            && !(*strict && (value.is_bigint() || value.is_symbol()))
+                    })
+            };
+            match hit {
+                Some(value) => *vm.frame_get_mut(*hoist_slot) = value,
+                None => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+    }
+    ok
+}
+
+/// The loop-invariant global-read guard (`Step::HoistGlobalGuard`).
+fn global_guard_holds(vm: &mut Vm, agent: &mut Agent, guard: &GlobalGuard) -> bool {
+    let mut ok = !guard.env || vm.globals_unshadowed;
+    if ok {
+        for (name, hoist_slot) in &guard.reads {
+            match vm.try_global_cell_read(agent, *name) {
+                Some(value) if !value.is_object() && !value.is_function() => {
+                    *vm.frame_get_mut(*hoist_slot) = value;
+                }
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+    }
+    ok
+}
+
+/// The `syntax::ast::AssignOp` discriminant an `AssignPrivate` `a` carries.
+fn assign_op(code: u8) -> Option<AssignOp> {
+    Some(match code {
+        0 => AssignOp::Assign,
+        1 => AssignOp::AddAssign,
+        2 => AssignOp::SubAssign,
+        3 => AssignOp::MulAssign,
+        4 => AssignOp::DivAssign,
+        5 => AssignOp::RemAssign,
+        6 => AssignOp::ExpAssign,
+        7 => AssignOp::LeftShiftAssign,
+        8 => AssignOp::RightShiftAssign,
+        9 => AssignOp::UnsignedRightShiftAssign,
+        10 => AssignOp::BitAndAssign,
+        11 => AssignOp::BitXorAssign,
+        12 => AssignOp::BitOrAssign,
+        13 => AssignOp::AndAssign,
+        14 => AssignOp::OrAssign,
+        15 => AssignOp::NullishAssign,
+        _ => return None,
+    })
+}
+
+/// The `UpdateOp` an `IncDec`/`UpdatePrivate` low bit carries.
+fn update_op(code: u8) -> Option<UpdateOp> {
+    Some(match code {
+        0 => UpdateOp::Increment,
+        1 => UpdateOp::Decrement,
+        _ => return None,
+    })
+}
+
+/// The `syntax::ast::ImportPhase` an `ImportCall` `imm` carries.
+fn import_phase(code: u8) -> Result<syntax::ast::ImportPhase, JsError> {
+    Ok(match code {
+        0 => syntax::ast::ImportPhase::Import,
+        1 => syntax::ast::ImportPhase::Source,
+        2 => syntax::ast::ImportPhase::Defer,
+        _ => {
+            return Err(JsError::new(
+                ErrorKind::SyntaxError,
+                "unknown import phase".into(),
+            ));
+        }
+    })
 }
 
 fn unary_op(code: u8) -> Option<UnaryOp> {

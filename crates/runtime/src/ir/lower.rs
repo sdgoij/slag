@@ -36,21 +36,30 @@
 //!   computed, else 0; `b` = atom id or `NONE_B`.
 //! - `Completion` `a` = set 0 / reset 1 / normalize 2 / save 3 / restore 4 /
 //!   list-begin 5 / list-end 6; `imm` = handler index for save/restore.
-//! - `Destructure` `a` = begin 0 / next 1 / rest 2 / close 3 / key 4 /
-//!   value 5 / undef 6 / object-coercible 7 / object-key 8 /
-//!   object-key-computed 9 / object-key-store 10 / object-key-get 11 /
-//!   object-rest 12 / object-end 13; `imm` = jump target for undef.
+//! - `Destructure` `a` = begin 0 / next 1 / rest 2 / close 3 / undef 6 /
+//!   object-coercible 7 / object-key 8 / object-key-computed 9 /
+//!   object-key-store 10 / object-key-get 11 / object-rest 12 / object-end 13 /
+//!   pattern 14 / decl-init 15; `imm` addresses the side table the case names
+//!   (and is a jump target for undef).
 //! - `Class` `a` = begin 0 / heritage 1 / key 2 / finish 3.
 //! - `Switch` `a` = discriminant 0 / test 1; `imm` = case target for test.
 //! - `Yield` `a` = delegate flag.
+//! - `ArgsSpread` `a` = 0 begins an argument build (pushes the stack base onto
+//!   `args_base_stack`); `a` = 1 spreads the top of the stack. The call-family
+//!   vector forms take `a = `[`NONE_A`] and read the argument count from that
+//!   base.
 //! - `ForInBegin`/`ForOfBegin`: `b` = top, `imm` = end (absolute instruction
 //!   indices).
 //! - `ForInNext`/`ForOfNext`: `b` = done, `imm` = back (absolute indices).
 //!   `ForOfNext` reads a bind slot from `a` when `a != 0xFF`; 0xFF means the
 //!   element stays on the value stack.
+//! - `ForInBind`/`ForOfBind`: `a` = 0 local (`b` = slot), 1 global (`b` = atom),
+//!   2 pattern (`imm` = `for_bindings` index).
 //! - `ObjectKey` `a` = attributes: bit 0 computed, bit 1 set-name, bit 2
 //!   shorthand; `b` = atom id or `NONE_B` when computed.
-//! - `NewObject` `imm = NONE` starts the incremental object literal.
+//! - `NewObject` `a` = 0 incremental (`imm = NONE`), 1 whole-literal
+//!   fast-create (`imm` = name slice), 4 arguments object (`b` = slot, `imm` =
+//!   mapped-formal name slice).
 //! - `NewArray` `a` = element count from a fast literal, 0 starts the
 //!   incremental (hole-bearing) form.
 //!
@@ -64,20 +73,40 @@
 //! its operands index. Literals (`Push`, `PushStr`, `BinaryImm` and the
 //! `JumpIf*Imm` family) are interned into `consts`, seeded with the source
 //! body's pool so an existing `PushConst` index stays valid. Family payloads
-//! are stored in [`SideTables`] and addressed by the `imm` field the op
-//! documents: `CreateClosure`/`CreateArrow` (closure sites), `EnterBlock`
-//! (declaration sites) and `PerIteration` (name lists). Families the core set
-//! still has no op for — destructure patterns, for-head bindings, tagged
-//! templates, regexp literals, object/class method ASTs, hoist guards, the
-//! pre-resolved-reference machinery and the register lane — remain [`Op::Trap`].
+//! live in [`SideTables`] and are addressed as follows:
+//!
+//! - `CreateClosure`/`CreateArrow` `imm`: a closure site (also used for the
+//!   object method/accessor and `FunctionDeclInit` sites).
+//! - `EnterBlock` `imm`: a declaration site; `Class` `imm`: a class declaration
+//!   site (`a` selects begin/heritage/key/finish).
+//! - `PerIteration` `imm`: a name list; `a` selects each-iteration (0),
+//!   first-entry (1) or TDZ-entry (2).
+//! - `Destructure` `imm`: a pattern, property key or excluded key set, selected
+//!   by `a` (`imm` is a jump target only for the undef case).
+//! - `NewRegExp`/`TemplateJoin`/`TaggedTemplate` `imm`: the regexp, quasi or
+//!   tagged-template site. `NewObject` `a`/`imm`: see the operand list above.
+//! - `Call`/`TailCall` `imm` = 1 for a direct eval; `TaggedTemplate` `imm` = a
+//!   site index and `a` = the substitution count. The vector forms take
+//!   `a = `[`NONE_A`] and read the count from `args_base_stack`.
+//! - `LoadGlobal`/`StoreGlobal` `a` = 1: a `global_pairs` flush/reload list in
+//!   `imm`. `CallSlot`/`CallGlobal` `imm`: an `arg_slot_lists` index.
+//! - `JumpIfFalse` `a` = 1/2: a member/global hoist guard in `b`, jumping to
+//!   `target` when the guard misses. `JumpIfCompare` `b`: a `rel_limits` index;
+//!   `Binary` `b` = [`NONE_B`]: the right operand is `compound_rhs[imm]`.
+//!
+//! The register lane (`RunRegBody`, the accumulator ops and the counter loop
+//! forms), the reference machinery (the member/super update forms and the
+//! pre-resolved reference steps), the async and `yield*` continuation steps, the
+//! implicit-callee self-tail-call forms, and any logical-assign shape the op set
+//! cannot express remain [`Op::Trap`].
 #![allow(dead_code)]
 
 use crux::handle::Handle;
 use crux::value::Value;
 use syntax::ast::{AssignOp, BinaryOp, UpdateOp};
 
-use super::core_body::{ClosureSite, CoreBody, DeclSite, SideTables};
-use super::isa::{Inst, NONE, NONE_B, Op};
+use super::core_body::{ClosureSite, CoreBody, DeclSite, GlobalGuard, MemberGuard, SideTables};
+use super::isa::{Inst, NONE, NONE_A, NONE_B, Op};
 use super::{CompiledBody, CompoundRhs, FastLoopVar, RelLimit, Step};
 
 const COMPLETION_SET: u8 = 0;
@@ -99,14 +128,40 @@ const DESTRUCTURE_OBJ_KEY_STORE: u8 = 10;
 const DESTRUCTURE_OBJ_KEY_GET: u8 = 11;
 const DESTRUCTURE_OBJ_END: u8 = 13;
 
+const CLASS_BEGIN: u8 = 0;
 const CLASS_HERITAGE: u8 = 1;
 const CLASS_KEY: u8 = 2;
+const CLASS_FINISH: u8 = 3;
 
 const SWITCH_DISC: u8 = 0;
 const SWITCH_TEST: u8 = 1;
 
 /// `ForOfNext`'s `a` when the element stays on the value stack.
 const NO_FOR_OF_BIND: u8 = 0xFF;
+
+/// `NewObject`'s `a`: the literal kind the `imm` table index names.
+const NEW_OBJECT_INCREMENTAL: u8 = 0;
+const NEW_OBJECT_FAST: u8 = 1;
+const NEW_OBJECT_ARGUMENTS: u8 = 4;
+
+/// `PerIteration`'s `a`: which per-iteration environment the name list builds.
+const PER_ITERATION_EACH: u8 = 0;
+const PER_ITERATION_ENTER: u8 = 1;
+const PER_ITERATION_TDZ: u8 = 2;
+
+/// `Destructure` sub-cases beyond the `isa` list: the whole-pattern forms reuse
+/// the op with a dedicated case each.
+const DESTRUCTURE_OBJ_KEY: u8 = 8;
+const DESTRUCTURE_OBJ_REST: u8 = 12;
+const DESTRUCTURE_PATTERN: u8 = 14;
+const DESTRUCTURE_DECL_INIT: u8 = 15;
+
+/// `LoadGlobal`/`StoreGlobal` `a` when `imm` addresses a `global_pairs` list.
+const GLOBAL_PAIRS: u8 = 1;
+
+/// `JumpIfFalse` `a` when `b` addresses a loop-invariant-read guard.
+const GUARD_MEMBER: u8 = 1;
+const GUARD_GLOBAL: u8 = 2;
 
 /// Translate a whole `Step` body into a [`CoreBody`]: the core instructions
 /// plus the constant pool and side tables their operands index.
@@ -117,6 +172,7 @@ pub fn lower_body(body: &CompiledBody) -> CoreBody {
         side: SideTables::default(),
         step_start: vec![0; body.steps.len() + 1],
         patches: Vec::new(),
+        arg_frames: Vec::new(),
     };
     for (index, step) in body.steps.iter().enumerate() {
         lower.step_start[index] = lower.out.len();
@@ -153,6 +209,11 @@ struct Lowerer {
     side: SideTables,
     step_start: Vec<usize>,
     patches: Vec<Patch>,
+    /// The plain-argument count of each in-progress `ArgsBase` call. The
+    /// arguments themselves stay on the value stack; the count is the runtime
+    /// base's companion. Spread arguments are dynamic and counted by
+    /// `ArgsSpread` at run time.
+    arg_frames: Vec<u32>,
 }
 
 impl Lowerer {
@@ -180,6 +241,11 @@ impl Lowerer {
         self.out.push(Inst::new(op).with_a(a).with_imm(imm));
     }
 
+    fn op_ab_imm(&mut self, op: Op, a: u8, b: u16, imm: u32) {
+        self.out
+            .push(Inst::new(op).with_a(a).with_b(b).with_imm(imm));
+    }
+
     fn trap(&mut self) {
         self.out.push(Inst::new(Op::Trap));
     }
@@ -196,6 +262,13 @@ impl Lowerer {
         }
     }
 
+    fn slot_op_a_imm(&mut self, op: Op, a: u8, slot: usize, imm: u32) {
+        match u16::try_from(slot) {
+            Ok(b) => self.op_ab_imm(op, a, b, imm),
+            Err(_) => self.trap(),
+        }
+    }
+
     /// Emit an atom-addressing op.
     fn atom_op(&mut self, op: Op, atom: u32) {
         self.atom_op_a(op, 0, atom);
@@ -204,6 +277,13 @@ impl Lowerer {
     fn atom_op_a(&mut self, op: Op, a: u8, atom: u32) {
         match u16::try_from(atom) {
             Ok(b) => self.op_ab(op, a, b),
+            Err(_) => self.trap(),
+        }
+    }
+
+    fn atom_op_a_imm(&mut self, op: Op, a: u8, atom: u32, imm: u32) {
+        match u16::try_from(atom) {
+            Ok(b) => self.op_ab_imm(op, a, b, imm),
             Err(_) => self.trap(),
         }
     }
@@ -249,6 +329,58 @@ impl Lowerer {
             field: PatchField::ImmAbs,
             target: second,
         });
+    }
+
+    /// Pop the plain-argument count a call step consumes.
+    fn take_arg_count(&mut self) -> Option<u32> {
+        self.arg_frames.pop()
+    }
+
+    /// A loop-invariant-read guard: fall through when the guard holds, jump to
+    /// `target` (the compiler's general loop) when it does not.
+    fn guard_jump(&mut self, kind: u8, index: u32, target: usize) {
+        let Ok(b) = u16::try_from(index) else {
+            self.trap();
+            return;
+        };
+        let at = self.out.len();
+        self.out
+            .push(Inst::new(Op::JumpIfFalse).with_a(kind).with_b(b));
+        self.patches.push(Patch {
+            at,
+            field: PatchField::ImmRel,
+            target,
+        });
+    }
+
+    /// Compare the value on the stack against `rel_limits[b]`, jumping over the
+    /// following unconditional jump when `op` holds and to `target` when it does
+    /// not. The limit is kept in the side table instead of being pushed.
+    fn compare_limit_jump(&mut self, op: BinaryOp, limit: RelLimit, target: usize) {
+        let index = self.side.push_rel_limit(limit);
+        let Ok(b) = u16::try_from(index) else {
+            self.trap();
+            return;
+        };
+        let at = self.out.len();
+        let skip = at + 2;
+        self.out.push(
+            Inst::new(Op::JumpIfCompare)
+                .with_a(op as u8)
+                .with_b(b)
+                .with_jump(at, skip),
+        );
+        self.jump(Op::Jump, target);
+    }
+
+    /// Apply `++`/`--` to the value on top of the stack, leaving the new value.
+    fn emit_update(&mut self, op: UpdateOp) {
+        self.push_value(Value::Number(1.0));
+        let binary = match op {
+            UpdateOp::Increment => BinaryOp::Add,
+            UpdateOp::Decrement => BinaryOp::Sub,
+        };
+        self.op_a(Op::Binary, binary as u8);
     }
 
     fn patch(&mut self) {
@@ -394,33 +526,26 @@ impl Lowerer {
         self.atom_op(Op::StoreGlobal, name);
     }
 
+    /// The fused `x = f(args)` for a slot callee: the argument slot list and
+    /// the callee slot ride in `CallSlot`, and the result stores to `store_slot`.
     fn call_slot_store(&mut self, callee_slot: usize, arg_slots: &[usize], store_slot: usize) {
-        let argc = match u8::try_from(arg_slots.len()) {
-            Ok(argc) => argc,
-            Err(_) => {
-                self.trap();
-                return;
-            }
+        let Ok(argc) = u8::try_from(arg_slots.len()) else {
+            self.trap();
+            return;
         };
-        for slot in arg_slots {
-            self.slot_op(Op::LoadLocal, *slot);
-        }
-        self.slot_op_a(Op::CallSlot, argc, callee_slot);
+        let index = self.side.push_arg_slot_list(arg_slots.to_vec());
+        self.slot_op_a_imm(Op::CallSlot, argc, callee_slot, index);
         self.slot_op(Op::StoreLocal, store_slot);
     }
 
+    /// The fused `x = f(args)` for a global callee.
     fn call_global_store(&mut self, name: u32, arg_slots: &[usize], store_slot: usize) {
-        let argc = match u8::try_from(arg_slots.len()) {
-            Ok(argc) => argc,
-            Err(_) => {
-                self.trap();
-                return;
-            }
+        let Ok(argc) = u8::try_from(arg_slots.len()) else {
+            self.trap();
+            return;
         };
-        for slot in arg_slots {
-            self.slot_op(Op::LoadLocal, *slot);
-        }
-        self.atom_op_a(Op::CallGlobal, argc, name);
+        let index = self.side.push_arg_slot_list(arg_slots.to_vec());
+        self.atom_op_a_imm(Op::CallGlobal, argc, name, index);
         self.slot_op(Op::StoreLocal, store_slot);
     }
 
@@ -438,8 +563,19 @@ impl Lowerer {
                 self.slot_op_a(Op::IncLocal, inc_local(inc), slot);
                 self.slot_op(Op::LoadLocal, slot);
             }
-            FastLoopVar::Global(_) | FastLoopVar::Counter => {
-                // No core op increments a global or the accumulator counter.
+            FastLoopVar::Global(name) => {
+                self.atom_op(Op::LoadGlobal, name);
+                self.push_value(Value::Number(1.0));
+                let binary = match inc {
+                    UpdateOp::Increment => BinaryOp::Add,
+                    UpdateOp::Decrement => BinaryOp::Sub,
+                };
+                self.op_a(Op::Binary, binary as u8);
+                self.atom_op(Op::StoreGlobal, name);
+                self.atom_op(Op::LoadGlobal, name);
+            }
+            FastLoopVar::Counter => {
+                // The accumulator loop counter has no core representation.
                 self.trap();
                 return;
             }
@@ -475,7 +611,7 @@ impl Lowerer {
             Step::GetSuperComputed => self.op_ab(Op::GetSuper, 1, NONE_B),
             Step::GetSuperComputedKeep => self.op_ab(Op::GetSuper, 1, NONE_B),
             Step::GetSuperKeyComputed => self.op_ab(Op::GetSuper, 1, NONE_B),
-            Step::GetPrivate { .. } => self.trap(),
+            Step::GetPrivate { atom } => self.atom_op(Op::GetPrivate, *atom),
             Step::ThisValue => self.op(Op::This),
 
             Step::LoadIdent { name } => self.atom_op(Op::LoadIdent, *name),
@@ -493,17 +629,18 @@ impl Lowerer {
             }
             // The core store has no "skip the TDZ check" flag.
             Step::InitLocal { slot } => self.slot_op(Op::StoreLocal, *slot),
-            Step::FusedCompoundLocal { slot, op, rhs } => {
-                self.slot_op(Op::LoadLocal, *slot);
-                match rhs {
-                    CompoundRhs::Slot(rhs_slot) => self.slot_op(Op::LoadLocal, *rhs_slot),
-                    CompoundRhs::Global(name) => self.atom_op(Op::LoadGlobal, *name),
-                    CompoundRhs::Imm(imm) => self.push_value(Value::Number(*imm)),
-                    CompoundRhs::Counter => self.trap(),
+            Step::FusedCompoundLocal { slot, op, rhs } => match rhs {
+                CompoundRhs::Counter => {
+                    // The accumulator loop counter has no core representation.
+                    self.trap();
                 }
-                self.op_a(Op::Binary, *op as u8);
-                self.slot_op(Op::StoreLocal, *slot);
-            }
+                rhs => {
+                    let index = self.side.push_compound_rhs(*rhs);
+                    self.slot_op(Op::LoadLocal, *slot);
+                    self.op_ab_imm(Op::Binary, *op as u8, NONE_B, index);
+                    self.slot_op(Op::StoreLocal, *slot);
+                }
+            },
             Step::UpdateLocal { slot, op, prefix } => {
                 self.slot_op_a(Op::IncDec, update_a(*op, *prefix), *slot);
             }
@@ -522,10 +659,16 @@ impl Lowerer {
             Step::AssignMemberComputed { op } => self.assign_member(None, *op),
             Step::AssignSuperName { name, op } => self.assign_super(Some(*name), *op),
             Step::AssignSuperComputed { op } => self.assign_super(None, *op),
-            Step::AssignPrivate { .. } => self.trap(),
+            Step::AssignPrivate { atom, op } => {
+                self.atom_op_a(Op::AssignPrivate, *op as u8, *atom);
+            }
 
-            // The destructure family. Patterns and key lists need a side table.
-            Step::Destructure { .. } => self.trap(),
+            // The destructure family. Patterns, key lists and for-head binds
+            // ride in the side tables the `Destructure` sub-cases address.
+            Step::Destructure { pattern } => {
+                let index = self.side.push_pattern(pattern.clone());
+                self.op_a_imm(Op::Destructure, DESTRUCTURE_PATTERN, index);
+            }
             Step::DestructureBegin => self.op_a(Op::Destructure, DESTRUCTURE_BEGIN),
             Step::DestructureNext => self.op_a(Op::Destructure, DESTRUCTURE_NEXT),
             Step::DestructureUndef { use_default } => {
@@ -535,7 +678,10 @@ impl Lowerer {
             Step::DestructureObjCoercible => {
                 self.op_a(Op::Destructure, DESTRUCTURE_OBJ_COERCIBLE);
             }
-            Step::DestructureObjKey { .. } => self.trap(),
+            Step::DestructureObjKey { key } => {
+                let index = self.side.push_property_key(key.clone());
+                self.op_a_imm(Op::Destructure, DESTRUCTURE_OBJ_KEY, index);
+            }
             Step::DestructureObjKeyComputed => {
                 self.op_a(Op::Destructure, DESTRUCTURE_OBJ_KEY_COMPUTED);
             }
@@ -543,10 +689,16 @@ impl Lowerer {
                 self.op_a(Op::Destructure, DESTRUCTURE_OBJ_KEY_STORE);
             }
             Step::DestructureObjKeyGet => self.op_a(Op::Destructure, DESTRUCTURE_OBJ_KEY_GET),
-            Step::DestructureObjRest { .. } => self.trap(),
+            Step::DestructureObjRest { excluded } => {
+                let index = self.side.push_excluded_keys(excluded.clone());
+                self.op_a_imm(Op::Destructure, DESTRUCTURE_OBJ_REST, index);
+            }
             Step::DestructureClose => self.op_a(Op::Destructure, DESTRUCTURE_CLOSE),
             Step::DestructureObjEnd => self.op_a(Op::Destructure, DESTRUCTURE_OBJ_END),
-            Step::DeclInit { .. } => self.trap(),
+            Step::DeclInit { pattern } => {
+                let index = self.side.push_pattern(pattern.clone());
+                self.op_a_imm(Op::Destructure, DESTRUCTURE_DECL_INIT, index);
+            }
 
             // The pre-resolved-reference machinery has no core operations.
             Step::ResolveVarIdent { .. }
@@ -567,12 +719,30 @@ impl Lowerer {
             | Step::ClearChainShort
             | Step::JumpIfChainShort(_) => self.trap(),
 
-            Step::UpdateIdent { .. }
-            | Step::UpdateMemberName { .. }
+            Step::UpdateIdent { name, op, prefix } => {
+                self.atom_op(Op::LoadIdent, *name);
+                if !*prefix {
+                    self.op(Op::Dup);
+                }
+                self.emit_update(*op);
+                self.atom_op(Op::StoreIdent, *name);
+                if !*prefix {
+                    self.op(Op::Pop);
+                }
+            }
+            Step::UpdateMemberName { .. }
             | Step::UpdateMemberComputed { .. }
             | Step::UpdateSuperName { .. }
-            | Step::UpdateSuperComputed { .. }
-            | Step::UpdatePrivate { .. } => self.trap(),
+            | Step::UpdateSuperComputed { .. } => {
+                // A member update needs the receiver and value adjacent at the
+                // store, and the op set has no swap or value-preserving store.
+                // Re-reading the member to recover the result would run a
+                // getter twice, so the reference forms stay trapped.
+                self.trap();
+            }
+            Step::UpdatePrivate { atom, op, prefix } => {
+                self.atom_op_a(Op::UpdatePrivate, update_a(*op, *prefix), *atom);
+            }
 
             Step::DeleteIdent { name } => self.atom_op(Op::Delete, *name),
             Step::DeleteMemberName { name } => self.atom_op_a(Op::Delete, 1, *name),
@@ -580,21 +750,31 @@ impl Lowerer {
             Step::DeleteSuper => self.op_ab(Op::Delete, 2, NONE_B),
             Step::TypeofTop => self.op_ab(Op::Typeof, 0, NONE_B),
             Step::TypeofIdent { name } => self.atom_op_a(Op::Typeof, 1, *name),
-            Step::PrivateIn { .. } => self.trap(),
+            Step::PrivateIn { atom } => self.atom_op(Op::PrivateIn, *atom),
 
-            Step::Call { .. } => self.trap(),
-            Step::CallFast { argc, .. } => self.op_ab(Op::Call, *argc, NONE_B),
+            // The vector-argument calls read their count from the `ArgsBase`
+            // base; `ArgsPush` emits nothing so the values stay on the stack in
+            // the layout `Call`/`TailCall`/`Construct` expect.
+            Step::Call { direct_eval, .. } => {
+                let _ = self.take_arg_count();
+                self.op_ab_imm(Op::Call, NONE_A, NONE_B, direct_eval_flag(*direct_eval));
+            }
+            Step::CallFast {
+                argc, direct_eval, ..
+            } => self.op_ab_imm(Op::Call, *argc, NONE_B, direct_eval_flag(*direct_eval)),
             Step::CallIntrinsic { kind, argc, .. } => {
                 self.op_ab(Op::CallIntrinsic, *kind as u8, *argc as u16);
             }
-            Step::CallApply { .. } => self.trap(),
+            Step::CallApply { argc, .. } => self.op_ab_imm(Op::Call, *argc, NONE_B, NONE),
             Step::CallFastGlobal { name, argc, .. } => {
-                self.atom_op_a(Op::CallGlobal, *argc, *name);
+                self.atom_op_a_imm(Op::CallGlobal, *argc, *name, NONE);
             }
             Step::CallFastSlot { slot, argc, .. } => {
-                self.slot_op_a(Op::CallSlot, *argc, *slot);
+                self.slot_op_a_imm(Op::CallSlot, *argc, *slot, NONE);
             }
-            Step::CallFastIdent { .. } => self.trap(),
+            Step::CallFastIdent { name, argc, .. } => {
+                self.atom_op_a(Op::CallIdent, *argc, *name);
+            }
             Step::CallFastSlotStore {
                 callee_slot,
                 arg_slots,
@@ -607,19 +787,66 @@ impl Lowerer {
                 store_slot,
                 ..
             } => self.call_global_store(*name, arg_slots, *store_slot),
-            Step::TailCallFast { argc, .. } => self.op_a(Op::TailCall, *argc),
-            Step::TailCall { .. }
-            | Step::TailCallFastGlobal { .. }
-            | Step::TailCallFastSlot { .. }
-            | Step::TailCallSelf { .. }
-            | Step::TailCallSelfCheck { .. }
-            | Step::TailCallSelfVector
-            | Step::TailCallSelfCheckVector
-            | Step::TailTaggedTemplate(_)
-            | Step::TaggedTemplate(_) => self.trap(),
-            Step::PushSuperCtor | Step::SuperCall | Step::Construct { .. } => self.trap(),
+            Step::TailCallFast { argc, direct_eval } => {
+                self.op_a_imm(Op::TailCall, *argc, direct_eval_flag(*direct_eval))
+            }
+            Step::TailCall { direct_eval } => {
+                let _ = self.take_arg_count();
+                self.op_a_imm(Op::TailCall, NONE_A, direct_eval_flag(*direct_eval));
+            }
+            Step::TailCallFastGlobal { name, argc } => {
+                self.atom_op_a(Op::TailCallGlobal, *argc, *name);
+            }
+            Step::TailCallFastSlot { slot, argc } => {
+                self.slot_op_a(Op::TailCallSlot, *argc, *slot);
+            }
+            Step::TailCallSelf { .. } | Step::TailCallSelfCheck { .. } => {
+                // The callee is the running body itself; the op set has no
+                // implicit-callee tail-call form, so the frame-replacement
+                // machinery cannot be reproduced.
+                self.trap();
+            }
+            Step::TailCallSelfVector | Step::TailCallSelfCheckVector => {
+                // The vector self-tail forms consume an `ArgsBase`; drop its
+                // frame so later call sites stay aligned even though the step
+                // itself traps.
+                let _ = self.take_arg_count();
+                self.trap();
+            }
+            Step::TaggedTemplate(template) => {
+                let index = self.side.push_template_literal(template.clone());
+                match self
+                    .take_arg_count()
+                    .and_then(|count| u8::try_from(count).ok())
+                {
+                    Some(argc) => self.op_a_imm(Op::TaggedTemplate, argc, index),
+                    None => self.trap(),
+                }
+            }
+            Step::TailTaggedTemplate(template) => {
+                let index = self.side.push_template_literal(template.clone());
+                match self
+                    .take_arg_count()
+                    .and_then(|count| u8::try_from(count).ok())
+                {
+                    Some(argc) => self.op_a_imm(Op::TaggedTemplate, argc, index),
+                    None => self.trap(),
+                }
+            }
+            Step::PushSuperCtor => self.op(Op::SuperCtor),
+            Step::SuperCall => {
+                let _ = self.take_arg_count();
+                self.op_a_imm(Op::SuperCall, NONE_A, 1);
+            }
+            Step::Construct { .. } => {
+                let _ = self.take_arg_count();
+                self.op_a(Op::Construct, NONE_A);
+            }
 
-            Step::RegExpLiteral { .. } => self.trap(),
+            Step::RegExpLiteral { pattern, flags } => {
+                let index = self.side.push_regexp(pattern.clone(), flags.clone());
+                self.op_imm(Op::NewRegExp, index);
+            }
             Step::CreateFunction {
                 function,
                 strict,
@@ -675,12 +902,33 @@ impl Lowerer {
                 Err(_) => self.trap(),
             },
 
-            Step::ClassBegin { .. } | Step::ClassFinish { .. } => self.trap(),
+            Step::ClassBegin { class, key_count } => {
+                let index = self.side.push_declaration(DeclSite::ClassBegin {
+                    class: class.clone(),
+                    key_count: *key_count,
+                });
+                self.op_a_imm(Op::Class, CLASS_BEGIN, index);
+            }
             Step::ClassHeritage => self.op_a(Op::Class, CLASS_HERITAGE),
             Step::ClassKeyToPropertyKey => self.op_a(Op::Class, CLASS_KEY),
+            Step::ClassFinish {
+                class,
+                binding,
+                key_count,
+            } => {
+                let index = self.side.push_declaration(DeclSite::ClassFinish {
+                    class: class.clone(),
+                    binding: *binding,
+                    key_count: *key_count,
+                });
+                self.op_a_imm(Op::Class, CLASS_FINISH, index);
+            }
 
-            Step::ObjectBegin => self.op_imm(Op::NewObject, NONE),
-            Step::ObjectFast { .. } => self.trap(),
+            Step::ObjectBegin => self.op_a_imm(Op::NewObject, NEW_OBJECT_INCREMENTAL, NONE),
+            Step::ObjectFast { names } => {
+                let index = self.side.push_name_slice(names.clone());
+                self.op_ab_imm(Op::NewObject, NEW_OBJECT_FAST, NONE_B, index);
+            }
             Step::ObjectInitName {
                 name,
                 set_name,
@@ -693,30 +941,107 @@ impl Lowerer {
                 let attrs = 1 | (u8::from(*set_name) << 1);
                 self.op_ab(Op::ObjectKey, attrs, NONE_B);
             }
-            Step::ObjectKeyToPropertyKey => self.trap(),
-            Step::ObjectMethodName { .. }
-            | Step::ObjectMethodComputed { .. }
-            | Step::ObjectAccessorName { .. }
-            | Step::ObjectAccessorComputed { .. } => self.trap(),
+            Step::ObjectKeyToPropertyKey => self.op(Op::ObjectKeyToPropertyKey),
+            Step::ObjectMethodName { name, function } => {
+                let index = self.side.push_closure(ClosureSite::MethodName {
+                    name: *name,
+                    function: function.clone(),
+                });
+                self.op_imm(Op::CreateClosure, index);
+            }
+            Step::ObjectMethodComputed { function } => {
+                let index = self.side.push_closure(ClosureSite::MethodComputed {
+                    function: function.clone(),
+                });
+                self.op_imm(Op::CreateClosure, index);
+            }
+            Step::ObjectAccessorName {
+                name,
+                get,
+                param,
+                body,
+                span,
+            } => {
+                let index = self.side.push_closure(ClosureSite::AccessorName {
+                    name: *name,
+                    get: *get,
+                    param: param.clone(),
+                    body: body.clone(),
+                    span: *span,
+                });
+                self.op_imm(Op::CreateClosure, index);
+            }
+            Step::ObjectAccessorComputed {
+                get,
+                param,
+                body,
+                span,
+            } => {
+                let index = self.side.push_closure(ClosureSite::AccessorComputed {
+                    get: *get,
+                    param: param.clone(),
+                    body: body.clone(),
+                    span: *span,
+                });
+                self.op_imm(Op::CreateClosure, index);
+            }
             Step::ObjectSpread => self.op(Op::ObjectSpread),
 
             Step::PushStr(text) => {
                 self.push_value(Value::String(Handle::new(text.clone())));
             }
             Step::PushConst(index) => self.op_imm(Op::Const, *index),
-            Step::TemplateSub => self.trap(),
-            Step::TemplateJoin { .. } => self.trap(),
+            // The fence runs the substitution's `ToString` before the next
+            // substitution evaluates; the join then spells each value itself.
+            Step::TemplateSub => self.op_a(Op::TemplateSub, 0),
+            Step::TemplateJoin { quasis } => {
+                let index = self.side.push_template(quasis.to_vec());
+                self.op_imm(Op::TemplateJoin, index);
+            }
 
-            Step::ArgsBase | Step::ArgsPush => self.op(Op::Nop),
-            Step::ArgsSpread => self.trap(),
+            // `ArgsBase` records the stack base; plain arguments stay on the
+            // value stack and a spread appends its elements to them. The call
+            // reads the count from the base.
+            Step::ArgsBase => {
+                self.op_a(Op::ArgsSpread, 0);
+                self.arg_frames.push(0);
+            }
+            Step::ArgsPush => {
+                if let Some(top) = self.arg_frames.last_mut() {
+                    *top += 1;
+                }
+            }
+            Step::ArgsSpread => {
+                self.op_a(Op::ArgsSpread, 1);
+            }
 
             Step::EnterBlock { decls } => {
                 let index = self.side.push_declaration(DeclSite::Block(decls.clone()));
                 self.op_imm(Op::EnterBlock, index);
             }
             Step::LeaveBlock => self.op(Op::LeaveBlock),
-            Step::FunctionDecl { .. } => self.trap(),
-            Step::FunctionDeclInit { .. } => self.trap(),
+            Step::FunctionDecl { stmt } => {
+                let index = self.side.push_declaration(DeclSite::Function(stmt.clone()));
+                self.op_imm(Op::EnterBlock, index);
+            }
+            Step::FunctionDeclInit {
+                name,
+                function,
+                frame_slot,
+                context_slot,
+                outer_chain,
+                per_iteration_chain,
+            } => {
+                let index = self.side.push_closure(ClosureSite::Declaration {
+                    name: *name,
+                    function: function.clone(),
+                    frame_slot: *frame_slot,
+                    context_slot: *context_slot,
+                    outer_chain: outer_chain.clone(),
+                    per_iteration_chain: per_iteration_chain.clone(),
+                });
+                self.op_imm(Op::CreateClosure, index);
+            }
 
             Step::ResetCompletion => self.op_a(Op::Completion, COMPLETION_RESET),
             Step::NormalizeCompletion => self.op_a(Op::Completion, COMPLETION_NORMALIZE),
@@ -732,23 +1057,45 @@ impl Lowerer {
 
             Step::EnterTry { handler } => self.op_imm(Op::EnterTry, *handler as u32),
             Step::Exit { after } => self.jump(Op::ExitTry, *after),
-            Step::CatchBind { .. } => self.trap(),
+            Step::CatchBind { param, decls } => {
+                let index = self.side.push_declaration(DeclSite::Catch {
+                    param: param.clone(),
+                    decls: decls.clone(),
+                });
+                self.op_imm(Op::EnterBlock, index);
+            }
             Step::FinallyEnd => self.op(Op::FinallyEnd),
-            Step::EnterWith => self.trap(),
+            Step::EnterWith => self.op(Op::EnterWith),
 
             Step::PerIteration { names } => {
                 let index = self.side.push_name_list(names.clone());
-                self.op_imm(Op::PerIteration, index);
+                self.op_a_imm(Op::PerIteration, PER_ITERATION_EACH, index);
             }
-            Step::EnterPerIteration { .. } => self.trap(),
-            Step::EnterLoopEnv { .. } => self.trap(),
-            Step::EnterIterTdzEnv { .. } => self.trap(),
+            Step::EnterPerIteration { names } => {
+                let index = self.side.push_name_list(names.clone());
+                self.op_a_imm(Op::PerIteration, PER_ITERATION_ENTER, index);
+            }
+            Step::EnterLoopEnv { kind, decls } => {
+                let index = self.side.push_declaration(DeclSite::Loop {
+                    kind: *kind,
+                    decls: decls.clone(),
+                });
+                self.op_imm(Op::EnterBlock, index);
+            }
+            Step::EnterIterTdzEnv { names } => {
+                let index = self.side.push_name_list(names.clone());
+                self.op_a_imm(Op::PerIteration, PER_ITERATION_TDZ, index);
+            }
             // Popping a TDZ env matches the block leave's stack effect.
             Step::LeaveIterTdzEnv => self.op(Op::LeaveBlock),
 
             Step::ForInBegin { top, end } => self.two_target(Op::ForInBegin, 0, *top, *end),
             Step::ForInNext { done, back } => self.two_target(Op::ForInNext, 0, *done, *back),
-            Step::ForInBind { .. } | Step::ForInRestore => self.trap(),
+            Step::ForInBind { left } => {
+                let index = self.side.push_for_binding(left.clone());
+                self.op_a_imm(Op::ForInBind, 2, index);
+            }
+            Step::ForInRestore => self.op(Op::ForInRestore),
             Step::ForOfBegin { top, end, .. } => self.two_target(Op::ForOfBegin, 0, *top, *end),
             Step::ForOfNext { done, back } => {
                 self.two_target(Op::ForOfNext, NO_FOR_OF_BIND, *done, *back);
@@ -759,10 +1106,13 @@ impl Lowerer {
                 Ok(a) => self.two_target(Op::ForOfNext, a, *done, *back),
                 Err(_) => self.trap(),
             },
-            Step::ForOfBind { .. } => self.trap(),
-            Step::ForOfBindLocal { slot } => self.slot_op(Op::StoreLocal, *slot),
-            Step::ForOfBindGlobal { name } => self.atom_op(Op::StoreGlobal, *name),
-            Step::ForOfRestore => self.trap(),
+            Step::ForOfBind { left } => {
+                let index = self.side.push_for_binding(left.clone());
+                self.op_a_imm(Op::ForOfBind, 2, index);
+            }
+            Step::ForOfBindLocal { slot } => self.slot_op_a(Op::ForOfBind, 0, *slot),
+            Step::ForOfBindGlobal { name } => self.atom_op_a(Op::ForOfBind, 1, *name),
+            Step::ForOfRestore => self.op(Op::ForOfRestore),
             Step::ForOfClose => self.op(Op::ForOfClose),
 
             Step::AsyncForOfBegin { .. }
@@ -815,22 +1165,67 @@ impl Lowerer {
                 target,
             } => {
                 self.slot_op(Op::LoadLocal, *slot);
-                self.push_limit(*limit);
-                self.op_a(Op::Compare, *op as u8);
-                self.jump(Op::JumpIfFalse, *target);
+                self.compare_limit_jump(*op, *limit, *target);
             }
 
-            // The hoisting guards have no core operations.
-            Step::TypedArrayLengthHoist { .. }
-            | Step::HoistMemberGuard { .. }
-            | Step::HoistGlobalGuard { .. } => self.trap(),
+            Step::TypedArrayLengthHoist { target } => {
+                let at = self.out.len();
+                self.out.push(Inst::new(Op::TypedArrayLengthHoist));
+                self.patches.push(Patch {
+                    at,
+                    field: PatchField::ImmAbs,
+                    target: *target,
+                });
+            }
+            Step::HoistMemberGuard {
+                reads,
+                prim_slots,
+                numbers,
+                int_slots,
+                target,
+            } => {
+                let index = self.side.push_member_guard(MemberGuard {
+                    reads: reads.clone(),
+                    prim_slots: prim_slots.clone(),
+                    numbers: *numbers,
+                    int_slots: int_slots.clone(),
+                    target: *target,
+                });
+                self.guard_jump(GUARD_MEMBER, index, *target);
+            }
+            Step::HoistGlobalGuard { reads, env, target } => {
+                let index = self.side.push_global_guard(GlobalGuard {
+                    reads: reads.clone(),
+                    env: *env,
+                    target: *target,
+                });
+                self.guard_jump(GUARD_GLOBAL, index, *target);
+            }
 
             Step::LoadGlobal { name } => self.atom_op(Op::LoadGlobal, *name),
             Step::StoreGlobal { name } => self.atom_op(Op::StoreGlobal, *name),
-            Step::ScriptGlobalFlush { .. } | Step::ScriptGlobalReload { .. } => self.trap(),
+            Step::ScriptGlobalFlush { pairs } => {
+                let index = self.side.push_global_pairs(pairs.clone());
+                self.op_ab_imm(Op::StoreGlobal, GLOBAL_PAIRS, NONE_B, index);
+            }
+            Step::ScriptGlobalReload { pairs } => {
+                let index = self.side.push_global_pairs(pairs.clone());
+                self.op_ab_imm(Op::LoadGlobal, GLOBAL_PAIRS, NONE_B, index);
+            }
             Step::ResolveIdentStore { .. } => self.trap(),
             Step::StoreIdent { name } => self.atom_op(Op::StoreIdent, *name),
-            Step::UpdateGlobal { .. } => self.trap(),
+            Step::UpdateGlobal { name, op, prefix } => {
+                self.atom_op(Op::LoadGlobal, *name);
+                if !*prefix {
+                    self.op(Op::Dup);
+                }
+                self.emit_update(*op);
+                self.op(Op::Dup);
+                self.atom_op(Op::StoreGlobal, *name);
+                if !*prefix {
+                    self.op(Op::Pop);
+                }
+            }
             Step::IncGlobal { name } => self.inc_global(*name, BinaryOp::Add),
             Step::DecGlobal { name } => self.inc_global(*name, BinaryOp::Sub),
             Step::JumpIfLtGlobalImm { name, imm, target } => {
@@ -882,21 +1277,80 @@ impl Lowerer {
                 self.context_op(Op::StoreContext, *depth, *index);
             }
             Step::InitContextSlot { index } => self.context_op(Op::StoreContext, 0, *index),
-            Step::UpdateContextSlot { .. } => self.trap(),
+            Step::UpdateContextSlot {
+                depth,
+                index,
+                op,
+                prefix,
+            } => {
+                self.context_op(Op::LoadContext, *depth, *index);
+                if !*prefix {
+                    self.op(Op::Dup);
+                }
+                self.emit_update(*op);
+                self.op(Op::Dup);
+                self.context_op(Op::StoreContext, *depth, *index);
+                if !*prefix {
+                    self.op(Op::Pop);
+                }
+            }
             Step::LoadPerIteration { depth, index } => {
                 self.context_op(Op::LoadPerIteration, *depth, *index);
             }
             Step::StorePerIteration { depth, index } => {
                 self.context_op(Op::StorePerIteration, *depth, *index);
             }
-            Step::UpdatePerIteration { .. } => self.trap(),
-            Step::CreateArguments { .. } => self.trap(),
-
-            // Abrupt control that routes through pending finallys has no core
-            // op; a plain jump would skip the unwind.
-            Step::Break { .. } | Step::Continue { .. } | Step::InvalidAssignmentTarget => {
-                self.trap();
+            Step::UpdatePerIteration {
+                depth,
+                index,
+                op,
+                prefix,
+            } => {
+                self.context_op(Op::LoadPerIteration, *depth, *index);
+                if !*prefix {
+                    self.op(Op::Dup);
+                }
+                self.emit_update(*op);
+                self.op(Op::Dup);
+                self.context_op(Op::StorePerIteration, *depth, *index);
+                if !*prefix {
+                    self.op(Op::Pop);
+                }
             }
+            Step::CreateArguments { slot, mapped } => {
+                let Ok(b) = u16::try_from(*slot) else {
+                    self.trap();
+                    return;
+                };
+                let names: Box<[crux::AtomId]> = match mapped {
+                    Some(names) => names.clone().into_boxed_slice(),
+                    None => Vec::new().into_boxed_slice(),
+                };
+                let index = self.side.push_name_slice(names);
+                self.op_ab_imm(Op::NewObject, NEW_OBJECT_ARGUMENTS, b, index);
+            }
+
+            // Abrupt control routes through pending finallys; the op carries the
+            // absolute instruction target and `control_transfer` unwinds.
+            Step::Break { target } => {
+                let at = self.out.len();
+                self.out.push(Inst::new(Op::Break));
+                self.patches.push(Patch {
+                    at,
+                    field: PatchField::ImmAbs,
+                    target: *target,
+                });
+            }
+            Step::Continue { target } => {
+                let at = self.out.len();
+                self.out.push(Inst::new(Op::Continue));
+                self.patches.push(Patch {
+                    at,
+                    field: PatchField::ImmAbs,
+                    target: *target,
+                });
+            }
+            Step::InvalidAssignmentTarget => self.trap(),
             Step::Return => self.op(Op::Return),
             Step::Throw { .. } => self.op(Op::Throw),
 
@@ -910,7 +1364,10 @@ impl Lowerer {
             | Step::AsyncYieldStarInspect { .. }
             | Step::AsyncYieldStarResume { .. } => self.trap(),
 
-            Step::ImportCall { .. } | Step::ImportMeta => self.trap(),
+            Step::ImportCall { has_options, phase } => {
+                self.op_a_imm(Op::ImportCall, 1 + u8::from(*has_options), *phase as u32);
+            }
+            Step::ImportMeta => self.op(Op::ImportMeta),
         }
     }
 }
@@ -921,6 +1378,11 @@ fn inc_local(op: UpdateOp) -> u8 {
         UpdateOp::Increment => 1,
         UpdateOp::Decrement => 0,
     }
+}
+
+/// The call op's `imm`: `1` marks a direct eval, `NONE` an ordinary call.
+fn direct_eval_flag(direct_eval: bool) -> u32 {
+    if direct_eval { 1 } else { NONE }
 }
 
 /// `IncDec`'s `a`: the update op in bit 0 and the prefix flag in bit 1.
