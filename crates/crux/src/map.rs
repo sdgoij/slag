@@ -14,7 +14,7 @@
 //! carrying the map those keys occupy the vector prefix in descriptor order —
 //! see `JsObject`'s transition discipline).
 
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
 use std::collections::HashMap;
 use std::hash::BuildHasherDefault;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -102,7 +102,18 @@ pub struct Map {
     /// trace for every map); the cell's child is already kept alive by
     /// `transitions`, and it is traced below anyway.
     last_transition: Cell<Option<TransitionChild>>,
+    /// Lazily built `key → descriptor ordinal` index for wide shapes, so a
+    /// lookup is O(1) after one build instead of O(n) per call. Built on the
+    /// first `find` above `SHAPE_INDEX_CROSSOVER`; cleared by
+    /// `add_descriptor` (the only shape mutation). The descriptor vector owns
+    /// and traces the same keys, so the index holds no GC edge of its own and
+    /// needs no trace entry.
+    shape_index: OnceCell<Box<ShapeIndex>>,
 }
+
+/// A map's key → descriptor-ordinal index (Fx-hashed: the keys are atom ids or
+/// symbol values, not attacker-controlled text).
+type ShapeIndex = HashMap<PropertyKey, usize, BuildHasherDefault<FxHasher>>;
 
 /// A map's most recent string-key transition (see `Map::last_transition`).
 #[derive(Debug, Clone, Copy)]
@@ -175,6 +186,7 @@ impl Map {
             back_pointer,
             generation: Cell::new(0),
             last_transition: Cell::new(None),
+            shape_index: OnceCell::new(),
         })
     }
 
@@ -208,16 +220,35 @@ impl Map {
     }
 
     /// Look up a property key in this map's descriptors.
+    ///
+    /// A wide shape serves the ordinal from a lazily built key→ordinal index
+    /// (O(1) after one build); a narrow one keeps the linear scan, which is
+    /// cheaper than the index's key hash for the shape sizes the corpus
+    /// actually contains. `SLAG_SHAPE_INDEX=0` forces the scan on every shape
+    /// for a same-binary A/B.
     pub fn find(&self, key: &PropertyKey) -> Option<usize> {
+        if shape_index_enabled() && self.descriptors.len() > SHAPE_INDEX_CROSSOVER {
+            let index = self.shape_index.get_or_init(|| {
+                Box::new(
+                    self.descriptors
+                        .iter()
+                        .enumerate()
+                        .map(|(ordinal, (key, _, _))| (key.clone(), ordinal))
+                        .collect(),
+                )
+            });
+            return index.get(key).copied();
+        }
         self.descriptors.iter().position(|(k, _, _)| k == key)
     }
 
     /// Return the field offset for a property key in this map's descriptors,
-    /// or `None` if the key is not described by this map.
+    /// or `None` if the key is not described by this map. Every descriptor's
+    /// offset is its ordinal (`add_descriptor` assigns the next slot), so this
+    /// shares `find`'s index instead of scanning a second time.
     pub fn field_offset(&self, key: &PropertyKey) -> Option<usize> {
-        self.descriptors
-            .iter()
-            .find_map(|(k, offset, _)| if k == key { Some(*offset) } else { None })
+        let ordinal = self.find(key)?;
+        self.descriptors.get(ordinal).map(|(_, offset, _)| *offset)
     }
 
     /// The descriptor at `index`, in descriptor order (the order keys were
@@ -241,6 +272,10 @@ impl Map {
             crate::heap::write_barrier_handle(self, *symbol);
         }
         self.descriptors.push((key, field, attrs));
+        // The index is a function of the descriptor vector. A descriptor is
+        // only appended while a shape is being built, before any lookup, so
+        // this normally clears an unbuilt cell.
+        self.shape_index.take();
         self.generation.set(self.generation.get().wrapping_add(1));
         field
     }
@@ -350,6 +385,24 @@ impl Map {
             self.composite.insert(names.into(), child);
         }
     }
+}
+
+/// Descriptor widths at or below this keep the linear scan: over a handful of
+/// interned-atom keys a scan is cheaper than hashing into the index. Matches
+/// `JsObject`'s property-vector index crossover (`INDEX_THRESHOLD`). The corpus
+/// census found no shape wider than this, so the index is insurance for wide
+/// object shapes, not a win on the current rows.
+const SHAPE_INDEX_CROSSOVER: usize = 16;
+
+/// `SLAG_SHAPE_INDEX=0` forces the linear scan for every shape. Cached once: a
+/// per-call `std::env::var` would take the environment lock inside a hot path.
+fn shape_index_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("SLAG_SHAPE_INDEX")
+            .map(|value| value != "0")
+            .unwrap_or(true)
+    })
 }
 
 /// The canonical empty maps for the entered heap.
@@ -533,6 +586,9 @@ pub(crate) fn drop_unmarked_young_empty_maps() {
 mod tests {
     use super::*;
 
+    /// A width comfortably past `SHAPE_INDEX_CROSSOVER`.
+    const LET_WIDE: usize = 64;
+
     #[test]
     fn map_attrs_bits() {
         let a = MapAttrs::new(true, false, false);
@@ -562,6 +618,46 @@ mod tests {
         assert_eq!(offset, 0);
         assert_eq!(map.descriptor_count(), 1);
         assert_eq!(map.find(&key), Some(0));
+    }
+
+    #[test]
+    fn wide_shape_index_serves_every_descriptor() {
+        // Above the crossover the index is built on the first lookup; every
+        // ordinal must resolve, and an absent key must stay absent.
+        let mut map = Map::new_empty(None);
+        let keys: Vec<PropertyKey> = (0..LET_WIDE)
+            .map(|i| PropertyKey::from_utf8(&format!("k{i}")))
+            .collect();
+        for (ordinal, key) in keys.iter().enumerate() {
+            let field = map.add_descriptor(key.clone(), 0, MapAttrs::new(true, true, true));
+            assert_eq!(field, ordinal);
+        }
+        assert!(map.descriptor_count() > SHAPE_INDEX_CROSSOVER);
+        for (ordinal, key) in keys.iter().enumerate() {
+            assert_eq!(map.find(key), Some(ordinal));
+            assert_eq!(map.field_offset(key), Some(ordinal));
+        }
+        assert_eq!(map.find(&PropertyKey::from_utf8("absent")), None);
+    }
+
+    #[test]
+    fn adding_a_descriptor_invalidates_a_built_index() {
+        // The index is a function of the descriptor vector: a later append
+        // must not serve a stale ordinal for the new key.
+        let mut map = Map::new_empty(None);
+        for i in 0..LET_WIDE {
+            map.add_descriptor(
+                PropertyKey::from_utf8(&format!("k{i}")),
+                0,
+                MapAttrs::new(true, true, true),
+            );
+        }
+        // Build the index.
+        assert_eq!(map.find(&PropertyKey::from_utf8("k0")), Some(0));
+        let late = PropertyKey::from_utf8("late");
+        let field = map.add_descriptor(late.clone(), 0, MapAttrs::new(true, true, true));
+        assert_eq!(map.find(&late), Some(field));
+        assert_eq!(map.field_offset(&late), Some(field));
     }
 
     #[test]
