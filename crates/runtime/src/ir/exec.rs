@@ -275,8 +275,19 @@ pub fn run_core(
             Op::StoreIdent => {
                 let name = atom(inst.b());
                 let value = vm.pop();
-                let reference = resolve_binding(agent, &crux::lookup(name), vm.strict)?;
-                crate::context::put_value(agent, &reference, value)?;
+                if inst.a() != 0 {
+                    // The certified store: a preceding `ResolveIdentStore`
+                    // pushed the target when the runtime chain was shadowed;
+                    // the clean path leaves the store to the global cell.
+                    if let Some(reference) = vm.var_ref_stack.pop() {
+                        crate::context::put_value(agent, &reference, value)?;
+                    } else {
+                        vm.store_ident_value(agent, name, value, true)?;
+                    }
+                } else {
+                    let reference = resolve_binding(agent, &crux::lookup(name), vm.strict)?;
+                    crate::context::put_value(agent, &reference, value)?;
+                }
                 vm.stack.push(value);
             }
             Op::Delete => match inst.a() {
@@ -1843,6 +1854,184 @@ pub fn run_core(
                 vm.stack.push(Value::Boolean(crate::context::private_in(
                     &object, name_id,
                 )?));
+            }
+
+            // ----- reference machinery -----
+            Op::ResolveVarIdent => {
+                let reference = resolve_binding(agent, &crux::lookup(atom(inst.b())), vm.strict)?;
+                vm.var_ref_stack.push(reference);
+            }
+            Op::ResolveIdentStore => {
+                if !(run.env_constant && vm.globals_unshadowed) {
+                    let reference =
+                        resolve_binding(agent, &crux::lookup(atom(inst.b())), vm.strict)?;
+                    vm.var_ref_stack.push(reference);
+                }
+            }
+            Op::ResolveMemberRefName => {
+                let object = vm.pop();
+                let reference =
+                    member_reference(&object, &PropertyKeyName::Name(atom(inst.b())), vm.strict);
+                vm.var_ref_stack.push(reference);
+            }
+            Op::ResolveMemberRefComputed => {
+                let key = vm.pop();
+                let object = vm.pop();
+                // RequireObjectCoercible before ToPropertyKey (spec 13.3.3
+                // steps 4-5): the key's coercion must not run on a nullish
+                // base.
+                if is_nullish(&object) {
+                    return Err(nullish_error("Cannot convert undefined or null to object"));
+                }
+                let key = to_property_key(agent, &key)?;
+                let reference = member_reference(&object, &PropertyKeyName::Key(key), vm.strict);
+                vm.var_ref_stack.push(reference);
+            }
+            Op::ResolveSuperRefName => {
+                let this = vm.vm_this_binding(agent)?;
+                let base = vm.vm_super_base(agent)?;
+                let reference = Reference {
+                    base: ReferenceBase::Value(base),
+                    name: PropertyKey::from_js_string(&crux::lookup(atom(inst.b()))),
+                    strict: vm.strict,
+                    this_value: Some(this),
+                    private_name: None,
+                };
+                vm.var_ref_stack.push(reference);
+            }
+            Op::ResolveSuperRefComputed => {
+                let key = vm.pop();
+                let base = vm.pop();
+                let key = to_property_key(agent, &key)?;
+                let this = vm.vm_this_binding(agent)?;
+                let reference = Reference {
+                    base: ReferenceBase::Value(base),
+                    name: key,
+                    strict: vm.strict,
+                    this_value: Some(this),
+                    private_name: None,
+                };
+                vm.var_ref_stack.push(reference);
+            }
+            Op::GetVarReference => {
+                let reference = vm
+                    .var_ref_stack
+                    .last()
+                    .ok_or_else(|| internal(Op::GetVarReference, "no resolution"))?;
+                let value = crate::context::get_value(agent, reference)?;
+                vm.stack.push(value);
+            }
+            Op::GetVarReferenceThis => {
+                let reference = vm
+                    .var_ref_stack
+                    .last()
+                    .ok_or_else(|| internal(Op::GetVarReferenceThis, "no resolution"))?;
+                vm.stack.push(crate::context::get_this_value(reference));
+            }
+            Op::PutVarReference => {
+                let value = vm.pop();
+                let reference = vm
+                    .var_ref_stack
+                    .pop()
+                    .ok_or_else(|| internal(Op::PutVarReference, "no resolution"))?;
+                crate::context::put_value(agent, &reference, value)?;
+                vm.stack.push(value);
+            }
+            Op::PutVarReferenceOp => {
+                let value = vm.pop();
+                let old = vm.pop();
+                let reference = vm
+                    .var_ref_stack
+                    .pop()
+                    .ok_or_else(|| internal(Op::PutVarReferenceOp, "no resolution"))?;
+                let op = assign_op(inst.a())
+                    .ok_or_else(|| internal(Op::PutVarReferenceOp, "unknown assign op"))?;
+                let mut roots = crux::heap::RootScope::new();
+                roots.root_value(old);
+                roots.root_value(value);
+                let new = crate::expr::apply_compound(agent, op, &old, &value)?;
+                roots.root_value(new);
+                crate::context::put_value(agent, &reference, new)?;
+                vm.stack.push(new);
+            }
+            Op::PopVarReference => {
+                vm.var_ref_stack
+                    .pop()
+                    .ok_or_else(|| internal(Op::PopVarReference, "no resolution"))?;
+            }
+            Op::UpdateVarReference => {
+                let op = update_op(inst.a() & 1)
+                    .ok_or_else(|| internal(Op::UpdateVarReference, "unknown update op"))?;
+                let prefix = inst.a() & 2 != 0;
+                let old = vm.pop();
+                let mut roots = crux::heap::RootScope::new();
+                roots.root_value(old);
+                let (old_numeric, new) = update_value(agent, &op, &old)?;
+                roots.root_value(new);
+                let reference = vm
+                    .var_ref_stack
+                    .pop()
+                    .ok_or_else(|| internal(Op::UpdateVarReference, "no resolution"))?;
+                crate::context::put_value(agent, &reference, new)?;
+                vm.stack.push(if prefix { new } else { old_numeric });
+            }
+            Op::SetFunctionName => {
+                let name = atom(inst.b());
+                let value = vm.pop();
+                // The atom's string box may allocate and collect; the popped
+                // value is otherwise unrooted until the stack push below.
+                let mut roots = crux::heap::RootScope::new();
+                roots.root_value(value);
+                let raw = crux::lookup(name);
+                let display = crate::function::default_binding_display_name(Some(raw.clone()))
+                    .unwrap_or_else(|| raw.clone());
+                if display == raw {
+                    crate::function::set_function_name_value(
+                        &value,
+                        agent.atom_string_value(name),
+                    )?;
+                } else {
+                    crate::function::set_function_name(&value, &display, None)?;
+                }
+                vm.stack.push(value);
+            }
+            Op::SetChainShort => {
+                vm.chain_short = true;
+            }
+            Op::ClearChainShort => {
+                vm.chain_short = false;
+            }
+            Op::JumpIfChainShort => {
+                if vm.chain_short {
+                    let target = inst.jump_target(at);
+                    backward_edge(agent, target, vm.ip)?;
+                    vm.ip = target;
+                }
+            }
+            Op::UsingInit => {
+                let pattern = body
+                    .side
+                    .patterns
+                    .get(inst.imm() as usize)
+                    .ok_or_else(|| internal(Op::UsingInit, "pattern out of range"))?;
+                let kind = if inst.a() != 0 {
+                    crate::eval::DisposalKind::Async
+                } else {
+                    crate::eval::DisposalKind::Sync
+                };
+                let value = vm.pop();
+                let mut roots = crux::heap::RootScope::new();
+                roots.root_value(value);
+                let resource = crate::eval::create_disposable_resource(agent, &value, kind)?;
+                vm.lexical_env.add_disposable_resource(resource);
+                crate::binding::binding_initialization(
+                    agent,
+                    pattern,
+                    value,
+                    Some(&vm.lexical_env),
+                    vm.strict,
+                )?;
+                vm.stack.push(value);
             }
 
             // ----- no-ops / trap -----

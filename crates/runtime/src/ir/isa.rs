@@ -65,8 +65,11 @@ pub enum Op {
     /// `global_pairs` list in `imm` (`b` is `NONE_B`).
     LoadGlobal,
     StoreGlobal,
-    /// `a` = flags (typeof, delete, declaration form), `b` = atom id.
+    /// `b` = atom id.
     LoadIdent,
+    /// `a` = 1 for the certified store (consume the reference a preceding
+    /// `ResolveIdentStore` pushed, else the global store cell); `a` = 0 for
+    /// the generic environment resolve; `b` = atom id.
     StoreIdent,
     /// `a` = kind (ident, member, super), `b` = atom id or NONE_B.
     Delete,
@@ -224,6 +227,59 @@ pub enum Op {
     UpdatePrivate,
     /// `b` = private name atom.
     PrivateIn,
+    /// `b` = atom id. Resolve the binding `b` and push its reference onto
+    /// `Vm::var_ref_stack` (spec 14.3.2 step 2). No value-stack effect.
+    ResolveVarIdent,
+    /// `b` = atom id. Resolve the store target `b` before its right-hand side
+    /// only when the runtime chain is not clean (`!(run.env_constant &&
+    /// vm.globals_unshadowed)`); the clean path pushes nothing and leaves
+    /// `StoreIdent` on its cell fast path. No value-stack effect.
+    ResolveIdentStore,
+    /// `b` = atom id. Pop the receiver and push a member reference for `b`
+    /// onto `Vm::var_ref_stack`.
+    ResolveMemberRefName,
+    /// Pop the key and the receiver (RequireObjectCoercible, then
+    /// ToPropertyKey) and push the member reference onto
+    /// `Vm::var_ref_stack`.
+    ResolveMemberRefComputed,
+    /// `b` = atom id. `GetThisBinding` then `GetSuperBase`, and push a super
+    /// property reference for `b` with the receiver in `this_value`.
+    ResolveSuperRefName,
+    /// Pop the key and the base (ToPropertyKey), record `GetThisBinding` as
+    /// `this_value`, and push the super property reference.
+    ResolveSuperRefComputed,
+    /// Push `GetValue` of `Vm::var_ref_stack`'s top without popping it.
+    GetVarReference,
+    /// Push the call `this` of `Vm::var_ref_stack`'s top without popping it
+    /// (the base object, or `undefined` for an unresolvable reference).
+    GetVarReferenceThis,
+    /// Pop the value and the reference; `PutValue` the value through the
+    /// reference and push it back as the expression result.
+    PutVarReference,
+    /// `a` = `AssignOp` discriminant. Pop the new value, the old value and the
+    /// reference; apply the compound assignment and `PutValue` the result,
+    /// then push it.
+    PutVarReferenceOp,
+    /// Pop and discard `Vm::var_ref_stack`'s top.
+    PopVarReference,
+    /// `a` = update op in bit 0 and prefix flag in bit 1. Pop the old value,
+    /// apply `++`/`--`, `PutValue` through the popped reference, and push the
+    /// old (postfix) or new (prefix) value.
+    UpdateVarReference,
+    /// `b` = atom id. Pop the value, set its inferred `name` to `b`, and push
+    /// it back (NamedEvaluation, spec 14.2.2 step 2.d).
+    SetFunctionName,
+    /// Set `Vm::chain_short` (an upstream `?.` short-circuited).
+    SetChainShort,
+    /// Clear `Vm::chain_short`.
+    ClearChainShort,
+    /// `imm` = relative displacement. Jump when `Vm::chain_short` is set; the
+    /// value stack is untouched.
+    JumpIfChainShort,
+    /// `a` = 1 for `await using`; `imm` = `patterns` side-table index. Pop the
+    /// value, register it as a disposable resource on `Vm::lexical_env`, bind
+    /// the pattern, and push the value back (spec 9.3.1 / 14.2.2).
+    UsingInit,
     DebugCheck,
     Nop,
     /// Reached on an invalid opcode byte, never emitted.
@@ -332,6 +388,23 @@ impl Op {
         Op::AssignPrivate,
         Op::UpdatePrivate,
         Op::PrivateIn,
+        Op::ResolveVarIdent,
+        Op::ResolveIdentStore,
+        Op::ResolveMemberRefName,
+        Op::ResolveMemberRefComputed,
+        Op::ResolveSuperRefName,
+        Op::ResolveSuperRefComputed,
+        Op::GetVarReference,
+        Op::GetVarReferenceThis,
+        Op::PutVarReference,
+        Op::PutVarReferenceOp,
+        Op::PopVarReference,
+        Op::UpdateVarReference,
+        Op::SetFunctionName,
+        Op::SetChainShort,
+        Op::ClearChainShort,
+        Op::JumpIfChainShort,
+        Op::UsingInit,
         Op::DebugCheck,
         Op::Nop,
         Op::Trap,

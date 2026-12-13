@@ -700,24 +700,32 @@ impl Lowerer {
                 self.op_a_imm(Op::Destructure, DESTRUCTURE_DECL_INIT, index);
             }
 
-            // The pre-resolved-reference machinery has no core operations.
-            Step::ResolveVarIdent { .. }
-            | Step::ResolvePrivateRef { .. }
-            | Step::ResolveMemberRefName { .. }
-            | Step::ResolveMemberRefComputed
-            | Step::GetVarReference
-            | Step::GetVarReferenceThis
-            | Step::PutVarReference
-            | Step::PopVarReference
-            | Step::ResolveSuperRefName { .. }
-            | Step::ResolveSuperRefComputed
-            | Step::PutVarReferenceOp { .. }
-            | Step::UpdateVarReference { .. }
-            | Step::UsingInit { .. }
-            | Step::SetFunctionName { .. }
-            | Step::SetChainShort
-            | Step::ClearChainShort
-            | Step::JumpIfChainShort(_) => self.trap(),
+            // The pre-resolved-reference machinery: the references live on
+            // `Vm::var_ref_stack`, and the ops mirror the interpreter's
+            // helpers one for one.
+            Step::ResolveVarIdent { name } => self.atom_op(Op::ResolveVarIdent, *name),
+            Step::ResolveMemberRefName { name } => self.atom_op(Op::ResolveMemberRefName, *name),
+            Step::ResolveMemberRefComputed => self.op(Op::ResolveMemberRefComputed),
+            Step::ResolveSuperRefName { name } => self.atom_op(Op::ResolveSuperRefName, *name),
+            Step::ResolveSuperRefComputed => self.op(Op::ResolveSuperRefComputed),
+            Step::GetVarReference => self.op(Op::GetVarReference),
+            Step::GetVarReferenceThis => self.op(Op::GetVarReferenceThis),
+            Step::PutVarReference => self.op(Op::PutVarReference),
+            Step::PopVarReference => self.op(Op::PopVarReference),
+            Step::PutVarReferenceOp { op } => self.op_a(Op::PutVarReferenceOp, *op as u8),
+            Step::UpdateVarReference { op, prefix } => {
+                self.op_a(Op::UpdateVarReference, update_a(*op, *prefix));
+            }
+            Step::SetFunctionName { name } => self.atom_op(Op::SetFunctionName, *name),
+            Step::SetChainShort => self.op(Op::SetChainShort),
+            Step::ClearChainShort => self.op(Op::ClearChainShort),
+            Step::JumpIfChainShort(target) => self.jump(Op::JumpIfChainShort, *target),
+            Step::UsingInit { pattern, is_await } => {
+                let index = self.side.push_pattern(pattern.clone());
+                self.op_a_imm(Op::UsingInit, u8::from(*is_await), index);
+            }
+            // A private reference resolution has no core op.
+            Step::ResolvePrivateRef { .. } => self.trap(),
 
             Step::UpdateIdent { name, op, prefix } => {
                 self.atom_op(Op::LoadIdent, *name);
@@ -1212,8 +1220,8 @@ impl Lowerer {
                 let index = self.side.push_global_pairs(pairs.clone());
                 self.op_ab_imm(Op::LoadGlobal, GLOBAL_PAIRS, NONE_B, index);
             }
-            Step::ResolveIdentStore { .. } => self.trap(),
-            Step::StoreIdent { name } => self.atom_op(Op::StoreIdent, *name),
+            Step::ResolveIdentStore { name } => self.atom_op(Op::ResolveIdentStore, *name),
+            Step::StoreIdent { name } => self.atom_op_a(Op::StoreIdent, 1, *name),
             Step::UpdateGlobal { name, op, prefix } => {
                 self.atom_op(Op::LoadGlobal, *name);
                 if !*prefix {
