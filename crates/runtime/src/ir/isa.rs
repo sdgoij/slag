@@ -1,0 +1,367 @@
+//! The core instruction set: a fixed-width, payload-free encoding.
+//!
+//! The engine's current `Step` stream is the peephole optimizer's output turned
+//! into opcodes. Each fused form carries its own payload, its own interpreter
+//! arm and its own JIT lowering, so every optimization adds a special case to
+//! four files. This module is the opposite shape: one eight-byte word per
+//! instruction, operands are frame slots, context slots, atom ids or pool
+//! indices, and no variant holds a heap value.
+//!
+//! Rare semantic families share an opcode and select their case in the `a`
+//! field (`Completion`, `Destructure`, `Class`, `Switch`). Specialization does
+//! not live here: feedback cells key off the instruction index, and fusion is a
+//! generated layer over these ops, never an authored variant.
+//!
+//! Encoding, little-endian:
+//!
+//! | byte | field |
+//! |------|-------|
+//! | 0    | opcode |
+//! | 1    | `a`    |
+//! | 2..4 | `b`    |
+//! | 4..8 | `imm`  |
+//!
+//! `imm` is a pool index, a handler/declaration index, or a signed relative
+//! jump displacement measured in instructions from the instruction itself.
+
+/// Size of one encoded instruction in bytes.
+pub const INST_SIZE: usize = 8;
+
+/// Operand sentinel for "no slot" and "no atom".
+pub const NONE: u32 = u32::MAX;
+
+/// Operand sentinel for the 16-bit `b` field.
+pub const NONE_B: u16 = u16::MAX;
+
+/// Opcodes. Family sub-cases live in the `a` field, so the table stays small
+/// and every arm of the interpreter is the same shape.
+#[allow(dead_code)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum Op {
+    /// `imm` addresses the constant pool.
+    Const = 0,
+    Pop,
+    Dup,
+    Dup2,
+    /// `b` = frame slot.
+    LoadLocal,
+    StoreLocal,
+    /// `a` = 0 dec, 1 inc; `b` = frame slot.
+    IncLocal,
+    /// `a` = context depth, `b` = slot.
+    LoadContext,
+    StoreContext,
+    LoadPerIteration,
+    StorePerIteration,
+    /// `b` = atom id.
+    LoadGlobal,
+    StoreGlobal,
+    /// `a` = flags (typeof, delete, declaration form), `b` = atom id.
+    LoadIdent,
+    StoreIdent,
+    /// `a` = kind (ident, member, super), `b` = atom id or NONE_B.
+    Delete,
+    /// `a` = kind (ident, member), `b` = atom id or NONE_B.
+    Typeof,
+    /// `a` = 1 when the key is computed, `b` = atom id or NONE_B.
+    GetMember,
+    SetMember,
+    GetSuper,
+    SetSuper,
+    SuperBase,
+    This,
+    NewTarget,
+    /// `a` = operation.
+    Unary,
+    /// `a` = operation.
+    Binary,
+    /// `a` = operation, `imm` = constant pool index.
+    BinaryImm,
+    /// `a` = operation.
+    Compare,
+    /// `a` = operation, `b` = frame slot or NONE_B (accumulator).
+    IncDec,
+    /// `imm` = relative displacement.
+    Jump,
+    JumpIfTrue,
+    JumpIfFalse,
+    JumpIfTrueKeep,
+    JumpIfFalseKeep,
+    JumpIfNullish,
+    JumpIfNotNullish,
+    /// `a` = comparison, `imm` = relative displacement.
+    JumpIfCompare,
+    /// `a` = comparison, `b` = constant pool index, `imm` = displacement.
+    JumpIfCompareImm,
+    /// `a` = argument count, `b` = callee slot or NONE_B (accumulator).
+    Call,
+    /// `a` = argument count, `b` = atom id.
+    CallGlobal,
+    /// `a` = argument count, `b` = callee slot.
+    CallSlot,
+    /// `a` = intrinsic kind, `b` = argument count.
+    CallIntrinsic,
+    /// `a` = argument count.
+    Construct,
+    /// `a` = argument count.
+    TailCall,
+    Return,
+    ReturnUndefined,
+    /// `imm` = descriptor pool index.
+    NewObject,
+    /// `b` = atom id, `a` = attributes.
+    ObjectKey,
+    ObjectSpread,
+    /// `a` = element count or 0 for a hole-bearing literal.
+    NewArray,
+    ArrayElement,
+    ArraySpread,
+    ArrayHole,
+    /// `imm` = function template index.
+    CreateClosure,
+    CreateArrow,
+    /// `imm` = declaration site index.
+    EnterBlock,
+    LeaveBlock,
+    /// `imm` = handler index.
+    EnterTry,
+    ExitTry,
+    Throw,
+    FinallyEnd,
+    ForInBegin,
+    ForInNext,
+    ForOfBegin,
+    ForOfNext,
+    ForOfClose,
+    /// `imm` = name-list pool index.
+    PerIteration,
+    Yield,
+    Await,
+    YieldStar,
+    /// `a` = sub-case (save, restore, set, reset, normalize).
+    Completion,
+    /// `a` = sub-case (begin, next, rest, close, key, value).
+    Destructure,
+    /// `a` = sub-case (begin, heritage, finish).
+    Class,
+    /// `a` = sub-case (discriminant, test).
+    Switch,
+    DebugCheck,
+    Nop,
+    /// Reached on an invalid opcode byte, never emitted.
+    Trap,
+}
+
+impl Op {
+    /// Every opcode, in discriminant order. `from_u8` relies on that order.
+    pub const ALL: &'static [Op] = &[
+        Op::Const,
+        Op::Pop,
+        Op::Dup,
+        Op::Dup2,
+        Op::LoadLocal,
+        Op::StoreLocal,
+        Op::IncLocal,
+        Op::LoadContext,
+        Op::StoreContext,
+        Op::LoadPerIteration,
+        Op::StorePerIteration,
+        Op::LoadGlobal,
+        Op::StoreGlobal,
+        Op::LoadIdent,
+        Op::StoreIdent,
+        Op::Delete,
+        Op::Typeof,
+        Op::GetMember,
+        Op::SetMember,
+        Op::GetSuper,
+        Op::SetSuper,
+        Op::SuperBase,
+        Op::This,
+        Op::NewTarget,
+        Op::Unary,
+        Op::Binary,
+        Op::BinaryImm,
+        Op::Compare,
+        Op::IncDec,
+        Op::Jump,
+        Op::JumpIfTrue,
+        Op::JumpIfFalse,
+        Op::JumpIfTrueKeep,
+        Op::JumpIfFalseKeep,
+        Op::JumpIfNullish,
+        Op::JumpIfNotNullish,
+        Op::JumpIfCompare,
+        Op::JumpIfCompareImm,
+        Op::Call,
+        Op::CallGlobal,
+        Op::CallSlot,
+        Op::CallIntrinsic,
+        Op::Construct,
+        Op::TailCall,
+        Op::Return,
+        Op::ReturnUndefined,
+        Op::NewObject,
+        Op::ObjectKey,
+        Op::ObjectSpread,
+        Op::NewArray,
+        Op::ArrayElement,
+        Op::ArraySpread,
+        Op::ArrayHole,
+        Op::CreateClosure,
+        Op::CreateArrow,
+        Op::EnterBlock,
+        Op::LeaveBlock,
+        Op::EnterTry,
+        Op::ExitTry,
+        Op::Throw,
+        Op::FinallyEnd,
+        Op::ForInBegin,
+        Op::ForInNext,
+        Op::ForOfBegin,
+        Op::ForOfNext,
+        Op::ForOfClose,
+        Op::PerIteration,
+        Op::Yield,
+        Op::Await,
+        Op::YieldStar,
+        Op::Completion,
+        Op::Destructure,
+        Op::Class,
+        Op::Switch,
+        Op::DebugCheck,
+        Op::Nop,
+        Op::Trap,
+    ];
+
+    /// The opcode for a byte, or `None` when the byte is not an opcode.
+    pub fn from_u8(byte: u8) -> Option<Op> {
+        Self::ALL.get(byte as usize).copied()
+    }
+
+    /// The opcode's encoded byte.
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+}
+
+/// One encoded instruction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Inst {
+    raw: [u8; INST_SIZE],
+}
+
+impl Inst {
+    pub const fn new(op: Op) -> Self {
+        Self {
+            raw: [op.as_u8(), 0, 0, 0, 0, 0, 0, 0],
+        }
+    }
+
+    pub const fn with_a(mut self, a: u8) -> Self {
+        self.raw[1] = a;
+        self
+    }
+
+    pub const fn with_b(mut self, b: u16) -> Self {
+        let [low, high] = b.to_le_bytes();
+        self.raw[2] = low;
+        self.raw[3] = high;
+        self
+    }
+
+    pub const fn with_imm(mut self, imm: u32) -> Self {
+        let [b0, b1, b2, b3] = imm.to_le_bytes();
+        self.raw[4] = b0;
+        self.raw[5] = b1;
+        self.raw[6] = b2;
+        self.raw[7] = b3;
+        self
+    }
+
+    /// A jump whose target is instruction index `to`, encoded from `from`.
+    pub fn with_jump(self, from: usize, to: usize) -> Self {
+        let delta = to as i64 - from as i64;
+        self.with_imm(delta as i32 as u32)
+    }
+
+    pub fn op(self) -> Op {
+        Op::from_u8(self.raw[0]).unwrap_or(Op::Trap)
+    }
+
+    pub fn a(self) -> u8 {
+        self.raw[1]
+    }
+
+    pub fn b(self) -> u16 {
+        u16::from_le_bytes([self.raw[2], self.raw[3]])
+    }
+
+    pub fn imm(self) -> u32 {
+        u32::from_le_bytes([self.raw[4], self.raw[5], self.raw[6], self.raw[7]])
+    }
+
+    /// The absolute target of a jump at index `at`.
+    pub fn jump_target(self, at: usize) -> usize {
+        let delta = self.imm() as i32 as i64;
+        (at as i64 + delta) as usize
+    }
+
+    pub const fn encode(self) -> [u8; INST_SIZE] {
+        self.raw
+    }
+
+    pub fn decode(raw: [u8; INST_SIZE]) -> Option<Self> {
+        Op::from_u8(raw[0])?;
+        Some(Self { raw })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_instruction_is_eight_bytes() {
+        assert_eq!(std::mem::size_of::<Inst>(), INST_SIZE);
+        assert_eq!(INST_SIZE, 8);
+    }
+
+    #[test]
+    fn the_table_fits_a_byte_and_the_discriminants_match_their_index() {
+        assert!(Op::ALL.len() <= 256);
+        for (index, op) in Op::ALL.iter().enumerate() {
+            assert_eq!(op.as_u8() as usize, index);
+            assert_eq!(Op::from_u8(op.as_u8()), Some(*op));
+        }
+    }
+
+    #[test]
+    fn fields_round_trip() {
+        let inst = Inst::new(Op::BinaryImm)
+            .with_a(7)
+            .with_b(513)
+            .with_imm(0xDEAD_BEEF);
+        assert_eq!(inst.op(), Op::BinaryImm);
+        assert_eq!(inst.a(), 7);
+        assert_eq!(inst.b(), 513);
+        assert_eq!(inst.imm(), 0xDEAD_BEEF);
+        assert_eq!(Inst::decode(inst.encode()), Some(inst));
+    }
+
+    #[test]
+    fn jumps_are_relative_in_both_directions() {
+        let forward = Inst::new(Op::Jump).with_jump(10, 42);
+        assert_eq!(forward.jump_target(10), 42);
+        let backward = Inst::new(Op::Jump).with_jump(42, 10);
+        assert_eq!(backward.jump_target(42), 10);
+    }
+
+    #[test]
+    fn an_unknown_opcode_does_not_decode() {
+        let mut raw = Inst::new(Op::Nop).encode();
+        raw[0] = 255;
+        assert_eq!(Inst::decode(raw), None);
+    }
+}

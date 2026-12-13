@@ -30,6 +30,7 @@ mod cells;
 mod cold;
 mod compile;
 mod debug;
+pub mod isa;
 #[cfg(test)]
 mod tests;
 mod vm;
