@@ -124,7 +124,7 @@ verdict when it is at rest. Traps:
   same `vm.global_object(agent)`) keeps the fill off the `Agent` borrow — which
   is what let the hit path drop the `Rc` clone — and makes the probe and the
   hit path bind the identical global. Every `JitCallContext { … }` literal
-  (three in `ir.rs`/`jit.rs`, four in the jit crate's tests) needs the field.
+  (three in `ir/`/`jit.rs`, four in the jit crate's tests) needs the field.
 - **An environment-using leaf gets the env lane, not `call_slow` (G13).** A
   body reading a captured binding lowers to `LoadContextSlot`, which is
   leaf-safe, so it IS `leaf_inline` — but the machine code cannot call it
@@ -205,12 +205,12 @@ let ptr = hook.lookup(...);    // compile
 Traps that cost debugging time:
 
 - **The `body_has_loop` ↔ `step_targets` sync.** `body_has_loop`
-  (`runtime/src/ir.rs`, `pub(crate)`) mirrors the JIT compiler's
+  (`runtime/src/ir/`, `pub(crate)`) mirrors the JIT compiler's
   `step_targets` (compiler.rs): any step whose jump targets include an
   index `< its own` is a back edge; PLUS the implicit-loop steps
   `FastLoopHead`/`RunRegBody`. When you add a step with jump targets,
   update BOTH `step_targets` (the compiler's back-target seeding) and the
-  ir.rs mirror — the runtime owns the `Step` enum, so the mirror lives
+  ir/bytecode.rs mirror — the runtime owns the `Step` enum, so the mirror lives
   there. A skew only misclassifies the loop heuristic, never semantics.
 - **Self-tail-call steps are loops.** `TailCallSelf*` are in `body_has_loop`
   even though their `step_targets` are empty: the interpreter's TCO loop
@@ -336,7 +336,7 @@ ctx, with a nested frame in a private per-call buffer — no re-entry through
 runtime-only (no new helper); since Phase 2a an emit-side gate reaches it
 directly without the leaf-record probe (§20.1). It is gated in
 `CompiledBody::self_call_eligible`
-(`crates/runtime/src/ir.rs`) and passed to `run_jit_body` as `self_call_ok`
+(`crates/runtime/src/ir/`) and passed to `run_jit_body` as `self_call_ok`
 (true only from `run_compiled_body`, false from the script/async/generator
 drivers, or a resumable body would take it and return a plain value instead of
 a promise/generator). Traps:
@@ -466,7 +466,7 @@ produced a wrong answer first:
   `frame_get_mut`, so this depends on the `nested_frame` bullet below.
 - **Every per-activation `Vm` scratch register must be saved AND reset, not
   merely saved.** Use `Vm::save_scratch`/`restore_scratch` (defined in
-  `ir.rs`): `ip`, `acc`, `loop_counter`, `loop_num`, the string builder
+  `ir/`): `ip`, `acc`, `loop_counter`, `loop_num`, the string builder
   (`Builder`, moved out via `mem::replace`, so no memset), `completion`,
   `completion_is_empty`, `switch_disc`, `switch_disc_set`, `chain_short`. The
   lane also saves/restores `lexical_env`, `body_context`, `current_function`,
@@ -474,7 +474,7 @@ produced a wrong answer first:
   `save_scratch` too — it shared the same latent clobber (a fall-through
   `switch` across a self call). Private fields (`acc`, `loop_counter`,
   `loop_num`) are not reachable from `jit.rs`, which is why the helper lives on
-  `Vm` in `ir.rs`.
+  `Vm` in `ir/`.
 - **A private frame buffer is NOT `vm.frame`, so `Vm::nested_frame` must point
   at it.** Helpers that read frame slots through `Vm::frame_get`/`frame_get_mut`
   — `builder_bind`/`builder_store` (`s += e` plans, including the register
@@ -516,7 +516,7 @@ produced a wrong answer first:
   a run of the body), as is a class constructor and any non-`EcmaScript` callee.
 - **Mode check, not assumed:** the lane is inert in a `--jitless` run and in
   `wasmtest` (no hook), so a wasm sweep is not owed for a lane-only change —
-  but `context.rs`/`ir.rs` are linked by `wasmtest`, so run the wasm suites when
+  but `context.rs`/`ir/` are linked by `wasmtest`, so run the wasm suites when
   those change.
 - **A POSITIVE cached verdict needs a stronger identity than the leaf lane's
   (C1's emit-side lane).** The leaf record's box-address identity

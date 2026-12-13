@@ -165,7 +165,7 @@ refreshed). A failure that also reproduces with `--jitless` is not a JIT bug.
   import, import-defer trigger matrix, cycle roots, module harness. Load it
   for anything `flags: [module]`.
 - `slag-bytecode-vm` — the compiled `Step` VM and compiler
-  (`crates/runtime/src/ir.rs`): lowering and stack-protocol traps, and the
+  (`crates/runtime/src/ir/`): lowering and stack-protocol traps, and the
   bench-noise reality. Load it when a fix touches the VM path.
 - `git-commit-messages` — commit message format.
 - Keep the skip taxonomy (what `run_fixture` skips) in sync with

@@ -61,7 +61,7 @@ A write path picks one of these and must not be half of each.
 property-vector `slot`". The cell is probed from two places, both gated
 on a string atom:
 
-- `assign_member` (crates/runtime/src/ir.rs) — its Assign, logical-assign,
+- `assign_member` (crates/runtime/src/ir/) — its Assign, logical-assign,
   and compound branches probe FIRST, before `fast_fresh_store` and
   `member_reference`/`put_value`, so a hot write to an existing own
   writable data property skips the fresh-store map check, the Reference
@@ -238,7 +238,7 @@ What a change owes:
   define, or set-that-adds must place the new key AFTER the boilerplate, or
   own-key order (observable via `Object.getOwnPropertyNames`) breaks. The
   fast paths that bypass the get/set funnel are the bug surface:
-  `fast_fresh_store` (ir.rs), `put_value` (context.rs), `Reflect.set` /
+  `fast_fresh_store` (ir/), `put_value` (context.rs), `Reflect.set` /
   `Reflect.defineProperty`, `Object.defineProperty`, and `Object.assign`'s
   fresh-destination adoption (`ensure_deferred_before_structural`).
 - **A direct descriptor read must materialize first.** The funnels are the

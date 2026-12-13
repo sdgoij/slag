@@ -1,0 +1,999 @@
+use super::*;
+
+/// A tagged template's tag and substitution expressions are ordinary
+/// expressions of the body being scanned, so a closure created by either
+/// one captures its bindings. The capture prepass skipped the whole
+/// construct, so a binding it missed was laid out as a frame slot the
+/// closure could not reach: `(t => x)` threw a ReferenceError at the call.
+#[test]
+fn a_tagged_templates_tag_captures_its_bindings() {
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    let value = agent
+        .run_script(
+            "(function () {
+                     function f() { var x = 41; return (t => x)`a`; }
+                     return f;
+                 })()",
+        )
+        .expect("the tagged-tag script");
+    let ValueKind::Function(function) = value.kind() else {
+        panic!("the script must return the function");
+    };
+    let certified = agent
+        .ecma_function(&function.id())
+        .expect("the function record")
+        .ir
+        .as_ref()
+        .is_some_and(|ir| ir.scope.is_some());
+    assert!(
+        certified,
+        "a body whose tag is a capturing arrow must still certify"
+    );
+    let result = agent
+        .run_script("(function () { var x = 41; return (t => x)`a`; })()")
+        .expect("the call");
+    assert_eq!(result.as_number(), Some(41.0));
+}
+
+/// The same, through a substitution: the closure is created by an argument
+/// expression, not by the tag.
+#[test]
+fn a_tagged_templates_substitution_captures_its_bindings() {
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    let result = agent
+        .run_script(
+            "(function () {
+                     var x = 41;
+                     return (function (t, v) { return v(); })`${() => x}`;
+                 })()",
+        )
+        .expect("the tagged-substitution script");
+    assert_eq!(result.as_number(), Some(41.0));
+}
+
+/// A tagged template inside a *nested* closure must not uncertify the
+/// enclosing body: the closure walk bailed on the construct, which sent
+/// every caller of the containing function down the environment path (~one
+/// microsecond per call). Its own body compiles separately.
+#[test]
+fn a_nested_tagged_template_keeps_the_enclosing_body_certified() {
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    let value = agent
+        .run_script(
+            "(function () {
+                     function outer() {
+                         function inner() { var t = (s) => s; return t`a`; }
+                         return inner();
+                     }
+                     return outer;
+                 })()",
+        )
+        .expect("the nested script");
+    let ValueKind::Function(function) = value.kind() else {
+        panic!("the script must return the function");
+    };
+    let record = agent
+        .ecma_function(&function.id())
+        .expect("the function record");
+    assert!(
+        record.ir.as_ref().is_some_and(|ir| ir.scope.is_some()),
+        "a nested tagged template must not uncertify the enclosing body"
+    );
+}
+
+/// The global slot cache is indexed by the name atom alone (`name &
+/// (GLOBAL_CELLS - 1)`), so two names can share an index. A resolve that
+/// misses the global object — an accessor or an absent name — must clear a
+/// stale hit left for the colliding name, or `warm_global_cell` would read
+/// that foreign slot, record the accessor into the global-value cell as a
+/// data value, and skip its getter on every later read. The collision
+/// itself is left to the atom ids; here the stale entry a collision leaves
+/// is planted directly, which is the state the fix has to erase.
+#[test]
+fn a_resolve_miss_clears_a_colliding_global_slot() {
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+
+    let data = crux::intern_utf8("__global_cell_data__");
+    let collider = crux::intern_utf8("__global_cell_collider__");
+    agent
+        .run_script("var __global_cell_data__ = 1;")
+        .expect("the global var script");
+
+    let index = Vm::global_cell_index(collider);
+    assert_ne!(
+        Vm::global_cell_index(data),
+        index,
+        "the test plants the collision, so the two names must not share an index"
+    );
+    // The state a collision leaves: `collider`'s index holds `data`'s slot.
+    agent.global_cells[index] = Some((data, 0));
+
+    Vm::resolve_global_cell(&mut agent, collider);
+    assert!(
+        agent.global_cells[index].is_none(),
+        "a resolve miss must clear a stale colliding slot"
+    );
+
+    // The hit path still records the queried name's own slot.
+    Vm::resolve_global_cell(&mut agent, data);
+    assert!(
+        matches!(agent.global_cells[Vm::global_cell_index(data)], Some((name, _)) if name == data),
+        "a data property records its own slot"
+    );
+}
+
+/// Past the property-index crossover the slot comes from
+/// `JsObject::property_slot` rather than the short scan. The data case must
+/// still record the queried property's own slot, and an accessor past the
+/// crossover must still clear the cell (the indexed path must not skip the
+/// data-kind rule the scan applied).
+#[test]
+fn an_indexed_global_resolve_records_data_and_clears_an_accessor() {
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+
+    let mut script = String::new();
+    for index in 0..80 {
+        script.push_str(&format!("var g{index} = {index};"));
+    }
+    script.push_str("var g_data = 7;");
+    script.push_str(
+        "Object.defineProperty(globalThis, 'g_acc', {
+                 get: function () { return 9; },
+                 configurable: true,
+             });",
+    );
+    agent.run_script(&script).expect("the global script");
+
+    let data = crux::intern_utf8("g_data");
+    Vm::resolve_global_cell(&mut agent, data);
+    let Some((name, slot)) = agent.global_cells[Vm::global_cell_index(data)] else {
+        panic!("an indexed resolve must record the data global");
+    };
+    assert_eq!(name, data);
+    let global = {
+        let Ok(context) = agent.running_context() else {
+            panic!("the running context");
+        };
+        context.realm.global_object
+    };
+    let props = global.properties.borrow();
+    let (key, property) = props.get(slot).expect("the recorded slot");
+    assert_eq!(*key, PropertyKey::String(data));
+    assert!(matches!(
+        property.kind,
+        crux::object::PropertyKind::Data { .. }
+    ));
+    drop(props);
+
+    let accessor = crux::intern_utf8("g_acc");
+    Vm::resolve_global_cell(&mut agent, accessor);
+    assert!(
+        agent.global_cells[Vm::global_cell_index(accessor)].is_none(),
+        "an accessor must not record a data cell on the indexed path"
+    );
+}
+
+#[test]
+fn a_nested_run_restores_the_callers_globals_unshadowed() {
+    // The certified-callee lane runs the callee on the caller's Vm, and
+    // `run_inner` recomputes this verdict for the callee's body. A caller
+    // whose `ResolveIdentStore` skipped its push (the chain was clean)
+    // would otherwise take the pop path at `StoreIdent` and fail with
+    // "StoreIdent without a resolution".
+    let mut vm = Vm::new(crate::env::new_declarative_environment(None), false);
+    vm.globals_unshadowed = true;
+    let scratch = vm.save_scratch();
+    vm.globals_unshadowed = false;
+    vm.restore_scratch(scratch);
+    assert!(
+        vm.globals_unshadowed,
+        "restore_scratch must return the caller's globals_unshadowed verdict"
+    );
+}
+
+/// A `ScopeInfo` with only the frame-layout fields a `setup_frame` test
+/// reads; every other field is the empty/absent value.
+fn frame_scope(frame_size: usize, arity: usize, tdz_store: Vec<bool>) -> ScopeInfo {
+    ScopeInfo {
+        frame_size,
+        arity,
+        slots: HashMap::new(),
+        tdz_store,
+        shadow_slots: HashMap::new(),
+        shadowed_catch_params: HashSet::new(),
+        context_names: Vec::new(),
+        context_tdz: Vec::new(),
+        context_const: Vec::new(),
+        context_param: Vec::new(),
+        context_slots: HashMap::new(),
+        context_names_shared: std::cell::Cell::new(None),
+        arguments_slot: None,
+        arguments_formals: None,
+        this_slot: None,
+        captured_this: None,
+        args_alias: false,
+        annex_b: Vec::new(),
+        statement_fns: Vec::new(),
+    }
+}
+
+/// The heap-frame reuse path must reset every slot it exposes. A reused
+/// buffer still holds the previous activation's values — including one the
+/// previous layout held in the TDZ — so inheriting them would leak a stale
+/// (or uninitialized) value into a live binding.
+#[test]
+fn setup_frame_reuses_the_heap_buffer_and_resets_every_slot() {
+    let mut vm = Vm::new(crate::env::new_declarative_environment(None), false);
+    let mut tdz = vec![false; 40];
+    tdz[3] = true;
+    vm.setup_frame(
+        &frame_scope(40, 2, tdz),
+        &[Value::Number(1.0), Value::Number(2.0)],
+    );
+    let Frame::Heap(slots) = &vm.frame else {
+        panic!("a 40-slot frame is a heap frame");
+    };
+    assert!(slots.capacity() >= 40);
+    assert_eq!(slots.len(), 40);
+    assert_eq!(slots[0].as_number(), Some(1.0));
+    assert_eq!(slots[1].as_number(), Some(2.0));
+    assert_eq!(slots[2].kind(), ValueKind::Undefined);
+    assert!(
+        slots[3].is_uninitialized(),
+        "a `let` slot starts in the TDZ"
+    );
+    // Poison the buffer: the next setup must overwrite every slot it
+    // exposes rather than inherit these values.
+    let Frame::Heap(slots) = &mut vm.frame else {
+        panic!("a 40-slot frame is a heap frame");
+    };
+    let capacity = slots.capacity();
+    for slot in slots.iter_mut() {
+        *slot = Value::Number(99.0);
+    }
+
+    // A shorter layout over the same buffer: the capacity is kept, every
+    // exposed slot is reset, and nothing past the new length is reachable.
+    vm.setup_frame(&frame_scope(20, 1, vec![false; 20]), &[Value::Number(7.0)]);
+    let Frame::Heap(slots) = &vm.frame else {
+        panic!("the heap frame is reused, not reallocated");
+    };
+    assert_eq!(slots.capacity(), capacity, "the buffer is retained");
+    assert_eq!(slots.len(), 20, "no slot past the new length is exposed");
+    assert_eq!(slots[0].as_number(), Some(7.0));
+    assert!(
+        slots[1..]
+            .iter()
+            .all(|value| value.kind() == ValueKind::Undefined),
+        "every non-argument slot is reset to undefined"
+    );
+}
+
+#[test]
+fn a_chain_record_caches_the_map_resolution_for_a_dense_array() {
+    // The compiled chain probe depends on exactly this state: the map-keyed
+    // cell holds the receiver's map id and the walked links, and the found
+    // link's value cell is warm and valid. Both arrays are created in ONE
+    // evaluation because the canonical empty-array map is collectable: a
+    // collection between two scripts hands the later array a fresh map id
+    // and the record would (correctly) miss.
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    let value = agent
+        .run_script("(function () { var a = [1, 2]; var b = [1, 2]; a.push(3); return b; })()")
+        .expect("the push script");
+    let ValueKind::Object(array) = value.kind() else {
+        panic!("the script returns the array");
+    };
+    assert_eq!(
+        array.named_version.get(),
+        0,
+        "an array with no named own property keeps named_version at 0"
+    );
+    let name = crux::intern_utf8("push");
+    let map_id = array.map.get().expect("the array keeps its map").id();
+    let cell = &agent.member_chain_map_cells[Vm::member_map_cell_index(map_id, name)];
+    assert_eq!(cell.id, map_id, "the map-keyed chain cell is recorded");
+    assert_eq!(cell.name, name);
+    assert_eq!(cell.link_count, 1);
+    let proto = array.get_prototype_of().unwrap().expect("Array.prototype");
+    assert_eq!(cell.links[0], (proto.id(), proto.generation()));
+    // The value cell is a DERIVED cache: a collection clears it, so it is
+    // not asserted warm. What must hold is that the recorded slot still
+    // serves the read through the chain cell — the map-keyed resolution
+    // outlives both a GC and the push call that mutated the receiver.
+    let push_fn = proto
+        .get(&crux::lookup(name))
+        .expect("Array.prototype.push");
+    let served = Vm::member_chain_get(&mut agent, &value, name)
+        .expect("the map-keyed chain cell serves a fresh array's method read");
+    assert_eq!(served, push_fn, "the chain hit re-reads the recorded slot");
+    let vcell = agent.roots.member_value_cells[Vm::member_cell_index(proto.id(), name)].get();
+    assert_eq!(
+        (vcell.id, vcell.name, vcell.generation),
+        (proto.id(), name, proto.generation()),
+        "a chain hit through the slot re-warms the derived value cell"
+    );
+}
+
+/// A host class whose reads are all the engine's ordinary internal method,
+/// which is the first read-caching level.
+#[derive(Debug)]
+struct OrdinaryReadsHost;
+
+impl crux::host::HostOps for OrdinaryReadsHost {
+    fn read_caching(&self) -> Option<crux::host::ReadCaching> {
+        Some(crux::host::ReadCaching::Ordinary)
+    }
+}
+
+/// A host class with a `get` that answers only a key resolving nowhere on
+/// its storage or chain, which is the contract the second level states.
+#[derive(Debug)]
+struct NeverShadowingHost {
+    dynamic: std::cell::Cell<u32>,
+}
+
+impl crux::host::HostOps for NeverShadowingHost {
+    fn read_caching(&self) -> Option<crux::host::ReadCaching> {
+        Some(crux::host::ReadCaching::NeverShadowing)
+    }
+
+    fn get(
+        &self,
+        _object: &crux::object::JsObject,
+        key: &crux::property::PropertyKey,
+        _receiver: &Value,
+    ) -> Option<Result<Value, crux::error::JsError>> {
+        (key.display_string() == "dynamic")
+            .then(|| Ok(Value::Number(f64::from(self.dynamic.get()))))
+    }
+}
+
+/// A host class that answers every read itself, so no member cell may
+/// describe its storage.
+#[derive(Debug)]
+struct AnswersReadsHost;
+
+impl crux::host::HostOps for AnswersReadsHost {
+    fn get(
+        &self,
+        _object: &crux::object::JsObject,
+        _key: &crux::property::PropertyKey,
+        _receiver: &Value,
+    ) -> Option<Result<Value, crux::error::JsError>> {
+        Some(Ok(Value::Number(9.0)))
+    }
+}
+
+#[test]
+fn a_host_receiver_is_cached_only_under_a_read_caching_level() {
+    // A host object is outside the member cells unless its class declares
+    // that it answers no read, because a record is produced from the
+    // engine's own storage and would hide a hook's answer. The declared
+    // class caches exactly like an ordinary receiver; the answering class
+    // records nothing, so every read still runs its hook.
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    let name = crux::intern_utf8("m");
+    let value = Value::Number(1.5);
+
+    let proto = crux::object::JsObject::ordinary_object_create(None);
+    proto
+        .create_data_property_or_throw(&crux::string::JsString::from_utf8("m"), value)
+        .unwrap();
+
+    for (ops, cacheable) in [
+        (
+            std::rc::Rc::new(OrdinaryReadsHost) as std::rc::Rc<dyn crux::host::HostOps>,
+            true,
+        ),
+        (
+            std::rc::Rc::new(AnswersReadsHost) as std::rc::Rc<dyn crux::host::HostOps>,
+            false,
+        ),
+    ] {
+        let host = crux::object::JsObject::host_object_create(ops, Some(proto));
+        let receiver = host.self_value();
+        let read =
+            crate::context::get_property(&mut agent, &receiver, &crux::lookup(name), receiver)
+                .expect("the prototype read");
+        assert_eq!(read, if cacheable { value } else { Value::Number(9.0) });
+        Vm::resolve_chain_cell(&mut agent, &receiver, name);
+        let served = Vm::member_chain_get(&mut agent, &receiver, name);
+        assert_eq!(
+            served.is_some(),
+            cacheable,
+            "a host receiver is a chain-cache receiver only when it declared \
+                 that its reads are ordinary"
+        );
+        if cacheable {
+            assert_eq!(served, Some(value), "the record re-reads the link's slot");
+        }
+    }
+
+    // The own-data lane: the same admission, and an engine write invalidates
+    // the recorded value instead of leaving the pre-write one to be served.
+    let own = crux::object::JsObject::host_object_create(std::rc::Rc::new(OrdinaryReadsHost), None);
+    own.create_data_property_or_throw(&crux::string::JsString::from_utf8("m"), value)
+        .unwrap();
+    let receiver = own.self_value();
+    let first = crate::context::get_property(&mut agent, &receiver, &crux::lookup(name), receiver)
+        .expect("the own read");
+    assert_eq!(first, value);
+    Vm::resolve_member_cell(&mut agent, &receiver, name);
+    assert_eq!(
+        Vm::member_cell_get(&mut agent, &receiver, name),
+        Some(value)
+    );
+
+    let generation = own.generation();
+    own.set_key(
+        &crux::property::PropertyKey::String(name),
+        Value::Number(2.0),
+        true,
+    )
+    .expect("the write");
+    assert_ne!(own.generation(), generation, "a store bumps the generation");
+    assert_eq!(
+        Vm::member_cell_get(&mut agent, &receiver, name),
+        Some(Value::Number(2.0)),
+        "the generation mismatch must not leave the pre-write value servable"
+    );
+}
+
+#[test]
+fn a_get_hook_that_never_shadows_leaves_the_chain_cache_usable() {
+    // The second level admits a class that answers `get` for keys nothing
+    // resolves, because such an answer is never recorded: `resolve_*_cell`
+    // records only a resolution of the object's own storage or a plain
+    // chain link, so a key the hook answers leaves both cells cold. A key
+    // that does resolve is cached, and the hook — which the contract keeps
+    // from shadowing it — is skipped on the hit.
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    let name = crux::intern_utf8("m");
+    let value = Value::Number(1.5);
+
+    let proto = crux::object::JsObject::ordinary_object_create(None);
+    proto
+        .create_data_property_or_throw(&crux::string::JsString::from_utf8("m"), value)
+        .unwrap();
+    let ops = std::rc::Rc::new(NeverShadowingHost {
+        dynamic: std::cell::Cell::new(7),
+    });
+    let host = crux::object::JsObject::host_object_create(ops.clone(), Some(proto));
+    let receiver = host.self_value();
+
+    let resolved =
+        crate::context::get_property(&mut agent, &receiver, &crux::lookup(name), receiver)
+            .expect("the prototype read");
+    assert_eq!(resolved, value);
+    Vm::resolve_chain_cell(&mut agent, &receiver, name);
+    assert_eq!(
+        Vm::member_chain_get(&mut agent, &receiver, name),
+        Some(value),
+        "a resolved key is cached although the class has a get hook"
+    );
+
+    // A key the hook answers resolves nowhere, so recording it is a no-op
+    // and the answer stays live across a change the engine never sees.
+    let dynamic = crux::intern_utf8("dynamic");
+    let first =
+        crate::context::get_property(&mut agent, &receiver, &crux::lookup(dynamic), receiver)
+            .expect("the dynamic read");
+    assert_eq!(first, Value::Number(7.0));
+    Vm::resolve_member_cell(&mut agent, &receiver, dynamic);
+    Vm::resolve_chain_cell(&mut agent, &receiver, dynamic);
+    assert_eq!(Vm::member_cell_get(&mut agent, &receiver, dynamic), None);
+    assert_eq!(Vm::member_chain_get(&mut agent, &receiver, dynamic), None);
+
+    ops.dynamic.set(9);
+    let second =
+        crate::context::get_property(&mut agent, &receiver, &crux::lookup(dynamic), receiver)
+            .expect("the second dynamic read");
+    assert_eq!(
+        second,
+        Value::Number(9.0),
+        "nothing was recorded for a hook-answered key, so the read is live"
+    );
+}
+
+#[test]
+fn an_interpreted_store_keeps_a_vector_free_receiver_deferred() {
+    // The first store to a vector-free (Option-3) object runs the full
+    // [[Set]] and then records the warm-store cell. Resolving that cell's
+    // slot through `property_slot` materializes the vector, which turns
+    // every later compiled store into the descriptor-resolving helper; the
+    // record must resolve the map ordinal instead.
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    let value = agent
+        .run_script("(function () { var o = {a: 1, b: 2}; o.b = 3; return o; })()")
+        .expect("the script");
+    let ValueKind::Object(object) = value.kind() else {
+        panic!("the script returns the object");
+    };
+    let key = crux::PropertyKey::String(crux::intern_utf8("b"));
+    let atom = crux::intern_utf8("b");
+    assert_eq!(
+        object.deferred_field_value(&key),
+        Some((1, Value::Number(3.0))),
+        "the warm-store record must not materialize the vector"
+    );
+    let map = object.map.get().expect("the object keeps its map");
+    let map_cell = &agent.member_map_cells[Vm::member_map_cell_index(map.id(), atom)];
+    assert!(
+        map_cell.map_id == map.id() && map_cell.name == atom,
+        "the compiled store's shape probe must find the recorded cell"
+    );
+}
+
+/// Every step that re-enters the VM with a fresh frame disqualifies a leaf
+/// (see [`steps_are_leaf`]), and `Step::CallApply` is one of them: its handler
+/// calls the resolved `call`/`apply` directly when that is the realm's
+/// intrinsic and otherwise **withdraws** the call for the driver to perform —
+/// a re-entry a leaf body cannot express. Omitting it from the list made a
+/// body containing one leaf-eligible, and the withdrawal then surfaced as
+/// `withdrawn call escaped a leaf body` from deno's `node:stream`
+/// `Readable.from`, which is the case this pins.
+#[test]
+fn a_call_apply_site_is_not_leaf_eligible() {
+    let apply = [Step::CallApply {
+        argc: 2,
+        kind: ApplyKind::Call,
+        span: crux::Span::empty(0),
+    }];
+    assert!(!steps_are_leaf(&apply), "CallApply re-enters the VM");
+    // The counterpart, so the assertion is about `CallApply` rather than
+    // about a list that happens to refuse everything.
+    assert!(steps_are_leaf(&[Step::Push(Value::Number(1.0)), Step::Pop]));
+}
+
+fn bin_imm(op: BinaryOp, imm: f64) -> LeafOp {
+    LeafOp::BinImm { op, imm }
+}
+
+#[test]
+fn reg_int_constants_lattice() {
+    // i32-range integers are `Int`; larger integrals are `Integer`;
+    // fractional/NaN/infinite are `Unknown`.
+    assert_eq!(const_reg_int(Value::Number(5.0)), RegInt::Int);
+    assert_eq!(const_reg_int(Value::Number(-2147483648.0)), RegInt::Int);
+    assert_eq!(const_reg_int(Value::Number(1e30)), RegInt::Integer);
+    assert_eq!(const_reg_int(Value::Number(0.5)), RegInt::Unknown);
+    assert_eq!(const_reg_int(Value::Number(f64::NAN)), RegInt::Unknown);
+    assert_eq!(const_reg_int(Value::Number(f64::INFINITY)), RegInt::Unknown);
+    assert_eq!(const_reg_int(Value::Undefined), RegInt::Unknown);
+}
+
+#[test]
+fn reg_int_bitwise_is_total() {
+    // `& | ^ << >>` are total `ToInt32` whatever the operand knowledge, so
+    // they always produce `Int`; `>>>` is `ToUint32` (can exceed i32).
+    for op in [
+        BinaryOp::BitAnd,
+        BinaryOp::BitXor,
+        BinaryOp::BitOr,
+        BinaryOp::LeftShift,
+        BinaryOp::RightShift,
+    ] {
+        assert_eq!(
+            combine_reg_int(RegInt::Unknown, op, RegInt::Unknown, false),
+            RegInt::Int,
+            "{op:?} of two unknowns"
+        );
+    }
+    assert_eq!(
+        combine_reg_int(
+            RegInt::Unknown,
+            BinaryOp::UnsignedRightShift,
+            RegInt::Unknown,
+            false
+        ),
+        RegInt::Integer
+    );
+}
+
+#[test]
+fn reg_int_arith_stays_integral_but_leaves_i32() {
+    // The sum/product of two int32s can overflow i32, so the result is only
+    // `Integer` — never `Int`.
+    for op in [BinaryOp::Add, BinaryOp::Sub, BinaryOp::Mul] {
+        assert_eq!(
+            combine_reg_int(RegInt::Int, op, RegInt::Int, false),
+            RegInt::Integer
+        );
+        assert_eq!(
+            combine_reg_int(RegInt::Int, op, RegInt::Unknown, false),
+            RegInt::Unknown
+        );
+    }
+}
+
+#[test]
+fn reg_int_rem_needs_a_nonzero_integer_divisor() {
+    assert_eq!(
+        combine_reg_int(RegInt::Integer, BinaryOp::Rem, RegInt::Int, true),
+        RegInt::Integer
+    );
+    // A zero divisor yields NaN — not integral.
+    assert_eq!(
+        combine_reg_int(RegInt::Integer, BinaryOp::Rem, RegInt::Int, false),
+        RegInt::Unknown
+    );
+}
+
+#[test]
+fn reg_int_mulmod_chain_is_integer() {
+    // The `%` bench body's left operand: `i * 31 + 5`, with the counter
+    // proven int32.
+    let ops = [
+        LeafOp::LoadCounter,
+        bin_imm(BinaryOp::Mul, 31.0),
+        bin_imm(BinaryOp::Add, 5.0),
+    ];
+    assert_eq!(reg_int_acc(&ops, RegInt::Int), RegInt::Integer);
+    // Without the counter proof it is unknown.
+    assert_eq!(reg_int_acc(&ops, RegInt::Unknown), RegInt::Unknown);
+    // The `% 7` itself stays integral (a nonzero constant divisor).
+    let mut with_rem = ops.to_vec();
+    with_rem.push(bin_imm(BinaryOp::Rem, 7.0));
+    assert_eq!(reg_int_acc(&with_rem, RegInt::Int), RegInt::Integer);
+}
+
+#[test]
+fn reg_int_masked_counter_is_int() {
+    // The A2 RHS `i & 255` is `Int` regardless of the counter's
+    // integrality (the bitwise result is always a signed i32).
+    let ops = [LeafOp::LoadCounter, bin_imm(BinaryOp::BitAnd, 255.0)];
+    assert_eq!(reg_int_acc(&ops, RegInt::Unknown), RegInt::Int);
+    assert_eq!(reg_int_acc(&ops, RegInt::Int), RegInt::Int);
+}
+
+#[test]
+fn reg_int_slot_flow_tracks_stores() {
+    // A stored constant's type is read back through the slot.
+    let ops = [
+        LeafOp::LoadConst(Value::Number(5.0)),
+        LeafOp::StoreReg {
+            slot: 3,
+            tdz: false,
+        },
+        LeafOp::LoadReg {
+            slot: 3,
+            tdz: false,
+        },
+    ];
+    let (acc, slots) = reg_int_provenance(&ops, RegInt::Unknown);
+    assert_eq!(acc, RegInt::Int);
+    assert_eq!(slots.get(&3), Some(&RegInt::Int));
+    // An update can leave the i32 range, so it only preserves `Integer`.
+    let ops = [
+        LeafOp::LoadConst(Value::Number(2147483647.0)),
+        LeafOp::StoreReg {
+            slot: 1,
+            tdz: false,
+        },
+        LeafOp::UpdateReg {
+            slot: 1,
+            tdz: false,
+            op: syntax::ast::UpdateOp::Increment,
+        },
+        LeafOp::LoadReg {
+            slot: 1,
+            tdz: false,
+        },
+    ];
+    assert_eq!(reg_int_acc(&ops, RegInt::Unknown), RegInt::Integer);
+}
+
+#[test]
+fn reg_int_member_read_is_unknown() {
+    // A string append (and every member read) resets the accumulator's
+    // integrality.
+    let ops = [
+        LeafOp::LoadReg {
+            slot: 0,
+            tdz: false,
+        },
+        LeafOp::BuilderAppend { slot: 1 },
+    ];
+    assert_eq!(reg_int_acc(&ops, RegInt::Int), RegInt::Unknown);
+}
+
+#[test]
+fn int_lane_wrap_exactness_and_casts() {
+    // `Mul` keeps only a small constant rhs: the f64 product must stay
+    // within 2^53, i.e. `|rhs| <= 2^22` for an i32 slot. A larger (or
+    // computed) rhs can round and the wrapping low bits diverge.
+    assert!(rhs_keeps_wrap_exact(BinaryOp::Mul, &IntRhs::Imm(1 << 22)));
+    assert!(!rhs_keeps_wrap_exact(
+        BinaryOp::Mul,
+        &IntRhs::Imm((1 << 22) + 1)
+    ));
+    assert!(!rhs_keeps_wrap_exact(
+        BinaryOp::Mul,
+        &IntRhs::Imm(-(1 << 23))
+    ));
+    assert!(!rhs_keeps_wrap_exact(BinaryOp::Mul, &IntRhs::Counter));
+    assert!(!rhs_keeps_wrap_exact(
+        BinaryOp::Mul,
+        &IntRhs::CounterChecked
+    ));
+    assert!(!rhs_keeps_wrap_exact(BinaryOp::Mul, &IntRhs::Acc));
+    for op in [BinaryOp::Add, BinaryOp::Sub] {
+        assert!(rhs_keeps_wrap_exact(op, &IntRhs::Counter));
+        assert!(rhs_keeps_wrap_exact(op, &IntRhs::Acc));
+    }
+
+    // The lane's wrapping arithmetic and i32 bitwise/shift semantics.
+    assert_eq!(wrap_int(BinaryOp::Add, i32::MAX, 1), i32::MIN);
+    assert_eq!(wrap_int(BinaryOp::Mul, 1 << 16, 1 << 16), 0);
+    assert_eq!(bitwise_i32(BinaryOp::BitAnd, 0x0f0f, 0x00ff), 0x000f);
+    assert_eq!(
+        bitwise_i32(BinaryOp::UnsignedRightShift, -1, 1),
+        0x7fff_ffff
+    );
+    assert_eq!(bitwise_i32(BinaryOp::LeftShift, 1, 33), 2);
+}
+
+#[test]
+fn int_lane_mul_shape_is_bounded() {
+    let shape = |imm: f64| {
+        vec![
+            LeafOp::BinImmLocal {
+                op: BinaryOp::Mul,
+                slot: 1,
+                tdz: false,
+                imm,
+            },
+            LeafOp::BinImm {
+                op: BinaryOp::BitOr,
+                imm: 0.0,
+            },
+            LeafOp::StoreReg {
+                slot: 1,
+                tdz: false,
+            },
+        ]
+    };
+    assert!(int_rmw_shape(&shape(3.0), RegInt::Unknown).is_some());
+    assert!(int_rmw_shape(&shape(4194304.0), RegInt::Unknown).is_some());
+    assert!(int_rmw_shape(&shape(4194305.0), RegInt::Unknown).is_none());
+    assert!(int_rmw_shape(&shape(1073741825.0), RegInt::Unknown).is_none());
+}
+
+#[test]
+fn int_lane_counter_shape_splits_on_the_proof() {
+    let ops = [
+        LeafOp::LoadCounter,
+        LeafOp::BinLeftReg {
+            op: BinaryOp::Add,
+            slot: 1,
+        },
+        LeafOp::BinImm {
+            op: BinaryOp::BitOr,
+            imm: 0.0,
+        },
+        LeafOp::StoreReg {
+            slot: 1,
+            tdz: false,
+        },
+    ];
+    // A proven-int32 counter takes the guardless conversion; an unproven
+    // one the guarded conversion.
+    assert!(matches!(
+        int_rmw_shape(&ops, RegInt::Int),
+        Some((_, _, _, IntRhs::Counter, _))
+    ));
+    assert!(matches!(
+        int_rmw_shape(&ops, RegInt::Unknown),
+        Some((_, _, _, IntRhs::CounterChecked, _))
+    ));
+}
+
+/// A for-in over a FRESHLY created object every iteration goes through the
+/// shape-keyed enumeration cache (same map, different object): the list it
+/// serves must still be that object's own keys, in order, every time.
+#[test]
+fn for_in_over_a_fresh_object_each_iteration_yields_its_keys() {
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    let result = agent
+        .run_script(
+            "(function () {
+                     var out = '';
+                     for (var i = 0; i < 3; i++) {
+                         var o = { a: 1, b: 2, c: 3 };
+                         for (var k in o) { out += k; }
+                         out += '|';
+                     }
+                     return out;
+                 })()",
+        )
+        .expect("the fresh-object for-in script");
+    let text = result
+        .as_string()
+        .map(|string| string.to_string_lossy())
+        .unwrap_or_default();
+    assert_eq!(text, "abc|abc|abc|");
+}
+
+/// The shape cache serves a whole (level, key) list, so everything that
+/// shapes it has to survive the sharing: an own non-enumerable key is not
+/// yielded, a prototype's enumerable key is, and an own key shadows the
+/// prototype's (the dedup order).
+#[test]
+fn a_shape_cached_enumeration_keeps_prototype_and_enumerable_rules() {
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    let result = agent
+        .run_script(
+            "(function () {
+                     var out = '';
+                     var proto = { p: 1, shared: 2 };
+                     for (var i = 0; i < 2; i++) {
+                         var o = Object.create(proto);
+                         o.a = 1;
+                         o.shared = 3;
+                         Object.defineProperty(o, 'hidden', {
+                             value: 4, enumerable: false, writable: true, configurable: true,
+                         });
+                         for (var k in o) { out += k + '=' + o[k] + ','; }
+                         out += '|';
+                     }
+                     return out;
+                 })()",
+        )
+        .expect("the prototype for-in script");
+    let text = result
+        .as_string()
+        .map(|string| string.to_string_lossy())
+        .unwrap_or_default();
+    assert_eq!(text, "a=1,shared=3,p=1,|a=1,shared=3,p=1,|");
+}
+
+/// A key deleted after one enumeration is gone from the next one even
+/// though the shape (and so the cached list) has to change.
+#[test]
+fn a_deleted_key_leaves_a_shape_cached_enumeration() {
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    let result = agent
+        .run_script(
+            "(function () {
+                     var out = '';
+                     for (var i = 0; i < 3; i++) {
+                         var o = { a: 1, b: 2 };
+                         delete o.b;
+                         for (var k in o) { out += k; }
+                         out += '|';
+                     }
+                     return out;
+                 })()",
+        )
+        .expect("the delete for-in script");
+    let text = result
+        .as_string()
+        .map(|string| string.to_string_lossy())
+        .unwrap_or_default();
+    assert_eq!(text, "a|a|a|");
+}
+
+/// Same map, different prototype: the chain snapshot is what makes a
+/// shape-cached list valid, so changing the prototype of a fresh object
+/// must change the enumeration.
+#[test]
+fn a_changed_prototype_misses_the_shape_cache() {
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    let result = agent
+        .run_script(
+            "(function () {
+                     var out = '';
+                     var first = { x: 1 };
+                     var second = { y: 2 };
+                     for (var i = 0; i < 2; i++) {
+                         var o = {};
+                         Object.setPrototypeOf(o, i === 0 ? first : second);
+                         for (var k in o) { out += k; }
+                         out += '|';
+                     }
+                     return out;
+                 })()",
+        )
+        .expect("the prototype-change for-in script");
+    let text = result
+        .as_string()
+        .map(|string| string.to_string_lossy())
+        .unwrap_or_default();
+    assert_eq!(text, "x|y|");
+}
+
+/// A property the live map does not describe (a non-default attribute
+/// define) keeps the object off the shape cache — the exact path has to
+/// enumerate it anyway, and in insertion order.
+#[test]
+fn a_vector_only_property_still_enumerates() {
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    let result = agent
+        .run_script(
+            "(function () {
+                     var out = '';
+                     for (var i = 0; i < 2; i++) {
+                         var o = {};
+                         Object.defineProperty(o, 'a', {
+                             value: 1, enumerable: true, writable: false, configurable: false,
+                         });
+                         o.b = 2;
+                         for (var k in o) { out += k; }
+                         out += '|';
+                     }
+                     return out;
+                 })()",
+        )
+        .expect("the vector-only for-in script");
+    let text = result
+        .as_string()
+        .map(|string| string.to_string_lossy())
+        .unwrap_or_default();
+    assert_eq!(text, "ab|ab|");
+}
+
+/// A no-substitution template literal compiles into the per-body constant
+/// pool (`Step::PushConst`) rather than a per-evaluation `PushStr`. The
+/// interpreter pushes the pooled `Value` (boxed once), and the pool is the
+/// only GC edge that keeps it alive.
+#[test]
+fn a_template_literal_is_pooled_once_per_body() {
+    let program = parser::parse_script("`abc`; `abc`;").expect("the template script");
+    let body = compile_statements(&program.body, false, true, false).expect("the compiled body");
+    let pooled: Vec<u32> = body
+        .steps
+        .iter()
+        .filter_map(|step| match step {
+            Step::PushConst(index) => Some(*index),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(pooled.len(), 2, "both literals emit PushConst");
+    assert_eq!(
+        body.consts.len(),
+        pooled.len(),
+        "each literal is boxed into the pool once"
+    );
+    // No `PushStr` remains: the seam is on by default.
+    assert!(
+        !body
+            .steps
+            .iter()
+            .any(|step| matches!(step, Step::PushStr(_))),
+        "the pooled emission replaces PushStr"
+    );
+    for &index in &pooled {
+        assert!(
+            body.consts
+                .get(index as usize)
+                .is_some_and(|value| matches!(value.kind(), ValueKind::String(_))),
+            "the pool entry is a pooled string value"
+        );
+    }
+
+    // The pooled value evaluates to the same literal.
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    let result = agent
+        .run_script("var s = ''; for (var i = 0; i < 3; i++) { s += `ab`; } s")
+        .expect("the pooled-template loop");
+    assert_eq!(
+        result.as_string().map(|s| s.to_string_lossy()),
+        Some("ababab".to_string())
+    );
+}

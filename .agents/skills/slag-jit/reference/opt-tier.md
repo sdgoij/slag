@@ -427,7 +427,7 @@ anywhere between that `ArgsBase` and the `Construct` resumes the INTERPRETER at
 the guarded step (no step boundary is mirrored mid-run), the run's remaining
 steps execute, and the `Construct` that follows pops an empty
 `args_base_stack` — `SyntaxError: Construct without an argument boundary`, raised
-by `ir.rs`'s `Step::Construct` handler, not by the parser.
+by `ir/`'s `Step::Construct` handler, not by the parser.
 
 Octane's `earley-boyer` hit this: `SLAG_JIT_DEOPT_TRACE` showed the loop at
 `earley-boyer.js:5030` deopting at step 32 where the ops were `ArgsBase` (29),

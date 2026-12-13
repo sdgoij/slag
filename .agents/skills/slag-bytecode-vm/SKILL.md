@@ -1,6 +1,6 @@
 ---
 name: slag-bytecode-vm
-description: "Load when working on Slag's bytecode VM and compiler (crates/runtime/src/ir.rs) — the Step enum, the Vm dispatch loop, compile_expr/compile_statement lowering, the LeafOp register executor, the certified-function frame-slot gate, or the compiled-path stack protocol. Documents the non-obvious traps: optional-call short-path stack discipline, assignment-reference timing, super base capture before key conversion, destructure/for-of close semantics, template cache keys, the leaf-inline caller-Vm contract, the register-leaf lowering/aliasing contracts, the fused global-call ordering tradeoff, the frame-slot certification gate, the TCO frame-replacement protocol (incl. the try/catch/finally eligibility gate and the slow-path env reset), and the bench-noise reality."
+description: "Load when working on Slag's bytecode VM and compiler (crates/runtime/src/ir/) — the Step enum, the Vm dispatch loop, compile_expr/compile_statement lowering, the LeafOp register executor, the certified-function frame-slot gate, or the compiled-path stack protocol. Documents the non-obvious traps: optional-call short-path stack discipline, assignment-reference timing, super base capture before key conversion, destructure/for-of close semantics, template cache keys, the leaf-inline caller-Vm contract, the register-leaf lowering/aliasing contracts, the fused global-call ordering tradeoff, the frame-slot certification gate, the TCO frame-replacement protocol (incl. the try/catch/finally eligibility gate and the slow-path env reset), and the bench-noise reality."
 ---
 
 # Slag bytecode VM traps
@@ -56,7 +56,7 @@ is the general path). Two traps cost real debugging time:
 
 ## The v8 reference checkout is gitignored
 The engine compiles every expression and statement to `Step` bytecode
-(`crates/runtime/src/ir.rs`) and runs ordinary calls/constructs, generators,
+(`crates/runtime/src/ir/`) and runs ordinary calls/constructs, generators,
 async functions, and top-level scripts on the `Vm` dispatch loop. The old
 tree-walker survives only as isolated single-expression helpers (computed
 keys, destructuring defaults, class heritage) — never route statement or
@@ -744,7 +744,7 @@ boxes (`Vm` must still be `Trace`, and `vec_box` does not change that).
 
 ## 17. A nested closure's `this` bails the ENCLOSING body's scope certification
 
-`closure_expr_allows` (ir.rs, reached from `analyze_scope` via
+`closure_expr_allows` (ir/, reached from `analyze_scope` via
 `collect_captures`) rejects `ExprKind::This` (and `Super`/`Class`/
 `PrivateIn`/`TaggedTemplate`/`MetaProperty`/`ImportCall`) inside ANY
 nested closure — including a NON-arrow nested function whose `this` is
@@ -985,7 +985,7 @@ attribution from the release image is a guess about a neighbour.
 `cargo build --profile prof -p cli` gives the same codegen with line tables,
 and `llvm-symbolizer -f -i --obj target/prof/slag.exe 0x<base+offset>` names
 the exact line and the inlined frames (`crate::ir::Vm::run_inner_inner
-ir.rs:11247`). Timings from that build are still release timings. Two traps:
+ir/`). Timings from that build are still release timings. Two traps:
 - A sample outside the image is code in *another module*, not necessarily JIT
   code. The sampler resolves it to `(module, offset)` — `profile outside
   VCRUNTIME140.dll 0x1c17b 192` is the CRT's `memmove`, ~15% of the same-stack

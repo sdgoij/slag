@@ -18,7 +18,7 @@ hole sentinel), `crates/jit/src/compiler.rs`
 `emit_dense_element_read_into`, `emit_typed_array_read_into`,
 `emit_computed_store`, `emit_member_cell_probe`'s length path`,
 `crates/jit/src/index_gate.rs` (the canonical-index gate),
-`crates/runtime/src/ir.rs` (`member_cell_get`, `array_length`,
+`crates/runtime/src/ir/` (`member_cell_get`, `array_length`,
 `array_element_get`).
 
 ## 1. The element buffer is `Vec<Value>` with an in-band hole sentinel
@@ -385,7 +385,7 @@ non-empty) compiles to ONE `Step::ArrayFast { count }` instead of `ArrayBegin` +
 one `ArrayElement` per element + `ArrayEnd`. The array analogue of `ObjectFast`:
 the N value expressions are evaluated first (they sit on the rooted work stack /
 JIT buffer), then the step pops them, creates the array, and fills it. The
-shared core is `array_fast_create` (`crates/runtime/src/ir.rs`), called by the
+shared core is `array_fast_create` (`crates/runtime/src/ir/`), called by the
 interpreter handler and by the JIT `array_fast(count, sp)` helper.
 
 - **The fill is `JsObject::array_extend_dense(values)`**, not a
