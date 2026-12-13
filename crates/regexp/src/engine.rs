@@ -173,7 +173,7 @@ pub(crate) fn fold_ranges(ranges: &[(u32, u32)], unicode: bool) -> Vec<(u32, u32
     ranges_of(&members)
 }
 
-fn ranges_contain(ranges: &[(u32, u32)], cp: u32) -> bool {
+pub(crate) fn ranges_contain(ranges: &[(u32, u32)], cp: u32) -> bool {
     ranges
         .binary_search_by(|&(s, e)| {
             if cp < s {
@@ -1513,6 +1513,32 @@ fn first_char_analysis_seq(nodes: &[Node], unicode: bool) -> (bool, Option<Vec<(
 /// A position advanced by `len` input elements in the match direction.
 fn advance(pos: usize, dir: i32, len: usize) -> usize {
     if dir > 0 { pos + len } else { pos - len }
+}
+
+/// Whether the class accepts code point `cp`, ignoring its `\q{…}` string
+/// alternatives. This is the membership half of `class_matches`; the VM
+/// declines classes that have string members, so it can share this rule and
+/// stay in lockstep with the AST engine.
+pub(crate) fn class_membership(class: &CharClass, cp: u32, unicode: bool) -> bool {
+    let cc = if class.fold {
+        canonicalize(unicode, cp)
+    } else {
+        cp
+    };
+    let in_set = match &class.predicate {
+        Some(pred) if matches!(pred, Predicate::Digits | Predicate::Word | Predicate::Space) => {
+            predicate_matches(pred, cc)
+        }
+        Some(pred) => ranges_contain(&predicate_ranges(pred), cc),
+        None => ranges_contain(&class.ranges, cc),
+    };
+    in_set != class.negated
+}
+
+/// Read one input character at `pos` in the given mode (a full code point
+/// under `/u`, one code unit otherwise), for the VM's character steps.
+pub(crate) fn read_char_at(input: &[u16], pos: usize, unicode: bool) -> Option<(u32, usize)> {
+    read_char(&Ctx { input, unicode }, pos)
 }
 
 /// Whether the class matches the character at `pos` (given `c` = that char);

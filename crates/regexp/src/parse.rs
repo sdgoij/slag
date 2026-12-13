@@ -58,6 +58,7 @@ pub(crate) fn compile_pattern(pattern: &[u16], flags: Flags) -> Result<Regex, Er
         named_groups: parsed.named_groups,
         named_group_order: parsed.named_group_order,
         has_group_names: parsed.has_group_names,
+        vm: std::sync::OnceLock::new(),
     })
 }
 
