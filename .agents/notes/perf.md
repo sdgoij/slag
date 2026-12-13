@@ -70,3 +70,24 @@ The rows that carry the plan's phases (jitGap, and the mechanism):
   14 Octane rows are still a phase-0 task (the 12 MB `bench` + 1.6 MB `harness`;
   the 1.6 GB directory is engines/data and stays off the VM unless a row needs
   it).
+
+## 2026-12-13 — phase-1 scoping census (profile bound)
+
+Source: `scratch/prof-1211/*.top.txt` (the survey's sampled profiles; shares are
+sampled, not exact counts).
+
+| row | interner (`lookup`+`intern`) | member+shape | compile | matcher |
+|-----|------------------------------|--------------|---------|---------|
+| gbemu | <0.5% (below top) | ~10% | ~25% regalloc2, ~36% Cranelift | — |
+| regexp | 1.4% | ~2% | ~1% | ~41% |
+| earley-boyer | 8.9% | ~15% | ~9% gate/compiler | — |
+| raytrace | 1.5% | ~5% | small | — |
+| deltablue | 1.7% | ~6% | ~10% regalloc2 | — |
+| code-load | 1.1% | — | — | — |
+| mandreel | 0.8% | — | ~24% Cranelift | — |
+
+The atom↔string round trip is a single-digit lever on most rows (~1–9%); the
+compile is 25–68% on the opt-hurts rows; the regexp matcher is ~41% of its row.
+This is why the plan's execution order was revised in
+`programs/core-structural.md` §3a: P1 and the compile model first, P2 for the
+fallback, P3 as a parallel one-row lever.

@@ -30,7 +30,7 @@ This program changes the core and deletes the special cases. It is a set of stru
 | # | Phase | Referee | Expected | Gate / kill |
 |---|-------|---------|----------|-------------|
 | 0 | Benchmark home + baseline | the 14 scored rows, the corpus, the tier split | reproduces the survey within a stated band | baseline recorded; VM idle-stable |
-| 1 | P2a: atom-keyed property keys | cold member read/store ns; regexp, gbemu, splay | −20–35% on the read/store paths | <10% on the gbemu store and env rows → stop before P2b |
+| 1 | P2a: atom-keyed property keys | cold member read/store ns; regexp, gbemu, splay | −1–9% on the row (the interner share); the shape/env index is the larger half | <10% on the gbemu store and env rows → stop before P2b |
 | 2 | P2b: shape index + resolved env | shape build; the env rows (`globals/*`, `construct_churn`) | −20–40% on the env/shape paths | <10% on the env rows → stop before the shape index |
 | 3 | P1: compact bytecode | IR bytes/body; `SLAG_JIT_COMPILE_MS`; the fragmented rows | IR 7–11x smaller; compile −20–40% | `Step` ≤32 B but codegen ms/body not −20% → stop |
 | 4 | Compile model, re-based | compile share on gbemu/mandreel; evictions | compile ≤10% on the storm rows | compile share not ≤10%, or evictions not near zero → stop |
@@ -39,6 +39,29 @@ This program changes the core and deletes the special cases. It is a set of stru
 | 7 | Regexp VM (contingent) | matcher time; the regexp row | matcher −50%, row −20% | after P2 the matcher share <20% → skip |
 
 Intermediate commits may regress rows during a phase; they must say which rows and why in the commit message. The "no row below its phase-0 value" rule applies at the **phase boundary**, not per commit.
+
+### 3a. The phase-1 census (2026-12-13) and the revised order
+
+The sampled profiles on the survey rows (`scratch/prof-1211/*.top.txt`) bound
+the member-path share. The atom↔string round trip (`intern` + `lookup`) is
+~0.8% on mandreel, ~1.1% on code-load, ~1.4% on regexp, ~1.5% on raytrace,
+~1.7% on deltablue and ~8.9% on earley-boyer; the member+shape path is ~2–15%.
+It is a **single-digit lever on most rows**, not the 20–35% phase 1 guessed.
+
+What dominates instead is the compiler. gbemu spends ~25% of its samples in
+regalloc2 alone (the survey's whole-Cranelift figure is 36%); the opt-hurts six
+are 20–68% compile. The regexp row is ~41% in the matcher (`predicate_matches`,
+`scan_predicate`, `SmallStack::push<Task>`, `match_at`, `Rc::from_iter_exact`),
+so P3 is a strong one-row lever, not a general one.
+
+**Revised execution order**: `P1` (compact bytecode, the compiler's input) →
+the compile model (phase 4) → `P2a`/`P2b` (the fallback, and the mechanism
+referee) → the object/closure split → the activation model. `P3` can run in
+parallel with `P1` (it is a contained crate) and is the regexp row's lever;
+the profile raises its expected row delta to ~1.5–2x if the matcher halves.
+
+The phase definitions below are unchanged; only the recommended order and the
+phase-1 expectation are revised.
 
 ## 4. Phase detail
 
@@ -54,7 +77,7 @@ Intermediate commits may regress rows during a phase; they must say which rows a
 
 - **Mechanism**: `get_member_name`'s cold path converts an atom to a `JsString`, looks the property up, and interns the string back to an atom — up to two process-global `Mutex` locks and 96 bytes of copying for a property the bytecode already keyed by an atom. Make `PropertyKey::Atom(AtomId)` the key end to end; materialize a `JsString` only for enumeration, diagnostics, and `toString`.
 - **Cost removed**: the atom↔string round trip and the interner on every cold property read; the global-lock contention it can take.
-- **Share**: bounded by the census's member reads (raytrace 2.22M, regexp 915K, gbemu 824K) and stores (gbemu 4.87M, splay 1.67M); phase 0 measures the cold fraction.
+- **Share**: the sampled profiles put `intern`+`lookup` at ~1–9% of a row (earley-boyer 8.9% is the outlier; gbemu, regexp, raytrace, deltablue, code-load and mandreel are all ≤1.7%); the member+shape path is ~2–15%. The key change is a single-digit row lever; it is the prerequisite for the shape/env index, which is the larger half of P2.
 - **Budget**: 1–2 weeks. **Rollback**: keep the string-key path behind the same seam until the phase gate; the interner stays for the parse path.
 - **Kill**: if the gbemu member store and the env rows move <10%, stop before P2b.
 
