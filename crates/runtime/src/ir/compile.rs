@@ -1071,8 +1071,8 @@ impl Compiler {
                 BindingLoc::Global => CompoundRhs::Global(*rhs_name),
                 // The enclosing accumulator-path loop's counter: exactly what
                 // `PushAcc` reads, so the fused step takes it from
-                // `Vm::loop_counter`.
-                BindingLoc::Acc => CompoundRhs::Counter,
+                // `Vm::loop_counter`. The core lane has no counter form.
+                BindingLoc::Acc if !super::core_body::core_selected() => CompoundRhs::Counter,
                 _ => return None,
             },
             ExprKind::Literal(syntax::ast::Literal::Number(imm)) => CompoundRhs::Imm(*imm),
@@ -2478,6 +2478,11 @@ impl Compiler {
         body_fixups: usize,
         runs: Vec<(usize, usize, Box<[LeafOp]>)>,
     ) {
+        // The core-ISA lowering has no register-lane body, so keep the ordinary
+        // step emission and let `lower_body` translate every step.
+        if super::core_body::core_selected() {
+            return;
+        }
         if runs.is_empty() {
             return;
         }
@@ -3839,7 +3844,8 @@ impl Compiler {
                     // only reads it or assigns/updates it in statement
                     // position), the head works on the accumulator — no
                     // frame round-trip per iteration.
-                    if matches!(var, FastLoopVar::Slot(_))
+                    if !super::core_body::core_selected()
+                        && matches!(var, FastLoopVar::Slot(_))
                         && self.acc_binding.is_none()
                         // Cut 35 slice 22: the acc-path counter lives in an
                         // f64 field, so the init must be a Number (the slot

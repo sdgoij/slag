@@ -4883,17 +4883,38 @@ impl Vm {
                 // the abrupt completion through the pattern, closing its
                 // iterators (spec 13.15.5.2 step 5 + 7.4.11).
                 self.close_destructures_abrupt(agent, false)?;
-                match self.throw_machinery(agent, body, value)? {
+                // The core lane's ip indexes its instruction stream, so the
+                // handler table it routes through must be the translated one.
+                let carrier;
+                let route = if super::core_body::core_selected() {
+                    carrier = super::exec::carrier_for(body);
+                    &carrier
+                } else {
+                    body
+                };
+                match self.throw_machinery(agent, route, value)? {
                     CtlResult::Continue => self.run_inner(agent, body),
                     CtlResult::Done(outcome) => Ok(outcome),
                 }
             }
             Resume::Return(value) => {
                 match self.close_destructures_abrupt(agent, true) {
-                    Ok(()) => match self.control_transfer(agent, body, Ctl::Return { value })? {
-                        CtlResult::Continue => self.run_inner(agent, body),
-                        CtlResult::Done(outcome) => Ok(outcome),
-                    },
+                    Ok(()) => {
+                        // The core lane's ip indexes its instruction stream, so
+                        // the handler table it routes through must be the
+                        // translated one.
+                        let carrier;
+                        let route = if super::core_body::core_selected() {
+                            carrier = super::exec::carrier_for(body);
+                            &carrier
+                        } else {
+                            body
+                        };
+                        match self.control_transfer(agent, route, Ctl::Return { value })? {
+                            CtlResult::Continue => self.run_inner(agent, body),
+                            CtlResult::Done(outcome) => Ok(outcome),
+                        }
+                    }
                     // A throwing or non-object `return` replaces the return
                     // completion with that error (spec 7.4.11 steps 6-8).
                     Err(error) => self.throw_error(agent, body, error),
@@ -5669,6 +5690,16 @@ impl Vm {
         body: &CompiledBody,
         error: JsError,
     ) -> Result<Option<VmOutcome>, JsError> {
+        // The core lane keeps `Vm::ip` as an instruction index, so route
+        // against the instruction-indexed handler table (the carrier) rather
+        // than the source body's step-indexed one.
+        let carrier;
+        let body = if super::core_body::core_selected() {
+            carrier = super::exec::carrier_for(body);
+            &carrier
+        } else {
+            body
+        };
         // An error escaping a step while a destructuring pattern is in
         // progress closes the not-done iterators (spec 13.15.5.2 step 5): the
         // first throwing `return` replaces the error (spec 7.4.11). The
@@ -6945,7 +6976,16 @@ impl Vm {
             Ok(value) => value,
             Err(_) => error_message_value(&error),
         };
-        match self.throw_machinery(agent, body, value)? {
+        // The core lane's ip indexes its instruction stream, so route through
+        // the translated handler table while continuing the source body.
+        let carrier;
+        let route = if super::core_body::core_selected() {
+            carrier = super::exec::carrier_for(body);
+            &carrier
+        } else {
+            body
+        };
+        match self.throw_machinery(agent, route, value)? {
             CtlResult::Continue => self.run_inner(agent, body),
             CtlResult::Done(outcome) => Ok(outcome),
         }

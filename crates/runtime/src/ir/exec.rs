@@ -2091,6 +2091,20 @@ fn make_carrier(body: &CoreBody, run: &CoreRun<'_>) -> CompiledBody {
     }
 }
 
+/// Build the handler carrier the driver's error router takes for a core run.
+/// Its `handlers` are the [`CoreBody`]'s instruction-indexed table, so the
+/// router compares them against the `Vm::ip` the core interpreter leaves
+/// behind instead of the source body's step-indexed one.
+pub(crate) fn carrier_for(body: &CompiledBody) -> CompiledBody {
+    let core = super::core_body::core_body_for(body);
+    let run = CoreRun {
+        scope: body.scope.as_ref(),
+        env_constant: body.env_constant,
+        handlers: &core.handlers,
+    };
+    make_carrier(core.as_ref(), &run)
+}
+
 /// The lowering stores an `AtomId` directly in `b` (trapping when it does not
 /// fit), so the operand is the atom itself, not a side-table index.
 fn atom(index: u16) -> crux::AtomId {
