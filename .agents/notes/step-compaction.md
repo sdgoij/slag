@@ -402,3 +402,22 @@ Measure at the phase boundary, on the VM, per program §5:
 If the 20% codegen gate fails, roll the phase back at its rollback commit. The
 old `Step` stays behind the seam until the gate passes. Do not tune the compile
 model against a compact IR that did not pay.
+
+## 8. Outcome (2026-12-13): attempted, measured, rolled back
+
+T1 to T6 were implemented. All correctness gates passed: workspace tests,
+clippy with `-D warnings`, fmt, the corpus differential (`mismatches=0` over 83
+rows), test262 language/built-ins/annexB/intl402 at 0 fail, GC stress, and
+16/16 jit-bench. `Step` measured 24 bytes and the step array across gbemu,
+mandreel, typescript, zlib, box2d and pdfjs fell from 40.46 MiB to 5.28 MiB
+(7.66x).
+
+The codegen criterion failed. Compile milliseconds on those rows moved by
+−1.6%, +3.3%, −0.8%, −2.7%, −2.0% and −2.0% respectively, where the phase
+required −20%. Four of the six rows carry 4 to 17% round-to-round noise, so the
+honest reading is flat. Wall time was flat too, except pdfjs at 5.65 to 4.54 s.
+
+Cranelift's cost is per step and per CFG edge, not per input byte, so a smaller
+step array does not buy compile time. The change was reverted; the measurement
+is in `.agents/notes/perf.md` and the patch is saved at `scratch/t1t6.patch`.
+A retry needs fewer executed steps or a cheaper lift.

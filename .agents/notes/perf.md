@@ -120,3 +120,33 @@ capture cloning). The differential tests (hand corpus + 1,200 random patterns)
 and the `built-ins/RegExp` sweep (1,899 pass / 0 fail, both seams) agree. P3 is
 therefore a backtracking-shape lever, not a blanket regexp win; the next step is
 the capture-slot and simple-repeat paths, then a dispatch heuristic.
+
+## 2026-12-13 — P1 Step compaction (attempted, rolled back)
+
+Implemented the full T1 to T6 stack from `.agents/notes/step-compaction.md`
+(13 files, +2776/−1601): `Step` 184 to 24 bytes, every moved payload in a
+per-body side table, `PushStr(u32)` into `consts`.
+
+- **Size.** `size_of::<Step>() == 24` (guard test). Step storage over gbemu,
+  mandreel, typescript, zlib, box2d and pdfjs fell from 40.46 MiB to 5.28 MiB
+  (7.66x). The step count compiled was identical on both sides (230,585 vs
+  230,660).
+- **Correctness.** `cargo test --workspace`, clippy `-D warnings`, fmt, corpus
+  83 rows `mismatches=0`, test262 language 23,726 / built-ins 23,821 / annexB
+  1,086 / intl402 3,365 at 0 fail, GC stress clean, 16/16 jit-bench.
+- **Kill criterion (codegen ms/body −20% on the compile-heavy rows): failed.**
+  Min of three interleaved rounds on the VM, old binary versus new: gbemu
+  1938→1908 (−1.6%), mandreel 4148→4283 (+3.3%), typescript 13377→13271
+  (−0.8%), zlib 1899→1848 (−2.7%), box2d 3023→2964 (−2.0%), pdfjs 969→950
+  (−2.0%). Four of the six rows carry 4 to 17% round-to-round noise, so the
+  effect is flat rather than a measured regression, but it is nowhere near 20%.
+- **Wall time** was flat within 3% except pdfjs, 5.65 to 4.54 s (about −19.6%),
+  which is parse and run, not codegen.
+- **Why.** Cranelift's cost is per step and per CFG edge, not per input byte. A
+  smaller step array saves memory; it does not reduce lift, SSA or regalloc
+  work.
+- **Disposition.** Reverted on the local tree and on the VM. The patch is kept
+  at `scratch/t1t6.patch` (sha256 `c7681c83…`), the raw runs at
+  `scratch/vm-step-compaction-{old,new}.txt`. A retry needs a lever that cuts
+  per-step work (fewer executed steps through superinstructions or fused ops,
+  or a cheaper lift), not a smaller step.
