@@ -165,3 +165,20 @@ phase-1 expectation are revised.
 - `jit/reg ≥ 0.95` on every scored row; pdfjs scores in jit mode; the compile share is ≤10% on gbemu/mandreel.
 - The corpus differential is exact and test262 is 0 fail/crash/hang at every phase boundary.
 - Each phase's rollback path is removed only after its gate passes, and the phase's docs and the perf journal entry land with it.
+
+## 10. Status (2026-12-13)
+
+- **Phase 0**: the VM baseline (in-repo corpus + `--jit-bench`) is recorded in
+  `.agents/notes/perf.md`; the 14 Octane rows remain a phase-0 task.
+- **Phase 3 (P1), first slice landed** (`acf81ebb`): the constant pool and
+  `Step::PushConst`, behind `SLAG_CONST_POOL`. The VM literal probe is ~1.8–2.0x
+  on the loop and the corpus is neutral (`mismatches=0`). The payload-index and
+  `Step`-shrink slices remain; the phase-3 kill (codegen ms/body) is measured
+  only after the shrink.
+- **Phase 7 (P3): scoped and landed opt-in** (`7e92c82c`): the Pike VM wins on
+  backtracking/literal-search shapes and loses on simple loops and capture
+  repeats, so `SLAG_REGEXP_VM` defaults off. It is not a blanket regexp win;
+  see `.agents/notes/regexp-vm.md`.
+- **Next**: the compile model (phase 4) and `P2` (phases 1–2) per the revised
+  order; the P3 capture/simple-loop work is a contained follow-up, not a
+  prerequisite.

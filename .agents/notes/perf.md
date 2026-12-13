@@ -91,3 +91,32 @@ compile is 25–68% on the opt-hurts rows; the regexp matcher is ~41% of its row
 This is why the plan's execution order was revised in
 `programs/core-structural.md` §3a: P1 and the compile model first, P2 for the
 fallback, P3 as a parallel one-row lever.
+
+## 2026-12-13 — P1 constant-pool slice (VM)
+
+Landed `perf(runtime): pool template literals per body` (`acf81ebb`): a traced
+per-body `Vec<Value>` pool and `Step::PushConst(u32)`; `SLAG_CONST_POOL=0` keeps
+the old `PushStr` emission.
+
+- Literal probe (5M `var s = \`abcdefgh\`; total += s.length;` under `--jitless`,
+same binary, interleaved, four pairs): pool 0.09/0.09/0.09/0.09 s vs PushStr
+0.16/0.17/0.17/0.18 s — **~1.8–2.0x on the loop, ~14–18 ns per evaluated
+literal**. (The local probe measured 27–34 ns; both charge the whole
+allocation/sweep.)
+- Corpus at the new default: 83 rows, `mismatches=0`; mean gaps reg 12.29 /
+jit 7.76 / jitless 2.72 against the phase-0 12.34 / 7.76 / 2.76. Every family is
+within noise; the pool only touches no-substitution template literals, so a
+neutral corpus is expected.
+- The remaining P1 slices (index the rare payloads; shrink `Step` to ≤32 B) are
+open.
+
+## 2026-12-13 — P3 regexp VM scoping result
+
+Landed `feat(regexp): add an opt-in Pike VM` (`7e92c82c`), default off
+(`SLAG_REGEXP_VM=1` opts in). The crate harness (`tests/perf.rs`) shows the VM
+wins 1.3–2.4x on backtracking/literal-search shapes and ~71x on `(a+){3,}b`, but
+loses 1.8–2.8x on simple long loops and 10–14x on capture repeats (per-thread
+capture cloning). The differential tests (hand corpus + 1,200 random patterns)
+and the `built-ins/RegExp` sweep (1,899 pass / 0 fail, both seams) agree. P3 is
+therefore a backtracking-shape lever, not a blanket regexp win; the next step is
+the capture-slot and simple-repeat paths, then a dispatch heuristic.
