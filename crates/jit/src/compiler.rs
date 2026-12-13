@@ -944,7 +944,9 @@ fn step_name(step: &Step) -> &'static str {
         | Step::ObjectAccessorName { .. }
         | Step::ObjectAccessorComputed { .. }
         | Step::ObjectSpread => "ObjectLiteral",
-        Step::PushStr(_) | Step::TemplateSub | Step::TemplateJoin { .. } => "StringLiteral",
+        Step::PushStr(_) | Step::PushConst(_) | Step::TemplateSub | Step::TemplateJoin { .. } => {
+            "StringLiteral"
+        }
         Step::ForOfBind { .. }
         | Step::ForInBind { .. }
         | Step::ForOfRestore
@@ -1066,6 +1068,11 @@ struct Lowerer<'a> {
     /// the increment is four instructions per call site.
     helper_stats: bool,
     scope: Option<&'a ScopeInfo>,
+    /// The body's constant pool ([`Step::PushConst`]). A pooled literal is
+    /// embedded as its `Value` bits at compile time (the body traces the pool,
+    /// so the box stays alive), exactly like a `Push(Value)` heap constant —
+    /// no helper call and no runtime body read.
+    consts: &'a [Value],
     /// One block per step index, plus the past-the-end exit block.
     blocks: Vec<Option<Block>>,
     /// Blocks that receive a jump from a LATER step (back edges) — sealed at
@@ -1444,6 +1451,7 @@ impl<'a> Lowerer<'a> {
             helpers,
             helper_stats: std::env::var("JIT_HELPER_STATS").is_ok(),
             scope: body.scope.as_ref(),
+            consts: body.consts.as_slice(),
             blocks: Vec::new(),
             back_targets: HashSet::new(),
             probe_suppressed: HashSet::new(),
@@ -7742,6 +7750,18 @@ impl<'a> Lowerer<'a> {
                         self.call_slow(self.sig_step, Helper::PushConst, &[step_imm])?
                     }
                 };
+                self.push(bits);
+                self.fall_through(index);
+            }
+            Step::PushConst(pool) => {
+                // The pool is traced by the body, so embedding its bits is
+                // sound for the code's lifetime (same as a `Push(Value)` heap
+                // constant).
+                let value = match self.consts.get(*pool as usize) {
+                    Some(value) => *value,
+                    None => return Err(Unsupported::Step("PushConst pool index")),
+                };
+                let bits = self.const_value(&value)?;
                 self.push(bits);
                 self.fall_through(index);
             }

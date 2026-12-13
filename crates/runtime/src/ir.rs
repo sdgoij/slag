@@ -868,6 +868,12 @@ pub enum Step {
     /// A string literal on the operand stack (a template literal's text when it
     /// has no substitutions).
     PushStr(JsString),
+    /// Push the pooled literal at `CompiledBody::consts[index]` (a `Copy`
+    /// `Value`). The pool is traced by the body, so a literal is boxed once per
+    /// body (at compile time) instead of once per evaluation. Emitted for
+    /// string literals behind the `SLAG_CONST_POOL` seam; [`Step::PushStr`]
+    /// stays the fallback when the seam is off.
+    PushConst(u32),
     /// A template substitution's `ToString` fence (spec 13.2.8.6), which runs
     /// in evaluation order so a coercion's side effect cannot be deferred past
     /// the next substitution's expression. A primitive whose `ToString` is
@@ -2155,6 +2161,11 @@ impl ScopeInfo {
 #[derive(Debug, Clone)]
 pub struct CompiledBody {
     pub steps: Vec<Step>,
+    /// The per-body constant pool: literals referenced by [`Step::PushConst`].
+    /// Traced by [`Trace for CompiledBody`], so each box lives as long as the
+    /// body does (the interpreter pushes the pooled `Value`; the JIT embeds its
+    /// bits). Empty unless the body contains pooled literals.
+    pub consts: Vec<Value>,
     /// The registration site id (`Function::body_site`): the shared body's
     /// identity. Cached here so the compile path can label and filter the CLIF
     /// dump (`JIT_DUMP_SITE`); `0` for a script/eval body, which is never a
@@ -2757,6 +2768,10 @@ impl CompiledBody {
 impl Trace for CompiledBody {
     fn trace(&self, visit: &mut dyn FnMut(GcAny)) {
         self.steps.trace(visit);
+        // The per-body constant pool is the only edge that keeps a pooled
+        // literal's box alive: a `Step::PushConst` holds an index, not the
+        // value.
+        self.consts.trace(visit);
         // The capture context's shared names table is allocated on the body's
         // first call and reused by every activation, so the body's cache is the
         // only edge that keeps it alive.
@@ -10446,6 +10461,17 @@ impl Vm {
                     self.stack.push(if *prefix { new } else { old_numeric });
                 }
                 Step::Push(value) => self.stack.push(*value),
+                Step::PushConst(index) => {
+                    // The pooled literal is a `Copy` `Value` boxed once per
+                    // body (traced by the body), not a fresh box per
+                    // evaluation.
+                    let value = body
+                        .consts
+                        .get(*index as usize)
+                        .copied()
+                        .unwrap_or(Value::Undefined);
+                    self.stack.push(value);
+                }
                 Step::Pop => {
                     self.pop();
                 }
@@ -18275,9 +18301,21 @@ enum Scope {
     },
 }
 
+/// Whether string literals compile into the per-body constant pool
+/// ([`Step::PushConst`]) instead of the per-evaluation [`Step::PushStr`].
+/// Default on; `SLAG_CONST_POOL=0` restores the old emission, so the fallback
+/// stays in the binary for A/B measurement. Resolved once per process.
+fn const_pool_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SLAG_CONST_POOL").map_or(true, |value| value != "0"))
+}
+
 #[derive(Default)]
 struct Compiler {
     steps: Vec<Step>,
+    /// The body's constant pool ([`Step::PushConst`]). A literal is boxed once
+    /// here at compile time instead of once per evaluation.
+    consts: Vec<Value>,
     handlers: Vec<Handler>,
     labels: HashMap<usize, usize>,
     fixups: Vec<Fixup>,
@@ -19358,6 +19396,15 @@ impl Compiler {
 
     fn place(&mut self, label: usize) {
         self.labels.insert(label, self.steps.len());
+    }
+
+    /// Intern a literal into the body's constant pool and return its index.
+    /// The pooled `Value` is traced by the finished [`CompiledBody`], so the
+    /// box survives for the body's lifetime.
+    fn intern_const(&mut self, value: Value) -> u32 {
+        let index = self.consts.len() as u32;
+        self.consts.push(value);
+        index
     }
 
     fn emit(&mut self, step: Step) {
@@ -25560,8 +25607,16 @@ impl Compiler {
                 .unwrap_or_else(|| JsString::from_utf8(""))
         };
         if template.exprs.is_empty() {
-            // No substitutions: the literal IS the result.
-            self.emit(Step::PushStr(cooked(0)));
+            // No substitutions: the literal IS the result. Pool it (boxed
+            // once per body) so the interpreter pushes the pooled `Value` and
+            // the JIT loads it, instead of a fresh box per evaluation.
+            if const_pool_enabled() {
+                let value = Value::String(Handle::new(cooked(0)));
+                let index = self.intern_const(value);
+                self.emit(Step::PushConst(index));
+            } else {
+                self.emit(Step::PushStr(cooked(0)));
+            }
             return Ok(());
         }
         let last = template.exprs.len() - 1;
@@ -26061,10 +26116,10 @@ pub fn max_stack_usage(steps: &[Step]) -> usize {
             Step::ObjectKeyToPropertyKey
             | Step::ObjectMethodName { .. }
             | Step::ObjectAccessorName { .. } => {}
-            // String literals (Cut 54): `PushStr` pushes the literal; a template
-            // substitution's fence is net-neutral; the join pops the `n`
-            // substitution values and pushes the assembled string.
-            Step::PushStr(_) => depth += 1,
+            // String literals (Cut 54): `PushStr`/`PushConst` push one value; a
+            // template substitution's fence is net-neutral; the join pops the
+            // `n` substitution values and pushes the assembled string.
+            Step::PushStr(_) | Step::PushConst(_) => depth += 1,
             Step::TemplateSub => {}
             Step::TemplateJoin { quasis } => {
                 depth = depth
@@ -29001,6 +29056,7 @@ pub fn compile_body(
     Ok((
         CompiledBody {
             steps: compiler.steps,
+            consts: compiler.consts,
             handlers: compiler.handlers,
             strict: function.strict,
             body_site,
@@ -29104,6 +29160,7 @@ pub fn compile_statements(
     let max_stack = max_stack_usage(&compiler.steps);
     Ok(CompiledBody {
         steps: compiler.steps,
+        consts: compiler.consts,
         handlers: compiler.handlers,
         strict,
         script: std::cell::Cell::new(None),
@@ -29171,6 +29228,7 @@ pub(crate) fn compile_eval_in_frame(
     let max_stack = max_stack_usage(&compiler.steps);
     Ok(CompiledBody {
         steps: compiler.steps,
+        consts: compiler.consts,
         handlers: compiler.handlers,
         strict,
         script: std::cell::Cell::new(None),
@@ -29249,6 +29307,12 @@ pub fn debug_print_body(body: &CompiledBody) {
                 "{index:4}: FunctionDeclInit({} -> frame {frame_slot:?}, context {context_slot:?})",
                 crux::lookup(*name).to_string_lossy()
             );
+        } else if let Step::PushConst(pool) = step {
+            // Show what the index resolves to in the body's constant pool.
+            match body.consts.get(*pool as usize) {
+                Some(value) => println!("{index:4}: PushConst({pool}) = {value:?}"),
+                None => println!("{index:4}: PushConst({pool}) = <missing>"),
+            }
         } else {
             println!("{index:4}: {step:?}");
         }
@@ -29304,6 +29368,12 @@ pub fn debug_body_to_string(body: &CompiledBody) -> String {
                 crux::lookup(*name).to_string_lossy()
             )
             .ok();
+        } else if let Step::PushConst(pool) = step {
+            // Show what the index resolves to in the body's constant pool.
+            match body.consts.get(*pool as usize) {
+                Some(value) => writeln!(out, "{index:4}: PushConst({pool}) = {value:?}").ok(),
+                None => writeln!(out, "{index:4}: PushConst({pool}) = <missing>").ok(),
+            };
         } else {
             writeln!(out, "{index:4}: {step:?}").ok();
         }
@@ -35255,5 +35325,57 @@ mod tests {
             .map(|string| string.to_string_lossy())
             .unwrap_or_default();
         assert_eq!(text, "ab|ab|");
+    }
+
+    /// A no-substitution template literal compiles into the per-body constant
+    /// pool (`Step::PushConst`) rather than a per-evaluation `PushStr`. The
+    /// interpreter pushes the pooled `Value` (boxed once), and the pool is the
+    /// only GC edge that keeps it alive.
+    #[test]
+    fn a_template_literal_is_pooled_once_per_body() {
+        let program = parser::parse_script("`abc`; `abc`;").expect("the template script");
+        let body =
+            compile_statements(&program.body, false, true, false).expect("the compiled body");
+        let pooled: Vec<u32> = body
+            .steps
+            .iter()
+            .filter_map(|step| match step {
+                Step::PushConst(index) => Some(*index),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(pooled.len(), 2, "both literals emit PushConst");
+        assert_eq!(
+            body.consts.len(),
+            pooled.len(),
+            "each literal is boxed into the pool once"
+        );
+        // No `PushStr` remains: the seam is on by default.
+        assert!(
+            !body
+                .steps
+                .iter()
+                .any(|step| matches!(step, Step::PushStr(_))),
+            "the pooled emission replaces PushStr"
+        );
+        for &index in &pooled {
+            assert!(
+                body.consts
+                    .get(index as usize)
+                    .is_some_and(|value| matches!(value.kind(), ValueKind::String(_))),
+                "the pool entry is a pooled string value"
+            );
+        }
+
+        // The pooled value evaluates to the same literal.
+        let mut agent = Agent::new();
+        agent.initialize_host_defined_realm().unwrap();
+        let result = agent
+            .run_script("var s = ''; for (var i = 0; i < 3; i++) { s += `ab`; } s")
+            .expect("the pooled-template loop");
+        assert_eq!(
+            result.as_string().map(|s| s.to_string_lossy()),
+            Some("ababab".to_string())
+        );
     }
 }

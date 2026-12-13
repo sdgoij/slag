@@ -364,6 +364,7 @@ fn lift_impl(body: &CompiledBody, guard_reads: bool) -> Result<Function, Unsuppo
                         tdz,
                         block_starts[bi] + off,
                         guard_reads,
+                        &body.consts,
                         step,
                         counter,
                     )
@@ -409,6 +410,7 @@ fn lift_impl(body: &CompiledBody, guard_reads: bool) -> Result<Function, Unsuppo
                         tdz,
                         block_starts[bi] + off,
                         guard_reads && pending_construct_args.is_none(),
+                        &body.consts,
                         step,
                         counter,
                     )
@@ -738,6 +740,7 @@ fn assign_op_binop(op: AssignOp) -> Option<Op> {
 fn stack_delta(step: &Step) -> Result<i32, Unsupported> {
     Ok(match step {
         Step::Push(_)
+        | Step::PushConst(_)
         | Step::Dup
         | Step::LoadLocal { .. }
         | Step::LoadGlobal { .. }
@@ -1162,12 +1165,23 @@ fn emit_step(
     tdz: &[bool],
     index: usize,
     guard_reads: bool,
+    consts: &[crux::Value],
     step: &Step,
     counter: Option<usize>,
 ) -> Result<(), Unsupported> {
     let is_tdz = |slot: usize| tdz.get(slot).copied().unwrap_or(false);
     match step {
         Step::Push(value) => {
+            let (imm, ty) = constant(value)?;
+            let v = builder.emit(block, Op::Const, &[], ty, Effects::pure(), imm);
+            stack.push(v);
+        }
+        // A pooled literal: embed the pool value's bits directly (the body
+        // traces the pool, so the box stays alive for the code's lifetime).
+        Step::PushConst(pool) => {
+            let value = consts
+                .get(*pool as usize)
+                .ok_or(Unsupported::step("PushConst pool index"))?;
             let (imm, ty) = constant(value)?;
             let v = builder.emit(block, Op::Const, &[], ty, Effects::pure(), imm);
             stack.push(v);
@@ -3201,7 +3215,9 @@ fn step_name(step: &Step) -> String {
         | Step::ObjectAccessorComputed { .. }
         | Step::ObjectSpread => "ObjectLiteral",
         Step::RegExpLiteral { .. } => "RegExpLiteral",
-        Step::PushStr(_) | Step::TemplateSub | Step::TemplateJoin { .. } => "String",
+        Step::PushStr(_) | Step::PushConst(_) | Step::TemplateSub | Step::TemplateJoin { .. } => {
+            "String"
+        }
         // I4a: name the intrinsic call (the `Math.*`/array/collection sweep),
         // so the coverage probe can count bodies gated on it.
         Step::CallIntrinsic { .. } => "CallIntrinsic",
@@ -3398,6 +3414,7 @@ mod tests {
         let max_stack = runtime::ir::max_stack_usage(&steps);
         CompiledBody {
             steps,
+            consts: Vec::new(),
             body_site: 0,
             handlers: Vec::new(),
             strict: false,

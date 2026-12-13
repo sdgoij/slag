@@ -896,6 +896,7 @@ mod tests {
         let max_stack = runtime::ir::max_stack_usage(&steps);
         CompiledBody {
             steps,
+            consts: Vec::new(),
             body_site: 0,
             handlers: Vec::new(),
             strict: false,
@@ -12311,6 +12312,25 @@ run(); run(); run(); run(); run(); run(); run(); run(); run();";
                 .expect("runs")
         });
         assert_eq!(value.as_number(), Some(10.0));
+        assert!(compiled >= 1, "{compiled} bodies");
+    }
+
+    #[test]
+    fn installed_jit_runs_a_pooled_template_literal_body() {
+        // The per-body constant pool (`Step::PushConst`): the loop's
+        // no-substitution template literal is a pooled `Value` that the JIT
+        // embeds as NaN-boxed bits (the body traces the pool). A wrong pool
+        // index or a dangling box surfaces as a wrong length or a crash.
+        let (value, compiled) = with_jit_agent(|agent| {
+            agent
+                .run_script(
+                    "function f(n) { var s = ''; for (var i = 0; i < n; i++) { s += `ab`; } return s.length; }\n\
+                     f(10); f(10); f(10); f(10); f(10); f(10); f(10); f(10); f(10); f(10);\n\
+                     f(10); f(10); f(10); f(10); f(10); f(10); f(10);",
+                )
+                .expect("runs")
+        });
+        assert_eq!(value.as_number(), Some(20.0));
         assert!(compiled >= 1, "{compiled} bodies");
     }
 

@@ -134,7 +134,12 @@ impl Bucket {
 /// The family a step belongs to.
 pub fn tag(step: &Step) -> Bucket {
     match step {
-        Step::Push(_) | Step::PushStr(_) | Step::Pop | Step::Dup | Step::Dup2 => Bucket::Stack,
+        Step::Push(_)
+        | Step::PushStr(_)
+        | Step::PushConst(_)
+        | Step::Pop
+        | Step::Dup
+        | Step::Dup2 => Bucket::Stack,
         Step::PushAcc | Step::PopAcc => Bucket::Control,
 
         Step::LoadLocal { .. }
@@ -281,7 +286,7 @@ pub fn tag(step: &Step) -> Bucket {
 /// needs the per-variant counts per row, which the bucket histogram cannot
 /// give.
 #[cfg(feature = "step-stats")]
-pub const VARIANT_COUNT: usize = 236;
+pub const VARIANT_COUNT: usize = 237;
 
 /// The variant names, indexed like [`variant_index`].
 #[cfg(feature = "step-stats")]
@@ -522,6 +527,7 @@ pub const VARIANT_NAMES: [&str; VARIANT_COUNT] = [
     "SuperThisCheck",
     "GetSuperKeyComputed",
     "PushSuperCtor",
+    "PushConst",
 ];
 
 /// The index [`count_step`] counts `step` under. The match is exhaustive,
@@ -765,6 +771,7 @@ pub fn variant_index(step: &Step) -> usize {
         Step::SuperThisCheck => 233,
         Step::GetSuperKeyComputed => 234,
         Step::PushSuperCtor => 235,
+        Step::PushConst(_) => 236,
     }
 }
 

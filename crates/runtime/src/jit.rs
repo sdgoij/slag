@@ -10006,6 +10006,7 @@ mod tests {
         let max_stack = crate::ir::max_stack_usage(&steps);
         std::rc::Rc::new(CompiledBody {
             steps,
+            consts: Vec::new(),
             body_site: 0,
             handlers: Vec::new(),
             strict: false,
