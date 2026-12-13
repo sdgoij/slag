@@ -1,0 +1,144 @@
+# The core-structural program: fix the fallback, not the fast path
+
+- Date: 2026-12-13
+- Status: Proposed
+- Benchmark home: `root@donoteat.nl` (6× AMD EPYC, 24 GB RAM, Ubuntu 24.04.5), at commit `3249e7ed`, rust 1.98.0.
+- Supersedes: the micro-cut framing of the archived `.notes/octane-perf-plan.md` §1–§5. It does not supersede that plan's landed results (the 256-consult floor, the respec threshold, the sampler guard); those stay.
+
+## 0. The thesis
+
+The engine is not slow because a pass is missing. It is slow because every fast mechanism is a special case over a naive core, and the special cases decline: 29 of 83 corpus workloads lower every body they compile; the other 54 stop on a call-, control-, or literal-shaped step and run the string-keyed, allocation-per-evaluation, linear-scan interpreter. The 64.5x Octane geomean is the **fallback** being 10-100x off, not the fast path being 20% short.
+
+This program changes the core and deletes the special cases. It is a set of structural changes measured at phase boundaries, not a list of micro-cuts.
+
+## 1. Target
+
+- **Primary**: the Octane geomean `node/slag` over the 14 scored rows, **64.5x → ≤ 20x** (a ≥3.2x engine improvement on the scored metric).
+- **Mechanism referee**: the generic (uncertified) body's per-op cost **≤ 2x** the certified body's on the 54 fragmented corpus rows. This is the number the plan actually believes; the geomean is the probe.
+- **Never worse**: no scored row or corpus row below its phase-0 value; corpus differential `mismatches=0` across jit / register / jitless / node; test262 0 fail / 0 crash / 0 hang; `jit/reg ≥ 0.95` on every scored row.
+- **Not a target**: one row's headline, a micro-benchmark, or the corpus total (it swings ±20% through a single row).
+
+## 2. Out of scope (the micro-cuts this program replaces)
+
+- Store-site feedback, own-read recording, typed member stores (the archived plan's §2.1–§3.2): these are fast-path patches over the core.
+- The superinstruction pass (scoped and refused; 0% of the scored jit rows).
+- Another flat gate knob: the compile model is re-based, not re-tuned.
+- Lowering any gate, or a from-scratch rewrite.
+
+## 3. Phase table
+
+| # | Phase | Referee | Expected | Gate / kill |
+|---|-------|---------|----------|-------------|
+| 0 | Benchmark home + baseline | the 14 scored rows, the corpus, the tier split | reproduces the survey within a stated band | baseline recorded; VM idle-stable |
+| 1 | P2a: atom-keyed property keys | cold member read/store ns; regexp, gbemu, splay | −20–35% on the read/store paths | <10% on the gbemu store and env rows → stop before P2b |
+| 2 | P2b: shape index + resolved env | shape build; the env rows (`globals/*`, `construct_churn`) | −20–40% on the env/shape paths | <10% on the env rows → stop before the shape index |
+| 3 | P1: compact bytecode | IR bytes/body; `SLAG_JIT_COMPILE_MS`; the fragmented rows | IR 7–11x smaller; compile −20–40% | `Step` ≤32 B but codegen ms/body not −20% → stop |
+| 4 | Compile model, re-based | compile share on gbemu/mandreel; evictions | compile ≤10% on the storm rows | compile share not ≤10%, or evictions not near zero → stop |
+| 5 | Object / closure split | allocation volume; gbemu, `construct_churn` | −15–25% on allocation-heavy rows | allocation volume <15% or row <15% → stop |
+| 6 | Activation / call model | call-heavy rows; `frame_build`; lane calls | −20–30% on the call paths | any correctness regression, or <20% → stop |
+| 7 | Regexp VM (contingent) | matcher time; the regexp row | matcher −50%, row −20% | after P2 the matcher share <20% → skip |
+
+Intermediate commits may regress rows during a phase; they must say which rows and why in the commit message. The "no row below its phase-0 value" rule applies at the **phase boundary**, not per commit.
+
+## 4. Phase detail
+
+### Phase 0 — benchmark home and baseline
+
+- Stand up the VM (`3249e7ed`, rust 1.98.0), pin one node version for the whole program (the survey used 22.23.1; the VM has v24.24.0), and record it.
+- **Landed 2026-12-13**: the in-repo corpus (83 rows, `mismatches=0`; mean slag/node reg 12.34 / jit 7.76 / jitless 2.76) and `--jit-bench` (16/16 `result-ok`). The raw logs are `programs/core-structural-*.txt`; the record is `.agents/notes/perf.md`.
+- **Remaining**: the Octane 14 rows (the 12 MB `bench` + 1.6 MB `harness`; the 1.6 GB directory is engines/data and stays off the VM) and the census/Member counts.
+- **Gate**: every referee recorded; the VM idle before each run; a cross-engine delta is re-baselined, never compared across a node version.
+- **Budget**: 1 day. **Rollback**: none (no engine change).
+
+### Phase 1 — P2a: atom-keyed property keys
+
+- **Mechanism**: `get_member_name`'s cold path converts an atom to a `JsString`, looks the property up, and interns the string back to an atom — up to two process-global `Mutex` locks and 96 bytes of copying for a property the bytecode already keyed by an atom. Make `PropertyKey::Atom(AtomId)` the key end to end; materialize a `JsString` only for enumeration, diagnostics, and `toString`.
+- **Cost removed**: the atom↔string round trip and the interner on every cold property read; the global-lock contention it can take.
+- **Share**: bounded by the census's member reads (raytrace 2.22M, regexp 915K, gbemu 824K) and stores (gbemu 4.87M, splay 1.67M); phase 0 measures the cold fraction.
+- **Budget**: 1–2 weeks. **Rollback**: keep the string-key path behind the same seam until the phase gate; the interner stays for the parse path.
+- **Kill**: if the gbemu member store and the env rows move <10%, stop before P2b.
+
+### Phase 2 — P2b: shape descriptor index + resolved environments
+
+- **Mechanism**: `Map::find` and `field_offset` are linear scans over the descriptor vector, so an n-property object's own read is O(n) and building a shape is O(n²); `DeclarativeEnv` resolves names by content-equality scans (up to 2·d·N comparisons at depth d). Build a per-shape `atom → slot` index once at fork, and a per-env `atom → slot` index; emit `(depth, slot)` for uncertified bodies so the fallback resolves by index, not name.
+- **Cost removed**: the O(n) shape walk, the O(n²) shape build, and the env name scans — the ~5x certified-vs-env gap the construct-churn note recorded.
+- **Share**: the env rows and every uncertified body's property access; phase 0's census bounds it.
+- **Budget**: 2 weeks. **Rollback**: the shape/env index is additive; keep the linear scan as the fallback until the gate.
+- **Kill**: if the env rows move <10%, stop before the shape index (the audit's criterion).
+
+### Phase 3 — P1: compact bytecode
+
+- **Mechanism**: `Step` is 184 bytes and 236 variants because closure/literal variants carry inline payloads, and there is no constant pool; `PushStr` boxes a fresh GC value per evaluation. Add a traced per-body constant pool (`PushConst(u32)`), move the rare payloads (site cells, chains, names, regexp sources) to per-body side tables, and shrink `Step` to ≤32 bytes (target 24; 16 is reachable).
+- **Cost removed**: the compiler's input (lift → SSA → regalloc) shrinks 7–11x; the per-literal 5.5 ns box; the payload copying in the four-file mirror.
+- **Share**: the compile share is 36% of gbemu and ~24% of mandreel; the fragmented interpreter rows pay the step cost directly.
+- **Budget**: 3–4 weeks (wide but mechanical). **Rollback**: the old `Step` stays until the phase gate; the pool is traced so semantics do not move.
+- **Kill**: if `Step` is ≤32 bytes and codegen ms/body has not fallen ≥20% on the compile-heavy rows, stop.
+
+### Phase 4 — compile/benefit model, re-based on the compact IR
+
+- **Mechanism**: the gate admits a body on work-so-far; on the Octane rows the admitted bodies' lifetimes do not repay the compile (the recorded per-body cost spans ~0.4 ms for a small body to 12–173 ms for a large one), and the cache evicts and rebuilds (gbemu 26 evictions). Re-base admission on the cost *after* P1: a cost-aware rule (compile cost vs the body's remaining work) and a persistent code cache that does not evict a body still in flight or still hot.
+- **Also here**: the pdfjs `TypeError` and the box2d/typescript stall are the same deopt/rebuild/evict storm; the storm rows must score in jit mode and stop growing code pages before the first collection.
+- **Cost removed**: the compile share on the storm rows and the eviction/recompile loop.
+- **Share**: the six opt-hurts rows plus pdfjs; the largest scored lever after P2.
+- **Budget**: 2 weeks. **Rollback**: the current thresholds stay as the fallback; the cost model is a seam.
+- **Kill**: if the compile share on gbemu/mandreel is not ≤10%, or evictions do not approach zero, stop.
+
+### Phase 5 — object / closure split
+
+- **Mechanism**: `JsObject` is 416 bytes (16 inline fields plus a cache zoo: array/typed-array mirrors, two version counters, a chain epoch, prototype/deferred flags), and `Function` is 584 bytes, so a closure costs ~1 KB. Move the caches to the shape or a side table keyed by object id; keep one authoritative property store; split the immutable function record (code, source, params, shape) from the per-closure cells (environment, name, prototype); target object ~120–160 bytes and a small closure.
+- **Cost removed**: allocation volume and GC scan. The 16-byte arena granularity makes field-shrinking alone instruction-neutral; this phase moves whole bytes and whole representations, not one field.
+- **Share**: allocation-heavy rows (gbemu, `construct_churn`); the audit says the win is there, not on a tight arithmetic loop.
+- **Budget**: 2–3 weeks. **Rollback**: the old layout behind a feature/seam until the gate.
+- **Kill**: if allocation volume does not fall ≥15%, or the allocation-heavy rows do not, stop.
+
+### Phase 6 — activation / call model
+
+- **Mechanism**: every non-leaf call takes a 1440-byte `Vm` from a pool, resets it, pushes a 128-byte `ExecutionContext`, and returns it; the five leaf lanes exist to avoid that, each with a page of save/restore traps. Replace it with one activation stack for args/locals/context ids; make the leaf lanes the only path; delete the `Vm`-per-call.
+- **Cost removed**: the call-ladder overhead and a large part of the lane trap surface (this phase deletes special cases rather than adding one).
+- **Share**: call-heavy rows; raytrace's `frame_build` is 7.3% and it makes 4.28M lane calls.
+- **Budget**: 3–4 weeks (highest risk). **Rollback**: the old call path stays until the phase gate; suspension and leaf-lane correctness is the gate.
+- **Kill**: any correctness regression, or <20% on the call-heavy rows, stops the phase.
+
+### Phase 7 — regexp VM (contingent)
+
+- **Mechanism**: the matcher copies the whole remaining continuation per choice point (`Rc::from(tasks.as_slice())`) and keeps a hash memo; compile to an instruction program and run a pike VM for the backref-free case, backtracking only for captures/backreferences.
+- **Share**: the baseline record says the matcher is ~31% of the regexp row and control machinery ~27%, so a matcher-only change moves the row by at most ~30%. The archived audit's "row ≥2x" kill is unreachable and is re-scoped here.
+- **Gate**: after P2, re-measure the matcher share; if it is <20%, skip. Else target matcher −50% and row −20%.
+- **Budget**: 1–2 weeks. **Rollback**: the AST matcher stays as the fallback behind a seam.
+
+## 5. Measurement on the VM
+
+- **Machine**: 6× AMD EPYC, 24 GB RAM, Ubuntu 24.04.5, 348 GB disk, single-tenant. No cpufreq governor is exposed (virtualized), so run when the host is idle and record the control row.
+- **Toolchain**: rust 1.98.0 (pinned); one node version for the whole program (the survey used 22.23.1; the VM has v24.24.0). If node changes, re-baseline both engines; never compare across a node change.
+- **Protocol**: same-binary seam, interleaved `A B A B`, min-of-each; rotate the arm order on odd rounds; a control row the change cannot touch; an amplified standalone row before trusting a small corpus delta; the corpus differential exact; the tier split; `SLAG_JIT_COMPILE_MS`.
+- A two-binary A/B cannot price anything below the release layout; use it only as a gate after the seam agrees.
+- **Record**: `.agents/notes/perf.md`, dated, with the commit, the node version, and the machine.
+
+## 6. Dependencies and ordering
+
+- P2a → P2b: the atom key type unlocks the shape/env index.
+- P1 → Phase 4: the compile model is re-based on the compact IR; tuning it before P1 would tune the wrong cost.
+- P2b and P1 are independent; they can run as two workstreams.
+- Phase 5 after P2a/P2b: the object split depends on one authoritative property store.
+- Phase 6 last: it deletes the call lanes the earlier phases rely on.
+- Phase 7 after P2: re-measure the matcher share before committing the budget.
+
+## 7. Budget, rollback, and the unit of work
+
+- **Budget**: phase 0 one day; phases 1–7 roughly 8–12 weeks of directed work, one phase at a time.
+- **Rollback**: every phase keeps the old path behind a seam until its gate passes; the fallback stays in the binary for the whole program. A phase that misses its kill criterion is deleted at its rollback commit, not carried.
+- **Unit**: one phase per program commit series, with the phase's docs in the same commits. The per-commit 2% row gate is re-scoped to the phase boundary; the corpus differential, test262, clippy, fmt are never waived.
+
+## 8. Risks
+
+- **P1's blast radius** (interpreter + JIT + the four-file mirror) is the largest; the ≤32-byte/20% kill criterion bounds it.
+- **Phase 6** can regress correctness in suspension and the leaf lanes; it lands last and gates on the full corpus.
+- **The VM's node version** differs from the survey; a cross-engine delta is re-baselined, not compared across versions.
+- **The compact IR** changes the compile cost the phase-4 model uses; do not tune the model twice.
+
+## 9. Definition of done
+
+- The geomean gap is re-measured on the VM and recorded with a number, alongside the tier split.
+- `jit/reg ≥ 0.95` on every scored row; pdfjs scores in jit mode; the compile share is ≤10% on gbemu/mandreel.
+- The corpus differential is exact and test262 is 0 fail/crash/hang at every phase boundary.
+- Each phase's rollback path is removed only after its gate passes, and the phase's docs and the perf journal entry land with it.

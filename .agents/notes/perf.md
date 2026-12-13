@@ -1,0 +1,72 @@
+# Performance journal
+
+The live record for performance work. The procedure is the `slag-perf-measurement`
+skill; this file is the dated evidence and the standing baseline. The plan of
+record is `.agents/notes/programs/core-structural.md`.
+
+## The benchmark home
+
+As of 2026-12-13 the measurements run on a dedicated, single-tenant VM:
+
+- host: `root@donoteat.nl` — AMD EPYC-Milan, 6 vCPU, 24 GB RAM, Ubuntu 24.04.5
+  (kernel 6.8), 348 GB disk.
+- toolchain: rust 1.98.0 (pinned by `rust-toolchain.toml`).
+- node: v24.24.0. The 2026-12-11 Octane survey used node 22.23.1; **do not
+  compare a cross-engine delta across a node change** — pin the node version for
+  the whole program and re-baseline both engines when it moves.
+- checkout: commit `3249e7ed`, built with `cargo build --release -p cli`
+  (2m23s on the VM; a 19 MB `target/release/slag`).
+- no cpufreq governor is exposed (virtualized). Run when the host is idle and
+  keep the control row; the interleaved protocol is the guard, not the machine.
+
+## 2026-12-13 — phase-0 baseline (VM)
+
+The baseline the `core-structural` program compares against. Raw logs:
+`programs/core-structural-corpus.txt` (83 workloads, five modes) and
+`programs/core-structural-jitbench.txt`.
+
+### In-repo corpus (`node tools/corpus/bench.js`)
+
+83 rows, **`mismatches=0`** (all five modes agree). Gaps are slag/node ms; lower
+is better.
+
+| family | n | regGap | jitGap | jitlessGap |
+|--------|---|--------|--------|------------|
+| app | 1 | 1.05 | 0.99 | 1.94 |
+| arrays | 6 | 10.54 | 6.85 | 2.85 |
+| builtins | 7 | 5.10 | 4.95 | 3.15 |
+| calls | 7 | 8.26 | 7.49 | 2.63 |
+| control | 5 | 12.67 | 12.83 | 3.36 |
+| globals | 4 | 2.88 | 2.68 | 0.61 |
+| language | 3 | 6.41 | 5.67 | 5.00 |
+| objects | 7 | 29.30 | 5.68 | 2.05 |
+| opcost | 38 | 14.13 | 9.41 | 2.74 |
+| strings | 5 | 6.10 | 5.22 | 3.36 |
+| **overall** | **83** | **12.34** | **7.76** | **2.76** |
+
+The rows that carry the plan's phases (jitGap, and the mechanism):
+
+- `objects/compound_assign` 7.51, `objects/warm_store` 6.37,
+  `objects/own_read` 9.95, `opcost/proto_method_call` 3.41,
+  `opcost/regexp_test` 21.53 — the member/read/store paths (P2).
+- `control/for_in` 7.72, `control/try_catch_loop` 27.37,
+  `calls/recursive_fib` 6.93 — the fallback/call paths.
+- `globals/declarative_read` 5.54, `globals/nested_read` 0.05 — the env path.
+- `language/statements/for-in/head-let-...` 6.04 — the fragmented interpreter row.
+- `app/frame_render` 0.99 — the app-shape control row.
+- `strings/concat_loop` 1.22 — the rope path.
+
+### `--jit-bench`
+
+16/16 `result-ok`; jit/interp ratios 0.08–0.38. Representative: arithmetic
+7.91 → 1.64 ms (0.21), property read 9.65 → 3.04 (0.31), typed-array read
+48.90 → 6.50 (0.13), non-leaf call 13.89 → 1.16 (0.08).
+
+### What this baseline is and is not
+
+- It is the **mechanism referee** (the in-repo corpus) and the self-contained
+  JIT smoke. It is what every phase is compared against.
+- It is not the Octane 64.5x table: that is the survey's node-22.23.1 run. The
+  14 Octane rows are still a phase-0 task (the 12 MB `bench` + 1.6 MB `harness`;
+  the 1.6 GB directory is engines/data and stays off the VM unless a row needs
+  it).

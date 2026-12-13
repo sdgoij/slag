@@ -1,0 +1,18 @@
+slag 0.2.0 JIT vs interpreter micro-benchmarks
+(ratio < 1 means the JIT is faster; ~1 means the body did not JIT)
+arithmetic         interp 7.818861ms    jit 1.607685ms    ratio  0.21  result-ok
+bare loop          interp 7.720255ms    jit 1.595236ms    ratio  0.21  result-ok
+property read      interp 8.395103ms    jit 2.963504ms    ratio  0.35  result-ok
+string concat      interp 1.690573ms    jit 409.365µs     ratio  0.24  result-ok
+function calls     interp 4.390695ms    jit 881.133µs     ratio  0.20  result-ok
+builtin call       interp 4.075681ms    jit 690.187µs     ratio  0.17  result-ok
+non-leaf call      interp 12.707837ms   jit 1.138231ms    ratio  0.09  result-ok
+global read        interp 9.432497ms    jit 3.0473ms      ratio  0.32  result-ok
+compound assign    interp 2.064824ms    jit 551.126µs     ratio  0.27  result-ok
+buildString shape  interp 75.872962ms   jit 17.040555ms   ratio  0.22  result-ok
+buildString full   interp 68.704471ms   jit 22.569389ms   ratio  0.33  result-ok
+typed-array write  interp 20.607272ms   jit 7.636704ms    ratio  0.37  result-ok
+typed-array length interp 9.38194ms     jit 2.491989ms    ratio  0.27  result-ok
+typed-array read   interp 48.467818ms   jit 6.13438ms     ratio  0.13  result-ok
+wide leaf call     interp 22.035603ms   jit 1.742048ms    ratio  0.08  result-ok
+apply leaf call    interp 14.461133ms   jit 5.341269ms    ratio  0.37  result-ok
