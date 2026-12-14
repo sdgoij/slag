@@ -45,6 +45,11 @@ pub(super) fn compile_script_with(
     if references_dynamic_binding(&program.body) {
         return Err(unsupported_error("`arguments` and direct `eval`"));
     }
+    if !crate::script::annex_b_function_hoists(&program.body).is_empty() {
+        return Err(unsupported_error(
+            "Annex B block and switch function declarations",
+        ));
+    }
     let gate = analyze_script(&program.body).filter(|gate| {
         gate.slot_allowed
             && gate.slot_names.len() < usize::from(u8::MAX)
@@ -3277,6 +3282,12 @@ fn build_function_template(
         }
     };
 
+    if body_stmts.is_some_and(|stmts| !crate::script::annex_b_function_hoists(stmts).is_empty()) {
+        return Err(unsupported_error(
+            "Annex B block and switch function declarations",
+        ));
+    }
+
     let mut param_atoms = Vec::new();
     for param in param_elems {
         let BindingPattern::Ident(atom) = &param.pattern else {
@@ -4594,6 +4605,22 @@ mod tests {
             assert!(chunk.script_slots.is_empty(), "source: {source}");
             assert!(chunk.script_flushes.is_empty(), "source: {source}");
             assert!(!chunk_has_op(&chunk, op::SCRIPT_RELOAD), "source: {source}");
+        }
+    }
+
+    #[test]
+    fn annex_b_block_functions_are_unsupported() {
+        for source in [
+            "{ function f() { return 1; } } f();",
+            "switch (1) { case 1: function f() { return 1; } } f();",
+        ] {
+            let program = parser::parse_script(source).expect("parse");
+            let error = compile_script(&program, false).expect_err("block function must decline");
+            assert!(
+                is_unsupported(&error),
+                "source: {source}, message: {}",
+                error.message
+            );
         }
     }
 

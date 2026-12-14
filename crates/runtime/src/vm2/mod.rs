@@ -1891,6 +1891,26 @@ mod tests {
     }
 
     #[test]
+    fn annex_b_block_function_in_function_body_falls_back() {
+        assert_number_both(
+            "function f() {\n\
+               { function g() { return 7; } }\n\
+               return g();\n\
+             }\n\
+             f()",
+            7.0,
+        );
+        assert_number_both(
+            "function f() {\n\
+               switch (1) { case 1: function g() { return 5; } }\n\
+               return g();\n\
+             }\n\
+             f()",
+            5.0,
+        );
+    }
+
+    #[test]
     fn object_computed_key_converts_before_value_evaluation() {
         assert_number_both(
             "var value = 'bad';\n\
