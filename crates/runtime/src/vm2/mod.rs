@@ -30,10 +30,20 @@ pub fn enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var("SLAG_VM").is_ok_and(|value| value == "2"))
 }
 
-/// Compile `program` as a script body and run it on VM2.
-pub fn run_script(agent: &mut Agent, program: &Program, strict: bool) -> Result<Value, JsError> {
-    let chunk = compiler::compile_script(program, strict)?;
-    exec::run(agent, chunk)
+/// Compile `program` as a script body and run it on VM2. `Ok(None)` means the
+/// top-level script uses a construct VM2 does not lower; the caller runs it on
+/// the default engine path instead.
+pub fn try_run_script(
+    agent: &mut Agent,
+    program: &Program,
+    strict: bool,
+) -> Result<Option<Value>, JsError> {
+    let chunk = match compiler::compile_script(program, strict) {
+        Ok(chunk) => chunk,
+        Err(error) if compiler::is_unsupported(&error) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    exec::run(agent, chunk).map(Some)
 }
 
 #[cfg(test)]
@@ -1501,6 +1511,17 @@ mod tests {
             ),
             19.0
         );
+    }
+
+    #[test]
+    fn unsupported_top_level_scripts_fall_back() {
+        let mut agent = Agent::new();
+        let _realm = agent.initialize_host_defined_realm().expect("realm");
+        let program = parser::parse_script("class A {}").expect("parse");
+        assert!(matches!(
+            super::try_run_script(&mut agent, &program, false),
+            Ok(None)
+        ));
     }
 
     #[test]

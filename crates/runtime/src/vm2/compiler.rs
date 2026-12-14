@@ -3031,7 +3031,7 @@ impl Compiler {
     }
 }
 
-fn is_unsupported(error: &JsError) -> bool {
+pub(crate) fn is_unsupported(error: &JsError) -> bool {
     error.kind == ErrorKind::SyntaxError && error.message.starts_with("VM2 does not implement")
 }
 

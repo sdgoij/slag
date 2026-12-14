@@ -45,8 +45,11 @@ pub fn eval_program(
     // the VM2 functions those scripts declare. Eval and module bodies keep the
     // `Step`/JIT machinery, and with the variable unset this branch is never
     // taken.
-    if fast_script && crate::vm2::enabled() {
-        return crate::vm2::run_script(agent, program, strict);
+    if fast_script
+        && crate::vm2::enabled()
+        && let Some(value) = crate::vm2::try_run_script(agent, program, strict)?
+    {
+        return Ok(value);
     }
     let script = agent.current_script();
     // The body cache is for re-running one source; a source too large to pin,
