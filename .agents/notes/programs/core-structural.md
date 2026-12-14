@@ -96,6 +96,7 @@ phase-1 expectation are revised.
 - **Share**: the compile share is 36% of gbemu and ~24% of mandreel; the fragmented interpreter rows pay the step cost directly.
 - **Budget**: 3–4 weeks (wide but mechanical). **Rollback**: the old `Step` stays until the phase gate; the pool is traced so semantics do not move.
 - **Kill**: if `Step` is ≤32 bytes and codegen ms/body has not fallen ≥20% on the compile-heavy rows, stop.
+- **Measured 2026-12-14**: compactness is not a speed lever. With the same fused loop body and accumulator lane on both paths, the compact stream runs 13.77 ns/iteration against 11.35 on an arithmetic loop, and 10.59 against 8.13 on an empty one. The per-dispatch decode and side-table lookups cost more than the inline payloads they replace, and the codegen kill above fired as well. P1 buys memory and compiler input, not per-op time (`.agents/notes/perf.md`).
 
 ### Phase 4 — compile/benefit model, re-based on the compact IR
 

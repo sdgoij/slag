@@ -150,3 +150,31 @@ per-body side table, `PushStr(u32)` into `consts`.
   `scratch/vm-step-compaction-{old,new}.txt`. A retry needs a lever that cuts
   per-step work (fewer executed steps through superinstructions or fused ops,
   or a cheaper lift), not a smaller step.
+
+## 2026-12-14 — P1 as a speed lever (measured negative)
+
+The compact stream was carried to an executable end on `feature/core-isa`: every
+`Step` body lowers to a fixed-width 8-byte instruction stream with a per-body
+pool and side tables, and a core interpreter runs it. It passes all four test262
+areas and the corpus differential, so the comparison is like for like.
+
+10M-iteration loops, `--jitless`, same binary, minimum of interleaved rounds:
+
+| loop | core | Step |
+|---|---:|---:|
+| `s = (s + i) | 0` | 13.77 ns/iter | 11.35 |
+| empty body | 10.59 | 8.13 |
+
+Before the fusion work the arithmetic loop was 60 ns against 10. After the core
+path was given the same fused register body and accumulator loop, both paths
+execute the identical two dispatches per iteration and call the same leaf
+runner; the residual 20 to 30% is the encoding. A `Step` carries its operands
+inline, so a dispatch is one match with no decode. A core instruction carries
+indices and flags, so a dispatch pays a decode and, for several ops, a side-table
+lookup.
+
+For the plan: compactness is a memory and compiler-input win, not an
+interpreter-speed win. Any phase that assumes a smaller `Step` stream buys
+per-op time should be rejected on this measurement. What buys per-op time is
+fewer executed steps (fusion, superinstructions) or unboxed operands in the hot
+ops, both orthogonal to width.
