@@ -215,7 +215,7 @@ pub mod op {
     /// Dedicated opcodes for every fused superinstruction pattern, each with
     /// the pattern's operand record index as its immediate word.
     pub const SUPER_FIRST: u8 = 105;
-    pub const SUPER_LAST: u8 = super_op(SuperKind::LtJumpIfTrue);
+    pub const SUPER_LAST: u8 = super_op(SuperKind::IntGetPropAdd);
 
     pub const SUPER_GLOBAL_GLOBAL_IMM_AND_INDEX_ADD_STORE_MOVE_MOVE: u8 =
         super_op(SuperKind::GlobalGlobalImmAndIndexAddStoreMoveMove);
@@ -249,9 +249,24 @@ pub mod op {
     pub const SUPER_LE_JUMP_IF_FALSE: u8 = super_op(SuperKind::LeJumpIfFalse);
     pub const SUPER_GE_JUMP_IF_FALSE: u8 = super_op(SuperKind::GeJumpIfFalse);
     pub const SUPER_LT_JUMP_IF_TRUE: u8 = super_op(SuperKind::LtJumpIfTrue);
+    /// Fused `INT_GET_PROP` followed by `INT_ADD`.
+    pub const SUPER_INT_GET_PROP_ADD: u8 = super_op(SuperKind::IntGetPropAdd);
     /// Member call to a recognized builtin intrinsic; the immediate packs the
     /// intrinsic index in its low byte and the call-site cache index above it.
     pub const CALL_INTRINSIC: u8 = SUPER_LAST + 1;
+    /// Int-region compare-and-branch ops: branch to `imm` when the comparison
+    /// of `ints[b]` and `ints[c]` is false. No boxed Boolean is produced.
+    pub const INT_JUMP_IF_FALSE_LT: u8 = CALL_INTRINSIC + 1;
+    pub const INT_JUMP_IF_FALSE_LE: u8 = INT_JUMP_IF_FALSE_LT + 1;
+    pub const INT_JUMP_IF_FALSE_GT: u8 = INT_JUMP_IF_FALSE_LE + 1;
+    pub const INT_JUMP_IF_FALSE_GE: u8 = INT_JUMP_IF_FALSE_GT + 1;
+    /// Checked int register increment/decrement fused with the loop back edge.
+    pub const INT_INC_JUMP: u8 = INT_JUMP_IF_FALSE_GE + 1;
+    pub const INT_DEC_JUMP: u8 = INT_INC_JUMP + 1;
+    /// Read a named own data property of a boxed object register and store it
+    /// as an int register; any non-object, cache miss or non-int32 value exits
+    /// to the region's boxed fallback. imm = the property atom, c = site.
+    pub const INT_GET_PROP: u8 = INT_DEC_JUMP + 1;
 }
 
 const MAX_SUPER_STEPS: usize = 9;
@@ -286,10 +301,13 @@ pub struct Chunk {
     pub member_cells: Vec<Cell<MemberCell>>,
     /// Per-site primitive-receiver caches for the member sites.
     pub member_primitives: Vec<Cell<PrimitiveCell>>,
+    /// Per-site own-data-property value caches validated by the receiver id and
+    /// generation. A site's name is fixed at compile time.
+    pub member_values: Vec<Cell<SiteValue>>,
     /// Global binding names addressed by the immediate of a
     /// `LOAD_GLOBAL`/`STORE_GLOBAL` instruction.
     pub global_names: Vec<GlobalName>,
-    /// Per-site call inline caches, addressed by the immediate of `CALL`.
+    /// The per-site call inline caches, addressed by the immediate of `CALL`.
     pub call_cells: Vec<Cell<CallCell>>,
     /// The resolved VM2 chunk for each call site, validated by the call cell's
     /// function id and replaced when the callee changes. A strong reference is
@@ -301,6 +319,11 @@ pub struct Chunk {
     /// Compiled unboxed int32 loop regions addressed by `INT_ENTER`/
     /// `INT_EXIT`/`INT_CHECK_TARGETS`.
     pub int_regions: Vec<IntRegion>,
+    /// A function body that creates no capture environment and only performs
+    /// numeric register arithmetic on its parameters, local registers and
+    /// immediates. With number arguments such a call cannot observe or need a
+    /// running execution context, so the executor may skip pushing one.
+    pub context_free: bool,
 }
 
 /// One decoded step inside a fused superinstruction.
@@ -353,6 +376,7 @@ pub enum SuperKind {
     LeJumpIfFalse,
     GeJumpIfFalse,
     LtJumpIfTrue,
+    IntGetPropAdd,
 }
 
 /// A fused instruction: its pattern tag and constituent steps in execution
@@ -387,6 +411,27 @@ impl SuperInsn {
 pub struct MemberCell {
     pub map_id: u64,
     pub slot: usize,
+}
+
+/// A per-site property value cached for a specific receiver id, fixed name and
+/// receiver generation.
+#[derive(Debug, Clone, Copy)]
+pub struct SiteValue {
+    pub id: u64,
+    pub name: crux::AtomId,
+    pub generation: u32,
+    pub value: Value,
+}
+
+impl SiteValue {
+    pub const fn empty() -> Self {
+        Self {
+            id: u64::MAX,
+            name: 0,
+            generation: 0,
+            value: Value::Undefined,
+        }
+    }
 }
 
 /// A primitive-receiver member cell: the kind, prototype and prototype-vector
@@ -427,6 +472,9 @@ pub struct IntBinding {
 #[derive(Debug)]
 pub struct IntRegion {
     pub binds: Box<[IntBinding]>,
+    /// Global name indices whose plain-data status the entry guard verifies
+    /// before boxed object registers are loaded for member reads.
+    pub globals: Box<[u32]>,
     pub fallback: u32,
     pub exit: u32,
 }
@@ -516,6 +564,13 @@ pub const fn has_imm(opcode: u8) -> bool {
             | op::INT_CHECK_TARGETS
             | op::INT_ENTER
             | op::INT_EXIT
+            | op::INT_JUMP_IF_FALSE_LT
+            | op::INT_JUMP_IF_FALSE_LE
+            | op::INT_JUMP_IF_FALSE_GT
+            | op::INT_JUMP_IF_FALSE_GE
+            | op::INT_INC_JUMP
+            | op::INT_DEC_JUMP
+            | op::INT_GET_PROP
     ) || (opcode >= op::SUPER_FIRST && opcode <= op::SUPER_LAST)
 }
 

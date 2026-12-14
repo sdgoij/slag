@@ -168,6 +168,7 @@ pub static PATTERNS: &[(SuperKind, &[u8])] = &[
     (SuperKind::LeJumpIfFalse, &[op::LE_NUM, op::JUMP_IF_FALSE]),
     (SuperKind::GeJumpIfFalse, &[op::GE_NUM, op::JUMP_IF_FALSE]),
     (SuperKind::LtJumpIfTrue, &[op::LT_NUM, op::JUMP_IF_TRUE]),
+    (SuperKind::IntGetPropAdd, &[op::INT_GET_PROP, op::INT_ADD]),
 ];
 
 #[derive(Clone, Copy)]
@@ -184,7 +185,16 @@ struct Decoded {
 fn is_jump(opcode: u8) -> bool {
     matches!(
         opcode,
-        op::JUMP | op::JUMP_IF_FALSE | op::JUMP_IF_TRUE | op::JUMP_IF_NOT_NULLISH
+        op::JUMP
+            | op::JUMP_IF_FALSE
+            | op::JUMP_IF_TRUE
+            | op::JUMP_IF_NOT_NULLISH
+            | op::INT_JUMP_IF_FALSE_LT
+            | op::INT_JUMP_IF_FALSE_LE
+            | op::INT_JUMP_IF_FALSE_GT
+            | op::INT_JUMP_IF_FALSE_GE
+            | op::INT_INC_JUMP
+            | op::INT_DEC_JUMP
     )
 }
 
@@ -335,11 +345,13 @@ mod tests {
             hoisted: Vec::new(),
             member_cells: Vec::new(),
             member_primitives: Vec::new(),
+            member_values: Vec::new(),
             global_names: Vec::new(),
             call_cells: Vec::new(),
             call_templates: std::cell::RefCell::new(Vec::new()),
             supers: Vec::new(),
             int_regions: Vec::new(),
+            context_free: false,
         }
     }
 

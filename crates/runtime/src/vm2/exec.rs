@@ -28,7 +28,7 @@ use crate::env::{EnvRecord, EnvRef, new_declarative_environment};
 
 use super::bytecode::{
     CallCell, Chunk, FunctionCreation, FunctionSource, FunctionTemplate, GlobalName,
-    IntBindingTarget, MemberCell, PrimitiveCell, op,
+    IntBindingTarget, MemberCell, PrimitiveCell, SiteValue, op,
 };
 
 /// Run a compiled script body to completion and return the completion value.
@@ -40,23 +40,22 @@ pub fn run(agent: &mut crate::agent::Agent, chunk: Chunk) -> Result<Value, JsErr
     let stack = vec![Value::Undefined; registers];
     let ints = vec![0i32; registers];
     let _root_guard = ActiveRootGuard::enter(&root, &stack);
+    let mut frames = Vec::with_capacity(4);
+    frames.push(Frame {
+        chunk: Rc::clone(&root),
+        ip: 0,
+        base: 0,
+        env: base_env,
+        env_stack_base: 0,
+        return_dest: 0,
+        flags: if strict { FRAME_STRICT } else { 0 },
+    });
     let mut state = ExecState {
         stack,
         ints,
-        frames: vec![Frame {
-            chunk: Rc::clone(&root),
-            ip: 0,
-            base: 0,
-            env: base_env,
-            env_stack_base: 0,
-            return_dest: 0,
-            flags: FRAME_INT_VALID | if strict { FRAME_STRICT } else { 0 },
-            int_region: NO_INT_REGION,
-            int_exit: 0,
-            int_fallback: 0,
-        }],
-        env_stack: Vec::new(),
-        pending_call: None,
+        frames,
+        env_stack: Vec::with_capacity(4),
+        pending_call: Vm2Call::empty(),
     };
     register_hoisted(agent, &root, base_env, strict)?;
     let result = execute(agent, &mut state);
@@ -72,8 +71,6 @@ pub fn run(agent: &mut crate::agent::Agent, chunk: Chunk) -> Result<Value, JsErr
 
 const FRAME_CONTEXT_PUSHED: u8 = 1;
 const FRAME_STRICT: u8 = 2;
-const FRAME_INT_VALID: u8 = 4;
-const NO_INT_REGION: u32 = u32::MAX;
 
 const PRIMITIVE_NONE: u8 = 0;
 const PRIMITIVE_STRING: u8 = 1;
@@ -84,15 +81,12 @@ const PRIMITIVE_SYMBOL: u8 = 5;
 
 struct Frame {
     chunk: Rc<Chunk>,
-    ip: usize,
-    base: usize,
     env: EnvRef,
+    ip: u32,
+    base: u32,
     env_stack_base: u32,
     return_dest: u8,
     flags: u8,
-    int_region: u32,
-    int_exit: u32,
-    int_fallback: u32,
 }
 
 struct ExecState {
@@ -100,7 +94,7 @@ struct ExecState {
     ints: Vec<i32>,
     frames: Vec<Frame>,
     env_stack: Vec<EnvRef>,
-    pending_call: Option<Vm2Call>,
+    pending_call: Vm2Call,
 }
 
 enum FrameOutcome {
@@ -111,10 +105,22 @@ enum FrameOutcome {
 
 struct Vm2Call {
     callee: Value,
-    chunk: Rc<Chunk>,
-    return_dest: u8,
+    chunk: Option<Rc<Chunk>>,
     args_start: u32,
-    argc: u16,
+    return_dest: u8,
+    argc: u8,
+}
+
+impl Vm2Call {
+    fn empty() -> Self {
+        Self {
+            callee: Value::Undefined,
+            chunk: None,
+            args_start: 0,
+            return_dest: 0,
+            argc: 0,
+        }
+    }
 }
 
 fn execute(agent: &mut crate::agent::Agent, state: &mut ExecState) -> Result<Value, JsError> {
@@ -140,24 +146,22 @@ fn execute(agent: &mut crate::agent::Agent, state: &mut ExecState) -> Result<Val
                     agent.roots.execution_context_stack.pop();
                 }
                 env_stack.truncate(returning.env_stack_base as usize);
-                stack.truncate(returning.base);
-                ints.truncate(returning.base);
+                let base = returning.base as usize;
+                stack.truncate(base);
+                ints.truncate(base);
                 sync_stack_root(stack);
                 if let Some(caller) = frames.last() {
-                    stack[caller.base + returning.return_dest as usize] = value;
+                    stack[caller.base as usize + returning.return_dest as usize] = value;
                 } else {
                     return Ok(value);
                 }
             }
             FrameOutcome::Call => {
-                let Some(setup) = pending_call.take() else {
-                    return Err(malformed("call outcome without a setup"));
-                };
-                push_vm2_frame(agent, stack, ints, env_stack, frames, setup)?;
+                push_vm2_frame(agent, stack, ints, env_stack, frames, pending_call)?;
             }
             FrameOutcome::FallOff => {
                 if frames.len() == 1 {
-                    let base = frames[0].base;
+                    let base = frames[0].base as usize;
                     return stack
                         .get(base)
                         .copied()
@@ -175,18 +179,20 @@ fn push_vm2_frame(
     ints: &mut Vec<i32>,
     env_stack: &[EnvRef],
     frames: &mut Vec<Frame>,
-    setup: Vm2Call,
+    setup: &mut Vm2Call,
 ) -> Result<(), JsError> {
-    let params = setup.chunk.params as usize;
-    let registers = (setup.chunk.registers as usize).max(1);
-    let strict = setup.chunk.strict;
+    let Some(chunk) = setup.chunk.take() else {
+        return Err(malformed("call outcome without a setup"));
+    };
+    let params = chunk.params as usize;
+    let registers = (chunk.registers as usize).max(1);
+    let strict = chunk.strict;
     let new_base = stack.len();
     let new_len = new_base
         .checked_add(registers)
         .ok_or_else(|| malformed("register window overflow"))?;
     stack.resize(new_len, Value::Undefined);
     ints.resize(new_len, 0);
-    sync_stack_root(stack);
     let args_start = setup.args_start as usize;
     let argc = setup.argc as usize;
     let copy = argc.min(params);
@@ -196,67 +202,80 @@ fn push_vm2_frame(
     {
         return Err(malformed("call argument range out of bounds"));
     }
+    let mut context_free = chunk.context_free && copy == params;
     for index in 0..copy {
         let value = stack[args_start + index];
+        if context_free && !value.is_number() {
+            context_free = false;
+        }
         stack[new_base + index] = value;
     }
-    let ValueKind::Function(function) = setup.callee.kind() else {
-        return Err(malformed("VM2 callee is not a function"));
-    };
-    let fn_id = function.id();
-    let (closure_env, realm, private_env, script_mod, parse_text) = {
-        let data = agent
-            .ecma_function(&fn_id)
-            .ok_or_else(|| malformed("VM2 function body is not registered"))?;
-        (
-            data.environment,
-            data.realm,
-            data.private_environment,
-            data.declaring_script_or_module.clone(),
-            data.parse_text().cloned(),
-        )
-    };
-    let (script_or_module, source) = if script_mod.is_none() || parse_text.is_none() {
-        let context = agent.running_context()?;
-        let script = if script_mod.is_none() {
-            context.script_or_module.clone()
-        } else {
-            script_mod
+    let (frame_env, mut flags) = if context_free {
+        let Some(caller) = frames.last() else {
+            return Err(malformed("VM2 call without a caller frame"));
         };
-        let source = if parse_text.is_none() {
-            context.source.clone()
-        } else {
-            parse_text
-        };
-        (script, source)
+        (caller.env, 0)
     } else {
-        (script_mod, parse_text)
+        sync_stack_root(stack);
+        let ValueKind::Function(function) = setup.callee.kind() else {
+            return Err(malformed("VM2 callee is not a function"));
+        };
+        let fn_id = function.id();
+        let (closure_env, realm, private_env, script_mod, parse_text) = {
+            let data = agent
+                .ecma_function(&fn_id)
+                .ok_or_else(|| malformed("VM2 function body is not registered"))?;
+            (
+                data.environment,
+                data.realm,
+                data.private_environment,
+                data.declaring_script_or_module.clone(),
+                data.parse_text().cloned(),
+            )
+        };
+        let (script_or_module, source) = if script_mod.is_none() || parse_text.is_none() {
+            let context = agent.running_context()?;
+            let script = if script_mod.is_none() {
+                context.script_or_module.clone()
+            } else {
+                script_mod
+            };
+            let source = if parse_text.is_none() {
+                context.source.clone()
+            } else {
+                parse_text
+            };
+            (script, source)
+        } else {
+            (script_mod, parse_text)
+        };
+        agent.roots.execution_context_stack.push(ExecutionContext {
+            function: Some(setup.callee),
+            realm,
+            script_or_module,
+            lexical_environment: closure_env,
+            variable_environment: closure_env,
+            private_environment: private_env,
+            source,
+            annex_b_hoistable: Default::default(),
+            arguments_object: Default::default(),
+            position: None,
+        });
+        (closure_env, FRAME_CONTEXT_PUSHED)
     };
-    agent.roots.execution_context_stack.push(ExecutionContext {
-        function: Some(setup.callee),
-        realm,
-        script_or_module,
-        lexical_environment: closure_env,
-        variable_environment: closure_env,
-        private_environment: private_env,
-        source,
-        annex_b_hoistable: Default::default(),
-        arguments_object: Default::default(),
-        position: None,
-    });
+    if strict {
+        flags |= FRAME_STRICT;
+    }
     let env_stack_base =
         u32::try_from(env_stack.len()).map_err(|_| malformed("scope stack overflow"))?;
     frames.push(Frame {
-        chunk: setup.chunk,
+        chunk,
+        env: frame_env,
         ip: 0,
-        base: new_base,
-        env: closure_env,
+        base: u32::try_from(new_base).map_err(|_| malformed("register window overflow"))?,
         env_stack_base,
         return_dest: setup.return_dest,
-        flags: FRAME_CONTEXT_PUSHED | FRAME_INT_VALID | if strict { FRAME_STRICT } else { 0 },
-        int_region: NO_INT_REGION,
-        int_exit: 0,
-        int_fallback: 0,
+        flags,
     });
     Ok(())
 }
@@ -267,10 +286,18 @@ fn run_frame(
     ints: &mut [i32],
     env_stack: &mut Vec<EnvRef>,
     frame: &mut Frame,
-    pending_call: &mut Option<Vm2Call>,
+    pending_call: &mut Vm2Call,
 ) -> Result<FrameOutcome, Box<JsError>> {
-    let base = frame.base;
-    let registers = (frame.chunk.registers as usize).max(1);
+    let Frame {
+        chunk,
+        env: frame_env,
+        ip: frame_ip,
+        base: frame_base,
+        flags: frame_flags,
+        ..
+    } = frame;
+    let base = *frame_base as usize;
+    let registers = (chunk.registers as usize).max(1);
     let Some(end) = base.checked_add(registers) else {
         return Err(malformed("register window overflow").into());
     };
@@ -280,23 +307,22 @@ fn run_frame(
     let Some(ints) = ints.get_mut(base..end) else {
         return Err(malformed("frame int window out of range").into());
     };
-    let chunk = Rc::clone(&frame.chunk);
+    let chunk: &Chunk = chunk;
     let code = chunk.code.as_slice();
     let code_len = code.len();
-    let mut ip = frame.ip;
-    let mut env = frame.env;
-    let strict = frame.flags & FRAME_STRICT != 0;
-    let mut int_region = (frame.int_region != NO_INT_REGION).then_some(frame.int_region as usize);
-    let mut int_valid = frame.flags & FRAME_INT_VALID != 0;
-    let mut int_exit = frame.int_exit as usize;
-    let mut int_fallback = frame.int_fallback as usize;
+    let mut ip = *frame_ip as usize;
+    let mut env = *frame_env;
+    let strict = *frame_flags & FRAME_STRICT != 0;
+    let mut int_region: Option<usize> = None;
+    let mut int_valid = true;
+    let mut int_exit = 0usize;
+    let mut int_fallback = 0usize;
 
     macro_rules! imm {
         () => {{
-            if ip >= code_len {
+            let Some(value) = code.get(ip).copied() else {
                 return Err(malformed("truncated instruction").into());
-            }
-            let value = code[ip];
+            };
             ip += 1;
             value
         }};
@@ -304,13 +330,8 @@ fn run_frame(
 
     macro_rules! sync_frame {
         () => {{
-            frame.ip = ip;
-            frame.env = env;
-            frame.int_region = int_region.map_or(NO_INT_REGION, |region| region as u32);
-            frame.flags =
-                (frame.flags & !FRAME_INT_VALID) | if int_valid { FRAME_INT_VALID } else { 0 };
-            frame.int_exit = int_exit as u32;
-            frame.int_fallback = int_fallback as u32;
+            *frame_ip = ip as u32;
+            *frame_env = env;
         }};
     }
 
@@ -327,10 +348,9 @@ fn run_frame(
     }
 
     loop {
-        if ip >= code_len {
+        let Some(word) = code.get(ip).copied() else {
             return Ok(FrameOutcome::FallOff);
-        }
-        let word = code[ip];
+        };
         ip += 1;
         let (opcode, a, b, c) = super::bytecode::unpack(word);
         let a = a as usize;
@@ -339,7 +359,7 @@ fn run_frame(
         match opcode {
             op::LOAD_CONST => {
                 let index = imm!();
-                regs[a] = const_value(&chunk, index)?;
+                regs[a] = const_value(chunk, index)?;
             }
             op::LOAD_IMM => {
                 load_imm_reg(regs, a, imm!());
@@ -353,11 +373,11 @@ fn run_frame(
             }
             op::LOAD_GLOBAL => {
                 let index = imm!();
-                load_global_reg(agent, &chunk, env, regs, a, index, strict)?;
+                load_global_reg(agent, chunk, env, regs, a, index, strict)?;
             }
             op::STORE_GLOBAL => {
                 let index = imm!();
-                store_global_reg(agent, &chunk, env, regs, a, index, strict)?;
+                store_global_reg(agent, chunk, env, regs, a, index, strict)?;
             }
             op::ADD => binary(agent, regs, a, b, c, BinaryOp::Add)?,
             op::SUB => binary(agent, regs, a, b, c, BinaryOp::Sub)?,
@@ -406,7 +426,7 @@ fn run_frame(
             }
             op::TYPEOF_NAME => {
                 let index = imm!();
-                let name = name_of(&chunk, index)?;
+                let name = name_of(chunk, index)?;
                 let reference = resolve_binding_from(env, &name, strict)?;
                 let value = if matches!(reference.base, ReferenceBase::Unresolvable) {
                     Value::Undefined
@@ -416,10 +436,10 @@ fn run_frame(
                 regs[a] = type_name_value(value);
             }
             op::JUMP => {
-                if ip >= code_len {
+                let Some(&target) = code.get(ip) else {
                     return Err(malformed("truncated instruction").into());
-                }
-                ip = code[ip] as usize;
+                };
+                ip = target as usize;
             }
             op::JUMP_IF_FALSE => {
                 let target = imm!() as usize;
@@ -442,7 +462,7 @@ fn run_frame(
             }
             op::GET_PROP_NAME => {
                 let index = imm!();
-                get_named_property_reg(agent, &chunk, regs, a, b, c, index)?;
+                get_named_property_reg(agent, chunk, regs, a, b, c, index)?;
             }
             op::GET_PROP_COMPUTED => {
                 let key = crate::context::to_property_key(agent, &regs[c])?;
@@ -452,7 +472,7 @@ fn run_frame(
             }
             op::SET_PROP_NAME => {
                 let index = imm!();
-                set_named_property_reg(agent, &chunk, regs, a, b, c, index, strict)?;
+                set_named_property_reg(agent, chunk, regs, a, b, c, index, strict)?;
             }
             op::SET_PROP_COMPUTED => {
                 let key = crate::context::to_property_key(agent, &regs[b])?;
@@ -491,20 +511,18 @@ fn run_frame(
                 let this = regs[block + 1];
                 let args_start_rel = block + 2;
                 let args_end_rel = args_start_rel + argc;
-                if let Some(callee_chunk) = call_chunk_for(&chunk, site, &callee) {
+                if let Some(callee_chunk) = call_chunk_for(chunk, site, &callee) {
                     let args_start = u32::try_from(base + args_start_rel)
                         .map_err(|_| malformed("register window overflow"))?;
                     let argc =
-                        u16::try_from(argc).map_err(|_| malformed("too many call arguments"))?;
+                        u8::try_from(argc).map_err(|_| malformed("too many call arguments"))?;
                     let return_dest = a as u8;
                     sync_frame!();
-                    *pending_call = Some(Vm2Call {
-                        callee,
-                        chunk: callee_chunk,
-                        return_dest,
-                        args_start,
-                        argc,
-                    });
+                    pending_call.callee = callee;
+                    pending_call.chunk = Some(callee_chunk);
+                    pending_call.args_start = args_start;
+                    pending_call.return_dest = return_dest;
+                    pending_call.argc = argc;
                     return Ok(FrameOutcome::Call);
                 }
                 let result = {
@@ -546,7 +564,7 @@ fn run_frame(
                             cell.set(CallCell { fn_id: id });
                         }
                     } else {
-                        clear_call_cell(&chunk, site);
+                        clear_call_cell(chunk, site);
                     }
                     intrinsic
                 };
@@ -592,7 +610,7 @@ fn run_frame(
             }
             op::LOAD_LEXICAL => {
                 let index = imm!();
-                let name = name_of(&chunk, index)?;
+                let name = name_of(chunk, index)?;
                 let value = regs[b];
                 if value.is_uninitialized() {
                     return Err(tdz_error(&name).into());
@@ -601,7 +619,7 @@ fn run_frame(
             }
             op::STORE_LEXICAL => {
                 let index = imm!();
-                let name = name_of(&chunk, index)?;
+                let name = name_of(chunk, index)?;
                 let value = regs[a];
                 let slot = b;
                 if regs[slot].is_uninitialized() {
@@ -618,7 +636,7 @@ fn run_frame(
             }
             op::INIT_BINDING => {
                 let index = imm!();
-                let name = name_of(&chunk, index)?;
+                let name = name_of(chunk, index)?;
                 let value = regs[a];
                 let reference = resolve_binding_from(env, &name, strict)?;
                 initialize_referenced_binding(&reference, value)?;
@@ -642,7 +660,6 @@ fn run_frame(
                     }
                 }
                 env_stack.push(old_env);
-                frame.env = new_env;
                 env = new_env;
                 agent.running_context_mut()?.lexical_environment = new_env;
                 drop(roots);
@@ -651,7 +668,6 @@ fn run_frame(
                 let old_env = env_stack
                     .pop()
                     .ok_or_else(|| malformed("scope stack underflow"))?;
-                frame.env = old_env;
                 env = old_env;
                 agent.running_context_mut()?.lexical_environment = old_env;
             }
@@ -744,16 +760,31 @@ fn run_frame(
                 let Some(region) = chunk.int_regions.get(index) else {
                     return Err(malformed("int region index out of range").into());
                 };
+                let mut plain = true;
                 for binding in &region.binds {
                     if let IntBindingTarget::Global { name_index } = binding.target {
                         let Some(entry) = chunk.global_names.get(name_index as usize) else {
                             return Err(malformed("global name index out of range").into());
                         };
                         if !global_target_is_plain_data(&env, entry) {
-                            ip = region.fallback as usize;
+                            plain = false;
                             break;
                         }
                     }
+                }
+                if plain {
+                    for name_index in &region.globals {
+                        let Some(entry) = chunk.global_names.get(*name_index as usize) else {
+                            return Err(malformed("global name index out of range").into());
+                        };
+                        if !global_target_is_plain_data(&env, entry) {
+                            plain = false;
+                            break;
+                        }
+                    }
+                }
+                if !plain {
+                    ip = region.fallback as usize;
                 }
             }
             op::INT_ENTER => {
@@ -813,6 +844,53 @@ fn run_frame(
                     }
                 }
             }
+            op::INT_JUMP_IF_FALSE_LT
+            | op::INT_JUMP_IF_FALSE_LE
+            | op::INT_JUMP_IF_FALSE_GT
+            | op::INT_JUMP_IF_FALSE_GE => {
+                let target = imm!() as usize;
+                let left = ints[b];
+                let right = ints[c];
+                let holds = match opcode {
+                    op::INT_JUMP_IF_FALSE_LT => left < right,
+                    op::INT_JUMP_IF_FALSE_LE => left <= right,
+                    op::INT_JUMP_IF_FALSE_GT => left > right,
+                    _ => left >= right,
+                };
+                if !holds {
+                    ip = target;
+                }
+            }
+            op::INT_INC_JUMP | op::INT_DEC_JUMP => {
+                let Some(&target) = code.get(ip) else {
+                    return Err(malformed("truncated instruction").into());
+                };
+                let target = target as usize;
+                let value = ints[a];
+                let result = if opcode == op::INT_INC_JUMP {
+                    value.checked_add(1)
+                } else {
+                    value.checked_sub(1)
+                };
+                if let Some(value) = result {
+                    ints[a] = value;
+                    ip = target;
+                } else {
+                    int_valid = false;
+                    ip = int_exit;
+                }
+            }
+            op::INT_GET_PROP => {
+                let name = imm!();
+                let value =
+                    try_read_object_property(chunk, regs[b], c, name).and_then(int32_of_value);
+                if let Some(value) = value {
+                    ints[a] = value;
+                } else {
+                    int_valid = false;
+                    ip = int_exit;
+                }
+            }
             op::MAKE_FUNCTION => {
                 let index = imm!() as usize;
                 let Some(template) = chunk.functions.get(index) else {
@@ -824,8 +902,8 @@ fn run_frame(
             op::SUPER_GLOBAL_GLOBAL_IMM_AND_INDEX_ADD_STORE_MOVE_MOVE => {
                 let insn = super_insn!();
                 let s = &insn.steps;
-                load_global_reg(agent, &chunk, env, regs, s[0].a as usize, s[0].imm, strict)?;
-                load_global_reg(agent, &chunk, env, regs, s[1].a as usize, s[1].imm, strict)?;
+                load_global_reg(agent, chunk, env, regs, s[0].a as usize, s[0].imm, strict)?;
+                load_global_reg(agent, chunk, env, regs, s[1].a as usize, s[1].imm, strict)?;
                 load_imm_reg(regs, s[2].a as usize, s[2].imm);
                 fast_binary_reg(
                     agent,
@@ -850,25 +928,25 @@ fn run_frame(
                     s[5].c as usize,
                     BinaryOp::Add,
                 )?;
-                store_global_reg(agent, &chunk, env, regs, s[6].a as usize, s[6].imm, strict)?;
+                store_global_reg(agent, chunk, env, regs, s[6].a as usize, s[6].imm, strict)?;
                 move_reg(regs, s[7].a as usize, s[7].b as usize);
                 move_reg(regs, s[8].a as usize, s[8].b as usize);
             }
             op::SUPER_GLOBAL_MOVE_GET_PROP_GLOBAL_IMM_AND_MOVE => {
                 let insn = super_insn!();
                 let s = &insn.steps;
-                load_global_reg(agent, &chunk, env, regs, s[0].a as usize, s[0].imm, strict)?;
+                load_global_reg(agent, chunk, env, regs, s[0].a as usize, s[0].imm, strict)?;
                 move_reg(regs, s[1].a as usize, s[1].b as usize);
                 get_named_property_reg(
                     agent,
-                    &chunk,
+                    chunk,
                     regs,
                     s[2].a as usize,
                     s[2].b as usize,
                     s[2].c as usize,
                     s[2].imm,
                 )?;
-                load_global_reg(agent, &chunk, env, regs, s[3].a as usize, s[3].imm, strict)?;
+                load_global_reg(agent, chunk, env, regs, s[3].a as usize, s[3].imm, strict)?;
                 load_imm_reg(regs, s[4].a as usize, s[4].imm);
                 fast_binary_reg(
                     agent,
@@ -883,8 +961,8 @@ fn run_frame(
             op::SUPER_GLOBAL_GLOBAL_ADD_IMM_OR_STORE_MOVE_MOVE => {
                 let insn = super_insn!();
                 let s = &insn.steps;
-                load_global_reg(agent, &chunk, env, regs, s[0].a as usize, s[0].imm, strict)?;
-                load_global_reg(agent, &chunk, env, regs, s[1].a as usize, s[1].imm, strict)?;
+                load_global_reg(agent, chunk, env, regs, s[0].a as usize, s[0].imm, strict)?;
+                load_global_reg(agent, chunk, env, regs, s[1].a as usize, s[1].imm, strict)?;
                 fast_binary_reg(
                     agent,
                     regs,
@@ -902,15 +980,15 @@ fn run_frame(
                     s[4].c as usize,
                     BinaryOp::BitOr,
                 )?;
-                store_global_reg(agent, &chunk, env, regs, s[5].a as usize, s[5].imm, strict)?;
+                store_global_reg(agent, chunk, env, regs, s[5].a as usize, s[5].imm, strict)?;
                 move_reg(regs, s[6].a as usize, s[6].b as usize);
                 move_reg(regs, s[7].a as usize, s[7].b as usize);
             }
             op::SUPER_GLOBAL_GLOBAL_IMM_ADD_SET_PROP_MOVE_MOVE => {
                 let insn = super_insn!();
                 let s = &insn.steps;
-                load_global_reg(agent, &chunk, env, regs, s[0].a as usize, s[0].imm, strict)?;
-                load_global_reg(agent, &chunk, env, regs, s[1].a as usize, s[1].imm, strict)?;
+                load_global_reg(agent, chunk, env, regs, s[0].a as usize, s[0].imm, strict)?;
+                load_global_reg(agent, chunk, env, regs, s[1].a as usize, s[1].imm, strict)?;
                 load_imm_reg(regs, s[2].a as usize, s[2].imm);
                 fast_binary_reg(
                     agent,
@@ -922,7 +1000,7 @@ fn run_frame(
                 )?;
                 set_named_property_reg(
                     agent,
-                    &chunk,
+                    chunk,
                     regs,
                     s[4].a as usize,
                     s[4].b as usize,
@@ -936,12 +1014,12 @@ fn run_frame(
             op::SUPER_GLOBAL_MOVE_UNDEFINED_GLOBAL_MOVE_GLOBAL_MOVE => {
                 let insn = super_insn!();
                 let s = &insn.steps;
-                load_global_reg(agent, &chunk, env, regs, s[0].a as usize, s[0].imm, strict)?;
+                load_global_reg(agent, chunk, env, regs, s[0].a as usize, s[0].imm, strict)?;
                 move_reg(regs, s[1].a as usize, s[1].b as usize);
                 load_undefined_reg(regs, s[2].a as usize);
-                load_global_reg(agent, &chunk, env, regs, s[3].a as usize, s[3].imm, strict)?;
+                load_global_reg(agent, chunk, env, regs, s[3].a as usize, s[3].imm, strict)?;
                 move_reg(regs, s[4].a as usize, s[4].b as usize);
-                load_global_reg(agent, &chunk, env, regs, s[5].a as usize, s[5].imm, strict)?;
+                load_global_reg(agent, chunk, env, regs, s[5].a as usize, s[5].imm, strict)?;
                 move_reg(regs, s[6].a as usize, s[6].b as usize);
             }
             op::SUPER_GLOBAL_MOVE_INC_STORE_JUMP => {
@@ -954,11 +1032,11 @@ fn run_frame(
                     None => return Err(malformed("superinstruction index out of range").into()),
                 };
                 let s = &insn.steps;
-                load_global_reg(agent, &chunk, env, regs, s[0].a as usize, s[0].imm, strict)?;
+                load_global_reg(agent, chunk, env, regs, s[0].a as usize, s[0].imm, strict)?;
                 move_reg(regs, s[1].a as usize, s[1].b as usize);
                 let dest = s[2].a as usize;
                 regs[dest] = update_value(agent, regs[dest], true)?;
-                store_global_reg(agent, &chunk, env, regs, s[3].a as usize, s[3].imm, strict)?;
+                store_global_reg(agent, chunk, env, regs, s[3].a as usize, s[3].imm, strict)?;
                 ip = s[4].imm as usize;
             }
             op::SUPER_IMM_OR_STORE_MOVE_MOVE => {
@@ -973,18 +1051,18 @@ fn run_frame(
                     s[1].c as usize,
                     BinaryOp::BitOr,
                 )?;
-                store_global_reg(agent, &chunk, env, regs, s[2].a as usize, s[2].imm, strict)?;
+                store_global_reg(agent, chunk, env, regs, s[2].a as usize, s[2].imm, strict)?;
                 move_reg(regs, s[3].a as usize, s[3].b as usize);
                 move_reg(regs, s[4].a as usize, s[4].b as usize);
             }
             op::SUPER_GLOBAL_GLOBAL_SET_PROP_MOVE_MOVE => {
                 let insn = super_insn!();
                 let s = &insn.steps;
-                load_global_reg(agent, &chunk, env, regs, s[0].a as usize, s[0].imm, strict)?;
-                load_global_reg(agent, &chunk, env, regs, s[1].a as usize, s[1].imm, strict)?;
+                load_global_reg(agent, chunk, env, regs, s[0].a as usize, s[0].imm, strict)?;
+                load_global_reg(agent, chunk, env, regs, s[1].a as usize, s[1].imm, strict)?;
                 set_named_property_reg(
                     agent,
-                    &chunk,
+                    chunk,
                     regs,
                     s[2].a as usize,
                     s[2].b as usize,
@@ -1006,7 +1084,7 @@ fn run_frame(
                     s[0].c as usize,
                     BinaryOp::Add,
                 )?;
-                store_global_reg(agent, &chunk, env, regs, s[1].a as usize, s[1].imm, strict)?;
+                store_global_reg(agent, chunk, env, regs, s[1].a as usize, s[1].imm, strict)?;
                 move_reg(regs, s[2].a as usize, s[2].b as usize);
                 move_reg(regs, s[3].a as usize, s[3].b as usize);
             }
@@ -1017,7 +1095,7 @@ fn run_frame(
             | op::SUPER_GLOBAL_IMM_LT_JUMP_IF_TRUE => {
                 let insn = super_insn!();
                 let s = &insn.steps;
-                load_global_reg(agent, &chunk, env, regs, s[0].a as usize, s[0].imm, strict)?;
+                load_global_reg(agent, chunk, env, regs, s[0].a as usize, s[0].imm, strict)?;
                 load_imm_reg(regs, s[1].a as usize, s[1].imm);
                 let operator = match opcode {
                     op::SUPER_GLOBAL_IMM_LT_JUMP_IF_FALSE
@@ -1046,8 +1124,8 @@ fn run_frame(
             op::SUPER_GLOBAL_GLOBAL_ADD_STORE => {
                 let insn = super_insn!();
                 let s = &insn.steps;
-                load_global_reg(agent, &chunk, env, regs, s[0].a as usize, s[0].imm, strict)?;
-                load_global_reg(agent, &chunk, env, regs, s[1].a as usize, s[1].imm, strict)?;
+                load_global_reg(agent, chunk, env, regs, s[0].a as usize, s[0].imm, strict)?;
+                load_global_reg(agent, chunk, env, regs, s[1].a as usize, s[1].imm, strict)?;
                 fast_binary_reg(
                     agent,
                     regs,
@@ -1056,16 +1134,41 @@ fn run_frame(
                     s[2].c as usize,
                     BinaryOp::Add,
                 )?;
-                store_global_reg(agent, &chunk, env, regs, s[3].a as usize, s[3].imm, strict)?;
+                store_global_reg(agent, chunk, env, regs, s[3].a as usize, s[3].imm, strict)?;
+            }
+            op::SUPER_INT_GET_PROP_ADD => {
+                let insn = super_insn!();
+                let s = &insn.steps;
+                let value = try_read_object_property(
+                    chunk,
+                    regs[s[0].b as usize],
+                    s[0].c as usize,
+                    s[0].imm,
+                )
+                .and_then(int32_of_value);
+                let Some(fetched) = value else {
+                    int_valid = false;
+                    ip = int_exit;
+                    continue;
+                };
+                ints[s[0].a as usize] = fetched;
+                let left = ints[s[1].b as usize];
+                let right = ints[s[1].c as usize];
+                if let Some(result) = left.checked_add(right) {
+                    ints[s[1].a as usize] = result;
+                } else {
+                    int_valid = false;
+                    ip = int_exit;
+                }
             }
             op::SUPER_GLOBAL_GLOBAL_GET_PROP => {
                 let insn = super_insn!();
                 let s = &insn.steps;
-                load_global_reg(agent, &chunk, env, regs, s[0].a as usize, s[0].imm, strict)?;
-                load_global_reg(agent, &chunk, env, regs, s[1].a as usize, s[1].imm, strict)?;
+                load_global_reg(agent, chunk, env, regs, s[0].a as usize, s[0].imm, strict)?;
+                load_global_reg(agent, chunk, env, regs, s[1].a as usize, s[1].imm, strict)?;
                 get_named_property_reg(
                     agent,
-                    &chunk,
+                    chunk,
                     regs,
                     s[2].a as usize,
                     s[2].b as usize,
@@ -1076,10 +1179,10 @@ fn run_frame(
             op::SUPER_GLOBAL_GET_PROP_ADD => {
                 let insn = super_insn!();
                 let s = &insn.steps;
-                load_global_reg(agent, &chunk, env, regs, s[0].a as usize, s[0].imm, strict)?;
+                load_global_reg(agent, chunk, env, regs, s[0].a as usize, s[0].imm, strict)?;
                 get_named_property_reg(
                     agent,
-                    &chunk,
+                    chunk,
                     regs,
                     s[1].a as usize,
                     s[1].b as usize,
@@ -1098,10 +1201,10 @@ fn run_frame(
             op::SUPER_GLOBAL_GET_PROP => {
                 let insn = super_insn!();
                 let s = &insn.steps;
-                load_global_reg(agent, &chunk, env, regs, s[0].a as usize, s[0].imm, strict)?;
+                load_global_reg(agent, chunk, env, regs, s[0].a as usize, s[0].imm, strict)?;
                 get_named_property_reg(
                     agent,
-                    &chunk,
+                    chunk,
                     regs,
                     s[1].a as usize,
                     s[1].b as usize,
@@ -1188,14 +1291,14 @@ fn run_frame(
 
 fn int32_of_value(value: Value) -> Option<i32> {
     let number = value.as_number()?;
-    if !number.is_finite() || (number == 0.0 && number.is_sign_negative()) {
+    let converted = number as i32;
+    if converted as f64 != number {
         return None;
     }
-    if number < i32::MIN as f64 || number > i32::MAX as f64 || number.fract() != 0.0 {
+    if converted == 0 && number.is_sign_negative() {
         return None;
     }
-    let value = number as i32;
-    (value as f64 == number).then_some(value)
+    Some(converted)
 }
 
 fn global_target_is_plain_data(env: &EnvRef, entry: &GlobalName) -> bool {
@@ -1492,17 +1595,6 @@ fn to_uint32_number(number: f64) -> u32 {
 
 #[inline(always)]
 fn numeric_fast_binary_op(operator: BinaryOp, left: Value, right: Value) -> Option<Value> {
-    if matches!(operator, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul)
-        && let (Some(a), Some(b)) = (left.as_smi(), right.as_smi())
-    {
-        let result = match operator {
-            BinaryOp::Add => a.checked_add(b),
-            BinaryOp::Sub => a.checked_sub(b),
-            BinaryOp::Mul => a.checked_mul(b),
-            _ => None,
-        };
-        return result.map(|value| Value::Number(value as f64));
-    }
     let (Some(a), Some(b)) = (left.as_number(), right.as_number()) else {
         return None;
     };
@@ -2005,8 +2097,59 @@ fn try_read_primitive_property(
 }
 
 #[inline(always)]
+fn try_read_object_property(
+    chunk: &Chunk,
+    base_value: Value,
+    site: usize,
+    name: crux::AtomId,
+) -> Option<Value> {
+    let object = base_value.as_object()?;
+    let object_id = object.id;
+    let generation = object.generation.get();
+    if let Some(cell) = chunk.member_values.get(site) {
+        let warm = cell.get();
+        if warm.id == object_id && warm.name == name && warm.generation == generation {
+            return Some(warm.value);
+        }
+    }
+    let mut value = None;
+    if let Some(cell) = member_cell_at(chunk, site)
+        && cell.map_id != 0
+        && object.map.get().is_some_and(|map| map.id() == cell.map_id)
+    {
+        value = read_member_slot(&object, cell.slot);
+    }
+    if value.is_none() && matches!(object.kind, ObjectKind::Ordinary) {
+        let key = PropertyKey::String(name);
+        if let Some(map) = object.map.get()
+            && let Some(ordinal) = map.find(&key)
+            && let Some((stored_key, slot, _)) = map.descriptor_at(ordinal)
+            && stored_key == key
+            && let Some(found) = read_member_slot(&object, slot)
+        {
+            if let Some(cell) = chunk.member_cells.get(site) {
+                cell.set(MemberCell {
+                    map_id: map.id(),
+                    slot,
+                });
+            }
+            value = Some(found);
+        }
+    }
+    let value = value?;
+    if let Some(site_cell) = chunk.member_values.get(site) {
+        site_cell.set(SiteValue {
+            id: object_id,
+            name,
+            generation,
+            value,
+        });
+    }
+    Some(value)
+}
+
+#[inline(always)]
 fn try_read_named_property(
-    agent: &crate::agent::Agent,
     chunk: &Chunk,
     registers: &mut [Value],
     a: usize,
@@ -2015,29 +2158,11 @@ fn try_read_named_property(
     name: crux::AtomId,
 ) -> bool {
     let base_value = registers[b];
-    if let Some(object) = base_value.as_object() {
-        let object_id = object.id;
-        let generation = object.generation.get();
-        let index = member_cell_index(object_id, name);
-        let warm = agent.roots.member_value_cells[index].get();
-        if warm.id == object_id && warm.name == name && warm.generation == generation {
-            registers[a] = warm.value;
-            return true;
-        }
-        if let Some(cell) = member_cell_at(chunk, c)
-            && cell.map_id != 0
-            && object.map.get().is_some_and(|map| map.id() == cell.map_id)
-            && let Some(value) = read_member_slot(&object, cell.slot)
-        {
-            agent.roots.member_value_cells[index].set(crate::ir::MemberValueCell {
-                id: object_id,
-                name,
-                generation,
-                value,
-            });
-            registers[a] = value;
-            return true;
-        }
+    if let Some(value) = try_read_object_property(chunk, base_value, c, name) {
+        registers[a] = value;
+        return true;
+    }
+    if base_value.as_object().is_some() {
         return false;
     }
     let Some(primitive) = primitive_cell_at(chunk, c) else {
@@ -2057,7 +2182,7 @@ fn get_named_property_reg(
     name_index: u32,
 ) -> Result<(), JsError> {
     let name = name_index;
-    if try_read_named_property(agent, chunk, registers, a, b, c, name) {
+    if try_read_named_property(chunk, registers, a, b, c, name) {
         return Ok(());
     }
     get_named_property_slow(agent, chunk, registers, a, b, c, name)
@@ -2471,6 +2596,9 @@ fn trace_chunk_tree(chunk: &Chunk, visit: &mut dyn FnMut(GcAny)) {
             proto.trace(visit);
         }
     }
+    for cell in &chunk.member_values {
+        cell.get().value.trace(visit);
+    }
     for template in &chunk.functions {
         trace_chunk_tree(&template.chunk, visit);
     }
@@ -2591,11 +2719,13 @@ mod tests {
             hoisted: Vec::new(),
             member_cells: vec![std::cell::Cell::new(MemberCell::default())],
             member_primitives: vec![std::cell::Cell::new(PrimitiveCell::default())],
+            member_values: vec![std::cell::Cell::new(SiteValue::empty())],
             global_names: Vec::new(),
             call_cells: Vec::new(),
             call_templates: std::cell::RefCell::new(Vec::new()),
             supers: Vec::new(),
             int_regions: Vec::new(),
+            context_free: false,
         }
     }
 
@@ -2771,6 +2901,65 @@ mod tests {
     }
 
     #[test]
+    fn context_free_frames_do_not_push_an_execution_context() {
+        let mut agent = crate::agent::Agent::new();
+        let realm = agent.initialize_host_defined_realm().expect("a realm");
+        let caller_env = realm.global_env();
+        let mut callee = chunk_with_member_cell();
+        callee.params = 1;
+        callee.context_free = true;
+        let caller = chunk_with_member_cell();
+        let mut frames = vec![Frame {
+            chunk: Rc::new(caller),
+            env: caller_env,
+            ip: 0,
+            base: 0,
+            env_stack_base: 0,
+            return_dest: 0,
+            flags: 0,
+        }];
+        let mut stack = vec![Value::Undefined, Value::Number(5.0)];
+        let mut ints = vec![0i32; 2];
+        let env_stack: Vec<EnvRef> = Vec::new();
+        let mut setup = Vm2Call {
+            callee: Value::Undefined,
+            chunk: Some(Rc::new(callee)),
+            args_start: 1,
+            return_dest: 0,
+            argc: 1,
+        };
+        let contexts = agent.roots.execution_context_stack.len();
+        push_vm2_frame(
+            &mut agent,
+            &mut stack,
+            &mut ints,
+            &env_stack,
+            &mut frames,
+            &mut setup,
+        )
+        .expect("push context-free frame");
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[1].flags & FRAME_CONTEXT_PUSHED, 0);
+        assert_eq!(agent.roots.execution_context_stack.len(), contexts);
+        assert_eq!(stack[frames[1].base as usize], Value::Number(5.0));
+    }
+
+    #[test]
+    fn int32_guard_rejects_non_integers_overflow_and_negative_zero() {
+        assert_eq!(int32_of_value(number(1.0)), Some(1));
+        assert_eq!(int32_of_value(number(-1.0)), Some(-1));
+        assert_eq!(int32_of_value(number(i32::MIN as f64)), Some(i32::MIN));
+        assert_eq!(int32_of_value(number(i32::MAX as f64)), Some(i32::MAX));
+        assert_eq!(int32_of_value(number(1.5)), None);
+        assert_eq!(int32_of_value(number(-0.0)), None);
+        assert_eq!(int32_of_value(number(f64::NAN)), None);
+        assert_eq!(int32_of_value(number(f64::INFINITY)), None);
+        assert_eq!(int32_of_value(number(2_147_483_648.0)), None);
+        assert_eq!(int32_of_value(number(-2_147_483_649.0)), None);
+        assert_eq!(int32_of_value(text("1")), None);
+    }
+
+    #[test]
     fn numeric_guard_declines_a_string_operand() {
         assert!(
             numeric_fast_binary_op(BinaryOp::Add, text("a"), number(1.0)).is_none(),
@@ -2804,9 +2993,12 @@ mod tests {
 
     #[test]
     fn numeric_guard_wraps_via_to_int32_and_handles_int32_overflow() {
-        assert!(
-            numeric_fast_binary_op(BinaryOp::Add, Value::smi(i32::MAX), Value::smi(1),).is_none(),
-            "an int32 overflow must fall back to the generic helper"
+        assert_eq!(
+            number_of(
+                numeric_fast_binary_op(BinaryOp::Add, Value::smi(i32::MAX), Value::smi(1))
+                    .expect("smi operands take the number path")
+            ),
+            2_147_483_648.0
         );
         assert_eq!(
             number_of(

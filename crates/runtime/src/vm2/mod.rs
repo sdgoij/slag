@@ -374,6 +374,17 @@ mod tests {
             "var s = 0; for (var i = '0'; i < 3; i++) { s = (s + i) | 0; } s",
             "function local() { var s = 2147483647; for (var i = 0; i < 2; i++) { s = s + i; } return s; } local()",
             "function local() { var s = 0; for (var i = 0; i < 20; i++) { s = (s + i) | 0; } return s; } local()",
+            "var s = 0; for (var i = 5; i > 0; i--) { s = (s + i) | 0; } s",
+            "var s = 0; for (var i = 5; i >= 0; i--) { s = (s + i) | 0; } s",
+            "var s = 0; for (var i = 0; i <= 9; i++) { s = (0 | (s * 2)) | 0; } s",
+            "function local() { var s = 1; for (var i = 0; i < 3; i++) { s = (0 | s * 2) | 0; } return s; } local()",
+            "var o = { a: 1, b: 2, c: 3 }; var s = 0; for (var i = 0; i < 10; i++) { s += o.a + o.b + o.c; } s",
+            "var o = { a: 1.5, b: 2 }; var s = 0; for (var i = 0; i < 5; i++) { s += o.a + o.b; } s",
+            "var o = { a: 'x', b: 2 }; var s = 0; for (var i = 0; i < 5; i++) { s = o.a; } s",
+            "var o = { a: 1 }; var n = 0; Object.defineProperty(o, 'a', { get: function () { n++; return 1; } }); var s = 0; for (var i = 0; i < 5; i++) { s += o.a; } s * 100 + n",
+            "var p = { a: 1 }; var o = Object.create(p); var s = 0; for (var i = 0; i < 5; i++) { s += o.a; } s",
+            "var o = 'abc'; var s = 0; for (var i = 0; i < 5; i++) { s += o.length; } s",
+            "function local() { var o = { a: 2, b: 3 }; var s = 0; for (var i = 0; i < 5; i++) { s += o.a + o.b; } return s; } local()",
         ] {
             let fused = run_vm2_with_fusion(source, true)
                 .unwrap_or_else(|error| panic!("fused run failed: {error}"));
@@ -516,6 +527,43 @@ mod tests {
                  s"
             ),
             66.0
+        );
+    }
+
+    #[test]
+    fn context_free_callees_preserve_semantics_for_numbers_and_other_arguments() {
+        assert_eq!(
+            number(
+                "function add(a, b) { return a + b; }\n\
+                 var s = 0;\n\
+                 for (var i = 0; i < 20; i++) { s = add(s, i); }\n\
+                 s + add(1, 2)"
+            ),
+            193.0
+        );
+        assert_eq!(
+            text(
+                "function add(a, b) { return a + b; }\n\
+                 add('a', 'b') + ':' + add(1.5, 2.5) + ':' + add({}, {})"
+            ),
+            "ab:4:[object Object][object Object]"
+        );
+        assert_eq!(
+            number(
+                "function add(a, b) { return a + b; }\n\
+                 function outer(x) { return add(x, 1) + globalThis.base; }\n\
+                 globalThis.base = 10;\n\
+                 outer(4)"
+            ),
+            15.0
+        );
+        assert_eq!(
+            number(
+                "function make(x) { return function (y) { return x + y; }; }\n\
+                 var add3 = make(3);\n\
+                 add3(4)"
+            ),
+            7.0
         );
     }
 
