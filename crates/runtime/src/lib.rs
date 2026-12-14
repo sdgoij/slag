@@ -39,6 +39,7 @@ pub mod realm;
 mod rlx;
 pub mod sampler;
 pub mod script;
+pub(crate) mod script_gate;
 pub mod snapshot;
 pub mod stack;
 pub mod step_stats;

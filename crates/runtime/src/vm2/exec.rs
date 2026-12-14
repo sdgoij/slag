@@ -28,7 +28,8 @@ use crate::env::{EnvRecord, EnvRef, new_declarative_environment};
 
 use super::bytecode::{
     CallCell, Chunk, FunctionCreation, FunctionSource, FunctionTemplate, GlobalName,
-    IntBindingTarget, MemberCell, ObjectSite, ObjectSiteKey, ObjectSiteKind, PrimitiveCell, op,
+    IntBindingTarget, MemberCell, ObjectSite, ObjectSiteKey, ObjectSiteKind, PrimitiveCell,
+    SuperStep, op,
 };
 
 /// Run a compiled script body to completion and return the completion value.
@@ -1141,8 +1142,8 @@ fn run_frame(
             op::SUPER_GLOBAL_GLOBAL_IMM_AND_INDEX_ADD_STORE_MOVE_MOVE => {
                 let insn = super_insn!();
                 let s = &insn.steps;
-                load_global_reg(agent, chunk, env, regs, s[0].a as usize, s[0].imm, strict)?;
-                load_global_reg(agent, chunk, env, regs, s[1].a as usize, s[1].imm, strict)?;
+                super_load_step(agent, chunk, env, regs, &s[0], strict)?;
+                super_load_step(agent, chunk, env, regs, &s[1], strict)?;
                 load_imm_reg(regs, s[2].a as usize, s[2].imm);
                 fast_binary_reg(
                     agent,
@@ -1167,14 +1168,14 @@ fn run_frame(
                     s[5].c as usize,
                     BinaryOp::Add,
                 )?;
-                store_global_reg(agent, chunk, env, regs, s[6].a as usize, s[6].imm, strict)?;
+                super_store_step(agent, chunk, env, regs, &s[6], strict)?;
                 move_reg(regs, s[7].a as usize, s[7].b as usize);
                 move_reg(regs, s[8].a as usize, s[8].b as usize);
             }
             op::SUPER_GLOBAL_MOVE_GET_PROP_GLOBAL_IMM_AND_MOVE => {
                 let insn = super_insn!();
                 let s = &insn.steps;
-                load_global_reg(agent, chunk, env, regs, s[0].a as usize, s[0].imm, strict)?;
+                super_load_step(agent, chunk, env, regs, &s[0], strict)?;
                 move_reg(regs, s[1].a as usize, s[1].b as usize);
                 get_named_property_reg(
                     agent,
@@ -1185,7 +1186,7 @@ fn run_frame(
                     s[2].c as usize,
                     s[2].imm,
                 )?;
-                load_global_reg(agent, chunk, env, regs, s[3].a as usize, s[3].imm, strict)?;
+                super_load_step(agent, chunk, env, regs, &s[3], strict)?;
                 load_imm_reg(regs, s[4].a as usize, s[4].imm);
                 fast_binary_reg(
                     agent,
@@ -1200,8 +1201,8 @@ fn run_frame(
             op::SUPER_GLOBAL_GLOBAL_ADD_IMM_OR_STORE_MOVE_MOVE => {
                 let insn = super_insn!();
                 let s = &insn.steps;
-                load_global_reg(agent, chunk, env, regs, s[0].a as usize, s[0].imm, strict)?;
-                load_global_reg(agent, chunk, env, regs, s[1].a as usize, s[1].imm, strict)?;
+                super_load_step(agent, chunk, env, regs, &s[0], strict)?;
+                super_load_step(agent, chunk, env, regs, &s[1], strict)?;
                 fast_binary_reg(
                     agent,
                     regs,
@@ -1219,15 +1220,15 @@ fn run_frame(
                     s[4].c as usize,
                     BinaryOp::BitOr,
                 )?;
-                store_global_reg(agent, chunk, env, regs, s[5].a as usize, s[5].imm, strict)?;
+                super_store_step(agent, chunk, env, regs, &s[5], strict)?;
                 move_reg(regs, s[6].a as usize, s[6].b as usize);
                 move_reg(regs, s[7].a as usize, s[7].b as usize);
             }
             op::SUPER_GLOBAL_GLOBAL_IMM_ADD_SET_PROP_MOVE_MOVE => {
                 let insn = super_insn!();
                 let s = &insn.steps;
-                load_global_reg(agent, chunk, env, regs, s[0].a as usize, s[0].imm, strict)?;
-                load_global_reg(agent, chunk, env, regs, s[1].a as usize, s[1].imm, strict)?;
+                super_load_step(agent, chunk, env, regs, &s[0], strict)?;
+                super_load_step(agent, chunk, env, regs, &s[1], strict)?;
                 load_imm_reg(regs, s[2].a as usize, s[2].imm);
                 fast_binary_reg(
                     agent,
@@ -1253,12 +1254,12 @@ fn run_frame(
             op::SUPER_GLOBAL_MOVE_UNDEFINED_GLOBAL_MOVE_GLOBAL_MOVE => {
                 let insn = super_insn!();
                 let s = &insn.steps;
-                load_global_reg(agent, chunk, env, regs, s[0].a as usize, s[0].imm, strict)?;
+                super_load_step(agent, chunk, env, regs, &s[0], strict)?;
                 move_reg(regs, s[1].a as usize, s[1].b as usize);
                 load_undefined_reg(regs, s[2].a as usize);
-                load_global_reg(agent, chunk, env, regs, s[3].a as usize, s[3].imm, strict)?;
+                super_load_step(agent, chunk, env, regs, &s[3], strict)?;
                 move_reg(regs, s[4].a as usize, s[4].b as usize);
-                load_global_reg(agent, chunk, env, regs, s[5].a as usize, s[5].imm, strict)?;
+                super_load_step(agent, chunk, env, regs, &s[5], strict)?;
                 move_reg(regs, s[6].a as usize, s[6].b as usize);
             }
             op::SUPER_GLOBAL_MOVE_INC_STORE_JUMP => {
@@ -1271,11 +1272,11 @@ fn run_frame(
                     None => return Err(malformed("superinstruction index out of range").into()),
                 };
                 let s = &insn.steps;
-                load_global_reg(agent, chunk, env, regs, s[0].a as usize, s[0].imm, strict)?;
+                super_load_step(agent, chunk, env, regs, &s[0], strict)?;
                 move_reg(regs, s[1].a as usize, s[1].b as usize);
                 let dest = s[2].a as usize;
                 regs[dest] = update_value(agent, regs[dest], true)?;
-                store_global_reg(agent, chunk, env, regs, s[3].a as usize, s[3].imm, strict)?;
+                super_store_step(agent, chunk, env, regs, &s[3], strict)?;
                 ip = s[4].imm as usize;
             }
             op::SUPER_IMM_OR_STORE_MOVE_MOVE => {
@@ -1290,15 +1291,15 @@ fn run_frame(
                     s[1].c as usize,
                     BinaryOp::BitOr,
                 )?;
-                store_global_reg(agent, chunk, env, regs, s[2].a as usize, s[2].imm, strict)?;
+                super_store_step(agent, chunk, env, regs, &s[2], strict)?;
                 move_reg(regs, s[3].a as usize, s[3].b as usize);
                 move_reg(regs, s[4].a as usize, s[4].b as usize);
             }
             op::SUPER_GLOBAL_GLOBAL_SET_PROP_MOVE_MOVE => {
                 let insn = super_insn!();
                 let s = &insn.steps;
-                load_global_reg(agent, chunk, env, regs, s[0].a as usize, s[0].imm, strict)?;
-                load_global_reg(agent, chunk, env, regs, s[1].a as usize, s[1].imm, strict)?;
+                super_load_step(agent, chunk, env, regs, &s[0], strict)?;
+                super_load_step(agent, chunk, env, regs, &s[1], strict)?;
                 set_named_property_reg(
                     agent,
                     chunk,
@@ -1323,7 +1324,7 @@ fn run_frame(
                     s[0].c as usize,
                     BinaryOp::Add,
                 )?;
-                store_global_reg(agent, chunk, env, regs, s[1].a as usize, s[1].imm, strict)?;
+                super_store_step(agent, chunk, env, regs, &s[1], strict)?;
                 move_reg(regs, s[2].a as usize, s[2].b as usize);
                 move_reg(regs, s[3].a as usize, s[3].b as usize);
             }
@@ -1334,7 +1335,7 @@ fn run_frame(
             | op::SUPER_GLOBAL_IMM_LT_JUMP_IF_TRUE => {
                 let insn = super_insn!();
                 let s = &insn.steps;
-                load_global_reg(agent, chunk, env, regs, s[0].a as usize, s[0].imm, strict)?;
+                super_load_step(agent, chunk, env, regs, &s[0], strict)?;
                 load_imm_reg(regs, s[1].a as usize, s[1].imm);
                 let operator = match opcode {
                     op::SUPER_GLOBAL_IMM_LT_JUMP_IF_FALSE
@@ -1363,8 +1364,8 @@ fn run_frame(
             op::SUPER_GLOBAL_GLOBAL_ADD_STORE => {
                 let insn = super_insn!();
                 let s = &insn.steps;
-                load_global_reg(agent, chunk, env, regs, s[0].a as usize, s[0].imm, strict)?;
-                load_global_reg(agent, chunk, env, regs, s[1].a as usize, s[1].imm, strict)?;
+                super_load_step(agent, chunk, env, regs, &s[0], strict)?;
+                super_load_step(agent, chunk, env, regs, &s[1], strict)?;
                 fast_binary_reg(
                     agent,
                     regs,
@@ -1373,7 +1374,7 @@ fn run_frame(
                     s[2].c as usize,
                     BinaryOp::Add,
                 )?;
-                store_global_reg(agent, chunk, env, regs, s[3].a as usize, s[3].imm, strict)?;
+                super_store_step(agent, chunk, env, regs, &s[3], strict)?;
             }
             op::SUPER_INT_GET_PROP_ADD => {
                 let insn = super_insn!();
@@ -1433,8 +1434,8 @@ fn run_frame(
             op::SUPER_GLOBAL_GLOBAL_GET_PROP => {
                 let insn = super_insn!();
                 let s = &insn.steps;
-                load_global_reg(agent, chunk, env, regs, s[0].a as usize, s[0].imm, strict)?;
-                load_global_reg(agent, chunk, env, regs, s[1].a as usize, s[1].imm, strict)?;
+                super_load_step(agent, chunk, env, regs, &s[0], strict)?;
+                super_load_step(agent, chunk, env, regs, &s[1], strict)?;
                 get_named_property_reg(
                     agent,
                     chunk,
@@ -1448,7 +1449,7 @@ fn run_frame(
             op::SUPER_GLOBAL_GET_PROP_ADD => {
                 let insn = super_insn!();
                 let s = &insn.steps;
-                load_global_reg(agent, chunk, env, regs, s[0].a as usize, s[0].imm, strict)?;
+                super_load_step(agent, chunk, env, regs, &s[0], strict)?;
                 get_named_property_reg(
                     agent,
                     chunk,
@@ -1470,7 +1471,7 @@ fn run_frame(
             op::SUPER_GLOBAL_GET_PROP => {
                 let insn = super_insn!();
                 let s = &insn.steps;
-                load_global_reg(agent, chunk, env, regs, s[0].a as usize, s[0].imm, strict)?;
+                super_load_step(agent, chunk, env, regs, &s[0], strict)?;
                 get_named_property_reg(
                     agent,
                     chunk,
@@ -2331,6 +2332,56 @@ fn store_global_reg(
             clear_global_cell(agent, atom);
             Err(error)
         }
+    }
+}
+
+#[inline(always)]
+fn super_load_step(
+    agent: &mut crate::agent::Agent,
+    chunk: &Chunk,
+    env: EnvRef,
+    registers: &mut [Value],
+    step: &SuperStep,
+    strict: bool,
+) -> Result<(), JsError> {
+    if step.opcode == op::LOAD_LOCAL {
+        move_reg(registers, step.a as usize, step.b as usize);
+        Ok(())
+    } else {
+        load_global_reg(
+            agent,
+            chunk,
+            env,
+            registers,
+            step.a as usize,
+            step.imm,
+            strict,
+        )
+    }
+}
+
+#[inline(always)]
+fn super_store_step(
+    agent: &mut crate::agent::Agent,
+    chunk: &Chunk,
+    env: EnvRef,
+    registers: &mut [Value],
+    step: &SuperStep,
+    strict: bool,
+) -> Result<(), JsError> {
+    if step.opcode == op::STORE_LOCAL {
+        move_reg(registers, step.a as usize, step.b as usize);
+        Ok(())
+    } else {
+        store_global_reg(
+            agent,
+            chunk,
+            env,
+            registers,
+            step.a as usize,
+            step.imm,
+            strict,
+        )
     }
 }
 

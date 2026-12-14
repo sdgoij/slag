@@ -12,164 +12,235 @@ use super::bytecode::{
     Chunk, SuperInsn, SuperKind, SuperStep, has_imm, op, pack, super_op, unpack,
 };
 
-pub static PATTERNS: &[(SuperKind, &[u8])] = &[
+/// One pattern element: an exact opcode, or a load/store family that accepts
+/// both the global and local forms.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PatternElem {
+    Exact(u8),
+    Load,
+    Store,
+}
+
+impl PatternElem {
+    fn matches(self, opcode: u8) -> bool {
+        match self {
+            PatternElem::Exact(expected) => opcode == expected,
+            PatternElem::Load => matches!(opcode, op::LOAD_GLOBAL | op::LOAD_LOCAL),
+            PatternElem::Store => matches!(opcode, op::STORE_GLOBAL | op::STORE_LOCAL),
+        }
+    }
+}
+
+use PatternElem::{Exact, Load, Store};
+
+pub static PATTERNS: &[(SuperKind, &[PatternElem])] = &[
     (
         SuperKind::GlobalGlobalImmAndIndexAddStoreMoveMove,
         &[
-            op::LOAD_GLOBAL,
-            op::LOAD_GLOBAL,
-            op::LOAD_IMM,
-            op::BIT_AND_NUM,
-            op::GET_INDEX,
-            op::ADD_NUM,
-            op::STORE_GLOBAL,
-            op::MOVE,
-            op::MOVE,
+            Load,
+            Load,
+            Exact(op::LOAD_IMM),
+            Exact(op::BIT_AND_NUM),
+            Exact(op::GET_INDEX),
+            Exact(op::ADD_NUM),
+            Store,
+            Exact(op::MOVE),
+            Exact(op::MOVE),
         ],
     ),
     (
         SuperKind::GlobalMoveGetPropGlobalImmAndMove,
         &[
-            op::LOAD_GLOBAL,
-            op::MOVE,
-            op::GET_PROP_NAME,
-            op::LOAD_GLOBAL,
-            op::LOAD_IMM,
-            op::BIT_AND_NUM,
-            op::MOVE,
+            Load,
+            Exact(op::MOVE),
+            Exact(op::GET_PROP_NAME),
+            Load,
+            Exact(op::LOAD_IMM),
+            Exact(op::BIT_AND_NUM),
+            Exact(op::MOVE),
         ],
     ),
     (
         SuperKind::GlobalGlobalAddImmOrStoreMoveMove,
         &[
-            op::LOAD_GLOBAL,
-            op::LOAD_GLOBAL,
-            op::ADD_NUM,
-            op::LOAD_IMM,
-            op::BIT_OR_NUM,
-            op::STORE_GLOBAL,
-            op::MOVE,
-            op::MOVE,
+            Load,
+            Load,
+            Exact(op::ADD_NUM),
+            Exact(op::LOAD_IMM),
+            Exact(op::BIT_OR_NUM),
+            Store,
+            Exact(op::MOVE),
+            Exact(op::MOVE),
         ],
     ),
     (
         SuperKind::GlobalGlobalImmAddSetPropMoveMove,
         &[
-            op::LOAD_GLOBAL,
-            op::LOAD_GLOBAL,
-            op::LOAD_IMM,
-            op::ADD_NUM,
-            op::SET_PROP_NAME,
-            op::MOVE,
-            op::MOVE,
+            Load,
+            Load,
+            Exact(op::LOAD_IMM),
+            Exact(op::ADD_NUM),
+            Exact(op::SET_PROP_NAME),
+            Exact(op::MOVE),
+            Exact(op::MOVE),
         ],
     ),
     (
         SuperKind::GlobalMoveUndefinedGlobalMoveGlobalMove,
         &[
-            op::LOAD_GLOBAL,
-            op::MOVE,
-            op::LOAD_UNDEFINED,
-            op::LOAD_GLOBAL,
-            op::MOVE,
-            op::LOAD_GLOBAL,
-            op::MOVE,
+            Load,
+            Exact(op::MOVE),
+            Exact(op::LOAD_UNDEFINED),
+            Load,
+            Exact(op::MOVE),
+            Load,
+            Exact(op::MOVE),
         ],
     ),
     (
         SuperKind::GlobalMoveIncStoreJump,
         &[
-            op::LOAD_GLOBAL,
-            op::MOVE,
-            op::INC,
-            op::STORE_GLOBAL,
-            op::JUMP,
+            Load,
+            Exact(op::MOVE),
+            Exact(op::INC),
+            Store,
+            Exact(op::JUMP),
         ],
     ),
     (
         SuperKind::ImmOrStoreMoveMove,
         &[
-            op::LOAD_IMM,
-            op::BIT_OR_NUM,
-            op::STORE_GLOBAL,
-            op::MOVE,
-            op::MOVE,
+            Exact(op::LOAD_IMM),
+            Exact(op::BIT_OR_NUM),
+            Store,
+            Exact(op::MOVE),
+            Exact(op::MOVE),
         ],
     ),
     (
         SuperKind::GlobalGlobalSetPropMoveMove,
         &[
-            op::LOAD_GLOBAL,
-            op::LOAD_GLOBAL,
-            op::SET_PROP_NAME,
-            op::MOVE,
-            op::MOVE,
+            Load,
+            Load,
+            Exact(op::SET_PROP_NAME),
+            Exact(op::MOVE),
+            Exact(op::MOVE),
         ],
     ),
     (
         SuperKind::AddStoreMoveMove,
-        &[op::ADD_NUM, op::STORE_GLOBAL, op::MOVE, op::MOVE],
+        &[Exact(op::ADD_NUM), Store, Exact(op::MOVE), Exact(op::MOVE)],
     ),
     (
         SuperKind::GlobalImmLtJumpIfFalse,
-        &[op::LOAD_GLOBAL, op::LOAD_IMM, op::LT_NUM, op::JUMP_IF_FALSE],
-    ),
-    (
-        SuperKind::GlobalImmGtJumpIfFalse,
-        &[op::LOAD_GLOBAL, op::LOAD_IMM, op::GT_NUM, op::JUMP_IF_FALSE],
-    ),
-    (
-        SuperKind::GlobalImmLeJumpIfFalse,
-        &[op::LOAD_GLOBAL, op::LOAD_IMM, op::LE_NUM, op::JUMP_IF_FALSE],
-    ),
-    (
-        SuperKind::GlobalImmGeJumpIfFalse,
-        &[op::LOAD_GLOBAL, op::LOAD_IMM, op::GE_NUM, op::JUMP_IF_FALSE],
-    ),
-    (
-        SuperKind::GlobalImmLtJumpIfTrue,
-        &[op::LOAD_GLOBAL, op::LOAD_IMM, op::LT_NUM, op::JUMP_IF_TRUE],
-    ),
-    (
-        SuperKind::GlobalGlobalAddStore,
         &[
-            op::LOAD_GLOBAL,
-            op::LOAD_GLOBAL,
-            op::ADD_NUM,
-            op::STORE_GLOBAL,
+            Load,
+            Exact(op::LOAD_IMM),
+            Exact(op::LT_NUM),
+            Exact(op::JUMP_IF_FALSE),
         ],
     ),
     (
+        SuperKind::GlobalImmGtJumpIfFalse,
+        &[
+            Load,
+            Exact(op::LOAD_IMM),
+            Exact(op::GT_NUM),
+            Exact(op::JUMP_IF_FALSE),
+        ],
+    ),
+    (
+        SuperKind::GlobalImmLeJumpIfFalse,
+        &[
+            Load,
+            Exact(op::LOAD_IMM),
+            Exact(op::LE_NUM),
+            Exact(op::JUMP_IF_FALSE),
+        ],
+    ),
+    (
+        SuperKind::GlobalImmGeJumpIfFalse,
+        &[
+            Load,
+            Exact(op::LOAD_IMM),
+            Exact(op::GE_NUM),
+            Exact(op::JUMP_IF_FALSE),
+        ],
+    ),
+    (
+        SuperKind::GlobalImmLtJumpIfTrue,
+        &[
+            Load,
+            Exact(op::LOAD_IMM),
+            Exact(op::LT_NUM),
+            Exact(op::JUMP_IF_TRUE),
+        ],
+    ),
+    (
+        SuperKind::GlobalGlobalAddStore,
+        &[Load, Load, Exact(op::ADD_NUM), Store],
+    ),
+    (
         SuperKind::GlobalGlobalGetProp,
-        &[op::LOAD_GLOBAL, op::LOAD_GLOBAL, op::GET_PROP_NAME],
+        &[Load, Load, Exact(op::GET_PROP_NAME)],
     ),
     (
         SuperKind::GlobalGetPropAdd,
-        &[op::LOAD_GLOBAL, op::GET_PROP_NAME, op::ADD_NUM],
+        &[Load, Exact(op::GET_PROP_NAME), Exact(op::ADD_NUM)],
     ),
-    (
-        SuperKind::GlobalGetProp,
-        &[op::LOAD_GLOBAL, op::GET_PROP_NAME],
-    ),
+    (SuperKind::GlobalGetProp, &[Load, Exact(op::GET_PROP_NAME)]),
     (
         SuperKind::ImmAddStoreLocal,
-        &[op::LOAD_IMM, op::ADD_NUM, op::STORE_LOCAL],
+        &[
+            Exact(op::LOAD_IMM),
+            Exact(op::ADD_NUM),
+            Exact(op::STORE_LOCAL),
+        ],
     ),
     (
         SuperKind::LoadLocalAddStoreLocal,
-        &[op::LOAD_LOCAL, op::ADD_NUM, op::STORE_LOCAL],
+        &[
+            Exact(op::LOAD_LOCAL),
+            Exact(op::ADD_NUM),
+            Exact(op::STORE_LOCAL),
+        ],
     ),
     (
         SuperKind::ImmOrStoreLocal,
-        &[op::LOAD_IMM, op::BIT_OR_NUM, op::STORE_LOCAL],
+        &[
+            Exact(op::LOAD_IMM),
+            Exact(op::BIT_OR_NUM),
+            Exact(op::STORE_LOCAL),
+        ],
     ),
-    (SuperKind::LtJumpIfFalse, &[op::LT_NUM, op::JUMP_IF_FALSE]),
-    (SuperKind::GtJumpIfFalse, &[op::GT_NUM, op::JUMP_IF_FALSE]),
-    (SuperKind::LeJumpIfFalse, &[op::LE_NUM, op::JUMP_IF_FALSE]),
-    (SuperKind::GeJumpIfFalse, &[op::GE_NUM, op::JUMP_IF_FALSE]),
-    (SuperKind::LtJumpIfTrue, &[op::LT_NUM, op::JUMP_IF_TRUE]),
-    (SuperKind::IntGetPropAdd, &[op::INT_GET_PROP, op::INT_ADD]),
-    (SuperKind::IntGetIndexAdd, &[op::INT_GET_INDEX, op::INT_ADD]),
+    (
+        SuperKind::LtJumpIfFalse,
+        &[Exact(op::LT_NUM), Exact(op::JUMP_IF_FALSE)],
+    ),
+    (
+        SuperKind::GtJumpIfFalse,
+        &[Exact(op::GT_NUM), Exact(op::JUMP_IF_FALSE)],
+    ),
+    (
+        SuperKind::LeJumpIfFalse,
+        &[Exact(op::LE_NUM), Exact(op::JUMP_IF_FALSE)],
+    ),
+    (
+        SuperKind::GeJumpIfFalse,
+        &[Exact(op::GE_NUM), Exact(op::JUMP_IF_FALSE)],
+    ),
+    (
+        SuperKind::LtJumpIfTrue,
+        &[Exact(op::LT_NUM), Exact(op::JUMP_IF_TRUE)],
+    ),
+    (
+        SuperKind::IntGetPropAdd,
+        &[Exact(op::INT_GET_PROP), Exact(op::INT_ADD)],
+    ),
+    (
+        SuperKind::IntGetIndexAdd,
+        &[Exact(op::INT_GET_INDEX), Exact(op::INT_ADD)],
+    ),
 ];
 
 #[derive(Clone, Copy)]
@@ -223,13 +294,18 @@ fn decode(code: &[u32]) -> Vec<Decoded> {
     decoded
 }
 
-fn matches(decoded: &[Decoded], at: usize, pattern: &[u8], protected: &HashSet<usize>) -> bool {
+fn matches(
+    decoded: &[Decoded],
+    at: usize,
+    pattern: &[PatternElem],
+    protected: &HashSet<usize>,
+) -> bool {
     if at + pattern.len() > decoded.len() {
         return false;
     }
     for (offset, expected) in pattern.iter().enumerate() {
         let instruction = decoded[at + offset];
-        if instruction.opcode != *expected {
+        if !expected.matches(instruction.opcode) {
             return false;
         }
         if offset > 0 && protected.contains(&instruction.start) {
@@ -257,7 +333,7 @@ pub fn fuse_chunk(chunk: &mut Chunk) {
     let mut supers: Vec<SuperInsn> = Vec::new();
     let mut index = 0;
     while index < decoded.len() {
-        let mut best: Option<(SuperKind, &'static [u8])> = None;
+        let mut best: Option<(SuperKind, &'static [PatternElem])> = None;
         for (kind, pattern) in PATTERNS {
             if pattern.len() >= 2
                 && matches(&decoded, index, pattern, &protected)
@@ -387,5 +463,82 @@ mod tests {
         assert_eq!(chunk.supers[0].steps().len(), 3);
         let (opcode, _, _, _) = unpack(chunk.code[0]);
         assert_eq!(opcode, op::SUPER_IMM_ADD_STORE_LOCAL);
+    }
+
+    #[test]
+    fn local_loop_test_fuses_with_local_load_step() {
+        let code = vec![
+            pack(op::LOAD_LOCAL, 1, 2, 0),
+            pack(op::LOAD_IMM, 3, 0, 0),
+            10,
+            pack(op::LT_NUM, 4, 1, 3),
+            pack(op::JUMP_IF_FALSE, 4, 0, 0),
+            6,
+        ];
+        let mut chunk = empty_chunk(code);
+        fuse_chunk(&mut chunk);
+        assert_eq!(chunk.supers.len(), 1);
+        let insn = &chunk.supers[0];
+        assert_eq!(insn.kind, SuperKind::GlobalImmLtJumpIfFalse);
+        let steps = insn.steps();
+        assert_eq!(steps[0].opcode, op::LOAD_LOCAL);
+        assert_eq!((steps[0].a, steps[0].b), (1, 2));
+        assert_eq!(steps[1].opcode, op::LOAD_IMM);
+        assert_eq!(steps[2].opcode, op::LT_NUM);
+        assert_eq!(steps[3].opcode, op::JUMP_IF_FALSE);
+        let (opcode, _, _, _) = unpack(chunk.code[0]);
+        assert_eq!(opcode, op::SUPER_GLOBAL_IMM_LT_JUMP_IF_FALSE);
+    }
+
+    #[test]
+    fn mixed_global_and_local_operands_fuse_with_actual_opcodes() {
+        let code = vec![
+            pack(op::LOAD_LOCAL, 1, 2, 0),
+            pack(op::LOAD_GLOBAL, 3, 0, 0),
+            0,
+            pack(op::ADD_NUM, 4, 1, 3),
+            pack(op::STORE_LOCAL, 5, 4, 0),
+        ];
+        let mut chunk = empty_chunk(code);
+        fuse_chunk(&mut chunk);
+        assert_eq!(chunk.supers.len(), 1);
+        let insn = &chunk.supers[0];
+        assert_eq!(insn.kind, SuperKind::GlobalGlobalAddStore);
+        let steps = insn.steps();
+        assert_eq!(steps[0].opcode, op::LOAD_LOCAL);
+        assert_eq!(steps[1].opcode, op::LOAD_GLOBAL);
+        assert_eq!(steps[1].imm, 0);
+        assert_eq!(steps[2].opcode, op::ADD_NUM);
+        assert_eq!(steps[3].opcode, op::STORE_LOCAL);
+        assert_eq!((steps[3].a, steps[3].b), (5, 4));
+    }
+
+    #[test]
+    fn longer_pattern_keeps_precedence_over_local_shortcut() {
+        let code = vec![
+            pack(op::LOAD_IMM, 1, 0, 0),
+            12,
+            pack(op::BIT_OR_NUM, 2, 1, 3),
+            pack(op::STORE_LOCAL, 4, 2, 0),
+            pack(op::MOVE, 5, 2, 0),
+            pack(op::MOVE, 6, 2, 0),
+        ];
+        let mut chunk = empty_chunk(code);
+        fuse_chunk(&mut chunk);
+        assert_eq!(chunk.supers.len(), 1);
+        assert_eq!(chunk.supers[0].kind, SuperKind::ImmOrStoreMoveMove);
+        assert_eq!(chunk.supers[0].steps()[2].opcode, op::STORE_LOCAL);
+    }
+
+    #[test]
+    fn pattern_table_has_no_duplicate_element_sequences() {
+        for (index, (_, pattern)) in PATTERNS.iter().enumerate() {
+            for (other, (_, other_pattern)) in PATTERNS.iter().enumerate().skip(index + 1) {
+                assert_ne!(
+                    *pattern, *other_pattern,
+                    "patterns at {index} and {other} are identical"
+                );
+            }
+        }
     }
 }

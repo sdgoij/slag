@@ -393,7 +393,7 @@ impl Compiler {
                     let name = self.intern_name(atom);
                     self.emit_imm(op::LOAD_LEXICAL, dest, slot, 0, name);
                 } else {
-                    self.emit(op::MOVE, dest, slot, 0);
+                    self.emit(op::LOAD_LOCAL, dest, slot, 0);
                 }
             }
             Storage::Env => {
@@ -410,7 +410,7 @@ impl Compiler {
                     let mutable = u8::from(binding.kind == BindingKind::Let);
                     self.emit_imm(op::STORE_LEXICAL, value, slot, mutable, name);
                 } else {
-                    self.emit(op::MOVE, slot, value, 0);
+                    self.emit(op::STORE_LOCAL, slot, value, 0);
                 }
             }
             Storage::Env => {
@@ -425,7 +425,7 @@ impl Compiler {
                 if binding.kind.is_lexical() {
                     self.emit(op::INIT_LEXICAL, value, slot, 0);
                 } else {
-                    self.emit(op::MOVE, slot, value, 0);
+                    self.emit(op::STORE_LOCAL, slot, value, 0);
                 }
             }
             Storage::Env => {
@@ -3655,6 +3655,44 @@ mod tests {
         .expect("compile");
         assert!(!chunk.supers.is_empty());
         assert!(chunk.member_cells.len() >= 2);
+    }
+
+    fn chunk_has_op(chunk: &Chunk, expected: u8) -> bool {
+        let mut ip = 0;
+        while ip < chunk.code.len() {
+            let (opcode, _, _, _) = super::super::bytecode::unpack(chunk.code[ip]);
+            if opcode == expected {
+                return true;
+            }
+            ip += 1 + usize::from(super::super::bytecode::has_imm(opcode));
+        }
+        false
+    }
+
+    #[test]
+    fn local_bindings_emit_local_ops() {
+        let program = parser::parse_script("function f(a) { var x = a; x = x + 1; return x; }")
+            .expect("parse");
+        let chunk = compile_script_with(&program, false, false).expect("compile");
+        let body = &chunk.functions[0].chunk;
+        assert!(chunk_has_op(body, op::LOAD_LOCAL));
+        assert!(chunk_has_op(body, op::STORE_LOCAL));
+    }
+
+    #[test]
+    fn local_function_loops_fuse_local_patterns() {
+        let program = parser::parse_script(
+            "function f() { var s = 0; var i = 0; while (i < 10) { s = s + i; i = i + 1; } return s; }",
+        )
+        .expect("parse");
+        let chunk = compile_script_with(&program, false, true).expect("compile");
+        let body = &chunk.functions[0].chunk;
+        let has_local_step = body.supers.iter().any(|insn| {
+            insn.steps()
+                .iter()
+                .any(|step| matches!(step.opcode, op::LOAD_LOCAL | op::STORE_LOCAL))
+        });
+        assert!(has_local_step);
     }
 
     #[test]
