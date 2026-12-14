@@ -958,6 +958,39 @@ fn run_frame(
                     ip = region.fallback as usize;
                 }
             }
+            op::INT_HOIST_PROPS => {
+                let index = imm!() as usize;
+                let Some(region) = chunk.int_regions.get(index) else {
+                    return Err(malformed("int region index out of range").into());
+                };
+                let mut valid = true;
+                for hoist in &region.hoists {
+                    let Some(base) = regs.get(hoist.receiver as usize).copied() else {
+                        valid = false;
+                        break;
+                    };
+                    let Some(object) = base.as_object() else {
+                        valid = false;
+                        break;
+                    };
+                    let Some(value) = hoisted_own_data_value(&object, hoist.name) else {
+                        valid = false;
+                        break;
+                    };
+                    let Some(value) = int32_of_value(value) else {
+                        valid = false;
+                        break;
+                    };
+                    let Some(target) = ints.get_mut(hoist.temp as usize) else {
+                        valid = false;
+                        break;
+                    };
+                    *target = value;
+                }
+                if !valid {
+                    ip = region.fallback as usize;
+                }
+            }
             op::INT_ENTER => {
                 let index = imm!() as usize;
                 let Some(region) = chunk.int_regions.get(index) else {
@@ -1471,6 +1504,34 @@ fn int32_of_value(value: Value) -> Option<i32> {
         return None;
     }
     Some(converted)
+}
+
+fn hoisted_own_data_value(
+    object: &Handle<crux::object::JsObject>,
+    name: crux::AtomId,
+) -> Option<Value> {
+    if !matches!(object.kind, ObjectKind::Ordinary) {
+        return None;
+    }
+    let key = PropertyKey::String(name);
+    let map = object.map.get()?;
+    let ordinal = map.find(&key)?;
+    let (stored_key, slot, _) = map.descriptor_at(ordinal)?;
+    if stored_key != key {
+        return None;
+    }
+    if object.props_deferred.get() {
+        if slot >= INLINE_FIELDS {
+            return None;
+        }
+        return read_member_slot(object, slot);
+    }
+    let props = object.properties.borrow();
+    let (stored, property) = props.get(slot)?;
+    if *stored != key || !property.is_data() {
+        return None;
+    }
+    property.value()
 }
 
 fn global_target_is_plain_data(env: &EnvRef, entry: &GlobalName) -> bool {

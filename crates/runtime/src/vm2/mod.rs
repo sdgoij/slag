@@ -403,6 +403,157 @@ mod tests {
     }
 
     #[test]
+    fn hoisted_member_reads_match_the_boxed_path() {
+        for source in [
+            "var o = { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8 };
+             var s = 0;
+             for (var i = 0; i < 100; i++) {
+               s += o.a + o.b + o.c + o.d + o.e + o.f + o.g + o.h;
+             }
+             s",
+            "function run() {
+               var o = { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8 };
+               var s = 0;
+               for (var i = 0; i < 100; i++) {
+                 s += o.a + o.b + o.c + o.d + o.e + o.f + o.g + o.h;
+               }
+               return s;
+             }
+             run()",
+        ] {
+            let fused = run_vm2_with_fusion(source, true)
+                .unwrap_or_else(|error| panic!("fused run failed: {error}"));
+            let unfused = run_vm2_with_fusion(source, false)
+                .unwrap_or_else(|error| panic!("unfused run failed: {error}"));
+            assert_eq!(fused.as_number(), Some(3600.0), "source: {source}");
+            assert_eq!(fused, unfused, "source: {source}");
+        }
+
+        let self_compound = "var s = 1;
+             for (var i = 0; i < 4; i++) {
+               s += s;
+             }
+             s";
+        let fused = run_vm2_with_fusion(self_compound, true).expect("fused self compound");
+        let unfused = run_vm2_with_fusion(self_compound, false).expect("unfused self compound");
+        assert_eq!(fused.as_number(), Some(16.0));
+        assert_eq!(fused, unfused);
+
+        let mixed_compound = "var o = { a: 1 };
+             var s = 1;
+             for (var i = 0; i < 4; i++) {
+               s += o.a + s;
+             }
+             s";
+        let fused = run_vm2_with_fusion(mixed_compound, true).expect("fused mixed compound");
+        let unfused = run_vm2_with_fusion(mixed_compound, false).expect("unfused mixed compound");
+        assert_eq!(fused.as_number(), Some(31.0));
+        assert_eq!(fused, unfused);
+    }
+
+    #[test]
+    fn hoisted_member_read_guards_decline_getters_and_prototypes() {
+        let getter = "var o = { a: 1 };
+             var n = 0;
+             Object.defineProperty(o, 'a', { get: function () { n++; return 2; } });
+             var s = 0;
+             for (var i = 0; i < 5; i++) {
+               s += o.a;
+             }
+             s * 100 + n";
+        let fused = run_vm2_with_fusion(getter, true).expect("fused getter run");
+        let unfused = run_vm2_with_fusion(getter, false).expect("unfused getter run");
+        assert_eq!(fused.as_number(), Some(1005.0));
+        assert_eq!(fused, unfused);
+
+        let prototype = "var p = { a: 4 };
+             var o = Object.create(p);
+             var s = 0;
+             for (var i = 0; i < 5; i++) {
+               s += o.a;
+             }
+             s";
+        let fused = run_vm2_with_fusion(prototype, true).expect("fused prototype run");
+        let unfused = run_vm2_with_fusion(prototype, false).expect("unfused prototype run");
+        assert_eq!(fused.as_number(), Some(20.0));
+        assert_eq!(fused, unfused);
+    }
+
+    #[test]
+    fn hoisted_member_read_guards_decline_non_int_values() {
+        let cases = [
+            (
+                "var o = { a: 1.5 };
+                 var s = 0;
+                 for (var i = 0; i < 4; i++) {
+                   s += o.a;
+                 }
+                 s",
+                6.0,
+            ),
+            (
+                "var o = { a: '2' };
+                 var s = 0;
+                 for (var i = 0; i < 4; i++) {
+                   s = o.a * 2;
+                 }
+                 s",
+                4.0,
+            ),
+            (
+                "var o = { a: 2147483648 };
+                 var s = 0;
+                 for (var i = 0; i < 3; i++) {
+                   s += o.a;
+                 }
+                 s",
+                6_442_450_944.0,
+            ),
+        ];
+        for (source, expected) in cases {
+            let fused = run_vm2_with_fusion(source, true)
+                .unwrap_or_else(|error| panic!("fused run failed: {error}"));
+            let unfused = run_vm2_with_fusion(source, false)
+                .unwrap_or_else(|error| panic!("unfused run failed: {error}"));
+            assert_eq!(fused.as_number(), Some(expected), "source: {source}");
+            assert_eq!(fused, unfused, "source: {source}");
+        }
+        assert_eq!(
+            number("var o = { a: -0 }; var s = 5; for (var i = 0; i < 2; i++) { s = o.a; } 1 / s"),
+            f64::NEG_INFINITY
+        );
+    }
+
+    #[test]
+    fn hoisted_member_reads_refresh_before_each_loop_entry() {
+        let source = "var o = { a: 1 };
+             o.a = 5;
+             var s = 0;
+             for (var i = 0; i < 4; i++) {
+               s += o.a;
+             }
+             s";
+        assert_eq!(number(source), 20.0);
+
+        let repeated = "function sum(o) {
+               var s = 0;
+               for (var i = 0; i < 3; i++) {
+                 s += o.a;
+               }
+               return s;
+             }
+             var o = { a: 1 };
+             var first = sum(o);
+             o.a = 4;
+             var second = sum(o);
+             first * 100 + second";
+        let fused = run_vm2_with_fusion(repeated, true).expect("fused repeated run");
+        let unfused = run_vm2_with_fusion(repeated, false).expect("unfused repeated run");
+        assert_eq!(fused.as_number(), Some(312.0));
+        assert_eq!(fused, unfused);
+    }
+
+    #[test]
     fn register_window_resizes_across_calls_and_returns() {
         let source = "function inner(x) {\n\
                var a = x + 1;\n\

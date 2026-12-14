@@ -22,7 +22,7 @@ use syntax::ast::{
 
 use super::bytecode::{
     CallCell, Chunk, EnvBindingDef, FunctionCreation, FunctionSource, FunctionTemplate, GlobalName,
-    HoistedFunction, IntBinding, IntBindingTarget, IntRegion, MemberCell, ObjectSite,
+    HoistedFunction, IntBinding, IntBindingTarget, IntHoist, IntRegion, MemberCell, ObjectSite,
     ObjectSiteKey, ObjectSiteKind, PrimitiveCell, ScopeDef, op,
 };
 
@@ -1944,6 +1944,7 @@ impl Compiler {
         {
             return None;
         }
+        plan.finalize_hoists();
         Some(plan)
     }
 
@@ -2018,13 +2019,16 @@ impl Compiler {
                 if member.optional {
                     return false;
                 }
-                let MemberProperty::Name(_) = &member.property else {
+                let MemberProperty::Name(name) = &member.property else {
                     return false;
                 };
                 let ExprKind::Ident(atom) = &member.object.kind else {
                     return false;
                 };
-                self.record_int_object(*atom, plan)
+                self.record_int_object(*atom, plan) && {
+                    plan.record_read(*atom, *name);
+                    true
+                }
             }
             ExprKind::Assign { op, target, value } => {
                 let ExprKind::Ident(atom) = &target.kind else {
@@ -2106,6 +2110,9 @@ impl Compiler {
                 object.register = self.alloc()?;
             }
         }
+        for hoist in &mut plan.hoists {
+            hoist.temp = self.alloc()?;
+        }
         let region_index = self.int_regions.len() as u32;
         let binds: Box<[IntBinding]> = plan
             .vars
@@ -2131,9 +2138,22 @@ impl Compiler {
                 IntPlanTarget::Local(_) => None,
             })
             .collect();
+        let hoists: Box<[IntHoist]> = plan
+            .hoists
+            .iter()
+            .map(|hoist| {
+                Ok(IntHoist {
+                    receiver: plan.object_register(hoist.receiver)?,
+                    temp: hoist.temp,
+                    name: hoist.name,
+                })
+            })
+            .collect::<Result<Vec<_>, JsError>>()?
+            .into_boxed_slice();
         self.int_regions.push(IntRegion {
             binds,
             globals,
+            hoists,
             fallback: 0,
             exit: 0,
         });
@@ -2142,6 +2162,9 @@ impl Compiler {
             if let IntPlanTarget::Global(name_index) = object.target {
                 self.emit_imm(op::LOAD_GLOBAL, object.register, 0, 0, name_index);
             }
+        }
+        if !self.int_regions[region_index as usize].hoists.is_empty() {
+            self.emit_imm(op::INT_HOIST_PROPS, 0, 0, 0, region_index);
         }
         for ((_, target), temp) in plan.vars.iter().zip(plan.temps.iter()) {
             match target {
@@ -2358,6 +2381,9 @@ impl Compiler {
                 let ExprKind::Ident(atom) = &member.object.kind else {
                     return Err(unsupported_error("int loop member"));
                 };
+                if let Some(temp) = plan.hoist_temp(*atom, *name) {
+                    return Ok(temp);
+                }
                 let object = plan.object_register(*atom)?;
                 let site = self.alloc_member_site();
                 let dest = self.alloc()?;
@@ -2402,8 +2428,6 @@ impl Compiler {
                 let binary = assign_op_binary(*assign_op)
                     .ok_or_else(|| unsupported_error("int compound assignment"))?;
                 let mark = self.next_reg;
-                let saved = self.alloc()?;
-                self.emit(op::INT_MOVE, saved, var_temp, 0);
                 let child_truncate = matches!(
                     binary,
                     BinaryOp::BitAnd
@@ -2412,9 +2436,17 @@ impl Compiler {
                         | BinaryOp::LeftShift
                         | BinaryOp::RightShift
                 );
-                let value_reg = self.compile_int_expr(value, plan, child_truncate)?;
                 let opcode = int_binary_opcode(binary, false)
                     .ok_or_else(|| unsupported_error("int compound assignment"))?;
+                if !expr_mentions_atom(value, *atom) {
+                    let value_reg = self.compile_int_expr(value, plan, child_truncate)?;
+                    self.emit(opcode, var_temp, var_temp, value_reg);
+                    self.next_reg = mark;
+                    return Ok(var_temp);
+                }
+                let saved = self.alloc()?;
+                self.emit(op::INT_MOVE, saved, var_temp, 0);
+                let value_reg = self.compile_int_expr(value, plan, child_truncate)?;
                 self.emit(opcode, var_temp, saved, value_reg);
                 self.next_reg = mark;
                 Ok(var_temp)
@@ -3303,6 +3335,14 @@ struct IntObject {
     register: u8,
 }
 
+struct IntHoistPlan {
+    receiver: crux::AtomId,
+    name: crux::AtomId,
+    temp: u8,
+}
+
+const MAX_HOISTED_READS: usize = 32;
+
 struct IntLoopPlan {
     vars: Vec<(crux::AtomId, IntPlanTarget)>,
     indices: HashMap<crux::AtomId, usize>,
@@ -3310,6 +3350,9 @@ struct IntLoopPlan {
     literals: Vec<(i32, u8)>,
     objects: Vec<IntObject>,
     object_indices: HashMap<crux::AtomId, usize>,
+    reads: Vec<(crux::AtomId, crux::AtomId)>,
+    hoists: Vec<IntHoistPlan>,
+    hoist_indices: HashMap<(crux::AtomId, crux::AtomId), usize>,
 }
 
 impl IntLoopPlan {
@@ -3321,7 +3364,40 @@ impl IntLoopPlan {
             literals: Vec::new(),
             objects: Vec::new(),
             object_indices: HashMap::new(),
+            reads: Vec::new(),
+            hoists: Vec::new(),
+            hoist_indices: HashMap::new(),
         }
+    }
+
+    fn record_read(&mut self, receiver: crux::AtomId, name: crux::AtomId) {
+        let entry = (receiver, name);
+        if !self.reads.contains(&entry) {
+            self.reads.push(entry);
+        }
+    }
+
+    fn finalize_hoists(&mut self) {
+        for &(receiver, name) in &self.reads {
+            if self.hoists.len() >= MAX_HOISTED_READS {
+                break;
+            }
+            if self.indices.contains_key(&receiver) {
+                continue;
+            }
+            let index = self.hoists.len();
+            self.hoists.push(IntHoistPlan {
+                receiver,
+                name,
+                temp: 0,
+            });
+            self.hoist_indices.insert((receiver, name), index);
+        }
+    }
+
+    fn hoist_temp(&self, receiver: crux::AtomId, name: crux::AtomId) -> Option<u8> {
+        let index = *self.hoist_indices.get(&(receiver, name))?;
+        self.hoists.get(index).map(|hoist| hoist.temp)
     }
 
     fn temp(&self, atom: crux::AtomId) -> Result<u8, JsError> {
@@ -3373,6 +3449,30 @@ fn unwrap_paren_expr(mut expr: &Expr) -> &Expr {
         expr = inner;
     }
     expr
+}
+
+fn expr_mentions_atom(expr: &Expr, atom: crux::AtomId) -> bool {
+    match &expr.kind {
+        ExprKind::Ident(name) => *name == atom,
+        ExprKind::Literal(_) => false,
+        ExprKind::Paren(inner) => expr_mentions_atom(inner, atom),
+        ExprKind::Binary { left, right, .. } => {
+            expr_mentions_atom(left, atom) || expr_mentions_atom(right, atom)
+        }
+        ExprKind::Unary { operand, .. } => expr_mentions_atom(operand, atom),
+        ExprKind::Member(member) => {
+            expr_mentions_atom(&member.object, atom)
+                || match &member.property {
+                    MemberProperty::Computed(key) => expr_mentions_atom(key, atom),
+                    MemberProperty::Name(_) | MemberProperty::Private(_) => false,
+                }
+        }
+        ExprKind::Assign { target, value, .. } => {
+            expr_mentions_atom(target, atom) || expr_mentions_atom(value, atom)
+        }
+        ExprKind::Update { target, .. } => expr_mentions_atom(target, atom),
+        _ => true,
+    }
 }
 
 fn int32_literal(number: f64) -> Option<i32> {
@@ -3556,22 +3656,21 @@ mod tests {
         .expect("compile");
         assert_eq!(chunk.int_regions.len(), 1);
         assert_eq!(chunk.int_regions[0].globals.len(), 1);
+        assert_eq!(chunk.int_regions[0].hoists.len(), 3);
         let mut ip = 0;
         let mut int_get_props = 0;
-        let mut fused_adds = 0;
+        let mut hoist_guards = 0;
         while ip < chunk.code.len() {
             let (opcode, _, _, _) = super::super::bytecode::unpack(chunk.code[ip]);
             if opcode == op::INT_GET_PROP {
                 int_get_props += 1;
-            } else if opcode == op::SUPER_INT_GET_PROP_ADD {
-                let index = chunk.code[ip + 1] as usize;
-                assert_eq!(chunk.supers[index].steps()[0].opcode, op::INT_GET_PROP);
-                fused_adds += 1;
+            } else if opcode == op::INT_HOIST_PROPS {
+                hoist_guards += 1;
             }
             ip += 1 + usize::from(super::super::bytecode::has_imm(opcode));
         }
-        assert_eq!(int_get_props + fused_adds, 3);
-        assert_eq!(fused_adds, 2);
+        assert_eq!(int_get_props, 0);
+        assert_eq!(hoist_guards, 1);
     }
 
     #[test]

@@ -289,6 +289,11 @@ pub mod op {
     pub const OBJECT_SPREAD: u8 = OBJECT_DEFINE + 1;
     /// `r[a] = GetTemplateObject(template_objects[imm])`.
     pub const TEMPLATE_OBJECT: u8 = OBJECT_SPREAD + 1;
+    /// Guard the region's hoisted member reads before entering an int region:
+    /// each receiver must be a plain ordinary object whose named own data
+    /// property is an int32, stored to the hoist's int temp; any miss jumps to
+    /// the region's boxed fallback. imm = the region index.
+    pub const INT_HOIST_PROPS: u8 = TEMPLATE_OBJECT + 1;
 }
 
 const MAX_SUPER_STEPS: usize = 9;
@@ -475,6 +480,16 @@ pub struct IntBinding {
     pub target: IntBindingTarget,
 }
 
+/// One loop-invariant member read hoisted before an int region: the value of
+/// `name` on the plain ordinary object in boxed register `receiver`, required
+/// to be an int32 own data property, stored to `ints[temp]`.
+#[derive(Debug, Clone, Copy)]
+pub struct IntHoist {
+    pub receiver: u8,
+    pub temp: u8,
+    pub name: crux::AtomId,
+}
+
 /// A compiled unboxed int32 loop region. `fallback` is the boxed loop's first
 /// word and `exit` is the `INT_EXIT` instruction reached on normal loop exit
 /// or a checked-overflow bailout.
@@ -484,6 +499,7 @@ pub struct IntRegion {
     /// Global name indices whose plain-data status the entry guard verifies
     /// before boxed object registers are loaded for member reads.
     pub globals: Box<[u32]>,
+    pub hoists: Box<[IntHoist]>,
     pub fallback: u32,
     pub exit: u32,
 }
@@ -617,6 +633,7 @@ pub const fn has_imm(opcode: u8) -> bool {
             | op::TEMPLATE_JOIN
             | op::OBJECT_DEFINE
             | op::TEMPLATE_OBJECT
+            | op::INT_HOIST_PROPS
     ) || (opcode >= op::SUPER_FIRST && opcode <= op::SUPER_LAST)
 }
 
