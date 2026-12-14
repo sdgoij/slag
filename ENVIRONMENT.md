@@ -73,6 +73,7 @@ measurement and the knobs an embedder can experiment with; `SLAG_OPT` and
 | Variable | Default | Effect |
 |---|---|---|
 | `SLAG_IR` | `step` | selects the body executor. `SLAG_IR=core` runs each body on the fixed-width core instruction set (`crates/runtime/src/ir/exec.rs`), lowered once per `CompiledBody` from its `Step` stream; the lowered body is cached on the side and traced with its parent. Unset (or any other value) keeps the `Step` interpreter. Read once at first use. |
+| `SLAG_VM` | unset | **opt-in**. `=2` compiles and runs top-level *script* bodies on the VM2 register interpreter (`crates/runtime/src/vm2/`): a 32-bit register bytecode with inline operands, a per-body constant pool, and a contiguous register window. Only script bodies take this path — eval and module bodies keep the `Step`/JIT machinery, and a script's calls go through `crate::function::call`, so callee bodies keep their normal tier. Phase 1 covers the constructs the six `tools/steady` workloads use (var declarations, literals, arithmetic/bitwise/comparison operators, `if`/`for`/`while`, function declarations and calls, property and index reads/writes, array/object literals, `typeof`, `throw`); any other construct reports `VM2 does not implement …` rather than producing a wrong result. Unset or any value other than `2` is the unchanged default. Read once at first use. |
 
 ## JIT diagnostics
 
