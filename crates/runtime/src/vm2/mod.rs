@@ -88,6 +88,37 @@ mod tests {
         result
     }
 
+    fn eval_default_in_realm(
+        agent: &mut Agent,
+        realm: crux::handle::Handle<crate::realm::Realm>,
+        source: &str,
+    ) -> Result<Value, JsError> {
+        let program = parser::parse_script(source)?;
+        let text = JsString::from_utf8(source);
+        let strict = crate::script::script_is_strict(&text, &program);
+        let global_env = realm.global_env();
+        agent.roots.execution_context_stack.push(ExecutionContext {
+            function: None,
+            realm,
+            script_or_module: None,
+            lexical_environment: global_env,
+            variable_environment: global_env,
+            private_environment: None,
+            source: Some(std::rc::Rc::new(text)),
+            annex_b_hoistable: Default::default(),
+            arguments_object: Default::default(),
+            position: None,
+        });
+        let result = crux::function::with_agent(agent as *mut Agent as *mut (), || {
+            crate::script::global_declaration_instantiation(agent, &program, &global_env, strict)
+                .and_then(|()| {
+                    crate::eval::eval_program(agent, &program, strict, true, false, None)
+                })
+        });
+        agent.roots.execution_context_stack.pop();
+        result
+    }
+
     fn run_vm2_with_fusion(source: &str, fuse: bool) -> Result<Value, JsError> {
         let mut agent = Agent::new();
         let realm = agent.initialize_host_defined_realm()?;
@@ -123,6 +154,18 @@ mod tests {
         assert_eq!(fused.as_number(), Some(expected), "source: {source}");
         assert_eq!(unfused.as_number(), Some(expected), "source: {source}");
         assert_eq!(fused, unfused, "source: {source}");
+    }
+
+    fn assert_text_both(source: &str, expected: &str) {
+        for fuse in [true, false] {
+            let value = run_vm2_with_fusion(source, fuse)
+                .unwrap_or_else(|error| panic!("run failed: {error}"));
+            let text = value
+                .as_string()
+                .expect("expected a string")
+                .to_string_lossy();
+            assert_eq!(text, expected, "source: {source}, fuse: {fuse}");
+        }
     }
 
     fn compiled_chunk(source: &str, fuse: bool) -> Chunk {
@@ -1711,6 +1754,225 @@ mod tests {
                 .all(|b| matches!(b.target, super::bytecode::IntBindingTarget::Local { .. }))
         );
         assert_number_both(source, 45.0);
+    }
+
+    #[test]
+    fn arguments_and_eval_scripts_decline_vm2_and_run_default() {
+        let mut agent = Agent::new();
+        let realm = agent.initialize_host_defined_realm().expect("realm");
+        for (source, expected) in [
+            ("function f() { return arguments.length; } f(1, 2, 3)", 3.0),
+            ("eval('1 + 2')", 3.0),
+        ] {
+            let program = parser::parse_script(source).expect("parse");
+            let error = compiler::compile_script(&program, false)
+                .expect_err("arguments/eval must decline VM2");
+            assert!(compiler::is_unsupported(&error), "{}", error.message);
+            assert!(matches!(
+                super::try_run_script(&mut agent, &program, false),
+                Ok(None)
+            ));
+            let value = eval_default_in_realm(&mut agent, realm, source).expect("default path");
+            assert_eq!(value, Value::Number(expected), "source: {source}");
+        }
+    }
+
+    #[test]
+    fn new_target_in_arrow_reads_enclosing_function_env() {
+        assert_number_both(
+            "var functionInvocationCount = 0;\n\
+             var newInvocationCount = 0;\n\
+             function F() {\n\
+               if ((_ => new.target)() !== undefined) { newInvocationCount++; }\n\
+               functionInvocationCount++;\n\
+             }\n\
+             F();\n\
+             new F();\n\
+             functionInvocationCount * 10 + newInvocationCount",
+            21.0,
+        );
+        assert_number_both(
+            "function F() { this.af = _ => new.target ? 1 : 2; }\n\
+             var f = new F();\n\
+             f.af()",
+            1.0,
+        );
+        assert_number_both(
+            "function F() { return _ => new.target; }\n\
+             var fromNew = new F();\n\
+             var fromCall = F();\n\
+             (fromNew() === F && fromCall() === undefined) ? 1 : 0",
+            1.0,
+        );
+    }
+
+    #[test]
+    fn typeof_parenthesized_unresolvable_is_undefined() {
+        assert_text_both("typeof (x)", "undefined");
+        assert_text_both("typeof (((missing)))", "undefined");
+        assert_text_both("var y = 5; typeof (y)", "number");
+    }
+
+    #[test]
+    fn postfix_update_returns_to_numeric_old_value() {
+        assert_number_both(
+            "var x = false; var y = x++; (y === 0 && x === 1) ? 1 : 0",
+            1.0,
+        );
+        assert_number_both(
+            "var x = new Boolean(true); var y = x++; (y === 1 && x === 2) ? 1 : 0",
+            1.0,
+        );
+        assert_number_both(
+            "var x = '1'; var y = x++; (y === 1 && x === 2) ? 1 : 0",
+            1.0,
+        );
+        assert_number_both(
+            "var x = 'x'; var y = x++; (isNaN(y) && isNaN(x)) ? 1 : 0",
+            1.0,
+        );
+        assert_number_both(
+            "var x = new String('-1'); var y = x++; (y === -1 && x === 0) ? 1 : 0",
+            1.0,
+        );
+        assert_number_both("var x; var y = x++; (isNaN(y) && isNaN(x)) ? 1 : 0", 1.0);
+        assert_number_both(
+            "var x = null; var y = x++; (y === 0 && x === 1) ? 1 : 0",
+            1.0,
+        );
+        assert_number_both(
+            "var x = -0.1; var y = x++; (y === -0.1 && x === 0.9) ? 1 : 0",
+            1.0,
+        );
+        assert_number_both(
+            "var x = 5n; var y = x++; (y === 5n && x === 6n) ? 1 : 0",
+            1.0,
+        );
+        assert_number_both(
+            "var o = { valueOf: function () { return 7n; } };\n\
+             var x = o; var y = x++; (y === 7n && x === 8n) ? 1 : 0",
+            1.0,
+        );
+        assert_number_both(
+            "var o = {}; var y = o.foo++; (isNaN(y) && 'foo' in o) ? 1 : 0",
+            1.0,
+        );
+        assert_number_both(
+            "var o = { a: 1 }; var y = o.a++; var g = 2; var r = g++;\n\
+             (y === 1 && o.a === 2 && r === 2 && g === 3) ? 1 : 0",
+            1.0,
+        );
+        assert_number_both(
+            "var log = []; var o = { valueOf: function () { log.push('v'); return 3; } };\n\
+             var x = o; var y = x++;\n\
+             (y === 3 && x === 4 && log.join('') === 'v') ? 1 : 0",
+            1.0,
+        );
+    }
+
+    #[test]
+    fn postfix_computed_key_converts_once() {
+        assert_number_both(
+            "var calls = 0;\n\
+             var base = {};\n\
+             var prop = { toString: function () { calls++; return '1'; } };\n\
+             base[prop]++;\n\
+             (calls === 1 && isNaN(base['1'])) ? 1 : 0",
+            1.0,
+        );
+        assert_number_both(
+            "var calls = 0;\n\
+             var base = { 1: 5 };\n\
+             var prop = { toString: function () { calls++; return '1'; } };\n\
+             var y = ++base[prop];\n\
+             (calls === 1 && y === 6 && base['1'] === 6) ? 1 : 0",
+            1.0,
+        );
+    }
+
+    #[test]
+    fn object_computed_key_converts_before_value_evaluation() {
+        assert_number_both(
+            "var value = 'bad';\n\
+             var key = { toString: function () { value = 'ok'; return 'p'; } };\n\
+             var obj = { [key]: value };\n\
+             obj.p === 'ok' ? 1 : 0",
+            1.0,
+        );
+    }
+
+    #[test]
+    fn compound_computed_key_converts_once_in_order() {
+        assert_number_both(
+            "var calls = 0; var order = []; var base = { '1': 5 };\n\
+             var prop = { toString: function () { calls++; order.push('k'); return '1'; } };\n\
+             var rhs = function () { order.push('v'); return 3; };\n\
+             base[prop] *= rhs();\n\
+             (calls === 1 && order.join('') === 'kv' && base['1'] === 15) ? 1 : 0",
+            1.0,
+        );
+    }
+
+    #[test]
+    fn object_literal_init_creates_own_data_and_handles_proto() {
+        assert_number_both(
+            "Object.defineProperty(Object.prototype, 'p',\n\
+               { value: 100, writable: false, configurable: true });\n\
+             var o = { p: 12 }; (o.hasOwnProperty('p') && o.p === 12) ? 1 : 0",
+            1.0,
+        );
+        assert_number_both(
+            "Object.defineProperty(Object.prototype, 'g',\n\
+               { get: function () { return 1; }, configurable: true });\n\
+             var o = { g: 2 }; (o.hasOwnProperty('g') && o.g === 2) ? 1 : 0",
+            1.0,
+        );
+        assert_number_both(
+            "var o = { get foo() { return 1; }, foo: 2 };\n\
+             (o.hasOwnProperty('foo') && o.foo === 2) ? 1 : 0",
+            1.0,
+        );
+        assert_number_both(
+            "Object.defineProperty(Object.prototype, '__proto__',\n\
+               { set: function () { throw new Error('called'); }, configurable: true });\n\
+             var p = {}; var o = { __proto__: p };\n\
+             (!o.hasOwnProperty('__proto__') && Object.getPrototypeOf(o) === p) ? 1 : 0",
+            1.0,
+        );
+        assert_number_both(
+            "var p = {}; var o = { __proto__: p };\n\
+             (!o.hasOwnProperty('__proto__') && Object.getPrototypeOf(o) === p) ? 1 : 0",
+            1.0,
+        );
+        assert_number_both(
+            "var o = { __proto__: null }; Object.getPrototypeOf(o) === null ? 1 : 0",
+            1.0,
+        );
+        assert_number_both(
+            "var o = { __proto__: 5 };\n\
+             (!o.hasOwnProperty('__proto__') && Object.getPrototypeOf(o) === Object.prototype) ? 1 : 0",
+            1.0,
+        );
+        assert_number_both(
+            "var p = {}; var o = { '__proto__': p };\n\
+             (!o.hasOwnProperty('__proto__') && Object.getPrototypeOf(o) === p) ? 1 : 0",
+            1.0,
+        );
+        assert_number_both(
+            "var __proto__ = 2; var o = { __proto__, __proto__ };\n\
+             (o.hasOwnProperty('__proto__') && o.__proto__ === 2) ? 1 : 0",
+            1.0,
+        );
+        assert_number_both(
+            "var o = { __proto__() { return 4; } };\n\
+             (o.hasOwnProperty('__proto__') && o.__proto__() === 4) ? 1 : 0",
+            1.0,
+        );
+        assert_number_both(
+            "var o = { ['__proto__']: 3 };\n\
+             (o.hasOwnProperty('__proto__') && o.__proto__ === 3) ? 1 : 0",
+            1.0,
+        );
     }
 
     #[test]

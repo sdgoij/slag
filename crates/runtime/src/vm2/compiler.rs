@@ -42,6 +42,9 @@ pub(super) fn compile_script_with(
     fuse: bool,
 ) -> Result<Chunk, JsError> {
     let _guard = crate::ir::CompilingGuard::new();
+    if references_dynamic_binding(&program.body) {
+        return Err(unsupported_error("`arguments` and direct `eval`"));
+    }
     let gate = analyze_script(&program.body).filter(|gate| {
         gate.slot_allowed
             && gate.slot_names.len() < usize::from(u8::MAX)
@@ -1176,6 +1179,10 @@ impl Compiler {
                 Ok(dest)
             }
             UnaryOp::Typeof => {
+                let mut operand = operand;
+                while let ExprKind::Paren(inner) = &operand.kind {
+                    operand = inner;
+                }
                 if let ExprKind::Ident(atom) = &operand.kind
                     && self.resolve_local(*atom).is_none()
                 {
@@ -1351,6 +1358,10 @@ impl Compiler {
         let base = self.next_reg;
         let object = self.compile_expr(&member.object)?;
         let key = self.compile_key(member)?;
+        if let Key::Computed(register) = &key {
+            let register = *register;
+            self.emit(op::TO_PROPERTY_KEY, register, register, 0);
+        }
         match assign {
             AssignOp::Assign => {
                 let value = self.compile_expr(value)?;
@@ -1396,9 +1407,11 @@ impl Compiler {
                         } else {
                             let old = self.alloc()?;
                             self.emit_load_binding(*atom, binding, old);
-                            self.emit(op::MOVE, dest, old, 0);
-                            self.emit(opcode, old, 0, 0);
-                            self.emit_store_binding(*atom, binding, old);
+                            self.emit(op::TO_NUMERIC, dest, old, 0);
+                            let next = self.alloc()?;
+                            self.emit(op::MOVE, next, dest, 0);
+                            self.emit(opcode, next, 0, 0);
+                            self.emit_store_binding(*atom, binding, next);
                         }
                     }
                     None => {
@@ -1409,9 +1422,11 @@ impl Compiler {
                         } else {
                             let old = self.alloc()?;
                             self.emit_load_global(old, *atom);
-                            self.emit(op::MOVE, dest, old, 0);
-                            self.emit(opcode, old, 0, 0);
-                            self.emit_store_global(old, *atom);
+                            self.emit(op::TO_NUMERIC, dest, old, 0);
+                            let next = self.alloc()?;
+                            self.emit(op::MOVE, next, dest, 0);
+                            self.emit(opcode, next, 0, 0);
+                            self.emit_store_global(next, *atom);
                         }
                     }
                 }
@@ -1426,6 +1441,10 @@ impl Compiler {
                 let base = self.next_reg;
                 let object = self.compile_expr(&member.object)?;
                 let key = self.compile_key(member)?;
+                if let Key::Computed(register) = &key {
+                    let register = *register;
+                    self.emit(op::TO_PROPERTY_KEY, register, register, 0);
+                }
                 if prefix {
                     self.emit_get(dest, object, &key);
                     self.emit(opcode, dest, 0, 0);
@@ -1433,9 +1452,11 @@ impl Compiler {
                 } else {
                     let old = self.alloc()?;
                     self.emit_get(old, object, &key);
-                    self.emit(op::MOVE, dest, old, 0);
-                    self.emit(opcode, old, 0, 0);
-                    self.emit_set(object, &key, old);
+                    self.emit(op::TO_NUMERIC, dest, old, 0);
+                    let next = self.alloc()?;
+                    self.emit(op::MOVE, next, dest, 0);
+                    self.emit(opcode, next, 0, 0);
+                    self.emit_set(object, &key, next);
                 }
                 self.next_reg = base;
                 Ok(dest)
@@ -1615,19 +1636,25 @@ impl Compiler {
                 ObjectProperty::Init {
                     key,
                     value,
-                    shorthand: _,
+                    shorthand,
                 } => {
-                    let atom = match key {
-                        PropertyName::Ident(atom) | PropertyName::Str(atom) => *atom,
-                        PropertyName::Number(_) => return self.unsupported("numeric object keys"),
-                        PropertyName::Computed(_) => {
-                            return self.unsupported("computed object keys");
-                        }
-                    };
+                    let proto_setter = !shorthand
+                        && match key {
+                            PropertyName::Ident(atom) | PropertyName::Str(atom) => {
+                                *atom == crux::proto_atom()
+                            }
+                            PropertyName::Number(_) | PropertyName::Computed(_) => false,
+                        };
                     let mark = self.next_reg;
+                    let (site_key, key_reg) = self.compile_object_site_key(key)?;
                     let value = self.compile_expr(value)?;
-                    let site = self.alloc_member_site();
-                    self.emit_imm(op::SET_PROP_NAME, dest, value, site, atom);
+                    let kind = if proto_setter {
+                        ObjectSiteKind::ProtoSetter
+                    } else {
+                        ObjectSiteKind::Data
+                    };
+                    let site = self.push_object_site(site_key, 0, kind);
+                    self.emit_imm(op::OBJECT_DEFINE, dest, key_reg, value, site);
                     self.next_reg = mark;
                 }
                 ObjectProperty::Method { key, function } => {
@@ -1709,6 +1736,7 @@ impl Compiler {
             }
             PropertyName::Computed(expr) => {
                 let register = self.compile_expr(expr)?;
+                self.emit(op::TO_PROPERTY_KEY, register, register, 0);
                 Ok((ObjectSiteKey::Computed, register))
             }
         }
@@ -3075,11 +3103,17 @@ fn vm2_slots_safe(stmts: &[Stmt], gate: &ScriptGate) -> bool {
     {
         return false;
     }
+    !references_dynamic_binding(stmts)
+}
+
+fn references_dynamic_binding(stmts: &[Stmt]) -> bool {
+    let eval = crux::intern_utf8("eval");
+    let arguments = crux::intern_utf8("arguments");
     let mut idents = HashSet::new();
     for stmt in stmts {
         walk_stmt(stmt, &mut idents, true);
     }
-    !idents.contains(&eval) && !idents.contains(&arguments)
+    idents.contains(&eval) || idents.contains(&arguments)
 }
 
 fn build_function_template(
@@ -4194,7 +4228,7 @@ mod tests {
     #[test]
     fn hot_scripts_get_superinstructions_and_member_cells() {
         let chunk = compile(
-            "var o = { a: 1 }; var s = 0; for (var i = 0; i < 10; i++) { s = (s + i) | 0; } s + o.a",
+            "var o = { a: 1, b: 2 }; var s = 0; for (var i = 0; i < 10; i++) { s = (s + i) | 0; } s + o.a + o.b",
         )
         .expect("compile");
         assert!(!chunk.supers.is_empty());
@@ -4462,8 +4496,7 @@ mod tests {
     #[test]
     fn script_slot_bails_fall_back_to_globals() {
         for source in [
-            "var x = 1; (eval)(\"x = 2\");",
-            "var x = 1; function f() { return arguments.length; } f();",
+            "var x = 1; var f = () => x; f();",
             "var x = 1; var f = function () { return x; }; f();",
             "var x = 1; switch (x) { case 1: x = 2; break; } x",
         ] {
@@ -4472,6 +4505,25 @@ mod tests {
             assert!(chunk.script_slots.is_empty(), "source: {source}");
             assert!(chunk.script_flushes.is_empty(), "source: {source}");
             assert!(!chunk_has_op(&chunk, op::SCRIPT_RELOAD), "source: {source}");
+        }
+    }
+
+    #[test]
+    fn arguments_and_eval_scripts_are_unsupported() {
+        for source in [
+            "var x = 1; eval(\"x = 2\");",
+            "function f() { return arguments.length; } f();",
+            "var f = () => arguments[0]; f(1);",
+            "function g() { return eval(\"1\"); } g();",
+        ] {
+            let program = parser::parse_script(source).expect("parse");
+            let error =
+                compile_script(&program, false).expect_err("arguments/eval must decline VM2");
+            assert!(
+                is_unsupported(&error),
+                "source: {source}, message: {}",
+                error.message
+            );
         }
     }
 

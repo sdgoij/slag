@@ -1421,7 +1421,7 @@ fn mixed_bigint_error() -> JsError {
 
 /// ToNumeric with agent-dispatched ToPrimitive for object operands (the
 /// crux `to_numeric` cannot reach the valueOf/toString builtins).
-fn to_numeric_operand(agent: &mut Agent, value: &Value) -> Result<Value, JsError> {
+pub(crate) fn to_numeric_operand(agent: &mut Agent, value: &Value) -> Result<Value, JsError> {
     if matches!(value.kind(), ValueKind::Object(_) | ValueKind::Function(_)) {
         let prim = crate::context::to_primitive(agent, value, ToPrimitiveHint::Number)?;
         to_numeric(&prim)

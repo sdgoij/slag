@@ -295,6 +295,11 @@ fn push_vm2_frame(
     };
     let construct = setup.construct;
     let this = setup.this;
+    let new_target = if construct {
+        setup.callee
+    } else {
+        Value::Undefined
+    };
     setup.construct = false;
     setup.this = Value::Undefined;
     let construct_flag = if construct { FRAME_CONSTRUCT } else { 0 };
@@ -365,12 +370,7 @@ fn push_vm2_frame(
         };
         let binds_this = needs_this && this_mode != crate::function::ThisMode::Lexical;
         let frame_env = if binds_this {
-            crate::env::new_function_environment(
-                Some(closure_env),
-                setup.callee,
-                Value::Undefined,
-                false,
-            )
+            crate::env::new_function_environment(Some(closure_env), setup.callee, new_target, false)
         } else {
             closure_env
         };
@@ -541,6 +541,12 @@ fn run_frame(
             op::SCRIPT_RELOAD => {
                 script_reload_slots(agent, chunk, env, regs, strict)?;
             }
+            op::TO_NUMERIC => {
+                regs[a] = convert_to_numeric(agent, regs[b])?;
+            }
+            op::TO_PROPERTY_KEY => {
+                regs[a] = convert_to_property_key(agent, regs[b])?;
+            }
             op::ADD => binary(agent, regs, a, b, c, BinaryOp::Add)?,
             op::SUB => binary(agent, regs, a, b, c, BinaryOp::Sub)?,
             op::MUL => binary(agent, regs, a, b, c, BinaryOp::Mul)?,
@@ -666,7 +672,8 @@ fn run_frame(
                         crate::context::to_property_key(agent, &key_value)?
                     }
                 };
-                define_object_site(agent, chunk, env, object, key, site)?;
+                let value = regs[c];
+                define_object_site(agent, chunk, env, object, key, value, site)?;
             }
             op::OBJECT_SPREAD => {
                 let object = regs[a];
@@ -2061,45 +2068,75 @@ fn define_object_site(
     env: EnvRef,
     object: Value,
     key: PropertyKey,
+    value: Value,
     site: ObjectSite,
 ) -> Result<(), JsError> {
     let ValueKind::Object(obj) = object.kind() else {
         return Err(JsError::new(ErrorKind::TypeError, "not an object".into()));
     };
-    let Some(template) = chunk.functions.get(site.template) else {
-        return Err(malformed("function template index out of range"));
-    };
     let mut roots = crux::heap::RootScope::new();
     roots.root_value(object);
-    let closure = instantiate_vm2_function(agent, template, env)?;
-    roots.root_value(closure);
-    crate::function::make_method(agent, &closure, object)?;
     match site.kind {
-        ObjectSiteKind::Method => {
-            crate::function::set_function_name(
-                &closure,
-                &crate::expr::property_key_display(&key),
-                None,
-            )?;
-            obj.create_data_property_key(&key, closure)?;
+        ObjectSiteKind::Data => {
+            roots.root_value(value);
+            obj.create_data_property_key(&key, value)?;
         }
-        ObjectSiteKind::Get | ObjectSiteKind::Set => {
-            let get = site.kind == ObjectSiteKind::Get;
-            let prefix = if get { Some("get") } else { Some("set") };
-            crate::function::set_function_name(
-                &closure,
-                &crate::expr::property_key_display(&key),
-                prefix,
-            )?;
-            let descriptor = crux::property::PropertyDescriptor {
-                value: None,
-                writable: None,
-                get: if get { Some(closure) } else { None },
-                set: if get { None } else { Some(closure) },
-                enumerable: Some(true),
-                configurable: Some(true),
+        ObjectSiteKind::ProtoSetter => {
+            roots.root_value(value);
+            if matches!(value.kind(), ValueKind::Null) {
+                if !obj.set_prototype_of(None)? {
+                    return Err(JsError::new(
+                        ErrorKind::TypeError,
+                        "Cannot set prototype of non-extensible object".into(),
+                    ));
+                }
+            } else if let Some(proto) = crate::context::as_object(&value)
+                && !obj.set_prototype_of(Some(proto))?
+            {
+                return Err(JsError::new(
+                    ErrorKind::TypeError,
+                    "Cannot set prototype of non-extensible object".into(),
+                ));
+            }
+        }
+        ObjectSiteKind::Method | ObjectSiteKind::Get | ObjectSiteKind::Set => {
+            let Some(template) = chunk.functions.get(site.template) else {
+                return Err(malformed("function template index out of range"));
             };
-            obj.define_property_key(&key, &descriptor)?;
+            let closure = instantiate_vm2_function(agent, template, env)?;
+            roots.root_value(closure);
+            crate::function::make_method(agent, &closure, object)?;
+            match site.kind {
+                ObjectSiteKind::Method => {
+                    crate::function::set_function_name(
+                        &closure,
+                        &crate::expr::property_key_display(&key),
+                        None,
+                    )?;
+                    obj.create_data_property_key(&key, closure)?;
+                }
+                ObjectSiteKind::Get | ObjectSiteKind::Set => {
+                    let get = site.kind == ObjectSiteKind::Get;
+                    let prefix = if get { Some("get") } else { Some("set") };
+                    crate::function::set_function_name(
+                        &closure,
+                        &crate::expr::property_key_display(&key),
+                        prefix,
+                    )?;
+                    let descriptor = crux::property::PropertyDescriptor {
+                        value: None,
+                        writable: None,
+                        get: if get { Some(closure) } else { None },
+                        set: if get { None } else { Some(closure) },
+                        enumerable: Some(true),
+                        configurable: Some(true),
+                    };
+                    obj.define_property_key(&key, &descriptor)?;
+                }
+                ObjectSiteKind::Data | ObjectSiteKind::ProtoSetter => {
+                    return Err(malformed("non-function object site kind"));
+                }
+            }
         }
     }
     Ok(())
@@ -3250,19 +3287,46 @@ fn update_value_slow(
     increment: bool,
     delta: f64,
 ) -> Result<Value, JsError> {
-    if let Some(bigint) = value.as_bigint() {
-        let one = crux::BigInt::from(1i64);
-        let delta = if increment {
-            one
-        } else {
-            crux::bigint::unary_minus(&one)
-        };
-        return Ok(Value::BigInt(Handle::new(crux::bigint::add(
-            &bigint, &delta,
-        ))));
+    let numeric = crate::expr::to_numeric_operand(agent, &value)?;
+    match numeric.kind() {
+        ValueKind::Number(number) => Ok(Value::Number(number + delta)),
+        ValueKind::BigInt(bigint) => {
+            let one = crux::BigInt::from(1i64);
+            let delta = if increment {
+                one
+            } else {
+                crux::bigint::unary_minus(&one)
+            };
+            Ok(Value::BigInt(Handle::new(crux::bigint::add(
+                &bigint, &delta,
+            ))))
+        }
+        _ => Err(JsError::new(
+            ErrorKind::TypeError,
+            "Cannot convert value to a number or BigInt".into(),
+        )),
     }
-    let number = crate::context::to_number(agent, &value)?;
-    Ok(Value::Number(number + delta))
+}
+
+fn convert_to_numeric(agent: &mut crate::agent::Agent, value: Value) -> Result<Value, JsError> {
+    if value.is_number() || value.as_bigint().is_some() {
+        return Ok(value);
+    }
+    crate::expr::to_numeric_operand(agent, &value)
+}
+
+fn convert_to_property_key(
+    agent: &mut crate::agent::Agent,
+    value: Value,
+) -> Result<Value, JsError> {
+    if !matches!(value.kind(), ValueKind::Object(_) | ValueKind::Function(_)) {
+        return Ok(value);
+    }
+    let key = crate::context::to_property_key(agent, &value)?;
+    Ok(match key {
+        PropertyKey::String(atom) => Value::String(Handle::new(crux::lookup(atom))),
+        PropertyKey::Symbol(symbol) => Value::Symbol(symbol),
+    })
 }
 
 fn type_name_value(value: Value) -> Value {

@@ -310,6 +310,11 @@ pub mod op {
     pub const SCRIPT_FLUSH: u8 = INT_GET_INDEX + 1;
     /// Reload every declared script slot from its global (`script_slots`).
     pub const SCRIPT_RELOAD: u8 = SCRIPT_FLUSH + 1;
+    /// `r[a] = ToNumeric(r[b])`.
+    pub const TO_NUMERIC: u8 = SCRIPT_RELOAD + 1;
+    /// Convert an object key in `r[b]` to a property-key value, leaving
+    /// primitive keys unchanged so repeated reads/writes reuse one conversion.
+    pub const TO_PROPERTY_KEY: u8 = TO_NUMERIC + 1;
 }
 
 const MAX_SUPER_STEPS: usize = 9;
@@ -587,6 +592,8 @@ pub enum ObjectSiteKind {
     Method,
     Get,
     Set,
+    Data,
+    ProtoSetter,
 }
 
 /// A top-level script function declaration name and its template index.
