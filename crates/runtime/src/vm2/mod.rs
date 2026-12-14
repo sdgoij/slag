@@ -174,6 +174,22 @@ mod tests {
     }
 
     #[test]
+    fn member_cache_falls_back_for_non_plain_receivers() {
+        assert_eq!(
+            number(
+                "var a = [1, 2];\n\
+                 a.x = 3;\n\
+                 var o = { x: 4 };\n\
+                 function readX(v) { return v.x; }\n\
+                 var s = 0;\n\
+                 for (var i = 0; i < 4; i++) { s += readX(o) + readX(a) * 10; }\n\
+                 s"
+            ),
+            136.0
+        );
+    }
+
+    #[test]
     fn member_cache_handles_write_shape_changes_and_inherited_reads() {
         assert_eq!(
             number(

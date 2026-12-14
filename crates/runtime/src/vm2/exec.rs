@@ -777,12 +777,18 @@ fn execute(agent: &mut crate::agent::Agent, state: &mut ExecState) -> Result<Val
             }
             op::SUPER => {
                 let super_index = fetch_imm(state, frame_idx)? as usize;
-                let chunk = Rc::clone(&state.frames[frame_idx].chunk);
-                let super_insn = chunk
+                let ExecState { stack, frames, .. } = &mut *state;
+                let frame = frames
+                    .get(frame_idx)
+                    .ok_or_else(|| malformed("no active frame"))?;
+                let super_insn = frame
+                    .chunk
                     .supers
                     .get(super_index)
                     .ok_or_else(|| malformed("superinstruction index out of range"))?;
-                execute_super(agent, state, frame_idx, &chunk, super_insn)?;
+                let mut ip = frame.ip;
+                execute_super(agent, stack, &mut ip, frame, super_insn)?;
+                frames[frame_idx].ip = ip;
             }
             op::INT_LOAD_IMM => {
                 let immediate = fetch_imm(state, frame_idx)? as i32;
@@ -1224,6 +1230,7 @@ fn binary(
     Ok(())
 }
 
+#[inline(always)]
 fn fast_binary(
     agent: &mut crate::agent::Agent,
     registers: &mut [Value],
@@ -1237,6 +1244,7 @@ fn fast_binary(
     Ok(())
 }
 
+#[inline(always)]
 fn fast_binary_value(
     agent: &mut crate::agent::Agent,
     operator: BinaryOp,
@@ -1266,6 +1274,7 @@ fn to_uint32_number(number: f64) -> u32 {
     }
 }
 
+#[inline(always)]
 fn numeric_fast_binary_op(operator: BinaryOp, left: Value, right: Value) -> Option<Value> {
     if matches!(operator, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul)
         && let (Some(a), Some(b)) = (left.as_smi(), right.as_smi())
@@ -1342,6 +1351,7 @@ fn name_from_chunk(chunk: &Chunk, index: u32) -> Result<Handle<JsString>, JsErro
         .ok_or_else(|| malformed("name is not a pooled string"))
 }
 
+#[inline(always)]
 fn global_name_from_chunk(
     chunk: &Chunk,
     index: u32,
@@ -1362,6 +1372,7 @@ fn global_name_of(
     global_name_from_chunk(&state.frames[frame_idx].chunk, index)
 }
 
+#[inline(always)]
 fn member_cell_at(chunk: &Chunk, site: usize) -> Option<MemberCell> {
     chunk.member_cells.get(site).map(std::cell::Cell::get)
 }
@@ -1500,6 +1511,7 @@ fn update_global_cell(
     clear_global_cell(agent, atom);
 }
 
+#[inline(always)]
 fn global_cell_load(
     agent: &crate::agent::Agent,
     env: &EnvRef,
@@ -1562,7 +1574,42 @@ struct StepRegs {
     c: usize,
 }
 
+#[inline(always)]
+fn try_read_named_property(chunk: &Chunk, stack: &mut [Value], regs: StepRegs) -> bool {
+    let base_value = stack[regs.base + regs.b];
+    let Some(cell) = member_cell_at(chunk, regs.c) else {
+        return false;
+    };
+    if cell.map_id == 0 {
+        return false;
+    }
+    let Some(object) = base_value.as_object() else {
+        return false;
+    };
+    if !object.map.get().is_some_and(|map| map.id() == cell.map_id) {
+        return false;
+    }
+    let Some(value) = read_member_slot(&object, cell.slot) else {
+        return false;
+    };
+    stack[regs.base + regs.a] = value;
+    true
+}
+
 fn get_named_property(
+    agent: &mut crate::agent::Agent,
+    chunk: &Chunk,
+    stack: &mut [Value],
+    regs: StepRegs,
+    name_index: u32,
+) -> Result<(), JsError> {
+    if try_read_named_property(chunk, stack, regs) {
+        return Ok(());
+    }
+    get_named_property_slow(agent, chunk, stack, regs, name_index)
+}
+
+fn get_named_property_slow(
     agent: &mut crate::agent::Agent,
     chunk: &Chunk,
     stack: &mut [Value],
@@ -1572,15 +1619,6 @@ fn get_named_property(
     let base = regs.base;
     let site = regs.c;
     let base_value = stack[base + regs.b];
-    if let Some(cell) = member_cell_at(chunk, site)
-        && cell.map_id != 0
-        && let Some(object) = base_value.as_object()
-        && object.map.get().is_some_and(|map| map.id() == cell.map_id)
-        && let Some(value) = read_member_slot(&object, cell.slot)
-    {
-        stack[base + regs.a] = value;
-        return Ok(());
-    }
     let name = name_from_chunk(chunk, name_index)?;
     let key = PropertyKey::from_js_string(&name);
     let value = crate::context::get_property_key(agent, &base_value, &key, base_value)?;
@@ -1889,7 +1927,10 @@ fn super_get_named_property(
         b: step.b as usize,
         c: step.c as usize,
     };
-    get_named_property(agent, chunk, stack, regs, step.imm)
+    if try_read_named_property(chunk, stack, regs) {
+        return Ok(());
+    }
+    get_named_property_slow(agent, chunk, stack, regs, step.imm)
 }
 
 #[inline(always)]
@@ -1948,15 +1989,15 @@ fn super_jump_if_true(stack: &[Value], base: usize, step: &SuperStep) -> bool {
 
 fn execute_super(
     agent: &mut crate::agent::Agent,
-    state: &mut ExecState,
-    frame_idx: usize,
-    chunk: &Chunk,
+    stack: &mut [Value],
+    ip: &mut usize,
+    frame: &Frame,
     super_insn: &super::bytecode::SuperInsn,
 ) -> Result<(), JsError> {
-    let base = state.frames[frame_idx].base;
-    let strict = state.frames[frame_idx].strict;
-    let env = state.frames[frame_idx].env;
-    let ExecState { stack, frames, .. } = &mut *state;
+    let base = frame.base;
+    let env = frame.env;
+    let strict = frame.strict;
+    let chunk = &frame.chunk;
     let steps = &super_insn.steps;
     match super_insn.kind {
         SuperKind::GlobalGlobalImmAndIndexAddStoreMoveMove => {
@@ -2012,7 +2053,7 @@ fn execute_super(
             super_move(stack, base, &steps[1]);
             super_inc(agent, stack, base, &steps[2])?;
             super_store_global(agent, chunk, env, stack, base, &steps[3], strict)?;
-            frames[frame_idx].ip = steps[4].imm as usize;
+            *ip = steps[4].imm as usize;
         }
         SuperKind::ImmOrStoreMoveMove => {
             super_load_imm(stack, base, &steps[0]);
@@ -2039,7 +2080,7 @@ fn execute_super(
             super_load_imm(stack, base, &steps[1]);
             super_fast_binary(agent, stack, base, &steps[2], BinaryOp::LessThan)?;
             if super_jump_if_false(stack, base, &steps[3]) {
-                frames[frame_idx].ip = steps[3].imm as usize;
+                *ip = steps[3].imm as usize;
             }
         }
         SuperKind::GlobalImmGtJumpIfFalse => {
@@ -2047,7 +2088,7 @@ fn execute_super(
             super_load_imm(stack, base, &steps[1]);
             super_fast_binary(agent, stack, base, &steps[2], BinaryOp::GreaterThan)?;
             if super_jump_if_false(stack, base, &steps[3]) {
-                frames[frame_idx].ip = steps[3].imm as usize;
+                *ip = steps[3].imm as usize;
             }
         }
         SuperKind::GlobalImmLeJumpIfFalse => {
@@ -2055,7 +2096,7 @@ fn execute_super(
             super_load_imm(stack, base, &steps[1]);
             super_fast_binary(agent, stack, base, &steps[2], BinaryOp::LessEqual)?;
             if super_jump_if_false(stack, base, &steps[3]) {
-                frames[frame_idx].ip = steps[3].imm as usize;
+                *ip = steps[3].imm as usize;
             }
         }
         SuperKind::GlobalImmGeJumpIfFalse => {
@@ -2063,7 +2104,7 @@ fn execute_super(
             super_load_imm(stack, base, &steps[1]);
             super_fast_binary(agent, stack, base, &steps[2], BinaryOp::GreaterEqual)?;
             if super_jump_if_false(stack, base, &steps[3]) {
-                frames[frame_idx].ip = steps[3].imm as usize;
+                *ip = steps[3].imm as usize;
             }
         }
         SuperKind::GlobalImmLtJumpIfTrue => {
@@ -2071,7 +2112,7 @@ fn execute_super(
             super_load_imm(stack, base, &steps[1]);
             super_fast_binary(agent, stack, base, &steps[2], BinaryOp::LessThan)?;
             if super_jump_if_true(stack, base, &steps[3]) {
-                frames[frame_idx].ip = steps[3].imm as usize;
+                *ip = steps[3].imm as usize;
             }
         }
         SuperKind::GlobalGlobalAddStore => {
@@ -2112,31 +2153,31 @@ fn execute_super(
         SuperKind::LtJumpIfFalse => {
             super_fast_binary(agent, stack, base, &steps[0], BinaryOp::LessThan)?;
             if super_jump_if_false(stack, base, &steps[1]) {
-                frames[frame_idx].ip = steps[1].imm as usize;
+                *ip = steps[1].imm as usize;
             }
         }
         SuperKind::GtJumpIfFalse => {
             super_fast_binary(agent, stack, base, &steps[0], BinaryOp::GreaterThan)?;
             if super_jump_if_false(stack, base, &steps[1]) {
-                frames[frame_idx].ip = steps[1].imm as usize;
+                *ip = steps[1].imm as usize;
             }
         }
         SuperKind::LeJumpIfFalse => {
             super_fast_binary(agent, stack, base, &steps[0], BinaryOp::LessEqual)?;
             if super_jump_if_false(stack, base, &steps[1]) {
-                frames[frame_idx].ip = steps[1].imm as usize;
+                *ip = steps[1].imm as usize;
             }
         }
         SuperKind::GeJumpIfFalse => {
             super_fast_binary(agent, stack, base, &steps[0], BinaryOp::GreaterEqual)?;
             if super_jump_if_false(stack, base, &steps[1]) {
-                frames[frame_idx].ip = steps[1].imm as usize;
+                *ip = steps[1].imm as usize;
             }
         }
         SuperKind::LtJumpIfTrue => {
             super_fast_binary(agent, stack, base, &steps[0], BinaryOp::LessThan)?;
             if super_jump_if_true(stack, base, &steps[1]) {
-                frames[frame_idx].ip = steps[1].imm as usize;
+                *ip = steps[1].imm as usize;
             }
         }
     }
@@ -2427,6 +2468,43 @@ mod tests {
             .expect("delete own x");
         get_named_property(&mut agent, &chunk, &mut stack, regs, 0).expect("inherited read");
         assert_eq!(stack[1], Value::Number(9.0));
+        assert_eq!(member_cell_at(&chunk, 0).expect("cell").map_id, 0);
+    }
+
+    #[test]
+    fn member_guard_declines_accessor_and_non_plain_receivers() {
+        let mut agent = crate::agent::Agent::new();
+        agent.initialize_host_defined_realm().expect("a realm");
+        let chunk = chunk_with_member_cell();
+        let name = JsString::from_utf8("x");
+        let key = PropertyKey::from_js_string(&name);
+        let mut stack = [Value::Undefined; 4];
+        let regs = StepRegs {
+            base: 0,
+            a: 1,
+            b: 0,
+            c: 0,
+        };
+
+        let accessor = <crux::object::JsObject>::ordinary_object_create(None);
+        accessor
+            .define_property_key(
+                &key,
+                &crux::property::PropertyDescriptor::accessor(None, None),
+            )
+            .expect("an accessor");
+        stack[0] = Value::Object(accessor);
+        get_named_property(&mut agent, &chunk, &mut stack, regs, 0).expect("accessor read");
+        assert_eq!(stack[1], Value::Undefined);
+        assert_eq!(member_cell_at(&chunk, 0).expect("cell").map_id, 0);
+
+        let array = <crux::object::JsObject>::array_create(None, 0.0).expect("an array");
+        array
+            .create_data_property(&name, Value::Number(6.0))
+            .expect("array x");
+        stack[0] = Value::Object(array);
+        get_named_property(&mut agent, &chunk, &mut stack, regs, 0).expect("array read");
+        assert_eq!(stack[1], Value::Number(6.0));
         assert_eq!(member_cell_at(&chunk, 0).expect("cell").map_id, 0);
     }
 
