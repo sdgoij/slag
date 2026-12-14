@@ -96,6 +96,11 @@ bench:
     cargo run --quiet -p xtask -- build -p cli
     target/release/slag --jit-bench
 
+# Steady-state per-operation cost on tools/steady.
+steady *args:
+    cargo run --quiet -p xtask -- build -p cli
+    node tools/steady/run.js --bin target/release/slag {{args}}
+
 # Cross-engine corpus against node; see tools/corpus/README.md.
 corpus *args:
     node tools/corpus/bench.js {{args}}

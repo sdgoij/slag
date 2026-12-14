@@ -104,7 +104,7 @@ branch cannot be reached, delete it or explain why in the test.
 | Wasm conformance | `just wasm-sweep` (`waspec`) | core, exceptions, simd, relaxed-simd, bulk-memory, memory64, multi-memory, gc, js-api: 0 fail |
 | Differential | `just corpus` (the node corpus) | the scored rows agree across jit / register / jitless / node |
 | Property / fuzz | `proptest` and `fuzz/fuzz_targets/*.rs` | parsers and decoders over untrusted input: JS, UTF-16 JS, wasm, RegExp |
-| Performance | `#[ignore]`d harnesses, `just bench`, `.agents/notes/perf.md` | a change priced against a referee row; never a CI correctness gate |
+| Performance | `#[ignore]`d harnesses, `just bench`, `just steady`, `.agents/notes/perf.md` | a change priced against a referee row; `just steady` measures ns per operation on six fixed-count loops; never a CI correctness gate |
 
 A layer is required when it can catch a failure a lower layer cannot. Do not add
 an end-to-end case for a pure rule; do not omit one for a user-visible flow.
