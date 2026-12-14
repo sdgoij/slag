@@ -67,21 +67,22 @@ pub enum Op {
     InitContext,
     LoadPerIteration,
     StorePerIteration,
-    /// `a` = 0 reads/writes `b` (an atom id); `a` = 1 flushes/reloads the
-    /// `global_pairs` list in `imm` (`b` is `NONE_B`).
+    /// `a` = 0 reads/writes the atom in `imm`; `a` = 1 flushes/reloads the
+    /// `global_pairs` list in `imm`.
     LoadGlobal,
     StoreGlobal,
-    /// `b` = atom id.
+    /// `imm` = atom id.
     LoadIdent,
     /// `a` = 1 for the certified store (consume the reference a preceding
     /// `ResolveIdentStore` pushed, else the global store cell); `a` = 0 for
-    /// the generic environment resolve; `b` = atom id.
+    /// the generic environment resolve; `imm` = atom id.
     StoreIdent,
-    /// `a` = kind (ident, member, super), `b` = atom id or NONE_B.
+    /// `a` = kind (ident, member, super), `imm` = atom id or NONE when the
+    /// member key is computed.
     Delete,
-    /// `a` = kind (ident, member), `b` = atom id or NONE_B.
+    /// `a` = kind (ident, member), `imm` = atom id.
     Typeof,
-    /// `a` = 1 when the key is computed, `b` = atom id or NONE_B.
+    /// `a` = 1 when the key is computed; otherwise `imm` = atom id.
     GetMember,
     SetMember,
     GetSuper,
@@ -119,9 +120,9 @@ pub enum Op {
     /// `a` = argument count or [`NONE_A`] (dynamic, from `args_base_stack`);
     /// `b` = callee slot or NONE_B (accumulator); `imm` = 1 for a direct eval.
     Call,
-    /// `a` = argument count, `b` = atom id; `imm` = an
-    /// `arg_slot_lists` index when the fused store form supplies its arguments
-    /// from frame slots, else [`NONE`].
+    /// `a` = argument count, `imm` = atom id; `b` = an `arg_slot_lists` index
+    /// when the fused store form supplies its arguments from frame slots, else
+    /// `NONE_B`.
     CallGlobal,
     /// `a` = argument count, `b` = callee slot; `imm` = an
     /// `arg_slot_lists` index when the fused store form supplies its arguments
@@ -140,10 +141,11 @@ pub enum Op {
     /// whole-literal fast create over `name_slices[imm]`; 4 = the arguments
     /// object (`b` = frame slot, `imm` = `name_slices` of the mapped formals).
     NewObject,
-    /// `b` = atom id, `a` = attributes.
+    /// `imm` = atom id, `a` = attributes.
     ObjectKey,
     ObjectSpread,
-    /// `a` = element count or 0 for a hole-bearing literal.
+    /// `a` = 0 for the incremental (hole-bearing) form; `a` = 1 for the fused
+    /// fast create with `imm` = element count.
     NewArray,
     ArrayElement,
     ArraySpread,
@@ -161,6 +163,10 @@ pub enum Op {
     EnterTry,
     ExitTry,
     Throw,
+    /// Throws a `ReferenceError` (the Annex B runtime error for a call
+    /// expression used as an assignment or update target). The message is
+    /// fixed; no operand is read.
+    ThrowReferenceError,
     FinallyEnd,
     ForInBegin,
     ForInNext,
@@ -221,7 +227,7 @@ pub enum Op {
     TailTaggedTemplate,
     /// `imm` = site index.
     TaggedTemplate,
-    /// `a` = 0 local (`b` = slot), 1 global (`b` = atom), 2 pattern (`imm` = site).
+    /// `a` = 0 local (`b` = slot), 1 global (`imm` = atom), 2 pattern (`imm` = site).
     ForInBind,
     /// Ends the iteration environment.
     ForInRestore,
@@ -233,9 +239,9 @@ pub enum Op {
     /// `a` = [`NONE_A`] (the argument base is in `args_base_stack`); `imm` = 1
     /// for the construct call.
     SuperCall,
-    /// `a` = argument count, `b` = atom id.
+    /// `a` = argument count, `imm` = atom id.
     CallIdent,
-    /// `a` = argument count, `b` = atom id.
+    /// `a` = argument count, `imm` = atom id.
     TailCallGlobal,
     /// `a` = argument count, `b` = slot.
     TailCallSlot,
@@ -265,39 +271,39 @@ pub enum Op {
     /// `syntax::ast::ImportPhase` discriminant.
     ImportCall,
     ImportMeta,
-    /// `b` = private name atom.
+    /// `imm` = private name atom.
     GetPrivate,
-    /// `b` = private name atom, `a` = assigned operation.
+    /// `imm` = private name atom, `a` = assigned operation.
     AssignPrivate,
-    /// `b` = private name atom, `a` = update operation and prefix bit.
+    /// `imm` = private name atom, `a` = update operation and prefix bit.
     UpdatePrivate,
     /// `a` = update operation in bit 0, prefix in bit 1, computed key in bit 2;
-    /// `b` = member name atom or [`NONE_B`]. Pops `[object, old]` (computed:
+    /// `imm` = member name atom. Pops `[object, old]` (computed:
     /// `[object, key, old]`), stores the updated value, and pushes the old
     /// (postfix) or new (prefix) value.
     UpdateMember,
-    /// `b` = private name atom.
+    /// `imm` = private name atom.
     PrivateIn,
-    /// `b` = atom id. Resolve the binding `b` and push its reference onto
+    /// `imm` = atom id. Resolve the binding and push its reference onto
     /// `Vm::var_ref_stack` (spec 14.3.2 step 2). No value-stack effect.
     ResolveVarIdent,
-    /// `b` = atom id. Resolve the store target `b` before its right-hand side
+    /// `imm` = atom id. Resolve the store target before its right-hand side
     /// only when the runtime chain is not clean (`!(run.env_constant &&
     /// vm.globals_unshadowed)`); the clean path pushes nothing and leaves
     /// `StoreIdent` on its cell fast path. No value-stack effect.
     ResolveIdentStore,
-    /// `b` = atom id. Pop the receiver and push a member reference for `b`
+    /// `imm` = atom id. Pop the receiver and push a member reference for it
     /// onto `Vm::var_ref_stack`.
     ResolveMemberRefName,
     /// Pop the key and the receiver (RequireObjectCoercible, then
     /// ToPropertyKey) and push the member reference onto
     /// `Vm::var_ref_stack`.
     ResolveMemberRefComputed,
-    /// `b` = private name atom. Pop the receiver and push a private reference
+    /// `imm` = private name atom. Pop the receiver and push a private reference
     /// onto `Vm::var_ref_stack`.
     ResolvePrivateRef,
-    /// `b` = atom id. `GetThisBinding` then `GetSuperBase`, and push a super
-    /// property reference for `b` with the receiver in `this_value`.
+    /// `imm` = atom id. `GetThisBinding` then `GetSuperBase`, and push a super
+    /// property reference with the receiver in `this_value`.
     ResolveSuperRefName,
     /// Pop the key and the base (ToPropertyKey), record `GetThisBinding` as
     /// `this_value`, and push the super property reference.
@@ -320,8 +326,8 @@ pub enum Op {
     /// apply `++`/`--`, `PutValue` through the popped reference, and push the
     /// old (postfix) or new (prefix) value.
     UpdateVarReference,
-    /// `b` = atom id. Pop the value, set its inferred `name` to `b`, and push
-    /// it back (NamedEvaluation, spec 14.2.2 step 2.d).
+    /// `imm` = atom id. Pop the value, set its inferred `name`, and push it
+    /// back (NamedEvaluation, spec 14.2.2 step 2.d).
     SetFunctionName,
     /// Set `Vm::chain_short` (an upstream `?.` short-circuited).
     SetChainShort,
@@ -406,6 +412,7 @@ impl Op {
         Op::EnterTry,
         Op::ExitTry,
         Op::Throw,
+        Op::ThrowReferenceError,
         Op::FinallyEnd,
         Op::ForInBegin,
         Op::ForInNext,

@@ -56,17 +56,18 @@
 //! - `ForInNext`/`ForOfNext`: `b` = done, `imm` = back (absolute indices).
 //!   `ForOfNext` reads a bind slot from `a` when `a != 0xFF`; 0xFF means the
 //!   element stays on the value stack.
-//! - `ForInBind`/`ForOfBind`: `a` = 0 local (`b` = slot), 1 global (`b` = atom),
-//!   2 pattern (`imm` = `for_bindings` index).
+//! - `ForInBind`/`ForOfBind`: `a` = 0 local (`b` = slot), 1 global (`imm` =
+//!   atom), 2 pattern (`imm` = `for_bindings` index).
 //! - `ObjectKey` `a` = attributes: bit 0 computed, bit 1 set-name, bit 2
-//!   shorthand; `b` = atom id or `NONE_B` when computed.
+//!   shorthand; `imm` = atom id (unused when computed).
 //! - `NewObject` `a` = 0 incremental (`imm = NONE`), 1 whole-literal
 //!   fast-create (`imm` = name slice), 4 arguments object (`b` = slot, `imm` =
 //!   mapped-formal name slice).
-//! - `NewArray` `a` = element count from a fast literal, 0 starts the
-//!   incremental (hole-bearing) form.
+//! - `NewArray` `a` = 0 starts the incremental (hole-bearing) form; `a` = 1 is
+//!   the fused fast create with `imm` = element count.
 //!
-//! Atom and slot operands are narrow (`u16`/`u8`) in the encoding; a payload
+//! Atom operands ride in `imm`, which is 32-bit: the interner is process-global
+//! and grows past `u16::MAX`. Slot operands stay narrow (`u16`/`u8`); a payload
 //! that does not fit, or a core op that does not exist for a `Step`, lowers to
 //! [`Op::Trap`]. The notable families are named at the arm that emits the trap.
 //!
@@ -304,23 +305,15 @@ impl Lowerer {
         }
     }
 
-    /// Emit an atom-addressing op.
+    /// Emit an atom-addressing op. The atom rides in `imm`, which is 32-bit:
+    /// the interner is process-global and grows past `u16::MAX`, so a narrow
+    /// `b` field cannot carry it.
     fn atom_op(&mut self, op: Op, atom: u32) {
-        self.atom_op_a(op, 0, atom);
+        self.op_imm(op, atom);
     }
 
     fn atom_op_a(&mut self, op: Op, a: u8, atom: u32) {
-        match u16::try_from(atom) {
-            Ok(b) => self.op_ab(op, a, b),
-            Err(_) => self.trap(),
-        }
-    }
-
-    fn atom_op_a_imm(&mut self, op: Op, a: u8, atom: u32, imm: u32) {
-        match u16::try_from(atom) {
-            Ok(b) => self.op_ab_imm(op, a, b, imm),
-            Err(_) => self.trap(),
-        }
+        self.op_a_imm(op, a, atom);
     }
 
     fn context_op(&mut self, op: Op, depth: usize, index: usize) {
@@ -612,7 +605,11 @@ impl Lowerer {
             return;
         };
         let index = self.side.push_arg_slot_list(arg_slots.to_vec());
-        self.atom_op_a_imm(Op::CallGlobal, argc, name, index);
+        let Ok(slots) = u16::try_from(index) else {
+            self.trap();
+            return;
+        };
+        self.op_ab_imm(Op::CallGlobal, argc, slots, name);
         self.slot_op(Op::StoreLocal, store_slot);
     }
 
@@ -821,8 +818,8 @@ impl Lowerer {
 
             Step::DeleteIdent { name } => self.atom_op(Op::Delete, *name),
             Step::DeleteMemberName { name } => self.atom_op_a(Op::Delete, 1, *name),
-            Step::DeleteMemberComputed => self.op_ab(Op::Delete, 1, NONE_B),
-            Step::DeleteSuper => self.op_ab(Op::Delete, 2, NONE_B),
+            Step::DeleteMemberComputed => self.op_a_imm(Op::Delete, 1, NONE),
+            Step::DeleteSuper => self.op_a_imm(Op::Delete, 2, NONE),
             Step::TypeofTop => self.op_ab(Op::Typeof, 0, NONE_B),
             Step::TypeofIdent { name } => self.atom_op_a(Op::Typeof, 1, *name),
             Step::PrivateIn { atom } => self.atom_op(Op::PrivateIn, *atom),
@@ -842,7 +839,7 @@ impl Lowerer {
             }
             Step::CallApply { argc, .. } => self.op_ab_imm(Op::Call, *argc, NONE_B, NONE),
             Step::CallFastGlobal { name, argc, .. } => {
-                self.atom_op_a_imm(Op::CallGlobal, *argc, *name, NONE);
+                self.op_ab_imm(Op::CallGlobal, *argc, NONE_B, *name);
             }
             Step::CallFastSlot { slot, argc, .. } => {
                 self.slot_op_a_imm(Op::CallSlot, *argc, *slot, NONE);
@@ -969,15 +966,12 @@ impl Lowerer {
             }
             Step::NewTarget => self.op(Op::NewTarget),
 
-            Step::ArrayBegin => self.op_a(Op::NewArray, 0),
+            Step::ArrayBegin => self.op(Op::NewArray),
             Step::ArrayElement => self.op(Op::ArrayElement),
             Step::ArraySpread => self.op(Op::ArraySpread),
             Step::ArrayHole => self.op(Op::ArrayHole),
             Step::ArrayEnd => self.op(Op::ArrayEnd),
-            Step::ArrayFast { count } => match u8::try_from(*count) {
-                Ok(a) => self.op_a(Op::NewArray, a),
-                Err(_) => self.trap(),
-            },
+            Step::ArrayFast { count } => self.op_a_imm(Op::NewArray, 1, *count),
 
             Step::ClassBegin { class, key_count } => {
                 let index = self.side.push_declaration(DeclSite::ClassBegin {
@@ -1422,7 +1416,7 @@ impl Lowerer {
                     target: *target,
                 });
             }
-            Step::InvalidAssignmentTarget => self.trap(),
+            Step::InvalidAssignmentTarget => self.op(Op::ThrowReferenceError),
             Step::Return => self.op(Op::Return),
             Step::Throw { .. } => self.op(Op::Throw),
 

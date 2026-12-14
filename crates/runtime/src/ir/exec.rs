@@ -253,7 +253,7 @@ pub fn run_core(
                         *vm.frame_get_mut(slot) = value;
                     }
                 } else {
-                    let name = atom(inst.b());
+                    let name = inst.imm();
                     let value = vm.load_global_value(agent, name)?;
                     vm.stack.push(value);
                 }
@@ -279,19 +279,19 @@ pub fn run_core(
                         vm.store_global_value(agent, name, value)?;
                     }
                 } else {
-                    let name = atom(inst.b());
+                    let name = inst.imm();
                     let value = vm.pop();
                     vm.store_global_value(agent, name, value)?;
                 }
             }
             Op::LoadIdent => {
-                let name = atom(inst.b());
+                let name = inst.imm();
                 let reference = resolve_binding(agent, &crux::lookup(name), vm.strict)?;
                 let value = crate::context::get_value(agent, &reference)?;
                 vm.stack.push(value);
             }
             Op::StoreIdent => {
-                let name = atom(inst.b());
+                let name = inst.imm();
                 if inst.a() == 1 {
                     let value = vm.pop();
                     // The certified store: a clean chain lets the global store
@@ -323,13 +323,13 @@ pub fn run_core(
             }
             Op::Delete => match inst.a() {
                 0 => {
-                    let name = atom(inst.b());
+                    let name = inst.imm();
                     let reference = resolve_binding(agent, &crux::lookup(name), vm.strict)?;
                     let deleted = crate::context::delete_property_or_throw(agent, &reference)?;
                     vm.stack.push(Value::Boolean(deleted));
                 }
                 1 => {
-                    let key = if inst.b() == NONE_B {
+                    let key = if inst.imm() == NONE {
                         Some(vm.pop())
                     } else {
                         None
@@ -340,7 +340,7 @@ pub fn run_core(
                     }
                     let name = match key {
                         Some(key) => to_property_key(agent, &key)?,
-                        None => PropertyKey::from_js_string(&crux::lookup(atom(inst.b()))),
+                        None => PropertyKey::from_js_string(&crux::lookup(inst.imm())),
                     };
                     let reference = Reference {
                         base: ReferenceBase::Value(object),
@@ -362,7 +362,7 @@ pub fn run_core(
             },
             Op::Typeof => {
                 let value = if inst.a() == 1 {
-                    let name = atom(inst.b());
+                    let name = inst.imm();
                     let reference = resolve_binding(agent, &crux::lookup(name), vm.strict)?;
                     match &reference.base {
                         ReferenceBase::Unresolvable => Value::Undefined,
@@ -377,7 +377,7 @@ pub fn run_core(
             // ----- members -----
             Op::GetMember => match inst.a() {
                 0 => {
-                    let name = atom(inst.b());
+                    let name = inst.imm();
                     let object = vm.pop();
                     let value = vm.get_member_name(agent, object, name)?;
                     vm.stack.push(value);
@@ -415,7 +415,7 @@ pub fn run_core(
                     let object = vm.pop();
                     vm.assign_computed_plain(agent, object, key, value)?;
                 } else {
-                    let name = atom(inst.b());
+                    let name = inst.imm();
                     let value = vm.pop();
                     let object = vm.pop();
                     if is_nullish(&object) {
@@ -433,7 +433,7 @@ pub fn run_core(
             }
             Op::GetSuper => match inst.a() {
                 0 => {
-                    let name = atom(inst.b());
+                    let name = inst.imm();
                     let base = vm.pop();
                     let this = vm.vm_this_binding(agent)?;
                     let value =
@@ -478,7 +478,7 @@ pub fn run_core(
             },
             Op::SetSuper => {
                 let value = vm.pop();
-                if inst.a() != 0 || inst.b() == NONE_B {
+                if inst.a() != 0 {
                     let key = vm.pop();
                     let base = vm.pop();
                     let key = to_property_key(agent, &key)?;
@@ -491,7 +491,7 @@ pub fn run_core(
                         AssignOp::Assign,
                     )?;
                 } else {
-                    let name = atom(inst.b());
+                    let name = inst.imm();
                     let base = vm.pop();
                     vm.assign_super(
                         agent,
@@ -744,9 +744,9 @@ pub fn run_core(
             }
             Op::CallGlobal => {
                 let argc = inst.a() as usize;
-                let name = atom(inst.b());
-                if inst.imm() != NONE {
-                    push_arg_slots(vm, body, inst.imm())?;
+                let name = inst.imm();
+                if inst.b() != NONE_B {
+                    push_arg_slots(vm, body, inst.b() as u32)?;
                 }
                 vm.do_call_fast_global(agent, name, None, argc, false)?;
                 if let Some(outcome) = vm.withdrawn_call_outcome() {
@@ -935,7 +935,7 @@ pub fn run_core(
                 } else {
                     let value = vm.pop();
                     let object = vm.pop();
-                    let name = atom(inst.b());
+                    let name = inst.imm();
                     object_init(
                         &object,
                         &PropertyName::Ident(name),
@@ -959,12 +959,12 @@ pub fn run_core(
                 vm.stack.push(object);
             }
             Op::NewArray => {
-                let count = inst.a() as usize;
-                if count == 0 {
+                if inst.a() == 0 {
                     let array = crate::builtins::array::array_create(agent, 0.0)?;
                     vm.array_index_stack.push(0);
                     vm.stack.push(Value::Object(array));
                 } else {
+                    let count = inst.imm() as usize;
                     let n = vm.stack.len();
                     if n < count {
                         return Err(JsError::new(
@@ -1309,6 +1309,12 @@ pub fn run_core(
                     CtlResult::Continue => {}
                     CtlResult::Done(outcome) => return Ok(outcome),
                 }
+            }
+            Op::ThrowReferenceError => {
+                return Err(JsError::new(
+                    ErrorKind::ReferenceError,
+                    "Invalid left-hand side in assignment".into(),
+                ));
             }
             Op::FinallyEnd => {
                 let pending = vm.pending.pop().ok_or_else(|| {
@@ -2413,7 +2419,7 @@ pub fn run_core(
                 let value = vm.pop();
                 match inst.a() {
                     0 => *vm.frame_get_mut(inst.b() as usize) = value,
-                    1 => vm.store_global_value(agent, atom(inst.b()), value)?,
+                    1 => vm.store_global_value(agent, inst.imm(), value)?,
                     2 => {
                         let binding = body
                             .side
@@ -2460,13 +2466,13 @@ pub fn run_core(
             }
             Op::CallIdent => {
                 let argc = inst.a() as usize;
-                vm.do_call_fast_ident(agent, atom(inst.b()), argc, run.env_constant)?;
+                vm.do_call_fast_ident(agent, inst.imm(), argc, run.env_constant)?;
                 if let Some(outcome) = vm.withdrawn_call_outcome() {
                     return Ok(outcome);
                 }
             }
             Op::TailCallGlobal => {
-                return vm.do_tail_call_global(agent, atom(inst.b()), inst.a() as usize, &carrier);
+                return vm.do_tail_call_global(agent, inst.imm(), inst.a() as usize, &carrier);
             }
             Op::TailCallSlot => {
                 return vm.do_tail_call_slot(agent, inst.b() as usize, inst.a() as usize, &carrier);
@@ -2571,7 +2577,7 @@ pub fn run_core(
             }
             Op::GetPrivate => {
                 let object = vm.pop();
-                let name_id = crate::context::resolve_private_name(agent, atom(inst.b()))?.id;
+                let name_id = crate::context::resolve_private_name(agent, inst.imm())?.id;
                 let value = crate::context::private_get(agent, &object, name_id)?;
                 vm.stack.push(value);
             }
@@ -2581,7 +2587,7 @@ pub fn run_core(
                 let mut roots = crux::heap::RootScope::new();
                 roots.root_value(value);
                 roots.root_value(object);
-                let name_id = crate::context::resolve_private_name(agent, atom(inst.b()))?.id;
+                let name_id = crate::context::resolve_private_name(agent, inst.imm())?.id;
                 let op = assign_op(inst.a())
                     .ok_or_else(|| internal(Op::AssignPrivate, "unknown assign op"))?;
                 let new = match op {
@@ -2617,7 +2623,7 @@ pub fn run_core(
                 roots.root_value(new);
                 let name = match key {
                     Some(key) => PropertyKeyName::Key(to_property_key(agent, &key)?),
-                    None => PropertyKeyName::Name(atom(inst.b())),
+                    None => PropertyKeyName::Name(inst.imm()),
                 };
                 crate::context::put_value(
                     agent,
@@ -2646,7 +2652,7 @@ pub fn run_core(
                     .ok_or_else(|| internal(Op::UpdatePrivate, "unknown update op"))?;
                 let prefix = inst.a() & 2 != 0;
                 let (old_numeric, new) = update_value(agent, &op, &old)?;
-                let name_id = crate::context::resolve_private_name(agent, atom(inst.b()))?.id;
+                let name_id = crate::context::resolve_private_name(agent, inst.imm())?.id;
                 crate::context::private_set(agent, &object, name_id, new)?;
                 vm.stack.push(if prefix { new } else { old_numeric });
             }
@@ -2658,7 +2664,7 @@ pub fn run_core(
                         "Cannot use 'in' operator to search for a property in a non-object".into(),
                     ));
                 }
-                let name_id = crate::context::resolve_private_name(agent, atom(inst.b()))?.id;
+                let name_id = crate::context::resolve_private_name(agent, inst.imm())?.id;
                 vm.stack.push(Value::Boolean(crate::context::private_in(
                     &object, name_id,
                 )?));
@@ -2666,20 +2672,19 @@ pub fn run_core(
 
             // ----- reference machinery -----
             Op::ResolveVarIdent => {
-                let reference = resolve_binding(agent, &crux::lookup(atom(inst.b())), vm.strict)?;
+                let reference = resolve_binding(agent, &crux::lookup(inst.imm()), vm.strict)?;
                 vm.var_ref_stack.push(reference);
             }
             Op::ResolveIdentStore => {
                 if !(run.env_constant && vm.globals_unshadowed) {
-                    let reference =
-                        resolve_binding(agent, &crux::lookup(atom(inst.b())), vm.strict)?;
+                    let reference = resolve_binding(agent, &crux::lookup(inst.imm()), vm.strict)?;
                     vm.var_ref_stack.push(reference);
                 }
             }
             Op::ResolveMemberRefName => {
                 let object = vm.pop();
                 let reference =
-                    member_reference(&object, &PropertyKeyName::Name(atom(inst.b())), vm.strict);
+                    member_reference(&object, &PropertyKeyName::Name(inst.imm()), vm.strict);
                 vm.var_ref_stack.push(reference);
             }
             Op::ResolveMemberRefComputed => {
@@ -2699,7 +2704,7 @@ pub fn run_core(
                 let object = vm.pop();
                 let mut roots = crux::heap::RootScope::new();
                 roots.root_value(object);
-                let name_id = crate::context::resolve_private_name(agent, atom(inst.b()))?.id;
+                let name_id = crate::context::resolve_private_name(agent, inst.imm())?.id;
                 vm.var_ref_stack.push(Reference {
                     base: ReferenceBase::Value(object),
                     name: PropertyKey::from_utf8(""),
@@ -2713,7 +2718,7 @@ pub fn run_core(
                 let base = vm.vm_super_base(agent)?;
                 let reference = Reference {
                     base: ReferenceBase::Value(base),
-                    name: PropertyKey::from_js_string(&crux::lookup(atom(inst.b()))),
+                    name: PropertyKey::from_js_string(&crux::lookup(inst.imm())),
                     strict: vm.strict,
                     this_value: Some(this),
                     private_name: None,
@@ -2797,7 +2802,7 @@ pub fn run_core(
                 vm.stack.push(if prefix { new } else { old_numeric });
             }
             Op::SetFunctionName => {
-                let name = atom(inst.b());
+                let name = inst.imm();
                 let value = vm.pop();
                 // The atom's string box may allocate and collect; the popped
                 // value is otherwise unrooted until the stack push below.
@@ -2925,12 +2930,6 @@ pub(crate) fn carrier_for(body: &CompiledBody) -> CompiledBody {
         strict: body.strict,
     };
     make_carrier(core.as_ref(), &run)
-}
-
-/// The lowering stores an `AtomId` directly in `b` (trapping when it does not
-/// fit), so the operand is the atom itself, not a side-table index.
-fn atom(index: u16) -> crux::AtomId {
-    index as crux::AtomId
 }
 
 /// Execute the declaration/environment form a [`DeclSite`] names. Returns
