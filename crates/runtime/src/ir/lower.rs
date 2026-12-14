@@ -101,11 +101,14 @@
 //! The register lane is lowered, not trapped: a `RunRegBody` step becomes one
 //! `Op::RunRegBody` addressing its leaf program in `reg_bodies`, and a fused loop
 //! head becomes one `Op::FastLoopHead` addressing its `loop_heads` entry. The
-//! accumulator counter forms (`PushAcc`/`PopAcc`/`IncAcc`/`DecAcc` and the
-//! counter compound RHS), the reference machinery (the member/super update forms
-//! and the pre-resolved reference steps), private reference targets, the
-//! implicit-callee self-tail-call forms, and any logical-assign shape the op set
-//! cannot express remain [`Op::Trap`].
+//! accumulator counter forms lower too: `PushAcc`/`PopAcc`/`IncAcc`/`DecAcc`
+//! become the same-named ops, `FastLoopBind`/`FastLoopStore` address a
+//! `loop_vars` entry (with the optional `loop_num` slot in `b`), and the counter
+//! compound RHS rides in `compound_rhs` like every other RHS shape. The
+//! reference machinery (the member/super update forms and the pre-resolved
+//! reference steps), private reference targets, the implicit-callee self-tail-call
+//! forms, and any logical-assign shape the op set cannot express remain
+//! [`Op::Trap`].
 #![allow(dead_code)]
 
 use crux::handle::Handle;
@@ -116,7 +119,7 @@ use super::core_body::{
     ClosureSite, CoreBody, DeclSite, GlobalGuard, LoopHead, MemberGuard, SideTables, YieldStarSite,
 };
 use super::isa::{Inst, NONE, NONE_A, NONE_B, Op};
-use super::{CatchHandler, CompiledBody, CompoundRhs, FastLoopVar, Handler, RelLimit, Step};
+use super::{CatchHandler, CompiledBody, FastLoopVar, Handler, RelLimit, Step};
 
 const COMPLETION_SET: u8 = 0;
 const COMPLETION_RESET: u8 = 1;
@@ -619,6 +622,24 @@ impl Lowerer {
         self.slot_op(Op::StoreLocal, store_slot);
     }
 
+    /// A `FastLoopBind`/`FastLoopStore`: the loop's binding (a frame slot or a
+    /// declared global) rides in `loop_vars[imm]`, and `b` carries the optional
+    /// `loop_num` frame slot (the Number route) or [`NONE_B`].
+    fn loop_counter_op(&mut self, op: Op, var: FastLoopVar, num: Option<usize>) {
+        let b = match num {
+            Some(slot) => match u16::try_from(slot) {
+                Ok(b) => b,
+                Err(_) => {
+                    self.trap();
+                    return;
+                }
+            },
+            None => NONE_B,
+        };
+        let index = self.side.push_loop_var(var);
+        self.op_ab_imm(op, 0, b, index);
+    }
+
     fn fast_loop_head(
         &mut self,
         var: FastLoopVar,
@@ -695,18 +716,15 @@ impl Lowerer {
                 self.op_a(Op::Completion, COMPLETION_SET);
             }
             Step::InitLocal { slot } => self.slot_op(Op::InitLocal, *slot),
-            Step::FusedCompoundLocal { slot, op, rhs } => match rhs {
-                CompoundRhs::Counter => {
-                    // The accumulator loop counter has no core representation.
-                    self.trap();
-                }
-                rhs => {
-                    let index = self.side.push_compound_rhs(*rhs);
-                    self.slot_op(Op::LoadLocal, *slot);
-                    self.op_ab_imm(Op::Binary, *op as u8, NONE_B, index);
-                    self.slot_op(Op::StoreLocal, *slot);
-                }
-            },
+            Step::FusedCompoundLocal { slot, op, rhs } => {
+                // Every RHS shape, including the enclosing accumulator loop's
+                // counter, rides in `compound_rhs`; `Op::Binary` reads a
+                // `Counter` entry from `Vm::loop_counter`.
+                let index = self.side.push_compound_rhs(*rhs);
+                self.slot_op(Op::LoadLocal, *slot);
+                self.op_ab_imm(Op::Binary, *op as u8, NONE_B, index);
+                self.slot_op(Op::StoreLocal, *slot);
+            }
             Step::UpdateLocal { slot, op, prefix } => {
                 self.slot_op_a(Op::IncDec, update_a(*op, *prefix), *slot);
             }
@@ -1330,18 +1348,20 @@ impl Lowerer {
                 body_start,
                 after,
             } => self.fast_loop_head(*var, *op, *limit, *inc, *body_start, *after),
-            Step::FastLoopBind { num: None, .. } | Step::FastLoopStore { num: None, .. } => {
-                self.op(Op::Nop);
+            Step::FastLoopBind { var, num } => {
+                self.loop_counter_op(Op::FastLoopBind, *var, *num);
             }
-            Step::FastLoopBind { num: Some(_), .. } | Step::FastLoopStore { num: Some(_), .. } => {
-                self.trap()
+            Step::FastLoopStore { var, num } => {
+                self.loop_counter_op(Op::FastLoopStore, *var, *num);
             }
-            Step::BuilderBind { slot: None } | Step::BuilderStore { slot: None } => {
-                self.op(Op::Nop);
-            }
-            Step::BuilderBind { slot: Some(_) } | Step::BuilderStore { slot: Some(_) } => {
-                self.trap();
-            }
+            Step::BuilderBind { slot } => match slot {
+                Some(slot) => self.slot_op(Op::BuilderBind, *slot),
+                None => self.op(Op::Nop),
+            },
+            Step::BuilderStore { slot } => match slot {
+                Some(slot) => self.slot_op(Op::BuilderStore, *slot),
+                None => self.op(Op::Nop),
+            },
 
             // The register-lane body is the core ISA's pre-built fusion
             // artifact: the whole certified loop body runs in one dispatch
@@ -1351,10 +1371,10 @@ impl Lowerer {
                 self.op_imm(Op::RunRegBody, index);
             }
 
-            // The accumulator counter forms stay on the step path (the core
-            // seam declines the accumulator loop), so a certified loop never
-            // lowers them.
-            Step::PushAcc | Step::PopAcc | Step::IncAcc | Step::DecAcc => self.trap(),
+            Step::PushAcc => self.op(Op::PushAcc),
+            Step::PopAcc => self.op(Op::PopAcc),
+            Step::IncAcc => self.op(Op::IncAcc),
+            Step::DecAcc => self.op(Op::DecAcc),
 
             Step::LoadContextSlot { depth, index } => {
                 self.context_op(Op::LoadContext, *depth, *index);

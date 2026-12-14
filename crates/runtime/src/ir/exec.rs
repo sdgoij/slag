@@ -10,7 +10,12 @@
 //!
 //! * The operand stack is [`Vm::stack`]; the "accumulator" is its top. Ops that
 //!   produce the accumulator push, ops that consume it pop, exactly like the
-//!   stack machine the `Step` stream already is.
+//!   stack machine the `Step` stream already is. The fused loop counter is the
+//!   one exception: it lives in `Vm::loop_counter` (a raw f64), and
+//!   `PushAcc`/`PopAcc` are the explicit bridge between the value stack and
+//!   that field, exactly as the `Step` VM's `PushAcc`/`PopAcc`. `Vm::acc`
+//!   remains the register executor's own scratch and is not touched by these
+//!   ops.
 //! * Atom operands are raw: the lowering stores the `AtomId` in `b` and traps
 //!   when it does not fit `u16`, so there is no atom side table.
 //! * `imm` jump displacements are relative to the instruction (`Inst::jump_target`);
@@ -783,6 +788,41 @@ pub fn run_core(
                     vm.ip = head.after;
                 }
             }
+            Op::FastLoopBind => {
+                // Seed the dedicated counter (and, on the `num` route, the
+                // loop's Number slot) from the loop binding, exactly like the
+                // `Step` VM's `FastLoopBind`.
+                let var = *body
+                    .side
+                    .loop_vars
+                    .get(inst.imm() as usize)
+                    .ok_or_else(|| internal(Op::FastLoopBind, "loop var out of range"))?;
+                vm.fast_loop_bind(agent, var, loop_num_slot(inst.b()))?;
+            }
+            Op::FastLoopStore => {
+                let var = *body
+                    .side
+                    .loop_vars
+                    .get(inst.imm() as usize)
+                    .ok_or_else(|| internal(Op::FastLoopStore, "loop var out of range"))?;
+                vm.fast_loop_store(agent, var, loop_num_slot(inst.b()))?;
+            }
+            Op::PushAcc => vm.stack.push(Value::Number(vm.loop_counter)),
+            Op::PopAcc => {
+                // The accumulator-path counter store is gated to a Number RHS,
+                // so the popped value is a Number; the release fallback keeps
+                // a gate bug from panicking the process.
+                let value = vm.pop();
+                debug_assert!(
+                    value.is_number(),
+                    "the acc-path counter store is gated to a Number"
+                );
+                vm.loop_counter = value.as_number().unwrap_or(0.0);
+            }
+            Op::IncAcc => vm.loop_counter += 1.0,
+            Op::DecAcc => vm.loop_counter -= 1.0,
+            Op::BuilderBind => vm.builder_bind(inst.b() as usize),
+            Op::BuilderStore => vm.builder_store(inst.b() as usize),
 
             // ----- calls -----
             Op::Call => {
@@ -3318,6 +3358,12 @@ fn record_arguments_object(vm: &Vm, agent: &mut Agent, value: Value) -> Result<(
         *context.arguments_object.borrow_mut() = Some(value);
     }
     Ok(())
+}
+
+/// The optional `loop_num` frame slot of a `FastLoopBind`/`FastLoopStore`
+/// (`NONE_B` means the Number route was not planned).
+fn loop_num_slot(b: u16) -> Option<usize> {
+    if b == NONE_B { None } else { Some(b as usize) }
 }
 
 /// Resolve the argument count of a call-family op: a static `a`, or the

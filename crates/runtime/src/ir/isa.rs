@@ -350,6 +350,38 @@ pub enum Op {
     /// increment the counter, re-test it against the limit, and jump back to
     /// the body (or forward out of the loop).
     FastLoopHead,
+    /// Push the fused loop counter (`Vm::loop_counter`, a raw f64) onto the
+    /// value stack as a Number. The core interpreter's accumulator is the
+    /// stack top; this op is the explicit bridge from the dedicated counter
+    /// field into that stack. No operands.
+    PushAcc,
+    /// Pop the value stack into the fused loop counter
+    /// (`Vm::loop_counter`). The compiler's accumulator gate admits only a
+    /// Number, so the popped value is one. No operands.
+    PopAcc,
+    /// Add one to the fused loop counter in place, with no stack effect. No
+    /// operands.
+    IncAcc,
+    /// Subtract one from the fused loop counter in place, with no stack
+    /// effect (see `IncAcc`). No operands.
+    DecAcc,
+    /// Seed the fused loop counter from the loop's binding: `imm` indexes
+    /// [`super::core_body::SideTables::loop_vars`] (a frame slot or a
+    /// declared global). When `b` is not [`NONE_B`] it is also the frame
+    /// slot whose Number seeds `Vm::loop_num` (the `num: Some(slot)`
+    /// route).
+    FastLoopBind,
+    /// Write the fused loop counter back to the loop's binding: `imm`
+    /// indexes [`super::core_body::SideTables::loop_vars`], exactly as
+    /// `FastLoopBind`; when `b` is not [`NONE_B`] `Vm::loop_num` is written
+    /// back to that frame slot first.
+    FastLoopStore,
+    /// Seed the per-Vm string builder from the frame slot in `b`. The
+    /// `BuilderBind { slot: None }` placeholder lowers to `Nop`.
+    BuilderBind,
+    /// Materialize the per-Vm string builder back into the frame slot in
+    /// `b`. The `BuilderStore { slot: None }` placeholder lowers to `Nop`.
+    BuilderStore,
     /// Reached on an invalid opcode byte, never emitted.
     Trap,
 }
@@ -501,6 +533,14 @@ impl Op {
         Op::Nop,
         Op::RunRegBody,
         Op::FastLoopHead,
+        Op::PushAcc,
+        Op::PopAcc,
+        Op::IncAcc,
+        Op::DecAcc,
+        Op::FastLoopBind,
+        Op::FastLoopStore,
+        Op::BuilderBind,
+        Op::BuilderStore,
         Op::Trap,
     ];
 
