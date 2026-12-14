@@ -311,10 +311,10 @@ impl Compiler {
         let call_cells = (0..self.call_sites)
             .map(|_| std::cell::Cell::new(CallCell::default()))
             .collect();
-        let call_templates = std::cell::RefCell::new(vec![None; self.call_sites as usize]);
         let context_free = self.is_function
             && self.scope_defs.is_empty()
             && context_free_code(&self.code, &self.consts);
+        let has_int_regions = !self.int_regions.is_empty();
         let mut chunk = Chunk {
             code: self.code,
             consts: self.consts,
@@ -328,9 +328,9 @@ impl Compiler {
             member_primitives,
             global_names: self.global_names,
             call_cells,
-            call_templates,
             supers: Vec::new(),
             int_regions: self.int_regions,
+            has_int_regions,
             templates: self.templates,
             object_sites: self.object_sites,
             template_objects: self.template_objects,
@@ -2986,9 +2986,9 @@ fn fallback_chunk(creation: FunctionCreation) -> Chunk {
         member_primitives: Vec::new(),
         global_names: Vec::new(),
         call_cells: Vec::new(),
-        call_templates: std::cell::RefCell::new(Vec::new()),
         supers: Vec::new(),
         int_regions: Vec::new(),
+        has_int_regions: false,
         templates: Vec::new(),
         object_sites: Vec::new(),
         template_objects: Vec::new(),

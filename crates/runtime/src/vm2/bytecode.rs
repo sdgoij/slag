@@ -10,7 +10,7 @@
 //! by every active VM2 call: a function frame's arguments arrive in its first
 //! registers and its return value leaves in `r0`.
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::rc::Rc;
 
 use crux::handle::Handle;
@@ -347,17 +347,17 @@ pub struct Chunk {
     /// `LOAD_GLOBAL`/`STORE_GLOBAL` instruction.
     pub global_names: Vec<GlobalName>,
     /// The per-site call inline caches, addressed by the immediate of `CALL`.
+    /// A resolved chunk pointer stays valid because the VM2 function registry
+    /// pins every instantiated template for the thread's lifetime.
     pub call_cells: Vec<Cell<CallCell>>,
-    /// The resolved VM2 chunk for each call site, validated by the call cell's
-    /// function id and replaced when the callee changes. A strong reference is
-    /// safe because the VM2 function registry already pins every instantiated
-    /// template for the thread's lifetime.
-    pub call_templates: RefCell<Vec<Option<Rc<Chunk>>>>,
     /// Fused step sequences addressed by the immediate of `SUPER`.
     pub supers: Vec<SuperInsn>,
     /// Compiled unboxed int32 loop regions addressed by `INT_ENTER`/
     /// `INT_EXIT`/`INT_CHECK_TARGETS`.
     pub int_regions: Vec<IntRegion>,
+    /// Whether `int_regions` is non-empty; frames without a region skip the
+    /// int-register window resize.
+    pub has_int_regions: bool,
     /// Cooked quasi lists addressed by the immediate of `TEMPLATE_JOIN`.
     pub templates: Vec<Box<[JsString]>>,
     /// Method and accessor definitions addressed by the immediate of
@@ -535,11 +535,21 @@ pub struct IntRegion {
     pub exit: u32,
 }
 
-/// A call-site inline-cache cell: the monomorphic callee's function identity.
-/// `fn_id == 0` is empty.
-#[derive(Debug, Clone, Copy, Default)]
+/// A call-site inline-cache cell: the monomorphic callee's function identity
+/// and its resolved chunk. `fn_id == 0` and a null chunk is empty.
+#[derive(Debug, Clone, Copy)]
 pub struct CallCell {
     pub fn_id: u64,
+    pub chunk: *const Chunk,
+}
+
+impl Default for CallCell {
+    fn default() -> Self {
+        Self {
+            fn_id: 0,
+            chunk: std::ptr::null(),
+        }
+    }
 }
 
 /// One captured-binding environment shape.

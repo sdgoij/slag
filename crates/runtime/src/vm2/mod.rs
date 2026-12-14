@@ -922,6 +922,178 @@ mod tests {
     }
 
     #[test]
+    fn leaf_lane_marks_pure_numeric_bodies_only() {
+        let program = parser::parse_script(
+            "function add(a, b) { return a + b; }\n\
+             function branchy(a) { if (a) { return 1; } return 2; }\n\
+             function captured(x) { return function (y) { return x + y; }; }\n\
+             function readGlobal(a) { return a + outside; }\n\
+             add(1, 2)",
+        )
+        .expect("parse");
+        let chunk = compiler::compile_script_with(&program, false, true).expect("compile");
+        assert!(super::exec::leaf_eligible(&chunk.functions[0].chunk));
+        assert!(!super::exec::leaf_eligible(&chunk.functions[1].chunk));
+        assert!(!super::exec::leaf_eligible(&chunk.functions[2].chunk));
+        assert!(!super::exec::leaf_eligible(&chunk.functions[3].chunk));
+    }
+
+    #[test]
+    fn leaf_calls_handle_numbers_arity_and_non_number_fallbacks() {
+        assert_eq!(
+            number(
+                "function add(a, b) { return a + b; }\n\
+                 var s = 0;\n\
+                 for (var i = 0; i < 1000; i++) { s = add(s, i) | 0; }\n\
+                 s"
+            ),
+            499500.0
+        );
+        assert_eq!(
+            number(
+                "function add(a, b) { return a + b; }\n\
+                 function probe() {\n\
+                   var a = add();\n\
+                   var b = add(1);\n\
+                   var c = add(1, 2, 3);\n\
+                   return (a !== a ? 100 : 0) + (b !== b ? 10 : 0) + (c === 3 ? 1 : 0);\n\
+                 }\n\
+                 probe()"
+            ),
+            111.0
+        );
+        assert_eq!(
+            text(
+                "function add(a, b) { return a + b; }\n\
+                 add('a', 'b') + ':' + add(1, 2, 3)"
+            ),
+            "ab:3"
+        );
+        assert_eq!(
+            number("function add(a, b) { return a + b; } add(1.5, 2.5)"),
+            4.0
+        );
+    }
+
+    #[test]
+    fn leaf_calls_preserve_recursion_closures_methods_and_constructors() {
+        assert_eq!(
+            number(
+                "function fib(n) { if (n < 2) { return n; } return fib(n - 1) + fib(n - 2); }\n\
+                 fib(10)"
+            ),
+            55.0
+        );
+        assert_eq!(
+            number(
+                "function add(a, b) { return a + b; }\n\
+                 function outer(x) { return add(add(x, 1), 2); }\n\
+                 outer(4)"
+            ),
+            7.0
+        );
+        assert_eq!(
+            number(
+                "function make(x) { return function (y) { return x + y; }; }\n\
+                 make(3)(4)"
+            ),
+            7.0
+        );
+        assert_eq!(
+            number(
+                "function make() { return function (a, b) { return a + b; }; }\n\
+                 make()(2, 5)"
+            ),
+            7.0
+        );
+        assert_eq!(
+            number(
+                "var o = { v: 10, m: function (x) { return this.v + x; } };\n\
+                 o.m(5)"
+            ),
+            15.0
+        );
+        assert_eq!(
+            number("var o = { m: function (a, b) { return a * b; } }; o.m(3, 4)"),
+            12.0
+        );
+        assert_eq!(number("function C(x) { this.x = x; } new C(7).x"), 7.0);
+        assert_eq!(
+            number(
+                "function C(x) { return x + 1; }\n\
+                 var o = new C(5);\n\
+                 (o instanceof C ? 100 : 0) + (typeof o === 'object' ? 10 : 0)"
+            ),
+            110.0
+        );
+    }
+
+    #[test]
+    fn leaf_call_cache_invalidates_when_callee_changes() {
+        assert_eq!(
+            number(
+                "function f(a) { return a + 1; }\n\
+                 function g(a) { return a * 2; }\n\
+                 var s = 1;\n\
+                 for (var i = 0; i < 5; i++) { s = ((i & 1) === 0 ? f : g)(s); }\n\
+                 s"
+            ),
+            11.0
+        );
+    }
+
+    #[test]
+    fn leaf_and_generic_calls_preserve_caller_int_regions() {
+        let source = "function add(a, b) { return a + b; }\n\
+             function pick(a) { if (a > 0) { return a; } return -a; }\n\
+             function caller(n) {\n\
+               var s = 0;\n\
+               for (var i = 0; i < n; i++) { s = (s + i) | 0; }\n\
+               var t = 0;\n\
+               for (var j = 0; j < n; j++) { t = add(t, j) | 0; }\n\
+               var present = 0;\n\
+               for (var k = 0; k < n; k++) { present = present + pick(k - 5); }\n\
+               var u = 0;\n\
+               for (var m = 0; m < n; m++) { u = (u + 1) | 0; }\n\
+               return s + t + present + u;\n\
+             }\n\
+             caller(10)";
+        let chunk = compiled_chunk(source, true);
+        assert!(
+            chunk
+                .functions
+                .iter()
+                .any(|template| template.chunk.has_int_regions)
+        );
+        assert_number_both(source, 125.0);
+    }
+
+    #[test]
+    fn leaf_calls_survive_gc_stress_in_allocation_heavy_caller() {
+        let mut agent = Agent::new();
+        let realm = agent.initialize_host_defined_realm().expect("realm");
+        agent.set_gc_stress(true);
+        let result = eval_vm2_in_realm(
+            &mut agent,
+            realm,
+            "function add(a, b) { return a + b; }\n\
+             function make(seed) { var object = { v: seed }; return object; }\n\
+             var s = 0;\n\
+             for (var i = 0; i < 40; i++) {\n\
+               var o = { v: i };\n\
+               var m = make(i);\n\
+               var a = [o, m, { v: i + 1 }];\n\
+               s = add(s, a.length + o.v + m.v) | 0;\n\
+             }\n\
+             s",
+            true,
+        );
+        agent.set_gc_stress(false);
+        let value = result.expect("gc-stress leaf calls");
+        assert_eq!(value.as_number(), Some(1680.0));
+    }
+
+    #[test]
     fn functions_use_vm2_frames_and_closures_capture() {
         assert_eq!(
             number(

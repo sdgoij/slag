@@ -7,7 +7,7 @@
 //! register window are registered with the collector, so an allocation inside
 //! a builtin cannot sweep a value that only a register holds.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -40,10 +40,11 @@ pub fn run(agent: &mut crate::agent::Agent, chunk: Chunk) -> Result<Value, JsErr
     let registers = (root.registers as usize).max(1);
     let stack = vec![Value::Undefined; registers];
     let ints = vec![0i32; registers];
-    let _root_guard = ActiveRootGuard::enter(&root, &stack);
+    let stack_root = Rc::new(StackRoot::new(&stack));
+    let _root_guard = ActiveRootGuard::enter(&root, &stack_root);
     let mut frames = Vec::with_capacity(4);
     frames.push(Frame {
-        chunk: Rc::clone(&root),
+        chunk: ChunkRef::Owned(Rc::clone(&root)),
         ip: 0,
         base: 0,
         env: base_env,
@@ -57,6 +58,8 @@ pub fn run(agent: &mut crate::agent::Agent, chunk: Chunk) -> Result<Value, JsErr
         frames,
         env_stack: Vec::with_capacity(4),
         pending_call: Vm2Call::empty(),
+        stack_root,
+        leaf_regs: [Value::Undefined; LEAF_REGISTERS],
     };
     register_hoisted(agent, &root, base_env, strict)?;
     let result = execute(agent, &mut state);
@@ -74,6 +77,8 @@ const FRAME_CONTEXT_PUSHED: u8 = 1;
 const FRAME_STRICT: u8 = 2;
 const FRAME_CONSTRUCT: u8 = 4;
 
+const LEAF_REGISTERS: usize = 256;
+
 const PRIMITIVE_NONE: u8 = 0;
 const PRIMITIVE_STRING: u8 = 1;
 const PRIMITIVE_NUMBER: u8 = 2;
@@ -81,8 +86,62 @@ const PRIMITIVE_BOOLEAN: u8 = 3;
 const PRIMITIVE_BIGINT: u8 = 4;
 const PRIMITIVE_SYMBOL: u8 = 5;
 
+#[derive(Clone, Copy)]
+struct PinnedChunk(*const Chunk);
+
+impl PinnedChunk {
+    fn from_rc(chunk: &Rc<Chunk>) -> Self {
+        Self(Rc::as_ptr(chunk))
+    }
+
+    fn get(&self) -> &Chunk {
+        // SAFETY: every PinnedChunk points at a chunk owned by a VM2_FUNCTIONS
+        // entry, which is never removed and keeps its Rc<Chunk> alive for the
+        // thread's lifetime. Every frame using it finishes before that.
+        unsafe { &*self.0 }
+    }
+}
+
+#[derive(Clone)]
+enum ChunkRef {
+    Owned(Rc<Chunk>),
+    Pinned(PinnedChunk),
+}
+
+impl ChunkRef {
+    fn as_chunk(&self) -> &Chunk {
+        match self {
+            Self::Owned(chunk) => chunk,
+            Self::Pinned(pinned) => pinned.get(),
+        }
+    }
+}
+
+struct StackRoot {
+    ptr: Cell<*const Value>,
+    len: Cell<usize>,
+}
+
+impl StackRoot {
+    fn new(stack: &[Value]) -> Self {
+        Self {
+            ptr: Cell::new(stack.as_ptr()),
+            len: Cell::new(stack.len()),
+        }
+    }
+
+    fn update(&self, stack: &[Value]) {
+        self.ptr.set(stack.as_ptr());
+        self.len.set(stack.len());
+    }
+
+    fn set_len(&self, len: usize) {
+        self.len.set(len);
+    }
+}
+
 struct Frame {
-    chunk: Rc<Chunk>,
+    chunk: ChunkRef,
     env: EnvRef,
     ip: u32,
     base: u32,
@@ -97,6 +156,8 @@ struct ExecState {
     frames: Vec<Frame>,
     env_stack: Vec<EnvRef>,
     pending_call: Vm2Call,
+    stack_root: Rc<StackRoot>,
+    leaf_regs: [Value; LEAF_REGISTERS],
 }
 
 enum FrameOutcome {
@@ -107,7 +168,7 @@ enum FrameOutcome {
 
 struct Vm2Call {
     callee: Value,
-    chunk: Option<Rc<Chunk>>,
+    chunk: Option<ChunkRef>,
     args_start: u32,
     return_dest: u8,
     argc: u8,
@@ -136,13 +197,23 @@ fn execute(agent: &mut crate::agent::Agent, state: &mut ExecState) -> Result<Val
         frames,
         env_stack,
         pending_call,
+        stack_root,
+        leaf_regs,
     } = state;
     loop {
         let Some(frame) = frames.last_mut() else {
             return Err(malformed("no active frame"));
         };
-        let outcome = run_frame(agent, stack, ints, env_stack, frame, pending_call)
-            .map_err(|error| *error)?;
+        let outcome = run_frame(
+            agent,
+            stack,
+            ints,
+            env_stack,
+            leaf_regs,
+            frame,
+            pending_call,
+        )
+        .map_err(|error| *error)?;
         match outcome {
             FrameOutcome::Return(value) => {
                 let Some(returning) = frames.pop() else {
@@ -154,8 +225,10 @@ fn execute(agent: &mut crate::agent::Agent, state: &mut ExecState) -> Result<Val
                 env_stack.truncate(returning.env_stack_base as usize);
                 let base = returning.base as usize;
                 stack.truncate(base);
-                ints.truncate(base);
-                sync_stack_root(stack);
+                if ints.len() > base {
+                    ints.truncate(base);
+                }
+                stack_root.set_len(stack.len());
                 if let Some(caller) = frames.last() {
                     let slot = caller.base as usize + returning.return_dest as usize;
                     let value = if returning.flags & FRAME_CONSTRUCT != 0 {
@@ -173,7 +246,15 @@ fn execute(agent: &mut crate::agent::Agent, state: &mut ExecState) -> Result<Val
                 }
             }
             FrameOutcome::Call => {
-                push_vm2_frame(agent, stack, ints, env_stack, frames, pending_call)?;
+                push_vm2_frame(
+                    agent,
+                    stack,
+                    ints,
+                    env_stack,
+                    frames,
+                    pending_call,
+                    stack_root,
+                )?;
             }
             FrameOutcome::FallOff => {
                 if frames.len() == 1 {
@@ -196,13 +277,22 @@ fn push_vm2_frame(
     env_stack: &[EnvRef],
     frames: &mut Vec<Frame>,
     setup: &mut Vm2Call,
+    stack_root: &StackRoot,
 ) -> Result<(), JsError> {
-    let Some(chunk) = setup.chunk.take() else {
+    let Some(chunk_ref) = setup.chunk.take() else {
         return Err(malformed("call outcome without a setup"));
     };
-    let params = chunk.params as usize;
-    let registers = (chunk.registers as usize).max(1);
-    let strict = chunk.strict;
+    let (params, registers, strict, context_free_word, needs_this, has_int_regions) = {
+        let chunk = chunk_ref.as_chunk();
+        (
+            chunk.params as usize,
+            (chunk.registers as usize).max(1),
+            chunk.strict,
+            chunk.context_free,
+            chunk.needs_this,
+            chunk.has_int_regions,
+        )
+    };
     let construct = setup.construct;
     let this = setup.this;
     setup.construct = false;
@@ -213,7 +303,10 @@ fn push_vm2_frame(
         .checked_add(registers)
         .ok_or_else(|| malformed("register window overflow"))?;
     stack.resize(new_len, Value::Undefined);
-    ints.resize(new_len, 0);
+    if has_int_regions {
+        ints.resize(new_len, 0);
+    }
+    stack_root.update(stack);
     let args_start = setup.args_start as usize;
     let argc = setup.argc as usize;
     let copy = argc.min(params);
@@ -223,7 +316,7 @@ fn push_vm2_frame(
     {
         return Err(malformed("call argument range out of bounds"));
     }
-    let mut context_free = chunk.context_free && copy == params;
+    let mut context_free = context_free_word && copy == params;
     for index in 0..copy {
         let value = stack[args_start + index];
         if context_free && !value.is_number() {
@@ -237,7 +330,6 @@ fn push_vm2_frame(
         };
         (caller.env, construct_flag)
     } else {
-        sync_stack_root(stack);
         let ValueKind::Function(function) = setup.callee.kind() else {
             return Err(malformed("VM2 callee is not a function"));
         };
@@ -271,7 +363,7 @@ fn push_vm2_frame(
         } else {
             (script_mod, parse_text)
         };
-        let binds_this = chunk.needs_this && this_mode != crate::function::ThisMode::Lexical;
+        let binds_this = needs_this && this_mode != crate::function::ThisMode::Lexical;
         let frame_env = if binds_this {
             crate::env::new_function_environment(
                 Some(closure_env),
@@ -322,7 +414,7 @@ fn push_vm2_frame(
     let env_stack_base =
         u32::try_from(env_stack.len()).map_err(|_| malformed("scope stack overflow"))?;
     frames.push(Frame {
-        chunk,
+        chunk: chunk_ref,
         env: frame_env,
         ip: 0,
         base: u32::try_from(new_base).map_err(|_| malformed("register window overflow"))?,
@@ -338,6 +430,7 @@ fn run_frame(
     stack: &mut [Value],
     ints: &mut [i32],
     env_stack: &mut Vec<EnvRef>,
+    leaf_regs: &mut [Value],
     frame: &mut Frame,
     pending_call: &mut Vm2Call,
 ) -> Result<FrameOutcome, Box<JsError>> {
@@ -350,6 +443,7 @@ fn run_frame(
         ..
     } = frame;
     let base = *frame_base as usize;
+    let chunk: &Chunk = chunk.as_chunk();
     let registers = (chunk.registers as usize).max(1);
     let Some(end) = base.checked_add(registers) else {
         return Err(malformed("register window overflow").into());
@@ -357,10 +451,15 @@ fn run_frame(
     let Some(regs) = stack.get_mut(base..end) else {
         return Err(malformed("frame register window out of range").into());
     };
-    let Some(ints) = ints.get_mut(base..end) else {
-        return Err(malformed("frame int window out of range").into());
+    let mut empty_ints: [i32; 0] = [];
+    let ints: &mut [i32] = if chunk.has_int_regions {
+        let Some(window) = ints.get_mut(base..end) else {
+            return Err(malformed("frame int window out of range").into());
+        };
+        window
+    } else {
+        &mut empty_ints
     };
-    let chunk: &Chunk = chunk;
     let code = chunk.code.as_slice();
     let code_len = code.len();
     let mut ip = *frame_ip as usize;
@@ -642,7 +741,13 @@ fn run_frame(
                 let this = regs[block + 1];
                 let args_start_rel = block + 2;
                 let args_end_rel = args_start_rel + argc;
-                if let Some(callee_chunk) = call_chunk_for(chunk, site, &callee) {
+                if let Some(pinned) = call_chunk_for(chunk, site, &callee) {
+                    if let Some(value) =
+                        try_leaf_call(pinned.get(), regs, args_start_rel, argc, leaf_regs)?
+                    {
+                        regs[a] = value;
+                        continue;
+                    }
                     let args_start = u32::try_from(base + args_start_rel)
                         .map_err(|_| malformed("register window overflow"))?;
                     let argc =
@@ -650,7 +755,7 @@ fn run_frame(
                     let return_dest = a as u8;
                     sync_frame!();
                     pending_call.callee = callee;
-                    pending_call.chunk = Some(callee_chunk);
+                    pending_call.chunk = Some(ChunkRef::Pinned(pinned));
                     pending_call.args_start = args_start;
                     pending_call.return_dest = return_dest;
                     pending_call.argc = argc;
@@ -672,7 +777,7 @@ fn run_frame(
                 let args_start_rel = block + 1;
                 let args_end_rel = args_start_rel + argc;
                 if crate::function::is_constructor(agent, &callee)
-                    && let Some(callee_chunk) = call_chunk_for(chunk, site, &callee)
+                    && let Some(pinned) = call_chunk_for(chunk, site, &callee)
                 {
                     let constructed = crate::function::construct_this_object(agent, &callee)?;
                     regs[a] = constructed;
@@ -682,7 +787,7 @@ fn run_frame(
                         u8::try_from(argc).map_err(|_| malformed("too many call arguments"))?;
                     sync_frame!();
                     pending_call.callee = callee;
-                    pending_call.chunk = Some(callee_chunk);
+                    pending_call.chunk = Some(ChunkRef::Pinned(pinned));
                     pending_call.args_start = args_start;
                     pending_call.return_dest = a as u8;
                     pending_call.argc = argc;
@@ -727,7 +832,10 @@ fn run_frame(
                     });
                     if intrinsic {
                         if let (Some(id), Some(cell)) = (fn_id, chunk.call_cells.get(site)) {
-                            cell.set(CallCell { fn_id: id });
+                            cell.set(CallCell {
+                                fn_id: id,
+                                chunk: std::ptr::null(),
+                            });
                         }
                     } else {
                         clear_call_cell(chunk, site);
@@ -1679,50 +1787,183 @@ fn const_error(name: &JsString) -> JsError {
     )
 }
 
-fn vm2_function_for(callee: &Value) -> Option<Rc<FunctionTemplate>> {
+fn vm2_chunk_for(callee: &Value) -> Option<PinnedChunk> {
     let ValueKind::Function(function) = callee.kind() else {
         return None;
     };
-    VM2_FUNCTIONS.with(|functions| functions.borrow().get(&function.id()).cloned())
+    VM2_FUNCTIONS.with(|functions| {
+        let functions = functions.borrow();
+        let template = functions.get(&function.id())?;
+        Some(PinnedChunk::from_rc(&template.chunk))
+    })
 }
 
 fn clear_call_cell(chunk: &Chunk, site: usize) {
     if let Some(cell) = chunk.call_cells.get(site) {
         cell.set(CallCell::default());
     }
-    if let Some(entry) = chunk.call_templates.borrow_mut().get_mut(site) {
-        *entry = None;
-    }
 }
 
-fn call_chunk_for(chunk: &Chunk, site: usize, callee: &Value) -> Option<Rc<Chunk>> {
+fn call_chunk_for(chunk: &Chunk, site: usize, callee: &Value) -> Option<PinnedChunk> {
     let ValueKind::Function(function) = callee.kind() else {
         clear_call_cell(chunk, site);
         return None;
     };
     let fn_id = function.id();
-    if chunk
-        .call_cells
-        .get(site)
-        .is_some_and(|cell| cell.get().fn_id == fn_id)
-    {
-        let cached = chunk.call_templates.borrow().get(site).cloned().flatten();
-        if let Some(resolved) = cached {
-            return Some(resolved);
+    if let Some(cell) = chunk.call_cells.get(site) {
+        let cached = cell.get();
+        if cached.fn_id == fn_id && !cached.chunk.is_null() {
+            return Some(PinnedChunk(cached.chunk));
         }
     }
-    let Some(template) = vm2_function_for(callee) else {
+    let Some(pinned) = vm2_chunk_for(callee) else {
         clear_call_cell(chunk, site);
         return None;
     };
-    let resolved = Rc::clone(&template.chunk);
     if let Some(cell) = chunk.call_cells.get(site) {
-        cell.set(CallCell { fn_id });
+        cell.set(CallCell {
+            fn_id,
+            chunk: pinned.0,
+        });
     }
-    if let Some(entry) = chunk.call_templates.borrow_mut().get_mut(site) {
-        *entry = Some(Rc::clone(&resolved));
+    Some(pinned)
+}
+
+pub(super) fn leaf_eligible(chunk: &Chunk) -> bool {
+    chunk.context_free
+        && chunk.supers.is_empty()
+        && !chunk.needs_this
+        && (chunk.registers as usize).max(1) <= LEAF_REGISTERS
+}
+
+fn try_leaf_call(
+    chunk: &Chunk,
+    caller_regs: &[Value],
+    args_start: usize,
+    argc: usize,
+    scratch: &mut [Value],
+) -> Result<Option<Value>, JsError> {
+    if !leaf_eligible(chunk) {
+        return Ok(None);
     }
-    Some(resolved)
+    let params = chunk.params as usize;
+    if argc < params {
+        return Ok(None);
+    }
+    let Some(args) = caller_regs.get(args_start..args_start + params) else {
+        return Ok(None);
+    };
+    if !args.iter().all(Value::is_number) {
+        return Ok(None);
+    }
+    let registers = (chunk.registers as usize).max(1);
+    let Some(window) = scratch.get_mut(..registers) else {
+        return Ok(None);
+    };
+    {
+        let Some(destination) = window.get_mut(..params) else {
+            return Ok(None);
+        };
+        destination.copy_from_slice(args);
+    }
+    execute_leaf_chunk(chunk, window)
+}
+
+fn execute_leaf_chunk(chunk: &Chunk, regs: &mut [Value]) -> Result<Option<Value>, JsError> {
+    let code = chunk.code.as_slice();
+    let mut ip = 0usize;
+    loop {
+        let Some(&word) = code.get(ip) else {
+            return Err(malformed("leaf chunk fell off its end"));
+        };
+        ip += 1;
+        let (opcode, a, b, c) = super::bytecode::unpack(word);
+        let a = a as usize;
+        let b = b as usize;
+        let c = c as usize;
+        match opcode {
+            op::MOVE | op::LOAD_LOCAL | op::STORE_LOCAL => {
+                let Some(&value) = regs.get(b) else {
+                    return Err(malformed("leaf register index out of range"));
+                };
+                let Some(slot) = regs.get_mut(a) else {
+                    return Err(malformed("leaf register index out of range"));
+                };
+                *slot = value;
+            }
+            op::LOAD_IMM => {
+                let Some(&imm) = code.get(ip) else {
+                    return Err(malformed("truncated instruction"));
+                };
+                ip += 1;
+                let Some(slot) = regs.get_mut(a) else {
+                    return Err(malformed("leaf register index out of range"));
+                };
+                *slot = Value::Number((imm as i32) as f64);
+            }
+            op::LOAD_CONST => {
+                let Some(&index) = code.get(ip) else {
+                    return Err(malformed("truncated instruction"));
+                };
+                ip += 1;
+                let Some(value) = chunk.consts.get(index as usize).copied() else {
+                    return Err(malformed("constant index out of range"));
+                };
+                if !value.is_number() {
+                    return Ok(None);
+                }
+                let Some(slot) = regs.get_mut(a) else {
+                    return Err(malformed("leaf register index out of range"));
+                };
+                *slot = value;
+            }
+            op::ADD_NUM
+            | op::SUB_NUM
+            | op::MUL_NUM
+            | op::DIV_NUM
+            | op::REM_NUM
+            | op::EXP_NUM
+            | op::BIT_AND_NUM
+            | op::BIT_OR_NUM
+            | op::BIT_XOR_NUM
+            | op::SHL_NUM
+            | op::SHR_NUM
+            | op::USHR_NUM => {
+                let operator = match opcode {
+                    op::ADD_NUM => BinaryOp::Add,
+                    op::SUB_NUM => BinaryOp::Sub,
+                    op::MUL_NUM => BinaryOp::Mul,
+                    op::DIV_NUM => BinaryOp::Div,
+                    op::REM_NUM => BinaryOp::Rem,
+                    op::EXP_NUM => BinaryOp::Exp,
+                    op::BIT_AND_NUM => BinaryOp::BitAnd,
+                    op::BIT_OR_NUM => BinaryOp::BitOr,
+                    op::BIT_XOR_NUM => BinaryOp::BitXor,
+                    op::SHL_NUM => BinaryOp::LeftShift,
+                    op::SHR_NUM => BinaryOp::RightShift,
+                    op::USHR_NUM => BinaryOp::UnsignedRightShift,
+                    _ => return Ok(None),
+                };
+                let (Some(&left), Some(&right)) = (regs.get(b), regs.get(c)) else {
+                    return Err(malformed("leaf register index out of range"));
+                };
+                let Some(value) = numeric_fast_binary_op(operator, left, right) else {
+                    return Ok(None);
+                };
+                let Some(slot) = regs.get_mut(a) else {
+                    return Err(malformed("leaf register index out of range"));
+                };
+                *slot = value;
+            }
+            op::RETURN => {
+                let Some(&value) = regs.get(a) else {
+                    return Err(malformed("leaf register index out of range"));
+                };
+                return Ok(Some(value));
+            }
+            _ => return Ok(None),
+        }
+    }
 }
 
 fn register_vm2_function(id: u64, template: Rc<FunctionTemplate>) {
@@ -3043,7 +3284,7 @@ fn malformed(reason: &str) -> JsError {
 }
 
 struct ActiveRoot {
-    stack: (*const Value, usize),
+    stack: Rc<StackRoot>,
     chunk: Rc<Chunk>,
 }
 
@@ -3061,7 +3302,8 @@ impl RootSource for Vm2RootSource {
         ACTIVE_ROOTS.with(|roots| {
             if let Ok(roots) = roots.try_borrow() {
                 for root in roots.iter() {
-                    trace_slice(root.stack, visit);
+                    let slice = (root.stack.ptr.get(), root.stack.len.get());
+                    trace_slice(slice, visit);
                     trace_chunk_tree(&root.chunk, visit);
                 }
             }
@@ -3116,11 +3358,11 @@ static VM2_ROOTS: Vm2RootSource = Vm2RootSource;
 struct ActiveRootGuard;
 
 impl ActiveRootGuard {
-    fn enter(chunk: &Rc<Chunk>, stack: &[Value]) -> Self {
+    fn enter(chunk: &Rc<Chunk>, stack: &Rc<StackRoot>) -> Self {
         crux::heap::register_root_source(&VM2_ROOTS);
         ACTIVE_ROOTS.with(|roots| {
             roots.borrow_mut().push(ActiveRoot {
-                stack: (stack.as_ptr(), stack.len()),
+                stack: Rc::clone(stack),
                 chunk: Rc::clone(chunk),
             });
         });
@@ -3134,15 +3376,6 @@ impl Drop for ActiveRootGuard {
             roots.borrow_mut().pop();
         });
     }
-}
-
-fn sync_stack_root(stack: &[Value]) {
-    ACTIVE_ROOTS.with(|roots| {
-        let mut roots = roots.borrow_mut();
-        if let Some(root) = roots.last_mut() {
-            root.stack = (stack.as_ptr(), stack.len());
-        }
-    });
 }
 
 #[cfg(test)]
@@ -3215,9 +3448,9 @@ mod tests {
             member_primitives: vec![std::cell::Cell::new(PrimitiveCell::default())],
             global_names: Vec::new(),
             call_cells: Vec::new(),
-            call_templates: std::cell::RefCell::new(Vec::new()),
             supers: Vec::new(),
             int_regions: Vec::new(),
+            has_int_regions: false,
             templates: Vec::new(),
             object_sites: Vec::new(),
             template_objects: Vec::new(),
@@ -3409,7 +3642,7 @@ mod tests {
         callee.context_free = true;
         let caller = chunk_with_member_cell();
         let mut frames = vec![Frame {
-            chunk: Rc::new(caller),
+            chunk: ChunkRef::Owned(Rc::new(caller)),
             env: caller_env,
             ip: 0,
             base: 0,
@@ -3418,11 +3651,12 @@ mod tests {
             flags: 0,
         }];
         let mut stack = vec![Value::Undefined, Value::Number(5.0)];
+        let stack_root = StackRoot::new(&stack);
         let mut ints = vec![0i32; 2];
         let env_stack: Vec<EnvRef> = Vec::new();
         let mut setup = Vm2Call {
             callee: Value::Undefined,
-            chunk: Some(Rc::new(callee)),
+            chunk: Some(ChunkRef::Owned(Rc::new(callee))),
             args_start: 1,
             return_dest: 0,
             argc: 1,
@@ -3437,12 +3671,42 @@ mod tests {
             &env_stack,
             &mut frames,
             &mut setup,
+            &stack_root,
         )
         .expect("push context-free frame");
         assert_eq!(frames.len(), 2);
         assert_eq!(frames[1].flags & FRAME_CONTEXT_PUSHED, 0);
         assert_eq!(agent.roots.execution_context_stack.len(), contexts);
         assert_eq!(stack[frames[1].base as usize], Value::Number(5.0));
+    }
+
+    #[test]
+    fn leaf_executor_runs_numeric_chunk_and_declines_non_numbers() {
+        let mut chunk = chunk_with_member_cell();
+        chunk.context_free = true;
+        chunk.params = 2;
+        chunk.registers = 5;
+        chunk.code = vec![
+            super::super::bytecode::pack(op::LOAD_LOCAL, 2, 0, 0),
+            super::super::bytecode::pack(op::LOAD_LOCAL, 3, 1, 0),
+            super::super::bytecode::pack(op::ADD_NUM, 2, 2, 3),
+            super::super::bytecode::pack(op::RETURN, 2, 0, 0),
+        ];
+        let mut scratch = [Value::Undefined; LEAF_REGISTERS];
+        let numbers = [number(2.0), number(3.0)];
+        assert_eq!(
+            try_leaf_call(&chunk, &numbers, 0, 2, &mut scratch).expect("leaf call"),
+            Some(number(5.0))
+        );
+        let strings = [text("a"), text("b")];
+        assert_eq!(
+            try_leaf_call(&chunk, &strings, 0, 2, &mut scratch).expect("decline strings"),
+            None
+        );
+        assert_eq!(
+            try_leaf_call(&chunk, &[number(2.0)], 0, 1, &mut scratch).expect("decline arity"),
+            None
+        );
     }
 
     #[test]
