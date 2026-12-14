@@ -294,7 +294,8 @@ pub mod op {
     /// Guard the region's hoisted member reads before entering an int region:
     /// each receiver must be a plain ordinary object whose named own data
     /// property is an int32, stored to the hoist's int temp; any miss jumps to
-    /// the region's boxed fallback. imm = the region index.
+    /// the region's boxed fallback. On success it also arms the region's exit
+    /// and fallback targets for preheader arithmetic. imm = the region index.
     pub const INT_HOIST_PROPS: u8 = TEMPLATE_OBJECT + 1;
     /// Entry guard: each dense-array receiver register must hold an Array with
     /// dense elements; any miss jumps to the region's boxed fallback. imm = the

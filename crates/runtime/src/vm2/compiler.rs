@@ -2189,6 +2189,13 @@ impl Compiler {
             return None;
         }
         plan.finalize_hoists();
+        let mut sites = Vec::new();
+        collect_int_test_invariants(test, &plan, &mut sites);
+        collect_int_update_invariants(update, &plan, &mut sites);
+        collect_int_stmt_invariants(body, &plan, &mut sites);
+        for site in sites {
+            plan.add_invariant(site);
+        }
         Some(plan)
     }
 
@@ -2372,6 +2379,10 @@ impl Compiler {
         for hoist in &mut plan.hoists {
             hoist.temp = self.alloc()?;
         }
+        for invariant in &mut plan.invariants {
+            invariant.temp = self.alloc()?;
+        }
+        let has_invariants = !plan.invariants.is_empty();
         let region_index = self.int_regions.len() as u32;
         let binds: Box<[IntBinding]> = plan
             .vars
@@ -2432,8 +2443,35 @@ impl Compiler {
         if !self.int_regions[region_index as usize].dense.is_empty() {
             self.emit_imm(op::INT_CHECK_DENSE, 0, 0, 0, region_index);
         }
-        if !self.int_regions[region_index as usize].hoists.is_empty() {
+        if !self.int_regions[region_index as usize].hoists.is_empty() || has_invariants {
             self.emit_imm(op::INT_HOIST_PROPS, 0, 0, 0, region_index);
+        }
+        if has_invariants {
+            for (value, temp) in &plan.literals {
+                self.emit_imm(op::INT_LOAD_IMM, *temp, 0, 0, *value as u32);
+            }
+            let pre_mark = self.next_reg;
+            for invariant in &plan.invariants {
+                self.next_reg = pre_mark;
+                let result =
+                    self.compile_int_expr_raw(&invariant.expr, plan, invariant.truncate)?;
+                if result != invariant.temp {
+                    let mut rewritten = false;
+                    if let Some(&word) = self.code.last() {
+                        let (opcode, dest, left, right) = super::bytecode::unpack(word);
+                        if dest == result && int_result_opcode(opcode) {
+                            let last = self.code.len() - 1;
+                            self.code[last] =
+                                super::bytecode::pack(opcode, invariant.temp, left, right);
+                            rewritten = true;
+                        }
+                    }
+                    if !rewritten {
+                        self.emit(op::INT_MOVE, invariant.temp, result, 0);
+                    }
+                }
+            }
+            self.next_reg = pre_mark;
         }
         for ((_, target), temp) in plan.vars.iter().zip(plan.temps.iter()) {
             match target {
@@ -2447,8 +2485,10 @@ impl Compiler {
         }
         let int_mark = self.next_reg;
         self.emit_imm(op::INT_ENTER, 0, 0, 0, region_index);
-        for (value, temp) in &plan.literals {
-            self.emit_imm(op::INT_LOAD_IMM, *temp, 0, 0, *value as u32);
+        if !has_invariants {
+            for (value, temp) in &plan.literals {
+                self.emit_imm(op::INT_LOAD_IMM, *temp, 0, 0, *value as u32);
+            }
         }
         let fast_top = self.here();
         let test_branch = self.compile_int_test(test, plan)?;
@@ -2577,13 +2617,37 @@ impl Compiler {
         plan: &IntLoopPlan,
         truncate: bool,
     ) -> Result<u8, JsError> {
+        self.compile_int_expr_inner(expr, plan, truncate, true)
+    }
+
+    fn compile_int_expr_raw(
+        &mut self,
+        expr: &Expr,
+        plan: &IntLoopPlan,
+        truncate: bool,
+    ) -> Result<u8, JsError> {
+        self.compile_int_expr_inner(expr, plan, truncate, false)
+    }
+
+    fn compile_int_expr_inner(
+        &mut self,
+        expr: &Expr,
+        plan: &IntLoopPlan,
+        truncate: bool,
+        substitute: bool,
+    ) -> Result<u8, JsError> {
+        if substitute && let Some(temp) = plan.invariant_temp(expr) {
+            return Ok(temp);
+        }
         match &expr.kind {
             ExprKind::Literal(syntax::ast::Literal::Number(number)) => {
                 let value =
                     int32_literal(*number).ok_or_else(|| unsupported_error("int literal"))?;
                 plan.literal_temp(value)
             }
-            ExprKind::Paren(inner) => self.compile_int_expr(inner, plan, truncate),
+            ExprKind::Paren(inner) => {
+                self.compile_int_expr_inner(inner, plan, truncate, substitute)
+            }
             ExprKind::Ident(atom) => plan.temp(*atom),
             ExprKind::Binary {
                 op: binary,
@@ -2592,10 +2656,10 @@ impl Compiler {
             } => {
                 if *binary == BinaryOp::BitOr {
                     if int32_literal_expr(right) == Some(0) {
-                        return self.compile_int_expr(left, plan, true);
+                        return self.compile_int_expr_inner(left, plan, true, substitute);
                     }
                     if int32_literal_expr(left) == Some(0) {
-                        return self.compile_int_expr(right, plan, true);
+                        return self.compile_int_expr_inner(right, plan, true, substitute);
                     }
                 }
                 let dest = self.alloc()?;
@@ -2608,8 +2672,8 @@ impl Compiler {
                         | BinaryOp::LeftShift
                         | BinaryOp::RightShift
                 );
-                let left = self.compile_int_expr(left, plan, child_truncate)?;
-                let right = self.compile_int_expr(right, plan, child_truncate)?;
+                let left = self.compile_int_expr_inner(left, plan, child_truncate, substitute)?;
+                let right = self.compile_int_expr_inner(right, plan, child_truncate, substitute)?;
                 let opcode = int_binary_opcode(*binary, truncate)
                     .ok_or_else(|| unsupported_error("int binary operator"))?;
                 self.emit(opcode, dest, left, right);
@@ -2622,7 +2686,7 @@ impl Compiler {
             } => {
                 let dest = self.alloc()?;
                 let base = self.next_reg;
-                let operand = self.compile_int_expr(operand, plan, truncate)?;
+                let operand = self.compile_int_expr_inner(operand, plan, truncate, substitute)?;
                 let opcode = if truncate {
                     op::INT_NEG_WRAP
                 } else {
@@ -2638,7 +2702,7 @@ impl Compiler {
             } => {
                 let dest = self.alloc()?;
                 let base = self.next_reg;
-                let operand = self.compile_int_expr(operand, plan, true)?;
+                let operand = self.compile_int_expr_inner(operand, plan, true, substitute)?;
                 self.emit(op::INT_BIT_NOT, dest, operand, 0);
                 self.next_reg = base;
                 Ok(dest)
@@ -2667,7 +2731,7 @@ impl Compiler {
                         let receiver = plan.object_register(*atom)?;
                         let dest = self.alloc()?;
                         let base = self.next_reg;
-                        let key = self.compile_int_expr(key, plan, false)?;
+                        let key = self.compile_int_expr_inner(key, plan, false, substitute)?;
                         self.emit(op::INT_GET_INDEX, dest, receiver, key);
                         self.next_reg = base;
                         Ok(dest)
@@ -2687,7 +2751,7 @@ impl Compiler {
                 if *assign_op == AssignOp::Assign {
                     let mark = self.next_reg;
                     let code_mark = self.code.len();
-                    let value_reg = self.compile_int_expr(value, plan, false)?;
+                    let value_reg = self.compile_int_expr_inner(value, plan, false, substitute)?;
                     if value_reg != var_temp {
                         let mut rewritten = false;
                         if self.code.len() > code_mark
@@ -2722,14 +2786,16 @@ impl Compiler {
                 let opcode = int_binary_opcode(binary, false)
                     .ok_or_else(|| unsupported_error("int compound assignment"))?;
                 if !expr_mentions_atom(value, *atom) {
-                    let value_reg = self.compile_int_expr(value, plan, child_truncate)?;
+                    let value_reg =
+                        self.compile_int_expr_inner(value, plan, child_truncate, substitute)?;
                     self.emit(opcode, var_temp, var_temp, value_reg);
                     self.next_reg = mark;
                     return Ok(var_temp);
                 }
                 let saved = self.alloc()?;
                 self.emit(op::INT_MOVE, saved, var_temp, 0);
-                let value_reg = self.compile_int_expr(value, plan, child_truncate)?;
+                let value_reg =
+                    self.compile_int_expr_inner(value, plan, child_truncate, substitute)?;
                 self.emit(opcode, var_temp, saved, value_reg);
                 self.next_reg = mark;
                 Ok(var_temp)
@@ -3678,7 +3744,20 @@ struct IntHoistPlan {
     temp: u8,
 }
 
+struct IntInvariantPlan {
+    truncate: bool,
+    expr: Expr,
+    temp: u8,
+}
+
+struct IntInvariantSite {
+    key: usize,
+    truncate: bool,
+    expr: Expr,
+}
+
 const MAX_HOISTED_READS: usize = 32;
+const MAX_HOISTED_INVARIANTS: usize = 32;
 
 struct IntLoopPlan {
     vars: Vec<(crux::AtomId, IntPlanTarget)>,
@@ -3690,6 +3769,8 @@ struct IntLoopPlan {
     reads: Vec<(crux::AtomId, crux::AtomId)>,
     hoists: Vec<IntHoistPlan>,
     hoist_indices: HashMap<(crux::AtomId, crux::AtomId), usize>,
+    invariants: Vec<IntInvariantPlan>,
+    invariant_indices: HashMap<usize, usize>,
 }
 
 impl IntLoopPlan {
@@ -3704,6 +3785,8 @@ impl IntLoopPlan {
             reads: Vec::new(),
             hoists: Vec::new(),
             hoist_indices: HashMap::new(),
+            invariants: Vec::new(),
+            invariant_indices: HashMap::new(),
         }
     }
 
@@ -3735,6 +3818,27 @@ impl IntLoopPlan {
     fn hoist_temp(&self, receiver: crux::AtomId, name: crux::AtomId) -> Option<u8> {
         let index = *self.hoist_indices.get(&(receiver, name))?;
         self.hoists.get(index).map(|hoist| hoist.temp)
+    }
+
+    fn add_invariant(&mut self, site: IntInvariantSite) {
+        if self.invariants.len() >= MAX_HOISTED_INVARIANTS
+            || self.invariant_indices.contains_key(&site.key)
+        {
+            return;
+        }
+        let index = self.invariants.len();
+        self.invariants.push(IntInvariantPlan {
+            truncate: site.truncate,
+            expr: site.expr,
+            temp: 0,
+        });
+        self.invariant_indices.insert(site.key, index);
+    }
+
+    fn invariant_temp(&self, expr: &Expr) -> Option<u8> {
+        let key = expr as *const Expr as usize;
+        let index = *self.invariant_indices.get(&key)?;
+        self.invariants.get(index).map(|invariant| invariant.temp)
     }
 
     fn temp(&self, atom: crux::AtomId) -> Result<u8, JsError> {
@@ -3786,6 +3890,155 @@ fn unwrap_paren_expr(mut expr: &Expr) -> &Expr {
         expr = inner;
     }
     expr
+}
+
+fn collect_int_test_invariants(test: &Expr, plan: &IntLoopPlan, sites: &mut Vec<IntInvariantSite>) {
+    let test = unwrap_paren_expr(test);
+    let ExprKind::Binary { left, right, .. } = &test.kind else {
+        return;
+    };
+    collect_int_invariants_expr(left, plan, false, sites);
+    collect_int_invariants_expr(right, plan, false, sites);
+}
+
+fn collect_int_update_invariants(
+    update: &Expr,
+    plan: &IntLoopPlan,
+    sites: &mut Vec<IntInvariantSite>,
+) {
+    if matches!(update.kind, ExprKind::Update { .. }) {
+        return;
+    }
+    collect_int_invariants_expr(update, plan, false, sites);
+}
+
+fn collect_int_stmt_invariants(stmt: &Stmt, plan: &IntLoopPlan, sites: &mut Vec<IntInvariantSite>) {
+    match &stmt.kind {
+        StmtKind::Block(block) => {
+            for stmt in &block.stmts {
+                collect_int_stmt_invariants(stmt, plan, sites);
+            }
+        }
+        StmtKind::Expr(expr) => collect_int_invariants_expr(expr, plan, false, sites),
+        _ => {}
+    }
+}
+
+fn collect_int_invariants_expr(
+    expr: &Expr,
+    plan: &IntLoopPlan,
+    truncate: bool,
+    sites: &mut Vec<IntInvariantSite>,
+) {
+    if int_invariant_shape(expr, plan) == Some(true) {
+        sites.push(IntInvariantSite {
+            key: expr as *const Expr as usize,
+            truncate,
+            expr: expr.clone(),
+        });
+        return;
+    }
+    match &expr.kind {
+        ExprKind::Paren(inner) => collect_int_invariants_expr(inner, plan, truncate, sites),
+        ExprKind::Binary { op, left, right } => {
+            if *op == BinaryOp::BitOr {
+                if int32_literal_expr(right) == Some(0) {
+                    collect_int_invariants_expr(left, plan, true, sites);
+                    return;
+                }
+                if int32_literal_expr(left) == Some(0) {
+                    collect_int_invariants_expr(right, plan, true, sites);
+                    return;
+                }
+            }
+            let child_truncate = matches!(
+                op,
+                BinaryOp::BitAnd
+                    | BinaryOp::BitOr
+                    | BinaryOp::BitXor
+                    | BinaryOp::LeftShift
+                    | BinaryOp::RightShift
+            );
+            collect_int_invariants_expr(left, plan, child_truncate, sites);
+            collect_int_invariants_expr(right, plan, child_truncate, sites);
+        }
+        ExprKind::Unary {
+            op: UnaryOp::Minus,
+            operand,
+        } => collect_int_invariants_expr(operand, plan, truncate, sites),
+        ExprKind::Unary {
+            op: UnaryOp::BitNot,
+            operand,
+        } => collect_int_invariants_expr(operand, plan, true, sites),
+        ExprKind::Member(member) => {
+            if let MemberProperty::Computed(key) = &member.property {
+                collect_int_invariants_expr(key, plan, false, sites);
+            }
+        }
+        ExprKind::Assign { op, value, .. } => {
+            if *op == AssignOp::Assign {
+                collect_int_invariants_expr(value, plan, false, sites);
+            } else if let Some(binary) = assign_op_binary(*op) {
+                let child_truncate = matches!(
+                    binary,
+                    BinaryOp::BitAnd
+                        | BinaryOp::BitOr
+                        | BinaryOp::BitXor
+                        | BinaryOp::LeftShift
+                        | BinaryOp::RightShift
+                );
+                collect_int_invariants_expr(value, plan, child_truncate, sites);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn int_invariant_shape(expr: &Expr, plan: &IntLoopPlan) -> Option<bool> {
+    match &expr.kind {
+        ExprKind::Literal(syntax::ast::Literal::Number(number)) => {
+            int32_literal(*number).map(|_| false)
+        }
+        ExprKind::Literal(_) | ExprKind::Ident(_) => None,
+        ExprKind::Paren(inner) => int_invariant_shape(inner, plan),
+        ExprKind::Binary { op, left, right } => {
+            if *op == BinaryOp::BitOr {
+                if int32_literal_expr(right) == Some(0) {
+                    return int_invariant_shape(left, plan);
+                }
+                if int32_literal_expr(left) == Some(0) {
+                    return int_invariant_shape(right, plan);
+                }
+            }
+            int_binary_opcode(*op, false)?;
+            int_invariant_shape(left, plan)?;
+            int_invariant_shape(right, plan)?;
+            Some(true)
+        }
+        ExprKind::Unary {
+            op: UnaryOp::Minus | UnaryOp::BitNot,
+            operand,
+        } => {
+            int_invariant_shape(operand, plan)?;
+            Some(true)
+        }
+        ExprKind::Member(member) => {
+            if member.optional {
+                return None;
+            }
+            let ExprKind::Ident(atom) = &member.object.kind else {
+                return None;
+            };
+            let MemberProperty::Name(name) = &member.property else {
+                return None;
+            };
+            if plan.indices.contains_key(atom) {
+                return None;
+            }
+            plan.hoist_temp(*atom, *name).map(|_| false)
+        }
+        _ => None,
+    }
 }
 
 fn expr_mentions_atom(expr: &Expr, atom: crux::AtomId) -> bool {
@@ -4052,6 +4305,73 @@ mod tests {
         }
         assert_eq!(int_get_props, 0);
         assert_eq!(hoist_guards, 1);
+    }
+
+    #[test]
+    fn invariant_member_sum_evaluates_once_in_the_int_preheader() {
+        let source = "var o = { a: 1, b: 2, c: 3 }; var s = 0;\n\
+                      for (var i = 0; i < 100; i++) { s += o.a + o.b + o.c; }";
+        let chunk = compile(source).expect("compile");
+        assert_eq!(chunk.int_regions.len(), 1);
+        assert_eq!(chunk.int_regions[0].hoists.len(), 3);
+        let mut ip = 0;
+        let mut hoist_guards = 0;
+        let mut preheader_adds = 0;
+        let mut body_adds = 0;
+        let mut in_region = false;
+        while ip < chunk.code.len() {
+            let (opcode, _, _, _) = super::super::bytecode::unpack(chunk.code[ip]);
+            match opcode {
+                op::INT_HOIST_PROPS => hoist_guards += 1,
+                op::INT_ENTER => in_region = true,
+                op::INT_EXIT => in_region = false,
+                op::INT_ADD => {
+                    if in_region {
+                        body_adds += 1;
+                    } else if hoist_guards > 0 {
+                        preheader_adds += 1;
+                    }
+                }
+                _ => {}
+            }
+            ip += 1 + usize::from(super::super::bytecode::has_imm(opcode));
+        }
+        assert_eq!(hoist_guards, 1);
+        assert_eq!(preheader_adds, 2);
+        assert_eq!(body_adds, 1);
+    }
+
+    #[test]
+    fn invariant_literal_expression_arms_the_preheader_without_hoists() {
+        let chunk =
+            compile("var s = 0; for (var i = 0; i < 5; i++) { s += 1 + 2; }").expect("compile");
+        assert_eq!(chunk.int_regions.len(), 1);
+        assert!(chunk.int_regions[0].hoists.is_empty());
+        let mut ip = 0;
+        let mut hoist_guards = 0;
+        let mut preheader_adds = 0;
+        let mut body_adds = 0;
+        let mut in_region = false;
+        while ip < chunk.code.len() {
+            let (opcode, _, _, _) = super::super::bytecode::unpack(chunk.code[ip]);
+            match opcode {
+                op::INT_HOIST_PROPS => hoist_guards += 1,
+                op::INT_ENTER => in_region = true,
+                op::INT_EXIT => in_region = false,
+                op::INT_ADD => {
+                    if in_region {
+                        body_adds += 1;
+                    } else if hoist_guards > 0 {
+                        preheader_adds += 1;
+                    }
+                }
+                _ => {}
+            }
+            ip += 1 + usize::from(super::super::bytecode::has_imm(opcode));
+        }
+        assert_eq!(hoist_guards, 1);
+        assert_eq!(preheader_adds, 1);
+        assert_eq!(body_adds, 1);
     }
 
     #[test]

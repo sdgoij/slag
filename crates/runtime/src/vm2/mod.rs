@@ -757,6 +757,267 @@ mod tests {
     }
 
     #[test]
+    fn invariant_int_expressions_match_the_boxed_path() {
+        for source in [
+            "var o = { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8 };
+             var s = 0;
+             for (var i = 0; i < 100; i++) {
+               s += o.a + o.b + o.c + o.d + o.e + o.f + o.g + o.h;
+             }
+             s",
+            "var o = { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8 };
+             var s = 0;
+             for (var i = 0; i < 100; i++) {
+               s += o.a + o.b + o.c + o.d + o.e + o.f + o.g + o.h;
+               if (i < 0) {}
+             }
+             s",
+            "var o = { a: 2147483647, b: 1 };
+             var s = 0;
+             for (var i = 0; i < 3; i++) {
+               s += o.a + o.b;
+             }
+             s",
+            "var o = { a: 1.5, b: 2 };
+             var s = 0;
+             for (var i = 0; i < 4; i++) {
+               s += o.a + o.b;
+             }
+             s",
+            "var o = { a: 2, b: 3, c: 4 };
+             var s = 0;
+             for (var i = 0; i < 5; i++) {
+               s += -o.a + (o.b * o.c) + (~o.a) + (o.b << 1) + ((o.a & o.b) | 1);
+             }
+             s",
+            "var o = { a: 2147483647, b: 1 };
+             var s = 0;
+             for (var i = 0; i < 3; i++) {
+               s = (s + ((o.a + o.b) | 0)) | 0;
+             }
+             s",
+            "var o = { a: 2, b: 3 };
+             var s = 0;
+             for (var i = 0; i < 5; i++) {
+               s += (o.a + o.b) * i;
+             }
+             s",
+            "var o = { a: 2, b: 3 };
+             var s = 1;
+             for (var i = 0; i < 4; i++) {
+               s += o.a + o.b + s;
+             }
+             s",
+            "var s = 0;
+             for (var i = 0; i < 5; i++) {
+               s += 1 + 2;
+             }
+             s",
+            "var s = 1;
+             for (var i = 0; i < 4; i++) {
+               s += s;
+             }
+             s",
+        ] {
+            let fused = run_vm2_with_fusion(source, true)
+                .unwrap_or_else(|error| panic!("fused run failed: {error}"));
+            let unfused = run_vm2_with_fusion(source, false)
+                .unwrap_or_else(|error| panic!("unfused run failed: {error}"));
+            assert_eq!(fused, unfused, "source: {source}");
+        }
+
+        assert_eq!(
+            number(
+                "var o = { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8 };
+\
+                 var s = 0;
+\
+                 for (var i = 0; i < 100; i++) {
+\
+                   s += o.a + o.b + o.c + o.d + o.e + o.f + o.g + o.h;
+\
+                 }
+\
+                 s"
+            ),
+            3600.0
+        );
+        assert_eq!(
+            number(
+                "var o = { a: 2147483647, b: 1 };
+\
+                 var s = 0;
+\
+                 for (var i = 0; i < 3; i++) { s += o.a + o.b; }
+\
+                 s"
+            ),
+            6_442_450_944.0
+        );
+        assert_eq!(
+            number(
+                "var o = { a: 1.5, b: 2 };
+\
+                 var s = 0;
+\
+                 for (var i = 0; i < 4; i++) { s += o.a + o.b; }
+\
+                 s"
+            ),
+            14.0
+        );
+        assert_eq!(
+            number(
+                "var o = { a: 2, b: 3, c: 4 };
+\
+                 var s = 0;
+\
+                 for (var i = 0; i < 5; i++) {
+\
+                   s += -o.a + (o.b * o.c) + (~o.a) + (o.b << 1) + ((o.a & o.b) | 1);
+\
+                 }
+\
+                 s"
+            ),
+            80.0
+        );
+        assert_eq!(
+            number(
+                "var o = { a: 2147483647, b: 1 };
+\
+                 var s = 0;
+\
+                 for (var i = 0; i < 3; i++) { s = (s + ((o.a + o.b) | 0)) | 0; }
+\
+                 s"
+            ),
+            -2_147_483_648.0
+        );
+        assert_eq!(
+            number(
+                "var o = { a: 2, b: 3 };
+\
+                 var s = 0;
+\
+                 for (var i = 0; i < 5; i++) { s += (o.a + o.b) * i; }
+\
+                 s"
+            ),
+            50.0
+        );
+        assert_eq!(
+            number(
+                "var o = { a: 2, b: 3 };
+\
+                 var s = 1;
+\
+                 for (var i = 0; i < 4; i++) { s += o.a + o.b + s; }
+\
+                 s"
+            ),
+            91.0
+        );
+        assert_eq!(
+            number("var s = 0; for (var i = 0; i < 5; i++) { s += 1 + 2; } s"),
+            15.0
+        );
+        assert_eq!(
+            number("var s = 1; for (var i = 0; i < 4; i++) { s += s; } s"),
+            16.0
+        );
+
+        let string_source = "var o = { a: 'x', b: 'y' };
+\
+             var s = '';
+\
+             for (var i = 0; i < 3; i++) { s += o.a + o.b; }
+\
+             s";
+        let fused = run_vm2_with_fusion(string_source, true).expect("fused string run");
+        let unfused = run_vm2_with_fusion(string_source, false).expect("unfused string run");
+        assert_eq!(
+            fused
+                .as_string()
+                .map(|value| value.to_string_lossy().to_string()),
+            Some("xyxyxy".to_string())
+        );
+        assert_eq!(fused, unfused);
+    }
+
+    #[test]
+    fn invariant_int_expressions_decline_getters_and_prototypes() {
+        let getter = "var o = { a: 1, b: 2 };
+             var n = 0;
+             Object.defineProperty(o, 'a', { get: function () { n++; return 3; } });
+             var s = 0;
+             for (var i = 0; i < 5; i++) {
+               s += o.a + o.b;
+             }
+             s * 100 + n";
+        let fused = run_vm2_with_fusion(getter, true).expect("fused getter run");
+        let unfused = run_vm2_with_fusion(getter, false).expect("unfused getter run");
+        assert_eq!(fused.as_number(), Some(2505.0));
+        assert_eq!(fused, unfused);
+
+        let prototype = "var p = { a: 4, b: 1 };
+             var o = Object.create(p);
+             var s = 0;
+             for (var i = 0; i < 5; i++) {
+               s += o.a + o.b;
+             }
+             s";
+        let fused = run_vm2_with_fusion(prototype, true).expect("fused prototype run");
+        let unfused = run_vm2_with_fusion(prototype, false).expect("unfused prototype run");
+        assert_eq!(fused.as_number(), Some(25.0));
+        assert_eq!(fused, unfused);
+    }
+
+    #[test]
+    fn invariant_int_expressions_refresh_before_each_loop_entry() {
+        let source = "var o = { a: 1, b: 2 };
+             o.a = 5;
+             var s = 0;
+             for (var i = 0; i < 4; i++) {
+               s += o.a + o.b;
+             }
+             s";
+        assert_eq!(number(source), 28.0);
+
+        assert_number_both(
+            "var o = { a: 1, b: 2 };
+\
+             var s = 0;
+\
+             for (var i = 0; i < 2; i++) { s += o.a + o.b; }
+\
+             o.a = 10;
+\
+             for (var i = 0; i < 2; i++) { s += o.a + o.b; }
+\
+             s",
+            30.0,
+        );
+
+        let repeated = "function sum(o) {
+               var s = 0;
+               for (var i = 0; i < 3; i++) {
+                 s += o.a + o.b;
+               }
+               return s;
+             }
+             var o = { a: 1, b: 2 };
+             var first = sum(o);
+             o.a = 4;
+             var second = sum(o);
+             first * 100 + second";
+        let fused = run_vm2_with_fusion(repeated, true).expect("fused repeated run");
+        let unfused = run_vm2_with_fusion(repeated, false).expect("unfused repeated run");
+        assert_eq!(fused.as_number(), Some(918.0));
+        assert_eq!(fused, unfused);
+    }
+
+    #[test]
     fn register_window_resizes_across_calls_and_returns() {
         let source = "function inner(x) {\n\
                var a = x + 1;\n\

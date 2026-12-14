@@ -1120,6 +1120,11 @@ fn run_frame(
                 }
                 if !valid {
                     ip = region.fallback as usize;
+                } else {
+                    int_region = None;
+                    int_valid = false;
+                    int_exit = region.exit as usize;
+                    int_fallback = region.fallback as usize;
                 }
             }
             op::INT_CHECK_DENSE => {
