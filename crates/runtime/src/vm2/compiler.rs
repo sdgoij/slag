@@ -22,8 +22,8 @@ use syntax::ast::{
 
 use super::bytecode::{
     CallCell, Chunk, EnvBindingDef, FunctionCreation, FunctionSource, FunctionTemplate, GlobalName,
-    HoistedFunction, IntBinding, IntBindingTarget, IntRegion, MemberCell, PrimitiveCell, ScopeDef,
-    op,
+    HoistedFunction, IntBinding, IntBindingTarget, IntRegion, MemberCell, ObjectSite,
+    ObjectSiteKey, ObjectSiteKind, PrimitiveCell, ScopeDef, op,
 };
 
 /// Compile a script body. A top-level `function` declaration is bound by
@@ -131,6 +131,9 @@ struct Compiler {
     int_regions: Vec<IntRegion>,
     member_sites: u32,
     call_sites: u32,
+    templates: Vec<Box<[JsString]>>,
+    object_sites: Vec<ObjectSite>,
+    template_objects: Vec<syntax::ast::TemplateLiteral>,
     fuse: bool,
     is_function: bool,
     needs_this: bool,
@@ -167,6 +170,9 @@ impl Compiler {
             int_regions: Vec::new(),
             member_sites: 0,
             call_sites: 0,
+            templates: Vec::new(),
+            object_sites: Vec::new(),
+            template_objects: Vec::new(),
             fuse,
             is_function: false,
             needs_this: false,
@@ -204,6 +210,9 @@ impl Compiler {
             call_templates,
             supers: Vec::new(),
             int_regions: self.int_regions,
+            templates: self.templates,
+            object_sites: self.object_sites,
+            template_objects: self.template_objects,
             context_free,
             needs_this: self.needs_this,
         };
@@ -433,7 +442,17 @@ impl Compiler {
         source: FunctionSource,
         creation: FunctionCreation,
     ) -> Result<usize, JsError> {
-        let template = build_function_template(source, creation, self.strict, self.fuse)?;
+        let template = match build_function_template(&source, creation, self.strict, self.fuse) {
+            Ok(template) => template,
+            Err(error) if is_unsupported(&error) => FunctionTemplate {
+                chunk: Rc::new(fallback_chunk(creation)),
+                source,
+                creation,
+                enclosing_strict: self.strict,
+                fallback: true,
+            },
+            Err(error) => return Err(error),
+        };
         if creation == FunctionCreation::Arrow && template.chunk.needs_this {
             self.needs_this = true;
         }
@@ -759,8 +778,8 @@ impl Compiler {
             ExprKind::Class(_) => self.unsupported("class expressions"),
             ExprKind::New(new) => self.compile_new(new),
             ExprKind::PrivateIn { .. } => self.unsupported("private brand checks"),
-            ExprKind::TaggedTemplate { .. } => self.unsupported("tagged templates"),
-            ExprKind::Template(_) => self.unsupported("template literals"),
+            ExprKind::TaggedTemplate { tag, quasi } => self.compile_tagged_template(tag, quasi),
+            ExprKind::Template(template) => self.compile_template(template),
             ExprKind::Yield { .. } => self.unsupported("`yield`"),
             ExprKind::Await(_) => self.unsupported("`await`"),
             ExprKind::MetaProperty { .. } => self.unsupported("`new.target`/`import.meta`"),
@@ -801,10 +820,123 @@ impl Compiler {
                 let index = self.intern_bigint(value);
                 self.emit_imm(op::LOAD_CONST, dest, 0, 0, index);
             }
-            Literal::RegExp { .. } => {
-                return self.unsupported("regular expression literals");
+            Literal::RegExp { pattern, flags } => {
+                let mark = self.next_reg;
+                let pattern_reg = self.alloc()?;
+                let pattern_index = self.intern_string(pattern);
+                self.emit_imm(op::LOAD_CONST, pattern_reg, 0, 0, pattern_index);
+                let flags_reg = self.alloc()?;
+                let flags_index = self.intern_string(flags);
+                self.emit_imm(op::LOAD_CONST, flags_reg, 0, 0, flags_index);
+                self.emit(op::NEW_REGEXP, dest, pattern_reg, flags_reg);
+                self.next_reg = mark;
             }
         }
+        Ok(dest)
+    }
+
+    fn compile_tagged_template(
+        &mut self,
+        tag: &Expr,
+        quasi: &syntax::ast::TemplateLiteral,
+    ) -> Result<u8, JsError> {
+        let mut tag = tag;
+        while let ExprKind::Paren(inner) = &tag.kind {
+            tag = inner;
+        }
+        let substitutions = quasi.exprs.len();
+        let argc = substitutions.saturating_add(1);
+        if argc > 200 {
+            return self.unsupported("calls with more than 200 arguments");
+        }
+        let dest = self.alloc()?;
+        let base = self.next_reg;
+        let block = self.alloc_range((2 + argc) as u16)?;
+        let mark = self.next_reg;
+        match &tag.kind {
+            ExprKind::Member(member) if !member.optional => {
+                let object_mark = self.next_reg;
+                let object = self.compile_expr(&member.object)?;
+                self.emit(op::MOVE, block + 1, object, 0);
+                self.next_reg = object_mark;
+                match &member.property {
+                    MemberProperty::Name(atom) => {
+                        let site = self.alloc_member_site();
+                        self.emit_imm(op::GET_PROP_NAME, block, block + 1, site, *atom);
+                    }
+                    MemberProperty::Computed(key) => {
+                        let key_mark = self.next_reg;
+                        let key = self.compile_expr(key)?;
+                        self.emit(op::GET_PROP_COMPUTED, block, block + 1, key);
+                        self.next_reg = key_mark;
+                    }
+                    MemberProperty::Private(_) => {
+                        return self.unsupported("private member calls");
+                    }
+                }
+            }
+            _ => {
+                let callee_mark = self.next_reg;
+                let callee = self.compile_expr(tag)?;
+                self.emit(op::MOVE, block, callee, 0);
+                self.emit(op::LOAD_UNDEFINED, block + 1, 0, 0);
+                self.next_reg = callee_mark;
+            }
+        }
+        self.next_reg = mark;
+        for (index, expr) in quasi.exprs.iter().enumerate() {
+            let value_mark = self.next_reg;
+            let value = self.compile_expr(expr)?;
+            let slot = block + 3 + index as u8;
+            self.emit(op::MOVE, slot, value, 0);
+            self.next_reg = value_mark;
+        }
+        self.next_reg = mark;
+        let site = self.template_objects.len() as u32;
+        self.template_objects.push(quasi.clone());
+        self.emit_imm(op::TEMPLATE_OBJECT, block + 2, 0, 0, site);
+        let call_site = self.alloc_call_site();
+        self.emit_imm(op::CALL, dest, block, argc as u8, call_site);
+        self.next_reg = base;
+        Ok(dest)
+    }
+
+    fn compile_template(&mut self, template: &syntax::ast::TemplateLiteral) -> Result<u8, JsError> {
+        let cooked = |index: usize| -> &[u16] {
+            template
+                .quasis
+                .get(index)
+                .and_then(|quasi| quasi.cooked.as_deref())
+                .unwrap_or(&[])
+        };
+        if template.exprs.is_empty() {
+            let dest = self.alloc()?;
+            let index = self.intern_string(cooked(0));
+            self.emit_imm(op::LOAD_CONST, dest, 0, 0, index);
+            return Ok(dest);
+        }
+        let count = u16::try_from(template.exprs.len())
+            .map_err(|_| unsupported_error("template literals with too many substitutions"))?;
+        let dest = self.alloc()?;
+        let base = self.next_reg;
+        let substitutions = self.alloc_range(count)?;
+        for (index, expr) in template.exprs.iter().enumerate() {
+            let mark = self.next_reg;
+            let value = self.compile_expr(expr)?;
+            let slot = substitutions + index as u8;
+            self.emit(op::MOVE, slot, value, 0);
+            if index + 1 < template.exprs.len() {
+                self.emit(op::TEMPLATE_SUB, slot, slot, 0);
+            }
+            self.next_reg = mark;
+        }
+        let site = self.templates.len() as u32;
+        let quasis: Box<[JsString]> = (0..=template.exprs.len())
+            .map(|index| JsString::from_utf16(cooked(index)))
+            .collect();
+        self.templates.push(quasis);
+        self.emit_imm(op::TEMPLATE_JOIN, dest, substitutions, 0, site);
+        self.next_reg = base;
         Ok(dest)
     }
 
@@ -1235,27 +1367,122 @@ impl Compiler {
         let base = self.next_reg;
         self.emit(op::NEW_OBJECT, dest, 0, 0);
         for property in &literal.props {
-            let ObjectProperty::Init {
-                key,
-                value,
-                shorthand: _,
-            } = property
-            else {
-                return self.unsupported("methods, accessors and spread in object literals");
-            };
-            let atom = match key {
-                PropertyName::Ident(atom) | PropertyName::Str(atom) => *atom,
-                PropertyName::Number(_) => return self.unsupported("numeric object keys"),
-                PropertyName::Computed(_) => return self.unsupported("computed object keys"),
-            };
-            let mark = self.next_reg;
-            let value = self.compile_expr(value)?;
-            let site = self.alloc_member_site();
-            self.emit_imm(op::SET_PROP_NAME, dest, value, site, atom);
-            self.next_reg = mark;
+            match property {
+                ObjectProperty::Init {
+                    key,
+                    value,
+                    shorthand: _,
+                } => {
+                    let atom = match key {
+                        PropertyName::Ident(atom) | PropertyName::Str(atom) => *atom,
+                        PropertyName::Number(_) => return self.unsupported("numeric object keys"),
+                        PropertyName::Computed(_) => {
+                            return self.unsupported("computed object keys");
+                        }
+                    };
+                    let mark = self.next_reg;
+                    let value = self.compile_expr(value)?;
+                    let site = self.alloc_member_site();
+                    self.emit_imm(op::SET_PROP_NAME, dest, value, site, atom);
+                    self.next_reg = mark;
+                }
+                ObjectProperty::Method { key, function } => {
+                    let mark = self.next_reg;
+                    let (site_key, key_reg) = self.compile_object_site_key(key)?;
+                    let template = self.compile_function_template(
+                        FunctionSource::Ordinary(function.clone()),
+                        FunctionCreation::Method,
+                    )?;
+                    let site = self.push_object_site(site_key, template, ObjectSiteKind::Method);
+                    self.emit_imm(op::OBJECT_DEFINE, dest, key_reg, 0, site);
+                    self.next_reg = mark;
+                }
+                ObjectProperty::Get { key, body, span } => {
+                    let mark = self.next_reg;
+                    let (site_key, key_reg) = self.compile_object_site_key(key)?;
+                    let template = self.compile_function_template(
+                        FunctionSource::Accessor {
+                            params: Vec::new(),
+                            body: body.clone(),
+                            span: *span,
+                        },
+                        FunctionCreation::Accessor,
+                    )?;
+                    let site = self.push_object_site(site_key, template, ObjectSiteKind::Get);
+                    self.emit_imm(op::OBJECT_DEFINE, dest, key_reg, 0, site);
+                    self.next_reg = mark;
+                }
+                ObjectProperty::Set {
+                    key,
+                    param,
+                    init,
+                    body,
+                    span,
+                } => {
+                    let mark = self.next_reg;
+                    let (site_key, key_reg) = self.compile_object_site_key(key)?;
+                    let element = BindingElement {
+                        pattern: param.clone(),
+                        init: init.clone(),
+                        rest: false,
+                        span: body.span,
+                    };
+                    let template = self.compile_function_template(
+                        FunctionSource::Accessor {
+                            params: vec![element],
+                            body: body.clone(),
+                            span: *span,
+                        },
+                        FunctionCreation::Accessor,
+                    )?;
+                    let site = self.push_object_site(site_key, template, ObjectSiteKind::Set);
+                    self.emit_imm(op::OBJECT_DEFINE, dest, key_reg, 0, site);
+                    self.next_reg = mark;
+                }
+                ObjectProperty::Spread(expr) => {
+                    let mark = self.next_reg;
+                    let value = self.compile_expr(expr)?;
+                    self.emit(op::OBJECT_SPREAD, dest, value, 0);
+                    self.next_reg = mark;
+                }
+            }
         }
         self.next_reg = base;
         Ok(dest)
+    }
+
+    fn compile_object_site_key(
+        &mut self,
+        key: &PropertyName,
+    ) -> Result<(ObjectSiteKey, u8), JsError> {
+        match key {
+            PropertyName::Ident(atom) | PropertyName::Str(atom) => {
+                Ok((ObjectSiteKey::Atom(*atom), 0))
+            }
+            PropertyName::Number(number) => {
+                let text = crux::convert::to_string(&Value::Number(*number))?;
+                Ok((ObjectSiteKey::Atom(crux::intern(text.as_slice())), 0))
+            }
+            PropertyName::Computed(expr) => {
+                let register = self.compile_expr(expr)?;
+                Ok((ObjectSiteKey::Computed, register))
+            }
+        }
+    }
+
+    fn push_object_site(
+        &mut self,
+        key: ObjectSiteKey,
+        template: usize,
+        kind: ObjectSiteKind,
+    ) -> u32 {
+        let index = self.object_sites.len() as u32;
+        self.object_sites.push(ObjectSite {
+            key,
+            template,
+            kind,
+        });
+        index
     }
 
     // ---- property-key plumbing ----
@@ -2395,8 +2622,40 @@ impl Compiler {
     }
 }
 
+fn is_unsupported(error: &JsError) -> bool {
+    error.kind == ErrorKind::SyntaxError && error.message.starts_with("VM2 does not implement")
+}
+
+fn fallback_chunk(creation: FunctionCreation) -> Chunk {
+    Chunk {
+        code: vec![
+            super::bytecode::pack(op::LOAD_UNDEFINED, 0, 0, 0),
+            super::bytecode::pack(op::RETURN, 0, 0, 0),
+        ],
+        consts: Vec::new(),
+        registers: 1,
+        strict: false,
+        params: 0,
+        scopes: Vec::new(),
+        functions: Vec::new(),
+        hoisted: Vec::new(),
+        member_cells: Vec::new(),
+        member_primitives: Vec::new(),
+        global_names: Vec::new(),
+        call_cells: Vec::new(),
+        call_templates: std::cell::RefCell::new(Vec::new()),
+        supers: Vec::new(),
+        int_regions: Vec::new(),
+        templates: Vec::new(),
+        object_sites: Vec::new(),
+        template_objects: Vec::new(),
+        context_free: false,
+        needs_this: creation == FunctionCreation::Arrow,
+    }
+}
+
 fn build_function_template(
-    source: FunctionSource,
+    source: &FunctionSource,
     creation: FunctionCreation,
     enclosing_strict: bool,
     fuse: bool,
@@ -2406,7 +2665,7 @@ fn build_function_template(
         Option<&[Stmt]>,
         Option<&Expr>,
         bool,
-    ) = match &source {
+    ) = match source {
         FunctionSource::Ordinary(function) => {
             if function.is_async || function.is_generator {
                 return Err(unsupported_error("async and generator functions"));
@@ -2452,6 +2711,19 @@ fn build_function_template(
                 ),
             }
         }
+        FunctionSource::Accessor { params, body, .. } => {
+            if !simple_params(params) {
+                return Err(unsupported_error(
+                    "default, rest, or destructuring parameters",
+                ));
+            }
+            (
+                params.as_slice(),
+                Some(body.stmts.as_slice()),
+                None,
+                enclosing_strict || body_has_use_strict(body),
+            )
+        }
     };
 
     let mut param_atoms = Vec::new();
@@ -2478,9 +2750,10 @@ fn build_function_template(
     let chunk = Rc::new(compiler.finish());
     Ok(FunctionTemplate {
         chunk,
-        source,
+        source: source.clone(),
         creation,
         enclosing_strict,
+        fallback: false,
     })
 }
 
@@ -2818,7 +3091,7 @@ fn walk_expr(expr: &Expr, out: &mut HashSet<crux::AtomId>, in_function: bool) {
                     ObjectProperty::Get { key, body, .. } => {
                         walk_property_name(key, out, in_function);
                         for inner in &body.stmts {
-                            walk_stmt(inner, out, in_function);
+                            walk_stmt(inner, out, true);
                         }
                     }
                     ObjectProperty::Set {
@@ -2829,12 +3102,12 @@ fn walk_expr(expr: &Expr, out: &mut HashSet<crux::AtomId>, in_function: bool) {
                         ..
                     } => {
                         walk_property_name(key, out, in_function);
-                        walk_pattern_defaults(param, out, in_function);
+                        walk_pattern_defaults(param, out, true);
                         if let Some(init) = init {
-                            walk_expr(init, out, in_function);
+                            walk_expr(init, out, true);
                         }
                         for inner in &body.stmts {
-                            walk_stmt(inner, out, in_function);
+                            walk_stmt(inner, out, true);
                         }
                     }
                     ObjectProperty::Spread(expr) => walk_expr(expr, out, in_function),

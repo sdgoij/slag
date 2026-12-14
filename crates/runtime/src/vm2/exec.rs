@@ -28,7 +28,7 @@ use crate::env::{EnvRecord, EnvRef, new_declarative_environment};
 
 use super::bytecode::{
     CallCell, Chunk, FunctionCreation, FunctionSource, FunctionTemplate, GlobalName,
-    IntBindingTarget, MemberCell, PrimitiveCell, op,
+    IntBindingTarget, MemberCell, ObjectSite, ObjectSiteKey, ObjectSiteKind, PrimitiveCell, op,
 };
 
 /// Run a compiled script body to completion and return the completion value.
@@ -542,6 +542,71 @@ fn run_frame(
                     .get("%Object.prototype%")
                     .and_then(|value| crate::context::as_object(&value));
                 regs[a] = Value::Object(crux::object::JsObject::ordinary_object_create(proto));
+            }
+            op::OBJECT_DEFINE => {
+                let site_index = imm!() as usize;
+                let Some(site) = chunk.object_sites.get(site_index).copied() else {
+                    return Err(malformed("object site index out of range").into());
+                };
+                let object = regs[a];
+                let key = match site.key {
+                    ObjectSiteKey::Atom(atom) => PropertyKey::String(atom),
+                    ObjectSiteKey::Computed => {
+                        let key_value = regs[b];
+                        crate::context::to_property_key(agent, &key_value)?
+                    }
+                };
+                define_object_site(agent, chunk, env, object, key, site)?;
+            }
+            op::OBJECT_SPREAD => {
+                let object = regs[a];
+                let from = regs[b];
+                let ValueKind::Object(obj) = object.kind() else {
+                    return Err(JsError::new(ErrorKind::TypeError, "not an object".into()).into());
+                };
+                let mut roots = crux::heap::RootScope::new();
+                roots.root_value(object);
+                roots.root_value(from);
+                crate::expr::copy_data_properties(agent, &obj, &from)?;
+            }
+            op::NEW_REGEXP => {
+                let pattern = match regs[b].kind() {
+                    ValueKind::String(string) => string,
+                    _ => return Err(malformed("regexp pattern is not a string").into()),
+                };
+                let flags = match regs[c].kind() {
+                    ValueKind::String(string) => string,
+                    _ => return Err(malformed("regexp flags are not a string").into()),
+                };
+                let value = crate::expr::eval_regexp_literal(agent, &pattern, &flags)?;
+                regs[a] = value;
+            }
+            op::TEMPLATE_SUB => {
+                let input = regs[b];
+                let value = crate::ir::template_sub(agent, &input)?;
+                regs[a] = value;
+            }
+            op::TEMPLATE_JOIN => {
+                let site = imm!() as usize;
+                let Some(quasis) = chunk.templates.get(site) else {
+                    return Err(malformed("template site out of range").into());
+                };
+                let count = quasis.len().saturating_sub(1);
+                let value = {
+                    let Some(values) = regs.get(b..b + count) else {
+                        return Err(malformed("template substitution range out of bounds").into());
+                    };
+                    crate::ir::template_join(agent, quasis, values)?
+                };
+                regs[a] = value;
+            }
+            op::TEMPLATE_OBJECT => {
+                let site = imm!() as usize;
+                let Some(template) = chunk.template_objects.get(site) else {
+                    return Err(malformed("tagged template site out of range").into());
+                };
+                let value = crate::expr::get_template_object(agent, template)?;
+                regs[a] = value;
             }
             op::NEW_ARRAY => {
                 let Some(values) = regs.get(b..b + c) else {
@@ -1546,8 +1611,14 @@ fn instantiate_vm2_function(
                 None,
                 None,
             )?,
-            FunctionCreation::Arrow => {
-                return Err(malformed("arrow creation with ordinary source"));
+            FunctionCreation::Method => crate::function::instantiate_method(
+                agent,
+                function,
+                env,
+                template.enclosing_strict,
+            )?,
+            FunctionCreation::Arrow | FunctionCreation::Accessor => {
+                return Err(malformed("incompatible creation with ordinary source"));
             }
         },
         FunctionSource::Arrow {
@@ -1568,11 +1639,76 @@ fn instantiate_vm2_function(
             None,
             None,
         )?,
+        FunctionSource::Accessor { params, body, span } => {
+            if template.creation != FunctionCreation::Accessor {
+                return Err(malformed("incompatible creation with accessor source"));
+            }
+            crate::function::instantiate_accessor(
+                agent,
+                params.clone(),
+                body,
+                env,
+                template.enclosing_strict,
+                crate::function::capture_source(agent, *span),
+            )?
+        }
     };
-    if let ValueKind::Function(function) = value.kind() {
+    if !template.fallback
+        && let ValueKind::Function(function) = value.kind()
+    {
         register_vm2_function(function.id(), Rc::clone(template));
     }
     Ok(value)
+}
+
+fn define_object_site(
+    agent: &mut crate::agent::Agent,
+    chunk: &Chunk,
+    env: EnvRef,
+    object: Value,
+    key: PropertyKey,
+    site: ObjectSite,
+) -> Result<(), JsError> {
+    let ValueKind::Object(obj) = object.kind() else {
+        return Err(JsError::new(ErrorKind::TypeError, "not an object".into()));
+    };
+    let Some(template) = chunk.functions.get(site.template) else {
+        return Err(malformed("function template index out of range"));
+    };
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_value(object);
+    let closure = instantiate_vm2_function(agent, template, env)?;
+    roots.root_value(closure);
+    crate::function::make_method(agent, &closure, object)?;
+    match site.kind {
+        ObjectSiteKind::Method => {
+            crate::function::set_function_name(
+                &closure,
+                &crate::expr::property_key_display(&key),
+                None,
+            )?;
+            obj.create_data_property_key(&key, closure)?;
+        }
+        ObjectSiteKind::Get | ObjectSiteKind::Set => {
+            let get = site.kind == ObjectSiteKind::Get;
+            let prefix = if get { Some("get") } else { Some("set") };
+            crate::function::set_function_name(
+                &closure,
+                &crate::expr::property_key_display(&key),
+                prefix,
+            )?;
+            let descriptor = crux::property::PropertyDescriptor {
+                value: None,
+                writable: None,
+                get: if get { Some(closure) } else { None },
+                set: if get { None } else { Some(closure) },
+                enumerable: Some(true),
+                configurable: Some(true),
+            };
+            obj.define_property_key(&key, &descriptor)?;
+        }
+    }
+    Ok(())
 }
 
 fn register_hoisted(
@@ -1585,6 +1721,9 @@ fn register_hoisted(
         let Some(template) = chunk.functions.get(entry.function) else {
             continue;
         };
+        if template.fallback {
+            continue;
+        }
         let name = crux::lookup(entry.name);
         let reference = resolve_binding_from(env, &name, strict)?;
         let value = get_value(agent, &reference)?;
@@ -2702,6 +2841,11 @@ fn trace_chunk_tree(chunk: &Chunk, visit: &mut dyn FnMut(GcAny)) {
             proto.trace(visit);
         }
     }
+    for quasis in &chunk.templates {
+        for quasi in quasis.iter() {
+            quasi.trace(visit);
+        }
+    }
     for template in &chunk.functions {
         trace_chunk_tree(&template.chunk, visit);
     }
@@ -2827,6 +2971,9 @@ mod tests {
             call_templates: std::cell::RefCell::new(Vec::new()),
             supers: Vec::new(),
             int_regions: Vec::new(),
+            templates: Vec::new(),
+            object_sites: Vec::new(),
+            template_objects: Vec::new(),
             context_free: false,
             needs_this: false,
         }

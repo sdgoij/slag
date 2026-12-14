@@ -350,6 +350,9 @@ mod tests {
             call_templates: std::cell::RefCell::new(Vec::new()),
             supers: Vec::new(),
             int_regions: Vec::new(),
+            templates: Vec::new(),
+            object_sites: Vec::new(),
+            template_objects: Vec::new(),
             context_free: false,
             needs_this: false,
         }

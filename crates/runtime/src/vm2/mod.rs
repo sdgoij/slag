@@ -715,4 +715,54 @@ mod tests {
             19.0
         );
     }
+
+    #[test]
+    fn template_literal_concatenates_substitutions_in_order() {
+        assert_eq!(
+            text(
+                "var log = [];\n\
+                 var obj = { toString: function () { log.push('S'); return 'T'; } };\n\
+                 var i = 0;\n\
+                 var r = `a${ log.push('1'), i++ }b${ obj }c${ log.push('2'), i }d`;\n\
+                 r + ':' + log.join('')"
+            ),
+            "a0bTc1d:1S2"
+        );
+    }
+
+    #[test]
+    fn regexp_literal_creates_a_fresh_object_per_evaluation() {
+        assert_eq!(
+            text(
+                "function make() { return /ab/g; }\n\
+                 var a = make();\n\
+                 var b = make();\n\
+                 a.lastIndex = 3;\n\
+                 (a === b ? 1 : 0) + ':' + a.source + ':' + b.flags + ':' + b.lastIndex"
+            ),
+            "0:ab:g:0"
+        );
+    }
+
+    #[test]
+    fn object_literal_supports_methods_accessors_and_spread() {
+        assert_eq!(
+            text(
+                "var base = { a: 1 };\n\
+                 var p = {\n\
+                   ...base,\n\
+                   b: 2,\n\
+                   m(x) { return this.a + x; },\n\
+                   get p() { return this.b * 10; },\n\
+                   set p(v) { this.b = v; },\n\
+                 };\n\
+                 var d = Object.getOwnPropertyDescriptor(p, 'p');\n\
+                 var before = p.p;\n\
+                 p.p = 5;\n\
+                 p.m(7) + ':' + before + ':' + p.p + ':' + p.a + ':' + p.m.name\
+                   + ':' + d.get.name + ':' + d.set.name + ':' + ('prototype' in p.m ? 1 : 0)"
+            ),
+            "8:20:50:1:m:get p:set p:0"
+        );
+    }
 }

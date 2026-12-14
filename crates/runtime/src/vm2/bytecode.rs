@@ -274,6 +274,21 @@ pub mod op {
     /// Replace the current loop environment with a fresh per-iteration copy of
     /// `scopes[imm]`'s bindings.
     pub const ENTER_PER_ITERATION: u8 = NEW + 1;
+    /// `r[a] = template_sub(r[b])` — the ToString fence for a template
+    /// substitution (spec 13.2.8.6).
+    pub const TEMPLATE_SUB: u8 = ENTER_PER_ITERATION + 1;
+    /// `r[a] = template_join(templates[imm], r[b..b+n])`, where `n` is
+    /// `quasis.len() - 1`.
+    pub const TEMPLATE_JOIN: u8 = TEMPLATE_SUB + 1;
+    /// `r[a] = RegExp(r[b], r[c])` — a fresh RegExp object per evaluation.
+    pub const NEW_REGEXP: u8 = TEMPLATE_JOIN + 1;
+    /// Define the method/getter/setter described by `object_sites[imm]` on
+    /// `r[a]`; `r[b]` holds the computed key when the site key is computed.
+    pub const OBJECT_DEFINE: u8 = NEW_REGEXP + 1;
+    /// Copy the own enumerable properties of `r[b]` onto object `r[a]`.
+    pub const OBJECT_SPREAD: u8 = OBJECT_DEFINE + 1;
+    /// `r[a] = GetTemplateObject(template_objects[imm])`.
+    pub const TEMPLATE_OBJECT: u8 = OBJECT_SPREAD + 1;
 }
 
 const MAX_SUPER_STEPS: usize = 9;
@@ -323,6 +338,14 @@ pub struct Chunk {
     /// Compiled unboxed int32 loop regions addressed by `INT_ENTER`/
     /// `INT_EXIT`/`INT_CHECK_TARGETS`.
     pub int_regions: Vec<IntRegion>,
+    /// Cooked quasi lists addressed by the immediate of `TEMPLATE_JOIN`.
+    pub templates: Vec<Box<[JsString]>>,
+    /// Method and accessor definitions addressed by the immediate of
+    /// `OBJECT_DEFINE`.
+    pub object_sites: Vec<ObjectSite>,
+    /// Tagged-template parse sites addressed by the immediate of
+    /// `TEMPLATE_OBJECT`.
+    pub template_objects: Vec<syntax::ast::TemplateLiteral>,
     /// A function body that creates no capture environment and only performs
     /// numeric register arithmetic on its parameters, local registers and
     /// immediates. With number arguments such a call cannot observe or need a
@@ -486,6 +509,28 @@ pub struct EnvBindingDef {
     pub strict: bool,
 }
 
+/// A method or accessor property definition site for `OBJECT_DEFINE`.
+#[derive(Debug, Clone, Copy)]
+pub struct ObjectSite {
+    pub key: ObjectSiteKey,
+    pub template: usize,
+    pub kind: ObjectSiteKind,
+}
+
+/// Whether an object literal property key is a static atom or a register.
+#[derive(Debug, Clone, Copy)]
+pub enum ObjectSiteKey {
+    Atom(crux::AtomId),
+    Computed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObjectSiteKind {
+    Method,
+    Get,
+    Set,
+}
+
 /// A top-level script function declaration name and its template index.
 #[derive(Debug, Clone, Copy)]
 pub struct HoistedFunction {
@@ -501,6 +546,9 @@ pub struct FunctionTemplate {
     pub creation: FunctionCreation,
     /// Strictness of the code surrounding the function's definition site.
     pub enclosing_strict: bool,
+    /// The body contains a construct VM2 does not lower; the closure falls back
+    /// to the default IR body instead of registering a VM2 chunk.
+    pub fallback: bool,
 }
 
 /// How a function template is instantiated when its expression is evaluated.
@@ -509,6 +557,8 @@ pub enum FunctionCreation {
     Declaration,
     Expression,
     Arrow,
+    Method,
+    Accessor,
 }
 
 /// The AST source retained for the existing function-object constructors.
@@ -519,6 +569,11 @@ pub enum FunctionSource {
         is_async: bool,
         params: Vec<syntax::ast::BindingElement>,
         body: syntax::ast::ArrowBody,
+        span: crux::Span,
+    },
+    Accessor {
+        params: Vec<syntax::ast::BindingElement>,
+        body: syntax::ast::Block,
         span: crux::Span,
     },
 }
@@ -559,6 +614,9 @@ pub const fn has_imm(opcode: u8) -> bool {
             | op::INT_GET_PROP
             | op::NEW
             | op::ENTER_PER_ITERATION
+            | op::TEMPLATE_JOIN
+            | op::OBJECT_DEFINE
+            | op::TEMPLATE_OBJECT
     ) || (opcode >= op::SUPER_FIRST && opcode <= op::SUPER_LAST)
 }
 
