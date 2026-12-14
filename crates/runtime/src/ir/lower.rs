@@ -648,8 +648,7 @@ impl Lowerer {
                 self.atom_op(Op::StoreGlobal, *name);
                 self.op_a(Op::Completion, COMPLETION_SET);
             }
-            // The core store has no "skip the TDZ check" flag.
-            Step::InitLocal { slot } => self.slot_op(Op::StoreLocal, *slot),
+            Step::InitLocal { slot } => self.slot_op(Op::InitLocal, *slot),
             Step::FusedCompoundLocal { slot, op, rhs } => match rhs {
                 CompoundRhs::Counter => {
                     // The accumulator loop counter has no core representation.
@@ -1305,7 +1304,7 @@ impl Lowerer {
             Step::StoreContextSlot { depth, index } => {
                 self.context_op(Op::StoreContext, *depth, *index);
             }
-            Step::InitContextSlot { index } => self.context_op(Op::StoreContext, 0, *index),
+            Step::InitContextSlot { index } => self.slot_op(Op::InitContext, *index),
             Step::UpdateContextSlot {
                 depth,
                 index,

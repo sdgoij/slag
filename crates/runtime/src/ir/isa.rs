@@ -54,11 +54,17 @@ pub enum Op {
     /// `b` = frame slot.
     LoadLocal,
     StoreLocal,
+    /// Pop into a frame slot without the TDZ check — a declaration's first
+    /// write. `b` = frame slot.
+    InitLocal,
     /// `a` = 0 dec, 1 inc; `b` = frame slot.
     IncLocal,
     /// `a` = context depth, `b` = slot.
     LoadContext,
     StoreContext,
+    /// Pop into the current capture-context slot without the TDZ check — a
+    /// declaration's first write. `b` = slot.
+    InitContext,
     LoadPerIteration,
     StorePerIteration,
     /// `a` = 0 reads/writes `b` (an atom id); `a` = 1 flushes/reloads the
@@ -295,9 +301,11 @@ impl Op {
         Op::Dup2,
         Op::LoadLocal,
         Op::StoreLocal,
+        Op::InitLocal,
         Op::IncLocal,
         Op::LoadContext,
         Op::StoreContext,
+        Op::InitContext,
         Op::LoadPerIteration,
         Op::StorePerIteration,
         Op::LoadGlobal,

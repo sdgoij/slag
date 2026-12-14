@@ -169,6 +169,10 @@ pub fn run_core(
                 }
                 *vm.frame_get_mut(inst.b() as usize) = value;
             }
+            Op::InitLocal => {
+                let value = vm.pop();
+                *vm.frame_get_mut(inst.b() as usize) = value;
+            }
             Op::IncLocal => {
                 let slot = inst.b() as usize;
                 let old = *vm.frame_get(slot);
@@ -216,6 +220,11 @@ pub fn run_core(
             Op::StorePerIteration => {
                 let value = vm.pop();
                 let env = vm.per_iteration_env(inst.a() as usize)?;
+                env.set_slot(inst.b() as usize, value);
+            }
+            Op::InitContext => {
+                let value = vm.pop();
+                let env = vm.context_chain_env(0)?;
                 env.set_slot(inst.b() as usize, value);
             }
 
@@ -952,60 +961,93 @@ pub fn run_core(
                     .closures
                     .get(inst.imm() as usize)
                     .ok_or_else(|| internal(inst.op(), "closure site out of range"))?;
-                let env = agent.running_context()?.lexical_environment;
-                let value = match site {
-                    ClosureSite::Function {
-                        function,
-                        strict,
-                        named,
-                        outer_chain,
-                        per_iteration_chain,
-                        site,
-                    } => crate::function::instantiate_function_expression(
+                if let ClosureSite::Declaration {
+                    function,
+                    frame_slot,
+                    context_slot,
+                    outer_chain,
+                    per_iteration_chain,
+                    ..
+                } = site
+                {
+                    let env = agent.running_context()?.lexical_environment;
+                    let value = crate::function::instantiate_function(
                         agent,
                         function,
                         env,
-                        *strict,
+                        vm.strict,
                         outer_chain.clone(),
                         per_iteration_chain.clone(),
-                        named.clone(),
-                        Some(site),
-                    )?,
-                    ClosureSite::Arrow {
-                        is_async,
-                        params,
-                        body: arrow_body,
-                        strict,
-                        named,
-                        outer_chain,
-                        per_iteration_chain,
-                        span,
-                        site,
-                    } => crate::function::instantiate_arrow(
-                        agent,
-                        *is_async,
-                        params.as_slice(),
-                        arrow_body,
-                        env,
-                        *strict,
-                        outer_chain.clone(),
-                        per_iteration_chain.clone(),
-                        *span,
-                        named.clone(),
-                        Some(site),
-                    )?,
-                    ClosureSite::Declaration { .. }
-                    | ClosureSite::MethodName { .. }
-                    | ClosureSite::MethodComputed { .. }
-                    | ClosureSite::AccessorName { .. }
-                    | ClosureSite::AccessorComputed { .. } => {
+                        false,
+                        None,
+                        None,
+                    )?;
+                    if let Some(slot) = frame_slot {
+                        *vm.frame_get_mut(*slot) = value;
+                    } else if let Some(index) = context_slot {
+                        vm.context_chain_env(0)?.set_slot(*index, value);
+                    } else {
                         return Err(internal(
                             inst.op(),
-                            "closure site is a declaration or object-literal form, not closure creation",
+                            "function declaration without a binding slot",
                         ));
                     }
-                };
-                vm.stack.push(value);
+                } else {
+                    let env = agent.running_context()?.lexical_environment;
+                    let value = match site {
+                        ClosureSite::Function {
+                            function,
+                            strict,
+                            named,
+                            outer_chain,
+                            per_iteration_chain,
+                            site,
+                        } => crate::function::instantiate_function_expression(
+                            agent,
+                            function,
+                            env,
+                            *strict,
+                            outer_chain.clone(),
+                            per_iteration_chain.clone(),
+                            named.clone(),
+                            Some(site),
+                        )?,
+                        ClosureSite::Arrow {
+                            is_async,
+                            params,
+                            body: arrow_body,
+                            strict,
+                            named,
+                            outer_chain,
+                            per_iteration_chain,
+                            span,
+                            site,
+                        } => crate::function::instantiate_arrow(
+                            agent,
+                            *is_async,
+                            params.as_slice(),
+                            arrow_body,
+                            env,
+                            *strict,
+                            outer_chain.clone(),
+                            per_iteration_chain.clone(),
+                            *span,
+                            named.clone(),
+                            Some(site),
+                        )?,
+                        ClosureSite::Declaration { .. }
+                        | ClosureSite::MethodName { .. }
+                        | ClosureSite::MethodComputed { .. }
+                        | ClosureSite::AccessorName { .. }
+                        | ClosureSite::AccessorComputed { .. } => {
+                            return Err(internal(
+                                inst.op(),
+                                "closure site is an object-literal form, not closure creation",
+                            ));
+                        }
+                    };
+                    vm.stack.push(value);
+                }
             }
 
             // ----- blocks / per-iteration environments -----

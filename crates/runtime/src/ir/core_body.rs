@@ -409,6 +409,14 @@ pub(crate) fn core_selected() -> bool {
     *SELECTED.get_or_init(|| matches!(std::env::var("SLAG_IR").as_deref(), Ok("core")))
 }
 
+/// The initial `jit_info` mark for a compiled body. When the core seam is on the
+/// body is marked permanently non-compilable: the JIT compiles the `Step` stream
+/// and deopts to a `Step` index, which the core interpreter would read as an
+/// instruction index. The `Step` path keeps its normal `0` (unconsulted) mark.
+pub(crate) fn initial_jit_info() -> usize {
+    usize::from(core_selected())
+}
+
 thread_local! {
     /// One lowered body per live `CompiledBody`, keyed by the identity of its
     /// step buffer. Thread-local because a `CompiledBody` is `Rc`-owned and can
@@ -438,9 +446,11 @@ pub(crate) fn core_body_for(body: &CompiledBody) -> Rc<CoreBody> {
     }
     let lowered = Rc::new(super::lower::lower_body(body));
     let key = core_key(body);
-    CORE_BODIES.with(|table| {
-        table.borrow_mut().insert(key, lowered.clone());
-    });
+    // Return any replaced entry so it drops after the borrow: dropping a
+    // `CoreBody` can release the last handle to a function, whose body drop
+    // re-enters `forget_core_body` and would find the cache still borrowed.
+    let replaced = CORE_BODIES.with(|table| table.borrow_mut().insert(key, lowered.clone()));
+    drop(replaced);
     lowered
 }
 
@@ -462,7 +472,7 @@ pub(crate) fn forget_core_body(body: &CompiledBody) {
         return;
     }
     let key = core_key(body);
-    CORE_BODIES.with(|table| {
-        table.borrow_mut().remove(&key);
-    });
+    // Drop the removed entry after the borrow (see `core_body_for`).
+    let removed = CORE_BODIES.with(|table| table.borrow_mut().remove(&key));
+    drop(removed);
 }
