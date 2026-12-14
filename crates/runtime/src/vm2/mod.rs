@@ -615,4 +615,104 @@ mod tests {
             7.0
         );
     }
+
+    #[test]
+    fn constructors_set_prototype_this_and_apply_return_rule() {
+        assert_eq!(
+            number(
+                "function C(x) { this.x = x; }\n\
+                 C.prototype.get = function () { return this.x; };\n\
+                 (new C(5)).get()"
+            ),
+            5.0
+        );
+        assert_eq!(
+            number(
+                "function C() { this.x = 1; return { y: 2 }; }\n\
+                 var o = new C();\n\
+                 (o.x === undefined ? 0 : 100) + o.y"
+            ),
+            2.0
+        );
+        assert_eq!(
+            number("function C() { this.x = 1; return 7; } new C().x"),
+            1.0
+        );
+        assert_eq!(
+            number(
+                "function C() {}\n\
+                 C.prototype = 5;\n\
+                 var o = new C();\n\
+                 Object.getPrototypeOf(o) === Object.prototype ? 1 : 0"
+            ),
+            1.0
+        );
+    }
+
+    #[test]
+    fn method_calls_bind_this_to_the_receiver() {
+        assert_eq!(
+            number(
+                "var o = { v: 3, inc: function (x) { this.v = this.v + x; return this.v; } };\n\
+                 o.inc(4) + o.inc(5)"
+            ),
+            19.0
+        );
+    }
+
+    #[test]
+    fn this_binding_respects_strict_and_sloppy_modes() {
+        assert_eq!(
+            number("var g = this; function f() { return this === g; } f() ? 1 : 0"),
+            1.0
+        );
+        assert_eq!(
+            number(
+                "\"use strict\";\n\
+                 function f() { return this === undefined; }\n\
+                 f() ? 1 : 0"
+            ),
+            1.0
+        );
+        assert_eq!(
+            number(
+                "function f() { \"use strict\"; return this === undefined; }\n\
+                 f() ? 1 : 0"
+            ),
+            1.0
+        );
+    }
+
+    #[test]
+    fn for_head_let_closure_capture_is_per_iteration() {
+        assert_eq!(
+            number(
+                "var fns = [];\n\
+                 for (let i = 0; i < 3; i++) {\n\
+                   fns.push(function () { return i; });\n\
+                 }\n\
+                 fns[0]() + fns[1]() + fns[2]()"
+            ),
+            3.0
+        );
+    }
+
+    #[test]
+    fn switch_selects_cases_and_honours_break_and_fallthrough() {
+        assert_eq!(
+            number(
+                "var r = 0;\n\
+                 for (var i = 0; i < 4; i++) {\n\
+                   switch (i & 3) {\n\
+                     case 0: r += 1; break;\n\
+                     case 1: r += 2;\n\
+                     case 2: r += 4; break;\n\
+                     default: r += 8; break;\n\
+                   }\n\
+                 }\n\
+                 r"
+            ),
+            19.0
+        );
+    }
 }

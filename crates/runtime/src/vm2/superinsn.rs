@@ -345,13 +345,13 @@ mod tests {
             hoisted: Vec::new(),
             member_cells: Vec::new(),
             member_primitives: Vec::new(),
-            member_values: Vec::new(),
             global_names: Vec::new(),
             call_cells: Vec::new(),
             call_templates: std::cell::RefCell::new(Vec::new()),
             supers: Vec::new(),
             int_regions: Vec::new(),
             context_free: false,
+            needs_this: false,
         }
     }
 

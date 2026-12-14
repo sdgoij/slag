@@ -28,7 +28,7 @@ use crate::env::{EnvRecord, EnvRef, new_declarative_environment};
 
 use super::bytecode::{
     CallCell, Chunk, FunctionCreation, FunctionSource, FunctionTemplate, GlobalName,
-    IntBindingTarget, MemberCell, PrimitiveCell, SiteValue, op,
+    IntBindingTarget, MemberCell, PrimitiveCell, op,
 };
 
 /// Run a compiled script body to completion and return the completion value.
@@ -71,6 +71,7 @@ pub fn run(agent: &mut crate::agent::Agent, chunk: Chunk) -> Result<Value, JsErr
 
 const FRAME_CONTEXT_PUSHED: u8 = 1;
 const FRAME_STRICT: u8 = 2;
+const FRAME_CONSTRUCT: u8 = 4;
 
 const PRIMITIVE_NONE: u8 = 0;
 const PRIMITIVE_STRING: u8 = 1;
@@ -109,6 +110,8 @@ struct Vm2Call {
     args_start: u32,
     return_dest: u8,
     argc: u8,
+    this: Value,
+    construct: bool,
 }
 
 impl Vm2Call {
@@ -119,6 +122,8 @@ impl Vm2Call {
             args_start: 0,
             return_dest: 0,
             argc: 0,
+            this: Value::Undefined,
+            construct: false,
         }
     }
 }
@@ -151,7 +156,17 @@ fn execute(agent: &mut crate::agent::Agent, state: &mut ExecState) -> Result<Val
                 ints.truncate(base);
                 sync_stack_root(stack);
                 if let Some(caller) = frames.last() {
-                    stack[caller.base as usize + returning.return_dest as usize] = value;
+                    let slot = caller.base as usize + returning.return_dest as usize;
+                    let value = if returning.flags & FRAME_CONSTRUCT != 0 {
+                        let constructed = stack[slot];
+                        match value.kind() {
+                            ValueKind::Object(_) | ValueKind::Function(_) => value,
+                            _ => constructed,
+                        }
+                    } else {
+                        value
+                    };
+                    stack[slot] = value;
                 } else {
                     return Ok(value);
                 }
@@ -187,6 +202,11 @@ fn push_vm2_frame(
     let params = chunk.params as usize;
     let registers = (chunk.registers as usize).max(1);
     let strict = chunk.strict;
+    let construct = setup.construct;
+    let this = setup.this;
+    setup.construct = false;
+    setup.this = Value::Undefined;
+    let construct_flag = if construct { FRAME_CONSTRUCT } else { 0 };
     let new_base = stack.len();
     let new_len = new_base
         .checked_add(registers)
@@ -214,14 +234,14 @@ fn push_vm2_frame(
         let Some(caller) = frames.last() else {
             return Err(malformed("VM2 call without a caller frame"));
         };
-        (caller.env, 0)
+        (caller.env, construct_flag)
     } else {
         sync_stack_root(stack);
         let ValueKind::Function(function) = setup.callee.kind() else {
             return Err(malformed("VM2 callee is not a function"));
         };
         let fn_id = function.id();
-        let (closure_env, realm, private_env, script_mod, parse_text) = {
+        let (closure_env, realm, private_env, script_mod, parse_text, this_mode) = {
             let data = agent
                 .ecma_function(&fn_id)
                 .ok_or_else(|| malformed("VM2 function body is not registered"))?;
@@ -231,6 +251,7 @@ fn push_vm2_frame(
                 data.private_environment,
                 data.declaring_script_or_module.clone(),
                 data.parse_text().cloned(),
+                data.this_mode,
             )
         };
         let (script_or_module, source) = if script_mod.is_none() || parse_text.is_none() {
@@ -249,19 +270,50 @@ fn push_vm2_frame(
         } else {
             (script_mod, parse_text)
         };
+        let binds_this = chunk.needs_this && this_mode != crate::function::ThisMode::Lexical;
+        let frame_env = if binds_this {
+            crate::env::new_function_environment(
+                Some(closure_env),
+                setup.callee,
+                Value::Undefined,
+                false,
+            )
+        } else {
+            closure_env
+        };
         agent.roots.execution_context_stack.push(ExecutionContext {
             function: Some(setup.callee),
             realm,
             script_or_module,
-            lexical_environment: closure_env,
-            variable_environment: closure_env,
+            lexical_environment: frame_env,
+            variable_environment: frame_env,
             private_environment: private_env,
             source,
             annex_b_hoistable: Default::default(),
             arguments_object: Default::default(),
             position: None,
         });
-        (closure_env, FRAME_CONTEXT_PUSHED)
+        if binds_this {
+            let bound = (|| -> Result<(), JsError> {
+                let bound_this = if this_mode == crate::function::ThisMode::Sloppy {
+                    match this.kind() {
+                        ValueKind::Undefined | ValueKind::Null => {
+                            Value::Object(realm.global_object)
+                        }
+                        ValueKind::Object(_) | ValueKind::Function(_) => this,
+                        _ => crate::context::to_object(agent, &this)?,
+                    }
+                } else {
+                    this
+                };
+                frame_env.bind_this_value(bound_this)
+            })();
+            if let Err(error) = bound {
+                agent.roots.execution_context_stack.pop();
+                return Err(error);
+            }
+        }
+        (frame_env, FRAME_CONTEXT_PUSHED | construct_flag)
     };
     if strict {
         flags |= FRAME_STRICT;
@@ -424,6 +476,9 @@ fn run_frame(
             op::TYPEOF => {
                 regs[a] = type_name_value(regs[b]);
             }
+            op::LOAD_THIS => {
+                regs[a] = crate::context::resolve_this_binding(agent)?;
+            }
             op::TYPEOF_NAME => {
                 let index = imm!();
                 let name = name_of(chunk, index)?;
@@ -523,11 +578,45 @@ fn run_frame(
                     pending_call.args_start = args_start;
                     pending_call.return_dest = return_dest;
                     pending_call.argc = argc;
+                    pending_call.this = this;
+                    pending_call.construct = false;
                     return Ok(FrameOutcome::Call);
                 }
                 let result = {
                     let arguments = &regs[args_start_rel..args_end_rel];
                     crate::function::call(agent, &callee, this, arguments)?
+                };
+                regs[a] = result;
+            }
+            op::NEW => {
+                let site = imm!() as usize;
+                let block = b;
+                let argc = c;
+                let callee = regs[block];
+                let args_start_rel = block + 1;
+                let args_end_rel = args_start_rel + argc;
+                if crate::function::is_constructor(agent, &callee)
+                    && let Some(callee_chunk) = call_chunk_for(chunk, site, &callee)
+                {
+                    let constructed = crate::function::construct_this_object(agent, &callee)?;
+                    regs[a] = constructed;
+                    let args_start = u32::try_from(base + args_start_rel)
+                        .map_err(|_| malformed("register window overflow"))?;
+                    let argc =
+                        u8::try_from(argc).map_err(|_| malformed("too many call arguments"))?;
+                    sync_frame!();
+                    pending_call.callee = callee;
+                    pending_call.chunk = Some(callee_chunk);
+                    pending_call.args_start = args_start;
+                    pending_call.return_dest = a as u8;
+                    pending_call.argc = argc;
+                    pending_call.this = constructed;
+                    pending_call.construct = true;
+                    return Ok(FrameOutcome::Call);
+                }
+                let result = {
+                    let arguments = &regs[args_start_rel..args_end_rel];
+                    crate::function::construct(agent, &callee, arguments, &callee)?
                 };
                 regs[a] = result;
             }
@@ -670,6 +759,23 @@ fn run_frame(
                     .ok_or_else(|| malformed("scope stack underflow"))?;
                 env = old_env;
                 agent.running_context_mut()?.lexical_environment = old_env;
+            }
+            op::ENTER_PER_ITERATION => {
+                let index = imm!() as usize;
+                let defs = match chunk.scopes.get(index) {
+                    Some(def) => def.bindings.clone(),
+                    None => return Err(malformed("scope index out of range").into()),
+                };
+                let names: Vec<JsString> = defs
+                    .iter()
+                    .map(|binding| crux::lookup(binding.name))
+                    .collect();
+                let outer = env
+                    .outer()
+                    .ok_or_else(|| malformed("per-iteration env without an outer"))?;
+                let next = crate::env::new_per_iteration_environment(Some(outer), &env, &names)?;
+                env = next;
+                agent.running_context_mut()?.lexical_environment = next;
             }
             op::INT_LOAD_IMM => {
                 ints[a] = imm!() as i32;
@@ -882,8 +988,8 @@ fn run_frame(
             }
             op::INT_GET_PROP => {
                 let name = imm!();
-                let value =
-                    try_read_object_property(chunk, regs[b], c, name).and_then(int32_of_value);
+                let value = try_read_object_property(agent, chunk, regs[b], c, name)
+                    .and_then(int32_of_value);
                 if let Some(value) = value {
                     ints[a] = value;
                 } else {
@@ -1140,6 +1246,7 @@ fn run_frame(
                 let insn = super_insn!();
                 let s = &insn.steps;
                 let value = try_read_object_property(
+                    agent,
                     chunk,
                     regs[s[0].b as usize],
                     s[0].c as usize,
@@ -2098,6 +2205,7 @@ fn try_read_primitive_property(
 
 #[inline(always)]
 fn try_read_object_property(
+    agent: &crate::agent::Agent,
     chunk: &Chunk,
     base_value: Value,
     site: usize,
@@ -2105,12 +2213,11 @@ fn try_read_object_property(
 ) -> Option<Value> {
     let object = base_value.as_object()?;
     let object_id = object.id;
-    let generation = object.generation.get();
-    if let Some(cell) = chunk.member_values.get(site) {
-        let warm = cell.get();
-        if warm.id == object_id && warm.name == name && warm.generation == generation {
-            return Some(warm.value);
-        }
+    let generation = object.generation();
+    let read_index = member_cell_index(object_id, name);
+    let warm = agent.roots.member_value_cells[read_index].get();
+    if warm.id == object_id && warm.name == name && warm.generation == generation {
+        return Some(warm.value);
     }
     let mut value = None;
     if let Some(cell) = member_cell_at(chunk, site)
@@ -2137,19 +2244,18 @@ fn try_read_object_property(
         }
     }
     let value = value?;
-    if let Some(site_cell) = chunk.member_values.get(site) {
-        site_cell.set(SiteValue {
-            id: object_id,
-            name,
-            generation,
-            value,
-        });
-    }
+    agent.roots.member_value_cells[read_index].set(crate::ir::MemberValueCell {
+        id: object_id,
+        name,
+        generation,
+        value,
+    });
     Some(value)
 }
 
 #[inline(always)]
 fn try_read_named_property(
+    agent: &crate::agent::Agent,
     chunk: &Chunk,
     registers: &mut [Value],
     a: usize,
@@ -2158,7 +2264,7 @@ fn try_read_named_property(
     name: crux::AtomId,
 ) -> bool {
     let base_value = registers[b];
-    if let Some(value) = try_read_object_property(chunk, base_value, c, name) {
+    if let Some(value) = try_read_object_property(agent, chunk, base_value, c, name) {
         registers[a] = value;
         return true;
     }
@@ -2182,7 +2288,7 @@ fn get_named_property_reg(
     name_index: u32,
 ) -> Result<(), JsError> {
     let name = name_index;
-    if try_read_named_property(chunk, registers, a, b, c, name) {
+    if try_read_named_property(agent, chunk, registers, a, b, c, name) {
         return Ok(());
     }
     get_named_property_slow(agent, chunk, registers, a, b, c, name)
@@ -2596,9 +2702,6 @@ fn trace_chunk_tree(chunk: &Chunk, visit: &mut dyn FnMut(GcAny)) {
             proto.trace(visit);
         }
     }
-    for cell in &chunk.member_values {
-        cell.get().value.trace(visit);
-    }
     for template in &chunk.functions {
         trace_chunk_tree(&template.chunk, visit);
     }
@@ -2719,13 +2822,13 @@ mod tests {
             hoisted: Vec::new(),
             member_cells: vec![std::cell::Cell::new(MemberCell::default())],
             member_primitives: vec![std::cell::Cell::new(PrimitiveCell::default())],
-            member_values: vec![std::cell::Cell::new(SiteValue::empty())],
             global_names: Vec::new(),
             call_cells: Vec::new(),
             call_templates: std::cell::RefCell::new(Vec::new()),
             supers: Vec::new(),
             int_regions: Vec::new(),
             context_free: false,
+            needs_this: false,
         }
     }
 
@@ -2927,6 +3030,8 @@ mod tests {
             args_start: 1,
             return_dest: 0,
             argc: 1,
+            this: Value::Undefined,
+            construct: false,
         };
         let contexts = agent.roots.execution_context_stack.len();
         push_vm2_frame(

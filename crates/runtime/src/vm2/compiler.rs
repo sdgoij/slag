@@ -133,6 +133,8 @@ struct Compiler {
     call_sites: u32,
     fuse: bool,
     is_function: bool,
+    needs_this: bool,
+    break_targets: Vec<Vec<usize>>,
 }
 
 impl Compiler {
@@ -167,6 +169,8 @@ impl Compiler {
             call_sites: 0,
             fuse,
             is_function: false,
+            needs_this: false,
+            break_targets: Vec::new(),
         }
     }
 
@@ -176,9 +180,6 @@ impl Compiler {
             .collect();
         let member_primitives = (0..self.member_sites)
             .map(|_| std::cell::Cell::new(PrimitiveCell::default()))
-            .collect();
-        let member_values = (0..self.member_sites)
-            .map(|_| std::cell::Cell::new(super::bytecode::SiteValue::empty()))
             .collect();
         let call_cells = (0..self.call_sites)
             .map(|_| std::cell::Cell::new(CallCell::default()))
@@ -198,13 +199,13 @@ impl Compiler {
             hoisted: self.hoisted,
             member_cells,
             member_primitives,
-            member_values,
             global_names: self.global_names,
             call_cells,
             call_templates,
             supers: Vec::new(),
             int_regions: self.int_regions,
             context_free,
+            needs_this: self.needs_this,
         };
         if self.fuse {
             super::superinsn::fuse_chunk(&mut chunk);
@@ -433,6 +434,9 @@ impl Compiler {
         creation: FunctionCreation,
     ) -> Result<usize, JsError> {
         let template = build_function_template(source, creation, self.strict, self.fuse)?;
+        if creation == FunctionCreation::Arrow && template.chunk.needs_this {
+            self.needs_this = true;
+        }
         let index = self.functions.len();
         self.functions.push(Rc::new(template));
         Ok(index)
@@ -745,10 +749,15 @@ impl Compiler {
                 self.emit_imm(op::MAKE_FUNCTION, dest, 0, 0, template as u32);
                 Ok(dest)
             }
-            ExprKind::This => self.unsupported("`this`"),
+            ExprKind::This => {
+                self.needs_this = true;
+                let dest = self.alloc()?;
+                self.emit(op::LOAD_THIS, dest, 0, 0);
+                Ok(dest)
+            }
             ExprKind::Super => self.unsupported("`super`"),
             ExprKind::Class(_) => self.unsupported("class expressions"),
-            ExprKind::New(_) => self.unsupported("`new` expressions"),
+            ExprKind::New(new) => self.compile_new(new),
             ExprKind::PrivateIn { .. } => self.unsupported("private brand checks"),
             ExprKind::TaggedTemplate { .. } => self.unsupported("tagged templates"),
             ExprKind::Template(_) => self.unsupported("template literals"),
@@ -1165,6 +1174,40 @@ impl Compiler {
         Ok(dest)
     }
 
+    fn compile_new(&mut self, new: &syntax::ast::NewExpr) -> Result<u8, JsError> {
+        if new
+            .args
+            .iter()
+            .any(|argument| matches!(argument, Argument::Spread(_)))
+        {
+            return self.unsupported("spread arguments");
+        }
+        let argc = new.args.len();
+        if argc > 200 {
+            return self.unsupported("calls with more than 200 arguments");
+        }
+        let dest = self.alloc()?;
+        let base = self.next_reg;
+        let block = self.alloc_range(1 + argc as u16)?;
+        let mark = self.next_reg;
+        let callee = self.compile_expr(&new.callee)?;
+        self.emit(op::MOVE, block, callee, 0);
+        self.next_reg = mark;
+        for (index, argument) in new.args.iter().enumerate() {
+            let Argument::Expr(argument) = argument else {
+                return self.unsupported("spread arguments");
+            };
+            let mark = self.next_reg;
+            let value = self.compile_expr(argument)?;
+            self.emit(op::MOVE, block + 1 + index as u8, value, 0);
+            self.next_reg = mark;
+        }
+        let site = self.alloc_call_site();
+        self.emit_imm(op::NEW, dest, block, argc as u8, site);
+        self.next_reg = base;
+        Ok(dest)
+    }
+
     fn compile_array(&mut self, literal: &syntax::ast::ArrayLiteral) -> Result<u8, JsError> {
         let count = literal.elements.len();
         if count > 255 {
@@ -1311,16 +1354,85 @@ impl Compiler {
             }
             StmtKind::ClassDecl(_) => self.unsupported("class declarations"),
             StmtKind::Labeled { .. } => self.unsupported("labelled statements"),
-            StmtKind::Break(_) => self.unsupported("`break`"),
+            StmtKind::Break(None) => {
+                if self.break_targets.is_empty() {
+                    return self.unsupported("`break`");
+                }
+                let at = self.emit_imm(op::JUMP, 0, 0, 0, 0);
+                if let Some(jumps) = self.break_targets.last_mut() {
+                    jumps.push(at);
+                }
+                Ok(())
+            }
+            StmtKind::Break(Some(_)) => self.unsupported("labelled `break`"),
             StmtKind::Continue(_) => self.unsupported("`continue`"),
             StmtKind::ForIn { .. } => self.unsupported("`for-in`"),
             StmtKind::ForOf { .. } => self.unsupported("`for-of`"),
             StmtKind::Try { .. } => self.unsupported("`try` statements"),
-            StmtKind::Switch { .. } => self.unsupported("`switch` statements"),
+            StmtKind::Switch {
+                discriminant,
+                cases,
+            } => self.compile_switch(discriminant, cases),
             StmtKind::With { .. } => self.unsupported("`with` statements"),
             StmtKind::UsingDecl { .. } => self.unsupported("`using` declarations"),
             StmtKind::Debugger => self.unsupported("`debugger`"),
         }
+    }
+
+    fn compile_switch(
+        &mut self,
+        discriminant: &Expr,
+        cases: &[syntax::ast::SwitchCase],
+    ) -> Result<(), JsError> {
+        let mark = self.next_reg;
+        let discriminant_reg = self.compile_expr(discriminant)?;
+        self.next_reg = self.next_reg.max(self.locals_top);
+        let mark = mark.max(self.next_reg);
+        let mut tests: Vec<(usize, usize)> = Vec::new();
+        let mut default_index = None;
+        for (index, case) in cases.iter().enumerate() {
+            let Some(test) = &case.test else {
+                if default_index.is_none() {
+                    default_index = Some(index);
+                }
+                continue;
+            };
+            let test_mark = self.next_reg;
+            let test_reg = self.compile_expr(test)?;
+            let compared = self.alloc()?;
+            self.emit(op::STRICT_EQ, compared, discriminant_reg, test_reg);
+            let branch = self.emit_imm(op::JUMP_IF_TRUE, compared, 0, 0, 0);
+            tests.push((branch, index));
+            self.next_reg = test_mark.max(self.locals_top);
+        }
+        let no_match = self.emit_imm(op::JUMP, 0, 0, 0, 0);
+        self.break_targets.push(Vec::new());
+        for (index, case) in cases.iter().enumerate() {
+            let entry = self.here();
+            for &(branch, target_index) in &tests {
+                if target_index == index {
+                    self.patch(branch, entry);
+                }
+            }
+            if default_index == Some(index) {
+                self.patch(no_match, entry);
+            }
+            for stmt in &case.consequent {
+                self.compile_stmt(stmt)?;
+            }
+            self.next_reg = mark.max(self.locals_top);
+        }
+        let end = self.here();
+        if default_index.is_none() {
+            self.patch(no_match, end);
+        }
+        if let Some(jumps) = self.break_targets.pop() {
+            for jump in jumps {
+                self.patch(jump, end);
+            }
+        }
+        self.next_reg = mark.max(self.locals_top);
+        Ok(())
     }
 
     fn compile_block(&mut self, block: &syntax::ast::Block) -> Result<(), JsError> {
@@ -1556,6 +1668,11 @@ impl Compiler {
         update: Option<&Expr>,
         body: &Stmt,
     ) -> Result<bool, JsError> {
+        if let Some(ForInit::VarDecl { kind, .. }) = init
+            && *kind != VarDeclKind::Var
+        {
+            return Ok(false);
+        }
         let (Some(test), Some(update)) = (test, update) else {
             return Ok(false);
         };
@@ -2079,6 +2196,126 @@ impl Compiler {
         }
     }
 
+    fn compile_lexical_for(
+        &mut self,
+        kind: VarDeclKind,
+        decls: &[VarDeclarator],
+        test: Option<&Expr>,
+        update: Option<&Expr>,
+        body: &Stmt,
+    ) -> Result<(), JsError> {
+        let locals_mark = self.locals_top;
+        let next_mark = self.next_reg;
+        let binding_kind = if kind == VarDeclKind::Const {
+            BindingKind::Const
+        } else {
+            BindingKind::Let
+        };
+        let mut captured = HashSet::new();
+        if let Some(test) = test {
+            walk_expr(test, &mut captured, false);
+        }
+        if let Some(update) = update {
+            walk_expr(update, &mut captured, false);
+        }
+        walk_stmt(body, &mut captured, false);
+        for decl in decls {
+            if let Some(init) = &decl.init {
+                walk_expr(init, &mut captured, false);
+            }
+        }
+        let mut specs: Vec<crux::AtomId> = Vec::new();
+        for decl in decls {
+            let atom = pattern_atom(&decl.pattern)?;
+            if !specs.contains(&atom) {
+                specs.push(atom);
+            }
+        }
+        let mut bindings = HashMap::new();
+        let mut env_bindings = Vec::new();
+        for atom in &specs {
+            let storage = if captured.contains(atom) {
+                let strict_const = binding_kind == BindingKind::Const;
+                env_bindings.push(EnvBindingDef {
+                    name: *atom,
+                    mutable: !strict_const,
+                    strict: strict_const,
+                });
+                Storage::Env
+            } else {
+                Storage::Register(self.alloc_local()?)
+            };
+            bindings.insert(
+                *atom,
+                BindingRecord {
+                    kind: binding_kind,
+                    storage,
+                },
+            );
+        }
+        let scope_index = if env_bindings.is_empty() {
+            None
+        } else {
+            let index = self.scope_defs.len() as u32;
+            self.scope_defs.push(ScopeDef {
+                bindings: env_bindings,
+            });
+            Some(index)
+        };
+        self.scopes.push(Scope {
+            kind: ScopeKind::Block,
+            bindings: bindings.clone(),
+        });
+        if let Some(index) = scope_index {
+            self.emit_imm(op::ENTER_SCOPE, 0, 0, 0, index);
+        }
+        for atom in &specs {
+            let binding = bindings[atom];
+            if binding.kind.is_lexical()
+                && let Storage::Register(slot) = binding.storage
+            {
+                self.emit(op::INIT_TDZ, slot, 0, 0);
+            }
+        }
+        self.compile_var_decl(kind, decls)?;
+        self.next_reg = self.next_reg.max(self.locals_top);
+        let per_iteration = scope_index.filter(|_| kind == VarDeclKind::Let);
+        if let Some(index) = per_iteration {
+            self.emit_imm(op::ENTER_PER_ITERATION, 0, 0, 0, index);
+        }
+        let loop_mark = self.next_reg.max(self.locals_top);
+        let top = self.here();
+        let branch = if let Some(test) = test {
+            let test = self.compile_expr(test)?;
+            let branch = self.emit_imm(op::JUMP_IF_FALSE, test, 0, 0, 0);
+            self.next_reg = loop_mark;
+            Some(branch)
+        } else {
+            None
+        };
+        self.compile_stmt(body)?;
+        self.next_reg = loop_mark;
+        if let Some(index) = per_iteration {
+            self.emit_imm(op::ENTER_PER_ITERATION, 0, 0, 0, index);
+        }
+        if let Some(update) = update {
+            let _ = self.compile_expr(update)?;
+            self.next_reg = loop_mark;
+        }
+        self.emit_imm(op::JUMP, 0, 0, 0, top);
+        if let Some(branch) = branch {
+            let end = self.here();
+            self.patch(branch, end);
+        }
+        if scope_index.is_some() {
+            self.emit(op::EXIT_SCOPE, 0, 0, 0);
+        }
+        self.scopes.pop();
+        self.locals_top = locals_mark;
+        self.next_reg = next_mark.max(locals_mark).max(self.locals_top);
+        Ok(())
+    }
+
     fn compile_for(
         &mut self,
         init: Option<&ForInit>,
@@ -2086,6 +2323,11 @@ impl Compiler {
         update: Option<&Expr>,
         body: &Stmt,
     ) -> Result<(), JsError> {
+        if let Some(ForInit::VarDecl { kind, decls }) = init
+            && *kind != VarDeclKind::Var
+        {
+            return self.compile_lexical_for(*kind, decls, test, update, body);
+        }
         if self.fuse && self.try_compile_int_for(init, test, update, body)? {
             return Ok(());
         }

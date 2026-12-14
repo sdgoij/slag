@@ -267,6 +267,13 @@ pub mod op {
     /// as an int register; any non-object, cache miss or non-int32 value exits
     /// to the region's boxed fallback. imm = the property atom, c = site.
     pub const INT_GET_PROP: u8 = INT_DEC_JUMP + 1;
+    /// `r[a] = ResolveThisBinding()`.
+    pub const LOAD_THIS: u8 = INT_GET_PROP + 1;
+    /// `r[a] = Construct(r[b], args = r[b+1 .. b+1+c])`; imm = the call site.
+    pub const NEW: u8 = LOAD_THIS + 1;
+    /// Replace the current loop environment with a fresh per-iteration copy of
+    /// `scopes[imm]`'s bindings.
+    pub const ENTER_PER_ITERATION: u8 = NEW + 1;
 }
 
 const MAX_SUPER_STEPS: usize = 9;
@@ -301,9 +308,6 @@ pub struct Chunk {
     pub member_cells: Vec<Cell<MemberCell>>,
     /// Per-site primitive-receiver caches for the member sites.
     pub member_primitives: Vec<Cell<PrimitiveCell>>,
-    /// Per-site own-data-property value caches validated by the receiver id and
-    /// generation. A site's name is fixed at compile time.
-    pub member_values: Vec<Cell<SiteValue>>,
     /// Global binding names addressed by the immediate of a
     /// `LOAD_GLOBAL`/`STORE_GLOBAL` instruction.
     pub global_names: Vec<GlobalName>,
@@ -324,6 +328,9 @@ pub struct Chunk {
     /// immediates. With number arguments such a call cannot observe or need a
     /// running execution context, so the executor may skip pushing one.
     pub context_free: bool,
+    /// The body observes `this` itself or through a nested arrow function, so
+    /// an ordinary function call must create and bind a function environment.
+    pub needs_this: bool,
 }
 
 /// One decoded step inside a fused superinstruction.
@@ -411,27 +418,6 @@ impl SuperInsn {
 pub struct MemberCell {
     pub map_id: u64,
     pub slot: usize,
-}
-
-/// A per-site property value cached for a specific receiver id, fixed name and
-/// receiver generation.
-#[derive(Debug, Clone, Copy)]
-pub struct SiteValue {
-    pub id: u64,
-    pub name: crux::AtomId,
-    pub generation: u32,
-    pub value: Value,
-}
-
-impl SiteValue {
-    pub const fn empty() -> Self {
-        Self {
-            id: u64::MAX,
-            name: 0,
-            generation: 0,
-            value: Value::Undefined,
-        }
-    }
 }
 
 /// A primitive-receiver member cell: the kind, prototype and prototype-vector
@@ -571,6 +557,8 @@ pub const fn has_imm(opcode: u8) -> bool {
             | op::INT_INC_JUMP
             | op::INT_DEC_JUMP
             | op::INT_GET_PROP
+            | op::NEW
+            | op::ENTER_PER_ITERATION
     ) || (opcode >= op::SUPER_FIRST && opcode <= op::SUPER_LAST)
 }
 
