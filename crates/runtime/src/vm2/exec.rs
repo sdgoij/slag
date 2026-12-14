@@ -29,7 +29,7 @@ use crate::env::{EnvRecord, EnvRef, new_declarative_environment};
 use super::bytecode::{
     CallCell, Chunk, FunctionCreation, FunctionSource, FunctionTemplate, GlobalName,
     IntBindingTarget, MemberCell, ObjectSite, ObjectSiteKey, ObjectSiteKind, PrimitiveCell,
-    SuperStep, op,
+    ScriptSlotPair, SuperStep, op,
 };
 
 /// Run a compiled script body to completion and return the completion value.
@@ -432,6 +432,16 @@ fn run_frame(
                 let index = imm!();
                 store_global_reg(agent, chunk, env, regs, a, index, strict)?;
             }
+            op::SCRIPT_FLUSH => {
+                let index = imm!() as usize;
+                let Some(pairs) = chunk.script_flushes.get(index) else {
+                    return Err(malformed("script flush table index out of range").into());
+                };
+                script_flush_pairs(agent, chunk, env, regs, pairs, strict)?;
+            }
+            op::SCRIPT_RELOAD => {
+                script_reload_slots(agent, chunk, env, regs, strict)?;
+            }
             op::ADD => binary(agent, regs, a, b, c, BinaryOp::Add)?,
             op::SUB => binary(agent, regs, a, b, c, BinaryOp::Sub)?,
             op::MUL => binary(agent, regs, a, b, c, BinaryOp::Mul)?,
@@ -692,7 +702,8 @@ fn run_frame(
                     .get((imm & 0xFF) as usize)
                     .copied()
                     .ok_or_else(|| malformed("unknown intrinsic"))?;
-                let site = (imm >> 8) as usize;
+                let site = ((imm >> 8) & 0xFF) as usize;
+                let sync = (imm >> 16) as usize;
                 let block = b;
                 let argc = c;
                 let callee = regs[block];
@@ -745,8 +756,19 @@ fn run_frame(
                 if let Some(value) = fast {
                     regs[a] = value;
                 } else {
-                    let arguments = &regs[args_start_rel..args_start_rel + argc];
-                    let result = crate::function::call(agent, &callee, this, arguments)?;
+                    if sync != 0 {
+                        let Some(pairs) = chunk.script_flushes.get(sync - 1) else {
+                            return Err(malformed("script sync table index out of range").into());
+                        };
+                        script_flush_pairs(agent, chunk, env, regs, pairs, strict)?;
+                    }
+                    let result = {
+                        let arguments = &regs[args_start_rel..args_start_rel + argc];
+                        crate::function::call(agent, &callee, this, arguments)?
+                    };
+                    if sync != 0 {
+                        script_reload_slots(agent, chunk, env, regs, strict)?;
+                    }
                     regs[a] = result;
                 }
             }
@@ -2264,6 +2286,49 @@ fn global_cell_store(
     Ok(true)
 }
 
+fn script_flush_pairs(
+    agent: &mut crate::agent::Agent,
+    chunk: &Chunk,
+    env: EnvRef,
+    registers: &mut [Value],
+    pairs: &[ScriptSlotPair],
+    strict: bool,
+) -> Result<(), JsError> {
+    for pair in pairs {
+        store_global_reg(
+            agent,
+            chunk,
+            env,
+            registers,
+            pair.slot as usize,
+            pair.name_index,
+            strict,
+        )?;
+    }
+    Ok(())
+}
+
+fn script_reload_slots(
+    agent: &mut crate::agent::Agent,
+    chunk: &Chunk,
+    env: EnvRef,
+    registers: &mut [Value],
+    strict: bool,
+) -> Result<(), JsError> {
+    for pair in &chunk.script_slots {
+        load_global_reg(
+            agent,
+            chunk,
+            env,
+            registers,
+            pair.slot as usize,
+            pair.name_index,
+            strict,
+        )?;
+    }
+    Ok(())
+}
+
 #[inline(always)]
 fn load_global_reg(
     agent: &mut crate::agent::Agent,
@@ -3158,6 +3223,8 @@ mod tests {
             template_objects: Vec::new(),
             context_free: false,
             needs_this: false,
+            script_slots: Vec::new().into_boxed_slice(),
+            script_flushes: Vec::new(),
         }
     }
 

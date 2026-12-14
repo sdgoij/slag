@@ -45,9 +45,12 @@ mod tests {
     use super::*;
     use crate::context::ExecutionContext;
 
-    fn run_vm2_with_fusion(source: &str, fuse: bool) -> Result<Value, JsError> {
-        let mut agent = Agent::new();
-        let realm = agent.initialize_host_defined_realm()?;
+    fn eval_vm2_in_realm(
+        agent: &mut Agent,
+        realm: crux::handle::Handle<crate::realm::Realm>,
+        source: &str,
+        fuse: bool,
+    ) -> Result<Value, JsError> {
         let program = parser::parse_script(source)?;
         let text = JsString::from_utf8(source);
         let strict = crate::script::script_is_strict(&text, &program);
@@ -64,18 +67,21 @@ mod tests {
             arguments_object: Default::default(),
             position: None,
         });
-        let result = crate::script::global_declaration_instantiation(
-            &mut agent,
-            &program,
-            &global_env,
-            strict,
-        )
-        .and_then(|()| {
-            let chunk = compiler::compile_script_with(&program, strict, fuse)?;
-            exec::run(&mut agent, chunk)
+        let result = crux::function::with_agent(agent as *mut Agent as *mut (), || {
+            crate::script::global_declaration_instantiation(agent, &program, &global_env, strict)
+                .and_then(|()| {
+                    let chunk = compiler::compile_script_with(&program, strict, fuse)?;
+                    exec::run(agent, chunk)
+                })
         });
         agent.roots.execution_context_stack.pop();
         result
+    }
+
+    fn run_vm2_with_fusion(source: &str, fuse: bool) -> Result<Value, JsError> {
+        let mut agent = Agent::new();
+        let realm = agent.initialize_host_defined_realm()?;
+        eval_vm2_in_realm(&mut agent, realm, source, fuse)
     }
 
     fn run_vm2(source: &str) -> Result<Value, JsError> {
@@ -1090,6 +1096,167 @@ mod tests {
             ),
             "0:ab:g:0"
         );
+    }
+
+    #[test]
+    fn script_re_evaluation_accumulates_values_in_slots() {
+        let mut agent = Agent::new();
+        let realm = agent.initialize_host_defined_realm().expect("realm");
+        let source = "var total; total = (total || 0) + 1; total";
+        let first = eval_vm2_in_realm(&mut agent, realm, source, true).expect("first");
+        let second = eval_vm2_in_realm(&mut agent, realm, source, true).expect("second");
+        assert_eq!(first.as_number(), Some(1.0));
+        assert_eq!(second.as_number(), Some(2.0));
+    }
+
+    #[test]
+    fn cross_script_closures_observe_flushed_and_reloaded_slots() {
+        let mut agent = Agent::new();
+        let realm = agent.initialize_host_defined_realm().expect("realm");
+        eval_vm2_in_realm(
+            &mut agent,
+            realm,
+            "var x = 0;\n\
+             function probe() { return x; }\n\
+             function bump(v) { x = v; return x; }",
+            true,
+        )
+        .expect("prior script");
+        let accumulated = eval_vm2_in_realm(
+            &mut agent,
+            realm,
+            "var x = 0;\n\
+             var seen = 0;\n\
+             for (var i = 0; i < 3; i++) {\n\
+               x = x + 1;\n\
+               seen = seen + probe();\n\
+             }\n\
+             bump(42);\n\
+             seen * 100 + x",
+            true,
+        )
+        .expect("slot script");
+        assert_eq!(accumulated.as_number(), Some(642.0));
+    }
+
+    #[test]
+    fn patched_char_code_at_fallback_syncs_slots() {
+        let mut agent = Agent::new();
+        let realm = agent.initialize_host_defined_realm().expect("realm");
+        eval_vm2_in_realm(
+            &mut agent,
+            realm,
+            "var x = 0;\n\
+             function bumpCodeAt(i) { x = x + i; return x; }",
+            true,
+        )
+        .expect("prior script");
+        let result = eval_vm2_in_realm(
+            &mut agent,
+            realm,
+            "var x = 100;\n\
+             var str = 'abc';\n\
+             var orig = String.prototype.charCodeAt;\n\
+             String.prototype.charCodeAt = bumpCodeAt;\n\
+             var code = str.charCodeAt(5);\n\
+             String.prototype.charCodeAt = orig;\n\
+             var after = x;\n\
+             code * 1000 + after",
+            true,
+        )
+        .expect("patched charCodeAt");
+        assert_eq!(result.as_number(), Some(105_105.0));
+    }
+
+    #[test]
+    fn slot_script_throw_skips_the_epilogue() {
+        let mut agent = Agent::new();
+        let realm = agent.initialize_host_defined_realm().expect("realm");
+        let thrown = eval_vm2_in_realm(&mut agent, realm, "var x = 5; throw 2;", true);
+        assert!(thrown.is_err());
+        let value = eval_vm2_in_realm(&mut agent, realm, "x", true).expect("read x");
+        assert!(value.is_undefined());
+    }
+
+    #[test]
+    fn slot_script_hoisting_duplicates_and_unassigned_vars() {
+        assert_eq!(number("x; var x = 1; x"), 1.0);
+        assert_eq!(number("var x; var x = 1; x"), 1.0);
+        assert_eq!(
+            text("var x = 5; typeof x + ':' + typeof missing"),
+            "number:undefined"
+        );
+        assert!(number("'use strict'; var Infinity; Infinity").is_infinite());
+        let mut agent = Agent::new();
+        let realm = agent.initialize_host_defined_realm().expect("realm");
+        eval_vm2_in_realm(&mut agent, realm, "var x = 7;", true).expect("first");
+        let kept = eval_vm2_in_realm(&mut agent, realm, "var x; x", true).expect("second");
+        assert_eq!(kept.as_number(), Some(7.0));
+        let via_global = eval_vm2_in_realm(&mut agent, realm, "x", true).expect("global");
+        assert_eq!(via_global.as_number(), Some(7.0));
+    }
+
+    #[test]
+    fn slot_script_global_accessors_observe_slot_sync() {
+        let mut agent = Agent::new();
+        let realm = agent.initialize_host_defined_realm().expect("realm");
+        eval_vm2_in_realm(
+            &mut agent,
+            realm,
+            "var seen = [];\n\
+             Object.defineProperty(globalThis, 'x', {\n\
+               get: function () { seen.push('g'); return 10; },\n\
+               set: function (v) { seen.push('s' + v); },\n\
+               configurable: true,\n\
+             });",
+            true,
+        )
+        .expect("define accessor");
+        let result = eval_vm2_in_realm(&mut agent, realm, "var x = 5; x = x + 1; x", true)
+            .expect("slot accessor");
+        assert_eq!(result.as_number(), Some(6.0));
+        let seen = eval_vm2_in_realm(&mut agent, realm, "seen.join(',')", true).expect("seen");
+        assert_eq!(
+            seen.as_string().map(|s| s.to_string_lossy()),
+            Some("g,s6".into())
+        );
+    }
+
+    #[test]
+    fn slot_script_strict_write_to_non_writable_global_throws() {
+        let mut agent = Agent::new();
+        let realm = agent.initialize_host_defined_realm().expect("realm");
+        eval_vm2_in_realm(
+            &mut agent,
+            realm,
+            "Object.defineProperty(globalThis, 'locked', { value: 1, writable: false, configurable: true });",
+            true,
+        )
+        .expect("define locked");
+        let direct = eval_vm2_in_realm(&mut agent, realm, "'use strict'; var locked = 2;", true);
+        assert_eq!(direct.map_err(|e| e.kind), Err(ErrorKind::TypeError));
+        eval_vm2_in_realm(&mut agent, realm, "function consume() {}", true).expect("consume");
+        let flushed = eval_vm2_in_realm(
+            &mut agent,
+            realm,
+            "'use strict'; var locked = 2; consume();",
+            true,
+        );
+        assert_eq!(flushed.map_err(|e| e.kind), Err(ErrorKind::TypeError));
+    }
+
+    #[test]
+    fn slot_script_int_region_writes_back() {
+        let source = "var s = 0; for (var i = 0; i < 10; i++) { s = (s + i) | 0; } s";
+        let chunk = compiled_chunk(source, true);
+        assert_eq!(chunk.int_regions.len(), 1);
+        assert!(
+            chunk.int_regions[0]
+                .binds
+                .iter()
+                .all(|b| matches!(b.target, super::bytecode::IntBindingTarget::Local { .. }))
+        );
+        assert_number_both(source, 45.0);
     }
 
     #[test]

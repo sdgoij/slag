@@ -23,7 +23,10 @@ use syntax::ast::{
 use super::bytecode::{
     CallCell, Chunk, EnvBindingDef, FunctionCreation, FunctionSource, FunctionTemplate, GlobalName,
     HoistedFunction, IntBinding, IntBindingTarget, IntHoist, IntRegion, MemberCell, ObjectSite,
-    ObjectSiteKey, ObjectSiteKind, PrimitiveCell, ScopeDef, op,
+    ObjectSiteKey, ObjectSiteKind, PrimitiveCell, ScopeDef, ScriptSlotPair, op,
+};
+use crate::script_gate::{
+    ScriptGate, analyze_script, collect_assigned_stmt, script_call_is_certified, stmt_may_call,
 };
 
 /// Compile a script body. A top-level `function` declaration is bound by
@@ -39,7 +42,37 @@ pub(super) fn compile_script_with(
     fuse: bool,
 ) -> Result<Chunk, JsError> {
     let _guard = crate::ir::CompilingGuard::new();
-    let mut compiler = Compiler::new_script(strict, fuse);
+    let gate = analyze_script(&program.body).filter(|gate| {
+        gate.slot_allowed
+            && gate.slot_names.len() < usize::from(u8::MAX)
+            && vm2_slots_safe(&program.body, gate)
+    });
+    let used_slots = gate.is_some();
+    match compile_script_body(program, strict, fuse, gate) {
+        Ok(chunk) => Ok(chunk),
+        Err(error)
+            if used_slots
+                && error.kind == ErrorKind::SyntaxError
+                && error
+                    .message
+                    .contains("more than 256 registers in one body") =>
+        {
+            compile_script_body(program, strict, fuse, None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn compile_script_body(
+    program: &Program,
+    strict: bool,
+    fuse: bool,
+    gate: Option<ScriptGate>,
+) -> Result<Chunk, JsError> {
+    let mut compiler = match gate {
+        Some(gate) => Compiler::new_script_with_slots(strict, fuse, gate)?,
+        None => Compiler::new_script(strict, fuse),
+    };
     let mut seen = HashSet::new();
     let mut top_functions = Vec::new();
     for stmt in program.body.iter().rev() {
@@ -63,12 +96,14 @@ pub(super) fn compile_script_with(
             });
         }
     }
+    compiler.emit_script_prologue();
     for stmt in &program.body {
         if matches!(stmt.kind, StmtKind::FunctionDecl(_)) {
             continue;
         }
         compiler.compile_stmt(stmt)?;
     }
+    compiler.emit_script_epilogue();
     compiler.hoisted.sort_by_key(|entry| entry.name);
     Ok(compiler.finish())
 }
@@ -112,6 +147,26 @@ struct Scope {
     bindings: HashMap<crux::AtomId, BindingRecord>,
 }
 
+#[derive(Clone, Copy)]
+struct ScriptSlot {
+    slot: u8,
+    atom: crux::AtomId,
+    name_index: u32,
+}
+
+struct ScriptSlotState {
+    /// Every `slot_names` entry in layout order (duplicates included), used by
+    /// the prologue and epilogue to mirror the default compiler.
+    all: Vec<ScriptSlot>,
+    /// One entry per distinct name (the last slot wins, as in the default's
+    /// slot map), sorted by slot for deterministic reload/flush order.
+    unique: Vec<ScriptSlot>,
+    assigned: HashSet<crux::AtomId>,
+    certified: HashSet<crux::AtomId>,
+    var_certs: HashMap<crux::AtomId, bool>,
+    flush_only: Option<HashSet<crux::AtomId>>,
+}
+
 struct Compiler {
     code: Vec<u32>,
     consts: Vec<Value>,
@@ -138,6 +193,8 @@ struct Compiler {
     is_function: bool,
     needs_this: bool,
     break_targets: Vec<Vec<usize>>,
+    script_slots: Option<ScriptSlotState>,
+    script_flushes: Vec<Box<[ScriptSlotPair]>>,
 }
 
 impl Compiler {
@@ -148,6 +205,53 @@ impl Compiler {
             bindings: HashMap::new(),
         });
         compiler
+    }
+
+    fn new_script_with_slots(strict: bool, fuse: bool, gate: ScriptGate) -> Result<Self, JsError> {
+        let slot_count = u16::try_from(gate.slot_names.len())
+            .map_err(|_| unsupported_error("too many script slots"))?;
+        let initial_slots = 1u16
+            .checked_add(slot_count)
+            .ok_or_else(|| unsupported_error("too many script slots"))?;
+        let mut compiler = Self::new(strict, 0, initial_slots, fuse);
+        let mut bindings = HashMap::new();
+        let mut all = Vec::with_capacity(gate.slot_names.len());
+        for (index, atom) in gate.slot_names.iter().enumerate() {
+            let slot =
+                u8::try_from(index + 1).map_err(|_| unsupported_error("too many script slots"))?;
+            bindings.insert(
+                *atom,
+                BindingRecord {
+                    kind: BindingKind::Var,
+                    storage: Storage::Register(slot),
+                },
+            );
+            let name_index = compiler.intern_global_name(*atom);
+            all.push(ScriptSlot {
+                slot,
+                atom: *atom,
+                name_index,
+            });
+        }
+        let mut last: HashMap<crux::AtomId, ScriptSlot> = HashMap::new();
+        for entry in &all {
+            last.insert(entry.atom, *entry);
+        }
+        let mut unique: Vec<ScriptSlot> = last.into_values().collect();
+        unique.sort_by_key(|entry| entry.slot);
+        compiler.scopes.push(Scope {
+            kind: ScopeKind::Script,
+            bindings,
+        });
+        compiler.script_slots = Some(ScriptSlotState {
+            all,
+            unique,
+            assigned: gate.assigned,
+            certified: gate.certified,
+            var_certs: gate.var_certs,
+            flush_only: None,
+        });
+        Ok(compiler)
     }
 
     fn new(strict: bool, params: u16, initial_slots: u16, fuse: bool) -> Self {
@@ -177,10 +281,27 @@ impl Compiler {
             is_function: false,
             needs_this: false,
             break_targets: Vec::new(),
+            script_slots: None,
+            script_flushes: Vec::new(),
         }
     }
 
     fn finish(self) -> Chunk {
+        let script_slots: Box<[ScriptSlotPair]> = self
+            .script_slots
+            .as_ref()
+            .map(|state| {
+                state
+                    .unique
+                    .iter()
+                    .map(|entry| ScriptSlotPair {
+                        slot: entry.slot,
+                        name_index: entry.name_index,
+                    })
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice()
+            })
+            .unwrap_or_default();
         let member_cells = (0..self.member_sites)
             .map(|_| std::cell::Cell::new(MemberCell::default()))
             .collect();
@@ -215,6 +336,8 @@ impl Compiler {
             template_objects: self.template_objects,
             context_free,
             needs_this: self.needs_this,
+            script_slots,
+            script_flushes: self.script_flushes,
         };
         if self.fuse {
             super::superinsn::fuse_chunk(&mut chunk);
@@ -264,6 +387,107 @@ impl Compiler {
     fn emit_store_global(&mut self, value: u8, atom: crux::AtomId) {
         let name = self.intern_global_name(atom);
         self.emit_imm(op::STORE_GLOBAL, value, 0, 0, name);
+    }
+
+    fn emit_script_prologue(&mut self) {
+        let Some(state) = &self.script_slots else {
+            return;
+        };
+        let all = state.all.clone();
+        for entry in all {
+            self.emit_imm(op::LOAD_GLOBAL, entry.slot, 0, 0, entry.name_index);
+        }
+    }
+
+    fn emit_script_epilogue(&mut self) {
+        let Some(state) = &self.script_slots else {
+            return;
+        };
+        let all = state.all.clone();
+        let assigned = state.assigned.clone();
+        for entry in all {
+            if assigned.contains(&entry.atom) {
+                self.emit_imm(op::STORE_GLOBAL, entry.slot, 0, 0, entry.name_index);
+            }
+        }
+    }
+
+    fn script_flush_pairs(&self) -> Vec<ScriptSlotPair> {
+        let Some(state) = &self.script_slots else {
+            return Vec::new();
+        };
+        let only = state.flush_only.as_ref();
+        let mut pairs: Vec<ScriptSlotPair> = state
+            .unique
+            .iter()
+            .filter(|entry| {
+                state.assigned.contains(&entry.atom)
+                    && only.is_none_or(|only| only.contains(&entry.atom))
+            })
+            .map(|entry| ScriptSlotPair {
+                slot: entry.slot,
+                name_index: entry.name_index,
+            })
+            .collect();
+        pairs.sort_by_key(|pair| pair.slot);
+        pairs
+    }
+
+    fn intern_script_flush(&mut self, pairs: Vec<ScriptSlotPair>) -> u32 {
+        let index = self.script_flushes.len() as u32;
+        self.script_flushes.push(pairs.into_boxed_slice());
+        index
+    }
+
+    fn emit_script_flush(&mut self) {
+        let pairs = self.script_flush_pairs();
+        if pairs.is_empty() {
+            return;
+        }
+        let index = self.intern_script_flush(pairs);
+        self.emit_imm(op::SCRIPT_FLUSH, 0, 0, 0, index);
+    }
+
+    fn emit_script_reload(&mut self) {
+        if self
+            .script_slots
+            .as_ref()
+            .is_some_and(|state| !state.unique.is_empty())
+        {
+            self.emit(op::SCRIPT_RELOAD, 0, 0, 0);
+        }
+    }
+
+    fn script_sync_point(&self, callee: &Expr) -> bool {
+        let Some(state) = &self.script_slots else {
+            return false;
+        };
+        !script_call_is_certified(callee, &state.certified, &state.var_certs)
+    }
+
+    fn begin_loop_sync(&mut self, stmt: &Stmt) -> Option<Option<HashSet<crux::AtomId>>> {
+        if self.script_slots.is_none() || !stmt_may_call(stmt) {
+            return None;
+        }
+        let mut narrowed = HashSet::new();
+        collect_assigned_stmt(stmt, &mut narrowed);
+        let saved = self.script_slots.as_ref()?.flush_only.clone();
+        self.emit_script_flush();
+        if let Some(state) = &mut self.script_slots {
+            state.flush_only = Some(match &saved {
+                Some(outer) => outer.union(&narrowed).cloned().collect(),
+                None => narrowed,
+            });
+        }
+        Some(saved)
+    }
+
+    fn end_loop_sync(&mut self, saved: Option<Option<HashSet<crux::AtomId>>>) {
+        if let Some(saved) = saved
+            && let Some(state) = &mut self.script_slots
+        {
+            state.flush_only = saved;
+        }
     }
 
     fn unsupported<T>(&self, what: &str) -> Result<T, JsError> {
@@ -1237,6 +1461,7 @@ impl Compiler {
         if call.optional {
             return self.unsupported("optional calls");
         }
+        let sync = self.script_sync_point(&call.callee);
         if call
             .args
             .iter()
@@ -1294,13 +1519,25 @@ impl Compiler {
             self.emit(op::MOVE, block + 2 + index as u8, value, 0);
             self.next_reg = mark;
         }
-        if let Some(intrinsic) = intrinsic {
+        let intrinsic_sync_fits = !sync || self.script_flushes.len() < usize::from(u16::MAX);
+        if let (Some(intrinsic), true) = (intrinsic, intrinsic_sync_fits) {
             let site = self.alloc_call_site();
-            let imm = intrinsic as u32 | (site << 8);
+            let mut imm = intrinsic as u32 | (site << 8);
+            if sync {
+                let pairs = self.script_flush_pairs();
+                let table = self.intern_script_flush(pairs);
+                imm |= (table + 1) << 16;
+            }
             self.emit_imm(op::CALL_INTRINSIC, dest, block, argc as u8, imm);
         } else {
+            if sync {
+                self.emit_script_flush();
+            }
             let site = self.alloc_call_site();
             self.emit_imm(op::CALL, dest, block, argc as u8, site);
+            if sync {
+                self.emit_script_reload();
+            }
         }
         self.next_reg = base;
         Ok(dest)
@@ -1314,6 +1551,7 @@ impl Compiler {
         {
             return self.unsupported("spread arguments");
         }
+        let sync = self.script_sync_point(&new.callee);
         let argc = new.args.len();
         if argc > 200 {
             return self.unsupported("calls with more than 200 arguments");
@@ -1334,8 +1572,14 @@ impl Compiler {
             self.emit(op::MOVE, block + 1 + index as u8, value, 0);
             self.next_reg = mark;
         }
+        if sync {
+            self.emit_script_flush();
+        }
         let site = self.alloc_call_site();
         self.emit_imm(op::NEW, dest, block, argc as u8, site);
+        if sync {
+            self.emit_script_reload();
+        }
         self.next_reg = base;
         Ok(dest)
     }
@@ -1550,9 +1794,9 @@ impl Compiler {
                 test,
                 update,
                 body,
-            } => self.compile_for(init.as_ref(), test.as_ref(), update.as_ref(), body),
-            StmtKind::While { test, body } => self.compile_while(test, body),
-            StmtKind::DoWhile { body, test } => self.compile_do_while(body, test),
+            } => self.compile_for(stmt, init.as_ref(), test.as_ref(), update.as_ref(), body),
+            StmtKind::While { test, body } => self.compile_while(stmt, test, body),
+            StmtKind::DoWhile { body, test } => self.compile_do_while(stmt, body, test),
             StmtKind::Throw(expr) => {
                 let value = self.compile_expr(expr)?;
                 self.emit(op::THROW, value, 0, 0);
@@ -2616,6 +2860,20 @@ impl Compiler {
 
     fn compile_for(
         &mut self,
+        stmt: &Stmt,
+        init: Option<&ForInit>,
+        test: Option<&Expr>,
+        update: Option<&Expr>,
+        body: &Stmt,
+    ) -> Result<(), JsError> {
+        let guard = self.begin_loop_sync(stmt);
+        let result = self.compile_for_inner(init, test, update, body);
+        self.end_loop_sync(guard);
+        result
+    }
+
+    fn compile_for_inner(
+        &mut self,
         init: Option<&ForInit>,
         test: Option<&Expr>,
         update: Option<&Expr>,
@@ -2667,7 +2925,14 @@ impl Compiler {
         Ok(())
     }
 
-    fn compile_while(&mut self, test: &Expr, body: &Stmt) -> Result<(), JsError> {
+    fn compile_while(&mut self, stmt: &Stmt, test: &Expr, body: &Stmt) -> Result<(), JsError> {
+        let guard = self.begin_loop_sync(stmt);
+        let result = self.compile_while_inner(test, body);
+        self.end_loop_sync(guard);
+        result
+    }
+
+    fn compile_while_inner(&mut self, test: &Expr, body: &Stmt) -> Result<(), JsError> {
         let mark = self.next_reg;
         let top = self.here();
         let test = self.compile_expr(test)?;
@@ -2681,7 +2946,14 @@ impl Compiler {
         Ok(())
     }
 
-    fn compile_do_while(&mut self, body: &Stmt, test: &Expr) -> Result<(), JsError> {
+    fn compile_do_while(&mut self, stmt: &Stmt, body: &Stmt, test: &Expr) -> Result<(), JsError> {
+        let guard = self.begin_loop_sync(stmt);
+        let result = self.compile_do_while_inner(body, test);
+        self.end_loop_sync(guard);
+        result
+    }
+
+    fn compile_do_while_inner(&mut self, body: &Stmt, test: &Expr) -> Result<(), JsError> {
         let mark = self.next_reg;
         let top = self.here();
         self.compile_stmt(body)?;
@@ -2722,7 +2994,26 @@ fn fallback_chunk(creation: FunctionCreation) -> Chunk {
         template_objects: Vec::new(),
         context_free: false,
         needs_this: creation == FunctionCreation::Arrow,
+        script_slots: Vec::new().into_boxed_slice(),
+        script_flushes: Vec::new(),
     }
+}
+
+fn vm2_slots_safe(stmts: &[Stmt], gate: &ScriptGate) -> bool {
+    let eval = crux::intern_utf8("eval");
+    let arguments = crux::intern_utf8("arguments");
+    if gate
+        .declared
+        .iter()
+        .any(|name| *name == eval || *name == arguments)
+    {
+        return false;
+    }
+    let mut idents = HashSet::new();
+    for stmt in stmts {
+        walk_stmt(stmt, &mut idents, true);
+    }
+    !idents.contains(&eval) && !idents.contains(&arguments)
 }
 
 fn build_function_template(
@@ -3739,7 +4030,13 @@ mod tests {
         )
         .expect("compile");
         assert_eq!(chunk.int_regions.len(), 1);
-        assert_eq!(chunk.int_regions[0].globals.len(), 1);
+        assert!(chunk.int_regions[0].globals.is_empty());
+        assert!(
+            chunk.int_regions[0]
+                .binds
+                .iter()
+                .all(|binding| matches!(binding.target, IntBindingTarget::Local { .. }))
+        );
         assert_eq!(chunk.int_regions[0].hoists.len(), 3);
         let mut ip = 0;
         let mut int_get_props = 0;
@@ -3766,6 +4063,107 @@ mod tests {
         };
         assert_eq!(chunk.int_regions.len(), 1);
         assert_eq!(chunk.int_regions[0].binds.len(), 2);
+        assert!(
+            chunk.int_regions[0]
+                .binds
+                .iter()
+                .all(|binding| matches!(binding.target, IntBindingTarget::Local { .. }))
+        );
+    }
+
+    fn chunk_uses_local_op(chunk: &Chunk, expected: u8) -> bool {
+        chunk_has_op(chunk, expected)
+            || chunk
+                .supers
+                .iter()
+                .any(|insn| insn.steps().iter().any(|step| step.opcode == expected))
+    }
+
+    #[test]
+    fn script_slots_fuse_steady_workloads() {
+        for (name, source) in [
+            (
+                "prop_read",
+                include_str!("../../../../tools/steady/prop_read.js"),
+            ),
+            (
+                "prop_write",
+                include_str!("../../../../tools/steady/prop_write.js"),
+            ),
+            ("call", include_str!("../../../../tools/steady/call.js")),
+            ("array", include_str!("../../../../tools/steady/array.js")),
+            ("string", include_str!("../../../../tools/steady/string.js")),
+        ] {
+            let chunk = compile(source).unwrap_or_else(|error| panic!("{name}: {}", error.message));
+            assert!(!chunk.script_slots.is_empty(), "{name}: script slots");
+            assert!(
+                chunk_uses_local_op(&chunk, op::LOAD_LOCAL),
+                "{name}: local loads"
+            );
+            assert!(
+                chunk_uses_local_op(&chunk, op::STORE_LOCAL),
+                "{name}: local stores"
+            );
+            assert!(!chunk.supers.is_empty(), "{name}: superinstructions");
+        }
+    }
+
+    #[test]
+    fn certified_calls_skip_script_sync() {
+        let chunk = compile(
+            "function f(a, b) { return a + b; }\n\
+             var s = 0;\n\
+             for (var i = 0; i < 4; i++) { s = f(s, i) | 0; }\n\
+             s",
+        )
+        .expect("compile");
+        assert_eq!(chunk.script_slots.len(), 2);
+        assert!(!chunk_has_op(&chunk, op::SCRIPT_RELOAD));
+        assert_eq!(chunk.script_flushes.len(), 1);
+    }
+
+    #[test]
+    fn loop_sync_flush_is_narrowed_to_loop_assignments() {
+        let chunk = compile(
+            "var x = 0; var y = 0;\n\
+             for (var i = 0; i < 2; i++) { x = x + 1; log(); }\n\
+             x + y",
+        )
+        .expect("compile");
+        assert!(chunk_has_op(&chunk, op::SCRIPT_FLUSH));
+        assert!(chunk_has_op(&chunk, op::SCRIPT_RELOAD));
+        assert_eq!(chunk.script_flushes.len(), 2);
+        let all: Vec<u8> = chunk.script_flushes[0].iter().map(|p| p.slot).collect();
+        let narrowed: Vec<u8> = chunk.script_flushes[1].iter().map(|p| p.slot).collect();
+        assert_eq!(all, vec![1, 2, 3]);
+        assert_eq!(narrowed, vec![1, 3]);
+    }
+
+    #[test]
+    fn script_slot_bails_fall_back_to_globals() {
+        for source in [
+            "var x = 1; (eval)(\"x = 2\");",
+            "var x = 1; function f() { return arguments.length; } f();",
+            "var x = 1; var f = function () { return x; }; f();",
+            "var x = 1; switch (x) { case 1: x = 2; break; } x",
+        ] {
+            let chunk =
+                compile(source).unwrap_or_else(|error| panic!("{source}: {}", error.message));
+            assert!(chunk.script_slots.is_empty(), "source: {source}");
+            assert!(chunk.script_flushes.is_empty(), "source: {source}");
+            assert!(!chunk_has_op(&chunk, op::SCRIPT_RELOAD), "source: {source}");
+        }
+    }
+
+    #[test]
+    fn script_slots_retry_without_slots_on_register_exhaustion() {
+        let declarations: String = (0..254)
+            .map(|index| format!("var v{index} = 1;\n"))
+            .collect();
+        let source = format!("{declarations}v0 + v253");
+        let chunk = compile(&source).unwrap_or_else(|error| panic!("{}", error.message));
+        assert!(chunk.script_slots.is_empty());
+        assert!(chunk.script_flushes.is_empty());
     }
 
     #[test]

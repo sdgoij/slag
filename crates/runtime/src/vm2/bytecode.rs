@@ -305,6 +305,10 @@ pub mod op {
     /// out-of-bounds, hole or non-int32 element exits to the region's boxed
     /// fallback. a = int dest, b = boxed receiver register, c = int key.
     pub const INT_GET_INDEX: u8 = INT_CHECK_DENSE + 1;
+    /// Flush the slot pairs in `script_flushes[imm]` to their globals.
+    pub const SCRIPT_FLUSH: u8 = INT_GET_INDEX + 1;
+    /// Reload every declared script slot from its global (`script_slots`).
+    pub const SCRIPT_RELOAD: u8 = SCRIPT_FLUSH + 1;
 }
 
 const MAX_SUPER_STEPS: usize = 9;
@@ -370,6 +374,12 @@ pub struct Chunk {
     /// The body observes `this` itself or through a nested arrow function, so
     /// an ordinary function call must create and bind a function environment.
     pub needs_this: bool,
+    /// The declared script slots and their global names, in slot order, for
+    /// `SCRIPT_RELOAD` and intrinsic fallback syncs.
+    pub script_slots: Box<[ScriptSlotPair]>,
+    /// Flush sets addressed by the immediate of `SCRIPT_FLUSH` and by the
+    /// high bits of `CALL_INTRINSIC`'s immediate.
+    pub script_flushes: Vec<Box<[ScriptSlotPair]>>,
 }
 
 /// One decoded step inside a fused superinstruction.
@@ -468,6 +478,13 @@ pub struct PrimitiveCell {
     pub proto_generation: u32,
     pub slot: usize,
     pub proto: Option<Handle<JsObject>>,
+}
+
+/// One declared script slot paired with the global binding name it mirrors.
+#[derive(Debug, Clone, Copy)]
+pub struct ScriptSlotPair {
+    pub slot: u8,
+    pub name_index: u32,
 }
 
 /// A global binding's pooled name and the atom that keys the agent's shared
@@ -649,6 +666,7 @@ pub const fn has_imm(opcode: u8) -> bool {
             | op::TEMPLATE_OBJECT
             | op::INT_HOIST_PROPS
             | op::INT_CHECK_DENSE
+            | op::SCRIPT_FLUSH
     ) || (opcode >= op::SUPER_FIRST && opcode <= op::SUPER_LAST)
 }
 
