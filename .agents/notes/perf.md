@@ -178,3 +178,38 @@ interpreter-speed win. Any phase that assumes a smaller `Step` stream buys
 per-op time should be rejected on this measurement. What buys per-op time is
 fewer executed steps (fusion, superinstructions) or unboxed operands in the hot
 ops, both orthogonal to width.
+
+## 2026-12-14 — VM2 steady-state gate and corpus parity
+
+Measured on the Windows host, `--jitless`, `node tools/steady/run.js --bin
+target/release/slag.exe --rounds 3`, same release binary with `SLAG_VM=2` set
+and unset. All six checksums match between the two paths.
+
+| row | default ns/op | VM2 ns/op | VM2/default |
+|---|---:|---:|---:|
+| arith | 12.96 | 9.52 | 0.73 |
+| prop_read | 2.65 | 2.11 | 0.80 |
+| prop_write | 13.99 | 10.78 | 0.77 |
+| call | 47.14 | 40.81 | 0.87 |
+| array | 38.87 | 27.99 | 0.72 |
+| string | 123.04 | 47.31 | 0.38 |
+
+Corpus differential: all 83 `tools/corpus/workloads` rows match the default
+path's stdout and exit status under `SLAG_VM=2 --jitless`; runtime lib suite
+1327 passed. Corpus timings are near parity overall (geomean VM2/default 0.995)
+because most rows spend their time in builtins or in the default fallback.
+
+What moved the rows: certified script `var`s in frame slots with call flush and
+reload sync (narrowed per loop, skipped for certified callees and matched
+intrinsics); int32 regions extended with dense-array element reads, hoisted
+own-data member reads and hoisted invariant expressions (checked overflow bails
+to the boxed fallback); a leaf call lane for numeric `context_free` callees
+without a frame push or round trip, plus a pinned call-site chunk cache and an
+`Rc` stack root replacing per-return TLS rewrites.
+
+The remaining VM2 lag on large programs is outside the steady rows: generic
+non-leaf calls still take the `FrameOutcome::Call` round trip, member reads
+outside int regions still probe the engine cell, and the object layout is still
+416 bytes per `JsObject` (design D6). The next structural lever is the object
+size split, then a template tier; both are gated on corpus conformance (test262
+under `SLAG_VM=2` has not been swept yet).
