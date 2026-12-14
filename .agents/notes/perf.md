@@ -207,9 +207,19 @@ to the boxed fallback); a leaf call lane for numeric `context_free` callees
 without a frame push or round trip, plus a pinned call-site chunk cache and an
 `Rc` stack root replacing per-return TLS rewrites.
 
+Conformance on 2026-12-15: test262 `language` under `SLAG_VM=2` is 23726 pass,
+0 fail, 0 skip, 0 crash, 0 hang against the same clean default baseline (same
+sweep command, `--batch 32 --timeout 15 --recheck-timeout 15`). The sweep first
+exposed 264 divergences, all fixed: scripts using `arguments` or direct `eval`
+now decline VM2 and run on the default path; frame `new.target`, parenthesized
+`typeof`, postfix ToNumeric results, computed-key conversion ordering, object
+literal own-property/`__proto__` definition, inferred function names, switch
+CaseBlock lexical scope, and pre-RHS global assignment resolution are now
+implemented.
+
 The remaining VM2 lag on large programs is outside the steady rows: generic
 non-leaf calls still take the `FrameOutcome::Call` round trip, member reads
 outside int regions still probe the engine cell, and the object layout is still
 416 bytes per `JsObject` (design D6). The next structural lever is the object
-size split, then a template tier; both are gated on corpus conformance (test262
-under `SLAG_VM=2` has not been swept yet).
+size split, then a template tier; the language sweep is the conformance gate
+for those.

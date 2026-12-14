@@ -1996,4 +1996,136 @@ mod tests {
             "8:20:50:1:m:get p:set p:0"
         );
     }
+
+    #[test]
+    fn anonymous_function_definitions_infer_names() {
+        assert_text_both(
+            "var assigned; assigned = () => {};\n\
+             var fnAssigned; fnAssigned = function() {};\n\
+             var named; named = function own() {};\n\
+             var xCover; xCover = (0, function() {});\n\
+             var cover; cover = (function() {});\n\
+             var varArrow = () => {};\n\
+             let letFn = function() {};\n\
+             const constArrow = () => {};\n\
+             var explicit = function keep() {};\n\
+             [assigned.name, fnAssigned.name, named.name, xCover.name,\n\
+              cover.name, varArrow.name, letFn.name, constArrow.name,\n\
+              explicit.name].join(',')",
+            "assigned,fnAssigned,own,,cover,varArrow,letFn,constArrow,keep",
+        );
+        assert_text_both(
+            "var f = function() {};\n\
+             var d = Object.getOwnPropertyDescriptor(f, 'name');\n\
+             [f.name, d.writable, d.enumerable, d.configurable].join(',')",
+            "f,false,false,true",
+        );
+        assert_text_both(
+            "var namedSym = Symbol('test262'); var anonSym = Symbol();\n\
+             var o = {\n\
+               id: () => {},\n\
+               fn: function() {},\n\
+               [anonSym]: () => {},\n\
+               [namedSym]: function() {},\n\
+               explicit: function own() {},\n\
+               skipped: (0, function() {}),\n\
+             };\n\
+             [o.id.name, o.fn.name, o[anonSym].name, o[namedSym].name,\n\
+              o.explicit.name, o.skipped.name].join('|')",
+            "id|fn||[test262]|own|",
+        );
+    }
+
+    #[test]
+    fn switch_case_block_has_shared_lexical_scope() {
+        assert_text_both(
+            "let x = 'outside'; var probe1, probe2;\n\
+             switch (null) {\n\
+               case null:\n\
+                 let x = 'inside';\n\
+                 probe1 = function() { return x; };\n\
+               case null:\n\
+                 probe2 = function() { return x; };\n\
+             }\n\
+             [probe1(), probe2(), x].join(',')",
+            "inside,inside,outside",
+        );
+        assert_text_both(
+            "let x = 'outside'; var probeExpr, probeSelector, probeStmt;\n\
+             switch (probeExpr = function() { return x; }, null) {\n\
+               case probeSelector = function() { return x; }, null:\n\
+                 probeStmt = function() { return x; };\n\
+                 let x = 'inside';\n\
+             }\n\
+             [probeExpr(), probeSelector(), probeStmt()].join(',')",
+            "outside,inside,inside",
+        );
+        assert_text_both(
+            "let x = 'outside'; var probeDefault, probeCase;\n\
+             switch (null) {\n\
+               default:\n\
+                 let x = 'inside';\n\
+                 probeDefault = function() { return x; };\n\
+               case 0:\n\
+                 probeCase = function() { return x; };\n\
+             }\n\
+             [probeDefault(), probeCase(), x].join(',')",
+            "inside,inside,outside",
+        );
+        for fuse in [true, false] {
+            let error = run_vm2_with_fusion("switch (0) { case 0: x; let x = 1; }", fuse)
+                .expect_err("TDZ in switch case");
+            assert_eq!(error.kind, ErrorKind::ReferenceError);
+        }
+        assert_text_both(
+            "var result = '';\n\
+             switch (1) {\n\
+               case 1:\n\
+                 const c = 'const';\n\
+                 result += c;\n\
+                 break;\n\
+               default:\n\
+                 result += 'bad';\n\
+             }\n\
+             switch (2) {\n\
+               default:\n\
+                 let l;\n\
+                 l = 'default';\n\
+                 result += ':' + l;\n\
+             }\n\
+             result",
+            "const:default",
+        );
+        assert_text_both(
+            "let outer = 'outer'; var probe;\n\
+             switch (0) {\n\
+               case 0:\n\
+                 let inner = 'switch';\n\
+                 {\n\
+                   let y = 'block';\n\
+                   probe = function() { return outer + inner + y; };\n\
+                   break;\n\
+                 }\n\
+               case 1:\n\
+                 probe = function() { return 'bad'; };\n\
+             }\n\
+             outer + ':' + probe()",
+            "outer:outerswitchblock",
+        );
+    }
+
+    #[test]
+    fn assignment_resolves_identifier_reference_before_rhs() {
+        for fuse in [true, false] {
+            let error =
+                run_vm2_with_fusion("'use strict'; undeclared = (this.undeclared = 5);", fuse)
+                    .expect_err("strict assignment to an unresolvable reference");
+            assert_eq!(error.kind, ErrorKind::ReferenceError, "fuse: {fuse}");
+        }
+        assert_number_both("undeclared = (this.undeclared = 5, 7); undeclared", 7.0);
+        assert_number_both("freshGlobal = 3; freshGlobal", 3.0);
+        assert_number_both("'use strict'; var g = 1; g = 2; g", 2.0);
+        assert_number_both("this.h = 1; var r = (h = 2); r * 10 + this.h", 22.0);
+        assert_number_both("var x = 10; var y = (x += 5); x + y", 30.0);
+    }
 }

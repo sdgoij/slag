@@ -315,6 +315,15 @@ pub mod op {
     /// Convert an object key in `r[b]` to a property-key value, leaving
     /// primitive keys unchanged so repeated reads/writes reuse one conversion.
     pub const TO_PROPERTY_KEY: u8 = TO_NUMERIC + 1;
+    /// Resolve `name[imm]` before evaluating an assignment's RHS; `r[a]`
+    /// records whether the captured reference was unresolvable.
+    pub const RESOLVE_GLOBAL_ASSIGN: u8 = TO_PROPERTY_KEY + 1;
+    /// Store `r[a]` through the status captured in `r[b]` by
+    /// `RESOLVE_GLOBAL_ASSIGN`; `imm` is the same name index.
+    pub const STORE_GLOBAL_CHECKED: u8 = RESOLVE_GLOBAL_ASSIGN + 1;
+    /// Set the `name` property of the function in `r[a]`; `imm` is the name's
+    /// pooled string constant.
+    pub const SET_FUNCTION_NAME: u8 = STORE_GLOBAL_CHECKED + 1;
 }
 
 const MAX_SUPER_STEPS: usize = 9;
@@ -578,6 +587,9 @@ pub struct ObjectSite {
     pub key: ObjectSiteKey,
     pub template: usize,
     pub kind: ObjectSiteKind,
+    /// The data-property value is an anonymous function definition, so its
+    /// name is inferred from the property key (NamedEvaluation).
+    pub named: bool,
 }
 
 /// Whether an object literal property key is a static atom or a register.
@@ -685,6 +697,9 @@ pub const fn has_imm(opcode: u8) -> bool {
             | op::INT_HOIST_PROPS
             | op::INT_CHECK_DENSE
             | op::SCRIPT_FLUSH
+            | op::RESOLVE_GLOBAL_ASSIGN
+            | op::STORE_GLOBAL_CHECKED
+            | op::SET_FUNCTION_NAME
     ) || (opcode >= op::SUPER_FIRST && opcode <= op::SUPER_LAST)
 }
 

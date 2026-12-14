@@ -547,6 +547,37 @@ fn run_frame(
             op::TO_PROPERTY_KEY => {
                 regs[a] = convert_to_property_key(agent, regs[b])?;
             }
+            op::RESOLVE_GLOBAL_ASSIGN => {
+                let index = imm!();
+                let name = global_name_from_chunk(chunk, index)?;
+                let reference = resolve_binding_from(env, &name, strict)?;
+                regs[a] = Value::Boolean(matches!(reference.base, ReferenceBase::Unresolvable));
+            }
+            op::STORE_GLOBAL_CHECKED => {
+                let index = imm!();
+                let value = regs[a];
+                if matches!(regs[b].kind(), ValueKind::Boolean(true)) {
+                    let name = global_name_from_chunk(chunk, index)?;
+                    let reference = Reference {
+                        base: ReferenceBase::Unresolvable,
+                        name: PropertyKey::from_js_string(&name),
+                        strict,
+                        this_value: None,
+                        private_name: None,
+                    };
+                    let mut roots = crux::heap::RootScope::new();
+                    roots.root_value(value);
+                    put_value(agent, &reference, value)?;
+                } else {
+                    store_global_reg(agent, chunk, env, regs, a, index, strict)?;
+                }
+            }
+            op::SET_FUNCTION_NAME => {
+                let index = imm!();
+                let name = name_of(chunk, index)?;
+                let value = regs[a];
+                crate::function::set_function_name(&value, &name, None)?;
+            }
             op::ADD => binary(agent, regs, a, b, c, BinaryOp::Add)?,
             op::SUB => binary(agent, regs, a, b, c, BinaryOp::Sub)?,
             op::MUL => binary(agent, regs, a, b, c, BinaryOp::Mul)?,
@@ -2079,6 +2110,10 @@ fn define_object_site(
     match site.kind {
         ObjectSiteKind::Data => {
             roots.root_value(value);
+            if site.named {
+                let display = crate::expr::property_key_display(&key);
+                crate::function::set_function_name(&value, &display, None)?;
+            }
             obj.create_data_property_key(&key, value)?;
         }
         ObjectSiteKind::ProtoSetter => {
