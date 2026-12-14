@@ -2478,11 +2478,6 @@ impl Compiler {
         body_fixups: usize,
         runs: Vec<(usize, usize, Box<[LeafOp]>)>,
     ) {
-        // The core-ISA lowering has no register-lane body, so keep the ordinary
-        // step emission and let `lower_body` translate every step.
-        if super::core_body::core_selected() {
-            return;
-        }
         if runs.is_empty() {
             return;
         }
@@ -3937,7 +3932,25 @@ impl Compiler {
                     self.emit_fused_rel_test(op, loc, name, limit, end_label);
                     let body_start = self.new_label();
                     self.place(body_start);
+                    let body_steps = self.steps.len();
+                    let body_fixups = self.fixups.len();
                     self.compile_fast_loop_body(body, continue_label)?;
+                    // The body is the core ISA's fused register run: segment it
+                    // into maximal straight-line runs and collapse each to one
+                    // `RunRegBody` (the core seam lowers it back to a single
+                    // op). A control-flow statement keeps the surrounding
+                    // statements fused. Non-certified bodies (`scope` is none)
+                    // stay on plain core ops.
+                    if self.scope.is_some() {
+                        let runs = {
+                            let (steps, scope) = (&self.steps, &mut self.scope);
+                            lower_leaf_ops_segmented(
+                                &steps[body_steps..],
+                                scope.as_mut().expect("checked above"),
+                            )
+                        };
+                        self.apply_register_runs(body_steps, body_fixups, runs);
+                    }
                     self.place(continue_label);
                     self.emit_debug_point(span);
                     let index = self.steps.len();

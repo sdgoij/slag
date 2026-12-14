@@ -729,6 +729,61 @@ pub fn run_core(
                 }
             }
 
+            // ----- fused loop body and head -----
+            Op::RunRegBody => {
+                // The same leaf program the `Step` VM's `RunRegBody` runs:
+                // address the current frame, truncate the run's transient
+                // stack use, and let a call op withdraw to the driver (the
+                // record resumes this instruction).
+                let ops = body
+                    .side
+                    .reg_bodies
+                    .get(inst.imm() as usize)
+                    .ok_or_else(|| internal(Op::RunRegBody, "register body out of range"))?;
+                let start = vm.reg_resume.take();
+                if start.is_some() {
+                    // The driver landed the withdrawn call's result on the
+                    // stack, where the call op would have left it in `acc`.
+                    vm.acc = vm.pop();
+                }
+                let stack_len = vm.stack.len();
+                match vm.run_leaf_ops::<true, false>(
+                    agent,
+                    ops.as_ref(),
+                    start.unwrap_or(0) as usize,
+                    None,
+                ) {
+                    Ok(_) if vm.reg_resume.is_some() => {
+                        // Re-enter this instruction on resume: the record
+                        // resumes the ops at its op.
+                        vm.ip -= 1;
+                        return Ok(VmOutcome::Call);
+                    }
+                    Ok(_) => vm.stack.truncate(stack_len),
+                    Err(error) => {
+                        vm.stack.truncate(stack_len);
+                        return Err(error);
+                    }
+                }
+            }
+            Op::FastLoopHead => {
+                // The fused canonical loop back-edge: the same increment,
+                // re-test and jump the `Step` head performs, so the loop body
+                // runs inline and the back-edge is one dispatch.
+                let head = body
+                    .side
+                    .loop_heads
+                    .get(inst.imm() as usize)
+                    .ok_or_else(|| internal(Op::FastLoopHead, "loop head out of range"))?;
+                backward_edge(agent, head.body_start, vm.ip)?;
+                vm.fast_loop_inc(agent, head.var, head.inc)?;
+                if vm.fast_loop_test(agent, head.var, head.op, head.limit)? {
+                    vm.ip = head.body_start;
+                } else {
+                    vm.ip = head.after;
+                }
+            }
+
             // ----- calls -----
             Op::Call => {
                 let argc = argument_count(vm, inst.a())?;

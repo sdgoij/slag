@@ -969,7 +969,7 @@ pub struct Vm {
     /// the other per-activation registers, so a nested run on this Vm (the
     /// certified-callee lane) neither observes nor clobbers the caller's
     /// record, and the same-stack frame's pop restores it.
-    reg_resume: Option<u32>,
+    pub(crate) reg_resume: Option<u32>,
     /// Whether this activation may stop at a debug point. Only the starters
     /// that can park and resume the activation set it (a script run, and a
     /// call the pause ticket named); everything else leaves it false, so a
@@ -1012,7 +1012,7 @@ pub struct Vm {
     /// the leaf ops and the register-loop bodies (`RunRegBody` clobbers it
     /// freely — it is NOT the loop counter since Cut 35 slice 21). Callers
     /// that need a value across a register run save it.
-    acc: Value,
+    pub(crate) acc: Value,
     /// The fused canonical loop's counter (Cut 17; dedicated field, Cut 35
     /// slice 21; raw `f64` since Cut 35 slice 22): the loop head and the
     /// body's redirected reads/writes touch only this field, so the counter
@@ -4429,7 +4429,7 @@ impl Vm {
     /// boolean. The limit is a literal, a frame slot, or a declared global —
     /// the binding forms re-read the limit every iteration, matching the
     /// general path's per-iteration evaluation.
-    fn fast_loop_test(
+    pub(crate) fn fast_loop_test(
         &mut self,
         agent: &mut Agent,
         var: FastLoopVar,
@@ -4505,7 +4505,7 @@ impl Vm {
     /// The fused canonical loop's increment `var++`/`var--` (see
     /// `Step::FastLoop`): a Number counter updates in place; other values go
     /// through the general `++`/`--` machinery.
-    fn fast_loop_inc(
+    pub(crate) fn fast_loop_inc(
         &mut self,
         agent: &mut Agent,
         var: FastLoopVar,
@@ -8510,7 +8510,7 @@ impl Vm {
     /// consumed the call's result — the caller pops it into `acc`, which is
     /// where the call op leaves it.
     #[inline(always)]
-    fn run_leaf_ops<const SUSPENDING: bool, const WHOLE_BODY: bool>(
+    pub(crate) fn run_leaf_ops<const SUSPENDING: bool, const WHOLE_BODY: bool>(
         &mut self,
         agent: &mut Agent,
         ops: &[LeafOp],

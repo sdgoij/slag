@@ -98,11 +98,14 @@
 //!   `target` when the guard misses. `JumpIfCompare` `b`: a `rel_limits` index;
 //!   `Binary` `b` = [`NONE_B`]: the right operand is `compound_rhs[imm]`.
 //!
-//! The register lane (`RunRegBody`, the accumulator ops and the counter loop
-//! forms), the reference machinery (the member/super update forms and the
-//! pre-resolved reference steps), private reference targets, the implicit-callee
-//! self-tail-call forms, and any logical-assign shape the op set cannot express
-//! remain [`Op::Trap`.
+//! The register lane is lowered, not trapped: a `RunRegBody` step becomes one
+//! `Op::RunRegBody` addressing its leaf program in `reg_bodies`, and a fused loop
+//! head becomes one `Op::FastLoopHead` addressing its `loop_heads` entry. The
+//! accumulator counter forms (`PushAcc`/`PopAcc`/`IncAcc`/`DecAcc` and the
+//! counter compound RHS), the reference machinery (the member/super update forms
+//! and the pre-resolved reference steps), private reference targets, the
+//! implicit-callee self-tail-call forms, and any logical-assign shape the op set
+//! cannot express remain [`Op::Trap`].
 #![allow(dead_code)]
 
 use crux::handle::Handle;
@@ -110,7 +113,7 @@ use crux::value::Value;
 use syntax::ast::{AssignOp, BinaryOp, UpdateOp};
 
 use super::core_body::{
-    ClosureSite, CoreBody, DeclSite, GlobalGuard, MemberGuard, SideTables, YieldStarSite,
+    ClosureSite, CoreBody, DeclSite, GlobalGuard, LoopHead, MemberGuard, SideTables, YieldStarSite,
 };
 use super::isa::{Inst, NONE, NONE_A, NONE_B, Op};
 use super::{CatchHandler, CompiledBody, CompoundRhs, FastLoopVar, Handler, RelLimit, Step};
@@ -231,6 +234,9 @@ enum PatchField {
     SiteLoopTop(u32),
     SiteDone(u32),
     SiteYieldAt(u32),
+    /// The `loop_heads[i]` body/exit target of a fused loop head.
+    SiteHeadBody(u32),
+    SiteHeadAfter(u32),
 }
 
 struct Patch {
@@ -437,6 +443,16 @@ impl Lowerer {
                         site.yield_at = to;
                     }
                 }
+                PatchField::SiteHeadBody(index) => {
+                    if let Some(site) = self.side.loop_heads.get_mut(index as usize) {
+                        site.body_start = to;
+                    }
+                }
+                PatchField::SiteHeadAfter(index) => {
+                    if let Some(site) = self.side.loop_heads.get_mut(index as usize) {
+                        site.after = to;
+                    }
+                }
             }
         }
     }
@@ -457,16 +473,6 @@ impl Lowerer {
     fn push_value(&mut self, value: Value) {
         let index = self.intern(value);
         self.op_imm(Op::Const, index);
-    }
-
-    /// Push a relational loop limit: a pooled literal, a frame slot or a
-    /// declared global.
-    fn push_limit(&mut self, limit: RelLimit) {
-        match limit {
-            RelLimit::Imm(number) => self.push_value(Value::Number(number)),
-            RelLimit::Slot(slot) => self.slot_op(Op::LoadLocal, slot),
-            RelLimit::Global(name) => self.atom_op(Op::LoadGlobal, name),
-        }
     }
 
     /// Compare the value on the stack against `imm`, jumping over the following
@@ -622,32 +628,30 @@ impl Lowerer {
         body_start: usize,
         after: usize,
     ) {
-        match var {
-            FastLoopVar::Slot(slot) => {
-                self.slot_op_a(Op::IncLocal, inc_local(inc), slot);
-                self.slot_op(Op::LoadLocal, slot);
-            }
-            FastLoopVar::Global(name) => {
-                self.atom_op(Op::LoadGlobal, name);
-                self.push_value(Value::Number(1.0));
-                let binary = match inc {
-                    UpdateOp::Increment => BinaryOp::Add,
-                    UpdateOp::Decrement => BinaryOp::Sub,
-                };
-                self.op_a(Op::Binary, binary as u8);
-                self.atom_op(Op::StoreGlobal, name);
-                self.atom_op(Op::LoadGlobal, name);
-            }
-            FastLoopVar::Counter => {
-                // The accumulator loop counter has no core representation.
-                self.trap();
-                return;
-            }
-        }
-        self.push_limit(limit);
-        self.op_a(Op::Compare, op as u8);
-        self.jump(Op::JumpIfTrue, body_start);
-        self.jump(Op::Jump, after);
+        // One core op for increment + re-test + back-jump: the side table
+        // carries the counter form and the limit, and the two `Step`-index
+        // targets are translated to instruction indices once the whole stream
+        // is lowered (they ride in the table, not the instruction).
+        let index = self.side.push_loop_head(LoopHead {
+            var,
+            op,
+            limit,
+            inc,
+            body_start: 0,
+            after: 0,
+        });
+        let at = self.out.len();
+        self.op_imm(Op::FastLoopHead, index);
+        self.patches.push(Patch {
+            at,
+            field: PatchField::SiteHeadBody(index),
+            target: body_start,
+        });
+        self.patches.push(Patch {
+            at,
+            field: PatchField::SiteHeadAfter(index),
+            target: after,
+        });
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1339,13 +1343,18 @@ impl Lowerer {
                 self.trap();
             }
 
-            // The register-lowered body and the accumulator loop counter have
-            // no core representation.
-            Step::RunRegBody { .. }
-            | Step::PushAcc
-            | Step::PopAcc
-            | Step::IncAcc
-            | Step::DecAcc => self.trap(),
+            // The register-lane body is the core ISA's pre-built fusion
+            // artifact: the whole certified loop body runs in one dispatch
+            // over its leaf program.
+            Step::RunRegBody { ops } => {
+                let index = self.side.push_reg_body(ops.clone());
+                self.op_imm(Op::RunRegBody, index);
+            }
+
+            // The accumulator counter forms stay on the step path (the core
+            // seam declines the accumulator loop), so a certified loop never
+            // lowers them.
+            Step::PushAcc | Step::PopAcc | Step::IncAcc | Step::DecAcc => self.trap(),
 
             Step::LoadContextSlot { depth, index } => {
                 self.context_op(Op::LoadContext, *depth, *index);
@@ -1488,14 +1497,6 @@ impl Lowerer {
             }
             Step::ImportMeta => self.op(Op::ImportMeta),
         }
-    }
-}
-
-/// `IncLocal`'s `a`: increment is 1, decrement is 0.
-fn inc_local(op: UpdateOp) -> u8 {
-    match op {
-        UpdateOp::Increment => 1,
-        UpdateOp::Decrement => 0,
     }
 }
 

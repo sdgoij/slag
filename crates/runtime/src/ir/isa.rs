@@ -342,6 +342,14 @@ pub enum Op {
     UsingInit,
     DebugCheck,
     Nop,
+    /// Run the fused register-lane body at `SideTables::reg_bodies[imm]`
+    /// (the core ISA's pre-built fusion of a certified loop body). The arm
+    /// runs the same leaf program the `Step` VM's `RunRegBody` does.
+    RunRegBody,
+    /// The fused canonical loop back-edge at `SideTables::loop_heads[imm]`:
+    /// increment the counter, re-test it against the limit, and jump back to
+    /// the body (or forward out of the loop).
+    FastLoopHead,
     /// Reached on an invalid opcode byte, never emitted.
     Trap,
 }
@@ -491,6 +499,8 @@ impl Op {
         Op::UsingInit,
         Op::DebugCheck,
         Op::Nop,
+        Op::RunRegBody,
+        Op::FastLoopHead,
         Op::Trap,
     ];
 
