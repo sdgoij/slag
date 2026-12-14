@@ -544,9 +544,10 @@ impl Op {
         Op::Trap,
     ];
 
-    /// The opcode for a byte, or `None` when the byte is not an opcode.
-    pub fn from_u8(byte: u8) -> Option<Op> {
-        Self::ALL.get(byte as usize).copied()
+    /// The opcode for a byte. Bytes that are not opcodes map to [`Op::Trap`].
+    #[inline]
+    pub fn from_u8(byte: u8) -> Op {
+        OPCODE_TABLE[byte as usize]
     }
 
     /// The opcode's encoded byte.
@@ -595,23 +596,28 @@ impl Inst {
         self.with_imm(delta as i32 as u32)
     }
 
+    #[inline]
     pub fn op(self) -> Op {
-        Op::from_u8(self.raw[0]).unwrap_or(Op::Trap)
+        Op::from_u8(self.raw[0])
     }
 
+    #[inline]
     pub fn a(self) -> u8 {
         self.raw[1]
     }
 
+    #[inline]
     pub fn b(self) -> u16 {
         u16::from_le_bytes([self.raw[2], self.raw[3]])
     }
 
+    #[inline]
     pub fn imm(self) -> u32 {
         u32::from_le_bytes([self.raw[4], self.raw[5], self.raw[6], self.raw[7]])
     }
 
     /// The absolute target of a jump at index `at`.
+    #[inline]
     pub fn jump_target(self, at: usize) -> usize {
         let delta = self.imm() as i32 as i64;
         (at as i64 + delta) as usize
@@ -622,10 +628,26 @@ impl Inst {
     }
 
     pub fn decode(raw: [u8; INST_SIZE]) -> Option<Self> {
-        Op::from_u8(raw[0])?;
-        Some(Self { raw })
+        if (raw[0] as usize) < Op::ALL.len() {
+            Some(Self { raw })
+        } else {
+            None
+        }
     }
 }
+
+/// Opcode byte -> [`Op`], filled from [`Op::ALL`] at compile time. Its 256
+/// entries make every `u8` a direct in-bounds index (no `Option`, no slice
+/// bounds check); the unused tail decodes to [`Op::Trap`].
+const OPCODE_TABLE: [Op; 256] = {
+    let mut table = [Op::Trap; 256];
+    let mut index = 0;
+    while index < Op::ALL.len() {
+        table[index] = Op::ALL[index];
+        index += 1;
+    }
+    table
+};
 
 #[cfg(test)]
 mod tests {
@@ -642,7 +664,7 @@ mod tests {
         assert!(Op::ALL.len() <= 256);
         for (index, op) in Op::ALL.iter().enumerate() {
             assert_eq!(op.as_u8() as usize, index);
-            assert_eq!(Op::from_u8(op.as_u8()), Some(*op));
+            assert_eq!(Op::from_u8(op.as_u8()), *op);
         }
     }
 
@@ -672,5 +694,6 @@ mod tests {
         let mut raw = Inst::new(Op::Nop).encode();
         raw[0] = 255;
         assert_eq!(Inst::decode(raw), None);
+        assert_eq!(Op::from_u8(255), Op::Trap);
     }
 }

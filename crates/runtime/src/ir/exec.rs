@@ -127,16 +127,18 @@ pub fn run_core(
 ) -> Result<VmOutcome, JsError> {
     let carrier = make_carrier(body, run);
     let code = &body.code;
+    let len = code.len();
     loop {
         let at = vm.ip;
-        let Some(inst) = code.get(at).copied() else {
+        if at >= len {
             return Ok(VmOutcome::Completed(if vm.completion_is_empty {
                 Completion::Empty
             } else {
                 Completion::Normal(vm.completion)
             }));
-        };
-        vm.ip += 1;
+        }
+        let inst = code[at];
+        vm.ip = at + 1;
         if !run.env_constant
             && let Ok(mut context) = agent.running_context_mut()
             && !Handle::ptr_eq(context.lexical_environment, vm.lexical_env)
