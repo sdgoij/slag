@@ -91,6 +91,14 @@ mod tests {
         }
     }
 
+    fn text(source: &str) -> String {
+        let value = run_vm2(source).expect("script failed");
+        value
+            .as_string()
+            .expect("expected a string")
+            .to_string_lossy()
+    }
+
     #[test]
     fn lexical_declarations_shadow_and_enforce_tdz_and_const() {
         assert_eq!(
@@ -126,6 +134,112 @@ mod tests {
         assert_eq!(
             block_const_assign.map_err(|error| error.kind),
             Err(ErrorKind::TypeError)
+        );
+    }
+
+    #[test]
+    fn primitive_member_cache_rechecks_prototype_changes_and_shadowing() {
+        assert_eq!(
+            text(
+                "var orig = String.prototype.charAt;\n\
+                 var a = 'abc'.charAt(1);\n\
+                 String.prototype.charAt = function () { return 'X'; };\n\
+                 var b = 'abc'.charAt(1);\n\
+                 String.prototype.charAt = orig;\n\
+                 var c = 'abc'.charAt(1);\n\
+                 Reflect.deleteProperty(String.prototype, 'charAt');\n\
+                 Object.setPrototypeOf(String.prototype, { charAt: function () { return 'Z'; } });\n\
+                 var d = 'abc'.charAt(1);\n\
+                 a + b + c + d"
+            ),
+            "bXbZ"
+        );
+        assert_eq!(
+            text(
+                "var s = 'abc';\n\
+                 Object.defineProperty(String.prototype, '0', { value: 'PATCH', configurable: true });\n\
+                 s[0] + ':' + s.length + ':' + s.charAt(1)"
+            ),
+            "a:3:b"
+        );
+    }
+
+    #[test]
+    fn char_code_at_intrinsic_matches_and_falls_back() {
+        assert_eq!(
+            text(
+                "var orig = String.prototype.charCodeAt;\n\
+                 var a = 'abc'.charCodeAt(1);\n\
+                 String.prototype.charCodeAt = function () { return 7; };\n\
+                 var b = 'abc'.charCodeAt(1);\n\
+                 String.prototype.charCodeAt = orig;\n\
+                 var n = { valueOf: function () { return 2; } };\n\
+                 var c = 'abc'.charCodeAt(n);\n\
+                 var d = String.prototype.charCodeAt.call(123, 1);\n\
+                 var e = 'abc'.charCodeAt(9);\n\
+                 a + ':' + b + ':' + c + ':' + d + ':' + e"
+            ),
+            "98:7:99:50:NaN"
+        );
+    }
+
+    #[test]
+    fn primitive_member_cache_rechecks_accessors() {
+        assert_eq!(
+            text(
+                "var orig = String.prototype.charAt;\n\
+                 var a = 'abc'.charAt(1);\n\
+                 Object.defineProperty(String.prototype, 'charAt', {\n\
+                   get: function () { return 'G'; },\n\
+                   configurable: true,\n\
+                 });\n\
+                 var b = 'abc'.charAt;\n\
+                 Object.defineProperty(String.prototype, 'charAt', {\n\
+                   value: orig, writable: true, enumerable: false, configurable: true,\n\
+                 });\n\
+                 var c = 'abc'.charAt(1);\n\
+                 a + b + c"
+            ),
+            "bGb"
+        );
+    }
+
+    #[test]
+    fn primitive_member_cache_handles_non_string_primitives() {
+        assert_eq!(
+            text(
+                "var n = Number.prototype.toFixed;\n\
+                 var a = (1.25).toFixed(1);\n\
+                 Number.prototype.toFixed = function () { return 'N'; };\n\
+                 var b = (1.25).toFixed(1);\n\
+                 Number.prototype.toFixed = n;\n\
+                 var c = (1.25).toFixed(1);\n\
+                 Object.defineProperty(Number.prototype, 'toFixed', {\n\
+                   get: function () { return 'G'; },\n\
+                   configurable: true,\n\
+                 });\n\
+                 var d = (1.25).toFixed;\n\
+                 a + b + c + d"
+            ),
+            "1.3N1.3G"
+        );
+        assert_eq!(
+            text(
+                "var b = Boolean.prototype.toString;\n\
+                 var g = BigInt.prototype.toString;\n\
+                 var s = Symbol.prototype.toString;\n\
+                 var a = true.toString() + (123n).toString() + Symbol('x').toString();\n\
+                 Boolean.prototype.toString = function () { return 'B'; };\n\
+                 BigInt.prototype.toString = function () { return 'I'; };\n\
+                 Symbol.prototype.toString = function () { return 'S'; };\n\
+                 var c = true.toString() + (123n).toString() + Symbol('x').toString();\n\
+                 Boolean.prototype.toString = b;\n\
+                 BigInt.prototype.toString = g;\n\
+                 Symbol.prototype.toString = s;\n\
+                 var d = true.toString() + (123n).toString() + Symbol('x').toString();\n\
+                 a === c || c === d ? 'bad' : a + ':' + c + ':' + d"
+            ),
+            "true123Symbol(x):BIS:true123Symbol(x)"
         );
     }
 
@@ -386,6 +500,22 @@ mod tests {
                  a + b * 10 + c * 100 + d * 1000"
             ),
             5632.0
+        );
+    }
+
+    #[test]
+    fn call_cell_replaces_the_cached_chunk_when_the_callee_changes() {
+        assert_eq!(
+            number(
+                "function f(a) { return a + 1; }\n\
+                 function g(a) { return a * 3; }\n\
+                 var s = 1;\n\
+                 for (var i = 0; i < 6; i++) {\n\
+                   s = (i % 2 === 0 ? f : g)(s);\n\
+                 }\n\
+                 s"
+            ),
+            66.0
         );
     }
 

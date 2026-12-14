@@ -11,9 +11,10 @@
 //! registers and its return value leaves in `r0`.
 
 use std::cell::{Cell, RefCell};
-use std::rc::{Rc, Weak};
+use std::rc::Rc;
 
 use crux::handle::Handle;
+use crux::object::JsObject;
 use crux::string::JsString;
 use crux::value::Value;
 
@@ -248,6 +249,9 @@ pub mod op {
     pub const SUPER_LE_JUMP_IF_FALSE: u8 = super_op(SuperKind::LeJumpIfFalse);
     pub const SUPER_GE_JUMP_IF_FALSE: u8 = super_op(SuperKind::GeJumpIfFalse);
     pub const SUPER_LT_JUMP_IF_TRUE: u8 = super_op(SuperKind::LtJumpIfTrue);
+    /// Member call to a recognized builtin intrinsic; the immediate packs the
+    /// intrinsic index in its low byte and the call-site cache index above it.
+    pub const CALL_INTRINSIC: u8 = SUPER_LAST + 1;
 }
 
 const MAX_SUPER_STEPS: usize = 9;
@@ -280,14 +284,18 @@ pub struct Chunk {
     /// Per-site member inline caches, addressed by the `c` byte of a
     /// `GET_PROP_NAME`/`SET_PROP_NAME` instruction. `map_id` 0 is empty.
     pub member_cells: Vec<Cell<MemberCell>>,
+    /// Per-site primitive-receiver caches for the member sites.
+    pub member_primitives: Vec<Cell<PrimitiveCell>>,
     /// Global binding names addressed by the immediate of a
     /// `LOAD_GLOBAL`/`STORE_GLOBAL` instruction.
     pub global_names: Vec<GlobalName>,
     /// Per-site call inline caches, addressed by the immediate of `CALL`.
     pub call_cells: Vec<Cell<CallCell>>,
-    /// The resolved VM2 chunk for each call site, kept weak so a cached chunk
-    /// cannot form a reference cycle with its own cached templates.
-    pub call_templates: RefCell<Vec<Option<Weak<Chunk>>>>,
+    /// The resolved VM2 chunk for each call site, validated by the call cell's
+    /// function id and replaced when the callee changes. A strong reference is
+    /// safe because the VM2 function registry already pins every instantiated
+    /// template for the thread's lifetime.
+    pub call_templates: RefCell<Vec<Option<Rc<Chunk>>>>,
     /// Fused step sequences addressed by the immediate of `SUPER`.
     pub supers: Vec<SuperInsn>,
     /// Compiled unboxed int32 loop regions addressed by `INT_ENTER`/
@@ -379,6 +387,16 @@ impl SuperInsn {
 pub struct MemberCell {
     pub map_id: u64,
     pub slot: usize,
+}
+
+/// A primitive-receiver member cell: the kind, prototype and prototype-vector
+/// slot of the cached own data property.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PrimitiveCell {
+    pub primitive: u8,
+    pub proto_generation: u32,
+    pub slot: usize,
+    pub proto: Option<Handle<JsObject>>,
 }
 
 /// A global binding's pooled name and the atom that keys the agent's shared
@@ -492,6 +510,7 @@ pub const fn has_imm(opcode: u8) -> bool {
             | op::ENTER_SCOPE
             | op::MAKE_FUNCTION
             | op::CALL
+            | op::CALL_INTRINSIC
             | op::SUPER
             | op::INT_LOAD_IMM
             | op::INT_CHECK_TARGETS

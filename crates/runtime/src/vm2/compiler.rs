@@ -22,7 +22,8 @@ use syntax::ast::{
 
 use super::bytecode::{
     CallCell, Chunk, EnvBindingDef, FunctionCreation, FunctionSource, FunctionTemplate, GlobalName,
-    HoistedFunction, IntBinding, IntBindingTarget, IntRegion, MemberCell, ScopeDef, op,
+    HoistedFunction, IntBinding, IntBindingTarget, IntRegion, MemberCell, PrimitiveCell, ScopeDef,
+    op,
 };
 
 /// Compile a script body. A top-level `function` declaration is bound by
@@ -173,6 +174,9 @@ impl Compiler {
         let member_cells = (0..self.member_sites)
             .map(|_| std::cell::Cell::new(MemberCell::default()))
             .collect();
+        let member_primitives = (0..self.member_sites)
+            .map(|_| std::cell::Cell::new(PrimitiveCell::default()))
+            .collect();
         let call_cells = (0..self.call_sites)
             .map(|_| std::cell::Cell::new(CallCell::default()))
             .collect();
@@ -187,6 +191,7 @@ impl Compiler {
             functions: self.functions,
             hoisted: self.hoisted,
             member_cells,
+            member_primitives,
             global_names: self.global_names,
             call_cells,
             call_templates,
@@ -1097,6 +1102,7 @@ impl Compiler {
             return self.unsupported("calls with more than 200 arguments");
         }
         let block = self.alloc_range(2 + argc as u16)?;
+        let mut intrinsic = None;
         match &call.callee.kind {
             ExprKind::Member(member) if !member.optional => {
                 let mark = self.next_reg;
@@ -1105,9 +1111,11 @@ impl Compiler {
                 self.next_reg = mark;
                 match &member.property {
                     MemberProperty::Name(atom) => {
-                        let name = self.intern_name(*atom);
                         let site = self.alloc_member_site();
-                        self.emit_imm(op::GET_PROP_NAME, block, block + 1, site, name);
+                        self.emit_imm(op::GET_PROP_NAME, block, block + 1, site, *atom);
+                        if argc == 1 && is_char_code_at(*atom) {
+                            intrinsic = Some(crate::ir::Intrinsic::StringCharCodeAt);
+                        }
                     }
                     MemberProperty::Computed(key) => {
                         let mark = self.next_reg;
@@ -1137,8 +1145,14 @@ impl Compiler {
             self.emit(op::MOVE, block + 2 + index as u8, value, 0);
             self.next_reg = mark;
         }
-        let site = self.alloc_call_site();
-        self.emit_imm(op::CALL, dest, block, argc as u8, site);
+        if let Some(intrinsic) = intrinsic {
+            let site = self.alloc_call_site();
+            let imm = intrinsic as u32 | (site << 8);
+            self.emit_imm(op::CALL_INTRINSIC, dest, block, argc as u8, imm);
+        } else {
+            let site = self.alloc_call_site();
+            self.emit_imm(op::CALL, dest, block, argc as u8, site);
+        }
         self.next_reg = base;
         Ok(dest)
     }
@@ -1178,16 +1192,15 @@ impl Compiler {
             else {
                 return self.unsupported("methods, accessors and spread in object literals");
             };
-            let name = match key {
-                PropertyName::Ident(atom) => self.intern_name(*atom),
-                PropertyName::Str(atom) => self.intern_name(*atom),
+            let atom = match key {
+                PropertyName::Ident(atom) | PropertyName::Str(atom) => *atom,
                 PropertyName::Number(_) => return self.unsupported("numeric object keys"),
                 PropertyName::Computed(_) => return self.unsupported("computed object keys"),
             };
             let mark = self.next_reg;
             let value = self.compile_expr(value)?;
             let site = self.alloc_member_site();
-            self.emit_imm(op::SET_PROP_NAME, dest, value, site, name);
+            self.emit_imm(op::SET_PROP_NAME, dest, value, site, atom);
             self.next_reg = mark;
         }
         self.next_reg = base;
@@ -1198,7 +1211,7 @@ impl Compiler {
 
     fn compile_key(&mut self, member: &MemberExpr) -> Result<Key, JsError> {
         match &member.property {
-            MemberProperty::Name(atom) => Ok(Key::Name(self.intern_name(*atom))),
+            MemberProperty::Name(atom) => Ok(Key::Name(*atom)),
             MemberProperty::Computed(expr) => Ok(Key::Computed(self.compile_expr(expr)?)),
             MemberProperty::Private(_) => self.unsupported("private member access"),
         }
@@ -1206,9 +1219,9 @@ impl Compiler {
 
     fn emit_get(&mut self, dest: u8, object: u8, key: &Key) {
         match key {
-            Key::Name(name) => {
+            Key::Name(atom) => {
                 let site = self.alloc_member_site();
-                self.emit_imm(op::GET_PROP_NAME, dest, object, site, *name);
+                self.emit_imm(op::GET_PROP_NAME, dest, object, site, *atom);
             }
             Key::Computed(register) => {
                 self.emit(op::GET_INDEX, dest, object, *register);
@@ -1218,9 +1231,9 @@ impl Compiler {
 
     fn emit_set(&mut self, object: u8, key: &Key, value: u8) {
         match key {
-            Key::Name(name) => {
+            Key::Name(atom) => {
                 let site = self.alloc_member_site();
-                self.emit_imm(op::SET_PROP_NAME, object, value, site, *name);
+                self.emit_imm(op::SET_PROP_NAME, object, value, site, *atom);
             }
             Key::Computed(register) => {
                 self.emit(op::SET_INDEX, object, *register, value);
@@ -2615,6 +2628,12 @@ impl IntLoopPlan {
     }
 }
 
+fn is_char_code_at(atom: crux::AtomId) -> bool {
+    use std::sync::OnceLock;
+    static CHAR_CODE_AT: OnceLock<crux::AtomId> = OnceLock::new();
+    *CHAR_CODE_AT.get_or_init(|| crux::string::intern_utf8("charCodeAt")) == atom
+}
+
 fn unwrap_paren_expr(mut expr: &Expr) -> &Expr {
     while let ExprKind::Paren(inner) = &expr.kind {
         expr = inner;
@@ -2671,7 +2690,7 @@ fn assign_op_binary(op: AssignOp) -> Option<BinaryOp> {
 
 /// A property key operand: a pooled name, or a register holding a computed key.
 enum Key {
-    Name(u32),
+    Name(crux::AtomId),
     Computed(u8),
 }
 
