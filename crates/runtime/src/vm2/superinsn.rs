@@ -265,6 +265,9 @@ mod tests {
             functions: Vec::new(),
             hoisted: Vec::new(),
             member_cells: Vec::new(),
+            global_cells: Vec::new(),
+            call_cells: Vec::new(),
+            call_templates: std::cell::RefCell::new(Vec::new()),
             supers: Vec::new(),
         }
     }

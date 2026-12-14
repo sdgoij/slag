@@ -24,9 +24,11 @@ use crate::context::{
     ExecutionContext, Reference, ReferenceBase, get_value, initialize_referenced_binding,
     put_value, resolve_binding_from,
 };
-use crate::env::{EnvRef, new_declarative_environment};
+use crate::env::{EnvRecord, EnvRef, new_declarative_environment};
 
-use super::bytecode::{Chunk, FunctionCreation, FunctionSource, FunctionTemplate, MemberCell, op};
+use super::bytecode::{
+    CallCell, Chunk, FunctionCreation, FunctionSource, FunctionTemplate, GlobalCell, MemberCell, op,
+};
 
 /// Run a compiled script body to completion and return the completion value.
 pub fn run(agent: &mut crate::agent::Agent, chunk: Chunk) -> Result<Value, JsError> {
@@ -127,17 +129,53 @@ fn execute(agent: &mut crate::agent::Agent, state: &mut ExecState) -> Result<Val
                 let index = fetch_imm(state, frame_idx)?;
                 let name = name_of(state, frame_idx, index)?;
                 let env = state.frames[frame_idx].env;
-                let reference = resolve_binding_from(env, &name, strict)?;
-                let value = get_value(agent, &reference)?;
-                state.stack[base + a] = value;
+                let site = c;
+                let ExecState { stack, frames } = &mut *state;
+                let chunk = &frames[frame_idx].chunk;
+                if let Some(value) = global_cell_load(chunk, &env, &name, site) {
+                    stack[base + a] = value;
+                } else {
+                    let resolved = resolve_binding_from(env, &name, strict).and_then(|reference| {
+                        let value = get_value(agent, &reference)?;
+                        Ok((value, reference))
+                    });
+                    match resolved {
+                        Ok((value, reference)) => {
+                            update_global_cell(chunk, site, &env, &name, &reference, false);
+                            stack[base + a] = value;
+                        }
+                        Err(error) => {
+                            clear_global_cell(chunk, site);
+                            return Err(error);
+                        }
+                    }
+                }
             }
             op::STORE_GLOBAL => {
                 let index = fetch_imm(state, frame_idx)?;
                 let name = name_of(state, frame_idx, index)?;
-                let value = state.stack[base + a];
                 let env = state.frames[frame_idx].env;
-                let reference = resolve_binding_from(env, &name, strict)?;
-                put_value(agent, &reference, value)?;
+                let site = c;
+                let ExecState { stack, frames } = &mut *state;
+                let value = stack[base + a];
+                let chunk = &frames[frame_idx].chunk;
+                match global_cell_store(chunk, &env, &name, site, value, strict) {
+                    Ok(true) => {}
+                    Ok(false) => match resolve_binding_from(env, &name, strict) {
+                        Ok(reference) => {
+                            put_value(agent, &reference, value)?;
+                            update_global_cell(chunk, site, &env, &name, &reference, true);
+                        }
+                        Err(error) => {
+                            clear_global_cell(chunk, site);
+                            return Err(error);
+                        }
+                    },
+                    Err(error) => {
+                        clear_global_cell(chunk, site);
+                        return Err(error);
+                    }
+                }
             }
             op::ADD => binary(
                 agent,
@@ -541,15 +579,8 @@ fn execute(agent: &mut crate::agent::Agent, state: &mut ExecState) -> Result<Val
                 get_indexed_property(agent, &mut state.stack, regs)?;
             }
             op::SET_INDEX => {
-                let index = state.stack[base + b];
-                let key = index_key(agent, index)?;
-                put_property(
-                    agent,
-                    state.stack[base + a],
-                    key,
-                    state.stack[base + c],
-                    strict,
-                )?;
+                let regs = StepRegs { base, a, b, c };
+                set_indexed_property(agent, &mut state.stack, regs, strict)?;
             }
             op::INC => {
                 state.stack[base + a] = update_value(agent, state.stack[base + a], true)?;
@@ -558,18 +589,22 @@ fn execute(agent: &mut crate::agent::Agent, state: &mut ExecState) -> Result<Val
                 state.stack[base + a] = update_value(agent, state.stack[base + a], false)?;
             }
             op::CALL => {
+                let site = fetch_imm(state, frame_idx)? as usize;
                 let block = base + b;
                 let argc = c;
                 let callee = state.stack[block];
                 let this = state.stack[block + 1];
                 let args_start = block + 2;
                 let args_end = args_start + argc;
-                if let Some(template) = vm2_function_for(&callee) {
+                let resolved_chunk = {
+                    let caller_chunk = &state.frames[frame_idx].chunk;
+                    call_chunk_for(caller_chunk, site, &callee)
+                };
+                if let Some(chunk) = resolved_chunk {
                     let ValueKind::Function(function) = callee.kind() else {
                         return Err(malformed("VM2 function value is not a function"));
                     };
                     let fn_id = function.id();
-                    let chunk = Rc::clone(&template.chunk);
                     let params = chunk.params as usize;
                     let registers = (chunk.registers as usize).max(1);
                     let frame_strict = chunk.strict;
@@ -813,6 +848,47 @@ fn vm2_function_for(callee: &Value) -> Option<Rc<FunctionTemplate>> {
     VM2_FUNCTIONS.with(|functions| functions.borrow().get(&function.id()).cloned())
 }
 
+fn clear_call_cell(chunk: &Chunk, site: usize) {
+    if let Some(cell) = chunk.call_cells.get(site) {
+        cell.set(CallCell::default());
+    }
+    if let Some(entry) = chunk.call_templates.borrow_mut().get_mut(site) {
+        *entry = None;
+    }
+}
+
+fn call_chunk_for(chunk: &Chunk, site: usize, callee: &Value) -> Option<Rc<Chunk>> {
+    let ValueKind::Function(function) = callee.kind() else {
+        clear_call_cell(chunk, site);
+        return None;
+    };
+    let fn_id = function.id();
+    if chunk
+        .call_cells
+        .get(site)
+        .is_some_and(|cell| cell.get().fn_id == fn_id)
+    {
+        let cached = chunk.call_templates.borrow().get(site).cloned().flatten();
+        if let Some(weak) = cached
+            && let Some(resolved) = weak.upgrade()
+        {
+            return Some(resolved);
+        }
+    }
+    let Some(template) = vm2_function_for(callee) else {
+        clear_call_cell(chunk, site);
+        return None;
+    };
+    let resolved = Rc::clone(&template.chunk);
+    if let Some(cell) = chunk.call_cells.get(site) {
+        cell.set(CallCell { fn_id });
+    }
+    if let Some(entry) = chunk.call_templates.borrow_mut().get_mut(site) {
+        *entry = Some(Rc::downgrade(&resolved));
+    }
+    Some(resolved)
+}
+
 fn register_vm2_function(id: u64, template: Rc<FunctionTemplate>) {
     VM2_FUNCTIONS.with(|functions| {
         functions.borrow_mut().insert(id, template);
@@ -1053,6 +1129,256 @@ fn member_cell_at(chunk: &Chunk, site: usize) -> Option<MemberCell> {
     chunk.member_cells.get(site).map(std::cell::Cell::get)
 }
 
+fn global_cell_at(chunk: &Chunk, site: usize) -> Option<GlobalCell> {
+    chunk.global_cells.get(site).map(std::cell::Cell::get)
+}
+
+fn set_global_cell(chunk: &Chunk, site: usize, cell: GlobalCell) {
+    if let Some(slot) = chunk.global_cells.get(site) {
+        slot.set(cell);
+    }
+}
+
+fn clear_global_cell(chunk: &Chunk, site: usize) {
+    set_global_cell(chunk, site, GlobalCell::default());
+}
+
+fn env_identity(env: &EnvRef) -> usize {
+    env.as_any().addr()
+}
+
+fn declarative_of(env: &EnvRef) -> Option<&crate::env::DeclarativeEnv> {
+    match &**env {
+        EnvRecord::Declarative(declarative) => Some(declarative),
+        EnvRecord::Function(function) => Some(&function.declarative),
+        EnvRecord::Global(global) => Some(&global.declarative),
+        EnvRecord::Module(module) => Some(&module.declarative),
+        EnvRecord::Object(_) => None,
+    }
+}
+
+fn declarative_cell_load(
+    declarative: &crate::env::DeclarativeEnv,
+    name: &JsString,
+    slot: usize,
+) -> Option<Value> {
+    let bindings = declarative.bindings.borrow();
+    let (stored_name, binding) = bindings.get(slot)?;
+    if stored_name != name || binding.indirect.is_some() {
+        return None;
+    }
+    binding.value
+}
+
+fn declarative_cell(
+    env_id: usize,
+    declarative: &crate::env::DeclarativeEnv,
+    name: &JsString,
+) -> Option<GlobalCell> {
+    let slot = declarative.index_of(name)?;
+    Some(GlobalCell {
+        env_id,
+        object_id: 0,
+        map_id: 0,
+        slot,
+        atom: 0,
+        named_version: 0,
+    })
+}
+
+fn global_object_cell(
+    env_id: usize,
+    object: &Handle<crux::object::JsObject>,
+    name: &JsString,
+    for_store: bool,
+) -> Option<GlobalCell> {
+    if !matches!(object.kind, ObjectKind::Ordinary) {
+        return None;
+    }
+    let map = object.map.get()?;
+    let key = PropertyKey::from_js_string(name);
+    let PropertyKey::String(atom) = key else {
+        return None;
+    };
+    let slot = object.property_slot(&key)?;
+    {
+        let props = object.properties.borrow();
+        let (stored, property) = props.get(slot)?;
+        if *stored != key || !property.is_data() {
+            return None;
+        }
+        if for_store && property.writable() != Some(true) {
+            return None;
+        }
+    }
+    Some(GlobalCell {
+        env_id,
+        object_id: object.id,
+        map_id: map.id(),
+        slot,
+        atom,
+        named_version: object.named_version.get(),
+    })
+}
+
+fn update_global_cell(
+    chunk: &Chunk,
+    site: usize,
+    env: &EnvRef,
+    name: &JsString,
+    reference: &Reference,
+    for_store: bool,
+) {
+    let env_id = env_identity(env);
+    let mut next = GlobalCell::default();
+    if let ReferenceBase::Environment(resolved) = &reference.base
+        && env_identity(resolved) == env_id
+    {
+        match &**env {
+            EnvRecord::Global(global_env) => {
+                if let Some(cell) = declarative_cell(env_id, &global_env.declarative, name) {
+                    next = cell;
+                } else if let Some(cell) =
+                    global_object_cell(env_id, &global_env.object, name, for_store)
+                {
+                    next = cell;
+                }
+            }
+            EnvRecord::Declarative(declarative) => {
+                if let Some(cell) = declarative_cell(env_id, declarative, name) {
+                    next = cell;
+                }
+            }
+            EnvRecord::Function(function) => {
+                if let Some(cell) = declarative_cell(env_id, &function.declarative, name) {
+                    next = cell;
+                }
+            }
+            EnvRecord::Module(module) => {
+                if let Some(cell) = declarative_cell(env_id, &module.declarative, name) {
+                    next = cell;
+                }
+            }
+            EnvRecord::Object(_) => {}
+        }
+    }
+    set_global_cell(chunk, site, next);
+}
+
+fn global_cell_load(chunk: &Chunk, env: &EnvRef, name: &JsString, site: usize) -> Option<Value> {
+    let cell = global_cell_at(chunk, site)?;
+    if cell.env_id == 0 || cell.env_id != env_identity(env) {
+        return None;
+    }
+    if cell.map_id != 0 {
+        let EnvRecord::Global(global_env) = &**env else {
+            return None;
+        };
+        if global_env.declarative.index_of(name).is_some() {
+            return None;
+        }
+        let object = &global_env.object;
+        if object.id != cell.object_id || !matches!(object.kind, ObjectKind::Ordinary) {
+            return None;
+        }
+        if object.named_version.get() != cell.named_version {
+            return None;
+        }
+        if object.map.get().is_none_or(|map| map.id() != cell.map_id) {
+            return None;
+        }
+        let props = object.properties.borrow();
+        let (stored, property) = props.get(cell.slot)?;
+        let PropertyKey::String(atom) = stored else {
+            return None;
+        };
+        if *atom != cell.atom {
+            return None;
+        }
+        match &property.kind {
+            PropertyKind::Data { value, .. } => Some(*value),
+            PropertyKind::Accessor { .. } => None,
+        }
+    } else {
+        let declarative = declarative_of(env)?;
+        declarative_cell_load(declarative, name, cell.slot)
+    }
+}
+
+fn global_cell_store(
+    chunk: &Chunk,
+    env: &EnvRef,
+    name: &JsString,
+    site: usize,
+    value: Value,
+    strict: bool,
+) -> Result<bool, JsError> {
+    let Some(cell) = global_cell_at(chunk, site) else {
+        return Ok(false);
+    };
+    if cell.env_id == 0 || cell.env_id != env_identity(env) {
+        return Ok(false);
+    }
+    if cell.map_id != 0 {
+        let EnvRecord::Global(global_env) = &**env else {
+            return Ok(false);
+        };
+        if global_env.declarative.index_of(name).is_some() {
+            return Ok(false);
+        }
+        let object = &global_env.object;
+        if object.id != cell.object_id || !matches!(object.kind, ObjectKind::Ordinary) {
+            return Ok(false);
+        }
+        if object.named_version.get() != cell.named_version {
+            return Ok(false);
+        }
+        let Some(map) = object.map.get() else {
+            return Ok(false);
+        };
+        if map.id() != cell.map_id {
+            return Ok(false);
+        }
+        {
+            let props = object.properties.borrow();
+            let Some((stored, property)) = props.get(cell.slot) else {
+                return Ok(false);
+            };
+            let PropertyKey::String(atom) = stored else {
+                return Ok(false);
+            };
+            if *atom != cell.atom || property.writable() != Some(true) {
+                return Ok(false);
+            }
+        }
+        let key = PropertyKey::String(cell.atom);
+        if !object.write_data_property_slot(&key, cell.slot, value, None) {
+            return Ok(false);
+        }
+        object.bump_generation();
+        return Ok(true);
+    }
+    let Some(declarative) = declarative_of(env) else {
+        return Ok(false);
+    };
+    {
+        let bindings = declarative.bindings.borrow();
+        let Some((stored_name, binding)) = bindings.get(cell.slot) else {
+            return Ok(false);
+        };
+        if stored_name != name || binding.indirect.is_some() || binding.value.is_none() {
+            return Ok(false);
+        }
+    }
+    if env.set_value_at(cell.slot, name, value, strict)?.is_none() {
+        return Ok(false);
+    }
+    if let EnvRecord::Global(global_env) = &**env {
+        global_env.object.bump_generation();
+    }
+    Ok(true)
+}
+
 struct StepRegs {
     base: usize,
     a: usize,
@@ -1124,10 +1450,85 @@ fn get_indexed_property(
     let base = regs.base;
     let base_value = stack[base + regs.b];
     let index = stack[base + regs.c];
+    if let Some(value) = dense_index_load(base_value, index) {
+        stack[base + regs.a] = value;
+        return Ok(());
+    }
     let key = index_key(agent, index)?;
     let value = crate::context::get_property_key(agent, &base_value, &key, base_value)?;
     stack[base + regs.a] = value;
     Ok(())
+}
+
+fn set_indexed_property(
+    agent: &mut crate::agent::Agent,
+    stack: &mut [Value],
+    regs: StepRegs,
+    strict: bool,
+) -> Result<(), JsError> {
+    let base = regs.base;
+    let base_value = stack[base + regs.a];
+    let index = stack[base + regs.b];
+    let stored = stack[base + regs.c];
+    if dense_index_store(base_value, index, stored) {
+        return Ok(());
+    }
+    let key = index_key(agent, index)?;
+    put_property(agent, base_value, key, stored, strict)
+}
+
+fn dense_index_of(index: Value, length: f64) -> Option<usize> {
+    let number = index.as_number()?;
+    if number < 0.0
+        || !number.is_finite()
+        || number.fract() != 0.0
+        || number >= length
+        || number > u32::MAX as f64
+    {
+        return None;
+    }
+    Some(number as usize)
+}
+
+fn dense_index_load(base: Value, index: Value) -> Option<Value> {
+    let object = base.as_object()?;
+    let ObjectKind::Array(slots) = &object.kind else {
+        return None;
+    };
+    if !slots.dense.get() {
+        return None;
+    }
+    let slot = dense_index_of(index, slots.length.get())?;
+    let elements = slots.elements();
+    let value = *elements.get(slot)?;
+    (!value.is_hole()).then_some(value)
+}
+
+fn dense_index_store(base: Value, index: Value, value: Value) -> bool {
+    let Some(object) = base.as_object() else {
+        return false;
+    };
+    let ObjectKind::Array(slots) = &object.kind else {
+        return false;
+    };
+    if !slots.dense.get() {
+        return false;
+    }
+    let Some(slot) = dense_index_of(index, slots.length.get()) else {
+        return false;
+    };
+    let mut elements = slots.elements_mut();
+    let Some(current) = elements.get(slot) else {
+        return false;
+    };
+    if current.is_hole() {
+        return false;
+    }
+    crux::heap::write_barrier_element(&**slots, value, slot as u64);
+    elements[slot] = value;
+    drop(elements);
+    object.bump_generation();
+    true
 }
 
 fn update_member_cell(
@@ -1224,16 +1625,46 @@ fn execute_super(
             op::LOAD_GLOBAL => {
                 let name = name_from_chunk(chunk, step.imm)?;
                 let env = frames[frame_idx].env;
-                let reference = resolve_binding_from(env, &name, strict)?;
-                let value = get_value(agent, &reference)?;
-                stack[base + a] = value;
+                if let Some(value) = global_cell_load(chunk, &env, &name, c) {
+                    stack[base + a] = value;
+                } else {
+                    let resolved = resolve_binding_from(env, &name, strict).and_then(|reference| {
+                        let value = get_value(agent, &reference)?;
+                        Ok((value, reference))
+                    });
+                    match resolved {
+                        Ok((value, reference)) => {
+                            update_global_cell(chunk, c, &env, &name, &reference, false);
+                            stack[base + a] = value;
+                        }
+                        Err(error) => {
+                            clear_global_cell(chunk, c);
+                            return Err(error);
+                        }
+                    }
+                }
             }
             op::STORE_GLOBAL => {
                 let name = name_from_chunk(chunk, step.imm)?;
                 let value = stack[base + a];
                 let env = frames[frame_idx].env;
-                let reference = resolve_binding_from(env, &name, strict)?;
-                put_value(agent, &reference, value)?;
+                match global_cell_store(chunk, &env, &name, c, value, strict) {
+                    Ok(true) => {}
+                    Ok(false) => match resolve_binding_from(env, &name, strict) {
+                        Ok(reference) => {
+                            put_value(agent, &reference, value)?;
+                            update_global_cell(chunk, c, &env, &name, &reference, true);
+                        }
+                        Err(error) => {
+                            clear_global_cell(chunk, c);
+                            return Err(error);
+                        }
+                    },
+                    Err(error) => {
+                        clear_global_cell(chunk, c);
+                        return Err(error);
+                    }
+                }
             }
             op::GET_PROP_NAME => {
                 let regs = StepRegs { base, a, b, c };
@@ -1454,6 +1885,149 @@ mod tests {
 
     fn number_of(value: Value) -> f64 {
         value.as_number().expect("expected a number")
+    }
+
+    fn empty_chunk_with_global_cells(cells: usize) -> Chunk {
+        Chunk {
+            code: Vec::new(),
+            consts: Vec::new(),
+            registers: 1,
+            strict: false,
+            params: 0,
+            scopes: Vec::new(),
+            functions: Vec::new(),
+            hoisted: Vec::new(),
+            member_cells: Vec::new(),
+            global_cells: (0..cells)
+                .map(|_| std::cell::Cell::new(GlobalCell::default()))
+                .collect(),
+            call_cells: Vec::new(),
+            call_templates: std::cell::RefCell::new(Vec::new()),
+            supers: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn global_cache_invalidates_on_shape_change_and_delete() {
+        let mut agent = crate::agent::Agent::new();
+        let realm = agent.initialize_host_defined_realm().expect("a realm");
+        let env = realm.global_env();
+        let name = JsString::from_utf8("cached_global");
+        env.create_global_var_binding(&name, true)
+            .expect("a global var binding");
+        env.set_mutable_binding(&name, Value::Number(1.0), false)
+            .expect("the initial value");
+        let chunk = empty_chunk_with_global_cells(1);
+        let reference = resolve_binding_from(env, &name, false).expect("a reference");
+        let value = get_value(&mut agent, &reference).expect("the value");
+        update_global_cell(&chunk, 0, &env, &name, &reference, false);
+        assert_eq!(value, Value::Number(1.0));
+        assert_ne!(global_cell_at(&chunk, 0).expect("a cell").map_id, 0);
+        assert_eq!(
+            global_cell_load(&chunk, &env, &name, 0),
+            Some(Value::Number(1.0))
+        );
+
+        let other = JsString::from_utf8("cached_global_other");
+        env.create_global_var_binding(&other, false)
+            .expect("a second global var binding");
+        env.set_mutable_binding(&other, Value::Number(2.0), false)
+            .expect("the second value");
+        assert_eq!(global_cell_load(&chunk, &env, &name, 0), None);
+        let reference = resolve_binding_from(env, &name, false).expect("a reference");
+        update_global_cell(&chunk, 0, &env, &name, &reference, false);
+        assert_eq!(
+            global_cell_load(&chunk, &env, &name, 0),
+            Some(Value::Number(1.0))
+        );
+
+        assert!(
+            env.delete_binding(&name)
+                .expect("deleting the cached global")
+        );
+        assert_eq!(global_cell_load(&chunk, &env, &name, 0), None);
+    }
+
+    #[test]
+    fn dense_fast_path_falls_back_and_matches_generic() {
+        let mut agent = crate::agent::Agent::new();
+        agent.initialize_host_defined_realm().expect("a realm");
+        let number = |value: f64| Value::Number(value);
+        let key_of = |index: u64| PropertyKey::from_index(index);
+
+        let dense = <crux::object::JsObject>::array_create(None, 0.0).expect("an array");
+        dense
+            .array_extend_dense(&[number(10.0), number(20.0), number(30.0)])
+            .expect("dense elements");
+        let dense_value = Value::Object(dense);
+        let index = number(1.0);
+        let key = key_of(1);
+        let generic_read =
+            crate::context::get_property_key(&mut agent, &dense_value, &key, dense_value)
+                .expect("a generic read");
+        assert_eq!(dense_index_load(dense_value, index), Some(generic_read));
+        assert!(dense_index_store(dense_value, index, number(21.0)));
+        assert_eq!(
+            crate::context::get_property_key(&mut agent, &dense_value, &key, dense_value)
+                .expect("a generic read"),
+            number(21.0)
+        );
+
+        let hole = <crux::object::JsObject>::array_create(None, 0.0).expect("an array");
+        hole.array_extend_dense(&[number(1.0), number(2.0)])
+            .expect("dense elements");
+        hole.delete_key(&key).expect("a hole");
+        let hole_value = Value::Object(hole);
+        assert_eq!(dense_index_load(hole_value, index), None);
+        assert!(!dense_index_store(hole_value, index, number(9.0)));
+        assert_eq!(
+            crate::context::get_property_key(&mut agent, &hole_value, &key, hole_value)
+                .expect("a generic read"),
+            Value::Undefined
+        );
+
+        assert_eq!(dense_index_load(dense_value, number(3.0)), None);
+        assert!(!dense_index_store(dense_value, number(3.0), number(9.0)));
+
+        let plain = <crux::object::JsObject>::ordinary_object_create(None);
+        let plain_value = Value::Object(plain);
+        assert_eq!(dense_index_load(plain_value, index), None);
+        assert!(!dense_index_store(plain_value, index, number(9.0)));
+
+        let spilled = <crux::object::JsObject>::array_create(None, 0.0).expect("an array");
+        spilled
+            .array_extend_dense(&[number(1.0), number(2.0)])
+            .expect("dense elements");
+        let mut desc = crux::property::PropertyDescriptor::data(number(5.0));
+        desc.writable = Some(false);
+        desc.enumerable = Some(true);
+        desc.configurable = Some(true);
+        spilled
+            .define_property_key(&key_of(0), &desc)
+            .expect("a non-writable element define");
+        let spilled_value = Value::Object(spilled);
+        assert!(spilled.array_length_dense().is_none());
+        assert_eq!(dense_index_load(spilled_value, number(0.0)), None);
+        assert!(!dense_index_store(spilled_value, number(0.0), number(9.0)));
+        let generic_spilled =
+            crate::context::get_property_key(&mut agent, &spilled_value, &key_of(0), spilled_value)
+                .expect("a generic read");
+        assert_eq!(generic_spilled, number(5.0));
+
+        let proto = <crux::object::JsObject>::ordinary_object_create(None);
+        proto
+            .define_property_key(
+                &key_of(0),
+                &crux::property::PropertyDescriptor::data(number(77.0)),
+            )
+            .expect("a prototype element");
+        let holed = <crux::object::JsObject>::array_create(Some(proto), 1.0).expect("an array");
+        let holed_value = Value::Object(holed);
+        assert_eq!(dense_index_load(holed_value, number(0.0)), None);
+        let generic_proto =
+            crate::context::get_property_key(&mut agent, &holed_value, &key_of(0), holed_value)
+                .expect("a generic read");
+        assert_eq!(generic_proto, number(77.0));
     }
 
     #[test]

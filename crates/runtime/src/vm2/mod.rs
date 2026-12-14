@@ -227,6 +227,95 @@ mod tests {
     }
 
     #[test]
+    fn global_cache_handles_shape_changes_deletes_and_lexical_bindings() {
+        assert_eq!(
+            number(
+                "var p = 1;\n\
+                 var x = 13;\n\
+                 var g = globalThis;\n\
+                 function readX() { return x; }\n\
+                 var a = readX();\n\
+                 g.added = 1;\n\
+                 var b = readX();\n\
+                 Reflect.deleteProperty(g, 'p');\n\
+                 var c = readX();\n\
+                 a * 100 + b * 10 + c"
+            ),
+            1443.0
+        );
+
+        assert_eq!(
+            number(
+                "let n = 1;\n\
+                 function bump() { n = n + 2; return n; }\n\
+                 bump(); bump(); n"
+            ),
+            5.0
+        );
+    }
+
+    #[test]
+    fn array_index_fast_paths_fall_back_to_the_generic_property_path() {
+        assert_eq!(
+            number(
+                "var seen = 0;\n\
+                 var proto = {};\n\
+                 Object.defineProperty(proto, '1', {\n\
+                   get: function () { return 77; },\n\
+                   set: function (v) { seen = v; }\n\
+                 });\n\
+                 var a = [1];\n\
+                 Object.setPrototypeOf(a, proto);\n\
+                 a.length = 2;\n\
+                 var before = a[1];\n\
+                 a[1] = 5;\n\
+                 before + a[1] * 10 + seen * 1000"
+            ),
+            5847.0
+        );
+
+        assert_eq!(
+            number(
+                "var a = [10, 20, 30];\n\
+                 var r1 = a[1];\n\
+                 Reflect.deleteProperty(a, '1');\n\
+                 var r2 = a[1];\n\
+                 var r3 = a[9];\n\
+                 a[1] = 4;\n\
+                 var o = {};\n\
+                 o[0] = 7;\n\
+                 var r4 = o[0];\n\
+                 var b = [1, 2];\n\
+                 Object.defineProperty(b, '0', { value: 5, writable: false, enumerable: true, configurable: true });\n\
+                 var r5 = b[0];\n\
+                 var r6 = b[1];\n\
+                 var s = r1;\n\
+                 if (r2 === undefined) { s = s + 1; }\n\
+                 if (r3 === undefined) { s = s + 2; }\n\
+                 s + a[1] * 10 + r4 * 100 + r5 * 1000 + r6 * 10000"
+            ),
+            25763.0
+        );
+    }
+
+    #[test]
+    fn call_cache_handles_monomorphic_and_changing_callees() {
+        assert_eq!(
+            number(
+                "function f(x) { return x + 1; }\n\
+                 function g(x) { return x * 2; }\n\
+                 function apply(fn, x) { return fn(x); }\n\
+                 var a = apply(f, 1);\n\
+                 var b = apply(f, 2);\n\
+                 var c = apply(g, 3);\n\
+                 var d = apply(f, 4);\n\
+                 a + b * 10 + c * 100 + d * 1000"
+            ),
+            5632.0
+        );
+    }
+
+    #[test]
     fn functions_use_vm2_frames_and_closures_capture() {
         assert_eq!(
             number(

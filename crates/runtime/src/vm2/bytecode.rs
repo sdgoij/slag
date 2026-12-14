@@ -10,8 +10,8 @@
 //! by every active VM2 call: a function frame's arguments arrive in its first
 //! registers and its return value leaves in `r0`.
 
-use std::cell::Cell;
-use std::rc::Rc;
+use std::cell::{Cell, RefCell};
+use std::rc::{Rc, Weak};
 
 use crux::value::Value;
 
@@ -193,6 +193,14 @@ pub struct Chunk {
     /// Per-site member inline caches, addressed by the `c` byte of a
     /// `GET_PROP_NAME`/`SET_PROP_NAME` instruction. `map_id` 0 is empty.
     pub member_cells: Vec<Cell<MemberCell>>,
+    /// Per-site global binding inline caches, addressed by the `c` byte of a
+    /// `LOAD_GLOBAL`/`STORE_GLOBAL` instruction.
+    pub global_cells: Vec<Cell<GlobalCell>>,
+    /// Per-site call inline caches, addressed by the immediate of `CALL`.
+    pub call_cells: Vec<Cell<CallCell>>,
+    /// The resolved VM2 chunk for each call site, kept weak so a cached chunk
+    /// cannot form a reference cycle with its own cached templates.
+    pub call_templates: RefCell<Vec<Option<Weak<Chunk>>>>,
     /// Fused step sequences addressed by the immediate of `SUPER`.
     pub supers: Vec<SuperInsn>,
 }
@@ -219,6 +227,29 @@ pub struct SuperInsn {
 pub struct MemberCell {
     pub map_id: u64,
     pub slot: usize,
+}
+
+/// A global-binding inline-cache cell. `env_id` is the frame environment
+/// record's identity and is 0 for an empty cell. `map_id != 0` addresses an
+/// own data property of the global object (validated by `object_id`, map
+/// identity, named-property version, descriptor slot atom, and data kind);
+/// `map_id == 0` addresses a binding slot in the cached record's declarative
+/// environment.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GlobalCell {
+    pub env_id: usize,
+    pub object_id: u64,
+    pub map_id: u64,
+    pub slot: usize,
+    pub atom: u32,
+    pub named_version: u32,
+}
+
+/// A call-site inline-cache cell: the monomorphic callee's function identity.
+/// `fn_id == 0` is empty.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CallCell {
+    pub fn_id: u64,
 }
 
 /// One captured-binding environment shape.
@@ -292,6 +323,7 @@ pub const fn has_imm(opcode: u8) -> bool {
             | op::INIT_BINDING
             | op::ENTER_SCOPE
             | op::MAKE_FUNCTION
+            | op::CALL
             | op::SUPER
     )
 }

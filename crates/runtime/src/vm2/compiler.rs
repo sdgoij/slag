@@ -21,8 +21,8 @@ use syntax::ast::{
 };
 
 use super::bytecode::{
-    Chunk, EnvBindingDef, FunctionCreation, FunctionSource, FunctionTemplate, HoistedFunction,
-    MemberCell, ScopeDef, op,
+    CallCell, Chunk, EnvBindingDef, FunctionCreation, FunctionSource, FunctionTemplate, GlobalCell,
+    HoistedFunction, MemberCell, ScopeDef, op,
 };
 
 /// Compile a script body. A top-level `function` declaration is bound by
@@ -126,6 +126,8 @@ struct Compiler {
     functions: Vec<Rc<FunctionTemplate>>,
     hoisted: Vec<HoistedFunction>,
     member_sites: u32,
+    global_sites: u32,
+    call_sites: u32,
     fuse: bool,
     is_function: bool,
 }
@@ -156,6 +158,8 @@ impl Compiler {
             functions: Vec::new(),
             hoisted: Vec::new(),
             member_sites: 0,
+            global_sites: 0,
+            call_sites: 0,
             fuse,
             is_function: false,
         }
@@ -165,6 +169,13 @@ impl Compiler {
         let member_cells = (0..self.member_sites)
             .map(|_| std::cell::Cell::new(MemberCell::default()))
             .collect();
+        let global_cells = (0..self.global_sites)
+            .map(|_| std::cell::Cell::new(GlobalCell::default()))
+            .collect();
+        let call_cells = (0..self.call_sites)
+            .map(|_| std::cell::Cell::new(CallCell::default()))
+            .collect();
+        let call_templates = std::cell::RefCell::new(vec![None; self.call_sites as usize]);
         let mut chunk = Chunk {
             code: self.code,
             consts: self.consts,
@@ -175,6 +186,9 @@ impl Compiler {
             functions: self.functions,
             hoisted: self.hoisted,
             member_cells,
+            global_cells,
+            call_cells,
+            call_templates,
             supers: Vec::new(),
         };
         if self.fuse {
@@ -191,6 +205,38 @@ impl Compiler {
         } else {
             255
         }
+    }
+
+    fn alloc_global_site(&mut self) -> u8 {
+        if self.global_sites < 255 {
+            let site = self.global_sites as u8;
+            self.global_sites += 1;
+            site
+        } else {
+            255
+        }
+    }
+
+    fn alloc_call_site(&mut self) -> u32 {
+        if self.call_sites < 255 {
+            let site = self.call_sites;
+            self.call_sites += 1;
+            site
+        } else {
+            255
+        }
+    }
+
+    fn emit_load_global(&mut self, dest: u8, atom: crux::AtomId) {
+        let name = self.intern_name(atom);
+        let site = self.alloc_global_site();
+        self.emit_imm(op::LOAD_GLOBAL, dest, 0, site, name);
+    }
+
+    fn emit_store_global(&mut self, value: u8, atom: crux::AtomId) {
+        let name = self.intern_name(atom);
+        let site = self.alloc_global_site();
+        self.emit_imm(op::STORE_GLOBAL, value, 0, site, name);
     }
 
     fn unsupported<T>(&self, what: &str) -> Result<T, JsError> {
@@ -324,8 +370,7 @@ impl Compiler {
                 }
             }
             Storage::Env => {
-                let name = self.intern_name(atom);
-                self.emit_imm(op::LOAD_GLOBAL, dest, 0, 0, name);
+                self.emit_load_global(dest, atom);
             }
         }
     }
@@ -342,8 +387,7 @@ impl Compiler {
                 }
             }
             Storage::Env => {
-                let name = self.intern_name(atom);
-                self.emit_imm(op::STORE_GLOBAL, value, 0, 0, name);
+                self.emit_store_global(value, atom);
             }
         }
     }
@@ -609,8 +653,7 @@ impl Compiler {
                 match self.resolve_local(*atom) {
                     Some(binding) => self.emit_load_binding(*atom, binding, dest),
                     None => {
-                        let name = self.intern_name(*atom);
-                        self.emit_imm(op::LOAD_GLOBAL, dest, 0, 0, name);
+                        self.emit_load_global(dest, *atom);
                     }
                 }
                 Ok(dest)
@@ -886,27 +929,24 @@ impl Compiler {
                             self.emit_store_binding(*atom, binding, dest);
                         }
                     },
-                    None => {
-                        let name = self.intern_name(*atom);
-                        match assign {
-                            AssignOp::Assign => {
-                                let value = self.compile_expr(value)?;
-                                self.emit_imm(op::STORE_GLOBAL, value, 0, 0, name);
-                                self.emit(op::MOVE, dest, value, 0);
-                            }
-                            AssignOp::AndAssign | AssignOp::OrAssign | AssignOp::NullishAssign => {
-                                return self.unsupported("logical assignment");
-                            }
-                            _ => {
-                                let old = self.alloc()?;
-                                self.emit_imm(op::LOAD_GLOBAL, old, 0, 0, name);
-                                let value = self.compile_expr(value)?;
-                                let binary = binary_opcode(crate::expr::compound_binary(assign));
-                                self.emit(binary, dest, old, value);
-                                self.emit_imm(op::STORE_GLOBAL, dest, 0, 0, name);
-                            }
+                    None => match assign {
+                        AssignOp::Assign => {
+                            let value = self.compile_expr(value)?;
+                            self.emit_store_global(value, *atom);
+                            self.emit(op::MOVE, dest, value, 0);
                         }
-                    }
+                        AssignOp::AndAssign | AssignOp::OrAssign | AssignOp::NullishAssign => {
+                            return self.unsupported("logical assignment");
+                        }
+                        _ => {
+                            let old = self.alloc()?;
+                            self.emit_load_global(old, *atom);
+                            let value = self.compile_expr(value)?;
+                            let binary = binary_opcode(crate::expr::compound_binary(assign));
+                            self.emit(binary, dest, old, value);
+                            self.emit_store_global(dest, *atom);
+                        }
+                    },
                 }
                 self.next_reg = base;
                 Ok(dest)
@@ -980,17 +1020,16 @@ impl Compiler {
                         }
                     }
                     None => {
-                        let name = self.intern_name(*atom);
                         if prefix {
-                            self.emit_imm(op::LOAD_GLOBAL, dest, 0, 0, name);
+                            self.emit_load_global(dest, *atom);
                             self.emit(opcode, dest, 0, 0);
-                            self.emit_imm(op::STORE_GLOBAL, dest, 0, 0, name);
+                            self.emit_store_global(dest, *atom);
                         } else {
                             let old = self.alloc()?;
-                            self.emit_imm(op::LOAD_GLOBAL, old, 0, 0, name);
+                            self.emit_load_global(old, *atom);
                             self.emit(op::MOVE, dest, old, 0);
                             self.emit(opcode, old, 0, 0);
-                            self.emit_imm(op::STORE_GLOBAL, old, 0, 0, name);
+                            self.emit_store_global(old, *atom);
                         }
                     }
                 }
@@ -1094,7 +1133,8 @@ impl Compiler {
             self.emit(op::MOVE, block + 2 + index as u8, value, 0);
             self.next_reg = mark;
         }
-        self.emit(op::CALL, dest, block, argc as u8);
+        let site = self.alloc_call_site();
+        self.emit_imm(op::CALL, dest, block, argc as u8, site);
         self.next_reg = base;
         Ok(dest)
     }
@@ -1453,10 +1493,7 @@ impl Compiler {
                         let value = self.compile_expr(init)?;
                         match self.resolve_local(atom) {
                             Some(binding) => self.emit_store_binding(atom, binding, value),
-                            None => {
-                                let name = self.intern_name(atom);
-                                self.emit_imm(op::STORE_GLOBAL, value, 0, 0, name);
-                            }
+                            None => self.emit_store_global(value, atom),
                         }
                     }
                 }
