@@ -148,6 +148,9 @@ pub enum Op {
     ArrayElement,
     ArraySpread,
     ArrayHole,
+    /// Finishes a hole-bearing array literal: sets `length` from
+    /// `array_index_stack` and pushes the array back.
+    ArrayEnd,
     /// `imm` = function template index.
     CreateClosure,
     CreateArrow,
@@ -164,11 +167,32 @@ pub enum Op {
     ForOfBegin,
     ForOfNext,
     ForOfClose,
+    /// `b` = top, `imm` = end (absolute instruction indices).
+    AsyncForOfBegin,
+    /// Pops the awaited iterator result and pushes its value; suspends with an
+    /// `Await` of the iterator's `next()` promise.
+    AsyncForOfNext,
+    /// `imm` = absolute done target.
+    AsyncForOfTest,
+    /// Same encoding as `ForOfBind`.
+    AsyncForOfBind,
+    AsyncForOfRestore,
+    AsyncForOfClose,
     /// `imm` = name-list pool index.
     PerIteration,
     Yield,
     Await,
     YieldStar,
+    /// `imm` = `yield_star_sites` index.
+    YieldStarNext,
+    /// `imm` = `yield_star_sites` index.
+    YieldStarResume,
+    AsyncYieldStarBegin,
+    AsyncYieldStarNext,
+    /// `imm` = absolute done target.
+    AsyncYieldStarInspect,
+    /// `b` = absolute loop top, `imm` = absolute inspect target.
+    AsyncYieldStarResume,
     /// `a` = sub-case (save, restore, set, reset, normalize).
     Completion,
     /// `a` = sub-case: begin 0, next 1, rest 2, close 3, undef 6,
@@ -187,7 +211,15 @@ pub enum Op {
     TemplateJoin,
     /// The `a` field is unused; the top of the stack is the substitution.
     TemplateSub,
-    /// `a` = substitution count, `imm` = tagged-template site.
+    /// `a` = update op in bit 0 and prefix flag in bit 1. Pops the old value,
+    /// applies `++`/`--` (ToNumeric, spec 13.4.4), and pushes `[result, new]`
+    /// so the store consumes the new value and the expression's value (the old
+    /// numeric for a postfix form, the new value for a prefix form) remains.
+    UpdateValue,
+    /// `a` = substitution count, `imm` = tagged-template site. The tag call is
+    /// made in tail position.
+    TailTaggedTemplate,
+    /// `imm` = site index.
     TaggedTemplate,
     /// `a` = 0 local (`b` = slot), 1 global (`b` = atom), 2 pattern (`imm` = site).
     ForInBind,
@@ -207,6 +239,14 @@ pub enum Op {
     TailCallGlobal,
     /// `a` = argument count, `b` = slot.
     TailCallSlot,
+    /// `a` = argument count. The callee is the running body itself: rebind the
+    /// frame and re-enter instruction 0.
+    TailCallSelf,
+    /// `a` = argument count. The self-tail-call with a callee identity check.
+    TailCallSelfCheck,
+    /// The vector argument-base form of the two self-tail calls.
+    TailCallSelfVector,
+    TailCallSelfCheckVector,
     /// `imm` = absolute instruction target.
     Break,
     /// `imm` = absolute instruction target.
@@ -231,6 +271,11 @@ pub enum Op {
     AssignPrivate,
     /// `b` = private name atom, `a` = update operation and prefix bit.
     UpdatePrivate,
+    /// `a` = update operation in bit 0, prefix in bit 1, computed key in bit 2;
+    /// `b` = member name atom or [`NONE_B`]. Pops `[object, old]` (computed:
+    /// `[object, key, old]`), stores the updated value, and pushes the old
+    /// (postfix) or new (prefix) value.
+    UpdateMember,
     /// `b` = private name atom.
     PrivateIn,
     /// `b` = atom id. Resolve the binding `b` and push its reference onto
@@ -248,6 +293,9 @@ pub enum Op {
     /// ToPropertyKey) and push the member reference onto
     /// `Vm::var_ref_stack`.
     ResolveMemberRefComputed,
+    /// `b` = private name atom. Pop the receiver and push a private reference
+    /// onto `Vm::var_ref_stack`.
+    ResolvePrivateRef,
     /// `b` = atom id. `GetThisBinding` then `GetSuperBase`, and push a super
     /// property reference for `b` with the receiver in `this_value`.
     ResolveSuperRefName,
@@ -350,6 +398,7 @@ impl Op {
         Op::ArrayElement,
         Op::ArraySpread,
         Op::ArrayHole,
+        Op::ArrayEnd,
         Op::CreateClosure,
         Op::CreateArrow,
         Op::EnterBlock,
@@ -363,10 +412,22 @@ impl Op {
         Op::ForOfBegin,
         Op::ForOfNext,
         Op::ForOfClose,
+        Op::AsyncForOfBegin,
+        Op::AsyncForOfNext,
+        Op::AsyncForOfTest,
+        Op::AsyncForOfBind,
+        Op::AsyncForOfRestore,
+        Op::AsyncForOfClose,
         Op::PerIteration,
         Op::Yield,
         Op::Await,
         Op::YieldStar,
+        Op::YieldStarNext,
+        Op::YieldStarResume,
+        Op::AsyncYieldStarBegin,
+        Op::AsyncYieldStarNext,
+        Op::AsyncYieldStarInspect,
+        Op::AsyncYieldStarResume,
         Op::Completion,
         Op::Destructure,
         Op::Class,
@@ -374,6 +435,8 @@ impl Op {
         Op::NewRegExp,
         Op::TemplateJoin,
         Op::TemplateSub,
+        Op::UpdateValue,
+        Op::TailTaggedTemplate,
         Op::TaggedTemplate,
         Op::ForInBind,
         Op::ForInRestore,
@@ -384,6 +447,10 @@ impl Op {
         Op::CallIdent,
         Op::TailCallGlobal,
         Op::TailCallSlot,
+        Op::TailCallSelf,
+        Op::TailCallSelfCheck,
+        Op::TailCallSelfVector,
+        Op::TailCallSelfCheckVector,
         Op::Break,
         Op::Continue,
         Op::EnterWith,
@@ -395,11 +462,13 @@ impl Op {
         Op::GetPrivate,
         Op::AssignPrivate,
         Op::UpdatePrivate,
+        Op::UpdateMember,
         Op::PrivateIn,
         Op::ResolveVarIdent,
         Op::ResolveIdentStore,
         Op::ResolveMemberRefName,
         Op::ResolveMemberRefComputed,
+        Op::ResolvePrivateRef,
         Op::ResolveSuperRefName,
         Op::ResolveSuperRefComputed,
         Op::GetVarReference,

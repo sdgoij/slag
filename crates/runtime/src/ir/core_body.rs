@@ -157,6 +157,14 @@ pub struct GlobalGuard {
     pub target: usize,
 }
 
+/// A `yield*` delegation site (`Step::YieldStarNext`/`YieldStarResume`): the
+/// three absolute instruction targets the delegation's continuation needs.
+pub struct YieldStarSite {
+    pub loop_top: usize,
+    pub done: usize,
+    pub yield_at: usize,
+}
+
 /// The structured payloads a core op addresses by an `imm`/`b` index.
 #[derive(Default)]
 pub struct SideTables {
@@ -180,6 +188,7 @@ pub struct SideTables {
     pub rel_limits: Vec<RelLimit>,
     pub loop_heads: Vec<LoopHead>,
     pub loop_vars: Vec<FastLoopVar>,
+    pub yield_star_sites: Vec<YieldStarSite>,
 }
 
 impl SideTables {
@@ -300,6 +309,12 @@ impl SideTables {
     pub fn push_loop_var(&mut self, var: FastLoopVar) -> u32 {
         let index = self.loop_vars.len() as u32;
         self.loop_vars.push(var);
+        index
+    }
+
+    pub fn push_yield_star_site(&mut self, site: YieldStarSite) -> u32 {
+        let index = self.yield_star_sites.len() as u32;
+        self.yield_star_sites.push(site);
         index
     }
 }

@@ -33,7 +33,10 @@
 //! - `Delete` `a` = 0 ident / 1 member / 2 super; `b` = atom or `NONE_B`.
 //! - `Typeof` `a` = 0 top / 1 ident; `b` = atom or `NONE_B`.
 //! - `GetMember`/`SetMember`/`GetSuper`/`SetSuper` `a` = 1 when the key is
-//!   computed, else 0; `b` = atom id or `NONE_B`.
+//!   computed, else 0; `b` = atom id or `NONE_B`. The compound/update reads add
+//!   `a` = 2 for the keep form (the converted key stays for the write), and
+//!   `GetSuper` `a` = 3 is the keep form while `a` = 2 recomputes the base from
+//!   the running method (`GetSuperKeyComputed`, which pops only the key).
 //! - `Completion` `a` = set 0 / reset 1 / normalize 2 / save 3 / restore 4 /
 //!   list-begin 5 / list-end 6; `imm` = handler index for save/restore.
 //! - `Destructure` `a` = begin 0 / next 1 / rest 2 / close 3 / undef 6 /
@@ -96,16 +99,18 @@
 //!
 //! The register lane (`RunRegBody`, the accumulator ops and the counter loop
 //! forms), the reference machinery (the member/super update forms and the
-//! pre-resolved reference steps), the async and `yield*` continuation steps, the
-//! implicit-callee self-tail-call forms, and any logical-assign shape the op set
-//! cannot express remain [`Op::Trap`].
+//! pre-resolved reference steps), private reference targets, the implicit-callee
+//! self-tail-call forms, and any logical-assign shape the op set cannot express
+//! remain [`Op::Trap`.
 #![allow(dead_code)]
 
 use crux::handle::Handle;
 use crux::value::Value;
 use syntax::ast::{AssignOp, BinaryOp, UpdateOp};
 
-use super::core_body::{ClosureSite, CoreBody, DeclSite, GlobalGuard, MemberGuard, SideTables};
+use super::core_body::{
+    ClosureSite, CoreBody, DeclSite, GlobalGuard, MemberGuard, SideTables, YieldStarSite,
+};
 use super::isa::{Inst, NONE, NONE_A, NONE_B, Op};
 use super::{CatchHandler, CompiledBody, CompoundRhs, FastLoopVar, Handler, RelLimit, Step};
 
@@ -142,6 +147,9 @@ const NO_FOR_OF_BIND: u8 = 0xFF;
 /// `NewObject`'s `a`: the literal kind the `imm` table index names.
 const NEW_OBJECT_INCREMENTAL: u8 = 0;
 const NEW_OBJECT_FAST: u8 = 1;
+/// The sloppy mapped-form arguments object (`imm` = declared formal names).
+const NEW_OBJECT_ARGUMENTS_MAPPED: u8 = 5;
+/// The strict/unmapped arguments object.
 const NEW_OBJECT_ARGUMENTS: u8 = 4;
 
 /// `PerIteration`'s `a`: which per-iteration environment the name list builds.
@@ -216,6 +224,12 @@ enum PatchField {
     BAbs,
     /// Absolute instruction index in `imm`.
     ImmAbs,
+    /// The `yield_star_sites[i]` field whose `Step`-index target needs
+    /// translating into instruction space (the site itself is a side-table
+    /// payload, so the target cannot ride in an instruction operand).
+    SiteLoopTop(u32),
+    SiteDone(u32),
+    SiteYieldAt(u32),
 }
 
 struct Patch {
@@ -394,14 +408,13 @@ impl Lowerer {
         self.jump(Op::Jump, target);
     }
 
-    /// Apply `++`/`--` to the value on top of the stack, leaving the new value.
-    fn emit_update(&mut self, op: UpdateOp) {
-        self.push_value(Value::Number(1.0));
-        let binary = match op {
-            UpdateOp::Increment => BinaryOp::Add,
-            UpdateOp::Decrement => BinaryOp::Sub,
-        };
-        self.op_a(Op::Binary, binary as u8);
+    /// Apply `++`/`--` to the value on top of the stack: ToNumeric, not the
+    /// binary operator (`x++` on an object converts through ToNumeric, where
+    /// `x += 1` would concatenate its primitive string form). Leaves
+    /// `[result, new]` so the following store consumes the new value and the
+    /// postfix result (the converted old value) stays on the stack.
+    fn emit_update(&mut self, op: UpdateOp, prefix: bool) {
+        self.op_a(Op::UpdateValue, update_a(op, prefix));
     }
 
     fn patch(&mut self) {
@@ -410,11 +423,28 @@ impl Lowerer {
         for patch in std::mem::take(&mut self.patches) {
             let to = starts.get(patch.target).copied().unwrap_or(end);
             let inst = self.out[patch.at];
-            self.out[patch.at] = match patch.field {
-                PatchField::ImmRel => inst.with_jump(patch.at, to),
-                PatchField::BAbs => inst.with_b(u16::try_from(to).unwrap_or(NONE_B)),
-                PatchField::ImmAbs => inst.with_imm(to as u32),
-            };
+            match patch.field {
+                PatchField::ImmRel => self.out[patch.at] = inst.with_jump(patch.at, to),
+                PatchField::BAbs => {
+                    self.out[patch.at] = inst.with_b(u16::try_from(to).unwrap_or(NONE_B));
+                }
+                PatchField::ImmAbs => self.out[patch.at] = inst.with_imm(to as u32),
+                PatchField::SiteLoopTop(index) => {
+                    if let Some(site) = self.side.yield_star_sites.get_mut(index as usize) {
+                        site.loop_top = to;
+                    }
+                }
+                PatchField::SiteDone(index) => {
+                    if let Some(site) = self.side.yield_star_sites.get_mut(index as usize) {
+                        site.done = to;
+                    }
+                }
+                PatchField::SiteYieldAt(index) => {
+                    if let Some(site) = self.side.yield_star_sites.get_mut(index as usize) {
+                        site.yield_at = to;
+                    }
+                }
+            }
         }
     }
 
@@ -479,13 +509,28 @@ impl Lowerer {
 
     fn assign_ident(&mut self, name: u32, op: AssignOp, set_name: bool) {
         if set_name {
-            // NamedEvaluation has no core op.
-            self.trap();
-            return;
+            if matches!(
+                op,
+                AssignOp::Assign
+                    | AssignOp::AndAssign
+                    | AssignOp::OrAssign
+                    | AssignOp::NullishAssign
+            ) {
+                // The executed path's NamedEvaluation, just before the store.
+                self.atom_op(Op::SetFunctionName, name);
+            } else {
+                // The compound path has no core op for the name inference.
+                self.trap();
+                return;
+            }
         }
         match op {
             AssignOp::Assign => self.atom_op(Op::StoreIdent, name),
-            AssignOp::AndAssign | AssignOp::OrAssign | AssignOp::NullishAssign => self.trap(),
+            // The short-circuit decision already ran; the store discards the
+            // kept old value and stores the right-hand side.
+            AssignOp::AndAssign | AssignOp::OrAssign | AssignOp::NullishAssign => {
+                self.atom_op_a(Op::StoreIdent, 2, name);
+            }
             compound => match assign_binary(compound) {
                 Some(binary) => {
                     self.op_a(Op::Binary, binary as u8);
@@ -540,11 +585,12 @@ impl Lowerer {
         }
     }
 
-    fn inc_global(&mut self, name: u32, op: BinaryOp) {
+    fn inc_global(&mut self, name: u32, op: UpdateOp) {
         self.atom_op(Op::LoadGlobal, name);
-        self.push_value(Value::Number(1.0));
-        self.op_a(Op::Binary, op as u8);
+        self.emit_update(op, true);
         self.atom_op(Op::StoreGlobal, name);
+        // The statement form leaves nothing on the stack.
+        self.op(Op::Pop);
     }
 
     /// The fused `x = f(args)` for a slot callee: the argument slot list and
@@ -626,12 +672,11 @@ impl Lowerer {
 
             Step::GetMemberName { name } => self.atom_op(Op::GetMember, *name),
             Step::GetMemberComputed => self.op_ab(Op::GetMember, 1, NONE_B),
-            // The core `GetMember` has no "leave the converted key" flag.
-            Step::GetMemberComputedKeep => self.op_ab(Op::GetMember, 1, NONE_B),
+            Step::GetMemberComputedKeep => self.op_ab(Op::GetMember, 2, NONE_B),
             Step::GetSuperName { name } => self.atom_op(Op::GetSuper, *name),
             Step::GetSuperComputed => self.op_ab(Op::GetSuper, 1, NONE_B),
-            Step::GetSuperComputedKeep => self.op_ab(Op::GetSuper, 1, NONE_B),
-            Step::GetSuperKeyComputed => self.op_ab(Op::GetSuper, 1, NONE_B),
+            Step::GetSuperKeyComputed => self.op_ab(Op::GetSuper, 2, NONE_B),
+            Step::GetSuperComputedKeep => self.op_ab(Op::GetSuper, 3, NONE_B),
             Step::GetPrivate { atom } => self.atom_op(Op::GetPrivate, *atom),
             Step::ThisValue => self.op(Op::This),
 
@@ -668,9 +713,13 @@ impl Lowerer {
             Step::Dec { slot } => self.slot_op_a(Op::IncLocal, 0, *slot),
 
             Step::GetSuperBase => self.op(Op::SuperBase),
-            // The this-check has no core op; it is folded into the following
-            // super access.
-            Step::SuperThisCheck => self.op(Op::Nop),
+            // The this-binding check has no value of its own: `This` runs it
+            // (an uninitialized derived-constructor `this` throws) and `Pop`
+            // discards the value.
+            Step::SuperThisCheck => {
+                self.op(Op::This);
+                self.op(Op::Pop);
+            }
 
             Step::AssignIdent { name, op, set_name } => {
                 self.assign_ident(*name, *op, *set_name);
@@ -726,6 +775,7 @@ impl Lowerer {
             Step::ResolveVarIdent { name } => self.atom_op(Op::ResolveVarIdent, *name),
             Step::ResolveMemberRefName { name } => self.atom_op(Op::ResolveMemberRefName, *name),
             Step::ResolveMemberRefComputed => self.op(Op::ResolveMemberRefComputed),
+            Step::ResolvePrivateRef { atom } => self.atom_op(Op::ResolvePrivateRef, *atom),
             Step::ResolveSuperRefName { name } => self.atom_op(Op::ResolveSuperRefName, *name),
             Step::ResolveSuperRefComputed => self.op(Op::ResolveSuperRefComputed),
             Step::GetVarReference => self.op(Op::GetVarReference),
@@ -744,28 +794,25 @@ impl Lowerer {
                 let index = self.side.push_pattern(pattern.clone());
                 self.op_a_imm(Op::UsingInit, u8::from(*is_await), index);
             }
-            // A private reference resolution has no core op.
-            Step::ResolvePrivateRef { .. } => self.trap(),
 
             Step::UpdateIdent { name, op, prefix } => {
                 self.atom_op(Op::LoadIdent, *name);
-                if !*prefix {
-                    self.op(Op::Dup);
-                }
-                self.emit_update(*op);
+                self.emit_update(*op, *prefix);
+                // `StoreIdent` pops the new value and pushes it back; drop that
+                // copy so the postfix result is what remains.
                 self.atom_op(Op::StoreIdent, *name);
-                if !*prefix {
-                    self.op(Op::Pop);
-                }
+                self.op(Op::Pop);
             }
-            Step::UpdateMemberName { .. }
-            | Step::UpdateMemberComputed { .. }
-            | Step::UpdateSuperName { .. }
-            | Step::UpdateSuperComputed { .. } => {
-                // A member update needs the receiver and value adjacent at the
-                // store, and the op set has no swap or value-preserving store.
-                // Re-reading the member to recover the result would run a
-                // getter twice, so the reference forms stay trapped.
+            Step::UpdateMemberName { name, op, prefix } => {
+                self.atom_op_a(Op::UpdateMember, update_a(*op, *prefix), *name);
+            }
+            Step::UpdateMemberComputed { op, prefix } => {
+                self.op_ab(Op::UpdateMember, update_a(*op, *prefix) | 4, NONE_B);
+            }
+            Step::UpdateSuperName { .. } | Step::UpdateSuperComputed { .. } => {
+                // The compiler routes `super.x++` through the pre-resolved
+                // reference steps, so the dedicated update forms never reach
+                // the lowering.
                 self.trap();
             }
             Step::UpdatePrivate { atom, op, prefix } => {
@@ -828,18 +875,21 @@ impl Lowerer {
             Step::TailCallFastSlot { slot, argc } => {
                 self.slot_op_a(Op::TailCallSlot, *argc, *slot);
             }
-            Step::TailCallSelf { .. } | Step::TailCallSelfCheck { .. } => {
-                // The callee is the running body itself; the op set has no
-                // implicit-callee tail-call form, so the frame-replacement
-                // machinery cannot be reproduced.
-                self.trap();
+            Step::TailCallSelf { argc } => {
+                // The callee is statically the running body itself: rebind the
+                // frame in place and re-enter the body's entry (`ip == 0`, which
+                // is the first step's first instruction).
+                self.op_a(Op::TailCallSelf, *argc);
             }
-            Step::TailCallSelfVector | Step::TailCallSelfCheckVector => {
-                // The vector self-tail forms consume an `ArgsBase`; drop its
-                // frame so later call sites stay aligned even though the step
-                // itself traps.
+            Step::TailCallSelfCheck { argc } => self.op_a(Op::TailCallSelfCheck, *argc),
+            Step::TailCallSelfVector => {
+                // The vector self-tail forms consume an `ArgsBase`.
                 let _ = self.take_arg_count();
-                self.trap();
+                self.op(Op::TailCallSelfVector);
+            }
+            Step::TailCallSelfCheckVector => {
+                let _ = self.take_arg_count();
+                self.op(Op::TailCallSelfCheckVector);
             }
             Step::TaggedTemplate(template) => {
                 let index = self.side.push_template_literal(template.clone());
@@ -857,7 +907,7 @@ impl Lowerer {
                     .take_arg_count()
                     .and_then(|count| u8::try_from(count).ok())
                 {
-                    Some(argc) => self.op_a_imm(Op::TaggedTemplate, argc, index),
+                    Some(argc) => self.op_a_imm(Op::TailTaggedTemplate, argc, index),
                     None => self.trap(),
                 }
             }
@@ -923,8 +973,7 @@ impl Lowerer {
             Step::ArrayElement => self.op(Op::ArrayElement),
             Step::ArraySpread => self.op(Op::ArraySpread),
             Step::ArrayHole => self.op(Op::ArrayHole),
-            // The length is established by the create/element ops.
-            Step::ArrayEnd => self.op(Op::Nop),
+            Step::ArrayEnd => self.op(Op::ArrayEnd),
             Step::ArrayFast { count } => match u8::try_from(*count) {
                 Ok(a) => self.op_a(Op::NewArray, a),
                 Err(_) => self.trap(),
@@ -1143,12 +1192,25 @@ impl Lowerer {
             Step::ForOfRestore => self.op(Op::ForOfRestore),
             Step::ForOfClose => self.op(Op::ForOfClose),
 
-            Step::AsyncForOfBegin { .. }
-            | Step::AsyncForOfNext
-            | Step::AsyncForOfTest { .. }
-            | Step::AsyncForOfBind { .. }
-            | Step::AsyncForOfRestore
-            | Step::AsyncForOfClose => self.trap(),
+            Step::AsyncForOfBegin { top, end } => {
+                self.two_target(Op::AsyncForOfBegin, 0, *top, *end);
+            }
+            Step::AsyncForOfNext => self.op(Op::AsyncForOfNext),
+            Step::AsyncForOfTest { done } => {
+                let at = self.out.len();
+                self.out.push(Inst::new(Op::AsyncForOfTest));
+                self.patches.push(Patch {
+                    at,
+                    field: PatchField::ImmAbs,
+                    target: *done,
+                });
+            }
+            Step::AsyncForOfBind { left } => {
+                let index = self.side.push_for_binding(left.clone());
+                self.op_a_imm(Op::AsyncForOfBind, 2, index);
+            }
+            Step::AsyncForOfRestore => self.op(Op::AsyncForOfRestore),
+            Step::AsyncForOfClose => self.op(Op::AsyncForOfClose),
 
             Step::SwitchDisc => self.op_a(Op::Switch, SWITCH_DISC),
             Step::SwitchTest { case } => {
@@ -1244,18 +1306,11 @@ impl Lowerer {
             Step::StoreIdent { name } => self.atom_op_a(Op::StoreIdent, 1, *name),
             Step::UpdateGlobal { name, op, prefix } => {
                 self.atom_op(Op::LoadGlobal, *name);
-                if !*prefix {
-                    self.op(Op::Dup);
-                }
-                self.emit_update(*op);
-                self.op(Op::Dup);
+                self.emit_update(*op, *prefix);
                 self.atom_op(Op::StoreGlobal, *name);
-                if !*prefix {
-                    self.op(Op::Pop);
-                }
             }
-            Step::IncGlobal { name } => self.inc_global(*name, BinaryOp::Add),
-            Step::DecGlobal { name } => self.inc_global(*name, BinaryOp::Sub),
+            Step::IncGlobal { name } => self.inc_global(*name, UpdateOp::Increment),
+            Step::DecGlobal { name } => self.inc_global(*name, UpdateOp::Decrement),
             Step::JumpIfLtGlobalImm { name, imm, target } => {
                 self.compare_global_imm(*name, BinaryOp::LessThan, *imm, *target);
             }
@@ -1312,15 +1367,8 @@ impl Lowerer {
                 prefix,
             } => {
                 self.context_op(Op::LoadContext, *depth, *index);
-                if !*prefix {
-                    self.op(Op::Dup);
-                }
-                self.emit_update(*op);
-                self.op(Op::Dup);
+                self.emit_update(*op, *prefix);
                 self.context_op(Op::StoreContext, *depth, *index);
-                if !*prefix {
-                    self.op(Op::Pop);
-                }
             }
             Step::LoadPerIteration { depth, index } => {
                 self.context_op(Op::LoadPerIteration, *depth, *index);
@@ -1335,27 +1383,23 @@ impl Lowerer {
                 prefix,
             } => {
                 self.context_op(Op::LoadPerIteration, *depth, *index);
-                if !*prefix {
-                    self.op(Op::Dup);
-                }
-                self.emit_update(*op);
-                self.op(Op::Dup);
+                self.emit_update(*op, *prefix);
                 self.context_op(Op::StorePerIteration, *depth, *index);
-                if !*prefix {
-                    self.op(Op::Pop);
-                }
             }
             Step::CreateArguments { slot, mapped } => {
                 let Ok(b) = u16::try_from(*slot) else {
                     self.trap();
                     return;
                 };
-                let names: Box<[crux::AtomId]> = match mapped {
-                    Some(names) => names.clone().into_boxed_slice(),
-                    None => Vec::new().into_boxed_slice(),
+                let (kind, names): (u8, Box<[crux::AtomId]>) = match mapped {
+                    Some(names) => (
+                        NEW_OBJECT_ARGUMENTS_MAPPED,
+                        names.clone().into_boxed_slice(),
+                    ),
+                    None => (NEW_OBJECT_ARGUMENTS, Vec::new().into_boxed_slice()),
                 };
                 let index = self.side.push_name_slice(names);
-                self.op_ab_imm(Op::NewObject, NEW_OBJECT_ARGUMENTS, b, index);
+                self.op_ab_imm(Op::NewObject, kind, b, index);
             }
 
             // Abrupt control routes through pending finallys; the op carries the
@@ -1385,12 +1429,65 @@ impl Lowerer {
             Step::Yield { delegate } => self.op_a(Op::Yield, u8::from(*delegate)),
             Step::Await { .. } => self.op(Op::Await),
             Step::YieldStarBegin => self.op(Op::YieldStar),
-            Step::YieldStarNext { .. }
-            | Step::YieldStarResume { .. }
-            | Step::AsyncYieldStarBegin
-            | Step::AsyncYieldStarNext { .. }
-            | Step::AsyncYieldStarInspect { .. }
-            | Step::AsyncYieldStarResume { .. } => self.trap(),
+            Step::YieldStarNext { done } => {
+                let index = self.side.push_yield_star_site(YieldStarSite {
+                    loop_top: 0,
+                    done: 0,
+                    yield_at: 0,
+                });
+                self.patches.push(Patch {
+                    at: self.out.len(),
+                    field: PatchField::SiteDone(index),
+                    target: *done,
+                });
+                self.op_imm(Op::YieldStarNext, index);
+            }
+            Step::YieldStarResume {
+                loop_top,
+                done,
+                yield_at,
+            } => {
+                let index = self.side.push_yield_star_site(YieldStarSite {
+                    loop_top: 0,
+                    done: 0,
+                    yield_at: 0,
+                });
+                let at = self.out.len();
+                self.patches.extend([
+                    Patch {
+                        at,
+                        field: PatchField::SiteLoopTop(index),
+                        target: *loop_top,
+                    },
+                    Patch {
+                        at,
+                        field: PatchField::SiteDone(index),
+                        target: *done,
+                    },
+                    Patch {
+                        at,
+                        field: PatchField::SiteYieldAt(index),
+                        target: *yield_at,
+                    },
+                ]);
+                self.op_imm(Op::YieldStarResume, index);
+            }
+            Step::AsyncYieldStarBegin => self.op(Op::AsyncYieldStarBegin),
+            Step::AsyncYieldStarNext { done: _ } => self.op(Op::AsyncYieldStarNext),
+            Step::AsyncYieldStarInspect { done } => {
+                let at = self.out.len();
+                self.out.push(Inst::new(Op::AsyncYieldStarInspect));
+                self.patches.push(Patch {
+                    at,
+                    field: PatchField::ImmAbs,
+                    target: *done,
+                });
+            }
+            Step::AsyncYieldStarResume {
+                loop_top,
+                done: _,
+                inspect,
+            } => self.two_target(Op::AsyncYieldStarResume, 0, *loop_top, *inspect),
 
             Step::ImportCall { has_options, phase } => {
                 self.op_a_imm(Op::ImportCall, 1 + u8::from(*has_options), *phase as u32);

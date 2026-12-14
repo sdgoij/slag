@@ -5487,6 +5487,7 @@ impl Vm {
             scope: body.scope.as_ref(),
             env_constant: body.env_constant,
             handlers: &core.handlers,
+            strict: body.strict,
         };
         super::exec::run_core(self, agent, core.as_ref(), &run)
     }

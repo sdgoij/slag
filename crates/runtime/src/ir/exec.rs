@@ -87,6 +87,12 @@ const CLASS_HERITAGE: u8 = 1;
 const CLASS_KEY: u8 = 2;
 const CLASS_FINISH: u8 = 3;
 
+/// `Op::PerIteration` sub-cases: each-iteration copy, first-entry copy from the
+/// capture context, and the head's TDZ scaffolding environment.
+const PER_ITERATION_EACH: u8 = 0;
+const PER_ITERATION_ENTER: u8 = 1;
+const PER_ITERATION_TDZ: u8 = 2;
+
 /// The run-scoped metadata a [`CoreBody`] does not carry: the certified scope
 /// (for block-environment transparency), whether the lexical environment is
 /// fixed for the whole run, and the `try` handler table the control machinery
@@ -96,6 +102,9 @@ pub struct CoreRun<'a> {
     pub scope: Option<&'a ScopeInfo>,
     pub env_constant: bool,
     pub handlers: &'a [Handler],
+    /// The body's strictness; the carrier a self-tail-call rebinds through must
+    /// carry it (`Vm::reset` takes the callee's strict mode).
+    pub strict: bool,
 }
 
 /// Execute `body` against the VM's current activation (frame, context chain,
@@ -283,21 +292,34 @@ pub fn run_core(
             }
             Op::StoreIdent => {
                 let name = atom(inst.b());
-                let value = vm.pop();
-                if inst.a() != 0 {
-                    // The certified store: a preceding `ResolveIdentStore`
-                    // pushed the target when the runtime chain was shadowed;
-                    // the clean path leaves the store to the global cell.
-                    if let Some(reference) = vm.var_ref_stack.pop() {
+                if inst.a() == 1 {
+                    let value = vm.pop();
+                    // The certified store: a clean chain lets the global store
+                    // cell apply (it never pops the reference stack, which may
+                    // hold a caller's pending reference); a shadowing chain
+                    // takes the pre-resolved reference when the resolve pushed
+                    // one.
+                    if run.env_constant && vm.globals_unshadowed {
+                        vm.store_ident_value(agent, name, value, true)?;
+                    } else if let Some(reference) = vm.var_ref_stack.pop() {
                         crate::context::put_value(agent, &reference, value)?;
                     } else {
                         vm.store_ident_value(agent, name, value, true)?;
                     }
+                    vm.stack.push(value);
                 } else {
+                    let value = vm.pop();
+                    if inst.a() == 2 {
+                        // The logical-assignment store: the short-circuit test
+                        // kept the old value below the right-hand side.
+                        vm.pop();
+                    }
+                    let mut roots = crux::heap::RootScope::new();
+                    roots.root_value(value);
                     let reference = resolve_binding(agent, &crux::lookup(name), vm.strict)?;
                     crate::context::put_value(agent, &reference, value)?;
+                    vm.stack.push(value);
                 }
-                vm.stack.push(value);
             }
             Op::Delete => match inst.a() {
                 0 => {
@@ -353,19 +375,39 @@ pub fn run_core(
             }
 
             // ----- members -----
-            Op::GetMember => {
-                if inst.a() != 0 {
-                    let key = vm.pop();
-                    let object = vm.pop();
-                    let value = vm.get_member_computed(agent, object, key)?;
-                    vm.stack.push(value);
-                } else {
+            Op::GetMember => match inst.a() {
+                0 => {
                     let name = atom(inst.b());
                     let object = vm.pop();
                     let value = vm.get_member_name(agent, object, name)?;
                     vm.stack.push(value);
                 }
-            }
+                1 => {
+                    let key = vm.pop();
+                    let object = vm.pop();
+                    let value = vm.get_member_computed(agent, object, key)?;
+                    vm.stack.push(value);
+                }
+                2 => {
+                    let key = vm.pop();
+                    let object = vm.pop();
+                    if is_nullish(&object) {
+                        return Err(nullish_error("Cannot read properties of null"));
+                    }
+                    let key = to_property_key(agent, &key)?;
+                    let value = crate::context::get_property_key(agent, &object, &key, object)?;
+                    let mut roots = crux::heap::RootScope::new();
+                    roots.root_value(value);
+                    vm.pop();
+                    let key = match key {
+                        PropertyKey::String(id) => Value::String(Handle::new(crux::lookup(id))),
+                        PropertyKey::Symbol(symbol) => Value::Symbol(symbol),
+                    };
+                    vm.stack.push(key);
+                    vm.stack.push(value);
+                }
+                _ => return Err(internal(Op::GetMember, "unknown member read form")),
+            },
             Op::SetMember => {
                 if inst.a() != 0 {
                     let value = vm.pop();
@@ -389,15 +431,8 @@ pub fn run_core(
                     )?;
                 }
             }
-            Op::GetSuper => {
-                if inst.a() != 0 || inst.b() == NONE_B {
-                    let key = vm.pop();
-                    let base = vm.pop();
-                    let key = to_property_key(agent, &key)?;
-                    let this = vm.vm_this_binding(agent)?;
-                    let value = crate::context::get_property_key(agent, &base, &key, this)?;
-                    vm.stack.push(value);
-                } else {
+            Op::GetSuper => match inst.a() {
+                0 => {
                     let name = atom(inst.b());
                     let base = vm.pop();
                     let this = vm.vm_this_binding(agent)?;
@@ -405,7 +440,42 @@ pub fn run_core(
                         crate::context::get_property(agent, &base, &crux::lookup(name), this)?;
                     vm.stack.push(value);
                 }
-            }
+                1 => {
+                    let key = vm.pop();
+                    let base = vm.pop();
+                    let key = to_property_key(agent, &key)?;
+                    let this = vm.vm_this_binding(agent)?;
+                    let value = crate::context::get_property_key(agent, &base, &key, this)?;
+                    vm.stack.push(value);
+                }
+                2 => {
+                    // `GetSuperKeyComputed`: the base is fetched here, after the
+                    // key expression and before its conversion.
+                    let key = vm.pop();
+                    let base = vm.vm_super_base(agent)?;
+                    let key = to_property_key(agent, &key)?;
+                    let this = vm.vm_this_binding(agent)?;
+                    let value = crate::context::get_property_key(agent, &base, &key, this)?;
+                    vm.stack.push(value);
+                }
+                3 => {
+                    let key = vm.pop();
+                    let base = vm.pop();
+                    let key = to_property_key(agent, &key)?;
+                    let this = vm.vm_this_binding(agent)?;
+                    let value = crate::context::get_property_key(agent, &base, &key, this)?;
+                    let mut roots = crux::heap::RootScope::new();
+                    roots.root_value(value);
+                    vm.pop();
+                    let key = match key {
+                        PropertyKey::String(id) => Value::String(Handle::new(crux::lookup(id))),
+                        PropertyKey::Symbol(symbol) => Value::Symbol(symbol),
+                    };
+                    vm.stack.push(key);
+                    vm.stack.push(value);
+                }
+                _ => return Err(internal(Op::GetSuper, "unknown super read form")),
+            },
             Op::SetSuper => {
                 let value = vm.pop();
                 if inst.a() != 0 || inst.b() == NONE_B {
@@ -596,15 +666,19 @@ pub fn run_core(
                 }
             }
             Op::JumpIfNullish => {
+                // The optional-chain guard: the duplicated receiver is consumed
+                // on fall-through and kept (as the chain value) on the jump.
                 let value = vm.pop();
-                vm.stack.push(value);
                 if is_nullish(&value) {
+                    vm.stack.push(value);
                     let target = inst.jump_target(at);
                     backward_edge(agent, target, vm.ip)?;
                     vm.ip = target;
                 }
             }
             Op::JumpIfNotNullish => {
+                // The `??`/`??=` guard: the operand is left for the caller's
+                // following `Pop` (or store) on both paths.
                 let value = vm.pop();
                 vm.stack.push(value);
                 if !is_nullish(&value) {
@@ -790,6 +864,13 @@ pub fn run_core(
                 }
                 4 => {
                     let slot = inst.b() as usize;
+                    let value =
+                        crate::function::create_unmapped_arguments_object(agent, &vm.call_args)?;
+                    *vm.frame_get_mut(slot) = value;
+                    record_arguments_object(vm, agent, value)?;
+                }
+                5 => {
+                    let slot = inst.b() as usize;
                     let formals =
                         body.side
                             .name_slices
@@ -797,35 +878,20 @@ pub fn run_core(
                             .ok_or_else(|| {
                                 internal(Op::NewObject, "arguments name slice out of range")
                             })?;
-                    let value = if formals.is_empty() {
-                        crate::function::create_unmapped_arguments_object(agent, &vm.call_args)?
-                    } else {
-                        let func = agent
-                            .running_context()?
-                            .function
-                            .unwrap_or(Value::Undefined);
-                        let names: Vec<JsString> =
-                            formals.iter().map(|id| crux::lookup(*id)).collect();
-                        crate::function::create_mapped_arguments_object(
-                            agent,
-                            func,
-                            &vm.call_args,
-                            &names,
-                            vm.lexical_env,
-                        )?
-                    };
+                    let func = agent
+                        .running_context()?
+                        .function
+                        .unwrap_or(Value::Undefined);
+                    let names: Vec<JsString> = formals.iter().map(|id| crux::lookup(*id)).collect();
+                    let value = crate::function::create_mapped_arguments_object(
+                        agent,
+                        func,
+                        &vm.call_args,
+                        &names,
+                        vm.lexical_env,
+                    )?;
                     *vm.frame_get_mut(slot) = value;
-                    let owns_context = vm.current_function.is_some_and(|current| {
-                        agent
-                            .running_context()
-                            .ok()
-                            .and_then(|context| context.function)
-                            .is_some_and(|function| crux::ops::same_value(&function, &current))
-                    });
-                    if owns_context {
-                        let context = agent.running_context_mut()?;
-                        *context.arguments_object.borrow_mut() = Some(value);
-                    }
+                    record_arguments_object(vm, agent, value)?;
                 }
                 _ => return Err(internal(Op::NewObject, "unknown new-object form")),
             },
@@ -953,6 +1019,29 @@ pub fn run_core(
                 let index = *vm.array_index()?;
                 *vm.array_index()? = index + 1;
             }
+            Op::ArrayEnd => {
+                let array = vm.pop();
+                let length = vm.array_index_stack.pop().ok_or_else(|| {
+                    JsError::new(ErrorKind::SyntaxError, "ArrayEnd without an array".into())
+                })?;
+                let mut roots = crux::heap::RootScope::new();
+                roots.root_value(array);
+                let ValueKind::Object(obj) = array.kind() else {
+                    return Err(JsError::new(ErrorKind::TypeError, "not an object".into()));
+                };
+                let needs_set = match obj.array_length_dense() {
+                    Some(current) => current as usize != length,
+                    None => true,
+                };
+                if needs_set {
+                    obj.set(
+                        &JsString::from_utf8("length"),
+                        Value::Number(length as f64),
+                        true,
+                    )?;
+                }
+                vm.stack.push(array);
+            }
 
             // ----- closures -----
             Op::CreateClosure | Op::CreateArrow => {
@@ -992,6 +1081,76 @@ pub fn run_core(
                             "function declaration without a binding slot",
                         ));
                     }
+                } else if let ClosureSite::MethodName { name, function } = site {
+                    let object = vm.pop();
+                    let mut roots = crux::heap::RootScope::new();
+                    roots.root_value(object);
+                    object_method(
+                        agent,
+                        vm.lexical_env,
+                        &object,
+                        PropertyKey::String(*name),
+                        function,
+                        vm.strict,
+                    )?;
+                    vm.stack.push(object);
+                } else if let ClosureSite::MethodComputed { function } = site {
+                    let key = vm.pop();
+                    let object = vm.pop();
+                    let mut roots = crux::heap::RootScope::new();
+                    roots.root_value(object);
+                    roots.root_value(key);
+                    let key = to_property_key(agent, &key)?;
+                    object_method(agent, vm.lexical_env, &object, key, function, vm.strict)?;
+                    vm.stack.push(object);
+                } else if let ClosureSite::AccessorName {
+                    name,
+                    get,
+                    param,
+                    body: accessor_body,
+                    span,
+                } = site
+                {
+                    let object = vm.pop();
+                    let mut roots = crux::heap::RootScope::new();
+                    roots.root_value(object);
+                    object_accessor(
+                        agent,
+                        vm.lexical_env,
+                        &object,
+                        PropertyKey::String(*name),
+                        *get,
+                        param.as_ref(),
+                        accessor_body,
+                        vm.strict,
+                        *span,
+                    )?;
+                    vm.stack.push(object);
+                } else if let ClosureSite::AccessorComputed {
+                    get,
+                    param,
+                    body: accessor_body,
+                    span,
+                } = site
+                {
+                    let key = vm.pop();
+                    let object = vm.pop();
+                    let mut roots = crux::heap::RootScope::new();
+                    roots.root_value(object);
+                    roots.root_value(key);
+                    let key = to_property_key(agent, &key)?;
+                    object_accessor(
+                        agent,
+                        vm.lexical_env,
+                        &object,
+                        key,
+                        *get,
+                        param.as_ref(),
+                        accessor_body,
+                        vm.strict,
+                        *span,
+                    )?;
+                    vm.stack.push(object);
                 } else {
                     let env = agent.running_context()?.lexical_environment;
                     let value = match site {
@@ -1040,10 +1199,7 @@ pub fn run_core(
                         | ClosureSite::MethodComputed { .. }
                         | ClosureSite::AccessorName { .. }
                         | ClosureSite::AccessorComputed { .. } => {
-                            return Err(internal(
-                                inst.op(),
-                                "closure site is an object-literal form, not closure creation",
-                            ));
+                            return Err(internal(inst.op(), "unexpected closure site"));
                         }
                     };
                     vm.stack.push(value);
@@ -1087,18 +1243,46 @@ pub fn run_core(
                     .name_lists
                     .get(inst.imm() as usize)
                     .ok_or_else(|| internal(Op::PerIteration, "name list out of range"))?;
-                let last = vm.lexical_env;
-                let outer = last.outer().ok_or_else(|| {
-                    JsError::new(
-                        ErrorKind::ReferenceError,
-                        "No outer environment for per-iteration bindings".into(),
-                    )
-                })?;
-                let env = crate::env::new_per_iteration_environment(Some(outer), &last, names)?;
-                if let EnvRecord::Declarative(declarative) = &*env {
-                    declarative.mark_context_transparent();
+                match inst.a() {
+                    PER_ITERATION_EACH => {
+                        let last = vm.lexical_env;
+                        let outer = last.outer().ok_or_else(|| {
+                            JsError::new(
+                                ErrorKind::ReferenceError,
+                                "No outer environment for per-iteration bindings".into(),
+                            )
+                        })?;
+                        let env =
+                            crate::env::new_per_iteration_environment(Some(outer), &last, names)?;
+                        if let EnvRecord::Declarative(declarative) = &*env {
+                            declarative.mark_context_transparent();
+                        }
+                        vm.lexical_env = env;
+                    }
+                    PER_ITERATION_ENTER => {
+                        let source = vm.body_context.unwrap_or(vm.lexical_env);
+                        let env = crate::env::new_per_iteration_environment(
+                            Some(vm.lexical_env),
+                            &source,
+                            names,
+                        )?;
+                        if let EnvRecord::Declarative(declarative) = &*env {
+                            declarative.mark_context_transparent();
+                        }
+                        vm.lexical_env = env;
+                        vm.env_stack.push(env);
+                    }
+                    PER_ITERATION_TDZ => {
+                        let old_env = vm.lexical_env;
+                        let env = crate::env::new_declarative_environment(Some(old_env));
+                        for name in names.iter() {
+                            env.create_mutable_binding(name, false)?;
+                        }
+                        vm.lexical_env = env;
+                        vm.env_stack.push(env);
+                    }
+                    _ => return Err(internal(Op::PerIteration, "unknown per-iteration form")),
                 }
-                vm.lexical_env = env;
             }
 
             // ----- try / throw / finally -----
@@ -1274,6 +1458,62 @@ pub fn run_core(
                     iterator_close(agent, &iterator)?;
                 }
             }
+            Op::AsyncForOfBegin => {
+                let top = inst.b() as usize;
+                let end = inst.imm() as usize;
+                let rhs = vm.pop();
+                let iterator = async_from_sync_or_async(agent, &rhs)?;
+                vm.async_for_of_stack.push(iterator);
+                vm.async_for_of_boundaries.push((top, end));
+            }
+            Op::AsyncForOfNext => {
+                let Some(iterator) = vm.async_for_of_stack.last() else {
+                    return Err(JsError::new(
+                        ErrorKind::SyntaxError,
+                        "AsyncForOfNext without a for-await-of".into(),
+                    ));
+                };
+                let iterator = iterator.clone();
+                // A rejection of the in-flight `next()` promise propagates
+                // without closing the iterator (spec 14.7.5.5): the flag
+                // tells the resume path to drop the record instead.
+                vm.async_for_of_stepping = true;
+                let next_result =
+                    crate::function::call(agent, &iterator.next, iterator.iterator, &[])?;
+                return Ok(VmOutcome::Suspended(Suspension::Await(next_result)));
+            }
+            Op::AsyncForOfTest => {
+                vm.async_for_of_stepping = false;
+                let result = vm.pop();
+                let mut roots = crux::heap::RootScope::new();
+                roots.root_value(result);
+                if iterator_result_done(agent, &result)? {
+                    vm.async_for_of_stack.pop();
+                    vm.async_for_of_boundaries.pop();
+                    vm.ip = inst.imm() as usize;
+                } else {
+                    let value = iterator_result_value(agent, &result)?;
+                    vm.stack.push(value);
+                }
+            }
+            Op::AsyncForOfBind => {
+                let value = vm.pop();
+                let mut roots = crux::heap::RootScope::new();
+                roots.root_value(value);
+                let binding = body
+                    .side
+                    .for_bindings
+                    .get(inst.imm() as usize)
+                    .ok_or_else(|| internal(Op::AsyncForOfBind, "for binding out of range"))?;
+                vm.for_binding_put(agent, binding, value)?;
+            }
+            Op::AsyncForOfRestore => vm.restore_per_iteration(agent)?,
+            Op::AsyncForOfClose => {
+                vm.async_for_of_boundaries.pop();
+                if let Some(iterator) = vm.async_for_of_stack.pop() {
+                    iterator_close(agent, &iterator)?;
+                }
+            }
 
             // ----- suspension -----
             Op::Yield => {
@@ -1284,9 +1524,7 @@ pub fn run_core(
                 }));
             }
             Op::YieldStar => {
-                // `yield*` delegation entry: begin iterating the operand. The
-                // delegation's later ops are `Trap` in the current lowering, but
-                // the entry itself matches `Step::YieldStarBegin`.
+                // `yield*` delegation entry: begin iterating the operand.
                 let value = vm.pop();
                 let iterator = match get_iterator(agent, &value) {
                     Ok(iterator) => iterator,
@@ -1301,9 +1539,440 @@ pub fn run_core(
                     resumed_return: false,
                 });
             }
+            Op::YieldStarNext => {
+                let site = body
+                    .side
+                    .yield_star_sites
+                    .get(inst.imm() as usize)
+                    .ok_or_else(|| internal(Op::YieldStarNext, "yield-star site out of range"))?;
+                let Some(state) = vm.yield_star_stack.last() else {
+                    return Err(JsError::new(
+                        ErrorKind::SyntaxError,
+                        "YieldStarNext without a delegation".into(),
+                    ));
+                };
+                let received = state.received;
+                let iterator = state.iterator.clone();
+                let next = match crate::expr::iterator_next_method(agent, &iterator) {
+                    Ok(next) => next,
+                    Err(error) => match vm.throw_js_error(agent, &carrier, error)? {
+                        CtlResult::Continue => continue,
+                        CtlResult::Done(outcome) => return Ok(outcome),
+                    },
+                };
+                let result =
+                    match crate::function::call(agent, &next, iterator.iterator, &[received]) {
+                        Ok(result) => result,
+                        Err(error) => match vm.throw_js_error(agent, &carrier, error)? {
+                            CtlResult::Continue => continue,
+                            CtlResult::Done(outcome) => return Ok(outcome),
+                        },
+                    };
+                let mut roots = crux::heap::RootScope::new();
+                roots.root_value(result);
+                if !matches!(result.kind(), ValueKind::Object(_)) {
+                    // Spec 15.5.5 normal case step a.iii.
+                    let error = JsError::new(
+                        ErrorKind::TypeError,
+                        "yield*: iterator next() result is not an object".into(),
+                    );
+                    match vm.throw_js_error(agent, &carrier, error)? {
+                        CtlResult::Continue => continue,
+                        CtlResult::Done(outcome) => return Ok(outcome),
+                    }
+                }
+                let done_flag = match iterator_result_done(agent, &result) {
+                    Ok(done_flag) => done_flag,
+                    Err(error) => match vm.throw_js_error(agent, &carrier, error)? {
+                        CtlResult::Continue => continue,
+                        CtlResult::Done(outcome) => return Ok(outcome),
+                    },
+                };
+                if done_flag {
+                    let value = match iterator_result_value(agent, &result) {
+                        Ok(value) => value,
+                        Err(error) => match vm.throw_js_error(agent, &carrier, error)? {
+                            CtlResult::Continue => continue,
+                            CtlResult::Done(outcome) => return Ok(outcome),
+                        },
+                    };
+                    vm.yield_star_stack.pop();
+                    vm.stack.push(value);
+                    vm.ip = site.done;
+                } else {
+                    // GeneratorYield(innerResult) yields the inner result
+                    // object itself; the consumer reads its fields lazily.
+                    vm.stack.push(result);
+                }
+            }
+            Op::YieldStarResume => {
+                let site = body
+                    .side
+                    .yield_star_sites
+                    .get(inst.imm() as usize)
+                    .ok_or_else(|| internal(Op::YieldStarResume, "yield-star site out of range"))?;
+                let received = vm.pop();
+                match vm.resume_abrupt.take() {
+                    None => {
+                        if let Some(state) = vm.yield_star_stack.last_mut() {
+                            state.received = received;
+                        }
+                        vm.ip = site.loop_top;
+                    }
+                    Some(ResumeAbrupt::Throw(value)) => {
+                        let iterator = match vm.yield_star_stack.last() {
+                            Some(state) => state.iterator.clone(),
+                            None => {
+                                return Err(JsError::new(
+                                    ErrorKind::SyntaxError,
+                                    "YieldStarResume without a delegation".into(),
+                                ));
+                            }
+                        };
+                        let mut roots = crux::heap::RootScope::new();
+                        roots.root_value(value);
+                        let throw_method = match crate::context::get_property(
+                            agent,
+                            &iterator.iterator,
+                            &JsString::from_utf8("throw"),
+                            iterator.iterator,
+                        ) {
+                            Ok(method) => method,
+                            Err(error) => match vm.throw_js_error(agent, &carrier, error)? {
+                                CtlResult::Continue => continue,
+                                CtlResult::Done(outcome) => return Ok(outcome),
+                            },
+                        };
+                        if is_callable(&throw_method) {
+                            let inner = match crate::function::call(
+                                agent,
+                                &throw_method,
+                                iterator.iterator,
+                                &[value],
+                            ) {
+                                Ok(inner) => inner,
+                                Err(error) => match vm.throw_js_error(agent, &carrier, error)? {
+                                    CtlResult::Continue => continue,
+                                    CtlResult::Done(outcome) => return Ok(outcome),
+                                },
+                            };
+                            let mut roots = crux::heap::RootScope::new();
+                            roots.root_value(inner);
+                            if !matches!(inner.kind(), ValueKind::Object(_)) {
+                                // Spec 15.5.5 throw case step b.iii.
+                                let error = JsError::new(
+                                    ErrorKind::TypeError,
+                                    "yield*: iterator throw() result is not an object".into(),
+                                );
+                                match vm.throw_js_error(agent, &carrier, error)? {
+                                    CtlResult::Continue => continue,
+                                    CtlResult::Done(outcome) => return Ok(outcome),
+                                }
+                            }
+                            let done_flag = match iterator_result_done(agent, &inner) {
+                                Ok(done_flag) => done_flag,
+                                Err(error) => match vm.throw_js_error(agent, &carrier, error)? {
+                                    CtlResult::Continue => continue,
+                                    CtlResult::Done(outcome) => return Ok(outcome),
+                                },
+                            };
+                            if done_flag {
+                                let value = match iterator_result_value(agent, &inner) {
+                                    Ok(value) => value,
+                                    Err(error) => {
+                                        match vm.throw_js_error(agent, &carrier, error)? {
+                                            CtlResult::Continue => continue,
+                                            CtlResult::Done(outcome) => return Ok(outcome),
+                                        }
+                                    }
+                                };
+                                vm.yield_star_stack.pop();
+                                vm.stack.push(value);
+                                vm.ip = site.done;
+                            } else {
+                                vm.stack.push(inner);
+                                vm.ip = site.yield_at;
+                            }
+                        } else {
+                            // No throw method: IteratorClose with a normal
+                            // completion, then a protocol-violation TypeError.
+                            if let Err(error) = iterator_close(agent, &iterator) {
+                                match vm.throw_js_error(agent, &carrier, error)? {
+                                    CtlResult::Continue => continue,
+                                    CtlResult::Done(outcome) => return Ok(outcome),
+                                }
+                            }
+                            vm.yield_star_stack.pop();
+                            let violation = JsError::new(
+                                ErrorKind::TypeError,
+                                "yield* protocol violation: iterator has no throw method".into(),
+                            );
+                            match vm.throw_js_error(agent, &carrier, violation)? {
+                                CtlResult::Continue => continue,
+                                CtlResult::Done(outcome) => return Ok(outcome),
+                            }
+                        }
+                    }
+                    Some(ResumeAbrupt::Return(value)) => {
+                        let iterator = match vm.yield_star_stack.last() {
+                            Some(state) => state.iterator.clone(),
+                            None => {
+                                return Err(JsError::new(
+                                    ErrorKind::SyntaxError,
+                                    "YieldStarResume without a delegation".into(),
+                                ));
+                            }
+                        };
+                        let mut roots = crux::heap::RootScope::new();
+                        roots.root_value(value);
+                        let return_method = match crate::context::get_property(
+                            agent,
+                            &iterator.iterator,
+                            &JsString::from_utf8("return"),
+                            iterator.iterator,
+                        ) {
+                            Ok(method) => method,
+                            Err(error) => match vm.throw_js_error(agent, &carrier, error)? {
+                                CtlResult::Continue => continue,
+                                CtlResult::Done(outcome) => return Ok(outcome),
+                            },
+                        };
+                        if is_callable(&return_method) {
+                            let inner = match crate::function::call(
+                                agent,
+                                &return_method,
+                                iterator.iterator,
+                                &[value],
+                            ) {
+                                Ok(inner) => inner,
+                                Err(error) => match vm.throw_js_error(agent, &carrier, error)? {
+                                    CtlResult::Continue => continue,
+                                    CtlResult::Done(outcome) => return Ok(outcome),
+                                },
+                            };
+                            let mut roots = crux::heap::RootScope::new();
+                            roots.root_value(inner);
+                            if !matches!(inner.kind(), ValueKind::Object(_)) {
+                                // Spec 15.5.5 return case step c.vi.
+                                let error = JsError::new(
+                                    ErrorKind::TypeError,
+                                    "yield*: iterator return() result is not an object".into(),
+                                );
+                                match vm.throw_js_error(agent, &carrier, error)? {
+                                    CtlResult::Continue => continue,
+                                    CtlResult::Done(outcome) => return Ok(outcome),
+                                }
+                            }
+                            let done_flag = match iterator_result_done(agent, &inner) {
+                                Ok(done_flag) => done_flag,
+                                Err(error) => match vm.throw_js_error(agent, &carrier, error)? {
+                                    CtlResult::Continue => continue,
+                                    CtlResult::Done(outcome) => return Ok(outcome),
+                                },
+                            };
+                            if done_flag {
+                                // A done return result completes the generator
+                                // with ReturnCompletion of its value.
+                                let value = match iterator_result_value(agent, &inner) {
+                                    Ok(value) => value,
+                                    Err(error) => {
+                                        match vm.throw_js_error(agent, &carrier, error)? {
+                                            CtlResult::Continue => continue,
+                                            CtlResult::Done(outcome) => return Ok(outcome),
+                                        }
+                                    }
+                                };
+                                vm.yield_star_stack.pop();
+                                match vm.control_transfer(agent, &carrier, Ctl::Return { value })? {
+                                    CtlResult::Continue => {}
+                                    CtlResult::Done(outcome) => return Ok(outcome),
+                                }
+                            } else {
+                                vm.stack.push(inner);
+                                vm.ip = site.yield_at;
+                            }
+                        } else {
+                            // No return method: the delegation completes with
+                            // the return completion carrying the received value.
+                            vm.yield_star_stack.pop();
+                            match vm.control_transfer(agent, &carrier, Ctl::Return { value })? {
+                                CtlResult::Continue => {}
+                                CtlResult::Done(outcome) => return Ok(outcome),
+                            }
+                        }
+                    }
+                }
+            }
             Op::Await => {
                 let value = vm.pop();
                 return Ok(VmOutcome::Suspended(Suspension::Await(value)));
+            }
+            Op::AsyncYieldStarBegin => {
+                let value = vm.pop();
+                let iterator = get_async_iterator_record(agent, &value)?;
+                vm.yield_star_stack.push(YieldStarState {
+                    iterator,
+                    received: Value::Undefined,
+                    resumed_return: false,
+                });
+            }
+            Op::AsyncYieldStarNext => {
+                let Some(state) = vm.yield_star_stack.last() else {
+                    return Err(JsError::new(
+                        ErrorKind::SyntaxError,
+                        "AsyncYieldStarNext without a delegation".into(),
+                    ));
+                };
+                let received = state.received;
+                let iterator = state.iterator.clone();
+                let next = crate::expr::iterator_next_method(agent, &iterator)?;
+                let result = crate::function::call(agent, &next, iterator.iterator, &[received])?;
+                return Ok(VmOutcome::Suspended(Suspension::Await(result)));
+            }
+            Op::AsyncYieldStarInspect => {
+                let result = vm.pop();
+                if !matches!(result.kind(), ValueKind::Object(_) | ValueKind::Function(_)) {
+                    // The awaited inner result must be an object (spec 15.5.5);
+                    // the check runs after the await.
+                    let error = JsError::new(
+                        ErrorKind::TypeError,
+                        "yield*: iterator result is not an object".into(),
+                    );
+                    match vm.throw_js_error(agent, &carrier, error)? {
+                        CtlResult::Continue => {}
+                        CtlResult::Done(outcome) => return Ok(outcome),
+                    }
+                    continue;
+                }
+                let mut roots = crux::heap::RootScope::new();
+                roots.root_value(result);
+                let done_flag = match iterator_result_done(agent, &result) {
+                    Ok(done_flag) => done_flag,
+                    Err(error) => match vm.throw_js_error(agent, &carrier, error)? {
+                        CtlResult::Continue => continue,
+                        CtlResult::Done(outcome) => return Ok(outcome),
+                    },
+                };
+                let value = match iterator_result_value(agent, &result) {
+                    Ok(value) => value,
+                    Err(error) => match vm.throw_js_error(agent, &carrier, error)? {
+                        CtlResult::Continue => continue,
+                        CtlResult::Done(outcome) => return Ok(outcome),
+                    },
+                };
+                if done_flag {
+                    let resumed_return = vm
+                        .yield_star_stack
+                        .last()
+                        .is_some_and(|state| state.resumed_return);
+                    vm.yield_star_stack.pop();
+                    if resumed_return {
+                        // spec 15.5.5 return case: a done return result
+                        // completes the body with a return completion of its
+                        // value.
+                        match vm.control_transfer(agent, &carrier, Ctl::Return { value })? {
+                            CtlResult::Continue => {}
+                            CtlResult::Done(outcome) => return Ok(outcome),
+                        }
+                    } else {
+                        vm.stack.push(value);
+                        vm.ip = inst.imm() as usize;
+                    }
+                } else {
+                    vm.stack.push(value);
+                }
+            }
+            Op::AsyncYieldStarResume => {
+                let received = vm.pop();
+                match vm.resume_abrupt.take() {
+                    None => {
+                        if let Some(state) = vm.yield_star_stack.last_mut() {
+                            state.received = received;
+                            state.resumed_return = false;
+                        }
+                        vm.ip = inst.b() as usize;
+                    }
+                    Some(ResumeAbrupt::Throw(value)) => {
+                        let iterator = match vm.yield_star_stack.last() {
+                            Some(state) => state.iterator.clone(),
+                            None => {
+                                return Err(JsError::new(
+                                    ErrorKind::SyntaxError,
+                                    "AsyncYieldStarResume without a delegation".into(),
+                                ));
+                            }
+                        };
+                        if let Some(state) = vm.yield_star_stack.last_mut() {
+                            state.resumed_return = false;
+                        }
+                        let mut roots = crux::heap::RootScope::new();
+                        roots.root_value(value);
+                        let throw_method = crate::context::get_property(
+                            agent,
+                            &iterator.iterator,
+                            &JsString::from_utf8("throw"),
+                            iterator.iterator,
+                        )?;
+                        if is_callable(&throw_method) {
+                            let inner = crate::function::call(
+                                agent,
+                                &throw_method,
+                                iterator.iterator,
+                                &[value],
+                            )?;
+                            vm.ip = inst.imm() as usize;
+                            return Ok(VmOutcome::Suspended(Suspension::Await(inner)));
+                        }
+                        iterator_close(agent, &iterator)?;
+                        vm.yield_star_stack.pop();
+                        // spec 15.5.5 throw case, no-throw branch: after
+                        // closing, the protocol violation is a TypeError.
+                        let violation = JsError::new(
+                            ErrorKind::TypeError,
+                            "yield* protocol violation: iterator has no throw method".into(),
+                        );
+                        match vm.throw_js_error(agent, &carrier, violation)? {
+                            CtlResult::Continue => {}
+                            CtlResult::Done(outcome) => return Ok(outcome),
+                        }
+                    }
+                    Some(ResumeAbrupt::Return(value)) => {
+                        let iterator = match vm.yield_star_stack.last() {
+                            Some(state) => state.iterator.clone(),
+                            None => {
+                                return Err(JsError::new(
+                                    ErrorKind::SyntaxError,
+                                    "AsyncYieldStarResume without a delegation".into(),
+                                ));
+                            }
+                        };
+                        if let Some(state) = vm.yield_star_stack.last_mut() {
+                            state.resumed_return = true;
+                        }
+                        let mut roots = crux::heap::RootScope::new();
+                        roots.root_value(value);
+                        let return_method = crate::context::get_property(
+                            agent,
+                            &iterator.iterator,
+                            &JsString::from_utf8("return"),
+                            iterator.iterator,
+                        )?;
+                        if is_callable(&return_method) {
+                            let inner = crate::function::call(
+                                agent,
+                                &return_method,
+                                iterator.iterator,
+                                &[value],
+                            )?;
+                            vm.ip = inst.imm() as usize;
+                            return Ok(VmOutcome::Suspended(Suspension::Await(inner)));
+                        }
+                        vm.yield_star_stack.pop();
+                        // spec 15.5.5 return case step b: no return method —
+                        // await the received value, then return it.
+                        return Ok(VmOutcome::Suspended(Suspension::AwaitReturn(value)));
+                    }
+                }
             }
 
             // ----- completion register -----
@@ -1695,6 +2364,51 @@ pub fn run_core(
                 let value = tagged_template(agent, vm, this, tag, site, substitutions)?;
                 vm.stack.push(value);
             }
+            Op::TailTaggedTemplate => {
+                let site = body
+                    .side
+                    .template_literals
+                    .get(inst.imm() as usize)
+                    .ok_or_else(|| {
+                        internal(Op::TailTaggedTemplate, "template literal out of range")
+                    })?;
+                let base = vm.args_base_stack.pop().ok_or_else(|| {
+                    JsError::new(
+                        ErrorKind::SyntaxError,
+                        "TailTaggedTemplate without an argument base".into(),
+                    )
+                })?;
+                let substitutions: Vec<Value> = vm.stack.split_off(base);
+                let tag = vm.pop();
+                let this = vm.pop();
+                let mut roots = crux::heap::RootScope::new();
+                roots.root(&substitutions);
+                roots.root_value(tag);
+                roots.root_value(this);
+                let template_object = crate::expr::get_template_object(agent, site)?;
+                roots.root_value(template_object);
+                let mut args = vec![template_object];
+                args.extend(substitutions);
+                let argc = args.len();
+                let keep = vm.stack.len();
+                vm.stack.push(this);
+                vm.stack.push(tag);
+                vm.stack.extend(args);
+                let n = vm.stack.len();
+                return match vm.tail_call_shared(
+                    agent,
+                    this,
+                    tag,
+                    argc,
+                    n - argc,
+                    keep,
+                    false,
+                    &carrier,
+                )? {
+                    TailOutcome::Returned(outcome) => Ok(outcome),
+                    TailOutcome::Replaced(ir) => Ok(VmOutcome::TailCall(ir)),
+                };
+            }
             Op::ForInBind | Op::ForOfBind => {
                 let value = vm.pop();
                 match inst.a() {
@@ -1756,6 +2470,18 @@ pub fn run_core(
             }
             Op::TailCallSlot => {
                 return vm.do_tail_call_slot(agent, inst.b() as usize, inst.a() as usize, &carrier);
+            }
+            Op::TailCallSelf => {
+                vm.tail_call_self(agent, inst.a() as usize, &carrier)?;
+            }
+            Op::TailCallSelfCheck => {
+                return vm.tail_call_fast(agent, inst.a() as usize, false, &carrier);
+            }
+            Op::TailCallSelfVector => {
+                vm.tail_call_self_vector(agent, &carrier)?;
+            }
+            Op::TailCallSelfCheckVector => {
+                return vm.tail_call_vector(agent, false, &carrier);
             }
             Op::Break => {
                 match vm.control_transfer(
@@ -1873,6 +2599,46 @@ pub fn run_core(
                 crate::context::private_set(agent, &object, name_id, new)?;
                 vm.stack.push(new);
             }
+            Op::UpdateMember => {
+                let computed = inst.a() & 4 != 0;
+                let op = update_op(inst.a() & 1)
+                    .ok_or_else(|| internal(Op::UpdateMember, "unknown update op"))?;
+                let prefix = inst.a() & 2 != 0;
+                let old = vm.pop();
+                let key = if computed { Some(vm.pop()) } else { None };
+                let object = vm.pop();
+                if is_nullish(&object) {
+                    return Err(nullish_error("Cannot set properties of null"));
+                }
+                let mut roots = crux::heap::RootScope::new();
+                roots.root_value(object);
+                roots.root_value(old);
+                let (old_numeric, new) = update_value(agent, &op, &old)?;
+                roots.root_value(new);
+                let name = match key {
+                    Some(key) => PropertyKeyName::Key(to_property_key(agent, &key)?),
+                    None => PropertyKeyName::Name(atom(inst.b())),
+                };
+                crate::context::put_value(
+                    agent,
+                    &member_reference(&object, &name, vm.strict),
+                    new,
+                )?;
+                vm.stack.push(if prefix { new } else { old_numeric });
+            }
+            Op::UpdateValue => {
+                let op = update_op(inst.a() & 1)
+                    .ok_or_else(|| internal(Op::UpdateValue, "unknown update op"))?;
+                let prefix = inst.a() & 2 != 0;
+                let old = vm.pop();
+                let mut roots = crux::heap::RootScope::new();
+                roots.root_value(old);
+                let (old_numeric, new) = update_value(agent, &op, &old)?;
+                // `[result, new]`: the store consumes the new value on top, the
+                // expression's value stays below it.
+                vm.stack.push(if prefix { new } else { old_numeric });
+                vm.stack.push(new);
+            }
             Op::UpdatePrivate => {
                 let old = vm.pop();
                 let object = vm.pop();
@@ -1928,6 +2694,19 @@ pub fn run_core(
                 let key = to_property_key(agent, &key)?;
                 let reference = member_reference(&object, &PropertyKeyName::Key(key), vm.strict);
                 vm.var_ref_stack.push(reference);
+            }
+            Op::ResolvePrivateRef => {
+                let object = vm.pop();
+                let mut roots = crux::heap::RootScope::new();
+                roots.root_value(object);
+                let name_id = crate::context::resolve_private_name(agent, atom(inst.b()))?.id;
+                vm.var_ref_stack.push(Reference {
+                    base: ReferenceBase::Value(object),
+                    name: PropertyKey::from_utf8(""),
+                    strict: vm.strict,
+                    this_value: None,
+                    private_name: Some(name_id),
+                });
             }
             Op::ResolveSuperRefName => {
                 let this = vm.vm_this_binding(agent)?;
@@ -2100,7 +2879,7 @@ fn make_carrier(body: &CoreBody, run: &CoreRun<'_>) -> CompiledBody {
         body_site: 0,
         script: std::cell::Cell::new(None),
         handlers: run.handlers.to_vec(),
-        strict: false,
+        strict: run.strict,
         scope: run.scope.cloned(),
         env_constant: run.env_constant,
         leaf: false,
@@ -2143,6 +2922,7 @@ pub(crate) fn carrier_for(body: &CompiledBody) -> CompiledBody {
         scope: body.scope.as_ref(),
         env_constant: body.env_constant,
         handlers: &core.handlers,
+        strict: body.strict,
     };
     make_carrier(core.as_ref(), &run)
 }
@@ -2465,6 +3245,24 @@ fn class_finish(
         &keys,
     )?;
     vm.stack.push(class_value);
+    Ok(())
+}
+
+/// Record an arguments object on the running activation (spec 10.4.4 step
+/// 5), but only when that activation is this Vm's `current_function` — a leaf
+/// run pushes no execution context of its own.
+fn record_arguments_object(vm: &Vm, agent: &mut Agent, value: Value) -> Result<(), JsError> {
+    let owns_context = vm.current_function.is_some_and(|current| {
+        agent
+            .running_context()
+            .ok()
+            .and_then(|context| context.function)
+            .is_some_and(|function| crux::ops::same_value(&function, &current))
+    });
+    if owns_context {
+        let context = agent.running_context_mut()?;
+        *context.arguments_object.borrow_mut() = Some(value);
+    }
     Ok(())
 }
 
