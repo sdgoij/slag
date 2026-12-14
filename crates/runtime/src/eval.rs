@@ -41,9 +41,10 @@ pub fn eval_program(
     source: Option<&crux::JsString>,
 ) -> Result<Value, JsError> {
     // VM2 seam: `SLAG_VM=2` selects the register interpreter for *script*
-    // bodies (the path that certifies top-level script evaluation). Eval and
-    // module bodies keep the `Step`/JIT machinery, and with the variable unset
-    // this branch is never taken.
+    // bodies (the path that certifies top-level script evaluation), including
+    // the VM2 functions those scripts declare. Eval and module bodies keep the
+    // `Step`/JIT machinery, and with the variable unset this branch is never
+    // taken.
     if fast_script && crate::vm2::enabled() {
         return crate::vm2::run_script(agent, program, strict);
     }

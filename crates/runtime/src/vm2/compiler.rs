@@ -1,42 +1,106 @@
 //! Lower the existing `syntax::ast` to VM2 bytecode.
 //!
-//! Phase 1 compiles a *script body* only. Function declarations in that body
-//! were already instantiated by `global_declaration_instantiation` before the
-//! body runs, and calls (including calls to those functions) go through the
-//! existing `crate::function::call`, so function bodies keep the `Step`/JIT
-//! machinery. Anything this compiler cannot represent exactly is refused with
-//! a `VM2 does not implement …` error rather than compiled to a wrong result.
+//! Script bodies and VM2 function bodies share one compiler. Local bindings
+//! that no nested function can observe live in frame registers; bindings a
+//! nested function captures are created in a declarative environment record
+//! so the existing closure machinery can retain them. Anything this compiler
+//! cannot represent exactly is refused with a `VM2 does not implement …` error
+//! rather than compiled to a wrong result.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use crux::error::{ErrorKind, JsError};
 use crux::handle::Handle;
 use crux::string::JsString;
 use crux::value::Value;
 use syntax::ast::{
-    Argument, ArrayElement, AssignOp, BinaryOp, BindingPattern, ForInit, LogicalOp, MemberExpr,
-    MemberProperty, ObjectProperty, Program, PropertyName, Stmt, StmtKind, UnaryOp, UpdateOp,
-    VarDeclKind, VarDeclarator,
+    Argument, ArrayElement, AssignOp, BinaryOp, BindingElement, BindingPattern, Expr, ExprKind,
+    ForInit, Function, LogicalOp, MemberExpr, MemberProperty, ObjectProperty, Program,
+    PropertyName, Stmt, StmtKind, UnaryOp, UpdateOp, VarDeclKind, VarDeclarator,
 };
 
-use super::bytecode::{Chunk, op};
+use super::bytecode::{
+    Chunk, EnvBindingDef, FunctionCreation, FunctionSource, FunctionTemplate, HoistedFunction,
+    ScopeDef, op,
+};
 
-/// Compile a script body. A top-level `function` declaration is a no-op here:
-/// `global_declaration_instantiation` has already created and bound it.
+/// Compile a script body. A top-level `function` declaration is bound by
+/// `global_declaration_instantiation`; its VM2 chunk is attached to that
+/// existing function object before the body runs.
 pub fn compile_script(program: &Program, strict: bool) -> Result<Chunk, JsError> {
-    // A `--gc-stress` collection runs after every allocation, and the pool is
-    // boxed before the chunk is handed to the executor's root source. Suppress
-    // those collections for the compile window exactly as the `Step` compiler
-    // does (`CompilingGuard`).
     let _guard = crate::ir::CompilingGuard::new();
-    let mut compiler = Compiler::new(strict);
+    let mut compiler = Compiler::new_script(strict);
+    let mut seen = HashSet::new();
+    let mut top_functions = Vec::new();
+    for stmt in program.body.iter().rev() {
+        if let StmtKind::FunctionDecl(f) = &stmt.kind
+            && let Some(name) = f.name
+            && seen.insert(name)
+        {
+            top_functions.push(f.clone());
+        }
+    }
+    top_functions.reverse();
+    for function in &top_functions {
+        let index = compiler.compile_function_template(
+            FunctionSource::Ordinary(function.clone()),
+            FunctionCreation::Declaration,
+        )?;
+        if let Some(name) = function.name {
+            compiler.hoisted.push(HoistedFunction {
+                name,
+                function: index,
+            });
+        }
+    }
     for stmt in &program.body {
         if matches!(stmt.kind, StmtKind::FunctionDecl(_)) {
             continue;
         }
         compiler.compile_stmt(stmt)?;
     }
+    compiler.hoisted.sort_by_key(|entry| entry.name);
     Ok(compiler.finish())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScopeKind {
+    Script,
+    Function,
+    Block,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BindingKind {
+    Var,
+    Let,
+    Const,
+    Param,
+    Function,
+}
+
+impl BindingKind {
+    fn is_lexical(self) -> bool {
+        matches!(self, BindingKind::Let | BindingKind::Const)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Storage {
+    Register(u8),
+    Env,
+}
+
+#[derive(Clone, Copy)]
+struct BindingRecord {
+    kind: BindingKind,
+    storage: Storage,
+}
+
+struct Scope {
+    kind: ScopeKind,
+    bindings: HashMap<crux::AtomId, BindingRecord>,
 }
 
 struct Compiler {
@@ -47,20 +111,41 @@ struct Compiler {
     strict: bool,
     next_reg: u16,
     max_reg: u16,
+    locals_top: u16,
+    params: u16,
+    scopes: Vec<Scope>,
+    scope_defs: Vec<ScopeDef>,
+    functions: Vec<Rc<FunctionTemplate>>,
+    hoisted: Vec<HoistedFunction>,
+    is_function: bool,
 }
 
 impl Compiler {
-    fn new(strict: bool) -> Self {
+    fn new_script(strict: bool) -> Self {
+        let mut compiler = Self::new(strict, 0, 1);
+        compiler.scopes.push(Scope {
+            kind: ScopeKind::Script,
+            bindings: HashMap::new(),
+        });
+        compiler
+    }
+
+    fn new(strict: bool, params: u16, initial_slots: u16) -> Self {
         Self {
             code: Vec::new(),
             consts: Vec::new(),
             names: HashMap::new(),
             numbers: HashMap::new(),
             strict,
-            // r0 is the script completion register; expression results live
-            // above it.
-            next_reg: 1,
-            max_reg: 1,
+            next_reg: initial_slots,
+            max_reg: initial_slots,
+            locals_top: initial_slots,
+            params,
+            scopes: Vec::new(),
+            scope_defs: Vec::new(),
+            functions: Vec::new(),
+            hoisted: Vec::new(),
+            is_function: false,
         }
     }
 
@@ -70,14 +155,26 @@ impl Compiler {
             consts: self.consts,
             registers: self.max_reg,
             strict: self.strict,
+            params: self.params,
+            scopes: self.scope_defs,
+            functions: self.functions,
+            hoisted: self.hoisted,
         }
     }
 
     fn unsupported<T>(&self, what: &str) -> Result<T, JsError> {
-        Err(JsError::new(
-            ErrorKind::SyntaxError,
-            format!("VM2 does not implement {what}"),
-        ))
+        Err(unsupported_error(what))
+    }
+
+    fn at_script_top(&self) -> bool {
+        self.scopes.len() == 1 && self.scopes[0].kind == ScopeKind::Script
+    }
+
+    fn resolve_local(&self, atom: crux::AtomId) -> Option<BindingRecord> {
+        self.scopes
+            .iter()
+            .rev()
+            .find_map(|scope| scope.bindings.get(&atom).copied())
     }
 
     // ---- emission ----
@@ -131,6 +228,21 @@ impl Compiler {
         Ok(register)
     }
 
+    fn alloc_local(&mut self) -> Result<u8, JsError> {
+        if self.locals_top > u8::MAX as u16 {
+            return self.unsupported("more than 256 registers in one body");
+        }
+        let slot = self.locals_top as u8;
+        self.locals_top += 1;
+        if self.next_reg < self.locals_top {
+            self.next_reg = self.locals_top;
+        }
+        if self.locals_top > self.max_reg {
+            self.max_reg = self.locals_top;
+        }
+        Ok(slot)
+    }
+
     // ---- constants ----
 
     fn intern_name(&mut self, atom: crux::AtomId) -> u32 {
@@ -168,16 +280,308 @@ impl Compiler {
         index
     }
 
+    // ---- binding plumbing ----
+
+    fn emit_load_binding(&mut self, atom: crux::AtomId, binding: BindingRecord, dest: u8) {
+        match binding.storage {
+            Storage::Register(slot) => {
+                if binding.kind.is_lexical() {
+                    let name = self.intern_name(atom);
+                    self.emit_imm(op::LOAD_LEXICAL, dest, slot, 0, name);
+                } else {
+                    self.emit(op::MOVE, dest, slot, 0);
+                }
+            }
+            Storage::Env => {
+                let name = self.intern_name(atom);
+                self.emit_imm(op::LOAD_GLOBAL, dest, 0, 0, name);
+            }
+        }
+    }
+
+    fn emit_store_binding(&mut self, atom: crux::AtomId, binding: BindingRecord, value: u8) {
+        match binding.storage {
+            Storage::Register(slot) => {
+                if binding.kind.is_lexical() {
+                    let name = self.intern_name(atom);
+                    let mutable = u8::from(binding.kind == BindingKind::Let);
+                    self.emit_imm(op::STORE_LEXICAL, value, slot, mutable, name);
+                } else {
+                    self.emit(op::MOVE, slot, value, 0);
+                }
+            }
+            Storage::Env => {
+                let name = self.intern_name(atom);
+                self.emit_imm(op::STORE_GLOBAL, value, 0, 0, name);
+            }
+        }
+    }
+
+    fn emit_init_binding(&mut self, atom: crux::AtomId, binding: BindingRecord, value: u8) {
+        match binding.storage {
+            Storage::Register(slot) => {
+                if binding.kind.is_lexical() {
+                    self.emit(op::INIT_LEXICAL, value, slot, 0);
+                } else {
+                    self.emit(op::MOVE, slot, value, 0);
+                }
+            }
+            Storage::Env => {
+                let name = self.intern_name(atom);
+                self.emit_imm(op::INIT_BINDING, value, 0, 0, name);
+            }
+        }
+    }
+
+    // ---- function compilation ----
+
+    fn compile_function_template(
+        &mut self,
+        source: FunctionSource,
+        creation: FunctionCreation,
+    ) -> Result<usize, JsError> {
+        let template = build_function_template(source, creation, self.strict)?;
+        let index = self.functions.len();
+        self.functions.push(Rc::new(template));
+        Ok(index)
+    }
+
+    fn compile_function_body(
+        &mut self,
+        params: &[crux::AtomId],
+        stmts: &[Stmt],
+        arrow_expr: Option<&Expr>,
+    ) -> Result<(), JsError> {
+        let names: HashSet<crux::AtomId> = match arrow_expr {
+            Some(expr) => {
+                let mut names = HashSet::new();
+                walk_expr(expr, &mut names, false);
+                names
+            }
+            None => captured_names_for_stmts(stmts),
+        };
+
+        struct Spec {
+            atom: crux::AtomId,
+            kind: BindingKind,
+            param_slot: Option<u8>,
+            function: Option<Function>,
+        }
+        let mut specs: Vec<Spec> = Vec::new();
+        let mut spec_index: HashMap<crux::AtomId, usize> = HashMap::new();
+
+        let mut upsert = |atom: crux::AtomId,
+                          kind: BindingKind,
+                          param_slot: Option<u8>,
+                          function: Option<Function>| {
+            if let Some(&index) = spec_index.get(&atom) {
+                let spec = &mut specs[index];
+                if kind == BindingKind::Function {
+                    spec.kind = BindingKind::Function;
+                    spec.param_slot = None;
+                    spec.function = function;
+                }
+                return;
+            }
+            spec_index.insert(atom, specs.len());
+            specs.push(Spec {
+                atom,
+                kind,
+                param_slot,
+                function,
+            });
+        };
+
+        for (index, atom) in params.iter().enumerate() {
+            let slot =
+                u8::try_from(index).map_err(|_| unsupported_error("more than 256 parameters"))?;
+            upsert(*atom, BindingKind::Param, Some(slot), None);
+        }
+
+        if arrow_expr.is_none() {
+            let mut unique_functions: Vec<&Function> = Vec::new();
+            for stmt in stmts {
+                if let StmtKind::FunctionDecl(f) = &stmt.kind
+                    && let Some(name) = f.name
+                {
+                    if let Some(existing) =
+                        unique_functions.iter_mut().find(|g| g.name == Some(name))
+                    {
+                        *existing = f;
+                    } else {
+                        unique_functions.push(f);
+                    }
+                }
+            }
+            for f in unique_functions {
+                if let Some(name) = f.name {
+                    upsert(name, BindingKind::Function, None, Some(f.clone()));
+                }
+            }
+
+            let mut var_names = Vec::new();
+            for stmt in stmts {
+                collect_var_atoms(stmt, &mut var_names)?;
+            }
+            for atom in var_names {
+                upsert(atom, BindingKind::Var, None, None);
+            }
+
+            for stmt in stmts {
+                if let StmtKind::VarDecl { kind, decls } = &stmt.kind
+                    && *kind != VarDeclKind::Var
+                {
+                    let binding_kind = if *kind == VarDeclKind::Const {
+                        BindingKind::Const
+                    } else {
+                        BindingKind::Let
+                    };
+                    for decl in decls {
+                        let atom = pattern_atom(&decl.pattern)?;
+                        upsert(atom, binding_kind, None, None);
+                    }
+                }
+            }
+        }
+
+        let mut bindings = HashMap::new();
+        let mut env_bindings: Vec<EnvBindingDef> = Vec::new();
+        let mut function_templates: HashMap<crux::AtomId, usize> = HashMap::new();
+
+        for spec in &specs {
+            let captured = names.contains(&spec.atom);
+            let storage = if captured {
+                Storage::Env
+            } else if let Some(slot) = spec.param_slot {
+                Storage::Register(slot)
+            } else {
+                Storage::Register(self.alloc_local()?)
+            };
+            bindings.insert(
+                spec.atom,
+                BindingRecord {
+                    kind: spec.kind,
+                    storage,
+                },
+            );
+            if captured {
+                let strict_const = spec.kind == BindingKind::Const;
+                env_bindings.push(EnvBindingDef {
+                    name: spec.atom,
+                    mutable: !strict_const,
+                    strict: strict_const,
+                });
+            }
+        }
+
+        for spec in &specs {
+            if let Some(function) = &spec.function {
+                let template = self.compile_function_template(
+                    FunctionSource::Ordinary(function.clone()),
+                    FunctionCreation::Declaration,
+                )?;
+                function_templates.insert(spec.atom, template);
+            }
+        }
+
+        let env_active = !env_bindings.is_empty();
+        self.scopes.push(Scope {
+            kind: ScopeKind::Function,
+            bindings: bindings.clone(),
+        });
+
+        if env_active {
+            let scope_index = self.scope_defs.len();
+            self.scope_defs.push(ScopeDef {
+                bindings: env_bindings,
+            });
+            self.emit_imm(op::ENTER_SCOPE, 0, 0, 0, scope_index as u32);
+        }
+
+        for spec in &specs {
+            let binding = bindings[&spec.atom];
+            if spec.kind.is_lexical()
+                && !matches!(binding.storage, Storage::Env)
+                && let Storage::Register(slot) = binding.storage
+            {
+                self.emit(op::INIT_TDZ, slot, 0, 0);
+            }
+        }
+
+        let temp_mark = self.next_reg;
+        for spec in &specs {
+            let binding = bindings[&spec.atom];
+            match (spec.kind, spec.param_slot, binding.storage) {
+                (BindingKind::Param, Some(slot), Storage::Env) => {
+                    let name = self.intern_name(spec.atom);
+                    self.emit_imm(op::INIT_BINDING, slot, 0, 0, name);
+                }
+                (BindingKind::Param, Some(_), Storage::Register(_)) => {}
+                (BindingKind::Var, None, Storage::Register(slot)) => {
+                    self.emit(op::LOAD_UNDEFINED, slot, 0, 0);
+                }
+                (BindingKind::Var, None, Storage::Env) => {
+                    let temp = self.alloc()?;
+                    self.emit(op::LOAD_UNDEFINED, temp, 0, 0);
+                    let name = self.intern_name(spec.atom);
+                    self.emit_imm(op::INIT_BINDING, temp, 0, 0, name);
+                }
+                _ => {}
+            }
+        }
+        for spec in &specs {
+            if spec.kind != BindingKind::Function {
+                continue;
+            }
+            let Some(&template) = function_templates.get(&spec.atom) else {
+                continue;
+            };
+            let binding = bindings[&spec.atom];
+            match binding.storage {
+                Storage::Register(slot) => {
+                    self.emit_imm(op::MAKE_FUNCTION, slot, 0, 0, template as u32);
+                }
+                Storage::Env => {
+                    let temp = self.alloc()?;
+                    self.emit_imm(op::MAKE_FUNCTION, temp, 0, 0, template as u32);
+                    let name = self.intern_name(spec.atom);
+                    self.emit_imm(op::INIT_BINDING, temp, 0, 0, name);
+                }
+            }
+        }
+        self.next_reg = temp_mark.max(self.locals_top);
+
+        match arrow_expr {
+            Some(expr) => {
+                let value = self.compile_expr(expr)?;
+                self.emit(op::RETURN, value, 0, 0);
+            }
+            None => {
+                for stmt in stmts {
+                    self.compile_stmt(stmt)?;
+                }
+                self.emit(op::LOAD_UNDEFINED, 0, 0, 0);
+                self.emit(op::RETURN, 0, 0, 0);
+            }
+        }
+        self.scopes.pop();
+        Ok(())
+    }
+
     // ---- expressions ----
 
-    fn compile_expr(&mut self, expr: &syntax::ast::Expr) -> Result<u8, JsError> {
-        use syntax::ast::ExprKind;
+    fn compile_expr(&mut self, expr: &Expr) -> Result<u8, JsError> {
         match &expr.kind {
             ExprKind::Literal(literal) => self.compile_literal(literal),
             ExprKind::Ident(atom) => {
                 let dest = self.alloc()?;
-                let name = self.intern_name(*atom);
-                self.emit_imm(op::LOAD_GLOBAL, dest, 0, 0, name);
+                match self.resolve_local(*atom) {
+                    Some(binding) => self.emit_load_binding(*atom, binding, dest),
+                    None => {
+                        let name = self.intern_name(*atom);
+                        self.emit_imm(op::LOAD_GLOBAL, dest, 0, 0, name);
+                    }
+                }
                 Ok(dest)
             }
             ExprKind::Paren(inner) => self.compile_expr(inner),
@@ -217,10 +621,41 @@ impl Compiler {
             } => self.compile_conditional(test, consequent, alternate),
             ExprKind::Member(member) => self.compile_member(member),
             ExprKind::Call(call) => self.compile_call(call),
-            ExprKind::This => self.unsupported("`this` at script top level"),
+            ExprKind::Function(function) => {
+                if function.is_async || function.is_generator {
+                    return self.unsupported("async and generator functions");
+                }
+                let template = self.compile_function_template(
+                    FunctionSource::Ordinary(function.clone()),
+                    FunctionCreation::Expression,
+                )?;
+                let dest = self.alloc()?;
+                self.emit_imm(op::MAKE_FUNCTION, dest, 0, 0, template as u32);
+                Ok(dest)
+            }
+            ExprKind::Arrow {
+                is_async,
+                params,
+                body,
+            } => {
+                if *is_async {
+                    return self.unsupported("async arrow functions");
+                }
+                let template = self.compile_function_template(
+                    FunctionSource::Arrow {
+                        is_async: *is_async,
+                        params: params.clone(),
+                        body: body.clone(),
+                        span: expr.span,
+                    },
+                    FunctionCreation::Arrow,
+                )?;
+                let dest = self.alloc()?;
+                self.emit_imm(op::MAKE_FUNCTION, dest, 0, 0, template as u32);
+                Ok(dest)
+            }
+            ExprKind::This => self.unsupported("`this`"),
             ExprKind::Super => self.unsupported("`super`"),
-            ExprKind::Function(_) => self.unsupported("function expressions"),
-            ExprKind::Arrow { .. } => self.unsupported("arrow functions"),
             ExprKind::Class(_) => self.unsupported("class expressions"),
             ExprKind::New(_) => self.unsupported("`new` expressions"),
             ExprKind::PrivateIn { .. } => self.unsupported("private brand checks"),
@@ -247,9 +682,6 @@ impl Compiler {
                 self.emit(op::LOAD_FALSE, dest, 0, 0);
             }
             Literal::Number(number) => {
-                // Preserve -0.0 and any non-integral or out-of-range value by
-                // taking the constant pool; the immediate path is the common
-                // integer literal.
                 let small = *number >= i32::MIN as f64
                     && *number <= i32::MAX as f64
                     && number.fract() == 0.0
@@ -276,12 +708,7 @@ impl Compiler {
         Ok(dest)
     }
 
-    fn compile_unary(
-        &mut self,
-        unary: UnaryOp,
-        operand: &syntax::ast::Expr,
-    ) -> Result<u8, JsError> {
-        use syntax::ast::ExprKind;
+    fn compile_unary(&mut self, unary: UnaryOp, operand: &Expr) -> Result<u8, JsError> {
         let dest = self.alloc()?;
         match unary {
             UnaryOp::Delete => self.unsupported("`delete`"),
@@ -293,7 +720,9 @@ impl Compiler {
                 Ok(dest)
             }
             UnaryOp::Typeof => {
-                if let ExprKind::Ident(atom) = &operand.kind {
+                if let ExprKind::Ident(atom) = &operand.kind
+                    && self.resolve_local(*atom).is_none()
+                {
                     let name = self.intern_name(*atom);
                     self.emit_imm(op::TYPEOF_NAME, dest, 0, 0, name);
                 } else {
@@ -314,7 +743,7 @@ impl Compiler {
     fn compile_unary_value(
         &mut self,
         unary: UnaryOp,
-        operand: &syntax::ast::Expr,
+        operand: &Expr,
         dest: u8,
     ) -> Result<u8, JsError> {
         let base = self.next_reg;
@@ -336,8 +765,8 @@ impl Compiler {
     fn compile_binary(
         &mut self,
         binary: BinaryOp,
-        left: &syntax::ast::Expr,
-        right: &syntax::ast::Expr,
+        left: &Expr,
+        right: &Expr,
     ) -> Result<u8, JsError> {
         let dest = self.alloc()?;
         let base = self.next_reg;
@@ -351,8 +780,8 @@ impl Compiler {
     fn compile_logical(
         &mut self,
         logical: LogicalOp,
-        left: &syntax::ast::Expr,
-        right: &syntax::ast::Expr,
+        left: &Expr,
+        right: &Expr,
     ) -> Result<u8, JsError> {
         let dest = self.alloc()?;
         let base = self.next_reg;
@@ -374,9 +803,9 @@ impl Compiler {
 
     fn compile_conditional(
         &mut self,
-        test: &syntax::ast::Expr,
-        consequent: &syntax::ast::Expr,
-        alternate: &syntax::ast::Expr,
+        test: &Expr,
+        consequent: &Expr,
+        alternate: &Expr,
     ) -> Result<u8, JsError> {
         let dest = self.alloc()?;
         let base = self.next_reg;
@@ -400,31 +829,52 @@ impl Compiler {
     fn compile_assign(
         &mut self,
         assign: AssignOp,
-        target: &syntax::ast::Expr,
-        value: &syntax::ast::Expr,
+        target: &Expr,
+        value: &Expr,
     ) -> Result<u8, JsError> {
-        use syntax::ast::ExprKind;
         match &target.kind {
             ExprKind::Ident(atom) => {
                 let dest = self.alloc()?;
                 let base = self.next_reg;
-                let name = self.intern_name(*atom);
-                match assign {
-                    AssignOp::Assign => {
-                        let value = self.compile_expr(value)?;
-                        self.emit_imm(op::STORE_GLOBAL, value, 0, 0, name);
-                        self.emit(op::MOVE, dest, value, 0);
-                    }
-                    AssignOp::AndAssign | AssignOp::OrAssign | AssignOp::NullishAssign => {
-                        return self.unsupported("logical assignment");
-                    }
-                    _ => {
-                        let old = self.alloc()?;
-                        self.emit_imm(op::LOAD_GLOBAL, old, 0, 0, name);
-                        let value = self.compile_expr(value)?;
-                        let binary = binary_opcode(crate::expr::compound_binary(assign));
-                        self.emit(binary, dest, old, value);
-                        self.emit_imm(op::STORE_GLOBAL, dest, 0, 0, name);
+                match self.resolve_local(*atom) {
+                    Some(binding) => match assign {
+                        AssignOp::Assign => {
+                            let value = self.compile_expr(value)?;
+                            self.emit_store_binding(*atom, binding, value);
+                            self.emit(op::MOVE, dest, value, 0);
+                        }
+                        AssignOp::AndAssign | AssignOp::OrAssign | AssignOp::NullishAssign => {
+                            return self.unsupported("logical assignment");
+                        }
+                        _ => {
+                            let old = self.alloc()?;
+                            self.emit_load_binding(*atom, binding, old);
+                            let value = self.compile_expr(value)?;
+                            let binary = binary_opcode(crate::expr::compound_binary(assign));
+                            self.emit(binary, dest, old, value);
+                            self.emit_store_binding(*atom, binding, dest);
+                        }
+                    },
+                    None => {
+                        let name = self.intern_name(*atom);
+                        match assign {
+                            AssignOp::Assign => {
+                                let value = self.compile_expr(value)?;
+                                self.emit_imm(op::STORE_GLOBAL, value, 0, 0, name);
+                                self.emit(op::MOVE, dest, value, 0);
+                            }
+                            AssignOp::AndAssign | AssignOp::OrAssign | AssignOp::NullishAssign => {
+                                return self.unsupported("logical assignment");
+                            }
+                            _ => {
+                                let old = self.alloc()?;
+                                self.emit_imm(op::LOAD_GLOBAL, old, 0, 0, name);
+                                let value = self.compile_expr(value)?;
+                                let binary = binary_opcode(crate::expr::compound_binary(assign));
+                                self.emit(binary, dest, old, value);
+                                self.emit_imm(op::STORE_GLOBAL, dest, 0, 0, name);
+                            }
+                        }
                     }
                 }
                 self.next_reg = base;
@@ -439,7 +889,7 @@ impl Compiler {
         &mut self,
         assign: AssignOp,
         member: &MemberExpr,
-        value: &syntax::ast::Expr,
+        value: &Expr,
     ) -> Result<u8, JsError> {
         if member.optional {
             return self.unsupported("optional chaining");
@@ -474,9 +924,8 @@ impl Compiler {
         &mut self,
         update: UpdateOp,
         prefix: bool,
-        target: &syntax::ast::Expr,
+        target: &Expr,
     ) -> Result<u8, JsError> {
-        use syntax::ast::ExprKind;
         let opcode = match update {
             UpdateOp::Increment => op::INC,
             UpdateOp::Decrement => op::DEC,
@@ -485,17 +934,34 @@ impl Compiler {
             ExprKind::Ident(atom) => {
                 let dest = self.alloc()?;
                 let base = self.next_reg;
-                let name = self.intern_name(*atom);
-                if prefix {
-                    self.emit_imm(op::LOAD_GLOBAL, dest, 0, 0, name);
-                    self.emit(opcode, dest, 0, 0);
-                    self.emit_imm(op::STORE_GLOBAL, dest, 0, 0, name);
-                } else {
-                    let old = self.alloc()?;
-                    self.emit_imm(op::LOAD_GLOBAL, old, 0, 0, name);
-                    self.emit(op::MOVE, dest, old, 0);
-                    self.emit(opcode, old, 0, 0);
-                    self.emit_imm(op::STORE_GLOBAL, old, 0, 0, name);
+                match self.resolve_local(*atom) {
+                    Some(binding) => {
+                        if prefix {
+                            self.emit_load_binding(*atom, binding, dest);
+                            self.emit(opcode, dest, 0, 0);
+                            self.emit_store_binding(*atom, binding, dest);
+                        } else {
+                            let old = self.alloc()?;
+                            self.emit_load_binding(*atom, binding, old);
+                            self.emit(op::MOVE, dest, old, 0);
+                            self.emit(opcode, old, 0, 0);
+                            self.emit_store_binding(*atom, binding, old);
+                        }
+                    }
+                    None => {
+                        let name = self.intern_name(*atom);
+                        if prefix {
+                            self.emit_imm(op::LOAD_GLOBAL, dest, 0, 0, name);
+                            self.emit(opcode, dest, 0, 0);
+                            self.emit_imm(op::STORE_GLOBAL, dest, 0, 0, name);
+                        } else {
+                            let old = self.alloc()?;
+                            self.emit_imm(op::LOAD_GLOBAL, old, 0, 0, name);
+                            self.emit(op::MOVE, dest, old, 0);
+                            self.emit(opcode, old, 0, 0);
+                            self.emit_imm(op::STORE_GLOBAL, old, 0, 0, name);
+                        }
+                    }
                 }
                 self.next_reg = base;
                 Ok(dest)
@@ -540,7 +1006,6 @@ impl Compiler {
     }
 
     fn compile_call(&mut self, call: &syntax::ast::CallExpr) -> Result<u8, JsError> {
-        use syntax::ast::ExprKind;
         if call.optional {
             return self.unsupported("optional calls");
         }
@@ -668,8 +1133,6 @@ impl Compiler {
                 self.emit_imm(op::GET_PROP_NAME, dest, object, 0, *name);
             }
             Key::Computed(register) => {
-                // The index op is the same computed read with an integer-key
-                // fast path; any other key falls back to ToPropertyKey.
                 self.emit(op::GET_INDEX, dest, object, *register);
             }
         }
@@ -691,23 +1154,19 @@ impl Compiler {
     fn compile_stmt(&mut self, stmt: &Stmt) -> Result<(), JsError> {
         let mark = self.next_reg;
         let result = self.compile_stmt_inner(stmt);
-        self.next_reg = mark;
+        self.next_reg = mark.max(self.locals_top);
         result
     }
 
     fn compile_stmt_inner(&mut self, stmt: &Stmt) -> Result<(), JsError> {
         match &stmt.kind {
-            StmtKind::Block(block) => {
-                for statement in &block.stmts {
-                    self.compile_stmt(statement)?;
-                }
-                Ok(())
-            }
+            StmtKind::Block(block) => self.compile_block(block),
             StmtKind::Empty => Ok(()),
             StmtKind::Expr(expr) => {
                 let value = self.compile_expr(expr)?;
-                // r0 is the script completion register.
-                self.emit(op::MOVE, 0, value, 0);
+                if !self.is_function {
+                    self.emit(op::MOVE, 0, value, 0);
+                }
                 Ok(())
             }
             StmtKind::If {
@@ -729,10 +1188,27 @@ impl Compiler {
                 self.emit(op::THROW, value, 0, 0);
                 Ok(())
             }
-            StmtKind::FunctionDecl(_) => {
-                self.unsupported("function declarations in nested positions")
+            StmtKind::Return(expr) => {
+                if !self.is_function {
+                    return self.unsupported("`return` outside a function body");
+                }
+                let value = match expr {
+                    Some(expr) => self.compile_expr(expr)?,
+                    None => {
+                        let temp = self.alloc()?;
+                        self.emit(op::LOAD_UNDEFINED, temp, 0, 0);
+                        temp
+                    }
+                };
+                self.emit(op::RETURN, value, 0, 0);
+                Ok(())
             }
-            StmtKind::Return(_) => self.unsupported("`return` outside a function body"),
+            StmtKind::FunctionDecl(f) => {
+                if f.statement_position {
+                    return self.unsupported("statement-position function declarations");
+                }
+                Ok(())
+            }
             StmtKind::ClassDecl(_) => self.unsupported("class declarations"),
             StmtKind::Labeled { .. } => self.unsupported("labelled statements"),
             StmtKind::Break(_) => self.unsupported("`break`"),
@@ -747,25 +1223,170 @@ impl Compiler {
         }
     }
 
+    fn compile_block(&mut self, block: &syntax::ast::Block) -> Result<(), JsError> {
+        let locals_mark = self.locals_top;
+        let next_mark = self.next_reg;
+        let captured = captured_names_for_stmts(&block.stmts);
+
+        struct Spec {
+            atom: crux::AtomId,
+            kind: BindingKind,
+            function: Option<Function>,
+        }
+        let mut specs: Vec<Spec> = Vec::new();
+        let mut spec_index: HashMap<crux::AtomId, usize> = HashMap::new();
+        let mut upsert = |atom: crux::AtomId, kind: BindingKind, function: Option<Function>| {
+            if let Some(&index) = spec_index.get(&atom) {
+                if kind == BindingKind::Function {
+                    specs[index].kind = BindingKind::Function;
+                    specs[index].function = function;
+                }
+                return;
+            }
+            spec_index.insert(atom, specs.len());
+            specs.push(Spec {
+                atom,
+                kind,
+                function,
+            });
+        };
+        for stmt in &block.stmts {
+            match &stmt.kind {
+                StmtKind::VarDecl { kind, decls } if *kind != VarDeclKind::Var => {
+                    let binding_kind = if *kind == VarDeclKind::Const {
+                        BindingKind::Const
+                    } else {
+                        BindingKind::Let
+                    };
+                    for decl in decls {
+                        let atom = pattern_atom(&decl.pattern)?;
+                        upsert(atom, binding_kind, None);
+                    }
+                }
+                StmtKind::FunctionDecl(f) => {
+                    if let Some(name) = f.name {
+                        upsert(name, BindingKind::Function, Some(f.clone()));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut bindings = HashMap::new();
+        let mut env_bindings: Vec<EnvBindingDef> = Vec::new();
+        for spec in &specs {
+            let storage = if captured.contains(&spec.atom) {
+                if spec.kind == BindingKind::Const {
+                    env_bindings.push(EnvBindingDef {
+                        name: spec.atom,
+                        mutable: false,
+                        strict: true,
+                    });
+                } else {
+                    env_bindings.push(EnvBindingDef {
+                        name: spec.atom,
+                        mutable: true,
+                        strict: false,
+                    });
+                }
+                Storage::Env
+            } else {
+                Storage::Register(self.alloc_local()?)
+            };
+            bindings.insert(
+                spec.atom,
+                BindingRecord {
+                    kind: spec.kind,
+                    storage,
+                },
+            );
+        }
+
+        let mut function_templates = HashMap::new();
+        for spec in &specs {
+            if let Some(function) = &spec.function {
+                let template = self.compile_function_template(
+                    FunctionSource::Ordinary(function.clone()),
+                    FunctionCreation::Declaration,
+                )?;
+                function_templates.insert(spec.atom, template);
+            }
+        }
+
+        let env_active = !env_bindings.is_empty();
+        self.scopes.push(Scope {
+            kind: ScopeKind::Block,
+            bindings: bindings.clone(),
+        });
+
+        if env_active {
+            let scope_index = self.scope_defs.len();
+            self.scope_defs.push(ScopeDef {
+                bindings: env_bindings,
+            });
+            self.emit_imm(op::ENTER_SCOPE, 0, 0, 0, scope_index as u32);
+        }
+        for spec in &specs {
+            let binding = bindings[&spec.atom];
+            if spec.kind.is_lexical()
+                && let Storage::Register(slot) = binding.storage
+            {
+                self.emit(op::INIT_TDZ, slot, 0, 0);
+            }
+        }
+        for spec in &specs {
+            if spec.kind != BindingKind::Function {
+                continue;
+            }
+            let Some(&template) = function_templates.get(&spec.atom) else {
+                continue;
+            };
+            let binding = bindings[&spec.atom];
+            match binding.storage {
+                Storage::Register(slot) => {
+                    self.emit_imm(op::MAKE_FUNCTION, slot, 0, 0, template as u32);
+                }
+                Storage::Env => {
+                    let temp = self.alloc()?;
+                    self.emit_imm(op::MAKE_FUNCTION, temp, 0, 0, template as u32);
+                    let name = self.intern_name(spec.atom);
+                    self.emit_imm(op::INIT_BINDING, temp, 0, 0, name);
+                }
+            }
+        }
+        let temp_mark = self.next_reg;
+        for stmt in &block.stmts {
+            self.compile_stmt(stmt)?;
+        }
+        self.next_reg = temp_mark.max(self.locals_top);
+        if env_active {
+            self.emit(op::EXIT_SCOPE, 0, 0, 0);
+        }
+        self.scopes.pop();
+        self.locals_top = locals_mark;
+        self.next_reg = next_mark.max(locals_mark).max(self.locals_top);
+        Ok(())
+    }
+
     fn compile_if(
         &mut self,
-        test: &syntax::ast::Expr,
+        test: &Expr,
         consequent: &Stmt,
         alternate: Option<&Stmt>,
     ) -> Result<(), JsError> {
         let mark = self.next_reg;
         let test = self.compile_expr(test)?;
         let branch = self.emit_imm(op::JUMP_IF_FALSE, test, 0, 0, 0);
-        self.next_reg = mark;
+        self.next_reg = mark.max(self.locals_top);
         self.compile_stmt(consequent)?;
-        self.next_reg = mark;
+        self.next_reg = mark.max(self.locals_top);
         match alternate {
             Some(alternate) => {
                 let skip = self.emit_imm(op::JUMP, 0, 0, 0, 0);
                 let alternate_at = self.here();
                 self.patch(branch, alternate_at);
                 self.compile_stmt(alternate)?;
-                self.next_reg = mark;
+                self.next_reg = mark.max(self.locals_top);
                 let end = self.here();
                 self.patch(skip, end);
             }
@@ -782,21 +1403,51 @@ impl Compiler {
         kind: VarDeclKind,
         decls: &[VarDeclarator],
     ) -> Result<(), JsError> {
-        if kind != VarDeclKind::Var {
-            return self.unsupported("`let`/`const` declarations");
+        match kind {
+            VarDeclKind::Using | VarDeclKind::AwaitUsing => {
+                return self.unsupported("`using` declarations");
+            }
+            _ => {}
         }
         for declarator in decls {
-            let Some(init) = &declarator.init else {
-                continue;
-            };
-            let BindingPattern::Ident(atom) = &declarator.pattern else {
-                return self.unsupported("destructuring declarations");
-            };
+            let atom = pattern_atom(&declarator.pattern)?;
             let mark = self.next_reg;
-            let value = self.compile_expr(init)?;
-            let name = self.intern_name(*atom);
-            self.emit_imm(op::STORE_GLOBAL, value, 0, 0, name);
-            self.next_reg = mark;
+            match kind {
+                VarDeclKind::Var => {
+                    if let Some(init) = &declarator.init {
+                        let value = self.compile_expr(init)?;
+                        match self.resolve_local(atom) {
+                            Some(binding) => self.emit_store_binding(atom, binding, value),
+                            None => {
+                                let name = self.intern_name(atom);
+                                self.emit_imm(op::STORE_GLOBAL, value, 0, 0, name);
+                            }
+                        }
+                    }
+                }
+                VarDeclKind::Let | VarDeclKind::Const => {
+                    let value = match &declarator.init {
+                        Some(init) => self.compile_expr(init)?,
+                        None => {
+                            let temp = self.alloc()?;
+                            self.emit(op::LOAD_UNDEFINED, temp, 0, 0);
+                            temp
+                        }
+                    };
+                    match self.resolve_local(atom) {
+                        Some(binding) => self.emit_init_binding(atom, binding, value),
+                        None if self.at_script_top() => {
+                            let name = self.intern_name(atom);
+                            self.emit_imm(op::INIT_BINDING, value, 0, 0, name);
+                        }
+                        None => {
+                            return self.unsupported("a lexical declaration outside its scope");
+                        }
+                    }
+                }
+                VarDeclKind::Using | VarDeclKind::AwaitUsing => unreachable!(),
+            }
+            self.next_reg = mark.max(self.locals_top);
         }
         Ok(())
     }
@@ -804,8 +1455,8 @@ impl Compiler {
     fn compile_for(
         &mut self,
         init: Option<&ForInit>,
-        test: Option<&syntax::ast::Expr>,
-        update: Option<&syntax::ast::Expr>,
+        test: Option<&Expr>,
+        update: Option<&Expr>,
         body: &Stmt,
     ) -> Result<(), JsError> {
         let mark = self.next_reg;
@@ -814,24 +1465,29 @@ impl Compiler {
                 ForInit::Expr(expr) => {
                     let _ = self.compile_expr(expr)?;
                 }
-                ForInit::VarDecl { kind, decls } => self.compile_var_decl(*kind, decls)?,
+                ForInit::VarDecl { kind, decls } => {
+                    if *kind != VarDeclKind::Var {
+                        return self.unsupported("`let`/`const` in for heads");
+                    }
+                    self.compile_var_decl(*kind, decls)?;
+                }
             }
-            self.next_reg = mark;
+            self.next_reg = mark.max(self.locals_top);
         }
         let top = self.here();
         let branch = if let Some(test) = test {
             let test = self.compile_expr(test)?;
             let branch = self.emit_imm(op::JUMP_IF_FALSE, test, 0, 0, 0);
-            self.next_reg = mark;
+            self.next_reg = mark.max(self.locals_top);
             Some(branch)
         } else {
             None
         };
         self.compile_stmt(body)?;
-        self.next_reg = mark;
+        self.next_reg = mark.max(self.locals_top);
         if let Some(update) = update {
             let _ = self.compile_expr(update)?;
-            self.next_reg = mark;
+            self.next_reg = mark.max(self.locals_top);
         }
         self.emit_imm(op::JUMP, 0, 0, 0, top);
         if let Some(branch) = branch {
@@ -841,30 +1497,603 @@ impl Compiler {
         Ok(())
     }
 
-    fn compile_while(&mut self, test: &syntax::ast::Expr, body: &Stmt) -> Result<(), JsError> {
+    fn compile_while(&mut self, test: &Expr, body: &Stmt) -> Result<(), JsError> {
         let mark = self.next_reg;
         let top = self.here();
         let test = self.compile_expr(test)?;
         let branch = self.emit_imm(op::JUMP_IF_FALSE, test, 0, 0, 0);
-        self.next_reg = mark;
+        self.next_reg = mark.max(self.locals_top);
         self.compile_stmt(body)?;
-        self.next_reg = mark;
+        self.next_reg = mark.max(self.locals_top);
         self.emit_imm(op::JUMP, 0, 0, 0, top);
         let end = self.here();
         self.patch(branch, end);
         Ok(())
     }
 
-    fn compile_do_while(&mut self, body: &Stmt, test: &syntax::ast::Expr) -> Result<(), JsError> {
+    fn compile_do_while(&mut self, body: &Stmt, test: &Expr) -> Result<(), JsError> {
         let mark = self.next_reg;
         let top = self.here();
         self.compile_stmt(body)?;
-        self.next_reg = mark;
+        self.next_reg = mark.max(self.locals_top);
         let test = self.compile_expr(test)?;
         self.emit_imm(op::JUMP_IF_TRUE, test, 0, 0, top);
-        self.next_reg = mark;
+        self.next_reg = mark.max(self.locals_top);
         Ok(())
     }
+}
+
+fn build_function_template(
+    source: FunctionSource,
+    creation: FunctionCreation,
+    enclosing_strict: bool,
+) -> Result<FunctionTemplate, JsError> {
+    let (param_elems, body_stmts, arrow_expr, body_strict): (
+        &[BindingElement],
+        Option<&[Stmt]>,
+        Option<&Expr>,
+        bool,
+    ) = match &source {
+        FunctionSource::Ordinary(function) => {
+            if function.is_async || function.is_generator {
+                return Err(unsupported_error("async and generator functions"));
+            }
+            if !simple_params(&function.params) {
+                return Err(unsupported_error(
+                    "default, rest, or destructuring parameters",
+                ));
+            }
+            (
+                function.params.as_slice(),
+                Some(function.body.stmts.as_slice()),
+                None,
+                enclosing_strict || body_has_use_strict(&function.body),
+            )
+        }
+        FunctionSource::Arrow {
+            is_async,
+            params,
+            body,
+            ..
+        } => {
+            if *is_async {
+                return Err(unsupported_error("async arrow functions"));
+            }
+            if !simple_params(params) {
+                return Err(unsupported_error(
+                    "default, rest, or destructuring parameters",
+                ));
+            }
+            match body {
+                syntax::ast::ArrowBody::Block(block) => (
+                    params.as_slice(),
+                    Some(block.stmts.as_slice()),
+                    None,
+                    enclosing_strict || body_has_use_strict(block),
+                ),
+                syntax::ast::ArrowBody::Expr(expr) => (
+                    params.as_slice(),
+                    None,
+                    Some(expr.as_ref()),
+                    enclosing_strict,
+                ),
+            }
+        }
+    };
+
+    let mut param_atoms = Vec::new();
+    for param in param_elems {
+        let BindingPattern::Ident(atom) = &param.pattern else {
+            return Err(unsupported_error(
+                "default, rest, or destructuring parameters",
+            ));
+        };
+        if param_atoms.contains(atom) {
+            return Err(unsupported_error("duplicate parameters"));
+        }
+        param_atoms.push(*atom);
+    }
+    let params_count = u16::try_from(param_atoms.len())
+        .map_err(|_| unsupported_error("more than 256 parameters"))?;
+    if params_count > 255 {
+        return Err(unsupported_error("more than 256 parameters"));
+    }
+    let initial_slots = params_count.max(1);
+    let mut compiler = Compiler::new(body_strict, params_count, initial_slots);
+    compiler.is_function = true;
+    compiler.compile_function_body(&param_atoms, body_stmts.unwrap_or(&[]), arrow_expr)?;
+    let chunk = Rc::new(compiler.finish());
+    Ok(FunctionTemplate {
+        chunk,
+        source,
+        creation,
+        enclosing_strict,
+    })
+}
+
+fn simple_params(params: &[BindingElement]) -> bool {
+    params.iter().all(|param| {
+        !param.rest && param.init.is_none() && matches!(param.pattern, BindingPattern::Ident(_))
+    })
+}
+
+fn body_has_use_strict(block: &syntax::ast::Block) -> bool {
+    for stmt in &block.stmts {
+        let StmtKind::Expr(expr) = &stmt.kind else {
+            return false;
+        };
+        let ExprKind::Literal(syntax::ast::Literal::Str(units)) = &expr.kind else {
+            return false;
+        };
+        if crate::function::is_use_strict(units) {
+            return true;
+        }
+    }
+    false
+}
+
+fn pattern_atom(pattern: &BindingPattern) -> Result<crux::AtomId, JsError> {
+    match pattern {
+        BindingPattern::Ident(atom) => Ok(*atom),
+        _ => Err(unsupported_error("destructuring declarations")),
+    }
+}
+
+fn collect_var_atoms(stmt: &Stmt, out: &mut Vec<crux::AtomId>) -> Result<(), JsError> {
+    match &stmt.kind {
+        StmtKind::VarDecl { kind, decls } if *kind == VarDeclKind::Var => {
+            for decl in decls {
+                out.push(pattern_atom(&decl.pattern)?);
+            }
+        }
+        StmtKind::Block(block) => {
+            for inner in &block.stmts {
+                collect_var_atoms(inner, out)?;
+            }
+        }
+        StmtKind::If {
+            consequent,
+            alternate,
+            ..
+        } => {
+            collect_var_atoms(consequent, out)?;
+            if let Some(alternate) = alternate {
+                collect_var_atoms(alternate, out)?;
+            }
+        }
+        StmtKind::While { body, .. } | StmtKind::DoWhile { body, .. } => {
+            collect_var_atoms(body, out)?;
+        }
+        StmtKind::For { init, body, .. } => {
+            if let Some(ForInit::VarDecl { kind, decls }) = init
+                && *kind == VarDeclKind::Var
+            {
+                for decl in decls {
+                    out.push(pattern_atom(&decl.pattern)?);
+                }
+            }
+            collect_var_atoms(body, out)?;
+        }
+        StmtKind::ForIn { left, body, .. } | StmtKind::ForOf { left, body, .. } => {
+            if let syntax::ast::ForBinding::VarDecl { kind, pattern, .. } = left
+                && *kind == VarDeclKind::Var
+            {
+                out.push(pattern_atom(pattern)?);
+            }
+            collect_var_atoms(body, out)?;
+        }
+        StmtKind::Try {
+            block,
+            handler,
+            finalizer,
+        } => {
+            for inner in &block.stmts {
+                collect_var_atoms(inner, out)?;
+            }
+            if let Some(handler) = handler {
+                for inner in &handler.body.stmts {
+                    collect_var_atoms(inner, out)?;
+                }
+            }
+            if let Some(finalizer) = finalizer {
+                for inner in &finalizer.stmts {
+                    collect_var_atoms(inner, out)?;
+                }
+            }
+        }
+        StmtKind::Switch { cases, .. } => {
+            for case in cases {
+                for inner in &case.consequent {
+                    collect_var_atoms(inner, out)?;
+                }
+            }
+        }
+        StmtKind::With { body, .. } | StmtKind::Labeled { body, .. } => {
+            collect_var_atoms(body, out)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn captured_names_for_stmts(stmts: &[Stmt]) -> HashSet<crux::AtomId> {
+    let mut names = HashSet::new();
+    for stmt in stmts {
+        walk_stmt(stmt, &mut names, false);
+    }
+    names
+}
+
+fn walk_stmt(stmt: &Stmt, out: &mut HashSet<crux::AtomId>, in_function: bool) {
+    match &stmt.kind {
+        StmtKind::Block(block) => {
+            for inner in &block.stmts {
+                walk_stmt(inner, out, in_function);
+            }
+        }
+        StmtKind::Expr(expr) | StmtKind::Throw(expr) => walk_expr(expr, out, in_function),
+        StmtKind::If {
+            test,
+            consequent,
+            alternate,
+        } => {
+            walk_expr(test, out, in_function);
+            walk_stmt(consequent, out, in_function);
+            if let Some(alternate) = alternate {
+                walk_stmt(alternate, out, in_function);
+            }
+        }
+        StmtKind::VarDecl { decls, .. } => {
+            for decl in decls {
+                walk_pattern_defaults(&decl.pattern, out, in_function);
+                if let Some(init) = &decl.init {
+                    walk_expr(init, out, in_function);
+                }
+            }
+        }
+        StmtKind::UsingDecl { decls, .. } => {
+            for decl in decls {
+                walk_pattern_defaults(&decl.pattern, out, in_function);
+                if let Some(init) = &decl.init {
+                    walk_expr(init, out, in_function);
+                }
+            }
+        }
+        StmtKind::FunctionDecl(function) => walk_function(function, out),
+        StmtKind::Return(expr) => {
+            if let Some(expr) = expr {
+                walk_expr(expr, out, in_function);
+            }
+        }
+        StmtKind::Labeled { body, .. } | StmtKind::With { body, .. } => {
+            walk_stmt(body, out, in_function);
+        }
+        StmtKind::While { test, body } => {
+            walk_expr(test, out, in_function);
+            walk_stmt(body, out, in_function);
+        }
+        StmtKind::DoWhile { body, test } => {
+            walk_stmt(body, out, in_function);
+            walk_expr(test, out, in_function);
+        }
+        StmtKind::For {
+            init,
+            test,
+            update,
+            body,
+        } => {
+            if let Some(init) = init {
+                match init {
+                    ForInit::Expr(expr) => walk_expr(expr, out, in_function),
+                    ForInit::VarDecl { decls, .. } => {
+                        for decl in decls {
+                            walk_pattern_defaults(&decl.pattern, out, in_function);
+                            if let Some(expr) = &decl.init {
+                                walk_expr(expr, out, in_function);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(test) = test {
+                walk_expr(test, out, in_function);
+            }
+            if let Some(update) = update {
+                walk_expr(update, out, in_function);
+            }
+            walk_stmt(body, out, in_function);
+        }
+        StmtKind::ForIn { left, right, body }
+        | StmtKind::ForOf {
+            left, right, body, ..
+        } => {
+            match left {
+                syntax::ast::ForBinding::Expr(expr) => walk_expr(expr, out, in_function),
+                syntax::ast::ForBinding::VarDecl { pattern, init, .. } => {
+                    walk_pattern_defaults(pattern, out, in_function);
+                    if let Some(expr) = init {
+                        walk_expr(expr, out, in_function);
+                    }
+                }
+            }
+            walk_expr(right, out, in_function);
+            walk_stmt(body, out, in_function);
+        }
+        StmtKind::Try {
+            block,
+            handler,
+            finalizer,
+        } => {
+            for inner in &block.stmts {
+                walk_stmt(inner, out, in_function);
+            }
+            if let Some(handler) = handler {
+                if let Some(param) = &handler.param {
+                    walk_pattern_defaults(param, out, in_function);
+                }
+                for inner in &handler.body.stmts {
+                    walk_stmt(inner, out, in_function);
+                }
+            }
+            if let Some(finalizer) = finalizer {
+                for inner in &finalizer.stmts {
+                    walk_stmt(inner, out, in_function);
+                }
+            }
+        }
+        StmtKind::Switch {
+            discriminant,
+            cases,
+        } => {
+            walk_expr(discriminant, out, in_function);
+            for case in cases {
+                if let Some(test) = &case.test {
+                    walk_expr(test, out, in_function);
+                }
+                for inner in &case.consequent {
+                    walk_stmt(inner, out, in_function);
+                }
+            }
+        }
+        StmtKind::ClassDecl(class) => {
+            if let Some(heritage) = &class.heritage {
+                walk_expr(heritage, out, in_function);
+            }
+        }
+        StmtKind::Empty | StmtKind::Break(_) | StmtKind::Continue(_) | StmtKind::Debugger => {}
+    }
+}
+
+fn walk_expr(expr: &Expr, out: &mut HashSet<crux::AtomId>, in_function: bool) {
+    match &expr.kind {
+        ExprKind::Literal(_) | ExprKind::This | ExprKind::Super => {}
+        ExprKind::Ident(atom) => {
+            if in_function {
+                out.insert(*atom);
+            }
+        }
+        ExprKind::Array(literal) => {
+            for element in &literal.elements {
+                match element {
+                    ArrayElement::Hole => {}
+                    ArrayElement::Expr(expr) | ArrayElement::Spread(expr) => {
+                        walk_expr(expr, out, in_function);
+                    }
+                }
+            }
+        }
+        ExprKind::Object(literal) => {
+            for property in &literal.props {
+                match property {
+                    ObjectProperty::Init { key, value, .. } => {
+                        walk_property_name(key, out, in_function);
+                        walk_expr(value, out, in_function);
+                    }
+                    ObjectProperty::Method { key, function } => {
+                        walk_property_name(key, out, in_function);
+                        walk_function(function, out);
+                    }
+                    ObjectProperty::Get { key, body, .. } => {
+                        walk_property_name(key, out, in_function);
+                        for inner in &body.stmts {
+                            walk_stmt(inner, out, in_function);
+                        }
+                    }
+                    ObjectProperty::Set {
+                        key,
+                        param,
+                        init,
+                        body,
+                        ..
+                    } => {
+                        walk_property_name(key, out, in_function);
+                        walk_pattern_defaults(param, out, in_function);
+                        if let Some(init) = init {
+                            walk_expr(init, out, in_function);
+                        }
+                        for inner in &body.stmts {
+                            walk_stmt(inner, out, in_function);
+                        }
+                    }
+                    ObjectProperty::Spread(expr) => walk_expr(expr, out, in_function),
+                }
+            }
+        }
+        ExprKind::Function(function) => walk_function(function, out),
+        ExprKind::Arrow { params, body, .. } => {
+            for param in params {
+                walk_pattern_defaults(&param.pattern, out, true);
+                if let Some(init) = &param.init {
+                    walk_expr(init, out, true);
+                }
+            }
+            match body {
+                syntax::ast::ArrowBody::Expr(expr) => walk_expr(expr, out, true),
+                syntax::ast::ArrowBody::Block(block) => {
+                    for stmt in &block.stmts {
+                        walk_stmt(stmt, out, true);
+                    }
+                }
+            }
+        }
+        ExprKind::Class(class) => {
+            if let Some(heritage) = &class.heritage {
+                walk_expr(heritage, out, in_function);
+            }
+        }
+        ExprKind::Unary { operand, .. } => walk_expr(operand, out, in_function),
+        ExprKind::Update { target, .. } => walk_expr(target, out, in_function),
+        ExprKind::Binary { left, right, .. } => {
+            walk_expr(left, out, in_function);
+            walk_expr(right, out, in_function);
+        }
+        ExprKind::Logical { left, right, .. } => {
+            walk_expr(left, out, in_function);
+            walk_expr(right, out, in_function);
+        }
+        ExprKind::Assign { target, value, .. } => {
+            walk_expr(target, out, in_function);
+            walk_expr(value, out, in_function);
+        }
+        ExprKind::Conditional {
+            test,
+            consequent,
+            alternate,
+        } => {
+            walk_expr(test, out, in_function);
+            walk_expr(consequent, out, in_function);
+            walk_expr(alternate, out, in_function);
+        }
+        ExprKind::PrivateIn { object, .. } => walk_expr(object, out, in_function),
+        ExprKind::Call(call) => {
+            walk_expr(&call.callee, out, in_function);
+            for argument in &call.args {
+                match argument {
+                    Argument::Expr(expr) | Argument::Spread(expr) => {
+                        walk_expr(expr, out, in_function);
+                    }
+                }
+            }
+        }
+        ExprKind::New(new) => {
+            walk_expr(&new.callee, out, in_function);
+            for argument in &new.args {
+                match argument {
+                    Argument::Expr(expr) | Argument::Spread(expr) => {
+                        walk_expr(expr, out, in_function);
+                    }
+                }
+            }
+        }
+        ExprKind::Member(member) => {
+            walk_expr(&member.object, out, in_function);
+            if let MemberProperty::Computed(key) = &member.property {
+                walk_expr(key, out, in_function);
+            }
+        }
+        ExprKind::TaggedTemplate { tag, quasi } => {
+            walk_expr(tag, out, in_function);
+            for expr in &quasi.exprs {
+                walk_expr(expr, out, in_function);
+            }
+        }
+        ExprKind::Template(template) => {
+            for expr in &template.exprs {
+                walk_expr(expr, out, in_function);
+            }
+        }
+        ExprKind::Paren(inner) => walk_expr(inner, out, in_function),
+        ExprKind::Sequence(exprs) => {
+            for expr in exprs {
+                walk_expr(expr, out, in_function);
+            }
+        }
+        ExprKind::Yield { argument, .. } => {
+            if let Some(argument) = argument {
+                walk_expr(argument, out, in_function);
+            }
+        }
+        ExprKind::Await(expr) => walk_expr(expr, out, in_function),
+        ExprKind::MetaProperty { .. } => {}
+        ExprKind::ImportCall {
+            specifier, options, ..
+        } => {
+            walk_expr(specifier, out, in_function);
+            if let Some(options) = options {
+                walk_expr(options, out, in_function);
+            }
+        }
+    }
+}
+
+fn walk_function(function: &Function, out: &mut HashSet<crux::AtomId>) {
+    for param in &function.params {
+        walk_pattern_defaults(&param.pattern, out, true);
+        if let Some(init) = &param.init {
+            walk_expr(init, out, true);
+        }
+    }
+    for stmt in &function.body.stmts {
+        walk_stmt(stmt, out, true);
+    }
+}
+
+fn walk_pattern_defaults(
+    pattern: &BindingPattern,
+    out: &mut HashSet<crux::AtomId>,
+    in_function: bool,
+) {
+    match pattern {
+        BindingPattern::Ident(_) => {}
+        BindingPattern::Object(props) => {
+            for prop in props {
+                match prop {
+                    syntax::ast::ObjectBindingProperty::Property { key, element, .. } => {
+                        if let PropertyName::Computed(expr) = key {
+                            walk_expr(expr, out, in_function);
+                        }
+                        walk_pattern_defaults(&element.pattern, out, in_function);
+                        if let Some(init) = &element.init {
+                            walk_expr(init, out, in_function);
+                        }
+                    }
+                    syntax::ast::ObjectBindingProperty::Rest(element) => {
+                        walk_pattern_defaults(&element.pattern, out, in_function);
+                        if let Some(init) = &element.init {
+                            walk_expr(init, out, in_function);
+                        }
+                    }
+                }
+            }
+        }
+        BindingPattern::Array(elements) => {
+            for element in elements {
+                match element {
+                    syntax::ast::ArrayBindingElement::Hole => {}
+                    syntax::ast::ArrayBindingElement::Element(element)
+                    | syntax::ast::ArrayBindingElement::Rest(element) => {
+                        walk_pattern_defaults(&element.pattern, out, in_function);
+                        if let Some(init) = &element.init {
+                            walk_expr(init, out, in_function);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn walk_property_name(key: &PropertyName, out: &mut HashSet<crux::AtomId>, in_function: bool) {
+    if let PropertyName::Computed(expr) = key {
+        walk_expr(expr, out, in_function);
+    }
+}
+
+fn unsupported_error(what: &str) -> JsError {
+    JsError::new(
+        ErrorKind::SyntaxError,
+        format!("VM2 does not implement {what}"),
+    )
 }
 
 /// A property key operand: a pooled name, or a register holding a computed key.
@@ -921,7 +2150,7 @@ mod tests {
 
     #[test]
     fn unsupported_construct_names_itself() {
-        let error = match compile("let x = 1;") {
+        let error = match compile("class C {}") {
             Ok(_) => panic!("expected a compile error"),
             Err(error) => error,
         };

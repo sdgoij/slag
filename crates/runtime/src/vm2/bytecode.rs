@@ -6,10 +6,11 @@
 //! constant-pool index or a jump target is followed by one extra word.
 //!
 //! `a` is usually the destination; `b` and `c` are sources. The exact roles
-//! are documented per op below. Registers are a contiguous frame window:
-//! named locals and temporaries share the same slot space, and script-level
-//! `var` bindings resolve through the environment (the global object) so a
-//! script's own `var`s stay observable to the rest of the engine.
+//! are documented per op below. Registers are a contiguous frame window shared
+//! by every active VM2 call: a function frame's arguments arrive in its first
+//! registers and its return value leaves in `r0`.
+
+use std::rc::Rc;
 
 use crux::value::Value;
 
@@ -30,9 +31,9 @@ pub mod op {
     pub const LOAD_FALSE: u8 = 5;
     /// `r[a] = r[b]` — register copy.
     pub const MOVE: u8 = 6;
-    /// `r[a] = resolve_binding(name[imm]).GetValue()` — read a global/lexical binding.
+    /// `r[a] = resolve_binding(name[imm]).GetValue()` — read an env/global binding.
     pub const LOAD_GLOBAL: u8 = 7;
-    /// `resolve_binding(name[imm]).SetValue(r[a])` — write a global/lexical binding; the value stays in `r[a]`.
+    /// `resolve_binding(name[imm]).SetValue(r[a])` — write an env/global binding.
     pub const STORE_GLOBAL: u8 = 8;
     /// `r[a] = r[b]` — copy a local slot (locals are low registers).
     pub const LOAD_LOCAL: u8 = 9;
@@ -124,17 +125,34 @@ pub mod op {
     pub const DEC: u8 = 52;
     /// `r[a] = Call(r[b], this = r[b+1], args = r[b+2 .. b+2+c])`.
     pub const CALL: u8 = 53;
-    /// `return r[a]`.
+    /// `r0 = r[a]; return r0`.
     pub const RETURN: u8 = 54;
     /// `throw r[a]`.
     pub const THROW: u8 = 55;
+    /// `r[a] = Value::uninitialized()` — start a lexical binding's TDZ.
+    pub const INIT_TDZ: u8 = 56;
+    /// `r[a] = r[b]` after a TDZ check; imm = the binding's name.
+    pub const LOAD_LEXICAL: u8 = 57;
+    /// `r[b] = r[a]` after TDZ and const checks; c = 1 mutable, 0 immutable;
+    /// imm = the binding's name. The assigned value stays in `r[a]`.
+    pub const STORE_LEXICAL: u8 = 58;
+    /// `r[b] = r[a]` — initialize a local lexical slot with no checks.
+    pub const INIT_LEXICAL: u8 = 59;
+    /// `current_env.InitializeBinding(name[imm], r[a])`.
+    pub const INIT_BINDING: u8 = 60;
+    /// Push the declarative environment described by `scopes[imm]`.
+    pub const ENTER_SCOPE: u8 = 61;
+    /// Pop the innermost declarative environment pushed by `ENTER_SCOPE`.
+    pub const EXIT_SCOPE: u8 = 62;
+    /// `r[a]` = instantiate `functions[imm]` with the current environment.
+    pub const MAKE_FUNCTION: u8 = 63;
 }
 
 /// A compiled function body: instructions, constant pool, and register count.
 ///
-/// `consts` holds every pooled `Value` (string literals and global names).
-/// `exec::run` roots both the pool and the register window for the lifetime of
-/// a run, so a collection inside a builtin keeps them alive.
+/// `consts` holds every pooled `Value` (string literals, global names, and
+/// literal constants). The executor roots each active frame's constant pool
+/// and register window so a collection inside a builtin keeps them alive.
 #[derive(Debug)]
 pub struct Chunk {
     pub code: Vec<u32>,
@@ -142,6 +160,66 @@ pub struct Chunk {
     /// Number of frame slots the body uses, `0..=256`.
     pub registers: u16,
     pub strict: bool,
+    /// Number of leading argument registers for a function body.
+    pub params: u16,
+    /// Captured-binding environment shapes addressed by `ENTER_SCOPE`.
+    pub scopes: Vec<ScopeDef>,
+    /// Nested function bodies addressed by `MAKE_FUNCTION`.
+    pub functions: Vec<Rc<FunctionTemplate>>,
+    /// Top-level script function declarations whose existing global function
+    /// objects must be associated with their VM2 chunk before the body runs.
+    pub hoisted: Vec<HoistedFunction>,
+}
+
+/// One captured-binding environment shape.
+#[derive(Debug)]
+pub struct ScopeDef {
+    pub bindings: Vec<EnvBindingDef>,
+}
+
+/// One binding created uninitialized when a captured scope is entered.
+#[derive(Debug, Clone, Copy)]
+pub struct EnvBindingDef {
+    pub name: crux::AtomId,
+    pub mutable: bool,
+    pub strict: bool,
+}
+
+/// A top-level script function declaration name and its template index.
+#[derive(Debug, Clone, Copy)]
+pub struct HoistedFunction {
+    pub name: crux::AtomId,
+    pub function: usize,
+}
+
+/// A function template: its compiled chunk, creation form and source AST.
+#[derive(Debug)]
+pub struct FunctionTemplate {
+    pub chunk: Rc<Chunk>,
+    pub source: FunctionSource,
+    pub creation: FunctionCreation,
+    /// Strictness of the code surrounding the function's definition site.
+    pub enclosing_strict: bool,
+}
+
+/// How a function template is instantiated when its expression is evaluated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FunctionCreation {
+    Declaration,
+    Expression,
+    Arrow,
+}
+
+/// The AST source retained for the existing function-object constructors.
+#[derive(Debug, Clone)]
+pub enum FunctionSource {
+    Ordinary(syntax::ast::Function),
+    Arrow {
+        is_async: bool,
+        params: Vec<syntax::ast::BindingElement>,
+        body: syntax::ast::ArrowBody,
+        span: crux::Span,
+    },
 }
 
 /// Pack an instruction word: `op:8 | a:8 | b:8 | c:8`.
