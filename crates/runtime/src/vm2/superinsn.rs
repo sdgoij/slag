@@ -169,6 +169,7 @@ pub static PATTERNS: &[(SuperKind, &[u8])] = &[
     (SuperKind::GeJumpIfFalse, &[op::GE_NUM, op::JUMP_IF_FALSE]),
     (SuperKind::LtJumpIfTrue, &[op::LT_NUM, op::JUMP_IF_TRUE]),
     (SuperKind::IntGetPropAdd, &[op::INT_GET_PROP, op::INT_ADD]),
+    (SuperKind::IntGetIndexAdd, &[op::INT_GET_INDEX, op::INT_ADD]),
 ];
 
 #[derive(Clone, Copy)]

@@ -1948,9 +1948,17 @@ impl Compiler {
         Some(plan)
     }
 
-    fn record_int_object(&mut self, atom: crux::AtomId, plan: &mut IntLoopPlan) -> bool {
-        if plan.object_indices.contains_key(&atom) {
-            return true;
+    fn record_int_object(
+        &mut self,
+        atom: crux::AtomId,
+        kind: IntObjectKind,
+        plan: &mut IntLoopPlan,
+    ) -> bool {
+        if let Some(index) = plan.object_indices.get(&atom).copied() {
+            return plan
+                .objects
+                .get(index)
+                .is_some_and(|object| object.kind == kind);
         }
         let target = match self.resolve_local(atom) {
             Some(binding) => match (binding.kind, binding.storage) {
@@ -1970,6 +1978,7 @@ impl Compiler {
             atom,
             target,
             register,
+            kind,
         });
         true
     }
@@ -2019,15 +2028,21 @@ impl Compiler {
                 if member.optional {
                     return false;
                 }
-                let MemberProperty::Name(name) = &member.property else {
-                    return false;
-                };
                 let ExprKind::Ident(atom) = &member.object.kind else {
                     return false;
                 };
-                self.record_int_object(*atom, plan) && {
-                    plan.record_read(*atom, *name);
-                    true
+                match &member.property {
+                    MemberProperty::Name(name) => {
+                        self.record_int_object(*atom, IntObjectKind::Named, plan) && {
+                            plan.record_read(*atom, *name);
+                            true
+                        }
+                    }
+                    MemberProperty::Computed(key) => {
+                        self.record_int_object(*atom, IntObjectKind::Dense, plan)
+                            && self.analyze_int_expr(key, plan)
+                    }
+                    MemberProperty::Private(_) => false,
                 }
             }
             ExprKind::Assign { op, target, value } => {
@@ -2150,10 +2165,17 @@ impl Compiler {
             })
             .collect::<Result<Vec<_>, JsError>>()?
             .into_boxed_slice();
+        let dense: Box<[u8]> = plan
+            .objects
+            .iter()
+            .filter(|object| object.kind == IntObjectKind::Dense)
+            .map(|object| object.register)
+            .collect();
         self.int_regions.push(IntRegion {
             binds,
             globals,
             hoists,
+            dense,
             fallback: 0,
             exit: 0,
         });
@@ -2162,6 +2184,9 @@ impl Compiler {
             if let IntPlanTarget::Global(name_index) = object.target {
                 self.emit_imm(op::LOAD_GLOBAL, object.register, 0, 0, name_index);
             }
+        }
+        if !self.int_regions[region_index as usize].dense.is_empty() {
+            self.emit_imm(op::INT_CHECK_DENSE, 0, 0, 0, region_index);
         }
         if !self.int_regions[region_index as usize].hoists.is_empty() {
             self.emit_imm(op::INT_HOIST_PROPS, 0, 0, 0, region_index);
@@ -2375,22 +2400,36 @@ impl Compiler {
                 Ok(dest)
             }
             ExprKind::Member(member) => {
-                let MemberProperty::Name(name) = &member.property else {
+                if member.optional {
                     return Err(unsupported_error("int loop member"));
-                };
+                }
                 let ExprKind::Ident(atom) = &member.object.kind else {
                     return Err(unsupported_error("int loop member"));
                 };
-                if let Some(temp) = plan.hoist_temp(*atom, *name) {
-                    return Ok(temp);
+                match &member.property {
+                    MemberProperty::Name(name) => {
+                        if let Some(temp) = plan.hoist_temp(*atom, *name) {
+                            return Ok(temp);
+                        }
+                        let object = plan.object_register(*atom)?;
+                        let site = self.alloc_member_site();
+                        let dest = self.alloc()?;
+                        let base = self.next_reg;
+                        self.emit_imm(op::INT_GET_PROP, dest, object, site, *name);
+                        self.next_reg = base;
+                        Ok(dest)
+                    }
+                    MemberProperty::Computed(key) => {
+                        let receiver = plan.object_register(*atom)?;
+                        let dest = self.alloc()?;
+                        let base = self.next_reg;
+                        let key = self.compile_int_expr(key, plan, false)?;
+                        self.emit(op::INT_GET_INDEX, dest, receiver, key);
+                        self.next_reg = base;
+                        Ok(dest)
+                    }
+                    MemberProperty::Private(_) => Err(unsupported_error("int loop member")),
                 }
-                let object = plan.object_register(*atom)?;
-                let site = self.alloc_member_site();
-                let dest = self.alloc()?;
-                let base = self.next_reg;
-                self.emit_imm(op::INT_GET_PROP, dest, object, site, *name);
-                self.next_reg = base;
-                Ok(dest)
             }
             ExprKind::Assign {
                 op: assign_op,
@@ -3329,10 +3368,17 @@ enum IntPlanTarget {
     Global(u32),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IntObjectKind {
+    Named,
+    Dense,
+}
+
 struct IntObject {
     atom: crux::AtomId,
     target: IntPlanTarget,
     register: u8,
+    kind: IntObjectKind,
 }
 
 struct IntHoistPlan {

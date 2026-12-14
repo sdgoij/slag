@@ -215,7 +215,7 @@ pub mod op {
     /// Dedicated opcodes for every fused superinstruction pattern, each with
     /// the pattern's operand record index as its immediate word.
     pub const SUPER_FIRST: u8 = 105;
-    pub const SUPER_LAST: u8 = super_op(SuperKind::IntGetPropAdd);
+    pub const SUPER_LAST: u8 = super_op(SuperKind::IntGetIndexAdd);
 
     pub const SUPER_GLOBAL_GLOBAL_IMM_AND_INDEX_ADD_STORE_MOVE_MOVE: u8 =
         super_op(SuperKind::GlobalGlobalImmAndIndexAddStoreMoveMove);
@@ -251,6 +251,8 @@ pub mod op {
     pub const SUPER_LT_JUMP_IF_TRUE: u8 = super_op(SuperKind::LtJumpIfTrue);
     /// Fused `INT_GET_PROP` followed by `INT_ADD`.
     pub const SUPER_INT_GET_PROP_ADD: u8 = super_op(SuperKind::IntGetPropAdd);
+    /// Fused `INT_GET_INDEX` followed by `INT_ADD`.
+    pub const SUPER_INT_GET_INDEX_ADD: u8 = super_op(SuperKind::IntGetIndexAdd);
     /// Member call to a recognized builtin intrinsic; the immediate packs the
     /// intrinsic index in its low byte and the call-site cache index above it.
     pub const CALL_INTRINSIC: u8 = SUPER_LAST + 1;
@@ -294,6 +296,15 @@ pub mod op {
     /// property is an int32, stored to the hoist's int temp; any miss jumps to
     /// the region's boxed fallback. imm = the region index.
     pub const INT_HOIST_PROPS: u8 = TEMPLATE_OBJECT + 1;
+    /// Entry guard: each dense-array receiver register must hold an Array with
+    /// dense elements; any miss jumps to the region's boxed fallback. imm = the
+    /// region index.
+    pub const INT_CHECK_DENSE: u8 = INT_HOIST_PROPS + 1;
+    /// Read a dense Array element at a boxed receiver register using an int key
+    /// register and store it as an int register; any non-array, non-dense,
+    /// out-of-bounds, hole or non-int32 element exits to the region's boxed
+    /// fallback. a = int dest, b = boxed receiver register, c = int key.
+    pub const INT_GET_INDEX: u8 = INT_CHECK_DENSE + 1;
 }
 
 const MAX_SUPER_STEPS: usize = 9;
@@ -412,6 +423,7 @@ pub enum SuperKind {
     GeJumpIfFalse,
     LtJumpIfTrue,
     IntGetPropAdd,
+    IntGetIndexAdd,
 }
 
 /// A fused instruction: its pattern tag and constituent steps in execution
@@ -500,6 +512,8 @@ pub struct IntRegion {
     /// before boxed object registers are loaded for member reads.
     pub globals: Box<[u32]>,
     pub hoists: Box<[IntHoist]>,
+    /// Boxed receiver registers that must hold dense Arrays on entry.
+    pub dense: Box<[u8]>,
     pub fallback: u32,
     pub exit: u32,
 }
@@ -634,6 +648,7 @@ pub const fn has_imm(opcode: u8) -> bool {
             | op::OBJECT_DEFINE
             | op::TEMPLATE_OBJECT
             | op::INT_HOIST_PROPS
+            | op::INT_CHECK_DENSE
     ) || (opcode >= op::SUPER_FIRST && opcode <= op::SUPER_LAST)
 }
 

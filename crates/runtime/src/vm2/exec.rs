@@ -991,6 +991,30 @@ fn run_frame(
                     ip = region.fallback as usize;
                 }
             }
+            op::INT_CHECK_DENSE => {
+                let index = imm!() as usize;
+                let Some(region) = chunk.int_regions.get(index) else {
+                    return Err(malformed("int region index out of range").into());
+                };
+                let mut valid = true;
+                for receiver in &region.dense {
+                    let Some(base) = regs.get(*receiver as usize).copied() else {
+                        valid = false;
+                        break;
+                    };
+                    let Some(object) = base.as_object() else {
+                        valid = false;
+                        break;
+                    };
+                    if object.array_length_dense().is_none() {
+                        valid = false;
+                        break;
+                    }
+                }
+                if !valid {
+                    ip = region.fallback as usize;
+                }
+            }
             op::INT_ENTER => {
                 let index = imm!() as usize;
                 let Some(region) = chunk.int_regions.get(index) else {
@@ -1094,6 +1118,17 @@ fn run_frame(
                     int_valid = false;
                     ip = int_exit;
                 }
+            }
+            op::INT_GET_INDEX => {
+                let Some(value) = dense_int_load(regs, ints, b, c) else {
+                    int_valid = false;
+                    ip = int_exit;
+                    continue;
+                };
+                let Some(dest) = ints.get_mut(a) else {
+                    return Err(malformed("int register index out of range").into());
+                };
+                *dest = value;
             }
             op::MAKE_FUNCTION => {
                 let index = imm!() as usize;
@@ -1361,6 +1396,35 @@ fn run_frame(
                 let right = ints[s[1].c as usize];
                 if let Some(result) = left.checked_add(right) {
                     ints[s[1].a as usize] = result;
+                } else {
+                    int_valid = false;
+                    ip = int_exit;
+                }
+            }
+            op::SUPER_INT_GET_INDEX_ADD => {
+                let insn = super_insn!();
+                let s = &insn.steps;
+                let Some(fetched) = dense_int_load(regs, ints, s[0].b as usize, s[0].c as usize)
+                else {
+                    int_valid = false;
+                    ip = int_exit;
+                    continue;
+                };
+                let Some(fetch_dest) = ints.get_mut(s[0].a as usize) else {
+                    return Err(malformed("int register index out of range").into());
+                };
+                *fetch_dest = fetched;
+                let Some(&left) = ints.get(s[1].b as usize) else {
+                    return Err(malformed("int register index out of range").into());
+                };
+                let Some(&right) = ints.get(s[1].c as usize) else {
+                    return Err(malformed("int register index out of range").into());
+                };
+                if let Some(result) = left.checked_add(right) {
+                    let Some(dest) = ints.get_mut(s[1].a as usize) else {
+                        return Err(malformed("int register index out of range").into());
+                    };
+                    *dest = result;
                 } else {
                     int_valid = false;
                     ip = int_exit;
@@ -2656,6 +2720,12 @@ fn dense_index_load(base: Value, index: Value) -> Option<Value> {
     let elements = slots.elements();
     let value = *elements.get(slot)?;
     (!value.is_hole()).then_some(value)
+}
+
+fn dense_int_load(registers: &[Value], ints: &[i32], receiver: usize, key: usize) -> Option<i32> {
+    let base = *registers.get(receiver)?;
+    let index = *ints.get(key)?;
+    dense_index_load(base, Value::Number(index as f64)).and_then(int32_of_value)
 }
 
 fn dense_index_store(base: Value, index: Value, value: Value) -> bool {

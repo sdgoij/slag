@@ -99,6 +99,21 @@ mod tests {
             .to_string_lossy()
     }
 
+    fn assert_number_both(source: &str, expected: f64) {
+        let fused = run_vm2_with_fusion(source, true)
+            .unwrap_or_else(|error| panic!("fused run failed: {error}"));
+        let unfused = run_vm2_with_fusion(source, false)
+            .unwrap_or_else(|error| panic!("unfused run failed: {error}"));
+        assert_eq!(fused.as_number(), Some(expected), "source: {source}");
+        assert_eq!(unfused.as_number(), Some(expected), "source: {source}");
+        assert_eq!(fused, unfused, "source: {source}");
+    }
+
+    fn compiled_chunk(source: &str, fuse: bool) -> Chunk {
+        let program = parser::parse_script(source).expect("parse");
+        compiler::compile_script_with(&program, false, fuse).expect("compile")
+    }
+
     #[test]
     fn lexical_declarations_shadow_and_enforce_tdz_and_const() {
         assert_eq!(
@@ -400,6 +415,188 @@ mod tests {
             number("var s = 2147483647; for (var i = 0; i < 3; i++) { s = s + 1; } s"),
             2_147_483_650.0
         );
+    }
+
+    #[test]
+    fn dense_array_reads_compile_to_an_int_region() {
+        let source = "var a = [1, 2, 3, 4, 5, 6, 7, 8]; var s = 0;\
+                      for (var i = 0; i < 2000; i++) { s += a[i & 7]; } s";
+        let fused = compiled_chunk(source, true);
+        assert_eq!(fused.int_regions.len(), 1);
+        assert_eq!(fused.int_regions[0].dense.len(), 1);
+        let mut has_super = false;
+        let mut ip = 0;
+        while ip < fused.code.len() {
+            let (opcode, _, _, _) = super::bytecode::unpack(fused.code[ip]);
+            if opcode == super::bytecode::op::SUPER_INT_GET_INDEX_ADD {
+                has_super = true;
+            }
+            ip += 1 + usize::from(super::bytecode::has_imm(opcode));
+        }
+        assert!(has_super, "the dense read and add fuse");
+
+        let direct = "var a = [1, 2, 3, 4]; var s = 0;\
+                      for (var i = 0; i < 4; i++) { s += a[i] * 2; } s";
+        let chunk = compiled_chunk(direct, true);
+        let mut has_get_index = false;
+        let mut ip = 0;
+        while ip < chunk.code.len() {
+            let (opcode, _, _, _) = super::bytecode::unpack(chunk.code[ip]);
+            if opcode == super::bytecode::op::INT_GET_INDEX {
+                has_get_index = true;
+            }
+            ip += 1 + usize::from(super::bytecode::has_imm(opcode));
+        }
+        assert!(has_get_index, "a non-add consumer emits INT_GET_INDEX");
+    }
+
+    #[test]
+    fn dense_array_reads_match_the_boxed_path() {
+        let steady = "var a = [1, 2, 3, 4, 5, 6, 7, 8]; var s = 0;\
+                      for (var i = 0; i < 2000; i++) { s += a[i & 7]; } s";
+        assert_number_both(steady, 9000.0);
+
+        let boxed = "var a = [1, 2, 3, 4, 5, 6, 7, 8]; var s = 0;\
+                     for (var i = 0; i < 2000; i++) { s += a[i & 7]; if (i < 0) {} } s";
+        assert_eq!(number(boxed), 9000.0);
+        assert_number_both(
+            "var a = [1, 2, 3, 4]; var s = 0;\
+             for (var i = 0; i < 4; i++) { s += a[i] * 2; } s",
+            20.0,
+        );
+        assert_number_both(
+            "var a = [1, 2, 3, 4]; var s = 0;\
+             for (var i = 0; i < 4; i++) { s = a[i] * 2; } s",
+            8.0,
+        );
+    }
+
+    #[test]
+    fn dense_array_invalid_indices_bail_to_the_boxed_path() {
+        assert_number_both(
+            "var a = [1, 2, 3]; var s = 0;\
+             for (var i = 0; i < 5; i++) { s += a[i] | 0; } s",
+            6.0,
+        );
+        assert_number_both(
+            "var a = [10, 20, 30]; var s = 0;\
+             for (var i = 0; i < 4; i++) { s += a[i - 1] | 0; } s",
+            60.0,
+        );
+        assert_number_both(
+            "var a = [1, 2, 3]; var s = 0;\
+             for (var i = 0; i < 3; i++) { s += a[-1] | 0; } s",
+            0.0,
+        );
+        assert_number_both(
+            "var a = [1, 2, 3, 4]; var s = 0;\
+             for (var i = 0; i < 4; i++) { s += a[i * 0.5] | 0; } s",
+            3.0,
+        );
+        assert_number_both(
+            "var a = [1, 2, 3]; var s = 0;\
+             for (var i = 0.5; i < 3; i++) { s += a[i & 0] | 0; } s",
+            3.0,
+        );
+    }
+
+    #[test]
+    fn dense_array_holes_bail_to_the_boxed_path() {
+        assert_number_both(
+            "var a = [1, 2, 3]; Reflect.deleteProperty(a, '1'); var s = 0;\
+             for (var i = 0; i < 4; i++) { s += a[i] | 0; } s",
+            4.0,
+        );
+        assert_number_both(
+            "var a = [1, 2, 3, 4]; Reflect.deleteProperty(a, '2'); var s = 0;\
+             for (var i = 0; i < 4; i++) { s += a[i] | 0; } s",
+            7.0,
+        );
+    }
+
+    #[test]
+    fn dense_array_guard_declines_non_arrays() {
+        assert_number_both(
+            "var a = { length: 1 }; a[0] = 7; var s = 0;\
+             for (var i = 0; i < 3; i++) { s += a[i & 0] | 0; } s",
+            21.0,
+        );
+        assert_number_both(
+            "var a = new Int32Array([1, 2, 3, 4]); var s = 0;\
+             for (var i = 0; i < 4; i++) { s += a[i]; } s",
+            10.0,
+        );
+    }
+
+    #[test]
+    fn dense_array_reads_refresh_after_mutation_and_reassignment() {
+        assert_number_both(
+            "var a = [1, 2, 3, 4]; var s = 0;\
+             for (var i = 0; i < 4; i++) { s += a[i]; }\
+             a[1] = 20;\
+             for (var i = 0; i < 4; i++) { s += a[i]; }\
+             a = [10, 20, 30, 40];\
+             for (var i = 0; i < 4; i++) { s += a[i]; } s",
+            138.0,
+        );
+        assert_number_both(
+            "function sum(a) { var s = 0; for (var i = 0; i < 3; i++) { s += a[i]; } return s; }\
+             var first = sum([1, 2, 3]); var second = sum([10, 20, 30]);\
+             first * 100 + second",
+            660.0,
+        );
+    }
+
+    #[test]
+    fn dense_array_non_int_elements_bail_to_the_boxed_path() {
+        assert_number_both(
+            "var a = [1, 2, 1.5, 4]; var s = 0;\
+             for (var i = 0; i < 4; i++) { s += a[i]; } s",
+            8.5,
+        );
+        assert_number_both(
+            "var a = ['2', '3']; var s = 0;\
+             for (var i = 0; i < 2; i++) { s += a[i] * 1; } s",
+            5.0,
+        );
+        assert_number_both(
+            "var a = [2147483648, 1]; var s = 0;\
+             for (var i = 0; i < 2; i++) { s += a[i]; } s",
+            2_147_483_649.0,
+        );
+    }
+
+    #[test]
+    fn dense_array_accessors_bail_to_the_boxed_path() {
+        assert_number_both(
+            "var n = 0;\
+             var a = [1, 2, 3];\
+             Object.defineProperty(a, '1', { get: function () { n++; return 5; } });\
+             var s = 0;\
+             for (var i = 0; i < 3; i++) { s += a[i]; }\
+             s * 10 + n",
+            91.0,
+        );
+        assert_number_both(
+            "var proto = {};\
+             var n = 0;\
+             Object.defineProperty(proto, '1', { get: function () { n++; return 7; } });\
+             var a = [1];\
+             Object.setPrototypeOf(a, proto);\
+             a.length = 2;\
+             var s = 0;\
+             for (var i = 0; i < 2; i++) { s += a[i]; }\
+             s * 10 + n",
+            81.0,
+        );
+    }
+
+    #[test]
+    fn dense_array_mixed_named_and_computed_reads_decline_the_int_region() {
+        let source = "var a = [1, 2]; var s = 0;\
+                      for (var i = 0; i < 2; i++) { s += a[i] + a.length; } s";
+        assert!(compiled_chunk(source, true).int_regions.is_empty());
+        assert_number_both(source, 7.0);
     }
 
     #[test]
