@@ -14,6 +14,7 @@ use std::rc::Rc;
 use crux::error::{ErrorKind, JsError};
 use crux::handle::Handle;
 use crux::heap::{GcAny, RootSource, Trace};
+use crux::object::{INLINE_FIELDS, ObjectKind, PropertyKind};
 use crux::property::PropertyKey;
 use crux::string::JsString;
 use crux::value::{Value, ValueKind};
@@ -25,7 +26,7 @@ use crate::context::{
 };
 use crate::env::{EnvRef, new_declarative_environment};
 
-use super::bytecode::{Chunk, FunctionCreation, FunctionSource, FunctionTemplate, op};
+use super::bytecode::{Chunk, FunctionCreation, FunctionSource, FunctionTemplate, MemberCell, op};
 
 /// Run a compiled script body to completion and return the completion value.
 pub fn run(agent: &mut crate::agent::Agent, chunk: Chunk) -> Result<Value, JsError> {
@@ -266,6 +267,134 @@ fn execute(agent: &mut crate::agent::Agent, state: &mut ExecState) -> Result<Val
                 base + c,
                 BinaryOp::GreaterEqual,
             )?,
+            op::ADD_NUM => fast_binary(
+                agent,
+                &mut state.stack,
+                base + a,
+                base + b,
+                base + c,
+                BinaryOp::Add,
+            )?,
+            op::SUB_NUM => fast_binary(
+                agent,
+                &mut state.stack,
+                base + a,
+                base + b,
+                base + c,
+                BinaryOp::Sub,
+            )?,
+            op::MUL_NUM => fast_binary(
+                agent,
+                &mut state.stack,
+                base + a,
+                base + b,
+                base + c,
+                BinaryOp::Mul,
+            )?,
+            op::DIV_NUM => fast_binary(
+                agent,
+                &mut state.stack,
+                base + a,
+                base + b,
+                base + c,
+                BinaryOp::Div,
+            )?,
+            op::REM_NUM => fast_binary(
+                agent,
+                &mut state.stack,
+                base + a,
+                base + b,
+                base + c,
+                BinaryOp::Rem,
+            )?,
+            op::EXP_NUM => fast_binary(
+                agent,
+                &mut state.stack,
+                base + a,
+                base + b,
+                base + c,
+                BinaryOp::Exp,
+            )?,
+            op::BIT_AND_NUM => fast_binary(
+                agent,
+                &mut state.stack,
+                base + a,
+                base + b,
+                base + c,
+                BinaryOp::BitAnd,
+            )?,
+            op::BIT_OR_NUM => fast_binary(
+                agent,
+                &mut state.stack,
+                base + a,
+                base + b,
+                base + c,
+                BinaryOp::BitOr,
+            )?,
+            op::BIT_XOR_NUM => fast_binary(
+                agent,
+                &mut state.stack,
+                base + a,
+                base + b,
+                base + c,
+                BinaryOp::BitXor,
+            )?,
+            op::SHL_NUM => fast_binary(
+                agent,
+                &mut state.stack,
+                base + a,
+                base + b,
+                base + c,
+                BinaryOp::LeftShift,
+            )?,
+            op::SHR_NUM => fast_binary(
+                agent,
+                &mut state.stack,
+                base + a,
+                base + b,
+                base + c,
+                BinaryOp::RightShift,
+            )?,
+            op::USHR_NUM => fast_binary(
+                agent,
+                &mut state.stack,
+                base + a,
+                base + b,
+                base + c,
+                BinaryOp::UnsignedRightShift,
+            )?,
+            op::LT_NUM => fast_binary(
+                agent,
+                &mut state.stack,
+                base + a,
+                base + b,
+                base + c,
+                BinaryOp::LessThan,
+            )?,
+            op::GT_NUM => fast_binary(
+                agent,
+                &mut state.stack,
+                base + a,
+                base + b,
+                base + c,
+                BinaryOp::GreaterThan,
+            )?,
+            op::LE_NUM => fast_binary(
+                agent,
+                &mut state.stack,
+                base + a,
+                base + b,
+                base + c,
+                BinaryOp::LessEqual,
+            )?,
+            op::GE_NUM => fast_binary(
+                agent,
+                &mut state.stack,
+                base + a,
+                base + b,
+                base + c,
+                BinaryOp::GreaterEqual,
+            )?,
             op::EQ => binary(
                 agent,
                 &mut state.stack,
@@ -360,11 +489,10 @@ fn execute(agent: &mut crate::agent::Agent, state: &mut ExecState) -> Result<Val
             }
             op::GET_PROP_NAME => {
                 let index = fetch_imm(state, frame_idx)?;
-                let name = name_of(state, frame_idx, index)?;
-                let key = PropertyKey::from_js_string(&name);
-                let base_value = state.stack[base + b];
-                let value = crate::context::get_property_key(agent, &base_value, &key, base_value)?;
-                state.stack[base + a] = value;
+                let ExecState { stack, frames } = &mut *state;
+                let chunk = &frames[frame_idx].chunk;
+                let regs = StepRegs { base, a, b, c };
+                get_named_property(agent, chunk, stack, regs, index)?;
             }
             op::GET_PROP_COMPUTED => {
                 let key = crate::context::to_property_key(agent, &state.stack[base + c])?;
@@ -374,15 +502,10 @@ fn execute(agent: &mut crate::agent::Agent, state: &mut ExecState) -> Result<Val
             }
             op::SET_PROP_NAME => {
                 let index = fetch_imm(state, frame_idx)?;
-                let name = name_of(state, frame_idx, index)?;
-                let key = PropertyKey::from_js_string(&name);
-                put_property(
-                    agent,
-                    state.stack[base + a],
-                    key,
-                    state.stack[base + b],
-                    strict,
-                )?;
+                let ExecState { stack, frames } = &mut *state;
+                let chunk = &frames[frame_idx].chunk;
+                let regs = StepRegs { base, a, b, c };
+                set_named_property(agent, chunk, stack, regs, index, strict)?;
             }
             op::SET_PROP_COMPUTED => {
                 let key = crate::context::to_property_key(agent, &state.stack[base + b])?;
@@ -414,11 +537,8 @@ fn execute(agent: &mut crate::agent::Agent, state: &mut ExecState) -> Result<Val
                 state.stack[base + a] = value;
             }
             op::GET_INDEX => {
-                let base_value = state.stack[base + b];
-                let index = state.stack[base + c];
-                let key = index_key(agent, index)?;
-                let value = crate::context::get_property_key(agent, &base_value, &key, base_value)?;
-                state.stack[base + a] = value;
+                let regs = StepRegs { base, a, b, c };
+                get_indexed_property(agent, &mut state.stack, regs)?;
             }
             op::SET_INDEX => {
                 let index = state.stack[base + b];
@@ -608,6 +728,15 @@ fn execute(agent: &mut crate::agent::Agent, state: &mut ExecState) -> Result<Val
                 };
                 agent.running_context_mut()?.lexical_environment = old_env;
             }
+            op::SUPER => {
+                let super_index = fetch_imm(state, frame_idx)? as usize;
+                let chunk = Rc::clone(&state.frames[frame_idx].chunk);
+                let super_insn = chunk
+                    .supers
+                    .get(super_index)
+                    .ok_or_else(|| malformed("superinstruction index out of range"))?;
+                execute_super(agent, state, frame_idx, &chunk, super_insn)?;
+            }
             op::MAKE_FUNCTION => {
                 let index = fetch_imm(state, frame_idx)? as usize;
                 let (template, env) = {
@@ -780,6 +909,109 @@ fn binary(
     Ok(())
 }
 
+fn fast_binary(
+    agent: &mut crate::agent::Agent,
+    registers: &mut [Value],
+    dest: usize,
+    left: usize,
+    right: usize,
+    operator: BinaryOp,
+) -> Result<(), JsError> {
+    let value = fast_binary_value(agent, operator, registers[left], registers[right])?;
+    registers[dest] = value;
+    Ok(())
+}
+
+fn fast_binary_value(
+    agent: &mut crate::agent::Agent,
+    operator: BinaryOp,
+    left: Value,
+    right: Value,
+) -> Result<Value, JsError> {
+    if let Some(value) = numeric_fast_binary_op(operator, left, right) {
+        Ok(value)
+    } else {
+        crate::expr::apply_binary(agent, operator, &left, &right)
+    }
+}
+
+fn fast_binary_operator(opcode: u8) -> Option<BinaryOp> {
+    match opcode {
+        op::ADD_NUM => Some(BinaryOp::Add),
+        op::SUB_NUM => Some(BinaryOp::Sub),
+        op::MUL_NUM => Some(BinaryOp::Mul),
+        op::DIV_NUM => Some(BinaryOp::Div),
+        op::REM_NUM => Some(BinaryOp::Rem),
+        op::EXP_NUM => Some(BinaryOp::Exp),
+        op::BIT_AND_NUM => Some(BinaryOp::BitAnd),
+        op::BIT_OR_NUM => Some(BinaryOp::BitOr),
+        op::BIT_XOR_NUM => Some(BinaryOp::BitXor),
+        op::SHL_NUM => Some(BinaryOp::LeftShift),
+        op::SHR_NUM => Some(BinaryOp::RightShift),
+        op::USHR_NUM => Some(BinaryOp::UnsignedRightShift),
+        op::LT_NUM => Some(BinaryOp::LessThan),
+        op::GT_NUM => Some(BinaryOp::GreaterThan),
+        op::LE_NUM => Some(BinaryOp::LessEqual),
+        op::GE_NUM => Some(BinaryOp::GreaterEqual),
+        _ => None,
+    }
+}
+
+fn to_int32_number(number: f64) -> i32 {
+    if (-2_147_483_648.0..=2_147_483_647.0).contains(&number) {
+        number as i32
+    } else {
+        crux::convert::to_int32(number)
+    }
+}
+
+fn to_uint32_number(number: f64) -> u32 {
+    if (0.0..=4_294_967_295.0).contains(&number) {
+        number as u32
+    } else {
+        crux::convert::to_uint32(number)
+    }
+}
+
+fn numeric_fast_binary_op(operator: BinaryOp, left: Value, right: Value) -> Option<Value> {
+    if matches!(operator, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul)
+        && let (Some(a), Some(b)) = (left.as_smi(), right.as_smi())
+    {
+        let result = match operator {
+            BinaryOp::Add => a.checked_add(b),
+            BinaryOp::Sub => a.checked_sub(b),
+            BinaryOp::Mul => a.checked_mul(b),
+            _ => None,
+        };
+        return result.map(|value| Value::Number(value as f64));
+    }
+    let (Some(a), Some(b)) = (left.as_number(), right.as_number()) else {
+        return None;
+    };
+    let result = match operator {
+        BinaryOp::Add => a + b,
+        BinaryOp::Sub => a - b,
+        BinaryOp::Mul => a * b,
+        BinaryOp::Div => a / b,
+        BinaryOp::Rem => a % b,
+        BinaryOp::Exp => return Some(Value::Number(crate::expr::number_exponentiate(a, b))),
+        BinaryOp::LeftShift => (to_int32_number(a) << (to_uint32_number(b) & 0x1F)) as f64,
+        BinaryOp::RightShift => (to_int32_number(a) >> (to_uint32_number(b) & 0x1F)) as f64,
+        BinaryOp::UnsignedRightShift => {
+            (to_uint32_number(a) >> (to_uint32_number(b) & 0x1F)) as f64
+        }
+        BinaryOp::BitAnd => (to_int32_number(a) & to_int32_number(b)) as f64,
+        BinaryOp::BitXor => (to_int32_number(a) ^ to_int32_number(b)) as f64,
+        BinaryOp::BitOr => (to_int32_number(a) | to_int32_number(b)) as f64,
+        BinaryOp::LessThan => return Some(Value::Boolean(a < b)),
+        BinaryOp::GreaterThan => return Some(Value::Boolean(a > b)),
+        BinaryOp::LessEqual => return Some(Value::Boolean(a <= b)),
+        BinaryOp::GreaterEqual => return Some(Value::Boolean(a >= b)),
+        _ => return None,
+    };
+    Some(Value::Number(result))
+}
+
 fn unary(
     agent: &mut crate::agent::Agent,
     registers: &mut [Value],
@@ -807,6 +1039,254 @@ fn put_property(
         private_name: None,
     };
     put_value(agent, &reference, value)
+}
+
+fn name_from_chunk(chunk: &Chunk, index: u32) -> Result<Handle<JsString>, JsError> {
+    chunk
+        .consts
+        .get(index as usize)
+        .and_then(|value| value.as_string())
+        .ok_or_else(|| malformed("name is not a pooled string"))
+}
+
+fn member_cell_at(chunk: &Chunk, site: usize) -> Option<MemberCell> {
+    chunk.member_cells.get(site).map(std::cell::Cell::get)
+}
+
+struct StepRegs {
+    base: usize,
+    a: usize,
+    b: usize,
+    c: usize,
+}
+
+fn get_named_property(
+    agent: &mut crate::agent::Agent,
+    chunk: &Chunk,
+    stack: &mut [Value],
+    regs: StepRegs,
+    name_index: u32,
+) -> Result<(), JsError> {
+    let base = regs.base;
+    let site = regs.c;
+    let base_value = stack[base + regs.b];
+    if let Some(cell) = member_cell_at(chunk, site)
+        && cell.map_id != 0
+        && let Some(object) = base_value.as_object()
+        && matches!(object.kind, ObjectKind::Ordinary)
+        && object.map.get().is_some_and(|map| map.id() == cell.map_id)
+        && let Some(value) = object.map_field(cell.slot)
+    {
+        stack[base + regs.a] = value;
+        return Ok(());
+    }
+    let name = name_from_chunk(chunk, name_index)?;
+    let key = PropertyKey::from_js_string(&name);
+    let value = crate::context::get_property_key(agent, &base_value, &key, base_value)?;
+    stack[base + regs.a] = value;
+    update_member_cell(chunk, site, &base_value, &key, false);
+    Ok(())
+}
+
+fn set_named_property(
+    agent: &mut crate::agent::Agent,
+    chunk: &Chunk,
+    stack: &mut [Value],
+    regs: StepRegs,
+    name_index: u32,
+    strict: bool,
+) -> Result<(), JsError> {
+    let base = regs.base;
+    let site = regs.c;
+    let base_value = stack[base + regs.a];
+    let stored_value = stack[base + regs.b];
+    if let Some(cell) = member_cell_at(chunk, site)
+        && cell.map_id != 0
+        && let Some(object) = base_value.as_object()
+        && matches!(object.kind, ObjectKind::Ordinary)
+        && object.map.get().is_some_and(|map| map.id() == cell.map_id)
+        && write_member_slot(&object, cell.slot, stored_value)
+    {
+        return Ok(());
+    }
+    let name = name_from_chunk(chunk, name_index)?;
+    let key = PropertyKey::from_js_string(&name);
+    put_property(agent, base_value, key.clone(), stored_value, strict)?;
+    update_member_cell(chunk, site, &base_value, &key, true);
+    Ok(())
+}
+
+fn get_indexed_property(
+    agent: &mut crate::agent::Agent,
+    stack: &mut [Value],
+    regs: StepRegs,
+) -> Result<(), JsError> {
+    let base = regs.base;
+    let base_value = stack[base + regs.b];
+    let index = stack[base + regs.c];
+    let key = index_key(agent, index)?;
+    let value = crate::context::get_property_key(agent, &base_value, &key, base_value)?;
+    stack[base + regs.a] = value;
+    Ok(())
+}
+
+fn update_member_cell(
+    chunk: &Chunk,
+    site: usize,
+    base: &Value,
+    key: &PropertyKey,
+    require_writable: bool,
+) {
+    let mut next = MemberCell::default();
+    if let Some(object) = base.as_object()
+        && matches!(object.kind, ObjectKind::Ordinary)
+        && let Some(map) = object.map.get()
+        && let Some(ordinal) = map.find(key)
+        && let Some((_, slot, attrs)) = map.descriptor_at(ordinal)
+        && (!require_writable || attrs.writable())
+        && object.map_field(slot).is_some()
+    {
+        next = MemberCell {
+            map_id: map.id(),
+            slot,
+        };
+    }
+    if let Some(cell) = chunk.member_cells.get(site) {
+        cell.set(next);
+    }
+}
+
+fn write_member_slot(object: &Handle<crux::object::JsObject>, slot: usize, value: Value) -> bool {
+    if object.props_deferred.get() {
+        if slot < INLINE_FIELDS && object.deferred_field_write_at(slot, value) {
+            object.bump_generation();
+            return true;
+        }
+        return false;
+    }
+    let mut props = object.properties.borrow_mut();
+    let Some((_, property)) = props.get_mut(slot) else {
+        return false;
+    };
+    let PropertyKind::Data {
+        value: cell,
+        writable,
+    } = &mut property.kind
+    else {
+        return false;
+    };
+    if !*writable {
+        return false;
+    }
+    crux::heap::write_barrier(&**object, value);
+    *cell = value;
+    drop(props);
+    if slot < INLINE_FIELDS {
+        object.in_fields[slot].set(value);
+    }
+    object.bump_generation();
+    true
+}
+
+fn execute_super(
+    agent: &mut crate::agent::Agent,
+    state: &mut ExecState,
+    frame_idx: usize,
+    chunk: &Chunk,
+    super_insn: &super::bytecode::SuperInsn,
+) -> Result<(), JsError> {
+    let base = state.frames[frame_idx].base;
+    let strict = state.frames[frame_idx].strict;
+    let ExecState { stack, frames } = &mut *state;
+    for step in super_insn.steps.iter() {
+        let a = step.a as usize;
+        let b = step.b as usize;
+        let c = step.c as usize;
+        match step.opcode {
+            op::LOAD_CONST => {
+                let value = chunk
+                    .consts
+                    .get(step.imm as usize)
+                    .copied()
+                    .ok_or_else(|| malformed("constant index out of range"))?;
+                stack[base + a] = value;
+            }
+            op::LOAD_IMM => {
+                stack[base + a] = Value::Number((step.imm as i32) as f64);
+            }
+            op::LOAD_UNDEFINED => stack[base + a] = Value::Undefined,
+            op::LOAD_NULL => stack[base + a] = Value::Null,
+            op::LOAD_TRUE => stack[base + a] = Value::Boolean(true),
+            op::LOAD_FALSE => stack[base + a] = Value::Boolean(false),
+            op::MOVE | op::LOAD_LOCAL | op::STORE_LOCAL => {
+                stack[base + a] = stack[base + b];
+            }
+            op::LOAD_GLOBAL => {
+                let name = name_from_chunk(chunk, step.imm)?;
+                let env = frames[frame_idx].env;
+                let reference = resolve_binding_from(env, &name, strict)?;
+                let value = get_value(agent, &reference)?;
+                stack[base + a] = value;
+            }
+            op::STORE_GLOBAL => {
+                let name = name_from_chunk(chunk, step.imm)?;
+                let value = stack[base + a];
+                let env = frames[frame_idx].env;
+                let reference = resolve_binding_from(env, &name, strict)?;
+                put_value(agent, &reference, value)?;
+            }
+            op::GET_PROP_NAME => {
+                let regs = StepRegs { base, a, b, c };
+                get_named_property(agent, chunk, stack, regs, step.imm)?;
+            }
+            op::SET_PROP_NAME => {
+                let regs = StepRegs { base, a, b, c };
+                set_named_property(agent, chunk, stack, regs, step.imm, strict)?;
+            }
+            op::GET_INDEX => {
+                let regs = StepRegs { base, a, b, c };
+                get_indexed_property(agent, stack, regs)?;
+            }
+            opcode @ op::ADD_NUM..=op::GE_NUM => {
+                let operator =
+                    fast_binary_operator(opcode).ok_or_else(|| malformed("unknown opcode"))?;
+                fast_binary(agent, stack, base + a, base + b, base + c, operator)?;
+            }
+            op::INC => {
+                stack[base + a] = update_value(agent, stack[base + a], true)?;
+            }
+            op::DEC => {
+                stack[base + a] = update_value(agent, stack[base + a], false)?;
+            }
+            op::JUMP => {
+                frames[frame_idx].ip = step.imm as usize;
+                break;
+            }
+            op::JUMP_IF_FALSE => {
+                if !crux::convert::to_boolean(&stack[base + a]) {
+                    frames[frame_idx].ip = step.imm as usize;
+                    break;
+                }
+            }
+            op::JUMP_IF_TRUE => {
+                if crux::convert::to_boolean(&stack[base + a]) {
+                    frames[frame_idx].ip = step.imm as usize;
+                    break;
+                }
+            }
+            op::JUMP_IF_NOT_NULLISH => {
+                if !matches!(
+                    stack[base + a].kind(),
+                    ValueKind::Undefined | ValueKind::Null
+                ) {
+                    frames[frame_idx].ip = step.imm as usize;
+                    break;
+                }
+            }
+            _ => return Err(malformed("unfused opcode in superinstruction")),
+        }
+    }
+    Ok(())
 }
 
 /// The property key for an indexed read/write: the memoized decimal key for a
@@ -958,4 +1438,85 @@ fn sync_stack_root(stack: &[Value]) {
             root.stack = (stack.as_ptr(), stack.len());
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn number(value: f64) -> Value {
+        Value::Number(value)
+    }
+
+    fn text(value: &str) -> Value {
+        Value::String(Handle::new(JsString::from_utf8(value)))
+    }
+
+    fn number_of(value: Value) -> f64 {
+        value.as_number().expect("expected a number")
+    }
+
+    #[test]
+    fn numeric_guard_declines_a_string_operand() {
+        assert!(
+            numeric_fast_binary_op(BinaryOp::Add, text("a"), number(1.0)).is_none(),
+            "ADD must fall back so string concatenation keeps its semantics"
+        );
+        assert!(
+            numeric_fast_binary_op(BinaryOp::LessThan, text("a"), number(1.0)).is_none(),
+            "relational comparison with a string must use the generic path"
+        );
+        assert!(numeric_fast_binary_op(BinaryOp::BitOr, text("1"), number(0.0)).is_none());
+    }
+
+    #[test]
+    fn numeric_guard_computes_nan_without_panicking() {
+        let sum = number_of(
+            numeric_fast_binary_op(BinaryOp::Add, number(f64::NAN), number(1.0))
+                .expect("NaN is a Number and takes the numeric path"),
+        );
+        assert!(sum.is_nan());
+        assert_eq!(
+            number_of(
+                numeric_fast_binary_op(BinaryOp::BitOr, number(f64::NAN), number(0.0)).unwrap()
+            ),
+            0.0
+        );
+        assert!(
+            numeric_fast_binary_op(BinaryOp::LessThan, number(f64::NAN), number(0.0))
+                .is_some_and(|value| value == Value::Boolean(false))
+        );
+    }
+
+    #[test]
+    fn numeric_guard_wraps_via_to_int32_and_handles_int32_overflow() {
+        assert!(
+            numeric_fast_binary_op(BinaryOp::Add, Value::smi(i32::MAX), Value::smi(1),).is_none(),
+            "an int32 overflow must fall back to the generic helper"
+        );
+        assert_eq!(
+            number_of(
+                numeric_fast_binary_op(BinaryOp::Add, number(2_147_483_647.0), number(1.0))
+                    .expect("numeric operands take the guarded path")
+            ),
+            2_147_483_648.0
+        );
+        assert_eq!(
+            number_of(
+                numeric_fast_binary_op(BinaryOp::BitOr, number(2_147_483_648.0), number(0.0))
+                    .unwrap()
+            ),
+            -2_147_483_648.0
+        );
+        assert_eq!(
+            number_of(
+                numeric_fast_binary_op(BinaryOp::BitOr, number(4_294_967_296.0), number(0.0))
+                    .unwrap()
+            ),
+            0.0
+        );
+        let negative_zero =
+            number_of(numeric_fast_binary_op(BinaryOp::Add, number(-0.0), number(-0.0)).unwrap());
+        assert_eq!(negative_zero.to_bits(), (-0.0f64).to_bits());
+    }
 }

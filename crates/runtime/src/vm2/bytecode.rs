@@ -10,6 +10,7 @@
 //! by every active VM2 call: a function frame's arguments arrive in its first
 //! registers and its return value leaves in `r0`.
 
+use std::cell::Cell;
 use std::rc::Rc;
 
 use crux::value::Value;
@@ -146,6 +147,26 @@ pub mod op {
     pub const EXIT_SCOPE: u8 = 62;
     /// `r[a]` = instantiate `functions[imm]` with the current environment.
     pub const MAKE_FUNCTION: u8 = 63;
+    /// Guarded numeric binary opcodes. Each checks both operands are Numbers
+    /// and computes directly; any non-number falls back to the generic helper.
+    pub const ADD_NUM: u8 = 64;
+    pub const SUB_NUM: u8 = 65;
+    pub const MUL_NUM: u8 = 66;
+    pub const DIV_NUM: u8 = 67;
+    pub const REM_NUM: u8 = 68;
+    pub const EXP_NUM: u8 = 69;
+    pub const BIT_AND_NUM: u8 = 70;
+    pub const BIT_OR_NUM: u8 = 71;
+    pub const BIT_XOR_NUM: u8 = 72;
+    pub const SHL_NUM: u8 = 73;
+    pub const SHR_NUM: u8 = 74;
+    pub const USHR_NUM: u8 = 75;
+    pub const LT_NUM: u8 = 76;
+    pub const GT_NUM: u8 = 77;
+    pub const LE_NUM: u8 = 78;
+    pub const GE_NUM: u8 = 79;
+    /// Execute a fused step sequence from `supers[imm]`.
+    pub const SUPER: u8 = 80;
 }
 
 /// A compiled function body: instructions, constant pool, and register count.
@@ -169,6 +190,35 @@ pub struct Chunk {
     /// Top-level script function declarations whose existing global function
     /// objects must be associated with their VM2 chunk before the body runs.
     pub hoisted: Vec<HoistedFunction>,
+    /// Per-site member inline caches, addressed by the `c` byte of a
+    /// `GET_PROP_NAME`/`SET_PROP_NAME` instruction. `map_id` 0 is empty.
+    pub member_cells: Vec<Cell<MemberCell>>,
+    /// Fused step sequences addressed by the immediate of `SUPER`.
+    pub supers: Vec<SuperInsn>,
+}
+
+/// One decoded step inside a fused superinstruction.
+#[derive(Debug, Clone, Copy)]
+pub struct SuperStep {
+    pub opcode: u8,
+    pub a: u8,
+    pub b: u8,
+    pub c: u8,
+    pub imm: u32,
+}
+
+/// A fused instruction: the constituent instructions in execution order.
+#[derive(Debug)]
+pub struct SuperInsn {
+    pub steps: Box<[SuperStep]>,
+}
+
+/// A member inline-cache cell: the receiver's map identity and the property's
+/// descriptor offset (the vector slot and inline-field index).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MemberCell {
+    pub map_id: u64,
+    pub slot: usize,
 }
 
 /// One captured-binding environment shape.
@@ -220,6 +270,30 @@ pub enum FunctionSource {
         body: syntax::ast::ArrowBody,
         span: crux::Span,
     },
+}
+
+/// Whether an instruction is followed by one immediate word.
+pub const fn has_imm(opcode: u8) -> bool {
+    matches!(
+        opcode,
+        op::LOAD_CONST
+            | op::LOAD_IMM
+            | op::LOAD_GLOBAL
+            | op::STORE_GLOBAL
+            | op::TYPEOF_NAME
+            | op::JUMP
+            | op::JUMP_IF_FALSE
+            | op::JUMP_IF_TRUE
+            | op::JUMP_IF_NOT_NULLISH
+            | op::GET_PROP_NAME
+            | op::SET_PROP_NAME
+            | op::LOAD_LEXICAL
+            | op::STORE_LEXICAL
+            | op::INIT_BINDING
+            | op::ENTER_SCOPE
+            | op::MAKE_FUNCTION
+            | op::SUPER
+    )
 }
 
 /// Pack an instruction word: `op:8 | a:8 | b:8 | c:8`.

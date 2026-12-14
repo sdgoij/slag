@@ -22,15 +22,23 @@ use syntax::ast::{
 
 use super::bytecode::{
     Chunk, EnvBindingDef, FunctionCreation, FunctionSource, FunctionTemplate, HoistedFunction,
-    ScopeDef, op,
+    MemberCell, ScopeDef, op,
 };
 
 /// Compile a script body. A top-level `function` declaration is bound by
 /// `global_declaration_instantiation`; its VM2 chunk is attached to that
 /// existing function object before the body runs.
 pub fn compile_script(program: &Program, strict: bool) -> Result<Chunk, JsError> {
+    compile_script_with(program, strict, true)
+}
+
+pub(super) fn compile_script_with(
+    program: &Program,
+    strict: bool,
+    fuse: bool,
+) -> Result<Chunk, JsError> {
     let _guard = crate::ir::CompilingGuard::new();
-    let mut compiler = Compiler::new_script(strict);
+    let mut compiler = Compiler::new_script(strict, fuse);
     let mut seen = HashSet::new();
     let mut top_functions = Vec::new();
     for stmt in program.body.iter().rev() {
@@ -117,12 +125,14 @@ struct Compiler {
     scope_defs: Vec<ScopeDef>,
     functions: Vec<Rc<FunctionTemplate>>,
     hoisted: Vec<HoistedFunction>,
+    member_sites: u32,
+    fuse: bool,
     is_function: bool,
 }
 
 impl Compiler {
-    fn new_script(strict: bool) -> Self {
-        let mut compiler = Self::new(strict, 0, 1);
+    fn new_script(strict: bool, fuse: bool) -> Self {
+        let mut compiler = Self::new(strict, 0, 1, fuse);
         compiler.scopes.push(Scope {
             kind: ScopeKind::Script,
             bindings: HashMap::new(),
@@ -130,7 +140,7 @@ impl Compiler {
         compiler
     }
 
-    fn new(strict: bool, params: u16, initial_slots: u16) -> Self {
+    fn new(strict: bool, params: u16, initial_slots: u16, fuse: bool) -> Self {
         Self {
             code: Vec::new(),
             consts: Vec::new(),
@@ -145,12 +155,17 @@ impl Compiler {
             scope_defs: Vec::new(),
             functions: Vec::new(),
             hoisted: Vec::new(),
+            member_sites: 0,
+            fuse,
             is_function: false,
         }
     }
 
     fn finish(self) -> Chunk {
-        Chunk {
+        let member_cells = (0..self.member_sites)
+            .map(|_| std::cell::Cell::new(MemberCell::default()))
+            .collect();
+        let mut chunk = Chunk {
             code: self.code,
             consts: self.consts,
             registers: self.max_reg,
@@ -159,6 +174,22 @@ impl Compiler {
             scopes: self.scope_defs,
             functions: self.functions,
             hoisted: self.hoisted,
+            member_cells,
+            supers: Vec::new(),
+        };
+        if self.fuse {
+            super::superinsn::fuse_chunk(&mut chunk);
+        }
+        chunk
+    }
+
+    fn alloc_member_site(&mut self) -> u8 {
+        if self.member_sites < 255 {
+            let site = self.member_sites as u8;
+            self.member_sites += 1;
+            site
+        } else {
+            255
         }
     }
 
@@ -340,7 +371,7 @@ impl Compiler {
         source: FunctionSource,
         creation: FunctionCreation,
     ) -> Result<usize, JsError> {
-        let template = build_function_template(source, creation, self.strict)?;
+        let template = build_function_template(source, creation, self.strict, self.fuse)?;
         let index = self.functions.len();
         self.functions.push(Rc::new(template));
         Ok(index)
@@ -1032,7 +1063,8 @@ impl Compiler {
                 match &member.property {
                     MemberProperty::Name(atom) => {
                         let name = self.intern_name(*atom);
-                        self.emit_imm(op::GET_PROP_NAME, block, block + 1, 0, name);
+                        let site = self.alloc_member_site();
+                        self.emit_imm(op::GET_PROP_NAME, block, block + 1, site, name);
                     }
                     MemberProperty::Computed(key) => {
                         let mark = self.next_reg;
@@ -1110,7 +1142,8 @@ impl Compiler {
             };
             let mark = self.next_reg;
             let value = self.compile_expr(value)?;
-            self.emit_imm(op::SET_PROP_NAME, dest, value, 0, name);
+            let site = self.alloc_member_site();
+            self.emit_imm(op::SET_PROP_NAME, dest, value, site, name);
             self.next_reg = mark;
         }
         self.next_reg = base;
@@ -1130,7 +1163,8 @@ impl Compiler {
     fn emit_get(&mut self, dest: u8, object: u8, key: &Key) {
         match key {
             Key::Name(name) => {
-                self.emit_imm(op::GET_PROP_NAME, dest, object, 0, *name);
+                let site = self.alloc_member_site();
+                self.emit_imm(op::GET_PROP_NAME, dest, object, site, *name);
             }
             Key::Computed(register) => {
                 self.emit(op::GET_INDEX, dest, object, *register);
@@ -1141,7 +1175,8 @@ impl Compiler {
     fn emit_set(&mut self, object: u8, key: &Key, value: u8) {
         match key {
             Key::Name(name) => {
-                self.emit_imm(op::SET_PROP_NAME, object, value, 0, *name);
+                let site = self.alloc_member_site();
+                self.emit_imm(op::SET_PROP_NAME, object, value, site, *name);
             }
             Key::Computed(register) => {
                 self.emit(op::SET_INDEX, object, *register, value);
@@ -1527,6 +1562,7 @@ fn build_function_template(
     source: FunctionSource,
     creation: FunctionCreation,
     enclosing_strict: bool,
+    fuse: bool,
 ) -> Result<FunctionTemplate, JsError> {
     let (param_elems, body_stmts, arrow_expr, body_strict): (
         &[BindingElement],
@@ -1599,7 +1635,7 @@ fn build_function_template(
         return Err(unsupported_error("more than 256 parameters"));
     }
     let initial_slots = params_count.max(1);
-    let mut compiler = Compiler::new(body_strict, params_count, initial_slots);
+    let mut compiler = Compiler::new(body_strict, params_count, initial_slots, fuse);
     compiler.is_function = true;
     compiler.compile_function_body(&param_atoms, body_stmts.unwrap_or(&[]), arrow_expr)?;
     let chunk = Rc::new(compiler.finish());
@@ -2104,28 +2140,28 @@ enum Key {
 
 fn binary_opcode(binary: BinaryOp) -> u8 {
     match binary {
-        BinaryOp::Exp => op::EXP,
-        BinaryOp::Mul => op::MUL,
-        BinaryOp::Div => op::DIV,
-        BinaryOp::Rem => op::REM,
-        BinaryOp::Add => op::ADD,
-        BinaryOp::Sub => op::SUB,
-        BinaryOp::LeftShift => op::SHL,
-        BinaryOp::RightShift => op::SHR,
-        BinaryOp::UnsignedRightShift => op::USHR,
-        BinaryOp::LessThan => op::LT,
-        BinaryOp::GreaterThan => op::GT,
-        BinaryOp::LessEqual => op::LE,
-        BinaryOp::GreaterEqual => op::GE,
+        BinaryOp::Exp => op::EXP_NUM,
+        BinaryOp::Mul => op::MUL_NUM,
+        BinaryOp::Div => op::DIV_NUM,
+        BinaryOp::Rem => op::REM_NUM,
+        BinaryOp::Add => op::ADD_NUM,
+        BinaryOp::Sub => op::SUB_NUM,
+        BinaryOp::LeftShift => op::SHL_NUM,
+        BinaryOp::RightShift => op::SHR_NUM,
+        BinaryOp::UnsignedRightShift => op::USHR_NUM,
+        BinaryOp::LessThan => op::LT_NUM,
+        BinaryOp::GreaterThan => op::GT_NUM,
+        BinaryOp::LessEqual => op::LE_NUM,
+        BinaryOp::GreaterEqual => op::GE_NUM,
         BinaryOp::In => op::IN,
         BinaryOp::Instanceof => op::INSTANCEOF,
         BinaryOp::Equal => op::EQ,
         BinaryOp::NotEqual => op::NE,
         BinaryOp::StrictEqual => op::STRICT_EQ,
         BinaryOp::StrictNotEqual => op::STRICT_NE,
-        BinaryOp::BitAnd => op::BIT_AND,
-        BinaryOp::BitXor => op::BIT_XOR,
-        BinaryOp::BitOr => op::BIT_OR,
+        BinaryOp::BitAnd => op::BIT_AND_NUM,
+        BinaryOp::BitXor => op::BIT_XOR_NUM,
+        BinaryOp::BitOr => op::BIT_OR_NUM,
     }
 }
 
@@ -2146,6 +2182,16 @@ mod tests {
         };
         assert!(!chunk.code.is_empty());
         assert!(chunk.registers >= 1);
+    }
+
+    #[test]
+    fn hot_scripts_get_superinstructions_and_member_cells() {
+        let chunk = compile(
+            "var o = { a: 1 }; var s = 0; for (var i = 0; i < 10; i++) { s = (s + i) | 0; } s + o.a",
+        )
+        .expect("compile");
+        assert!(!chunk.supers.is_empty());
+        assert!(chunk.member_cells.len() >= 2);
     }
 
     #[test]

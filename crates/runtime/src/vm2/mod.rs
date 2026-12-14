@@ -12,6 +12,7 @@
 mod bytecode;
 mod compiler;
 mod exec;
+mod superinsn;
 
 pub use bytecode::Chunk;
 pub use compiler::compile_script;
@@ -44,7 +45,7 @@ mod tests {
     use super::*;
     use crate::context::ExecutionContext;
 
-    fn run_vm2(source: &str) -> Result<Value, JsError> {
+    fn run_vm2_with_fusion(source: &str, fuse: bool) -> Result<Value, JsError> {
         let mut agent = Agent::new();
         let realm = agent.initialize_host_defined_realm()?;
         let program = parser::parse_script(source)?;
@@ -69,9 +70,16 @@ mod tests {
             &global_env,
             strict,
         )
-        .and_then(|()| run_script(&mut agent, &program, strict));
+        .and_then(|()| {
+            let chunk = compiler::compile_script_with(&program, strict, fuse)?;
+            exec::run(&mut agent, chunk)
+        });
         agent.roots.execution_context_stack.pop();
         result
+    }
+
+    fn run_vm2(source: &str) -> Result<Value, JsError> {
+        run_vm2_with_fusion(source, true)
     }
 
     fn number(source: &str) -> f64 {
@@ -119,6 +127,103 @@ mod tests {
             block_const_assign.map_err(|error| error.kind),
             Err(ErrorKind::TypeError)
         );
+    }
+
+    #[test]
+    fn member_cache_rechecks_on_shape_prototype_and_accessor_changes() {
+        assert_eq!(
+            number(
+                "var p = { x: 40 };\n\
+                 var o = Object.create(p);\n\
+                 function readX(obj) { return obj.x; }\n\
+                 function writeX(obj, v) { obj.x = v; return obj.x; }\n\
+                 var a = readX(o);\n\
+                 writeX(o, 2);\n\
+                 var b = readX(o);\n\
+                 o.y = 1;\n\
+                 var c = readX(o);\n\
+                 var d = writeX(o, 5);\n\
+                 Object.defineProperty(o, 'x', { value: 7 });\n\
+                 var e = readX(o);\n\
+                 Object.defineProperty(o, 'x', { get: function () { return 11; }, configurable: true });\n\
+                 var f = readX(o);\n\
+                 Object.setPrototypeOf(o, { x: 99 });\n\
+                 Reflect.deleteProperty(o, 'x');\n\
+                 var g = readX(o);\n\
+                 a + b * 10 + c * 100 + d * 1000 + e * 10000 + f * 100000 + g * 1000000"
+            ),
+            100_175_260.0
+        );
+
+        assert_eq!(
+            number(
+                "var q = {};\n\
+                 var seen = 0;\n\
+                 Object.defineProperty(q, 'v', {\n\
+                   get: function () { return 11; },\n\
+                   set: function (x) { seen = x; }\n\
+                 });\n\
+                 function readV(obj) { return obj.v; }\n\
+                 function writeV(obj, v) { obj.v = v; }\n\
+                 var r = readV(q);\n\
+                 writeV(q, 5);\n\
+                 r + readV(q) + seen * 100"
+            ),
+            522.0
+        );
+    }
+
+    #[test]
+    fn member_cache_handles_write_shape_changes_and_inherited_reads() {
+        assert_eq!(
+            number(
+                "function writeX(obj, v) { obj.x = v; return obj.x; }\n\
+                 var o = { x: 1 };\n\
+                 writeX(o, 2);\n\
+                 o.y = 1;\n\
+                 writeX(o, 3);\n\
+                 o.x + o.y * 10"
+            ),
+            13.0
+        );
+
+        assert_eq!(
+            number(
+                "function writeX(obj, v) { obj.x = v; }\n\
+                 var proto = { x: 1 };\n\
+                 var obj = Object.create(proto);\n\
+                 writeX(obj, 5);\n\
+                 obj.x + proto.x * 10"
+            ),
+            15.0
+        );
+
+        assert_eq!(
+            number(
+                "var p = { x: 9 };\n\
+                 var o = Object.create(p);\n\
+                 var s = 0;\n\
+                 for (var i = 0; i < 4; i++) { s += o.x; }\n\
+                 s"
+            ),
+            36.0
+        );
+    }
+
+    #[test]
+    fn fused_sequences_match_unfused_results() {
+        for source in [
+            "var s = 0; for (var i = 0; i < 200; i++) { s = (s + i) | 0; } s",
+            "var o = { a: 1, b: 2, c: 3 }; var t = 0; for (var i = 0; i < 10; i++) { o.a = i; o.b = i + 1; t += o.a + o.b + o.c; } t",
+            "var a = [1, 2, 3, 4]; var s = 0; for (var i = 0; i < 8; i++) { s += a[i & 3]; } s",
+            "var s = 0; for (var i = 0; i < 10; i++) { if (i < 5) { s += i; } } s",
+        ] {
+            let fused = run_vm2_with_fusion(source, true)
+                .unwrap_or_else(|error| panic!("fused run failed: {error}"));
+            let unfused = run_vm2_with_fusion(source, false)
+                .unwrap_or_else(|error| panic!("unfused run failed: {error}"));
+            assert_eq!(fused, unfused, "source: {source}");
+        }
     }
 
     #[test]
