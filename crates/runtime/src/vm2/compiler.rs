@@ -1419,6 +1419,23 @@ impl Compiler {
         Ok(dest)
     }
 
+    fn compile_expr_discard(&mut self, expr: &Expr) -> Result<(), JsError> {
+        let mut current = expr;
+        loop {
+            match &current.kind {
+                ExprKind::Paren(inner) => current = inner,
+                ExprKind::Update { op, target, .. } => {
+                    self.compile_update(*op, true, target)?;
+                    return Ok(());
+                }
+                _ => {
+                    self.compile_expr(current)?;
+                    return Ok(());
+                }
+            }
+        }
+    }
+
     fn compile_update(
         &mut self,
         update: UpdateOp,
@@ -2474,7 +2491,7 @@ impl Compiler {
         if let Some(init) = init {
             match init {
                 ForInit::Expr(expr) => {
-                    let _ = self.compile_expr(expr)?;
+                    self.compile_expr_discard(expr)?;
                 }
                 ForInit::VarDecl { kind, decls } => {
                     if *kind != VarDeclKind::Var {
@@ -2658,7 +2675,7 @@ impl Compiler {
         self.next_reg = mark.max(self.locals_top);
         self.compile_stmt(body)?;
         self.next_reg = mark.max(self.locals_top);
-        let _ = self.compile_expr(update)?;
+        self.compile_expr_discard(update)?;
         self.next_reg = mark.max(self.locals_top);
         self.emit_imm(op::JUMP, 0, 0, 0, fallback_top);
         let after = self.here();
@@ -3028,7 +3045,7 @@ impl Compiler {
             self.emit_imm(op::ENTER_PER_ITERATION, 0, 0, 0, index);
         }
         if let Some(update) = update {
-            let _ = self.compile_expr(update)?;
+            self.compile_expr_discard(update)?;
             self.next_reg = loop_mark;
         }
         self.emit_imm(op::JUMP, 0, 0, 0, top);
@@ -3079,7 +3096,7 @@ impl Compiler {
         if let Some(init) = init {
             match init {
                 ForInit::Expr(expr) => {
-                    let _ = self.compile_expr(expr)?;
+                    self.compile_expr_discard(expr)?;
                 }
                 ForInit::VarDecl { kind, decls } => {
                     if *kind != VarDeclKind::Var {
@@ -3102,7 +3119,7 @@ impl Compiler {
         self.compile_stmt(body)?;
         self.next_reg = mark.max(self.locals_top);
         if let Some(update) = update {
-            let _ = self.compile_expr(update)?;
+            self.compile_expr_discard(update)?;
             self.next_reg = mark.max(self.locals_top);
         }
         self.emit_imm(op::JUMP, 0, 0, 0, top);

@@ -533,10 +533,7 @@ fn run_frame(
             }
             op::SCRIPT_FLUSH => {
                 let index = imm!() as usize;
-                let Some(pairs) = chunk.script_flushes.get(index) else {
-                    return Err(malformed("script flush table index out of range").into());
-                };
-                script_flush_pairs(agent, chunk, env, regs, pairs, strict)?;
+                script_flush_at(agent, chunk, env, regs, index, strict)?;
             }
             op::SCRIPT_RELOAD => {
                 script_reload_slots(agent, chunk, env, regs, strict)?;
@@ -549,34 +546,15 @@ fn run_frame(
             }
             op::RESOLVE_GLOBAL_ASSIGN => {
                 let index = imm!();
-                let name = global_name_from_chunk(chunk, index)?;
-                let reference = resolve_binding_from(env, &name, strict)?;
-                regs[a] = Value::Boolean(matches!(reference.base, ReferenceBase::Unresolvable));
+                regs[a] = Value::Boolean(resolve_global_assign(chunk, env, index, strict)?);
             }
             op::STORE_GLOBAL_CHECKED => {
                 let index = imm!();
-                let value = regs[a];
-                if matches!(regs[b].kind(), ValueKind::Boolean(true)) {
-                    let name = global_name_from_chunk(chunk, index)?;
-                    let reference = Reference {
-                        base: ReferenceBase::Unresolvable,
-                        name: PropertyKey::from_js_string(&name),
-                        strict,
-                        this_value: None,
-                        private_name: None,
-                    };
-                    let mut roots = crux::heap::RootScope::new();
-                    roots.root_value(value);
-                    put_value(agent, &reference, value)?;
-                } else {
-                    store_global_reg(agent, chunk, env, regs, a, index, strict)?;
-                }
+                store_global_checked(agent, chunk, env, regs, a, b, index, strict)?;
             }
             op::SET_FUNCTION_NAME => {
                 let index = imm!();
-                let name = name_of(chunk, index)?;
-                let value = regs[a];
-                crate::function::set_function_name(&value, &name, None)?;
+                set_function_name_op(chunk, regs, a, index)?;
             }
             op::ADD => binary(agent, regs, a, b, c, BinaryOp::Add)?,
             op::SUB => binary(agent, regs, a, b, c, BinaryOp::Sub)?,
@@ -628,14 +606,7 @@ fn run_frame(
             }
             op::TYPEOF_NAME => {
                 let index = imm!();
-                let name = name_of(chunk, index)?;
-                let reference = resolve_binding_from(env, &name, strict)?;
-                let value = if matches!(reference.base, ReferenceBase::Unresolvable) {
-                    Value::Undefined
-                } else {
-                    get_value(agent, &reference)?
-                };
-                regs[a] = type_name_value(value);
+                regs[a] = typeof_name(agent, chunk, env, index, strict)?;
             }
             op::JUMP => {
                 let Some(&target) = code.get(ip) else {
@@ -692,76 +663,27 @@ fn run_frame(
             }
             op::OBJECT_DEFINE => {
                 let site_index = imm!() as usize;
-                let Some(site) = chunk.object_sites.get(site_index).copied() else {
-                    return Err(malformed("object site index out of range").into());
-                };
-                let object = regs[a];
-                let key = match site.key {
-                    ObjectSiteKey::Atom(atom) => PropertyKey::String(atom),
-                    ObjectSiteKey::Computed => {
-                        let key_value = regs[b];
-                        crate::context::to_property_key(agent, &key_value)?
-                    }
-                };
-                let value = regs[c];
-                define_object_site(agent, chunk, env, object, key, value, site)?;
+                object_define(agent, chunk, env, regs, a, b, c, site_index)?;
             }
             op::OBJECT_SPREAD => {
-                let object = regs[a];
-                let from = regs[b];
-                let ValueKind::Object(obj) = object.kind() else {
-                    return Err(JsError::new(ErrorKind::TypeError, "not an object".into()).into());
-                };
-                let mut roots = crux::heap::RootScope::new();
-                roots.root_value(object);
-                roots.root_value(from);
-                crate::expr::copy_data_properties(agent, &obj, &from)?;
+                object_spread(agent, regs, a, b)?;
             }
             op::NEW_REGEXP => {
-                let pattern = match regs[b].kind() {
-                    ValueKind::String(string) => string,
-                    _ => return Err(malformed("regexp pattern is not a string").into()),
-                };
-                let flags = match regs[c].kind() {
-                    ValueKind::String(string) => string,
-                    _ => return Err(malformed("regexp flags are not a string").into()),
-                };
-                let value = crate::expr::eval_regexp_literal(agent, &pattern, &flags)?;
-                regs[a] = value;
+                regs[a] = new_regexp(agent, regs, b, c)?;
             }
             op::TEMPLATE_SUB => {
-                let input = regs[b];
-                let value = crate::ir::template_sub(agent, &input)?;
-                regs[a] = value;
+                regs[a] = template_sub(agent, regs, b)?;
             }
             op::TEMPLATE_JOIN => {
                 let site = imm!() as usize;
-                let Some(quasis) = chunk.templates.get(site) else {
-                    return Err(malformed("template site out of range").into());
-                };
-                let count = quasis.len().saturating_sub(1);
-                let value = {
-                    let Some(values) = regs.get(b..b + count) else {
-                        return Err(malformed("template substitution range out of bounds").into());
-                    };
-                    crate::ir::template_join(agent, quasis, values)?
-                };
-                regs[a] = value;
+                regs[a] = template_join(agent, chunk, regs, b, site)?;
             }
             op::TEMPLATE_OBJECT => {
                 let site = imm!() as usize;
-                let Some(template) = chunk.template_objects.get(site) else {
-                    return Err(malformed("tagged template site out of range").into());
-                };
-                let value = crate::expr::get_template_object(agent, template)?;
-                regs[a] = value;
+                regs[a] = template_object(agent, chunk, site)?;
             }
             op::NEW_ARRAY => {
-                let Some(values) = regs.get(b..b + c) else {
-                    return Err(malformed("array element range out of bounds").into());
-                };
-                let value = crate::builtins::array::array_from_values(agent, values)?;
-                regs[a] = value;
+                regs[a] = new_array(agent, regs, b, c)?;
             }
             op::GET_INDEX => get_indexed_property_reg(agent, regs, a, b, c)?,
             op::SET_INDEX => set_indexed_property_reg(agent, regs, a, b, c, strict)?,
@@ -801,43 +723,28 @@ fn run_frame(
                     pending_call.construct = false;
                     return Ok(FrameOutcome::Call);
                 }
-                let result = {
-                    let arguments = &regs[args_start_rel..args_end_rel];
-                    crate::function::call(agent, &callee, this, arguments)?
-                };
-                regs[a] = result;
+                regs[a] = call_generic(agent, callee, this, regs, args_start_rel, args_end_rel)?;
             }
             op::NEW => {
                 let site = imm!() as usize;
-                let block = b;
-                let argc = c;
-                let callee = regs[block];
-                let args_start_rel = block + 1;
-                let args_end_rel = args_start_rel + argc;
-                if crate::function::is_constructor(agent, &callee)
-                    && let Some(pinned) = call_chunk_for(chunk, site, &callee)
-                {
-                    let constructed = crate::function::construct_this_object(agent, &callee)?;
-                    regs[a] = constructed;
-                    let args_start = u32::try_from(base + args_start_rel)
-                        .map_err(|_| malformed("register window overflow"))?;
-                    let argc =
-                        u8::try_from(argc).map_err(|_| malformed("too many call arguments"))?;
-                    sync_frame!();
-                    pending_call.callee = callee;
-                    pending_call.chunk = Some(ChunkRef::Pinned(pinned));
-                    pending_call.args_start = args_start;
-                    pending_call.return_dest = a as u8;
-                    pending_call.argc = argc;
-                    pending_call.this = constructed;
-                    pending_call.construct = true;
+                let cur_ip = ip as u32;
+                if new_op(
+                    agent,
+                    chunk,
+                    env,
+                    regs,
+                    pending_call,
+                    frame_ip,
+                    frame_env,
+                    base,
+                    a,
+                    b,
+                    c,
+                    site,
+                    cur_ip,
+                )? {
                     return Ok(FrameOutcome::Call);
                 }
-                let result = {
-                    let arguments = &regs[args_start_rel..args_end_rel];
-                    crate::function::construct(agent, &callee, arguments, &callee)?
-                };
-                regs[a] = result;
             }
             op::CALL_INTRINSIC => {
                 let imm = imm!();
@@ -860,25 +767,7 @@ fn run_frame(
                 let matched = if fn_id.is_some_and(|id| id != 0 && cached == Some(id)) {
                     true
                 } else {
-                    let intrinsic = fn_id.is_some_and(|_| {
-                        agent.current_realm().ok().is_some_and(|realm| {
-                            realm
-                                .intrinsics
-                                .intrinsic(kind)
-                                .is_some_and(|intrinsic| intrinsic == callee)
-                        })
-                    });
-                    if intrinsic {
-                        if let (Some(id), Some(cell)) = (fn_id, chunk.call_cells.get(site)) {
-                            cell.set(CallCell {
-                                fn_id: id,
-                                chunk: std::ptr::null(),
-                            });
-                        }
-                    } else {
-                        clear_call_cell(chunk, site);
-                    }
-                    intrinsic
+                    resolve_intrinsic_miss(agent, chunk, site, kind, callee, fn_id)
                 };
                 let fast = if matched && kind == crate::ir::Intrinsic::StringCharCodeAt {
                     let argument = regs[args_start_rel];
@@ -902,20 +791,18 @@ fn run_frame(
                 if let Some(value) = fast {
                     regs[a] = value;
                 } else {
-                    if sync != 0 {
-                        let Some(pairs) = chunk.script_flushes.get(sync - 1) else {
-                            return Err(malformed("script sync table index out of range").into());
-                        };
-                        script_flush_pairs(agent, chunk, env, regs, pairs, strict)?;
-                    }
-                    let result = {
-                        let arguments = &regs[args_start_rel..args_start_rel + argc];
-                        crate::function::call(agent, &callee, this, arguments)?
-                    };
-                    if sync != 0 {
-                        script_reload_slots(agent, chunk, env, regs, strict)?;
-                    }
-                    regs[a] = result;
+                    regs[a] = call_intrinsic_slow(
+                        agent,
+                        chunk,
+                        env,
+                        regs,
+                        callee,
+                        this,
+                        args_start_rel,
+                        argc,
+                        sync,
+                        strict,
+                    )?;
                 }
             }
             op::RETURN => {
@@ -933,25 +820,11 @@ fn run_frame(
             }
             op::LOAD_LEXICAL => {
                 let index = imm!();
-                let name = name_of(chunk, index)?;
-                let value = regs[b];
-                if value.is_uninitialized() {
-                    return Err(tdz_error(&name).into());
-                }
-                regs[a] = value;
+                load_lexical(chunk, regs, a, b, index)?;
             }
             op::STORE_LEXICAL => {
                 let index = imm!();
-                let name = name_of(chunk, index)?;
-                let value = regs[a];
-                let slot = b;
-                if regs[slot].is_uninitialized() {
-                    return Err(tdz_error(&name).into());
-                }
-                if c == 0 {
-                    return Err(const_error(&name).into());
-                }
-                regs[slot] = value;
+                store_lexical(chunk, regs, a, b, c, index)?;
             }
             op::INIT_LEXICAL => {
                 let value = regs[a];
@@ -959,57 +832,18 @@ fn run_frame(
             }
             op::INIT_BINDING => {
                 let index = imm!();
-                let name = name_of(chunk, index)?;
-                let value = regs[a];
-                let reference = resolve_binding_from(env, &name, strict)?;
-                initialize_referenced_binding(&reference, value)?;
+                init_binding(chunk, env, regs, a, index, strict)?;
             }
             op::ENTER_SCOPE => {
                 let index = imm!() as usize;
-                let defs = match chunk.scopes.get(index) {
-                    Some(def) => def.bindings.clone(),
-                    None => return Err(malformed("scope index out of range").into()),
-                };
-                let old_env = env;
-                let new_env = new_declarative_environment(Some(old_env));
-                let mut roots = crux::heap::RootScope::new();
-                roots.root_box(new_env);
-                for binding in &defs {
-                    let name = crux::lookup(binding.name);
-                    if binding.mutable {
-                        new_env.create_mutable_binding(&name, false)?;
-                    } else {
-                        new_env.create_immutable_binding(&name, binding.strict)?;
-                    }
-                }
-                env_stack.push(old_env);
-                env = new_env;
-                agent.running_context_mut()?.lexical_environment = new_env;
-                drop(roots);
+                env = enter_scope(agent, chunk, env_stack, env, index)?;
             }
             op::EXIT_SCOPE => {
-                let old_env = env_stack
-                    .pop()
-                    .ok_or_else(|| malformed("scope stack underflow"))?;
-                env = old_env;
-                agent.running_context_mut()?.lexical_environment = old_env;
+                env = exit_scope(agent, env_stack)?;
             }
             op::ENTER_PER_ITERATION => {
                 let index = imm!() as usize;
-                let defs = match chunk.scopes.get(index) {
-                    Some(def) => def.bindings.clone(),
-                    None => return Err(malformed("scope index out of range").into()),
-                };
-                let names: Vec<JsString> = defs
-                    .iter()
-                    .map(|binding| crux::lookup(binding.name))
-                    .collect();
-                let outer = env
-                    .outer()
-                    .ok_or_else(|| malformed("per-iteration env without an outer"))?;
-                let next = crate::env::new_per_iteration_environment(Some(outer), &env, &names)?;
-                env = next;
-                agent.running_context_mut()?.lexical_environment = next;
+                env = enter_per_iteration(agent, chunk, env, index)?;
             }
             op::INT_LOAD_IMM => {
                 ints[a] = imm!() as i32;
@@ -1097,153 +931,54 @@ fn run_frame(
             }
             op::INT_CHECK_TARGETS => {
                 let index = imm!() as usize;
-                let Some(region) = chunk.int_regions.get(index) else {
-                    return Err(malformed("int region index out of range").into());
-                };
-                let mut plain = true;
-                for binding in &region.binds {
-                    if let IntBindingTarget::Global { name_index } = binding.target {
-                        let Some(entry) = chunk.global_names.get(name_index as usize) else {
-                            return Err(malformed("global name index out of range").into());
-                        };
-                        if !global_target_is_plain_data(&env, entry) {
-                            plain = false;
-                            break;
-                        }
-                    }
-                }
-                if plain {
-                    for name_index in &region.globals {
-                        let Some(entry) = chunk.global_names.get(*name_index as usize) else {
-                            return Err(malformed("global name index out of range").into());
-                        };
-                        if !global_target_is_plain_data(&env, entry) {
-                            plain = false;
-                            break;
-                        }
-                    }
-                }
-                if !plain {
-                    ip = region.fallback as usize;
+                if let Some(fallback) = int_check_targets(chunk, env, index)? {
+                    ip = fallback;
                 }
             }
             op::INT_HOIST_PROPS => {
                 let index = imm!() as usize;
-                let Some(region) = chunk.int_regions.get(index) else {
-                    return Err(malformed("int region index out of range").into());
-                };
-                let mut valid = true;
-                for hoist in &region.hoists {
-                    let Some(base) = regs.get(hoist.receiver as usize).copied() else {
-                        valid = false;
-                        break;
-                    };
-                    let Some(object) = base.as_object() else {
-                        valid = false;
-                        break;
-                    };
-                    let Some(value) = hoisted_own_data_value(&object, hoist.name) else {
-                        valid = false;
-                        break;
-                    };
-                    let Some(value) = int32_of_value(value) else {
-                        valid = false;
-                        break;
-                    };
-                    let Some(target) = ints.get_mut(hoist.temp as usize) else {
-                        valid = false;
-                        break;
-                    };
-                    *target = value;
-                }
-                if !valid {
-                    ip = region.fallback as usize;
-                } else {
-                    int_region = None;
-                    int_valid = false;
-                    int_exit = region.exit as usize;
-                    int_fallback = region.fallback as usize;
+                match int_hoist_props(chunk, regs, ints, index)? {
+                    IntRegionPrep::Fallback(fallback) => ip = fallback,
+                    IntRegionPrep::Armed { exit, fallback } => {
+                        int_region = None;
+                        int_valid = false;
+                        int_exit = exit;
+                        int_fallback = fallback;
+                    }
                 }
             }
             op::INT_CHECK_DENSE => {
                 let index = imm!() as usize;
-                let Some(region) = chunk.int_regions.get(index) else {
-                    return Err(malformed("int region index out of range").into());
-                };
-                let mut valid = true;
-                for receiver in &region.dense {
-                    let Some(base) = regs.get(*receiver as usize).copied() else {
-                        valid = false;
-                        break;
-                    };
-                    let Some(object) = base.as_object() else {
-                        valid = false;
-                        break;
-                    };
-                    if object.array_length_dense().is_none() {
-                        valid = false;
-                        break;
-                    }
-                }
-                if !valid {
-                    ip = region.fallback as usize;
+                if let Some(fallback) = int_check_dense(chunk, regs, index)? {
+                    ip = fallback;
                 }
             }
             op::INT_ENTER => {
                 let index = imm!() as usize;
-                let Some(region) = chunk.int_regions.get(index) else {
-                    return Err(malformed("int region index out of range").into());
-                };
-                let mut valid = true;
-                for binding in &region.binds {
-                    let temp = binding.temp as usize;
-                    let Some(value) = int32_of_value(regs[temp]) else {
-                        valid = false;
-                        break;
-                    };
-                    ints[temp] = value;
-                }
-                if valid {
-                    int_region = Some(index);
-                    int_valid = true;
-                    int_exit = region.exit as usize;
-                    int_fallback = region.fallback as usize;
-                } else {
-                    int_region = None;
-                    int_valid = false;
-                    ip = region.fallback as usize;
+                match int_enter(chunk, regs, ints, index)? {
+                    IntRegionPrep::Fallback(fallback) => {
+                        int_region = None;
+                        int_valid = false;
+                        ip = fallback;
+                    }
+                    IntRegionPrep::Armed { exit, fallback } => {
+                        int_region = Some(index);
+                        int_valid = true;
+                        int_exit = exit;
+                        int_fallback = fallback;
+                    }
                 }
             }
             op::INT_EXIT => {
                 let index = imm!() as usize;
                 let active = int_valid && int_region == Some(index);
+                int_region = None;
                 if !active {
-                    int_region = None;
                     int_valid = false;
                     ip = int_fallback;
-                } else {
-                    let Some(region) = chunk.int_regions.get(index) else {
-                        return Err(malformed("int region index out of range").into());
-                    };
-                    let mut valid = true;
-                    for binding in &region.binds {
-                        let value = ints[binding.temp as usize];
-                        if int32_of_value(Value::Number(value as f64)) != Some(value) {
-                            valid = false;
-                            break;
-                        }
-                    }
-                    if valid {
-                        for binding in &region.binds {
-                            let temp = binding.temp as usize;
-                            regs[temp] = Value::Number(ints[temp] as f64);
-                        }
-                        int_region = None;
-                    } else {
-                        int_region = None;
-                        int_valid = false;
-                        ip = int_fallback;
-                    }
+                } else if let Some(fallback) = int_exit_region(chunk, regs, ints, index)? {
+                    int_valid = false;
+                    ip = fallback;
                 }
             }
             op::INT_JUMP_IF_FALSE_LT
@@ -1306,11 +1041,7 @@ fn run_frame(
             }
             op::MAKE_FUNCTION => {
                 let index = imm!() as usize;
-                let Some(template) = chunk.functions.get(index) else {
-                    return Err(malformed("function template index out of range").into());
-                };
-                let value = instantiate_vm2_function(agent, template, env)?;
-                regs[a] = value;
+                regs[a] = make_function(agent, chunk, env, index)?;
             }
             op::SUPER_GLOBAL_GLOBAL_IMM_AND_INDEX_ADD_STORE_MOVE_MOVE => {
                 let insn = super_insn!();
@@ -1732,6 +1463,653 @@ fn run_frame(
     }
 }
 
+#[cold]
+#[inline(never)]
+fn script_flush_at(
+    agent: &mut crate::agent::Agent,
+    chunk: &Chunk,
+    env: EnvRef,
+    registers: &mut [Value],
+    index: usize,
+    strict: bool,
+) -> Result<(), JsError> {
+    let Some(pairs) = chunk.script_flushes.get(index) else {
+        return Err(malformed("script flush table index out of range"));
+    };
+    script_flush_pairs(agent, chunk, env, registers, pairs, strict)
+}
+
+#[cold]
+#[inline(never)]
+fn resolve_global_assign(
+    chunk: &Chunk,
+    env: EnvRef,
+    index: u32,
+    strict: bool,
+) -> Result<bool, JsError> {
+    let name = global_name_from_chunk(chunk, index)?;
+    let reference = resolve_binding_from(env, &name, strict)?;
+    Ok(matches!(reference.base, ReferenceBase::Unresolvable))
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn store_global_checked(
+    agent: &mut crate::agent::Agent,
+    chunk: &Chunk,
+    env: EnvRef,
+    registers: &mut [Value],
+    source: usize,
+    status: usize,
+    index: u32,
+    strict: bool,
+) -> Result<(), JsError> {
+    let value = registers[source];
+    if matches!(registers[status].kind(), ValueKind::Boolean(true)) {
+        let name = global_name_from_chunk(chunk, index)?;
+        let reference = Reference {
+            base: ReferenceBase::Unresolvable,
+            name: PropertyKey::from_js_string(&name),
+            strict,
+            this_value: None,
+            private_name: None,
+        };
+        let mut roots = crux::heap::RootScope::new();
+        roots.root_value(value);
+        put_value(agent, &reference, value)?;
+    } else {
+        store_global_reg(agent, chunk, env, registers, source, index, strict)?;
+    }
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn set_function_name_op(
+    chunk: &Chunk,
+    registers: &[Value],
+    value_slot: usize,
+    index: u32,
+) -> Result<(), JsError> {
+    let name = name_of(chunk, index)?;
+    let value = registers[value_slot];
+    crate::function::set_function_name(&value, &name, None)
+}
+
+#[cold]
+#[inline(never)]
+fn typeof_name(
+    agent: &mut crate::agent::Agent,
+    chunk: &Chunk,
+    env: EnvRef,
+    index: u32,
+    strict: bool,
+) -> Result<Value, JsError> {
+    let name = name_of(chunk, index)?;
+    let reference = resolve_binding_from(env, &name, strict)?;
+    let value = if matches!(reference.base, ReferenceBase::Unresolvable) {
+        Value::Undefined
+    } else {
+        get_value(agent, &reference)?
+    };
+    Ok(type_name_value(value))
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn object_define(
+    agent: &mut crate::agent::Agent,
+    chunk: &Chunk,
+    env: EnvRef,
+    registers: &[Value],
+    object_slot: usize,
+    key_slot: usize,
+    value_slot: usize,
+    site_index: usize,
+) -> Result<(), JsError> {
+    let Some(site) = chunk.object_sites.get(site_index).copied() else {
+        return Err(malformed("object site index out of range"));
+    };
+    let object = registers[object_slot];
+    let key = match site.key {
+        ObjectSiteKey::Atom(atom) => PropertyKey::String(atom),
+        ObjectSiteKey::Computed => {
+            let key_value = registers[key_slot];
+            crate::context::to_property_key(agent, &key_value)?
+        }
+    };
+    let value = registers[value_slot];
+    define_object_site(agent, chunk, env, object, key, value, site)
+}
+
+#[cold]
+#[inline(never)]
+fn object_spread(
+    agent: &mut crate::agent::Agent,
+    registers: &[Value],
+    object_slot: usize,
+    from_slot: usize,
+) -> Result<(), JsError> {
+    let object = registers[object_slot];
+    let from = registers[from_slot];
+    let ValueKind::Object(obj) = object.kind() else {
+        return Err(JsError::new(ErrorKind::TypeError, "not an object".into()));
+    };
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_value(object);
+    roots.root_value(from);
+    crate::expr::copy_data_properties(agent, &obj, &from)
+}
+
+#[cold]
+#[inline(never)]
+fn new_regexp(
+    agent: &mut crate::agent::Agent,
+    registers: &[Value],
+    pattern_slot: usize,
+    flags_slot: usize,
+) -> Result<Value, JsError> {
+    let pattern = match registers[pattern_slot].kind() {
+        ValueKind::String(string) => string,
+        _ => return Err(malformed("regexp pattern is not a string")),
+    };
+    let flags = match registers[flags_slot].kind() {
+        ValueKind::String(string) => string,
+        _ => return Err(malformed("regexp flags are not a string")),
+    };
+    crate::expr::eval_regexp_literal(agent, &pattern, &flags)
+}
+
+#[cold]
+#[inline(never)]
+fn template_sub(
+    agent: &mut crate::agent::Agent,
+    registers: &[Value],
+    input_slot: usize,
+) -> Result<Value, JsError> {
+    let input = registers[input_slot];
+    crate::ir::template_sub(agent, &input)
+}
+
+#[cold]
+#[inline(never)]
+fn template_join(
+    agent: &mut crate::agent::Agent,
+    chunk: &Chunk,
+    registers: &[Value],
+    first_slot: usize,
+    site: usize,
+) -> Result<Value, JsError> {
+    let Some(quasis) = chunk.templates.get(site) else {
+        return Err(malformed("template site out of range"));
+    };
+    let count = quasis.len().saturating_sub(1);
+    let Some(values) = registers.get(first_slot..first_slot + count) else {
+        return Err(malformed("template substitution range out of bounds"));
+    };
+    crate::ir::template_join(agent, quasis, values)
+}
+
+#[cold]
+#[inline(never)]
+fn template_object(
+    agent: &mut crate::agent::Agent,
+    chunk: &Chunk,
+    site: usize,
+) -> Result<Value, JsError> {
+    let Some(template) = chunk.template_objects.get(site) else {
+        return Err(malformed("tagged template site out of range"));
+    };
+    crate::expr::get_template_object(agent, template)
+}
+
+#[cold]
+#[inline(never)]
+fn new_array(
+    agent: &mut crate::agent::Agent,
+    registers: &[Value],
+    first_slot: usize,
+    count: usize,
+) -> Result<Value, JsError> {
+    let Some(values) = registers.get(first_slot..first_slot + count) else {
+        return Err(malformed("array element range out of bounds"));
+    };
+    crate::builtins::array::array_from_values(agent, values)
+}
+
+#[cold]
+#[inline(never)]
+fn load_lexical(
+    chunk: &Chunk,
+    registers: &mut [Value],
+    dest: usize,
+    source: usize,
+    index: u32,
+) -> Result<(), JsError> {
+    let name = name_of(chunk, index)?;
+    let value = registers[source];
+    if value.is_uninitialized() {
+        return Err(tdz_error(&name));
+    }
+    registers[dest] = value;
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn store_lexical(
+    chunk: &Chunk,
+    registers: &mut [Value],
+    source: usize,
+    slot: usize,
+    mutable: usize,
+    index: u32,
+) -> Result<(), JsError> {
+    let name = name_of(chunk, index)?;
+    let value = registers[source];
+    if registers[slot].is_uninitialized() {
+        return Err(tdz_error(&name));
+    }
+    if mutable == 0 {
+        return Err(const_error(&name));
+    }
+    registers[slot] = value;
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn init_binding(
+    chunk: &Chunk,
+    env: EnvRef,
+    registers: &[Value],
+    source: usize,
+    index: u32,
+    strict: bool,
+) -> Result<(), JsError> {
+    let name = name_of(chunk, index)?;
+    let value = registers[source];
+    let reference = resolve_binding_from(env, &name, strict)?;
+    initialize_referenced_binding(&reference, value)
+}
+
+#[cold]
+#[inline(never)]
+fn enter_scope(
+    agent: &mut crate::agent::Agent,
+    chunk: &Chunk,
+    env_stack: &mut Vec<EnvRef>,
+    old_env: EnvRef,
+    index: usize,
+) -> Result<EnvRef, JsError> {
+    let defs = match chunk.scopes.get(index) {
+        Some(def) => def.bindings.clone(),
+        None => return Err(malformed("scope index out of range")),
+    };
+    let new_env = new_declarative_environment(Some(old_env));
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_box(new_env);
+    for binding in &defs {
+        let name = crux::lookup(binding.name);
+        if binding.mutable {
+            new_env.create_mutable_binding(&name, false)?;
+        } else {
+            new_env.create_immutable_binding(&name, binding.strict)?;
+        }
+    }
+    env_stack.push(old_env);
+    agent.running_context_mut()?.lexical_environment = new_env;
+    drop(roots);
+    Ok(new_env)
+}
+
+#[cold]
+#[inline(never)]
+fn exit_scope(
+    agent: &mut crate::agent::Agent,
+    env_stack: &mut Vec<EnvRef>,
+) -> Result<EnvRef, JsError> {
+    let old_env = env_stack
+        .pop()
+        .ok_or_else(|| malformed("scope stack underflow"))?;
+    agent.running_context_mut()?.lexical_environment = old_env;
+    Ok(old_env)
+}
+
+#[cold]
+#[inline(never)]
+fn enter_per_iteration(
+    agent: &mut crate::agent::Agent,
+    chunk: &Chunk,
+    env: EnvRef,
+    index: usize,
+) -> Result<EnvRef, JsError> {
+    let defs = match chunk.scopes.get(index) {
+        Some(def) => def.bindings.clone(),
+        None => return Err(malformed("scope index out of range")),
+    };
+    let names: Vec<JsString> = defs
+        .iter()
+        .map(|binding| crux::lookup(binding.name))
+        .collect();
+    let outer = env
+        .outer()
+        .ok_or_else(|| malformed("per-iteration env without an outer"))?;
+    let next = crate::env::new_per_iteration_environment(Some(outer), &env, &names)?;
+    agent.running_context_mut()?.lexical_environment = next;
+    Ok(next)
+}
+
+#[cold]
+#[inline(never)]
+fn make_function(
+    agent: &mut crate::agent::Agent,
+    chunk: &Chunk,
+    env: EnvRef,
+    index: usize,
+) -> Result<Value, JsError> {
+    let Some(template) = chunk.functions.get(index) else {
+        return Err(malformed("function template index out of range"));
+    };
+    instantiate_vm2_function(agent, template, env)
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn call_intrinsic_slow(
+    agent: &mut crate::agent::Agent,
+    chunk: &Chunk,
+    env: EnvRef,
+    registers: &mut [Value],
+    callee: Value,
+    this: Value,
+    args_start: usize,
+    argc: usize,
+    sync: usize,
+    strict: bool,
+) -> Result<Value, JsError> {
+    if sync != 0 {
+        let Some(pairs) = chunk.script_flushes.get(sync - 1) else {
+            return Err(malformed("script sync table index out of range"));
+        };
+        script_flush_pairs(agent, chunk, env, registers, pairs, strict)?;
+    }
+    let result = {
+        let arguments = &registers[args_start..args_start + argc];
+        crate::function::call(agent, &callee, this, arguments)?
+    };
+    if sync != 0 {
+        script_reload_slots(agent, chunk, env, registers, strict)?;
+    }
+    Ok(result)
+}
+
+#[cold]
+#[inline(never)]
+fn call_generic(
+    agent: &mut crate::agent::Agent,
+    callee: Value,
+    this: Value,
+    registers: &[Value],
+    args_start: usize,
+    args_end: usize,
+) -> Result<Value, JsError> {
+    let arguments = &registers[args_start..args_end];
+    crate::function::call(agent, &callee, this, arguments)
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn new_op(
+    agent: &mut crate::agent::Agent,
+    chunk: &Chunk,
+    env: EnvRef,
+    registers: &mut [Value],
+    pending_call: &mut Vm2Call,
+    frame_ip: &mut u32,
+    frame_env: &mut EnvRef,
+    base: usize,
+    dest: usize,
+    block: usize,
+    argc: usize,
+    site: usize,
+    ip: u32,
+) -> Result<bool, JsError> {
+    let callee = registers[block];
+    let args_start_rel = block + 1;
+    let args_end_rel = args_start_rel + argc;
+    if crate::function::is_constructor(agent, &callee)
+        && let Some(pinned) = call_chunk_for(chunk, site, &callee)
+    {
+        let constructed = crate::function::construct_this_object(agent, &callee)?;
+        registers[dest] = constructed;
+        let args_start = u32::try_from(base + args_start_rel)
+            .map_err(|_| malformed("register window overflow"))?;
+        let argc = u8::try_from(argc).map_err(|_| malformed("too many call arguments"))?;
+        *frame_ip = ip;
+        *frame_env = env;
+        pending_call.callee = callee;
+        pending_call.chunk = Some(ChunkRef::Pinned(pinned));
+        pending_call.args_start = args_start;
+        pending_call.return_dest = dest as u8;
+        pending_call.argc = argc;
+        pending_call.this = constructed;
+        pending_call.construct = true;
+        return Ok(true);
+    }
+    let result = {
+        let arguments = &registers[args_start_rel..args_end_rel];
+        crate::function::construct(agent, &callee, arguments, &callee)?
+    };
+    registers[dest] = result;
+    Ok(false)
+}
+
+#[cold]
+#[inline(never)]
+fn resolve_intrinsic_miss(
+    agent: &mut crate::agent::Agent,
+    chunk: &Chunk,
+    site: usize,
+    kind: crate::ir::Intrinsic,
+    callee: Value,
+    fn_id: Option<u64>,
+) -> bool {
+    let intrinsic = fn_id.is_some_and(|_| {
+        agent.current_realm().ok().is_some_and(|realm| {
+            realm
+                .intrinsics
+                .intrinsic(kind)
+                .is_some_and(|intrinsic| intrinsic == callee)
+        })
+    });
+    if intrinsic {
+        if let (Some(id), Some(cell)) = (fn_id, chunk.call_cells.get(site)) {
+            cell.set(CallCell {
+                fn_id: id,
+                chunk: std::ptr::null(),
+            });
+        }
+    } else {
+        clear_call_cell(chunk, site);
+    }
+    intrinsic
+}
+
+enum IntRegionPrep {
+    Armed { exit: usize, fallback: usize },
+    Fallback(usize),
+}
+
+#[cold]
+#[inline(never)]
+fn int_check_targets(chunk: &Chunk, env: EnvRef, index: usize) -> Result<Option<usize>, JsError> {
+    let Some(region) = chunk.int_regions.get(index) else {
+        return Err(malformed("int region index out of range"));
+    };
+    let mut plain = true;
+    for binding in &region.binds {
+        if let IntBindingTarget::Global { name_index } = binding.target {
+            let Some(entry) = chunk.global_names.get(name_index as usize) else {
+                return Err(malformed("global name index out of range"));
+            };
+            if !global_target_is_plain_data(&env, entry) {
+                plain = false;
+                break;
+            }
+        }
+    }
+    if plain {
+        for name_index in &region.globals {
+            let Some(entry) = chunk.global_names.get(*name_index as usize) else {
+                return Err(malformed("global name index out of range"));
+            };
+            if !global_target_is_plain_data(&env, entry) {
+                plain = false;
+                break;
+            }
+        }
+    }
+    Ok((!plain).then_some(region.fallback as usize))
+}
+
+#[cold]
+#[inline(never)]
+fn int_hoist_props(
+    chunk: &Chunk,
+    registers: &[Value],
+    ints: &mut [i32],
+    index: usize,
+) -> Result<IntRegionPrep, JsError> {
+    let Some(region) = chunk.int_regions.get(index) else {
+        return Err(malformed("int region index out of range"));
+    };
+    let mut valid = true;
+    for hoist in &region.hoists {
+        let Some(base) = registers.get(hoist.receiver as usize).copied() else {
+            valid = false;
+            break;
+        };
+        let Some(object) = base.as_object() else {
+            valid = false;
+            break;
+        };
+        let Some(value) = hoisted_own_data_value(&object, hoist.name) else {
+            valid = false;
+            break;
+        };
+        let Some(value) = int32_of_value(value) else {
+            valid = false;
+            break;
+        };
+        let Some(target) = ints.get_mut(hoist.temp as usize) else {
+            valid = false;
+            break;
+        };
+        *target = value;
+    }
+    if valid {
+        Ok(IntRegionPrep::Armed {
+            exit: region.exit as usize,
+            fallback: region.fallback as usize,
+        })
+    } else {
+        Ok(IntRegionPrep::Fallback(region.fallback as usize))
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn int_check_dense(
+    chunk: &Chunk,
+    registers: &[Value],
+    index: usize,
+) -> Result<Option<usize>, JsError> {
+    let Some(region) = chunk.int_regions.get(index) else {
+        return Err(malformed("int region index out of range"));
+    };
+    let mut valid = true;
+    for receiver in &region.dense {
+        let Some(base) = registers.get(*receiver as usize).copied() else {
+            valid = false;
+            break;
+        };
+        let Some(object) = base.as_object() else {
+            valid = false;
+            break;
+        };
+        if object.array_length_dense().is_none() {
+            valid = false;
+            break;
+        }
+    }
+    Ok((!valid).then_some(region.fallback as usize))
+}
+
+#[cold]
+#[inline(never)]
+fn int_enter(
+    chunk: &Chunk,
+    registers: &[Value],
+    ints: &mut [i32],
+    index: usize,
+) -> Result<IntRegionPrep, JsError> {
+    let Some(region) = chunk.int_regions.get(index) else {
+        return Err(malformed("int region index out of range"));
+    };
+    let mut valid = true;
+    for binding in &region.binds {
+        let temp = binding.temp as usize;
+        let Some(value) = int32_of_value(registers[temp]) else {
+            valid = false;
+            break;
+        };
+        ints[temp] = value;
+    }
+    if valid {
+        Ok(IntRegionPrep::Armed {
+            exit: region.exit as usize,
+            fallback: region.fallback as usize,
+        })
+    } else {
+        Ok(IntRegionPrep::Fallback(region.fallback as usize))
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn int_exit_region(
+    chunk: &Chunk,
+    registers: &mut [Value],
+    ints: &[i32],
+    index: usize,
+) -> Result<Option<usize>, JsError> {
+    let Some(region) = chunk.int_regions.get(index) else {
+        return Err(malformed("int region index out of range"));
+    };
+    let mut valid = true;
+    for binding in &region.binds {
+        let value = ints[binding.temp as usize];
+        if int32_of_value(Value::Number(value as f64)) != Some(value) {
+            valid = false;
+            break;
+        }
+    }
+    if valid {
+        for binding in &region.binds {
+            let temp = binding.temp as usize;
+            registers[temp] = Value::Number(ints[temp] as f64);
+        }
+        Ok(None)
+    } else {
+        Ok(Some(region.fallback as usize))
+    }
+}
+
 fn int32_of_value(value: Value) -> Option<i32> {
     let number = value.as_number()?;
     let converted = number as i32;
@@ -1847,6 +2225,7 @@ fn clear_call_cell(chunk: &Chunk, site: usize) {
     }
 }
 
+#[inline(always)]
 fn call_chunk_for(chunk: &Chunk, site: usize, callee: &Value) -> Option<PinnedChunk> {
     let ValueKind::Function(function) = callee.kind() else {
         clear_call_cell(chunk, site);
@@ -1859,6 +2238,12 @@ fn call_chunk_for(chunk: &Chunk, site: usize, callee: &Value) -> Option<PinnedCh
             return Some(PinnedChunk(cached.chunk));
         }
     }
+    call_chunk_miss(chunk, site, callee, fn_id)
+}
+
+#[cold]
+#[inline(never)]
+fn call_chunk_miss(chunk: &Chunk, site: usize, callee: &Value, fn_id: u64) -> Option<PinnedChunk> {
     let Some(pinned) = vm2_chunk_for(callee) else {
         clear_call_cell(chunk, site);
         return None;
@@ -1872,6 +2257,7 @@ fn call_chunk_for(chunk: &Chunk, site: usize, callee: &Value) -> Option<PinnedCh
     Some(pinned)
 }
 
+#[inline(always)]
 pub(super) fn leaf_eligible(chunk: &Chunk) -> bool {
     chunk.context_free
         && chunk.supers.is_empty()
@@ -1879,6 +2265,7 @@ pub(super) fn leaf_eligible(chunk: &Chunk) -> bool {
         && (chunk.registers as usize).max(1) <= LEAF_REGISTERS
 }
 
+#[inline(always)]
 fn try_leaf_call(
     chunk: &Chunk,
     caller_regs: &[Value],
@@ -1912,6 +2299,7 @@ fn try_leaf_call(
     execute_leaf_chunk(chunk, window)
 }
 
+#[inline(always)]
 fn execute_leaf_chunk(chunk: &Chunk, regs: &mut [Value]) -> Result<Option<Value>, JsError> {
     let code = chunk.code.as_slice();
     let mut ip = 0usize;
@@ -2604,6 +2992,8 @@ fn global_cell_store(
     Ok(true)
 }
 
+#[cold]
+#[inline(never)]
 fn script_flush_pairs(
     agent: &mut crate::agent::Agent,
     chunk: &Chunk,
@@ -2626,6 +3016,8 @@ fn script_flush_pairs(
     Ok(())
 }
 
+#[cold]
+#[inline(never)]
 fn script_reload_slots(
     agent: &mut crate::agent::Agent,
     chunk: &Chunk,
@@ -3343,6 +3735,7 @@ fn update_value_slow(
     }
 }
 
+#[inline(always)]
 fn convert_to_numeric(agent: &mut crate::agent::Agent, value: Value) -> Result<Value, JsError> {
     if value.is_number() || value.as_bigint().is_some() {
         return Ok(value);
@@ -3350,6 +3743,7 @@ fn convert_to_numeric(agent: &mut crate::agent::Agent, value: Value) -> Result<V
     crate::expr::to_numeric_operand(agent, &value)
 }
 
+#[inline(always)]
 fn convert_to_property_key(
     agent: &mut crate::agent::Agent,
     value: Value,

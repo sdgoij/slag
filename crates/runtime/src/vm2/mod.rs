@@ -1891,6 +1891,29 @@ mod tests {
     }
 
     #[test]
+    fn discarded_for_update_keeps_postfix_conversion() {
+        assert_number_both(
+            "var i = '1'; var count = 0;\n\
+             for (; i < 3; i++) { count++; }\n\
+             count * 10 + i",
+            23.0,
+        );
+        assert_number_both(
+            "var x = 5n; var count = 0;\n\
+             for (; x < 8n; x++) { count++; }\n\
+             (count === 3 && x === 8n) ? 1 : 0",
+            1.0,
+        );
+        assert_number_both(
+            "var calls = 0;\n\
+             var o = { valueOf: function () { calls++; return 0; } };\n\
+             for (var x = o; x < 1; x++) {}\n\
+             (calls === 2 && x === 1) ? 1 : 0",
+            1.0,
+        );
+    }
+
+    #[test]
     fn annex_b_block_function_in_function_body_falls_back() {
         assert_number_both(
             "function f() {\n\

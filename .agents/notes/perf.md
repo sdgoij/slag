@@ -219,6 +219,13 @@ function names, switch CaseBlock lexical scope, and pre-RHS global assignment
 resolution are now implemented. Annex B sloppy block and switch function
 declarations decline VM2 lowering and run on the default path as well.
 
+The conformance opcode arms briefly regressed the steady `string` and `call`
+rows (string ~65 ns/op, call ~45 ns/op) through hot-loop layout growth. Moving
+cold opcode bodies out of `run_frame` into `#[cold] #[inline(never)]` helpers,
+keeping the leaf-call path inline, and compiling discarded `for` updates
+through the prefix path recovered string to 47.4 ns/op and call to 39.7 ns/op
+(paired baseline/candidate, rounds 5).
+
 The remaining VM2 lag on large programs is outside the steady rows: generic
 non-leaf calls still take the `FrameOutcome::Call` round trip, member reads
 outside int regions still probe the engine cell, and the object layout is still
