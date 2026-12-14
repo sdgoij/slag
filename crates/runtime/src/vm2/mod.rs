@@ -278,6 +278,29 @@ mod tests {
     }
 
     #[test]
+    fn register_window_resizes_across_calls_and_returns() {
+        let source = "function inner(x) {\n\
+               var a = x + 1;\n\
+               var b = a * 2;\n\
+               return a + b;\n\
+             }\n\
+             function outer(x) {\n\
+               var p = x + 3;\n\
+               var q = inner(p);\n\
+               var r = q + bonus;\n\
+               return r + p;\n\
+             }\n\
+             var bonus = 5;\n\
+             var s = 0;\n\
+             for (var i = 0; i < 4; i++) { s = outer(s); }\n\
+             s";
+        assert_eq!(number(source), 1700.0);
+        let fused = run_vm2_with_fusion(source, true).expect("fused run");
+        let unfused = run_vm2_with_fusion(source, false).expect("unfused run");
+        assert_eq!(fused, unfused);
+    }
+
+    #[test]
     fn global_cache_handles_shape_changes_deletes_and_lexical_bindings() {
         assert_eq!(
             number(

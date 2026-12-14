@@ -28,7 +28,7 @@ use crate::env::{EnvRecord, EnvRef, new_declarative_environment};
 
 use super::bytecode::{
     CallCell, Chunk, FunctionCreation, FunctionSource, FunctionTemplate, GlobalName,
-    IntBindingTarget, MemberCell, SuperKind, SuperStep, op,
+    IntBindingTarget, MemberCell, op,
 };
 
 /// Run a compiled script body to completion and return the completion value.
@@ -91,475 +91,335 @@ struct ExecState {
     frames: Vec<Frame>,
 }
 
+enum FrameOutcome {
+    Return(Value),
+    Call(Vm2Call),
+    FallOff,
+}
+
+struct Vm2Call {
+    callee: Value,
+    chunk: Rc<Chunk>,
+    fn_id: u64,
+    params: usize,
+    registers: usize,
+    strict: bool,
+    return_dest: u8,
+    args_start: usize,
+    argc: usize,
+}
+
 fn execute(agent: &mut crate::agent::Agent, state: &mut ExecState) -> Result<Value, JsError> {
+    let ExecState {
+        stack,
+        ints,
+        frames,
+    } = state;
     loop {
-        let frame_idx = state
-            .frames
-            .len()
-            .checked_sub(1)
-            .ok_or_else(|| malformed("no active frame"))?;
-        let base = state.frames[frame_idx].base;
-        let strict = state.frames[frame_idx].strict;
-        let is_root = state.frames.len() == 1;
-        let word = {
-            let frame = &mut state.frames[frame_idx];
-            match frame.chunk.code.get(frame.ip).copied() {
-                Some(word) => {
-                    frame.ip += 1;
-                    word
+        let Some(frame) = frames.last_mut() else {
+            return Err(malformed("no active frame"));
+        };
+        let outcome = run_frame(agent, stack, ints, frame)?;
+        match outcome {
+            FrameOutcome::Return(value) => {
+                let Some(returning) = frames.pop() else {
+                    return Err(malformed("no frame to return from"));
+                };
+                if returning.context_pushed {
+                    agent.roots.execution_context_stack.pop();
                 }
-                None => {
-                    if is_root {
-                        return Ok(state.stack[base]);
-                    }
-                    return Err(malformed("function chunk fell off its end"));
+                stack.truncate(returning.base);
+                ints.truncate(returning.base);
+                sync_stack_root(stack);
+                if let Some(caller) = frames.last() {
+                    stack[caller.base + returning.return_dest as usize] = value;
+                } else {
+                    return Ok(value);
                 }
             }
-        };
+            FrameOutcome::Call(setup) => {
+                push_vm2_frame(agent, stack, ints, frames, setup)?;
+            }
+            FrameOutcome::FallOff => {
+                if frames.len() == 1 {
+                    let base = frames[0].base;
+                    return stack
+                        .get(base)
+                        .copied()
+                        .ok_or_else(|| malformed("root register window out of range"));
+                }
+                return Err(malformed("function chunk fell off its end"));
+            }
+        }
+    }
+}
+
+fn push_vm2_frame(
+    agent: &mut crate::agent::Agent,
+    stack: &mut Vec<Value>,
+    ints: &mut Vec<i32>,
+    frames: &mut Vec<Frame>,
+    setup: Vm2Call,
+) -> Result<(), JsError> {
+    let new_base = stack.len();
+    let new_len = new_base
+        .checked_add(setup.registers)
+        .ok_or_else(|| malformed("register window overflow"))?;
+    stack.resize(new_len, Value::Undefined);
+    ints.resize(new_len, 0);
+    sync_stack_root(stack);
+    let copy = setup.argc.min(setup.params);
+    if setup
+        .args_start
+        .checked_add(copy)
+        .is_none_or(|end| end > new_base)
+    {
+        return Err(malformed("call argument range out of bounds"));
+    }
+    for index in 0..copy {
+        let value = stack[setup.args_start + index];
+        stack[new_base + index] = value;
+    }
+    let (closure_env, realm, private_env, script_mod, parse_text) = {
+        let data = agent
+            .ecma_function(&setup.fn_id)
+            .ok_or_else(|| malformed("VM2 function body is not registered"))?;
+        (
+            data.environment,
+            data.realm,
+            data.private_environment,
+            data.declaring_script_or_module.clone(),
+            data.parse_text().cloned(),
+        )
+    };
+    let (caller_script, caller_source) = {
+        let context = agent.running_context()?;
+        (context.script_or_module.clone(), context.source.clone())
+    };
+    agent.roots.execution_context_stack.push(ExecutionContext {
+        function: Some(setup.callee),
+        realm,
+        script_or_module: script_mod.or(caller_script),
+        lexical_environment: closure_env,
+        variable_environment: closure_env,
+        private_environment: private_env,
+        source: parse_text.or(caller_source),
+        annex_b_hoistable: Default::default(),
+        arguments_object: Default::default(),
+        position: None,
+    });
+    frames.push(Frame {
+        chunk: setup.chunk,
+        ip: 0,
+        base: new_base,
+        env: closure_env,
+        env_stack: Vec::new(),
+        return_dest: setup.return_dest,
+        context_pushed: true,
+        strict: setup.strict,
+        int_region: None,
+        int_valid: true,
+        int_exit: 0,
+        int_fallback: 0,
+    });
+    Ok(())
+}
+
+fn run_frame(
+    agent: &mut crate::agent::Agent,
+    stack: &mut [Value],
+    ints: &mut [i32],
+    frame: &mut Frame,
+) -> Result<FrameOutcome, JsError> {
+    let base = frame.base;
+    let registers = (frame.chunk.registers as usize).max(1);
+    let Some(end) = base.checked_add(registers) else {
+        return Err(malformed("register window overflow"));
+    };
+    let Some(regs) = stack.get_mut(base..end) else {
+        return Err(malformed("frame register window out of range"));
+    };
+    let Some(ints) = ints.get_mut(base..end) else {
+        return Err(malformed("frame int window out of range"));
+    };
+    let chunk = Rc::clone(&frame.chunk);
+    let code = chunk.code.as_slice();
+    let code_len = code.len();
+    let mut ip = frame.ip;
+    let mut env = frame.env;
+    let strict = frame.strict;
+    let mut int_region = frame.int_region;
+    let mut int_valid = frame.int_valid;
+    let mut int_exit = frame.int_exit;
+    let mut int_fallback = frame.int_fallback;
+
+    macro_rules! imm {
+        () => {{
+            if ip >= code_len {
+                return Err(malformed("truncated instruction"));
+            }
+            let value = code[ip];
+            ip += 1;
+            value
+        }};
+    }
+
+    macro_rules! sync_frame {
+        () => {{
+            frame.ip = ip;
+            frame.env = env;
+            frame.int_region = int_region;
+            frame.int_valid = int_valid;
+            frame.int_exit = int_exit;
+            frame.int_fallback = int_fallback;
+        }};
+    }
+
+    macro_rules! super_insn {
+        () => {{
+            let index = imm!() as usize;
+            match chunk.supers.get(index) {
+                Some(insn) => insn,
+                None => {
+                    return Err(malformed("superinstruction index out of range"));
+                }
+            }
+        }};
+    }
+
+    loop {
+        if ip >= code_len {
+            return Ok(FrameOutcome::FallOff);
+        }
+        let word = code[ip];
+        ip += 1;
         let (opcode, a, b, c) = super::bytecode::unpack(word);
         let a = a as usize;
         let b = b as usize;
         let c = c as usize;
         match opcode {
             op::LOAD_CONST => {
-                let index = fetch_imm(state, frame_idx)?;
-                let value = const_value(state, frame_idx, index)?;
-                state.stack[base + a] = value;
+                let index = imm!();
+                regs[a] = const_value(&chunk, index)?;
             }
             op::LOAD_IMM => {
-                let immediate = fetch_imm(state, frame_idx)? as i32;
-                state.stack[base + a] = Value::Number(immediate as f64);
+                load_imm_reg(regs, a, imm!());
             }
-            op::LOAD_UNDEFINED => state.stack[base + a] = Value::Undefined,
-            op::LOAD_NULL => state.stack[base + a] = Value::Null,
-            op::LOAD_TRUE => state.stack[base + a] = Value::Boolean(true),
-            op::LOAD_FALSE => state.stack[base + a] = Value::Boolean(false),
+            op::LOAD_UNDEFINED => regs[a] = Value::Undefined,
+            op::LOAD_NULL => regs[a] = Value::Null,
+            op::LOAD_TRUE => regs[a] = Value::Boolean(true),
+            op::LOAD_FALSE => regs[a] = Value::Boolean(false),
             op::MOVE | op::LOAD_LOCAL | op::STORE_LOCAL => {
-                state.stack[base + a] = state.stack[base + b];
+                move_reg(regs, a, b);
             }
             op::LOAD_GLOBAL => {
-                let index = fetch_imm(state, frame_idx)?;
-                let (atom, name) = global_name_of(state, frame_idx, index)?;
-                let env = state.frames[frame_idx].env;
-                if let Some(value) = global_cell_load(agent, &env, atom) {
-                    state.stack[base + a] = value;
-                } else {
-                    let resolved = resolve_binding_from(env, &name, strict).and_then(|reference| {
-                        let value = get_value(agent, &reference)?;
-                        Ok((value, reference))
-                    });
-                    match resolved {
-                        Ok((value, reference)) => {
-                            update_global_cell(agent, &env, atom, &name, &reference, false);
-                            state.stack[base + a] = value;
-                        }
-                        Err(error) => {
-                            clear_global_cell(agent, atom);
-                            return Err(error);
-                        }
-                    }
-                }
+                let index = imm!();
+                load_global_reg(agent, &chunk, env, regs, a, index, strict)?;
             }
             op::STORE_GLOBAL => {
-                let index = fetch_imm(state, frame_idx)?;
-                let (atom, name) = global_name_of(state, frame_idx, index)?;
-                let env = state.frames[frame_idx].env;
-                let value = state.stack[base + a];
-                match global_cell_store(agent, &env, atom, &name, value, strict) {
-                    Ok(true) => {}
-                    Ok(false) => match resolve_binding_from(env, &name, strict) {
-                        Ok(reference) => {
-                            put_value(agent, &reference, value)?;
-                            clear_global_cell(agent, atom);
-                        }
-                        Err(error) => {
-                            clear_global_cell(agent, atom);
-                            return Err(error);
-                        }
-                    },
-                    Err(error) => {
-                        clear_global_cell(agent, atom);
-                        return Err(error);
-                    }
-                }
+                let index = imm!();
+                store_global_reg(agent, &chunk, env, regs, a, index, strict)?;
             }
-            op::ADD => binary(
-                agent,
-                &mut state.stack,
-                base + a,
-                base + b,
-                base + c,
-                BinaryOp::Add,
-            )?,
-            op::SUB => binary(
-                agent,
-                &mut state.stack,
-                base + a,
-                base + b,
-                base + c,
-                BinaryOp::Sub,
-            )?,
-            op::MUL => binary(
-                agent,
-                &mut state.stack,
-                base + a,
-                base + b,
-                base + c,
-                BinaryOp::Mul,
-            )?,
-            op::DIV => binary(
-                agent,
-                &mut state.stack,
-                base + a,
-                base + b,
-                base + c,
-                BinaryOp::Div,
-            )?,
-            op::REM => binary(
-                agent,
-                &mut state.stack,
-                base + a,
-                base + b,
-                base + c,
-                BinaryOp::Rem,
-            )?,
-            op::EXP => binary(
-                agent,
-                &mut state.stack,
-                base + a,
-                base + b,
-                base + c,
-                BinaryOp::Exp,
-            )?,
-            op::BIT_AND => binary(
-                agent,
-                &mut state.stack,
-                base + a,
-                base + b,
-                base + c,
-                BinaryOp::BitAnd,
-            )?,
-            op::BIT_OR => binary(
-                agent,
-                &mut state.stack,
-                base + a,
-                base + b,
-                base + c,
-                BinaryOp::BitOr,
-            )?,
-            op::BIT_XOR => binary(
-                agent,
-                &mut state.stack,
-                base + a,
-                base + b,
-                base + c,
-                BinaryOp::BitXor,
-            )?,
-            op::SHL => binary(
-                agent,
-                &mut state.stack,
-                base + a,
-                base + b,
-                base + c,
-                BinaryOp::LeftShift,
-            )?,
-            op::SHR => binary(
-                agent,
-                &mut state.stack,
-                base + a,
-                base + b,
-                base + c,
-                BinaryOp::RightShift,
-            )?,
-            op::USHR => binary(
-                agent,
-                &mut state.stack,
-                base + a,
-                base + b,
-                base + c,
-                BinaryOp::UnsignedRightShift,
-            )?,
-            op::LT => binary(
-                agent,
-                &mut state.stack,
-                base + a,
-                base + b,
-                base + c,
-                BinaryOp::LessThan,
-            )?,
-            op::GT => binary(
-                agent,
-                &mut state.stack,
-                base + a,
-                base + b,
-                base + c,
-                BinaryOp::GreaterThan,
-            )?,
-            op::LE => binary(
-                agent,
-                &mut state.stack,
-                base + a,
-                base + b,
-                base + c,
-                BinaryOp::LessEqual,
-            )?,
-            op::GE => binary(
-                agent,
-                &mut state.stack,
-                base + a,
-                base + b,
-                base + c,
-                BinaryOp::GreaterEqual,
-            )?,
-            op::ADD_NUM => fast_binary(
-                agent,
-                &mut state.stack,
-                base + a,
-                base + b,
-                base + c,
-                BinaryOp::Add,
-            )?,
-            op::SUB_NUM => fast_binary(
-                agent,
-                &mut state.stack,
-                base + a,
-                base + b,
-                base + c,
-                BinaryOp::Sub,
-            )?,
-            op::MUL_NUM => fast_binary(
-                agent,
-                &mut state.stack,
-                base + a,
-                base + b,
-                base + c,
-                BinaryOp::Mul,
-            )?,
-            op::DIV_NUM => fast_binary(
-                agent,
-                &mut state.stack,
-                base + a,
-                base + b,
-                base + c,
-                BinaryOp::Div,
-            )?,
-            op::REM_NUM => fast_binary(
-                agent,
-                &mut state.stack,
-                base + a,
-                base + b,
-                base + c,
-                BinaryOp::Rem,
-            )?,
-            op::EXP_NUM => fast_binary(
-                agent,
-                &mut state.stack,
-                base + a,
-                base + b,
-                base + c,
-                BinaryOp::Exp,
-            )?,
-            op::BIT_AND_NUM => fast_binary(
-                agent,
-                &mut state.stack,
-                base + a,
-                base + b,
-                base + c,
-                BinaryOp::BitAnd,
-            )?,
-            op::BIT_OR_NUM => fast_binary(
-                agent,
-                &mut state.stack,
-                base + a,
-                base + b,
-                base + c,
-                BinaryOp::BitOr,
-            )?,
-            op::BIT_XOR_NUM => fast_binary(
-                agent,
-                &mut state.stack,
-                base + a,
-                base + b,
-                base + c,
-                BinaryOp::BitXor,
-            )?,
-            op::SHL_NUM => fast_binary(
-                agent,
-                &mut state.stack,
-                base + a,
-                base + b,
-                base + c,
-                BinaryOp::LeftShift,
-            )?,
-            op::SHR_NUM => fast_binary(
-                agent,
-                &mut state.stack,
-                base + a,
-                base + b,
-                base + c,
-                BinaryOp::RightShift,
-            )?,
-            op::USHR_NUM => fast_binary(
-                agent,
-                &mut state.stack,
-                base + a,
-                base + b,
-                base + c,
-                BinaryOp::UnsignedRightShift,
-            )?,
-            op::LT_NUM => fast_binary(
-                agent,
-                &mut state.stack,
-                base + a,
-                base + b,
-                base + c,
-                BinaryOp::LessThan,
-            )?,
-            op::GT_NUM => fast_binary(
-                agent,
-                &mut state.stack,
-                base + a,
-                base + b,
-                base + c,
-                BinaryOp::GreaterThan,
-            )?,
-            op::LE_NUM => fast_binary(
-                agent,
-                &mut state.stack,
-                base + a,
-                base + b,
-                base + c,
-                BinaryOp::LessEqual,
-            )?,
-            op::GE_NUM => fast_binary(
-                agent,
-                &mut state.stack,
-                base + a,
-                base + b,
-                base + c,
-                BinaryOp::GreaterEqual,
-            )?,
-            op::EQ => binary(
-                agent,
-                &mut state.stack,
-                base + a,
-                base + b,
-                base + c,
-                BinaryOp::Equal,
-            )?,
-            op::NE => binary(
-                agent,
-                &mut state.stack,
-                base + a,
-                base + b,
-                base + c,
-                BinaryOp::NotEqual,
-            )?,
-            op::STRICT_EQ => binary(
-                agent,
-                &mut state.stack,
-                base + a,
-                base + b,
-                base + c,
-                BinaryOp::StrictEqual,
-            )?,
-            op::STRICT_NE => binary(
-                agent,
-                &mut state.stack,
-                base + a,
-                base + b,
-                base + c,
-                BinaryOp::StrictNotEqual,
-            )?,
-            op::IN => binary(
-                agent,
-                &mut state.stack,
-                base + a,
-                base + b,
-                base + c,
-                BinaryOp::In,
-            )?,
-            op::INSTANCEOF => binary(
-                agent,
-                &mut state.stack,
-                base + a,
-                base + b,
-                base + c,
-                BinaryOp::Instanceof,
-            )?,
-            op::NEG => unary(agent, &mut state.stack, base + a, base + b, UnaryOp::Minus)?,
-            op::PLUS => unary(agent, &mut state.stack, base + a, base + b, UnaryOp::Plus)?,
-            op::BIT_NOT => unary(agent, &mut state.stack, base + a, base + b, UnaryOp::BitNot)?,
-            op::NOT => unary(agent, &mut state.stack, base + a, base + b, UnaryOp::Not)?,
+            op::ADD => binary(agent, regs, a, b, c, BinaryOp::Add)?,
+            op::SUB => binary(agent, regs, a, b, c, BinaryOp::Sub)?,
+            op::MUL => binary(agent, regs, a, b, c, BinaryOp::Mul)?,
+            op::DIV => binary(agent, regs, a, b, c, BinaryOp::Div)?,
+            op::REM => binary(agent, regs, a, b, c, BinaryOp::Rem)?,
+            op::EXP => binary(agent, regs, a, b, c, BinaryOp::Exp)?,
+            op::BIT_AND => binary(agent, regs, a, b, c, BinaryOp::BitAnd)?,
+            op::BIT_OR => binary(agent, regs, a, b, c, BinaryOp::BitOr)?,
+            op::BIT_XOR => binary(agent, regs, a, b, c, BinaryOp::BitXor)?,
+            op::SHL => binary(agent, regs, a, b, c, BinaryOp::LeftShift)?,
+            op::SHR => binary(agent, regs, a, b, c, BinaryOp::RightShift)?,
+            op::USHR => binary(agent, regs, a, b, c, BinaryOp::UnsignedRightShift)?,
+            op::LT => binary(agent, regs, a, b, c, BinaryOp::LessThan)?,
+            op::GT => binary(agent, regs, a, b, c, BinaryOp::GreaterThan)?,
+            op::LE => binary(agent, regs, a, b, c, BinaryOp::LessEqual)?,
+            op::GE => binary(agent, regs, a, b, c, BinaryOp::GreaterEqual)?,
+            op::ADD_NUM => fast_binary_reg(agent, regs, a, b, c, BinaryOp::Add)?,
+            op::SUB_NUM => fast_binary_reg(agent, regs, a, b, c, BinaryOp::Sub)?,
+            op::MUL_NUM => fast_binary_reg(agent, regs, a, b, c, BinaryOp::Mul)?,
+            op::DIV_NUM => fast_binary_reg(agent, regs, a, b, c, BinaryOp::Div)?,
+            op::REM_NUM => fast_binary_reg(agent, regs, a, b, c, BinaryOp::Rem)?,
+            op::EXP_NUM => fast_binary_reg(agent, regs, a, b, c, BinaryOp::Exp)?,
+            op::BIT_AND_NUM => fast_binary_reg(agent, regs, a, b, c, BinaryOp::BitAnd)?,
+            op::BIT_OR_NUM => fast_binary_reg(agent, regs, a, b, c, BinaryOp::BitOr)?,
+            op::BIT_XOR_NUM => fast_binary_reg(agent, regs, a, b, c, BinaryOp::BitXor)?,
+            op::SHL_NUM => fast_binary_reg(agent, regs, a, b, c, BinaryOp::LeftShift)?,
+            op::SHR_NUM => fast_binary_reg(agent, regs, a, b, c, BinaryOp::RightShift)?,
+            op::USHR_NUM => fast_binary_reg(agent, regs, a, b, c, BinaryOp::UnsignedRightShift)?,
+            op::LT_NUM => fast_binary_reg(agent, regs, a, b, c, BinaryOp::LessThan)?,
+            op::GT_NUM => fast_binary_reg(agent, regs, a, b, c, BinaryOp::GreaterThan)?,
+            op::LE_NUM => fast_binary_reg(agent, regs, a, b, c, BinaryOp::LessEqual)?,
+            op::GE_NUM => fast_binary_reg(agent, regs, a, b, c, BinaryOp::GreaterEqual)?,
+            op::EQ => binary(agent, regs, a, b, c, BinaryOp::Equal)?,
+            op::NE => binary(agent, regs, a, b, c, BinaryOp::NotEqual)?,
+            op::STRICT_EQ => binary(agent, regs, a, b, c, BinaryOp::StrictEqual)?,
+            op::STRICT_NE => binary(agent, regs, a, b, c, BinaryOp::StrictNotEqual)?,
+            op::IN => binary(agent, regs, a, b, c, BinaryOp::In)?,
+            op::INSTANCEOF => binary(agent, regs, a, b, c, BinaryOp::Instanceof)?,
+            op::NEG => unary(agent, regs, a, b, UnaryOp::Minus)?,
+            op::PLUS => unary(agent, regs, a, b, UnaryOp::Plus)?,
+            op::BIT_NOT => unary(agent, regs, a, b, UnaryOp::BitNot)?,
+            op::NOT => unary(agent, regs, a, b, UnaryOp::Not)?,
             op::TYPEOF => {
-                state.stack[base + a] = type_name_value(state.stack[base + b]);
+                regs[a] = type_name_value(regs[b]);
             }
             op::TYPEOF_NAME => {
-                let index = fetch_imm(state, frame_idx)?;
-                let name = name_of(state, frame_idx, index)?;
-                let env = state.frames[frame_idx].env;
+                let index = imm!();
+                let name = name_of(&chunk, index)?;
                 let reference = resolve_binding_from(env, &name, strict)?;
                 let value = if matches!(reference.base, ReferenceBase::Unresolvable) {
                     Value::Undefined
                 } else {
                     get_value(agent, &reference)?
                 };
-                state.stack[base + a] = type_name_value(value);
+                regs[a] = type_name_value(value);
             }
             op::JUMP => {
-                let target = fetch_imm(state, frame_idx)? as usize;
-                state.frames[frame_idx].ip = target;
+                if ip >= code_len {
+                    return Err(malformed("truncated instruction"));
+                }
+                ip = code[ip] as usize;
             }
             op::JUMP_IF_FALSE => {
-                let target = fetch_imm(state, frame_idx)? as usize;
-                if !crux::convert::to_boolean(&state.stack[base + a]) {
-                    state.frames[frame_idx].ip = target;
+                let target = imm!() as usize;
+                if !to_boolean_fast(regs[a]) {
+                    ip = target;
                 }
             }
             op::JUMP_IF_TRUE => {
-                let target = fetch_imm(state, frame_idx)? as usize;
-                if crux::convert::to_boolean(&state.stack[base + a]) {
-                    state.frames[frame_idx].ip = target;
+                let target = imm!() as usize;
+                if to_boolean_fast(regs[a]) {
+                    ip = target;
                 }
             }
             op::JUMP_IF_NOT_NULLISH => {
-                let target = fetch_imm(state, frame_idx)? as usize;
-                if !matches!(
-                    state.stack[base + a].kind(),
-                    ValueKind::Undefined | ValueKind::Null
-                ) {
-                    state.frames[frame_idx].ip = target;
+                let target = imm!() as usize;
+                let value = regs[a];
+                if !value.is_undefined() && !value.is_null() {
+                    ip = target;
                 }
             }
             op::GET_PROP_NAME => {
-                let index = fetch_imm(state, frame_idx)?;
-                let ExecState { stack, frames, .. } = &mut *state;
-                let chunk = &frames[frame_idx].chunk;
-                let regs = StepRegs { base, a, b, c };
-                get_named_property(agent, chunk, stack, regs, index)?;
+                let index = imm!();
+                get_named_property_reg(agent, &chunk, regs, a, b, c, index)?;
             }
             op::GET_PROP_COMPUTED => {
-                let key = crate::context::to_property_key(agent, &state.stack[base + c])?;
-                let base_value = state.stack[base + b];
+                let key = crate::context::to_property_key(agent, &regs[c])?;
+                let base_value = regs[b];
                 let value = crate::context::get_property_key(agent, &base_value, &key, base_value)?;
-                state.stack[base + a] = value;
+                regs[a] = value;
             }
             op::SET_PROP_NAME => {
-                let index = fetch_imm(state, frame_idx)?;
-                let ExecState { stack, frames, .. } = &mut *state;
-                let chunk = &frames[frame_idx].chunk;
-                let regs = StepRegs { base, a, b, c };
-                set_named_property(agent, chunk, stack, regs, index, strict)?;
+                let index = imm!();
+                set_named_property_reg(agent, &chunk, regs, a, b, c, index, strict)?;
             }
             op::SET_PROP_COMPUTED => {
-                let key = crate::context::to_property_key(agent, &state.stack[base + b])?;
-                put_property(
-                    agent,
-                    state.stack[base + a],
-                    key,
-                    state.stack[base + c],
-                    strict,
-                )?;
+                let key = crate::context::to_property_key(agent, &regs[b])?;
+                let base_value = regs[a];
+                let stored = regs[c];
+                put_property(agent, base_value, key, stored, strict)?;
             }
             op::NEW_OBJECT => {
                 let proto = agent
@@ -567,183 +427,108 @@ fn execute(agent: &mut crate::agent::Agent, state: &mut ExecState) -> Result<Val
                     .intrinsics
                     .get("%Object.prototype%")
                     .and_then(|value| crate::context::as_object(&value));
-                state.stack[base + a] =
-                    Value::Object(crux::object::JsObject::ordinary_object_create(proto));
+                regs[a] = Value::Object(crux::object::JsObject::ordinary_object_create(proto));
             }
             op::NEW_ARRAY => {
-                let start = base + b;
-                let end = start + c;
-                let values = state
-                    .stack
-                    .get(start..end)
-                    .ok_or_else(|| malformed("array element range out of bounds"))?;
+                let Some(values) = regs.get(b..b + c) else {
+                    return Err(malformed("array element range out of bounds"));
+                };
                 let value = crate::builtins::array::array_from_values(agent, values)?;
-                state.stack[base + a] = value;
+                regs[a] = value;
             }
-            op::GET_INDEX => {
-                let regs = StepRegs { base, a, b, c };
-                get_indexed_property(agent, &mut state.stack, regs)?;
-            }
-            op::SET_INDEX => {
-                let regs = StepRegs { base, a, b, c };
-                set_indexed_property(agent, &mut state.stack, regs, strict)?;
-            }
+            op::GET_INDEX => get_indexed_property_reg(agent, regs, a, b, c)?,
+            op::SET_INDEX => set_indexed_property_reg(agent, regs, a, b, c, strict)?,
             op::INC => {
-                state.stack[base + a] = update_value(agent, state.stack[base + a], true)?;
+                regs[a] = update_value(agent, regs[a], true)?;
             }
             op::DEC => {
-                state.stack[base + a] = update_value(agent, state.stack[base + a], false)?;
+                regs[a] = update_value(agent, regs[a], false)?;
             }
             op::CALL => {
-                let site = fetch_imm(state, frame_idx)? as usize;
-                let block = base + b;
+                let site = imm!() as usize;
+                let block = b;
                 let argc = c;
-                let callee = state.stack[block];
-                let this = state.stack[block + 1];
-                let args_start = block + 2;
-                let args_end = args_start + argc;
-                let resolved_chunk = {
-                    let caller_chunk = &state.frames[frame_idx].chunk;
-                    call_chunk_for(caller_chunk, site, &callee)
-                };
-                if let Some(chunk) = resolved_chunk {
-                    let ValueKind::Function(function) = callee.kind() else {
-                        return Err(malformed("VM2 function value is not a function"));
-                    };
-                    let fn_id = function.id();
-                    let params = chunk.params as usize;
-                    let registers = (chunk.registers as usize).max(1);
-                    let frame_strict = chunk.strict;
-                    let new_base = state.stack.len();
-                    let new_len = new_base + registers;
-                    state.stack.resize(new_len, Value::Undefined);
-                    state.ints.resize(new_len, 0);
-                    sync_stack_root(&state.stack);
-                    let copy = argc.min(params);
-                    for index in 0..copy {
-                        let value = state.stack[args_start + index];
-                        state.stack[new_base + index] = value;
-                    }
-                    let (closure_env, realm, private_env, script_mod, parse_text) = {
-                        let data = agent
-                            .ecma_function(&fn_id)
-                            .ok_or_else(|| malformed("VM2 function body is not registered"))?;
-                        (
-                            data.environment,
-                            data.realm,
-                            data.private_environment,
-                            data.declaring_script_or_module.clone(),
-                            data.parse_text().cloned(),
-                        )
-                    };
-                    let (caller_script, caller_source) = {
-                        let context = agent.running_context()?;
-                        (context.script_or_module.clone(), context.source.clone())
-                    };
-                    agent.roots.execution_context_stack.push(ExecutionContext {
-                        function: Some(callee),
-                        realm,
-                        script_or_module: script_mod.or(caller_script),
-                        lexical_environment: closure_env,
-                        variable_environment: closure_env,
-                        private_environment: private_env,
-                        source: parse_text.or(caller_source),
-                        annex_b_hoistable: Default::default(),
-                        arguments_object: Default::default(),
-                        position: None,
-                    });
-                    state.frames.push(Frame {
-                        chunk,
-                        ip: 0,
-                        base: new_base,
-                        env: closure_env,
-                        env_stack: Vec::new(),
-                        return_dest: a as u8,
-                        context_pushed: true,
+                let callee = regs[block];
+                let this = regs[block + 1];
+                let args_start_rel = block + 2;
+                let args_end_rel = args_start_rel + argc;
+                if let Some((fn_id, callee_chunk)) = call_chunk_for(&chunk, site, &callee) {
+                    let params = callee_chunk.params as usize;
+                    let registers = (callee_chunk.registers as usize).max(1);
+                    let frame_strict = callee_chunk.strict;
+                    let args_start = base + args_start_rel;
+                    sync_frame!();
+                    return Ok(FrameOutcome::Call(Vm2Call {
+                        callee,
+                        chunk: callee_chunk,
+                        fn_id,
+                        params,
+                        registers,
                         strict: frame_strict,
-                        int_region: None,
-                        int_valid: true,
-                        int_exit: 0,
-                        int_fallback: 0,
-                    });
-                    continue;
+                        return_dest: a as u8,
+                        args_start,
+                        argc,
+                    }));
                 }
                 let result = {
-                    let arguments = &state.stack[args_start..args_end];
+                    let arguments = &regs[args_start_rel..args_end_rel];
                     crate::function::call(agent, &callee, this, arguments)?
                 };
-                state.stack[base + a] = result;
+                regs[a] = result;
             }
             op::RETURN => {
-                let value = state.stack[base + a];
+                let value = regs[a];
                 if a != 0 {
-                    state.stack[base] = value;
+                    regs[0] = value;
                 }
-                let returning = state
-                    .frames
-                    .pop()
-                    .ok_or_else(|| malformed("no frame to return from"))?;
-                if returning.context_pushed {
-                    agent.roots.execution_context_stack.pop();
-                }
-                state.stack.truncate(returning.base);
-                state.ints.truncate(returning.base);
-                sync_stack_root(&state.stack);
-                if let Some(caller) = state.frames.last() {
-                    state.stack[caller.base + returning.return_dest as usize] = value;
-                } else {
-                    return Ok(value);
-                }
+                return Ok(FrameOutcome::Return(value));
             }
             op::THROW => {
-                return Err(crate::flow::uncaught_error(state.stack[base + a]));
+                return Err(crate::flow::uncaught_error(regs[a]));
             }
             op::INIT_TDZ => {
-                state.stack[base + a] = Value::uninitialized();
+                regs[a] = Value::uninitialized();
             }
             op::LOAD_LEXICAL => {
-                let index = fetch_imm(state, frame_idx)?;
-                let name = name_of(state, frame_idx, index)?;
-                let value = state.stack[base + b];
+                let index = imm!();
+                let name = name_of(&chunk, index)?;
+                let value = regs[b];
                 if value.is_uninitialized() {
                     return Err(tdz_error(&name));
                 }
-                state.stack[base + a] = value;
+                regs[a] = value;
             }
             op::STORE_LEXICAL => {
-                let index = fetch_imm(state, frame_idx)?;
-                let name = name_of(state, frame_idx, index)?;
-                let value = state.stack[base + a];
-                let slot = base + b;
-                if state.stack[slot].is_uninitialized() {
+                let index = imm!();
+                let name = name_of(&chunk, index)?;
+                let value = regs[a];
+                let slot = b;
+                if regs[slot].is_uninitialized() {
                     return Err(tdz_error(&name));
                 }
                 if c == 0 {
                     return Err(const_error(&name));
                 }
-                state.stack[slot] = value;
+                regs[slot] = value;
             }
             op::INIT_LEXICAL => {
-                let value = state.stack[base + a];
-                state.stack[base + b] = value;
+                let value = regs[a];
+                regs[b] = value;
             }
             op::INIT_BINDING => {
-                let index = fetch_imm(state, frame_idx)?;
-                let name = name_of(state, frame_idx, index)?;
-                let value = state.stack[base + a];
-                let env = state.frames[frame_idx].env;
+                let index = imm!();
+                let name = name_of(&chunk, index)?;
+                let value = regs[a];
                 let reference = resolve_binding_from(env, &name, strict)?;
                 initialize_referenced_binding(&reference, value)?;
             }
             op::ENTER_SCOPE => {
-                let index = fetch_imm(state, frame_idx)? as usize;
-                let (old_env, defs) = {
-                    let frame = &state.frames[frame_idx];
-                    let Some(def) = frame.chunk.scopes.get(index) else {
-                        return Err(malformed("scope index out of range"));
-                    };
-                    (frame.env, def.bindings.clone())
+                let index = imm!() as usize;
+                let defs = match chunk.scopes.get(index) {
+                    Some(def) => def.bindings.clone(),
+                    None => return Err(malformed("scope index out of range")),
                 };
+                let old_env = env;
                 let new_env = new_declarative_environment(Some(old_env));
                 let mut roots = crux::heap::RootScope::new();
                 roots.root_box(new_env);
@@ -755,47 +540,26 @@ fn execute(agent: &mut crate::agent::Agent, state: &mut ExecState) -> Result<Val
                         new_env.create_immutable_binding(&name, binding.strict)?;
                     }
                 }
-                {
-                    let frame = &mut state.frames[frame_idx];
-                    frame.env_stack.push(old_env);
-                    frame.env = new_env;
-                }
+                frame.env_stack.push(old_env);
+                frame.env = new_env;
+                env = new_env;
                 agent.running_context_mut()?.lexical_environment = new_env;
                 drop(roots);
             }
             op::EXIT_SCOPE => {
-                let old_env = {
-                    let frame = &mut state.frames[frame_idx];
-                    let old = frame
-                        .env_stack
-                        .pop()
-                        .ok_or_else(|| malformed("scope stack underflow"))?;
-                    frame.env = old;
-                    old
-                };
+                let old_env = frame
+                    .env_stack
+                    .pop()
+                    .ok_or_else(|| malformed("scope stack underflow"))?;
+                frame.env = old_env;
+                env = old_env;
                 agent.running_context_mut()?.lexical_environment = old_env;
             }
-            op::SUPER => {
-                let super_index = fetch_imm(state, frame_idx)? as usize;
-                let ExecState { stack, frames, .. } = &mut *state;
-                let frame = frames
-                    .get(frame_idx)
-                    .ok_or_else(|| malformed("no active frame"))?;
-                let super_insn = frame
-                    .chunk
-                    .supers
-                    .get(super_index)
-                    .ok_or_else(|| malformed("superinstruction index out of range"))?;
-                let mut ip = frame.ip;
-                execute_super(agent, stack, &mut ip, frame, super_insn)?;
-                frames[frame_idx].ip = ip;
-            }
             op::INT_LOAD_IMM => {
-                let immediate = fetch_imm(state, frame_idx)? as i32;
-                state.ints[base + a] = immediate;
+                ints[a] = imm!() as i32;
             }
             op::INT_MOVE => {
-                state.ints[base + a] = state.ints[base + b];
+                ints[a] = ints[b];
             }
             op::INT_ADD
             | op::INT_SUB
@@ -807,8 +571,8 @@ fn execute(agent: &mut crate::agent::Agent, state: &mut ExecState) -> Result<Val
             | op::INT_BIT_XOR
             | op::INT_SHL
             | op::INT_SHR => {
-                let left = state.ints[base + b];
-                let right = state.ints[base + c];
+                let left = ints[b];
+                let right = ints[c];
                 let result = match opcode {
                     op::INT_ADD => left.checked_add(right),
                     op::INT_SUB => left.checked_sub(right),
@@ -825,16 +589,17 @@ fn execute(agent: &mut crate::agent::Agent, state: &mut ExecState) -> Result<Val
                     _ => None,
                 };
                 if let Some(value) = result {
-                    state.ints[base + a] = value;
+                    ints[a] = value;
                 } else {
-                    int_bail(state, frame_idx);
+                    int_valid = false;
+                    ip = int_exit;
                 }
             }
             op::INT_BIT_NOT => {
-                state.ints[base + a] = !state.ints[base + b];
+                ints[a] = !ints[b];
             }
             op::INT_NEG | op::INT_NEG_WRAP => {
-                let value = state.ints[base + b];
+                let value = ints[b];
                 let result = if opcode == op::INT_NEG_WRAP {
                     Some(value.wrapping_neg())
                 } else if value == 0 {
@@ -843,79 +608,482 @@ fn execute(agent: &mut crate::agent::Agent, state: &mut ExecState) -> Result<Val
                     value.checked_neg()
                 };
                 if let Some(value) = result {
-                    state.ints[base + a] = value;
+                    ints[a] = value;
                 } else {
-                    int_bail(state, frame_idx);
+                    int_valid = false;
+                    ip = int_exit;
                 }
             }
             op::INT_INC | op::INT_DEC => {
-                let value = state.ints[base + a];
+                let value = ints[a];
                 let result = if opcode == op::INT_INC {
                     value.checked_add(1)
                 } else {
                     value.checked_sub(1)
                 };
                 if let Some(value) = result {
-                    state.ints[base + a] = value;
+                    ints[a] = value;
                 } else {
-                    int_bail(state, frame_idx);
+                    int_valid = false;
+                    ip = int_exit;
                 }
             }
             op::INT_CMP_LT | op::INT_CMP_LE | op::INT_CMP_GT | op::INT_CMP_GE => {
-                let left = state.ints[base + b];
-                let right = state.ints[base + c];
+                let left = ints[b];
+                let right = ints[c];
                 let result = match opcode {
                     op::INT_CMP_LT => left < right,
                     op::INT_CMP_LE => left <= right,
                     op::INT_CMP_GT => left > right,
                     _ => left >= right,
                 };
-                state.stack[base + a] = Value::Boolean(result);
+                regs[a] = Value::Boolean(result);
             }
             op::INT_CHECK_TARGETS => {
-                int_check_targets(state, frame_idx)?;
+                let index = imm!() as usize;
+                let Some(region) = chunk.int_regions.get(index) else {
+                    return Err(malformed("int region index out of range"));
+                };
+                for binding in &region.binds {
+                    if let IntBindingTarget::Global { name_index } = binding.target {
+                        let Some(entry) = chunk.global_names.get(name_index as usize) else {
+                            return Err(malformed("global name index out of range"));
+                        };
+                        if !global_target_is_plain_data(&env, entry) {
+                            ip = region.fallback as usize;
+                            break;
+                        }
+                    }
+                }
             }
             op::INT_ENTER => {
-                int_enter(state, frame_idx)?;
+                let index = imm!() as usize;
+                let Some(region) = chunk.int_regions.get(index) else {
+                    return Err(malformed("int region index out of range"));
+                };
+                let mut valid = true;
+                for binding in &region.binds {
+                    let temp = binding.temp as usize;
+                    let Some(value) = int32_of_value(regs[temp]) else {
+                        valid = false;
+                        break;
+                    };
+                    ints[temp] = value;
+                }
+                if valid {
+                    int_region = Some(index);
+                    int_valid = true;
+                    int_exit = region.exit as usize;
+                    int_fallback = region.fallback as usize;
+                } else {
+                    int_region = None;
+                    int_valid = false;
+                    ip = region.fallback as usize;
+                }
             }
             op::INT_EXIT => {
-                int_exit(state, frame_idx)?;
+                let index = imm!() as usize;
+                let active = int_valid && int_region == Some(index);
+                if !active {
+                    int_region = None;
+                    int_valid = false;
+                    ip = int_fallback;
+                } else {
+                    let Some(region) = chunk.int_regions.get(index) else {
+                        return Err(malformed("int region index out of range"));
+                    };
+                    let mut valid = true;
+                    for binding in &region.binds {
+                        let value = ints[binding.temp as usize];
+                        if int32_of_value(Value::Number(value as f64)) != Some(value) {
+                            valid = false;
+                            break;
+                        }
+                    }
+                    if valid {
+                        for binding in &region.binds {
+                            let temp = binding.temp as usize;
+                            regs[temp] = Value::Number(ints[temp] as f64);
+                        }
+                        int_region = None;
+                    } else {
+                        int_region = None;
+                        int_valid = false;
+                        ip = int_fallback;
+                    }
+                }
             }
             op::MAKE_FUNCTION => {
-                let index = fetch_imm(state, frame_idx)? as usize;
-                let (template, env) = {
-                    let frame = &state.frames[frame_idx];
-                    let template = frame
-                        .chunk
-                        .functions
-                        .get(index)
-                        .cloned()
-                        .ok_or_else(|| malformed("function template index out of range"))?;
-                    (template, frame.env)
+                let index = imm!() as usize;
+                let Some(template) = chunk.functions.get(index) else {
+                    return Err(malformed("function template index out of range"));
                 };
-                let value = instantiate_vm2_function(agent, &template, env)?;
-                state.stack[base + a] = value;
+                let value = instantiate_vm2_function(agent, template, env)?;
+                regs[a] = value;
+            }
+            op::SUPER_GLOBAL_GLOBAL_IMM_AND_INDEX_ADD_STORE_MOVE_MOVE => {
+                let insn = super_insn!();
+                let s = &insn.steps;
+                load_global_reg(agent, &chunk, env, regs, s[0].a as usize, s[0].imm, strict)?;
+                load_global_reg(agent, &chunk, env, regs, s[1].a as usize, s[1].imm, strict)?;
+                load_imm_reg(regs, s[2].a as usize, s[2].imm);
+                fast_binary_reg(
+                    agent,
+                    regs,
+                    s[3].a as usize,
+                    s[3].b as usize,
+                    s[3].c as usize,
+                    BinaryOp::BitAnd,
+                )?;
+                get_indexed_property_reg(
+                    agent,
+                    regs,
+                    s[4].a as usize,
+                    s[4].b as usize,
+                    s[4].c as usize,
+                )?;
+                fast_binary_reg(
+                    agent,
+                    regs,
+                    s[5].a as usize,
+                    s[5].b as usize,
+                    s[5].c as usize,
+                    BinaryOp::Add,
+                )?;
+                store_global_reg(agent, &chunk, env, regs, s[6].a as usize, s[6].imm, strict)?;
+                move_reg(regs, s[7].a as usize, s[7].b as usize);
+                move_reg(regs, s[8].a as usize, s[8].b as usize);
+            }
+            op::SUPER_GLOBAL_MOVE_GET_PROP_GLOBAL_IMM_AND_MOVE => {
+                let insn = super_insn!();
+                let s = &insn.steps;
+                load_global_reg(agent, &chunk, env, regs, s[0].a as usize, s[0].imm, strict)?;
+                move_reg(regs, s[1].a as usize, s[1].b as usize);
+                get_named_property_reg(
+                    agent,
+                    &chunk,
+                    regs,
+                    s[2].a as usize,
+                    s[2].b as usize,
+                    s[2].c as usize,
+                    s[2].imm,
+                )?;
+                load_global_reg(agent, &chunk, env, regs, s[3].a as usize, s[3].imm, strict)?;
+                load_imm_reg(regs, s[4].a as usize, s[4].imm);
+                fast_binary_reg(
+                    agent,
+                    regs,
+                    s[5].a as usize,
+                    s[5].b as usize,
+                    s[5].c as usize,
+                    BinaryOp::BitAnd,
+                )?;
+                move_reg(regs, s[6].a as usize, s[6].b as usize);
+            }
+            op::SUPER_GLOBAL_GLOBAL_ADD_IMM_OR_STORE_MOVE_MOVE => {
+                let insn = super_insn!();
+                let s = &insn.steps;
+                load_global_reg(agent, &chunk, env, regs, s[0].a as usize, s[0].imm, strict)?;
+                load_global_reg(agent, &chunk, env, regs, s[1].a as usize, s[1].imm, strict)?;
+                fast_binary_reg(
+                    agent,
+                    regs,
+                    s[2].a as usize,
+                    s[2].b as usize,
+                    s[2].c as usize,
+                    BinaryOp::Add,
+                )?;
+                load_imm_reg(regs, s[3].a as usize, s[3].imm);
+                fast_binary_reg(
+                    agent,
+                    regs,
+                    s[4].a as usize,
+                    s[4].b as usize,
+                    s[4].c as usize,
+                    BinaryOp::BitOr,
+                )?;
+                store_global_reg(agent, &chunk, env, regs, s[5].a as usize, s[5].imm, strict)?;
+                move_reg(regs, s[6].a as usize, s[6].b as usize);
+                move_reg(regs, s[7].a as usize, s[7].b as usize);
+            }
+            op::SUPER_GLOBAL_GLOBAL_IMM_ADD_SET_PROP_MOVE_MOVE => {
+                let insn = super_insn!();
+                let s = &insn.steps;
+                load_global_reg(agent, &chunk, env, regs, s[0].a as usize, s[0].imm, strict)?;
+                load_global_reg(agent, &chunk, env, regs, s[1].a as usize, s[1].imm, strict)?;
+                load_imm_reg(regs, s[2].a as usize, s[2].imm);
+                fast_binary_reg(
+                    agent,
+                    regs,
+                    s[3].a as usize,
+                    s[3].b as usize,
+                    s[3].c as usize,
+                    BinaryOp::Add,
+                )?;
+                set_named_property_reg(
+                    agent,
+                    &chunk,
+                    regs,
+                    s[4].a as usize,
+                    s[4].b as usize,
+                    s[4].c as usize,
+                    s[4].imm,
+                    strict,
+                )?;
+                move_reg(regs, s[5].a as usize, s[5].b as usize);
+                move_reg(regs, s[6].a as usize, s[6].b as usize);
+            }
+            op::SUPER_GLOBAL_MOVE_UNDEFINED_GLOBAL_MOVE_GLOBAL_MOVE => {
+                let insn = super_insn!();
+                let s = &insn.steps;
+                load_global_reg(agent, &chunk, env, regs, s[0].a as usize, s[0].imm, strict)?;
+                move_reg(regs, s[1].a as usize, s[1].b as usize);
+                load_undefined_reg(regs, s[2].a as usize);
+                load_global_reg(agent, &chunk, env, regs, s[3].a as usize, s[3].imm, strict)?;
+                move_reg(regs, s[4].a as usize, s[4].b as usize);
+                load_global_reg(agent, &chunk, env, regs, s[5].a as usize, s[5].imm, strict)?;
+                move_reg(regs, s[6].a as usize, s[6].b as usize);
+            }
+            op::SUPER_GLOBAL_MOVE_INC_STORE_JUMP => {
+                if ip >= code_len {
+                    return Err(malformed("truncated instruction"));
+                }
+                let index = code[ip] as usize;
+                let insn = match chunk.supers.get(index) {
+                    Some(insn) => insn,
+                    None => return Err(malformed("superinstruction index out of range")),
+                };
+                let s = &insn.steps;
+                load_global_reg(agent, &chunk, env, regs, s[0].a as usize, s[0].imm, strict)?;
+                move_reg(regs, s[1].a as usize, s[1].b as usize);
+                let dest = s[2].a as usize;
+                regs[dest] = update_value(agent, regs[dest], true)?;
+                store_global_reg(agent, &chunk, env, regs, s[3].a as usize, s[3].imm, strict)?;
+                ip = s[4].imm as usize;
+            }
+            op::SUPER_IMM_OR_STORE_MOVE_MOVE => {
+                let insn = super_insn!();
+                let s = &insn.steps;
+                load_imm_reg(regs, s[0].a as usize, s[0].imm);
+                fast_binary_reg(
+                    agent,
+                    regs,
+                    s[1].a as usize,
+                    s[1].b as usize,
+                    s[1].c as usize,
+                    BinaryOp::BitOr,
+                )?;
+                store_global_reg(agent, &chunk, env, regs, s[2].a as usize, s[2].imm, strict)?;
+                move_reg(regs, s[3].a as usize, s[3].b as usize);
+                move_reg(regs, s[4].a as usize, s[4].b as usize);
+            }
+            op::SUPER_GLOBAL_GLOBAL_SET_PROP_MOVE_MOVE => {
+                let insn = super_insn!();
+                let s = &insn.steps;
+                load_global_reg(agent, &chunk, env, regs, s[0].a as usize, s[0].imm, strict)?;
+                load_global_reg(agent, &chunk, env, regs, s[1].a as usize, s[1].imm, strict)?;
+                set_named_property_reg(
+                    agent,
+                    &chunk,
+                    regs,
+                    s[2].a as usize,
+                    s[2].b as usize,
+                    s[2].c as usize,
+                    s[2].imm,
+                    strict,
+                )?;
+                move_reg(regs, s[3].a as usize, s[3].b as usize);
+                move_reg(regs, s[4].a as usize, s[4].b as usize);
+            }
+            op::SUPER_ADD_STORE_MOVE_MOVE => {
+                let insn = super_insn!();
+                let s = &insn.steps;
+                fast_binary_reg(
+                    agent,
+                    regs,
+                    s[0].a as usize,
+                    s[0].b as usize,
+                    s[0].c as usize,
+                    BinaryOp::Add,
+                )?;
+                store_global_reg(agent, &chunk, env, regs, s[1].a as usize, s[1].imm, strict)?;
+                move_reg(regs, s[2].a as usize, s[2].b as usize);
+                move_reg(regs, s[3].a as usize, s[3].b as usize);
+            }
+            op::SUPER_GLOBAL_IMM_LT_JUMP_IF_FALSE
+            | op::SUPER_GLOBAL_IMM_GT_JUMP_IF_FALSE
+            | op::SUPER_GLOBAL_IMM_LE_JUMP_IF_FALSE
+            | op::SUPER_GLOBAL_IMM_GE_JUMP_IF_FALSE
+            | op::SUPER_GLOBAL_IMM_LT_JUMP_IF_TRUE => {
+                let insn = super_insn!();
+                let s = &insn.steps;
+                load_global_reg(agent, &chunk, env, regs, s[0].a as usize, s[0].imm, strict)?;
+                load_imm_reg(regs, s[1].a as usize, s[1].imm);
+                let operator = match opcode {
+                    op::SUPER_GLOBAL_IMM_LT_JUMP_IF_FALSE
+                    | op::SUPER_GLOBAL_IMM_LT_JUMP_IF_TRUE => BinaryOp::LessThan,
+                    op::SUPER_GLOBAL_IMM_GT_JUMP_IF_FALSE => BinaryOp::GreaterThan,
+                    op::SUPER_GLOBAL_IMM_LE_JUMP_IF_FALSE => BinaryOp::LessEqual,
+                    _ => BinaryOp::GreaterEqual,
+                };
+                fast_binary_reg(
+                    agent,
+                    regs,
+                    s[2].a as usize,
+                    s[2].b as usize,
+                    s[2].c as usize,
+                    operator,
+                )?;
+                let take = if opcode == op::SUPER_GLOBAL_IMM_LT_JUMP_IF_TRUE {
+                    jump_if_true(regs, s[3].a as usize)
+                } else {
+                    jump_if_false(regs, s[3].a as usize)
+                };
+                if take {
+                    ip = s[3].imm as usize;
+                }
+            }
+            op::SUPER_GLOBAL_GLOBAL_ADD_STORE => {
+                let insn = super_insn!();
+                let s = &insn.steps;
+                load_global_reg(agent, &chunk, env, regs, s[0].a as usize, s[0].imm, strict)?;
+                load_global_reg(agent, &chunk, env, regs, s[1].a as usize, s[1].imm, strict)?;
+                fast_binary_reg(
+                    agent,
+                    regs,
+                    s[2].a as usize,
+                    s[2].b as usize,
+                    s[2].c as usize,
+                    BinaryOp::Add,
+                )?;
+                store_global_reg(agent, &chunk, env, regs, s[3].a as usize, s[3].imm, strict)?;
+            }
+            op::SUPER_GLOBAL_GLOBAL_GET_PROP => {
+                let insn = super_insn!();
+                let s = &insn.steps;
+                load_global_reg(agent, &chunk, env, regs, s[0].a as usize, s[0].imm, strict)?;
+                load_global_reg(agent, &chunk, env, regs, s[1].a as usize, s[1].imm, strict)?;
+                get_named_property_reg(
+                    agent,
+                    &chunk,
+                    regs,
+                    s[2].a as usize,
+                    s[2].b as usize,
+                    s[2].c as usize,
+                    s[2].imm,
+                )?;
+            }
+            op::SUPER_GLOBAL_GET_PROP_ADD => {
+                let insn = super_insn!();
+                let s = &insn.steps;
+                load_global_reg(agent, &chunk, env, regs, s[0].a as usize, s[0].imm, strict)?;
+                get_named_property_reg(
+                    agent,
+                    &chunk,
+                    regs,
+                    s[1].a as usize,
+                    s[1].b as usize,
+                    s[1].c as usize,
+                    s[1].imm,
+                )?;
+                fast_binary_reg(
+                    agent,
+                    regs,
+                    s[2].a as usize,
+                    s[2].b as usize,
+                    s[2].c as usize,
+                    BinaryOp::Add,
+                )?;
+            }
+            op::SUPER_GLOBAL_GET_PROP => {
+                let insn = super_insn!();
+                let s = &insn.steps;
+                load_global_reg(agent, &chunk, env, regs, s[0].a as usize, s[0].imm, strict)?;
+                get_named_property_reg(
+                    agent,
+                    &chunk,
+                    regs,
+                    s[1].a as usize,
+                    s[1].b as usize,
+                    s[1].c as usize,
+                    s[1].imm,
+                )?;
+            }
+            op::SUPER_IMM_ADD_STORE_LOCAL => {
+                let insn = super_insn!();
+                let s = &insn.steps;
+                load_imm_reg(regs, s[0].a as usize, s[0].imm);
+                fast_binary_reg(
+                    agent,
+                    regs,
+                    s[1].a as usize,
+                    s[1].b as usize,
+                    s[1].c as usize,
+                    BinaryOp::Add,
+                )?;
+                move_reg(regs, s[2].a as usize, s[2].b as usize);
+            }
+            op::SUPER_LOAD_LOCAL_ADD_STORE_LOCAL => {
+                let insn = super_insn!();
+                let s = &insn.steps;
+                move_reg(regs, s[0].a as usize, s[0].b as usize);
+                fast_binary_reg(
+                    agent,
+                    regs,
+                    s[1].a as usize,
+                    s[1].b as usize,
+                    s[1].c as usize,
+                    BinaryOp::Add,
+                )?;
+                move_reg(regs, s[2].a as usize, s[2].b as usize);
+            }
+            op::SUPER_IMM_OR_STORE_LOCAL => {
+                let insn = super_insn!();
+                let s = &insn.steps;
+                load_imm_reg(regs, s[0].a as usize, s[0].imm);
+                fast_binary_reg(
+                    agent,
+                    regs,
+                    s[1].a as usize,
+                    s[1].b as usize,
+                    s[1].c as usize,
+                    BinaryOp::BitOr,
+                )?;
+                move_reg(regs, s[2].a as usize, s[2].b as usize);
+            }
+            op::SUPER_LT_JUMP_IF_FALSE
+            | op::SUPER_GT_JUMP_IF_FALSE
+            | op::SUPER_LE_JUMP_IF_FALSE
+            | op::SUPER_GE_JUMP_IF_FALSE
+            | op::SUPER_LT_JUMP_IF_TRUE => {
+                let insn = super_insn!();
+                let s = &insn.steps;
+                let operator = match opcode {
+                    op::SUPER_LT_JUMP_IF_FALSE | op::SUPER_LT_JUMP_IF_TRUE => BinaryOp::LessThan,
+                    op::SUPER_GT_JUMP_IF_FALSE => BinaryOp::GreaterThan,
+                    op::SUPER_LE_JUMP_IF_FALSE => BinaryOp::LessEqual,
+                    _ => BinaryOp::GreaterEqual,
+                };
+                fast_binary_reg(
+                    agent,
+                    regs,
+                    s[0].a as usize,
+                    s[0].b as usize,
+                    s[0].c as usize,
+                    operator,
+                )?;
+                let take = if opcode == op::SUPER_LT_JUMP_IF_TRUE {
+                    jump_if_true(regs, s[1].a as usize)
+                } else {
+                    jump_if_false(regs, s[1].a as usize)
+                };
+                if take {
+                    ip = s[1].imm as usize;
+                }
             }
             _ => return Err(malformed("unknown opcode")),
         }
     }
-}
-
-fn fetch_imm(state: &mut ExecState, frame_idx: usize) -> Result<u32, JsError> {
-    let frame = &mut state.frames[frame_idx];
-    let word = *frame
-        .chunk
-        .code
-        .get(frame.ip)
-        .ok_or_else(|| malformed("truncated instruction"))?;
-    frame.ip += 1;
-    Ok(word)
-}
-
-fn int_bail(state: &mut ExecState, frame_idx: usize) {
-    let frame = &mut state.frames[frame_idx];
-    frame.int_valid = false;
-    frame.ip = frame.int_exit;
 }
 
 fn int32_of_value(value: Value) -> Option<i32> {
@@ -952,114 +1120,16 @@ fn global_target_is_plain_data(env: &EnvRef, entry: &GlobalName) -> bool {
     *stored == key && property.is_data() && property.writable() == Some(true)
 }
 
-fn int_check_targets(state: &mut ExecState, frame_idx: usize) -> Result<(), JsError> {
-    let index = fetch_imm(state, frame_idx)? as usize;
-    let chunk = Rc::clone(&state.frames[frame_idx].chunk);
-    let env = state.frames[frame_idx].env;
-    let region = chunk
-        .int_regions
-        .get(index)
-        .ok_or_else(|| malformed("int region index out of range"))?;
-    for binding in &region.binds {
-        if let IntBindingTarget::Global { name_index } = binding.target {
-            let entry = chunk
-                .global_names
-                .get(name_index as usize)
-                .ok_or_else(|| malformed("global name index out of range"))?;
-            if !global_target_is_plain_data(&env, entry) {
-                state.frames[frame_idx].ip = region.fallback as usize;
-                return Ok(());
-            }
-        }
-    }
-    Ok(())
-}
-
-fn int_enter(state: &mut ExecState, frame_idx: usize) -> Result<(), JsError> {
-    let index = fetch_imm(state, frame_idx)? as usize;
-    let chunk = Rc::clone(&state.frames[frame_idx].chunk);
-    let base = state.frames[frame_idx].base;
-    let region = chunk
-        .int_regions
-        .get(index)
-        .ok_or_else(|| malformed("int region index out of range"))?;
-    let mut valid = true;
-    for binding in &region.binds {
-        let temp = binding.temp as usize;
-        let Some(value) = int32_of_value(state.stack[base + temp]) else {
-            valid = false;
-            break;
-        };
-        state.ints[base + temp] = value;
-    }
-    let frame = &mut state.frames[frame_idx];
-    if valid {
-        frame.int_region = Some(index);
-        frame.int_valid = true;
-        frame.int_exit = region.exit as usize;
-        frame.int_fallback = region.fallback as usize;
-    } else {
-        frame.int_region = None;
-        frame.int_valid = false;
-        frame.ip = region.fallback as usize;
-    }
-    Ok(())
-}
-
-fn int_exit(state: &mut ExecState, frame_idx: usize) -> Result<(), JsError> {
-    let index = fetch_imm(state, frame_idx)? as usize;
-    let chunk = Rc::clone(&state.frames[frame_idx].chunk);
-    let base = state.frames[frame_idx].base;
-    let fallback = state.frames[frame_idx].int_fallback;
-    let active =
-        state.frames[frame_idx].int_valid && state.frames[frame_idx].int_region == Some(index);
-    if !active {
-        let frame = &mut state.frames[frame_idx];
-        frame.int_region = None;
-        frame.int_valid = false;
-        frame.ip = fallback;
-        return Ok(());
-    }
-    let region = chunk
-        .int_regions
-        .get(index)
-        .ok_or_else(|| malformed("int region index out of range"))?;
-    let mut valid = true;
-    for binding in &region.binds {
-        let value = state.ints[base + binding.temp as usize];
-        if int32_of_value(Value::Number(value as f64)) != Some(value) {
-            valid = false;
-            break;
-        }
-    }
-    if !valid {
-        let frame = &mut state.frames[frame_idx];
-        frame.int_region = None;
-        frame.int_valid = false;
-        frame.ip = fallback;
-        return Ok(());
-    }
-    for binding in &region.binds {
-        let temp = binding.temp as usize;
-        state.stack[base + temp] = Value::Number(state.ints[base + temp] as f64);
-    }
-    let frame = &mut state.frames[frame_idx];
-    frame.int_region = None;
-    Ok(())
-}
-
-fn const_value(state: &ExecState, frame_idx: usize, index: u32) -> Result<Value, JsError> {
-    state.frames[frame_idx]
-        .chunk
+fn const_value(chunk: &Chunk, index: u32) -> Result<Value, JsError> {
+    chunk
         .consts
         .get(index as usize)
         .copied()
         .ok_or_else(|| malformed("constant index out of range"))
 }
 
-fn name_of(state: &ExecState, frame_idx: usize, index: u32) -> Result<Handle<JsString>, JsError> {
-    state.frames[frame_idx]
-        .chunk
+fn name_of(chunk: &Chunk, index: u32) -> Result<Handle<JsString>, JsError> {
+    chunk
         .consts
         .get(index as usize)
         .and_then(|value| value.as_string())
@@ -1102,7 +1172,7 @@ fn clear_call_cell(chunk: &Chunk, site: usize) {
     }
 }
 
-fn call_chunk_for(chunk: &Chunk, site: usize, callee: &Value) -> Option<Rc<Chunk>> {
+fn call_chunk_for(chunk: &Chunk, site: usize, callee: &Value) -> Option<(u64, Rc<Chunk>)> {
     let ValueKind::Function(function) = callee.kind() else {
         clear_call_cell(chunk, site);
         return None;
@@ -1117,7 +1187,7 @@ fn call_chunk_for(chunk: &Chunk, site: usize, callee: &Value) -> Option<Rc<Chunk
         if let Some(weak) = cached
             && let Some(resolved) = weak.upgrade()
         {
-            return Some(resolved);
+            return Some((fn_id, resolved));
         }
     }
     let Some(template) = vm2_function_for(callee) else {
@@ -1131,7 +1201,7 @@ fn call_chunk_for(chunk: &Chunk, site: usize, callee: &Value) -> Option<Rc<Chunk
     if let Some(entry) = chunk.call_templates.borrow_mut().get_mut(site) {
         *entry = Some(Rc::downgrade(&resolved));
     }
-    Some(resolved)
+    Some((fn_id, resolved))
 }
 
 fn register_vm2_function(id: u64, template: Rc<FunctionTemplate>) {
@@ -1231,7 +1301,7 @@ fn binary(
 }
 
 #[inline(always)]
-fn fast_binary(
+fn fast_binary_reg(
     agent: &mut crate::agent::Agent,
     registers: &mut [Value],
     dest: usize,
@@ -1254,8 +1324,56 @@ fn fast_binary_value(
     if let Some(value) = numeric_fast_binary_op(operator, left, right) {
         Ok(value)
     } else {
-        crate::expr::apply_binary(agent, operator, &left, &right)
+        binary_slow(agent, operator, left, right)
     }
+}
+
+#[cold]
+#[inline(never)]
+fn binary_slow(
+    agent: &mut crate::agent::Agent,
+    operator: BinaryOp,
+    left: Value,
+    right: Value,
+) -> Result<Value, JsError> {
+    crate::expr::apply_binary(agent, operator, &left, &right)
+}
+
+#[inline(always)]
+fn load_imm_reg(registers: &mut [Value], dest: usize, imm: u32) {
+    registers[dest] = Value::Number((imm as i32) as f64);
+}
+
+#[inline(always)]
+fn move_reg(registers: &mut [Value], dest: usize, source: usize) {
+    registers[dest] = registers[source];
+}
+
+#[inline(always)]
+fn load_undefined_reg(registers: &mut [Value], dest: usize) {
+    registers[dest] = Value::Undefined;
+}
+
+#[inline(always)]
+fn to_boolean_fast(value: Value) -> bool {
+    let bits = value.bits();
+    if bits == Value::Boolean(true).bits() {
+        return true;
+    }
+    if bits == Value::Boolean(false).bits() {
+        return false;
+    }
+    crux::convert::to_boolean(&value)
+}
+
+#[inline(always)]
+fn jump_if_false(registers: &[Value], a: usize) -> bool {
+    !to_boolean_fast(registers[a])
+}
+
+#[inline(always)]
+fn jump_if_true(registers: &[Value], a: usize) -> bool {
+    to_boolean_fast(registers[a])
 }
 
 fn to_int32_number(number: f64) -> i32 {
@@ -1364,14 +1482,6 @@ fn global_name_from_chunk(
     Ok((entry.atom, entry.name))
 }
 
-fn global_name_of(
-    state: &ExecState,
-    frame_idx: usize,
-    index: u32,
-) -> Result<(crux::AtomId, Handle<JsString>), JsError> {
-    global_name_from_chunk(&state.frames[frame_idx].chunk, index)
-}
-
 #[inline(always)]
 fn member_cell_at(chunk: &Chunk, site: usize) -> Option<MemberCell> {
     chunk.member_cells.get(site).map(std::cell::Cell::get)
@@ -1426,6 +1536,7 @@ fn record_declarative_global_cell(
     });
 }
 
+#[inline(always)]
 fn refresh_global_cell_value(
     agent: &crate::agent::Agent,
     atom: crux::AtomId,
@@ -1442,6 +1553,7 @@ fn refresh_global_cell_value(
     }
 }
 
+#[inline(always)]
 fn refresh_member_read_cell(
     agent: &crate::agent::Agent,
     object: &Handle<crux::object::JsObject>,
@@ -1566,18 +1678,106 @@ fn global_cell_store(
     Ok(true)
 }
 
-#[derive(Clone, Copy)]
-struct StepRegs {
-    base: usize,
-    a: usize,
-    b: usize,
-    c: usize,
+#[inline(always)]
+fn load_global_reg(
+    agent: &mut crate::agent::Agent,
+    chunk: &Chunk,
+    env: EnvRef,
+    registers: &mut [Value],
+    dest: usize,
+    name_index: u32,
+    strict: bool,
+) -> Result<(), JsError> {
+    let (atom, name) = global_name_from_chunk(chunk, name_index)?;
+    if let Some(value) = global_cell_load(agent, &env, atom) {
+        registers[dest] = value;
+        return Ok(());
+    }
+    let value = load_global_slow(agent, env, atom, name, strict)?;
+    registers[dest] = value;
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn load_global_slow(
+    agent: &mut crate::agent::Agent,
+    env: EnvRef,
+    atom: crux::AtomId,
+    name: Handle<JsString>,
+    strict: bool,
+) -> Result<Value, JsError> {
+    let resolved = resolve_binding_from(env, &name, strict).and_then(|reference| {
+        let value = get_value(agent, &reference)?;
+        Ok((value, reference))
+    });
+    match resolved {
+        Ok((value, reference)) => {
+            update_global_cell(agent, &env, atom, &name, &reference, false);
+            Ok(value)
+        }
+        Err(error) => {
+            clear_global_cell(agent, atom);
+            Err(error)
+        }
+    }
 }
 
 #[inline(always)]
-fn try_read_named_property(chunk: &Chunk, stack: &mut [Value], regs: StepRegs) -> bool {
-    let base_value = stack[regs.base + regs.b];
-    let Some(cell) = member_cell_at(chunk, regs.c) else {
+fn store_global_reg(
+    agent: &mut crate::agent::Agent,
+    chunk: &Chunk,
+    env: EnvRef,
+    registers: &mut [Value],
+    source: usize,
+    name_index: u32,
+    strict: bool,
+) -> Result<(), JsError> {
+    let (atom, name) = global_name_from_chunk(chunk, name_index)?;
+    let value = registers[source];
+    match global_cell_store(agent, &env, atom, &name, value, strict) {
+        Ok(true) => Ok(()),
+        Ok(false) => store_global_slow(agent, env, atom, name, value, strict),
+        Err(error) => {
+            clear_global_cell(agent, atom);
+            Err(error)
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn store_global_slow(
+    agent: &mut crate::agent::Agent,
+    env: EnvRef,
+    atom: crux::AtomId,
+    name: Handle<JsString>,
+    value: Value,
+    strict: bool,
+) -> Result<(), JsError> {
+    match resolve_binding_from(env, &name, strict) {
+        Ok(reference) => {
+            put_value(agent, &reference, value)?;
+            clear_global_cell(agent, atom);
+            Ok(())
+        }
+        Err(error) => {
+            clear_global_cell(agent, atom);
+            Err(error)
+        }
+    }
+}
+
+#[inline(always)]
+fn try_read_named_property(
+    chunk: &Chunk,
+    registers: &mut [Value],
+    a: usize,
+    b: usize,
+    c: usize,
+) -> bool {
+    let base_value = registers[b];
+    let Some(cell) = member_cell_at(chunk, c) else {
         return false;
     };
     if cell.map_id == 0 {
@@ -1592,54 +1792,61 @@ fn try_read_named_property(chunk: &Chunk, stack: &mut [Value], regs: StepRegs) -
     let Some(value) = read_member_slot(&object, cell.slot) else {
         return false;
     };
-    stack[regs.base + regs.a] = value;
+    registers[a] = value;
     true
 }
 
-fn get_named_property(
+#[inline(always)]
+fn get_named_property_reg(
     agent: &mut crate::agent::Agent,
     chunk: &Chunk,
-    stack: &mut [Value],
-    regs: StepRegs,
+    registers: &mut [Value],
+    a: usize,
+    b: usize,
+    c: usize,
     name_index: u32,
 ) -> Result<(), JsError> {
-    if try_read_named_property(chunk, stack, regs) {
+    if try_read_named_property(chunk, registers, a, b, c) {
         return Ok(());
     }
-    get_named_property_slow(agent, chunk, stack, regs, name_index)
+    get_named_property_slow(agent, chunk, registers, a, b, c, name_index)
 }
 
+#[cold]
+#[inline(never)]
 fn get_named_property_slow(
     agent: &mut crate::agent::Agent,
     chunk: &Chunk,
-    stack: &mut [Value],
-    regs: StepRegs,
+    registers: &mut [Value],
+    a: usize,
+    b: usize,
+    c: usize,
     name_index: u32,
 ) -> Result<(), JsError> {
-    let base = regs.base;
-    let site = regs.c;
-    let base_value = stack[base + regs.b];
+    let base_value = registers[b];
     let name = name_from_chunk(chunk, name_index)?;
     let key = PropertyKey::from_js_string(&name);
     let value = crate::context::get_property_key(agent, &base_value, &key, base_value)?;
-    stack[base + regs.a] = value;
-    update_member_cell(chunk, site, &base_value, &key, false);
+    registers[a] = value;
+    update_member_cell(chunk, c, &base_value, &key, false);
     Ok(())
 }
 
-fn set_named_property(
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn set_named_property_reg(
     agent: &mut crate::agent::Agent,
     chunk: &Chunk,
-    stack: &mut [Value],
-    regs: StepRegs,
+    registers: &mut [Value],
+    a: usize,
+    b: usize,
+    c: usize,
     name_index: u32,
     strict: bool,
 ) -> Result<(), JsError> {
-    let base = regs.base;
-    let site = regs.c;
-    let base_value = stack[base + regs.a];
-    let stored_value = stack[base + regs.b];
-    if let Some(cell) = member_cell_at(chunk, site)
+    let base_value = registers[a];
+    let stored_value = registers[b];
+    if let Some(cell) = member_cell_at(chunk, c)
         && cell.map_id != 0
         && let Some(object) = base_value.as_object()
         && matches!(object.kind, ObjectKind::Ordinary)
@@ -1648,6 +1855,28 @@ fn set_named_property(
     {
         return Ok(());
     }
+    set_named_property_slow(
+        agent,
+        chunk,
+        c,
+        name_index,
+        strict,
+        base_value,
+        stored_value,
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn set_named_property_slow(
+    agent: &mut crate::agent::Agent,
+    chunk: &Chunk,
+    site: usize,
+    name_index: u32,
+    strict: bool,
+    base_value: Value,
+    stored_value: Value,
+) -> Result<(), JsError> {
     let name = name_from_chunk(chunk, name_index)?;
     let key = PropertyKey::from_js_string(&name);
     put_property(agent, base_value, key.clone(), stored_value, strict)?;
@@ -1655,37 +1884,65 @@ fn set_named_property(
     Ok(())
 }
 
-fn get_indexed_property(
+#[inline(always)]
+fn get_indexed_property_reg(
     agent: &mut crate::agent::Agent,
-    stack: &mut [Value],
-    regs: StepRegs,
+    registers: &mut [Value],
+    a: usize,
+    b: usize,
+    c: usize,
 ) -> Result<(), JsError> {
-    let base = regs.base;
-    let base_value = stack[base + regs.b];
-    let index = stack[base + regs.c];
+    let base_value = registers[b];
+    let index = registers[c];
     if let Some(value) = dense_index_load(base_value, index) {
-        stack[base + regs.a] = value;
+        registers[a] = value;
         return Ok(());
     }
+    get_indexed_property_slow(agent, registers, a, base_value, index)
+}
+
+#[cold]
+#[inline(never)]
+fn get_indexed_property_slow(
+    agent: &mut crate::agent::Agent,
+    registers: &mut [Value],
+    dest: usize,
+    base_value: Value,
+    index: Value,
+) -> Result<(), JsError> {
     let key = index_key(agent, index)?;
     let value = crate::context::get_property_key(agent, &base_value, &key, base_value)?;
-    stack[base + regs.a] = value;
+    registers[dest] = value;
     Ok(())
 }
 
-fn set_indexed_property(
+#[inline(always)]
+fn set_indexed_property_reg(
     agent: &mut crate::agent::Agent,
-    stack: &mut [Value],
-    regs: StepRegs,
+    registers: &mut [Value],
+    a: usize,
+    b: usize,
+    c: usize,
     strict: bool,
 ) -> Result<(), JsError> {
-    let base = regs.base;
-    let base_value = stack[base + regs.a];
-    let index = stack[base + regs.b];
-    let stored = stack[base + regs.c];
+    let base_value = registers[a];
+    let index = registers[b];
+    let stored = registers[c];
     if dense_index_store(base_value, index, stored) {
         return Ok(());
     }
+    set_indexed_property_slow(agent, base_value, index, stored, strict)
+}
+
+#[cold]
+#[inline(never)]
+fn set_indexed_property_slow(
+    agent: &mut crate::agent::Agent,
+    base_value: Value,
+    index: Value,
+    stored: Value,
+    strict: bool,
+) -> Result<(), JsError> {
     let key = index_key(agent, index)?;
     put_property(agent, base_value, key, stored, strict)
 }
@@ -1814,376 +2071,6 @@ fn write_member_slot(object: &Handle<crux::object::JsObject>, slot: usize, value
     true
 }
 
-#[inline(always)]
-fn super_load_global(
-    agent: &mut crate::agent::Agent,
-    chunk: &Chunk,
-    env: EnvRef,
-    stack: &mut [Value],
-    base: usize,
-    step: &SuperStep,
-    strict: bool,
-) -> Result<(), JsError> {
-    let a = step.a as usize;
-    let (atom, name) = global_name_from_chunk(chunk, step.imm)?;
-    if let Some(value) = global_cell_load(agent, &env, atom) {
-        stack[base + a] = value;
-    } else {
-        let resolved = resolve_binding_from(env, &name, strict).and_then(|reference| {
-            let value = get_value(agent, &reference)?;
-            Ok((value, reference))
-        });
-        match resolved {
-            Ok((value, reference)) => {
-                update_global_cell(agent, &env, atom, &name, &reference, false);
-                stack[base + a] = value;
-            }
-            Err(error) => {
-                clear_global_cell(agent, atom);
-                return Err(error);
-            }
-        }
-    }
-    Ok(())
-}
-
-#[inline(always)]
-fn super_store_global(
-    agent: &mut crate::agent::Agent,
-    chunk: &Chunk,
-    env: EnvRef,
-    stack: &mut [Value],
-    base: usize,
-    step: &SuperStep,
-    strict: bool,
-) -> Result<(), JsError> {
-    let a = step.a as usize;
-    let (atom, name) = global_name_from_chunk(chunk, step.imm)?;
-    let value = stack[base + a];
-    match global_cell_store(agent, &env, atom, &name, value, strict) {
-        Ok(true) => Ok(()),
-        Ok(false) => match resolve_binding_from(env, &name, strict) {
-            Ok(reference) => {
-                put_value(agent, &reference, value)?;
-                clear_global_cell(agent, atom);
-                Ok(())
-            }
-            Err(error) => {
-                clear_global_cell(agent, atom);
-                Err(error)
-            }
-        },
-        Err(error) => {
-            clear_global_cell(agent, atom);
-            Err(error)
-        }
-    }
-}
-
-#[inline(always)]
-fn super_fast_binary(
-    agent: &mut crate::agent::Agent,
-    stack: &mut [Value],
-    base: usize,
-    step: &SuperStep,
-    operator: BinaryOp,
-) -> Result<(), JsError> {
-    fast_binary(
-        agent,
-        stack,
-        base + step.a as usize,
-        base + step.b as usize,
-        base + step.c as usize,
-        operator,
-    )
-}
-
-#[inline(always)]
-fn super_load_imm(stack: &mut [Value], base: usize, step: &SuperStep) {
-    stack[base + step.a as usize] = Value::Number((step.imm as i32) as f64);
-}
-
-#[inline(always)]
-fn super_load_undefined(stack: &mut [Value], base: usize, step: &SuperStep) {
-    stack[base + step.a as usize] = Value::Undefined;
-}
-
-#[inline(always)]
-fn super_move(stack: &mut [Value], base: usize, step: &SuperStep) {
-    stack[base + step.a as usize] = stack[base + step.b as usize];
-}
-
-#[inline(always)]
-fn super_get_named_property(
-    agent: &mut crate::agent::Agent,
-    chunk: &Chunk,
-    stack: &mut [Value],
-    base: usize,
-    step: &SuperStep,
-) -> Result<(), JsError> {
-    let regs = StepRegs {
-        base,
-        a: step.a as usize,
-        b: step.b as usize,
-        c: step.c as usize,
-    };
-    if try_read_named_property(chunk, stack, regs) {
-        return Ok(());
-    }
-    get_named_property_slow(agent, chunk, stack, regs, step.imm)
-}
-
-#[inline(always)]
-fn super_set_named_property(
-    agent: &mut crate::agent::Agent,
-    chunk: &Chunk,
-    stack: &mut [Value],
-    base: usize,
-    step: &SuperStep,
-    strict: bool,
-) -> Result<(), JsError> {
-    let regs = StepRegs {
-        base,
-        a: step.a as usize,
-        b: step.b as usize,
-        c: step.c as usize,
-    };
-    set_named_property(agent, chunk, stack, regs, step.imm, strict)
-}
-
-#[inline(always)]
-fn super_get_index(
-    agent: &mut crate::agent::Agent,
-    stack: &mut [Value],
-    base: usize,
-    step: &SuperStep,
-) -> Result<(), JsError> {
-    let regs = StepRegs {
-        base,
-        a: step.a as usize,
-        b: step.b as usize,
-        c: step.c as usize,
-    };
-    get_indexed_property(agent, stack, regs)
-}
-
-#[inline(always)]
-fn super_inc(
-    agent: &mut crate::agent::Agent,
-    stack: &mut [Value],
-    base: usize,
-    step: &SuperStep,
-) -> Result<(), JsError> {
-    let a = step.a as usize;
-    stack[base + a] = update_value(agent, stack[base + a], true)?;
-    Ok(())
-}
-
-fn super_jump_if_false(stack: &[Value], base: usize, step: &SuperStep) -> bool {
-    !crux::convert::to_boolean(&stack[base + step.a as usize])
-}
-
-fn super_jump_if_true(stack: &[Value], base: usize, step: &SuperStep) -> bool {
-    crux::convert::to_boolean(&stack[base + step.a as usize])
-}
-
-fn execute_super(
-    agent: &mut crate::agent::Agent,
-    stack: &mut [Value],
-    ip: &mut usize,
-    frame: &Frame,
-    super_insn: &super::bytecode::SuperInsn,
-) -> Result<(), JsError> {
-    let base = frame.base;
-    let env = frame.env;
-    let strict = frame.strict;
-    let chunk = &frame.chunk;
-    let steps = &super_insn.steps;
-    match super_insn.kind {
-        SuperKind::GlobalGlobalImmAndIndexAddStoreMoveMove => {
-            super_load_global(agent, chunk, env, stack, base, &steps[0], strict)?;
-            super_load_global(agent, chunk, env, stack, base, &steps[1], strict)?;
-            super_load_imm(stack, base, &steps[2]);
-            super_fast_binary(agent, stack, base, &steps[3], BinaryOp::BitAnd)?;
-            super_get_index(agent, stack, base, &steps[4])?;
-            super_fast_binary(agent, stack, base, &steps[5], BinaryOp::Add)?;
-            super_store_global(agent, chunk, env, stack, base, &steps[6], strict)?;
-            super_move(stack, base, &steps[7]);
-            super_move(stack, base, &steps[8]);
-        }
-        SuperKind::GlobalMoveGetPropGlobalImmAndMove => {
-            super_load_global(agent, chunk, env, stack, base, &steps[0], strict)?;
-            super_move(stack, base, &steps[1]);
-            super_get_named_property(agent, chunk, stack, base, &steps[2])?;
-            super_load_global(agent, chunk, env, stack, base, &steps[3], strict)?;
-            super_load_imm(stack, base, &steps[4]);
-            super_fast_binary(agent, stack, base, &steps[5], BinaryOp::BitAnd)?;
-            super_move(stack, base, &steps[6]);
-        }
-        SuperKind::GlobalGlobalAddImmOrStoreMoveMove => {
-            super_load_global(agent, chunk, env, stack, base, &steps[0], strict)?;
-            super_load_global(agent, chunk, env, stack, base, &steps[1], strict)?;
-            super_fast_binary(agent, stack, base, &steps[2], BinaryOp::Add)?;
-            super_load_imm(stack, base, &steps[3]);
-            super_fast_binary(agent, stack, base, &steps[4], BinaryOp::BitOr)?;
-            super_store_global(agent, chunk, env, stack, base, &steps[5], strict)?;
-            super_move(stack, base, &steps[6]);
-            super_move(stack, base, &steps[7]);
-        }
-        SuperKind::GlobalGlobalImmAddSetPropMoveMove => {
-            super_load_global(agent, chunk, env, stack, base, &steps[0], strict)?;
-            super_load_global(agent, chunk, env, stack, base, &steps[1], strict)?;
-            super_load_imm(stack, base, &steps[2]);
-            super_fast_binary(agent, stack, base, &steps[3], BinaryOp::Add)?;
-            super_set_named_property(agent, chunk, stack, base, &steps[4], strict)?;
-            super_move(stack, base, &steps[5]);
-            super_move(stack, base, &steps[6]);
-        }
-        SuperKind::GlobalMoveUndefinedGlobalMoveGlobalMove => {
-            super_load_global(agent, chunk, env, stack, base, &steps[0], strict)?;
-            super_move(stack, base, &steps[1]);
-            super_load_undefined(stack, base, &steps[2]);
-            super_load_global(agent, chunk, env, stack, base, &steps[3], strict)?;
-            super_move(stack, base, &steps[4]);
-            super_load_global(agent, chunk, env, stack, base, &steps[5], strict)?;
-            super_move(stack, base, &steps[6]);
-        }
-        SuperKind::GlobalMoveIncStoreJump => {
-            super_load_global(agent, chunk, env, stack, base, &steps[0], strict)?;
-            super_move(stack, base, &steps[1]);
-            super_inc(agent, stack, base, &steps[2])?;
-            super_store_global(agent, chunk, env, stack, base, &steps[3], strict)?;
-            *ip = steps[4].imm as usize;
-        }
-        SuperKind::ImmOrStoreMoveMove => {
-            super_load_imm(stack, base, &steps[0]);
-            super_fast_binary(agent, stack, base, &steps[1], BinaryOp::BitOr)?;
-            super_store_global(agent, chunk, env, stack, base, &steps[2], strict)?;
-            super_move(stack, base, &steps[3]);
-            super_move(stack, base, &steps[4]);
-        }
-        SuperKind::GlobalGlobalSetPropMoveMove => {
-            super_load_global(agent, chunk, env, stack, base, &steps[0], strict)?;
-            super_load_global(agent, chunk, env, stack, base, &steps[1], strict)?;
-            super_set_named_property(agent, chunk, stack, base, &steps[2], strict)?;
-            super_move(stack, base, &steps[3]);
-            super_move(stack, base, &steps[4]);
-        }
-        SuperKind::AddStoreMoveMove => {
-            super_fast_binary(agent, stack, base, &steps[0], BinaryOp::Add)?;
-            super_store_global(agent, chunk, env, stack, base, &steps[1], strict)?;
-            super_move(stack, base, &steps[2]);
-            super_move(stack, base, &steps[3]);
-        }
-        SuperKind::GlobalImmLtJumpIfFalse => {
-            super_load_global(agent, chunk, env, stack, base, &steps[0], strict)?;
-            super_load_imm(stack, base, &steps[1]);
-            super_fast_binary(agent, stack, base, &steps[2], BinaryOp::LessThan)?;
-            if super_jump_if_false(stack, base, &steps[3]) {
-                *ip = steps[3].imm as usize;
-            }
-        }
-        SuperKind::GlobalImmGtJumpIfFalse => {
-            super_load_global(agent, chunk, env, stack, base, &steps[0], strict)?;
-            super_load_imm(stack, base, &steps[1]);
-            super_fast_binary(agent, stack, base, &steps[2], BinaryOp::GreaterThan)?;
-            if super_jump_if_false(stack, base, &steps[3]) {
-                *ip = steps[3].imm as usize;
-            }
-        }
-        SuperKind::GlobalImmLeJumpIfFalse => {
-            super_load_global(agent, chunk, env, stack, base, &steps[0], strict)?;
-            super_load_imm(stack, base, &steps[1]);
-            super_fast_binary(agent, stack, base, &steps[2], BinaryOp::LessEqual)?;
-            if super_jump_if_false(stack, base, &steps[3]) {
-                *ip = steps[3].imm as usize;
-            }
-        }
-        SuperKind::GlobalImmGeJumpIfFalse => {
-            super_load_global(agent, chunk, env, stack, base, &steps[0], strict)?;
-            super_load_imm(stack, base, &steps[1]);
-            super_fast_binary(agent, stack, base, &steps[2], BinaryOp::GreaterEqual)?;
-            if super_jump_if_false(stack, base, &steps[3]) {
-                *ip = steps[3].imm as usize;
-            }
-        }
-        SuperKind::GlobalImmLtJumpIfTrue => {
-            super_load_global(agent, chunk, env, stack, base, &steps[0], strict)?;
-            super_load_imm(stack, base, &steps[1]);
-            super_fast_binary(agent, stack, base, &steps[2], BinaryOp::LessThan)?;
-            if super_jump_if_true(stack, base, &steps[3]) {
-                *ip = steps[3].imm as usize;
-            }
-        }
-        SuperKind::GlobalGlobalAddStore => {
-            super_load_global(agent, chunk, env, stack, base, &steps[0], strict)?;
-            super_load_global(agent, chunk, env, stack, base, &steps[1], strict)?;
-            super_fast_binary(agent, stack, base, &steps[2], BinaryOp::Add)?;
-            super_store_global(agent, chunk, env, stack, base, &steps[3], strict)?;
-        }
-        SuperKind::GlobalGlobalGetProp => {
-            super_load_global(agent, chunk, env, stack, base, &steps[0], strict)?;
-            super_load_global(agent, chunk, env, stack, base, &steps[1], strict)?;
-            super_get_named_property(agent, chunk, stack, base, &steps[2])?;
-        }
-        SuperKind::GlobalGetPropAdd => {
-            super_load_global(agent, chunk, env, stack, base, &steps[0], strict)?;
-            super_get_named_property(agent, chunk, stack, base, &steps[1])?;
-            super_fast_binary(agent, stack, base, &steps[2], BinaryOp::Add)?;
-        }
-        SuperKind::GlobalGetProp => {
-            super_load_global(agent, chunk, env, stack, base, &steps[0], strict)?;
-            super_get_named_property(agent, chunk, stack, base, &steps[1])?;
-        }
-        SuperKind::ImmAddStoreLocal => {
-            super_load_imm(stack, base, &steps[0]);
-            super_fast_binary(agent, stack, base, &steps[1], BinaryOp::Add)?;
-            super_move(stack, base, &steps[2]);
-        }
-        SuperKind::LoadLocalAddStoreLocal => {
-            super_move(stack, base, &steps[0]);
-            super_fast_binary(agent, stack, base, &steps[1], BinaryOp::Add)?;
-            super_move(stack, base, &steps[2]);
-        }
-        SuperKind::ImmOrStoreLocal => {
-            super_load_imm(stack, base, &steps[0]);
-            super_fast_binary(agent, stack, base, &steps[1], BinaryOp::BitOr)?;
-            super_move(stack, base, &steps[2]);
-        }
-        SuperKind::LtJumpIfFalse => {
-            super_fast_binary(agent, stack, base, &steps[0], BinaryOp::LessThan)?;
-            if super_jump_if_false(stack, base, &steps[1]) {
-                *ip = steps[1].imm as usize;
-            }
-        }
-        SuperKind::GtJumpIfFalse => {
-            super_fast_binary(agent, stack, base, &steps[0], BinaryOp::GreaterThan)?;
-            if super_jump_if_false(stack, base, &steps[1]) {
-                *ip = steps[1].imm as usize;
-            }
-        }
-        SuperKind::LeJumpIfFalse => {
-            super_fast_binary(agent, stack, base, &steps[0], BinaryOp::LessEqual)?;
-            if super_jump_if_false(stack, base, &steps[1]) {
-                *ip = steps[1].imm as usize;
-            }
-        }
-        SuperKind::GeJumpIfFalse => {
-            super_fast_binary(agent, stack, base, &steps[0], BinaryOp::GreaterEqual)?;
-            if super_jump_if_false(stack, base, &steps[1]) {
-                *ip = steps[1].imm as usize;
-            }
-        }
-        SuperKind::LtJumpIfTrue => {
-            super_fast_binary(agent, stack, base, &steps[0], BinaryOp::LessThan)?;
-            if super_jump_if_true(stack, base, &steps[1]) {
-                *ip = steps[1].imm as usize;
-            }
-        }
-    }
-    Ok(())
-}
-
 /// The property key for an indexed read/write: the memoized decimal key for a
 /// non-negative integral Number, otherwise the general ToPropertyKey.
 fn index_key(agent: &mut crate::agent::Agent, index: Value) -> Result<PropertyKey, JsError> {
@@ -2198,6 +2085,7 @@ fn index_key(agent: &mut crate::agent::Agent, index: Value) -> Result<PropertyKe
     crate::context::to_property_key(agent, &index)
 }
 
+#[inline(always)]
 fn update_value(
     agent: &mut crate::agent::Agent,
     value: Value,
@@ -2207,6 +2095,17 @@ fn update_value(
     if let Some(number) = value.as_number() {
         return Ok(Value::Number(number + delta));
     }
+    update_value_slow(agent, value, increment, delta)
+}
+
+#[cold]
+#[inline(never)]
+fn update_value_slow(
+    agent: &mut crate::agent::Agent,
+    value: Value,
+    increment: bool,
+    delta: f64,
+) -> Result<Value, JsError> {
     if let Some(bigint) = value.as_bigint() {
         let one = crux::BigInt::from(1i64);
         let delta = if increment {
@@ -2425,13 +2324,7 @@ mod tests {
             .expect("own x");
         let mut stack = [Value::Undefined; 4];
         stack[0] = Value::Object(object);
-        let regs = StepRegs {
-            base: 0,
-            a: 1,
-            b: 0,
-            c: 0,
-        };
-        get_named_property(&mut agent, &chunk, &mut stack, regs, 0).expect("first read");
+        get_named_property_reg(&mut agent, &chunk, &mut stack, 1, 0, 0, 0).expect("first read");
         assert_eq!(stack[1], Value::Number(1.0));
         let first_map = member_cell_at(&chunk, 0).expect("cell").map_id;
         assert_ne!(first_map, 0);
@@ -2439,7 +2332,7 @@ mod tests {
         object
             .create_data_property(&JsString::from_utf8("y"), Value::Number(2.0))
             .expect("shape change");
-        get_named_property(&mut agent, &chunk, &mut stack, regs, 0).expect("shape read");
+        get_named_property_reg(&mut agent, &chunk, &mut stack, 1, 0, 0, 0).expect("shape read");
         assert_eq!(stack[1], Value::Number(1.0));
         let changed_map = member_cell_at(&chunk, 0).expect("cell").map_id;
         assert_ne!(changed_map, first_map);
@@ -2447,7 +2340,7 @@ mod tests {
         object
             .delete_key(&PropertyKey::from_js_string(&JsString::from_utf8("x")))
             .expect("delete x");
-        get_named_property(&mut agent, &chunk, &mut stack, regs, 0).expect("deleted read");
+        get_named_property_reg(&mut agent, &chunk, &mut stack, 1, 0, 0, 0).expect("deleted read");
         assert_eq!(stack[1], Value::Undefined);
         assert_eq!(member_cell_at(&chunk, 0).expect("cell").map_id, 0);
 
@@ -2461,12 +2354,12 @@ mod tests {
         object
             .set_prototype_of(Some(proto))
             .expect("prototype change");
-        get_named_property(&mut agent, &chunk, &mut stack, regs, 0).expect("prototype read");
+        get_named_property_reg(&mut agent, &chunk, &mut stack, 1, 0, 0, 0).expect("prototype read");
         assert_eq!(stack[1], Value::Number(4.0));
         object
             .delete_key(&PropertyKey::from_js_string(&name))
             .expect("delete own x");
-        get_named_property(&mut agent, &chunk, &mut stack, regs, 0).expect("inherited read");
+        get_named_property_reg(&mut agent, &chunk, &mut stack, 1, 0, 0, 0).expect("inherited read");
         assert_eq!(stack[1], Value::Number(9.0));
         assert_eq!(member_cell_at(&chunk, 0).expect("cell").map_id, 0);
     }
@@ -2479,12 +2372,6 @@ mod tests {
         let name = JsString::from_utf8("x");
         let key = PropertyKey::from_js_string(&name);
         let mut stack = [Value::Undefined; 4];
-        let regs = StepRegs {
-            base: 0,
-            a: 1,
-            b: 0,
-            c: 0,
-        };
 
         let accessor = <crux::object::JsObject>::ordinary_object_create(None);
         accessor
@@ -2494,7 +2381,7 @@ mod tests {
             )
             .expect("an accessor");
         stack[0] = Value::Object(accessor);
-        get_named_property(&mut agent, &chunk, &mut stack, regs, 0).expect("accessor read");
+        get_named_property_reg(&mut agent, &chunk, &mut stack, 1, 0, 0, 0).expect("accessor read");
         assert_eq!(stack[1], Value::Undefined);
         assert_eq!(member_cell_at(&chunk, 0).expect("cell").map_id, 0);
 
@@ -2503,7 +2390,7 @@ mod tests {
             .create_data_property(&name, Value::Number(6.0))
             .expect("array x");
         stack[0] = Value::Object(array);
-        get_named_property(&mut agent, &chunk, &mut stack, regs, 0).expect("array read");
+        get_named_property_reg(&mut agent, &chunk, &mut stack, 1, 0, 0, 0).expect("array read");
         assert_eq!(stack[1], Value::Number(6.0));
         assert_eq!(member_cell_at(&chunk, 0).expect("cell").map_id, 0);
     }

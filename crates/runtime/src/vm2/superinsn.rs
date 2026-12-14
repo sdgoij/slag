@@ -8,7 +8,9 @@
 
 use std::collections::HashSet;
 
-use super::bytecode::{Chunk, SuperInsn, SuperKind, SuperStep, has_imm, op, pack, unpack};
+use super::bytecode::{
+    Chunk, SuperInsn, SuperKind, SuperStep, has_imm, op, pack, super_op, unpack,
+};
 
 pub static PATTERNS: &[(SuperKind, &[u8])] = &[
     (
@@ -257,7 +259,7 @@ pub fn fuse_chunk(chunk: &mut Chunk) {
             let start = decoded[index].start;
             remap[start] = Some(new_code.len());
             let super_index = supers.len();
-            let steps: Box<[SuperStep]> = decoded[index..index + pattern.len()]
+            let steps: Vec<SuperStep> = decoded[index..index + pattern.len()]
                 .iter()
                 .map(|instruction| SuperStep {
                     opcode: instruction.opcode,
@@ -267,8 +269,8 @@ pub fn fuse_chunk(chunk: &mut Chunk) {
                     imm: instruction.imm,
                 })
                 .collect();
-            supers.push(SuperInsn { kind, steps });
-            new_code.push(pack(op::SUPER, 0, 0, 0));
+            supers.push(SuperInsn::make(kind, &steps));
+            new_code.push(pack(super_op(kind), 0, 0, 0));
             new_code.push(super_index as u32);
             index += pattern.len();
         } else {
@@ -365,8 +367,8 @@ mod tests {
         let mut chunk = empty_chunk(code);
         fuse_chunk(&mut chunk);
         assert_eq!(chunk.supers.len(), 1);
-        assert_eq!(chunk.supers[0].steps.len(), 3);
+        assert_eq!(chunk.supers[0].steps().len(), 3);
         let (opcode, _, _, _) = unpack(chunk.code[0]);
-        assert_eq!(opcode, op::SUPER);
+        assert_eq!(opcode, op::SUPER_IMM_ADD_STORE_LOCAL);
     }
 }

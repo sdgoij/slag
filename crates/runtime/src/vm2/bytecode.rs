@@ -20,6 +20,8 @@ use crux::value::Value;
 /// The VM2 opcodes, documented one line each. These are the low byte of every
 /// instruction word.
 pub mod op {
+    use super::{SuperKind, super_op};
+
     /// `r[a] = constants[imm]` — load a constant-pool value.
     pub const LOAD_CONST: u8 = 0;
     /// `r[a] = Number(imm as i32)` — load a small integer immediate.
@@ -208,6 +210,50 @@ pub mod op {
     /// Exit guard: validate the region is still holding int32 values, box them
     /// back into their registers, or jump to the boxed fallback.
     pub const INT_EXIT: u8 = 104;
+
+    /// Dedicated opcodes for every fused superinstruction pattern, each with
+    /// the pattern's operand record index as its immediate word.
+    pub const SUPER_FIRST: u8 = 105;
+    pub const SUPER_LAST: u8 = super_op(SuperKind::LtJumpIfTrue);
+
+    pub const SUPER_GLOBAL_GLOBAL_IMM_AND_INDEX_ADD_STORE_MOVE_MOVE: u8 =
+        super_op(SuperKind::GlobalGlobalImmAndIndexAddStoreMoveMove);
+    pub const SUPER_GLOBAL_MOVE_GET_PROP_GLOBAL_IMM_AND_MOVE: u8 =
+        super_op(SuperKind::GlobalMoveGetPropGlobalImmAndMove);
+    pub const SUPER_GLOBAL_GLOBAL_ADD_IMM_OR_STORE_MOVE_MOVE: u8 =
+        super_op(SuperKind::GlobalGlobalAddImmOrStoreMoveMove);
+    pub const SUPER_GLOBAL_GLOBAL_IMM_ADD_SET_PROP_MOVE_MOVE: u8 =
+        super_op(SuperKind::GlobalGlobalImmAddSetPropMoveMove);
+    pub const SUPER_GLOBAL_MOVE_UNDEFINED_GLOBAL_MOVE_GLOBAL_MOVE: u8 =
+        super_op(SuperKind::GlobalMoveUndefinedGlobalMoveGlobalMove);
+    pub const SUPER_GLOBAL_MOVE_INC_STORE_JUMP: u8 = super_op(SuperKind::GlobalMoveIncStoreJump);
+    pub const SUPER_IMM_OR_STORE_MOVE_MOVE: u8 = super_op(SuperKind::ImmOrStoreMoveMove);
+    pub const SUPER_GLOBAL_GLOBAL_SET_PROP_MOVE_MOVE: u8 =
+        super_op(SuperKind::GlobalGlobalSetPropMoveMove);
+    pub const SUPER_ADD_STORE_MOVE_MOVE: u8 = super_op(SuperKind::AddStoreMoveMove);
+    pub const SUPER_GLOBAL_IMM_LT_JUMP_IF_FALSE: u8 = super_op(SuperKind::GlobalImmLtJumpIfFalse);
+    pub const SUPER_GLOBAL_IMM_GT_JUMP_IF_FALSE: u8 = super_op(SuperKind::GlobalImmGtJumpIfFalse);
+    pub const SUPER_GLOBAL_IMM_LE_JUMP_IF_FALSE: u8 = super_op(SuperKind::GlobalImmLeJumpIfFalse);
+    pub const SUPER_GLOBAL_IMM_GE_JUMP_IF_FALSE: u8 = super_op(SuperKind::GlobalImmGeJumpIfFalse);
+    pub const SUPER_GLOBAL_IMM_LT_JUMP_IF_TRUE: u8 = super_op(SuperKind::GlobalImmLtJumpIfTrue);
+    pub const SUPER_GLOBAL_GLOBAL_ADD_STORE: u8 = super_op(SuperKind::GlobalGlobalAddStore);
+    pub const SUPER_GLOBAL_GLOBAL_GET_PROP: u8 = super_op(SuperKind::GlobalGlobalGetProp);
+    pub const SUPER_GLOBAL_GET_PROP_ADD: u8 = super_op(SuperKind::GlobalGetPropAdd);
+    pub const SUPER_GLOBAL_GET_PROP: u8 = super_op(SuperKind::GlobalGetProp);
+    pub const SUPER_IMM_ADD_STORE_LOCAL: u8 = super_op(SuperKind::ImmAddStoreLocal);
+    pub const SUPER_LOAD_LOCAL_ADD_STORE_LOCAL: u8 = super_op(SuperKind::LoadLocalAddStoreLocal);
+    pub const SUPER_IMM_OR_STORE_LOCAL: u8 = super_op(SuperKind::ImmOrStoreLocal);
+    pub const SUPER_LT_JUMP_IF_FALSE: u8 = super_op(SuperKind::LtJumpIfFalse);
+    pub const SUPER_GT_JUMP_IF_FALSE: u8 = super_op(SuperKind::GtJumpIfFalse);
+    pub const SUPER_LE_JUMP_IF_FALSE: u8 = super_op(SuperKind::LeJumpIfFalse);
+    pub const SUPER_GE_JUMP_IF_FALSE: u8 = super_op(SuperKind::GeJumpIfFalse);
+    pub const SUPER_LT_JUMP_IF_TRUE: u8 = super_op(SuperKind::LtJumpIfTrue);
+}
+
+const MAX_SUPER_STEPS: usize = 9;
+
+pub const fn super_op(kind: SuperKind) -> u8 {
+    op::SUPER_FIRST + kind as u8
 }
 
 /// A compiled function body: instructions, constant pool, and register count.
@@ -259,6 +305,16 @@ pub struct SuperStep {
     pub imm: u32,
 }
 
+impl SuperStep {
+    const EMPTY: SuperStep = SuperStep {
+        opcode: 0,
+        a: 0,
+        b: 0,
+        c: 0,
+        imm: 0,
+    };
+}
+
 /// The pattern a fused instruction was built from, so the executor can run
 /// each sub-op directly instead of dispatching over `SuperStep::opcode`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -296,7 +352,25 @@ pub enum SuperKind {
 #[derive(Debug)]
 pub struct SuperInsn {
     pub kind: SuperKind,
-    pub steps: Box<[SuperStep]>,
+    pub len: u8,
+    pub steps: [SuperStep; MAX_SUPER_STEPS],
+}
+
+impl SuperInsn {
+    pub fn steps(&self) -> &[SuperStep] {
+        &self.steps[..self.len as usize]
+    }
+
+    pub fn make(kind: SuperKind, steps: &[SuperStep]) -> SuperInsn {
+        debug_assert!(steps.len() <= MAX_SUPER_STEPS);
+        let mut fixed = [SuperStep::EMPTY; MAX_SUPER_STEPS];
+        fixed[..steps.len()].copy_from_slice(steps);
+        SuperInsn {
+            kind,
+            len: steps.len() as u8,
+            steps: fixed,
+        }
+    }
 }
 
 /// A member inline-cache cell: the receiver's map identity and the property's
@@ -423,7 +497,7 @@ pub const fn has_imm(opcode: u8) -> bool {
             | op::INT_CHECK_TARGETS
             | op::INT_ENTER
             | op::INT_EXIT
-    )
+    ) || (opcode >= op::SUPER_FIRST && opcode <= op::SUPER_LAST)
 }
 
 /// Pack an instruction word: `op:8 | a:8 | b:8 | c:8`.
