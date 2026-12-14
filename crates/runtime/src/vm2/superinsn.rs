@@ -8,101 +8,164 @@
 
 use std::collections::HashSet;
 
-use super::bytecode::{Chunk, SuperInsn, SuperStep, has_imm, op, pack, unpack};
+use super::bytecode::{Chunk, SuperInsn, SuperKind, SuperStep, has_imm, op, pack, unpack};
 
-pub static PATTERNS: &[&[u8]] = &[
-    &[
-        op::LOAD_GLOBAL,
-        op::LOAD_GLOBAL,
-        op::LOAD_IMM,
-        op::BIT_AND_NUM,
-        op::GET_INDEX,
-        op::ADD_NUM,
-        op::STORE_GLOBAL,
-        op::MOVE,
-        op::MOVE,
-    ],
-    &[
-        op::LOAD_GLOBAL,
-        op::MOVE,
-        op::GET_PROP_NAME,
-        op::LOAD_GLOBAL,
-        op::LOAD_IMM,
-        op::BIT_AND_NUM,
-        op::MOVE,
-    ],
-    &[
-        op::LOAD_GLOBAL,
-        op::LOAD_GLOBAL,
-        op::ADD_NUM,
-        op::LOAD_IMM,
-        op::BIT_OR_NUM,
-        op::STORE_GLOBAL,
-        op::MOVE,
-        op::MOVE,
-    ],
-    &[
-        op::LOAD_GLOBAL,
-        op::LOAD_GLOBAL,
-        op::LOAD_IMM,
-        op::ADD_NUM,
-        op::SET_PROP_NAME,
-        op::MOVE,
-        op::MOVE,
-    ],
-    &[
-        op::LOAD_GLOBAL,
-        op::MOVE,
-        op::LOAD_UNDEFINED,
-        op::LOAD_GLOBAL,
-        op::MOVE,
-        op::LOAD_GLOBAL,
-        op::MOVE,
-    ],
-    &[
-        op::LOAD_GLOBAL,
-        op::MOVE,
-        op::INC,
-        op::STORE_GLOBAL,
-        op::JUMP,
-    ],
-    &[
-        op::LOAD_IMM,
-        op::BIT_OR_NUM,
-        op::STORE_GLOBAL,
-        op::MOVE,
-        op::MOVE,
-    ],
-    &[
-        op::LOAD_GLOBAL,
-        op::LOAD_GLOBAL,
-        op::SET_PROP_NAME,
-        op::MOVE,
-        op::MOVE,
-    ],
-    &[op::ADD_NUM, op::STORE_GLOBAL, op::MOVE, op::MOVE],
-    &[op::LOAD_GLOBAL, op::LOAD_IMM, op::LT_NUM, op::JUMP_IF_FALSE],
-    &[op::LOAD_GLOBAL, op::LOAD_IMM, op::GT_NUM, op::JUMP_IF_FALSE],
-    &[op::LOAD_GLOBAL, op::LOAD_IMM, op::LE_NUM, op::JUMP_IF_FALSE],
-    &[op::LOAD_GLOBAL, op::LOAD_IMM, op::GE_NUM, op::JUMP_IF_FALSE],
-    &[op::LOAD_GLOBAL, op::LOAD_IMM, op::LT_NUM, op::JUMP_IF_TRUE],
-    &[
-        op::LOAD_GLOBAL,
-        op::LOAD_GLOBAL,
-        op::ADD_NUM,
-        op::STORE_GLOBAL,
-    ],
-    &[op::LOAD_GLOBAL, op::LOAD_GLOBAL, op::GET_PROP_NAME],
-    &[op::LOAD_GLOBAL, op::GET_PROP_NAME, op::ADD_NUM],
-    &[op::LOAD_GLOBAL, op::GET_PROP_NAME],
-    &[op::LOAD_IMM, op::ADD_NUM, op::STORE_LOCAL],
-    &[op::LOAD_LOCAL, op::ADD_NUM, op::STORE_LOCAL],
-    &[op::LOAD_IMM, op::BIT_OR_NUM, op::STORE_LOCAL],
-    &[op::LT_NUM, op::JUMP_IF_FALSE],
-    &[op::GT_NUM, op::JUMP_IF_FALSE],
-    &[op::LE_NUM, op::JUMP_IF_FALSE],
-    &[op::GE_NUM, op::JUMP_IF_FALSE],
-    &[op::LT_NUM, op::JUMP_IF_TRUE],
+pub static PATTERNS: &[(SuperKind, &[u8])] = &[
+    (
+        SuperKind::GlobalGlobalImmAndIndexAddStoreMoveMove,
+        &[
+            op::LOAD_GLOBAL,
+            op::LOAD_GLOBAL,
+            op::LOAD_IMM,
+            op::BIT_AND_NUM,
+            op::GET_INDEX,
+            op::ADD_NUM,
+            op::STORE_GLOBAL,
+            op::MOVE,
+            op::MOVE,
+        ],
+    ),
+    (
+        SuperKind::GlobalMoveGetPropGlobalImmAndMove,
+        &[
+            op::LOAD_GLOBAL,
+            op::MOVE,
+            op::GET_PROP_NAME,
+            op::LOAD_GLOBAL,
+            op::LOAD_IMM,
+            op::BIT_AND_NUM,
+            op::MOVE,
+        ],
+    ),
+    (
+        SuperKind::GlobalGlobalAddImmOrStoreMoveMove,
+        &[
+            op::LOAD_GLOBAL,
+            op::LOAD_GLOBAL,
+            op::ADD_NUM,
+            op::LOAD_IMM,
+            op::BIT_OR_NUM,
+            op::STORE_GLOBAL,
+            op::MOVE,
+            op::MOVE,
+        ],
+    ),
+    (
+        SuperKind::GlobalGlobalImmAddSetPropMoveMove,
+        &[
+            op::LOAD_GLOBAL,
+            op::LOAD_GLOBAL,
+            op::LOAD_IMM,
+            op::ADD_NUM,
+            op::SET_PROP_NAME,
+            op::MOVE,
+            op::MOVE,
+        ],
+    ),
+    (
+        SuperKind::GlobalMoveUndefinedGlobalMoveGlobalMove,
+        &[
+            op::LOAD_GLOBAL,
+            op::MOVE,
+            op::LOAD_UNDEFINED,
+            op::LOAD_GLOBAL,
+            op::MOVE,
+            op::LOAD_GLOBAL,
+            op::MOVE,
+        ],
+    ),
+    (
+        SuperKind::GlobalMoveIncStoreJump,
+        &[
+            op::LOAD_GLOBAL,
+            op::MOVE,
+            op::INC,
+            op::STORE_GLOBAL,
+            op::JUMP,
+        ],
+    ),
+    (
+        SuperKind::ImmOrStoreMoveMove,
+        &[
+            op::LOAD_IMM,
+            op::BIT_OR_NUM,
+            op::STORE_GLOBAL,
+            op::MOVE,
+            op::MOVE,
+        ],
+    ),
+    (
+        SuperKind::GlobalGlobalSetPropMoveMove,
+        &[
+            op::LOAD_GLOBAL,
+            op::LOAD_GLOBAL,
+            op::SET_PROP_NAME,
+            op::MOVE,
+            op::MOVE,
+        ],
+    ),
+    (
+        SuperKind::AddStoreMoveMove,
+        &[op::ADD_NUM, op::STORE_GLOBAL, op::MOVE, op::MOVE],
+    ),
+    (
+        SuperKind::GlobalImmLtJumpIfFalse,
+        &[op::LOAD_GLOBAL, op::LOAD_IMM, op::LT_NUM, op::JUMP_IF_FALSE],
+    ),
+    (
+        SuperKind::GlobalImmGtJumpIfFalse,
+        &[op::LOAD_GLOBAL, op::LOAD_IMM, op::GT_NUM, op::JUMP_IF_FALSE],
+    ),
+    (
+        SuperKind::GlobalImmLeJumpIfFalse,
+        &[op::LOAD_GLOBAL, op::LOAD_IMM, op::LE_NUM, op::JUMP_IF_FALSE],
+    ),
+    (
+        SuperKind::GlobalImmGeJumpIfFalse,
+        &[op::LOAD_GLOBAL, op::LOAD_IMM, op::GE_NUM, op::JUMP_IF_FALSE],
+    ),
+    (
+        SuperKind::GlobalImmLtJumpIfTrue,
+        &[op::LOAD_GLOBAL, op::LOAD_IMM, op::LT_NUM, op::JUMP_IF_TRUE],
+    ),
+    (
+        SuperKind::GlobalGlobalAddStore,
+        &[
+            op::LOAD_GLOBAL,
+            op::LOAD_GLOBAL,
+            op::ADD_NUM,
+            op::STORE_GLOBAL,
+        ],
+    ),
+    (
+        SuperKind::GlobalGlobalGetProp,
+        &[op::LOAD_GLOBAL, op::LOAD_GLOBAL, op::GET_PROP_NAME],
+    ),
+    (
+        SuperKind::GlobalGetPropAdd,
+        &[op::LOAD_GLOBAL, op::GET_PROP_NAME, op::ADD_NUM],
+    ),
+    (
+        SuperKind::GlobalGetProp,
+        &[op::LOAD_GLOBAL, op::GET_PROP_NAME],
+    ),
+    (
+        SuperKind::ImmAddStoreLocal,
+        &[op::LOAD_IMM, op::ADD_NUM, op::STORE_LOCAL],
+    ),
+    (
+        SuperKind::LoadLocalAddStoreLocal,
+        &[op::LOAD_LOCAL, op::ADD_NUM, op::STORE_LOCAL],
+    ),
+    (
+        SuperKind::ImmOrStoreLocal,
+        &[op::LOAD_IMM, op::BIT_OR_NUM, op::STORE_LOCAL],
+    ),
+    (SuperKind::LtJumpIfFalse, &[op::LT_NUM, op::JUMP_IF_FALSE]),
+    (SuperKind::GtJumpIfFalse, &[op::GT_NUM, op::JUMP_IF_FALSE]),
+    (SuperKind::LeJumpIfFalse, &[op::LE_NUM, op::JUMP_IF_FALSE]),
+    (SuperKind::GeJumpIfFalse, &[op::GE_NUM, op::JUMP_IF_FALSE]),
+    (SuperKind::LtJumpIfTrue, &[op::LT_NUM, op::JUMP_IF_TRUE]),
 ];
 
 #[derive(Clone, Copy)]
@@ -181,16 +244,16 @@ pub fn fuse_chunk(chunk: &mut Chunk) {
     let mut supers: Vec<SuperInsn> = Vec::new();
     let mut index = 0;
     while index < decoded.len() {
-        let mut best: Option<&'static [u8]> = None;
-        for pattern in PATTERNS {
+        let mut best: Option<(SuperKind, &'static [u8])> = None;
+        for (kind, pattern) in PATTERNS {
             if pattern.len() >= 2
                 && matches(&decoded, index, pattern, &protected)
-                && best.is_none_or(|current| pattern.len() > current.len())
+                && best.is_none_or(|(_, current)| pattern.len() > current.len())
             {
-                best = Some(pattern);
+                best = Some((*kind, pattern));
             }
         }
-        if let Some(pattern) = best {
+        if let Some((kind, pattern)) = best {
             let start = decoded[index].start;
             remap[start] = Some(new_code.len());
             let super_index = supers.len();
@@ -204,7 +267,7 @@ pub fn fuse_chunk(chunk: &mut Chunk) {
                     imm: instruction.imm,
                 })
                 .collect();
-            supers.push(SuperInsn { steps });
+            supers.push(SuperInsn { kind, steps });
             new_code.push(pack(op::SUPER, 0, 0, 0));
             new_code.push(super_index as u32);
             index += pattern.len();
@@ -245,6 +308,10 @@ pub fn fuse_chunk(chunk: &mut Chunk) {
             }
         }
     }
+    for region in &mut chunk.int_regions {
+        region.fallback = map_target(region.fallback as usize);
+        region.exit = map_target(region.exit as usize);
+    }
     chunk.code = new_code;
     chunk.supers = supers;
 }
@@ -265,10 +332,11 @@ mod tests {
             functions: Vec::new(),
             hoisted: Vec::new(),
             member_cells: Vec::new(),
-            global_cells: Vec::new(),
+            global_names: Vec::new(),
             call_cells: Vec::new(),
             call_templates: std::cell::RefCell::new(Vec::new()),
             supers: Vec::new(),
+            int_regions: Vec::new(),
         }
     }
 

@@ -13,6 +13,8 @@
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
+use crux::handle::Handle;
+use crux::string::JsString;
 use crux::value::Value;
 
 /// The VM2 opcodes, documented one line each. These are the low byte of every
@@ -167,6 +169,45 @@ pub mod op {
     pub const GE_NUM: u8 = 79;
     /// Execute a fused step sequence from `supers[imm]`.
     pub const SUPER: u8 = 80;
+    /// `ints[a] = imm as i32` (an unboxed int-region immediate).
+    pub const INT_LOAD_IMM: u8 = 81;
+    /// `ints[a] = ints[b]`.
+    pub const INT_MOVE: u8 = 82;
+    /// Checked int32 binary ops; an overflow exits to the region's boxed
+    /// fallback.
+    pub const INT_ADD: u8 = 83;
+    pub const INT_SUB: u8 = 84;
+    pub const INT_MUL: u8 = 85;
+    /// Wrapping int32 add/sub for operands consumed by a bitwise op.
+    pub const INT_ADD_WRAP: u8 = 86;
+    pub const INT_SUB_WRAP: u8 = 87;
+    pub const INT_BIT_AND: u8 = 88;
+    pub const INT_BIT_OR: u8 = 89;
+    pub const INT_BIT_XOR: u8 = 90;
+    pub const INT_BIT_NOT: u8 = 91;
+    pub const INT_SHL: u8 = 92;
+    pub const INT_SHR: u8 = 93;
+    /// Checked unary minus / wrapping minus for a bitwise consumer.
+    pub const INT_NEG: u8 = 94;
+    pub const INT_NEG_WRAP: u8 = 95;
+    /// Checked in-place increment/decrement of an int register.
+    pub const INT_INC: u8 = 96;
+    pub const INT_DEC: u8 = 97;
+    /// Int comparisons writing a boxed Boolean to `stack[a]`.
+    pub const INT_CMP_LT: u8 = 98;
+    pub const INT_CMP_LE: u8 = 99;
+    pub const INT_CMP_GT: u8 = 100;
+    pub const INT_CMP_GE: u8 = 101;
+    /// Entry guard: verify global targets are plain writable data properties,
+    /// jumping to the region's boxed fallback on failure.
+    pub const INT_CHECK_TARGETS: u8 = 102;
+    /// Entry guard: convert the bound boxed registers to int32, jumping to the
+    /// boxed fallback when any is not an int32, otherwise activating the
+    /// region.
+    pub const INT_ENTER: u8 = 103;
+    /// Exit guard: validate the region is still holding int32 values, box them
+    /// back into their registers, or jump to the boxed fallback.
+    pub const INT_EXIT: u8 = 104;
 }
 
 /// A compiled function body: instructions, constant pool, and register count.
@@ -193,9 +234,9 @@ pub struct Chunk {
     /// Per-site member inline caches, addressed by the `c` byte of a
     /// `GET_PROP_NAME`/`SET_PROP_NAME` instruction. `map_id` 0 is empty.
     pub member_cells: Vec<Cell<MemberCell>>,
-    /// Per-site global binding inline caches, addressed by the `c` byte of a
+    /// Global binding names addressed by the immediate of a
     /// `LOAD_GLOBAL`/`STORE_GLOBAL` instruction.
-    pub global_cells: Vec<Cell<GlobalCell>>,
+    pub global_names: Vec<GlobalName>,
     /// Per-site call inline caches, addressed by the immediate of `CALL`.
     pub call_cells: Vec<Cell<CallCell>>,
     /// The resolved VM2 chunk for each call site, kept weak so a cached chunk
@@ -203,6 +244,9 @@ pub struct Chunk {
     pub call_templates: RefCell<Vec<Option<Weak<Chunk>>>>,
     /// Fused step sequences addressed by the immediate of `SUPER`.
     pub supers: Vec<SuperInsn>,
+    /// Compiled unboxed int32 loop regions addressed by `INT_ENTER`/
+    /// `INT_EXIT`/`INT_CHECK_TARGETS`.
+    pub int_regions: Vec<IntRegion>,
 }
 
 /// One decoded step inside a fused superinstruction.
@@ -215,9 +259,43 @@ pub struct SuperStep {
     pub imm: u32,
 }
 
-/// A fused instruction: the constituent instructions in execution order.
+/// The pattern a fused instruction was built from, so the executor can run
+/// each sub-op directly instead of dispatching over `SuperStep::opcode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SuperKind {
+    GlobalGlobalImmAndIndexAddStoreMoveMove,
+    GlobalMoveGetPropGlobalImmAndMove,
+    GlobalGlobalAddImmOrStoreMoveMove,
+    GlobalGlobalImmAddSetPropMoveMove,
+    GlobalMoveUndefinedGlobalMoveGlobalMove,
+    GlobalMoveIncStoreJump,
+    ImmOrStoreMoveMove,
+    GlobalGlobalSetPropMoveMove,
+    AddStoreMoveMove,
+    GlobalImmLtJumpIfFalse,
+    GlobalImmGtJumpIfFalse,
+    GlobalImmLeJumpIfFalse,
+    GlobalImmGeJumpIfFalse,
+    GlobalImmLtJumpIfTrue,
+    GlobalGlobalAddStore,
+    GlobalGlobalGetProp,
+    GlobalGetPropAdd,
+    GlobalGetProp,
+    ImmAddStoreLocal,
+    LoadLocalAddStoreLocal,
+    ImmOrStoreLocal,
+    LtJumpIfFalse,
+    GtJumpIfFalse,
+    LeJumpIfFalse,
+    GeJumpIfFalse,
+    LtJumpIfTrue,
+}
+
+/// A fused instruction: its pattern tag and constituent steps in execution
+/// order.
 #[derive(Debug)]
 pub struct SuperInsn {
+    pub kind: SuperKind,
     pub steps: Box<[SuperStep]>,
 }
 
@@ -229,20 +307,36 @@ pub struct MemberCell {
     pub slot: usize,
 }
 
-/// A global-binding inline-cache cell. `env_id` is the frame environment
-/// record's identity and is 0 for an empty cell. `map_id != 0` addresses an
-/// own data property of the global object (validated by `object_id`, map
-/// identity, named-property version, descriptor slot atom, and data kind);
-/// `map_id == 0` addresses a binding slot in the cached record's declarative
-/// environment.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct GlobalCell {
-    pub env_id: usize,
-    pub object_id: u64,
-    pub map_id: u64,
-    pub slot: usize,
-    pub atom: u32,
-    pub named_version: u32,
+/// A global binding's pooled name and the atom that keys the agent's shared
+/// generation-validated global value cell.
+#[derive(Debug, Clone, Copy)]
+pub struct GlobalName {
+    pub atom: crux::AtomId,
+    pub name: Handle<JsString>,
+}
+
+/// The original storage a fast-loop variable commits back to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IntBindingTarget {
+    Local { register: u8 },
+    Global { name_index: u32 },
+}
+
+/// One loop variable bound into the int register bank.
+#[derive(Debug, Clone, Copy)]
+pub struct IntBinding {
+    pub temp: u8,
+    pub target: IntBindingTarget,
+}
+
+/// A compiled unboxed int32 loop region. `fallback` is the boxed loop's first
+/// word and `exit` is the `INT_EXIT` instruction reached on normal loop exit
+/// or a checked-overflow bailout.
+#[derive(Debug)]
+pub struct IntRegion {
+    pub binds: Box<[IntBinding]>,
+    pub fallback: u32,
+    pub exit: u32,
 }
 
 /// A call-site inline-cache cell: the monomorphic callee's function identity.
@@ -325,6 +419,10 @@ pub const fn has_imm(opcode: u8) -> bool {
             | op::MAKE_FUNCTION
             | op::CALL
             | op::SUPER
+            | op::INT_LOAD_IMM
+            | op::INT_CHECK_TARGETS
+            | op::INT_ENTER
+            | op::INT_EXIT
     )
 }
 

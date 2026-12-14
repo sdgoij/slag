@@ -217,6 +217,9 @@ mod tests {
             "var o = { a: 1, b: 2, c: 3 }; var t = 0; for (var i = 0; i < 10; i++) { o.a = i; o.b = i + 1; t += o.a + o.b + o.c; } t",
             "var a = [1, 2, 3, 4]; var s = 0; for (var i = 0; i < 8; i++) { s += a[i & 3]; } s",
             "var s = 0; for (var i = 0; i < 10; i++) { if (i < 5) { s += i; } } s",
+            "var o = { a: 1, b: 2, c: 3 }; var t = 0; for (var i = 0; i < 10; i++) { t += o.a + o.b + o.c; } t",
+            "function f(x) { return x + 1; } var s = 0; for (var i = 0; i < 10; i++) { s = f(s) | 0; } s",
+            "var str = 'abcdefghijklmnopqrstuvwxyz012345'; var s = 0; for (var i = 0; i < 32; i++) { s += str.charCodeAt(i); } s",
         ] {
             let fused = run_vm2_with_fusion(source, true)
                 .unwrap_or_else(|error| panic!("fused run failed: {error}"));
@@ -224,6 +227,38 @@ mod tests {
                 .unwrap_or_else(|error| panic!("unfused run failed: {error}"));
             assert_eq!(fused, unfused, "source: {source}");
         }
+    }
+
+    #[test]
+    fn int_region_guards_match_the_boxed_path() {
+        for source in [
+            "var s = 1.5; for (var i = 0; i < 10; i++) { s = (s + i) | 0; } s",
+            "var s = 0 / 0; for (var i = 0; i < 5; i++) { s = (s + i) | 0; } s",
+            "var s = -0; for (var i = 0; i < 5; i++) { s = (s + i) | 0; } s",
+            "var s = 2147483648; for (var i = 0; i < 5; i++) { s = (s + i) | 0; } s",
+            "var s = '7'; for (var i = 0; i < 5; i++) { s = (s + i) | 0; } s",
+            "var s = 2147483647; for (var i = 0; i < 3; i++) { s = s + 1; } s",
+            "var s = 0; for (var i = 2147483647; i <= 2147483647; i++) { s = (s + 1) | 0; } s",
+            "var s = 0; for (var i = 0; i < 3; i++) { s = -s; } 1 / s",
+            "var s = 0; for (var i = 0.5; i < 3; i++) { s = (s + i) | 0; } s",
+            "var s = 0; for (var i = '0'; i < 3; i++) { s = (s + i) | 0; } s",
+            "function local() { var s = 2147483647; for (var i = 0; i < 2; i++) { s = s + i; } return s; } local()",
+            "function local() { var s = 0; for (var i = 0; i < 20; i++) { s = (s + i) | 0; } return s; } local()",
+        ] {
+            let fused = run_vm2_with_fusion(source, true)
+                .unwrap_or_else(|error| panic!("fused run failed: {error}"));
+            let unfused = run_vm2_with_fusion(source, false)
+                .unwrap_or_else(|error| panic!("unfused run failed: {error}"));
+            assert_eq!(fused, unfused, "source: {source}");
+        }
+
+        let negative_zero = number("var s = 0; for (var i = 0; i < 3; i++) { s = -s; } s");
+        assert!(negative_zero.is_sign_negative());
+        assert_eq!(negative_zero, 0.0);
+        assert_eq!(
+            number("var s = 2147483647; for (var i = 0; i < 3; i++) { s = s + 1; } s"),
+            2_147_483_650.0
+        );
     }
 
     #[test]

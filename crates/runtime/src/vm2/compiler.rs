@@ -21,8 +21,8 @@ use syntax::ast::{
 };
 
 use super::bytecode::{
-    CallCell, Chunk, EnvBindingDef, FunctionCreation, FunctionSource, FunctionTemplate, GlobalCell,
-    HoistedFunction, MemberCell, ScopeDef, op,
+    CallCell, Chunk, EnvBindingDef, FunctionCreation, FunctionSource, FunctionTemplate, GlobalName,
+    HoistedFunction, IntBinding, IntBindingTarget, IntRegion, MemberCell, ScopeDef, op,
 };
 
 /// Compile a script body. A top-level `function` declaration is bound by
@@ -115,6 +115,8 @@ struct Compiler {
     code: Vec<u32>,
     consts: Vec<Value>,
     names: HashMap<crux::AtomId, u32>,
+    global_names: Vec<GlobalName>,
+    global_name_indices: HashMap<crux::AtomId, u32>,
     numbers: HashMap<u64, u32>,
     strict: bool,
     next_reg: u16,
@@ -125,8 +127,8 @@ struct Compiler {
     scope_defs: Vec<ScopeDef>,
     functions: Vec<Rc<FunctionTemplate>>,
     hoisted: Vec<HoistedFunction>,
+    int_regions: Vec<IntRegion>,
     member_sites: u32,
-    global_sites: u32,
     call_sites: u32,
     fuse: bool,
     is_function: bool,
@@ -147,6 +149,8 @@ impl Compiler {
             code: Vec::new(),
             consts: Vec::new(),
             names: HashMap::new(),
+            global_names: Vec::new(),
+            global_name_indices: HashMap::new(),
             numbers: HashMap::new(),
             strict,
             next_reg: initial_slots,
@@ -157,8 +161,8 @@ impl Compiler {
             scope_defs: Vec::new(),
             functions: Vec::new(),
             hoisted: Vec::new(),
+            int_regions: Vec::new(),
             member_sites: 0,
-            global_sites: 0,
             call_sites: 0,
             fuse,
             is_function: false,
@@ -168,9 +172,6 @@ impl Compiler {
     fn finish(self) -> Chunk {
         let member_cells = (0..self.member_sites)
             .map(|_| std::cell::Cell::new(MemberCell::default()))
-            .collect();
-        let global_cells = (0..self.global_sites)
-            .map(|_| std::cell::Cell::new(GlobalCell::default()))
             .collect();
         let call_cells = (0..self.call_sites)
             .map(|_| std::cell::Cell::new(CallCell::default()))
@@ -186,10 +187,11 @@ impl Compiler {
             functions: self.functions,
             hoisted: self.hoisted,
             member_cells,
-            global_cells,
+            global_names: self.global_names,
             call_cells,
             call_templates,
             supers: Vec::new(),
+            int_regions: self.int_regions,
         };
         if self.fuse {
             super::superinsn::fuse_chunk(&mut chunk);
@@ -207,16 +209,6 @@ impl Compiler {
         }
     }
 
-    fn alloc_global_site(&mut self) -> u8 {
-        if self.global_sites < 255 {
-            let site = self.global_sites as u8;
-            self.global_sites += 1;
-            site
-        } else {
-            255
-        }
-    }
-
     fn alloc_call_site(&mut self) -> u32 {
         if self.call_sites < 255 {
             let site = self.call_sites;
@@ -227,16 +219,28 @@ impl Compiler {
         }
     }
 
+    fn intern_global_name(&mut self, atom: crux::AtomId) -> u32 {
+        if let Some(&index) = self.global_name_indices.get(&atom) {
+            return index;
+        }
+        let name = crux::lookup(atom);
+        let index = self.global_names.len() as u32;
+        self.global_names.push(GlobalName {
+            atom,
+            name: Handle::new(name),
+        });
+        self.global_name_indices.insert(atom, index);
+        index
+    }
+
     fn emit_load_global(&mut self, dest: u8, atom: crux::AtomId) {
-        let name = self.intern_name(atom);
-        let site = self.alloc_global_site();
-        self.emit_imm(op::LOAD_GLOBAL, dest, 0, site, name);
+        let name = self.intern_global_name(atom);
+        self.emit_imm(op::LOAD_GLOBAL, dest, 0, 0, name);
     }
 
     fn emit_store_global(&mut self, value: u8, atom: crux::AtomId) {
-        let name = self.intern_name(atom);
-        let site = self.alloc_global_site();
-        self.emit_imm(op::STORE_GLOBAL, value, 0, site, name);
+        let name = self.intern_global_name(atom);
+        self.emit_imm(op::STORE_GLOBAL, value, 0, 0, name);
     }
 
     fn unsupported<T>(&self, what: &str) -> Result<T, JsError> {
@@ -1524,6 +1528,411 @@ impl Compiler {
         Ok(())
     }
 
+    fn try_compile_int_for(
+        &mut self,
+        init: Option<&ForInit>,
+        test: Option<&Expr>,
+        update: Option<&Expr>,
+        body: &Stmt,
+    ) -> Result<bool, JsError> {
+        let (Some(test), Some(update)) = (test, update) else {
+            return Ok(false);
+        };
+        let Some(mut plan) = self.analyze_int_for(test, update, body) else {
+            return Ok(false);
+        };
+        self.emit_int_for(init, test, update, body, &mut plan)?;
+        Ok(true)
+    }
+
+    fn analyze_int_for(&mut self, test: &Expr, update: &Expr, body: &Stmt) -> Option<IntLoopPlan> {
+        let mut plan = IntLoopPlan::new();
+        let test = unwrap_paren_expr(test);
+        let ExprKind::Binary { op, left, right } = &test.kind else {
+            return None;
+        };
+        if !matches!(
+            op,
+            BinaryOp::LessThan
+                | BinaryOp::LessEqual
+                | BinaryOp::GreaterThan
+                | BinaryOp::GreaterEqual
+        ) {
+            return None;
+        }
+        if !self.analyze_int_expr(left, &mut plan) || !self.analyze_int_expr(right, &mut plan) {
+            return None;
+        }
+        if !self.analyze_int_update(update, &mut plan) {
+            return None;
+        }
+        if !self.analyze_int_stmt(body, &mut plan) {
+            return None;
+        }
+        if plan.vars.is_empty() {
+            return None;
+        }
+        Some(plan)
+    }
+
+    fn record_int_var(&mut self, atom: crux::AtomId, plan: &mut IntLoopPlan) -> bool {
+        if plan.indices.contains_key(&atom) {
+            return true;
+        }
+        let target = match self.resolve_local(atom) {
+            Some(binding) => match (binding.kind, binding.storage) {
+                (BindingKind::Var | BindingKind::Param, Storage::Register(slot)) => {
+                    IntPlanTarget::Local(slot)
+                }
+                _ => return false,
+            },
+            None => IntPlanTarget::Global(self.intern_global_name(atom)),
+        };
+        let index = plan.vars.len();
+        plan.vars.push((atom, target));
+        plan.indices.insert(atom, index);
+        true
+    }
+
+    fn analyze_int_expr(&mut self, expr: &Expr, plan: &mut IntLoopPlan) -> bool {
+        match &expr.kind {
+            ExprKind::Literal(syntax::ast::Literal::Number(number)) => {
+                int32_literal(*number).is_some()
+            }
+            ExprKind::Literal(_) => false,
+            ExprKind::Paren(inner) => self.analyze_int_expr(inner, plan),
+            ExprKind::Ident(atom) => self.record_int_var(*atom, plan),
+            ExprKind::Binary { op, left, right } => {
+                int_binary_opcode(*op, false).is_some()
+                    && self.analyze_int_expr(left, plan)
+                    && self.analyze_int_expr(right, plan)
+            }
+            ExprKind::Unary {
+                op: UnaryOp::Minus | UnaryOp::BitNot,
+                operand,
+            } => self.analyze_int_expr(operand, plan),
+            ExprKind::Assign { op, target, value } => {
+                let ExprKind::Ident(atom) = &target.kind else {
+                    return false;
+                };
+                if !matches!(
+                    op,
+                    AssignOp::Assign
+                        | AssignOp::AddAssign
+                        | AssignOp::SubAssign
+                        | AssignOp::MulAssign
+                        | AssignOp::LeftShiftAssign
+                        | AssignOp::RightShiftAssign
+                        | AssignOp::BitAndAssign
+                        | AssignOp::BitXorAssign
+                        | AssignOp::BitOrAssign
+                ) {
+                    return false;
+                }
+                self.record_int_var(*atom, plan) && self.analyze_int_expr(value, plan)
+            }
+            _ => false,
+        }
+    }
+
+    fn analyze_int_update(&mut self, update: &Expr, plan: &mut IntLoopPlan) -> bool {
+        if let ExprKind::Update { target, .. } = &update.kind {
+            let ExprKind::Ident(atom) = &target.kind else {
+                return false;
+            };
+            return self.record_int_var(*atom, plan);
+        }
+        self.analyze_int_expr(update, plan)
+    }
+
+    fn analyze_int_stmt(&mut self, stmt: &Stmt, plan: &mut IntLoopPlan) -> bool {
+        match &stmt.kind {
+            StmtKind::Block(block) => block
+                .stmts
+                .iter()
+                .all(|stmt| self.analyze_int_stmt(stmt, plan)),
+            StmtKind::Empty => true,
+            StmtKind::Expr(expr) => self.analyze_int_expr(expr, plan),
+            _ => false,
+        }
+    }
+
+    fn emit_int_for(
+        &mut self,
+        init: Option<&ForInit>,
+        test: &Expr,
+        update: &Expr,
+        body: &Stmt,
+        plan: &mut IntLoopPlan,
+    ) -> Result<(), JsError> {
+        let mark = self.next_reg;
+        if let Some(init) = init {
+            match init {
+                ForInit::Expr(expr) => {
+                    let _ = self.compile_expr(expr)?;
+                }
+                ForInit::VarDecl { kind, decls } => {
+                    if *kind != VarDeclKind::Var {
+                        return self.unsupported("`let`/`const` in for heads");
+                    }
+                    self.compile_var_decl(*kind, decls)?;
+                }
+            }
+            self.next_reg = mark.max(self.locals_top);
+        }
+        for _ in 0..plan.vars.len() {
+            plan.temps.push(self.alloc()?);
+        }
+        let region_index = self.int_regions.len() as u32;
+        let binds: Box<[IntBinding]> = plan
+            .vars
+            .iter()
+            .zip(plan.temps.iter())
+            .map(|((_, target), temp)| IntBinding {
+                temp: *temp,
+                target: match target {
+                    IntPlanTarget::Local(register) => IntBindingTarget::Local {
+                        register: *register,
+                    },
+                    IntPlanTarget::Global(name_index) => IntBindingTarget::Global {
+                        name_index: *name_index,
+                    },
+                },
+            })
+            .collect();
+        self.int_regions.push(IntRegion {
+            binds,
+            fallback: 0,
+            exit: 0,
+        });
+        self.emit_imm(op::INT_CHECK_TARGETS, 0, 0, 0, region_index);
+        for ((_, target), temp) in plan.vars.iter().zip(plan.temps.iter()) {
+            match target {
+                IntPlanTarget::Local(slot) => {
+                    self.emit(op::MOVE, *temp, *slot, 0);
+                }
+                IntPlanTarget::Global(name_index) => {
+                    self.emit_imm(op::LOAD_GLOBAL, *temp, 0, 0, *name_index);
+                }
+            }
+        }
+        let int_mark = self.next_reg;
+        self.emit_imm(op::INT_ENTER, 0, 0, 0, region_index);
+        let fast_top = self.here();
+        let test_branch = self.compile_int_test(test, plan)?;
+        self.next_reg = int_mark;
+        self.compile_int_stmt(body, plan)?;
+        self.next_reg = int_mark;
+        self.compile_int_update(update, plan)?;
+        self.next_reg = int_mark;
+        self.emit_imm(op::JUMP, 0, 0, 0, fast_top);
+        let fast_exit = self.here();
+        self.patch(test_branch, fast_exit);
+        self.emit_imm(op::INT_EXIT, 0, 0, 0, region_index);
+        for ((_, target), temp) in plan.vars.iter().zip(plan.temps.iter()) {
+            match target {
+                IntPlanTarget::Local(slot) => {
+                    self.emit(op::MOVE, *slot, *temp, 0);
+                }
+                IntPlanTarget::Global(name_index) => {
+                    self.emit_imm(op::STORE_GLOBAL, *temp, 0, 0, *name_index);
+                }
+            }
+        }
+        let skip_fallback = self.emit_imm(op::JUMP, 0, 0, 0, 0);
+        let fallback = self.here();
+        self.int_regions[region_index as usize].fallback = fallback;
+        self.int_regions[region_index as usize].exit = fast_exit;
+        self.next_reg = mark.max(self.locals_top);
+        let fallback_top = self.here();
+        let test_reg = self.compile_expr(test)?;
+        let fallback_branch = self.emit_imm(op::JUMP_IF_FALSE, test_reg, 0, 0, 0);
+        self.next_reg = mark.max(self.locals_top);
+        self.compile_stmt(body)?;
+        self.next_reg = mark.max(self.locals_top);
+        let _ = self.compile_expr(update)?;
+        self.next_reg = mark.max(self.locals_top);
+        self.emit_imm(op::JUMP, 0, 0, 0, fallback_top);
+        let after = self.here();
+        self.patch(fallback_branch, after);
+        self.patch(skip_fallback, after);
+        self.next_reg = mark.max(self.locals_top);
+        Ok(())
+    }
+
+    fn compile_int_test(&mut self, test: &Expr, plan: &IntLoopPlan) -> Result<usize, JsError> {
+        let test = unwrap_paren_expr(test);
+        let ExprKind::Binary { op, left, right } = &test.kind else {
+            return Err(unsupported_error("int loop test"));
+        };
+        let mark = self.next_reg;
+        let left_reg = self.compile_int_expr(left, plan, false)?;
+        let right_reg = self.compile_int_expr(right, plan, false)?;
+        let dest = self.alloc()?;
+        let opcode = match op {
+            BinaryOp::LessThan => op::INT_CMP_LT,
+            BinaryOp::LessEqual => op::INT_CMP_LE,
+            BinaryOp::GreaterThan => op::INT_CMP_GT,
+            BinaryOp::GreaterEqual => op::INT_CMP_GE,
+            _ => return Err(unsupported_error("int loop test")),
+        };
+        self.emit(opcode, dest, left_reg, right_reg);
+        let branch = self.emit_imm(op::JUMP_IF_FALSE, dest, 0, 0, 0);
+        self.next_reg = mark;
+        Ok(branch)
+    }
+
+    fn compile_int_stmt(&mut self, stmt: &Stmt, plan: &IntLoopPlan) -> Result<(), JsError> {
+        match &stmt.kind {
+            StmtKind::Block(block) => {
+                for stmt in &block.stmts {
+                    self.compile_int_stmt(stmt, plan)?;
+                }
+                Ok(())
+            }
+            StmtKind::Empty => Ok(()),
+            StmtKind::Expr(expr) => {
+                let mark = self.next_reg;
+                let _ = self.compile_int_expr(expr, plan, false)?;
+                self.next_reg = mark;
+                Ok(())
+            }
+            _ => Err(unsupported_error("int loop statement")),
+        }
+    }
+
+    fn compile_int_update(&mut self, update: &Expr, plan: &IntLoopPlan) -> Result<(), JsError> {
+        if let ExprKind::Update {
+            op: update_op,
+            target,
+            ..
+        } = &update.kind
+        {
+            let ExprKind::Ident(atom) = &target.kind else {
+                return Err(unsupported_error("int loop update"));
+            };
+            let temp = plan.temp(*atom)?;
+            let opcode = match update_op {
+                UpdateOp::Increment => op::INT_INC,
+                UpdateOp::Decrement => op::INT_DEC,
+            };
+            self.emit(opcode, temp, 0, 0);
+            return Ok(());
+        }
+        let mark = self.next_reg;
+        let _ = self.compile_int_expr(update, plan, false)?;
+        self.next_reg = mark;
+        Ok(())
+    }
+
+    fn compile_int_expr(
+        &mut self,
+        expr: &Expr,
+        plan: &IntLoopPlan,
+        truncate: bool,
+    ) -> Result<u8, JsError> {
+        match &expr.kind {
+            ExprKind::Literal(syntax::ast::Literal::Number(number)) => {
+                let value =
+                    int32_literal(*number).ok_or_else(|| unsupported_error("int literal"))?;
+                let dest = self.alloc()?;
+                self.emit_imm(op::INT_LOAD_IMM, dest, 0, 0, value as u32);
+                Ok(dest)
+            }
+            ExprKind::Paren(inner) => self.compile_int_expr(inner, plan, truncate),
+            ExprKind::Ident(atom) => plan.temp(*atom),
+            ExprKind::Binary {
+                op: binary,
+                left,
+                right,
+            } => {
+                let dest = self.alloc()?;
+                let base = self.next_reg;
+                let child_truncate = matches!(
+                    binary,
+                    BinaryOp::BitAnd
+                        | BinaryOp::BitOr
+                        | BinaryOp::BitXor
+                        | BinaryOp::LeftShift
+                        | BinaryOp::RightShift
+                );
+                let left = self.compile_int_expr(left, plan, child_truncate)?;
+                let right = self.compile_int_expr(right, plan, child_truncate)?;
+                let opcode = int_binary_opcode(*binary, truncate)
+                    .ok_or_else(|| unsupported_error("int binary operator"))?;
+                self.emit(opcode, dest, left, right);
+                self.next_reg = base;
+                Ok(dest)
+            }
+            ExprKind::Unary {
+                op: UnaryOp::Minus,
+                operand,
+            } => {
+                let dest = self.alloc()?;
+                let base = self.next_reg;
+                let operand = self.compile_int_expr(operand, plan, truncate)?;
+                let opcode = if truncate {
+                    op::INT_NEG_WRAP
+                } else {
+                    op::INT_NEG
+                };
+                self.emit(opcode, dest, operand, 0);
+                self.next_reg = base;
+                Ok(dest)
+            }
+            ExprKind::Unary {
+                op: UnaryOp::BitNot,
+                operand,
+            } => {
+                let dest = self.alloc()?;
+                let base = self.next_reg;
+                let operand = self.compile_int_expr(operand, plan, true)?;
+                self.emit(op::INT_BIT_NOT, dest, operand, 0);
+                self.next_reg = base;
+                Ok(dest)
+            }
+            ExprKind::Assign {
+                op: assign_op,
+                target,
+                value,
+            } => {
+                let ExprKind::Ident(atom) = &target.kind else {
+                    return Err(unsupported_error("int loop assignment target"));
+                };
+                let var_temp = plan.temp(*atom)?;
+                if *assign_op == AssignOp::Assign {
+                    let mark = self.next_reg;
+                    let value_reg = self.compile_int_expr(value, plan, false)?;
+                    if value_reg != var_temp {
+                        self.emit(op::INT_MOVE, var_temp, value_reg, 0);
+                    }
+                    self.next_reg = mark;
+                    return Ok(var_temp);
+                }
+                let binary = assign_op_binary(*assign_op)
+                    .ok_or_else(|| unsupported_error("int compound assignment"))?;
+                let mark = self.next_reg;
+                let saved = self.alloc()?;
+                self.emit(op::INT_MOVE, saved, var_temp, 0);
+                let child_truncate = matches!(
+                    binary,
+                    BinaryOp::BitAnd
+                        | BinaryOp::BitOr
+                        | BinaryOp::BitXor
+                        | BinaryOp::LeftShift
+                        | BinaryOp::RightShift
+                );
+                let value_reg = self.compile_int_expr(value, plan, child_truncate)?;
+                let opcode = int_binary_opcode(binary, false)
+                    .ok_or_else(|| unsupported_error("int compound assignment"))?;
+                self.emit(opcode, var_temp, saved, value_reg);
+                self.next_reg = mark;
+                Ok(var_temp)
+            }
+            _ => Err(unsupported_error("int loop expression")),
+        }
+    }
+
     fn compile_for(
         &mut self,
         init: Option<&ForInit>,
@@ -1531,6 +1940,9 @@ impl Compiler {
         update: Option<&Expr>,
         body: &Stmt,
     ) -> Result<(), JsError> {
+        if self.fuse && self.try_compile_int_for(init, test, update, body)? {
+            return Ok(());
+        }
         let mark = self.next_reg;
         if let Some(init) = init {
             match init {
@@ -2169,6 +2581,94 @@ fn unsupported_error(what: &str) -> JsError {
     )
 }
 
+#[derive(Clone, Copy)]
+enum IntPlanTarget {
+    Local(u8),
+    Global(u32),
+}
+
+struct IntLoopPlan {
+    vars: Vec<(crux::AtomId, IntPlanTarget)>,
+    indices: HashMap<crux::AtomId, usize>,
+    temps: Vec<u8>,
+}
+
+impl IntLoopPlan {
+    fn new() -> Self {
+        Self {
+            vars: Vec::new(),
+            indices: HashMap::new(),
+            temps: Vec::new(),
+        }
+    }
+
+    fn temp(&self, atom: crux::AtomId) -> Result<u8, JsError> {
+        let index = self
+            .indices
+            .get(&atom)
+            .copied()
+            .ok_or_else(|| unsupported_error("int loop variable"))?;
+        self.temps
+            .get(index)
+            .copied()
+            .ok_or_else(|| unsupported_error("int loop register"))
+    }
+}
+
+fn unwrap_paren_expr(mut expr: &Expr) -> &Expr {
+    while let ExprKind::Paren(inner) = &expr.kind {
+        expr = inner;
+    }
+    expr
+}
+
+fn int32_literal(number: f64) -> Option<i32> {
+    if !number.is_finite() || (number == 0.0 && number.is_sign_negative()) {
+        return None;
+    }
+    if number < i32::MIN as f64 || number > i32::MAX as f64 || number.fract() != 0.0 {
+        return None;
+    }
+    let value = number as i32;
+    (value as f64 == number).then_some(value)
+}
+
+fn int_binary_opcode(binary: BinaryOp, truncate: bool) -> Option<u8> {
+    match binary {
+        BinaryOp::Add => Some(if truncate {
+            op::INT_ADD_WRAP
+        } else {
+            op::INT_ADD
+        }),
+        BinaryOp::Sub => Some(if truncate {
+            op::INT_SUB_WRAP
+        } else {
+            op::INT_SUB
+        }),
+        BinaryOp::Mul => Some(op::INT_MUL),
+        BinaryOp::BitAnd => Some(op::INT_BIT_AND),
+        BinaryOp::BitOr => Some(op::INT_BIT_OR),
+        BinaryOp::BitXor => Some(op::INT_BIT_XOR),
+        BinaryOp::LeftShift => Some(op::INT_SHL),
+        BinaryOp::RightShift => Some(op::INT_SHR),
+        _ => None,
+    }
+}
+
+fn assign_op_binary(op: AssignOp) -> Option<BinaryOp> {
+    match op {
+        AssignOp::AddAssign => Some(BinaryOp::Add),
+        AssignOp::SubAssign => Some(BinaryOp::Sub),
+        AssignOp::MulAssign => Some(BinaryOp::Mul),
+        AssignOp::LeftShiftAssign => Some(BinaryOp::LeftShift),
+        AssignOp::RightShiftAssign => Some(BinaryOp::RightShift),
+        AssignOp::BitAndAssign => Some(BinaryOp::BitAnd),
+        AssignOp::BitXorAssign => Some(BinaryOp::BitXor),
+        AssignOp::BitOrAssign => Some(BinaryOp::BitOr),
+        _ => None,
+    }
+}
+
 /// A property key operand: a pooled name, or a register holding a computed key.
 enum Key {
     Name(u32),
@@ -2229,6 +2729,17 @@ mod tests {
         .expect("compile");
         assert!(!chunk.supers.is_empty());
         assert!(chunk.member_cells.len() >= 2);
+    }
+
+    #[test]
+    fn arithmetic_loop_compiles_to_an_int_region() {
+        let chunk = compile("var s = 0; for (var i = 0; i < 10; i++) { s = (s + i) | 0; }");
+        let chunk = match chunk {
+            Ok(chunk) => chunk,
+            Err(error) => panic!("compile failed: {}", error.message),
+        };
+        assert_eq!(chunk.int_regions.len(), 1);
+        assert_eq!(chunk.int_regions[0].binds.len(), 2);
     }
 
     #[test]
