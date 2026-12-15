@@ -16,7 +16,7 @@ use crux::string::JsString;
 use crux::value::Value;
 use syntax::ast::{
     Argument, ArrayElement, AssignOp, BinaryOp, BindingElement, BindingPattern, Expr, ExprKind,
-    ForInit, Function, LogicalOp, MemberExpr, MemberProperty, ObjectProperty, Program,
+    ForBinding, ForInit, Function, LogicalOp, MemberExpr, MemberProperty, ObjectProperty, Program,
     PropertyName, Stmt, StmtKind, UnaryOp, UpdateOp, VarDeclKind, VarDeclarator,
 };
 
@@ -151,6 +151,20 @@ struct BindingRecord {
     storage: Storage,
 }
 
+#[derive(Clone, Copy)]
+enum ForInHead {
+    Lexical {
+        atom: crux::AtomId,
+        kind: BindingKind,
+    },
+    Var {
+        atom: crux::AtomId,
+    },
+    Assign {
+        atom: crux::AtomId,
+    },
+}
+
 struct Scope {
     kind: ScopeKind,
     bindings: HashMap<crux::AtomId, BindingRecord>,
@@ -222,6 +236,7 @@ struct Compiler {
     script_flushes: Vec<Box<[ScriptSlotPair]>>,
     this_writes: (usize, [crux::AtomId; 4]),
     builder: Option<BuilderCtx>,
+    for_in_slots: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -328,6 +343,7 @@ impl Compiler {
             script_flushes: Vec::new(),
             this_writes: (0, [0; 4]),
             builder: None,
+            for_in_slots: 0,
         }
     }
 
@@ -2163,7 +2179,12 @@ impl Compiler {
             }
             StmtKind::Break(Some(_)) => self.unsupported("labelled `break`"),
             StmtKind::Continue(_) => self.unsupported("`continue`"),
-            StmtKind::ForIn { .. } => self.unsupported("`for-in`"),
+            StmtKind::ForIn { left, right, body } => {
+                let guard = self.begin_loop_sync(stmt);
+                let result = self.compile_for_in(left, right, body);
+                self.end_loop_sync(guard);
+                result
+            }
             StmtKind::ForOf { .. } => self.unsupported("`for-of`"),
             StmtKind::Try { .. } => self.unsupported("`try` statements"),
             StmtKind::Switch {
@@ -3416,6 +3437,187 @@ impl Compiler {
         let result = self.compile_for_inner(init, test, update, body);
         self.end_loop_sync(guard);
         result
+    }
+
+    fn alloc_for_in_slot(&mut self) -> Result<u8, JsError> {
+        if self.for_in_slots >= u32::from(u8::MAX) {
+            return self.unsupported("more than 255 for-in loops in one body");
+        }
+        let slot = self.for_in_slots as u8;
+        self.for_in_slots += 1;
+        Ok(slot)
+    }
+
+    fn compile_for_in(
+        &mut self,
+        left: &ForBinding,
+        right: &Expr,
+        body: &Stmt,
+    ) -> Result<(), JsError> {
+        let head = match left {
+            ForBinding::VarDecl {
+                kind,
+                pattern: BindingPattern::Ident(atom),
+                init: None,
+            } => match kind {
+                VarDeclKind::Var => ForInHead::Var { atom: *atom },
+                VarDeclKind::Let => ForInHead::Lexical {
+                    atom: *atom,
+                    kind: BindingKind::Let,
+                },
+                VarDeclKind::Const => ForInHead::Lexical {
+                    atom: *atom,
+                    kind: BindingKind::Const,
+                },
+                VarDeclKind::Using | VarDeclKind::AwaitUsing => {
+                    return self.unsupported("`using` in for-in heads");
+                }
+            },
+            ForBinding::VarDecl { .. } => {
+                return self.unsupported("destructuring or initialized for-in heads");
+            }
+            ForBinding::Expr(expr) => match &expr.kind {
+                ExprKind::Ident(atom) => ForInHead::Assign { atom: *atom },
+                _ => return self.unsupported("member or complex for-in assignment targets"),
+            },
+        };
+        let locals_mark = self.locals_top;
+        let next_mark = self.next_reg;
+        let mut scope_index = None;
+        let mut lexical_binding = None;
+        let mut rhs_tdz_scope = false;
+        if let ForInHead::Lexical { atom, kind } = head {
+            let mut captured = HashSet::new();
+            walk_expr(right, &mut captured, false);
+            walk_stmt(body, &mut captured, false);
+            let mut bindings = HashMap::new();
+            let mut env_bindings = Vec::new();
+            let storage = if captured.contains(&atom) {
+                let strict_const = kind == BindingKind::Const;
+                env_bindings.push(EnvBindingDef {
+                    name: atom,
+                    mutable: !strict_const,
+                    strict: strict_const,
+                });
+                Storage::Env
+            } else {
+                Storage::Register(self.alloc_local()?)
+            };
+            let binding = BindingRecord { kind, storage };
+            bindings.insert(atom, binding);
+            lexical_binding = Some((atom, binding));
+            if !env_bindings.is_empty() {
+                let index = self.scope_defs.len() as u32;
+                self.scope_defs.push(ScopeDef {
+                    bindings: env_bindings,
+                });
+                scope_index = Some(index);
+                rhs_tdz_scope = expr_mentions_atom(right, atom);
+            }
+            self.scopes.push(Scope {
+                kind: ScopeKind::Block,
+                bindings,
+            });
+            if let Some(index) = scope_index {
+                self.emit_imm(op::ENTER_SCOPE, 0, 0, 0, index);
+                self.env_depth += 1;
+            }
+            if let BindingRecord {
+                storage: Storage::Register(slot),
+                ..
+            } = binding
+            {
+                self.emit(op::INIT_TDZ, slot, 0, 0);
+            }
+        }
+        let base_reg = self.alloc_local()?;
+        let direct_slot = if let Some((_, binding)) = lexical_binding {
+            match binding.storage {
+                Storage::Register(slot) => Some(slot),
+                Storage::Env => None,
+            }
+        } else if matches!(head, ForInHead::Var { .. }) {
+            let atom = match head {
+                ForInHead::Var { atom } => atom,
+                _ => {
+                    return self.unsupported("for-in head without a binding");
+                }
+            };
+            match self.resolve_local(atom) {
+                Some(binding)
+                    if !binding.kind.is_lexical()
+                        && let Storage::Register(slot) = binding.storage =>
+                {
+                    Some(slot)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let key_reg = match direct_slot {
+            Some(slot) => slot,
+            None => self.alloc_local()?,
+        };
+        let slot = self.alloc_for_in_slot()?;
+        let mark = self.next_reg;
+        let value = self.compile_expr(right)?;
+        self.emit(op::MOVE, base_reg, value, 0);
+        self.next_reg = mark.max(self.locals_top);
+        self.emit(op::FOR_IN_BEGIN, base_reg, slot, 0);
+        if rhs_tdz_scope && let Some(index) = scope_index {
+            self.emit(op::EXIT_SCOPE, 0, 0, 0);
+            self.env_depth = self.env_depth.saturating_sub(1);
+            self.emit_imm(op::ENTER_SCOPE, 0, 0, 0, index);
+            self.env_depth += 1;
+        }
+        let top = self.here();
+        let next = self.emit_imm(op::FOR_IN_NEXT, key_reg, base_reg, slot, 0);
+        if direct_slot.is_none() {
+            if let Some((atom, binding)) = lexical_binding {
+                self.emit_init_binding(atom, binding, key_reg);
+            } else {
+                let atom = match head {
+                    ForInHead::Var { atom } | ForInHead::Assign { atom } => atom,
+                    ForInHead::Lexical { .. } => {
+                        return self.unsupported("for-in lexical head without a binding");
+                    }
+                };
+                match self.resolve_local(atom) {
+                    Some(binding) => self.emit_store_binding(atom, binding, key_reg),
+                    None => match head {
+                        ForInHead::Assign { .. } => {
+                            let status = self.alloc()?;
+                            let name = self.intern_global_name(atom);
+                            self.emit_imm(op::RESOLVE_GLOBAL_ASSIGN, status, 0, 0, name);
+                            self.emit_imm(op::STORE_GLOBAL_CHECKED, key_reg, status, 0, name);
+                            self.next_reg = mark.max(self.locals_top);
+                        }
+                        _ => self.emit_store_global(key_reg, atom),
+                    },
+                }
+            }
+        }
+        let body_mark = self.next_reg.max(self.locals_top);
+        self.next_reg = body_mark;
+        self.compile_stmt(body)?;
+        self.next_reg = body_mark.max(self.locals_top);
+        if let Some(index) = scope_index {
+            self.emit_imm(op::ENTER_PER_ITERATION, 0, 0, 0, index);
+        }
+        self.emit_imm(op::JUMP, 0, 0, 0, top);
+        let end = self.here();
+        self.patch(next, end);
+        if scope_index.is_some() {
+            self.emit(op::EXIT_SCOPE, 0, 0, 0);
+            self.env_depth = self.env_depth.saturating_sub(1);
+        }
+        if matches!(head, ForInHead::Lexical { .. }) {
+            self.scopes.pop();
+        }
+        self.locals_top = locals_mark;
+        self.next_reg = next_mark.max(locals_mark).max(self.locals_top);
+        Ok(())
     }
 
     fn compile_for_inner(

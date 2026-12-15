@@ -904,3 +904,43 @@ Paired timing (direct file runs, rounds=5, two runs): `objects/destructure.js`
 under `SLAG_VM=2` language 23726/23726, built-ins 23821/23821, annexB
 1086/1086, intl402 3365/3365; runtime lib suite 1369 passed; clippy
 -D warnings and cargo fmt clean.
+
+## 2026-12-15 — VM2 for-in lowering
+
+VM2 rejected `for-in` at compile time, so every body containing one fell back
+to the default IR engine. On `language/statements/for-in/head-let-fresh-binding-per-iteration.js`
+that fallback was ~1.12x slower than running the loop natively, and on
+`control/for_in.js` the fallback masked the row entirely.
+
+- New opcodes `FOR_IN_BEGIN` (enumerate `r[a]` into frame cursor `b`, replacing
+  `r[a]` with the coerced base object) and `FOR_IN_NEXT` (advance cursor `c` for
+  base `r[b]`, write the next live key into `r[a]`, or jump to `imm` when
+  exhausted). Cursors live per frame; the cached `ForInKeys` value lists are
+  rooted through a `ForInRoots` RefCell traced by the VM2 root source, so keys
+  keep their identity (and the computed-read key cache hits) without per-key
+  allocation. Keys are popped on exhaustion and per-frame truncation cleans up
+  on return; generation-tracked fast enumerations skip the per-key
+  `for_in_key_still_visited` probe.
+- The compiler lowers `for (var x in e)`, `for (let/const x in e)` and
+  `for (x in e)` with identifier heads; destructuring/initialized/using heads
+  still fall back. Lexical heads use the same per-iteration environment machinery
+  as `for` loops: a TDZ environment wraps RHS evaluation only when the RHS
+  mentions the head binding, a fresh loop environment holds the per-iteration
+  binding, and captured bindings get `ENTER_PER_ITERATION` copies each
+  iteration. Direct assignment heads resolve/checked-store each iteration;
+  register var heads receive the key directly from `FOR_IN_NEXT`.
+- `begin_loop_sync` now wraps for-in like the other loops, so top-level script
+  slots flush/reload around loop bodies.
+- Added the `AddComputedStore` superinstruction for `s += o[k]` tails
+  (`Load, Load, Load, GET_INDEX, ADD_NUM, Store`).
+- Fixes found by the conformance sweep: `RESOLVE_GLOBAL_ASSIGN` needs a
+  `global_names` index (not a constant-pool index), and `for_in_next` must
+  accept function receivers through `context::as_object` (bound functions).
+
+Paired timing (direct file runs, rounds=5): `head-let-fresh-binding-per-iteration.js`
+1.12x -> 1.119x (pure VM2; fallback removed) — measured 1.049–1.12x across runs;
+`control/for_in.js` 1.138–1.144x (was fallback ~1.0x; VM2's for-in is ~14%
+slower than the default IR loop on this microbenchmark). Corpus differential 83
+files, 0 mismatches; test262 under `SLAG_VM=2` language 23726/23726, built-ins
+23821/23821, annexB 1086/1086, intl402 3365/3365; runtime lib suite 1369
+passed; clippy -D warnings and cargo fmt clean.

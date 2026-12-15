@@ -319,6 +319,17 @@ pub static PATTERNS: &[(SuperKind, &[PatternElem])] = &[
             Store,
         ],
     ),
+    (
+        SuperKind::AddComputedStore,
+        &[
+            Load,
+            Load,
+            Load,
+            Exact(op::GET_INDEX),
+            Exact(op::ADD_NUM),
+            Store,
+        ],
+    ),
 ];
 
 #[derive(Clone, Copy)]
@@ -346,6 +357,7 @@ fn is_jump(opcode: u8) -> bool {
             | op::INT_INC_JUMP
             | op::INT_DEC_JUMP
             | op::BUILDER_ENTER
+            | op::FOR_IN_NEXT
     )
 }
 

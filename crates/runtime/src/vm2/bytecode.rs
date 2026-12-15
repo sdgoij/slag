@@ -215,7 +215,7 @@ pub mod op {
     /// Dedicated opcodes for every fused superinstruction pattern, each with
     /// the pattern's operand record index as its immediate word.
     pub const SUPER_FIRST: u8 = 105;
-    pub const SUPER_LAST: u8 = super_op(SuperKind::AddSumStore);
+    pub const SUPER_LAST: u8 = super_op(SuperKind::AddComputedStore);
 
     pub const SUPER_GLOBAL_GLOBAL_IMM_AND_INDEX_ADD_STORE_MOVE_MOVE: u8 =
         super_op(SuperKind::GlobalGlobalImmAndIndexAddStoreMoveMove);
@@ -262,6 +262,7 @@ pub mod op {
     pub const SUPER_SWITCH_COMPARE_JUMP: u8 = super_op(SuperKind::SwitchCompareJump);
     pub const SUPER_LOAD_GET_PROP_STORE: u8 = super_op(SuperKind::LoadGetPropStore);
     pub const SUPER_ADD_SUM_STORE: u8 = super_op(SuperKind::AddSumStore);
+    pub const SUPER_ADD_COMPUTED_STORE: u8 = super_op(SuperKind::AddComputedStore);
     /// Member call to a recognized builtin intrinsic; the immediate packs the
     /// intrinsic index in its low byte and the call-site cache index above it.
     pub const CALL_INTRINSIC: u8 = SUPER_LAST + 1;
@@ -361,6 +362,12 @@ pub mod op {
     pub const BUILDER_LENGTH: u8 = BUILDER_APPEND + 1;
     /// Materialize the builder back into `r[a]` at loop exit.
     pub const BUILDER_STORE: u8 = BUILDER_LENGTH + 1;
+    /// Enumerate the for-in base in `r[a]` into frame cursor `b`, replacing
+    /// `r[a]` with the coerced base object.
+    pub const FOR_IN_BEGIN: u8 = BUILDER_STORE + 1;
+    /// Advance frame cursor `c` (base object in `r[b]`), writing the next live
+    /// key into `r[a]`, or jumping to `imm` when exhausted.
+    pub const FOR_IN_NEXT: u8 = FOR_IN_BEGIN + 1;
 }
 
 const MAX_SUPER_STEPS: usize = 9;
@@ -544,6 +551,7 @@ pub enum SuperKind {
     SwitchCompareJump,
     LoadGetPropStore,
     AddSumStore,
+    AddComputedStore,
 }
 
 /// A fused instruction: its pattern tag and constituent steps in execution
@@ -817,6 +825,7 @@ pub const fn has_imm(opcode: u8) -> bool {
             | op::STORE_GLOBAL_CHECKED
             | op::SET_FUNCTION_NAME
             | op::BUILDER_ENTER
+            | op::FOR_IN_NEXT
     ) || (opcode >= op::SUPER_FIRST && opcode <= op::SUPER_LAST)
 }
 
