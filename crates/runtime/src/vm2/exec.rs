@@ -39,7 +39,7 @@ pub fn run(agent: &mut crate::agent::Agent, chunk: Chunk) -> Result<Value, JsErr
     let strict = root.strict;
     let registers = (root.registers as usize).max(1);
     let stack = vec![Value::Undefined; registers];
-    let ints = vec![0i32; registers];
+    let ints = vec![0.0f64; registers];
     let stack_root = Rc::new(StackRoot::new(&stack));
     let _root_guard = ActiveRootGuard::enter(&root, &stack_root);
     let mut frames = Vec::with_capacity(4);
@@ -152,7 +152,7 @@ struct Frame {
 
 struct ExecState {
     stack: Vec<Value>,
-    ints: Vec<i32>,
+    ints: Vec<f64>,
     frames: Vec<Frame>,
     env_stack: Vec<EnvRef>,
     pending_call: Vm2Call,
@@ -273,7 +273,7 @@ fn execute(agent: &mut crate::agent::Agent, state: &mut ExecState) -> Result<Val
 fn push_vm2_frame(
     agent: &mut crate::agent::Agent,
     stack: &mut Vec<Value>,
-    ints: &mut Vec<i32>,
+    ints: &mut Vec<f64>,
     env_stack: &[EnvRef],
     frames: &mut Vec<Frame>,
     setup: &mut Vm2Call,
@@ -310,7 +310,7 @@ fn push_vm2_frame(
         .ok_or_else(|| malformed("register window overflow"))?;
     stack.resize(new_len, Value::Undefined);
     if has_int_regions {
-        ints.resize(new_len, 0);
+        ints.resize(new_len, 0.0);
     }
     stack_root.update(stack);
     let args_start = setup.args_start as usize;
@@ -449,7 +449,7 @@ fn push_vm2_frame(
 fn run_frame(
     agent: &mut crate::agent::Agent,
     stack: &mut [Value],
-    ints: &mut [i32],
+    ints: &mut [f64],
     env_stack: &mut Vec<EnvRef>,
     leaf_regs: &mut [Value],
     frame: &mut Frame,
@@ -472,8 +472,8 @@ fn run_frame(
     let Some(regs) = stack.get_mut(base..end) else {
         return Err(malformed("frame register window out of range").into());
     };
-    let mut empty_ints: [i32; 0] = [];
-    let ints: &mut [i32] = if chunk.has_int_regions {
+    let mut empty_ints: [f64; 0] = [];
+    let ints: &mut [f64] = if chunk.has_int_regions {
         let Some(window) = ints.get_mut(base..end) else {
             return Err(malformed("frame int window out of range").into());
         };
@@ -1064,7 +1064,7 @@ fn run_frame(
                 env = enter_per_iteration(agent, chunk, env, index)?;
             }
             op::INT_LOAD_IMM => {
-                ints[a] = imm!() as i32;
+                ints[a] = (imm!() as i32) as f64;
             }
             op::INT_MOVE => {
                 ints[a] = ints[b];
@@ -1079,64 +1079,30 @@ fn run_frame(
             | op::INT_BIT_XOR
             | op::INT_SHL
             | op::INT_SHR
-            | op::INT_REM => {
-                let left = ints[b];
-                let right = ints[c];
-                let result = match opcode {
-                    op::INT_ADD => left.checked_add(right),
-                    op::INT_SUB => left.checked_sub(right),
-                    op::INT_MUL => left.checked_mul(right).filter(|value| {
-                        *value != 0 || !((left == 0 && right < 0) || (right == 0 && left < 0))
-                    }),
-                    op::INT_ADD_WRAP => Some(left.wrapping_add(right)),
-                    op::INT_SUB_WRAP => Some(left.wrapping_sub(right)),
-                    op::INT_BIT_AND => Some(left & right),
-                    op::INT_BIT_OR => Some(left | right),
-                    op::INT_BIT_XOR => Some(left ^ right),
-                    op::INT_SHL => Some(left.wrapping_shl((right as u32) & 31)),
-                    op::INT_SHR => Some(left.wrapping_shr((right as u32) & 31)),
-                    op::INT_REM => left.checked_rem(right),
-                    _ => None,
-                };
-                if let Some(value) = result {
-                    ints[a] = value;
-                } else {
-                    int_valid = false;
-                    ip = int_exit;
-                }
+            | op::INT_REM
+            | op::INT_MUL_WRAP
+            | op::INT_REM_WRAP => {
+                ints[a] = int_binary_number(opcode, ints[b], ints[c]);
+            }
+            op::INT_TRUNC => {
+                ints[a] = to_int32_number(ints[b]) as f64;
             }
             op::INT_BIT_NOT => {
-                ints[a] = !ints[b];
+                ints[a] = (!to_int32_number(ints[b])) as f64;
             }
             op::INT_NEG | op::INT_NEG_WRAP => {
-                let value = ints[b];
-                let result = if opcode == op::INT_NEG_WRAP {
-                    Some(value.wrapping_neg())
-                } else if value == 0 {
-                    None
+                ints[a] = if opcode == op::INT_NEG_WRAP {
+                    to_int32_number(-ints[b]) as f64
                 } else {
-                    value.checked_neg()
+                    -ints[b]
                 };
-                if let Some(value) = result {
-                    ints[a] = value;
-                } else {
-                    int_valid = false;
-                    ip = int_exit;
-                }
             }
             op::INT_INC | op::INT_DEC => {
-                let value = ints[a];
-                let result = if opcode == op::INT_INC {
-                    value.checked_add(1)
+                ints[a] = if opcode == op::INT_INC {
+                    ints[a] + 1.0
                 } else {
-                    value.checked_sub(1)
+                    ints[a] - 1.0
                 };
-                if let Some(value) = result {
-                    ints[a] = value;
-                } else {
-                    int_valid = false;
-                    ip = int_exit;
-                }
             }
             op::INT_CMP_LT | op::INT_CMP_LE | op::INT_CMP_GT | op::INT_CMP_GE => {
                 let left = ints[b];
@@ -1181,11 +1147,27 @@ fn run_frame(
                         int_valid = false;
                         ip = fallback;
                     }
-                    IntRegionPrep::Armed { exit, fallback } => {
-                        int_region = Some(index);
-                        int_valid = true;
-                        int_exit = exit;
-                        int_fallback = fallback;
+                    IntRegionPrep::Armed { fallback, .. } => {
+                        let pure = chunk
+                            .int_regions
+                            .get(index)
+                            .is_some_and(|region| region.pure_arith);
+                        let outcome = run_int_region(
+                            agent,
+                            chunk,
+                            regs,
+                            ints,
+                            ip,
+                            fallback,
+                            pure,
+                            &mut backward_ticks,
+                        )?;
+                        int_region = None;
+                        int_valid = false;
+                        ip = match outcome {
+                            IntRegionOutcome::Normal(next) => next,
+                            IntRegionOutcome::Fallback(target) => target,
+                        };
                     }
                 }
             }
@@ -1223,25 +1205,18 @@ fn run_frame(
                     return Err(malformed("truncated instruction").into());
                 };
                 let target = target as usize;
-                let value = ints[a];
-                let result = if opcode == op::INT_INC_JUMP {
-                    value.checked_add(1)
+                ints[a] = if opcode == op::INT_INC_JUMP {
+                    ints[a] + 1.0
                 } else {
-                    value.checked_sub(1)
+                    ints[a] - 1.0
                 };
-                if let Some(value) = result {
-                    ints[a] = value;
-                    backward_safe_point(agent, target, ip, &mut backward_ticks)?;
-                    ip = target;
-                } else {
-                    int_valid = false;
-                    ip = int_exit;
-                }
+                backward_safe_point(agent, target, ip, &mut backward_ticks)?;
+                ip = target;
             }
             op::INT_GET_PROP => {
                 let name = imm!();
                 let value = try_read_object_property(agent, chunk, regs[b], c, name)
-                    .and_then(int32_of_value);
+                    .and_then(|value| value.as_number());
                 if let Some(value) = value {
                     ints[a] = value;
                 } else {
@@ -1515,7 +1490,7 @@ fn run_frame(
                     s[0].c as usize,
                     s[0].imm,
                 )
-                .and_then(int32_of_value);
+                .and_then(|value| value.as_number());
                 let Some(fetched) = value else {
                     int_valid = false;
                     ip = int_exit;
@@ -1524,12 +1499,7 @@ fn run_frame(
                 ints[s[0].a as usize] = fetched;
                 let left = ints[s[1].b as usize];
                 let right = ints[s[1].c as usize];
-                if let Some(result) = left.checked_add(right) {
-                    ints[s[1].a as usize] = result;
-                } else {
-                    int_valid = false;
-                    ip = int_exit;
-                }
+                ints[s[1].a as usize] = left + right;
             }
             op::SUPER_INT_GET_INDEX_ADD => {
                 let insn = super_insn!();
@@ -1550,15 +1520,10 @@ fn run_frame(
                 let Some(&right) = ints.get(s[1].c as usize) else {
                     return Err(malformed("int register index out of range").into());
                 };
-                if let Some(result) = left.checked_add(right) {
-                    let Some(dest) = ints.get_mut(s[1].a as usize) else {
-                        return Err(malformed("int register index out of range").into());
-                    };
-                    *dest = result;
-                } else {
-                    int_valid = false;
-                    ip = int_exit;
-                }
+                let Some(dest) = ints.get_mut(s[1].a as usize) else {
+                    return Err(malformed("int register index out of range").into());
+                };
+                *dest = left + right;
             }
             op::SUPER_GLOBAL_GLOBAL_GET_PROP => {
                 let insn = super_insn!();
@@ -1698,12 +1663,25 @@ fn backward_safe_point(
     ticks: &mut u32,
 ) -> Result<(), JsError> {
     if target < current {
+        backward_termination_point(agent, target, current, ticks)?;
+        if crux::heap::allocation_budget_exceeded() {
+            agent.maybe_collect();
+        }
+    }
+    Ok(())
+}
+
+#[inline]
+fn backward_termination_point(
+    agent: &mut crate::agent::Agent,
+    target: usize,
+    current: usize,
+    ticks: &mut u32,
+) -> Result<(), JsError> {
+    if target < current {
         *ticks = ticks.wrapping_add(1);
         if *ticks & 7 == 0 && agent.is_terminating() {
             return Err(crate::agent::termination_error());
-        }
-        if crux::heap::allocation_budget_exceeded() {
-            agent.maybe_collect();
         }
     }
     Ok(())
@@ -2636,7 +2614,7 @@ fn int_check_targets(chunk: &Chunk, env: EnvRef, index: usize) -> Result<Option<
 fn int_hoist_props(
     chunk: &Chunk,
     registers: &[Value],
-    ints: &mut [i32],
+    ints: &mut [f64],
     index: usize,
 ) -> Result<IntRegionPrep, JsError> {
     let Some(region) = chunk.int_regions.get(index) else {
@@ -2656,7 +2634,7 @@ fn int_hoist_props(
             valid = false;
             break;
         };
-        let Some(value) = int32_of_value(value) else {
+        let Some(value) = value.as_number() else {
             valid = false;
             break;
         };
@@ -2716,7 +2694,7 @@ fn int_check_dense(
 fn int_enter(
     chunk: &Chunk,
     registers: &[Value],
-    ints: &mut [i32],
+    ints: &mut [f64],
     index: usize,
 ) -> Result<IntRegionPrep, JsError> {
     let Some(region) = chunk.int_regions.get(index) else {
@@ -2724,8 +2702,11 @@ fn int_enter(
     };
     let mut valid = true;
     for binding in &region.binds {
+        if !binding.has_entry {
+            continue;
+        }
         let temp = binding.temp as usize;
-        let Some(value) = int32_of_value(registers[temp]) else {
+        let Some(value) = registers[temp].as_number() else {
             valid = false;
             break;
         };
@@ -2746,31 +2727,225 @@ fn int_enter(
 fn int_exit_region(
     chunk: &Chunk,
     registers: &mut [Value],
-    ints: &[i32],
+    ints: &[f64],
     index: usize,
 ) -> Result<Option<usize>, JsError> {
     let Some(region) = chunk.int_regions.get(index) else {
         return Err(malformed("int region index out of range"));
     };
-    let mut valid = true;
     for binding in &region.binds {
-        let value = ints[binding.temp as usize];
-        if int32_of_value(Value::Number(value as f64)) != Some(value) {
-            valid = false;
-            break;
-        }
+        let temp = binding.temp as usize;
+        registers[temp] = Value::Number(ints[temp]);
     }
-    if valid {
-        for binding in &region.binds {
-            let temp = binding.temp as usize;
-            registers[temp] = Value::Number(ints[temp] as f64);
+    Ok(None)
+}
+
+enum IntRegionOutcome {
+    Normal(usize),
+    Fallback(usize),
+}
+
+/// Execute one armed int region from its entry ip through `INT_EXIT`. The
+/// region contains only int-bank operations (plus checked member/element
+/// reads that bail to the boxed fallback), so it gets its own small dispatch
+/// loop instead of running through the oversized `run_frame` match.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn run_int_region(
+    agent: &mut crate::agent::Agent,
+    chunk: &Chunk,
+    regs: &mut [Value],
+    ints: &mut [f64],
+    mut ip: usize,
+    fallback_ip: usize,
+    pure: bool,
+    ticks: &mut u32,
+) -> Result<IntRegionOutcome, Box<JsError>> {
+    let code = chunk.code.as_slice();
+    loop {
+        let Some(&word) = code.get(ip) else {
+            return Err(malformed("truncated instruction").into());
+        };
+        ip += 1;
+        let (opcode, a, b, c) = super::bytecode::unpack(word);
+        let a = a as usize;
+        let b = b as usize;
+        let c = c as usize;
+        match opcode {
+            op::INT_EXIT => {
+                let Some(&index) = code.get(ip) else {
+                    return Err(malformed("truncated instruction").into());
+                };
+                ip += 1;
+                return match int_exit_region(chunk, regs, ints, index as usize)? {
+                    Some(fallback) => Ok(IntRegionOutcome::Fallback(fallback)),
+                    None => Ok(IntRegionOutcome::Normal(ip)),
+                };
+            }
+            op::INT_LOAD_IMM => {
+                let Some(&imm) = code.get(ip) else {
+                    return Err(malformed("truncated instruction").into());
+                };
+                ip += 1;
+                ints[a] = (imm as i32) as f64;
+            }
+            op::INT_MOVE => {
+                ints[a] = ints[b];
+            }
+            op::INT_ADD
+            | op::INT_SUB
+            | op::INT_MUL
+            | op::INT_ADD_WRAP
+            | op::INT_SUB_WRAP
+            | op::INT_BIT_AND
+            | op::INT_BIT_OR
+            | op::INT_BIT_XOR
+            | op::INT_SHL
+            | op::INT_SHR
+            | op::INT_REM
+            | op::INT_MUL_WRAP
+            | op::INT_REM_WRAP => {
+                ints[a] = int_binary_number(opcode, ints[b], ints[c]);
+            }
+            op::INT_TRUNC => {
+                ints[a] = to_int32_number(ints[b]) as f64;
+            }
+            op::INT_BIT_NOT => {
+                ints[a] = (!to_int32_number(ints[b])) as f64;
+            }
+            op::INT_NEG | op::INT_NEG_WRAP => {
+                ints[a] = if opcode == op::INT_NEG_WRAP {
+                    to_int32_number(-ints[b]) as f64
+                } else {
+                    -ints[b]
+                };
+            }
+            op::INT_INC | op::INT_DEC => {
+                ints[a] = if opcode == op::INT_INC {
+                    ints[a] + 1.0
+                } else {
+                    ints[a] - 1.0
+                };
+            }
+            op::INT_CMP_LT | op::INT_CMP_LE | op::INT_CMP_GT | op::INT_CMP_GE => {
+                let left = ints[b];
+                let right = ints[c];
+                let result = match opcode {
+                    op::INT_CMP_LT => left < right,
+                    op::INT_CMP_LE => left <= right,
+                    op::INT_CMP_GT => left > right,
+                    _ => left >= right,
+                };
+                regs[a] = Value::Boolean(result);
+            }
+            op::INT_JUMP_IF_FALSE_LT
+            | op::INT_JUMP_IF_FALSE_LE
+            | op::INT_JUMP_IF_FALSE_GT
+            | op::INT_JUMP_IF_FALSE_GE => {
+                let Some(&target) = code.get(ip) else {
+                    return Err(malformed("truncated instruction").into());
+                };
+                ip += 1;
+                let left = ints[b];
+                let right = ints[c];
+                let holds = match opcode {
+                    op::INT_JUMP_IF_FALSE_LT => left < right,
+                    op::INT_JUMP_IF_FALSE_LE => left <= right,
+                    op::INT_JUMP_IF_FALSE_GT => left > right,
+                    _ => left >= right,
+                };
+                if !holds {
+                    ip = target as usize;
+                }
+            }
+            op::INT_INC_JUMP | op::INT_DEC_JUMP => {
+                let Some(&target) = code.get(ip) else {
+                    return Err(malformed("truncated instruction").into());
+                };
+                ip += 1;
+                let target = target as usize;
+                ints[a] = if opcode == op::INT_INC_JUMP {
+                    ints[a] + 1.0
+                } else {
+                    ints[a] - 1.0
+                };
+                if pure {
+                    backward_termination_point(agent, target, ip, ticks)?;
+                } else {
+                    backward_safe_point(agent, target, ip, ticks)?;
+                }
+                ip = target;
+            }
+            op::JUMP => {
+                let Some(&target) = code.get(ip) else {
+                    return Err(malformed("truncated instruction").into());
+                };
+                ip += 1;
+                let target = target as usize;
+                if pure {
+                    backward_termination_point(agent, target, ip, ticks)?;
+                } else {
+                    backward_safe_point(agent, target, ip, ticks)?;
+                }
+                ip = target;
+            }
+            op::INT_GET_PROP => {
+                let Some(&name) = code.get(ip) else {
+                    return Err(malformed("truncated instruction").into());
+                };
+                ip += 1;
+                let value = try_read_object_property(agent, chunk, regs[b], c, name)
+                    .and_then(|value| value.as_number());
+                let Some(value) = value else {
+                    return Ok(IntRegionOutcome::Fallback(fallback_ip));
+                };
+                ints[a] = value;
+            }
+            op::INT_GET_INDEX => {
+                let Some(value) = dense_int_load(regs, ints, b, c)? else {
+                    return Ok(IntRegionOutcome::Fallback(fallback_ip));
+                };
+                ints[a] = value;
+            }
+            op::SUPER_INT_GET_PROP_ADD | op::SUPER_INT_GET_INDEX_ADD => {
+                let Some(&index) = code.get(ip) else {
+                    return Err(malformed("truncated instruction").into());
+                };
+                ip += 1;
+                let Some(insn) = chunk.supers.get(index as usize) else {
+                    return Err(malformed("superinstruction index out of range").into());
+                };
+                if insn.len < 2 {
+                    return Err(malformed("truncated int superinstruction").into());
+                }
+                let first = &insn.steps[0];
+                let second = &insn.steps[1];
+                let fetched = if opcode == op::SUPER_INT_GET_PROP_ADD {
+                    try_read_object_property(
+                        agent,
+                        chunk,
+                        regs[first.b as usize],
+                        first.c as usize,
+                        first.imm,
+                    )
+                    .and_then(|value| value.as_number())
+                } else {
+                    dense_int_load(regs, ints, first.b as usize, first.c as usize)?
+                };
+                let Some(fetched) = fetched else {
+                    return Ok(IntRegionOutcome::Fallback(fallback_ip));
+                };
+                ints[first.a as usize] = fetched;
+                let left = ints[second.b as usize];
+                let right = ints[second.c as usize];
+                ints[second.a as usize] = left + right;
+            }
+            _ => return Err(malformed("unexpected opcode in int region").into()),
         }
-        Ok(None)
-    } else {
-        Ok(Some(region.fallback as usize))
     }
 }
 
+#[cfg(test)]
 fn int32_of_value(value: Value) -> Option<i32> {
     let number = value.as_number()?;
     let converted = number as i32;
@@ -3730,6 +3905,26 @@ fn to_int32_number(number: f64) -> i32 {
         number as i32
     } else {
         crux::convert::to_int32(number)
+    }
+}
+
+#[inline]
+fn int_binary_number(opcode: u8, left: f64, right: f64) -> f64 {
+    match opcode {
+        op::INT_ADD => left + right,
+        op::INT_ADD_WRAP => to_int32_number(left + right) as f64,
+        op::INT_SUB => left - right,
+        op::INT_SUB_WRAP => to_int32_number(left - right) as f64,
+        op::INT_MUL => left * right,
+        op::INT_MUL_WRAP => to_int32_number(left * right) as f64,
+        op::INT_REM => left % right,
+        op::INT_REM_WRAP => to_int32_number(left % right) as f64,
+        op::INT_BIT_AND => (to_int32_number(left) & to_int32_number(right)) as f64,
+        op::INT_BIT_OR => (to_int32_number(left) | to_int32_number(right)) as f64,
+        op::INT_BIT_XOR => (to_int32_number(left) ^ to_int32_number(right)) as f64,
+        op::INT_SHL => (to_int32_number(left) << (to_uint32_number(right) & 0x1F)) as f64,
+        op::INT_SHR => (to_int32_number(left) >> (to_uint32_number(right) & 0x1F)) as f64,
+        _ => left,
     }
 }
 
@@ -4923,18 +5118,21 @@ fn dense_index_load(base: Value, index: Value) -> Option<Value> {
 
 fn dense_int_load(
     registers: &[Value],
-    ints: &[i32],
+    ints: &[f64],
     receiver: usize,
     key: usize,
-) -> Result<Option<i32>, JsError> {
+) -> Result<Option<f64>, JsError> {
     let Some(base) = registers.get(receiver).copied() else {
         return Ok(None);
     };
     let Some(index) = ints.get(key).copied() else {
         return Ok(None);
     };
-    if let Some(value) = dense_index_load(base, Value::Number(index as f64)) {
-        return Ok(int32_of_value(value));
+    if index >= 0.0
+        && index.fract() == 0.0
+        && let Some(value) = dense_index_load(base, Value::Number(index))
+    {
+        return Ok(value.as_number());
     }
     let Some(object) = base.as_object() else {
         return Ok(None);
@@ -4942,7 +5140,8 @@ fn dense_int_load(
     let ObjectKind::IntegerIndexed(slots) = &object.kind else {
         return Ok(None);
     };
-    if index < 0
+    if !(0.0..=4_294_967_295.0).contains(&index)
+        || index.fract() != 0.0
         || matches!(
             slots.element_type,
             crux::typed_array::ElementType::BigInt64 | crux::typed_array::ElementType::BigUint64
@@ -4951,7 +5150,7 @@ fn dense_int_load(
         return Ok(None);
     }
     let value = object.typed_array_element_get(slots, index as u64)?;
-    Ok(int32_of_value(value))
+    Ok(value.as_number())
 }
 
 fn dense_index_store(base: Value, index: Value, value: Value) -> bool {
@@ -5555,7 +5754,7 @@ mod tests {
         }];
         let mut stack = vec![Value::Undefined, Value::Number(5.0)];
         let stack_root = StackRoot::new(&stack);
-        let mut ints = vec![0i32; 2];
+        let mut ints = vec![0.0f64; 2];
         let env_stack: Vec<EnvRef> = Vec::new();
         let mut setup = Vm2Call {
             callee: Value::Undefined,

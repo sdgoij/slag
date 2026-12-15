@@ -2493,6 +2493,7 @@ impl Compiler {
 
     fn analyze_int_for(&mut self, test: &Expr, update: &Expr, body: &Stmt) -> Option<IntLoopPlan> {
         let mut plan = IntLoopPlan::new();
+        collect_int_var_decls(body, &mut plan.body_decls);
         let test = unwrap_paren_expr(test);
         let ExprKind::Binary { op, left, right } = &test.kind else {
             return None;
@@ -2602,7 +2603,12 @@ impl Compiler {
             }
             ExprKind::Literal(_) => false,
             ExprKind::Paren(inner) => self.analyze_int_expr(inner, plan),
-            ExprKind::Ident(atom) => self.record_int_var(*atom, plan),
+            ExprKind::Ident(atom) => {
+                if !int_var_readable(*atom, plan) {
+                    return false;
+                }
+                self.record_int_var(*atom, plan)
+            }
             ExprKind::Binary { op, left, right } => {
                 int_binary_opcode(*op, false).is_some()
                     && self.analyze_int_expr(left, plan)
@@ -2619,6 +2625,9 @@ impl Compiler {
                 let ExprKind::Ident(atom) = &member.object.kind else {
                     return false;
                 };
+                if !int_var_readable(*atom, plan) {
+                    return false;
+                }
                 match &member.property {
                     MemberProperty::Name(name) => {
                         self.record_int_object(*atom, IntObjectKind::Named, plan) && {
@@ -2651,6 +2660,9 @@ impl Compiler {
                 ) {
                     return false;
                 }
+                if *op != AssignOp::Assign && !int_var_readable(*atom, plan) {
+                    return false;
+                }
                 plan.written.insert(*atom);
                 self.record_int_var(*atom, plan) && self.analyze_int_expr(value, plan)
             }
@@ -2663,6 +2675,9 @@ impl Compiler {
             let ExprKind::Ident(atom) = &target.kind else {
                 return false;
             };
+            if !int_var_readable(*atom, plan) {
+                return false;
+            }
             plan.written.insert(*atom);
             return self.record_int_var(*atom, plan);
         }
@@ -2677,6 +2692,23 @@ impl Compiler {
                 .all(|stmt| self.analyze_int_stmt(stmt, plan)),
             StmtKind::Empty => true,
             StmtKind::Expr(expr) => self.analyze_int_expr(expr, plan),
+            StmtKind::VarDecl {
+                kind: VarDeclKind::Var,
+                decls,
+            } => decls.iter().all(|declarator| {
+                let Ok(atom) = pattern_atom(&declarator.pattern) else {
+                    return false;
+                };
+                let Some(init) = &declarator.init else {
+                    return false;
+                };
+                if !self.analyze_int_expr(init, plan) {
+                    return false;
+                }
+                plan.written.insert(atom);
+                plan.seen_decl.insert(atom);
+                self.record_int_var(atom, plan)
+            }),
             _ => false,
         }
     }
@@ -2731,6 +2763,7 @@ impl Compiler {
                 temp: *temp,
                 read_only: matches!(target, IntPlanTarget::Global(_))
                     && !plan.written.contains(atom),
+                has_entry: !plan.body_decls.contains(atom),
                 target: match target {
                     IntPlanTarget::Local(register) => IntBindingTarget::Local {
                         register: *register,
@@ -2769,6 +2802,7 @@ impl Compiler {
             .collect();
         self.int_regions.push(IntRegion {
             binds,
+            pure_arith: plan.objects.is_empty(),
             globals,
             hoists,
             dense,
@@ -2814,7 +2848,10 @@ impl Compiler {
             }
             self.next_reg = pre_mark;
         }
-        for ((_, target), temp) in plan.vars.iter().zip(plan.temps.iter()) {
+        for ((atom, target), temp) in plan.vars.iter().zip(plan.temps.iter()) {
+            if plan.body_decls.contains(atom) {
+                continue;
+            }
             match target {
                 IntPlanTarget::Local(slot) => {
                     self.emit(op::MOVE, *temp, *slot, 0);
@@ -2925,6 +2962,25 @@ impl Compiler {
                 self.next_reg = mark;
                 Ok(())
             }
+            StmtKind::VarDecl {
+                kind: VarDeclKind::Var,
+                decls,
+            } => {
+                for declarator in decls {
+                    let atom = pattern_atom(&declarator.pattern)?;
+                    let Some(init) = &declarator.init else {
+                        return Err(unsupported_error("int loop var declaration"));
+                    };
+                    let mark = self.next_reg;
+                    let value = self.compile_int_expr(init, plan, false)?;
+                    self.next_reg = mark;
+                    let temp = plan.temp(atom)?;
+                    if value != temp {
+                        self.emit(op::INT_MOVE, temp, value, 0);
+                    }
+                }
+                Ok(())
+            }
             _ => Err(unsupported_error("int loop statement")),
         }
     }
@@ -2990,7 +3046,18 @@ impl Compiler {
             ExprKind::Paren(inner) => {
                 self.compile_int_expr_inner(inner, plan, truncate, substitute)
             }
-            ExprKind::Ident(atom) => plan.temp(*atom),
+            ExprKind::Ident(atom) => {
+                let temp = plan.temp(*atom)?;
+                if truncate {
+                    let dest = self.alloc()?;
+                    let base = self.next_reg;
+                    self.emit(op::INT_TRUNC, dest, temp, 0);
+                    self.next_reg = base;
+                    Ok(dest)
+                } else {
+                    Ok(temp)
+                }
+            }
             ExprKind::Binary {
                 op: binary,
                 left,
@@ -3059,6 +3126,13 @@ impl Compiler {
                 match &member.property {
                     MemberProperty::Name(name) => {
                         if let Some(temp) = plan.hoist_temp(*atom, *name) {
+                            if truncate {
+                                let dest = self.alloc()?;
+                                let base = self.next_reg;
+                                self.emit(op::INT_TRUNC, dest, temp, 0);
+                                self.next_reg = base;
+                                return Ok(dest);
+                            }
                             return Ok(temp);
                         }
                         let object = plan.object_register(*atom)?;
@@ -3066,6 +3140,9 @@ impl Compiler {
                         let dest = self.alloc()?;
                         let base = self.next_reg;
                         self.emit_imm(op::INT_GET_PROP, dest, object, site, *name);
+                        if truncate {
+                            self.emit(op::INT_TRUNC, dest, dest, 0);
+                        }
                         self.next_reg = base;
                         Ok(dest)
                     }
@@ -3075,6 +3152,9 @@ impl Compiler {
                         let base = self.next_reg;
                         let key = self.compile_int_expr_inner(key, plan, false, substitute)?;
                         self.emit(op::INT_GET_INDEX, dest, receiver, key);
+                        if truncate {
+                            self.emit(op::INT_TRUNC, dest, dest, 0);
+                        }
                         self.next_reg = base;
                         Ok(dest)
                     }
@@ -3112,6 +3192,13 @@ impl Compiler {
                         }
                     }
                     self.next_reg = mark;
+                    if truncate {
+                        let dest = self.alloc()?;
+                        let base = self.next_reg;
+                        self.emit(op::INT_TRUNC, dest, var_temp, 0);
+                        self.next_reg = base;
+                        return Ok(dest);
+                    }
                     return Ok(var_temp);
                 }
                 let binary = assign_op_binary(*assign_op)
@@ -3132,6 +3219,13 @@ impl Compiler {
                         self.compile_int_expr_inner(value, plan, child_truncate, substitute)?;
                     self.emit(opcode, var_temp, var_temp, value_reg);
                     self.next_reg = mark;
+                    if truncate {
+                        let dest = self.alloc()?;
+                        let base = self.next_reg;
+                        self.emit(op::INT_TRUNC, dest, var_temp, 0);
+                        self.next_reg = base;
+                        return Ok(dest);
+                    }
                     return Ok(var_temp);
                 }
                 let saved = self.alloc()?;
@@ -3140,6 +3234,13 @@ impl Compiler {
                     self.compile_int_expr_inner(value, plan, child_truncate, substitute)?;
                 self.emit(opcode, var_temp, saved, value_reg);
                 self.next_reg = mark;
+                if truncate {
+                    let dest = self.alloc()?;
+                    let base = self.next_reg;
+                    self.emit(op::INT_TRUNC, dest, var_temp, 0);
+                    self.next_reg = base;
+                    return Ok(dest);
+                }
                 Ok(var_temp)
             }
             _ => Err(unsupported_error("int loop expression")),
@@ -4367,10 +4468,37 @@ struct IntInvariantSite {
 const MAX_HOISTED_READS: usize = 32;
 const MAX_HOISTED_INVARIANTS: usize = 32;
 
+fn collect_int_var_decls(stmt: &Stmt, out: &mut HashSet<crux::AtomId>) {
+    match &stmt.kind {
+        StmtKind::Block(block) => {
+            for stmt in &block.stmts {
+                collect_int_var_decls(stmt, out);
+            }
+        }
+        StmtKind::VarDecl {
+            kind: VarDeclKind::Var,
+            decls,
+        } => {
+            for declarator in decls {
+                if let Ok(atom) = pattern_atom(&declarator.pattern) {
+                    out.insert(atom);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn int_var_readable(atom: crux::AtomId, plan: &IntLoopPlan) -> bool {
+    !plan.body_decls.contains(&atom) || plan.seen_decl.contains(&atom)
+}
+
 struct IntLoopPlan {
     vars: Vec<(crux::AtomId, IntPlanTarget)>,
     indices: HashMap<crux::AtomId, usize>,
     written: HashSet<crux::AtomId>,
+    body_decls: HashSet<crux::AtomId>,
+    seen_decl: HashSet<crux::AtomId>,
     temps: Vec<u8>,
     literals: Vec<(i32, u8)>,
     objects: Vec<IntObject>,
@@ -4388,6 +4516,8 @@ impl IntLoopPlan {
             vars: Vec::new(),
             indices: HashMap::new(),
             written: HashSet::new(),
+            body_decls: HashSet::new(),
+            seen_decl: HashSet::new(),
             temps: Vec::new(),
             literals: Vec::new(),
             objects: Vec::new(),
@@ -4744,6 +4874,9 @@ fn int_result_opcode(opcode: u8) -> bool {
             | op::INT_NEG
             | op::INT_NEG_WRAP
             | op::INT_REM
+            | op::INT_MUL_WRAP
+            | op::INT_REM_WRAP
+            | op::INT_TRUNC
     )
 }
 
@@ -4759,8 +4892,16 @@ fn int_binary_opcode(binary: BinaryOp, truncate: bool) -> Option<u8> {
         } else {
             op::INT_SUB
         }),
-        BinaryOp::Mul => Some(op::INT_MUL),
-        BinaryOp::Rem => Some(op::INT_REM),
+        BinaryOp::Mul => Some(if truncate {
+            op::INT_MUL_WRAP
+        } else {
+            op::INT_MUL
+        }),
+        BinaryOp::Rem => Some(if truncate {
+            op::INT_REM_WRAP
+        } else {
+            op::INT_REM
+        }),
         BinaryOp::BitAnd => Some(op::INT_BIT_AND),
         BinaryOp::BitOr => Some(op::INT_BIT_OR),
         BinaryOp::BitXor => Some(op::INT_BIT_XOR),
@@ -5034,6 +5175,27 @@ mod tests {
                 .iter()
                 .all(|binding| matches!(binding.target, IntBindingTarget::Local { .. }))
         );
+    }
+
+    #[test]
+    fn int_regions_accept_loop_body_var_decls() {
+        let program = parser::parse_script(
+            "function bench() {\
+               var MASK = 1023;\
+               var s = 0;\
+               for (var i = 0; i < 10; i++) {\
+                 var k = i & MASK;\
+                 s = (s + k) | 0;\
+               }\
+               return s;\
+             }",
+        )
+        .expect("parse");
+        let chunk = compile_script_with(&program, false, true).expect("compile");
+        let bench = &chunk.functions[0].chunk;
+        assert_eq!(bench.int_regions.len(), 1);
+        let region = &bench.int_regions[0];
+        assert!(region.binds.iter().any(|binding| !binding.has_entry));
     }
 
     fn chunk_uses_local_op(chunk: &Chunk, expected: u8) -> bool {

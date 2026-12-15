@@ -999,6 +999,64 @@ mod tests {
     }
 
     #[test]
+    fn number_regions_handle_f64_accumulation_and_loop_var_decls() {
+        assert_number_both(
+            "const K = 3;\
+             function f() {\
+               var k = K;\
+               var s = 0;\
+               for (var i = 0; i < 100000; i++) { s += i * 3 + k; }\
+               return s;\
+             }\
+             f()",
+            15_000_150_000.0,
+        );
+        assert_number_both(
+            "function f() {\
+               var MASK = 1023;\
+               var s = 0;\
+               for (var i = 0; i < 100000; i++) {\
+                 var k = i & MASK;\
+                 s = (s + k) | 0;\
+               }\
+               return s;\
+             }\
+             f()",
+            51_031_728.0,
+        );
+        assert_number_both(
+            "function f(x) {\
+               var s = 0;\
+               for (var i = 0; i < 4; i++) { s += (i * x) | 0; }\
+               return s;\
+             }\
+             f(1.5)",
+            8.0,
+        );
+        assert_number_both(
+            "function f() {\
+               var a = 2147483647;\
+               var b = 1;\
+               var s = 0;\
+               for (var i = 0; i < 3; i++) { s = (s + ((a + b) | 0)) | 0; }\
+               return s;\
+             }\
+             f()",
+            -2_147_483_648.0,
+        );
+        assert_number_both(
+            "function f() {\
+               var k = 10;\
+               var s = 0;\
+               for (var i = 0; i < 3; i++) { s += k; var k = i; }\
+               return s;\
+             }\
+             f()",
+            11.0,
+        );
+    }
+
+    #[test]
     fn int_regions_support_remainder_and_read_only_globals() {
         assert_number_both(
             "var s = 0;\

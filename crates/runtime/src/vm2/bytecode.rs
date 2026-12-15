@@ -333,9 +333,14 @@ pub mod op {
     /// Create an object literal from `r[b..b+c]` with the property names in
     /// `fast_objects[imm]`, in one batched shape adopt.
     pub const OBJECT_FAST: u8 = CALL_CALL + 1;
-    /// Checked int32 remainder; a zero divisor or overflow exits to the
-    /// region's boxed fallback.
+    /// Numeric region remainder; a zero divisor yields NaN (JS semantics).
     pub const INT_REM: u8 = OBJECT_FAST + 1;
+    /// Truncating multiply (ToInt32 of the product) for a truncate context.
+    pub const INT_MUL_WRAP: u8 = INT_REM + 1;
+    /// Truncating remainder (ToInt32 of the remainder).
+    pub const INT_REM_WRAP: u8 = INT_MUL_WRAP + 1;
+    /// `ints[a] = ToInt32(ints[b])` as a Number.
+    pub const INT_TRUNC: u8 = INT_REM_WRAP + 1;
 }
 
 const MAX_SUPER_STEPS: usize = 9;
@@ -585,9 +590,12 @@ pub struct IntBinding {
     pub temp: u8,
     pub target: IntBindingTarget,
     /// A global read that the loop never writes: it is loaded once into the
-    /// int bank, so the entry guard only needs a plain binding, and the exit
-    /// never stores it back.
+    /// number bank, so the entry guard only needs a plain binding, and the
+    /// exit never stores it back.
     pub read_only: bool,
+    /// The binding's value is not read at region entry: a loop-body `var`
+    /// declaration assigns it before any use in the iteration.
+    pub has_entry: bool,
 }
 
 /// One loop-invariant member read hoisted before an int region: the value of
@@ -606,6 +614,9 @@ pub struct IntHoist {
 #[derive(Debug)]
 pub struct IntRegion {
     pub binds: Box<[IntBinding]>,
+    /// The region body has no member or element access: only int arithmetic,
+    /// so no allocation can happen during the region.
+    pub pure_arith: bool,
     /// Global name indices whose plain-data status the entry guard verifies
     /// before boxed object registers are loaded for member reads.
     pub globals: Box<[u32]>,

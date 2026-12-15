@@ -599,3 +599,39 @@ Paired timing, min of 5 alternating runs (`--jitless`, default vs `SLAG_VM=2`):
 mismatches; test262 under `SLAG_VM=2` language 23726/23726, built-ins
 23821/23821, annexB 1086/1086, intl402 3365/3365; runtime lib suite 1365
 passed; crux lib suite 309 passed; clippy -D warnings and cargo fmt clean.
+
+## 2026-12-15 — VM2 number regions: f64 bank, dedicated loop, loop-body vars
+
+Steady numeric loops were 1.6-2x slower than the default interpreter because
+the int region bank was i32 with checked ops: any accumulation past int32
+bailed out to the boxed fallback and restarted the whole loop (hoisted_local
+and declarative_read hit this on their first overflow), and the region body
+still ran through the oversized `run_frame` match with per-back-edge GC-budget
+polling. Three changes:
+
+- The bank is now f64 (still named `ints` in the runtime for minimal churn).
+  Arithmetic matches JS Number semantics exactly, so overflow no longer exists;
+  bitwise/shift ops apply ToInt32/ToUint32 helpers at the op, and truncate
+  contexts use truncating `INT_ADD_WRAP`/`INT_SUB_WRAP`/`INT_NEG_WRAP` plus new
+  `INT_MUL_WRAP`/`INT_REM_WRAP`/`INT_TRUNC` (with compiler-side truncation on
+  identity/member reads and assignment expressions when the `|0` fold pushes
+  the truncate flag down).
+- `INT_ENTER` now enters a dedicated `run_int_region` dispatch loop that runs
+  the region through `INT_EXIT` (handling the fused `SUPER_INT_GET_PROP_ADD` /
+  `SUPER_INT_GET_INDEX_ADD` forms). Arithmetically pure regions (`pure_arith`,
+  no member/element access) skip the allocation-budget poll on back edges while
+  keeping the sampled termination check.
+- Loop-body `var k = expr` declarations are admitted into regions when each
+  declaration initializes the name before any read in the iteration (declared
+  names and `seen_decl` ordering guard); such a binding is marked `has_entry =
+  false` so the preheader does not load an undefined slot and `int_enter` skips
+  it. `opcost/baseline.js` now compiles to one int region.
+
+Paired timing (direct file runs, min of alternating rounds; 10x loop variants
+where the stock row is startup-dominated): `baseline` 10M 1.57x -> 0.69x
+default (stock `baseline.js` 1.15x -> 0.93x), `hoisted_local` 10M 1.61x -> 0.63x
+default, `globals/declarative_read.js` 1.19x -> 0.55x, `control/nested_loops`
+10x ~0.66x. Corpus differential 83 files, 0 mismatches; test262 under
+`SLAG_VM=2` language 23726/23726, built-ins 23821/23821, annexB 1086/1086,
+intl402 3365/3365; runtime lib suite 1368 passed; crux lib suite 309 passed;
+clippy -D warnings and cargo fmt clean.
