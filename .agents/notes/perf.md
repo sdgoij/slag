@@ -688,3 +688,27 @@ intl402 3365/3365; runtime lib suite 1368 passed + the timing-gated
 `jit::tests::lookup_info_gates_loop_bodies_below_the_work_threshold` (flaky
 under concurrent host load, passes alone); clippy -D warnings and cargo fmt
 clean.
+
+## 2026-12-15 — VM2 vector-property read caching for builtin objects
+
+`builtins/math_intrinsics.js` was 1.64x slower than default jitless (and
+`opcost/math_call.js` 1.32x) although both tiers emitted `CALL_INTRINSIC`.
+The profile was dominated by `Math.floor`/`Math.sqrt`/`Math.abs` member reads:
+the Math object outgrows the map's inline-field descriptors, so its later
+keys live only in the property vector. VM2's member-cell slow path only
+looked up map-described keys, missed every time, and ran the full generic
+`get_property_key` plus `update_member_cell`/`resolve_chain_cell` per call.
+
+`try_read_object_property_slow` now also falls back to the property vector for
+ordinary non-deferred objects, matching the key and data-kind before returning
+the value; the existing warm value cell then serves subsequent reads by object
+id/name/generation. Member-cell vector slots are key-validated on reuse, and the
+vector fallback intentionally does not record a member cell (vector slots and
+map fields share the slot number space for the first INLINE_FIELDS entries).
+
+Paired timing (direct file runs): `builtins/math_intrinsics.js` 1.64x -> 0.73x
+default, `opcost/math_call.js` 1.32x -> 0.88x, 5x math-intrinsics variant 1.64x
+-> 0.76x. Corpus differential 83 files, 0 mismatches; test262 under `SLAG_VM=2`
+language 23726/23726, built-ins 23821/23821, annexB 1086/1086, intl402
+3365/3365; runtime lib suite 1369 passed; clippy -D warnings and cargo fmt
+clean.

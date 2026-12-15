@@ -5069,7 +5069,18 @@ fn try_read_object_property_slow(
         && cell.map_id != 0
         && object.map.get().is_some_and(|map| map.id() == cell.map_id)
     {
-        value = read_member_slot(&object, cell.slot);
+        let slot_valid = if cell.slot < INLINE_FIELDS {
+            true
+        } else {
+            let key = PropertyKey::String(name);
+            let props = object.properties.borrow();
+            props.get(cell.slot).is_some_and(|(stored, property)| {
+                *stored == key && matches!(property.kind, PropertyKind::Data { .. })
+            })
+        };
+        if slot_valid {
+            value = read_member_slot(&object, cell.slot);
+        }
     }
     if value.is_none() && matches!(object.kind, ObjectKind::Ordinary) {
         let key = PropertyKey::String(name);
@@ -5086,6 +5097,28 @@ fn try_read_object_property_slow(
                 });
             }
             value = Some(found);
+        }
+        // Builtin objects (Math, Object, prototypes) outgrow the map's
+        // in-field descriptors and keep their later keys only in the
+        // property vector; cache those by vector slot with a key check on
+        // reuse. Never materialize a vector-free object here.
+        if value.is_none()
+            && !object.props_deferred.get()
+            && let Some(slot) = object.property_slot(&key)
+        {
+            let found = {
+                let props = object.properties.borrow();
+                match props.get(slot) {
+                    Some((stored, property)) if *stored == key => match &property.kind {
+                        PropertyKind::Data { value, .. } => Some(*value),
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            };
+            if let Some(found) = found {
+                value = Some(found);
+            }
         }
     }
     if value.is_none() {
