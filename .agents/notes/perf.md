@@ -836,3 +836,24 @@ Paired timing (direct file runs, rounds=4): `objects/many_objects_read.js`
 differential 83 files, 0 mismatches; test262 under `SLAG_VM=2` language
 23726/23726, built-ins 23821/23821, annexB 1086/1086, intl402 3365/3365;
 runtime lib suite 1369 passed; clippy -D warnings and cargo fmt clean.
+
+## 2026-12-15 — VM2 switch-compare superinstruction
+
+`control/switch_dispatch.js` was 1.091x slower than default jitless. VM2
+lowers a `switch` to a linear strict-equality chain, and every case emitted
+three instructions (`LOAD_IMM`, `STRICT_EQ`, `JUMP_IF_TRUE`), so the cycling
+selector paid ~13.5 dispatches per iteration for the compares before the body.
+
+`SwitchCompareJump` fuses that triple. Its executor loads the immediate, runs
+the comparison through a numeric fast path (falling back to
+`crux::ops::is_strictly_equal`), stores the Boolean into the original
+destination register, and branches with the same backward safe point as
+`JUMP_IF_TRUE`.
+
+Paired timing (direct file runs, rounds=5): `control/switch_dispatch.js`
+1.091x -> 0.706x default jitless; `control/for_in.js` 1.014x;
+`objects/many_objects_read.js` 1.105x (was 1.042x in the previous slice's run,
+within host layout/noise drift). Corpus differential 83 files, 0 mismatches;
+test262 under `SLAG_VM=2` language 23726/23726, built-ins 23821/23821, annexB
+1086/1086, intl402 3365/3365; runtime lib suite 1369 passed; clippy
+-D warnings and cargo fmt clean.

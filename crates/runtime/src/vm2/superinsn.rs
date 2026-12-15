@@ -294,6 +294,14 @@ pub static PATTERNS: &[(SuperKind, &[PatternElem])] = &[
             Store,
         ],
     ),
+    (
+        SuperKind::SwitchCompareJump,
+        &[
+            Exact(op::LOAD_IMM),
+            Exact(op::STRICT_EQ),
+            Exact(op::JUMP_IF_TRUE),
+        ],
+    ),
 ];
 
 #[derive(Clone, Copy)]

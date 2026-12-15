@@ -1829,6 +1829,18 @@ fn run_frame(
                 )?;
                 super_store_step(agent, chunk, env, global_cells, regs, &s[8], strict)?;
             }
+            op::SUPER_SWITCH_COMPARE_JUMP => {
+                let insn = super_insn!();
+                let s = &insn.steps;
+                load_imm_reg(regs, s[0].a as usize, s[0].imm);
+                let equal = strict_equal_fast(regs[s[1].b as usize], regs[s[1].c as usize]);
+                regs[s[1].a as usize] = Value::Boolean(equal);
+                if equal {
+                    let target = s[2].imm as usize;
+                    backward_safe_point(agent, target, ip, &mut backward_ticks)?;
+                    ip = target;
+                }
+            }
             op::SUPER_GLOBAL_GLOBAL_GET_PROP => {
                 let insn = super_insn!();
                 let s = &insn.steps;
@@ -4313,6 +4325,14 @@ fn to_uint32_number(number: f64) -> u32 {
 }
 
 #[inline(always)]
+fn strict_equal_fast(left: Value, right: Value) -> bool {
+    if let (Some(left), Some(right)) = (left.as_number(), right.as_number()) {
+        left == right
+    } else {
+        crux::ops::is_strictly_equal(&left, &right)
+    }
+}
+
 fn numeric_fast_binary_op(operator: BinaryOp, left: Value, right: Value) -> Option<Value> {
     let (Some(a), Some(b)) = (left.as_number(), right.as_number()) else {
         return None;
