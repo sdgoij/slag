@@ -298,6 +298,7 @@ impl Value {
 
     /// Reconstruct the handle from the boxed pointer (a plain cast — the
     /// collector owns the box, so there is no refcount to manage).
+    #[inline]
     unsafe fn take_ref<T: Trace>(&self, tag: u64) -> Option<Handle<T>> {
         // A double's bits 47-44 can collide with a heap tag (e.g. 65.0 reads
         // as TAG_BIGINT), so the tag check alone is not enough: only tagged
@@ -313,6 +314,7 @@ impl Value {
     }
 
     /// The logical variant (cloned handles for heap values).
+    #[inline]
     pub fn kind(&self) -> ValueKind {
         if self.is_double() {
             ValueKind::Number(f64::from_bits(self.0))
@@ -416,24 +418,29 @@ impl Value {
         }
     }
 
+    #[inline]
     pub fn as_bigint(&self) -> Option<Handle<BigInt>> {
         unsafe { self.take_ref(TAG_BIGINT) }
     }
 
+    #[inline]
     pub fn as_string(&self) -> Option<Handle<JsString>> {
         unsafe { self.take_ref(TAG_STRING) }
     }
 
+    #[inline]
     pub fn as_symbol(&self) -> Option<Handle<Symbol>> {
         unsafe { self.take_ref(TAG_SYMBOL) }
     }
 
     /// The object handle when `self` is an Object value; `None` otherwise.
     /// Function values wrap their object side separately and report `None`.
+    #[inline]
     pub fn as_object(&self) -> Option<Handle<JsObject>> {
         unsafe { self.take_ref(TAG_OBJECT) }
     }
 
+    #[inline]
     pub fn as_function(&self) -> Option<Handle<Function>> {
         unsafe { self.take_ref(TAG_FUNCTION) }
     }

@@ -999,6 +999,47 @@ mod tests {
     }
 
     #[test]
+    fn int_regions_support_remainder_and_read_only_globals() {
+        assert_number_both(
+            "var s = 0;\
+             for (var i = 0; i < 4; i++) { s += (-7 - i) % 3; }\
+             s",
+            -4.0,
+        );
+        assert_number_both(
+            "const K = 3;\
+             var s = 0;\
+             for (var i = 0; i < 5; i++) { s += (i * 7 + K) % 4; }\
+             s",
+            9.0,
+        );
+        assert_number_both(
+            "function f() {\
+               const K = 4;\
+               var s = 0;\
+               for (var i = 0; i < 5; i++) { s += i * K; }\
+               return s;\
+             }\
+             f()",
+            40.0,
+        );
+        assert_text_both(
+            "var d = 0;\
+             var s = 0;\
+             for (var i = 0; i < 3; i++) { s += (i + 1) % d; }\
+             s + ''",
+            "NaN",
+        );
+        assert_number_both(
+            "var k = 2;\
+             var s = 0;\
+             for (var i = 0; i < 4; i++) { s += i * k; k = k + 1; }\
+             s * 100 + k",
+            2606.0,
+        );
+    }
+
+    #[test]
     fn invariant_int_expressions_decline_getters_and_prototypes() {
         let getter = "var o = { a: 1, b: 2 };
              var n = 0;

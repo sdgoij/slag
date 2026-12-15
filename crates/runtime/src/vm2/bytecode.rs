@@ -333,6 +333,9 @@ pub mod op {
     /// Create an object literal from `r[b..b+c]` with the property names in
     /// `fast_objects[imm]`, in one batched shape adopt.
     pub const OBJECT_FAST: u8 = CALL_CALL + 1;
+    /// Checked int32 remainder; a zero divisor or overflow exits to the
+    /// region's boxed fallback.
+    pub const INT_REM: u8 = OBJECT_FAST + 1;
 }
 
 const MAX_SUPER_STEPS: usize = 9;
@@ -581,6 +584,10 @@ pub enum IntBindingTarget {
 pub struct IntBinding {
     pub temp: u8,
     pub target: IntBindingTarget,
+    /// A global read that the loop never writes: it is loaded once into the
+    /// int bank, so the entry guard only needs a plain binding, and the exit
+    /// never stores it back.
+    pub read_only: bool,
 }
 
 /// One loop-invariant member read hoisted before an int region: the value of
@@ -615,6 +622,9 @@ pub struct IntRegion {
 pub struct CallCell {
     pub fn_id: u64,
     pub chunk: *const Chunk,
+    /// The callee id was checked and is not a VM2 function; skips the
+    /// function-table probe on repeated calls to the same builtin site.
+    pub negative: bool,
 }
 
 impl Default for CallCell {
@@ -622,6 +632,7 @@ impl Default for CallCell {
         Self {
             fn_id: 0,
             chunk: std::ptr::null(),
+            negative: false,
         }
     }
 }

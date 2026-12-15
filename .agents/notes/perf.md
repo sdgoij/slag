@@ -567,3 +567,35 @@ Corpus differential 83 files, 0 mismatches; test262 under `SLAG_VM=2` language
 23726/23726, built-ins 23821/23821, annexB 1086/1086, intl402 3365/3365;
 `--gc-verify` on `method_call` and `own_read` clean; runtime lib suite 1365
 passed; crux lib suite 309 passed; clippy -D warnings and cargo fmt clean.
+
+## 2026-12-15 — VM2 int-region remainder, read-only globals, and cached call misses
+
+Three interpreter-path fixes from the corpus profile. The empty object literal
+in `Object.assign({}, o)` emitted `NEW_OBJECT`, which resolved the prototype
+with the hashing `Intrinsics::get("%Object.prototype%")` on every iteration;
+it now reads the cached `object_prototype()` accessor. `call_chunk_for` also
+cached only VM2 chunk hits, so a builtin call site (`Object.assign`) ran the
+`vm2_chunk_for_id` table probe on every call; `CallCell` now carries a
+`negative` flag so a checked non-VM2 callee id skips the probe. `Value`'s
+cross-crate predicates (`kind`, `as_*`, `take_ref`) are `#[inline]`; they were
+a visible slice of the VM2 profile while the default engine inlined their
+uses.
+
+Character-loop bytecode previously excluded `%` from int regions, so
+`control/nested_loops.js` ran boxed; `INT_REM` is a checked int32 remainder
+(ok for int32 operands, bails to the region fallback on zero divisor or
+overflow). `analyze_int_for` also now tracks written identifiers: a global
+read the loop never writes is loaded once into the int bank with a read-only
+`IntBinding`, accepted by the entry guard when the global is a direct
+declarative binding or plain data property, and not stored back on exit. This
+lets `globals/declarative_read.js` (`const K = 3` read in the loop) run in the
+int region instead of falling back to boxed ops.
+
+Paired timing, min of 5 alternating runs (`--jitless`, default vs `SLAG_VM=2`):
+`control/nested_loops.js` 1.27x -> 0.65x default, `objects/spread_assign.js`
+1.24x -> 1.15x, `globals/declarative_read.js` 1.26x -> 1.16x (matching
+`globals/object_read.js` 1.15x), `opcost/baseline.js` ~1.11x,
+`calls/method_call.js` ~0.90-0.95x. Corpus differential 83 files, 0
+mismatches; test262 under `SLAG_VM=2` language 23726/23726, built-ins
+23821/23821, annexB 1086/1086, intl402 3365/3365; runtime lib suite 1365
+passed; crux lib suite 309 passed; clippy -D warnings and cargo fmt clean.

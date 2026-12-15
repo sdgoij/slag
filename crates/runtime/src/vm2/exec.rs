@@ -693,7 +693,7 @@ fn run_frame(
                 let proto = agent
                     .current_realm()?
                     .intrinsics
-                    .get("%Object.prototype%")
+                    .object_prototype()
                     .and_then(|value| crate::context::as_object(&value));
                 regs[a] = Value::Object(crux::object::JsObject::ordinary_object_create(proto));
             }
@@ -836,13 +836,17 @@ fn run_frame(
                     && id != 0
                     && let Some(cell) = cached
                     && cell.fn_id == id
+                    && !cell.negative
                 {
                     if cell.chunk.is_null() {
                         matched = true;
                     } else {
                         pinned = Some(PinnedChunk(cell.chunk));
                     }
-                } else if resolve_intrinsic_miss(agent, chunk, site, kind, callee, fn_id) {
+                } else if !cached
+                    .is_some_and(|cell| cell.negative && cell.fn_id == fn_id.unwrap_or(0))
+                    && resolve_intrinsic_miss(agent, chunk, site, kind, callee, fn_id)
+                {
                     matched = true;
                 }
                 if matched {
@@ -1074,7 +1078,8 @@ fn run_frame(
             | op::INT_BIT_OR
             | op::INT_BIT_XOR
             | op::INT_SHL
-            | op::INT_SHR => {
+            | op::INT_SHR
+            | op::INT_REM => {
                 let left = ints[b];
                 let right = ints[c];
                 let result = match opcode {
@@ -1090,6 +1095,7 @@ fn run_frame(
                     op::INT_BIT_XOR => Some(left ^ right),
                     op::INT_SHL => Some(left.wrapping_shl((right as u32) & 31)),
                     op::INT_SHR => Some(left.wrapping_shr((right as u32) & 31)),
+                    op::INT_REM => left.checked_rem(right),
                     _ => None,
                 };
                 if let Some(value) = result {
@@ -2574,6 +2580,7 @@ fn resolve_intrinsic_miss(
             cell.set(CallCell {
                 fn_id: id,
                 chunk: std::ptr::null(),
+                negative: false,
             });
         }
     } else {
@@ -2599,7 +2606,12 @@ fn int_check_targets(chunk: &Chunk, env: EnvRef, index: usize) -> Result<Option<
             let Some(entry) = chunk.global_names.get(name_index as usize) else {
                 return Err(malformed("global name index out of range"));
             };
-            if !global_target_is_plain_data(&env, entry) {
+            let readable = if binding.read_only {
+                global_target_is_plain_read(&env, entry)
+            } else {
+                global_target_is_plain_data(&env, entry)
+            };
+            if !readable {
                 plain = false;
                 break;
             }
@@ -2799,6 +2811,31 @@ fn hoisted_own_data_value(
     property.value()
 }
 
+fn global_target_is_plain_read(env: &EnvRef, entry: &GlobalName) -> bool {
+    let EnvRecord::Global(global_env) = &**env else {
+        return false;
+    };
+    if let Some(index) = global_env.declarative.index_of(&entry.name) {
+        let bindings = global_env.declarative.bindings.borrow();
+        return bindings
+            .get(index)
+            .is_some_and(|(stored, binding)| *stored == *entry.name && binding.indirect.is_none());
+    }
+    let object = &global_env.object;
+    if !matches!(object.kind, ObjectKind::Ordinary) {
+        return false;
+    }
+    let key = PropertyKey::String(entry.atom);
+    let Some(slot) = object.property_slot(&key) else {
+        return false;
+    };
+    let props = object.properties.borrow();
+    let Some((stored, property)) = props.get(slot) else {
+        return false;
+    };
+    *stored == key && property.is_data()
+}
+
 fn global_target_is_plain_data(env: &EnvRef, entry: &GlobalName) -> bool {
     let EnvRecord::Global(global_env) = &**env else {
         return false;
@@ -2909,8 +2946,13 @@ fn call_chunk_for(chunk: &Chunk, site: usize, callee: &Value) -> Option<PinnedCh
     let fn_id = function.id();
     if let Some(cell) = chunk.call_cells.get(site) {
         let cached = cell.get();
-        if cached.fn_id == fn_id && !cached.chunk.is_null() {
-            return Some(PinnedChunk(cached.chunk));
+        if cached.fn_id == fn_id {
+            if cached.negative {
+                return None;
+            }
+            if !cached.chunk.is_null() {
+                return Some(PinnedChunk(cached.chunk));
+            }
         }
     }
     call_chunk_miss(chunk, site, callee, fn_id)
@@ -2920,13 +2962,20 @@ fn call_chunk_for(chunk: &Chunk, site: usize, callee: &Value) -> Option<PinnedCh
 #[inline(never)]
 fn call_chunk_miss(chunk: &Chunk, site: usize, _callee: &Value, fn_id: u64) -> Option<PinnedChunk> {
     let Some(pinned) = vm2_chunk_for_id(fn_id) else {
-        clear_call_cell(chunk, site);
+        if let Some(cell) = chunk.call_cells.get(site) {
+            cell.set(CallCell {
+                fn_id,
+                chunk: std::ptr::null(),
+                negative: true,
+            });
+        }
         return None;
     };
     if let Some(cell) = chunk.call_cells.get(site) {
         cell.set(CallCell {
             fn_id,
             chunk: pinned.0,
+            negative: false,
         });
     }
     Some(pinned)

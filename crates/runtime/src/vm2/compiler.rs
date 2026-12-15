@@ -2651,6 +2651,7 @@ impl Compiler {
                 ) {
                     return false;
                 }
+                plan.written.insert(*atom);
                 self.record_int_var(*atom, plan) && self.analyze_int_expr(value, plan)
             }
             _ => false,
@@ -2662,6 +2663,7 @@ impl Compiler {
             let ExprKind::Ident(atom) = &target.kind else {
                 return false;
             };
+            plan.written.insert(*atom);
             return self.record_int_var(*atom, plan);
         }
         self.analyze_int_expr(update, plan)
@@ -2725,8 +2727,10 @@ impl Compiler {
             .vars
             .iter()
             .zip(plan.temps.iter())
-            .map(|((_, target), temp)| IntBinding {
+            .map(|((atom, target), temp)| IntBinding {
                 temp: *temp,
+                read_only: matches!(target, IntPlanTarget::Global(_))
+                    && !plan.written.contains(atom),
                 target: match target {
                     IntPlanTarget::Local(register) => IntBindingTarget::Local {
                         register: *register,
@@ -2854,14 +2858,15 @@ impl Compiler {
         let fast_exit = self.here();
         self.patch(test_branch, fast_exit);
         self.emit_imm(op::INT_EXIT, 0, 0, 0, region_index);
-        for ((_, target), temp) in plan.vars.iter().zip(plan.temps.iter()) {
+        for ((atom, target), temp) in plan.vars.iter().zip(plan.temps.iter()) {
             match target {
                 IntPlanTarget::Local(slot) => {
                     self.emit(op::MOVE, *slot, *temp, 0);
                 }
-                IntPlanTarget::Global(name_index) => {
+                IntPlanTarget::Global(name_index) if plan.written.contains(atom) => {
                     self.emit_imm(op::STORE_GLOBAL, *temp, 0, 0, *name_index);
                 }
+                IntPlanTarget::Global(_) => {}
             }
         }
         let skip_fallback = self.emit_imm(op::JUMP, 0, 0, 0, 0);
@@ -4365,6 +4370,7 @@ const MAX_HOISTED_INVARIANTS: usize = 32;
 struct IntLoopPlan {
     vars: Vec<(crux::AtomId, IntPlanTarget)>,
     indices: HashMap<crux::AtomId, usize>,
+    written: HashSet<crux::AtomId>,
     temps: Vec<u8>,
     literals: Vec<(i32, u8)>,
     objects: Vec<IntObject>,
@@ -4381,6 +4387,7 @@ impl IntLoopPlan {
         Self {
             vars: Vec::new(),
             indices: HashMap::new(),
+            written: HashSet::new(),
             temps: Vec::new(),
             literals: Vec::new(),
             objects: Vec::new(),
@@ -4736,6 +4743,7 @@ fn int_result_opcode(opcode: u8) -> bool {
             | op::INT_BIT_NOT
             | op::INT_NEG
             | op::INT_NEG_WRAP
+            | op::INT_REM
     )
 }
 
@@ -4752,6 +4760,7 @@ fn int_binary_opcode(binary: BinaryOp, truncate: bool) -> Option<u8> {
             op::INT_SUB
         }),
         BinaryOp::Mul => Some(op::INT_MUL),
+        BinaryOp::Rem => Some(op::INT_REM),
         BinaryOp::BitAnd => Some(op::INT_BIT_AND),
         BinaryOp::BitOr => Some(op::INT_BIT_OR),
         BinaryOp::BitXor => Some(op::INT_BIT_XOR),
