@@ -485,6 +485,15 @@ fn run_frame(
     let code_len = code.len();
     let mut ip = *frame_ip as usize;
     let mut env = *frame_env;
+    // The global environment record this frame's global reads resolve at, when
+    // the chunk creates no env of its own and no entry-chain record binds any
+    // name the chunk reads globally. `None` sends every global access through
+    // the full resolve.
+    let global_cells = if chunk.scopes.is_empty() {
+        global_cells_for_frame(env, &chunk.global_names)
+    } else {
+        GlobalCells::NONE
+    };
     let strict = *frame_flags & FRAME_STRICT != 0;
     let mut int_region: Option<usize> = None;
     let mut int_valid = true;
@@ -546,18 +555,18 @@ fn run_frame(
             }
             op::LOAD_GLOBAL => {
                 let index = imm!();
-                load_global_reg(agent, chunk, env, regs, a, index, strict)?;
+                load_global_reg(agent, chunk, env, global_cells, regs, a, index, strict)?;
             }
             op::STORE_GLOBAL => {
                 let index = imm!();
-                store_global_reg(agent, chunk, env, regs, a, index, strict)?;
+                store_global_reg(agent, chunk, env, global_cells, regs, a, index, strict)?;
             }
             op::SCRIPT_FLUSH => {
                 let index = imm!() as usize;
-                script_flush_at(agent, chunk, env, regs, index, strict)?;
+                script_flush_at(agent, chunk, env, global_cells, regs, index, strict)?;
             }
             op::SCRIPT_RELOAD => {
-                script_reload_slots(agent, chunk, env, regs, strict)?;
+                script_reload_slots(agent, chunk, env, global_cells, regs, strict)?;
             }
             op::TO_NUMERIC => {
                 regs[a] = convert_to_numeric(agent, regs[b])?;
@@ -571,7 +580,7 @@ fn run_frame(
             }
             op::STORE_GLOBAL_CHECKED => {
                 let index = imm!();
-                store_global_checked(agent, chunk, env, regs, a, b, index, strict)?;
+                store_global_checked(agent, chunk, env, global_cells, regs, a, b, index, strict)?;
             }
             op::SET_FUNCTION_NAME => {
                 let index = imm!();
@@ -816,6 +825,7 @@ fn run_frame(
                         agent,
                         chunk,
                         env,
+                        global_cells,
                         regs,
                         callee,
                         this,
@@ -1067,8 +1077,8 @@ fn run_frame(
             op::SUPER_GLOBAL_GLOBAL_IMM_AND_INDEX_ADD_STORE_MOVE_MOVE => {
                 let insn = super_insn!();
                 let s = &insn.steps;
-                super_load_step(agent, chunk, env, regs, &s[0], strict)?;
-                super_load_step(agent, chunk, env, regs, &s[1], strict)?;
+                super_load_step(agent, chunk, env, global_cells, regs, &s[0], strict)?;
+                super_load_step(agent, chunk, env, global_cells, regs, &s[1], strict)?;
                 load_imm_reg(regs, s[2].a as usize, s[2].imm);
                 fast_binary_reg(
                     agent,
@@ -1093,14 +1103,14 @@ fn run_frame(
                     s[5].c as usize,
                     BinaryOp::Add,
                 )?;
-                super_store_step(agent, chunk, env, regs, &s[6], strict)?;
+                super_store_step(agent, chunk, env, global_cells, regs, &s[6], strict)?;
                 move_reg(regs, s[7].a as usize, s[7].b as usize);
                 move_reg(regs, s[8].a as usize, s[8].b as usize);
             }
             op::SUPER_GLOBAL_MOVE_GET_PROP_GLOBAL_IMM_AND_MOVE => {
                 let insn = super_insn!();
                 let s = &insn.steps;
-                super_load_step(agent, chunk, env, regs, &s[0], strict)?;
+                super_load_step(agent, chunk, env, global_cells, regs, &s[0], strict)?;
                 move_reg(regs, s[1].a as usize, s[1].b as usize);
                 get_named_property_reg(
                     agent,
@@ -1111,7 +1121,7 @@ fn run_frame(
                     s[2].c as usize,
                     s[2].imm,
                 )?;
-                super_load_step(agent, chunk, env, regs, &s[3], strict)?;
+                super_load_step(agent, chunk, env, global_cells, regs, &s[3], strict)?;
                 load_imm_reg(regs, s[4].a as usize, s[4].imm);
                 fast_binary_reg(
                     agent,
@@ -1126,8 +1136,8 @@ fn run_frame(
             op::SUPER_GLOBAL_GLOBAL_ADD_IMM_OR_STORE_MOVE_MOVE => {
                 let insn = super_insn!();
                 let s = &insn.steps;
-                super_load_step(agent, chunk, env, regs, &s[0], strict)?;
-                super_load_step(agent, chunk, env, regs, &s[1], strict)?;
+                super_load_step(agent, chunk, env, global_cells, regs, &s[0], strict)?;
+                super_load_step(agent, chunk, env, global_cells, regs, &s[1], strict)?;
                 fast_binary_reg(
                     agent,
                     regs,
@@ -1145,15 +1155,15 @@ fn run_frame(
                     s[4].c as usize,
                     BinaryOp::BitOr,
                 )?;
-                super_store_step(agent, chunk, env, regs, &s[5], strict)?;
+                super_store_step(agent, chunk, env, global_cells, regs, &s[5], strict)?;
                 move_reg(regs, s[6].a as usize, s[6].b as usize);
                 move_reg(regs, s[7].a as usize, s[7].b as usize);
             }
             op::SUPER_GLOBAL_GLOBAL_IMM_ADD_SET_PROP_MOVE_MOVE => {
                 let insn = super_insn!();
                 let s = &insn.steps;
-                super_load_step(agent, chunk, env, regs, &s[0], strict)?;
-                super_load_step(agent, chunk, env, regs, &s[1], strict)?;
+                super_load_step(agent, chunk, env, global_cells, regs, &s[0], strict)?;
+                super_load_step(agent, chunk, env, global_cells, regs, &s[1], strict)?;
                 load_imm_reg(regs, s[2].a as usize, s[2].imm);
                 fast_binary_reg(
                     agent,
@@ -1179,12 +1189,12 @@ fn run_frame(
             op::SUPER_GLOBAL_MOVE_UNDEFINED_GLOBAL_MOVE_GLOBAL_MOVE => {
                 let insn = super_insn!();
                 let s = &insn.steps;
-                super_load_step(agent, chunk, env, regs, &s[0], strict)?;
+                super_load_step(agent, chunk, env, global_cells, regs, &s[0], strict)?;
                 move_reg(regs, s[1].a as usize, s[1].b as usize);
                 load_undefined_reg(regs, s[2].a as usize);
-                super_load_step(agent, chunk, env, regs, &s[3], strict)?;
+                super_load_step(agent, chunk, env, global_cells, regs, &s[3], strict)?;
                 move_reg(regs, s[4].a as usize, s[4].b as usize);
-                super_load_step(agent, chunk, env, regs, &s[5], strict)?;
+                super_load_step(agent, chunk, env, global_cells, regs, &s[5], strict)?;
                 move_reg(regs, s[6].a as usize, s[6].b as usize);
             }
             op::SUPER_GLOBAL_MOVE_INC_STORE_JUMP => {
@@ -1197,11 +1207,11 @@ fn run_frame(
                     None => return Err(malformed("superinstruction index out of range").into()),
                 };
                 let s = &insn.steps;
-                super_load_step(agent, chunk, env, regs, &s[0], strict)?;
+                super_load_step(agent, chunk, env, global_cells, regs, &s[0], strict)?;
                 move_reg(regs, s[1].a as usize, s[1].b as usize);
                 let dest = s[2].a as usize;
                 regs[dest] = update_value(agent, regs[dest], true)?;
-                super_store_step(agent, chunk, env, regs, &s[3], strict)?;
+                super_store_step(agent, chunk, env, global_cells, regs, &s[3], strict)?;
                 ip = s[4].imm as usize;
             }
             op::SUPER_IMM_OR_STORE_MOVE_MOVE => {
@@ -1216,15 +1226,15 @@ fn run_frame(
                     s[1].c as usize,
                     BinaryOp::BitOr,
                 )?;
-                super_store_step(agent, chunk, env, regs, &s[2], strict)?;
+                super_store_step(agent, chunk, env, global_cells, regs, &s[2], strict)?;
                 move_reg(regs, s[3].a as usize, s[3].b as usize);
                 move_reg(regs, s[4].a as usize, s[4].b as usize);
             }
             op::SUPER_GLOBAL_GLOBAL_SET_PROP_MOVE_MOVE => {
                 let insn = super_insn!();
                 let s = &insn.steps;
-                super_load_step(agent, chunk, env, regs, &s[0], strict)?;
-                super_load_step(agent, chunk, env, regs, &s[1], strict)?;
+                super_load_step(agent, chunk, env, global_cells, regs, &s[0], strict)?;
+                super_load_step(agent, chunk, env, global_cells, regs, &s[1], strict)?;
                 set_named_property_reg(
                     agent,
                     chunk,
@@ -1249,7 +1259,7 @@ fn run_frame(
                     s[0].c as usize,
                     BinaryOp::Add,
                 )?;
-                super_store_step(agent, chunk, env, regs, &s[1], strict)?;
+                super_store_step(agent, chunk, env, global_cells, regs, &s[1], strict)?;
                 move_reg(regs, s[2].a as usize, s[2].b as usize);
                 move_reg(regs, s[3].a as usize, s[3].b as usize);
             }
@@ -1260,7 +1270,7 @@ fn run_frame(
             | op::SUPER_GLOBAL_IMM_LT_JUMP_IF_TRUE => {
                 let insn = super_insn!();
                 let s = &insn.steps;
-                super_load_step(agent, chunk, env, regs, &s[0], strict)?;
+                super_load_step(agent, chunk, env, global_cells, regs, &s[0], strict)?;
                 load_imm_reg(regs, s[1].a as usize, s[1].imm);
                 let operator = match opcode {
                     op::SUPER_GLOBAL_IMM_LT_JUMP_IF_FALSE
@@ -1289,8 +1299,8 @@ fn run_frame(
             op::SUPER_GLOBAL_GLOBAL_ADD_STORE => {
                 let insn = super_insn!();
                 let s = &insn.steps;
-                super_load_step(agent, chunk, env, regs, &s[0], strict)?;
-                super_load_step(agent, chunk, env, regs, &s[1], strict)?;
+                super_load_step(agent, chunk, env, global_cells, regs, &s[0], strict)?;
+                super_load_step(agent, chunk, env, global_cells, regs, &s[1], strict)?;
                 fast_binary_reg(
                     agent,
                     regs,
@@ -1299,7 +1309,7 @@ fn run_frame(
                     s[2].c as usize,
                     BinaryOp::Add,
                 )?;
-                super_store_step(agent, chunk, env, regs, &s[3], strict)?;
+                super_store_step(agent, chunk, env, global_cells, regs, &s[3], strict)?;
             }
             op::SUPER_INT_GET_PROP_ADD => {
                 let insn = super_insn!();
@@ -1359,8 +1369,8 @@ fn run_frame(
             op::SUPER_GLOBAL_GLOBAL_GET_PROP => {
                 let insn = super_insn!();
                 let s = &insn.steps;
-                super_load_step(agent, chunk, env, regs, &s[0], strict)?;
-                super_load_step(agent, chunk, env, regs, &s[1], strict)?;
+                super_load_step(agent, chunk, env, global_cells, regs, &s[0], strict)?;
+                super_load_step(agent, chunk, env, global_cells, regs, &s[1], strict)?;
                 get_named_property_reg(
                     agent,
                     chunk,
@@ -1374,7 +1384,7 @@ fn run_frame(
             op::SUPER_GLOBAL_GET_PROP_ADD => {
                 let insn = super_insn!();
                 let s = &insn.steps;
-                super_load_step(agent, chunk, env, regs, &s[0], strict)?;
+                super_load_step(agent, chunk, env, global_cells, regs, &s[0], strict)?;
                 get_named_property_reg(
                     agent,
                     chunk,
@@ -1396,7 +1406,7 @@ fn run_frame(
             op::SUPER_GLOBAL_GET_PROP => {
                 let insn = super_insn!();
                 let s = &insn.steps;
-                super_load_step(agent, chunk, env, regs, &s[0], strict)?;
+                super_load_step(agent, chunk, env, global_cells, regs, &s[0], strict)?;
                 get_named_property_reg(
                     agent,
                     chunk,
@@ -1490,6 +1500,7 @@ fn script_flush_at(
     agent: &mut crate::agent::Agent,
     chunk: &Chunk,
     env: EnvRef,
+    global_cells: GlobalCells,
     registers: &mut [Value],
     index: usize,
     strict: bool,
@@ -1497,7 +1508,7 @@ fn script_flush_at(
     let Some(pairs) = chunk.script_flushes.get(index) else {
         return Err(malformed("script flush table index out of range"));
     };
-    script_flush_pairs(agent, chunk, env, registers, pairs, strict)
+    script_flush_pairs(agent, chunk, env, global_cells, registers, pairs, strict)
 }
 
 #[cold]
@@ -1520,6 +1531,7 @@ fn store_global_checked(
     agent: &mut crate::agent::Agent,
     chunk: &Chunk,
     env: EnvRef,
+    global_cells: GlobalCells,
     registers: &mut [Value],
     source: usize,
     status: usize,
@@ -1540,7 +1552,16 @@ fn store_global_checked(
         roots.root_value(value);
         put_value(agent, &reference, value)?;
     } else {
-        store_global_reg(agent, chunk, env, registers, source, index, strict)?;
+        store_global_reg(
+            agent,
+            chunk,
+            env,
+            global_cells,
+            registers,
+            source,
+            index,
+            strict,
+        )?;
     }
     Ok(())
 }
@@ -1844,6 +1865,7 @@ fn call_intrinsic_slow(
     agent: &mut crate::agent::Agent,
     chunk: &Chunk,
     env: EnvRef,
+    global_cells: GlobalCells,
     registers: &mut [Value],
     callee: Value,
     this: Value,
@@ -1856,14 +1878,14 @@ fn call_intrinsic_slow(
         let Some(pairs) = chunk.script_flushes.get(sync - 1) else {
             return Err(malformed("script sync table index out of range"));
         };
-        script_flush_pairs(agent, chunk, env, registers, pairs, strict)?;
+        script_flush_pairs(agent, chunk, env, global_cells, registers, pairs, strict)?;
     }
     let result = {
         let arguments = &registers[args_start..args_start + argc];
         crate::function::call(agent, &callee, this, arguments)?
     };
     if sync != 0 {
-        script_reload_slots(agent, chunk, env, registers, strict)?;
+        script_reload_slots(agent, chunk, env, global_cells, registers, strict)?;
     }
     Ok(result)
 }
@@ -2928,16 +2950,22 @@ fn global_object_slot(
 
 fn update_global_cell(
     agent: &crate::agent::Agent,
-    env: &EnvRef,
+    cell_env: Option<EnvRef>,
     atom: crux::AtomId,
     name: &JsString,
     reference: &Reference,
     for_store: bool,
 ) {
-    let env_id = env_identity(env);
+    let Some(cell_env) = cell_env else {
+        clear_global_cell(agent, atom);
+        return;
+    };
+    let EnvRecord::Global(global_env) = &*cell_env else {
+        clear_global_cell(agent, atom);
+        return;
+    };
     if let ReferenceBase::Environment(resolved) = &reference.base
-        && env_identity(resolved) == env_id
-        && let EnvRecord::Global(global_env) = &**env
+        && env_identity(resolved) == env_identity(&cell_env)
     {
         if let Some(index) = global_env.declarative.index_of(name) {
             let value = {
@@ -2961,17 +2989,79 @@ fn update_global_cell(
     clear_global_cell(agent, atom);
 }
 
+#[derive(Clone, Copy)]
+struct GlobalCells {
+    env: Option<EnvRef>,
+    unshadowed: u64,
+}
+
+impl GlobalCells {
+    const NONE: Self = Self {
+        env: None,
+        unshadowed: 0,
+    };
+
+    #[inline(always)]
+    fn env_for(&self, name_index: u32) -> Option<EnvRef> {
+        let env = self.env?;
+        (name_index < 64 && (self.unshadowed >> name_index) & 1 != 0).then_some(env)
+    }
+}
+
+fn global_cells_for_frame(env: EnvRef, names: &[GlobalName]) -> GlobalCells {
+    if names.is_empty() || names.len() > 64 {
+        return GlobalCells::NONE;
+    }
+    let mut unshadowed = if names.len() == 64 {
+        u64::MAX
+    } else {
+        (1u64 << names.len()) - 1
+    };
+    let mut current = env;
+    loop {
+        match &*current {
+            EnvRecord::Global(_) => {
+                return if unshadowed != 0 {
+                    GlobalCells {
+                        env: Some(current),
+                        unshadowed,
+                    }
+                } else {
+                    GlobalCells::NONE
+                };
+            }
+            EnvRecord::Object(_) => return GlobalCells::NONE,
+            record => {
+                for (index, entry) in names.iter().enumerate() {
+                    if (unshadowed >> index) & 1 != 0
+                        && record
+                            .has_binding(&crux::lookup(entry.atom))
+                            .unwrap_or(true)
+                    {
+                        unshadowed &= !(1u64 << index);
+                    }
+                }
+            }
+        }
+        let Some(outer) = current.outer() else {
+            return GlobalCells::NONE;
+        };
+        current = outer;
+    }
+}
+
 #[inline(always)]
 fn global_cell_load(
     agent: &crate::agent::Agent,
-    env: &EnvRef,
+    cell_env: Option<EnvRef>,
     atom: crux::AtomId,
 ) -> Option<Value> {
     let cell = agent.roots.global_value_cells[global_cell_index(atom)].get();
     if cell.name != atom {
         return None;
     }
-    let EnvRecord::Global(global_env) = &**env else {
+    let cell_env = cell_env?;
+    let EnvRecord::Global(global_env) = &*cell_env else {
         return None;
     };
     let object = &global_env.object;
@@ -2983,7 +3073,7 @@ fn global_cell_load(
 
 fn global_cell_store(
     agent: &crate::agent::Agent,
-    env: &EnvRef,
+    cell_env: Option<EnvRef>,
     atom: crux::AtomId,
     value: Value,
     strict: bool,
@@ -2993,7 +3083,10 @@ fn global_cell_store(
     if cell.name != atom {
         return Ok(false);
     }
-    let EnvRecord::Global(global_env) = &**env else {
+    let Some(cell_env) = cell_env else {
+        return Ok(false);
+    };
+    let EnvRecord::Global(global_env) = &*cell_env else {
         return Ok(false);
     };
     let object = &global_env.object;
@@ -3002,7 +3095,7 @@ fn global_cell_store(
     }
     if cell.declarative != 0 {
         let name = crux::lookup(atom);
-        let Some(stored) = env.set_value_at(cell.slot as usize, &name, value, strict)? else {
+        let Some(stored) = cell_env.set_value_at(cell.slot as usize, &name, value, strict)? else {
             return Ok(false);
         };
         refresh_global_cell_value(agent, atom, object, stored);
@@ -3052,6 +3145,7 @@ fn script_flush_pairs(
     agent: &mut crate::agent::Agent,
     chunk: &Chunk,
     env: EnvRef,
+    global_cells: GlobalCells,
     registers: &mut [Value],
     pairs: &[ScriptSlotPair],
     strict: bool,
@@ -3061,6 +3155,7 @@ fn script_flush_pairs(
             agent,
             chunk,
             env,
+            global_cells,
             registers,
             pair.slot as usize,
             pair.name_index,
@@ -3076,6 +3171,7 @@ fn script_reload_slots(
     agent: &mut crate::agent::Agent,
     chunk: &Chunk,
     env: EnvRef,
+    global_cells: GlobalCells,
     registers: &mut [Value],
     strict: bool,
 ) -> Result<(), JsError> {
@@ -3084,6 +3180,7 @@ fn script_reload_slots(
             agent,
             chunk,
             env,
+            global_cells,
             registers,
             pair.slot as usize,
             pair.name_index,
@@ -3094,22 +3191,25 @@ fn script_reload_slots(
 }
 
 #[inline(always)]
+#[allow(clippy::too_many_arguments)]
 fn load_global_reg(
     agent: &mut crate::agent::Agent,
     chunk: &Chunk,
     env: EnvRef,
+    global_cells: GlobalCells,
     registers: &mut [Value],
     dest: usize,
     name_index: u32,
     strict: bool,
 ) -> Result<(), JsError> {
     let atom = global_atom_from_chunk(chunk, name_index)?;
-    if let Some(value) = global_cell_load(agent, &env, atom) {
+    let cell_env = global_cells.env_for(name_index);
+    if let Some(value) = global_cell_load(agent, cell_env, atom) {
         registers[dest] = value;
         return Ok(());
     }
     let name = global_name_from_chunk(chunk, name_index)?;
-    let value = load_global_slow(agent, env, atom, name, strict)?;
+    let value = load_global_slow(agent, env, cell_env, atom, name, strict)?;
     registers[dest] = value;
     Ok(())
 }
@@ -3119,11 +3219,12 @@ fn load_global_reg(
 fn load_global_slow(
     agent: &mut crate::agent::Agent,
     env: EnvRef,
+    cell_env: Option<EnvRef>,
     atom: crux::AtomId,
     name: Handle<JsString>,
     strict: bool,
 ) -> Result<Value, JsError> {
-    if !matches!(&*env, EnvRecord::Global(_)) {
+    if cell_env.is_none() && !matches!(&*env, EnvRecord::Global(_)) {
         let mut current = Some(env);
         while let Some(record) = current {
             match record.has_binding(&name) {
@@ -3149,7 +3250,7 @@ fn load_global_slow(
     });
     match resolved {
         Ok((value, reference)) => {
-            update_global_cell(agent, &env, atom, &name, &reference, false);
+            update_global_cell(agent, cell_env, atom, &name, &reference, false);
             Ok(value)
         }
         Err(error) => {
@@ -3160,10 +3261,12 @@ fn load_global_slow(
 }
 
 #[inline(always)]
+#[allow(clippy::too_many_arguments)]
 fn store_global_reg(
     agent: &mut crate::agent::Agent,
     chunk: &Chunk,
     env: EnvRef,
+    global_cells: GlobalCells,
     registers: &mut [Value],
     source: usize,
     name_index: u32,
@@ -3171,7 +3274,7 @@ fn store_global_reg(
 ) -> Result<(), JsError> {
     let atom = global_atom_from_chunk(chunk, name_index)?;
     let value = registers[source];
-    match global_cell_store(agent, &env, atom, value, strict) {
+    match global_cell_store(agent, global_cells.env_for(name_index), atom, value, strict) {
         Ok(true) => Ok(()),
         Ok(false) => {
             let name = global_name_from_chunk(chunk, name_index)?;
@@ -3189,6 +3292,7 @@ fn super_load_step(
     agent: &mut crate::agent::Agent,
     chunk: &Chunk,
     env: EnvRef,
+    global_cells: GlobalCells,
     registers: &mut [Value],
     step: &SuperStep,
     strict: bool,
@@ -3201,6 +3305,7 @@ fn super_load_step(
             agent,
             chunk,
             env,
+            global_cells,
             registers,
             step.a as usize,
             step.imm,
@@ -3214,6 +3319,7 @@ fn super_store_step(
     agent: &mut crate::agent::Agent,
     chunk: &Chunk,
     env: EnvRef,
+    global_cells: GlobalCells,
     registers: &mut [Value],
     step: &SuperStep,
     strict: bool,
@@ -3226,6 +3332,7 @@ fn super_store_step(
             agent,
             chunk,
             env,
+            global_cells,
             registers,
             step.a as usize,
             step.imm,
@@ -4050,10 +4157,10 @@ mod tests {
             .expect("the initial value");
         let reference = resolve_binding_from(env, &name, false).expect("a reference");
         let value = get_value(&mut agent, &reference).expect("the value");
-        update_global_cell(&agent, &env, atom, &name, &reference, false);
+        update_global_cell(&agent, Some(env), atom, &name, &reference, false);
         assert_eq!(value, Value::Number(1.0));
         assert_eq!(
-            global_cell_load(&agent, &env, atom),
+            global_cell_load(&agent, Some(env), atom),
             Some(Value::Number(1.0))
         );
 
@@ -4062,11 +4169,11 @@ mod tests {
             .expect("a second global var binding");
         env.set_mutable_binding(&other, Value::Number(2.0), false)
             .expect("the second value");
-        assert_eq!(global_cell_load(&agent, &env, atom), None);
+        assert_eq!(global_cell_load(&agent, Some(env), atom), None);
         let reference = resolve_binding_from(env, &name, false).expect("a reference");
-        update_global_cell(&agent, &env, atom, &name, &reference, false);
+        update_global_cell(&agent, Some(env), atom, &name, &reference, false);
         assert_eq!(
-            global_cell_load(&agent, &env, atom),
+            global_cell_load(&agent, Some(env), atom),
             Some(Value::Number(1.0))
         );
 
@@ -4074,7 +4181,7 @@ mod tests {
             env.delete_binding(&name)
                 .expect("deleting the cached global")
         );
-        assert_eq!(global_cell_load(&agent, &env, atom), None);
+        assert_eq!(global_cell_load(&agent, Some(env), atom), None);
     }
 
     fn chunk_with_member_cell() -> Chunk {

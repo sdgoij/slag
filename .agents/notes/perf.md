@@ -300,3 +300,29 @@ Paired timing, min of 3 alternating runs (`--jitless`, `SLAG_VM=2`):
 Corpus differential 83 files, 0 mismatches; test262 under `SLAG_VM=2` language
 23726/23726 and built-ins 23821/23821; prototype-filtered GC-stress/verify
 sweep 31/31; runtime lib suite 1354 passed.
+
+## 2026-12-15 — VM2 global cells in nested frames
+
+VM2 only served the global-value cell when the frame's environment was the
+Global record itself, so a nested function capturing an outer binding (whose
+environment chain is a declarative record before the Global record) resolved
+every global read through `resolve_binding_from` and never warmed or hit the
+cell. `objects/proto_read`-style parity for `globals/nested_read.js` was 2.44x
+worse than default jitless.
+
+`run_frame` now computes a per-name unshadowed mask for the chunk's global
+names when the chunk creates no env of its own (`chunk.scopes.is_empty()`):
+walking the entry environment chain to the Global record once, clearing the
+bit of any name bound by a declarative record and refusing Object records.
+`load_global_reg`/`store_global_reg` (and the superinstruction, script-slot and
+intrinsic slow paths) consult the mask per name and pass the Global env record
+to the cell load/store, while `load_global_slow` resolves through
+`resolve_binding_from` and warms the cell for unshadowed names. Shadowed
+names (captured outer bindings) still take the full resolution.
+
+Paired timing, min of 3 alternating runs (`--jitless`, `SLAG_VM=2`):
+`globals/nested_read.js` 103.2 → 43.7 ms (2.36x; default jitless 41.9 ms).
+Corpus differential 83 files, 0 mismatches; test262 under `SLAG_VM=2` language
+23726/23726 and built-ins 23821/23821; runtime lib suite 1355 passed. The
+existing `tco-non-eval-global.js` GC-stress timeout at 15 s reproduces on the
+default engine too.

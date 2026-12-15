@@ -2579,4 +2579,45 @@ mod tests {
             59.0,
         );
     }
+
+    #[test]
+    fn nested_env_global_reads_and_stores_revalidate() {
+        assert_number_both(
+            "globalThis.K = 3;\
+             function bench() {\
+               var bias = 0;\
+               function kernel() {\
+                 var s = bias;\
+                 for (var i = 0; i < 100; i++) { s += K; }\
+                 return s;\
+               }\
+               return kernel();\
+             }\
+             var a = bench();\
+             globalThis.K = 5;\
+             var b = bench();\
+             a * 100 + b",
+            30500.0,
+        );
+        assert_number_both(
+            "globalThis.K = 3;\
+             function outer() {\
+               var K = 7;\
+               return function inner() {\
+                 var s = 0;\
+                 for (var i = 0; i < 100; i++) { s += K; }\
+                 return s;\
+               };\
+             }\
+             outer()() + K",
+            703.0,
+        );
+        assert_number_both(
+            "globalThis.K = 1;\
+             function inc() { K = K + 1; }\
+             for (var i = 0; i < 5; i++) { inc(); }\
+             K",
+            6.0,
+        );
+    }
 }
