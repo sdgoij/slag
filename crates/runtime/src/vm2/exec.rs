@@ -5676,25 +5676,57 @@ fn get_indexed_property_reg(
     if let Some(number) = index.as_number()
         && number.fract() == 0.0
         && (0.0..4294967295.0).contains(&number)
-        && let Some(object) = base_value.as_object()
     {
         let numeric = number as u64;
-        match &object.kind {
-            ObjectKind::Array(_) => {
-                if let Some(value) = dense_index_load(base_value, index) {
-                    registers[a] = value;
+        if let Some(object) = base_value.as_object() {
+            match &object.kind {
+                ObjectKind::Array(_) => {
+                    if let Some(value) = dense_index_load(base_value, index) {
+                        registers[a] = value;
+                        return Ok(());
+                    }
+                    if let Some(value) =
+                        crate::ir::Vm::array_element_get(agent, &base_value, numeric)
+                    {
+                        registers[a] = value;
+                        return Ok(());
+                    }
+                }
+                ObjectKind::IntegerIndexed(slots) => {
+                    registers[a] = object.typed_array_element_get(slots, numeric)?;
                     return Ok(());
                 }
-                if let Some(value) = crate::ir::Vm::array_element_get(agent, &base_value, numeric) {
+                _ => {}
+            }
+        } else if let ValueKind::String(s) = base_value.kind()
+            && let Some(unit) = s.as_slice().get(numeric as usize)
+        {
+            registers[a] = Value::String(Handle::new(JsString::from_utf16(&[*unit])));
+            return Ok(());
+        }
+    }
+    if index.is_string() {
+        let key_index = crate::ir::computed_read_cell_index(index.bits());
+        if let Some(cell) = agent.roots.computed_read_cells.get(key_index) {
+            let cached = cell.get();
+            if cached.key.bits() == index.bits() {
+                if base_value.is_string()
+                    && cached.atom == crux::string::length_atom()
+                    && let Some(string) = base_value.as_string()
+                {
+                    registers[a] = Value::Number(string.len() as f64);
+                    return Ok(());
+                }
+                if matches!(
+                    base_value.kind(),
+                    ValueKind::Object(_) | ValueKind::Function(_)
+                ) && let Some(value) =
+                    crate::ir::Vm::member_cell_get(agent, &base_value, cached.atom)
+                {
                     registers[a] = value;
                     return Ok(());
                 }
             }
-            ObjectKind::IntegerIndexed(slots) => {
-                registers[a] = object.typed_array_element_get(slots, numeric)?;
-                return Ok(());
-            }
-            _ => {}
         }
     }
     get_indexed_property_slow(agent, registers, a, base_value, index)

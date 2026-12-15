@@ -952,3 +952,29 @@ as ntdll heap time (15.8% outside-image samples) and now disappears
 `head-let-fresh-binding-per-iteration.js` 1.084x). All gates re-run clean
 (language 23726/23726, built-ins 23821/23821, annexB 1086/1086, intl402
 3365/3365, runtime 1369 passed, corpus 83/0 mismatches).
+
+## 2026-12-15 — VM2 string and computed indexed reads
+
+Default `get_member_computed` has two GET_INDEX fast paths VM2's
+`get_indexed_property_reg` lacked: a primitive String's in-range canonical
+numeric index reads the single code unit directly (spec StringGetOwnProperty),
+and a String key consults the immutable `computed_read_cells` key->atom cache
+before converting through `to_property_key`.
+
+- The numeric branch now also handles a String base (`strs[k & 3]`) by slicing
+the unit and building the one-unit string, matching default's fast path.
+- The String-key branch probes `computed_read_cells` inline and, on an object or
+function receiver, serves the own data value via `Vm::member_cell_get`; a
+String base with the `length` atom returns its length directly. Primitive
+receivers skip the probe (their computed reads still take the full path).
+
+Paired timing (direct file runs, rounds=5): `opcost/prim_prop.js` 1.18x ->
+1.10x default jitless (the string indexed read); `opcost/dyn_key_read.js`
+1.15x, 1M variant 1.21x (the inline computed-read probe is roughly flat on
+this row; the slow-path call was already warm); `objects/proto_read.js` 1.13x
+and `objects/destructure.js` 1.14x on the current host. Full 1-round corpus
+ranking: VM2 ahead on 60 of 83 rows, worst laggard `calls/direct_leaf.js` at
+1.25x. Corpus differential 83 files, 0 mismatches; test262 under `SLAG_VM=2`
+language 23726/23726, built-ins 23821/23821, annexB 1086/1086, intl402
+3365/3365; runtime lib suite 1369 passed; clippy -D warnings and cargo fmt
+clean.
