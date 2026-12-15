@@ -348,6 +348,10 @@ pub static PATTERNS: &[(SuperKind, &[PatternElem])] = &[
             Exact(op::ADD_NUM),
         ],
     ),
+    (
+        SuperKind::LoadLoadSetProp,
+        &[Load, Load, Exact(op::SET_PROP_NAME)],
+    ),
 ];
 
 #[derive(Clone, Copy)]

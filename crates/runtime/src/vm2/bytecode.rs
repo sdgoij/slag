@@ -215,7 +215,7 @@ pub mod op {
     /// Dedicated opcodes for every fused superinstruction pattern, each with
     /// the pattern's operand record index as its immediate word.
     pub const SUPER_FIRST: u8 = 105;
-    pub const SUPER_LAST: u8 = super_op(SuperKind::AddNestedMaskedIndex);
+    pub const SUPER_LAST: u8 = super_op(SuperKind::LoadLoadSetProp);
 
     pub const SUPER_GLOBAL_GLOBAL_IMM_AND_INDEX_ADD_STORE_MOVE_MOVE: u8 =
         super_op(SuperKind::GlobalGlobalImmAndIndexAddStoreMoveMove);
@@ -265,6 +265,7 @@ pub mod op {
     pub const SUPER_ADD_COMPUTED_STORE: u8 = super_op(SuperKind::AddComputedStore);
     pub const SUPER_LOAD_LOAD_AND_STORE: u8 = super_op(SuperKind::LoadLoadAndStore);
     pub const SUPER_ADD_NESTED_MASKED_INDEX: u8 = super_op(SuperKind::AddNestedMaskedIndex);
+    pub const SUPER_LOAD_LOAD_SET_PROP: u8 = super_op(SuperKind::LoadLoadSetProp);
     /// Member call to a recognized builtin intrinsic; the immediate packs the
     /// intrinsic index in its low byte and the call-site cache index above it.
     pub const CALL_INTRINSIC: u8 = SUPER_LAST + 1;
@@ -556,6 +557,7 @@ pub enum SuperKind {
     AddComputedStore,
     LoadLoadAndStore,
     AddNestedMaskedIndex,
+    LoadLoadSetProp,
 }
 
 /// A fused instruction: its pattern tag and constituent steps in execution

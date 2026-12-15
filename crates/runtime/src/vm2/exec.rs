@@ -1974,6 +1974,22 @@ fn run_frame(
                 let insn = super_insn!();
                 super_add_nested_masked_index(agent, chunk, env, global_cells, regs, insn, strict)?;
             }
+            op::SUPER_LOAD_LOAD_SET_PROP => {
+                let insn = super_insn!();
+                let s = &insn.steps;
+                super_load_step(agent, chunk, env, global_cells, regs, &s[0], strict)?;
+                super_load_step(agent, chunk, env, global_cells, regs, &s[1], strict)?;
+                set_named_property_reg(
+                    agent,
+                    chunk,
+                    regs,
+                    s[2].a as usize,
+                    s[2].b as usize,
+                    s[2].c as usize,
+                    s[2].imm,
+                    strict,
+                )?;
+            }
             op::SUPER_GLOBAL_GLOBAL_GET_PROP => {
                 let insn = super_insn!();
                 let s = &insn.steps;

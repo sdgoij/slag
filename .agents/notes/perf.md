@@ -1079,3 +1079,23 @@ Paired timing (direct file runs, rounds=7): `opcost/dyn_key_read.js`
 differential 83 files, 0 mismatches; test262 under `SLAG_VM=2` language
 23726/23726, built-ins 23821/23821, annexB 1086/1086, intl402 3365/3365;
 runtime lib suite 1369 passed; clippy -D warnings and cargo fmt clean.
+
+## 2026-12-15 — VM2 load-load member-store superinstruction
+
+`objects/warm_store.js` (`o.d = i; s += o.d;`) still dispatched `o.d = i` as
+`Load, Load, SET_PROP_NAME` after the discarded result move was removed,
+and was ~1.07x slower than default jitless.
+
+- `LoadLoadSetProp` fuses `Load, Load, SET_PROP_NAME` (a local/global receiver
+and value feeding a named store) and runs the same
+`set_named_property_reg` fast path.
+
+Paired timing (direct file runs, rounds=7): `objects/warm_store.js`
+1.075x -> 1.014x default jitless; `objects/destructure.js` 1.021x;
+`language/statements/for-in/head-let-fresh-binding-per-iteration.js` 1.017x;
+`objects/many_objects_read.js` 1.047x; `objects/spread_assign.js` 0.855x;
+`opcost/dyn_key_read.js` 0.990x; `objects/compound_assign.js` 1.085x and
+`opcost/baseline.js` 0.925x. Corpus differential 83 files, 0 mismatches;
+test262 under `SLAG_VM=2` language 23726/23726, built-ins 23821/23821,
+annexB 1086/1086, intl402 3365/3365; runtime lib suite 1369 passed; clippy
+-D warnings and cargo fmt clean.
