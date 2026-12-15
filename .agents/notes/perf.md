@@ -712,3 +712,28 @@ default, `opcost/math_call.js` 1.32x -> 0.88x, 5x math-intrinsics variant 1.64x
 language 23726/23726, built-ins 23821/23821, annexB 1086/1086, intl402
 3365/3365; runtime lib suite 1369 passed; clippy -D warnings and cargo fmt
 clean.
+
+## 2026-12-15 — VM2 inline shape-cell member reads
+
+VM2's `try_read_object_property` fast path only served the warm
+`member_value_cells` hit before calling the cold
+`try_read_object_property_slow`, even when the site's shape cell matched the
+receiver's map and pointed at an initialized inline field. The same shape-cell
+check was the first thing the slow path did, so every cold object read paid a
+cold call just to re-check one map id and read one field.
+
+The fast path now performs that inline shape-cell check directly: when the
+site cell has a nonzero map id matching `object.map`, the slot is below
+`INLINE_FIELDS`, and the field is not the uninitialized sentinel, the value is
+returned and the warm value cell is refreshed without entering the slow path.
+Objects with a different shape, accessors, holes, vector properties, or
+prototype-chain hits still fall through to the cold path unchanged.
+
+Paired timing (direct file runs, rounds=5): `objects/many_objects_read.js`
+1.140x -> 1.111x default jitless; `opcost/object_alloc.js` 1.144x -> 1.179x,
+`objects/destructure.js` 1.113x -> 1.108x, `calls/direct_leaf.js` 1.002x
+(previous 1.307x attributed to host noise, ratios drift by ~5% on these
+startup-dominated rows). Corpus differential 83 files, 0 mismatches; test262
+under `SLAG_VM=2` language 23726/23726, built-ins 23821/23821, annexB
+1086/1086, intl402 3365/3365; runtime lib suite 1369 passed; clippy
+-D warnings and cargo fmt clean.

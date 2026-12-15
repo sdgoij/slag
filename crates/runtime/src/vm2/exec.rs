@@ -5039,6 +5039,23 @@ fn try_read_object_property(
     if warm.id == object_id && warm.name == name && warm.generation == generation {
         return Some(warm.value);
     }
+    if let Some(cell) = member_cell_at(chunk, site)
+        && cell.map_id != 0
+        && cell.slot < INLINE_FIELDS
+        && object.map.get().is_some_and(|map| map.id() == cell.map_id)
+        && let Some(field) = object.in_fields.get(cell.slot)
+    {
+        let value = field.get();
+        if !value.is_uninitialized() {
+            agent.roots.member_value_cells[read_index].set(crate::ir::MemberValueCell {
+                id: object_id,
+                name,
+                generation,
+                value,
+            });
+            return Some(value);
+        }
+    }
     try_read_object_property_slow(
         agent, chunk, object, base_value, site, name, read_index, object_id, generation,
     )
