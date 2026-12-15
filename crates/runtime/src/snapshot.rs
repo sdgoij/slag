@@ -2233,7 +2233,7 @@ fn class_member(
             return Some((class, MemberKey::Private(name_id), form));
         }
     }
-    for element in class_function.object.private_elements.borrow().iter() {
+    for element in class_function.object.private_elements().iter() {
         if let Some((name_id, form)) = private_member_form(element, id) {
             return Some((class, MemberKey::Private(name_id), form));
         }
@@ -2792,7 +2792,7 @@ fn children(agent: &Agent, object: &Handle<JsObject>) -> Result<Vec<Value>, Unsu
     // ordinary object's record has a place for a brand: a class instance is one,
     // and that is the case that exists.
     {
-        let elements = object.private_elements.borrow();
+        let elements = object.private_elements();
         if !elements.is_empty() {
             if !matches!(object.kind, ObjectKind::Ordinary) {
                 return Err(Unsupported::new(
@@ -3262,7 +3262,7 @@ fn write_private_elements(
     serials: &HashMap<Identity, u32>,
     body: &mut Vec<u8>,
 ) -> Result<(), Unsupported> {
-    let elements = object.private_elements.borrow();
+    let elements = object.private_elements();
     write_u32(body, elements.len() as u32);
     for element in elements.iter() {
         write_u64(body, element.name_id);
@@ -6551,8 +6551,7 @@ impl Builder<'_> {
                     .or_else(|| {
                         class_function
                             .object
-                            .private_elements
-                            .borrow()
+                            .private_elements()
                             .iter()
                             .find_map(|element| private_member_value(element, *name_id, form))
                     })

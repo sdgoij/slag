@@ -121,9 +121,7 @@ fn number_construct(
         Some(value) => number_argument(agent, value)?,
         None => 0.0,
     };
-    object
-        .boxed
-        .set(Some(crux::object::BoxedPrimitive::Number(value)));
+    object.set_boxed(crux::object::BoxedPrimitive::Number(value));
     agent.number_data.insert(object.id(), value);
     Ok(Value::Object(object))
 }
@@ -386,9 +384,7 @@ pub fn install(realm: &Handle<Realm>) -> Result<(), JsError> {
     // spec 21.1.3: %Number.prototype% is a Number object wrapping 0, so
     // `%Object.prototype.toString%` reports "[object Number]" and ToNumber
     // coercion yields 0.
-    number_proto
-        .boxed
-        .set(Some(crux::object::BoxedPrimitive::Number(0.0)));
+    number_proto.set_boxed(crux::object::BoxedPrimitive::Number(0.0));
     let number_proto_value = Value::Object(number_proto);
 
     let number_ctor = Function::create_builtin(

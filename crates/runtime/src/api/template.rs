@@ -589,7 +589,7 @@ pub struct ObjectTemplate {
     owner: RefCell<Option<Weak<FunctionTemplate>>>,
     /// How many internal fields instances were promised. An instance carries
     /// that many `v8::Object` internal fields, which the host owns (the engine
-    /// never traces them): see `JsObject::internal_fields`.
+    /// never traces them): see `JsObject::set_internal_fields`.
     internal_field_count: std::cell::Cell<usize>,
     /// Host state the embedder attached. The engine never reads it: it is where
     /// a bridge keeps its own view of a template, which then lives exactly as

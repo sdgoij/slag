@@ -359,7 +359,7 @@ pub fn builtin_tag(agent: &mut Agent, object: &Value) -> Result<String, JsError>
     if crux::value::is_callable(object) {
         return Ok("Function".to_string());
     }
-    if let Some(boxed) = obj.boxed.get() {
+    if let Some(boxed) = obj.boxed() {
         return Ok(match boxed {
             crux::object::BoxedPrimitive::Boolean(_) => "Boolean",
             crux::object::BoxedPrimitive::Number(_) => "Number",

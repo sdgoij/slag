@@ -9,7 +9,7 @@
 //! Integer-Indexed, Proxy, and Module namespace exotics join with their
 //! owning phases (12, 16, 7).
 
-use std::cell::{Cell, Ref, RefCell, RefMut};
+use std::cell::{Cell, OnceCell, Ref, RefCell, RefMut};
 use std::fmt;
 use std::hash::BuildHasherDefault;
 use std::mem::MaybeUninit;
@@ -207,19 +207,21 @@ impl Trace for Property {
 }
 
 /// An inline-capacity property vector (GC-5, V8's in-object properties):
-/// the first `INLINE_PROPS` entries live inside the object, so the common
-/// small object (a constructor's fresh `this` with a couple of fields) never
-/// allocates the property buffer. When the inline capacity is exceeded the
-/// inline entries move into a heap `Vec`, so the live entries are always one
-/// contiguous region and `Deref` exposes the slice interface the property
-/// machinery uses (`len`, `iter`, indexing, `first`, `last`, `position`).
+/// the first `INLINE_PROPS` entry lives inside the object, so a dense array's
+/// single `length` entry (and an object with one own property) never allocates
+/// the property buffer. When the inline capacity is exceeded the inline entry
+/// moves into a heap `Vec`, so the live entries are always one contiguous
+/// region and `Deref` exposes the slice interface the property machinery uses
+/// (`len`, `iter`, indexing, `first`, `last`, `position`).
 pub struct SmallProps {
     inline: [MaybeUninit<(PropertyKey, Property)>; INLINE_PROPS],
     len: usize,
     heap: Vec<(PropertyKey, Property)>,
 }
 
-const INLINE_PROPS: usize = 2;
+const INLINE_PROPS: usize = 1;
+
+const PROPERTY_INDEX_THRESHOLD: usize = 16;
 
 /// Inline field capacity for fresh objects (Part B, B5.2). The map assigns
 /// property offsets below this into the in-object `in_fields` array; a key
@@ -230,7 +232,7 @@ const INLINE_PROPS: usize = 2;
 /// keys a map may describe before their values are stored (pre-described
 /// fields only exist as in-object holes).
 ///
-/// Sixteen slots: a descriptor below this is a single-load
+/// Eight slots: a descriptor below this is a single-load
 /// machine-addressable in-object field served by the compiled shape gate,
 /// and the vector-free field-only state covers ordinary records up to this
 /// many keys. Keys past the cap are Option-1 vector-pinned (the probe
@@ -1234,6 +1236,70 @@ impl Trace for InternalFields {
     fn trace(&self, _visit: &mut dyn FnMut(GcAny)) {}
 }
 
+/// The cold per-object slots: the ones ordinary records, dense arrays and
+/// class instances without private fields never touch. They live behind one
+/// lazy box so the common object pays only an `Option`-shaped pointer instead
+/// of the inline cells, hash index and private-element vector.
+#[derive(Clone)]
+struct ObjectExtras {
+    property_index: RefCell<
+        Option<std::collections::HashMap<PropertyKey, usize, BuildHasherDefault<FxHasher>>>,
+    >,
+    private_elements: RefCell<Vec<PrivateElement>>,
+    boxed: Cell<Option<BoxedPrimitive>>,
+    internal_fields: Cell<Option<Handle<InternalFields>>>,
+}
+
+impl ObjectExtras {
+    fn new() -> Self {
+        Self {
+            property_index: RefCell::new(None),
+            private_elements: RefCell::new(Vec::new()),
+            boxed: Cell::new(None),
+            internal_fields: Cell::new(None),
+        }
+    }
+}
+
+impl Trace for ObjectExtras {
+    fn trace(&self, visit: &mut dyn FnMut(GcAny)) {
+        // The key index holds clones of keys the property vector already owns
+        // and traces, so only the value-bearing slots are heap edges here.
+        self.private_elements.trace(visit);
+        self.boxed.trace(visit);
+        self.internal_fields.trace(visit);
+    }
+
+    fn heap_size(&self) -> usize {
+        let private = self.private_elements.try_borrow().map_or(0, |elements| {
+            elements.capacity() * std::mem::size_of::<PrivateElement>()
+        });
+        let index = self.property_index.try_borrow().map_or(0, |index| {
+            index.as_ref().map_or(0, |map| {
+                map.capacity() * (std::mem::size_of::<PropertyKey>() + std::mem::size_of::<usize>())
+            })
+        });
+        private + index
+    }
+}
+
+/// A borrowed view of an object's `[[PrivateElements]]`. Objects that never
+/// add a private field return an empty slice without allocating.
+pub struct PrivateElements<'a> {
+    inner: Option<Ref<'a, Vec<PrivateElement>>>,
+}
+
+impl std::ops::Deref for PrivateElements<'_> {
+    type Target = [PrivateElement];
+
+    fn deref(&self) -> &Self::Target {
+        match &self.inner {
+            Some(elements) => elements.as_slice(),
+            None => &[],
+        }
+    }
+}
+
 /// An ECMAScript object. Equality is identity: each object carries a unique
 /// `id` (mirroring `Symbol`), so `Handle<JsObject>` equality and the derived
 /// `PartialEq` on `Value` are identity tests.
@@ -1332,16 +1398,12 @@ pub struct JsObject {
     /// `pub` so the JIT's inline vector-free store gate reads it in place
     /// (`offset_of!`).
     pub props_deferred: Cell<bool>,
-    /// Lazy key→position index over `properties`, built on the first lookup
-    /// once the vector is large enough and invalidated by structural changes
-    /// (insert/delete). Value updates in place keep it valid. The property
-    /// order vector stays authoritative.
-    property_index: RefCell<
-        Option<std::collections::HashMap<PropertyKey, usize, BuildHasherDefault<FxHasher>>>,
-    >,
-    /// [[PrivateElements]] (spec 10.1.4): private fields and methods added
-    /// by InitializeInstanceElements.
-    pub private_elements: RefCell<Vec<PrivateElement>>,
+    /// The lazy cold slots: a key→position index over `properties` (built on
+    /// the first lookup once the vector is large enough and invalidated by
+    /// structural changes), [[PrivateElements]], the boxed-primitive mirror and
+    /// the host internal fields. Ordinary deferred/map objects never allocate
+    /// the box.
+    extras: OnceCell<Box<ObjectExtras>>,
     /// A weak back-reference to the owning handle, so internal methods that
     /// need `this` as a language value (accessor invocation, the arguments
     /// mapping) can recover the real handle instead of a copy. Strong under
@@ -1358,27 +1420,11 @@ pub struct JsObject {
     /// which the collector handles). A lock-free `Cell` (write-once, the
     /// handle is `Copy`).
     pub function_self: Cell<Option<Handle<crate::function::Function>>>,
-    /// The wrapped value of a primitive wrapper object (spec 10.4.2
-    /// [[NumberData]]/[[BooleanData]]/[[BigIntData]]), mirrored on the object
-    /// so crux's ToPrimitive/ToNumber coerce a boxed primitive without
-    /// invoking the agent-dispatched `valueOf`. A lock-free `Cell`: set once
-    /// right after creation, then read-only. The BigInt variant stores a GC
-    /// handle (a `Copy` handle into the heap), so `boxed` is a trace edge.
-    pub boxed: Cell<Option<BoxedPrimitive>>,
-    /// The host's internal fields (`v8::Object::SetAlignedPointerInInternalField`)
-    /// and the API-wrapper bit (`v8::Object::IsApiWrapper`), or `None` for an
-    /// object no embedder template made. A `Cell`-handle rather than a
-    /// collection: the payload goes 424 to 432 bytes, and with the 16-byte
-    /// `GcHeader` both round to the same 448-byte arena class, so an object that
-    /// never carries host fields allocates exactly as it did before.
-    pub internal_fields: Cell<Option<Handle<InternalFields>>>,
     /// The realm this object was created in ([`JsObject::realm`]); 0 is "no
     /// realm". A field rather than a lookup through the shape, because an
     /// object that drops to dictionary mode loses its map (`drop_map`), and
     /// that is precisely what an access-checked host object does: every define
-    /// on a template instance changes its attributes. The `u32` keeps the
-    /// payload inside the 448-byte arena class (see the guard test at the end
-    /// of this file).
+    /// on a template instance changes its attributes.
     realm: Cell<u32>,
 }
 
@@ -1390,20 +1436,99 @@ pub const PROPS_LEN_OFFSET: usize =
     std::mem::offset_of!(JsObject, properties) + std::mem::offset_of!(Props, len);
 
 impl JsObject {
+    fn extras(&self) -> Option<&ObjectExtras> {
+        self.extras.get().map(Box::as_ref)
+    }
+
+    fn ensure_extras(&self) -> &ObjectExtras {
+        self.extras
+            .get_or_init(|| Box::new(ObjectExtras::new()))
+            .as_ref()
+    }
+
+    fn internal_fields_handle(&self) -> Option<Handle<InternalFields>> {
+        self.extras()
+            .and_then(|extras| extras.internal_fields.get())
+    }
+
+    /// The wrapped primitive of a wrapper object (spec 10.4.2), or `None` for
+    /// an object that wraps nothing. The BigInt variant stores a GC handle, so
+    /// the extras box is a trace edge when it exists.
+    pub fn boxed(&self) -> Option<BoxedPrimitive> {
+        self.extras().and_then(|extras| extras.boxed.get())
+    }
+
+    /// Record the wrapped primitive of a wrapper object. Set once at creation.
+    pub fn set_boxed(&self, value: BoxedPrimitive) {
+        self.ensure_extras().boxed.set(Some(value));
+    }
+
+    /// `[[PrivateElements]]` (spec 10.1.4): private fields and methods added
+    /// by InitializeInstanceElements. Objects that never added one get an
+    /// empty slice without allocating the extras box.
+    pub fn private_elements(&self) -> PrivateElements<'_> {
+        PrivateElements {
+            inner: self.extras().map(|extras| extras.private_elements.borrow()),
+        }
+    }
+
+    /// Mutable access to `[[PrivateElements]]`, allocating the extras box on
+    /// first use.
+    pub fn private_elements_mut(&self) -> RefMut<'_, Vec<PrivateElement>> {
+        self.ensure_extras().private_elements.borrow_mut()
+    }
+
+    fn note_property_index_insert(&self, key: PropertyKey, position: usize) {
+        if let Some(extras) = self.extras() {
+            let mut slot = extras.property_index.borrow_mut();
+            if let Some(index) = slot.as_mut() {
+                index.insert(key, position);
+            }
+        }
+    }
+
+    fn invalidate_property_index(&self) {
+        if let Some(extras) = self.extras() {
+            *extras.property_index.borrow_mut() = None;
+        }
+    }
+
+    fn lookup_property_position(&self, props: &SmallProps, key: &PropertyKey) -> Option<usize> {
+        if props.len() < PROPERTY_INDEX_THRESHOLD {
+            return props.iter().position(|(name, _)| name == key);
+        }
+        if let Some(extras) = self.extras() {
+            let index = extras.property_index.borrow();
+            if let Some(index) = index.as_ref() {
+                return index.get(key).copied();
+            }
+        }
+        let extras = self.ensure_extras();
+        let mut slot = extras.property_index.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(
+                props
+                    .iter()
+                    .enumerate()
+                    .map(|(position, (name, _))| (name.clone(), position))
+                    .collect(),
+            );
+        }
+        slot.as_ref().and_then(|index| index.get(key).copied())
+    }
+
     /// How many internal fields this object carries
     /// (`v8::Object::InternalFieldCount`); 0 for an object no embedder template
     /// made.
     pub fn internal_field_count(&self) -> usize {
-        self.internal_fields
-            .get()
+        self.internal_fields_handle()
             .map_or(0, |fields| fields.fields.borrow().len())
     }
 
     /// Whether an embedder template made this object
     /// (`v8::Object::IsApiWrapper`).
     pub fn is_api_wrapper(&self) -> bool {
-        self.internal_fields
-            .get()
+        self.internal_fields_handle()
             .is_some_and(|fields| fields.api_wrapper)
     }
 
@@ -1411,15 +1536,16 @@ impl JsObject {
     /// is an API wrapper. The engine calls this once, at creation: a second call
     /// would drop the host's pointers, so it does nothing.
     pub fn set_internal_fields(&self, count: usize, api_wrapper: bool) {
-        if self.internal_fields.get().is_none() {
-            self.internal_fields
+        if self.internal_fields_handle().is_none() {
+            self.ensure_extras()
+                .internal_fields
                 .set(Some(Handle::new(InternalFields::new(count, api_wrapper))));
         }
     }
 
     /// Write one internal field. `false` when the object has no such field.
     pub fn set_internal_field(&self, index: usize, pointer: usize) -> bool {
-        let Some(fields) = self.internal_fields.get() else {
+        let Some(fields) = self.internal_fields_handle() else {
             return false;
         };
         let mut fields = fields.fields.borrow_mut();
@@ -1432,8 +1558,7 @@ impl JsObject {
 
     /// The pointer in one internal field, 0 when the object has no such field.
     pub fn internal_field(&self, index: usize) -> usize {
-        self.internal_fields
-            .get()
+        self.internal_fields_handle()
             .and_then(|fields| fields.fields.borrow().get(index).copied())
             .unwrap_or(0)
     }
@@ -1462,28 +1587,24 @@ impl Trace for JsObject {
             }
         }
         self.properties.trace(visit);
-        self.private_elements.trace(visit);
         // The strong function back-reference keeps the function alive while
         // its object part is reachable; `self_handle` is a self-cycle
-        // (redundant to mark). The wrapper mirror's BigInt is a GC handle, so
-        // `boxed` is a heap edge too. The internal-fields box holds host
-        // pointers, so its own trace visits nothing, but the box must be marked
-        // or the sweep would free it under the object.
+        // (redundant to mark). Extras carries the private elements, the wrapper
+        // mirror's BigInt handle and the internal-fields box, all of which are
+        // heap edges when the box exists.
         self.function_self.trace(visit);
-        self.boxed.trace(visit);
-        if let Some(fields) = self.internal_fields.get() {
-            fields.trace(visit);
+        if let Some(extras) = self.extras.get() {
+            extras.trace(visit);
         }
     }
 
     fn heap_size(&self) -> usize {
         // The out-of-line storage a JsObject owns: its property vector (once
-        // spilled), private elements and any boxed payload behind `kind`
-        // (which reports through its own box).
-        let private = self.private_elements.try_borrow().map_or(0, |elements| {
-            elements.capacity() * std::mem::size_of::<PrivateElement>()
+        // spilled), plus the lazy extras box and whatever it owns.
+        let extras = self.extras.get().map_or(0, |extras| {
+            std::mem::size_of::<ObjectExtras>() + extras.heap_size()
         });
-        self.properties.heap_size() + private
+        self.properties.heap_size() + extras
     }
 
     fn request_finalize(&self) {
@@ -1502,27 +1623,16 @@ impl Trace for JsObject {
         if !matches!(self.kind, ObjectKind::Ordinary) {
             return true;
         }
+        // The extras box and anything it owns (private elements, key index,
+        // internal fields) is Rust-heap storage the sweep must drop.
+        if self.extras.get().is_some() {
+            return true;
+        }
         // Capacity, not length: a spilled vector keeps its buffer after a
         // truncate, and that buffer must still be freed.
-        if self
-            .properties
+        self.properties
             .try_borrow()
             .map(|props| props.heap.capacity() != 0)
-            .unwrap_or(true)
-        {
-            return true;
-        }
-        if self
-            .property_index
-            .try_borrow()
-            .map(|index| index.is_some())
-            .unwrap_or(true)
-        {
-            return true;
-        }
-        self.private_elements
-            .try_borrow()
-            .map(|elements| elements.capacity() != 0)
             .unwrap_or(true)
     }
 }
@@ -1562,7 +1672,7 @@ impl Drop for JsObject {
         // wrappers register: `boxed` is set once at creation and never
         // cleared, so the check is a cheap filter that keeps ordinary
         // objects (the construct hot path) off the queue.
-        if self.boxed.get().is_some() {
+        if self.boxed().is_some() {
             // `try_with`: a heap teardown can run this at thread exit, after the
             // queue's own TLS slot is gone. A dead id nobody will drain is
             // harmless.
@@ -1599,7 +1709,6 @@ impl JsObject {
         Self {
             id: next_object_id(),
             kind: ObjectKind::Ordinary,
-            internal_fields: Cell::new(None),
             realm: Cell::new(realm_for(prototype)),
             array_dense: Cell::new(None),
             typed_array: Cell::new(None),
@@ -1614,11 +1723,9 @@ impl JsObject {
             is_prototype: Cell::new(false),
             properties: Props::new(),
             props_deferred: Cell::new(false),
-            property_index: RefCell::new(None),
-            private_elements: RefCell::new(Vec::new()),
             self_handle: Cell::new(None),
             function_self: Cell::new(None),
-            boxed: Cell::new(None),
+            extras: OnceCell::new(),
         }
     }
 
@@ -1637,10 +1744,6 @@ impl JsObject {
         unsafe {
             std::ptr::write(std::ptr::addr_of_mut!((*this).id), next_object_id());
             std::ptr::write(std::ptr::addr_of_mut!((*this).kind), ObjectKind::Ordinary);
-            std::ptr::write(
-                std::ptr::addr_of_mut!((*this).internal_fields),
-                Cell::new(None),
-            );
             std::ptr::write(
                 std::ptr::addr_of_mut!((*this).realm),
                 Cell::new(realm_for(prototype)),
@@ -1676,20 +1779,12 @@ impl JsObject {
                 std::ptr::addr_of_mut!((*this).props_deferred),
                 Cell::new(false),
             );
-            std::ptr::write(
-                std::ptr::addr_of_mut!((*this).property_index),
-                RefCell::new(None),
-            );
-            std::ptr::write(
-                std::ptr::addr_of_mut!((*this).private_elements),
-                RefCell::new(Vec::new()),
-            );
             std::ptr::write(std::ptr::addr_of_mut!((*this).self_handle), Cell::new(None));
             std::ptr::write(
                 std::ptr::addr_of_mut!((*this).function_self),
                 Cell::new(None),
             );
-            std::ptr::write(std::ptr::addr_of_mut!((*this).boxed), Cell::new(None));
+            std::ptr::write(std::ptr::addr_of_mut!((*this).extras), OnceCell::new());
         }
     }
 
@@ -2065,7 +2160,6 @@ impl JsObject {
         Self {
             id: next_object_id(),
             kind,
-            internal_fields: Cell::new(None),
             realm: Cell::new(realm_for(prototype)),
             array_dense: Cell::new(None),
             typed_array: Cell::new(None),
@@ -2080,11 +2174,9 @@ impl JsObject {
             is_prototype: Cell::new(false),
             properties: Props::new(),
             props_deferred: Cell::new(false),
-            property_index: RefCell::new(None),
-            private_elements: RefCell::new(Vec::new()),
             self_handle: Cell::new(None),
             function_self: Cell::new(None),
-            boxed: Cell::new(None),
+            extras: OnceCell::new(),
         }
     }
 
@@ -2094,7 +2186,6 @@ impl JsObject {
         let object = Handle::new(Self {
             id: next_object_id(),
             kind: ObjectKind::IsHTMLDDA,
-            internal_fields: Cell::new(None),
             realm: Cell::new(realm_for(prototype)),
             array_dense: Cell::new(None),
             typed_array: Cell::new(None),
@@ -2109,11 +2200,9 @@ impl JsObject {
             is_prototype: Cell::new(false),
             properties: Props::new(),
             props_deferred: Cell::new(false),
-            property_index: RefCell::new(None),
-            private_elements: RefCell::new(Vec::new()),
             self_handle: Cell::new(None),
             function_self: Cell::new(None),
-            boxed: Cell::new(None),
+            extras: OnceCell::new(),
         });
         Self::link_self_handle(&object);
         object
@@ -2157,10 +2246,6 @@ impl JsObject {
                     ObjectKind::Array(slots),
                 );
                 std::ptr::write(
-                    std::ptr::addr_of_mut!((*this).internal_fields),
-                    Cell::new(None),
-                );
-                std::ptr::write(
                     std::ptr::addr_of_mut!((*this).realm),
                     Cell::new(realm_for(prototype)),
                 );
@@ -2198,20 +2283,12 @@ impl JsObject {
                     std::ptr::addr_of_mut!((*this).props_deferred),
                     Cell::new(false),
                 );
-                std::ptr::write(
-                    std::ptr::addr_of_mut!((*this).property_index),
-                    RefCell::new(None),
-                );
-                std::ptr::write(
-                    std::ptr::addr_of_mut!((*this).private_elements),
-                    RefCell::new(Vec::new()),
-                );
                 std::ptr::write(std::ptr::addr_of_mut!((*this).self_handle), Cell::new(None));
                 std::ptr::write(
                     std::ptr::addr_of_mut!((*this).function_self),
                     Cell::new(None),
                 );
-                std::ptr::write(std::ptr::addr_of_mut!((*this).boxed), Cell::new(None));
+                std::ptr::write(std::ptr::addr_of_mut!((*this).extras), OnceCell::new());
             }
         });
         Self::link_self_handle(&array);
@@ -2408,7 +2485,6 @@ impl JsObject {
         let string = Handle::new(Self {
             id: next_object_id(),
             kind: ObjectKind::String(string_value),
-            internal_fields: Cell::new(None),
             realm: Cell::new(realm_for(prototype)),
             array_dense: Cell::new(None),
             typed_array: Cell::new(None),
@@ -2423,11 +2499,9 @@ impl JsObject {
             is_prototype: Cell::new(false),
             properties: Props::new(),
             props_deferred: Cell::new(false),
-            property_index: RefCell::new(None),
-            private_elements: RefCell::new(Vec::new()),
             self_handle: Cell::new(None),
             function_self: Cell::new(None),
-            boxed: Cell::new(None),
+            extras: OnceCell::new(),
         });
         roots.root_box(string);
         Self::link_self_handle(&string);
@@ -2454,7 +2528,6 @@ impl JsObject {
         let proxy = Handle::new(Self {
             id: next_object_id(),
             kind: ObjectKind::Proxy(slots_handle),
-            internal_fields: Cell::new(None),
             realm: Cell::new(realm_for(None)),
             array_dense: Cell::new(None),
             typed_array: Cell::new(None),
@@ -2469,11 +2542,9 @@ impl JsObject {
             is_prototype: Cell::new(false),
             properties: Props::new(),
             props_deferred: Cell::new(false),
-            property_index: RefCell::new(None),
-            private_elements: RefCell::new(Vec::new()),
             self_handle: Cell::new(None),
             function_self: Cell::new(None),
-            boxed: Cell::new(None),
+            extras: OnceCell::new(),
         });
         Self::link_self_handle(&proxy);
         proxy
@@ -2493,7 +2564,6 @@ impl JsObject {
         let object = Handle::new(Self {
             id: next_object_id(),
             kind: ObjectKind::IntegerIndexed(slots_handle),
-            internal_fields: Cell::new(None),
             realm: Cell::new(realm_for(prototype)),
             array_dense: Cell::new(None),
             typed_array: Cell::new(Some(slots_handle)),
@@ -2508,11 +2578,9 @@ impl JsObject {
             is_prototype: Cell::new(false),
             properties: Props::new(),
             props_deferred: Cell::new(false),
-            property_index: RefCell::new(None),
-            private_elements: RefCell::new(Vec::new()),
             self_handle: Cell::new(None),
             function_self: Cell::new(None),
-            boxed: Cell::new(None),
+            extras: OnceCell::new(),
         });
         roots.root_box(object);
         Self::link_self_handle(&object);
@@ -2613,7 +2681,6 @@ impl JsObject {
         let object = Handle::new(Self {
             id: next_object_id(),
             kind: ObjectKind::ModuleNamespace(slots_handle),
-            internal_fields: Cell::new(None),
             realm: Cell::new(realm_for(None)),
             array_dense: Cell::new(None),
             typed_array: Cell::new(None),
@@ -2628,11 +2695,9 @@ impl JsObject {
             is_prototype: Cell::new(false),
             properties: Props::new(),
             props_deferred: Cell::new(false),
-            property_index: RefCell::new(None),
-            private_elements: RefCell::new(Vec::new()),
             self_handle: Cell::new(None),
             function_self: Cell::new(None),
-            boxed: Cell::new(None),
+            extras: OnceCell::new(),
         });
         roots.root_box(object);
         Self::link_self_handle(&object);
@@ -2692,7 +2757,6 @@ impl JsObject {
         let obj = Handle::new(Self {
             id: next_object_id(),
             kind: ObjectKind::Arguments(slots_handle),
-            internal_fields: Cell::new(None),
             realm: Cell::new(realm_for(prototype)),
             array_dense: Cell::new(None),
             typed_array: Cell::new(None),
@@ -2707,11 +2771,9 @@ impl JsObject {
             is_prototype: Cell::new(false),
             properties: Props::new(),
             props_deferred: Cell::new(false),
-            property_index: RefCell::new(None),
-            private_elements: RefCell::new(Vec::new()),
             self_handle: Cell::new(None),
             function_self: Cell::new(None),
-            boxed: Cell::new(None),
+            extras: OnceCell::new(),
         });
         Self::link_self_handle(&obj);
         roots.root_box(obj);
@@ -2808,7 +2870,6 @@ impl JsObject {
         let obj = Handle::new(Self {
             id: next_object_id(),
             kind: ObjectKind::Arguments(slots_handle),
-            internal_fields: Cell::new(None),
             realm: Cell::new(realm_for(prototype)),
             array_dense: Cell::new(None),
             typed_array: Cell::new(None),
@@ -2823,11 +2884,9 @@ impl JsObject {
             is_prototype: Cell::new(false),
             properties: Props::new(),
             props_deferred: Cell::new(false),
-            property_index: RefCell::new(None),
-            private_elements: RefCell::new(Vec::new()),
             self_handle: Cell::new(None),
             function_self: Cell::new(None),
-            boxed: Cell::new(None),
+            extras: OnceCell::new(),
         });
         Self::link_self_handle(&obj);
         roots.root_box(obj);
@@ -3145,40 +3204,15 @@ impl JsObject {
                 attrs.configurable(),
             ));
         }
-        const INDEX_THRESHOLD: usize = 16;
         let props = self.properties.borrow();
         // A fresh object (a constructor's new `this` before its first store)
-        // has no own properties — return without paying the property_index
-        // RefCell borrow (the construct bench's `this.x =` hot path).
+        // has no own properties — return without paying the extras lookup
+        // (the construct bench's `this.x =` hot path).
         if props.is_empty() {
             return None;
         }
-        let index = self.property_index.borrow();
-        if props.len() >= INDEX_THRESHOLD {
-            if index.is_none() {
-                drop(index);
-                let mut slot = self.property_index.borrow_mut();
-                if slot.is_none() {
-                    *slot = Some(
-                        props
-                            .iter()
-                            .enumerate()
-                            .map(|(position, (name, _))| (name.clone(), position))
-                            .collect(),
-                    );
-                }
-                return props
-                    .get(*slot.as_ref().unwrap().get(key)?)
-                    .map(|(_, p)| p.clone());
-            }
-            return props
-                .get(*index.as_ref().unwrap().get(key)?)
-                .map(|(_, p)| p.clone());
-        }
-        props
-            .iter()
-            .find(|(name, _)| name == key)
-            .map(|(_, p)| p.clone())
+        let position = self.lookup_property_position(&props, key)?;
+        props.get(position).map(|(_, p)| p.clone())
     }
 
     /// The property-vector slot of an own property, via the lazy index (or
@@ -3191,30 +3225,8 @@ impl JsObject {
         // first (its own properties exist, so reporting None would read as
         // absent to the chain-cache walkers and slot recorders).
         self.materialize_properties();
-        const INDEX_THRESHOLD: usize = 16;
         let props = self.properties.borrow();
-        if props.len() >= INDEX_THRESHOLD {
-            let index = self.property_index.borrow();
-            match index.as_ref() {
-                Some(map) => map.get(key).copied(),
-                None => {
-                    drop(index);
-                    let mut slot = self.property_index.borrow_mut();
-                    if slot.is_none() {
-                        *slot = Some(
-                            props
-                                .iter()
-                                .enumerate()
-                                .map(|(position, (name, _))| (name.clone(), position))
-                                .collect(),
-                        );
-                    }
-                    slot.as_ref().unwrap().get(key).copied()
-                }
-            }
-        } else {
-            props.iter().position(|(name, _)| name == key)
-        }
+        self.lookup_property_position(&props, key)
     }
 
     /// Write `array[index]` — a canonical array index on a plain Array —
@@ -3320,9 +3332,7 @@ impl JsObject {
                     configurable: true,
                 },
             ));
-            if let Some(index_map) = &mut *self.property_index.borrow_mut() {
-                index_map.insert(key.clone(), position);
-            }
+            self.note_property_index_insert(key.clone(), position);
             if let Some((_, length_prop)) = props.first_mut()
                 && let PropertyKind::Data { value: slot, .. } = &mut length_prop.kind
             {
@@ -3597,7 +3607,7 @@ impl JsObject {
             rebuilt.push((name.clone(), property.clone()));
         }
         *props = rebuilt;
-        *self.property_index.borrow_mut() = None;
+        self.invalidate_property_index();
         self.bump_generation();
     }
 
@@ -3960,28 +3970,7 @@ impl JsObject {
             && !(matches!(self.kind, ObjectKind::Array(_)) && is_length_key(key))
         {
             let mut props = self.properties.borrow_mut();
-            let position = if props.len() >= 16 {
-                let index = self.property_index.borrow();
-                match index.as_ref() {
-                    Some(map) => map.get(key).copied(),
-                    None => {
-                        drop(index);
-                        let mut slot = self.property_index.borrow_mut();
-                        if slot.is_none() {
-                            *slot = Some(
-                                props
-                                    .iter()
-                                    .enumerate()
-                                    .map(|(position, (name, _))| (name.clone(), position))
-                                    .collect(),
-                            );
-                        }
-                        slot.as_ref().unwrap().get(key).copied()
-                    }
-                }
-            } else {
-                props.iter().position(|(name, _)| name == key)
-            };
+            let position = self.lookup_property_position(&props, key);
             if let Some(position) = position
                 && let PropertyKind::Data {
                     value: slot,
@@ -4035,28 +4024,7 @@ impl JsObject {
             return true;
         }
         let mut props = self.properties.borrow_mut();
-        let position = if props.len() >= 16 {
-            let index = self.property_index.borrow();
-            match index.as_ref() {
-                Some(map) => map.get(key).copied(),
-                None => {
-                    drop(index);
-                    let mut slot = self.property_index.borrow_mut();
-                    if slot.is_none() {
-                        *slot = Some(
-                            props
-                                .iter()
-                                .enumerate()
-                                .map(|(position, (name, _))| (name.clone(), position))
-                                .collect(),
-                        );
-                    }
-                    slot.as_ref().unwrap().get(key).copied()
-                }
-            }
-        } else {
-            props.iter().position(|(name, _)| name == key)
-        };
+        let position = self.lookup_property_position(&props, key);
         if let Some(position) = position
             && let PropertyKind::Data {
                 value: cell,
@@ -4352,7 +4320,7 @@ impl JsObject {
             ));
         }
         *props = rebuilt;
-        *self.property_index.borrow_mut() = None;
+        self.invalidate_property_index();
     }
 
     /// Whether `receiver` is this object, which is the phase a host hook is
@@ -4993,13 +4961,9 @@ impl JsObject {
         drop(props);
         // The lazy index's incremental maintenance (an append shifts
         // nothing, so the new key maps to its pushed position). Only pay
-        // the RefCell borrow for the index when it already exists — for
-        // fresh objects the index starts as None and is built lazily.
-        if self.property_index.borrow().is_some()
-            && let Some(index) = &mut *self.property_index.borrow_mut()
-        {
-            index.insert(key.clone(), position);
-        }
+        // the borrow for the index when it already exists — for fresh
+        // objects the index starts as None and is built lazily.
+        self.note_property_index_insert(key.clone(), position);
         self.bump_generation();
         // A vector-only append is not described by the map, so its position
         // is not one a shape-keyed cell may pin — `field` is `None` then.
@@ -5009,7 +4973,7 @@ impl JsObject {
     /// PrivateFieldAdd/PrivateMethodOrAccessorAdd storage (spec 10.2.10,
     /// 10.2.13): append a private element, rejecting a duplicate name.
     pub fn private_element_add(&self, element: PrivateElement) -> Result<(), JsError> {
-        let mut elements = self.private_elements.borrow_mut();
+        let mut elements = self.private_elements_mut();
         if elements
             .iter()
             .any(|existing| existing.name_id == element.name_id)
@@ -5040,8 +5004,8 @@ impl JsObject {
     /// The private element for `name_id`, if the object has been initialized
     /// by the declaring class.
     pub fn private_element(&self, name_id: u64) -> Option<PrivateElement> {
-        self.private_elements
-            .borrow()
+        let elements = self.private_elements();
+        elements
             .iter()
             .find(|element| element.name_id == name_id)
             .cloned()
@@ -5050,10 +5014,8 @@ impl JsObject {
     /// Whether `name_id` is in the object's [[PrivateElements]] — the `#x in
     /// obj` brand check (spec 13.11.1).
     pub fn has_private_element(&self, name_id: u64) -> bool {
-        self.private_elements
-            .borrow()
-            .iter()
-            .any(|element| element.name_id == name_id)
+        let elements = self.private_elements();
+        elements.iter().any(|element| element.name_id == name_id)
     }
 
     /// spec 7.3.6 DefinePropertyOrThrow.
@@ -5134,7 +5096,7 @@ impl JsObject {
                     if let Some(index) = props.iter().position(|(name, _)| name == key) {
                         if props[index].1.configurable {
                             props.remove(index);
-                            *self.property_index.borrow_mut() = None;
+                            self.invalidate_property_index();
                             self.drop_map_if_mapped(key);
                             self.bump_generation();
                             self.bump_named_version();
@@ -5191,7 +5153,7 @@ impl JsObject {
         if let Some(index) = props.iter().position(|(name, _)| name == key) {
             if props[index].1.configurable {
                 props.remove(index);
-                *self.property_index.borrow_mut() = None;
+                self.invalidate_property_index();
                 self.drop_map_if_mapped(key);
                 self.bump_generation();
                 self.bump_named_version();
@@ -5485,9 +5447,7 @@ fn validate_and_apply(
         // the new key maps to its pushed position (a full rebuild would make
         // sequential fills O(n^2) — the property-escape fixtures build
         // 10k-element arrays).
-        if let Some(index) = &mut *obj.property_index.borrow_mut() {
-            index.insert(key.clone(), position);
-        }
+        obj.note_property_index_insert(key.clone(), position);
         return Ok(true);
     };
     // spec step 3: an empty descriptor leaves the property untouched.
@@ -5569,28 +5529,7 @@ fn validate_and_apply(
         *slot = Some(*set).filter(|v| !v.is_undefined());
     }
     let mut props = obj.properties.borrow_mut();
-    let position = if props.len() >= 16 {
-        let index = obj.property_index.borrow();
-        match index.as_ref() {
-            Some(map) => map.get(key).copied(),
-            None => {
-                drop(index);
-                let mut slot = obj.property_index.borrow_mut();
-                if slot.is_none() {
-                    *slot = Some(
-                        props
-                            .iter()
-                            .enumerate()
-                            .map(|(position, (name, _))| (name.clone(), position))
-                            .collect(),
-                    );
-                }
-                slot.as_ref().unwrap().get(key).copied()
-            }
-        }
-    } else {
-        props.iter().position(|(name, _)| name == key)
-    };
+    let position = obj.lookup_property_position(&props, key);
     if let Some(position) = position {
         let applied = next;
         barrier_property(obj, &applied);
@@ -5963,9 +5902,7 @@ fn array_define_own_property(
             // nothing) instead of invalidating: the next member lookup on a
             // growing array would rebuild it from scratch, making sequential
             // fills O(n^2).
-            if let Some(index) = &mut *array.property_index.borrow_mut() {
-                index.insert(key.clone(), position);
-            }
+            array.note_property_index_insert(key.clone(), position);
             // `length` is always the first entry; update it in place.
             if let Some((_, length_prop)) = props.first_mut()
                 && let PropertyKind::Data { value: slot, .. } = &mut length_prop.kind
@@ -6122,7 +6059,7 @@ fn array_set_length(array: &JsObject, desc: &PropertyDescriptor) -> Result<bool,
                 *slot = Value::Number(new_length as f64);
             }
             drop(props);
-            *array.property_index.borrow_mut() = None;
+            array.invalidate_property_index();
             array.bump_generation();
             if !new_writable {
                 let writable_false = PropertyDescriptor {
@@ -6514,7 +6451,7 @@ fn typed_array_delete(
     if let Some(position) = props.iter().position(|(name, _)| name == key) {
         if props[position].1.configurable {
             props.remove(position);
-            *obj.property_index.borrow_mut() = None;
+            obj.invalidate_property_index();
             obj.bump_named_version();
             return Ok(true);
         }
@@ -6913,14 +6850,32 @@ mod tests {
 
     #[test]
     #[cfg(target_pointer_width = "64")]
-    fn the_internal_field_slot_costs_no_arena_bytes() {
-        // The `Props` length mirror is the payload's last addition: 416 B,
-        // which is 16 B of padding under the hasher change (the
-        // `property_index` map now uses the 8-byte `FxHasher` instead of the
-        // 16-byte `RandomState`). With the 16-byte `GcHeader` that is 432 —
-        // the arena's 448-byte class — so there is now 16 B of headroom before
-        // any further field moves every object up a class.
-        assert_eq!(std::mem::size_of::<JsObject>(), 416);
+    fn the_object_payload_stays_in_the_288_byte_arena_class() {
+        // 272-byte payload: the lazy `ObjectExtras` pointer plus one inline
+        // property entry in `SmallProps`. With the 16-byte `GcHeader` that is
+        // 288, and `round_up(288, 16)` is 288, so every ordinary object now
+        // sits in the arena's 288-byte class instead of 448.
+        assert_eq!(std::mem::size_of::<JsObject>(), 272);
+    }
+
+    #[test]
+    fn ordinary_and_dense_objects_allocate_no_extras() {
+        let object = JsObject::ordinary_object_create(None);
+        assert!(object.extras.get().is_none());
+        object
+            .define_property_key(
+                &PropertyKey::from_utf8("a"),
+                &PropertyDescriptor::data(Value::Number(1.0)),
+            )
+            .expect("define");
+        assert!(object.extras.get().is_none());
+        assert_eq!(object.properties.borrow().len(), 1);
+        assert_eq!(object.properties.borrow().heap.capacity(), 0);
+
+        let array = JsObject::array_create(None, 0.0).expect("array");
+        assert!(array.extras.get().is_none());
+        assert_eq!(array.properties.borrow().len(), 1);
+        assert_eq!(array.properties.borrow().heap.capacity(), 0);
     }
 
     #[test]
@@ -7016,11 +6971,12 @@ mod tests {
                 .map(|(k, _)| k.display_string())
                 .collect::<Vec<_>>()
         };
-        // Inline path (capacity 2).
+        // Inline path (capacity 1).
         props.push((PropertyKey::from_utf8("a"), data(1.0)));
-        props.push((PropertyKey::from_utf8("b"), data(2.0)));
-        assert_eq!(keys(&props), ["a", "b"]);
+        assert_eq!(keys(&props), ["a"]);
+        assert_eq!(props.heap.capacity(), 0);
         // Spill path.
+        props.push((PropertyKey::from_utf8("b"), data(2.0)));
         props.push((PropertyKey::from_utf8("c"), data(3.0)));
         props.push((PropertyKey::from_utf8("d"), data(4.0)));
         assert_eq!(keys(&props), ["a", "b", "c", "d"]);
@@ -7033,19 +6989,32 @@ mod tests {
         let removed = props.remove(1);
         assert_eq!(removed.0.display_string(), "b");
         assert_eq!(keys(&props), ["a", "c", "d"]);
-        // Remove down into the inline region (len 3 -> 2 shrinks back).
+        // Remove down to the inline capacity (len 2 -> 1 shrinks back).
         let removed = props.remove(1);
         assert_eq!(removed.0.display_string(), "c");
         assert_eq!(keys(&props), ["a", "d"]);
         assert_eq!(props.len(), 2);
-        // Now inline: push again stays inline.
-        props.push((PropertyKey::from_utf8("e"), data(5.0)));
-        assert_eq!(keys(&props), ["a", "d", "e"]);
-        // Remove from the inline region (shift).
+        let removed = props.remove(1);
+        assert_eq!(removed.0.display_string(), "d");
+        assert_eq!(keys(&props), ["a"]);
+        assert_eq!(props.len(), 1);
+        assert_eq!(props.heap.capacity(), 0);
+        // Clone preserves content and order (inline).
+        let cloned = props.clone();
+        assert_eq!(
+            cloned
+                .iter()
+                .map(|(k, _)| k.display_string())
+                .collect::<Vec<_>>(),
+            ["a"]
+        );
+        // Remove from the inline region.
         let removed = props.remove(0);
         assert_eq!(removed.0.display_string(), "a");
-        assert_eq!(keys(&props), ["d", "e"]);
-        // Clone preserves content and order (both inline and spilled).
+        assert!(keys(&props).is_empty());
+        // Clone preserves content and order (spilled).
+        props.push((PropertyKey::from_utf8("d"), data(4.0)));
+        props.push((PropertyKey::from_utf8("e"), data(5.0)));
         let cloned = props.clone();
         assert_eq!(
             cloned
@@ -7081,17 +7050,20 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         // Non-spilled truncate: the inline tail must be dropped (the stale
-        // slots are unreachable once `len` shrinks).
+        // slot is unreachable once `len` shrinks).
+        props.push((PropertyKey::from_utf8("a"), data(1.0)));
+        props.truncate(0);
+        assert!(keys(&props).is_empty());
+        // Spill on the second entry, then truncate into the inline array: the
+        // heap tail is dropped and the prefix survives in `inline`.
         props.push((PropertyKey::from_utf8("a"), data(1.0)));
         props.push((PropertyKey::from_utf8("b"), data(2.0)));
+        assert_eq!(keys(&props), ["a", "b"]);
         props.truncate(1);
         assert_eq!(keys(&props), ["a"]);
-        // Refill through the inline path.
+        // Refill across the spill boundary, reusing the retained capacity.
         props.push((PropertyKey::from_utf8("c"), data(3.0)));
         assert_eq!(keys(&props), ["a", "c"]);
-        // Spill, then truncate into the inline array (the buildString
-        // `codePoints.length = 0` reset): the heap tail is dropped and the
-        // prefix survives in `inline`.
         for i in 0..4 {
             props.push((PropertyKey::from_utf8(&format!("n{i}")), data(i as f64)));
         }
@@ -7164,11 +7136,19 @@ mod tests {
                 .unwrap();
             assert_eq!(value.as_number(), Some(i as f64));
         }
-        assert!(obj.property_index.borrow().is_some());
+        assert!(
+            obj.extras
+                .get()
+                .is_some_and(|extras| extras.property_index.borrow().is_some())
+        );
         // An in-place value update keeps the index valid.
         obj.set_key(&PropertyKey::from_utf8("k5"), Value::Number(500.0), false)
             .unwrap();
-        assert!(obj.property_index.borrow().is_some());
+        assert!(
+            obj.extras
+                .get()
+                .is_some_and(|extras| extras.property_index.borrow().is_some())
+        );
         assert_eq!(
             obj.get_key(&PropertyKey::from_utf8("k5"))
                 .unwrap()
@@ -7180,17 +7160,29 @@ mod tests {
         // the new key resolves through it.
         obj.create_data_property(&JsString::from_utf8("k24"), Value::Number(24.0))
             .unwrap();
-        assert!(obj.property_index.borrow().is_some());
+        assert!(
+            obj.extras
+                .get()
+                .is_some_and(|extras| extras.property_index.borrow().is_some())
+        );
         assert_eq!(
             obj.get_key(&PropertyKey::from_utf8("k24"))
                 .unwrap()
                 .as_number(),
             Some(24.0)
         );
-        assert!(obj.property_index.borrow().is_some());
+        assert!(
+            obj.extras
+                .get()
+                .is_some_and(|extras| extras.property_index.borrow().is_some())
+        );
         // A delete invalidates; the removed key is gone, the rest remain.
         obj.delete(&JsString::from_utf8("k10")).unwrap();
-        assert!(obj.property_index.borrow().is_none());
+        assert!(
+            obj.extras
+                .get()
+                .is_none_or(|extras| extras.property_index.borrow().is_none())
+        );
         assert_eq!(
             obj.get_key(&PropertyKey::from_utf8("k10")).unwrap().kind(),
             ValueKind::Undefined
@@ -7601,6 +7593,7 @@ mod tests {
             !(*object).drop_releases_heap(),
             "a fresh object owns nothing"
         );
+        assert!(object.extras.get().is_none());
 
         object
             .create_data_property_key(&PropertyKey::from_utf8("a"), Value::Number(1.0))
@@ -7609,6 +7602,7 @@ mod tests {
             !(*object).drop_releases_heap(),
             "inline properties live in the object, not on the Rust heap"
         );
+        assert!(object.extras.get().is_none());
 
         for i in 0..INLINE_FIELDS + 1 {
             object
@@ -7624,16 +7618,16 @@ mod tests {
         );
 
         let private = JsObject::ordinary_object_create(None);
-        private.private_elements.borrow_mut().reserve(1);
+        private.private_elements_mut().reserve(1);
         assert!(
             (*private).drop_releases_heap(),
             "a reserved private-element vector owns its buffer"
         );
 
         let indexed = JsObject::ordinary_object_create(None);
-        *indexed.property_index.borrow_mut() = Some(std::collections::HashMap::with_hasher(
-            BuildHasherDefault::default(),
-        ));
+        *indexed.ensure_extras().property_index.borrow_mut() = Some(
+            std::collections::HashMap::with_hasher(BuildHasherDefault::default()),
+        );
         assert!(
             (*indexed).drop_releases_heap(),
             "a built key index owns its table"

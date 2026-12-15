@@ -243,3 +243,13 @@ outside int regions still probe the engine cell, and the object layout is still
 416 bytes per `JsObject` (design D6). The next structural lever is the object
 size split, then a template tier; the language sweep is the conformance gate
 for those.
+
+## 2026-12-15 — Object size split, slices 1-2
+
+`JsObject` payload fell from 416 to 272 bytes (GcBox 432 to 288; arena class
+448 to 288) by moving `property_index`, `private_elements`, `boxed` and
+`internal_fields` into a lazy `ObjectExtras` box behind `OnceCell` and shrinking
+`SmallProps` inline storage from 2 entries to 1 (`INLINE_PROPS = 1`). Ordinary
+deferred/map objects and dense arrays allocate no extras box; it is created
+only by private elements, boxed primitives, internal fields, or a built
+property index. `INLINE_FIELDS = 8` and all JIT-read offsets are unchanged.

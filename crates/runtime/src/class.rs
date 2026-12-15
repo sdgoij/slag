@@ -1350,8 +1350,7 @@ fn merge_private_accessor(
         _ => [None, None],
     };
     if let Some(existing) = obj
-        .private_elements
-        .borrow_mut()
+        .private_elements_mut()
         .iter_mut()
         .find(|existing| existing.name_id == element.name_id)
         && let crux::object::PrivateElementKind::Accessor {

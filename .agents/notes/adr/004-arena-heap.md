@@ -52,9 +52,12 @@ All GC-managed payloads are allocated in the thread-local `Heap` in
   incremental cycle's finishing slice share.
 - **The object footprint is a rounded class, not a byte count.** `JsObject`
   (`crates/crux/src/object.rs`) is pinned by a guard test
-  (`the_internal_field_slot_costs_no_arena_bytes`, currently `416` B); with the
-  16-byte header it rounds into the arena's 448-byte class. `INLINE_FIELDS = 8`
-  bounds the in-object `in_fields` array; keys past the cap are vector-pinned.
+  (`the_object_payload_stays_in_the_288_byte_arena_class`, currently `272` B);
+  with the 16-byte header that is 288 and rounds into the arena's 288-byte
+  class. The cold slots (`property_index`, `private_elements`, `boxed`,
+  `internal_fields`) live behind one lazy `ObjectExtras` box and
+  `INLINE_PROPS = 1`. `INLINE_FIELDS = 8` bounds the in-object `in_fields`
+  array; keys past the cap are vector-pinned.
 
 ## Consequences
 

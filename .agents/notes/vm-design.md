@@ -1,6 +1,6 @@
 # A new VM: research and design
 
-- Status: proposal partially implemented on `feature/vm2` behind `SLAG_VM=2`. Phase 0 (steady suite) and the Phase 1 interpreter exist: register bytecode, superinstructions, script slots with sync, int32 regions (dense-array reads, hoisted member reads and invariant expressions), per-site caches and a numeric leaf call lane. All six steady rows are faster than the default jitless path (see `perf.md` 2026-12-14), and all four test262 areas are green under `SLAG_VM=2` (2026-12-15: language 23726, built-ins 23821, annexB 1086, intl402 3365, zero failures). The object split and template tier are not started.
+- Status: proposal partially implemented on `feature/vm2` behind `SLAG_VM=2`. Phase 0 (steady suite) and the Phase 1 interpreter exist: register bytecode, superinstructions, script slots with sync, int32 regions (dense-array reads, hoisted member reads and invariant expressions), per-site caches and a numeric leaf call lane. All six steady rows are faster than the default jitless path (see `perf.md` 2026-12-14), and all four test262 areas are green under `SLAG_VM=2` (2026-12-15: language 23726, built-ins 23821, annexB 1086, intl402 3365, zero failures). The object split has landed slices 1-2 (lazy `ObjectExtras` + `INLINE_PROPS = 1`, 272 B payload / 288-byte arena class); the template tier is not started.
 - Scope: replaces the bytecode, the dispatch loop, the call and activation model, the value and object layout, and the tier plan. It reuses the parser and AST, the GC arena (retuned, not rewritten), strings, RegExp, and the builtins. If "from scratch" is meant to include the parser too, that is a different and larger program.
 - Evidence: the measurements below are from this repository's journal and from the experiments recorded there. Prior art is from general knowledge of V8, Lua, SpiderMonkey, Hermes and CPython, not fetched in this session.
 
@@ -15,7 +15,7 @@ These are constraints, not opinions. Each one has a number or a recorded experim
 | 3 | The reason for 2 is decode and indirection | a dispatch pays a field decode and, for several ops, a side-table lookup; the fat form pays neither | `perf.md` 2026-12-14 |
 | 4 | The fast path was always the fused register body | core path was 60 ns/iteration before it ran the same fused body as the Step path, 13.77 after | `perf.md` 2026-12-14 |
 | 5 | Interpreter speed is layout-fragile | 74-77 ms (month-old) against 90-96 ms (HEAD) on the same loop, with no single semantic commit responsible | this session, bisect invalid at a JIT-only commit |
-| 6 | Objects are heavy | `JsObject` 416 bytes, `INLINE_FIELDS = 8`, 16-byte arena granularity, 448-byte class | ADR 004, guard test |
+| 6 | Objects are heavy | `JsObject` 272 bytes after slices 1-2 (was 416), `INLINE_FIELDS = 8`, 16-byte arena granularity, 288-byte class | ADR 004, guard test |
 | 7 | Activations are heavy | 1440-byte `Vm` per non-leaf call, 128-byte `ExecutionContext`, five leaf lanes to avoid the first | ADR 007, program phase 6 |
 | 8 | Shapes are scanned, then indexed above a crossover | linear descriptor scan plus a lazy `FxHash` index above 16, property index above 16 | ADR 012, `map.rs` |
 | 9 | The JIT is mixed | wins 3-11x on hot numeric loops and the navier row, loses on compile-heavy and short rows, and its respecialization storms are recorded | ADR 008, `perf.md` |
@@ -78,7 +78,7 @@ Working name: VM2.
 
 - A shape owns the descriptor array and an `atom -> slot` index built once at fork; an object is a shape pointer plus a small inline slot array with an overflow vector.
 - Per-object caches move to a side table keyed by object id, or into the shape.
-- Target: about 128 bytes, from 416 (#6).
+- Target: about 128 bytes, from 272 (#6; 416 before slices 1-2).
 - Rationale: allocation volume and GC scan are proportional to object bytes; the 16-byte arena granularity means only whole-representation moves count.
 
 ### D7. Calls: one activation stack
