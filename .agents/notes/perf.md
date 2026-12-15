@@ -857,3 +857,9 @@ within host layout/noise drift). Corpus differential 83 files, 0 mismatches;
 test262 under `SLAG_VM=2` language 23726/23726, built-ins 23821/23821, annexB
 1086/1086, intl402 3365/3365; runtime lib suite 1369 passed; clippy
 -D warnings and cargo fmt clean.
+
+The switch slice accidentally dropped `#[inline(always)]` from
+`numeric_fast_binary_op`, regressing unrelated VM2 loops by ~20%; the
+attribute is restored in the follow-up fix (`control/switch_dispatch.js` now
+0.640x, `objects/destructure.js` 1.084x, `objects/warm_store.js` 1.104x,
+`globals/nested_read.js` 0.977x, `objects/compound_assign.js` 1.106x).

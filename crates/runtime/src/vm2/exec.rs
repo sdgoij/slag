@@ -4333,6 +4333,7 @@ fn strict_equal_fast(left: Value, right: Value) -> bool {
     }
 }
 
+#[inline(always)]
 fn numeric_fast_binary_op(operator: BinaryOp, left: Value, right: Value) -> Option<Value> {
     let (Some(a), Some(b)) = (left.as_number(), right.as_number()) else {
         return None;
