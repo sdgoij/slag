@@ -5428,8 +5428,11 @@ fn try_read_object_property(
             return Some(value);
         }
     }
+    if let Some(value) = crate::ir::Vm::member_chain_get(agent, &base_value, name) {
+        return Some(value);
+    }
     try_read_object_property_slow(
-        agent, chunk, object, base_value, site, name, read_index, object_id, generation,
+        agent, chunk, object, site, name, read_index, object_id, generation,
     )
 }
 
@@ -5440,7 +5443,6 @@ fn try_read_object_property_slow(
     agent: &mut crate::agent::Agent,
     chunk: &Chunk,
     object: Handle<crux::object::JsObject>,
-    base_value: Value,
     site: usize,
     name: crux::AtomId,
     read_index: usize,
@@ -5509,14 +5511,6 @@ fn try_read_object_property_slow(
                 value = Some(found);
             }
         }
-    }
-    if value.is_none() {
-        // A prototype-chain read: the shared chain cache re-validates the
-        // walked links instead of re-walking them. Its value belongs to the
-        // found link and is stored in THAT link's member value cell, never in
-        // the receiver's (a JIT probe validates the receiver cell on identity,
-        // name and generation only, without the chain protection).
-        return crate::ir::Vm::member_chain_get(agent, &base_value, name);
     }
     let value = value?;
     agent.roots.member_value_cells[read_index].set(crate::ir::MemberValueCell {

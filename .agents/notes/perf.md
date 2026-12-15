@@ -1001,3 +1001,26 @@ Paired timing (direct file runs, rounds=5): `calls/direct_leaf.js` 1.10–1.12x
 differential 83 files, 0 mismatches; test262 under `SLAG_VM=2` language
 23726/23726, built-ins 23821/23821, annexB 1086/1086, intl402 3365/3365;
 runtime lib suite 1369 passed; clippy -D warnings and cargo fmt clean.
+
+## 2026-12-15 — VM2 probes the proto chain cache before own reads
+
+`objects/proto_read.js` (`o.m`/`o.n` on a receiver with one own property and
+one prototype link) was 1.10–1.13x slower than default jitless. VM2's inline own
+read missed its warm/shape cells every time, then the cold slow path scanned
+the receiver's map and property vector (profile: `Map::find` 16.3%,
+`try_read_object_property_slow` 11.2%) before finally calling
+`member_chain_get`. Default's `get_member_name` probes the chain cache first,
+because a chain hit proves the receiver owns no such name.
+
+- `try_read_object_property` now calls `Vm::member_chain_get` after the warm
+and shape-cell own-read checks miss and before the cold own-resolution slow
+path; the duplicate trailing chain call in the slow path is removed.
+
+Paired timing (direct file runs, rounds=5): `objects/proto_read.js`
+1.13x -> 0.86x default jitless (20M-loop probe 1.11x -> 0.84x);
+`objects/own_read.js` 0.59x; `opcost/proto_method_call.js` 0.87x;
+`objects/many_objects_read.js` 1.03x and `objects/destructure.js` 1.07x
+(host drift on rows this does not touch). Corpus differential 83 files, 0
+mismatches; test262 under `SLAG_VM=2` language 23726/23726, built-ins
+23821/23821, annexB 1086/1086, intl402 3365/3365; runtime lib suite 1369
+passed; clippy -D warnings and cargo fmt clean.
