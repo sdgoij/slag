@@ -1125,8 +1125,17 @@ impl Compiler {
     }
 
     fn compile_literal(&mut self, literal: &syntax::ast::Literal) -> Result<u8, JsError> {
-        use syntax::ast::Literal;
         let dest = self.alloc()?;
+        self.compile_literal_into(literal, dest)?;
+        Ok(dest)
+    }
+
+    fn compile_literal_into(
+        &mut self,
+        literal: &syntax::ast::Literal,
+        dest: u8,
+    ) -> Result<(), JsError> {
+        use syntax::ast::Literal;
         match literal {
             Literal::Null => {
                 self.emit(op::LOAD_NULL, dest, 0, 0);
@@ -1169,7 +1178,43 @@ impl Compiler {
                 self.next_reg = mark;
             }
         }
-        Ok(dest)
+        Ok(())
+    }
+
+    /// Compile `expr` directly into the already-reserved register `dest` when
+    /// it is a simple load, so call blocks and literals avoid a temp register
+    /// and a following `MOVE`.
+    fn compile_expr_to(&mut self, expr: &Expr, dest: u8) -> Result<(), JsError> {
+        let mark = self.next_reg;
+        if !self.compile_expr_into(expr, dest)? {
+            let value = self.compile_expr(expr)?;
+            self.emit(op::MOVE, dest, value, 0);
+        }
+        self.next_reg = mark;
+        Ok(())
+    }
+
+    fn compile_expr_into(&mut self, expr: &Expr, dest: u8) -> Result<bool, JsError> {
+        match &expr.kind {
+            ExprKind::Paren(inner) => self.compile_expr_into(inner, dest),
+            ExprKind::Ident(atom) => {
+                match self.resolve_local(*atom) {
+                    Some(binding) => self.emit_load_binding(*atom, binding, dest),
+                    None => self.emit_load_global(dest, *atom),
+                }
+                Ok(true)
+            }
+            ExprKind::Literal(literal) => {
+                self.compile_literal_into(literal, dest)?;
+                Ok(true)
+            }
+            ExprKind::This => {
+                self.needs_this = true;
+                self.emit(op::LOAD_THIS, dest, 0, 0);
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
     }
 
     fn compile_tagged_template(
@@ -1192,10 +1237,7 @@ impl Compiler {
         let mark = self.next_reg;
         match &tag.kind {
             ExprKind::Member(member) if !member.optional => {
-                let object_mark = self.next_reg;
-                let object = self.compile_expr(&member.object)?;
-                self.emit(op::MOVE, block + 1, object, 0);
-                self.next_reg = object_mark;
+                self.compile_expr_to(&member.object, block + 1)?;
                 match &member.property {
                     MemberProperty::Name(atom) => {
                         let site = self.alloc_member_site();
@@ -1213,20 +1255,14 @@ impl Compiler {
                 }
             }
             _ => {
-                let callee_mark = self.next_reg;
-                let callee = self.compile_expr(tag)?;
-                self.emit(op::MOVE, block, callee, 0);
+                self.compile_expr_to(tag, block)?;
                 self.emit(op::LOAD_UNDEFINED, block + 1, 0, 0);
-                self.next_reg = callee_mark;
             }
         }
         self.next_reg = mark;
         for (index, expr) in quasi.exprs.iter().enumerate() {
-            let value_mark = self.next_reg;
-            let value = self.compile_expr(expr)?;
             let slot = block + 3 + index as u8;
-            self.emit(op::MOVE, slot, value, 0);
-            self.next_reg = value_mark;
+            self.compile_expr_to(expr, slot)?;
         }
         self.next_reg = mark;
         let site = self.template_objects.len() as u32;
@@ -1666,10 +1702,7 @@ impl Compiler {
         let mut apply_kind = None;
         match &call.callee.kind {
             ExprKind::Member(member) if !member.optional => {
-                let mark = self.next_reg;
-                let object = self.compile_expr(&member.object)?;
-                self.emit(op::MOVE, block + 1, object, 0);
-                self.next_reg = mark;
+                self.compile_expr_to(&member.object, block + 1)?;
                 match &member.property {
                     MemberProperty::Name(atom) => {
                         let site = self.alloc_member_site();
@@ -1695,21 +1728,15 @@ impl Compiler {
                 }
             }
             _ => {
-                let mark = self.next_reg;
-                let callee = self.compile_expr(&call.callee)?;
-                self.emit(op::MOVE, block, callee, 0);
+                self.compile_expr_to(&call.callee, block)?;
                 self.emit(op::LOAD_UNDEFINED, block + 1, 0, 0);
-                self.next_reg = mark;
             }
         }
         for (index, argument) in call.args.iter().enumerate() {
             let Argument::Expr(argument) = argument else {
                 return self.unsupported("spread arguments");
             };
-            let mark = self.next_reg;
-            let value = self.compile_expr(argument)?;
-            self.emit(op::MOVE, block + 2 + index as u8, value, 0);
-            self.next_reg = mark;
+            self.compile_expr_to(argument, block + 2 + index as u8)?;
         }
         if let Some(kind) = apply_kind {
             if sync {
@@ -1764,18 +1791,12 @@ impl Compiler {
         let dest = self.alloc()?;
         let base = self.next_reg;
         let block = self.alloc_range(1 + argc as u16)?;
-        let mark = self.next_reg;
-        let callee = self.compile_expr(&new.callee)?;
-        self.emit(op::MOVE, block, callee, 0);
-        self.next_reg = mark;
+        self.compile_expr_to(&new.callee, block)?;
         for (index, argument) in new.args.iter().enumerate() {
             let Argument::Expr(argument) = argument else {
                 return self.unsupported("spread arguments");
             };
-            let mark = self.next_reg;
-            let value = self.compile_expr(argument)?;
-            self.emit(op::MOVE, block + 1 + index as u8, value, 0);
-            self.next_reg = mark;
+            self.compile_expr_to(argument, block + 1 + index as u8)?;
         }
         if sync {
             self.emit_script_flush();
@@ -1801,10 +1822,7 @@ impl Compiler {
             let ArrayElement::Expr(expr) = element else {
                 return self.unsupported("array holes and spread");
             };
-            let mark = self.next_reg;
-            let value = self.compile_expr(expr)?;
-            self.emit(op::MOVE, elements + index as u8, value, 0);
-            self.next_reg = mark;
+            self.compile_expr_to(expr, elements + index as u8)?;
         }
         self.emit(op::NEW_ARRAY, dest, elements, count as u8);
         self.next_reg = base;

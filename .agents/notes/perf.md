@@ -978,3 +978,26 @@ ranking: VM2 ahead on 60 of 83 rows, worst laggard `calls/direct_leaf.js` at
 language 23726/23726, built-ins 23821/23821, annexB 1086/1086, intl402
 3365/3365; runtime lib suite 1369 passed; clippy -D warnings and cargo fmt
 clean.
+
+## 2026-12-15 — VM2 direct-into-register operands for call blocks
+
+`calls/direct_leaf.js` (`s += leaf(i)` in a 2M loop) compiled each call
+operand as `LOAD_LOCAL temp, slot` followed by `MOVE block+N, temp`: four
+redundant instructions per iteration for the callee and one argument, with the
+same pattern in every call, `new`, and array literal.
+
+- `compile_expr_to(expr, dest)` writes simple `Ident`, `Literal`, `This` and
+parenthesized expressions straight into the reserved destination register; it
+falls back to `compile_expr` + `MOVE` for complex expressions and restores
+`next_reg` as before.
+- Used for call callee/receiver and argument slots, `new` callee/arguments,
+array literal elements, and tagged-template tag/substitutions.
+
+Paired timing (direct file runs, rounds=5): `calls/direct_leaf.js` 1.10–1.12x
+-> 0.83–0.97x default jitless (20M-loop probe 1.127x -> 0.913x);
+`opcost/js_call.js` 1.04x -> 0.99x; `calls/method_call.js` 0.77x;
+`calls/construct_churn.js` 0.78x; `opcost/array_alloc.js` 1.00x;
+`objects/warm_store.js` 1.06x (host/layout drift on untouched rows). Corpus
+differential 83 files, 0 mismatches; test262 under `SLAG_VM=2` language
+23726/23726, built-ins 23821/23821, annexB 1086/1086, intl402 3365/3365;
+runtime lib suite 1369 passed; clippy -D warnings and cargo fmt clean.
