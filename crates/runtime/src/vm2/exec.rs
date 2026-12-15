@@ -17,18 +17,19 @@ use crux::object::{INLINE_FIELDS, ObjectKind, PropertyKind};
 use crux::property::PropertyKey;
 use crux::string::JsString;
 use crux::value::{Value, ValueKind};
-use syntax::ast::{BinaryOp, UnaryOp};
+use syntax::ast::{BinaryOp, BindingElement, Function as FunctionAst, UnaryOp};
 
+use crate::class::{AccessorRequest, ClassFactory, ClassSlot, DefaultClassFactory};
 use crate::context::{
-    ExecutionContext, Reference, ReferenceBase, get_value, initialize_referenced_binding,
-    put_value, resolve_binding_from,
+    ExecutionContext, PrivateEnvironment, Reference, ReferenceBase, get_value,
+    initialize_referenced_binding, put_value, resolve_binding_from,
 };
 use crate::env::{EnvRecord, EnvRef, new_declarative_environment};
 
 use super::bytecode::{
-    BindingCell, CallCell, Chunk, FunctionCreation, FunctionSource, FunctionTemplate, GlobalName,
-    IntBindingTarget, MemberCell, ObjectSite, ObjectSiteKey, ObjectSiteKind, PrimitiveCell,
-    ScriptSlotPair, SuperStep, op,
+    BindingCell, CallCell, Chunk, ClassSite, FunctionCreation, FunctionSource, FunctionTemplate,
+    GlobalName, IntBindingTarget, MemberCell, ObjectSite, ObjectSiteKey, ObjectSiteKind,
+    PrimitiveCell, ScriptSlotPair, SuperStep, op,
 };
 
 /// Run a compiled script body to completion and return the completion value.
@@ -62,6 +63,7 @@ pub fn run(agent: &mut crate::agent::Agent, chunk: Chunk) -> Result<Value, JsErr
         for_in_base: 0,
         for_of_base: 0,
         handlers: Vec::new(),
+        class_stack: Vec::new(),
     });
     let mut state = ExecState {
         stack,
@@ -269,6 +271,14 @@ struct TryHandler {
     env: EnvRef,
     env_stack_len: u32,
     err_reg: u8,
+    class_depth: usize,
+}
+
+struct ClassEvalState {
+    class_env: EnvRef,
+    class_private_env: Handle<PrivateEnvironment>,
+    outer_private_env: Option<Handle<PrivateEnvironment>>,
+    outer_env: EnvRef,
 }
 
 enum ForOfEntry {
@@ -309,6 +319,7 @@ struct Frame {
     for_in_base: usize,
     for_of_base: usize,
     handlers: Vec<TryHandler>,
+    class_stack: Vec<ClassEvalState>,
 }
 
 struct ExecState {
@@ -418,9 +429,10 @@ fn execute(agent: &mut crate::agent::Agent, state: &mut ExecState) -> Result<Val
                         frame.builder.materialize(regs);
                     }
                 }
-                let Some(returning) = frames.pop() else {
+                let Some(mut returning) = frames.pop() else {
                     return Err(malformed("no frame to return from"));
                 };
+                restore_class_states(agent, &mut returning.class_stack, 0);
                 if returning.flags & FRAME_CONTEXT_PUSHED != 0 {
                     agent.roots.execution_context_stack.pop();
                 }
@@ -499,6 +511,7 @@ fn route_vm2_error(
             let value = crate::builtins::error::to_throwable(agent, &error)?;
             error = error.with_value(value);
         }
+        let frame_count = frames.len();
         let Some(frame) = frames.last_mut() else {
             return Err(error);
         };
@@ -516,6 +529,7 @@ fn route_vm2_error(
                 frame.builder.materialize(regs);
             }
             let thrown = crate::promise::error_value(agent, &error);
+            restore_class_states(agent, &mut frame.class_stack, handler.class_depth);
             env_stack.truncate(handler.env_stack_len as usize);
             agent.running_context_mut()?.lexical_environment = handler.env;
             frame.env = handler.env;
@@ -526,12 +540,14 @@ fn route_vm2_error(
             *slot = thrown;
             return Ok(());
         }
-        if frames.len() == 1 {
+        if frame_count == 1 {
+            restore_class_states(agent, &mut frame.class_stack, 0);
             return Err(error);
         }
-        let Some(returning) = frames.pop() else {
+        let Some(mut returning) = frames.pop() else {
             return Err(error);
         };
+        restore_class_states(agent, &mut returning.class_stack, 0);
         if returning.flags & FRAME_CONTEXT_PUSHED != 0 {
             agent.roots.execution_context_stack.pop();
         }
@@ -551,6 +567,302 @@ fn route_vm2_error(
             ints.truncate(base);
         }
         stack_root.set_len(stack.len());
+    }
+}
+
+fn restore_class_states(
+    agent: &mut crate::agent::Agent,
+    classes: &mut Vec<ClassEvalState>,
+    depth: usize,
+) {
+    while classes.len() > depth {
+        let Some(state) = classes.pop() else {
+            break;
+        };
+        if let Ok(mut context) = agent.running_context_mut() {
+            context.lexical_environment = state.outer_env;
+            context.private_environment = state.outer_private_env;
+        }
+    }
+}
+
+fn class_begin(
+    agent: &mut crate::agent::Agent,
+    class: &syntax::ast::Class,
+    outer_env: EnvRef,
+    classes: &mut Vec<ClassEvalState>,
+) -> Result<EnvRef, JsError> {
+    let class_env = new_declarative_environment(Some(outer_env));
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_box(outer_env);
+    roots.root_box(class_env);
+    if let Some(name) = class.name.map(crux::lookup) {
+        class_env.create_immutable_binding(&name, true)?;
+    }
+    let outer_private_env = agent.running_context()?.private_environment;
+    let class_private_env = crate::context::new_private_environment(outer_private_env);
+    roots.root_box(class_private_env);
+    {
+        let mut names = class_private_env.names.borrow_mut();
+        for element in &class.elements {
+            let Some(atom) = crate::class::private_element_name(element) else {
+                continue;
+            };
+            let description =
+                JsString::from_utf8(&format!("#{}", crux::lookup(atom).to_string_lossy()));
+            if !names.iter().any(|name| name.description == description) {
+                names.push(crate::context::new_private_name(description));
+            }
+        }
+    }
+    agent.running_context_mut()?.lexical_environment = class_env;
+    agent.running_context_mut()?.private_environment = Some(class_private_env);
+    classes.push(ClassEvalState {
+        class_env,
+        class_private_env,
+        outer_private_env,
+        outer_env,
+    });
+    Ok(class_env)
+}
+
+fn class_finish(
+    agent: &mut crate::agent::Agent,
+    chunk: &Chunk,
+    site: &ClassSite,
+    regs: &[Value],
+    state: ClassEvalState,
+) -> Result<Value, JsError> {
+    let mut keys: Vec<Option<PropertyKey>> = Vec::with_capacity(site.key_count as usize);
+    for offset in 0..site.key_count {
+        let slot = site.key_base as usize + offset as usize;
+        let Some(value) = regs.get(slot).copied() else {
+            return Err(malformed("class key register out of range"));
+        };
+        let key = crate::context::to_property_key(agent, &value)?;
+        keys.push(Some(key));
+    }
+    let mut factory = Vm2ClassFactory { chunk, site };
+    crate::class::class_definition_evaluation_with_scope_and_factory(
+        agent,
+        &site.class,
+        site.binding,
+        state.class_env,
+        state.class_private_env,
+        state.outer_private_env,
+        state.outer_env,
+        None,
+        &keys,
+        &mut factory,
+    )
+}
+
+struct Vm2ClassFactory<'a> {
+    chunk: &'a Chunk,
+    site: &'a ClassSite,
+}
+
+impl Vm2ClassFactory<'_> {
+    fn template_at(&self, index: usize) -> Result<Rc<FunctionTemplate>, JsError> {
+        self.chunk
+            .functions
+            .get(index)
+            .cloned()
+            .ok_or_else(|| malformed("class function template index out of range"))
+    }
+
+    fn slot_template(&self, slot: ClassSlot) -> Result<Rc<FunctionTemplate>, JsError> {
+        let Some(element_index) = slot.element_index else {
+            return Err(malformed("class slot without an element"));
+        };
+        let Some(Some(index)) = self.site.elements.get(element_index).copied() else {
+            return Err(malformed("class element template missing"));
+        };
+        self.template_at(index)
+    }
+}
+
+impl ClassFactory for Vm2ClassFactory<'_> {
+    fn class_constructor(
+        &mut self,
+        agent: &mut crate::agent::Agent,
+        slot: ClassSlot,
+        function: &FunctionAst,
+        class_env: EnvRef,
+        strict: bool,
+        source: Option<JsString>,
+    ) -> Result<Value, JsError> {
+        let template = self.slot_template(slot)?;
+        let ctor_source = crate::function::capture_source(agent, function.span);
+        let body = crate::function::shared_function_body(agent, function, ctor_source.as_ref());
+        let params = crate::function::shared_params(&body, &function.params);
+        let value = crate::function::instantiate_class_constructor(
+            agent, params, body, class_env, strict, source,
+        )?;
+        attach_vm2_function_template(agent, &value, &template);
+        Ok(value)
+    }
+
+    fn default_constructor(
+        &mut self,
+        agent: &mut crate::agent::Agent,
+        slot: ClassSlot,
+        derived: bool,
+        class_env: EnvRef,
+        strict: bool,
+        source: Option<JsString>,
+    ) -> Result<Value, JsError> {
+        if derived {
+            return <DefaultClassFactory as ClassFactory>::default_constructor(
+                &mut DefaultClassFactory,
+                agent,
+                slot,
+                derived,
+                class_env,
+                strict,
+                source,
+            );
+        }
+        let template = self.template_at(self.site.default_constructor)?;
+        let value = crate::function::instantiate_class_constructor(
+            agent,
+            std::rc::Rc::from(Vec::<BindingElement>::new()),
+            crate::function::default_constructor_body(false),
+            class_env,
+            strict,
+            source,
+        )?;
+        attach_vm2_function_template(agent, &value, &template);
+        Ok(value)
+    }
+
+    fn method(
+        &mut self,
+        agent: &mut crate::agent::Agent,
+        slot: ClassSlot,
+        _function: &FunctionAst,
+        class_env: EnvRef,
+        _strict: bool,
+    ) -> Result<Value, JsError> {
+        let template = self.slot_template(slot)?;
+        instantiate_vm2_function(agent, &template, class_env)
+    }
+
+    fn accessor(
+        &mut self,
+        agent: &mut crate::agent::Agent,
+        slot: ClassSlot,
+        _request: AccessorRequest<'_>,
+        _span: crux::Span,
+        class_env: EnvRef,
+        _strict: bool,
+    ) -> Result<Value, JsError> {
+        let template = self.slot_template(slot)?;
+        instantiate_vm2_function(agent, &template, class_env)
+    }
+
+    fn static_field_initializer(
+        &mut self,
+        agent: &mut crate::agent::Agent,
+        slot: ClassSlot,
+        init: &syntax::ast::Expr,
+        class_env: EnvRef,
+        strict: bool,
+    ) -> Result<Value, JsError> {
+        <DefaultClassFactory as ClassFactory>::static_field_initializer(
+            &mut DefaultClassFactory,
+            agent,
+            slot,
+            init,
+            class_env,
+            strict,
+        )
+    }
+
+    fn static_block(
+        &mut self,
+        agent: &mut crate::agent::Agent,
+        slot: ClassSlot,
+        block: &syntax::ast::Block,
+        class_env: EnvRef,
+        strict: bool,
+    ) -> Result<Value, JsError> {
+        <DefaultClassFactory as ClassFactory>::static_block(
+            &mut DefaultClassFactory,
+            agent,
+            slot,
+            block,
+            class_env,
+            strict,
+        )
+    }
+}
+
+fn attach_vm2_function_template(
+    agent: &mut crate::agent::Agent,
+    value: &Value,
+    template: &Rc<FunctionTemplate>,
+) {
+    if let ValueKind::Function(function) = value.kind() {
+        if template.this_writes.0 > 0 {
+            crate::ir::store_construct_patterns(agent, function.id(), template.this_writes);
+        }
+        if !template.fallback {
+            register_vm2_function(function.id(), Rc::clone(template));
+        }
+    }
+}
+
+fn reject_class_constructor_call(
+    agent: &mut crate::agent::Agent,
+    callee: &Value,
+) -> Result<(), JsError> {
+    let ValueKind::Function(function) = callee.kind() else {
+        return Ok(());
+    };
+    if !matches!(function.kind, crux::function::FunctionKind::EcmaScript) {
+        return Ok(());
+    }
+    let realm = {
+        let Some(data) = agent.ecma_function(&function.id()) else {
+            return Ok(());
+        };
+        data.is_class_constructor.then_some(data.realm)
+    };
+    if let Some(realm) = realm {
+        let error = JsError::new(
+            ErrorKind::TypeError,
+            "Class constructor cannot be invoked without 'new'".into(),
+        );
+        return Err(crate::function::realm_throwable(agent, error, realm)?);
+    }
+    Ok(())
+}
+
+fn construct_fast_path_allowed(agent: &crate::agent::Agent, callee: &Value) -> bool {
+    let ValueKind::Function(function) = callee.kind() else {
+        return true;
+    };
+    if !matches!(function.kind, crux::function::FunctionKind::EcmaScript) {
+        return true;
+    }
+    let Some(data) = agent.ecma_function(&function.id()) else {
+        return false;
+    };
+    if matches!(
+        data.constructor_kind,
+        crate::function::ConstructorKind::Derived
+    ) || data.default_derived
+    {
+        return false;
+    }
+    match &data.class_parts {
+        Some(parts) => {
+            parts.fields.is_empty()
+                && parts.private_methods.is_empty()
+                && parts.decorator_initializers.is_empty()
+        }
+        None => true,
     }
 }
 
@@ -760,6 +1072,7 @@ fn push_vm2_frame(
         for_in_base,
         for_of_base,
         handlers: Vec::new(),
+        class_stack: Vec::new(),
     });
     Ok(())
 }
@@ -786,6 +1099,7 @@ fn run_frame(
         for_in: frame_for_in,
         for_of_base: frame_for_of_base,
         handlers: frame_handlers,
+        class_stack: frame_classes,
         ..
     } = frame;
     let base = *frame_base as usize;
@@ -814,12 +1128,12 @@ fn run_frame(
     // the chunk creates no env of its own and no entry-chain record binds any
     // name the chunk reads globally. `None` sends every global access through
     // the full resolve.
-    let global_cells = if chunk.scopes.is_empty() {
+    let global_cells = if chunk.scopes.is_empty() && chunk.classes.is_empty() {
         global_cells_for_frame(env, chunk)
     } else {
         GlobalCells::NONE
     };
-    let strict = *frame_flags & FRAME_STRICT != 0;
+    let mut strict = *frame_flags & FRAME_STRICT != 0 || !frame_classes.is_empty();
     let mut int_region: Option<usize> = None;
     let mut int_valid = true;
     let mut int_exit = 0usize;
@@ -1075,6 +1389,7 @@ fn run_frame(
                 let this = regs[block + 1];
                 let args_start_rel = block + 2;
                 let args_end_rel = args_start_rel + argc;
+                reject_class_constructor_call(agent, &callee)?;
                 if let Some(pinned) = call_chunk_for(chunk, site, &callee) {
                     if pinned.get().method_leaf
                         && let Some(value) = try_method_leaf_call(
@@ -1381,6 +1696,7 @@ fn run_frame(
                     env,
                     env_stack_len: env_stack.len() as u32,
                     err_reg: a as u8,
+                    class_depth: frame_classes.len(),
                 });
             }
             op::TRY_POP => {
@@ -1751,6 +2067,32 @@ fn run_frame(
                     return Err(malformed("import call destination register out of range").into());
                 };
                 *slot = promise;
+            }
+            op::CLASS_BEGIN => {
+                let site_index = imm!() as usize;
+                let Some(site) = chunk.classes.get(site_index) else {
+                    return Err(malformed("class site index out of range").into());
+                };
+                env = class_begin(agent, &site.class, env, frame_classes)?;
+                strict = true;
+            }
+            op::CLASS_FINISH => {
+                let site_index = imm!() as usize;
+                let Some(site) = chunk.classes.get(site_index) else {
+                    return Err(malformed("class site index out of range").into());
+                };
+                let Some(state) = frame_classes.pop() else {
+                    return Err(malformed("CLASS_FINISH without CLASS_BEGIN").into());
+                };
+                env = state.outer_env;
+                strict = *frame_flags & FRAME_STRICT != 0 || !frame_classes.is_empty();
+                if let Ok(mut context) = agent.running_context_mut() {
+                    context.lexical_environment = state.outer_env;
+                    context.private_environment = state.outer_private_env;
+                }
+                let value = class_finish(agent, chunk, site, regs, state)?;
+                regs[a] = value;
+                sync_frame!();
             }
             op::INT_GET_PROP => {
                 let name = imm!();
@@ -3653,6 +3995,9 @@ fn call_apply_op(
             format!("{what} must be called on a function"),
         ));
     }
+    if kind == ApplyKind::Apply {
+        reject_class_constructor_call(agent, &receiver)?;
+    }
     let this_arg = if argc > 0 {
         registers
             .get(args_start)
@@ -3754,6 +4099,7 @@ fn dispatch_call(
     argc: usize,
     leaf_regs: &mut [Value],
 ) -> Result<ApplyOutcome, JsError> {
+    reject_class_constructor_call(agent, &callee)?;
     if let Some(pinned) = call_chunk_for(chunk, site, &callee) {
         if pinned.get().method_leaf
             && let Some(value) = try_method_leaf_call(
@@ -4038,6 +4384,7 @@ fn new_op(
     let args_start_rel = block + 1;
     let args_end_rel = args_start_rel + argc;
     if crate::function::is_constructor(agent, &callee)
+        && construct_fast_path_allowed(agent, &callee)
         && let Some(pinned) = call_chunk_for(chunk, site, &callee)
     {
         let constructed = crate::function::construct_this_object(agent, &callee)?;
@@ -5258,14 +5605,7 @@ fn instantiate_vm2_function(
             )?
         }
     };
-    if let ValueKind::Function(function) = value.kind() {
-        if template.this_writes.0 > 0 {
-            crate::ir::store_construct_patterns(agent, function.id(), template.this_writes);
-        }
-        if !template.fallback {
-            register_vm2_function(function.id(), Rc::clone(template));
-        }
-    }
+    attach_vm2_function_template(agent, &value, template);
     Ok(value)
 }
 
@@ -7354,6 +7694,7 @@ mod tests {
             object_sites: Vec::new(),
             fast_objects: Vec::new(),
             template_objects: Vec::new(),
+            classes: Vec::new(),
             context_free: false,
             env_leaf: false,
             method_leaf: false,
@@ -7558,6 +7899,7 @@ mod tests {
             for_in_base: 0,
             for_of_base: 0,
             handlers: Vec::new(),
+            class_stack: Vec::new(),
         }];
         let mut stack = vec![Value::Undefined, Value::Number(5.0)];
         let stack_root = StackRoot::new(&stack);

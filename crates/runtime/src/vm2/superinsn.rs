@@ -550,6 +550,7 @@ mod tests {
             object_sites: Vec::new(),
             fast_objects: Vec::new(),
             template_objects: Vec::new(),
+            classes: Vec::new(),
             context_free: false,
             env_leaf: false,
             method_leaf: false,

@@ -2055,7 +2055,7 @@ mod tests {
     fn unsupported_top_level_scripts_fall_back() {
         let mut agent = Agent::new();
         let _realm = agent.initialize_host_defined_realm().expect("realm");
-        let program = parser::parse_script("class A {}").expect("parse");
+        let program = parser::parse_script("class A extends Object {}").expect("parse");
         assert!(matches!(
             super::try_run_script(&mut agent, &program, false),
             Ok(None)
@@ -3730,5 +3730,275 @@ mod tests {
                 "fuse {fuse}"
             );
         }
+    }
+
+    #[test]
+    fn base_classes_lower_with_methods_accessors_and_descriptors() {
+        assert_text_both(
+            "class A {
+\
+             constructor(x) { this.x = x; }
+\
+             m(y) { return this.x + y; }
+\
+             get g() { return this.x * 2; }
+\
+             set s(v) { this.x = v; }
+\
+             static st() { return 'st'; }
+\
+             }
+\
+             var a = new A(3);
+\
+             a.s = 5;
+\
+             var d = Object.getOwnPropertyDescriptor(A.prototype, 'm');
+\
+             var p = Object.getOwnPropertyDescriptor(A, 'prototype');
+\
+             [
+\
+               a.m(2), a.g, A.st(), A.name, A.length,
+\
+               typeof A.prototype.m, d.writable, d.enumerable, d.configurable,
+\
+               p.writable, p.enumerable, p.configurable,
+\
+               Object.keys(A.prototype).length, a instanceof A,
+\
+             ].join('|')",
+            "7|10|st|A|1|function|true|false|true|false|false|false|0|true",
+        );
+        assert_number_both(
+            "class A { constructor(x) { this.x = x; } m() { return this.x; } }
+\
+             var a = new A(4);
+\
+             a.m.call({ x: 9 })",
+            9.0,
+        );
+        assert_number_both(
+            "class A { constructor() { return { z: 7 }; } }
+\
+             new A().z",
+            7.0,
+        );
+        assert_number_both(
+            "class A { constructor() { return 5; } }
+\
+             new A() instanceof A ? 1 : 0",
+            1.0,
+        );
+    }
+
+    #[test]
+    fn computed_class_element_names_lower_in_source_order() {
+        assert_text_both(
+            "var key = 'comp';
+\
+             var str = { toString() { return 'str'; } };
+\
+             class C {
+\
+               [key]() { return 1; }
+\
+               get [str]() { return 2; }
+\
+               set [str](v) { this.v = v; }
+\
+             }
+\
+             var c = new C();
+\
+             c.str = 9;
+\
+             [c.comp(), c.str, c.v, C.prototype.comp.name].join(':')",
+            "1:2:9:comp",
+        );
+        assert_text_both(
+            "var order = '';
+\
+             function key(name) { return { toString() { order += name; return name; } }; }
+\
+             class C {
+\
+               [key('a')]() {}
+\
+               [key('b')]() {}
+\
+               m() {}
+\
+               [key('c')]() {}
+\
+             }
+\
+             order",
+            "abc",
+        );
+    }
+
+    #[test]
+    fn class_default_constructor_and_named_evaluation() {
+        assert_text_both(
+            "let C = class {};
+\
+             var D; D = class {};
+\
+             var obj = { foo: class {} };
+\
+             class E {}
+\
+             [C.name, D.name, obj.foo.name, E.name, C.length,
+\
+              new E() instanceof E, typeof new C().constructor].join(':')",
+            "C:D:foo:E:0:true:function",
+        );
+        assert_number_both(
+            "var obj = { m: class { n() { return this.constructor.name; } } };
+\
+             new obj.m().n() === 'm' ? 1 : 0",
+            1.0,
+        );
+    }
+
+    #[test]
+    fn class_captures_outer_bindings_and_enforces_tdz() {
+        assert_number_both(
+            "function make(x) {
+\
+               class C { m() { return x; } get g() { return x + 1; } }
+\
+               var c = new C();
+\
+               return c.m() * 10 + c.g;
+\
+             }
+\
+             make(4)",
+            45.0,
+        );
+        assert_number_both(
+            "class K { self() { return K; } }
+\
+             new K().self() === K ? 1 : 0",
+            1.0,
+        );
+        assert_number_both(
+            "var out = 0;
+\
+             try { { C; class C {} } } catch (e) { out = e instanceof ReferenceError ? 1 : 2; }
+\
+             out",
+            1.0,
+        );
+        assert_number_both(
+            "var out = 0;
+\
+             try { class C { [undefined_key = 1]() {} } }
+\
+             catch (e) { out = e instanceof ReferenceError ? 1 : 2; }
+\
+             out + (typeof undefined_key === 'undefined' ? 10 : 20)",
+            11.0,
+        );
+        assert_number_both(
+            "var out = 0;
+\
+             try { class C { [(() => { throw new Error('x'); })()]() {} } }
+\
+             catch (e) { out = 1; }
+\
+             class D {}
+\
+             out * 10 + (new D() instanceof D ? 1 : 0)",
+            11.0,
+        );
+        assert_number_both(
+            "var out = 0;
+\
+             try { class C { [(() => { throw new Error('x'); })()]() {} } }
+\
+             catch (e) { out = 1; }
+\
+             leaked_after_class_error = 9;
+\
+             out + leaked_after_class_error",
+            10.0,
+        );
+        assert_number_both(
+            "function test() {
+\
+               let result;
+\
+               { class C { m() { return C; } } result = new C().m() === C; }
+\
+               return result;
+\
+             }
+\
+             test() ? 1 : 0",
+            1.0,
+        );
+        assert_number_both(
+            "var cached = 5;
+\
+             cached;
+\
+             let C = 5;
+\
+             C;
+\
+             var out = 0;
+\
+             try { var X = class C { [C]() { return 1; } }; }
+\
+             catch (e) { out = e instanceof ReferenceError ? 1 : 2; }
+\
+             out",
+            1.0,
+        );
+        assert_number_both(
+            "let x = 1;
+\
+             function outer() {
+\
+               let x = 7;
+\
+               let capture = () => x;
+\
+               function inner() {
+\
+                 class C { [x]() { return 1; } }
+\
+                 return new C()[7]();
+\
+               }
+\
+               return inner();
+\
+             }
+\
+             outer()",
+            1.0,
+        );
+    }
+
+    #[test]
+    fn class_constructors_require_new() {
+        assert_number_both(
+            "class C {}
+\
+             var out = 0;
+\
+             try { C(); } catch (e) { out = e instanceof TypeError ? 1 : 2; }
+\
+             try { C.call(null); } catch (e) { out += e instanceof TypeError ? 10 : 20; }
+\
+             try { C.apply(null, []); } catch (e) { out += e instanceof TypeError ? 100 : 200; }
+\
+             out",
+            111.0,
+        );
     }
 }

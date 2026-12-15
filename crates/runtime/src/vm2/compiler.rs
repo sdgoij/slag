@@ -16,13 +16,13 @@ use crux::string::JsString;
 use crux::value::Value;
 use syntax::ast::{
     Argument, ArrayBindingElement, ArrayElement, AssignOp, BinaryOp, BindingElement,
-    BindingPattern, Expr, ExprKind, ForBinding, ForInit, Function, LogicalOp, MemberExpr,
-    MemberProperty, ObjectBindingProperty, ObjectProperty, Program, PropertyName, Stmt, StmtKind,
-    UnaryOp, UpdateOp, VarDeclKind, VarDeclarator,
+    BindingPattern, Class, ClassElement, ClassElementName, Expr, ExprKind, ForBinding, ForInit,
+    Function, LogicalOp, MemberExpr, MemberProperty, ObjectBindingProperty, ObjectProperty,
+    Program, PropertyName, Stmt, StmtKind, UnaryOp, UpdateOp, VarDeclKind, VarDeclarator,
 };
 
 use super::bytecode::{
-    BindingCell, CallCell, Chunk, EnvBindingDef, FunctionCreation, FunctionSource,
+    BindingCell, CallCell, Chunk, ClassSite, EnvBindingDef, FunctionCreation, FunctionSource,
     FunctionTemplate, GlobalName, HoistedFunction, IntBinding, IntBindingTarget, IntHoist,
     IntRegion, MemberCell, ObjectSite, ObjectSiteKey, ObjectSiteKind, PrimitiveCell, ScopeDef,
     ScriptSlotPair, op,
@@ -252,6 +252,8 @@ struct Compiler {
     object_sites: Vec<ObjectSite>,
     fast_objects: Vec<Box<[crux::AtomId]>>,
     template_objects: Vec<syntax::ast::TemplateLiteral>,
+    classes: Vec<ClassSite>,
+    pending_class_name: Option<crux::AtomId>,
     fuse: bool,
     is_function: bool,
     is_arrow: bool,
@@ -362,6 +364,8 @@ impl Compiler {
             object_sites: Vec::new(),
             fast_objects: Vec::new(),
             template_objects: Vec::new(),
+            classes: Vec::new(),
+            pending_class_name: None,
             fuse,
             is_function: false,
             is_arrow: false,
@@ -470,6 +474,7 @@ impl Compiler {
             object_sites: self.object_sites,
             fast_objects: self.fast_objects,
             template_objects: self.template_objects,
+            classes: self.classes,
             context_free,
             env_leaf,
             method_leaf,
@@ -926,21 +931,27 @@ impl Compiler {
             }
 
             for stmt in stmts {
-                if let StmtKind::VarDecl { kind, decls } = &stmt.kind
-                    && *kind != VarDeclKind::Var
-                {
-                    let binding_kind = if *kind == VarDeclKind::Const {
-                        BindingKind::Const
-                    } else {
-                        BindingKind::Let
-                    };
-                    for decl in decls {
-                        let mut atoms = Vec::new();
-                        pattern_atoms(&decl.pattern, &mut atoms);
-                        for atom in atoms {
-                            upsert(atom, binding_kind, None, None);
+                match &stmt.kind {
+                    StmtKind::VarDecl { kind, decls } if *kind != VarDeclKind::Var => {
+                        let binding_kind = if *kind == VarDeclKind::Const {
+                            BindingKind::Const
+                        } else {
+                            BindingKind::Let
+                        };
+                        for decl in decls {
+                            let mut atoms = Vec::new();
+                            pattern_atoms(&decl.pattern, &mut atoms);
+                            for atom in atoms {
+                                upsert(atom, binding_kind, None, None);
+                            }
                         }
                     }
+                    StmtKind::ClassDecl(class) => {
+                        if let Some(name) = class.name {
+                            upsert(name, BindingKind::Let, None, None);
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1222,21 +1233,27 @@ impl Compiler {
                 }
             }
             for stmt in stmts {
-                if let StmtKind::VarDecl { kind, decls } = &stmt.kind
-                    && *kind != VarDeclKind::Var
-                {
-                    let binding_kind = if *kind == VarDeclKind::Const {
-                        BindingKind::Const
-                    } else {
-                        BindingKind::Let
-                    };
-                    for decl in decls {
-                        let mut atoms = Vec::new();
-                        pattern_atoms(&decl.pattern, &mut atoms);
-                        for atom in atoms {
-                            upsert(atom, binding_kind, None);
+                match &stmt.kind {
+                    StmtKind::VarDecl { kind, decls } if *kind != VarDeclKind::Var => {
+                        let binding_kind = if *kind == VarDeclKind::Const {
+                            BindingKind::Const
+                        } else {
+                            BindingKind::Let
+                        };
+                        for decl in decls {
+                            let mut atoms = Vec::new();
+                            pattern_atoms(&decl.pattern, &mut atoms);
+                            for atom in atoms {
+                                upsert(atom, binding_kind, None);
+                            }
                         }
                     }
+                    StmtKind::ClassDecl(class) => {
+                        if let Some(name) = class.name {
+                            upsert(name, BindingKind::Let, None);
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1446,7 +1463,7 @@ impl Compiler {
                 Ok(dest)
             }
             ExprKind::Super => self.unsupported("`super`"),
-            ExprKind::Class(_) => self.unsupported("class expressions"),
+            ExprKind::Class(class) => self.compile_class(class),
             ExprKind::New(new) => self.compile_new(new),
             ExprKind::PrivateIn { .. } => self.unsupported("private brand checks"),
             ExprKind::TaggedTemplate { tag, quasi } => self.compile_tagged_template(tag, quasi),
@@ -1912,6 +1929,7 @@ impl Compiler {
                     Some(binding) => match assign {
                         AssignOp::Assign => {
                             let named = crate::function::is_anonymous_function_definition(value);
+                            self.begin_named_class_initializer(*atom, value);
                             let value = self.compile_expr(value)?;
                             if named {
                                 self.emit_set_function_name(value, *atom);
@@ -1927,6 +1945,7 @@ impl Compiler {
                             self.emit(op::MOVE, dest, old, 0);
                             let skip = self.emit_logical_skip(assign, old);
                             let named = crate::function::is_anonymous_function_definition(value);
+                            self.begin_named_class_initializer(*atom, value);
                             let new_value = self.compile_expr(value)?;
                             if named {
                                 self.emit_set_function_name(new_value, *atom);
@@ -1951,6 +1970,7 @@ impl Compiler {
                             let name = self.intern_global_name(*atom);
                             self.emit_imm(op::RESOLVE_GLOBAL_ASSIGN, status, 0, 0, name);
                             let named = crate::function::is_anonymous_function_definition(value);
+                            self.begin_named_class_initializer(*atom, value);
                             let value = self.compile_expr(value)?;
                             if named {
                                 self.emit_set_function_name(value, *atom);
@@ -1966,6 +1986,7 @@ impl Compiler {
                             self.emit(op::MOVE, dest, old, 0);
                             let skip = self.emit_logical_skip(assign, old);
                             let named = crate::function::is_anonymous_function_definition(value);
+                            self.begin_named_class_initializer(*atom, value);
                             let new_value = self.compile_expr(value)?;
                             if named {
                                 self.emit_set_function_name(new_value, *atom);
@@ -2723,6 +2744,163 @@ impl Compiler {
         }
     }
 
+    fn compile_class_function_template(
+        &mut self,
+        source: FunctionSource,
+        creation: FunctionCreation,
+    ) -> Result<usize, JsError> {
+        let saved = self.strict;
+        self.strict = true;
+        let result = self.compile_function_template(source, creation);
+        self.strict = saved;
+        result
+    }
+
+    fn validate_class(&self, class: &Class) -> Result<(), JsError> {
+        if class.heritage.is_some() {
+            return self.unsupported("class heritage (`extends`)");
+        }
+        if !class.decorators.is_empty() {
+            return self.unsupported("class decorators");
+        }
+        for element in &class.elements {
+            match element {
+                ClassElement::Field { .. } => return self.unsupported("class fields"),
+                ClassElement::StaticBlock(_) => return self.unsupported("class static blocks"),
+                ClassElement::Method {
+                    decorators, name, ..
+                }
+                | ClassElement::Get {
+                    decorators, name, ..
+                }
+                | ClassElement::Set {
+                    decorators, name, ..
+                } => {
+                    if !decorators.is_empty() {
+                        return self.unsupported("class decorators");
+                    }
+                    if matches!(name, ClassElementName::Private(_)) {
+                        return self.unsupported("private class elements");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn compile_class(&mut self, class: &Class) -> Result<u8, JsError> {
+        self.validate_class(class)?;
+        let binding = self.pending_class_name.take().or(class.name);
+
+        let mut templates = Vec::with_capacity(class.elements.len());
+        for element in &class.elements {
+            let template = match element {
+                ClassElement::Method { function, .. } => {
+                    Some(self.compile_class_function_template(
+                        FunctionSource::Ordinary(function.clone()),
+                        FunctionCreation::Method,
+                    )?)
+                }
+                ClassElement::Get { body, span, .. } => {
+                    Some(self.compile_class_function_template(
+                        FunctionSource::Accessor {
+                            params: Vec::new(),
+                            body: body.clone(),
+                            span: *span,
+                        },
+                        FunctionCreation::Accessor,
+                    )?)
+                }
+                ClassElement::Set {
+                    param,
+                    init,
+                    body,
+                    span,
+                    ..
+                } => {
+                    let element = BindingElement {
+                        pattern: param.clone(),
+                        init: init.clone(),
+                        rest: false,
+                        span: body.span,
+                    };
+                    Some(self.compile_class_function_template(
+                        FunctionSource::Accessor {
+                            params: vec![element],
+                            body: body.clone(),
+                            span: *span,
+                        },
+                        FunctionCreation::Accessor,
+                    )?)
+                }
+                ClassElement::Field { .. } | ClassElement::StaticBlock(_) => {
+                    unreachable!("class validation rejects fields and static blocks")
+                }
+            };
+            templates.push(template);
+        }
+        let default_constructor_function = Function {
+            span: class.span,
+            name: None,
+            params: Vec::new(),
+            body: syntax::ast::Block {
+                stmts: Vec::new(),
+                span: class.span,
+            },
+            is_async: false,
+            is_generator: false,
+            statement_position: false,
+            labelled_item: false,
+        };
+        let default_constructor = self.compile_class_function_template(
+            FunctionSource::Ordinary(default_constructor_function),
+            FunctionCreation::Method,
+        )?;
+
+        let key_count = class
+            .elements
+            .iter()
+            .filter(|element| crate::ir::has_computed_public_name(element))
+            .count();
+        let key_count = u8::try_from(key_count)
+            .map_err(|_| unsupported_error("too many computed class element names"))?;
+        let dest = self.alloc()?;
+        let base = self.next_reg;
+        let key_base = if key_count > 0 {
+            self.alloc_range(u16::from(key_count))?
+        } else {
+            0
+        };
+        let site_index = self.classes.len() as u32;
+        self.classes.push(ClassSite {
+            class: class.clone(),
+            binding,
+            elements: templates.into_boxed_slice(),
+            default_constructor,
+            key_base,
+            key_count: u16::from(key_count),
+        });
+        self.emit_imm(op::CLASS_BEGIN, 0, 0, 0, site_index);
+        let saved_strict = self.strict;
+        self.strict = true;
+        let mut key_index = 0u8;
+        for element in &class.elements {
+            if let Some(expr) = crate::ir::computed_public_name(element) {
+                let mark = self.next_reg;
+                let value = self.compile_expr(expr)?;
+                self.emit(op::TO_PROPERTY_KEY, value, value, 0);
+                let slot = key_base + key_index;
+                self.emit(op::MOVE, slot, value, 0);
+                self.next_reg = mark;
+                key_index += 1;
+            }
+        }
+        self.strict = saved_strict;
+        self.emit_imm(op::CLASS_FINISH, dest, 0, 0, site_index);
+        self.next_reg = base.max(self.locals_top);
+        Ok(dest)
+    }
+
     fn compile_object(&mut self, literal: &syntax::ast::ObjectLiteral) -> Result<u8, JsError> {
         if let Some(names) = crate::ir::fast_object_names(literal)
             && names.len() <= 64
@@ -2767,6 +2945,9 @@ impl Compiler {
                     let (site_key, key_reg) = self.compile_object_site_key(key)?;
                     let named =
                         !proto_setter && crate::function::is_anonymous_function_definition(value);
+                    if !proto_setter && let ObjectSiteKey::Atom(atom) = site_key {
+                        self.begin_named_class_initializer(atom, value);
+                    }
                     let value = self.compile_expr(value)?;
                     let kind = if proto_setter {
                         ObjectSiteKind::ProtoSetter
@@ -3250,7 +3431,22 @@ impl Compiler {
                 }
                 Ok(())
             }
-            StmtKind::ClassDecl(_) => self.unsupported("class declarations"),
+            StmtKind::ClassDecl(class) => {
+                let value = self.compile_class(class)?;
+                if let Some(name) = class.name {
+                    match self.resolve_local(name) {
+                        Some(binding) => self.emit_init_binding(name, binding, value),
+                        None if self.at_script_top() => {
+                            let index = self.intern_name(name);
+                            self.emit_imm(op::INIT_BINDING, value, 0, 0, index);
+                        }
+                        None => {
+                            return self.unsupported("a class declaration outside its scope");
+                        }
+                    }
+                }
+                Ok(())
+            }
             StmtKind::Labeled { .. } => self.compile_labeled(stmt),
             StmtKind::Break(label) => self.emit_break(*label),
             StmtKind::Continue(label) => self.emit_continue(*label),
@@ -3606,6 +3802,11 @@ impl Compiler {
                         upsert(name, BindingKind::Function, Some(f.clone()));
                     }
                 }
+                StmtKind::ClassDecl(class) => {
+                    if let Some(name) = class.name {
+                        upsert(name, BindingKind::Let, None);
+                    }
+                }
                 _ => {}
             }
         }
@@ -3775,6 +3976,9 @@ impl Compiler {
                     if let Some(init) = &declarator.init {
                         let named = simple_atom.is_some()
                             && crate::function::is_anonymous_function_definition(init);
+                        if let Some(atom) = simple_atom {
+                            self.begin_named_class_initializer(atom, init);
+                        }
                         let value = self.compile_expr(init)?;
                         if let Some(atom) = simple_atom {
                             if named {
@@ -3800,6 +4004,9 @@ impl Compiler {
                         Some(init) => {
                             let named = simple_atom.is_some()
                                 && crate::function::is_anonymous_function_definition(init);
+                            if let Some(atom) = simple_atom {
+                                self.begin_named_class_initializer(atom, init);
+                            }
                             let value = self.compile_expr(init)?;
                             if let Some(atom) = simple_atom
                                 && named
@@ -3860,6 +4067,18 @@ impl Compiler {
         Ok(())
     }
 
+    fn begin_named_class_initializer(&mut self, name: crux::AtomId, init: &Expr) {
+        let mut init = init;
+        while let ExprKind::Paren(inner) = &init.kind {
+            init = inner;
+        }
+        if let ExprKind::Class(class) = &init.kind
+            && class.name.is_none()
+        {
+            self.pending_class_name = Some(name);
+        }
+    }
+
     fn apply_default_to_value(
         &mut self,
         value: u8,
@@ -3872,6 +4091,9 @@ impl Compiler {
         self.emit(op::STRICT_EQ, equal, value, undef);
         let skip = self.emit_imm(op::JUMP_IF_FALSE, equal, 0, 0, 0);
         let mark = self.next_reg;
+        if let Some(atom) = name {
+            self.begin_named_class_initializer(atom, init);
+        }
         let init_value = self.compile_expr(init)?;
         if let Some(atom) = name
             && crate::function::is_anonymous_function_definition(init)
@@ -6440,6 +6662,7 @@ fn fallback_chunk(creation: FunctionCreation) -> Chunk {
         object_sites: Vec::new(),
         fast_objects: Vec::new(),
         template_objects: Vec::new(),
+        classes: Vec::new(),
         context_free: false,
         env_leaf: false,
         method_leaf: false,
@@ -6974,11 +7197,7 @@ fn walk_stmt(stmt: &Stmt, out: &mut HashSet<crux::AtomId>, in_function: bool) {
                 }
             }
         }
-        StmtKind::ClassDecl(class) => {
-            if let Some(heritage) = &class.heritage {
-                walk_expr(heritage, out, in_function);
-            }
-        }
+        StmtKind::ClassDecl(class) => walk_class(class, out, in_function),
         StmtKind::Empty | StmtKind::Break(_) | StmtKind::Continue(_) | StmtKind::Debugger => {}
     }
 }
@@ -7074,11 +7293,7 @@ fn walk_expr(expr: &Expr, out: &mut HashSet<crux::AtomId>, in_function: bool) {
             subtract_scoped_names(params, stmts, &mut inner);
             out.extend(inner);
         }
-        ExprKind::Class(class) => {
-            if let Some(heritage) = &class.heritage {
-                walk_expr(heritage, out, in_function);
-            }
-        }
+        ExprKind::Class(class) => walk_class(class, out, in_function),
         ExprKind::Unary { operand, .. } => walk_expr(operand, out, in_function),
         ExprKind::Update { target, .. } => walk_expr(target, out, in_function),
         ExprKind::Binary { left, right, .. } => {
@@ -7365,6 +7580,111 @@ fn walk_pattern_defaults(
 
 fn walk_property_name(key: &PropertyName, out: &mut HashSet<crux::AtomId>, in_function: bool) {
     if let PropertyName::Computed(expr) = key {
+        walk_expr(expr, out, in_function);
+    }
+}
+
+fn walk_class(class: &Class, out: &mut HashSet<crux::AtomId>, in_function: bool) {
+    for decorator in &class.decorators {
+        walk_expr(decorator, out, in_function);
+    }
+    if let Some(heritage) = &class.heritage {
+        walk_expr(heritage, out, in_function);
+    }
+    for element in &class.elements {
+        match element {
+            ClassElement::Method {
+                decorators,
+                name,
+                function,
+                ..
+            } => {
+                for decorator in decorators {
+                    walk_expr(decorator, out, in_function);
+                }
+                walk_class_element_name(name, out, in_function);
+                walk_function(function, out);
+            }
+            ClassElement::Get {
+                decorators,
+                name,
+                body,
+                ..
+            } => {
+                for decorator in decorators {
+                    walk_expr(decorator, out, in_function);
+                }
+                walk_class_element_name(name, out, in_function);
+                let mut inner = HashSet::new();
+                for stmt in &body.stmts {
+                    walk_stmt(stmt, &mut inner, true);
+                }
+                subtract_scoped_names(&[], Some(&body.stmts), &mut inner);
+                out.extend(inner);
+            }
+            ClassElement::Set {
+                decorators,
+                name,
+                param,
+                init,
+                body,
+                ..
+            } => {
+                for decorator in decorators {
+                    walk_expr(decorator, out, in_function);
+                }
+                walk_class_element_name(name, out, in_function);
+                let mut inner = HashSet::new();
+                walk_pattern_defaults(param, &mut inner, true);
+                if let Some(init) = init {
+                    walk_expr(init, &mut inner, true);
+                }
+                for stmt in &body.stmts {
+                    walk_stmt(stmt, &mut inner, true);
+                }
+                let bound = [BindingElement {
+                    pattern: param.clone(),
+                    init: init.clone(),
+                    rest: false,
+                    span: body.span,
+                }];
+                subtract_scoped_names(&bound, Some(&body.stmts), &mut inner);
+                out.extend(inner);
+            }
+            ClassElement::Field {
+                decorators,
+                name,
+                init,
+                ..
+            } => {
+                for decorator in decorators {
+                    walk_expr(decorator, out, in_function);
+                }
+                walk_class_element_name(name, out, in_function);
+                if let Some(init) = init {
+                    let mut inner = HashSet::new();
+                    walk_expr(init, &mut inner, true);
+                    out.extend(inner);
+                }
+            }
+            ClassElement::StaticBlock(block) => {
+                let mut inner = HashSet::new();
+                for stmt in &block.stmts {
+                    walk_stmt(stmt, &mut inner, true);
+                }
+                subtract_scoped_names(&[], Some(&block.stmts), &mut inner);
+                out.extend(inner);
+            }
+        }
+    }
+}
+
+fn walk_class_element_name(
+    name: &ClassElementName,
+    out: &mut HashSet<crux::AtomId>,
+    in_function: bool,
+) {
+    if let ClassElementName::Property(PropertyName::Computed(expr)) = name {
         walk_expr(expr, out, in_function);
     }
 }
@@ -8454,7 +8774,7 @@ mod tests {
 
     #[test]
     fn unsupported_construct_names_itself() {
-        let error = match compile("class C {}") {
+        let error = match compile("class C extends Object {}") {
             Ok(_) => panic!("expected a compile error"),
             Err(error) => error,
         };
@@ -8463,5 +8783,28 @@ mod tests {
             "{}",
             error.message
         );
+    }
+
+    #[test]
+    fn unsupported_class_forms_decline_vm2() {
+        for source in [
+            "class A extends Object {}",
+            "class A { x = 1; }",
+            "class A { #x = 1; }",
+            "class A { #m() {} }",
+            "class A { static {} }",
+            "class A { accessor x; }",
+        ] {
+            let program = parser::parse_script(source).expect("parse");
+            let error = match compile_script(&program, false) {
+                Ok(_) => panic!("expected VM2 to decline {source}"),
+                Err(error) => error,
+            };
+            assert!(
+                is_unsupported(&error),
+                "{source}: expected an unsupported error, got {}",
+                error.message
+            );
+        }
     }
 }

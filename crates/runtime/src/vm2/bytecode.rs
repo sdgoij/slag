@@ -431,6 +431,12 @@ pub mod op {
     /// Dynamic import: `r[a] = import(r[b], r[c])` (options in `r[c]` when
     /// `imm` bit 2 is set); `imm` bits 0-1 hold the import phase discriminant.
     pub const IMPORT_CALL: u8 = NEW_SPREAD + 1;
+    /// Enter a class definition: create and install the class scope and
+    /// private environment for class site `imm`.
+    pub const CLASS_BEGIN: u8 = IMPORT_CALL + 1;
+    /// Finish class site `imm`, writing the class value to `r[a]` using the
+    /// keys held in the site's key registers.
+    pub const CLASS_FINISH: u8 = CLASS_BEGIN + 1;
 }
 
 const MAX_SUPER_STEPS: usize = 9;
@@ -494,6 +500,9 @@ pub struct Chunk {
     /// Tagged-template parse sites addressed by the immediate of
     /// `TEMPLATE_OBJECT`.
     pub template_objects: Vec<syntax::ast::TemplateLiteral>,
+    /// Class definition sites addressed by the immediate of `CLASS_BEGIN` and
+    /// `CLASS_FINISH`.
+    pub classes: Vec<ClassSite>,
     /// A function body that creates no capture environment and only performs
     /// numeric register arithmetic on its parameters, local registers and
     /// immediates. With number arguments such a call cannot observe or need a
@@ -767,6 +776,20 @@ pub struct EnvBindingDef {
     pub strict: bool,
 }
 
+/// A class definition site: the AST, the NamedEvaluation/binding name, the
+/// precompiled element templates indexed by element position, the synthesized
+/// base default constructor template, and the registers holding the computed
+/// public keys in source order.
+#[derive(Debug)]
+pub struct ClassSite {
+    pub class: syntax::ast::Class,
+    pub binding: Option<crux::AtomId>,
+    pub elements: Box<[Option<usize>]>,
+    pub default_constructor: usize,
+    pub key_base: u8,
+    pub key_count: u16,
+}
+
 /// A method or accessor property definition site for `OBJECT_DEFINE`.
 #[derive(Debug, Clone, Copy)]
 pub struct ObjectSite {
@@ -911,6 +934,8 @@ pub const fn has_imm(opcode: u8) -> bool {
             | op::DELETE_PROP_NAME
             | op::DELETE_IDENT
             | op::IMPORT_CALL
+            | op::CLASS_BEGIN
+            | op::CLASS_FINISH
     ) || (opcode >= op::SUPER_FIRST && opcode <= op::SUPER_LAST)
 }
 

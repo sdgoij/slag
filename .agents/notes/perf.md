@@ -1275,3 +1275,27 @@ the seam.
 
 Verification: runtime lib suite 1377 passed; clippy -D warnings and cargo fmt
 clean.
+
+## 2026-12-15 — VM2 base classes
+
+VM2 now lowers base class declarations and expressions natively. The compiler
+precompiles constructor, default-constructor, method and accessor bodies as
+strict `FunctionTemplate`s into a `ClassSite` (element templates, inferred
+binding name, computed-key registers) and emits `CLASS_BEGIN`/`CLASS_FINISH`.
+Computed public element names evaluate in source order with immediate
+`ToPropertyKey` conversion; class declarations join lexical scopes with TDZ;
+anonymous class expressions get legacy-style NamedEvaluation; the capture
+walkers descend into class elements. The executor creates the class/private
+environments, drives `class_definition_evaluation_with_scope_and_factory` via
+`Vm2ClassFactory`, restores env/private/strict state on finish and error, and
+rejects bare constructor calls (`C()`, `.call`, `.apply`). The construct fast
+path declines derived, default-derived, and field/private/decorator-bearing
+constructors.
+
+Heritage (`extends`), instance/static fields, static blocks, private elements,
+decorators and auto-accessors still decline VM2 at the class boundary.
+
+Verification: runtime lib suite 1383 passed; corpus differential 83 files, 0
+mismatches; targeted test262 under `SLAG_VM=2` class/definition 65/65,
+class/accessor-name-inst 45/45, expressions/class/method 42/42; clippy -D
+warnings and cargo fmt clean.
