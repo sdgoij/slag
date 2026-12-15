@@ -1050,7 +1050,7 @@ fn run_frame(
                 }
             }
             op::INT_GET_INDEX => {
-                let Some(value) = dense_int_load(regs, ints, b, c) else {
+                let Some(value) = dense_int_load(regs, ints, b, c)? else {
                     int_valid = false;
                     ip = int_exit;
                     continue;
@@ -1330,7 +1330,7 @@ fn run_frame(
             op::SUPER_INT_GET_INDEX_ADD => {
                 let insn = super_insn!();
                 let s = &insn.steps;
-                let Some(fetched) = dense_int_load(regs, ints, s[0].b as usize, s[0].c as usize)
+                let Some(fetched) = dense_int_load(regs, ints, s[0].b as usize, s[0].c as usize)?
                 else {
                     int_valid = false;
                     ip = int_exit;
@@ -2063,7 +2063,14 @@ fn int_check_dense(
             valid = false;
             break;
         };
-        if object.array_length_dense().is_none() {
+        let supported = object.array_length_dense().is_some()
+            || matches!(
+                &object.kind,
+                ObjectKind::IntegerIndexed(slots)
+                    if slots.element_type.content_type()
+                        == crux::typed_array::ContentType::Number
+            );
+        if !supported {
             valid = false;
             break;
         }
@@ -3539,6 +3546,22 @@ fn get_indexed_property_reg(
         registers[a] = value;
         return Ok(());
     }
+    if let Some(number) = index.as_number()
+        && number.fract() == 0.0
+        && (0.0..4294967295.0).contains(&number)
+    {
+        let numeric = number as u64;
+        if let Some(value) = crate::ir::Vm::array_element_get(agent, &base_value, numeric) {
+            registers[a] = value;
+            return Ok(());
+        }
+        if let Some(object) = base_value.as_object()
+            && let ObjectKind::IntegerIndexed(slots) = &object.kind
+        {
+            registers[a] = object.typed_array_element_get(slots, numeric)?;
+            return Ok(());
+        }
+    }
     get_indexed_property_slow(agent, registers, a, base_value, index)
 }
 
@@ -3571,6 +3594,23 @@ fn set_indexed_property_reg(
     let stored = registers[c];
     if dense_index_store(base_value, index, stored) {
         return Ok(());
+    }
+    if let Some(number) = index.as_number()
+        && number.fract() == 0.0
+        && (0.0..4294967295.0).contains(&number)
+        && let Some(object) = base_value.as_object()
+    {
+        let numeric = number as u64;
+        if matches!(object.kind, ObjectKind::Array(_))
+            && object.array_element_write(numeric, stored)?.is_some()
+        {
+            return Ok(());
+        }
+        if let ObjectKind::IntegerIndexed(slots) = &object.kind
+            && object.typed_array_element_set(slots, numeric, stored)?
+        {
+            return Ok(());
+        }
     }
     set_indexed_property_slow(agent, base_value, index, stored, strict)
 }
@@ -3615,10 +3655,37 @@ fn dense_index_load(base: Value, index: Value) -> Option<Value> {
     (!value.is_hole()).then_some(value)
 }
 
-fn dense_int_load(registers: &[Value], ints: &[i32], receiver: usize, key: usize) -> Option<i32> {
-    let base = *registers.get(receiver)?;
-    let index = *ints.get(key)?;
-    dense_index_load(base, Value::Number(index as f64)).and_then(int32_of_value)
+fn dense_int_load(
+    registers: &[Value],
+    ints: &[i32],
+    receiver: usize,
+    key: usize,
+) -> Result<Option<i32>, JsError> {
+    let Some(base) = registers.get(receiver).copied() else {
+        return Ok(None);
+    };
+    let Some(index) = ints.get(key).copied() else {
+        return Ok(None);
+    };
+    if let Some(value) = dense_index_load(base, Value::Number(index as f64)) {
+        return Ok(int32_of_value(value));
+    }
+    let Some(object) = base.as_object() else {
+        return Ok(None);
+    };
+    let ObjectKind::IntegerIndexed(slots) = &object.kind else {
+        return Ok(None);
+    };
+    if index < 0
+        || matches!(
+            slots.element_type,
+            crux::typed_array::ElementType::BigInt64 | crux::typed_array::ElementType::BigUint64
+        )
+    {
+        return Ok(None);
+    }
+    let value = object.typed_array_element_get(slots, index as u64)?;
+    Ok(int32_of_value(value))
 }
 
 fn dense_index_store(base: Value, index: Value, value: Value) -> bool {

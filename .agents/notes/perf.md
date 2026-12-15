@@ -253,3 +253,28 @@ for those.
 deferred/map objects and dense arrays allocate no extras box; it is created
 only by private elements, boxed primitives, internal fields, or a built
 property index. `INLINE_FIELDS = 8` and all JIT-read offsets are unchanged.
+
+## 2026-12-15 — VM2 indexed element fast paths
+
+VM2's computed element read/write fast paths only covered already-materialized
+dense Array slots, so typed-array elements and lazy dense-array growth fell to
+the key-string and generic property path on every access. Direct single-file
+`SLAG_VM=2 --jitless` timing showed `arrays/typed_array.js` at 7.18x the
+default jitless time and `arrays/index_loop.js` at 2.26x.
+
+`get_indexed_property_reg` now serves canonical numeric keys through
+`Vm::array_element_get` for Arrays and `typed_array_element_get` for
+`IntegerIndexed` receivers; `set_indexed_property_reg` uses
+`JsObject::array_element_write` (dense append/growth and spilled arrays) and
+`typed_array_element_set`. Keys outside the default engine's
+integer-`[0, 2^32)` gate, holes and non-Array/typed receivers still take the
+cold generic path so prototype chains and setters keep their semantics. Int
+regions accept non-BigInt typed-array receivers at `INT_CHECK_DENSE` and
+`dense_int_load` reads them exactly, bailing to the boxed fallback on
+out-of-range, negative or non-int32 values.
+
+Paired timing, min of 3 alternating runs: `typed_array.js` 1681.0 → 234.0 ms
+(7.18x; default jitless 208.8 ms), `index_loop.js` 357.8 → 167.5 ms (2.14x;
+default jitless 147.6 ms). Corpus differential 83 files, 0 mismatches; test262
+under `SLAG_VM=2` language 23726/23726 and built-ins 23821/23821; runtime lib
+suite 1353 passed.

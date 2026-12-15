@@ -2311,4 +2311,181 @@ mod tests {
         assert_number_both("this.h = 1; var r = (h = 2); r * 10 + this.h", 22.0);
         assert_number_both("var x = 10; var y = (x += 5); x + y", 30.0);
     }
+
+    #[test]
+    fn typed_array_index_fast_paths_match_the_generic_property_path() {
+        assert_number_both(
+            "var ta = new Uint8Array(4);\
+             ta[0] = 300; ta[1] = -1; ta[2] = 7; ta[3] = 2.9;\
+             var o = { toString: function () { return '2'; } };\
+             var before = ta[0] + ta[1] * 10 + ta[o] * 1000;\
+             var a = ta[4];\
+             var b = ta[-1];\
+             var c = ta[1.5];\
+             ta[4] = 99;\
+             ta[-1] = 99;\
+             ta[1.5] = 99;\
+             ta.foo = 5;\
+             var after = ta.length * 100000\
+               + (a === undefined ? 1 : 0) * 10000\
+               + (b === undefined ? 1 : 0) * 1000\
+               + (c === undefined ? 1 : 0) * 100\
+               + ta[0] * 10 + ta.foo;\
+             before + after",
+            421139.0,
+        );
+
+        assert_number_both(
+            "var ta = new Uint8Array(16); var s = 0;\
+             for (var k = 0; k < 1000; k++) { ta[k & 15] = k & 255; s += ta[k & 15]; } s",
+            124716.0,
+        );
+
+        assert_number_both(
+            "var a = new Int32Array([1, -2, 3, 4]); var s = 0;\
+             for (var i = 0; i < 2000; i++) { s += a[i & 3]; } s",
+            3000.0,
+        );
+
+        assert_number_both(
+            "var a = new Int32Array([1, 2, 3]); var s = 0;\
+             for (var i = 0; i < 5; i++) { s += a[i] | 0; } s",
+            6.0,
+        );
+
+        assert_number_both(
+            "var a = new Float64Array([1.5, 2, 3, 4]); var s = 0;\
+             for (var i = 0; i < 4; i++) { s += a[i]; } s",
+            10.5,
+        );
+
+        assert_number_both(
+            "var a = new BigInt64Array(2); a[0] = 5n; a[1] = 7n;\
+             (a[0] + a[1] === 12n) ? 1 : 0",
+            1.0,
+        );
+
+        for fuse in [true, false] {
+            let error = run_vm2_with_fusion(
+                "var a = new Uint8Array(2); var i = 0;\
+                 for (; i < 2; i++) { a[i] = 1n; }",
+                fuse,
+            )
+            .expect_err("BigInt value must not convert to a Number TypedArray element");
+            assert_eq!(error.kind, ErrorKind::TypeError, "fuse: {fuse}");
+            let error = run_vm2_with_fusion("var a = new BigInt64Array(1); a[0] = 1;", fuse)
+                .expect_err("Number value must not convert to a BigInt TypedArray element");
+            assert_eq!(error.kind, ErrorKind::TypeError, "fuse: {fuse}");
+        }
+    }
+
+    #[test]
+    fn typed_array_detached_and_immutable_buffers_match_the_generic_path() {
+        assert_number_both(
+            "var b = new ArrayBuffer(4); var a = new Uint8Array(b); a[0] = 7;\
+             b.transfer();\
+             var r = a[0]; a[1] = 9;\
+             (r === undefined && a[1] === undefined) ? 1 : 0",
+            1.0,
+        );
+        assert_number_both(
+            "var b = new ArrayBuffer(4); var a = new Uint8Array(b); a[0] = 3;\
+             var ib = b.transferToImmutable(); var ia = new Uint8Array(ib); ia[0]",
+            3.0,
+        );
+        for fuse in [true, false] {
+            let error = run_vm2_with_fusion(
+                "var b = new ArrayBuffer(4); var ib = b.transferToImmutable();\
+                 var ia = new Uint8Array(ib); ia[1] = 5;",
+                fuse,
+            )
+            .expect_err("writing an immutable TypedArray buffer must throw");
+            assert_eq!(error.kind, ErrorKind::TypeError, "fuse: {fuse}");
+        }
+    }
+
+    #[test]
+    fn typed_array_reads_compile_to_an_int_region() {
+        let source = "var a = new Int32Array([1, 2, 3, 4]); var s = 0;\
+                      for (var i = 0; i < 2000; i++) { s += a[i & 3]; } s";
+        let chunk = compiled_chunk(source, true);
+        assert_eq!(chunk.int_regions.len(), 1);
+        assert_eq!(chunk.int_regions[0].dense.len(), 1);
+        assert_number_both(source, 5000.0);
+    }
+
+    #[test]
+    fn dense_array_growth_and_generic_fallbacks_match_the_boxed_path() {
+        assert_number_both(
+            "var a = [];\
+             for (var i = 0; i < 100; i++) { a[i] = i; }\
+             a.length * 1000 + a[99] * 100 + a[50]",
+            109950.0,
+        );
+        assert_number_both(
+            "var a = new Array(4);\
+             for (var i = 0; i < 2000; i++) { a[i] = i; }\
+             a.length * 10000 + a[1999]",
+            20001999.0,
+        );
+        assert_number_both("var a = [1, 2, 3]; a[1] = 20; a[0] + a[1] + a[2]", 24.0);
+        assert_number_both("var a = []; a[1000] = 7; a.length * 10 + a[1000]", 10017.0);
+        assert_number_both("var a = [1, 2]; a[5] = 9; a[5] * 100 + a.length", 906.0);
+
+        assert_number_both(
+            "var n = 0;\
+             var proto = {};\
+             Object.defineProperty(proto, '1', { get: function () { n++; return 77; } });\
+             var a = [1];\
+             Object.setPrototypeOf(a, proto);\
+             a.length = 2;\
+             var r = a[1];\
+             r * 10 + n",
+            771.0,
+        );
+        assert_number_both(
+            "var seen = 0;\
+             var proto = {};\
+             Object.defineProperty(proto, '1', { set: function (v) { seen = v; } });\
+             var a = [1];\
+             Object.setPrototypeOf(a, proto);\
+             a.length = 2;\
+             a[1] = 5;\
+             seen * 100 + (a[1] === undefined ? 1 : 0)\
+               + (Object.prototype.hasOwnProperty.call(a, '1') ? 10 : 0)",
+            501.0,
+        );
+        assert_number_both(
+            "var a = [1, 2, 3];\
+             Object.preventExtensions(a);\
+             a[1] = 9;\
+             a[3] = 4;\
+             a.length * 100 + a[1] * 10 + (a[3] === undefined ? 1 : 0)",
+            391.0,
+        );
+        assert_number_both(
+            "var a = [1, 2];\
+             Object.defineProperty(a, 'length', { writable: false });\
+             a[0] = 5;\
+             a[2] = 3;\
+             a.length * 100 + a[0] * 10 + (a[2] === undefined ? 1 : 0)",
+            251.0,
+        );
+        for fuse in [true, false] {
+            let error = run_vm2_with_fusion(
+                "'use strict'; var a = [1, 2, 3];\
+                 Object.preventExtensions(a); a[3] = 4;",
+                fuse,
+            )
+            .expect_err("strict write past a non-extensible array must throw");
+            assert_eq!(error.kind, ErrorKind::TypeError, "fuse: {fuse}");
+            let error = run_vm2_with_fusion(
+                "'use strict'; var a = [1, 2];\
+                 Object.defineProperty(a, 'length', { writable: false }); a[2] = 3;",
+                fuse,
+            )
+            .expect_err("strict write past a non-writable array length must throw");
+            assert_eq!(error.kind, ErrorKind::TypeError, "fuse: {fuse}");
+        }
+    }
 }
