@@ -1259,3 +1259,19 @@ and job-driven promise fulfillment and rejection.
 
 Verification: runtime lib suite 1376 passed; corpus differential 83 files, 0
 mismatches; clippy -D warnings and cargo fmt clean.
+
+## 2026-12-15 — class closure factory seam
+
+First prep slice for lowering classes in VM2: `class.rs` now creates every
+class closure through a crate-private `ClassFactory` trait keyed by a stable
+`ClassSlot` (element index plus `ExplicitConstructor`/`DefaultConstructor`/
+`Method`/`Getter`/`Setter`/`StaticFieldInitializer`/`StaticBlock`). The
+default implementation delegates to the existing `function.rs` paths, so all
+class semantics (scope, private environment, descriptors, home objects,
+names, static ordering) stay in `build_class`. The public class evaluation
+entry points keep their signatures and delegate to factory-aware variants.
+Instance field initializers remain AST-based until the field slice extends
+the seam.
+
+Verification: runtime lib suite 1377 passed; clippy -D warnings and cargo fmt
+clean.

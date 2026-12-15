@@ -40,6 +40,248 @@ impl Drop for BuildRootsGuard {
     }
 }
 
+/// A stable identifier for one class element's closure within a class
+/// definition. `element_index` is the position in `Class.elements`; the
+/// synthesized default constructor has no element and uses `None`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct ClassSlot {
+    pub(crate) element_index: Option<usize>,
+    pub(crate) kind: ClassSlotKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum ClassSlotKind {
+    ExplicitConstructor,
+    DefaultConstructor,
+    Method,
+    Getter,
+    Setter,
+    StaticFieldInitializer,
+    StaticBlock,
+}
+
+impl ClassSlot {
+    pub(crate) fn element(element_index: usize, kind: ClassSlotKind) -> Self {
+        Self {
+            element_index: Some(element_index),
+            kind,
+        }
+    }
+
+    pub(crate) fn default_constructor() -> Self {
+        Self {
+            element_index: None,
+            kind: ClassSlotKind::DefaultConstructor,
+        }
+    }
+}
+
+/// The accessor body context handed to [`ClassFactory::accessor`].
+pub(crate) struct AccessorRequest<'a> {
+    pub(crate) params: Vec<BindingElement>,
+    pub(crate) body: &'a Block,
+    pub(crate) source: Option<JsString>,
+}
+
+/// Closure creation for a class definition.
+///
+/// `build_class` keeps the spec's class semantics (scope, private environment,
+/// descriptors, home objects, names, and static-element ordering) and asks this
+/// seam for every function it creates. The default implementation delegates to
+/// the existing `function.rs` construction paths. A VM2 class compiler can
+/// implement this trait with closures precompiled from `(ClassSlot, AST)`
+/// without re-parsing.
+///
+/// Instance field initializers stay AST-based in this slice: `build_class`
+/// records each instance field as a `function::ClassField { init, environment }`
+/// on the constructor's `[[Fields]]`, which the instance construction path
+/// evaluates per instance. A later slice will add an instance-field operation
+/// here and store a precompiled initializer instead; `build_class` does not
+/// call the factory for instance fields yet.
+pub(crate) trait ClassFactory {
+    fn class_constructor(
+        &mut self,
+        agent: &mut Agent,
+        slot: ClassSlot,
+        function: &FunctionAst,
+        class_env: EnvRef,
+        strict: bool,
+        source: Option<JsString>,
+    ) -> Result<Value, JsError>;
+
+    fn default_constructor(
+        &mut self,
+        agent: &mut Agent,
+        slot: ClassSlot,
+        derived: bool,
+        class_env: EnvRef,
+        strict: bool,
+        source: Option<JsString>,
+    ) -> Result<Value, JsError>;
+
+    fn method(
+        &mut self,
+        agent: &mut Agent,
+        slot: ClassSlot,
+        function: &FunctionAst,
+        class_env: EnvRef,
+        strict: bool,
+    ) -> Result<Value, JsError>;
+
+    fn accessor(
+        &mut self,
+        agent: &mut Agent,
+        slot: ClassSlot,
+        request: AccessorRequest<'_>,
+        span: crux::Span,
+        class_env: EnvRef,
+        strict: bool,
+    ) -> Result<Value, JsError>;
+
+    fn static_field_initializer(
+        &mut self,
+        agent: &mut Agent,
+        slot: ClassSlot,
+        init: &Expr,
+        class_env: EnvRef,
+        strict: bool,
+    ) -> Result<Value, JsError>;
+
+    fn static_block(
+        &mut self,
+        agent: &mut Agent,
+        slot: ClassSlot,
+        block: &Block,
+        class_env: EnvRef,
+        strict: bool,
+    ) -> Result<Value, JsError>;
+}
+
+/// The existing `function.rs` closure construction, used by every engine path
+/// outside a precompiled VM2 class.
+pub(crate) struct DefaultClassFactory;
+
+impl ClassFactory for DefaultClassFactory {
+    fn class_constructor(
+        &mut self,
+        agent: &mut Agent,
+        _slot: ClassSlot,
+        function: &FunctionAst,
+        class_env: EnvRef,
+        strict: bool,
+        source: Option<JsString>,
+    ) -> Result<Value, JsError> {
+        let ctor_source = crate::function::capture_source(agent, function.span);
+        let body = crate::function::shared_function_body(agent, function, ctor_source.as_ref());
+        let params = crate::function::shared_params(&body, &function.params);
+        instantiate_class_constructor(agent, params, body, class_env, strict, source)
+    }
+
+    fn default_constructor(
+        &mut self,
+        agent: &mut Agent,
+        _slot: ClassSlot,
+        derived: bool,
+        class_env: EnvRef,
+        strict: bool,
+        source: Option<JsString>,
+    ) -> Result<Value, JsError> {
+        if derived {
+            crate::function::instantiate_default_derived_constructor(
+                agent, class_env, strict, source,
+            )
+        } else {
+            instantiate_class_constructor(
+                agent,
+                std::rc::Rc::from(Vec::<BindingElement>::new()),
+                crate::function::default_constructor_body(false),
+                class_env,
+                strict,
+                source,
+            )
+        }
+    }
+
+    fn method(
+        &mut self,
+        agent: &mut Agent,
+        _slot: ClassSlot,
+        function: &FunctionAst,
+        class_env: EnvRef,
+        strict: bool,
+    ) -> Result<Value, JsError> {
+        instantiate_method(agent, function, class_env, strict)
+    }
+
+    fn accessor(
+        &mut self,
+        agent: &mut Agent,
+        _slot: ClassSlot,
+        request: AccessorRequest<'_>,
+        _span: crux::Span,
+        class_env: EnvRef,
+        strict: bool,
+    ) -> Result<Value, JsError> {
+        instantiate_accessor(
+            agent,
+            request.params,
+            request.body,
+            class_env,
+            strict,
+            request.source,
+        )
+    }
+
+    fn static_field_initializer(
+        &mut self,
+        agent: &mut Agent,
+        _slot: ClassSlot,
+        init: &Expr,
+        class_env: EnvRef,
+        strict: bool,
+    ) -> Result<Value, JsError> {
+        let body = Block {
+            stmts: vec![syntax::ast::Stmt {
+                span: init.span,
+                kind: syntax::ast::StmtKind::Return(Some(init.clone())),
+            }],
+            span: init.span,
+        };
+        let function = FunctionAst {
+            span: init.span,
+            name: None,
+            params: Vec::new(),
+            body,
+            is_async: false,
+            is_generator: false,
+            statement_position: false,
+            labelled_item: false,
+        };
+        instantiate_method(agent, &function, class_env, strict)
+    }
+
+    fn static_block(
+        &mut self,
+        agent: &mut Agent,
+        _slot: ClassSlot,
+        block: &Block,
+        class_env: EnvRef,
+        strict: bool,
+    ) -> Result<Value, JsError> {
+        let function = FunctionAst {
+            span: block.span,
+            name: None,
+            params: Vec::new(),
+            body: block.clone(),
+            is_async: false,
+            is_generator: false,
+            statement_position: false,
+            labelled_item: false,
+        };
+        instantiate_method(agent, &function, class_env, strict)
+    }
+}
+
 /// ClassDefinitionEvaluation (spec 15.7.14). `class_binding` is the class
 /// name for declarations (bound in the class scope AND returned for the
 /// caller to initialize the outer binding) or named class expressions.
@@ -47,7 +289,24 @@ pub fn class_definition_evaluation(
     agent: &mut Agent,
     class: &Class,
     class_binding: Option<crux::string::AtomId>,
+    enclosing_strict: bool,
+) -> Result<Value, JsError> {
+    class_definition_evaluation_with_factory(
+        agent,
+        class,
+        class_binding,
+        enclosing_strict,
+        &mut DefaultClassFactory,
+    )
+}
+
+/// The factory-aware form of [`class_definition_evaluation`].
+pub(crate) fn class_definition_evaluation_with_factory(
+    agent: &mut Agent,
+    class: &Class,
+    class_binding: Option<crux::string::AtomId>,
     _enclosing_strict: bool,
+    factory: &mut dyn ClassFactory,
 ) -> Result<Value, JsError> {
     // A class definition is always strict mode code (spec 15.7 note): the
     // heritage expression, computed keys, and element bodies run strict even
@@ -56,7 +315,16 @@ pub fn class_definition_evaluation(
     let mut roots = crux::heap::RootScope::new();
     scope.root(&mut roots);
     let heritage = evaluate_heritage(agent, class, &scope)?;
-    build_class(agent, class, class_binding, true, scope, heritage, None)
+    build_class(
+        agent,
+        class,
+        class_binding,
+        true,
+        scope,
+        heritage,
+        None,
+        factory,
+    )
 }
 
 /// ClassDefinitionEvaluation driven by the resumable-function VM: the class
@@ -70,6 +338,25 @@ pub fn class_definition_evaluation_with_keys(
     class_binding: Option<crux::string::AtomId>,
     heritage: Option<Value>,
     keys: &[Option<PropertyKey>],
+) -> Result<Value, JsError> {
+    class_definition_evaluation_with_keys_and_factory(
+        agent,
+        class,
+        class_binding,
+        heritage,
+        keys,
+        &mut DefaultClassFactory,
+    )
+}
+
+/// The factory-aware form of [`class_definition_evaluation_with_keys`].
+pub(crate) fn class_definition_evaluation_with_keys_and_factory(
+    agent: &mut Agent,
+    class: &Class,
+    class_binding: Option<crux::string::AtomId>,
+    heritage: Option<Value>,
+    keys: &[Option<PropertyKey>],
+    factory: &mut dyn ClassFactory,
 ) -> Result<Value, JsError> {
     let scope = setup_class_scope(agent, class, None)?;
     let mut roots = crux::heap::RootScope::new();
@@ -88,6 +375,7 @@ pub fn class_definition_evaluation_with_keys(
         scope,
         heritage,
         Some(keys),
+        factory,
     )
 }
 
@@ -106,6 +394,28 @@ pub fn class_definition_evaluation_with_carried_names(
     keys: &[Option<PropertyKey>],
     carried: &[(JsString, u64)],
 ) -> Result<Value, JsError> {
+    class_definition_evaluation_with_carried_names_and_factory(
+        agent,
+        class,
+        class_binding,
+        heritage,
+        keys,
+        carried,
+        &mut DefaultClassFactory,
+    )
+}
+
+/// The factory-aware form of
+/// [`class_definition_evaluation_with_carried_names`].
+pub(crate) fn class_definition_evaluation_with_carried_names_and_factory(
+    agent: &mut Agent,
+    class: &Class,
+    class_binding: Option<crux::string::AtomId>,
+    heritage: Option<Value>,
+    keys: &[Option<PropertyKey>],
+    carried: &[(JsString, u64)],
+    factory: &mut dyn ClassFactory,
+) -> Result<Value, JsError> {
     let scope = setup_class_scope(agent, class, Some(carried))?;
     let mut roots = crux::heap::RootScope::new();
     scope.root(&mut roots);
@@ -121,6 +431,7 @@ pub fn class_definition_evaluation_with_carried_names(
         scope,
         heritage,
         Some(keys),
+        factory,
     )
 }
 
@@ -138,6 +449,34 @@ pub fn class_definition_evaluation_with_scope(
     outer_env: EnvRef,
     heritage: Option<Value>,
     keys: &[Option<PropertyKey>],
+) -> Result<Value, JsError> {
+    class_definition_evaluation_with_scope_and_factory(
+        agent,
+        class,
+        class_binding,
+        class_env,
+        class_private_env,
+        outer_private_env,
+        outer_env,
+        heritage,
+        keys,
+        &mut DefaultClassFactory,
+    )
+}
+
+/// The factory-aware form of [`class_definition_evaluation_with_scope`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn class_definition_evaluation_with_scope_and_factory(
+    agent: &mut Agent,
+    class: &Class,
+    class_binding: Option<crux::string::AtomId>,
+    class_env: EnvRef,
+    class_private_env: Handle<crate::context::PrivateEnvironment>,
+    outer_private_env: Option<Handle<crate::context::PrivateEnvironment>>,
+    outer_env: EnvRef,
+    heritage: Option<Value>,
+    keys: &[Option<PropertyKey>],
+    factory: &mut dyn ClassFactory,
 ) -> Result<Value, JsError> {
     let scope = ClassScope {
         class_env,
@@ -159,6 +498,7 @@ pub fn class_definition_evaluation_with_scope(
         scope,
         heritage,
         Some(keys),
+        factory,
     )
 }
 
@@ -336,6 +676,7 @@ fn resolve_heritage(agent: &mut Agent, superclass: Option<Value>) -> Result<Heri
 /// Build the constructor and its prototype (spec 15.7.14 steps 21-44). When
 /// `precomputed_keys` is present the computed element names were already
 /// evaluated (the resumable-VM path); otherwise they are evaluated inline.
+#[allow(clippy::too_many_arguments)]
 fn build_class(
     agent: &mut Agent,
     class: &Class,
@@ -344,6 +685,7 @@ fn build_class(
     scope: ClassScope,
     heritage: Heritage,
     precomputed_keys: Option<&[Option<PropertyKey>]>,
+    factory: &mut dyn ClassFactory,
 ) -> Result<Value, JsError> {
     let ClassScope {
         class_env,
@@ -384,23 +726,37 @@ fn build_class(
     // text, set for an implicit constructor and an explicit one alike, which is
     // what `Function.prototype.toString` answers and what a snapshot re-parses.
     let class_source = crate::function::capture_source(agent, class.span);
-    let ctor_element = class.elements.iter().find_map(|element| match element {
-        ClassElement::Method {
-            is_static: false,
-            name,
-            function,
-            ..
-        } if is_constructor(name, function) => Some(function),
-        _ => None,
-    });
+    let ctor_element =
+        class
+            .elements
+            .iter()
+            .enumerate()
+            .find_map(|(index, element)| match element {
+                ClassElement::Method {
+                    is_static: false,
+                    name,
+                    function,
+                    ..
+                } if is_constructor(name, function) => Some((index, function)),
+                _ => None,
+            });
     let ctor = match ctor_element {
-        Some(function) => {
-            let ctor_source = crate::function::capture_source(agent, function.span);
-            let body = crate::function::shared_function_body(agent, function, ctor_source.as_ref());
-            let params = crate::function::shared_params(&body, &function.params);
-            instantiate_class_constructor(agent, params, body, class_env, true, class_source)?
-        }
-        None => default_constructor(agent, super_constructor.is_some(), &class_env, class_source)?,
+        Some((index, function)) => factory.class_constructor(
+            agent,
+            ClassSlot::element(index, ClassSlotKind::ExplicitConstructor),
+            function,
+            class_env,
+            strict,
+            class_source,
+        )?,
+        None => factory.default_constructor(
+            agent,
+            ClassSlot::default_constructor(),
+            super_constructor.is_some(),
+            class_env,
+            strict,
+            class_source,
+        )?,
     };
     roots.root_value(ctor);
     set_private_environment(agent, &ctor, &class_private_env)?;
@@ -498,6 +854,7 @@ fn build_class(
     let mut static_decorator_initializers: Vec<Value> = Vec::new();
     let mut index = 0;
     while index < class.elements.len() {
+        let element_index = index;
         let element = &class.elements[index];
         index += 1;
         if matches!(
@@ -565,13 +922,17 @@ fn build_class(
                 }
             };
 
-            let getter = instantiate_accessor(
+            let getter = factory.accessor(
                 agent,
-                Vec::new(),
-                get_body,
+                ClassSlot::element(element_index + 1, ClassSlotKind::Getter),
+                AccessorRequest {
+                    params: Vec::new(),
+                    body: get_body,
+                    source: crate::function::capture_source(agent, *span),
+                },
+                *span,
                 class_env,
-                true,
-                crate::function::capture_source(agent, *span),
+                strict,
             )?;
             roots.root_value(getter);
             set_private_environment(agent, &getter, &class_private_env)?;
@@ -581,18 +942,22 @@ fn build_class(
                 &element_name_text(get_name, accessor_key.as_ref()),
                 Some("get"),
             )?;
-            let setter = instantiate_accessor(
+            let setter = factory.accessor(
                 agent,
-                vec![BindingElement {
-                    pattern: param.clone(),
-                    init: None,
-                    rest: false,
-                    span: *span,
-                }],
-                set_body,
+                ClassSlot::element(element_index + 2, ClassSlotKind::Setter),
+                AccessorRequest {
+                    params: vec![BindingElement {
+                        pattern: param.clone(),
+                        init: None,
+                        rest: false,
+                        span: *span,
+                    }],
+                    body: set_body,
+                    source: crate::function::capture_source(agent, *span),
+                },
+                *span,
                 class_env,
-                true,
-                crate::function::capture_source(agent, *span),
+                strict,
             )?;
             roots.root_value(setter);
             set_private_environment(agent, &setter, &class_private_env)?;
@@ -653,6 +1018,7 @@ fn build_class(
                 JsString::from_utf8(&format!("#{}", crux::lookup(*storage).to_string_lossy()));
             if is_static {
                 static_elements.push(StaticElement::Field {
+                    slot: ClassSlot::element(element_index, ClassSlotKind::StaticFieldInitializer),
                     key: None,
                     private_name: Some(storage_id),
                     name_text: storage_text,
@@ -701,7 +1067,13 @@ fn build_class(
                 let (private_id, key) =
                     element_key_with(agent, name, strict, precomputed_keys, computed_key_index)?;
                 record_computed_key(&mut computed_keys, element, &key);
-                let mut closure = instantiate_method(agent, function, class_env, true)?;
+                let mut closure = factory.method(
+                    agent,
+                    ClassSlot::element(element_index, ClassSlotKind::Method),
+                    function,
+                    class_env,
+                    strict,
+                )?;
                 roots.root_value(closure);
                 set_private_environment(agent, &closure, &class_private_env)?;
                 make_method(agent, &closure, home)?;
@@ -752,13 +1124,17 @@ fn build_class(
                 let (private_id, key) =
                     element_key_with(agent, name, strict, precomputed_keys, computed_key_index)?;
                 record_computed_key(&mut computed_keys, element, &key);
-                let mut getter = instantiate_accessor(
+                let mut getter = factory.accessor(
                     agent,
-                    Vec::new(),
-                    body,
+                    ClassSlot::element(element_index, ClassSlotKind::Getter),
+                    AccessorRequest {
+                        params: Vec::new(),
+                        body,
+                        source: crate::function::capture_source(agent, *span),
+                    },
+                    *span,
                     class_env,
-                    true,
-                    crate::function::capture_source(agent, *span),
+                    strict,
                 )?;
                 roots.root_value(getter);
                 set_private_environment(agent, &getter, &class_private_env)?;
@@ -814,18 +1190,22 @@ fn build_class(
                 let (private_id, key) =
                     element_key_with(agent, name, strict, precomputed_keys, computed_key_index)?;
                 record_computed_key(&mut computed_keys, element, &key);
-                let mut setter = instantiate_accessor(
+                let mut setter = factory.accessor(
                     agent,
-                    vec![BindingElement {
-                        pattern: param.clone(),
-                        init: init.clone(),
-                        rest: false,
-                        span: body.span,
-                    }],
-                    body,
+                    ClassSlot::element(element_index, ClassSlotKind::Setter),
+                    AccessorRequest {
+                        params: vec![BindingElement {
+                            pattern: param.clone(),
+                            init: init.clone(),
+                            rest: false,
+                            span: body.span,
+                        }],
+                        body,
+                        source: crate::function::capture_source(agent, *span),
+                    },
+                    *span,
                     class_env,
-                    true,
-                    crate::function::capture_source(agent, *span),
+                    strict,
                 )?;
                 roots.root_value(setter);
                 set_private_environment(agent, &setter, &class_private_env)?;
@@ -898,6 +1278,10 @@ fn build_class(
                     };
                     if is_static {
                         static_elements.push(StaticElement::Field {
+                            slot: ClassSlot::element(
+                                element_index,
+                                ClassSlotKind::StaticFieldInitializer,
+                            ),
                             key: None,
                             private_name: Some(name_id),
                             name_text: JsString::from_utf8(&format!(
@@ -921,6 +1305,10 @@ fn build_class(
                     }
                 } else if is_static {
                     static_elements.push(StaticElement::Field {
+                        slot: ClassSlot::element(
+                            element_index,
+                            ClassSlotKind::StaticFieldInitializer,
+                        ),
                         key: Some(key.clone().unwrap()),
                         private_name: None,
                         name_text: crate::expr::property_key_display(key.as_ref().unwrap()),
@@ -941,7 +1329,10 @@ fn build_class(
                 }
             }
             ClassElement::StaticBlock(block) => {
-                static_elements.push(StaticElement::Block(block.clone()));
+                static_elements.push(StaticElement::Block {
+                    slot: ClassSlot::element(element_index, ClassSlotKind::StaticBlock),
+                    block: block.clone(),
+                });
             }
         }
         // The compiled key list (see `compile_class` in ir.rs) holds one
@@ -1009,6 +1400,7 @@ fn build_class(
     for element in &static_elements {
         match element {
             StaticElement::Field {
+                slot,
                 key,
                 private_name,
                 name_text,
@@ -1018,10 +1410,13 @@ fn build_class(
             } => {
                 let mut value = evaluate_static_field_initializer(
                     agent,
+                    *slot,
                     init.as_ref(),
                     &ctor,
                     &class_env,
                     &class_private_env,
+                    strict,
+                    factory,
                 )?;
                 for initializer in decorator_inits.iter().rev() {
                     value = crate::function::call(agent, initializer, ctor, &[value])?;
@@ -1046,8 +1441,17 @@ fn build_class(
                     crate::function::call(agent, initializer, ctor, &[])?;
                 }
             }
-            StaticElement::Block(block) => {
-                evaluate_static_block(agent, block, &ctor, &class_env, &class_private_env)?;
+            StaticElement::Block { slot, block } => {
+                evaluate_static_block(
+                    agent,
+                    *slot,
+                    block,
+                    &ctor,
+                    &class_env,
+                    &class_private_env,
+                    strict,
+                    factory,
+                )?;
             }
         }
     }
@@ -1069,6 +1473,7 @@ fn build_class(
 #[allow(clippy::large_enum_variant)]
 enum StaticElement {
     Field {
+        slot: ClassSlot,
         key: Option<PropertyKey>,
         private_name: Option<u64>,
         /// The SetFunctionName string for an anonymous function initializer
@@ -1082,7 +1487,10 @@ enum StaticElement {
         /// set.
         extra_inits: Vec<Value>,
     },
-    Block(Block),
+    Block {
+        slot: ClassSlot,
+        block: Block,
+    },
 }
 
 /// Record a computed public element's resolved key for the constructor's record.
@@ -1165,29 +1573,6 @@ fn route_decorator_initializers(
         static_initializers.extend(initializers);
     } else {
         instance.extend(initializers);
-    }
-}
-
-/// The default constructor (spec 15.7.14 step 23): `constructor() {}` for
-/// base classes; a synthetic derived constructor that forwards the arguments
-/// to `super` without the iterator protocol.
-fn default_constructor(
-    agent: &mut Agent,
-    derived: bool,
-    class_env: &EnvRef,
-    source: Option<JsString>,
-) -> Result<Value, JsError> {
-    if derived {
-        crate::function::instantiate_default_derived_constructor(agent, *class_env, true, source)
-    } else {
-        instantiate_class_constructor(
-            agent,
-            std::rc::Rc::from(Vec::<BindingElement>::new()),
-            crate::function::default_constructor_body(false),
-            *class_env,
-            true,
-            source,
-        )
     }
 }
 
@@ -1377,38 +1762,25 @@ fn merge_private_accessor(
 /// the constructor (spec 15.7.14 FieldDefinition): `this` = the receiver and
 /// `super.prop` resolves against the superclass, including inside arrows the
 /// initializer creates. Private names resolve through the class environment.
+#[allow(clippy::too_many_arguments)]
 fn evaluate_static_field_initializer(
     agent: &mut Agent,
+    slot: ClassSlot,
     init: Option<&Expr>,
     receiver: &Value,
     class_env: &EnvRef,
     class_private_env: &crux::handle::Handle<crate::context::PrivateEnvironment>,
+    strict: bool,
+    factory: &mut dyn ClassFactory,
 ) -> Result<Value, JsError> {
     let Some(init) = init else {
         return Ok(Value::Undefined);
-    };
-    let body = Block {
-        stmts: vec![syntax::ast::Stmt {
-            span: init.span,
-            kind: syntax::ast::StmtKind::Return(Some(init.clone())),
-        }],
-        span: init.span,
-    };
-    let function = FunctionAst {
-        span: init.span,
-        name: None,
-        params: Vec::new(),
-        body,
-        is_async: false,
-        is_generator: false,
-        statement_position: false,
-        labelled_item: false,
     };
     let mut roots = crux::heap::RootScope::new();
     roots.root(receiver);
     roots.root(class_env);
     roots.root(class_private_env);
-    let closure = instantiate_method(agent, &function, *class_env, true)?;
+    let closure = factory.static_field_initializer(agent, slot, init, *class_env, strict)?;
     roots.root_value(closure);
     set_private_environment(agent, &closure, class_private_env)?;
     make_method(agent, &closure, *receiver)?;
@@ -1532,28 +1904,22 @@ fn home_object(home: &Value) -> Option<Handle<crux::object::JsObject>> {
 /// `static { ... }`: the block runs as a strict function body called with
 /// the constructor as `this` (spec 15.7.14 step 30), resolving the class's
 /// private names.
+#[allow(clippy::too_many_arguments)]
 fn evaluate_static_block(
     agent: &mut Agent,
+    slot: ClassSlot,
     block: &Block,
     ctor: &Value,
     class_env: &EnvRef,
     class_private_env: &crux::handle::Handle<crate::context::PrivateEnvironment>,
+    strict: bool,
+    factory: &mut dyn ClassFactory,
 ) -> Result<(), JsError> {
-    let function = FunctionAst {
-        span: block.span,
-        name: None,
-        params: Vec::new(),
-        body: block.clone(),
-        is_async: false,
-        is_generator: false,
-        statement_position: false,
-        labelled_item: false,
-    };
     let mut roots = crux::heap::RootScope::new();
     roots.root(ctor);
     roots.root(class_env);
     roots.root(class_private_env);
-    let closure = instantiate_method(agent, &function, *class_env, true)?;
+    let closure = factory.static_block(agent, slot, block, *class_env, strict)?;
     roots.root_value(closure);
     set_private_environment(agent, &closure, class_private_env)?;
     // MakeMethod(body, homeObject): the home object is the class constructor,
@@ -1562,4 +1928,193 @@ fn evaluate_static_block(
     make_method(agent, &closure, *ctor)?;
     crate::function::call(agent, &closure, *ctor, &[])?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct RecordingFactory {
+        slots: Vec<ClassSlot>,
+    }
+
+    impl ClassFactory for RecordingFactory {
+        fn class_constructor(
+            &mut self,
+            agent: &mut Agent,
+            slot: ClassSlot,
+            function: &FunctionAst,
+            class_env: EnvRef,
+            strict: bool,
+            source: Option<JsString>,
+        ) -> Result<Value, JsError> {
+            self.slots.push(slot);
+            DefaultClassFactory.class_constructor(agent, slot, function, class_env, strict, source)
+        }
+
+        fn default_constructor(
+            &mut self,
+            agent: &mut Agent,
+            slot: ClassSlot,
+            derived: bool,
+            class_env: EnvRef,
+            strict: bool,
+            source: Option<JsString>,
+        ) -> Result<Value, JsError> {
+            self.slots.push(slot);
+            DefaultClassFactory.default_constructor(agent, slot, derived, class_env, strict, source)
+        }
+
+        fn method(
+            &mut self,
+            agent: &mut Agent,
+            slot: ClassSlot,
+            function: &FunctionAst,
+            class_env: EnvRef,
+            strict: bool,
+        ) -> Result<Value, JsError> {
+            self.slots.push(slot);
+            DefaultClassFactory.method(agent, slot, function, class_env, strict)
+        }
+
+        fn accessor(
+            &mut self,
+            agent: &mut Agent,
+            slot: ClassSlot,
+            request: AccessorRequest<'_>,
+            span: crux::Span,
+            class_env: EnvRef,
+            strict: bool,
+        ) -> Result<Value, JsError> {
+            self.slots.push(slot);
+            DefaultClassFactory.accessor(agent, slot, request, span, class_env, strict)
+        }
+
+        fn static_field_initializer(
+            &mut self,
+            agent: &mut Agent,
+            slot: ClassSlot,
+            init: &Expr,
+            class_env: EnvRef,
+            strict: bool,
+        ) -> Result<Value, JsError> {
+            self.slots.push(slot);
+            DefaultClassFactory.static_field_initializer(agent, slot, init, class_env, strict)
+        }
+
+        fn static_block(
+            &mut self,
+            agent: &mut Agent,
+            slot: ClassSlot,
+            block: &Block,
+            class_env: EnvRef,
+            strict: bool,
+        ) -> Result<Value, JsError> {
+            self.slots.push(slot);
+            DefaultClassFactory.static_block(agent, slot, block, class_env, strict)
+        }
+    }
+
+    fn parse_classes(source: &str) -> Vec<Class> {
+        let program = parser::parse_script(source).expect("class source parses");
+        program
+            .body
+            .into_iter()
+            .filter_map(|stmt| match stmt.kind {
+                syntax::ast::StmtKind::ClassDecl(class) => Some(class),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn agent_with_source(source: &str) -> Agent {
+        let mut agent = Agent::new();
+        agent
+            .initialize_host_defined_realm()
+            .expect("realm initializes");
+        agent
+            .running_context_mut()
+            .expect("bootstrap context")
+            .source = Some(std::rc::Rc::new(JsString::from_utf8(source)));
+        agent
+    }
+
+    #[test]
+    fn factory_seam_records_entries_and_preserves_class_behavior() {
+        let source = "class C {\n\
+            constructor(x) { this.x = x; }\n\
+            m() { return this.x + 1; }\n\
+            get g() { return this.x * 2; }\n\
+            set g(v) { this.x = v; }\n\
+            static s = 21;\n\
+            static { this.t = 2; }\n\
+        }\n\
+        class D {}";
+        let classes = parse_classes(source);
+        assert_eq!(classes.len(), 2);
+        let mut agent = agent_with_source(source);
+        let mut roots = crux::heap::RootScope::new();
+        let mut factory = RecordingFactory::default();
+
+        let ctor = class_definition_evaluation_with_factory(
+            &mut agent,
+            &classes[0],
+            classes[0].name,
+            false,
+            &mut factory,
+        )
+        .expect("class C evaluates");
+        roots.root_value(ctor);
+        assert_eq!(
+            factory.slots,
+            vec![
+                ClassSlot::element(0, ClassSlotKind::ExplicitConstructor),
+                ClassSlot::element(1, ClassSlotKind::Method),
+                ClassSlot::element(2, ClassSlotKind::Getter),
+                ClassSlot::element(3, ClassSlotKind::Setter),
+                ClassSlot::element(4, ClassSlotKind::StaticFieldInitializer),
+                ClassSlot::element(5, ClassSlotKind::StaticBlock),
+            ]
+        );
+
+        let s = get_property(&mut agent, &ctor, &JsString::from_utf8("s"), ctor).unwrap();
+        assert_eq!(s.as_number(), Some(21.0));
+        let t = get_property(&mut agent, &ctor, &JsString::from_utf8("t"), ctor).unwrap();
+        assert_eq!(t.as_number(), Some(2.0));
+
+        let proto =
+            get_property(&mut agent, &ctor, &JsString::from_utf8("prototype"), ctor).unwrap();
+        let instance =
+            crate::function::construct(&mut agent, &ctor, &[Value::Number(3.0)], &ctor).unwrap();
+        roots.root_value(instance);
+        let method = get_property(&mut agent, &proto, &JsString::from_utf8("m"), proto).unwrap();
+        let result = crate::function::call(&mut agent, &method, instance, &[]).unwrap();
+        assert_eq!(result.as_number(), Some(4.0));
+        let got = get_property(&mut agent, &instance, &JsString::from_utf8("g"), instance).unwrap();
+        assert_eq!(got.as_number(), Some(6.0));
+
+        let reference = crate::context::Reference {
+            base: crate::context::ReferenceBase::Value(instance),
+            name: PropertyKey::from_utf8("g"),
+            strict: true,
+            this_value: None,
+            private_name: None,
+        };
+        crate::context::put_value(&mut agent, &reference, Value::Number(10.0)).unwrap();
+        let got = get_property(&mut agent, &instance, &JsString::from_utf8("g"), instance).unwrap();
+        assert_eq!(got.as_number(), Some(20.0));
+
+        factory.slots.clear();
+        let default_ctor = class_definition_evaluation_with_factory(
+            &mut agent,
+            &classes[1],
+            classes[1].name,
+            false,
+            &mut factory,
+        )
+        .expect("class D evaluates");
+        roots.root_value(default_ctor);
+        assert_eq!(factory.slots, vec![ClassSlot::default_constructor()]);
+    }
 }
