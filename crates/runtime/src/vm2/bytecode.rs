@@ -753,6 +753,10 @@ pub struct FunctionTemplate {
     /// presize and store-cache pre-warm (same shape as the default body's
     /// `this_writes`).
     pub this_writes: (usize, [crux::AtomId; 4]),
+    /// Set when the template's chunk has been added to the thread's unique
+    /// root-tracing list, so closures from the same site do not register or
+    /// trace it again.
+    pub registered: std::cell::Cell<bool>,
 }
 
 /// How a function template is instantiated when its expression is evaluated.

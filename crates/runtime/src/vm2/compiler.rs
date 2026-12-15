@@ -785,6 +785,7 @@ impl Compiler {
                 enclosing_strict: self.strict,
                 fallback: true,
                 this_writes: (0, [0; 4]),
+                registered: std::cell::Cell::new(false),
             },
             Err(error) => return Err(error),
         };
@@ -4237,6 +4238,7 @@ fn build_function_template(
         enclosing_strict,
         fallback: false,
         this_writes,
+        registered: std::cell::Cell::new(false),
     })
 }
 

@@ -8,7 +8,6 @@
 //! a builtin cannot sweep a value that only a register holds.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use crux::error::{ErrorKind, JsError};
@@ -3740,7 +3739,7 @@ fn vm2_chunk_for_id(fn_id: u64) -> Option<PinnedChunk> {
     }
     let pinned = VM2_FUNCTIONS.with(|functions| {
         let functions = functions.borrow();
-        let template = functions.get(&fn_id)?;
+        let template = functions.get(fn_id)?;
         Some(PinnedChunk::from_rc(&template.chunk))
     })?;
     VM2_CHUNK_CACHE.with(|cache| {
@@ -4260,10 +4259,42 @@ fn execute_method_leaf_chunk(
     }
 }
 
+const VM2_FUNCTION_CHUNK_BITS: usize = 10;
+const VM2_FUNCTION_CHUNK_LEN: usize = 1 << VM2_FUNCTION_CHUNK_BITS;
+const VM2_FUNCTION_CHUNK_MASK: usize = VM2_FUNCTION_CHUNK_LEN - 1;
+
+struct Vm2FunctionTable {
+    chunks: Vec<Vec<Option<Rc<FunctionTemplate>>>>,
+}
+
+impl Vm2FunctionTable {
+    fn get(&self, id: u64) -> Option<&Rc<FunctionTemplate>> {
+        let index = (id as usize) >> VM2_FUNCTION_CHUNK_BITS;
+        let slot = (id as usize) & VM2_FUNCTION_CHUNK_MASK;
+        self.chunks.get(index)?.get(slot)?.as_ref()
+    }
+
+    fn insert(&mut self, id: u64, template: Rc<FunctionTemplate>) {
+        let index = (id as usize) >> VM2_FUNCTION_CHUNK_BITS;
+        let slot = (id as usize) & VM2_FUNCTION_CHUNK_MASK;
+        if index >= self.chunks.len() {
+            self.chunks.resize_with(index + 1, Vec::new);
+        }
+        let chunk = &mut self.chunks[index];
+        if slot >= chunk.len() {
+            chunk.resize_with(slot + 1, || None);
+        }
+        chunk[slot] = Some(template);
+    }
+}
+
 fn register_vm2_function(id: u64, template: Rc<FunctionTemplate>) {
     VM2_FUNCTIONS.with(|functions| {
-        functions.borrow_mut().insert(id, template);
+        functions.borrow_mut().insert(id, Rc::clone(&template));
     });
+    if !template.registered.replace(true) {
+        VM2_TEMPLATES.with(|templates| templates.borrow_mut().push(template));
+    }
 }
 
 fn instantiate_vm2_function(
@@ -6220,8 +6251,10 @@ struct ActiveRoot {
 thread_local! {
     static ACTIVE_ROOTS: RefCell<Vec<ActiveRoot>> =
         const { RefCell::new(Vec::new()) };
-    static VM2_FUNCTIONS: RefCell<HashMap<u64, Rc<FunctionTemplate>>> =
-        RefCell::new(HashMap::new());
+    static VM2_FUNCTIONS: RefCell<Vm2FunctionTable> =
+        const { RefCell::new(Vm2FunctionTable { chunks: Vec::new() }) };
+    static VM2_TEMPLATES: RefCell<Vec<Rc<FunctionTemplate>>> =
+        const { RefCell::new(Vec::new()) };
     static VM2_CHUNK_CACHE: [Cell<ChunkCacheEntry>; CHUNK_CACHE_LEN] =
         const { [const { Cell::new(ChunkCacheEntry::EMPTY) }; CHUNK_CACHE_LEN] };
 }
@@ -6248,9 +6281,9 @@ impl RootSource for Vm2RootSource {
                 }
             }
         });
-        VM2_FUNCTIONS.with(|functions| {
-            if let Ok(functions) = functions.try_borrow() {
-                for template in functions.values() {
+        VM2_TEMPLATES.with(|templates| {
+            if let Ok(templates) = templates.try_borrow() {
+                for template in templates.iter() {
                     trace_chunk_tree(&template.chunk, visit);
                 }
             }

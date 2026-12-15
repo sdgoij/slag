@@ -1099,3 +1099,30 @@ Paired timing (direct file runs, rounds=7): `objects/warm_store.js`
 test262 under `SLAG_VM=2` language 23726/23726, built-ins 23821/23821,
 annexB 1086/1086, intl402 3365/3365; runtime lib suite 1369 passed; clippy
 -D warnings and cargo fmt clean.
+
+## 2026-12-15 — VM2 per-site closure template registration
+
+`head-let-fresh-binding-per-iteration.js` creates three closures per
+100k-iteration wrapper call. VM2's `VM2_FUNCTIONS` was a `HashMap<u64,
+Rc<FunctionTemplate>>` keyed by each closure's unique function id, so every
+closure inserted a map entry and the root source traced every template once
+per instance (profile: `register_vm2_function` 2.7%, `trace_chunk_tree` 1.9%,
+pinned-root tracing 1.5%).
+
+- Replaced the id map with a chunked table (`Vm2FunctionTable`) indexed by the
+sequential function id: direct slot access, no hashing, chunks allocated on
+first use.
+- Added a `registered` flag to `FunctionTemplate`; only the first closure of a
+site pushes the shared template into the thread's unique `VM2_TEMPLATES`
+root-tracing list, so the collector traces one chunk per site instead of one
+per closure instance.
+
+Paired timing (direct file runs, rounds=7):
+`language/statements/for-in/head-let-fresh-binding-per-iteration.js`
+1.017x -> 0.842x default jitless; `calls/closure_capture.js` 0.753x;
+`builtins/async_churn.js` 1.000x; `calls/construct_churn.js` 0.778x;
+`builtins/promise_churn.js` 1.084x; `calls/direct_leaf.js` 1.018x;
+`opcost/baseline.js` 0.946x. Corpus differential 83 files, 0 mismatches;
+test262 under `SLAG_VM=2` language 23726/23726, built-ins 23821/23821,
+annexB 1086/1086, intl402 3365/3365; runtime lib suite 1369 passed; clippy
+-D warnings and cargo fmt clean.
