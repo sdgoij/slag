@@ -21,9 +21,10 @@ use syntax::ast::{
 };
 
 use super::bytecode::{
-    CallCell, Chunk, EnvBindingDef, FunctionCreation, FunctionSource, FunctionTemplate, GlobalName,
-    HoistedFunction, IntBinding, IntBindingTarget, IntHoist, IntRegion, MemberCell, ObjectSite,
-    ObjectSiteKey, ObjectSiteKind, PrimitiveCell, ScopeDef, ScriptSlotPair, op,
+    BindingCell, CallCell, Chunk, EnvBindingDef, FunctionCreation, FunctionSource,
+    FunctionTemplate, GlobalName, HoistedFunction, IntBinding, IntBindingTarget, IntHoist,
+    IntRegion, MemberCell, ObjectSite, ObjectSiteKey, ObjectSiteKind, PrimitiveCell, ScopeDef,
+    ScriptSlotPair, op,
 };
 use crate::script_gate::{
     ScriptGate, analyze_script, collect_assigned_stmt, script_call_is_certified, stmt_may_call,
@@ -363,10 +364,18 @@ impl Compiler {
         let call_cells = (0..self.call_sites)
             .map(|_| std::cell::Cell::new(CallCell::default()))
             .collect();
+        let binding_cells = (0..self.global_names.len())
+            .map(|_| std::cell::Cell::new(BindingCell::default()))
+            .collect();
         let context_free = self.is_function
             && !self.needs_this
             && self.scope_defs.is_empty()
-            && context_free_code(&self.code, &self.consts);
+            && context_free_code(&self.code, &self.consts, false);
+        let env_leaf = !context_free
+            && self.is_function
+            && !self.needs_this
+            && self.scope_defs.is_empty()
+            && context_free_code(&self.code, &self.consts, true);
         let has_int_regions = !self.int_regions.is_empty();
         let mut chunk = Chunk {
             code: self.code,
@@ -380,6 +389,7 @@ impl Compiler {
             member_cells,
             member_primitives,
             global_names: self.global_names,
+            binding_cells,
             call_cells,
             supers: Vec::new(),
             int_regions: self.int_regions,
@@ -389,6 +399,7 @@ impl Compiler {
             fast_objects: self.fast_objects,
             template_objects: self.template_objects,
             context_free,
+            env_leaf,
             needs_this: self.needs_this,
             this_slot: self.this_slot,
             script_slots,
@@ -3356,6 +3367,7 @@ fn fallback_chunk(creation: FunctionCreation) -> Chunk {
         member_cells: Vec::new(),
         member_primitives: Vec::new(),
         global_names: Vec::new(),
+        binding_cells: Vec::new(),
         call_cells: Vec::new(),
         supers: Vec::new(),
         int_regions: Vec::new(),
@@ -3365,6 +3377,7 @@ fn fallback_chunk(creation: FunctionCreation) -> Chunk {
         fast_objects: Vec::new(),
         template_objects: Vec::new(),
         context_free: false,
+        env_leaf: false,
         needs_this: creation == FunctionCreation::Arrow,
         this_slot: None,
         script_slots: Vec::new().into_boxed_slice(),
@@ -3506,11 +3519,17 @@ fn build_function_template(
     })
 }
 
-fn context_free_code(code: &[u32], consts: &[Value]) -> bool {
+fn context_free_code(code: &[u32], consts: &[Value], allow_env_reads: bool) -> bool {
     let mut ip = 0;
     while ip < code.len() {
         let (opcode, _, _, _) = super::bytecode::unpack(code[ip]);
         match opcode {
+            op::LOAD_GLOBAL if allow_env_reads => {
+                if ip + 1 >= code.len() {
+                    return false;
+                }
+                ip += 2;
+            }
             op::MOVE
             | op::LOAD_LOCAL
             | op::STORE_LOCAL
@@ -4890,6 +4909,13 @@ mod tests {
             compile("function make(x) { return function () { return x; }; }").expect("compile");
         assert!(!capture.functions[0].chunk.context_free);
         assert!(!capture.functions[0].chunk.functions[0].chunk.context_free);
+        assert!(!script.env_leaf, "script bodies are never leaf callable");
+        assert!(!capture.functions[0].chunk.env_leaf);
+        assert!(capture.functions[0].chunk.functions[0].chunk.env_leaf);
+
+        let store =
+            compile("function keep(x) { return function () { x = 1; }; }").expect("compile");
+        assert!(!store.functions[0].chunk.functions[0].chunk.env_leaf);
 
         let local = compile("function keep(a) { var b = a; return b; }").expect("compile");
         assert!(!local.functions[0].chunk.context_free);

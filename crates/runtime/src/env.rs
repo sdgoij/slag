@@ -856,7 +856,7 @@ impl DeclarativeEnv {
         }
     }
 
-    fn has_binding(&self, name: &JsString) -> bool {
+    pub(crate) fn has_binding(&self, name: &JsString) -> bool {
         if let Some(shared) = self.shared.get() {
             return shared.entries.iter().any(|entry| entry.name == *name);
         }
@@ -1063,6 +1063,19 @@ impl DeclarativeEnv {
             return shared.entries.iter().position(|entry| entry.name == *name);
         }
         self.bindings.borrow().iter().position(|(n, _)| n == name)
+    }
+
+    /// The slot index of a direct binding — one whose value lives in this
+    /// record (never an import indirection, whose reads must go through its
+    /// target binding). Used to cache a resolved binding's path.
+    pub fn plain_slot_index(&self, name: &JsString) -> Option<usize> {
+        if let Some(shared) = self.shared.get() {
+            return shared.entries.iter().position(|entry| entry.name == *name);
+        }
+        self.bindings
+            .borrow()
+            .iter()
+            .position(|(n, binding)| n == name && binding.indirect.is_none())
     }
 
     /// Write the binding at a cached index. `None` means the shape moved (the

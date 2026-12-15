@@ -27,7 +27,7 @@ use crate::context::{
 use crate::env::{EnvRecord, EnvRef, new_declarative_environment};
 
 use super::bytecode::{
-    CallCell, Chunk, FunctionCreation, FunctionSource, FunctionTemplate, GlobalName,
+    BindingCell, CallCell, Chunk, FunctionCreation, FunctionSource, FunctionTemplate, GlobalName,
     IntBindingTarget, MemberCell, ObjectSite, ObjectSiteKey, ObjectSiteKind, PrimitiveCell,
     ScriptSlotPair, SuperStep, op,
 };
@@ -490,7 +490,7 @@ fn run_frame(
     // name the chunk reads globally. `None` sends every global access through
     // the full resolve.
     let global_cells = if chunk.scopes.is_empty() {
-        global_cells_for_frame(env, &chunk.global_names)
+        global_cells_for_frame(env, chunk)
     } else {
         GlobalCells::NONE
     };
@@ -751,8 +751,13 @@ fn run_frame(
                 let args_start_rel = block + 2;
                 let args_end_rel = args_start_rel + argc;
                 if let Some(pinned) = call_chunk_for(chunk, site, &callee) {
+                    let env = if pinned.get().env_leaf {
+                        leaf_closure_env(agent, &callee)
+                    } else {
+                        None
+                    };
                     if let Some(value) =
-                        try_leaf_call(pinned.get(), regs, args_start_rel, argc, leaf_regs)?
+                        try_leaf_call(pinned.get(), env, regs, args_start_rel, argc, leaf_regs)?
                     {
                         regs[a] = value;
                         continue;
@@ -892,8 +897,13 @@ fn run_frame(
                 } else if sync == 0 {
                     let pinned = pinned.or_else(|| call_chunk_for(chunk, site, &callee));
                     if let Some(pinned) = pinned {
+                        let env = if pinned.get().env_leaf {
+                            leaf_closure_env(agent, &callee)
+                        } else {
+                            None
+                        };
                         if let Some(value) =
-                            try_leaf_call(pinned.get(), regs, args_start_rel, argc, leaf_regs)?
+                            try_leaf_call(pinned.get(), env, regs, args_start_rel, argc, leaf_regs)?
                         {
                             regs[a] = value;
                             continue;
@@ -2241,7 +2251,12 @@ fn call_apply_op(
                             let elements = slots.elements();
                             destination.copy_from_slice(&elements[..params]);
                         }
-                        if let Some(value) = execute_leaf_chunk(target, window)? {
+                        let env = if target.env_leaf {
+                            leaf_closure_env(agent, &receiver)
+                        } else {
+                            None
+                        };
+                        if let Some(value) = execute_leaf_chunk(target, window, env)? {
                             return Ok(ApplyOutcome::Done(value));
                         }
                     }
@@ -2270,9 +2285,19 @@ fn dispatch_call(
     leaf_regs: &mut [Value],
 ) -> Result<ApplyOutcome, JsError> {
     if let Some(pinned) = call_chunk_for(chunk, site, &callee) {
-        if let Some(value) =
-            try_leaf_call(pinned.get(), registers, args_start_rel, argc, leaf_regs)?
-        {
+        let env = if pinned.get().env_leaf {
+            leaf_closure_env(agent, &callee)
+        } else {
+            None
+        };
+        if let Some(value) = try_leaf_call(
+            pinned.get(),
+            env,
+            registers,
+            args_start_rel,
+            argc,
+            leaf_regs,
+        )? {
             return Ok(ApplyOutcome::Done(value));
         }
         return Ok(ApplyOutcome::Frame {
@@ -2876,15 +2901,24 @@ fn call_chunk_miss(chunk: &Chunk, site: usize, _callee: &Value, fn_id: u64) -> O
 
 #[inline(always)]
 pub(super) fn leaf_eligible(chunk: &Chunk) -> bool {
-    chunk.context_free
+    (chunk.context_free || chunk.env_leaf)
         && chunk.supers.is_empty()
         && !chunk.needs_this
         && (chunk.registers as usize).max(1) <= LEAF_REGISTERS
 }
 
+fn leaf_closure_env(agent: &crate::agent::Agent, callee: &Value) -> Option<EnvRef> {
+    let ValueKind::Function(function) = callee.kind() else {
+        return None;
+    };
+    let data = agent.ecma_function(&function.id())?;
+    Some(data.environment)
+}
+
 #[inline(always)]
 fn try_leaf_call(
     chunk: &Chunk,
+    env: Option<EnvRef>,
     caller_regs: &[Value],
     args_start: usize,
     argc: usize,
@@ -2913,11 +2947,15 @@ fn try_leaf_call(
         };
         destination.copy_from_slice(args);
     }
-    execute_leaf_chunk(chunk, window)
+    execute_leaf_chunk(chunk, window, env)
 }
 
 #[inline(always)]
-fn execute_leaf_chunk(chunk: &Chunk, regs: &mut [Value]) -> Result<Option<Value>, JsError> {
+fn execute_leaf_chunk(
+    chunk: &Chunk,
+    regs: &mut [Value],
+    env: Option<EnvRef>,
+) -> Result<Option<Value>, JsError> {
     let code = chunk.code.as_slice();
     let mut ip = 0usize;
     loop {
@@ -2960,6 +2998,27 @@ fn execute_leaf_chunk(chunk: &Chunk, regs: &mut [Value]) -> Result<Option<Value>
                 if !value.is_number() {
                     return Ok(None);
                 }
+                let Some(slot) = regs.get_mut(a) else {
+                    return Err(malformed("leaf register index out of range"));
+                };
+                *slot = value;
+            }
+            op::LOAD_GLOBAL => {
+                let Some(&index) = code.get(ip) else {
+                    return Err(malformed("truncated instruction"));
+                };
+                ip += 1;
+                let binding = chunk
+                    .binding_cells
+                    .get(index as usize)
+                    .map(|cell| cell.get())
+                    .filter(|cell| cell.is_env());
+                let (Some(binding), Some(env)) = (binding, env) else {
+                    return Ok(None);
+                };
+                let Some(value) = env_binding_read(env, binding) else {
+                    return Ok(None);
+                };
                 let Some(slot) = regs.get_mut(a) else {
                     return Err(malformed("leaf register index out of range"));
                 };
@@ -3549,7 +3608,8 @@ impl GlobalCells {
     }
 }
 
-fn global_cells_for_frame(env: EnvRef, names: &[GlobalName]) -> GlobalCells {
+fn global_cells_for_frame(env: EnvRef, chunk: &Chunk) -> GlobalCells {
+    let names = &chunk.global_names;
     if names.is_empty() || names.len() > 64 {
         return GlobalCells::NONE;
     }
@@ -3558,7 +3618,20 @@ fn global_cells_for_frame(env: EnvRef, names: &[GlobalName]) -> GlobalCells {
     } else {
         (1u64 << names.len()) - 1
     };
+    for index in 0..names.len() {
+        if chunk
+            .binding_cells
+            .get(index)
+            .is_some_and(|cell| cell.get().is_env())
+        {
+            unshadowed &= !(1u64 << index);
+        }
+    }
+    if unshadowed == 0 {
+        return GlobalCells::NONE;
+    }
     let mut current = env;
+    let mut hops: u16 = 0;
     loop {
         match &*current {
             EnvRecord::Global(_) => {
@@ -3572,22 +3645,90 @@ fn global_cells_for_frame(env: EnvRef, names: &[GlobalName]) -> GlobalCells {
                 };
             }
             EnvRecord::Object(_) => return GlobalCells::NONE,
-            record => {
+            EnvRecord::Declarative(declarative) => {
                 for (index, entry) in names.iter().enumerate() {
-                    if (unshadowed >> index) & 1 != 0
-                        && record
-                            .has_binding(&crux::lookup(entry.atom))
-                            .unwrap_or(true)
+                    if (unshadowed >> index) & 1 == 0 {
+                        continue;
+                    }
+                    if let Some(slot) = declarative.plain_slot_index(&entry.name) {
+                        unshadowed &= !(1u64 << index);
+                        cache_binding_path(chunk, index, hops, slot);
+                    }
+                }
+            }
+            EnvRecord::Function(function) => {
+                for (index, entry) in names.iter().enumerate() {
+                    if (unshadowed >> index) & 1 == 0 {
+                        continue;
+                    }
+                    if let Some(slot) = function.declarative.plain_slot_index(&entry.name) {
+                        unshadowed &= !(1u64 << index);
+                        cache_binding_path(chunk, index, hops, slot);
+                    }
+                }
+            }
+            EnvRecord::Module(module) => {
+                for (index, entry) in names.iter().enumerate() {
+                    if (unshadowed >> index) & 1 != 0 && module.declarative.has_binding(&entry.name)
                     {
                         unshadowed &= !(1u64 << index);
                     }
                 }
             }
         }
+        if unshadowed == 0 {
+            return GlobalCells::NONE;
+        }
         let Some(outer) = current.outer() else {
             return GlobalCells::NONE;
         };
+        hops = hops.saturating_add(1);
         current = outer;
+    }
+}
+
+fn cache_binding_path(chunk: &Chunk, index: usize, hops: u16, slot: usize) {
+    let (Ok(hops), Ok(slot)) = (u8::try_from(hops), u16::try_from(slot)) else {
+        return;
+    };
+    if let Some(cell) = chunk.binding_cells.get(index) {
+        cell.set(BindingCell::new(hops, slot));
+    }
+}
+
+fn env_binding_record(env: EnvRef, binding: BindingCell) -> Option<EnvRef> {
+    let mut current = env;
+    for _ in 0..binding.hops() {
+        current = current.outer()?;
+    }
+    Some(current)
+}
+
+#[inline(always)]
+fn env_binding_read(env: EnvRef, binding: BindingCell) -> Option<Value> {
+    let record = env_binding_record(env, binding)?;
+    let slot = binding.slot() as usize;
+    match &*record {
+        EnvRecord::Declarative(declarative) => declarative.slot_value(slot),
+        EnvRecord::Function(function) => function.declarative.slot_value(slot),
+        _ => None,
+    }
+}
+
+#[inline(always)]
+fn env_binding_store(
+    env: EnvRef,
+    binding: BindingCell,
+    name: &JsString,
+    value: Value,
+    strict: bool,
+) -> Option<Result<Option<Value>, JsError>> {
+    let record = env_binding_record(env, binding)?;
+    match &*record {
+        EnvRecord::Declarative(_) | EnvRecord::Function(_) => {
+            Some(record.set_value_at(binding.slot() as usize, name, value, strict))
+        }
+        _ => None,
     }
 }
 
@@ -3743,6 +3884,22 @@ fn load_global_reg(
     name_index: u32,
     strict: bool,
 ) -> Result<(), JsError> {
+    let binding = chunk
+        .binding_cells
+        .get(name_index as usize)
+        .map(|cell| cell.get())
+        .filter(|cell| cell.is_env());
+    if let Some(binding) = binding {
+        if let Some(value) = env_binding_read(env, binding) {
+            registers[dest] = value;
+            return Ok(());
+        }
+        let atom = global_atom_from_chunk(chunk, name_index)?;
+        let name = global_name_from_chunk(chunk, name_index)?;
+        let value = load_global_slow(agent, env, None, atom, name, strict)?;
+        registers[dest] = value;
+        return Ok(());
+    }
     let atom = global_atom_from_chunk(chunk, name_index)?;
     let cell_env = global_cells.env_for(name_index);
     if let Some(value) = global_cell_load(agent, cell_env, atom) {
@@ -3813,8 +3970,26 @@ fn store_global_reg(
     name_index: u32,
     strict: bool,
 ) -> Result<(), JsError> {
-    let atom = global_atom_from_chunk(chunk, name_index)?;
     let value = registers[source];
+    let binding = chunk
+        .binding_cells
+        .get(name_index as usize)
+        .map(|cell| cell.get())
+        .filter(|cell| cell.is_env());
+    if let Some(binding) = binding {
+        let name = global_name_from_chunk(chunk, name_index)?;
+        if let Some(result) = env_binding_store(env, binding, &name, value, strict) {
+            if let Err(error) = result {
+                let atom = global_atom_from_chunk(chunk, name_index)?;
+                clear_global_cell(agent, atom);
+                return Err(error);
+            }
+            return Ok(());
+        }
+        let atom = global_atom_from_chunk(chunk, name_index)?;
+        return store_global_slow(agent, env, atom, name, value, strict);
+    }
+    let atom = global_atom_from_chunk(chunk, name_index)?;
     match global_cell_store(agent, global_cells.env_for(name_index), atom, value, strict) {
         Ok(true) => Ok(()),
         Ok(false) => {
@@ -4761,6 +4936,7 @@ mod tests {
             member_cells: vec![std::cell::Cell::new(MemberCell::default())],
             member_primitives: vec![std::cell::Cell::new(PrimitiveCell::default())],
             global_names: Vec::new(),
+            binding_cells: Vec::new(),
             call_cells: Vec::new(),
             supers: Vec::new(),
             int_regions: Vec::new(),
@@ -4770,6 +4946,7 @@ mod tests {
             fast_objects: Vec::new(),
             template_objects: Vec::new(),
             context_free: false,
+            env_leaf: false,
             needs_this: false,
             this_slot: None,
             script_slots: Vec::new().into_boxed_slice(),
@@ -5011,16 +5188,16 @@ mod tests {
         let mut scratch = [Value::Undefined; LEAF_REGISTERS];
         let numbers = [number(2.0), number(3.0)];
         assert_eq!(
-            try_leaf_call(&chunk, &numbers, 0, 2, &mut scratch).expect("leaf call"),
+            try_leaf_call(&chunk, None, &numbers, 0, 2, &mut scratch).expect("leaf call"),
             Some(number(5.0))
         );
         let strings = [text("a"), text("b")];
         assert_eq!(
-            try_leaf_call(&chunk, &strings, 0, 2, &mut scratch).expect("decline strings"),
+            try_leaf_call(&chunk, None, &strings, 0, 2, &mut scratch).expect("decline strings"),
             None
         );
         assert_eq!(
-            try_leaf_call(&chunk, &[number(2.0)], 0, 1, &mut scratch).expect("decline arity"),
+            try_leaf_call(&chunk, None, &[number(2.0)], 0, 1, &mut scratch).expect("decline arity"),
             None
         );
     }

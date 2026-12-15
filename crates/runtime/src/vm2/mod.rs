@@ -1236,20 +1236,29 @@ mod tests {
     }
 
     #[test]
-    fn leaf_lane_marks_pure_numeric_bodies_only() {
+    fn leaf_lane_marks_numeric_and_env_read_bodies_only() {
         let program = parser::parse_script(
             "function add(a, b) { return a + b; }\n\
              function branchy(a) { if (a) { return 1; } return 2; }\n\
              function captured(x) { return function (y) { return x + y; }; }\n\
              function readGlobal(a) { return a + outside; }\n\
+             function calls(a) { return add(a, 1); }\n\
              add(1, 2)",
         )
         .expect("parse");
         let chunk = compiler::compile_script_with(&program, false, true).expect("compile");
         assert!(super::exec::leaf_eligible(&chunk.functions[0].chunk));
+        assert!(chunk.functions[0].chunk.context_free);
         assert!(!super::exec::leaf_eligible(&chunk.functions[1].chunk));
         assert!(!super::exec::leaf_eligible(&chunk.functions[2].chunk));
-        assert!(!super::exec::leaf_eligible(&chunk.functions[3].chunk));
+        assert!(!chunk.functions[2].chunk.env_leaf);
+        assert!(super::exec::leaf_eligible(
+            &chunk.functions[2].chunk.functions[0].chunk
+        ));
+        assert!(chunk.functions[2].chunk.functions[0].chunk.env_leaf);
+        assert!(!chunk.functions[3].chunk.context_free);
+        assert!(chunk.functions[3].chunk.env_leaf);
+        assert!(!super::exec::leaf_eligible(&chunk.functions[4].chunk));
     }
 
     #[test]
@@ -1454,6 +1463,84 @@ mod tests {
             number("let f; { let x = 7; f = function () { return x; }; } f()"),
             7.0
         );
+    }
+
+    #[test]
+    fn closure_binding_path_cache_tracks_instances_values_and_shadowing() {
+        assert_number_both(
+            "function bench() {\
+               var base = 10;\
+               var fns = [];\
+               for (var i = 0; i < 4; i++) {\
+                 fns.push((function (k) {\
+                   return function (x) { return base + k + x; };\
+                 })(i));\
+               }\
+               var s = 0;\
+               for (var j = 0; j < 8; j++) { s += fns[j & 3](j); }\
+               return s;\
+             }\
+             bench()",
+            120.0,
+        );
+        assert_number_both(
+            "var base = 100;\
+             function bench() {\
+               var base = 1;\
+               var get = (function (k) {\
+                 return function (x) { return base + k + x; };\
+               })(2);\
+               var s = 0;\
+               for (var i = 0; i < 4; i++) { s += get(i); }\
+               return s;\
+             }\
+             bench()",
+            18.0,
+        );
+        assert_number_both(
+            "function counter() {\
+               let n = 0;\
+               var inc = function () { n = n + 1; };\
+               var get = function () { return n; };\
+               inc(); inc(); inc();\
+               return get();\
+             }\
+             counter()",
+            3.0,
+        );
+        assert_number_both(
+            "function make() {\
+               const x = 7;\
+               return function () { return x; };\
+             }\
+             var f = make();\
+             f() + f()",
+            14.0,
+        );
+        for fuse in [true, false] {
+            let error = run_vm2_with_fusion(
+                "function outer() {\
+                   const x = 1;\
+                   var set = function () { x = 2; };\
+                   set();\
+                 }\
+                 outer()",
+                fuse,
+            )
+            .expect_err("writing a captured const must throw");
+            assert_eq!(error.kind, ErrorKind::TypeError, "fuse: {fuse}");
+            let error = run_vm2_with_fusion(
+                "function outer() {\
+                   var read = function () { return x; };\
+                   read();\
+                   let x = 1;\
+                 }\
+                 outer()",
+                fuse,
+            )
+            .expect_err("reading a captured binding before initialization must throw");
+            assert_eq!(error.kind, ErrorKind::ReferenceError, "fuse: {fuse}");
+        }
     }
 
     #[test]

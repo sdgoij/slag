@@ -370,6 +370,10 @@ pub struct Chunk {
     /// Global binding names addressed by the immediate of a
     /// `LOAD_GLOBAL`/`STORE_GLOBAL` instruction.
     pub global_names: Vec<GlobalName>,
+    /// Per-name cache of the captured environment binding a `LOAD_GLOBAL`/
+    /// `STORE_GLOBAL` resolves to: outer-link count and slot index in its
+    /// record. Parallel to `global_names`; an empty cache means unresolved.
+    pub binding_cells: Vec<Cell<BindingCell>>,
     /// The per-site call inline caches, addressed by the immediate of `CALL`.
     /// A resolved chunk pointer stays valid because the VM2 function registry
     /// pins every instantiated template for the thread's lifetime.
@@ -397,6 +401,11 @@ pub struct Chunk {
     /// immediates. With number arguments such a call cannot observe or need a
     /// running execution context, so the executor may skip pushing one.
     pub context_free: bool,
+    /// Like `context_free`, but the body may also read captured bindings via
+    /// `LOAD_GLOBAL` once the binding path cache resolves. Such a body still
+    /// executes only on registers, constants and direct environment slots, so
+    /// the call lane may inline it without a frame or execution context.
+    pub env_leaf: bool,
     /// The body observes `this` itself or through a nested arrow function, so
     /// an ordinary function call must create and bind a function environment.
     pub needs_this: bool,
@@ -409,6 +418,38 @@ pub struct Chunk {
     /// Flush sets addressed by the immediate of `SCRIPT_FLUSH` and by the
     /// high bits of `CALL_INTRINSIC`'s immediate.
     pub script_flushes: Vec<Box<[ScriptSlotPair]>>,
+}
+
+/// A captured-binding resolution: the environment record holding the binding
+/// sits `hops` outer links above the frame's starting environment, at `slot`.
+/// Only the path is cached, never the record or value, so closures sharing a
+/// chunk with different captured values read their own environments.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BindingCell {
+    /// `0` marks an unresolved cache; otherwise `hops + 1`.
+    hops: u8,
+    slot: u16,
+}
+
+impl BindingCell {
+    pub const fn new(hops: u8, slot: u16) -> Self {
+        Self {
+            hops: hops.saturating_add(1),
+            slot,
+        }
+    }
+
+    pub const fn is_env(&self) -> bool {
+        self.hops != 0
+    }
+
+    pub const fn hops(&self) -> u8 {
+        self.hops.saturating_sub(1)
+    }
+
+    pub const fn slot(&self) -> u16 {
+        self.slot
+    }
 }
 
 /// One decoded step inside a fused superinstruction.

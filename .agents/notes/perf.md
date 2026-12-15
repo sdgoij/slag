@@ -428,3 +428,36 @@ non-allocating loops are neutral (set_churn 1.02x, own_read 0.96x,
 index_loop 1.01x). Corpus differential 83 files, 0 mismatches; test262 under
 `SLAG_VM=2` language 23726/23726 and built-ins 23821/23821; loop-filtered
 GC-stress/verify sweep 10/10; runtime lib suite 1358 passed.
+
+## 2026-12-15 — VM2 closure binding cache and env leaf lane
+
+`calls/closure_capture.js` was 2.2x slower than default jitless because every
+closure call walked its environment chain twice by name: `global_cells_for_frame`
+resolved each global name with a `crux::lookup` and `has_binding` scan, then
+each `LOAD_GLOBAL` repeated the walk through `resolve_binding_from` and
+`get_binding_value`, all linear searches comparing `JsString`s. Since a
+function template's lexical environment shape is fixed per closure instance,
+VM2 now caches the binding's path (outer-link hops + slot index) per global
+name in `Chunk.binding_cells`; later frames read the slot directly from their
+own environment. `global_cells_for_frame` uses the pooled name handles
+instead of re-interning atoms, populates the path cache on first resolution,
+and returns the empty global-cell set immediately once all names are known
+shadowed. `LOAD_GLOBAL`/`STORE_GLOBAL` consult the cache first; stores keep the
+spec checks via `EnvRecord::set_value_at` (barrier, TDZ, const, strictness).
+
+Small pure functions that only read captured bindings, locals and numeric
+constants (compiled as a new `env_leaf` marker) now execute in the leaf lane
+without a frame or execution-context push once the binding cache is resolved;
+any unresolved path, TDZ or non-number falls back to the full VM2 frame. The
+leaf executor resolves the callee's closure environment via
+`agent.ecma_function`, still runs guarded numeric ops only, and has no
+allocation or user-code path. The existing pure-numeric `context_free` marker
+and its `push_vm2_frame` caller-environment reuse are unchanged.
+
+Paired timing, min of 5 alternating runs (`--jitless`): `calls/closure_capture.js`
+207.3 -> 129.2 ms with the binding cache (1.60x), then 75.6 ms with the env
+leaf lane (2.74x total; default jitless 100.8 ms, so VM2 is now 0.73x default).
+Corpus differential 83 files, 0 mismatches, 0 timeouts; test262 under
+`SLAG_VM=2` language 23726/23726, built-ins 23821/23821, annexB 1086/1086,
+intl402 3365/3365; runtime lib suite 1359 passed; clippy -D warnings and
+cargo fmt clean.
