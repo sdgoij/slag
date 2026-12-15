@@ -2167,7 +2167,7 @@ fn drain_into_set(stack: &mut Vec<GcAny>, marked: &mut AddrSet, newly: &mut Vec<
 
 /// [`drain_young_work`] recording what it marked, for the minor's ephemeron
 /// fixpoint.
-fn drain_young_promoted(stack: &mut Vec<GcAny>, newly: &mut Vec<GcAny>) {
+fn drain_young_promoted(stack: &mut Vec<GcAny>, newly: &mut Vec<GcAny>, marked: &mut Vec<usize>) {
     while let Some(any) = stack.pop() {
         // SAFETY: every box here is a live ephemeron value or a child of one.
         unsafe {
@@ -2175,6 +2175,7 @@ fn drain_young_promoted(stack: &mut Vec<GcAny>, newly: &mut Vec<GcAny>) {
                 continue;
             }
             (*any.0).set_marked(true);
+            marked.push(any.addr());
             newly.push(any);
             any.trace(&mut |child| {
                 if (*child.0).is_young() {
@@ -2440,7 +2441,7 @@ fn maybe_stress_collect(fresh: GcAny) {
 /// young children. An old box in the list is skipped untouched — its young
 /// children are the remembered set's job, and the minor never sets an old mark
 /// bit.
-fn drain_young_work(work: &mut Vec<GcAny>) {
+fn drain_young_work(work: &mut Vec<GcAny>, marked: &mut Vec<usize>) {
     while let Some(any) = work.pop() {
         // SAFETY: every `GcAny` in `work` is a live box (a root, a
         // remembered-set entry, or a traced child); the mark bit breaks
@@ -2450,6 +2451,7 @@ fn drain_young_work(work: &mut Vec<GcAny>) {
                 continue;
             }
             (*any.0).set_marked(true);
+            marked.push(any.addr());
             any.trace(&mut |child| {
                 if (*child.0).is_young() {
                     work.push(child);
@@ -3906,6 +3908,7 @@ impl Heap {
         // deduped by its mark bit in the work drain. `seeded_old` is the
         // clearing list, one entry per distinct old box the collection walked.
         let mut seeded_old: Vec<usize> = Vec::new();
+        let mut marked: Vec<usize> = Vec::new();
         for &any in &roots {
             // SAFETY: every root is a live box.
             unsafe {
@@ -3941,13 +3944,13 @@ impl Heap {
                 self.seed_minor(GcAny(header), &mut work);
             }
         }
-        self.mark_young(&mut work);
+        self.mark_young(&mut work, &mut marked);
         // A traced `RefCell` was mutably borrowed mid-mark: the mark is
         // incomplete, so nothing is swept. The young cohort and the remembered
         // set both stay exactly as they were, and the next collection retries.
         if ABORT_SWEEP.with(|abort| abort.replace(false)) {
-            for &addr in &self.young {
-                // SAFETY: the young list holds live boxes.
+            for &addr in &marked {
+                // SAFETY: the mark list holds live young boxes.
                 unsafe { (*(addr as *mut GcHeader)).set_marked(false) };
             }
             for &addr in &seeded_old {
@@ -4013,7 +4016,7 @@ impl Heap {
                 // SAFETY: a retained box is live (the sweep has not run).
                 unsafe { self.seed_minor(any, &mut work) };
             }
-            self.mark_young(&mut work);
+            self.mark_young(&mut work, &mut marked);
             dead = self.dead_young();
             dead.sort_unstable();
         }
@@ -4112,8 +4115,8 @@ impl Heap {
     /// Mark the young boxes in `work` and follow their young children, then
     /// resolve the ephemeron edges to a fixpoint. An old box counts as marked:
     /// a minor never sweeps it, so a value it weakly holds must survive.
-    fn mark_young(&self, work: &mut Vec<GcAny>) {
-        drain_young_work(work);
+    fn mark_young(&self, work: &mut Vec<GcAny>, marked: &mut Vec<usize>) {
+        drain_young_work(work, marked);
         let mut seen = 0usize;
         loop {
             let edges = ephemeron_edges();
@@ -4126,13 +4129,13 @@ impl Heap {
             for (key, values) in by_key.values() {
                 if minor_reachable(*key) {
                     stack.extend_from_slice(values);
-                    drain_young_promoted(&mut stack, &mut newly);
+                    drain_young_promoted(&mut stack, &mut newly, marked);
                 }
             }
             while let Some(any) = newly.pop() {
                 if let Some((_, values)) = by_key.get(&any.addr()) {
                     stack.extend_from_slice(values);
-                    drain_young_promoted(&mut stack, &mut newly);
+                    drain_young_promoted(&mut stack, &mut newly, marked);
                 }
             }
         }

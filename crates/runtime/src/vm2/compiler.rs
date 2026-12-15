@@ -3858,9 +3858,12 @@ fn walk_expr(expr: &Expr, out: &mut HashSet<crux::AtomId>, in_function: bool) {
                     }
                     ObjectProperty::Get { key, body, .. } => {
                         walk_property_name(key, out, in_function);
-                        for inner in &body.stmts {
-                            walk_stmt(inner, out, true);
+                        let mut inner = HashSet::new();
+                        for stmt in &body.stmts {
+                            walk_stmt(stmt, &mut inner, true);
                         }
+                        subtract_scoped_names(&[], Some(&body.stmts), &mut inner);
+                        out.extend(inner);
                     }
                     ObjectProperty::Set {
                         key,
@@ -3870,13 +3873,22 @@ fn walk_expr(expr: &Expr, out: &mut HashSet<crux::AtomId>, in_function: bool) {
                         ..
                     } => {
                         walk_property_name(key, out, in_function);
-                        walk_pattern_defaults(param, out, true);
+                        let mut inner = HashSet::new();
+                        walk_pattern_defaults(param, &mut inner, true);
                         if let Some(init) = init {
-                            walk_expr(init, out, true);
+                            walk_expr(init, &mut inner, true);
                         }
-                        for inner in &body.stmts {
-                            walk_stmt(inner, out, true);
+                        for stmt in &body.stmts {
+                            walk_stmt(stmt, &mut inner, true);
                         }
+                        let bound = [BindingElement {
+                            pattern: param.clone(),
+                            init: init.clone(),
+                            rest: false,
+                            span: body.span,
+                        }];
+                        subtract_scoped_names(&bound, Some(&body.stmts), &mut inner);
+                        out.extend(inner);
                     }
                     ObjectProperty::Spread(expr) => walk_expr(expr, out, in_function),
                 }
@@ -3884,20 +3896,27 @@ fn walk_expr(expr: &Expr, out: &mut HashSet<crux::AtomId>, in_function: bool) {
         }
         ExprKind::Function(function) => walk_function(function, out),
         ExprKind::Arrow { params, body, .. } => {
+            let mut inner = HashSet::new();
             for param in params {
-                walk_pattern_defaults(&param.pattern, out, true);
+                walk_pattern_defaults(&param.pattern, &mut inner, true);
                 if let Some(init) = &param.init {
-                    walk_expr(init, out, true);
+                    walk_expr(init, &mut inner, true);
                 }
             }
-            match body {
-                syntax::ast::ArrowBody::Expr(expr) => walk_expr(expr, out, true),
+            let stmts = match body {
+                syntax::ast::ArrowBody::Expr(expr) => {
+                    walk_expr(expr, &mut inner, true);
+                    None
+                }
                 syntax::ast::ArrowBody::Block(block) => {
                     for stmt in &block.stmts {
-                        walk_stmt(stmt, out, true);
+                        walk_stmt(stmt, &mut inner, true);
                     }
+                    Some(block.stmts.as_slice())
                 }
-            }
+            };
+            subtract_scoped_names(params, stmts, &mut inner);
+            out.extend(inner);
         }
         ExprKind::Class(class) => {
             if let Some(heritage) = &class.heritage {
@@ -3990,14 +4009,156 @@ fn walk_expr(expr: &Expr, out: &mut HashSet<crux::AtomId>, in_function: bool) {
 }
 
 fn walk_function(function: &Function, out: &mut HashSet<crux::AtomId>) {
+    let mut inner = HashSet::new();
     for param in &function.params {
-        walk_pattern_defaults(&param.pattern, out, true);
+        walk_pattern_defaults(&param.pattern, &mut inner, true);
         if let Some(init) = &param.init {
-            walk_expr(init, out, true);
+            walk_expr(init, &mut inner, true);
         }
     }
     for stmt in &function.body.stmts {
-        walk_stmt(stmt, out, true);
+        walk_stmt(stmt, &mut inner, true);
+    }
+    subtract_scoped_names(&function.params, Some(&function.body.stmts), &mut inner);
+    out.extend(inner);
+}
+
+/// Drop the names bound by this function's own parameter and `var` scopes:
+/// a reference to one of them inside the body resolves locally, not to an
+/// enclosing function's binding of the same name.
+fn subtract_scoped_names(
+    params: &[BindingElement],
+    stmts: Option<&[Stmt]>,
+    names: &mut HashSet<crux::AtomId>,
+) {
+    let eval = crux::intern_utf8("eval");
+    let arguments = crux::intern_utf8("arguments");
+    let mut bound = HashSet::new();
+    for param in params {
+        collect_pattern_bindings(&param.pattern, &mut bound);
+    }
+    if let Some(stmts) = stmts {
+        for stmt in stmts {
+            collect_function_var_bindings(stmt, &mut bound);
+        }
+    }
+    for atom in bound {
+        // `references_dynamic_binding` relies on the same walk seeing any
+        // `eval`/`arguments` identifier, so keep those conservative.
+        if atom != eval && atom != arguments {
+            names.remove(&atom);
+        }
+    }
+}
+
+fn collect_pattern_bindings(pattern: &BindingPattern, out: &mut HashSet<crux::AtomId>) {
+    match pattern {
+        BindingPattern::Ident(atom) => {
+            out.insert(*atom);
+        }
+        BindingPattern::Object(props) => {
+            for prop in props {
+                match prop {
+                    syntax::ast::ObjectBindingProperty::Property { element, .. }
+                    | syntax::ast::ObjectBindingProperty::Rest(element) => {
+                        collect_pattern_bindings(&element.pattern, out);
+                    }
+                }
+            }
+        }
+        BindingPattern::Array(elements) => {
+            for element in elements {
+                match element {
+                    syntax::ast::ArrayBindingElement::Hole => {}
+                    syntax::ast::ArrayBindingElement::Element(element)
+                    | syntax::ast::ArrayBindingElement::Rest(element) => {
+                        collect_pattern_bindings(&element.pattern, out);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn collect_function_var_bindings(stmt: &Stmt, out: &mut HashSet<crux::AtomId>) {
+    match &stmt.kind {
+        StmtKind::VarDecl {
+            kind: VarDeclKind::Var,
+            decls,
+        } => {
+            for decl in decls {
+                collect_pattern_bindings(&decl.pattern, out);
+            }
+        }
+        StmtKind::Block(block) => {
+            for inner in &block.stmts {
+                collect_function_var_bindings(inner, out);
+            }
+        }
+        StmtKind::If {
+            consequent,
+            alternate,
+            ..
+        } => {
+            collect_function_var_bindings(consequent, out);
+            if let Some(alternate) = alternate {
+                collect_function_var_bindings(alternate, out);
+            }
+        }
+        StmtKind::While { body, .. }
+        | StmtKind::DoWhile { body, .. }
+        | StmtKind::Labeled { body, .. }
+        | StmtKind::With { body, .. } => collect_function_var_bindings(body, out),
+        StmtKind::For { init, body, .. } => {
+            if let Some(ForInit::VarDecl {
+                kind: VarDeclKind::Var,
+                decls,
+            }) = init
+            {
+                for decl in decls {
+                    collect_pattern_bindings(&decl.pattern, out);
+                }
+            }
+            collect_function_var_bindings(body, out);
+        }
+        StmtKind::ForIn { left, body, .. } | StmtKind::ForOf { left, body, .. } => {
+            if let syntax::ast::ForBinding::VarDecl {
+                kind: VarDeclKind::Var,
+                pattern,
+                ..
+            } = left
+            {
+                collect_pattern_bindings(pattern, out);
+            }
+            collect_function_var_bindings(body, out);
+        }
+        StmtKind::Try {
+            block,
+            handler,
+            finalizer,
+        } => {
+            for inner in &block.stmts {
+                collect_function_var_bindings(inner, out);
+            }
+            if let Some(handler) = handler {
+                for inner in &handler.body.stmts {
+                    collect_function_var_bindings(inner, out);
+                }
+            }
+            if let Some(finalizer) = finalizer {
+                for inner in &finalizer.stmts {
+                    collect_function_var_bindings(inner, out);
+                }
+            }
+        }
+        StmtKind::Switch { cases, .. } => {
+            for case in cases {
+                for inner in &case.consequent {
+                    collect_function_var_bindings(inner, out);
+                }
+            }
+        }
+        _ => {}
     }
 }
 
@@ -4919,6 +5080,45 @@ mod tests {
 
         let local = compile("function keep(a) { var b = a; return b; }").expect("compile");
         assert!(!local.functions[0].chunk.context_free);
+    }
+
+    #[test]
+    fn capture_walk_respects_nested_function_scopes() {
+        let program = parser::parse_script(
+            "function bench() {\
+               var i = 0;\
+               function counter() {\
+                 var i = 0;\
+                 return function () { return i; };\
+               }\
+               for (i = 0; i < 3; i++) {}\n\
+               return i;\
+             }",
+        )
+        .expect("parse");
+        let chunk = compile_script_with(&program, false, true).expect("compile");
+        assert!(
+            chunk.functions[0].chunk.scopes.is_empty(),
+            "a nested function's own var must not capture the outer same-named var"
+        );
+
+        let program = parser::parse_script(
+            "function bench() {\
+               var i = 5;\
+               var f = (i) => i + 1;\
+               return i + f(1);\
+             }",
+        )
+        .expect("parse");
+        let chunk = compile_script_with(&program, false, true).expect("compile");
+        assert!(
+            chunk.functions[0].chunk.scopes.is_empty(),
+            "an arrow parameter must not capture the outer same-named var"
+        );
+
+        let outer =
+            compile("function make(x) { return function () { return x; }; }").expect("compile");
+        assert!(!outer.functions[0].chunk.scopes.is_empty());
     }
 
     #[test]

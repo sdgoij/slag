@@ -1544,6 +1544,24 @@ mod tests {
     }
 
     #[test]
+    fn nested_generator_keeps_its_own_loop_binding_local() {
+        assert_number_both(
+            "function bench() {\
+               function* counter() {\
+                 var i = 0;\
+                 while (true) { yield i++; }\
+               }\
+               var s = 0;\
+               var g = counter();\
+               for (var i = 0; i < 20; i++) { s += g.next().value; }\
+               return s;\
+             }\n\
+             bench()",
+            190.0,
+        );
+    }
+
+    #[test]
     fn constructors_set_prototype_this_and_apply_return_rule() {
         assert_eq!(
             number(

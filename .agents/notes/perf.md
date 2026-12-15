@@ -461,3 +461,40 @@ Corpus differential 83 files, 0 mismatches, 0 timeouts; test262 under
 `SLAG_VM=2` language 23726/23726, built-ins 23821/23821, annexB 1086/1086,
 intl402 3365/3365; runtime lib suite 1359 passed; clippy -D warnings and
 cargo fmt clean.
+
+## 2026-12-15 — VM2 generator loops: GC abort cost, budget polling, capture scopes
+
+`control/generator_loop.js` was 2.13x slower than default jitless (135.8 vs
+63.7 ms) even though the generator body itself runs on the default VM. Three
+causes stacked up. First, VM2 polled the allocation budget only every 8 back
+edges; the generator's default-VM loop polled every iteration and repeatedly
+entered `maybe_collect` while `GeneratorState` was mutably borrowed, so every
+attempt aborted. Each aborted minor then cleared mark bits by walking the whole
+young cohort, making the abort storm quadratic as the cohort grew toward one
+202k-box sweep. The minor's abort path now records the young boxes the mark
+actually set (`drain_young_work`/`drain_young_promoted` collect them) and clears
+only that list, so an aborted collection is O(live young) instead of O(young).
+VM2's backward-edge safe point now polls `allocation_budget_exceeded` on every
+back edge while keeping the termination check sampled every 8 edges; the VM2
+driver catches the budget after `g.next()` returns and paces minors exactly
+like the default engine (gc-trace: 6 minors at 32,832 young instead of one
+202k sweep), with no tight-loop regression (index_loop 0.96x default,
+recursive_fib 0.95x, map_churn 0.94x, set_churn 0.96x).
+
+Second, VM2's capture walk attributed every identifier in a nested function to
+all enclosing functions, so the generator's own `var i` forced `bench`'s loop
+variable `i` into the environment and blocked local update+jump fusion.
+`walk_function`, arrow bodies and accessor bodies now subtract the function's
+own parameter and `var` bindings from the references they propagate to the
+enclosing capture set (keeping `eval`/`arguments` conservative for
+`references_dynamic_binding`), so shadowed locals stay in registers.
+
+Paired timing, min of 5 alternating runs (`--jitless`):
+`control/generator_loop.js` 135.8 -> 106.6 ms after the cheap abort path, then
+79.5 ms with per-edge budget polling (1.28x default), finally 62.5 ms after the
+capture-scope fix (default 68.2 ms, VM2 0.92x default; 2.16x total). Corpus
+differential 83 files, 0 mismatches; test262 under `SLAG_VM=2` language
+23726/23726, built-ins 23821/23821, annexB 1086/1086, intl402 3365/3365;
+generator-filtered `--gc-stress` and `--gc-verify` sweeps 1780/1780 each;
+runtime lib suite 1361 passed; crux heap suite 48 passed; clippy -D warnings and
+cargo fmt clean.

@@ -1669,13 +1669,11 @@ fn backward_safe_point(
 ) -> Result<(), JsError> {
     if target < current {
         *ticks = ticks.wrapping_add(1);
-        if *ticks & 7 == 0 {
-            if agent.is_terminating() {
-                return Err(crate::agent::termination_error());
-            }
-            if crux::heap::allocation_budget_exceeded() {
-                agent.maybe_collect();
-            }
+        if *ticks & 7 == 0 && agent.is_terminating() {
+            return Err(crate::agent::termination_error());
+        }
+        if crux::heap::allocation_budget_exceeded() {
+            agent.maybe_collect();
         }
     }
     Ok(())
