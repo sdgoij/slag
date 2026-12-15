@@ -1582,6 +1582,7 @@ impl Compiler {
         }
         let block = self.alloc_range(2 + argc as u16)?;
         let mut intrinsic = None;
+        let mut apply_kind = None;
         match &call.callee.kind {
             ExprKind::Member(member) if !member.optional => {
                 let mark = self.next_reg;
@@ -1592,7 +1593,14 @@ impl Compiler {
                     MemberProperty::Name(atom) => {
                         let site = self.alloc_member_site();
                         self.emit_imm(op::GET_PROP_NAME, block, block + 1, site, *atom);
-                        intrinsic = intrinsic_for_call(*atom, argc);
+                        let property = crux::lookup(*atom);
+                        if property == JsString::from_utf8("apply") {
+                            apply_kind = Some(crate::ir::ApplyKind::Apply);
+                        } else if property == JsString::from_utf8("call") {
+                            apply_kind = Some(crate::ir::ApplyKind::Call);
+                        } else {
+                            intrinsic = intrinsic_for_call(*atom, argc);
+                        }
                     }
                     MemberProperty::Computed(key) => {
                         let mark = self.next_reg;
@@ -1622,7 +1630,20 @@ impl Compiler {
             self.emit(op::MOVE, block + 2 + index as u8, value, 0);
             self.next_reg = mark;
         }
-        if let Some(intrinsic) = intrinsic {
+        if let Some(kind) = apply_kind {
+            if sync {
+                self.emit_script_flush();
+            }
+            let site = self.alloc_call_site();
+            let opcode = match kind {
+                crate::ir::ApplyKind::Apply => op::CALL_APPLY,
+                crate::ir::ApplyKind::Call => op::CALL_CALL,
+            };
+            self.emit_imm(opcode, dest, block, argc as u8, site);
+            if sync {
+                self.emit_script_reload();
+            }
+        } else if let Some(intrinsic) = intrinsic {
             if sync {
                 self.emit_script_flush();
             }

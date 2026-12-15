@@ -918,6 +918,54 @@ fn run_frame(
                     )?;
                 }
             }
+            op::CALL_APPLY | op::CALL_CALL => {
+                let site = imm!() as usize;
+                let kind = if opcode == op::CALL_APPLY {
+                    crate::ir::ApplyKind::Apply
+                } else {
+                    crate::ir::ApplyKind::Call
+                };
+                let block = b;
+                let argc = c;
+                let resolved = regs[block];
+                let receiver = regs[block + 1];
+                match call_apply_op(
+                    agent,
+                    chunk,
+                    site,
+                    kind,
+                    regs,
+                    resolved,
+                    receiver,
+                    block + 2,
+                    argc,
+                    leaf_regs,
+                )? {
+                    ApplyOutcome::Done(value) => regs[a] = value,
+                    ApplyOutcome::Frame {
+                        callee,
+                        this,
+                        pinned,
+                        args_start_rel,
+                        argc,
+                    } => {
+                        let args_start = u32::try_from(base + args_start_rel)
+                            .map_err(|_| malformed("register window overflow"))?;
+                        let argc =
+                            u8::try_from(argc).map_err(|_| malformed("too many call arguments"))?;
+                        let return_dest = a as u8;
+                        sync_frame!();
+                        pending_call.callee = callee;
+                        pending_call.chunk = Some(ChunkRef::Pinned(pinned));
+                        pending_call.args_start = args_start;
+                        pending_call.return_dest = return_dest;
+                        pending_call.argc = argc;
+                        pending_call.this = this;
+                        pending_call.construct = false;
+                        return Ok(FrameOutcome::Call);
+                    }
+                }
+            }
             op::RETURN => {
                 let value = regs[a];
                 if a != 0 {
@@ -1984,6 +2032,169 @@ fn call_generic(
 ) -> Result<Value, JsError> {
     let arguments = &registers[args_start..args_end];
     crate::function::call(agent, &callee, this, arguments)
+}
+
+enum ApplyOutcome {
+    Done(Value),
+    Frame {
+        callee: Value,
+        this: Value,
+        pinned: PinnedChunk,
+        args_start_rel: usize,
+        argc: usize,
+    },
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn call_apply_op(
+    agent: &mut crate::agent::Agent,
+    chunk: &Chunk,
+    site: usize,
+    kind: crate::ir::ApplyKind,
+    registers: &[Value],
+    resolved: Value,
+    receiver: Value,
+    args_start: usize,
+    argc: usize,
+    leaf_regs: &mut [Value],
+) -> Result<ApplyOutcome, JsError> {
+    use crate::ir::ApplyKind;
+    let realm = agent.current_realm()?;
+    let intrinsic = match kind {
+        ApplyKind::Apply => realm.intrinsics.apply_builtin(),
+        ApplyKind::Call => realm.intrinsics.call_builtin(),
+    };
+    if Some(resolved) != intrinsic {
+        return dispatch_call(
+            agent, chunk, site, resolved, receiver, registers, args_start, argc, leaf_regs,
+        );
+    }
+    if !crux::value::is_callable(&receiver) {
+        let what = match kind {
+            ApplyKind::Apply => "Apply",
+            ApplyKind::Call => "Call",
+        };
+        return Err(JsError::new(
+            ErrorKind::TypeError,
+            format!("{what} must be called on a function"),
+        ));
+    }
+    let this_arg = if argc > 0 {
+        registers
+            .get(args_start)
+            .copied()
+            .unwrap_or(Value::Undefined)
+    } else {
+        Value::Undefined
+    };
+    let empty_start = args_start.saturating_sub(1);
+    match kind {
+        ApplyKind::Call => {
+            let rest = argc.saturating_sub(1);
+            let rest_start = if rest > 0 {
+                args_start.saturating_add(1)
+            } else {
+                empty_start
+            };
+            dispatch_call(
+                agent, chunk, site, receiver, this_arg, registers, rest_start, rest, leaf_regs,
+            )
+        }
+        ApplyKind::Apply => {
+            let arg_array = if argc >= 2 {
+                registers
+                    .get(args_start + 1)
+                    .copied()
+                    .unwrap_or(Value::Undefined)
+            } else {
+                Value::Undefined
+            };
+            if matches!(arg_array.kind(), ValueKind::Undefined | ValueKind::Null) {
+                return dispatch_call(
+                    agent,
+                    chunk,
+                    site,
+                    receiver,
+                    this_arg,
+                    registers,
+                    empty_start,
+                    0,
+                    leaf_regs,
+                );
+            }
+            if let ValueKind::Object(object) = arg_array.kind()
+                && let ObjectKind::Array(slots) = &object.kind
+                && slots.dense.get()
+                && let Some(pinned) = call_chunk_for(chunk, site, &receiver)
+            {
+                let target = pinned.get();
+                if leaf_eligible(target) {
+                    let length = slots.length.get() as usize;
+                    let registers_len = (target.registers as usize).max(1);
+                    let params = target.params as usize;
+                    let fits = {
+                        let elements = slots.elements();
+                        elements.len() >= length
+                            && elements[..length].iter().all(|value| !value.is_hole())
+                            && length >= params
+                            && elements[..params].iter().all(Value::is_number)
+                    };
+                    if fits
+                        && let Some(window) = leaf_regs.get_mut(..registers_len)
+                        && let Some(destination) = window.get_mut(..params)
+                    {
+                        {
+                            let elements = slots.elements();
+                            destination.copy_from_slice(&elements[..params]);
+                        }
+                        if let Some(value) = execute_leaf_chunk(target, window)? {
+                            return Ok(ApplyOutcome::Done(value));
+                        }
+                    }
+                }
+            }
+            let Some(args) = registers.get(args_start..args_start + argc) else {
+                return Err(malformed("call argument window out of range"));
+            };
+            let value = crate::function::call(agent, &resolved, receiver, args)?;
+            Ok(ApplyOutcome::Done(value))
+        }
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn dispatch_call(
+    agent: &mut crate::agent::Agent,
+    chunk: &Chunk,
+    site: usize,
+    callee: Value,
+    this: Value,
+    registers: &[Value],
+    args_start_rel: usize,
+    argc: usize,
+    leaf_regs: &mut [Value],
+) -> Result<ApplyOutcome, JsError> {
+    if let Some(pinned) = call_chunk_for(chunk, site, &callee) {
+        if let Some(value) =
+            try_leaf_call(pinned.get(), registers, args_start_rel, argc, leaf_regs)?
+        {
+            return Ok(ApplyOutcome::Done(value));
+        }
+        return Ok(ApplyOutcome::Frame {
+            callee,
+            this,
+            pinned,
+            args_start_rel,
+            argc,
+        });
+    }
+    let Some(args) = registers.get(args_start_rel..args_start_rel + argc) else {
+        return Err(malformed("call argument window out of range"));
+    };
+    let value = crate::function::call(agent, &callee, this, args)?;
+    Ok(ApplyOutcome::Done(value))
 }
 
 #[inline(never)]
@@ -3712,6 +3923,23 @@ fn try_read_primitive_property(
 }
 
 #[inline(always)]
+fn member_read_object(base_value: Value) -> Option<Handle<crux::object::JsObject>> {
+    match base_value.kind() {
+        ValueKind::Object(object) => Some(object),
+        ValueKind::Function(function) => {
+            if matches!(
+                function.object.kind,
+                ObjectKind::Ordinary | ObjectKind::Array(_)
+            ) {
+                Some(function.object_handle())
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 fn try_read_object_property(
     agent: &mut crate::agent::Agent,
     chunk: &Chunk,
@@ -3719,7 +3947,7 @@ fn try_read_object_property(
     site: usize,
     name: crux::AtomId,
 ) -> Option<Value> {
-    let object = base_value.as_object()?;
+    let object = member_read_object(base_value)?;
     let object_id = object.id;
     let generation = object.generation();
     let read_index = member_cell_index(object_id, name);
@@ -3784,7 +4012,7 @@ fn try_read_named_property(
         registers[a] = value;
         return true;
     }
-    if base_value.as_object().is_some() {
+    if member_read_object(base_value).is_some() {
         return false;
     }
     let Some(primitive) = primitive_cell_at(chunk, c) else {

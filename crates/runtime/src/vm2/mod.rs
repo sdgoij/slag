@@ -2691,4 +2691,82 @@ mod tests {
             assert_eq!(error.kind, ErrorKind::TypeError, "fuse: {fuse}");
         }
     }
+
+    #[test]
+    fn apply_and_call_dispatch_match_the_generic_path() {
+        assert_number_both(
+            "function add(a, b, c, d) { return a + b + c + d; }\
+             var args = [1, 2, 3, 4];\
+             var s = 0;\
+             for (var i = 0; i < 100; i++) {\
+               s += add.apply(null, args) + add.call(null, 1, 2, 3, 4);\
+             }\
+             s",
+            2000.0,
+        );
+        assert_number_both(
+            "function getThis(a) { return this.x + a; }\
+             var o = { x: 7 };\
+             getThis.apply(o, [1]) * 100 + getThis.call(o, 2)",
+            809.0,
+        );
+        assert_number_both(
+            "function one(a) { return a === undefined ? 0 : a; }\
+             one.apply(null, [5, 6, 7]) * 100\
+               + one.apply(null, null) * 10 + one.call(null) + one.apply()",
+            500.0,
+        );
+        assert_text_both(
+            "function add(a, b) { return a + b; } add.apply(null, [\"a\", \"b\"])",
+            "ab",
+        );
+        assert_number_both(
+            "var n = 0;\
+             var proto = {};\
+             Object.defineProperty(proto, '1', {\
+               get: function () { n++; return 20; }\
+             });\
+             var args = [10];\
+             args.length = 2;\
+             Object.setPrototypeOf(args, proto);\
+             function add(a, b) { return a + b; }\
+             var r = add.apply(null, args);\
+             r * 10 + n",
+            301.0,
+        );
+        assert_number_both(
+            "function add(a, b) { return a + b; }\
+             add.apply(null, { length: 2, 0: 4, 1: 5 })",
+            9.0,
+        );
+        assert_number_both(
+            "var f = function (a) { return a + 1; };\
+             f.apply = function (t, arr) { return arr[0] * 2; };\
+             f.apply(null, [21])",
+            42.0,
+        );
+        assert_number_both(
+            "function sum(n) {\
+               var t = 0;\
+               for (var i = 0; i < n; i++) { t += i; }\
+               return t;\
+             }\
+             sum.apply(null, [10])",
+            45.0,
+        );
+        for fuse in [true, false] {
+            let error = run_vm2_with_fusion(
+                "var o = { apply: Function.prototype.apply }; o.apply(null, [])",
+                fuse,
+            )
+            .expect_err("apply on a non-callable receiver must throw");
+            assert_eq!(error.kind, ErrorKind::TypeError, "fuse: {fuse}");
+            let error = run_vm2_with_fusion(
+                "var o = { call: Function.prototype.call }; o.call(null)",
+                fuse,
+            )
+            .expect_err("call on a non-callable receiver must throw");
+            assert_eq!(error.kind, ErrorKind::TypeError, "fuse: {fuse}");
+        }
+    }
 }

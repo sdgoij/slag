@@ -351,3 +351,29 @@ regressions (proto_method_call 18.6 → 19.7 ms). Corpus differential 83 files,
 0 mismatches; test262 under `SLAG_VM=2` language 23726/23726 and built-ins
 23821/23821; Map-filtered GC-stress/verify sweep 47/47; runtime lib suite 1356
 passed.
+
+## 2026-12-15 — VM2 apply/call and function-receiver member reads
+
+`calls/apply_call.js` was 3.2x slower than default jitless because every
+`add.apply(null, args)` resolved `Function.prototype.apply` and went through the
+builtin call machinery, and because VM2's named-read fast path rejected
+`ValueKind::Function` receivers (`Value::as_object` is null for functions), so
+`add.apply` re-walked the prototype chain each iteration.
+
+VM2 now compiles member calls named `apply`/`call` to `CALL_APPLY`/`CALL_CALL`
+(new opcodes, with explicit script flush/reload ops). At run time the op
+compares the resolved method against the realm's `apply`/`call` intrinsic:
+identity match checks IsCallable on the receiver and dispatches the target
+directly — `call` passes the argument registers as-is (skipping thisArg),
+`apply` handles nullish argArray and takes a dense-array fast path that copies
+the first params of a leaf-eligible target into the leaf scratch window; any
+other shape falls back to the intrinsic builtin. Identity mismatch dispatches
+the resolved method normally. Named reads now accept Ordinary/Array-kind
+Function receivers through `member_read_object`, so function member reads use
+the same warm cell/chain cache as objects.
+
+Paired timing, min of 3 alternating runs (`--jitless`, `SLAG_VM=2`):
+`calls/apply_call.js` 319.8 → 93.2 ms (3.43x; default jitless 112.1 ms).
+Corpus differential 83 files, 0 mismatches; test262 under `SLAG_VM=2` language
+23726/23726 and built-ins 23821/23821; apply-filtered GC-stress/verify sweep
+9/9; runtime lib suite 1357 passed.

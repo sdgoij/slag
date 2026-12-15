@@ -324,6 +324,12 @@ pub mod op {
     /// Set the `name` property of the function in `r[a]`; `imm` is the name's
     /// pooled string constant.
     pub const SET_FUNCTION_NAME: u8 = STORE_GLOBAL_CHECKED + 1;
+    /// `r[a] = receiver.apply(r[b+2], r[b+3])` — a member call to
+    /// `Function.prototype.apply`; `b` is the call block (callee, receiver,
+    /// args), `c` the argument count and `imm` the call site.
+    pub const CALL_APPLY: u8 = SET_FUNCTION_NAME + 1;
+    /// The `Function.prototype.call` sibling of `CALL_APPLY`.
+    pub const CALL_CALL: u8 = CALL_APPLY + 1;
 }
 
 const MAX_SUPER_STEPS: usize = 9;
@@ -680,6 +686,8 @@ pub const fn has_imm(opcode: u8) -> bool {
             | op::MAKE_FUNCTION
             | op::CALL
             | op::CALL_INTRINSIC
+            | op::CALL_APPLY
+            | op::CALL_CALL
             | op::SUPER
             | op::INT_LOAD_IMM
             | op::INT_CHECK_TARGETS
