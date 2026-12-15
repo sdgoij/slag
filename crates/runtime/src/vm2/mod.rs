@@ -3098,6 +3098,483 @@ mod tests {
     }
 
     #[test]
+    fn loop_break_continue_and_labels_lower_natively() {
+        assert_number_both(
+            "var s = 0;\
+             for (var i = 0; i < 10; i++) {\
+               if (i === 5) continue;\
+               if (i === 8) break;\
+               s += i;\
+             }\
+             s",
+            23.0,
+        );
+        assert_number_both(
+            "var s = 0; var i = 0;\
+             while (i < 10) {\
+               i++;\
+               if (i % 2 === 0) continue;\
+               if (i > 7) break;\
+               s += i;\
+             }\
+             s",
+            16.0,
+        );
+        assert_number_both(
+            "var s = 0; var i = 0;\
+             do {\
+               i++;\
+               if (i === 3) continue;\
+               s += i;\
+             } while (i < 6);\
+             s",
+            18.0,
+        );
+        assert_number_both(
+            "var s = 0; var seen = '';\
+             outer: for (var i = 0; i < 4; i++) {\
+               for (var j = 0; j < 4; j++) {\
+                 if (j === 2) continue outer;\
+                 if (i === 3) break outer;\
+                 seen += i + '' + j;\
+               }\
+             }\
+             seen.length * 1000 + seen.charCodeAt(0) + s",
+            12048.0,
+        );
+        assert_number_both(
+            "var s = 0;\
+             block: {\
+               s += 1;\
+               if (s === 1) break block;\
+               s += 100;\
+             }\
+             s",
+            1.0,
+        );
+        assert_number_both(
+            "var s = 0;\
+             outer: switch (1) {\
+               case 1:\
+                 s += 2;\
+                 switch (2) { case 2: break outer; }\
+                 s += 50;\
+             }\
+             s",
+            2.0,
+        );
+        assert_number_both(
+            "var s = 0;\
+             for (var k in { a: 1, b: 2, c: 3 }) {\
+               if (k === 'b') continue;\
+               s += k === 'a';\
+             }\
+             s",
+            1.0,
+        );
+        assert_number_both(
+            "var s = 0;\
+             for (var x of [1, 2, 3, 4]) {\
+               if (x === 2) continue;\
+               if (x === 4) break;\
+               s += x;\
+             }\
+             s",
+            4.0,
+        );
+        assert_number_both("debugger; 7", 7.0);
+    }
+
+    #[test]
+    fn try_finally_lowers_natively() {
+        assert_number_both(
+            "var s = 0;\
+             try { s = 1; } finally { s = s * 10 + 2; }\
+             s",
+            12.0,
+        );
+        assert_text_both(
+            "var s = '';\
+             try { s += 'a'; throw 1; } catch (e) { s += 'b'; } finally { s += 'c'; }\
+             s",
+            "abc",
+        );
+        assert_text_both(
+            "var s = '';\
+             try { try { throw 1; } finally { s += 'f'; } } catch (e) { s += e; }\
+             s",
+            "f1",
+        );
+        assert_number_both(
+            "var log = '';\
+             function f() { try { return 1; } finally { log += 'f'; } }\
+             var r = f();\
+             r * 10 + log.length",
+            11.0,
+        );
+        assert_number_both(
+            "function f() { try { return 1; } finally { return 2; } } f()",
+            2.0,
+        );
+        assert_number_both(
+            "var log = []; var s = 0;\
+             for (var i = 0; i < 5; i++) {\
+               try { if (i === 2) break; s += i; } finally { log.push(i); }\
+             }\
+             s * 100 + log.length",
+            103.0,
+        );
+        assert_number_both(
+            "var log = ''; var s = 0;\
+             for (var i = 0; i < 4; i++) {\
+               try { if (i === 1) continue; } finally { log += i; }\
+               s += i;\
+             }\
+             s * 1000 + log.length",
+            5004.0,
+        );
+        assert_text_both(
+            "var s = '';\
+             try { throw 2; } catch (e) { s += 'c' + e; } finally { s += 'f'; }\
+             s",
+            "c2f",
+        );
+        assert_text_both(
+            "var s = '';\
+             try {\
+               try { throw 1; } catch (e) { s += 'c'; throw 2; } finally { s += 'f'; }\
+             } catch (e) { s += e; }\
+             s",
+            "cf2",
+        );
+        assert_text_both(
+            "var log = '';\
+             function f() {\
+               try {\
+                 try { return 'a'; } finally { log += '1'; }\
+               } finally { log += '2'; }\
+             }\
+             var r = f();\
+             r + log",
+            "a12",
+        );
+        assert_number_both(
+            "var s = 0;\
+             for (var i = 0; i < 3; i++) {\
+               try { s += i; } finally { if (i === 1) break; }\
+             }\
+             s",
+            1.0,
+        );
+    }
+
+    #[test]
+    fn destructuring_patterns_lower_natively() {
+        assert_number_both(
+            "let { a, b: c = 5, d: { e }, ...rest } =\
+               { a: 1, b: undefined, d: { e: 3 }, f: 4 };\
+             a * 1000 + c * 100 + e * 10 + rest.f",
+            1534.0,
+        );
+        assert_number_both(
+            "var [x, , y = 9, ...z] = [1, 2, 3, 4, 5];\
+             x * 10000 + y * 100 + z.length * 10 + z[1]",
+            10325.0,
+        );
+        assert_number_both(
+            "var [x, , y = 9, ...z] = [1, 2];\
+             x * 10000 + y * 100 + z.length",
+            10900.0,
+        );
+        assert_number_both(
+            "var [a, b, c] = []; a === undefined && b === undefined && c === undefined ? 1 : 0",
+            1.0,
+        );
+        assert_number_both(
+            "var a = 0, p = 0; var o = { p: 0 };\
+             var r = [a, { q: o.p }, ...rest] = [1, { q: 2 }, 3, 4];\
+             r.length * 1000 + a * 100 + o.p * 10 + rest.length",
+            4122.0,
+        );
+        assert_number_both(
+            "var k = 'x';\
+             var { [k]: v = 7, ['y' + 1]: w } = { x: undefined, y1: 8 };\
+             v * 10 + w",
+            78.0,
+        );
+        assert_number_both(
+            "var k = 'a';\
+             var { [k]: v, ...r } = { a: 1, b: 2, c: 3 };\
+             v * 100 + r.b * 10 + (r.a === undefined ? 5 : 0) + r.c",
+            128.0,
+        );
+        assert_number_both(
+            "var s = 0;\
+             for (const [i, { v = 1 }] of [[1, { v: 2 }], [3, {}]]) {\
+               s += i * 10 + v;\
+             }\
+             s",
+            43.0,
+        );
+        assert_number_both(
+            "var a = 0, b = 0;\
+             for ([a, b] of [[1, 2], [3, 4]]) {}\n             a * 10 + b",
+            34.0,
+        );
+        assert_number_both(
+            "var o = { x: 0 }; var sum = 0;\
+             for (o.x of [1, 2, 3]) sum += o.x;\
+             sum * 10 + o.x",
+            63.0,
+        );
+        assert_text_both(
+            "var s = '';\
+             try { throw { a: 4, b: 5 }; } catch ({ a, b: c }) { s += a + c; }\
+             s",
+            "9",
+        );
+        assert_text_both(
+            "var probeParam, probeBlock;\
+             let x = 'outside';\
+             try {\
+               throw [];\
+             } catch ([_ = probeParam = function () { return x; }]) {\
+               probeBlock = function () { return x; };\
+               let x = 'inside';\
+             }\
+             probeParam() + ',' + probeBlock()",
+            "outside,inside",
+        );
+        assert_text_both(
+            "var probeBefore = function () { return x; };\
+             var probeTry, probeParam;\
+             var x = 'outside';\
+             try {\
+               probeTry = function () { return x; };\
+               throw ['inside'];\
+             } catch ([x, _ = probeParam = function () { return x; }]) {}\n             probeBefore() + ',' + probeTry() + ',' + probeParam()",
+            "outside,outside,inside",
+        );
+        assert_number_both(
+            "var closed = 0;\
+             var iterable = {};\
+             iterable[Symbol.iterator] = function () {\
+               var i = 0;\
+               return {\
+                 next: function () {\
+                   return i < 5 ? { value: ++i, done: false } : { done: true };\
+                 },\
+                 return: function () { closed++; return { done: true }; }\
+               };\
+             };\
+             var a, b;\
+             [a, b] = iterable;\
+             a * 10 + b + closed",
+            13.0,
+        );
+    }
+
+    #[test]
+    fn non_simple_parameter_lists_lower_natively() {
+        assert_number_both(
+            "function f(a, b = 10) { return a + b; }\
+             f(1) * 10 + f(1, 2)",
+            113.0,
+        );
+        assert_number_both(
+            "function f(a, b = a * 2) { return b; }\
+             f(3) * 10 + f(3, 4)",
+            64.0,
+        );
+        assert_number_both(
+            "function f(a = b, b = 1) { return a; }\
+             try { f(); 0; } catch (e) { e instanceof ReferenceError ? 1 : 0; }",
+            1.0,
+        );
+        assert_number_both(
+            "function f({ a, b = 2 }, [c, ...d]) {\
+               return a + b * 10 + c * 100 + d.length * 1000;\
+             }\
+             f({ a: 1 }, [3, 4, 5])",
+            2321.0,
+        );
+        assert_number_both(
+            "function f(a, ...r) { return a * 100 + r.length * 10 + r[0] + r[1]; }\
+             f(1, 2, 3, 4)",
+            135.0,
+        );
+        assert_number_both(
+            "function f(a, ...r) { return a * 100 + r.length; }\
+             f(7)",
+            700.0,
+        );
+        assert_number_both(
+            "function f(...r) { return r.length * 10 + r[0]; }\
+             f(5, 6)",
+            25.0,
+        );
+        assert_number_both(
+            "var f = (a = 3, ...r) => a + r.length;\
+             f() * 10 + f(1, 2, 3)",
+            33.0,
+        );
+        assert_number_both(
+            "function f(a = 1) { return function () { return a; }; }\
+             f()()",
+            1.0,
+        );
+        assert_number_both(
+            "function f(a = function () { return 9; }) { return a(); }\
+             f()",
+            9.0,
+        );
+        assert_text_both(
+            "var x = 'g';\
+             function f(a = x) { var x = 'l'; return a; }\
+             f()",
+            "g",
+        );
+        assert_number_both(
+            "function f(a = 1) { var a; return a; }\
+             f()",
+            1.0,
+        );
+    }
+
+    #[test]
+    fn logical_assignment_delete_and_optional_chains_lower_natively() {
+        assert_number_both(
+            "var a = 0, b = 1, c = null;\
+             a ||= 5; b &&= 7; c ??= 9;\
+             var o = { x: 0, y: 1, z: null };\
+             o.x ||= 3; o.y &&= 4; o.z ??= 6;\
+             a * 100000 + b * 10000 + c * 1000 + o.x * 100 + o.y * 10 + o.z",
+            579346.0,
+        );
+        assert_number_both(
+            "var n = 0;\
+             function f() { n++; return 7; }\
+             var a = 0, b = 1, c = 2, d = 0;\
+             a &&= f(); b ||= f(); c ??= f(); d ||= f();\
+             (a === 0 ? 1 : 0) * 1000 + n * 100 + d",
+            1107.0,
+        );
+        assert_number_both(
+            "var o = { k: 0 }, n = 0;\
+             function key() { n++; return 'k'; }\
+             o[key()] ||= 5;\
+             n * 100 + o.k",
+            105.0,
+        );
+        assert_number_both(
+            "var o = { a: 1, b: 2 };\
+             var r = delete o.a;\
+             var r2 = delete o.b;\
+             (r ? 1 : 0) * 100 + (r2 ? 1 : 0) * 10 + ('a' in o ? 1 : 0)",
+            110.0,
+        );
+        assert_number_both(
+            "var o = { x: 1 }; var k = 'x';\
+             var r = delete o[k];\
+             (r ? 1 : 0) * 10 + ('x' in o ? 1 : 0)",
+            10.0,
+        );
+        assert_number_both(
+            "var o = {}; Object.defineProperty(o, 'x', { value: 1, configurable: false });\
+             (function () {\
+               'use strict';\
+               try { delete o.x; return 0; }\
+               catch (e) { return e instanceof TypeError ? 1 : 0; }\
+             })()",
+            1.0,
+        );
+        assert_number_both(
+            "var x = 1;\n             var r = delete x;\n             (r === false ? 1 : 0) * 100 + (delete undeclaredName ? 1 : 0) * 10 + (delete (1 + 1) ? 1 : 0)",
+            111.0,
+        );
+        assert_number_both(
+            "var o = { a: { b: 5 } };\
+             (o?.a?.b ?? 9) * 10 + (null?.a.b.c ?? 7)",
+            57.0,
+        );
+        assert_number_both(
+            "var calls = 0;\
+             function f() { calls++; return { x: 2 }; }\
+             (f()?.x ?? 0) * 10 + calls",
+            21.0,
+        );
+        assert_number_both(
+            "var n = null; var c = 0;\
+             function g() { c++; }\
+             n?.[g()];\
+             (n?.[g()] === undefined ? 1 : 0) * 10 + c",
+            10.0,
+        );
+        assert_number_both(
+            "var o = { v: 3, m() { return this.v; } };\
+             (o?.m() ?? 0) * 10 + (null?.() === undefined ? 1 : 0)",
+            31.0,
+        );
+        assert_number_both(
+            "var a = null;\
+             try { (a?.b).c; 0; }\
+             catch (e) { e instanceof TypeError ? 1 : 0; }",
+            1.0,
+        );
+        assert_number_both(
+            "var o = { x: 1 };\
+             var r1 = delete null?.x;\
+             var r2 = delete o?.x;\
+             (r1 ? 1 : 0) * 10 + (r2 ? 1 : 0) * 2 + ('x' in o ? 1 : 0)",
+            12.0,
+        );
+        assert_text_both(
+            "var a = { b() { return this._b; }, _b: { c: 42 } };\
+             [a?.b().c, (a?.b)().c, a.b?.().c, (a.b)?.().c,\
+              a?.b?.().c, (a?.b)?.().c].join(',')",
+            "42,42,42,42,42,42",
+        );
+        assert_number_both(
+            "var o = { x: { y: 6 } };\n             o?.x?.['y'] ?? 0",
+            6.0,
+        );
+        assert_number_both(
+            "var a = [...[1, 2], , 3];\
+             a.length * 1000 + ('2' in a ? 0 : 100) + a[0] + a[1] + a[3]",
+            4106.0,
+        );
+        assert_text_both("[...'abc'].join('-') + ':' + [...[1, 2]].length", "a-b-c:2");
+        assert_number_both(
+            "function add(a, b, c) { return a + b + c; }\
+             add(...[1, 2, 3]) * 10 + add(4, ...[5], 6)",
+            75.0,
+        );
+        assert_number_both(
+            "var o = { v: 10, add(a, b) { return this.v + a + b; } };\
+             o.add(...[1, 2])",
+            13.0,
+        );
+        assert_number_both(
+            "function C(a, b) { this.s = a + b; }\
+             var c = new C(...[2, 3]);\
+             c.s * 10 + (new C(4, ...[5])).s",
+            59.0,
+        );
+        assert_number_both(
+            "var o = { f(a, b) { return a * b; } };\n             o.f?.(...[2, 3])",
+            6.0,
+        );
+        assert_text_both(
+            "var log = [];\
+             function t(x) { log.push(x); return x; }\
+             function sum(a, b, c) { return a + b + c; }\
+             sum(t(1), ...[t(2), t(3)]);\
+             log.join('')",
+            "123",
+        );
+    }
+
+    #[test]
     fn literal_folds_and_object_fast_path_match_the_generic_path() {
         assert_number_both(
             "var n = 0;\

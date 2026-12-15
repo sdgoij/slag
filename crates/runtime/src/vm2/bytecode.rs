@@ -388,6 +388,46 @@ pub mod op {
     pub const FOR_OF_NEXT: u8 = FOR_OF_BEGIN + 1;
     /// Close the innermost for-of iterator (normal completion) and pop it.
     pub const FOR_OF_CLOSE: u8 = FOR_OF_NEXT + 1;
+    /// Like `TRY_PUSH`, but on a throw the handler jumps to `imm` with the
+    /// thrown value in `r[a]` to run a `finally` block and rethrow.
+    pub const TRY_PUSH_FINALLY: u8 = FOR_OF_CLOSE + 1;
+    /// Get the iterator of `r[a]` and push a destructuring iterator covering
+    /// the pattern code ending at `imm`.
+    pub const ITER_BEGIN: u8 = TRY_PUSH_FINALLY + 1;
+    /// Step the innermost destructuring iterator into `r[a]` (undefined once
+    /// exhausted).
+    pub const ITER_NEXT: u8 = ITER_BEGIN + 1;
+    /// Collect the remaining values of the innermost destructuring iterator
+    /// into a fresh array in `r[a]`.
+    pub const ITER_REST: u8 = ITER_NEXT + 1;
+    /// Finish a destructuring pattern, closing the iterator when it was not
+    /// exhausted.
+    pub const ITER_END: u8 = ITER_REST + 1;
+    /// `r[a] =` a fresh object with the own enumerable properties of `r[b]`
+    /// except the property keys in the array `r[c]` (object rest).
+    pub const OBJECT_REST: u8 = ITER_END + 1;
+    /// Throw a TypeError when `r[a]` is null or undefined (RequireObjectCoercible).
+    pub const REQUIRE_OBJECT: u8 = OBJECT_REST + 1;
+    /// `r[a] = delete r[b][name[imm]]` (strict-mode non-configurable throws).
+    pub const DELETE_PROP_NAME: u8 = REQUIRE_OBJECT + 1;
+    /// `r[a] = delete r[b][r[c]]`.
+    pub const DELETE_PROP_COMPUTED: u8 = DELETE_PROP_NAME + 1;
+    /// `r[a] = delete name[imm]` resolved through the scope chain.
+    pub const DELETE_IDENT: u8 = DELETE_PROP_COMPUTED + 1;
+    /// `r[a] = []` — an empty fresh dense array for a literal with holes or
+    /// spread elements.
+    pub const ARRAY_BEGIN: u8 = DELETE_IDENT + 1;
+    /// Extend the dense array in `r[a]` by one hole.
+    pub const ARRAY_HOLE: u8 = ARRAY_BEGIN + 1;
+    /// Append `r[b]` to the dense array in `r[a]`.
+    pub const ARRAY_APPEND: u8 = ARRAY_HOLE + 1;
+    /// Append every element of the iterable `r[b]` to the array in `r[a]`.
+    pub const ARRAY_SPREAD: u8 = ARRAY_APPEND + 1;
+    /// Call with an argument array: `r[b]` = callee, `r[b+1]` = this,
+    /// `r[b+2]` = array of arguments; result in `r[a]`.
+    pub const CALL_SPREAD: u8 = ARRAY_SPREAD + 1;
+    /// Construct with an argument array: `r[a] = new r[b](...r[c])`.
+    pub const NEW_SPREAD: u8 = CALL_SPREAD + 1;
 }
 
 const MAX_SUPER_STEPS: usize = 9;
@@ -477,6 +517,9 @@ pub struct Chunk {
     /// Flush sets addressed by the immediate of `SCRIPT_FLUSH` and by the
     /// high bits of `CALL_INTRINSIC`'s immediate.
     pub script_flushes: Vec<Box<[ScriptSlotPair]>>,
+    /// When the function has a rest parameter, the frame register that
+    /// receives the array of arguments from this index onward.
+    pub rest_param: Option<(u8, u16)>,
 }
 
 /// A captured-binding resolution: the environment record holding the binding
@@ -858,8 +901,12 @@ pub const fn has_imm(opcode: u8) -> bool {
             | op::BUILDER_ENTER
             | op::FOR_IN_NEXT
             | op::TRY_PUSH
+            | op::TRY_PUSH_FINALLY
             | op::FOR_OF_BEGIN
             | op::FOR_OF_NEXT
+            | op::ITER_BEGIN
+            | op::DELETE_PROP_NAME
+            | op::DELETE_IDENT
     ) || (opcode >= op::SUPER_FIRST && opcode <= op::SUPER_LAST)
 }
 

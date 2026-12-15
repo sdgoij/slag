@@ -283,6 +283,12 @@ enum ForOfEntry {
         start: u32,
         end: u32,
     },
+    Destructure {
+        record: crate::expr::IteratorRecord,
+        done: bool,
+        start: u32,
+        end: u32,
+    },
 }
 
 #[derive(Default)]
@@ -563,7 +569,16 @@ fn push_vm2_frame(
     let Some(chunk_ref) = setup.chunk.take() else {
         return Err(malformed("call outcome without a setup"));
     };
-    let (params, registers, strict, context_free_word, needs_this, has_int_regions, this_slot) = {
+    let (
+        params,
+        registers,
+        strict,
+        context_free_word,
+        needs_this,
+        has_int_regions,
+        this_slot,
+        rest_param,
+    ) = {
         let chunk = chunk_ref.as_chunk();
         (
             chunk.params as usize,
@@ -573,6 +588,7 @@ fn push_vm2_frame(
             chunk.needs_this,
             chunk.has_int_regions,
             chunk.this_slot,
+            chunk.rest_param,
         )
     };
     let construct = setup.construct;
@@ -610,6 +626,22 @@ fn push_vm2_frame(
             context_free = false;
         }
         stack[new_base + index] = value;
+    }
+    if let Some((slot, start)) = rest_param {
+        let start = start as usize;
+        let values: Vec<Value> = if start < argc {
+            stack
+                .get(args_start + start..args_start + argc)
+                .map(|slice| slice.to_vec())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let array = crate::builtins::array::array_from_values(agent, &values)?;
+        let Some(register) = stack.get_mut(new_base + slot as usize) else {
+            return Err(malformed("rest parameter register out of range"));
+        };
+        *register = array;
     }
     let (frame_env, mut flags) = if context_free {
         let Some(caller) = frames.last() else {
@@ -1342,7 +1374,7 @@ fn run_frame(
             op::THROW => {
                 return Err(crate::flow::uncaught_error(regs[a]).into());
             }
-            op::TRY_PUSH => {
+            op::TRY_PUSH | op::TRY_PUSH_FINALLY => {
                 let catch_ip = imm!();
                 frame_handlers.push(TryHandler {
                     catch_ip,
@@ -1596,6 +1628,97 @@ fn run_frame(
             }
             op::FOR_OF_CLOSE => {
                 for_of_close(agent, for_of_roots)?;
+            }
+            op::ITER_BEGIN => {
+                let end = imm!();
+                let start = ip as u32;
+                iter_begin(agent, regs, for_of_roots, a, start, end)?;
+            }
+            op::ITER_NEXT => {
+                iter_next(agent, regs, for_of_roots, a)?;
+            }
+            op::ITER_REST => {
+                iter_rest(agent, regs, for_of_roots, a)?;
+            }
+            op::ITER_END => {
+                iter_end(agent, for_of_roots)?;
+            }
+            op::OBJECT_REST => {
+                object_rest(agent, regs, a, b, c)?;
+            }
+            op::REQUIRE_OBJECT => {
+                require_object(regs, a)?;
+            }
+            op::DELETE_PROP_NAME => {
+                let name = imm!();
+                delete_prop_name(agent, regs, a, b, name, strict)?;
+            }
+            op::DELETE_PROP_COMPUTED => {
+                delete_prop_computed(agent, regs, a, b, c, strict)?;
+            }
+            op::DELETE_IDENT => {
+                let index = imm!() as usize;
+                delete_ident(agent, chunk, regs, a, index, strict)?;
+            }
+            op::ARRAY_BEGIN => {
+                let array = crate::builtins::array::array_create(agent, 0.0)?;
+                regs[a] = Value::Object(array);
+            }
+            op::ARRAY_HOLE => {
+                let Some(array) = regs.get(a).copied() else {
+                    return Err(malformed("array hole register out of range").into());
+                };
+                array_append_hole(agent, &array)?;
+            }
+            op::ARRAY_APPEND => {
+                let Some(array) = regs.get(a).copied() else {
+                    return Err(malformed("array append register out of range").into());
+                };
+                let Some(value) = regs.get(b).copied() else {
+                    return Err(malformed("array append value register out of range").into());
+                };
+                array_append_value(agent, &array, value)?;
+            }
+            op::ARRAY_SPREAD => {
+                let Some(array) = regs.get(a).copied() else {
+                    return Err(malformed("array spread register out of range").into());
+                };
+                let Some(iterable) = regs.get(b).copied() else {
+                    return Err(malformed("array spread iterable register out of range").into());
+                };
+                array_spread_values(agent, &array, iterable)?;
+            }
+            op::CALL_SPREAD => {
+                let block = b;
+                let Some(callee) = regs.get(block).copied() else {
+                    return Err(malformed("call spread callee register out of range").into());
+                };
+                let Some(this) = regs.get(block + 1).copied() else {
+                    return Err(malformed("call spread receiver register out of range").into());
+                };
+                let Some(arguments_array) = regs.get(block + 2).copied() else {
+                    return Err(malformed("call spread arguments register out of range").into());
+                };
+                let values = array_values(agent, &arguments_array)?;
+                let result = call_function_or_builtin(agent, &callee, this, &values)?;
+                let Some(slot) = regs.get_mut(a) else {
+                    return Err(malformed("call spread destination register out of range").into());
+                };
+                *slot = result;
+            }
+            op::NEW_SPREAD => {
+                let Some(callee) = regs.get(b).copied() else {
+                    return Err(malformed("new spread callee register out of range").into());
+                };
+                let Some(arguments_array) = regs.get(c).copied() else {
+                    return Err(malformed("new spread arguments register out of range").into());
+                };
+                let values = array_values(agent, &arguments_array)?;
+                let result = crate::function::construct(agent, &callee, &values, &callee)?;
+                let Some(slot) = regs.get_mut(a) else {
+                    return Err(malformed("new spread destination register out of range").into());
+                };
+                *slot = result;
             }
             op::INT_GET_PROP => {
                 let name = imm!();
@@ -2769,9 +2892,9 @@ fn for_in_next(
 impl ForOfEntry {
     fn range(&self) -> (u32, u32) {
         match self {
-            ForOfEntry::Fast { start, end, .. } | ForOfEntry::Generic { start, end, .. } => {
-                (*start, *end)
-            }
+            ForOfEntry::Fast { start, end, .. }
+            | ForOfEntry::Generic { start, end, .. }
+            | ForOfEntry::Destructure { start, end, .. } => (*start, *end),
         }
     }
 }
@@ -2814,6 +2937,7 @@ fn for_of_next(
     let next = match roots.entries.borrow().last() {
         Some(ForOfEntry::Fast { array, index, .. }) => Next::Fast(*array, *index),
         Some(ForOfEntry::Generic { record, .. }) => Next::Generic(record.clone()),
+        Some(ForOfEntry::Destructure { .. }) => Next::Empty,
         None => Next::Empty,
     };
     match next {
@@ -2875,6 +2999,323 @@ fn for_of_close(agent: &mut crate::agent::Agent, roots: &ForOfRoots) -> Result<(
     Ok(())
 }
 
+fn destructure_entry(roots: &ForOfRoots) -> Result<(crate::expr::IteratorRecord, bool), JsError> {
+    match roots.entries.borrow().last() {
+        Some(ForOfEntry::Destructure { record, done, .. }) => Ok((record.clone(), *done)),
+        _ => Err(malformed("destructuring iterator is not active")),
+    }
+}
+
+fn mark_destructure_done(roots: &ForOfRoots, done: bool) {
+    if let Some(ForOfEntry::Destructure { done: slot, .. }) = roots.entries.borrow_mut().last_mut()
+    {
+        *slot = done;
+    }
+}
+
+fn iter_begin(
+    agent: &mut crate::agent::Agent,
+    registers: &mut [Value],
+    roots: &ForOfRoots,
+    source_reg: usize,
+    start: u32,
+    end: u32,
+) -> Result<(), JsError> {
+    let Some(source) = registers.get(source_reg).copied() else {
+        return Err(malformed("destructuring source register out of range"));
+    };
+    let record = crate::expr::get_iterator(agent, &source)?;
+    roots.entries.borrow_mut().push(ForOfEntry::Destructure {
+        record,
+        done: false,
+        start,
+        end,
+    });
+    Ok(())
+}
+
+fn iter_next(
+    agent: &mut crate::agent::Agent,
+    registers: &mut [Value],
+    roots: &ForOfRoots,
+    dest: usize,
+) -> Result<(), JsError> {
+    let (record, mut done) = destructure_entry(roots)?;
+    let value = if done {
+        Value::Undefined
+    } else {
+        match crate::expr::iterator_step(agent, &record) {
+            Ok(Some(value)) => value,
+            Ok(None) => {
+                done = true;
+                Value::Undefined
+            }
+            Err(error) => {
+                mark_destructure_done(roots, true);
+                return Err(error);
+            }
+        }
+    };
+    if done {
+        mark_destructure_done(roots, true);
+    }
+    let Some(slot) = registers.get_mut(dest) else {
+        return Err(malformed("destructuring destination register out of range"));
+    };
+    *slot = value;
+    Ok(())
+}
+
+fn iter_rest(
+    agent: &mut crate::agent::Agent,
+    registers: &mut [Value],
+    roots: &ForOfRoots,
+    dest: usize,
+) -> Result<(), JsError> {
+    let (record, done) = destructure_entry(roots)?;
+    let mut collected = Vec::new();
+    let mut scope = crux::heap::RootScope::new();
+    let mut finished = done;
+    while !finished {
+        match crate::expr::iterator_step(agent, &record) {
+            Ok(Some(value)) => {
+                scope.root_value(value);
+                collected.push(value);
+            }
+            Ok(None) => {
+                finished = true;
+            }
+            Err(error) => {
+                mark_destructure_done(roots, true);
+                return Err(error);
+            }
+        }
+    }
+    if finished != done {
+        mark_destructure_done(roots, true);
+    }
+    let array = crate::builtins::array::array_from_values(agent, &collected)?;
+    let Some(slot) = registers.get_mut(dest) else {
+        return Err(malformed("destructuring rest register out of range"));
+    };
+    *slot = array;
+    Ok(())
+}
+
+fn iter_end(agent: &mut crate::agent::Agent, roots: &ForOfRoots) -> Result<(), JsError> {
+    let Some(entry) = roots.entries.borrow_mut().pop() else {
+        return Err(malformed("destructuring end without an iterator"));
+    };
+    let ForOfEntry::Destructure { record, done, .. } = entry else {
+        return Err(malformed(
+            "destructuring end without a destructuring iterator",
+        ));
+    };
+    if !done {
+        let mut root = crux::heap::RootScope::new();
+        root.root_value(record.iterator);
+        root.root_value(record.next);
+        crate::expr::iterator_close(agent, &record)?;
+    }
+    Ok(())
+}
+
+fn object_rest(
+    agent: &mut crate::agent::Agent,
+    registers: &mut [Value],
+    dest: usize,
+    source_reg: usize,
+    excluded_reg: usize,
+) -> Result<(), JsError> {
+    let Some(source) = registers.get(source_reg).copied() else {
+        return Err(malformed("object rest source register out of range"));
+    };
+    let Some(excluded_array) = registers.get(excluded_reg).copied() else {
+        return Err(malformed("object rest key register out of range"));
+    };
+    let mut excluded = Vec::new();
+    let length = crate::ir::Vm::array_length(agent, &excluded_array)?;
+    for index in 0..length {
+        let Some(value) = crate::ir::Vm::array_element_get(agent, &excluded_array, index) else {
+            return Err(malformed("object rest keys are not a dense array"));
+        };
+        excluded.push(crate::context::to_property_key(agent, &value)?);
+    }
+    let rest = crate::binding::rest_object(agent)?;
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_value(source);
+    roots.root_box(rest);
+    crate::binding::copy_data_properties_excluding(agent, &rest, &source, &excluded)?;
+    let Some(slot) = registers.get_mut(dest) else {
+        return Err(malformed("object rest destination register out of range"));
+    };
+    *slot = Value::Object(rest);
+    Ok(())
+}
+
+fn require_object(registers: &[Value], reg: usize) -> Result<(), JsError> {
+    let Some(value) = registers.get(reg) else {
+        return Err(malformed("require-object register out of range"));
+    };
+    if matches!(value.kind(), ValueKind::Null | ValueKind::Undefined) {
+        return Err(JsError::new(
+            ErrorKind::TypeError,
+            "Cannot destructure null or undefined".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn require_delete_base(value: Value) -> Result<Value, JsError> {
+    if matches!(value.kind(), ValueKind::Null | ValueKind::Undefined) {
+        return Err(JsError::new(
+            ErrorKind::TypeError,
+            "Cannot convert undefined or null to object".into(),
+        ));
+    }
+    Ok(value)
+}
+
+fn delete_prop_name(
+    agent: &mut crate::agent::Agent,
+    registers: &mut [Value],
+    dest: usize,
+    object_reg: usize,
+    atom: u32,
+    strict: bool,
+) -> Result<(), JsError> {
+    let Some(object) = registers.get(object_reg).copied() else {
+        return Err(malformed("delete object register out of range"));
+    };
+    let object = require_delete_base(object)?;
+    let reference = Reference {
+        base: ReferenceBase::Value(object),
+        name: PropertyKey::String(atom),
+        strict,
+        this_value: None,
+        private_name: None,
+    };
+    let deleted = crate::context::delete_property_or_throw(agent, &reference)?;
+    let Some(slot) = registers.get_mut(dest) else {
+        return Err(malformed("delete destination register out of range"));
+    };
+    *slot = Value::Boolean(deleted);
+    Ok(())
+}
+
+fn delete_prop_computed(
+    agent: &mut crate::agent::Agent,
+    registers: &mut [Value],
+    dest: usize,
+    object_reg: usize,
+    key_reg: usize,
+    strict: bool,
+) -> Result<(), JsError> {
+    let Some(object) = registers.get(object_reg).copied() else {
+        return Err(malformed("delete object register out of range"));
+    };
+    let Some(key_value) = registers.get(key_reg).copied() else {
+        return Err(malformed("delete key register out of range"));
+    };
+    let object = require_delete_base(object)?;
+    let key = crate::context::to_property_key(agent, &key_value)?;
+    let reference = Reference {
+        base: ReferenceBase::Value(object),
+        name: key,
+        strict,
+        this_value: None,
+        private_name: None,
+    };
+    let deleted = crate::context::delete_property_or_throw(agent, &reference)?;
+    let Some(slot) = registers.get_mut(dest) else {
+        return Err(malformed("delete destination register out of range"));
+    };
+    *slot = Value::Boolean(deleted);
+    Ok(())
+}
+
+fn delete_ident(
+    agent: &mut crate::agent::Agent,
+    chunk: &Chunk,
+    registers: &mut [Value],
+    dest: usize,
+    index: usize,
+    strict: bool,
+) -> Result<(), JsError> {
+    let Some(entry) = chunk.global_names.get(index) else {
+        return Err(malformed("delete name index out of range"));
+    };
+    let reference = crate::context::resolve_binding(agent, &entry.name, strict)?;
+    let deleted = crate::context::delete_property_or_throw(agent, &reference)?;
+    let Some(slot) = registers.get_mut(dest) else {
+        return Err(malformed("delete destination register out of range"));
+    };
+    *slot = Value::Boolean(deleted);
+    Ok(())
+}
+
+fn array_append_hole(agent: &mut crate::agent::Agent, array: &Value) -> Result<(), JsError> {
+    let length = crate::ir::Vm::array_length(agent, array)?;
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_value(*array);
+    let ValueKind::Object(object) = array.kind() else {
+        return Err(malformed("array hole on a non-object"));
+    };
+    object.set(
+        &JsString::from_utf8("length"),
+        Value::Number((length + 1) as f64),
+        true,
+    )?;
+    Ok(())
+}
+
+fn array_append_value(
+    agent: &mut crate::agent::Agent,
+    array: &Value,
+    value: Value,
+) -> Result<(), JsError> {
+    let index = crate::ir::Vm::array_length(agent, array)?;
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_value(*array);
+    roots.root_value(value);
+    let ValueKind::Object(object) = array.kind() else {
+        return Err(malformed("array append on a non-object"));
+    };
+    object.create_data_property_index(index, value)?;
+    Ok(())
+}
+
+fn array_spread_values(
+    agent: &mut crate::agent::Agent,
+    array: &Value,
+    iterable: Value,
+) -> Result<(), JsError> {
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_value(*array);
+    roots.root_value(iterable);
+    let iterator = crate::expr::get_iterator(agent, &iterable)?;
+    roots.root(&iterator);
+    while let Some(value) = crate::expr::iterator_step(agent, &iterator)? {
+        roots.root_value(value);
+        array_append_value(agent, array, value)?;
+    }
+    Ok(())
+}
+
+fn array_values(agent: &mut crate::agent::Agent, array: &Value) -> Result<Vec<Value>, JsError> {
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_value(*array);
+    let length = crate::ir::Vm::array_length(agent, array)?;
+    let mut values = Vec::with_capacity(length as usize);
+    for index in 0..length {
+        let Some(value) = crate::ir::Vm::array_element_get(agent, array, index) else {
+            return Err(malformed("argument array is not dense"));
+        };
+        values.push(value);
+    }
+    Ok(values)
+}
+
 fn close_for_of_throw_until(
     agent: &mut crate::agent::Agent,
     roots: &ForOfRoots,
@@ -2896,11 +3337,29 @@ fn close_for_of_throw_until(
         let Some(entry) = roots.entries.borrow_mut().pop() else {
             break;
         };
-        if let ForOfEntry::Generic { record, .. } = entry {
-            let mut root = crux::heap::RootScope::new();
-            root.root_value(record.iterator);
-            root.root_value(record.next);
-            let _ = crate::expr::iterator_close_throw(agent, &record);
+        match entry {
+            ForOfEntry::Generic { record, .. } => {
+                let mut root = crux::heap::RootScope::new();
+                root.root_value(record.iterator);
+                root.root_value(record.next);
+                let _ = crate::expr::iterator_close_throw(agent, &record);
+            }
+            ForOfEntry::Destructure {
+                record,
+                done: false,
+                ..
+            } => {
+                let mut root = crux::heap::RootScope::new();
+                root.root_value(record.iterator);
+                root.root_value(record.next);
+                let _ = crate::expr::iterator_close_throw(agent, &record);
+            }
+            ForOfEntry::Fast { .. }
+            | ForOfEntry::Destructure {
+                record: _,
+                done: true,
+                ..
+            } => {}
         }
     }
 }
@@ -2913,11 +3372,29 @@ fn close_for_of_frame_throw(agent: &mut crate::agent::Agent, roots: &ForOfRoots,
         let Some(entry) = roots.entries.borrow_mut().pop() else {
             break;
         };
-        if let ForOfEntry::Generic { record, .. } = entry {
-            let mut root = crux::heap::RootScope::new();
-            root.root_value(record.iterator);
-            root.root_value(record.next);
-            let _ = crate::expr::iterator_close_throw(agent, &record);
+        match entry {
+            ForOfEntry::Generic { record, .. } => {
+                let mut root = crux::heap::RootScope::new();
+                root.root_value(record.iterator);
+                root.root_value(record.next);
+                let _ = crate::expr::iterator_close_throw(agent, &record);
+            }
+            ForOfEntry::Destructure {
+                record,
+                done: false,
+                ..
+            } => {
+                let mut root = crux::heap::RootScope::new();
+                root.root_value(record.iterator);
+                root.root_value(record.next);
+                let _ = crate::expr::iterator_close_throw(agent, &record);
+            }
+            ForOfEntry::Fast { .. }
+            | ForOfEntry::Destructure {
+                record: _,
+                done: true,
+                ..
+            } => {}
         }
     }
 }
@@ -2935,7 +3412,21 @@ fn close_for_of_for_return(
         let Some(entry) = roots.entries.borrow_mut().pop() else {
             break;
         };
-        if let ForOfEntry::Generic { record, .. } = entry {
+        let record = match entry {
+            ForOfEntry::Generic { record, .. } => Some(record),
+            ForOfEntry::Destructure {
+                record,
+                done: false,
+                ..
+            } => Some(record),
+            ForOfEntry::Fast { .. }
+            | ForOfEntry::Destructure {
+                record: _,
+                done: true,
+                ..
+            } => None,
+        };
+        if let Some(record) = record {
             let mut root = crux::heap::RootScope::new();
             root.root_value(record.iterator);
             root.root_value(record.next);
@@ -6663,7 +7154,8 @@ impl RootSource for Vm2RootSource {
                         for entry in entries.iter() {
                             match entry {
                                 ForOfEntry::Fast { array, .. } => array.trace(visit),
-                                ForOfEntry::Generic { record, .. } => {
+                                ForOfEntry::Generic { record, .. }
+                                | ForOfEntry::Destructure { record, .. } => {
                                     record.iterator.trace(visit);
                                     record.next.trace(visit);
                                 }
@@ -6837,6 +7329,7 @@ mod tests {
             this_slot: None,
             script_slots: Vec::new().into_boxed_slice(),
             script_flushes: Vec::new(),
+            rest_param: None,
         }
     }
 

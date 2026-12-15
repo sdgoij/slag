@@ -15,9 +15,10 @@ use crux::handle::Handle;
 use crux::string::JsString;
 use crux::value::Value;
 use syntax::ast::{
-    Argument, ArrayElement, AssignOp, BinaryOp, BindingElement, BindingPattern, Expr, ExprKind,
-    ForBinding, ForInit, Function, LogicalOp, MemberExpr, MemberProperty, ObjectProperty, Program,
-    PropertyName, Stmt, StmtKind, UnaryOp, UpdateOp, VarDeclKind, VarDeclarator,
+    Argument, ArrayBindingElement, ArrayElement, AssignOp, BinaryOp, BindingElement,
+    BindingPattern, Expr, ExprKind, ForBinding, ForInit, Function, LogicalOp, MemberExpr,
+    MemberProperty, ObjectBindingProperty, ObjectProperty, Program, PropertyName, Stmt, StmtKind,
+    UnaryOp, UpdateOp, VarDeclKind, VarDeclarator,
 };
 
 use super::bytecode::{
@@ -177,11 +178,36 @@ struct ScriptSlot {
     name_index: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UnwindEntry {
+    Env,
+    ForOf,
+    Try { finally: Option<u32> },
+}
+
+#[derive(Clone)]
+struct FinallyBlock {
+    block: syntax::ast::Block,
+    scope_len: usize,
+    outer_unwind_len: usize,
+}
+
 struct BreakTarget {
     jumps: Vec<usize>,
-    env_depth: usize,
-    try_depth: usize,
-    for_of_depth: usize,
+    unwind_len: usize,
+    unlabeled: bool,
+    labels: Vec<crux::AtomId>,
+}
+
+struct ContinueTarget {
+    jumps: Vec<usize>,
+    unwind_len: usize,
+    labels: Vec<crux::AtomId>,
+}
+
+struct LoopLexicalSetup {
+    scope_index: Option<u32>,
+    rhs_tdz_scope: bool,
 }
 
 struct LexicalScope {
@@ -233,9 +259,10 @@ struct Compiler {
     captured_this: bool,
     this_slot: Option<u8>,
     break_targets: Vec<BreakTarget>,
-    env_depth: usize,
-    try_depth: usize,
-    for_of_depth: usize,
+    continue_targets: Vec<ContinueTarget>,
+    unwind: Vec<UnwindEntry>,
+    finally_blocks: Vec<FinallyBlock>,
+    rest_param: Option<(u8, u16)>,
     script_slots: Option<ScriptSlotState>,
     script_flushes: Vec<Box<[ScriptSlotPair]>>,
     this_writes: (usize, [crux::AtomId; 4]),
@@ -342,9 +369,10 @@ impl Compiler {
             captured_this: false,
             this_slot: None,
             break_targets: Vec::new(),
-            env_depth: 0,
-            try_depth: 0,
-            for_of_depth: 0,
+            continue_targets: Vec::new(),
+            unwind: Vec::new(),
+            finally_blocks: Vec::new(),
+            rest_param: None,
             script_slots: None,
             script_flushes: Vec::new(),
             this_writes: (0, [0; 4]),
@@ -449,6 +477,7 @@ impl Compiler {
             this_slot: self.this_slot,
             script_slots,
             script_flushes: self.script_flushes,
+            rest_param: self.rest_param,
         };
         if self.fuse && !method_leaf {
             super::superinsn::fuse_chunk(&mut chunk);
@@ -807,10 +836,20 @@ impl Compiler {
 
     fn compile_function_body(
         &mut self,
-        params: &[crux::AtomId],
+        params: &[BindingElement],
         stmts: &[Stmt],
         arrow_expr: Option<&Expr>,
     ) -> Result<(), JsError> {
+        if !simple_params(params) {
+            return self.compile_non_simple_function_body(params, stmts, arrow_expr);
+        }
+        let param_atoms: Vec<crux::AtomId> = params
+            .iter()
+            .map(|param| match &param.pattern {
+                BindingPattern::Ident(atom) => *atom,
+                _ => unreachable!("simple_params guarantees identifiers"),
+            })
+            .collect();
         let names: HashSet<crux::AtomId> = match arrow_expr {
             Some(expr) => {
                 let mut names = HashSet::new();
@@ -851,7 +890,7 @@ impl Compiler {
             });
         };
 
-        for (index, atom) in params.iter().enumerate() {
+        for (index, atom) in param_atoms.iter().enumerate() {
             let slot =
                 u8::try_from(index).map_err(|_| unsupported_error("more than 256 parameters"))?;
             upsert(*atom, BindingKind::Param, Some(slot), None);
@@ -896,8 +935,11 @@ impl Compiler {
                         BindingKind::Let
                     };
                     for decl in decls {
-                        let atom = pattern_atom(&decl.pattern)?;
-                        upsert(atom, binding_kind, None, None);
+                        let mut atoms = Vec::new();
+                        pattern_atoms(&decl.pattern, &mut atoms);
+                        for atom in atoms {
+                            upsert(atom, binding_kind, None, None);
+                        }
                     }
                 }
             }
@@ -955,7 +997,7 @@ impl Compiler {
                 bindings: env_bindings,
             });
             self.emit_imm(op::ENTER_SCOPE, 0, 0, 0, scope_index as u32);
-            self.env_depth += 1;
+            self.unwind.push(UnwindEntry::Env);
         }
 
         for spec in &specs {
@@ -1028,9 +1070,293 @@ impl Compiler {
         Ok(())
     }
 
+    fn compile_non_simple_function_body(
+        &mut self,
+        params: &[BindingElement],
+        stmts: &[Stmt],
+        arrow_expr: Option<&Expr>,
+    ) -> Result<(), JsError> {
+        let mut names: HashSet<crux::AtomId> = match arrow_expr {
+            Some(expr) => {
+                let mut names = HashSet::new();
+                walk_expr(expr, &mut names, false);
+                names
+            }
+            None => captured_names_for_stmts(stmts),
+        };
+        for param in params {
+            walk_pattern_defaults(&param.pattern, &mut names, true);
+            if let Some(init) = &param.init {
+                walk_expr(init, &mut names, true);
+            }
+        }
+
+        let mut param_atoms = Vec::new();
+        for param in params {
+            let mut atoms = Vec::new();
+            pattern_atoms(&param.pattern, &mut atoms);
+            for atom in atoms {
+                if !param_atoms.contains(&atom) {
+                    param_atoms.push(atom);
+                }
+            }
+        }
+        let mut param_bindings = HashMap::new();
+        let mut param_env_bindings = Vec::new();
+        for atom in &param_atoms {
+            let storage = if names.contains(atom) {
+                param_env_bindings.push(EnvBindingDef {
+                    name: *atom,
+                    mutable: true,
+                    strict: false,
+                });
+                Storage::Env
+            } else {
+                Storage::Register(self.alloc_local()?)
+            };
+            param_bindings.insert(
+                *atom,
+                BindingRecord {
+                    kind: BindingKind::Let,
+                    storage,
+                },
+            );
+        }
+        self.scopes.push(Scope {
+            kind: ScopeKind::Function,
+            bindings: param_bindings.clone(),
+        });
+        if !param_env_bindings.is_empty() {
+            let index = self.scope_defs.len() as u32;
+            self.scope_defs.push(ScopeDef {
+                bindings: param_env_bindings,
+            });
+            self.emit_imm(op::ENTER_SCOPE, 0, 0, 0, index);
+            self.unwind.push(UnwindEntry::Env);
+        }
+        for atom in &param_atoms {
+            if let Some(binding) = self.resolve_local(*atom)
+                && let Storage::Register(slot) = binding.storage
+            {
+                self.emit(op::INIT_TDZ, slot, 0, 0);
+            }
+        }
+
+        let rest_index = params.iter().position(|param| param.rest);
+        let rest_slot = match rest_index {
+            Some(index) => {
+                let slot = self.alloc_local()?;
+                let start = u16::try_from(index)
+                    .map_err(|_| unsupported_error("more than 256 parameters"))?;
+                self.rest_param = Some((slot, start));
+                Some(slot)
+            }
+            None => None,
+        };
+        let param_mark = self.next_reg;
+        for (index, param) in params.iter().enumerate() {
+            let value_reg = if param.rest {
+                rest_slot.expect("rest parameter slot")
+            } else {
+                u8::try_from(index).map_err(|_| unsupported_error("more than 256 parameters"))?
+            };
+            self.compile_binding_element(
+                &param.pattern,
+                param.init.as_ref(),
+                value_reg,
+                BindingKind::Let,
+            )?;
+        }
+        self.next_reg = param_mark.max(self.locals_top);
+
+        struct BodySpec {
+            atom: crux::AtomId,
+            kind: BindingKind,
+            function: Option<Function>,
+        }
+        let mut specs: Vec<BodySpec> = Vec::new();
+        let mut spec_index: HashMap<crux::AtomId, usize> = HashMap::new();
+        let mut upsert = |atom: crux::AtomId, kind: BindingKind, function: Option<Function>| {
+            if let Some(&index) = spec_index.get(&atom) {
+                let spec = &mut specs[index];
+                if kind == BindingKind::Function {
+                    spec.kind = BindingKind::Function;
+                    spec.function = function;
+                }
+                return;
+            }
+            spec_index.insert(atom, specs.len());
+            specs.push(BodySpec {
+                atom,
+                kind,
+                function,
+            });
+        };
+        if arrow_expr.is_none() {
+            let mut unique_functions: Vec<&Function> = Vec::new();
+            for stmt in stmts {
+                if let StmtKind::FunctionDecl(f) = &stmt.kind
+                    && let Some(name) = f.name
+                {
+                    if let Some(existing) =
+                        unique_functions.iter_mut().find(|g| g.name == Some(name))
+                    {
+                        *existing = f;
+                    } else {
+                        unique_functions.push(f);
+                    }
+                }
+            }
+            for f in unique_functions {
+                if let Some(name) = f.name {
+                    upsert(name, BindingKind::Function, Some(f.clone()));
+                }
+            }
+            let mut var_names = Vec::new();
+            for stmt in stmts {
+                collect_var_atoms(stmt, &mut var_names)?;
+            }
+            for atom in var_names {
+                if !param_bindings.contains_key(&atom) {
+                    upsert(atom, BindingKind::Var, None);
+                }
+            }
+            for stmt in stmts {
+                if let StmtKind::VarDecl { kind, decls } = &stmt.kind
+                    && *kind != VarDeclKind::Var
+                {
+                    let binding_kind = if *kind == VarDeclKind::Const {
+                        BindingKind::Const
+                    } else {
+                        BindingKind::Let
+                    };
+                    for decl in decls {
+                        let mut atoms = Vec::new();
+                        pattern_atoms(&decl.pattern, &mut atoms);
+                        for atom in atoms {
+                            upsert(atom, binding_kind, None);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut bindings = HashMap::new();
+        let mut env_bindings = Vec::new();
+        let mut function_templates = HashMap::new();
+        for spec in &specs {
+            let captured = names.contains(&spec.atom);
+            let storage = if captured {
+                let strict_const = spec.kind == BindingKind::Const;
+                env_bindings.push(EnvBindingDef {
+                    name: spec.atom,
+                    mutable: !strict_const,
+                    strict: strict_const,
+                });
+                Storage::Env
+            } else {
+                Storage::Register(self.alloc_local()?)
+            };
+            bindings.insert(
+                spec.atom,
+                BindingRecord {
+                    kind: spec.kind,
+                    storage,
+                },
+            );
+        }
+        for spec in &specs {
+            if let Some(function) = &spec.function {
+                let template = self.compile_function_template(
+                    FunctionSource::Ordinary(function.clone()),
+                    FunctionCreation::Declaration,
+                )?;
+                function_templates.insert(spec.atom, template);
+            }
+        }
+        self.scopes.push(Scope {
+            kind: ScopeKind::Block,
+            bindings: bindings.clone(),
+        });
+        if !env_bindings.is_empty() {
+            let index = self.scope_defs.len() as u32;
+            self.scope_defs.push(ScopeDef {
+                bindings: env_bindings,
+            });
+            self.emit_imm(op::ENTER_SCOPE, 0, 0, 0, index);
+            self.unwind.push(UnwindEntry::Env);
+        }
+        for spec in &specs {
+            let binding = bindings[&spec.atom];
+            if spec.kind.is_lexical()
+                && !matches!(binding.storage, Storage::Env)
+                && let Storage::Register(slot) = binding.storage
+            {
+                self.emit(op::INIT_TDZ, slot, 0, 0);
+            }
+        }
+        let body_mark = self.next_reg;
+        for spec in &specs {
+            let binding = bindings[&spec.atom];
+            match (spec.kind, binding.storage) {
+                (BindingKind::Var, Storage::Register(slot)) => {
+                    self.emit(op::LOAD_UNDEFINED, slot, 0, 0);
+                }
+                (BindingKind::Var, Storage::Env) => {
+                    let temp = self.alloc()?;
+                    self.emit(op::LOAD_UNDEFINED, temp, 0, 0);
+                    let name = self.intern_name(spec.atom);
+                    self.emit_imm(op::INIT_BINDING, temp, 0, 0, name);
+                }
+                _ => {}
+            }
+        }
+        for spec in &specs {
+            if spec.kind != BindingKind::Function {
+                continue;
+            }
+            let Some(&template) = function_templates.get(&spec.atom) else {
+                continue;
+            };
+            let binding = bindings[&spec.atom];
+            match binding.storage {
+                Storage::Register(slot) => {
+                    self.emit_imm(op::MAKE_FUNCTION, slot, 0, 0, template as u32);
+                }
+                Storage::Env => {
+                    let temp = self.alloc()?;
+                    self.emit_imm(op::MAKE_FUNCTION, temp, 0, 0, template as u32);
+                    let name = self.intern_name(spec.atom);
+                    self.emit_imm(op::INIT_BINDING, temp, 0, 0, name);
+                }
+            }
+        }
+        self.next_reg = body_mark.max(self.locals_top);
+
+        match arrow_expr {
+            Some(expr) => {
+                let value = self.compile_expr(expr)?;
+                self.emit(op::RETURN, value, 0, 0);
+            }
+            None => {
+                for stmt in stmts {
+                    self.compile_stmt(stmt)?;
+                }
+                self.emit(op::LOAD_UNDEFINED, 0, 0, 0);
+                self.emit(op::RETURN, 0, 0, 0);
+            }
+        }
+        self.scopes.pop();
+        self.scopes.pop();
+        Ok(())
+    }
+
     // ---- expressions ----
 
     fn compile_expr(&mut self, expr: &Expr) -> Result<u8, JsError> {
+        if chain_has_optional(expr) {
+            return self.compile_optional_chain(expr);
+        }
         match &expr.kind {
             ExprKind::Literal(literal) => self.compile_literal(literal),
             ExprKind::Ident(atom) => {
@@ -1324,7 +1650,10 @@ impl Compiler {
     fn compile_unary(&mut self, unary: UnaryOp, operand: &Expr) -> Result<u8, JsError> {
         let dest = self.alloc()?;
         match unary {
-            UnaryOp::Delete => self.unsupported("`delete`"),
+            UnaryOp::Delete => {
+                self.compile_delete(operand, dest)?;
+                Ok(dest)
+            }
             UnaryOp::Void => {
                 let base = self.next_reg;
                 let _ = self.compile_expr(operand)?;
@@ -1355,6 +1684,92 @@ impl Compiler {
             UnaryOp::BitNot => self.compile_unary_value(unary, operand, dest),
             UnaryOp::Not => self.compile_unary_value(unary, operand, dest),
         }
+    }
+
+    fn compile_delete(&mut self, operand: &Expr, dest: u8) -> Result<(), JsError> {
+        let mut operand = operand;
+        while let ExprKind::Paren(inner) = &operand.kind {
+            operand = inner;
+        }
+        let base = self.next_reg;
+        let result = match &operand.kind {
+            ExprKind::Ident(atom) => {
+                if self.resolve_local(*atom).is_some() {
+                    self.emit(op::LOAD_FALSE, dest, 0, 0);
+                } else {
+                    let index = self.intern_global_name(*atom);
+                    self.emit_imm(op::DELETE_IDENT, dest, 0, 0, index);
+                }
+                Ok(())
+            }
+            ExprKind::Member(member) => self.compile_delete_member(member, dest),
+            _ => {
+                let mark = self.next_reg;
+                let _ = self.compile_expr(operand)?;
+                self.next_reg = mark;
+                self.emit(op::LOAD_TRUE, dest, 0, 0);
+                Ok(())
+            }
+        };
+        self.next_reg = base.max(self.locals_top);
+        result
+    }
+
+    fn compile_delete_member(&mut self, member: &MemberExpr, dest: u8) -> Result<(), JsError> {
+        if matches!(member.object.kind, ExprKind::Super) {
+            return self.unsupported("`super`");
+        }
+        if member.optional || chain_has_optional(&member.object) {
+            return self.compile_delete_optional_member(member, dest);
+        }
+        let mark = self.next_reg;
+        let object = self.compile_expr(&member.object)?;
+        match &member.property {
+            MemberProperty::Name(atom) => {
+                self.emit_imm(op::DELETE_PROP_NAME, dest, object, 0, *atom);
+            }
+            MemberProperty::Computed(key) => {
+                let key = self.compile_expr(key)?;
+                self.emit(op::DELETE_PROP_COMPUTED, dest, object, key);
+            }
+            MemberProperty::Private(_) => {
+                return self.unsupported("private member access");
+            }
+        }
+        self.next_reg = mark.max(self.locals_top);
+        Ok(())
+    }
+
+    fn compile_delete_optional_member(
+        &mut self,
+        member: &MemberExpr,
+        dest: u8,
+    ) -> Result<(), JsError> {
+        let base = self.next_reg;
+        self.emit(op::LOAD_TRUE, dest, 0, 0);
+        let mut skip_jumps = Vec::new();
+        let object = self.compile_chain_node(&member.object, &mut skip_jumps)?;
+        if member.optional {
+            self.emit_chain_guard(object, &mut skip_jumps);
+        }
+        match &member.property {
+            MemberProperty::Name(atom) => {
+                self.emit_imm(op::DELETE_PROP_NAME, dest, object, 0, *atom);
+            }
+            MemberProperty::Computed(key) => {
+                let key = self.compile_expr(key)?;
+                self.emit(op::DELETE_PROP_COMPUTED, dest, object, key);
+            }
+            MemberProperty::Private(_) => {
+                return self.unsupported("private member access");
+            }
+        }
+        let end = self.here();
+        for jump in skip_jumps {
+            self.patch(jump, end);
+        }
+        self.next_reg = base.max(self.locals_top);
+        Ok(())
     }
 
     fn compile_unary_value(
@@ -1477,7 +1892,19 @@ impl Compiler {
                             }
                         }
                         AssignOp::AndAssign | AssignOp::OrAssign | AssignOp::NullishAssign => {
-                            return self.unsupported("logical assignment");
+                            let old = self.alloc()?;
+                            self.emit_load_binding(*atom, binding, old);
+                            self.emit(op::MOVE, dest, old, 0);
+                            let skip = self.emit_logical_skip(assign, old);
+                            let named = crate::function::is_anonymous_function_definition(value);
+                            let new_value = self.compile_expr(value)?;
+                            if named {
+                                self.emit_set_function_name(new_value, *atom);
+                            }
+                            self.emit_store_binding(*atom, binding, new_value);
+                            self.emit(op::MOVE, dest, new_value, 0);
+                            let end = self.here();
+                            self.patch(skip, end);
                         }
                         _ => {
                             let old = self.alloc()?;
@@ -1504,7 +1931,19 @@ impl Compiler {
                             }
                         }
                         AssignOp::AndAssign | AssignOp::OrAssign | AssignOp::NullishAssign => {
-                            return self.unsupported("logical assignment");
+                            let old = self.alloc()?;
+                            self.emit_load_global(old, *atom);
+                            self.emit(op::MOVE, dest, old, 0);
+                            let skip = self.emit_logical_skip(assign, old);
+                            let named = crate::function::is_anonymous_function_definition(value);
+                            let new_value = self.compile_expr(value)?;
+                            if named {
+                                self.emit_set_function_name(new_value, *atom);
+                            }
+                            self.emit_store_global(new_value, *atom);
+                            self.emit(op::MOVE, dest, new_value, 0);
+                            let end = self.here();
+                            self.patch(skip, end);
                         }
                         _ => {
                             let old = self.alloc()?;
@@ -1520,6 +1959,17 @@ impl Compiler {
                 Ok(dest)
             }
             ExprKind::Member(member) => self.compile_assign_member(assign, member, value, discard),
+            ExprKind::Array(_) | ExprKind::Object(_) => {
+                if assign != AssignOp::Assign {
+                    return self.unsupported("destructuring assignment");
+                }
+                let dest = self.alloc()?;
+                let base = self.next_reg;
+                self.compile_expr_to(value, dest)?;
+                self.compile_assignment_pattern(target, dest)?;
+                self.next_reg = base;
+                Ok(dest)
+            }
             _ => self.unsupported("this assignment target"),
         }
     }
@@ -1559,7 +2009,18 @@ impl Compiler {
                 }
             }
             AssignOp::AndAssign | AssignOp::OrAssign | AssignOp::NullishAssign => {
-                return self.unsupported("logical assignment");
+                if let Key::Computed(register) = &key {
+                    self.emit(op::CHECK_PROP_KEY, object, *register, 0);
+                }
+                let old = self.alloc()?;
+                self.emit_get(old, object, &key);
+                self.emit(op::MOVE, dest, old, 0);
+                let skip = self.emit_logical_skip(assign, old);
+                let new_value = self.compile_expr(value)?;
+                self.emit_set(object, &key, new_value);
+                self.emit(op::MOVE, dest, new_value, 0);
+                let end = self.here();
+                self.patch(skip, end);
             }
             _ => {
                 if let Key::Computed(register) = &key {
@@ -1575,6 +2036,15 @@ impl Compiler {
         }
         self.next_reg = base;
         Ok(dest)
+    }
+
+    fn emit_logical_skip(&mut self, assign: AssignOp, value: u8) -> usize {
+        match assign {
+            AssignOp::AndAssign => self.emit_imm(op::JUMP_IF_FALSE, value, 0, 0, 0),
+            AssignOp::OrAssign => self.emit_imm(op::JUMP_IF_TRUE, value, 0, 0, 0),
+            AssignOp::NullishAssign => self.emit_imm(op::JUMP_IF_NOT_NULLISH, value, 0, 0, 0),
+            _ => unreachable!("not a logical assignment"),
+        }
     }
 
     fn compile_expr_discard(&mut self, expr: &Expr) -> Result<(), JsError> {
@@ -1678,6 +2148,134 @@ impl Compiler {
         }
     }
 
+    fn compile_optional_chain(&mut self, expr: &Expr) -> Result<u8, JsError> {
+        let dest = self.alloc()?;
+        let base = self.next_reg;
+        self.emit(op::LOAD_UNDEFINED, dest, 0, 0);
+        let mut skip_jumps = Vec::new();
+        let value = self.compile_chain_node(expr, &mut skip_jumps)?;
+        self.emit(op::MOVE, dest, value, 0);
+        let end = self.here();
+        for jump in skip_jumps {
+            self.patch(jump, end);
+        }
+        self.next_reg = base.max(self.locals_top);
+        Ok(dest)
+    }
+
+    fn emit_chain_guard(&mut self, value: u8, skip_jumps: &mut Vec<usize>) {
+        let not_null = self.emit_imm(op::JUMP_IF_NOT_NULLISH, value, 0, 0, 0);
+        let skip = self.emit_imm(op::JUMP, 0, 0, 0, 0);
+        skip_jumps.push(skip);
+        let here = self.here();
+        self.patch(not_null, here);
+    }
+
+    fn compile_chain_node(
+        &mut self,
+        expr: &Expr,
+        skip_jumps: &mut Vec<usize>,
+    ) -> Result<u8, JsError> {
+        match &expr.kind {
+            ExprKind::Member(member) => {
+                if matches!(member.object.kind, ExprKind::Super) {
+                    return self.unsupported("`super`");
+                }
+                let object = self.compile_chain_node(&member.object, skip_jumps)?;
+                if member.optional {
+                    self.emit_chain_guard(object, skip_jumps);
+                }
+                let key = self.compile_key(member)?;
+                let dest = self.alloc()?;
+                let base = self.next_reg;
+                self.emit_get(dest, object, &key);
+                self.next_reg = base;
+                Ok(dest)
+            }
+            ExprKind::Call(call) => {
+                let has_spread = call
+                    .args
+                    .iter()
+                    .any(|argument| matches!(argument, Argument::Spread(_)));
+                let argc = call.args.len();
+                if !has_spread && argc > 200 {
+                    return self.unsupported("calls with more than 200 arguments");
+                }
+                let sync = self.script_sync_point(&call.callee);
+                let dest = self.alloc()?;
+                let base = self.next_reg;
+                let block = if has_spread {
+                    self.alloc_range(3)?
+                } else {
+                    self.alloc_range(2 + argc as u16)?
+                };
+                match &call.callee.kind {
+                    ExprKind::Member(member) if !matches!(member.object.kind, ExprKind::Super) => {
+                        let this = self.compile_chain_node(&member.object, skip_jumps)?;
+                        if member.optional {
+                            self.emit_chain_guard(this, skip_jumps);
+                        }
+                        let key = self.compile_key(member)?;
+                        let callee = self.alloc()?;
+                        let callee_base = self.next_reg;
+                        self.emit_get(callee, this, &key);
+                        self.next_reg = callee_base;
+                        if call.optional {
+                            self.emit_chain_guard(callee, skip_jumps);
+                        }
+                        self.emit(op::MOVE, block, callee, 0);
+                        self.emit(op::MOVE, block + 1, this, 0);
+                    }
+                    _ => {
+                        if let ExprKind::Member(member) = &unwrap_paren_expr(&call.callee).kind
+                            && !matches!(member.object.kind, ExprKind::Super)
+                        {
+                            self.compile_member_callee(member, block)?;
+                            if call.optional {
+                                self.emit_chain_guard(block, skip_jumps);
+                            }
+                        } else {
+                            let callee = self.compile_chain_node(&call.callee, skip_jumps)?;
+                            if call.optional {
+                                self.emit_chain_guard(callee, skip_jumps);
+                            }
+                            self.emit(op::MOVE, block, callee, 0);
+                            self.emit(op::LOAD_UNDEFINED, block + 1, 0, 0);
+                        }
+                    }
+                }
+                if has_spread {
+                    self.compile_arguments_array(&call.args, block + 2)?;
+                    if sync {
+                        self.emit_script_flush();
+                    }
+                    self.emit(op::CALL_SPREAD, dest, block, 0);
+                    if sync {
+                        self.emit_script_reload();
+                    }
+                } else {
+                    for (index, argument) in call.args.iter().enumerate() {
+                        let Argument::Expr(argument) = argument else {
+                            return self.unsupported("spread arguments");
+                        };
+                        self.compile_expr_to(argument, block + 2 + index as u8)?;
+                    }
+                    if sync {
+                        self.emit_script_flush();
+                    }
+                    let site = self.alloc_call_site();
+                    self.emit_imm(op::CALL, dest, block, argc as u8, site);
+                    if sync {
+                        self.emit_script_reload();
+                    }
+                }
+                self.next_reg = base.max(self.locals_top);
+                Ok(dest)
+            }
+            _ => self.compile_expr(expr),
+        }
+    }
+
     fn compile_member(&mut self, member: &MemberExpr) -> Result<u8, JsError> {
         if member.optional {
             return self.unsupported("optional chaining");
@@ -1706,18 +2304,119 @@ impl Compiler {
         Ok(dest)
     }
 
+    fn compile_arguments_array(&mut self, args: &[Argument], dest: u8) -> Result<(), JsError> {
+        self.emit(op::ARRAY_BEGIN, dest, 0, 0);
+        let base = self.next_reg;
+        for argument in args {
+            let mark = self.next_reg;
+            match argument {
+                Argument::Expr(expr) => {
+                    let value = self.compile_expr(expr)?;
+                    self.emit(op::ARRAY_APPEND, dest, value, 0);
+                }
+                Argument::Spread(expr) => {
+                    let value = self.compile_expr(expr)?;
+                    self.emit(op::ARRAY_SPREAD, dest, value, 0);
+                }
+            }
+            self.next_reg = mark.max(self.locals_top);
+        }
+        self.next_reg = base.max(self.locals_top);
+        Ok(())
+    }
+
+    fn compile_spread_call(&mut self, call: &syntax::ast::CallExpr) -> Result<u8, JsError> {
+        let sync = self.script_sync_point(&call.callee);
+        let dest = self.alloc()?;
+        let base = self.next_reg;
+        let block = self.alloc_range(3)?;
+        match &call.callee.kind {
+            ExprKind::Member(member) if !matches!(member.object.kind, ExprKind::Super) => {
+                self.compile_member_callee(member, block)?;
+            }
+            _ => {
+                if let ExprKind::Member(member) = &unwrap_paren_expr(&call.callee).kind
+                    && !matches!(member.object.kind, ExprKind::Super)
+                {
+                    self.compile_member_callee(member, block)?;
+                } else {
+                    self.compile_expr_to(&call.callee, block)?;
+                    self.emit(op::LOAD_UNDEFINED, block + 1, 0, 0);
+                }
+            }
+        }
+        self.compile_arguments_array(&call.args, block + 2)?;
+        if sync {
+            self.emit_script_flush();
+        }
+        self.emit(op::CALL_SPREAD, dest, block, 0);
+        if sync {
+            self.emit_script_reload();
+        }
+        self.next_reg = base.max(self.locals_top);
+        Ok(dest)
+    }
+
+    fn compile_member_callee(&mut self, member: &MemberExpr, block: u8) -> Result<(), JsError> {
+        if member.optional {
+            let object = self.compile_expr(&member.object)?;
+            let not_null = self.emit_imm(op::JUMP_IF_NOT_NULLISH, object, 0, 0, 0);
+            self.emit(op::LOAD_UNDEFINED, block, 0, 0);
+            self.emit(op::LOAD_UNDEFINED, block + 1, 0, 0);
+            let skip = self.emit_imm(op::JUMP, 0, 0, 0, 0);
+            let here = self.here();
+            self.patch(not_null, here);
+            self.emit(op::MOVE, block + 1, object, 0);
+            match &member.property {
+                MemberProperty::Name(atom) => {
+                    let site = self.alloc_member_site();
+                    self.emit_imm(op::GET_PROP_NAME, block, block + 1, site, *atom);
+                }
+                MemberProperty::Computed(key) => {
+                    let mark = self.next_reg;
+                    let key = self.compile_expr(key)?;
+                    self.emit(op::GET_INDEX, block, block + 1, key);
+                    self.next_reg = mark;
+                }
+                MemberProperty::Private(_) => {
+                    return self.unsupported("private member calls");
+                }
+            }
+            let end = self.here();
+            self.patch(skip, end);
+            return Ok(());
+        }
+        self.compile_expr_to(&member.object, block + 1)?;
+        match &member.property {
+            MemberProperty::Name(atom) => {
+                let site = self.alloc_member_site();
+                self.emit_imm(op::GET_PROP_NAME, block, block + 1, site, *atom);
+            }
+            MemberProperty::Computed(key) => {
+                let mark = self.next_reg;
+                let key = self.compile_expr(key)?;
+                self.emit(op::GET_INDEX, block, block + 1, key);
+                self.next_reg = mark;
+            }
+            MemberProperty::Private(_) => {
+                return self.unsupported("private member calls");
+            }
+        }
+        Ok(())
+    }
+
     fn compile_call(&mut self, call: &syntax::ast::CallExpr) -> Result<u8, JsError> {
         if call.optional {
             return self.unsupported("optional calls");
         }
-        let sync = self.script_sync_point(&call.callee);
         if call
             .args
             .iter()
             .any(|argument| matches!(argument, Argument::Spread(_)))
         {
-            return self.unsupported("spread arguments");
+            return self.compile_spread_call(call);
         }
+        let sync = self.script_sync_point(&call.callee);
         let dest = self.alloc()?;
         let base = self.next_reg;
         let argc = call.args.len();
@@ -1755,8 +2454,14 @@ impl Compiler {
                 }
             }
             _ => {
-                self.compile_expr_to(&call.callee, block)?;
-                self.emit(op::LOAD_UNDEFINED, block + 1, 0, 0);
+                if let ExprKind::Member(member) = &unwrap_paren_expr(&call.callee).kind
+                    && !matches!(member.object.kind, ExprKind::Super)
+                {
+                    self.compile_member_callee(member, block)?;
+                } else {
+                    self.compile_expr_to(&call.callee, block)?;
+                    self.emit(op::LOAD_UNDEFINED, block + 1, 0, 0);
+                }
             }
         }
         for (index, argument) in call.args.iter().enumerate() {
@@ -1808,7 +2513,7 @@ impl Compiler {
             .iter()
             .any(|argument| matches!(argument, Argument::Spread(_)))
         {
-            return self.unsupported("spread arguments");
+            return self.compile_spread_new(new);
         }
         let sync = self.script_sync_point(&new.callee);
         let argc = new.args.len();
@@ -1837,17 +2542,62 @@ impl Compiler {
         Ok(dest)
     }
 
+    fn compile_spread_new(&mut self, new: &syntax::ast::NewExpr) -> Result<u8, JsError> {
+        let sync = self.script_sync_point(&new.callee);
+        let dest = self.alloc()?;
+        let base = self.next_reg;
+        let callee = self.alloc()?;
+        self.compile_expr_to(&new.callee, callee)?;
+        let arguments = self.alloc()?;
+        self.compile_arguments_array(&new.args, arguments)?;
+        if sync {
+            self.emit_script_flush();
+        }
+        self.emit(op::NEW_SPREAD, dest, callee, arguments);
+        if sync {
+            self.emit_script_reload();
+        }
+        self.next_reg = base.max(self.locals_top);
+        Ok(dest)
+    }
+
     fn compile_array(&mut self, literal: &syntax::ast::ArrayLiteral) -> Result<u8, JsError> {
         let count = literal.elements.len();
-        if count > 255 {
-            return self.unsupported("array literals with more than 255 elements");
+        let fast = count <= 255
+            && literal
+                .elements
+                .iter()
+                .all(|element| matches!(element, ArrayElement::Expr(_)));
+        if !fast {
+            let dest = self.alloc()?;
+            let base = self.next_reg;
+            self.emit(op::ARRAY_BEGIN, dest, 0, 0);
+            for element in &literal.elements {
+                let mark = self.next_reg;
+                match element {
+                    ArrayElement::Hole => {
+                        self.emit(op::ARRAY_HOLE, dest, 0, 0);
+                    }
+                    ArrayElement::Expr(expr) => {
+                        let value = self.compile_expr(expr)?;
+                        self.emit(op::ARRAY_APPEND, dest, value, 0);
+                    }
+                    ArrayElement::Spread(expr) => {
+                        let value = self.compile_expr(expr)?;
+                        self.emit(op::ARRAY_SPREAD, dest, value, 0);
+                    }
+                }
+                self.next_reg = mark.max(self.locals_top);
+            }
+            self.next_reg = base.max(self.locals_top);
+            return Ok(dest);
         }
         let dest = self.alloc()?;
         let base = self.next_reg;
         let elements = self.alloc_range(count as u16)?;
         for (index, element) in literal.elements.iter().enumerate() {
             let ArrayElement::Expr(expr) = element else {
-                return self.unsupported("array holes and spread");
+                unreachable!("fast array literal has no holes or spread");
             };
             self.compile_expr_to(expr, elements + index as u8)?;
         }
@@ -2138,6 +2888,263 @@ impl Compiler {
 
     // ---- statements ----
 
+    fn push_break_target(
+        &mut self,
+        unwind_len: usize,
+        unlabeled: bool,
+        labels: &[crux::AtomId],
+    ) -> usize {
+        let index = self.break_targets.len();
+        self.break_targets.push(BreakTarget {
+            jumps: Vec::new(),
+            unwind_len,
+            unlabeled,
+            labels: labels.to_vec(),
+        });
+        index
+    }
+
+    fn push_continue_target(&mut self, unwind_len: usize, labels: &[crux::AtomId]) -> usize {
+        let index = self.continue_targets.len();
+        self.continue_targets.push(ContinueTarget {
+            jumps: Vec::new(),
+            unwind_len,
+            labels: labels.to_vec(),
+        });
+        index
+    }
+
+    fn find_break_target(&self, label: Option<crux::AtomId>) -> Option<usize> {
+        match label {
+            None => self
+                .break_targets
+                .iter()
+                .rposition(|target| target.unlabeled),
+            Some(label) => self
+                .break_targets
+                .iter()
+                .rposition(|target| target.labels.contains(&label)),
+        }
+    }
+
+    fn find_continue_target(&self, label: Option<crux::AtomId>) -> Option<usize> {
+        match label {
+            None => self.continue_targets.len().checked_sub(1),
+            Some(label) => self
+                .continue_targets
+                .iter()
+                .rposition(|target| target.labels.contains(&label)),
+        }
+    }
+
+    fn emit_unwind_to(&mut self, target_len: usize) -> Result<(), JsError> {
+        let entries: Vec<UnwindEntry> = self
+            .unwind
+            .iter()
+            .skip(target_len.min(self.unwind.len()))
+            .rev()
+            .copied()
+            .collect();
+        for entry in entries {
+            match entry {
+                UnwindEntry::Env => {
+                    self.emit(op::EXIT_SCOPE, 0, 0, 0);
+                }
+                UnwindEntry::ForOf => {
+                    self.emit(op::FOR_OF_CLOSE, 0, 0, 0);
+                }
+                UnwindEntry::Try { finally } => {
+                    self.emit(op::TRY_POP, 0, 0, 0);
+                    if let Some(index) = finally {
+                        self.compile_finally_inline(index)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn compile_finally_inline(&mut self, index: u32) -> Result<(), JsError> {
+        let Some(context) = self.finally_blocks.get(index as usize).cloned() else {
+            return self.unsupported("finally block out of range");
+        };
+        let saved_unwind = std::mem::take(&mut self.unwind);
+        let prefix_len = context.outer_unwind_len.min(saved_unwind.len());
+        self.unwind = saved_unwind[..prefix_len].to_vec();
+        let saved_scopes = if context.scope_len <= self.scopes.len() {
+            self.scopes.split_off(context.scope_len)
+        } else {
+            Vec::new()
+        };
+        let saved_locals = self.locals_top;
+        let saved_next = self.next_reg;
+        let result = self.compile_block(&context.block);
+        self.scopes.extend(saved_scopes);
+        self.unwind = saved_unwind;
+        self.locals_top = saved_locals;
+        self.next_reg = saved_next.max(saved_locals);
+        result
+    }
+
+    fn compile_finally_normal(&mut self, index: u32) -> Result<(), JsError> {
+        if self.is_function {
+            return self.compile_finally_inline(index);
+        }
+        let saved_locals = self.locals_top;
+        let saved_next = self.next_reg;
+        let temp = self.alloc_local()?;
+        self.emit(op::MOVE, temp, 0, 0);
+        let result = self.compile_finally_inline(index);
+        self.emit(op::MOVE, 0, temp, 0);
+        self.locals_top = saved_locals;
+        self.next_reg = saved_next.max(saved_locals);
+        result
+    }
+
+    fn emit_return(&mut self, value: u8) -> Result<(), JsError> {
+        let Some(last_finally) = self
+            .unwind
+            .iter()
+            .position(|entry| matches!(entry, UnwindEntry::Try { finally: Some(_) }))
+        else {
+            self.emit(op::RETURN, value, 0, 0);
+            return Ok(());
+        };
+        let saved_locals = self.locals_top;
+        let temp = self.alloc_local()?;
+        self.emit(op::MOVE, temp, value, 0);
+        let mark = self.next_reg;
+        let result = self.emit_unwind_to(last_finally);
+        self.next_reg = mark.max(self.locals_top);
+        if result.is_ok() {
+            self.emit(op::RETURN, temp, 0, 0);
+        }
+        self.locals_top = saved_locals;
+        result
+    }
+
+    fn emit_break(&mut self, label: Option<crux::AtomId>) -> Result<(), JsError> {
+        let Some(index) = self.find_break_target(label) else {
+            return self.unsupported(if label.is_some() {
+                "labelled `break`"
+            } else {
+                "`break`"
+            });
+        };
+        let target_len = self.break_targets[index].unwind_len;
+        let mark = self.next_reg;
+        let result = self.emit_unwind_to(target_len);
+        self.next_reg = mark.max(self.locals_top);
+        result?;
+        let at = self.emit_imm(op::JUMP, 0, 0, 0, 0);
+        self.break_targets[index].jumps.push(at);
+        Ok(())
+    }
+
+    fn emit_continue(&mut self, label: Option<crux::AtomId>) -> Result<(), JsError> {
+        let Some(index) = self.find_continue_target(label) else {
+            return self.unsupported(if label.is_some() {
+                "labelled `continue`"
+            } else {
+                "`continue`"
+            });
+        };
+        let target_len = self.continue_targets[index].unwind_len;
+        let mark = self.next_reg;
+        let result = self.emit_unwind_to(target_len);
+        self.next_reg = mark.max(self.locals_top);
+        result?;
+        let at = self.emit_imm(op::JUMP, 0, 0, 0, 0);
+        self.continue_targets[index].jumps.push(at);
+        Ok(())
+    }
+
+    fn patch_loop_targets(&mut self, break_at: u32, continue_at: u32) {
+        let break_target = self.break_targets.pop().expect("loop break target");
+        for jump in break_target.jumps {
+            self.patch(jump, break_at);
+        }
+        let continue_target = self.continue_targets.pop().expect("loop continue target");
+        for jump in continue_target.jumps {
+            self.patch(jump, continue_at);
+        }
+    }
+
+    fn compile_labeled(&mut self, stmt: &Stmt) -> Result<(), JsError> {
+        let mut labels = Vec::new();
+        let mut inner = stmt;
+        while let StmtKind::Labeled { label, body } = &inner.kind {
+            labels.push(*label);
+            inner = body;
+        }
+        match &inner.kind {
+            StmtKind::For {
+                init,
+                test,
+                update,
+                body,
+            } => {
+                let mark = self.next_reg;
+                let result = self.compile_for(
+                    inner,
+                    init.as_ref(),
+                    test.as_ref(),
+                    update.as_ref(),
+                    body,
+                    &labels,
+                );
+                self.next_reg = mark.max(self.locals_top);
+                return result;
+            }
+            StmtKind::While { test, body } => {
+                let mark = self.next_reg;
+                let result = self.compile_while(inner, test, body, &labels);
+                self.next_reg = mark.max(self.locals_top);
+                return result;
+            }
+            StmtKind::DoWhile { body, test } => {
+                let mark = self.next_reg;
+                let result = self.compile_do_while(inner, body, test, &labels);
+                self.next_reg = mark.max(self.locals_top);
+                return result;
+            }
+            StmtKind::ForIn { left, right, body } => {
+                let mark = self.next_reg;
+                let guard = self.begin_loop_sync(inner);
+                let result = self.compile_for_in(left, right, body, &labels);
+                self.end_loop_sync(guard);
+                self.next_reg = mark.max(self.locals_top);
+                return result;
+            }
+            StmtKind::ForOf {
+                left,
+                right,
+                body,
+                is_await,
+            } => {
+                if *is_await {
+                    return self.unsupported("`for await`");
+                }
+                let mark = self.next_reg;
+                let guard = self.begin_loop_sync(inner);
+                let result = self.compile_for_of(left, right, body, &labels);
+                self.end_loop_sync(guard);
+                self.next_reg = mark.max(self.locals_top);
+                return result;
+            }
+            _ => {}
+        }
+        let unwind_len = self.unwind.len();
+        self.push_break_target(unwind_len, false, &labels);
+        let result = self.compile_stmt(inner);
+        let end = self.here();
+        let target = self.break_targets.pop().expect("label break target");
+        for jump in target.jumps {
+            self.patch(jump, end);
+        }
+        result
+    }
+
     fn compile_stmt(&mut self, stmt: &Stmt) -> Result<(), JsError> {
         let mark = self.next_reg;
         let result = self.compile_stmt_inner(stmt);
@@ -2177,9 +3184,16 @@ impl Compiler {
                 test,
                 update,
                 body,
-            } => self.compile_for(stmt, init.as_ref(), test.as_ref(), update.as_ref(), body),
-            StmtKind::While { test, body } => self.compile_while(stmt, test, body),
-            StmtKind::DoWhile { body, test } => self.compile_do_while(stmt, body, test),
+            } => self.compile_for(
+                stmt,
+                init.as_ref(),
+                test.as_ref(),
+                update.as_ref(),
+                body,
+                &[],
+            ),
+            StmtKind::While { test, body } => self.compile_while(stmt, test, body, &[]),
+            StmtKind::DoWhile { body, test } => self.compile_do_while(stmt, body, test, &[]),
             StmtKind::Throw(expr) => {
                 let value = self.compile_expr(expr)?;
                 self.emit(op::THROW, value, 0, 0);
@@ -2197,7 +3211,7 @@ impl Compiler {
                         temp
                     }
                 };
-                self.emit(op::RETURN, value, 0, 0);
+                self.emit_return(value)?;
                 Ok(())
             }
             StmtKind::FunctionDecl(f) => {
@@ -2207,38 +3221,12 @@ impl Compiler {
                 Ok(())
             }
             StmtKind::ClassDecl(_) => self.unsupported("class declarations"),
-            StmtKind::Labeled { .. } => self.unsupported("labelled statements"),
-            StmtKind::Break(None) => {
-                let Some((target_env, target_try, target_for_of)) = self
-                    .break_targets
-                    .last()
-                    .map(|target| (target.env_depth, target.try_depth, target.for_of_depth))
-                else {
-                    return self.unsupported("`break`");
-                };
-                let exit_count = self.env_depth.saturating_sub(target_env);
-                for _ in 0..exit_count {
-                    self.emit(op::EXIT_SCOPE, 0, 0, 0);
-                }
-                let try_exits = self.try_depth.saturating_sub(target_try);
-                for _ in 0..try_exits {
-                    self.emit(op::TRY_POP, 0, 0, 0);
-                }
-                let for_of_exits = self.for_of_depth.saturating_sub(target_for_of);
-                for _ in 0..for_of_exits {
-                    self.emit(op::FOR_OF_CLOSE, 0, 0, 0);
-                }
-                let at = self.emit_imm(op::JUMP, 0, 0, 0, 0);
-                if let Some(target) = self.break_targets.last_mut() {
-                    target.jumps.push(at);
-                }
-                Ok(())
-            }
-            StmtKind::Break(Some(_)) => self.unsupported("labelled `break`"),
-            StmtKind::Continue(_) => self.unsupported("`continue`"),
+            StmtKind::Labeled { .. } => self.compile_labeled(stmt),
+            StmtKind::Break(label) => self.emit_break(*label),
+            StmtKind::Continue(label) => self.emit_continue(*label),
             StmtKind::ForIn { left, right, body } => {
                 let guard = self.begin_loop_sync(stmt);
-                let result = self.compile_for_in(left, right, body);
+                let result = self.compile_for_in(left, right, body, &[]);
                 self.end_loop_sync(guard);
                 result
             }
@@ -2252,7 +3240,7 @@ impl Compiler {
                     return self.unsupported("`for await`");
                 }
                 let guard = self.begin_loop_sync(stmt);
-                let result = self.compile_for_of(left, right, body);
+                let result = self.compile_for_of(left, right, body, &[]);
                 self.end_loop_sync(guard);
                 result
             }
@@ -2267,7 +3255,7 @@ impl Compiler {
             } => self.compile_switch(discriminant, cases),
             StmtKind::With { .. } => self.unsupported("`with` statements"),
             StmtKind::UsingDecl { .. } => self.unsupported("`using` declarations"),
-            StmtKind::Debugger => self.unsupported("`debugger`"),
+            StmtKind::Debugger => Ok(()),
         }
     }
 
@@ -2308,13 +3296,8 @@ impl Compiler {
             self.next_reg = test_expr_mark.max(self.locals_top);
         }
         let no_match = self.emit_imm(op::JUMP, 0, 0, 0, 0);
-        let break_env_depth = self.env_depth;
-        self.break_targets.push(BreakTarget {
-            jumps: Vec::new(),
-            env_depth: break_env_depth,
-            try_depth: self.try_depth,
-            for_of_depth: self.for_of_depth,
-        });
+        let break_unwind_len = self.unwind.len();
+        self.push_break_target(break_unwind_len, true, &[]);
         let body_mark = test_mark.max(self.locals_top);
         self.next_reg = body_mark;
         for (index, case) in cases.iter().enumerate() {
@@ -2336,10 +3319,9 @@ impl Compiler {
         if default_index.is_none() {
             self.patch(no_match, end);
         }
-        if let Some(target) = self.break_targets.pop() {
-            for jump in target.jumps {
-                self.patch(jump, end);
-            }
+        let target = self.break_targets.pop().expect("switch break target");
+        for jump in target.jumps {
+            self.patch(jump, end);
         }
         self.leave_lexical_scope(scope);
         Ok(())
@@ -2351,65 +3333,195 @@ impl Compiler {
         handler: Option<&syntax::ast::CatchClause>,
         finalizer: Option<&syntax::ast::Block>,
     ) -> Result<(), JsError> {
-        if finalizer.is_some() {
-            return self.unsupported("try/finally");
-        }
-        let Some(handler) = handler else {
+        if handler.is_none() && finalizer.is_none() {
             return self.unsupported("try without catch");
-        };
+        }
         let locals_mark = self.locals_top;
         let mark = self.next_reg.max(self.locals_top);
         self.next_reg = mark;
+        let scope_len = self.scopes.len();
+        let outer_unwind_len = self.unwind.len();
         let err_reg = self.alloc_local()?;
         let body_mark = self.next_reg.max(self.locals_top);
-        let push = self.emit_imm(op::TRY_PUSH, err_reg, 0, 0, 0);
-        self.try_depth += 1;
-        let body_result = self.compile_block(block);
-        self.try_depth -= 1;
-        body_result?;
-        self.emit(op::TRY_POP, 0, 0, 0);
-        let skip = self.emit_imm(op::JUMP, 0, 0, 0, 0);
-        let catch_at = self.here();
-        self.patch(push, catch_at);
-        self.next_reg = body_mark;
-        let param = match &handler.param {
-            Some(pattern) => Some(pattern_atom(pattern)?),
+        let finally_index = match finalizer {
+            Some(finalizer) => {
+                let index = self.finally_blocks.len() as u32;
+                self.finally_blocks.push(FinallyBlock {
+                    block: finalizer.clone(),
+                    scope_len,
+                    outer_unwind_len,
+                });
+                Some(index)
+            }
             None => None,
         };
-        let stmts: Vec<&Stmt> = handler.body.stmts.iter().collect();
-        let scope =
-            self.enter_lexical_scope_with(&stmts, param.map(|atom| (atom, BindingKind::Let)))?;
-        if let Some(atom) = param {
-            let Some(binding) = self.resolve_local(atom) else {
-                return self.unsupported("catch binding outside its scope");
-            };
-            self.emit_init_binding(atom, binding, err_reg);
+        let push = if finally_index.is_some() && handler.is_none() {
+            self.emit_imm(op::TRY_PUSH_FINALLY, err_reg, 0, 0, 0)
+        } else {
+            self.emit_imm(op::TRY_PUSH, err_reg, 0, 0, 0)
+        };
+        self.unwind.push(UnwindEntry::Try {
+            finally: finally_index,
+        });
+        let body_result = self.compile_block(block);
+        body_result?;
+        self.emit(op::TRY_POP, 0, 0, 0);
+        let popped = self.unwind.pop();
+        debug_assert_eq!(
+            popped,
+            Some(UnwindEntry::Try {
+                finally: finally_index
+            })
+        );
+        if let Some(index) = finally_index {
+            self.compile_finally_normal(index)?;
         }
-        let catch_mark = self.next_reg.max(self.locals_top);
-        self.next_reg = catch_mark;
-        let catch_result: Result<(), JsError> = handler
-            .body
-            .stmts
-            .iter()
-            .try_for_each(|stmt| self.compile_stmt(stmt));
-        self.next_reg = catch_mark.max(self.locals_top);
-        self.leave_lexical_scope(scope);
-        catch_result?;
+        let try_done = self.emit_imm(op::JUMP, 0, 0, 0, 0);
+        let mut end_jumps = vec![try_done];
+
+        if let Some(handler) = handler {
+            let catch_at = self.here();
+            self.patch(push, catch_at);
+            self.next_reg = body_mark;
+            let catch_push = if finally_index.is_some() {
+                let at = self.emit_imm(op::TRY_PUSH_FINALLY, err_reg, 0, 0, 0);
+                self.unwind.push(UnwindEntry::Try {
+                    finally: finally_index,
+                });
+                Some(at)
+            } else {
+                None
+            };
+            let param_scope = match &handler.param {
+                Some(pattern) => Some(self.enter_catch_param_scope(pattern, &handler.body.stmts)?),
+                None => None,
+            };
+            if let Some(pattern) = &handler.param {
+                self.compile_binding_pattern(pattern, err_reg, BindingKind::Let)?;
+            }
+            let catch_mark = self.next_reg.max(self.locals_top);
+            self.next_reg = catch_mark;
+            let catch_result = self.compile_block(&handler.body);
+            self.next_reg = catch_mark.max(self.locals_top);
+            if let Some(scope) = param_scope {
+                self.leave_lexical_scope(scope);
+            }
+            catch_result?;
+            if catch_push.is_some() {
+                self.emit(op::TRY_POP, 0, 0, 0);
+                let popped = self.unwind.pop();
+                debug_assert_eq!(
+                    popped,
+                    Some(UnwindEntry::Try {
+                        finally: finally_index
+                    })
+                );
+            }
+            if let Some(index) = finally_index {
+                self.compile_finally_normal(index)?;
+            }
+            if let Some(push_at) = catch_push {
+                let catch_done = self.emit_imm(op::JUMP, 0, 0, 0, 0);
+                end_jumps.push(catch_done);
+                let throw_at = self.here();
+                self.patch(push_at, throw_at);
+                self.compile_finally_inline(
+                    finally_index.expect("catch finally handler has a finalizer"),
+                )?;
+                self.emit(op::THROW, err_reg, 0, 0);
+            }
+        } else if let Some(index) = finally_index {
+            let throw_at = self.here();
+            self.patch(push, throw_at);
+            self.compile_finally_inline(index)?;
+            self.emit(op::THROW, err_reg, 0, 0);
+        }
+
         let end = self.here();
-        self.patch(skip, end);
+        for jump in end_jumps {
+            self.patch(jump, end);
+        }
         self.locals_top = locals_mark;
         self.next_reg = mark.max(self.locals_top);
         Ok(())
     }
 
     fn enter_lexical_scope(&mut self, stmts: &[&Stmt]) -> Result<LexicalScope, JsError> {
-        self.enter_lexical_scope_with(stmts, None)
+        self.enter_lexical_scope_with(stmts, &[])
+    }
+
+    fn enter_catch_param_scope(
+        &mut self,
+        pattern: &BindingPattern,
+        body_stmts: &[Stmt],
+    ) -> Result<LexicalScope, JsError> {
+        let locals_mark = self.locals_top;
+        let next_mark = self.next_reg;
+        let mut captured = HashSet::new();
+        for stmt in body_stmts {
+            walk_stmt(stmt, &mut captured, false);
+        }
+        walk_pattern_defaults(pattern, &mut captured, true);
+        let mut atoms = Vec::new();
+        pattern_atoms(pattern, &mut atoms);
+        let mut unique = Vec::new();
+        for atom in atoms {
+            if !unique.contains(&atom) {
+                unique.push(atom);
+            }
+        }
+        let mut bindings = HashMap::new();
+        let mut env_bindings = Vec::new();
+        for atom in &unique {
+            let storage = if captured.contains(atom) {
+                env_bindings.push(EnvBindingDef {
+                    name: *atom,
+                    mutable: true,
+                    strict: false,
+                });
+                Storage::Env
+            } else {
+                Storage::Register(self.alloc_local()?)
+            };
+            bindings.insert(
+                *atom,
+                BindingRecord {
+                    kind: BindingKind::Let,
+                    storage,
+                },
+            );
+        }
+        let env_active = !env_bindings.is_empty();
+        self.scopes.push(Scope {
+            kind: ScopeKind::Block,
+            bindings,
+        });
+        if env_active {
+            let scope_index = self.scope_defs.len() as u32;
+            self.scope_defs.push(ScopeDef {
+                bindings: env_bindings,
+            });
+            self.emit_imm(op::ENTER_SCOPE, 0, 0, 0, scope_index);
+            self.unwind.push(UnwindEntry::Env);
+        }
+        for atom in &unique {
+            if let Some(binding) = self.resolve_local(*atom)
+                && let Storage::Register(slot) = binding.storage
+            {
+                self.emit(op::INIT_TDZ, slot, 0, 0);
+            }
+        }
+        Ok(LexicalScope {
+            locals_mark,
+            next_mark,
+            env_active,
+        })
     }
 
     fn enter_lexical_scope_with(
         &mut self,
         stmts: &[&Stmt],
-        extra: Option<(crux::AtomId, BindingKind)>,
+        extra: &[(crux::AtomId, BindingKind)],
     ) -> Result<LexicalScope, JsError> {
         let locals_mark = self.locals_top;
         let next_mark = self.next_reg;
@@ -2440,8 +3552,8 @@ impl Compiler {
                 function,
             });
         };
-        if let Some((atom, kind)) = extra {
-            upsert(atom, kind, None);
+        for (atom, kind) in extra {
+            upsert(*atom, *kind, None);
         }
         for stmt in stmts {
             match &stmt.kind {
@@ -2452,8 +3564,11 @@ impl Compiler {
                         BindingKind::Let
                     };
                     for decl in decls {
-                        let atom = pattern_atom(&decl.pattern)?;
-                        upsert(atom, binding_kind, None);
+                        let mut atoms = Vec::new();
+                        pattern_atoms(&decl.pattern, &mut atoms);
+                        for atom in atoms {
+                            upsert(atom, binding_kind, None);
+                        }
                     }
                 }
                 StmtKind::FunctionDecl(f) => {
@@ -2518,7 +3633,7 @@ impl Compiler {
                 bindings: env_bindings,
             });
             self.emit_imm(op::ENTER_SCOPE, 0, 0, 0, scope_index as u32);
-            self.env_depth += 1;
+            self.unwind.push(UnwindEntry::Env);
         }
         for spec in &specs {
             let binding = bindings[&spec.atom];
@@ -2558,7 +3673,8 @@ impl Compiler {
     fn leave_lexical_scope(&mut self, scope: LexicalScope) {
         if scope.env_active {
             self.emit(op::EXIT_SCOPE, 0, 0, 0);
-            self.env_depth = self.env_depth.saturating_sub(1);
+            let popped = self.unwind.pop();
+            debug_assert_eq!(popped, Some(UnwindEntry::Env));
         }
         self.scopes.pop();
         self.locals_top = scope.locals_mark;
@@ -2619,28 +3735,45 @@ impl Compiler {
             _ => {}
         }
         for declarator in decls {
-            let atom = pattern_atom(&declarator.pattern)?;
             let mark = self.next_reg;
+            let simple_atom = match &declarator.pattern {
+                BindingPattern::Ident(atom) => Some(*atom),
+                _ => None,
+            };
             match kind {
                 VarDeclKind::Var => {
                     if let Some(init) = &declarator.init {
-                        let named = crate::function::is_anonymous_function_definition(init);
+                        let named = simple_atom.is_some()
+                            && crate::function::is_anonymous_function_definition(init);
                         let value = self.compile_expr(init)?;
-                        if named {
-                            self.emit_set_function_name(value, atom);
-                        }
-                        match self.resolve_local(atom) {
-                            Some(binding) => self.emit_store_binding(atom, binding, value),
-                            None => self.emit_store_global(value, atom),
+                        if let Some(atom) = simple_atom {
+                            if named {
+                                self.emit_set_function_name(value, atom);
+                            }
+                            self.bind_pattern_ident(atom, BindingKind::Var, value)?;
+                        } else {
+                            self.compile_binding_pattern(
+                                &declarator.pattern,
+                                value,
+                                BindingKind::Var,
+                            )?;
                         }
                     }
                 }
                 VarDeclKind::Let | VarDeclKind::Const => {
+                    let binding_kind = if kind == VarDeclKind::Const {
+                        BindingKind::Const
+                    } else {
+                        BindingKind::Let
+                    };
                     let value = match &declarator.init {
                         Some(init) => {
-                            let named = crate::function::is_anonymous_function_definition(init);
+                            let named = simple_atom.is_some()
+                                && crate::function::is_anonymous_function_definition(init);
                             let value = self.compile_expr(init)?;
-                            if named {
+                            if let Some(atom) = simple_atom
+                                && named
+                            {
                                 self.emit_set_function_name(value, atom);
                             }
                             value
@@ -2651,14 +3784,12 @@ impl Compiler {
                             temp
                         }
                     };
-                    match self.resolve_local(atom) {
-                        Some(binding) => self.emit_init_binding(atom, binding, value),
-                        None if self.at_script_top() => {
-                            let name = self.intern_name(atom);
-                            self.emit_imm(op::INIT_BINDING, value, 0, 0, name);
+                    match &declarator.pattern {
+                        BindingPattern::Ident(atom) => {
+                            self.bind_pattern_ident(*atom, binding_kind, value)?;
                         }
-                        None => {
-                            return self.unsupported("a lexical declaration outside its scope");
+                        pattern => {
+                            self.compile_binding_pattern(pattern, value, binding_kind)?;
                         }
                     }
                 }
@@ -2666,6 +3797,488 @@ impl Compiler {
             }
             self.next_reg = mark.max(self.locals_top);
         }
+        Ok(())
+    }
+
+    fn bind_pattern_ident(
+        &mut self,
+        atom: crux::AtomId,
+        kind: BindingKind,
+        value: u8,
+    ) -> Result<(), JsError> {
+        match kind {
+            BindingKind::Var => match self.resolve_local(atom) {
+                Some(binding) => self.emit_store_binding(atom, binding, value),
+                None => self.emit_store_global(value, atom),
+            },
+            BindingKind::Let | BindingKind::Const | BindingKind::Param => {
+                match self.resolve_local(atom) {
+                    Some(binding) => self.emit_init_binding(atom, binding, value),
+                    None if self.at_script_top() => {
+                        let name = self.intern_name(atom);
+                        self.emit_imm(op::INIT_BINDING, value, 0, 0, name);
+                    }
+                    None => {
+                        return self.unsupported("a lexical declaration outside its scope");
+                    }
+                }
+            }
+            BindingKind::Function => {
+                return self.unsupported("a function declaration binding in a pattern");
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_default_to_value(
+        &mut self,
+        value: u8,
+        init: &Expr,
+        name: Option<crux::AtomId>,
+    ) -> Result<(), JsError> {
+        let undef = self.alloc()?;
+        self.emit(op::LOAD_UNDEFINED, undef, 0, 0);
+        let equal = self.alloc()?;
+        self.emit(op::STRICT_EQ, equal, value, undef);
+        let skip = self.emit_imm(op::JUMP_IF_FALSE, equal, 0, 0, 0);
+        let mark = self.next_reg;
+        let init_value = self.compile_expr(init)?;
+        if let Some(atom) = name
+            && crate::function::is_anonymous_function_definition(init)
+        {
+            self.emit_set_function_name(init_value, atom);
+        }
+        self.emit(op::MOVE, value, init_value, 0);
+        self.next_reg = mark;
+        let end = self.here();
+        self.patch(skip, end);
+        Ok(())
+    }
+
+    fn compile_binding_element(
+        &mut self,
+        pattern: &BindingPattern,
+        init: Option<&Expr>,
+        value: u8,
+        kind: BindingKind,
+    ) -> Result<(), JsError> {
+        if let Some(init) = init {
+            let name = match pattern {
+                BindingPattern::Ident(atom) => Some(*atom),
+                _ => None,
+            };
+            self.apply_default_to_value(value, init, name)?;
+        }
+        self.compile_binding_pattern(pattern, value, kind)
+    }
+
+    fn compile_binding_pattern(
+        &mut self,
+        pattern: &BindingPattern,
+        value: u8,
+        kind: BindingKind,
+    ) -> Result<(), JsError> {
+        match pattern {
+            BindingPattern::Ident(atom) => self.bind_pattern_ident(*atom, kind, value),
+            BindingPattern::Object(props) => {
+                self.compile_object_binding_pattern(props, value, kind)
+            }
+            BindingPattern::Array(elements) => {
+                self.compile_array_binding_pattern(elements, value, kind)
+            }
+        }
+    }
+
+    fn compile_pattern_key(
+        &mut self,
+        key: &PropertyName,
+        slot: Option<u8>,
+    ) -> Result<Key, JsError> {
+        match key {
+            PropertyName::Ident(atom) | PropertyName::Str(atom) => {
+                if let Some(slot) = slot {
+                    let index = self.intern_name(*atom);
+                    self.emit_imm(op::LOAD_CONST, slot, 0, 0, index);
+                }
+                Ok(Key::Name(*atom))
+            }
+            PropertyName::Number(number) => {
+                let text = crux::convert::to_string(&Value::Number(*number))?;
+                let atom = crux::intern(text.as_slice());
+                if let Some(slot) = slot {
+                    let index = self.intern_name(atom);
+                    self.emit_imm(op::LOAD_CONST, slot, 0, 0, index);
+                }
+                Ok(Key::Name(atom))
+            }
+            PropertyName::Computed(expr) => {
+                let register = self.compile_expr(expr)?;
+                self.emit(op::TO_PROPERTY_KEY, register, register, 0);
+                if let Some(slot) = slot {
+                    self.emit(op::MOVE, slot, register, 0);
+                }
+                Ok(Key::Computed(register))
+            }
+        }
+    }
+
+    fn compile_object_binding_pattern(
+        &mut self,
+        props: &[ObjectBindingProperty],
+        value: u8,
+        kind: BindingKind,
+    ) -> Result<(), JsError> {
+        let base = self.next_reg;
+        self.emit(op::REQUIRE_OBJECT, value, 0, 0);
+        let has_rest = props
+            .iter()
+            .any(|prop| matches!(prop, ObjectBindingProperty::Rest(_)));
+        let explicit = props
+            .iter()
+            .filter(|prop| matches!(prop, ObjectBindingProperty::Property { .. }))
+            .count();
+        if explicit > u8::MAX as usize {
+            return self.unsupported("too many destructuring properties");
+        }
+        let key_slots = if has_rest && explicit > 0 {
+            Some(self.alloc_range(explicit as u16)?)
+        } else {
+            None
+        };
+        let mut index = 0u8;
+        let mut rest_element: Option<&BindingElement> = None;
+        for prop in props {
+            match prop {
+                ObjectBindingProperty::Property { key, element, .. } => {
+                    let mark = self.next_reg;
+                    let key_slot = match key_slots {
+                        Some(base_slot) => Some(base_slot.checked_add(index).ok_or_else(|| {
+                            unsupported_error("too many destructuring properties")
+                        })?),
+                        None => None,
+                    };
+                    let compiled_key = self.compile_pattern_key(key, key_slot)?;
+                    let temp = self.alloc()?;
+                    self.emit_get(temp, value, &compiled_key);
+                    self.compile_binding_element(
+                        &element.pattern,
+                        element.init.as_ref(),
+                        temp,
+                        kind,
+                    )?;
+                    self.next_reg = mark.max(self.locals_top);
+                    index += 1;
+                }
+                ObjectBindingProperty::Rest(element) => {
+                    rest_element = Some(element);
+                }
+            }
+        }
+        if let Some(element) = rest_element {
+            let keys_array = self.alloc()?;
+            let (key_base, count) = match key_slots {
+                Some(base_slot) => (base_slot, explicit as u8),
+                None => (0, 0),
+            };
+            self.emit(op::NEW_ARRAY, keys_array, key_base, count);
+            let temp = self.alloc()?;
+            self.emit(op::OBJECT_REST, temp, value, keys_array);
+            self.compile_binding_element(&element.pattern, None, temp, kind)?;
+        }
+        self.next_reg = base.max(self.locals_top);
+        Ok(())
+    }
+
+    fn compile_array_binding_pattern(
+        &mut self,
+        elements: &[ArrayBindingElement],
+        value: u8,
+        kind: BindingKind,
+    ) -> Result<(), JsError> {
+        let base = self.next_reg;
+        let begin = self.emit_imm(op::ITER_BEGIN, value, 0, 0, 0);
+        for element in elements {
+            let mark = self.next_reg;
+            match element {
+                ArrayBindingElement::Hole => {
+                    let temp = self.alloc()?;
+                    self.emit(op::ITER_NEXT, temp, 0, 0);
+                }
+                ArrayBindingElement::Element(element) => {
+                    let temp = self.alloc()?;
+                    self.emit(op::ITER_NEXT, temp, 0, 0);
+                    self.compile_binding_element(
+                        &element.pattern,
+                        element.init.as_ref(),
+                        temp,
+                        kind,
+                    )?;
+                }
+                ArrayBindingElement::Rest(element) => {
+                    let temp = self.alloc()?;
+                    self.emit(op::ITER_REST, temp, 0, 0);
+                    self.compile_binding_element(&element.pattern, None, temp, kind)?;
+                }
+            }
+            self.next_reg = mark.max(self.locals_top);
+        }
+        let end = self.here();
+        self.patch(begin, end);
+        self.emit(op::ITER_END, 0, 0, 0);
+        self.next_reg = base.max(self.locals_top);
+        Ok(())
+    }
+
+    fn prepare_pattern_target(&mut self, expr: &Expr) -> Result<PreparedTarget, JsError> {
+        let mut target = expr;
+        while let ExprKind::Paren(inner) = &target.kind {
+            target = inner;
+        }
+        match &target.kind {
+            ExprKind::Ident(atom) => match self.resolve_local(*atom) {
+                Some(binding) => Ok(PreparedTarget::Local {
+                    atom: *atom,
+                    binding,
+                }),
+                None => {
+                    let status = self.alloc()?;
+                    let name = self.intern_global_name(*atom);
+                    self.emit_imm(op::RESOLVE_GLOBAL_ASSIGN, status, 0, 0, name);
+                    Ok(PreparedTarget::Global {
+                        atom: *atom,
+                        status,
+                    })
+                }
+            },
+            ExprKind::Member(member) => {
+                if member.optional {
+                    return self.unsupported("optional chaining");
+                }
+                if self.is_function
+                    && !self.is_arrow
+                    && matches!(member.object.kind, ExprKind::This)
+                    && let MemberProperty::Name(name) = &member.property
+                {
+                    let (count, names) = &mut self.this_writes;
+                    if *count < 4 {
+                        names[*count] = *name;
+                        *count += 1;
+                    }
+                }
+                let object = self.compile_expr(&member.object)?;
+                let key = self.compile_key(member)?;
+                Ok(PreparedTarget::Member { object, key })
+            }
+            _ => self.unsupported("this assignment target"),
+        }
+    }
+
+    fn commit_pattern_target(&mut self, target: PreparedTarget, value: u8) -> Result<(), JsError> {
+        match target {
+            PreparedTarget::Local { atom, binding } => {
+                self.emit_store_binding(atom, binding, value);
+            }
+            PreparedTarget::Global { atom, status } => {
+                let name = self.intern_global_name(atom);
+                self.emit_imm(op::STORE_GLOBAL_CHECKED, value, status, 0, name);
+            }
+            PreparedTarget::Member { object, key } => {
+                self.emit_set(object, &key, value);
+            }
+        }
+        Ok(())
+    }
+
+    fn compile_assignment_pattern(&mut self, target: &Expr, value: u8) -> Result<(), JsError> {
+        let base = self.next_reg;
+        let mut target = target;
+        while let ExprKind::Paren(inner) = &target.kind {
+            target = inner;
+        }
+        match &target.kind {
+            ExprKind::Array(literal) => {
+                self.compile_array_assignment_pattern(literal, value)?;
+            }
+            ExprKind::Object(literal) => {
+                self.compile_object_assignment_pattern(literal, value)?;
+            }
+            _ => {
+                let prepared = self.prepare_pattern_target(target)?;
+                self.commit_pattern_target(prepared, value)?;
+            }
+        }
+        self.next_reg = base.max(self.locals_top);
+        Ok(())
+    }
+
+    fn compile_array_assignment_pattern(
+        &mut self,
+        literal: &syntax::ast::ArrayLiteral,
+        value: u8,
+    ) -> Result<(), JsError> {
+        let base = self.next_reg;
+        let begin = self.emit_imm(op::ITER_BEGIN, value, 0, 0, 0);
+        for element in &literal.elements {
+            let mark = self.next_reg;
+            match element {
+                ArrayElement::Hole => {
+                    let temp = self.alloc()?;
+                    self.emit(op::ITER_NEXT, temp, 0, 0);
+                }
+                ArrayElement::Expr(expr) => {
+                    let (inner, init) = match &expr.kind {
+                        ExprKind::Assign {
+                            op: AssignOp::Assign,
+                            target,
+                            value: initializer,
+                        } => (target.as_ref(), Some(initializer.as_ref())),
+                        _ => (expr, None),
+                    };
+                    let mut inner_target = inner;
+                    while let ExprKind::Paren(wrapped) = &inner_target.kind {
+                        inner_target = wrapped;
+                    }
+                    let nested =
+                        matches!(&inner_target.kind, ExprKind::Array(_) | ExprKind::Object(_));
+                    let prepared = if nested {
+                        None
+                    } else {
+                        Some(self.prepare_pattern_target(inner_target)?)
+                    };
+                    let temp = self.alloc()?;
+                    self.emit(op::ITER_NEXT, temp, 0, 0);
+                    if let Some(init) = init {
+                        self.apply_default_to_value(temp, init, target_atom(inner_target))?;
+                    }
+                    match prepared {
+                        Some(prepared) => self.commit_pattern_target(prepared, temp)?,
+                        None => self.compile_assignment_pattern(inner_target, temp)?,
+                    }
+                }
+                ArrayElement::Spread(expr) => {
+                    let mut target = expr;
+                    while let ExprKind::Paren(inner) = &target.kind {
+                        target = inner;
+                    }
+                    let nested = matches!(&target.kind, ExprKind::Array(_) | ExprKind::Object(_));
+                    let prepared = if nested {
+                        None
+                    } else {
+                        Some(self.prepare_pattern_target(target)?)
+                    };
+                    let temp = self.alloc()?;
+                    self.emit(op::ITER_REST, temp, 0, 0);
+                    match prepared {
+                        Some(prepared) => self.commit_pattern_target(prepared, temp)?,
+                        None => self.compile_assignment_pattern(target, temp)?,
+                    }
+                }
+            }
+            self.next_reg = mark.max(self.locals_top);
+        }
+        let end = self.here();
+        self.patch(begin, end);
+        self.emit(op::ITER_END, 0, 0, 0);
+        self.next_reg = base.max(self.locals_top);
+        Ok(())
+    }
+
+    fn compile_object_assignment_pattern(
+        &mut self,
+        literal: &syntax::ast::ObjectLiteral,
+        value: u8,
+    ) -> Result<(), JsError> {
+        let base = self.next_reg;
+        self.emit(op::REQUIRE_OBJECT, value, 0, 0);
+        let has_rest = literal
+            .props
+            .iter()
+            .any(|prop| matches!(prop, ObjectProperty::Spread(_)));
+        let explicit = literal
+            .props
+            .iter()
+            .filter(|prop| matches!(prop, ObjectProperty::Init { .. }))
+            .count();
+        if explicit > u8::MAX as usize {
+            return self.unsupported("too many destructuring properties");
+        }
+        let key_slots = if has_rest && explicit > 0 {
+            Some(self.alloc_range(explicit as u16)?)
+        } else {
+            None
+        };
+        let mut index = 0u8;
+        for prop in &literal.props {
+            let mark = self.next_reg;
+            match prop {
+                ObjectProperty::Init {
+                    key,
+                    value: target_expr,
+                    ..
+                } => {
+                    let key_slot = match key_slots {
+                        Some(base_slot) => Some(base_slot.checked_add(index).ok_or_else(|| {
+                            unsupported_error("too many destructuring properties")
+                        })?),
+                        None => None,
+                    };
+                    let compiled_key = self.compile_pattern_key(key, key_slot)?;
+                    let (inner, init) = match &target_expr.kind {
+                        ExprKind::Assign {
+                            op: AssignOp::Assign,
+                            target,
+                            value: initializer,
+                        } => (target.as_ref(), Some(initializer.as_ref())),
+                        _ => (target_expr, None),
+                    };
+                    let mut inner_target = inner;
+                    while let ExprKind::Paren(wrapped) = &inner_target.kind {
+                        inner_target = wrapped;
+                    }
+                    let nested =
+                        matches!(&inner_target.kind, ExprKind::Array(_) | ExprKind::Object(_));
+                    let prepared = if nested {
+                        None
+                    } else {
+                        Some(self.prepare_pattern_target(inner_target)?)
+                    };
+                    let temp = self.alloc()?;
+                    self.emit_get(temp, value, &compiled_key);
+                    if let Some(init) = init {
+                        self.apply_default_to_value(temp, init, target_atom(inner_target))?;
+                    }
+                    match prepared {
+                        Some(prepared) => self.commit_pattern_target(prepared, temp)?,
+                        None => self.compile_assignment_pattern(inner_target, temp)?,
+                    }
+                    index += 1;
+                }
+                ObjectProperty::Spread(target_expr) => {
+                    let keys_array = self.alloc()?;
+                    let (key_base, count) = match key_slots {
+                        Some(base_slot) => (base_slot, explicit as u8),
+                        None => (0, 0),
+                    };
+                    self.emit(op::NEW_ARRAY, keys_array, key_base, count);
+                    let temp = self.alloc()?;
+                    self.emit(op::OBJECT_REST, temp, value, keys_array);
+                    let mut target = target_expr;
+                    while let ExprKind::Paren(inner) = &target.kind {
+                        target = inner;
+                    }
+                    let nested = matches!(&target.kind, ExprKind::Array(_) | ExprKind::Object(_));
+                    if nested {
+                        self.compile_assignment_pattern(target, temp)?;
+                    } else {
+                        let prepared = self.prepare_pattern_target(target)?;
+                        self.commit_pattern_target(prepared, temp)?;
+                    }
+                }
+                _ => return self.unsupported("destructuring method property"),
+            }
+            self.next_reg = mark.max(self.locals_top);
+        }
+        self.next_reg = base.max(self.locals_top);
         Ok(())
     }
 
@@ -3454,6 +5067,7 @@ impl Compiler {
         test: Option<&Expr>,
         update: Option<&Expr>,
         body: &Stmt,
+        labels: &[crux::AtomId],
     ) -> Result<(), JsError> {
         let locals_mark = self.locals_top;
         let next_mark = self.next_reg;
@@ -3477,9 +5091,12 @@ impl Compiler {
         }
         let mut specs: Vec<crux::AtomId> = Vec::new();
         for decl in decls {
-            let atom = pattern_atom(&decl.pattern)?;
-            if !specs.contains(&atom) {
-                specs.push(atom);
+            let mut atoms = Vec::new();
+            pattern_atoms(&decl.pattern, &mut atoms);
+            for atom in atoms {
+                if !specs.contains(&atom) {
+                    specs.push(atom);
+                }
             }
         }
         let mut bindings = HashMap::new();
@@ -3519,7 +5136,7 @@ impl Compiler {
         });
         if let Some(index) = scope_index {
             self.emit_imm(op::ENTER_SCOPE, 0, 0, 0, index);
-            self.env_depth += 1;
+            self.unwind.push(UnwindEntry::Env);
         }
         for atom in &specs {
             let binding = bindings[atom];
@@ -3545,8 +5162,12 @@ impl Compiler {
         } else {
             None
         };
+        let unwind_len = self.unwind.len();
+        self.push_break_target(unwind_len, true, labels);
+        self.push_continue_target(unwind_len, labels);
         self.compile_stmt(body)?;
         self.next_reg = loop_mark;
+        let continue_at = self.here();
         if let Some(index) = per_iteration {
             self.emit_imm(op::ENTER_PER_ITERATION, 0, 0, 0, index);
         }
@@ -3555,13 +5176,15 @@ impl Compiler {
             self.next_reg = loop_mark;
         }
         self.emit_imm(op::JUMP, 0, 0, 0, top);
+        let end = self.here();
         if let Some(branch) = branch {
-            let end = self.here();
             self.patch(branch, end);
         }
+        self.patch_loop_targets(end, continue_at);
         if scope_index.is_some() {
             self.emit(op::EXIT_SCOPE, 0, 0, 0);
-            self.env_depth = self.env_depth.saturating_sub(1);
+            let popped = self.unwind.pop();
+            debug_assert_eq!(popped, Some(UnwindEntry::Env));
         }
         self.scopes.pop();
         self.locals_top = locals_mark;
@@ -3576,9 +5199,10 @@ impl Compiler {
         test: Option<&Expr>,
         update: Option<&Expr>,
         body: &Stmt,
+        labels: &[crux::AtomId],
     ) -> Result<(), JsError> {
         let guard = self.begin_loop_sync(stmt);
-        let result = self.compile_for_inner(init, test, update, body);
+        let result = self.compile_for_inner(init, test, update, body, labels);
         self.end_loop_sync(guard);
         result
     }
@@ -3592,12 +5216,222 @@ impl Compiler {
         Ok(slot)
     }
 
+    fn setup_loop_lexical_bindings(
+        &mut self,
+        binding_kind: BindingKind,
+        atoms: &[crux::AtomId],
+        right: &Expr,
+        body: &Stmt,
+    ) -> Result<LoopLexicalSetup, JsError> {
+        let mut captured = HashSet::new();
+        walk_expr(right, &mut captured, false);
+        walk_stmt(body, &mut captured, false);
+        let mut bindings = HashMap::new();
+        let mut env_bindings = Vec::new();
+        for atom in atoms {
+            let strict_const = binding_kind == BindingKind::Const;
+            let storage = if captured.contains(atom) {
+                env_bindings.push(EnvBindingDef {
+                    name: *atom,
+                    mutable: !strict_const,
+                    strict: strict_const,
+                });
+                Storage::Env
+            } else {
+                Storage::Register(self.alloc_local()?)
+            };
+            bindings.insert(
+                *atom,
+                BindingRecord {
+                    kind: binding_kind,
+                    storage,
+                },
+            );
+        }
+        let scope_index = if env_bindings.is_empty() {
+            None
+        } else {
+            let index = self.scope_defs.len() as u32;
+            self.scope_defs.push(ScopeDef {
+                bindings: env_bindings,
+            });
+            Some(index)
+        };
+        self.scopes.push(Scope {
+            kind: ScopeKind::Block,
+            bindings,
+        });
+        if let Some(index) = scope_index {
+            self.emit_imm(op::ENTER_SCOPE, 0, 0, 0, index);
+            self.unwind.push(UnwindEntry::Env);
+        }
+        for atom in atoms {
+            let binding = self.resolve_local(*atom).expect("loop binding");
+            if binding.kind.is_lexical()
+                && let Storage::Register(slot) = binding.storage
+            {
+                self.emit(op::INIT_TDZ, slot, 0, 0);
+            }
+        }
+        let rhs_tdz_scope = atoms.iter().any(|atom| expr_mentions_atom(right, *atom));
+        Ok(LoopLexicalSetup {
+            scope_index,
+            rhs_tdz_scope,
+        })
+    }
+
+    fn compile_for_in_decl_pattern(
+        &mut self,
+        kind: VarDeclKind,
+        pattern: &BindingPattern,
+        right: &Expr,
+        body: &Stmt,
+        labels: &[crux::AtomId],
+    ) -> Result<(), JsError> {
+        let binding_kind = match kind {
+            VarDeclKind::Var => BindingKind::Var,
+            VarDeclKind::Let => BindingKind::Let,
+            VarDeclKind::Const => BindingKind::Const,
+            VarDeclKind::Using | VarDeclKind::AwaitUsing => {
+                return self.unsupported("`using` in for-in heads");
+            }
+        };
+        let locals_mark = self.locals_top;
+        let next_mark = self.next_reg;
+        let mut atoms = Vec::new();
+        pattern_atoms(pattern, &mut atoms);
+        let mut unique = Vec::new();
+        for atom in atoms {
+            if !unique.contains(&atom) {
+                unique.push(atom);
+            }
+        }
+        let mut scope_index = None;
+        let mut rhs_tdz_scope = false;
+        if binding_kind.is_lexical() {
+            let setup = self.setup_loop_lexical_bindings(binding_kind, &unique, right, body)?;
+            scope_index = setup.scope_index;
+            rhs_tdz_scope = setup.rhs_tdz_scope;
+        }
+        let base_reg = self.alloc_local()?;
+        let key_reg = self.alloc_local()?;
+        let slot = self.alloc_for_in_slot()?;
+        let mark = self.next_reg;
+        let value = self.compile_expr(right)?;
+        self.emit(op::MOVE, base_reg, value, 0);
+        self.next_reg = mark.max(self.locals_top);
+        self.emit(op::FOR_IN_BEGIN, base_reg, slot, 0);
+        if rhs_tdz_scope && let Some(index) = scope_index {
+            self.emit(op::EXIT_SCOPE, 0, 0, 0);
+            let popped = self.unwind.pop();
+            debug_assert_eq!(popped, Some(UnwindEntry::Env));
+            self.emit_imm(op::ENTER_SCOPE, 0, 0, 0, index);
+            self.unwind.push(UnwindEntry::Env);
+        }
+        let top = self.here();
+        let next = self.emit_imm(op::FOR_IN_NEXT, key_reg, base_reg, slot, 0);
+        self.compile_binding_pattern(pattern, key_reg, binding_kind)?;
+        let body_mark = self.next_reg.max(self.locals_top);
+        self.next_reg = body_mark;
+        let unwind_len = self.unwind.len();
+        self.push_break_target(unwind_len, true, labels);
+        self.push_continue_target(unwind_len, labels);
+        self.compile_stmt(body)?;
+        self.next_reg = body_mark.max(self.locals_top);
+        let continue_at = self.here();
+        if let Some(index) = scope_index {
+            self.emit_imm(op::ENTER_PER_ITERATION, 0, 0, 0, index);
+        }
+        self.emit_imm(op::JUMP, 0, 0, 0, top);
+        let end = self.here();
+        self.patch(next, end);
+        self.patch_loop_targets(end, continue_at);
+        if scope_index.is_some() {
+            self.emit(op::EXIT_SCOPE, 0, 0, 0);
+            let popped = self.unwind.pop();
+            debug_assert_eq!(popped, Some(UnwindEntry::Env));
+        }
+        if binding_kind.is_lexical() {
+            self.scopes.pop();
+        }
+        self.locals_top = locals_mark;
+        self.next_reg = next_mark.max(locals_mark).max(self.locals_top);
+        Ok(())
+    }
+
+    fn compile_for_in_expr_target(
+        &mut self,
+        target: &Expr,
+        right: &Expr,
+        body: &Stmt,
+        labels: &[crux::AtomId],
+    ) -> Result<(), JsError> {
+        let locals_mark = self.locals_top;
+        let next_mark = self.next_reg;
+        let base_reg = self.alloc_local()?;
+        let key_reg = self.alloc_local()?;
+        let slot = self.alloc_for_in_slot()?;
+        let mark = self.next_reg;
+        let value = self.compile_expr(right)?;
+        self.emit(op::MOVE, base_reg, value, 0);
+        self.next_reg = mark.max(self.locals_top);
+        self.emit(op::FOR_IN_BEGIN, base_reg, slot, 0);
+        let top = self.here();
+        let next = self.emit_imm(op::FOR_IN_NEXT, key_reg, base_reg, slot, 0);
+        let loop_mark = self.next_reg.max(self.locals_top);
+        self.next_reg = loop_mark;
+        let mut target = target;
+        while let ExprKind::Paren(inner) = &target.kind {
+            target = inner;
+        }
+        match &target.kind {
+            ExprKind::Array(_) | ExprKind::Object(_) => {
+                self.compile_assignment_pattern(target, key_reg)?;
+            }
+            _ => {
+                let prepared = self.prepare_pattern_target(target)?;
+                self.commit_pattern_target(prepared, key_reg)?;
+            }
+        }
+        self.next_reg = loop_mark;
+        let unwind_len = self.unwind.len();
+        self.push_break_target(unwind_len, true, labels);
+        self.push_continue_target(unwind_len, labels);
+        self.compile_stmt(body)?;
+        self.next_reg = loop_mark;
+        let continue_at = self.here();
+        self.emit_imm(op::JUMP, 0, 0, 0, top);
+        let end = self.here();
+        self.patch(next, end);
+        self.patch_loop_targets(end, continue_at);
+        self.locals_top = locals_mark;
+        self.next_reg = next_mark.max(locals_mark).max(self.locals_top);
+        Ok(())
+    }
+
     fn compile_for_in(
         &mut self,
         left: &ForBinding,
         right: &Expr,
         body: &Stmt,
+        labels: &[crux::AtomId],
     ) -> Result<(), JsError> {
+        match left {
+            ForBinding::VarDecl {
+                kind,
+                pattern,
+                init,
+            } if !matches!(pattern, BindingPattern::Ident(_)) || init.is_some() => {
+                if init.is_some() {
+                    return self.unsupported("destructuring or initialized for-in heads");
+                }
+                return self.compile_for_in_decl_pattern(*kind, pattern, right, body, labels);
+            }
+            ForBinding::Expr(expr) if !matches!(expr.kind, ExprKind::Ident(_)) => {
+                return self.compile_for_in_expr_target(expr, right, body, labels);
+            }
+            _ => {}
+        }
         let head = match left {
             ForBinding::VarDecl {
                 kind,
@@ -3664,7 +5498,7 @@ impl Compiler {
             });
             if let Some(index) = scope_index {
                 self.emit_imm(op::ENTER_SCOPE, 0, 0, 0, index);
-                self.env_depth += 1;
+                self.unwind.push(UnwindEntry::Env);
             }
             if let BindingRecord {
                 storage: Storage::Register(slot),
@@ -3711,9 +5545,10 @@ impl Compiler {
         self.emit(op::FOR_IN_BEGIN, base_reg, slot, 0);
         if rhs_tdz_scope && let Some(index) = scope_index {
             self.emit(op::EXIT_SCOPE, 0, 0, 0);
-            self.env_depth = self.env_depth.saturating_sub(1);
+            let popped = self.unwind.pop();
+            debug_assert_eq!(popped, Some(UnwindEntry::Env));
             self.emit_imm(op::ENTER_SCOPE, 0, 0, 0, index);
-            self.env_depth += 1;
+            self.unwind.push(UnwindEntry::Env);
         }
         let top = self.here();
         let next = self.emit_imm(op::FOR_IN_NEXT, key_reg, base_reg, slot, 0);
@@ -3744,21 +5579,160 @@ impl Compiler {
         }
         let body_mark = self.next_reg.max(self.locals_top);
         self.next_reg = body_mark;
+        let unwind_len = self.unwind.len();
+        self.push_break_target(unwind_len, true, labels);
+        self.push_continue_target(unwind_len, labels);
         self.compile_stmt(body)?;
         self.next_reg = body_mark.max(self.locals_top);
+        let continue_at = self.here();
         if let Some(index) = scope_index {
             self.emit_imm(op::ENTER_PER_ITERATION, 0, 0, 0, index);
         }
         self.emit_imm(op::JUMP, 0, 0, 0, top);
         let end = self.here();
         self.patch(next, end);
+        self.patch_loop_targets(end, continue_at);
         if scope_index.is_some() {
             self.emit(op::EXIT_SCOPE, 0, 0, 0);
-            self.env_depth = self.env_depth.saturating_sub(1);
+            let popped = self.unwind.pop();
+            debug_assert_eq!(popped, Some(UnwindEntry::Env));
         }
         if matches!(head, ForInHead::Lexical { .. }) {
             self.scopes.pop();
         }
+        self.locals_top = locals_mark;
+        self.next_reg = next_mark.max(locals_mark).max(self.locals_top);
+        Ok(())
+    }
+
+    fn compile_for_of_decl_pattern(
+        &mut self,
+        kind: VarDeclKind,
+        pattern: &BindingPattern,
+        right: &Expr,
+        body: &Stmt,
+        labels: &[crux::AtomId],
+    ) -> Result<(), JsError> {
+        let binding_kind = match kind {
+            VarDeclKind::Var => BindingKind::Var,
+            VarDeclKind::Let => BindingKind::Let,
+            VarDeclKind::Const => BindingKind::Const,
+            VarDeclKind::Using | VarDeclKind::AwaitUsing => {
+                return self.unsupported("`using` in for-of heads");
+            }
+        };
+        let locals_mark = self.locals_top;
+        let next_mark = self.next_reg;
+        let mut atoms = Vec::new();
+        pattern_atoms(pattern, &mut atoms);
+        let mut unique = Vec::new();
+        for atom in atoms {
+            if !unique.contains(&atom) {
+                unique.push(atom);
+            }
+        }
+        let mut scope_index = None;
+        let mut rhs_tdz_scope = false;
+        if binding_kind.is_lexical() {
+            let setup = self.setup_loop_lexical_bindings(binding_kind, &unique, right, body)?;
+            scope_index = setup.scope_index;
+            rhs_tdz_scope = setup.rhs_tdz_scope;
+        }
+        let key_reg = self.alloc_local()?;
+        let mark = self.next_reg;
+        let value = self.compile_expr(right)?;
+        let begin = self.emit_imm(op::FOR_OF_BEGIN, value, 0, 0, 0);
+        self.next_reg = mark.max(self.locals_top);
+        if rhs_tdz_scope && let Some(index) = scope_index {
+            self.emit(op::EXIT_SCOPE, 0, 0, 0);
+            let popped = self.unwind.pop();
+            debug_assert_eq!(popped, Some(UnwindEntry::Env));
+            self.emit_imm(op::ENTER_SCOPE, 0, 0, 0, index);
+            self.unwind.push(UnwindEntry::Env);
+        }
+        let break_unwind_len = self.unwind.len();
+        self.unwind.push(UnwindEntry::ForOf);
+        let continue_unwind_len = self.unwind.len();
+        let top = self.here();
+        let next = self.emit_imm(op::FOR_OF_NEXT, key_reg, 0, 0, 0);
+        self.compile_binding_pattern(pattern, key_reg, binding_kind)?;
+        let body_mark = self.next_reg.max(self.locals_top);
+        self.next_reg = body_mark;
+        self.push_break_target(break_unwind_len, true, labels);
+        self.push_continue_target(continue_unwind_len, labels);
+        self.compile_stmt(body)?;
+        self.next_reg = body_mark.max(self.locals_top);
+        let continue_at = self.here();
+        if let Some(index) = scope_index {
+            self.emit_imm(op::ENTER_PER_ITERATION, 0, 0, 0, index);
+        }
+        self.emit_imm(op::JUMP, 0, 0, 0, top);
+        let end = self.here();
+        self.patch(begin, end);
+        self.patch(next, end);
+        self.patch_loop_targets(end, continue_at);
+        let popped = self.unwind.pop();
+        debug_assert_eq!(popped, Some(UnwindEntry::ForOf));
+        if scope_index.is_some() {
+            self.emit(op::EXIT_SCOPE, 0, 0, 0);
+            let popped = self.unwind.pop();
+            debug_assert_eq!(popped, Some(UnwindEntry::Env));
+        }
+        if binding_kind.is_lexical() {
+            self.scopes.pop();
+        }
+        self.locals_top = locals_mark;
+        self.next_reg = next_mark.max(locals_mark).max(self.locals_top);
+        Ok(())
+    }
+
+    fn compile_for_of_expr_target(
+        &mut self,
+        target: &Expr,
+        right: &Expr,
+        body: &Stmt,
+        labels: &[crux::AtomId],
+    ) -> Result<(), JsError> {
+        let locals_mark = self.locals_top;
+        let next_mark = self.next_reg;
+        let key_reg = self.alloc_local()?;
+        let mark = self.next_reg;
+        let value = self.compile_expr(right)?;
+        let begin = self.emit_imm(op::FOR_OF_BEGIN, value, 0, 0, 0);
+        self.next_reg = mark.max(self.locals_top);
+        let break_unwind_len = self.unwind.len();
+        self.unwind.push(UnwindEntry::ForOf);
+        let continue_unwind_len = self.unwind.len();
+        let top = self.here();
+        let next = self.emit_imm(op::FOR_OF_NEXT, key_reg, 0, 0, 0);
+        let loop_mark = self.next_reg.max(self.locals_top);
+        self.next_reg = loop_mark;
+        let mut target = target;
+        while let ExprKind::Paren(inner) = &target.kind {
+            target = inner;
+        }
+        match &target.kind {
+            ExprKind::Array(_) | ExprKind::Object(_) => {
+                self.compile_assignment_pattern(target, key_reg)?;
+            }
+            _ => {
+                let prepared = self.prepare_pattern_target(target)?;
+                self.commit_pattern_target(prepared, key_reg)?;
+            }
+        }
+        self.next_reg = loop_mark;
+        self.push_break_target(break_unwind_len, true, labels);
+        self.push_continue_target(continue_unwind_len, labels);
+        self.compile_stmt(body)?;
+        self.next_reg = loop_mark;
+        let continue_at = self.here();
+        self.emit_imm(op::JUMP, 0, 0, 0, top);
+        let end = self.here();
+        self.patch(begin, end);
+        self.patch(next, end);
+        self.patch_loop_targets(end, continue_at);
+        let popped = self.unwind.pop();
+        debug_assert_eq!(popped, Some(UnwindEntry::ForOf));
         self.locals_top = locals_mark;
         self.next_reg = next_mark.max(locals_mark).max(self.locals_top);
         Ok(())
@@ -3769,7 +5743,24 @@ impl Compiler {
         left: &ForBinding,
         right: &Expr,
         body: &Stmt,
+        labels: &[crux::AtomId],
     ) -> Result<(), JsError> {
+        match left {
+            ForBinding::VarDecl {
+                kind,
+                pattern,
+                init,
+            } if !matches!(pattern, BindingPattern::Ident(_)) || init.is_some() => {
+                if init.is_some() {
+                    return self.unsupported("destructuring or initialized for-of heads");
+                }
+                return self.compile_for_of_decl_pattern(*kind, pattern, right, body, labels);
+            }
+            ForBinding::Expr(expr) if !matches!(expr.kind, ExprKind::Ident(_)) => {
+                return self.compile_for_of_expr_target(expr, right, body, labels);
+            }
+            _ => {}
+        }
         let head = match left {
             ForBinding::VarDecl {
                 kind,
@@ -3836,7 +5827,7 @@ impl Compiler {
             });
             if let Some(index) = scope_index {
                 self.emit_imm(op::ENTER_SCOPE, 0, 0, 0, index);
-                self.env_depth += 1;
+                self.unwind.push(UnwindEntry::Env);
             }
             if let BindingRecord {
                 storage: Storage::Register(slot),
@@ -3880,10 +5871,14 @@ impl Compiler {
         self.next_reg = mark.max(self.locals_top);
         if rhs_tdz_scope && let Some(index) = scope_index {
             self.emit(op::EXIT_SCOPE, 0, 0, 0);
-            self.env_depth = self.env_depth.saturating_sub(1);
+            let popped = self.unwind.pop();
+            debug_assert_eq!(popped, Some(UnwindEntry::Env));
             self.emit_imm(op::ENTER_SCOPE, 0, 0, 0, index);
-            self.env_depth += 1;
+            self.unwind.push(UnwindEntry::Env);
         }
+        let break_unwind_len = self.unwind.len();
+        self.unwind.push(UnwindEntry::ForOf);
+        let continue_unwind_len = self.unwind.len();
         let top = self.here();
         let next = self.emit_imm(op::FOR_OF_NEXT, key_reg, 0, 0, 0);
         if direct_slot.is_none() {
@@ -3913,11 +5908,12 @@ impl Compiler {
         }
         let body_mark = self.next_reg.max(self.locals_top);
         self.next_reg = body_mark;
-        self.for_of_depth += 1;
+        self.push_break_target(break_unwind_len, true, labels);
+        self.push_continue_target(continue_unwind_len, labels);
         let body_result = self.compile_stmt(body);
-        self.for_of_depth -= 1;
         body_result?;
         self.next_reg = body_mark.max(self.locals_top);
+        let continue_at = self.here();
         if let Some(index) = scope_index {
             self.emit_imm(op::ENTER_PER_ITERATION, 0, 0, 0, index);
         }
@@ -3925,9 +5921,13 @@ impl Compiler {
         let end = self.here();
         self.patch(begin, end);
         self.patch(next, end);
+        self.patch_loop_targets(end, continue_at);
+        let popped = self.unwind.pop();
+        debug_assert_eq!(popped, Some(UnwindEntry::ForOf));
         if scope_index.is_some() {
             self.emit(op::EXIT_SCOPE, 0, 0, 0);
-            self.env_depth = self.env_depth.saturating_sub(1);
+            let popped = self.unwind.pop();
+            debug_assert_eq!(popped, Some(UnwindEntry::Env));
         }
         if matches!(head, ForInHead::Lexical { .. }) {
             self.scopes.pop();
@@ -3943,11 +5943,12 @@ impl Compiler {
         test: Option<&Expr>,
         update: Option<&Expr>,
         body: &Stmt,
+        labels: &[crux::AtomId],
     ) -> Result<(), JsError> {
         if let Some(ForInit::VarDecl { kind, decls }) = init
             && *kind != VarDeclKind::Var
         {
-            return self.compile_lexical_for(*kind, decls, test, update, body);
+            return self.compile_lexical_for(*kind, decls, test, update, body, labels);
         }
         if self.fuse && self.try_compile_int_for(init, test, update, body)? {
             return Ok(());
@@ -3979,17 +5980,22 @@ impl Compiler {
         } else {
             None
         };
+        let unwind_len = self.unwind.len();
+        self.push_break_target(unwind_len, true, labels);
+        self.push_continue_target(unwind_len, labels);
         self.compile_stmt(body)?;
         self.next_reg = mark.max(self.locals_top);
+        let continue_at = self.here();
         if let Some(update) = update {
             self.compile_expr_discard(update)?;
             self.next_reg = mark.max(self.locals_top);
         }
         self.emit_imm(op::JUMP, 0, 0, 0, top);
+        let end = self.here();
         if let Some(branch) = branch {
-            let end = self.here();
             self.patch(branch, end);
         }
+        self.patch_loop_targets(end, continue_at);
         Ok(())
     }
 
@@ -4303,42 +6309,74 @@ impl Compiler {
         Ok(true)
     }
 
-    fn compile_while(&mut self, stmt: &Stmt, test: &Expr, body: &Stmt) -> Result<(), JsError> {
+    fn compile_while(
+        &mut self,
+        stmt: &Stmt,
+        test: &Expr,
+        body: &Stmt,
+        labels: &[crux::AtomId],
+    ) -> Result<(), JsError> {
         let guard = self.begin_loop_sync(stmt);
-        let result = self.compile_while_inner(test, body);
+        let result = self.compile_while_inner(test, body, labels);
         self.end_loop_sync(guard);
         result
     }
 
-    fn compile_while_inner(&mut self, test: &Expr, body: &Stmt) -> Result<(), JsError> {
+    fn compile_while_inner(
+        &mut self,
+        test: &Expr,
+        body: &Stmt,
+        labels: &[crux::AtomId],
+    ) -> Result<(), JsError> {
         let mark = self.next_reg;
         let top = self.here();
         let test = self.compile_expr(test)?;
         let branch = self.emit_imm(op::JUMP_IF_FALSE, test, 0, 0, 0);
         self.next_reg = mark.max(self.locals_top);
+        let unwind_len = self.unwind.len();
+        self.push_break_target(unwind_len, true, labels);
+        self.push_continue_target(unwind_len, labels);
         self.compile_stmt(body)?;
         self.next_reg = mark.max(self.locals_top);
         self.emit_imm(op::JUMP, 0, 0, 0, top);
         let end = self.here();
         self.patch(branch, end);
+        self.patch_loop_targets(end, top);
         Ok(())
     }
 
-    fn compile_do_while(&mut self, stmt: &Stmt, body: &Stmt, test: &Expr) -> Result<(), JsError> {
+    fn compile_do_while(
+        &mut self,
+        stmt: &Stmt,
+        body: &Stmt,
+        test: &Expr,
+        labels: &[crux::AtomId],
+    ) -> Result<(), JsError> {
         let guard = self.begin_loop_sync(stmt);
-        let result = self.compile_do_while_inner(body, test);
+        let result = self.compile_do_while_inner(body, test, labels);
         self.end_loop_sync(guard);
         result
     }
 
-    fn compile_do_while_inner(&mut self, body: &Stmt, test: &Expr) -> Result<(), JsError> {
+    fn compile_do_while_inner(
+        &mut self,
+        body: &Stmt,
+        test: &Expr,
+        labels: &[crux::AtomId],
+    ) -> Result<(), JsError> {
         let mark = self.next_reg;
         let top = self.here();
+        let unwind_len = self.unwind.len();
+        self.push_break_target(unwind_len, true, labels);
+        self.push_continue_target(unwind_len, labels);
         self.compile_stmt(body)?;
         self.next_reg = mark.max(self.locals_top);
+        let continue_at = self.here();
         let test = self.compile_expr(test)?;
         self.emit_imm(op::JUMP_IF_TRUE, test, 0, 0, top);
+        let end = self.here();
         self.next_reg = mark.max(self.locals_top);
+        self.patch_loop_targets(end, continue_at);
         Ok(())
     }
 }
@@ -4379,6 +6417,7 @@ fn fallback_chunk(creation: FunctionCreation) -> Chunk {
         this_slot: None,
         script_slots: Vec::new().into_boxed_slice(),
         script_flushes: Vec::new(),
+        rest_param: None,
     }
 }
 
@@ -4421,11 +6460,6 @@ fn build_function_template(
             if function.is_async || function.is_generator {
                 return Err(unsupported_error("async and generator functions"));
             }
-            if !simple_params(&function.params) {
-                return Err(unsupported_error(
-                    "default, rest, or destructuring parameters",
-                ));
-            }
             (
                 function.params.as_slice(),
                 Some(function.body.stmts.as_slice()),
@@ -4442,11 +6476,6 @@ fn build_function_template(
             if *is_async {
                 return Err(unsupported_error("async arrow functions"));
             }
-            if !simple_params(params) {
-                return Err(unsupported_error(
-                    "default, rest, or destructuring parameters",
-                ));
-            }
             match body {
                 syntax::ast::ArrowBody::Block(block) => (
                     params.as_slice(),
@@ -4462,19 +6491,12 @@ fn build_function_template(
                 ),
             }
         }
-        FunctionSource::Accessor { params, body, .. } => {
-            if !simple_params(params) {
-                return Err(unsupported_error(
-                    "default, rest, or destructuring parameters",
-                ));
-            }
-            (
-                params.as_slice(),
-                Some(body.stmts.as_slice()),
-                None,
-                enclosing_strict || body_has_use_strict(body),
-            )
-        }
+        FunctionSource::Accessor { params, body, .. } => (
+            params.as_slice(),
+            Some(body.stmts.as_slice()),
+            None,
+            enclosing_strict || body_has_use_strict(body),
+        ),
     };
 
     if body_stmts.is_some_and(|stmts| !crate::script::annex_b_function_hoists(stmts).is_empty()) {
@@ -4483,19 +6505,19 @@ fn build_function_template(
         ));
     }
 
-    let mut param_atoms = Vec::new();
-    for param in param_elems {
-        let BindingPattern::Ident(atom) = &param.pattern else {
-            return Err(unsupported_error(
-                "default, rest, or destructuring parameters",
-            ));
-        };
-        if param_atoms.contains(atom) {
-            return Err(unsupported_error("duplicate parameters"));
+    if simple_params(param_elems) {
+        let mut param_atoms = Vec::new();
+        for param in param_elems {
+            let BindingPattern::Ident(atom) = &param.pattern else {
+                unreachable!("simple_params guarantees identifiers");
+            };
+            if param_atoms.contains(atom) {
+                return Err(unsupported_error("duplicate parameters"));
+            }
+            param_atoms.push(*atom);
         }
-        param_atoms.push(*atom);
     }
-    let params_count = u16::try_from(param_atoms.len())
+    let params_count = u16::try_from(param_elems.len())
         .map_err(|_| unsupported_error("more than 256 parameters"))?;
     if params_count > 255 {
         return Err(unsupported_error("more than 256 parameters"));
@@ -4504,7 +6526,7 @@ fn build_function_template(
     let mut compiler = Compiler::new(body_strict, params_count, initial_slots, fuse);
     compiler.is_function = true;
     compiler.is_arrow = creation == FunctionCreation::Arrow;
-    compiler.compile_function_body(&param_atoms, body_stmts.unwrap_or(&[]), arrow_expr)?;
+    compiler.compile_function_body(param_elems, body_stmts.unwrap_or(&[]), arrow_expr)?;
     compiler.rewrite_direct_this();
     let this_writes = compiler.this_writes;
     let chunk = Rc::new(compiler.finish());
@@ -4679,11 +6701,38 @@ fn pattern_atom(pattern: &BindingPattern) -> Result<crux::AtomId, JsError> {
     }
 }
 
+fn pattern_atoms(pattern: &BindingPattern, out: &mut Vec<crux::AtomId>) {
+    match pattern {
+        BindingPattern::Ident(atom) => out.push(*atom),
+        BindingPattern::Object(props) => {
+            for prop in props {
+                match prop {
+                    ObjectBindingProperty::Property { element, .. }
+                    | ObjectBindingProperty::Rest(element) => {
+                        pattern_atoms(&element.pattern, out);
+                    }
+                }
+            }
+        }
+        BindingPattern::Array(elements) => {
+            for element in elements {
+                match element {
+                    syntax::ast::ArrayBindingElement::Hole => {}
+                    syntax::ast::ArrayBindingElement::Element(element)
+                    | syntax::ast::ArrayBindingElement::Rest(element) => {
+                        pattern_atoms(&element.pattern, out);
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn collect_var_atoms(stmt: &Stmt, out: &mut Vec<crux::AtomId>) -> Result<(), JsError> {
     match &stmt.kind {
         StmtKind::VarDecl { kind, decls } if *kind == VarDeclKind::Var => {
             for decl in decls {
-                out.push(pattern_atom(&decl.pattern)?);
+                pattern_atoms(&decl.pattern, out);
             }
         }
         StmtKind::Block(block) => {
@@ -4709,7 +6758,7 @@ fn collect_var_atoms(stmt: &Stmt, out: &mut Vec<crux::AtomId>) -> Result<(), JsE
                 && *kind == VarDeclKind::Var
             {
                 for decl in decls {
-                    out.push(pattern_atom(&decl.pattern)?);
+                    pattern_atoms(&decl.pattern, out);
                 }
             }
             collect_var_atoms(body, out)?;
@@ -4718,7 +6767,7 @@ fn collect_var_atoms(stmt: &Stmt, out: &mut Vec<crux::AtomId>) -> Result<(), JsE
             if let syntax::ast::ForBinding::VarDecl { kind, pattern, .. } = left
                 && *kind == VarDeclKind::Var
             {
-                out.push(pattern_atom(pattern)?);
+                pattern_atoms(pattern, out);
             }
             collect_var_atoms(body, out)?;
         }
@@ -5830,6 +7879,40 @@ fn assign_op_binary(op: AssignOp) -> Option<BinaryOp> {
 enum Key {
     Name(crux::AtomId),
     Computed(u8),
+}
+
+enum PreparedTarget {
+    Local {
+        atom: crux::AtomId,
+        binding: BindingRecord,
+    },
+    Global {
+        atom: crux::AtomId,
+        status: u8,
+    },
+    Member {
+        object: u8,
+        key: Key,
+    },
+}
+
+fn chain_has_optional(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Member(member) => member.optional || chain_has_optional(&member.object),
+        ExprKind::Call(call) => call.optional || chain_has_optional(&call.callee),
+        _ => false,
+    }
+}
+
+fn target_atom(expr: &Expr) -> Option<crux::AtomId> {
+    let mut expr = expr;
+    while let ExprKind::Paren(inner) = &expr.kind {
+        expr = inner;
+    }
+    match &expr.kind {
+        ExprKind::Ident(atom) => Some(*atom),
+        _ => None,
+    }
 }
 
 fn binary_opcode(binary: BinaryOp) -> u8 {

@@ -381,8 +381,10 @@ fn is_jump(opcode: u8) -> bool {
             | op::BUILDER_ENTER
             | op::FOR_IN_NEXT
             | op::TRY_PUSH
+            | op::TRY_PUSH_FINALLY
             | op::FOR_OF_BEGIN
             | op::FOR_OF_NEXT
+            | op::ITER_BEGIN
     )
 }
 
@@ -555,6 +557,7 @@ mod tests {
             this_slot: None,
             script_slots: Vec::new().into_boxed_slice(),
             script_flushes: Vec::new(),
+            rest_param: None,
         }
     }
 

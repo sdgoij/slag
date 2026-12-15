@@ -1203,3 +1203,44 @@ default jitless (neutral; the legacy fast path is already comparable);
 test262 under `SLAG_VM=2` language 23726/23726, built-ins 23821/23821,
 annexB 1086/1086, intl402 3365/3365; runtime lib suite 1369 passed; clippy
 -D warnings and cargo fmt clean.
+
+## 2026-12-15 — VM2 fallback reduction (control flow, destructuring, operators)
+
+Lowered a large block of constructs that previously forced a whole script or
+function onto the legacy Step engine:
+
+- **Control flow**: `break`, `continue`, labelled statements and labelled
+  `break`/`continue`, plus `debugger`. A compile-time unwind stack
+  (`UnwindEntry::{Env, ForOf, Try}`) records runtime cleanups in nesting order,
+  so transfers emit `EXIT_SCOPE` / `FOR_OF_CLOSE` / `TRY_POP` (and now inline
+  `finally` copies) from innermost outward.
+- **try/finally**: `TRY_PUSH_FINALLY` routes a throw to an inline finalizer copy
+  followed by `THROW`; static `return`/`break`/`continue` inline enclosing
+  finalizers before transferring. `try { } finally { }` without catch is
+  lowered, and catch patterns can destructure.
+- **Destructuring**: `ITER_BEGIN`/`ITER_NEXT`/`ITER_REST`/`ITER_END` drive a
+  frame-rooted destructuring iterator (shares `ForOfRoots`; abrupt exits close
+  with throw semantics) and `OBJECT_REST` copies unbound own keys. Object,
+  array, nested, default, rest and computed-key patterns work in `var`/`let`/
+  `const` declarations, assignments, `for-in`/`for-of` heads and catch params.
+- **Parameters**: default, rest and destructuring parameter lists lower with a
+  separate parameter environment (captured defaults/values live in env;
+  body vars/lexicals get their own inner scope). Rest parameters receive a
+  frame register filled from the call's argument slice via `Chunk.rest_param`.
+- **Operators**: logical assignment (`&&=`, `||=`, `??=`) including named
+  evaluation for identifier targets; `delete` for members and identifiers;
+  optional chaining (`?.`, `?.[]`, `?.()`) with reference-preserving
+  parenthesised member callees; array literal holes and spread; spread call and
+  `new` arguments (`ARRAY_BEGIN`/`ARRAY_HOLE`/`ARRAY_APPEND`/`ARRAY_SPREAD`,
+  `CALL_SPREAD`, `NEW_SPREAD`).
+
+Remaining fallbacks are the large machinery families: async/generator
+functions (`yield`/`await`/`for await`), classes (private fields, `super`,
+`new.target`), `with`, explicit resource management (`using`), `eval`/
+`arguments`, Annex B block/statement-position functions, and dynamic import
+(module bodies never enter VM2).
+
+Verification: runtime lib suite 1374 passed; corpus differential 83 files, 0
+mismatches; test262 under `SLAG_VM=2` language 23726/23726, built-ins
+23821/23821, annexB 1086/1086, intl402 3365/3365; clippy -D warnings and
+cargo fmt clean.
