@@ -5788,6 +5788,17 @@ fn set_indexed_property_reg(
             _ => {}
         }
     }
+    if index.is_string() {
+        let key_index = crate::ir::computed_read_cell_index(index.bits());
+        if let Some(cell) = agent.roots.computed_read_cells.get(key_index) {
+            let cached = cell.get();
+            if cached.key.bits() == index.bits()
+                && crate::ir::Vm::fresh_store_atom(agent, &base_value, cached.atom, stored)?
+            {
+                return Ok(());
+            }
+        }
+    }
     set_indexed_property_slow(agent, base_value, index, stored, strict)
 }
 
@@ -5801,6 +5812,11 @@ fn set_indexed_property_slow(
     strict: bool,
 ) -> Result<(), JsError> {
     let key = index_key(agent, index)?;
+    if let PropertyKey::String(atom) = key
+        && crate::ir::Vm::fresh_store_atom(agent, &base_value, atom, stored)?
+    {
+        return Ok(());
+    }
     put_property(agent, base_value, key, stored, strict)
 }
 

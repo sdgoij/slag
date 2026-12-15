@@ -1024,3 +1024,29 @@ Paired timing (direct file runs, rounds=5): `objects/proto_read.js`
 mismatches; test262 under `SLAG_VM=2` language 23726/23726, built-ins
 23821/23821, annexB 1086/1086, intl402 3365/3365; runtime lib suite 1369
 passed; clippy -D warnings and cargo fmt clean.
+
+## 2026-12-15 — VM2 fresh-store fast path for string computed keys
+
+`language/statements/for-in/head-let-fresh-binding-per-iteration.js` creates
+fresh objects and runs `fns[x] = function () { return x; }` in a for-in loop
+inside a 100k-iteration wrapper. VM2's `SET_INDEX` only had numeric fast paths
+for Array/TypedArray receivers, so every String-key store on an ordinary
+object went through the cold `set_indexed_property_slow` and `put_property`
+(profile: 2.96% of the row).
+
+- `set_indexed_property_reg` now probes the immutable `computed_read_cells`
+key cache inline for String indices and, on a hit, tries
+`Vm::fresh_store_atom` before the slow path.
+- `set_indexed_property_slow` also tries `fresh_store_atom` for String keys
+(after `index_key`) before falling back to `put_property`, so eager conversion
+still gets the fresh-define path.
+
+Paired timing (direct file runs, rounds=5):
+`head-let-fresh-binding-per-iteration.js` 1.08–1.10x -> 1.027x default
+jitless; `control/for_in.js` 0.985x; `objects/warm_store.js` 1.021x;
+`objects/destructure.js` 1.031x; `objects/many_objects_read.js` 1.015x;
+`objects/compound_assign.js` 1.064x and `opcost/dyn_key_read.js` 1.075x
+(host drift). Corpus differential 83 files, 0 mismatches; test262 under
+`SLAG_VM=2` language 23726/23726, built-ins 23821/23821, annexB 1086/1086,
+intl402 3365/3365; runtime lib suite 1369 passed; clippy -D warnings and
+cargo fmt clean.
