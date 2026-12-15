@@ -398,3 +398,33 @@ Paired timing, min of 3 alternating runs (`--jitless`, `SLAG_VM=2`):
 1.10x. Corpus differential 83 files, 0 mismatches; test262 under `SLAG_VM=2`
 language 23726/23726 and built-ins 23821/23821; literal-filtered
 GC-stress/verify sweep 52/52; runtime lib suite 1358 passed.
+
+## 2026-12-15 — VM2 loop safe point, builtin dispatch, array length read
+
+Profiling allocation-heavy VM2 rows exposed that VM2 never ran the loop
+back-edge safe point the default interpreter runs, so the young generation was
+not paced: `array`-creating loops let 400k young boxes accumulate before one
+12.7 ms minor collection plus major sweeps, against the default engine's ~0.5
+ms paced minors. GC-heavy rows were therefore 1.5-2x slower in VM2
+(`Object.entries`, array literals, `objects/destructure.js`,
+`builtins/object_keys.js`, `opcost/array_slice.js`). `backward_safe_point` now
+runs on VM2's backward transfers (`JUMP`, conditional jumps, `INT_INC_JUMP`/
+`INT_DEC_JUMP` and the superinstruction jumps) with the default engine's
+allocation-budget check, sampled every 8 back edges to keep tight loops neutral
+while still observing termination requests.
+
+VM2's generic call path now mirrors the default engine's registered-builtin
+fast dispatch (`Agent::builtin_call_lookup` -> Handler/Native) for single-realm
+calls instead of going through `crate::function::call` every time; host
+re-entrant callbacks and resolvers still take the general path. The named-read
+fast path also serves dense Array `length` from the slots cell, and the
+`literals` slice's `OBJECT_FAST`/fold work remains in the previous commit.
+
+Paired timing, min of 5 alternating runs (`--jitless`, `SLAG_VM=2`, vs the
+previous VM2 binary): `builtins/object_keys.js` 102.4 -> 55.9 ms (1.83x),
+`objects/destructure.js` 341.4 -> 215.4 ms (1.59x), `opcost/array_slice.js`
+68.1 -> 44.9 ms (1.52x), array-literal allocation probes ~1.9-2.1x;
+non-allocating loops are neutral (set_churn 1.02x, own_read 0.96x,
+index_loop 1.01x). Corpus differential 83 files, 0 mismatches; test262 under
+`SLAG_VM=2` language 23726/23726 and built-ins 23821/23821; loop-filtered
+GC-stress/verify sweep 10/10; runtime lib suite 1358 passed.

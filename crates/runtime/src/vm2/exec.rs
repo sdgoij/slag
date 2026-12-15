@@ -499,6 +499,7 @@ fn run_frame(
     let mut int_valid = true;
     let mut int_exit = 0usize;
     let mut int_fallback = 0usize;
+    let mut backward_ticks: u32 = 0;
 
     macro_rules! imm {
         () => {{
@@ -642,17 +643,21 @@ fn run_frame(
                 let Some(&target) = code.get(ip) else {
                     return Err(malformed("truncated instruction").into());
                 };
-                ip = target as usize;
+                let target = target as usize;
+                backward_safe_point(agent, target, ip, &mut backward_ticks)?;
+                ip = target;
             }
             op::JUMP_IF_FALSE => {
                 let target = imm!() as usize;
                 if !to_boolean_fast(regs[a]) {
+                    backward_safe_point(agent, target, ip, &mut backward_ticks)?;
                     ip = target;
                 }
             }
             op::JUMP_IF_TRUE => {
                 let target = imm!() as usize;
                 if to_boolean_fast(regs[a]) {
+                    backward_safe_point(agent, target, ip, &mut backward_ticks)?;
                     ip = target;
                 }
             }
@@ -660,6 +665,7 @@ fn run_frame(
                 let target = imm!() as usize;
                 let value = regs[a];
                 if !value.is_undefined() && !value.is_null() {
+                    backward_safe_point(agent, target, ip, &mut backward_ticks)?;
                     ip = target;
                 }
             }
@@ -1185,6 +1191,7 @@ fn run_frame(
                 };
                 if let Some(value) = result {
                     ints[a] = value;
+                    backward_safe_point(agent, target, ip, &mut backward_ticks)?;
                     ip = target;
                 } else {
                     int_valid = false;
@@ -1355,7 +1362,9 @@ fn run_frame(
                 let dest = s[2].a as usize;
                 regs[dest] = update_value(agent, regs[dest], true)?;
                 super_store_step(agent, chunk, env, global_cells, regs, &s[3], strict)?;
-                ip = s[4].imm as usize;
+                let target = s[4].imm as usize;
+                backward_safe_point(agent, target, ip, &mut backward_ticks)?;
+                ip = target;
             }
             op::SUPER_IMM_OR_STORE_MOVE_MOVE => {
                 let insn = super_insn!();
@@ -1436,7 +1445,9 @@ fn run_frame(
                     jump_if_false(regs, s[3].a as usize)
                 };
                 if take {
-                    ip = s[3].imm as usize;
+                    let target = s[3].imm as usize;
+                    backward_safe_point(agent, target, ip, &mut backward_ticks)?;
+                    ip = target;
                 }
             }
             op::SUPER_GLOBAL_GLOBAL_ADD_STORE => {
@@ -1629,12 +1640,35 @@ fn run_frame(
                     jump_if_false(regs, s[1].a as usize)
                 };
                 if take {
-                    ip = s[1].imm as usize;
+                    let target = s[1].imm as usize;
+                    backward_safe_point(agent, target, ip, &mut backward_ticks)?;
+                    ip = target;
                 }
             }
             _ => return Err(malformed("unknown opcode").into()),
         }
     }
+}
+
+#[inline(always)]
+fn backward_safe_point(
+    agent: &mut crate::agent::Agent,
+    target: usize,
+    current: usize,
+    ticks: &mut u32,
+) -> Result<(), JsError> {
+    if target < current {
+        *ticks = ticks.wrapping_add(1);
+        if *ticks & 7 == 0 {
+            if agent.is_terminating() {
+                return Err(crate::agent::termination_error());
+            }
+            if crux::heap::allocation_budget_exceeded() {
+                agent.maybe_collect();
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cold]
@@ -2025,7 +2059,7 @@ fn call_intrinsic_slow(
     }
     let result = {
         let arguments = &registers[args_start..args_start + argc];
-        crate::function::call(agent, &callee, this, arguments)?
+        call_function_or_builtin(agent, &callee, this, arguments)?
     };
     if sync != 0 {
         script_reload_slots(agent, chunk, env, global_cells, registers, strict)?;
@@ -2044,7 +2078,53 @@ fn call_generic(
     args_end: usize,
 ) -> Result<Value, JsError> {
     let arguments = &registers[args_start..args_end];
-    crate::function::call(agent, &callee, this, arguments)
+    call_function_or_builtin(agent, &callee, this, arguments)
+}
+
+#[inline(never)]
+fn call_function_or_builtin(
+    agent: &mut crate::agent::Agent,
+    callee: &Value,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    if let ValueKind::Function(function) = callee.kind()
+        && agent.realm_count.get() == 1
+        && matches!(function.kind, crux::function::FunctionKind::Builtin { .. })
+    {
+        let is_native = matches!(
+            &function.kind,
+            crux::function::FunctionKind::Builtin { call: Some(_), .. }
+        );
+        match agent.builtin_call_lookup(function.id(), is_native, function.resolver().is_some()) {
+            crate::function::BuiltinCall::Handler {
+                handler,
+                reentrant: false,
+            } => {
+                if agent.is_terminating() {
+                    return Err(crate::agent::termination_error());
+                }
+                let agent_ptr = agent as *mut crate::agent::Agent as *mut ();
+                return crux::function::with_agent(agent_ptr, || handler(agent, &this, args));
+            }
+            crate::function::BuiltinCall::Native { reentrant: false } => {
+                if agent.is_terminating() {
+                    return Err(crate::agent::termination_error());
+                }
+                if let crux::function::FunctionKind::Builtin {
+                    call: Some(native), ..
+                } = &function.kind
+                {
+                    let agent_ptr = agent as *mut crate::agent::Agent as *mut ();
+                    return crux::function::with_agent(agent_ptr, || {
+                        native(agent_ptr, &this, args)
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    crate::function::call(agent, callee, this, args)
 }
 
 enum ApplyOutcome {
@@ -2170,7 +2250,7 @@ fn call_apply_op(
             let Some(args) = registers.get(args_start..args_start + argc) else {
                 return Err(malformed("call argument window out of range"));
             };
-            let value = crate::function::call(agent, &resolved, receiver, args)?;
+            let value = call_function_or_builtin(agent, &resolved, receiver, args)?;
             Ok(ApplyOutcome::Done(value))
         }
     }
@@ -2206,7 +2286,7 @@ fn dispatch_call(
     let Some(args) = registers.get(args_start_rel..args_start_rel + argc) else {
         return Err(malformed("call argument window out of range"));
     };
-    let value = crate::function::call(agent, &callee, this, args)?;
+    let value = call_function_or_builtin(agent, &callee, this, args)?;
     Ok(ApplyOutcome::Done(value))
 }
 
@@ -3967,6 +4047,12 @@ fn try_read_object_property(
     let warm = agent.roots.member_value_cells[read_index].get();
     if warm.id == object_id && warm.name == name && warm.generation == generation {
         return Some(warm.value);
+    }
+    if name == crux::string::length_atom()
+        && let ObjectKind::Array(slots) = &object.kind
+        && slots.dense.get()
+    {
+        return Some(Value::Number(slots.length.get()));
     }
     let mut value = None;
     if let Some(cell) = member_cell_at(chunk, site)
