@@ -1454,8 +1454,38 @@ impl Compiler {
             ExprKind::Yield { .. } => self.unsupported("`yield`"),
             ExprKind::Await(_) => self.unsupported("`await`"),
             ExprKind::MetaProperty { .. } => self.unsupported("`new.target`/`import.meta`"),
-            ExprKind::ImportCall { .. } => self.unsupported("dynamic `import()`"),
+            ExprKind::ImportCall {
+                specifier,
+                options,
+                phase,
+            } => self.compile_import_call(specifier, options.as_deref(), *phase),
         }
+    }
+
+    fn compile_import_call(
+        &mut self,
+        specifier: &Expr,
+        options: Option<&Expr>,
+        phase: syntax::ast::ImportPhase,
+    ) -> Result<u8, JsError> {
+        let dest = self.alloc()?;
+        let base = self.next_reg;
+        let specifier_reg = self.alloc()?;
+        self.compile_expr_to(specifier, specifier_reg)?;
+        let has_options = options.is_some();
+        let options_reg = if let Some(options) = options {
+            let reg = self.alloc()?;
+            self.compile_expr_to(options, reg)?;
+            reg
+        } else {
+            0
+        };
+        self.emit_script_flush();
+        let imm = phase as u32 | (u32::from(has_options) << 2);
+        self.emit_imm(op::IMPORT_CALL, dest, specifier_reg, options_reg, imm);
+        self.emit_script_reload();
+        self.next_reg = base.max(self.locals_top);
+        Ok(dest)
     }
 
     fn compile_literal(&mut self, literal: &syntax::ast::Literal) -> Result<u8, JsError> {

@@ -1244,3 +1244,18 @@ Verification: runtime lib suite 1374 passed; corpus differential 83 files, 0
 mismatches; test262 under `SLAG_VM=2` language 23726/23726, built-ins
 23821/23821, annexB 1086/1086, intl402 3365/3365; clippy -D warnings and
 cargo fmt clean.
+
+## 2026-12-15 — VM2 dynamic import
+
+VM2 compiled `ExprKind::ImportCall` as unsupported and fell back to the legacy
+engine. It now lowers natively to a new `IMPORT_CALL` opcode: the compiler
+evaluates the specifier first and the options expression only when present
+(preserving side-effect order), flushes and reloads script slots around the
+runtime call, and emits the phase in the immediate with a `has_options` bit.
+The executor dispatches to `crate::module::dynamic_import` with rooted
+specifier/options values and stores the resulting Promise. Tests cover both
+fuse settings, specifier/options order and omitted options, phase encoding,
+and job-driven promise fulfillment and rejection.
+
+Verification: runtime lib suite 1376 passed; corpus differential 83 files, 0
+mismatches; clippy -D warnings and cargo fmt clean.

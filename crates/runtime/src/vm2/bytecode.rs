@@ -428,6 +428,9 @@ pub mod op {
     pub const CALL_SPREAD: u8 = ARRAY_SPREAD + 1;
     /// Construct with an argument array: `r[a] = new r[b](...r[c])`.
     pub const NEW_SPREAD: u8 = CALL_SPREAD + 1;
+    /// Dynamic import: `r[a] = import(r[b], r[c])` (options in `r[c]` when
+    /// `imm` bit 2 is set); `imm` bits 0-1 hold the import phase discriminant.
+    pub const IMPORT_CALL: u8 = NEW_SPREAD + 1;
 }
 
 const MAX_SUPER_STEPS: usize = 9;
@@ -907,6 +910,7 @@ pub const fn has_imm(opcode: u8) -> bool {
             | op::ITER_BEGIN
             | op::DELETE_PROP_NAME
             | op::DELETE_IDENT
+            | op::IMPORT_CALL
     ) || (opcode >= op::SUPER_FIRST && opcode <= op::SUPER_LAST)
 }
 

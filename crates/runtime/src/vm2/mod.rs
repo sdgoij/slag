@@ -173,6 +173,34 @@ mod tests {
         compiler::compile_script_with(&program, false, fuse).expect("compile")
     }
 
+    fn import_call_imm(chunk: &Chunk) -> u32 {
+        let mut ip = 0;
+        while ip < chunk.code.len() {
+            let (opcode, _, _, _) = super::bytecode::unpack(chunk.code[ip]);
+            let len = if super::bytecode::has_imm(opcode) {
+                2
+            } else {
+                1
+            };
+            if opcode == super::bytecode::op::IMPORT_CALL {
+                return chunk.code[ip + 1];
+            }
+            ip += len;
+        }
+        panic!("no IMPORT_CALL instruction");
+    }
+
+    fn promise_fulfilled_value(agent: &Agent, promise: &Value) -> Option<Value> {
+        let crux::value::ValueKind::Object(object) = promise.kind() else {
+            return None;
+        };
+        let data = agent.promise_data(&object)?;
+        match &data.borrow().state {
+            crate::promise::PromiseState::Fulfilled(value) => Some(*value),
+            _ => None,
+        }
+    }
+
     #[test]
     fn lexical_declarations_shadow_and_enforce_tdz_and_const() {
         assert_eq!(
@@ -3622,5 +3650,85 @@ mod tests {
             23.0,
         );
         assert_text_both("var o = { b: 1, a: 2 }; Object.keys(o).join(',')", "b,a");
+    }
+
+    #[test]
+    fn dynamic_import_lowers_and_keeps_specifier_options_order() {
+        assert_text_both(
+            "var log = '';\
+             import((log += 'S', './m.js'), (log += 'O', {}));\
+             log",
+            "SO",
+        );
+        assert_text_both(
+            "var log = '';\
+             import((log += 'S', './m.js'));\
+             log",
+            "S",
+        );
+
+        let without_options = compiled_chunk("import('./m.js');", false);
+        let with_options = compiled_chunk("import('./m.js', {});", false);
+        let source_phase = compiled_chunk("import.source('./m.js');", false);
+        let defer_phase = compiled_chunk("import.defer('./m.js');", false);
+        let imm = import_call_imm(&without_options);
+        assert_eq!(imm & 0b111, 0, "omitted options must set no flag or phase");
+        assert_eq!(import_call_imm(&with_options) & 0b1100, 0b100);
+        assert_eq!(import_call_imm(&with_options) & 0b11, 0);
+        assert_eq!(import_call_imm(&source_phase) & 0b11, 1);
+        assert_eq!(import_call_imm(&defer_phase) & 0b11, 2);
+    }
+
+    #[test]
+    fn dynamic_import_promise_resolves_and_rejects_through_jobs() {
+        for fuse in [true, false] {
+            let mut agent = Agent::new();
+            let realm = agent.initialize_host_defined_realm().expect("realm");
+            agent.add_module("./vm2-dep.js", "export var x = 42; export default 'd';");
+            let promise = eval_vm2_in_realm(
+                &mut agent,
+                realm,
+                "import('./vm2-dep.js').then(function (ns) { return ns.x + ':' + ns.default; })",
+                fuse,
+            )
+            .unwrap_or_else(|error| panic!("import failed (fuse {fuse}): {error}"));
+            assert!(
+                crate::promise::is_promise(&promise),
+                "import() must produce a promise (fuse {fuse})"
+            );
+            assert_eq!(promise_fulfilled_value(&agent, &promise), None);
+            agent.run_jobs().expect("jobs");
+            let settled = promise_fulfilled_value(&agent, &promise);
+            assert_eq!(
+                settled
+                    .and_then(|value| value.as_string())
+                    .map(|s| s.to_string_lossy()),
+                Some("42:d".to_string()),
+                "fuse {fuse}"
+            );
+
+            let mut agent = Agent::new();
+            let realm = agent.initialize_host_defined_realm().expect("realm");
+            let promise = eval_vm2_in_realm(
+                &mut agent,
+                realm,
+                "import('./vm2-missing.js').then(
+                   function () { return 'fulfilled'; },
+                   function () { return 'rejected'; },
+                 )",
+                fuse,
+            )
+            .unwrap_or_else(|error| panic!("import failed (fuse {fuse}): {error}"));
+            assert!(crate::promise::is_promise(&promise));
+            agent.run_jobs().expect("jobs");
+            let settled = promise_fulfilled_value(&agent, &promise);
+            assert_eq!(
+                settled
+                    .and_then(|value| value.as_string())
+                    .map(|s| s.to_string_lossy()),
+                Some("rejected".to_string()),
+                "fuse {fuse}"
+            );
+        }
     }
 }

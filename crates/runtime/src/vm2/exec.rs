@@ -1720,6 +1720,38 @@ fn run_frame(
                 };
                 *slot = result;
             }
+            op::IMPORT_CALL => {
+                let imm = imm!();
+                let has_options = imm & 0b100 != 0;
+                let phase = match imm & 0b11 {
+                    0 => syntax::ast::ImportPhase::Import,
+                    1 => syntax::ast::ImportPhase::Source,
+                    2 => syntax::ast::ImportPhase::Defer,
+                    _ => return Err(malformed("unknown import phase").into()),
+                };
+                let Some(specifier) = regs.get(b).copied() else {
+                    return Err(malformed("import call specifier register out of range").into());
+                };
+                let options = if has_options {
+                    let Some(options) = regs.get(c).copied() else {
+                        return Err(malformed("import call options register out of range").into());
+                    };
+                    Some(options)
+                } else {
+                    None
+                };
+                let mut roots = crux::heap::RootScope::new();
+                roots.root_value(specifier);
+                if let Some(options) = options {
+                    roots.root_value(options);
+                }
+                let promise =
+                    crate::module::dynamic_import(agent, &specifier, options.as_ref(), phase)?;
+                let Some(slot) = regs.get_mut(a) else {
+                    return Err(malformed("import call destination register out of range").into());
+                };
+                *slot = promise;
+            }
             op::INT_GET_PROP => {
                 let name = imm!();
                 let value = try_read_object_property(agent, chunk, regs[b], c, name)
