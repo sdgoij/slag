@@ -241,6 +241,45 @@ pub static PATTERNS: &[(SuperKind, &[PatternElem])] = &[
         SuperKind::IntGetIndexAdd,
         &[Exact(op::INT_GET_INDEX), Exact(op::INT_ADD)],
     ),
+    (
+        SuperKind::MemberAddImmSetProp,
+        &[
+            Load,
+            Exact(op::GET_PROP_NAME),
+            Exact(op::LOAD_IMM),
+            Exact(op::ADD_NUM),
+            Exact(op::SET_PROP_NAME),
+        ],
+    ),
+    (
+        SuperKind::MemberAddRegSetProp,
+        &[
+            Load,
+            Exact(op::GET_PROP_NAME),
+            Load,
+            Exact(op::ADD_NUM),
+            Exact(op::SET_PROP_NAME),
+        ],
+    ),
+    (
+        SuperKind::LocalIncStoreJump,
+        &[
+            Exact(op::LOAD_LOCAL),
+            Exact(op::INC),
+            Exact(op::STORE_LOCAL),
+            Exact(op::JUMP),
+        ],
+    ),
+    (
+        SuperKind::GlobalGlobalGetPropAddStore,
+        &[
+            Load,
+            Load,
+            Exact(op::GET_PROP_NAME),
+            Exact(op::ADD_NUM),
+            Store,
+        ],
+    ),
 ];
 
 #[derive(Clone, Copy)]

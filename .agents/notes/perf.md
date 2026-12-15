@@ -663,3 +663,28 @@ Paired timing (direct file runs): `tools/corpus/workloads/strings/concat_loop.js
 83 files, 0 mismatches; test262 under `SLAG_VM=2` language 23726/23726,
 built-ins 23821/23821, annexB 1086/1086, intl402 3365/3365; runtime lib suite
 1369 passed; clippy -D warnings and cargo fmt clean.
+
+## 2026-12-15 — VM2 compound-member and loop-tail superinstructions
+
+`objects/compound_assign.js` (`o.x += 1; s += o.x;`) ran 1.46x slower than
+default jitless because VM2's generic loop dispatched about ten separate ops
+per iteration while the default engine's leaf body fused them. Four fusion
+patterns now cover that shape:
+
+- `MemberAddImmSetProp`: `Load, GET_PROP_NAME, LOAD_IMM, ADD_NUM, SET_PROP_NAME`
+- `MemberAddRegSetProp`: `Load, GET_PROP_NAME, Load, ADD_NUM, SET_PROP_NAME`
+- `GlobalGlobalGetPropAddStore`: `Load, Load, GET_PROP_NAME, ADD_NUM, Store`
+- `LocalIncStoreJump`: `LOAD_LOCAL, INC, STORE_LOCAL, JUMP`
+
+Each arm executes the constituent steps in order with the same helpers, so any
+sequence matching the opcode pattern is semantically unchanged. `SUPER_LAST`
+now covers the new kinds so the following opcode constants (CALL_INTRINSIC,
+INT_*, etc.) shift consistently.
+
+Paired timing (direct file runs): `objects/compound_assign.js` 1.46x -> 1.09x
+default. Corpus differential 83 files, 0 mismatches; test262 under
+`SLAG_VM=2` language 23726/23726, built-ins 23821/23821, annexB 1086/1086,
+intl402 3365/3365; runtime lib suite 1368 passed + the timing-gated
+`jit::tests::lookup_info_gates_loop_bodies_below_the_work_threshold` (flaky
+under concurrent host load, passes alone); clippy -D warnings and cargo fmt
+clean.

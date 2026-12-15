@@ -1672,6 +1672,107 @@ fn run_frame(
                 };
                 *dest = left + right;
             }
+            op::SUPER_MEMBER_ADD_IMM_SET_PROP => {
+                let insn = super_insn!();
+                let s = &insn.steps;
+                super_load_step(agent, chunk, env, global_cells, regs, &s[0], strict)?;
+                get_named_property_reg(
+                    agent,
+                    chunk,
+                    regs,
+                    s[1].a as usize,
+                    s[1].b as usize,
+                    s[1].c as usize,
+                    s[1].imm,
+                )?;
+                load_imm_reg(regs, s[2].a as usize, s[2].imm);
+                fast_binary_reg(
+                    agent,
+                    regs,
+                    s[3].a as usize,
+                    s[3].b as usize,
+                    s[3].c as usize,
+                    BinaryOp::Add,
+                )?;
+                set_named_property_reg(
+                    agent,
+                    chunk,
+                    regs,
+                    s[4].a as usize,
+                    s[4].b as usize,
+                    s[4].c as usize,
+                    s[4].imm,
+                    strict,
+                )?;
+            }
+            op::SUPER_MEMBER_ADD_REG_SET_PROP => {
+                let insn = super_insn!();
+                let s = &insn.steps;
+                super_load_step(agent, chunk, env, global_cells, regs, &s[0], strict)?;
+                get_named_property_reg(
+                    agent,
+                    chunk,
+                    regs,
+                    s[1].a as usize,
+                    s[1].b as usize,
+                    s[1].c as usize,
+                    s[1].imm,
+                )?;
+                super_load_step(agent, chunk, env, global_cells, regs, &s[2], strict)?;
+                fast_binary_reg(
+                    agent,
+                    regs,
+                    s[3].a as usize,
+                    s[3].b as usize,
+                    s[3].c as usize,
+                    BinaryOp::Add,
+                )?;
+                set_named_property_reg(
+                    agent,
+                    chunk,
+                    regs,
+                    s[4].a as usize,
+                    s[4].b as usize,
+                    s[4].c as usize,
+                    s[4].imm,
+                    strict,
+                )?;
+            }
+            op::SUPER_LOCAL_INC_STORE_JUMP => {
+                let insn = super_insn!();
+                let s = &insn.steps;
+                super_load_step(agent, chunk, env, global_cells, regs, &s[0], strict)?;
+                let dest = s[1].a as usize;
+                regs[dest] = update_value(agent, regs[dest], true)?;
+                super_store_step(agent, chunk, env, global_cells, regs, &s[2], strict)?;
+                let target = s[3].imm as usize;
+                backward_safe_point(agent, target, ip, &mut backward_ticks)?;
+                ip = target;
+            }
+            op::SUPER_GLOBAL_GLOBAL_GET_PROP_ADD_STORE => {
+                let insn = super_insn!();
+                let s = &insn.steps;
+                super_load_step(agent, chunk, env, global_cells, regs, &s[0], strict)?;
+                super_load_step(agent, chunk, env, global_cells, regs, &s[1], strict)?;
+                get_named_property_reg(
+                    agent,
+                    chunk,
+                    regs,
+                    s[2].a as usize,
+                    s[2].b as usize,
+                    s[2].c as usize,
+                    s[2].imm,
+                )?;
+                fast_binary_reg(
+                    agent,
+                    regs,
+                    s[3].a as usize,
+                    s[3].b as usize,
+                    s[3].c as usize,
+                    BinaryOp::Add,
+                )?;
+                super_store_step(agent, chunk, env, global_cells, regs, &s[4], strict)?;
+            }
             op::SUPER_GLOBAL_GLOBAL_GET_PROP => {
                 let insn = super_insn!();
                 let s = &insn.steps;
