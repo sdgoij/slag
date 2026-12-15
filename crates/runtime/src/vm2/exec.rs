@@ -249,7 +249,7 @@ struct ForInRoots {
 
 #[derive(Default)]
 struct ForInCursor {
-    keys: crate::ir::ForInKeys,
+    keys: Option<crate::ir::ForInKeys>,
     index: usize,
     base_generation: u32,
     fast: bool,
@@ -2488,7 +2488,7 @@ fn for_in_begin(
         cursors.resize_with(slot + 1, ForInCursor::default);
     }
     if let Some(cursor) = cursors.get_mut(slot) {
-        cursor.keys = Rc::clone(&keys);
+        cursor.keys = Some(Rc::clone(&keys));
         cursor.index = 0;
         cursor.base_generation = generation;
         cursor.fast = fast;
@@ -2513,8 +2513,14 @@ fn for_in_next(
     let Some(base_value) = registers.get(base_reg).copied() else {
         return Err(malformed("for-in base register out of range"));
     };
-    while cursor.index < cursor.keys.len() {
-        let Some(entry) = cursor.keys.get(cursor.index).copied() else {
+    let key_count = cursor.keys.as_ref().map_or(0, |keys| keys.len());
+    while cursor.index < key_count {
+        let Some(entry) = cursor
+            .keys
+            .as_ref()
+            .and_then(|keys| keys.get(cursor.index))
+            .copied()
+        else {
             break;
         };
         let key_value = entry.1;
@@ -2538,7 +2544,7 @@ fn for_in_next(
     }
     if cursor.active {
         cursor.active = false;
-        cursor.keys = Rc::new(Vec::new());
+        cursor.keys = None;
         cursor.index = 0;
         cursor.fast = false;
         roots.lists.borrow_mut().pop();

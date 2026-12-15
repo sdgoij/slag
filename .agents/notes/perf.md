@@ -944,3 +944,11 @@ slower than the default IR loop on this microbenchmark). Corpus differential 83
 files, 0 mismatches; test262 under `SLAG_VM=2` language 23726/23726, built-ins
 23821/23821, annexB 1086/1086, intl402 3365/3365; runtime lib suite 1369
 passed; clippy -D warnings and cargo fmt clean.
+
+Follow-up: the cursor keeps its key list as `Option<ForInKeys>` instead of
+swapping in a fresh `Rc<Vec>` on exhaustion; that per-loop allocation showed up
+as ntdll heap time (15.8% outside-image samples) and now disappears
+(`control/for_in.js` 1.138x -> 1.047x, 1M variant 1.216x -> 1.067x;
+`head-let-fresh-binding-per-iteration.js` 1.084x). All gates re-run clean
+(language 23726/23726, built-ins 23821/23821, annexB 1086/1086, intl402
+3365/3365, runtime 1369 passed, corpus 83/0 mismatches).
