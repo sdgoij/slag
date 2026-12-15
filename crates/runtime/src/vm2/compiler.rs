@@ -1592,9 +1592,7 @@ impl Compiler {
                     MemberProperty::Name(atom) => {
                         let site = self.alloc_member_site();
                         self.emit_imm(op::GET_PROP_NAME, block, block + 1, site, *atom);
-                        if argc == 1 && is_char_code_at(*atom) {
-                            intrinsic = Some(crate::ir::Intrinsic::StringCharCodeAt);
-                        }
+                        intrinsic = intrinsic_for_call(*atom, argc);
                     }
                     MemberProperty::Computed(key) => {
                         let mark = self.next_reg;
@@ -1624,16 +1622,16 @@ impl Compiler {
             self.emit(op::MOVE, block + 2 + index as u8, value, 0);
             self.next_reg = mark;
         }
-        let intrinsic_sync_fits = !sync || self.script_flushes.len() < usize::from(u16::MAX);
-        if let (Some(intrinsic), true) = (intrinsic, intrinsic_sync_fits) {
-            let site = self.alloc_call_site();
-            let mut imm = intrinsic as u32 | (site << 8);
+        if let Some(intrinsic) = intrinsic {
             if sync {
-                let pairs = self.script_flush_pairs();
-                let table = self.intern_script_flush(pairs);
-                imm |= (table + 1) << 16;
+                self.emit_script_flush();
             }
+            let site = self.alloc_call_site();
+            let imm = intrinsic as u32 | (site << 8);
             self.emit_imm(op::CALL_INTRINSIC, dest, block, argc as u8, imm);
+            if sync {
+                self.emit_script_reload();
+            }
         } else {
             if sync {
                 self.emit_script_flush();
@@ -4065,10 +4063,25 @@ impl IntLoopPlan {
     }
 }
 
-fn is_char_code_at(atom: crux::AtomId) -> bool {
-    use std::sync::OnceLock;
-    static CHAR_CODE_AT: OnceLock<crux::AtomId> = OnceLock::new();
-    *CHAR_CODE_AT.get_or_init(|| crux::string::intern_utf8("charCodeAt")) == atom
+fn intrinsic_for_call(atom: crux::AtomId, argc: usize) -> Option<crate::ir::Intrinsic> {
+    let property = crux::lookup(atom);
+    let kind = crate::ir::INTRINSICS
+        .iter()
+        .copied()
+        .find(|kind| property == JsString::from_utf8(kind.member_name()))?;
+    if argc == 0 && !kind.allows_zero_args() {
+        return None;
+    }
+    if matches!(
+        kind,
+        crate::ir::Intrinsic::ArrayPush
+            | crate::ir::Intrinsic::StringSplit
+            | crate::ir::Intrinsic::ArrayForEach
+    ) && argc != 1
+    {
+        return None;
+    }
+    Some(kind)
 }
 
 fn unwrap_paren_expr(mut expr: &Expr) -> &Expr {

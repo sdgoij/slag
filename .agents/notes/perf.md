@@ -326,3 +326,28 @@ Corpus differential 83 files, 0 mismatches; test262 under `SLAG_VM=2` language
 23726/23726 and built-ins 23821/23821; runtime lib suite 1355 passed. The
 existing `tco-non-eval-global.js` GC-stress timeout at 15 s reproduces on the
 default engine too.
+
+## 2026-12-15 — VM2 intrinsic member calls
+
+VM2's compiler recognized only `charCodeAt` as a builtin intrinsic; every other
+recognized member call (`Math.abs/ceil/floor/trunc/sqrt`, `Array` methods,
+`Map`/`Set` methods, string `indexOf`/`slice`/`split`) resolved the method and
+went through `crate::function::call` on every iteration. The compiler now runs
+the same member-name recognition over `INTRINSICS` as the default engine
+(respecting the zero-arg and single-arg gates) and emits `CALL_INTRINSIC`, with
+explicit script flush/reload ops around it instead of an imm-embedded sync
+table. The executor's `CALL_INTRINSIC` arm keeps math and `charCodeAt` inline,
+dispatches the remaining kinds through `call_intrinsic_fast` (mirroring
+`Vm::do_call_intrinsic` and handling the shared `has`/`indexOf` identities), and
+on identity mismatch falls back to VM2's own call dispatch (leaf call, pinned
+chunk frame call, or generic) rather than the generic-only slow path. That
+mismatch fallback keeps user methods named `get`/`has`/`set` fast.
+
+Paired timing, min of 3 alternating runs (`--jitless`, `SLAG_VM=2`):
+`math_intrinsics` 197.7 → 142.3 ms (1.39x), `map_churn` 85.6 → 60.9 ms (1.41x),
+`set_churn` 111.7 → 85.7 ms (1.30x), `array_reverse` 43.3 → 23.5 ms (1.85x),
+`push_pop` 1.18x, `string_indexof` 1.18x, `own_builtin_call` 1.17x; no
+regressions (proto_method_call 18.6 → 19.7 ms). Corpus differential 83 files,
+0 mismatches; test262 under `SLAG_VM=2` language 23726/23726 and built-ins
+23821/23821; Map-filtered GC-stress/verify sweep 47/47; runtime lib suite 1356
+passed.

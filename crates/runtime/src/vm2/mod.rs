@@ -2620,4 +2620,75 @@ mod tests {
             6.0,
         );
     }
+
+    #[test]
+    fn intrinsic_calls_match_the_generic_path_and_decline_on_identity_mismatch() {
+        assert_number_both(
+            "var s = 0;\
+             for (var i = 0; i < 100; i++) {\
+               s += Math.floor(2.7) + Math.abs(-3) + Math.sqrt(9);\
+             }\
+             s",
+            800.0,
+        );
+        assert_number_both(
+            "Math.floor = function (x) { return x + 100; };\
+             Math.floor(2.7)",
+            102.7,
+        );
+        assert_number_both(
+            "var o = { floor: function (x) { return x * 2; } }; o.floor(4)",
+            8.0,
+        );
+        assert_number_both(
+            "var v = { valueOf: function () { return 3.9; } }; Math.floor(v)",
+            3.0,
+        );
+        assert_number_both(
+            "var m = new Map();\
+             for (var i = 0; i < 10; i++) { m.set(i, i * 2); }\
+             var s = 0;\
+             for (var i = 0; i < 10; i++) { if (m.has(i)) s += m.get(i); }\
+             var st = new Set();\
+             for (var i = 0; i < 10; i++) { st.add(i); }\
+             for (var i = 0; i < 10; i++) { if (st.has(i)) s += 100; }\
+             m.set(999, 7);\
+             s + m.get(999)",
+            1097.0,
+        );
+        assert_number_both(
+            "var a = [1, 2, 3, 4];\
+             a.push(5);\
+             var r = a.indexOf(3) * 1000 + a.indexOf(99) * 100\
+               + (a.includes(4) ? 10 : 0) + a.at(-1) + a.pop() + a.length;\
+             a.reverse();\
+             r * 1000 + a[0] + a.length * 10",
+            1924044.0,
+        );
+        assert_number_both("[1, 2, 3].slice(1).length", 2.0);
+        assert_number_both(
+            "\"hello\".indexOf(\"ll\") * 100 + \"hello\".charCodeAt(1)",
+            301.0,
+        );
+        assert_text_both("\"hello\".slice(1, 3) + \"x\"", "elx");
+        assert_number_both(
+            "var t = 0;\
+             [1, 2, 3].forEach(function (x) { t += x; });\
+             t",
+            6.0,
+        );
+        assert_number_both(
+            "Array.prototype.indexOf = function () { return 99; };\
+             [1, 2].indexOf(2)",
+            99.0,
+        );
+        for fuse in [true, false] {
+            let error = run_vm2_with_fusion("Map.prototype.get.call([], 1)", fuse)
+                .expect_err("Map.get on a non-Map receiver must throw");
+            assert_eq!(error.kind, ErrorKind::TypeError, "fuse: {fuse}");
+            let error = run_vm2_with_fusion("Set.prototype.has.call(new Map(), 1)", fuse)
+                .expect_err("Set.has on a Map receiver must throw");
+            assert_eq!(error.kind, ErrorKind::TypeError, "fuse: {fuse}");
+        }
+    }
 }

@@ -793,33 +793,115 @@ fn run_frame(
                     ValueKind::Function(function) => Some(function.id()),
                     _ => None,
                 };
-                let cached = chunk.call_cells.get(site).map(|cell| cell.get().fn_id);
-                let matched = if fn_id.is_some_and(|id| id != 0 && cached == Some(id)) {
-                    true
-                } else {
-                    resolve_intrinsic_miss(agent, chunk, site, kind, callee, fn_id)
-                };
-                let fast = if matched && kind == crate::ir::Intrinsic::StringCharCodeAt {
-                    let argument = regs[args_start_rel];
-                    if let Some(value) = argument.as_number()
-                        && let Some(string) = this.as_string()
-                    {
-                        let position = crux::convert::to_integer_or_infinity(value);
-                        let size = string.len() as f64;
-                        let number = if position < 0.0 || position >= size {
-                            f64::NAN
-                        } else {
-                            string.code_unit(position as usize).unwrap_or(0) as f64
-                        };
-                        Some(Value::Number(number))
+                let cached = chunk.call_cells.get(site).map(|cell| cell.get());
+                let mut matched = false;
+                let mut pinned = None;
+                if let Some(id) = fn_id
+                    && id != 0
+                    && let Some(cell) = cached
+                    && cell.fn_id == id
+                {
+                    if cell.chunk.is_null() {
+                        matched = true;
                     } else {
-                        None
+                        pinned = Some(PinnedChunk(cell.chunk));
                     }
-                } else {
-                    None
-                };
-                if let Some(value) = fast {
-                    regs[a] = value;
+                } else if resolve_intrinsic_miss(agent, chunk, site, kind, callee, fn_id) {
+                    matched = true;
+                }
+                if matched {
+                    let fast = match kind {
+                        crate::ir::Intrinsic::StringCharCodeAt => {
+                            let argument = regs[args_start_rel];
+                            if let Some(value) = argument.as_number()
+                                && let Some(string) = this.as_string()
+                            {
+                                let position = crux::convert::to_integer_or_infinity(value);
+                                let size = string.len() as f64;
+                                let number = if position < 0.0 || position >= size {
+                                    f64::NAN
+                                } else {
+                                    string.code_unit(position as usize).unwrap_or(0) as f64
+                                };
+                                Some(Value::Number(number))
+                            } else {
+                                None
+                            }
+                        }
+                        crate::ir::Intrinsic::MathAbs
+                        | crate::ir::Intrinsic::MathCeil
+                        | crate::ir::Intrinsic::MathFloor
+                        | crate::ir::Intrinsic::MathTrunc
+                        | crate::ir::Intrinsic::MathSqrt => regs
+                            .get(args_start_rel)
+                            .copied()
+                            .and_then(|value| value.as_number())
+                            .map(|value| {
+                                let number = match kind {
+                                    crate::ir::Intrinsic::MathAbs => value.abs(),
+                                    crate::ir::Intrinsic::MathCeil => value.ceil(),
+                                    crate::ir::Intrinsic::MathFloor => value.floor(),
+                                    crate::ir::Intrinsic::MathTrunc => value.trunc(),
+                                    _ => value.sqrt(),
+                                };
+                                Value::Number(number)
+                            }),
+                        _ => {
+                            let Some(args) = regs.get(args_start_rel..args_start_rel + argc) else {
+                                return Err(malformed("call argument window out of range").into());
+                            };
+                            call_intrinsic_fast(agent, kind, this, callee, args)?
+                        }
+                    };
+                    if let Some(value) = fast {
+                        regs[a] = value;
+                    } else {
+                        regs[a] = call_intrinsic_slow(
+                            agent,
+                            chunk,
+                            env,
+                            global_cells,
+                            regs,
+                            callee,
+                            this,
+                            args_start_rel,
+                            argc,
+                            sync,
+                            strict,
+                        )?;
+                    }
+                } else if sync == 0 {
+                    let pinned = pinned.or_else(|| call_chunk_for(chunk, site, &callee));
+                    if let Some(pinned) = pinned {
+                        if let Some(value) =
+                            try_leaf_call(pinned.get(), regs, args_start_rel, argc, leaf_regs)?
+                        {
+                            regs[a] = value;
+                            continue;
+                        }
+                        let args_start = u32::try_from(base + args_start_rel)
+                            .map_err(|_| malformed("register window overflow"))?;
+                        let argc =
+                            u8::try_from(argc).map_err(|_| malformed("too many call arguments"))?;
+                        let return_dest = a as u8;
+                        sync_frame!();
+                        pending_call.callee = callee;
+                        pending_call.chunk = Some(ChunkRef::Pinned(pinned));
+                        pending_call.args_start = args_start;
+                        pending_call.return_dest = return_dest;
+                        pending_call.argc = argc;
+                        pending_call.this = this;
+                        pending_call.construct = false;
+                        return Ok(FrameOutcome::Call);
+                    }
+                    regs[a] = call_generic(
+                        agent,
+                        callee,
+                        this,
+                        regs,
+                        args_start_rel,
+                        args_start_rel + argc,
+                    )?;
                 } else {
                     regs[a] = call_intrinsic_slow(
                         agent,
@@ -1904,6 +1986,154 @@ fn call_generic(
     crate::function::call(agent, &callee, this, arguments)
 }
 
+#[inline(never)]
+fn call_intrinsic_fast(
+    agent: &mut crate::agent::Agent,
+    kind: crate::ir::Intrinsic,
+    this: Value,
+    callee: Value,
+    args: &[Value],
+) -> Result<Option<Value>, JsError> {
+    use crate::ir::Intrinsic;
+    let first = args.first().copied().unwrap_or(Value::Undefined);
+    let second = args.get(1).copied().unwrap_or(Value::Undefined);
+    let result = match kind {
+        Intrinsic::MathAbs
+        | Intrinsic::MathCeil
+        | Intrinsic::MathFloor
+        | Intrinsic::MathTrunc
+        | Intrinsic::MathSqrt => {
+            let Some(value) = first.as_number() else {
+                return Ok(None);
+            };
+            let number = match kind {
+                Intrinsic::MathAbs => value.abs(),
+                Intrinsic::MathCeil => value.ceil(),
+                Intrinsic::MathFloor => value.floor(),
+                Intrinsic::MathTrunc => value.trunc(),
+                _ => value.sqrt(),
+            };
+            Value::Number(number)
+        }
+        Intrinsic::StringCharCodeAt => {
+            let Some(value) = first.as_number() else {
+                return Ok(None);
+            };
+            let Some(string) = this.as_string() else {
+                return Ok(None);
+            };
+            let position = crux::convert::to_integer_or_infinity(value);
+            let size = string.len() as f64;
+            let number = if position < 0.0 || position >= size {
+                f64::NAN
+            } else {
+                string.code_unit(position as usize).unwrap_or(0) as f64
+            };
+            Value::Number(number)
+        }
+        Intrinsic::ArrayIndexOf => {
+            let realm = agent.current_realm()?;
+            let string_index_of = realm
+                .intrinsics
+                .intrinsic(Intrinsic::StringIndexOf)
+                .is_some_and(|value| value == callee);
+            if string_index_of {
+                match crate::builtins::string::index_of_fast(&this, &first, &second) {
+                    Some(index) => Value::Number(index),
+                    None => return Ok(None),
+                }
+            } else {
+                let n = match second.kind() {
+                    ValueKind::Number(x) => crux::convert::to_integer_or_infinity(x),
+                    ValueKind::Undefined => 0.0,
+                    _ => return Ok(None),
+                };
+                match crate::builtins::array::index_of_dense(&this, &first, n) {
+                    Some(index) => Value::Number(index),
+                    None => return Ok(None),
+                }
+            }
+        }
+        Intrinsic::MapGet => match crate::builtins::keyed::map_get_fast(agent, &this, &first) {
+            Some(value) => value,
+            None => return Ok(None),
+        },
+        Intrinsic::SetHas => {
+            let realm = agent.current_realm()?;
+            let map_has = realm
+                .intrinsics
+                .intrinsic(Intrinsic::MapHas)
+                .is_some_and(|value| value == callee);
+            let checked = if map_has {
+                crate::builtins::keyed::map_has_fast(agent, &this, &first)
+            } else {
+                crate::builtins::keyed::set_has_fast(agent, &this, &first)
+            };
+            match checked {
+                Some(has) => Value::Boolean(has),
+                None => return Ok(None),
+            }
+        }
+        Intrinsic::SetAdd => match crate::builtins::keyed::set_add_fast(agent, &this, &first) {
+            Some(set) => set,
+            None => return Ok(None),
+        },
+        Intrinsic::MapHas | Intrinsic::StringIndexOf => return Ok(None),
+        Intrinsic::StringSlice => match crate::builtins::string::slice_fast(&this, &first, &second)
+        {
+            Some(value) => value,
+            None => return Ok(None),
+        },
+        Intrinsic::StringSplit => {
+            match crate::builtins::string::split_intrinsic(agent, &this, &first)? {
+                Some(value) => value,
+                None => return Ok(None),
+            }
+        }
+        Intrinsic::MapSet => {
+            match crate::builtins::keyed::map_set_fast(agent, &this, &first, &second) {
+                Some(map) => map,
+                None => return Ok(None),
+            }
+        }
+        Intrinsic::ArrayAt => {
+            let Some(index) = first.as_number() else {
+                return Ok(None);
+            };
+            let index = crux::convert::to_integer_or_infinity(index);
+            match crate::builtins::array::at_dense(&this, index) {
+                Some(value) => value,
+                None => return Ok(None),
+            }
+        }
+        Intrinsic::ArrayIncludes => {
+            let n = match second.kind() {
+                ValueKind::Number(x) => crux::convert::to_integer_or_infinity(x),
+                ValueKind::Undefined => 0.0,
+                _ => return Ok(None),
+            };
+            match crate::builtins::array::includes_dense(&this, &first, n) {
+                Some(found) => Value::Boolean(found),
+                None => return Ok(None),
+            }
+        }
+        Intrinsic::ArrayPush => match crate::builtins::array::push_fast(&this, first) {
+            Some(length) => Value::Number(length),
+            None => return Ok(None),
+        },
+        Intrinsic::ArrayPop => match crate::builtins::array::pop_fast(&this) {
+            Some(value) => value,
+            None => return Ok(None),
+        },
+        Intrinsic::ArrayReverse => match crate::builtins::array::reverse_fast(&this) {
+            Some(()) => this,
+            None => return Ok(None),
+        },
+        Intrinsic::ArrayForEach => return Ok(None),
+    };
+    Ok(Some(result))
+}
+
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -1963,12 +2193,19 @@ fn resolve_intrinsic_miss(
     fn_id: Option<u64>,
 ) -> bool {
     let intrinsic = fn_id.is_some_and(|_| {
-        agent.current_realm().ok().is_some_and(|realm| {
+        let Ok(realm) = agent.current_realm() else {
+            return false;
+        };
+        let matches = |kind: crate::ir::Intrinsic| {
             realm
                 .intrinsics
                 .intrinsic(kind)
                 .is_some_and(|intrinsic| intrinsic == callee)
-        })
+        };
+        matches(kind)
+            || (kind == crate::ir::Intrinsic::SetHas && matches(crate::ir::Intrinsic::MapHas))
+            || (kind == crate::ir::Intrinsic::ArrayIndexOf
+                && matches(crate::ir::Intrinsic::StringIndexOf))
     });
     if intrinsic {
         if let (Some(id), Some(cell)) = (fn_id, chunk.call_cells.get(site)) {
