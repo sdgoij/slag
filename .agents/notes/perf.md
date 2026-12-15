@@ -531,3 +531,39 @@ constructor-filtered `--gc-verify` 67/67 (the constructor-filtered `--gc-stress`
 sweep hits the same pre-existing `tagged-template/constructor-invocation`
 write-barrier miss and `for-await-of` async `RefCell` panic that reproduce on
 the default engine with `SLAG_VM` unset). clippy -D warnings and cargo fmt clean.
+
+## 2026-12-15 — VM2 method-leaf inline lane and in-place member stores
+
+`calls/method_call.js` stayed at 1.55-1.77x default because every call to a
+`this.field` method still paid the full VM2 frame push (`push_vm2_frame`,
+environment binding, register window copy and return). The compiler now marks
+small method bodies (`method_leaf`) that only load `this`, perform numeric
+register ops and read/write own fields of `this`, tracking `this` aliases
+through MOVE/LOAD_LOCAL and refusing any numeric op after the first write so a
+field alias cannot observe a half-updated body; method-leaf chunks skip
+superinstruction fusion so the marker and the unfused opcodes stay aligned.
+The call lane validates the receiver is an ordinary deferred-property object,
+checks every member site against the receiver's map (all slots in-field,
+writable for stores, fields written), then executes the body directly over a
+scratch register window with no frame or context push. Any mismatch returns to
+the normal call path.
+
+Two supporting changes make this pay. First, `write_member_slot` now follows the
+no-bump in-place value discipline: the map shape did not change, so it skips
+`bump_generation` and the caller refreshes the read-side value cell through the
+new `Vm::note_in_place_member_store`, matching the JIT/probe validation.
+Second, named-property reads are inlined (`try_read_object_property` with a cold
+`try_read_object_property_slow` split). Because that warm read hits the shared
+value cell without touching the per-site `Chunk.member_cells`, the method leaf
+resolves any empty member sites once through the cold
+`reload_method_leaf_cells` scan of the code's name operands instead of
+declining forever.
+
+Paired timing, min of 5 alternating runs (`--jitless`, default vs `SLAG_VM=2`):
+`calls/method_call.js` 146.7 -> 135.0 ms (0.92x default, from ~1.8x),
+`calls/construct_churn.js` 158.0 -> 124.2 ms (0.79x), `objects/own_read.js`
+58.6 -> 44.1 ms (0.75x), `opcost/proto_method_call.js` 19.4 -> 18.5 ms (0.95x).
+Corpus differential 83 files, 0 mismatches; test262 under `SLAG_VM=2` language
+23726/23726, built-ins 23821/23821, annexB 1086/1086, intl402 3365/3365;
+`--gc-verify` on `method_call` and `own_read` clean; runtime lib suite 1365
+passed; crux lib suite 309 passed; clippy -D warnings and cargo fmt clean.

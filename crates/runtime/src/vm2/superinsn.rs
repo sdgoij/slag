@@ -434,6 +434,7 @@ mod tests {
             template_objects: Vec::new(),
             context_free: false,
             env_leaf: false,
+            method_leaf: false,
             needs_this: false,
             this_slot: None,
             script_slots: Vec::new().into_boxed_slice(),

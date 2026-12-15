@@ -406,6 +406,10 @@ pub struct Chunk {
     /// executes only on registers, constants and direct environment slots, so
     /// the call lane may inline it without a frame or execution context.
     pub env_leaf: bool,
+    /// A small method body using only direct `this` slot loads, numeric ops
+    /// and named own-field reads/writes on `this`. The call lane may inline it
+    /// once the member sites validate against the receiver's shape.
+    pub method_leaf: bool,
     /// The body observes `this` itself or through a nested arrow function, so
     /// an ordinary function call must create and bind a function environment.
     pub needs_this: bool,

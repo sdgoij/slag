@@ -3976,12 +3976,24 @@ impl Vm {
         true
     }
 
+    /// Refresh the read-side value cell after an in-place value write done
+    /// outside this module (VM2's member-store fast path): the write changed
+    /// no shape, so the generation stays current and the next read must hit.
+    pub(crate) fn note_in_place_member_store(
+        agent: &mut Agent,
+        object: &Handle<crux::object::JsObject>,
+        name: crux::AtomId,
+        value: Value,
+    ) {
+        Self::refresh_written_value_cell(agent, object, name, value);
+    }
+
     /// Front the read-side value cell with a no-bump in-place value write (see
     /// `JsObject::write_data_property_slot`): the write changed no shape, so the
     /// recorded generation stays current, and the next read (and the compiled
     /// probe) must hit without a re-resolve. A global receiver also refreshes
     /// the name-keyed global-value cell.
-    fn refresh_written_value_cell(
+    pub(crate) fn refresh_written_value_cell(
         agent: &mut Agent,
         object: &Handle<crux::object::JsObject>,
         name: crux::AtomId,

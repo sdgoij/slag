@@ -751,6 +751,18 @@ fn run_frame(
                 let args_start_rel = block + 2;
                 let args_end_rel = args_start_rel + argc;
                 if let Some(pinned) = call_chunk_for(chunk, site, &callee) {
+                    if let Some(value) = try_method_leaf_call(
+                        agent,
+                        pinned.get(),
+                        this,
+                        regs,
+                        args_start_rel,
+                        argc,
+                        leaf_regs,
+                    )? {
+                        regs[a] = value;
+                        continue;
+                    }
                     let env = if pinned.get().env_leaf {
                         leaf_closure_env(agent, &callee)
                     } else {
@@ -897,6 +909,18 @@ fn run_frame(
                 } else if sync == 0 {
                     let pinned = pinned.or_else(|| call_chunk_for(chunk, site, &callee));
                     if let Some(pinned) = pinned {
+                        if let Some(value) = try_method_leaf_call(
+                            agent,
+                            pinned.get(),
+                            this,
+                            regs,
+                            args_start_rel,
+                            argc,
+                            leaf_regs,
+                        )? {
+                            regs[a] = value;
+                            continue;
+                        }
                         let env = if pinned.get().env_leaf {
                             leaf_closure_env(agent, &callee)
                         } else {
@@ -2283,6 +2307,17 @@ fn dispatch_call(
     leaf_regs: &mut [Value],
 ) -> Result<ApplyOutcome, JsError> {
     if let Some(pinned) = call_chunk_for(chunk, site, &callee) {
+        if let Some(value) = try_method_leaf_call(
+            agent,
+            pinned.get(),
+            this,
+            registers,
+            args_start_rel,
+            argc,
+            leaf_regs,
+        )? {
+            return Ok(ApplyOutcome::Done(value));
+        }
         let env = if pinned.get().env_leaf {
             leaf_closure_env(agent, &callee)
         } else {
@@ -2954,6 +2989,18 @@ fn execute_leaf_chunk(
     regs: &mut [Value],
     env: Option<EnvRef>,
 ) -> Result<Option<Value>, JsError> {
+    // The numeric/env leaf ops and the method leaf ops share the register
+    // arithmetic; method-only opcodes are handled by
+    // `execute_method_leaf_chunk` below.
+    execute_leaf_chunk_inner(chunk, regs, env)
+}
+
+#[inline(always)]
+fn execute_leaf_chunk_inner(
+    chunk: &Chunk,
+    regs: &mut [Value],
+    env: Option<EnvRef>,
+) -> Result<Option<Value>, JsError> {
     let code = chunk.code.as_slice();
     let mut ip = 0usize;
     loop {
@@ -3063,6 +3110,278 @@ fn execute_leaf_chunk(
             op::RETURN => {
                 let Some(&value) = regs.get(a) else {
                     return Err(malformed("leaf register index out of range"));
+                };
+                return Ok(Some(value));
+            }
+            _ => return Ok(None),
+        }
+    }
+}
+
+fn method_leaf_eligible(chunk: &Chunk) -> bool {
+    chunk.method_leaf
+        && chunk.supers.is_empty()
+        && chunk.this_slot.is_some()
+        && (chunk.registers as usize).max(1) <= LEAF_REGISTERS
+}
+
+fn try_method_leaf_call(
+    agent: &mut crate::agent::Agent,
+    chunk: &Chunk,
+    this: Value,
+    caller_regs: &[Value],
+    args_start: usize,
+    argc: usize,
+    scratch: &mut [Value],
+) -> Result<Option<Value>, JsError> {
+    if !method_leaf_eligible(chunk) {
+        return Ok(None);
+    }
+    let params = chunk.params as usize;
+    if argc < params {
+        return Ok(None);
+    }
+    let Some(args) = caller_regs.get(args_start..args_start + params) else {
+        return Ok(None);
+    };
+    if !args.iter().all(Value::is_number) {
+        return Ok(None);
+    }
+    let ValueKind::Object(object) = this.kind() else {
+        return Ok(None);
+    };
+    if !matches!(object.kind, ObjectKind::Ordinary) || !object.props_deferred.get() {
+        return Ok(None);
+    }
+    let Some(map) = object.map.get() else {
+        return Ok(None);
+    };
+    let map_id = map.id();
+    let count = map.descriptor_count();
+    let cells_ready = chunk.member_cells.iter().all(|cell| {
+        let cell = cell.get();
+        cell.map_id == map_id
+            && cell.slot < INLINE_FIELDS
+            && cell.slot < count
+            && object
+                .in_fields
+                .get(cell.slot)
+                .is_some_and(|field| !field.get().is_uninitialized())
+    });
+    if !cells_ready && !reload_method_leaf_cells(chunk, &map, &object) {
+        return Ok(None);
+    }
+    let registers = (chunk.registers as usize).max(1);
+    let Some(window) = scratch.get_mut(..registers) else {
+        return Ok(None);
+    };
+    let Some(destination) = window.get_mut(..params) else {
+        return Ok(None);
+    };
+    destination.copy_from_slice(args);
+    let Some(this_slot) = chunk.this_slot else {
+        return Ok(None);
+    };
+    let Some(slot) = window.get_mut(this_slot as usize) else {
+        return Ok(None);
+    };
+    *slot = this;
+    execute_method_leaf_chunk(agent, chunk, &object, window)
+}
+
+/// Populate every member site of a method-leaf chunk from the receiver's
+/// shape. The compiled read fast path fills the shared value cell without
+/// touching the per-site `member_cells`, so a read site can still be empty
+/// when the leaf first runs; resolve it from the code's name operands once.
+#[cold]
+#[inline(never)]
+fn reload_method_leaf_cells(
+    chunk: &Chunk,
+    map: &Handle<crux::map::Map>,
+    object: &Handle<crux::object::JsObject>,
+) -> bool {
+    let code = chunk.code.as_slice();
+    let mut ip = 0usize;
+    let mut seen = 0usize;
+    while ip < code.len() {
+        let (opcode, _, _, c) = super::bytecode::unpack(code[ip]);
+        let has_imm = super::bytecode::has_imm(opcode);
+        let imm = if has_imm {
+            code.get(ip + 1).copied()
+        } else {
+            None
+        };
+        ip += 1 + usize::from(has_imm);
+        if opcode != op::GET_PROP_NAME && opcode != op::SET_PROP_NAME {
+            continue;
+        }
+        let Some(name) = imm else {
+            return false;
+        };
+        let Some(site) = chunk.member_cells.get(c as usize) else {
+            return false;
+        };
+        let Some(ordinal) = map.find(&PropertyKey::String(name)) else {
+            return false;
+        };
+        let Some((_, slot, attrs)) = map.descriptor_at(ordinal) else {
+            return false;
+        };
+        if slot >= INLINE_FIELDS
+            || slot >= map.descriptor_count()
+            || (opcode == op::SET_PROP_NAME && !attrs.writable())
+            || object
+                .in_fields
+                .get(slot)
+                .is_none_or(|field| field.get().is_uninitialized())
+        {
+            return false;
+        }
+        site.set(MemberCell {
+            map_id: map.id(),
+            slot,
+        });
+        seen += 1;
+    }
+    seen == chunk.member_cells.len()
+}
+
+#[inline(always)]
+fn execute_method_leaf_chunk(
+    agent: &mut crate::agent::Agent,
+    chunk: &Chunk,
+    object: &Handle<crux::object::JsObject>,
+    regs: &mut [Value],
+) -> Result<Option<Value>, JsError> {
+    let code = chunk.code.as_slice();
+    let mut ip = 0usize;
+    loop {
+        let Some(&word) = code.get(ip) else {
+            return Err(malformed("method leaf chunk fell off its end"));
+        };
+        ip += 1;
+        let (opcode, a, b, c) = super::bytecode::unpack(word);
+        let a = a as usize;
+        let b = b as usize;
+        let c = c as usize;
+        match opcode {
+            op::MOVE | op::LOAD_LOCAL | op::STORE_LOCAL => {
+                let Some(&value) = regs.get(b) else {
+                    return Err(malformed("method leaf register index out of range"));
+                };
+                let Some(slot) = regs.get_mut(a) else {
+                    return Err(malformed("method leaf register index out of range"));
+                };
+                *slot = value;
+            }
+            op::LOAD_IMM => {
+                let Some(&imm) = code.get(ip) else {
+                    return Err(malformed("truncated instruction"));
+                };
+                ip += 1;
+                let Some(slot) = regs.get_mut(a) else {
+                    return Err(malformed("method leaf register index out of range"));
+                };
+                *slot = Value::Number((imm as i32) as f64);
+            }
+            op::LOAD_CONST => {
+                let Some(&index) = code.get(ip) else {
+                    return Err(malformed("truncated instruction"));
+                };
+                ip += 1;
+                let Some(value) = chunk.consts.get(index as usize).copied() else {
+                    return Err(malformed("constant index out of range"));
+                };
+                if !value.is_number() {
+                    return Ok(None);
+                }
+                let Some(slot) = regs.get_mut(a) else {
+                    return Err(malformed("method leaf register index out of range"));
+                };
+                *slot = value;
+            }
+            op::ADD_NUM
+            | op::SUB_NUM
+            | op::MUL_NUM
+            | op::DIV_NUM
+            | op::REM_NUM
+            | op::EXP_NUM
+            | op::BIT_AND_NUM
+            | op::BIT_OR_NUM
+            | op::BIT_XOR_NUM
+            | op::SHL_NUM
+            | op::SHR_NUM
+            | op::USHR_NUM => {
+                let operator = match opcode {
+                    op::ADD_NUM => BinaryOp::Add,
+                    op::SUB_NUM => BinaryOp::Sub,
+                    op::MUL_NUM => BinaryOp::Mul,
+                    op::DIV_NUM => BinaryOp::Div,
+                    op::REM_NUM => BinaryOp::Rem,
+                    op::EXP_NUM => BinaryOp::Exp,
+                    op::BIT_AND_NUM => BinaryOp::BitAnd,
+                    op::BIT_OR_NUM => BinaryOp::BitOr,
+                    op::BIT_XOR_NUM => BinaryOp::BitXor,
+                    op::SHL_NUM => BinaryOp::LeftShift,
+                    op::SHR_NUM => BinaryOp::RightShift,
+                    op::USHR_NUM => BinaryOp::UnsignedRightShift,
+                    _ => return Ok(None),
+                };
+                let (Some(&left), Some(&right)) = (regs.get(b), regs.get(c)) else {
+                    return Err(malformed("method leaf register index out of range"));
+                };
+                let Some(value) = numeric_fast_binary_op(operator, left, right) else {
+                    return Ok(None);
+                };
+                let Some(slot) = regs.get_mut(a) else {
+                    return Err(malformed("method leaf register index out of range"));
+                };
+                *slot = value;
+            }
+            op::GET_PROP_NAME => {
+                let Some(&_imm) = code.get(ip) else {
+                    return Err(malformed("truncated instruction"));
+                };
+                ip += 1;
+                let Some(slot) = chunk.member_cells.get(c).map(|cell| cell.get().slot) else {
+                    return Ok(None);
+                };
+                let Some(field) = object.in_fields.get(slot) else {
+                    return Ok(None);
+                };
+                let value = field.get();
+                if value.is_uninitialized() {
+                    return Ok(None);
+                }
+                let Some(dest) = regs.get_mut(a) else {
+                    return Err(malformed("method leaf register index out of range"));
+                };
+                *dest = value;
+            }
+            op::SET_PROP_NAME => {
+                let Some(&name) = code.get(ip) else {
+                    return Err(malformed("truncated instruction"));
+                };
+                ip += 1;
+                let Some(slot) = chunk.member_cells.get(c).map(|cell| cell.get().slot) else {
+                    return Ok(None);
+                };
+                let Some(value) = regs.get(b).copied() else {
+                    return Err(malformed("method leaf register index out of range"));
+                };
+                let Some(field) = object.in_fields.get(slot) else {
+                    return Ok(None);
+                };
+                if field.get().is_uninitialized() {
+                    return Ok(None);
+                }
+                crux::heap::write_barrier(&**object, value);
+                field.set(value);
+                crate::ir::Vm::note_in_place_member_store(agent, object, name, value);
+            }
+            op::RETURN => {
+                let Some(&value) = regs.get(a) else {
+                    return Err(malformed("method leaf register index out of range"));
                 };
                 return Ok(Some(value));
             }
@@ -4212,6 +4531,7 @@ fn member_read_object(base_value: Value) -> Option<Handle<crux::object::JsObject
     }
 }
 
+#[inline(always)]
 fn try_read_object_property(
     agent: &mut crate::agent::Agent,
     chunk: &Chunk,
@@ -4227,6 +4547,25 @@ fn try_read_object_property(
     if warm.id == object_id && warm.name == name && warm.generation == generation {
         return Some(warm.value);
     }
+    try_read_object_property_slow(
+        agent, chunk, object, base_value, site, name, read_index, object_id, generation,
+    )
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn try_read_object_property_slow(
+    agent: &mut crate::agent::Agent,
+    chunk: &Chunk,
+    object: Handle<crux::object::JsObject>,
+    base_value: Value,
+    site: usize,
+    name: crux::AtomId,
+    read_index: usize,
+    object_id: u64,
+    generation: u32,
+) -> Option<Value> {
     if name == crux::string::length_atom()
         && let ObjectKind::Array(slots) = &object.kind
         && slots.dense.get()
@@ -4361,6 +4700,7 @@ fn set_named_property_reg(
         && object.map.get().is_some_and(|map| map.id() == cell.map_id)
     {
         if write_member_slot(&object, cell.slot, stored_value) {
+            crate::ir::Vm::note_in_place_member_store(agent, &object, name_index, stored_value);
             return Ok(());
         }
         if object.props_deferred.get()
@@ -4663,7 +5003,6 @@ fn write_member_slot(object: &Handle<crux::object::JsObject>, slot: usize, value
         }
         crux::heap::write_barrier(&**object, value);
         object.in_fields[slot].set(value);
-        object.bump_generation();
         return true;
     }
     let mut props = object.properties.borrow_mut();
@@ -4686,7 +5025,6 @@ fn write_member_slot(object: &Handle<crux::object::JsObject>, slot: usize, value
     if slot < INLINE_FIELDS {
         object.in_fields[slot].set(value);
     }
-    object.bump_generation();
     true
 }
 
@@ -4969,6 +5307,7 @@ mod tests {
             template_objects: Vec::new(),
             context_free: false,
             env_leaf: false,
+            method_leaf: false,
             needs_this: false,
             this_slot: None,
             script_slots: Vec::new().into_boxed_slice(),

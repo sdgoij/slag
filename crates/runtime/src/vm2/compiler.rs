@@ -378,6 +378,13 @@ impl Compiler {
             && !self.needs_this
             && self.scope_defs.is_empty()
             && context_free_code(&self.code, &self.consts, true);
+        let method_leaf = !context_free
+            && !env_leaf
+            && self.is_function
+            && self.scope_defs.is_empty()
+            && self
+                .this_slot
+                .is_some_and(|this_slot| method_leaf_code(&self.code, &self.consts, this_slot));
         let has_int_regions = !self.int_regions.is_empty();
         let mut chunk = Chunk {
             code: self.code,
@@ -402,12 +409,13 @@ impl Compiler {
             template_objects: self.template_objects,
             context_free,
             env_leaf,
+            method_leaf,
             needs_this: self.needs_this,
             this_slot: self.this_slot,
             script_slots,
             script_flushes: self.script_flushes,
         };
-        if self.fuse {
+        if self.fuse && !method_leaf {
             super::superinsn::fuse_chunk(&mut chunk);
         }
         chunk
@@ -3393,6 +3401,7 @@ fn fallback_chunk(creation: FunctionCreation) -> Chunk {
         template_objects: Vec::new(),
         context_free: false,
         env_leaf: false,
+        method_leaf: false,
         needs_this: creation == FunctionCreation::Arrow,
         this_slot: None,
         script_slots: Vec::new().into_boxed_slice(),
@@ -3582,6 +3591,82 @@ fn context_free_code(code: &[u32], consts: &[Value], allow_env_reads: bool) -> b
                 {
                     return false;
                 }
+                ip += 2;
+            }
+            op::RETURN => return true,
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn method_leaf_code(code: &[u32], consts: &[Value], this_slot: u8) -> bool {
+    let mut ip = 0;
+    let mut wrote = false;
+    let mut holds_this = [false; 256];
+    holds_this[this_slot as usize] = true;
+    while ip < code.len() {
+        let (opcode, a, b, c) = super::bytecode::unpack(code[ip]);
+        match opcode {
+            op::MOVE | op::LOAD_LOCAL | op::STORE_LOCAL => {
+                if a == this_slot {
+                    return false;
+                }
+                holds_this[a as usize] = holds_this[b as usize];
+                ip += 1;
+            }
+            op::LOAD_IMM => {
+                if a == this_slot || ip + 1 >= code.len() {
+                    return false;
+                }
+                holds_this[a as usize] = false;
+                ip += 2;
+            }
+            op::LOAD_CONST => {
+                let Some(index) = code.get(ip + 1).copied() else {
+                    return false;
+                };
+                if a == this_slot
+                    || !consts
+                        .get(index as usize)
+                        .is_some_and(|value| value.is_number())
+                {
+                    return false;
+                }
+                holds_this[a as usize] = false;
+                ip += 2;
+            }
+            op::ADD_NUM
+            | op::SUB_NUM
+            | op::MUL_NUM
+            | op::DIV_NUM
+            | op::REM_NUM
+            | op::EXP_NUM
+            | op::BIT_AND_NUM
+            | op::BIT_OR_NUM
+            | op::BIT_XOR_NUM
+            | op::SHL_NUM
+            | op::SHR_NUM
+            | op::USHR_NUM => {
+                if wrote || a == this_slot {
+                    return false;
+                }
+                holds_this[a as usize] = false;
+                ip += 1;
+            }
+            op::GET_PROP_NAME => {
+                if ip + 1 >= code.len() || a == this_slot || !holds_this[b as usize] {
+                    return false;
+                }
+                let _ = c;
+                holds_this[a as usize] = false;
+                ip += 2;
+            }
+            op::SET_PROP_NAME => {
+                if ip + 1 >= code.len() || !holds_this[a as usize] {
+                    return false;
+                }
+                wrote = true;
                 ip += 2;
             }
             op::RETURN => return true,
@@ -5097,6 +5182,39 @@ mod tests {
 
         let local = compile("function keep(a) { var b = a; return b; }").expect("compile");
         assert!(!local.functions[0].chunk.context_free);
+    }
+
+    #[test]
+    fn method_leaf_marks_only_direct_this_numeric_field_bodies() {
+        let program = parser::parse_script(
+            "function inc(x) { this.value += x; return this.value; }\
+             function sum() { return this.x + this.y; }\
+             function stored(x) { this.v = x; return this.v + 1; }\
+             function reads(x) { return x + 1; }",
+        )
+        .expect("parse");
+        let chunk = compile_script_with(&program, false, true).expect("compile");
+        assert!(chunk.functions[0].chunk.method_leaf);
+        assert!(!chunk.functions[0].chunk.context_free);
+        assert!(!chunk.functions[0].chunk.env_leaf);
+        assert!(chunk.functions[1].chunk.method_leaf);
+        assert!(!chunk.functions[2].chunk.method_leaf);
+        assert!(!chunk.functions[3].chunk.method_leaf);
+
+        let program = parser::parse_script(
+            "function bench() {\
+               var counter = {\
+                 value: 0,\
+                 inc: function (x) { this.value += x; return this.value; },\
+               };\
+               return counter;\
+             }",
+        )
+        .expect("parse");
+        let chunk = compile_script_with(&program, false, true).expect("compile");
+        let inc = &chunk.functions[0].chunk.functions[0].chunk;
+        assert!(inc.method_leaf);
+        assert!(inc.supers.is_empty());
     }
 
     #[test]

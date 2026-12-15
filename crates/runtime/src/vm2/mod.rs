@@ -1544,6 +1544,36 @@ mod tests {
     }
 
     #[test]
+    fn method_leaf_preserves_this_updates_and_falls_back() {
+        assert_number_both(
+            "function make(v) {\
+               return {\
+                 value: v,\
+                 inc: function (x) { this.value += x; return this.value; },\
+               };\
+             }\
+             var c = make(10);\
+             var s = 0;\
+             for (var i = 0; i < 5; i++) { s += c.inc(i); }\
+             s * 100 + c.value",
+            7020.0,
+        );
+        assert_text_both(
+            "var o = { value: 10, add: function (x) { this.value += x; return this.value; } };\
+             o.add('2') + ':' + o.value",
+            "102:102",
+        );
+        assert_number_both(
+            "function C() { this.x = 2; this.y = 3; }\
+             C.prototype.sum = function () { return this.x + this.y; };\
+             var s = 0;\
+             for (var i = 0; i < 4; i++) { s += new C().sum(); }\
+             s",
+            20.0,
+        );
+    }
+
+    #[test]
     fn constructor_presize_preserves_setters_order_and_skipped_fields() {
         assert_number_both(
             "function C(x) { this.a = x; }\
