@@ -872,15 +872,17 @@ fn run_frame(
                 let args_start_rel = block + 2;
                 let args_end_rel = args_start_rel + argc;
                 if let Some(pinned) = call_chunk_for(chunk, site, &callee) {
-                    if let Some(value) = try_method_leaf_call(
-                        agent,
-                        pinned.get(),
-                        this,
-                        regs,
-                        args_start_rel,
-                        argc,
-                        leaf_regs,
-                    )? {
+                    if pinned.get().method_leaf
+                        && let Some(value) = try_method_leaf_call(
+                            agent,
+                            pinned.get(),
+                            this,
+                            regs,
+                            args_start_rel,
+                            argc,
+                            leaf_regs,
+                        )?
+                    {
                         regs[a] = value;
                         continue;
                     }
@@ -1007,6 +1009,17 @@ fn run_frame(
                                 };
                                 Value::Number(number)
                             }),
+                        crate::ir::Intrinsic::ArrayForEach => {
+                            if argc != 1 {
+                                None
+                            } else {
+                                let callback = regs
+                                    .get(args_start_rel)
+                                    .copied()
+                                    .unwrap_or(Value::Undefined);
+                                array_for_each_intrinsic(agent, this, callback, leaf_regs)?
+                            }
+                        }
                         _ => {
                             let Some(args) = regs.get(args_start_rel..args_start_rel + argc) else {
                                 return Err(malformed("call argument window out of range").into());
@@ -1034,15 +1047,17 @@ fn run_frame(
                 } else if sync == 0 {
                     let pinned = pinned.or_else(|| call_chunk_for(chunk, site, &callee));
                     if let Some(pinned) = pinned {
-                        if let Some(value) = try_method_leaf_call(
-                            agent,
-                            pinned.get(),
-                            this,
-                            regs,
-                            args_start_rel,
-                            argc,
-                            leaf_regs,
-                        )? {
+                        if pinned.get().method_leaf
+                            && let Some(value) = try_method_leaf_call(
+                                agent,
+                                pinned.get(),
+                                this,
+                                regs,
+                                args_start_rel,
+                                argc,
+                                leaf_regs,
+                            )?
+                        {
                             regs[a] = value;
                             continue;
                         }
@@ -2539,15 +2554,17 @@ fn dispatch_call(
     leaf_regs: &mut [Value],
 ) -> Result<ApplyOutcome, JsError> {
     if let Some(pinned) = call_chunk_for(chunk, site, &callee) {
-        if let Some(value) = try_method_leaf_call(
-            agent,
-            pinned.get(),
-            this,
-            registers,
-            args_start_rel,
-            argc,
-            leaf_regs,
-        )? {
+        if pinned.get().method_leaf
+            && let Some(value) = try_method_leaf_call(
+                agent,
+                pinned.get(),
+                this,
+                registers,
+                args_start_rel,
+                argc,
+                leaf_regs,
+            )?
+        {
             return Ok(ApplyOutcome::Done(value));
         }
         let env = if pinned.get().env_leaf {
@@ -2581,6 +2598,76 @@ fn dispatch_call(
 }
 
 #[inline(never)]
+/// The Array.prototype.forEach intrinsic's element loop on VM2's leaf lane:
+/// each present dense element invokes the callback's leaf chunk directly in
+/// the caller's scratch registers, avoiding the pooled Vm and callback guard
+/// the generic builtin path pays per element. `None` sends the whole call to
+/// the generic path before any callback has run.
+fn array_for_each_intrinsic(
+    agent: &mut crate::agent::Agent,
+    this: Value,
+    callback: Value,
+    scratch: &mut [Value],
+) -> Result<Option<Value>, JsError> {
+    if !crux::value::is_callable(&callback) {
+        return Ok(None);
+    }
+    let Some(object) = this.as_object() else {
+        return Ok(None);
+    };
+    let Some(length) = object.array_length_dense() else {
+        return Ok(None);
+    };
+    let ValueKind::Function(function) = callback.kind() else {
+        return Ok(None);
+    };
+    if !matches!(function.kind, crux::function::FunctionKind::EcmaScript) {
+        return Ok(None);
+    }
+    let Some(pinned) = vm2_chunk_for_id(function.id()) else {
+        return Ok(None);
+    };
+    let target = pinned.get();
+    if !leaf_eligible(target) {
+        return Ok(None);
+    }
+    // The leaf lane checks only the callback's declared parameters for numeric
+    // values; a third parameter receives the receiver (an object).
+    let params = target.params as usize;
+    if params > 2 {
+        return Ok(None);
+    }
+    let registers = (target.registers as usize).max(1);
+    if scratch.len() < registers {
+        return Ok(None);
+    }
+    let env = if target.env_leaf {
+        match leaf_closure_env(agent, &callback) {
+            Some(env) => Some(env),
+            None => return Ok(None),
+        }
+    } else {
+        None
+    };
+    for index in 0..length {
+        let element = match crate::builtins::array::dense_own_element(&this, index) {
+            Some(value) => value,
+            None => {
+                let name = crate::builtins::array::key(index);
+                if !object.has_property(&name)? {
+                    continue;
+                }
+                crate::context::get_property(agent, &this, &name, this)?
+            }
+        };
+        let args = [element, Value::Number(index as f64), this];
+        if try_leaf_call(target, env, &args, 0, 3, scratch)?.is_none() {
+            crate::function::call(agent, &callback, Value::Undefined, &args)?;
+        }
+    }
+    Ok(Some(Value::Undefined))
+}
+
 fn call_intrinsic_fast(
     agent: &mut crate::agent::Agent,
     kind: crate::ir::Intrinsic,

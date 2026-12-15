@@ -763,3 +763,33 @@ Paired timing (direct file runs, rounds=5): `opcost/dyn_key_read.js`
 test262 under `SLAG_VM=2` language 23726/23726, built-ins 23821/23821, annexB
 1086/1086, intl402 3365/3365; runtime lib suite 1369 passed; clippy
 -D warnings and cargo fmt clean.
+
+## 2026-12-15 — VM2 forEach callback lane and method-leaf dispatch guard
+
+`opcost/array_for_each.js` was 1.222x slower than default jitless (1.386x on a
+1M-iteration variant). VM2's `call_intrinsic_fast` explicitly returned `None`
+for `ArrayForEach`, so every call fell through `call_intrinsic_slow` ->
+`call_function_or_builtin` -> `builtins::array::for_each` -> `CallbackVm` and
+the pooled-Vm `try_leaf_call_cached` path once per element, while the default
+engine's `do_call_intrinsic` walks the dense array and runs the callback's leaf
+body directly.
+
+- `CALL_INTRINSIC` now handles `ArrayForEach` through
+  `array_for_each_intrinsic`: when the callback is a VM2 EcmaScript function
+  with an eligible leaf chunk (at most two parameters) it walks the dense
+  elements and calls `try_leaf_call` in the caller's `leaf_regs` scratch,
+  falling back to `function::call` for an element the leaf lane declines and to
+  the generic builtin path before any callback when the lane is not eligible.
+  Holes use the same `has_property` + `get_property` probe as the builtin.
+- Plain-call arms now test `chunk.method_leaf` before calling the
+  out-of-line `try_method_leaf_call`, which was otherwise paid on every call
+  even when the callee was not a method leaf.
+
+Paired timing (direct file runs, rounds=4): `opcost/array_for_each.js`
+1.222x -> 0.839x default jitless; 1M variant 1.386x -> 0.735x;
+`opcost/array_for_each_js.js` 1.195x -> 0.988x (1M variant 1.200x -> 0.988x);
+`opcost/js_call.js` 1.157x -> 1.072x (1M variant 1.367x -> 1.072x);
+`calls/direct_leaf.js` 0.999x. Corpus differential 83 files, 0 mismatches;
+test262 under `SLAG_VM=2` language 23726/23726, built-ins 23821/23821, annexB
+1086/1086, intl402 3365/3365; runtime lib suite 1369 passed; clippy
+-D warnings and cargo fmt clean.
