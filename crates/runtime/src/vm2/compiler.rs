@@ -786,6 +786,7 @@ impl Compiler {
                 fallback: true,
                 this_writes: (0, [0; 4]),
                 registered: std::cell::Cell::new(false),
+                site: crate::function::SiteCell::default(),
             },
             Err(error) => return Err(error),
         };
@@ -4239,6 +4240,7 @@ fn build_function_template(
         fallback: false,
         this_writes,
         registered: std::cell::Cell::new(false),
+        site: crate::function::SiteCell::default(),
     })
 }
 

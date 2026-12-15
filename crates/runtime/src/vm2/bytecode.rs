@@ -757,6 +757,10 @@ pub struct FunctionTemplate {
     /// root-tracing list, so closures from the same site do not register or
     /// trace it again.
     pub registered: std::cell::Cell<bool>,
+    /// Per-site creation facts (shared body, params, source, compiled body)
+    /// so closures from this template reuse the first creation's resolution
+    /// instead of re-probing the runtime caches.
+    pub site: crate::function::SiteCell,
 }
 
 /// How a function template is instantiated when its expression is evaluated.

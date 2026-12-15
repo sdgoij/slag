@@ -1126,3 +1126,24 @@ Paired timing (direct file runs, rounds=7):
 test262 under `SLAG_VM=2` language 23726/23726, built-ins 23821/23821,
 annexB 1086/1086, intl402 3365/3365; runtime lib suite 1369 passed; clippy
 -D warnings and cargo fmt clean.
+
+## 2026-12-15 — VM2 per-site closure creation facts
+
+VM2 instantiated ordinary and arrow closures with `site: None`, so every
+closure creation re-probed the source/body/params caches and the compiled-body
+table instead of reusing the first creation's resolved facts the way the
+default step path's `SiteCell` does.
+
+- Added a per-template `SiteCell` to `FunctionTemplate` and passed it to
+`instantiate_function`, `instantiate_function_expression` and
+`instantiate_arrow`. Methods and accessors still take the uncached path.
+
+Paired timing (direct file runs, rounds=7):
+`language/statements/for-in/head-let-fresh-binding-per-iteration.js`
+0.842x -> 0.827x default jitless; `calls/closure_capture.js` 0.753x -> 0.737x;
+`builtins/async_churn.js` 0.975x; `builtins/promise_churn.js` 1.084x -> 1.068x;
+`calls/direct_leaf.js` 0.987x; `app/frame_render.js` 0.914x;
+`opcost/baseline.js` 0.914x. Corpus differential 83 files, 0 mismatches;
+test262 under `SLAG_VM=2` language 23726/23726, built-ins 23821/23821,
+annexB 1086/1086, intl402 3365/3365; runtime lib suite 1369 passed; clippy
+-D warnings and cargo fmt clean.

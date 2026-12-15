@@ -4313,7 +4313,7 @@ fn instantiate_vm2_function(
                 Vec::new().into(),
                 false,
                 None,
-                None,
+                Some(&template.site),
             )?,
             FunctionCreation::Expression => crate::function::instantiate_function_expression(
                 agent,
@@ -4323,7 +4323,7 @@ fn instantiate_vm2_function(
                 Vec::new().into(),
                 Vec::new().into(),
                 None,
-                None,
+                Some(&template.site),
             )?,
             FunctionCreation::Method => crate::function::instantiate_method(
                 agent,
@@ -4351,7 +4351,7 @@ fn instantiate_vm2_function(
             Vec::new().into(),
             *span,
             None,
-            None,
+            Some(&template.site),
         )?,
         FunctionSource::Accessor { params, body, span } => {
             if template.creation != FunctionCreation::Accessor {
