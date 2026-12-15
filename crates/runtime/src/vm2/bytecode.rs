@@ -380,6 +380,14 @@ pub mod op {
     /// property-key value; for compound computed references, after the
     /// nullish check and once for both the read and the write.
     pub const CHECK_PROP_KEY: u8 = TRY_POP + 1;
+    /// Get the iterator for `r[a]` and push a for-of entry covering the loop
+    /// ending at `imm`.
+    pub const FOR_OF_BEGIN: u8 = CHECK_PROP_KEY + 1;
+    /// Advance the innermost for-of entry, writing the next value into `r[a]`,
+    /// or jump to `imm` when exhausted.
+    pub const FOR_OF_NEXT: u8 = FOR_OF_BEGIN + 1;
+    /// Close the innermost for-of iterator (normal completion) and pop it.
+    pub const FOR_OF_CLOSE: u8 = FOR_OF_NEXT + 1;
 }
 
 const MAX_SUPER_STEPS: usize = 9;
@@ -850,6 +858,8 @@ pub const fn has_imm(opcode: u8) -> bool {
             | op::BUILDER_ENTER
             | op::FOR_IN_NEXT
             | op::TRY_PUSH
+            | op::FOR_OF_BEGIN
+            | op::FOR_OF_NEXT
     ) || (opcode >= op::SUPER_FIRST && opcode <= op::SUPER_LAST)
 }
 

@@ -41,7 +41,13 @@ pub fn run(agent: &mut crate::agent::Agent, chunk: Chunk) -> Result<Value, JsErr
     let ints = vec![0.0f64; registers];
     let stack_root = Rc::new(StackRoot::new(&stack));
     let for_in_roots = Rc::new(ForInRoots::default());
-    let _root_guard = ActiveRootGuard::enter(&root, &stack_root, Rc::clone(&for_in_roots));
+    let for_of_roots = Rc::new(ForOfRoots::default());
+    let _root_guard = ActiveRootGuard::enter(
+        &root,
+        &stack_root,
+        Rc::clone(&for_in_roots),
+        Rc::clone(&for_of_roots),
+    );
     let mut frames = Vec::with_capacity(4);
     frames.push(Frame {
         chunk: ChunkRef::Owned(Rc::clone(&root)),
@@ -54,6 +60,7 @@ pub fn run(agent: &mut crate::agent::Agent, chunk: Chunk) -> Result<Value, JsErr
         builder: BuilderState::new(),
         for_in: Vec::new(),
         for_in_base: 0,
+        for_of_base: 0,
         handlers: Vec::new(),
     });
     let mut state = ExecState {
@@ -65,6 +72,7 @@ pub fn run(agent: &mut crate::agent::Agent, chunk: Chunk) -> Result<Value, JsErr
         stack_root,
         leaf_regs: [Value::Undefined; LEAF_REGISTERS],
         for_in_roots,
+        for_of_roots,
     };
     register_hoisted(agent, &root, base_env, strict)?;
     let result = execute(agent, &mut state);
@@ -263,6 +271,25 @@ struct TryHandler {
     err_reg: u8,
 }
 
+enum ForOfEntry {
+    Fast {
+        array: Value,
+        index: usize,
+        start: u32,
+        end: u32,
+    },
+    Generic {
+        record: crate::expr::IteratorRecord,
+        start: u32,
+        end: u32,
+    },
+}
+
+#[derive(Default)]
+struct ForOfRoots {
+    entries: RefCell<Vec<ForOfEntry>>,
+}
+
 struct Frame {
     chunk: ChunkRef,
     env: EnvRef,
@@ -274,6 +301,7 @@ struct Frame {
     builder: BuilderState,
     for_in: Vec<ForInCursor>,
     for_in_base: usize,
+    for_of_base: usize,
     handlers: Vec<TryHandler>,
 }
 
@@ -286,6 +314,7 @@ struct ExecState {
     stack_root: Rc<StackRoot>,
     leaf_regs: [Value; LEAF_REGISTERS],
     for_in_roots: Rc<ForInRoots>,
+    for_of_roots: Rc<ForOfRoots>,
 }
 
 enum FrameOutcome {
@@ -328,6 +357,7 @@ fn execute(agent: &mut crate::agent::Agent, state: &mut ExecState) -> Result<Val
         stack_root,
         leaf_regs,
         for_in_roots,
+        for_of_roots,
     } = state;
     loop {
         let Some(frame) = frames.last_mut() else {
@@ -342,6 +372,7 @@ fn execute(agent: &mut crate::agent::Agent, state: &mut ExecState) -> Result<Val
             frame,
             pending_call,
             for_in_roots,
+            for_of_roots,
         ) {
             Ok(outcome) => outcome,
             Err(error) => {
@@ -353,6 +384,7 @@ fn execute(agent: &mut crate::agent::Agent, state: &mut ExecState) -> Result<Val
                     frames,
                     stack_root,
                     for_in_roots,
+                    for_of_roots,
                     *error,
                 ) {
                     Ok(()) => continue,
@@ -389,6 +421,10 @@ fn execute(agent: &mut crate::agent::Agent, state: &mut ExecState) -> Result<Val
                 env_stack.truncate(returning.env_stack_base as usize);
                 let for_in_base = returning.for_in_base;
                 for_in_roots.lists.borrow_mut().truncate(for_in_base);
+                for_of_roots
+                    .entries
+                    .borrow_mut()
+                    .truncate(returning.for_of_base);
                 let base = returning.base as usize;
                 stack.truncate(base);
                 if ints.len() > base {
@@ -413,6 +449,7 @@ fn execute(agent: &mut crate::agent::Agent, state: &mut ExecState) -> Result<Val
             }
             FrameOutcome::Call => {
                 let for_in_base = for_in_roots.lists.borrow().len();
+                let for_of_base = for_of_roots.entries.borrow().len();
                 push_vm2_frame(
                     agent,
                     stack,
@@ -422,6 +459,7 @@ fn execute(agent: &mut crate::agent::Agent, state: &mut ExecState) -> Result<Val
                     pending_call,
                     stack_root,
                     for_in_base,
+                    for_of_base,
                 )?;
             }
             FrameOutcome::FallOff => {
@@ -447,6 +485,7 @@ fn route_vm2_error(
     frames: &mut Vec<Frame>,
     stack_root: &StackRoot,
     for_in_roots: &ForInRoots,
+    for_of_roots: &ForOfRoots,
     mut error: JsError,
 ) -> Result<(), JsError> {
     loop {
@@ -458,6 +497,12 @@ fn route_vm2_error(
             return Err(error);
         };
         if let Some(handler) = frame.handlers.pop() {
+            close_for_of_throw_until(
+                agent,
+                for_of_roots,
+                frame.for_of_base,
+                handler.catch_ip as usize,
+            );
             let base = frame.base as usize;
             if frame.builder.active
                 && let Some(regs) = stack.get_mut(base..)
@@ -484,11 +529,16 @@ fn route_vm2_error(
         if returning.flags & FRAME_CONTEXT_PUSHED != 0 {
             agent.roots.execution_context_stack.pop();
         }
+        close_for_of_frame_throw(agent, for_of_roots, returning.for_of_base);
         env_stack.truncate(returning.env_stack_base as usize);
         for_in_roots
             .lists
             .borrow_mut()
             .truncate(returning.for_in_base);
+        for_of_roots
+            .entries
+            .borrow_mut()
+            .truncate(returning.for_of_base);
         let base = returning.base as usize;
         stack.truncate(base);
         if ints.len() > base {
@@ -508,6 +558,7 @@ fn push_vm2_frame(
     setup: &mut Vm2Call,
     stack_root: &StackRoot,
     for_in_base: usize,
+    for_of_base: usize,
 ) -> Result<(), JsError> {
     let Some(chunk_ref) = setup.chunk.take() else {
         return Err(malformed("call outcome without a setup"));
@@ -675,6 +726,7 @@ fn push_vm2_frame(
         builder: BuilderState::new(),
         for_in: Vec::new(),
         for_in_base,
+        for_of_base,
         handlers: Vec::new(),
     });
     Ok(())
@@ -690,6 +742,7 @@ fn run_frame(
     frame: &mut Frame,
     pending_call: &mut Vm2Call,
     for_in_roots: &ForInRoots,
+    for_of_roots: &ForOfRoots,
 ) -> Result<FrameOutcome, Box<JsError>> {
     let Frame {
         chunk,
@@ -699,6 +752,7 @@ fn run_frame(
         flags: frame_flags,
         builder,
         for_in: frame_for_in,
+        for_of_base: frame_for_of_base,
         handlers: frame_handlers,
         ..
     } = frame;
@@ -1278,6 +1332,7 @@ fn run_frame(
                 }
             }
             op::RETURN => {
+                close_for_of_for_return(agent, for_of_roots, *frame_for_of_base)?;
                 let value = regs[a];
                 if a != 0 {
                     regs[0] = value;
@@ -1527,6 +1582,20 @@ fn run_frame(
                 if !for_in_next(regs, frame_for_in, for_in_roots, a, b, c)? {
                     ip = target;
                 }
+            }
+            op::FOR_OF_BEGIN => {
+                let loop_end = imm!();
+                let loop_start = ip as u32;
+                for_of_begin(agent, regs, for_of_roots, a, loop_start, loop_end)?;
+            }
+            op::FOR_OF_NEXT => {
+                let target = imm!() as usize;
+                if !for_of_next(agent, regs, for_of_roots, a)? {
+                    ip = target;
+                }
+            }
+            op::FOR_OF_CLOSE => {
+                for_of_close(agent, for_of_roots)?;
             }
             op::INT_GET_PROP => {
                 let name = imm!();
@@ -2695,6 +2764,194 @@ fn for_in_next(
         roots.lists.borrow_mut().pop();
     }
     Ok(false)
+}
+
+impl ForOfEntry {
+    fn range(&self) -> (u32, u32) {
+        match self {
+            ForOfEntry::Fast { start, end, .. } | ForOfEntry::Generic { start, end, .. } => {
+                (*start, *end)
+            }
+        }
+    }
+}
+
+fn for_of_begin(
+    agent: &mut crate::agent::Agent,
+    registers: &mut [Value],
+    roots: &ForOfRoots,
+    base_reg: usize,
+    start: u32,
+    end: u32,
+) -> Result<(), JsError> {
+    let Some(rhs) = registers.get(base_reg).copied() else {
+        return Err(malformed("for-of base register out of range"));
+    };
+    let entry = match crate::expr::for_of_begin(agent, &rhs)? {
+        crate::expr::ForOfState::Generic(record) => ForOfEntry::Generic { record, start, end },
+        crate::expr::ForOfState::FastArray(array) => ForOfEntry::Fast {
+            array,
+            index: 0,
+            start,
+            end,
+        },
+    };
+    roots.entries.borrow_mut().push(entry);
+    Ok(())
+}
+
+fn for_of_next(
+    agent: &mut crate::agent::Agent,
+    registers: &mut [Value],
+    roots: &ForOfRoots,
+    dest: usize,
+) -> Result<bool, JsError> {
+    enum Next {
+        Fast(Value, usize),
+        Generic(crate::expr::IteratorRecord),
+        Empty,
+    }
+    let next = match roots.entries.borrow().last() {
+        Some(ForOfEntry::Fast { array, index, .. }) => Next::Fast(*array, *index),
+        Some(ForOfEntry::Generic { record, .. }) => Next::Generic(record.clone()),
+        None => Next::Empty,
+    };
+    match next {
+        Next::Empty => Err(malformed("for-of without an active iterator")),
+        Next::Fast(array, index) => {
+            let length = crate::ir::Vm::array_length(agent, &array)?;
+            if index as u64 >= length {
+                roots.entries.borrow_mut().pop();
+                return Ok(false);
+            }
+            let value = match crate::ir::Vm::array_element_get(agent, &array, index as u64) {
+                Some(value) => value,
+                None => {
+                    let key = PropertyKey::from_utf8(&index.to_string());
+                    crate::context::get_property_key(agent, &array, &key, array)?
+                }
+            };
+            if let Some(ForOfEntry::Fast { index: slot, .. }) =
+                roots.entries.borrow_mut().last_mut()
+            {
+                *slot = index + 1;
+            }
+            let Some(slot) = registers.get_mut(dest) else {
+                return Err(malformed("for-of destination register out of range"));
+            };
+            *slot = value;
+            Ok(true)
+        }
+        Next::Generic(record) => match crate::expr::iterator_step(agent, &record) {
+            Ok(Some(value)) => {
+                let Some(slot) = registers.get_mut(dest) else {
+                    return Err(malformed("for-of destination register out of range"));
+                };
+                *slot = value;
+                Ok(true)
+            }
+            Ok(None) => {
+                roots.entries.borrow_mut().pop();
+                Ok(false)
+            }
+            Err(error) => {
+                roots.entries.borrow_mut().pop();
+                Err(error)
+            }
+        },
+    }
+}
+
+fn for_of_close(agent: &mut crate::agent::Agent, roots: &ForOfRoots) -> Result<(), JsError> {
+    let Some(entry) = roots.entries.borrow_mut().pop() else {
+        return Err(malformed("for-of close without an active iterator"));
+    };
+    if let ForOfEntry::Generic { record, .. } = entry {
+        let mut root = crux::heap::RootScope::new();
+        root.root_value(record.iterator);
+        root.root_value(record.next);
+        crate::expr::iterator_close(agent, &record)?;
+    }
+    Ok(())
+}
+
+fn close_for_of_throw_until(
+    agent: &mut crate::agent::Agent,
+    roots: &ForOfRoots,
+    base: usize,
+    target: usize,
+) {
+    loop {
+        let exited = {
+            let entries = roots.entries.borrow();
+            entries.len() > base
+                && entries.last().is_some_and(|entry| {
+                    let (start, end) = entry.range();
+                    target < start as usize || target >= end as usize
+                })
+        };
+        if !exited {
+            break;
+        }
+        let Some(entry) = roots.entries.borrow_mut().pop() else {
+            break;
+        };
+        if let ForOfEntry::Generic { record, .. } = entry {
+            let mut root = crux::heap::RootScope::new();
+            root.root_value(record.iterator);
+            root.root_value(record.next);
+            let _ = crate::expr::iterator_close_throw(agent, &record);
+        }
+    }
+}
+
+fn close_for_of_frame_throw(agent: &mut crate::agent::Agent, roots: &ForOfRoots, base: usize) {
+    loop {
+        if roots.entries.borrow().len() <= base {
+            break;
+        }
+        let Some(entry) = roots.entries.borrow_mut().pop() else {
+            break;
+        };
+        if let ForOfEntry::Generic { record, .. } = entry {
+            let mut root = crux::heap::RootScope::new();
+            root.root_value(record.iterator);
+            root.root_value(record.next);
+            let _ = crate::expr::iterator_close_throw(agent, &record);
+        }
+    }
+}
+
+fn close_for_of_for_return(
+    agent: &mut crate::agent::Agent,
+    roots: &ForOfRoots,
+    base: usize,
+) -> Result<(), JsError> {
+    let mut first_error: Option<JsError> = None;
+    loop {
+        if roots.entries.borrow().len() <= base {
+            break;
+        }
+        let Some(entry) = roots.entries.borrow_mut().pop() else {
+            break;
+        };
+        if let ForOfEntry::Generic { record, .. } = entry {
+            let mut root = crux::heap::RootScope::new();
+            root.root_value(record.iterator);
+            root.root_value(record.next);
+            if first_error.is_none() {
+                if let Err(error) = crate::expr::iterator_close(agent, &record) {
+                    first_error = Some(error);
+                }
+            } else {
+                let _ = crate::expr::iterator_close_throw(agent, &record);
+            }
+        }
+    }
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
 }
 
 #[cold]
@@ -6369,6 +6626,7 @@ struct ActiveRoot {
     stack: Rc<StackRoot>,
     chunk: Rc<Chunk>,
     for_in: Rc<ForInRoots>,
+    for_of: Rc<ForOfRoots>,
 }
 
 thread_local! {
@@ -6396,6 +6654,19 @@ impl RootSource for Vm2RootSource {
                         for keys in lists.iter() {
                             for (_, value) in keys.iter() {
                                 value.trace(visit);
+                            }
+                        }
+                    } else {
+                        crux::heap::note_aborted_trace();
+                    }
+                    if let Ok(entries) = root.for_of.entries.try_borrow() {
+                        for entry in entries.iter() {
+                            match entry {
+                                ForOfEntry::Fast { array, .. } => array.trace(visit),
+                                ForOfEntry::Generic { record, .. } => {
+                                    record.iterator.trace(visit);
+                                    record.next.trace(visit);
+                                }
                             }
                         }
                     } else {
@@ -6454,13 +6725,19 @@ static VM2_ROOTS: Vm2RootSource = Vm2RootSource;
 struct ActiveRootGuard;
 
 impl ActiveRootGuard {
-    fn enter(chunk: &Rc<Chunk>, stack: &Rc<StackRoot>, for_in: Rc<ForInRoots>) -> Self {
+    fn enter(
+        chunk: &Rc<Chunk>,
+        stack: &Rc<StackRoot>,
+        for_in: Rc<ForInRoots>,
+        for_of: Rc<ForOfRoots>,
+    ) -> Self {
         crux::heap::register_root_source(&VM2_ROOTS);
         ACTIVE_ROOTS.with(|roots| {
             roots.borrow_mut().push(ActiveRoot {
                 stack: Rc::clone(stack),
                 chunk: Rc::clone(chunk),
                 for_in,
+                for_of,
             });
         });
         Self
@@ -6754,6 +7031,7 @@ mod tests {
             builder: BuilderState::new(),
             for_in: Vec::new(),
             for_in_base: 0,
+            for_of_base: 0,
             handlers: Vec::new(),
         }];
         let mut stack = vec![Value::Undefined, Value::Number(5.0)];
@@ -6778,6 +7056,7 @@ mod tests {
             &mut frames,
             &mut setup,
             &stack_root,
+            0,
             0,
         )
         .expect("push context-free frame");

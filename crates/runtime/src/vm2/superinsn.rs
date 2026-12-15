@@ -381,6 +381,8 @@ fn is_jump(opcode: u8) -> bool {
             | op::BUILDER_ENTER
             | op::FOR_IN_NEXT
             | op::TRY_PUSH
+            | op::FOR_OF_BEGIN
+            | op::FOR_OF_NEXT
     )
 }
 

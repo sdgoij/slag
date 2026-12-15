@@ -1179,3 +1179,27 @@ mismatches; test262 under `SLAG_VM=2` language 23726/23726, built-ins
 23821/23821 (incl. cross-realm `Proxy/revocable/tco-fn-realm`), annexB
 1086/1086, intl402 3365/3365; runtime lib suite 1369 passed; clippy -D
 warnings and cargo fmt clean.
+
+## 2026-12-15 — VM2 native for-of lowering
+
+VM2 also rejected `for-of`, routing those functions to the legacy Step engine.
+
+- New `FOR_OF_BEGIN`/`FOR_OF_NEXT`/`FOR_OF_CLOSE` opcodes drive a frame-rooted
+for-of entry stack (`ForOfRoots`, traced with the array/iterator/next values).
+`FOR_OF_BEGIN` records the loop code range `[start, end)`; `FOR_OF_NEXT` walks
+fast arrays via `Vm::array_length`/`array_element_get` or the generic
+`crate::expr::iterator_step`; exhaustion pops the entry. `FOR_OF_BEGIN` and
+`FOR_OF_NEXT` targets are protected/relocated by superinstruction fusion.
+- Abrupt exits close iterators: caught throws close entries whose range does
+not contain the handler pc with `iterator_close_throw`, uncaught frame pops
+close with throw semantics, `RETURN` closes with return semantics (first
+error wins), and `break` emits `FOR_OF_CLOSE` for exited loops. Head bindings
+support `var`, `let`/`const` (including captured per-iteration envs) and
+identifier assignment targets; destructuring and `for await` still fall back.
+
+Paired timing (direct file runs, rounds=5): `arrays/for_of_dense.js` 0.996x
+default jitless (neutral; the legacy fast path is already comparable);
+`opcost/baseline.js` 0.929x. Corpus differential 83 files, 0 mismatches;
+test262 under `SLAG_VM=2` language 23726/23726, built-ins 23821/23821,
+annexB 1086/1086, intl402 3365/3365; runtime lib suite 1369 passed; clippy
+-D warnings and cargo fmt clean.
