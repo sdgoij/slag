@@ -432,6 +432,7 @@ mod tests {
             template_objects: Vec::new(),
             context_free: false,
             needs_this: false,
+            this_slot: None,
             script_slots: Vec::new().into_boxed_slice(),
             script_flushes: Vec::new(),
         }

@@ -282,7 +282,7 @@ fn push_vm2_frame(
     let Some(chunk_ref) = setup.chunk.take() else {
         return Err(malformed("call outcome without a setup"));
     };
-    let (params, registers, strict, context_free_word, needs_this, has_int_regions) = {
+    let (params, registers, strict, context_free_word, needs_this, has_int_regions, this_slot) = {
         let chunk = chunk_ref.as_chunk();
         (
             chunk.params as usize,
@@ -291,6 +291,7 @@ fn push_vm2_frame(
             chunk.context_free,
             chunk.needs_this,
             chunk.has_int_regions,
+            chunk.this_slot,
         )
     };
     let construct = setup.construct;
@@ -369,7 +370,8 @@ fn push_vm2_frame(
             (script_mod, parse_text)
         };
         let binds_this = needs_this && this_mode != crate::function::ThisMode::Lexical;
-        let frame_env = if binds_this {
+        let frame_this = this_slot.is_some() && this_mode != crate::function::ThisMode::Lexical;
+        let frame_env = if binds_this && !frame_this {
             crate::env::new_function_environment(Some(closure_env), setup.callee, new_target, false)
         } else {
             closure_env
@@ -387,7 +389,7 @@ fn push_vm2_frame(
             position: None,
         });
         if binds_this {
-            let bound = (|| -> Result<(), JsError> {
+            let bound = (|| -> Result<Option<Value>, JsError> {
                 let bound_this = if this_mode == crate::function::ThisMode::Sloppy {
                     match this.kind() {
                         ValueKind::Undefined | ValueKind::Null => {
@@ -399,11 +401,30 @@ fn push_vm2_frame(
                 } else {
                     this
                 };
-                frame_env.bind_this_value(bound_this)
+                if frame_this {
+                    Ok(Some(bound_this))
+                } else {
+                    frame_env.bind_this_value(bound_this)?;
+                    Ok(None)
+                }
             })();
-            if let Err(error) = bound {
-                agent.roots.execution_context_stack.pop();
-                return Err(error);
+            let direct_this = match bound {
+                Ok(direct_this) => direct_this,
+                Err(error) => {
+                    agent.roots.execution_context_stack.pop();
+                    return Err(error);
+                }
+            };
+            if let Some(direct_this) = direct_this {
+                let Some(this_slot) = this_slot else {
+                    agent.roots.execution_context_stack.pop();
+                    return Err(malformed("register window overflow"));
+                };
+                let Some(slot) = stack.get_mut(new_base + this_slot as usize) else {
+                    agent.roots.execution_context_stack.pop();
+                    return Err(malformed("register window overflow"));
+                };
+                *slot = direct_this;
             }
         }
         (frame_env, FRAME_CONTEXT_PUSHED | construct_flag)
@@ -2208,15 +2229,41 @@ fn const_error(name: &JsString) -> JsError {
     )
 }
 
-fn vm2_chunk_for(callee: &Value) -> Option<PinnedChunk> {
-    let ValueKind::Function(function) = callee.kind() else {
-        return None;
+#[derive(Clone, Copy)]
+struct ChunkCacheEntry {
+    fn_id: u64,
+    chunk: *const Chunk,
+}
+
+impl ChunkCacheEntry {
+    const EMPTY: Self = Self {
+        fn_id: 0,
+        chunk: std::ptr::null(),
     };
-    VM2_FUNCTIONS.with(|functions| {
+}
+
+const CHUNK_CACHE_LEN: usize = 256;
+
+#[cold]
+#[inline(never)]
+fn vm2_chunk_for_id(fn_id: u64) -> Option<PinnedChunk> {
+    let index = (fn_id.wrapping_mul(0x9E37_79B9_7F4A_7C15) as usize) & (CHUNK_CACHE_LEN - 1);
+    let cached = VM2_CHUNK_CACHE.with(|cache| cache[index].get());
+    if cached.fn_id == fn_id && !cached.chunk.is_null() {
+        return Some(PinnedChunk(cached.chunk));
+    }
+    let pinned = VM2_FUNCTIONS.with(|functions| {
         let functions = functions.borrow();
-        let template = functions.get(&function.id())?;
+        let template = functions.get(&fn_id)?;
         Some(PinnedChunk::from_rc(&template.chunk))
-    })
+    })?;
+    VM2_CHUNK_CACHE.with(|cache| {
+        cache[index].set(ChunkCacheEntry {
+            fn_id,
+            chunk: pinned.0,
+        });
+    });
+    Some(pinned)
 }
 
 fn clear_call_cell(chunk: &Chunk, site: usize) {
@@ -2243,8 +2290,8 @@ fn call_chunk_for(chunk: &Chunk, site: usize, callee: &Value) -> Option<PinnedCh
 
 #[cold]
 #[inline(never)]
-fn call_chunk_miss(chunk: &Chunk, site: usize, callee: &Value, fn_id: u64) -> Option<PinnedChunk> {
-    let Some(pinned) = vm2_chunk_for(callee) else {
+fn call_chunk_miss(chunk: &Chunk, site: usize, _callee: &Value, fn_id: u64) -> Option<PinnedChunk> {
+    let Some(pinned) = vm2_chunk_for_id(fn_id) else {
         clear_call_cell(chunk, site);
         return None;
     };
@@ -3069,6 +3116,26 @@ fn load_global_slow(
     name: Handle<JsString>,
     strict: bool,
 ) -> Result<Value, JsError> {
+    if !matches!(&*env, EnvRecord::Global(_)) {
+        let mut current = Some(env);
+        while let Some(record) = current {
+            match record.has_binding(&name) {
+                Ok(true) => {
+                    let value = match record.get_binding_value(&name, strict) {
+                        Ok(value) => value,
+                        Err(error) => {
+                            clear_global_cell(agent, atom);
+                            return Err(error);
+                        }
+                    };
+                    clear_global_cell(agent, atom);
+                    return Ok(value);
+                }
+                Ok(false) => current = record.outer(),
+                Err(_) => break,
+            }
+        }
+    }
     let resolved = resolve_binding_from(env, &name, strict).and_then(|reference| {
         let value = get_value(agent, &reference)?;
         Ok((value, reference))
@@ -3791,6 +3858,8 @@ thread_local! {
         const { RefCell::new(Vec::new()) };
     static VM2_FUNCTIONS: RefCell<HashMap<u64, Rc<FunctionTemplate>>> =
         RefCell::new(HashMap::new());
+    static VM2_CHUNK_CACHE: [Cell<ChunkCacheEntry>; CHUNK_CACHE_LEN] =
+        const { [const { Cell::new(ChunkCacheEntry::EMPTY) }; CHUNK_CACHE_LEN] };
 }
 
 struct Vm2RootSource;
@@ -3954,6 +4023,7 @@ mod tests {
             template_objects: Vec::new(),
             context_free: false,
             needs_this: false,
+            this_slot: None,
             script_slots: Vec::new().into_boxed_slice(),
             script_flushes: Vec::new(),
         }

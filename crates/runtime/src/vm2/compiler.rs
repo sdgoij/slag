@@ -210,7 +210,10 @@ struct Compiler {
     template_objects: Vec<syntax::ast::TemplateLiteral>,
     fuse: bool,
     is_function: bool,
+    is_arrow: bool,
     needs_this: bool,
+    captured_this: bool,
+    this_slot: Option<u8>,
     break_targets: Vec<BreakTarget>,
     env_depth: usize,
     script_slots: Option<ScriptSlotState>,
@@ -299,12 +302,38 @@ impl Compiler {
             template_objects: Vec::new(),
             fuse,
             is_function: false,
+            is_arrow: false,
             needs_this: false,
+            captured_this: false,
+            this_slot: None,
             break_targets: Vec::new(),
             env_depth: 0,
             script_slots: None,
             script_flushes: Vec::new(),
         }
+    }
+
+    fn rewrite_direct_this(&mut self) {
+        if !self.is_function
+            || !self.needs_this
+            || self.captured_this
+            || self.is_arrow
+            || self.max_reg >= 254
+        {
+            return;
+        }
+        let slot = self.max_reg as u8;
+        self.max_reg += 1;
+        let mut ip = 0;
+        while ip < self.code.len() {
+            let word = self.code[ip];
+            let (opcode, a, _, _) = super::bytecode::unpack(word);
+            if opcode == op::LOAD_THIS {
+                self.code[ip] = super::bytecode::pack(op::LOAD_LOCAL, a, slot, 0);
+            }
+            ip += 1 + usize::from(super::bytecode::has_imm(opcode));
+        }
+        self.this_slot = Some(slot);
     }
 
     fn finish(self) -> Chunk {
@@ -333,6 +362,7 @@ impl Compiler {
             .map(|_| std::cell::Cell::new(CallCell::default()))
             .collect();
         let context_free = self.is_function
+            && !self.needs_this
             && self.scope_defs.is_empty()
             && context_free_code(&self.code, &self.consts);
         let has_int_regions = !self.int_regions.is_empty();
@@ -357,6 +387,7 @@ impl Compiler {
             template_objects: self.template_objects,
             context_free,
             needs_this: self.needs_this,
+            this_slot: self.this_slot,
             script_slots,
             script_flushes: self.script_flushes,
         };
@@ -705,6 +736,7 @@ impl Compiler {
         };
         if creation == FunctionCreation::Arrow && template.chunk.needs_this {
             self.needs_this = true;
+            self.captured_this = true;
         }
         let index = self.functions.len();
         self.functions.push(Rc::new(template));
@@ -1567,7 +1599,7 @@ impl Compiler {
                     MemberProperty::Computed(key) => {
                         let mark = self.next_reg;
                         let key = self.compile_expr(key)?;
-                        self.emit(op::GET_PROP_COMPUTED, block, block + 1, key);
+                        self.emit(op::GET_INDEX, block, block + 1, key);
                         self.next_reg = mark;
                     }
                     MemberProperty::Private(_) => {
@@ -3199,6 +3231,7 @@ fn fallback_chunk(creation: FunctionCreation) -> Chunk {
         template_objects: Vec::new(),
         context_free: false,
         needs_this: creation == FunctionCreation::Arrow,
+        this_slot: None,
         script_slots: Vec::new().into_boxed_slice(),
         script_flushes: Vec::new(),
     }
@@ -3325,7 +3358,9 @@ fn build_function_template(
     let initial_slots = params_count.max(1);
     let mut compiler = Compiler::new(body_strict, params_count, initial_slots, fuse);
     compiler.is_function = true;
+    compiler.is_arrow = creation == FunctionCreation::Arrow;
     compiler.compile_function_body(&param_atoms, body_stmts.unwrap_or(&[]), arrow_expr)?;
+    compiler.rewrite_direct_this();
     let chunk = Rc::new(compiler.finish());
     Ok(FunctionTemplate {
         chunk,

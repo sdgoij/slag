@@ -1524,6 +1524,146 @@ mod tests {
     }
 
     #[test]
+    fn direct_this_slot_preserves_this_binding_modes() {
+        assert_number_both(
+            "var g = this;\n\
+             function f() { return this === g; }\n\
+             f() ? 1 : 0",
+            1.0,
+        );
+        assert_number_both(
+            "function f() { return this; }\n\
+             var o = {};\n\
+             f.call(o) === o ? 1 : 0",
+            1.0,
+        );
+        assert_number_both(
+            "\"use strict\";\n\
+             function f() { return this === undefined; }\n\
+             f() ? 1 : 0",
+            1.0,
+        );
+        assert_text_both("function f() { return typeof this; } f.call(5)", "object");
+        assert_number_both(
+            "\"use strict\";\n\
+             function F() { var a = () => this; return a(); }\n\
+             F.call(42) === 42 ? 1 : 0",
+            1.0,
+        );
+        assert_number_both(
+            "function C(x) { this.x = x; }\n\
+             new C(7).x",
+            7.0,
+        );
+    }
+
+    #[test]
+    fn non_leaf_calls_preserve_recursion_arity_and_extra_arguments() {
+        assert_number_both(
+            "function make(k) {\n\
+               return function rec(n) {\n\
+                 if (n < 2) { return this.x + k + n; }\n\
+                 return rec.call(this, n - 1) + rec.call(this, n - 2);\n\
+               };\n\
+             }\n\
+             make(10).call({ x: 100 }, 5)",
+            885.0,
+        );
+        assert_number_both(
+            "function f(a, b) {\n\
+               return (a === undefined ? 100 : 0) + (b === undefined ? 10 : 0) + this.z;\n\
+             }\n\
+             f.call({ z: 1 }, 5, 6, 7) * 1000 + f.call({ z: 1 })",
+            1111.0,
+        );
+    }
+
+    #[test]
+    fn non_leaf_calls_propagate_throws_across_frames() {
+        let source = "function deep(n) {\n\
+             if (n === 0) { throw 7; }\n\
+             return this.step + deep.call(this, n - 1);\n\
+           }\n\
+           var o = { step: 1, deep: deep };\n\
+           o.deep(4)";
+        for fuse in [true, false] {
+            let error = run_vm2_with_fusion(source, fuse).expect_err("throw must cross frames");
+            assert_eq!(error.value, Some(Value::Number(7.0)));
+        }
+    }
+
+    #[test]
+    fn non_leaf_calls_handle_rotating_closures_and_computed_callees() {
+        assert_number_both(
+            "function make(k) { return function (x) { return k + x; }; }\n\
+             var fns = [];\n\
+             for (var i = 0; i < 40; i++) { fns.push(make(i)); }\n\
+             var s = 0;\n\
+             for (var j = 0; j < 120; j++) { s += fns[j % 40](j); }\n\
+             s",
+            9480.0,
+        );
+        assert_number_both(
+            "var a = [function (x) { return x + 1; }, function (x) { return x + 2; }];\n\
+             var k = { toString: function () { return '1'; } };\n\
+             a[0](1) * 100 + a[k](1)",
+            203.0,
+        );
+    }
+
+    #[test]
+    fn non_leaf_calls_preserve_caller_int_regions() {
+        let source = "var o = { base: 1, add: function (x) { return this.base + x; } };\n\
+             function caller(n) {\n\
+               var s = 0;\n\
+               for (var i = 0; i < n; i++) { s = (s + i) | 0; }\n\
+               var t = 0;\n\
+               for (var j = 0; j < n; j++) { t = (t + o.add(j + s)) | 0; }\n\
+               var u = 0;\n\
+               for (var k = 0; k < n; k++) { u = (u + k) | 0; }\n\
+               return s + t + u;\n\
+             }\n\
+             caller(10)";
+        assert_number_both(source, 595.0);
+        let chunk = compiled_chunk(source, true);
+        assert!(
+            chunk
+                .functions
+                .iter()
+                .any(|template| template.chunk.has_int_regions)
+        );
+    }
+
+    #[test]
+    fn non_leaf_calls_survive_gc_stress() {
+        let mut agent = Agent::new();
+        let realm = agent.initialize_host_defined_realm().expect("realm");
+        agent.set_gc_stress(true);
+        let result = eval_vm2_in_realm(
+            &mut agent,
+            realm,
+            "function make(k) {\n\
+               return function (x) {\n\
+                 this.total = (this.total | 0) + k + x;\n\
+                 return this;\n\
+               };\n\
+             }\n\
+             var s = 0;\n\
+             for (var i = 0; i < 40; i++) {\n\
+               var obj = { total: 0, f: make(i) };\n\
+               var r = [{ v: i }, { v: i + 1 }];\n\
+               obj.f(1);\n\
+               s += obj.total + r[0].v + r[1].v;\n\
+             }\n\
+             s",
+            true,
+        );
+        agent.set_gc_stress(false);
+        let value = result.expect("gc-stress non-leaf calls");
+        assert_eq!(value.as_number(), Some(2420.0));
+    }
+
+    #[test]
     fn for_head_let_closure_capture_is_per_iteration() {
         assert_eq!(
             number(

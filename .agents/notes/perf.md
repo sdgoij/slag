@@ -226,6 +226,17 @@ keeping the leaf-call path inline, and compiling discarded `for` updates
 through the prefix path recovered string to 47.4 ns/op and call to 39.7 ns/op
 (paired baseline/candidate, rounds 5).
 
+Non-leaf VM2 calls then got a direct `this` frame slot for ordinary functions
+without arrow capture (skipping the function environment and `bind_this_value`),
+a direct-mapped 256-entry chunk cache used from the cold call-site miss path
+for rotating closures, `GET_INDEX` lowering for computed callee members, and a
+`Reference`-free non-global binding read in `load_global_slow`. Direct
+single-file `SLAG_VM=2` timings improved closure_capture 345.8 to 160.1 ms
+(2.16x), method_call 356.8 to 218.7 ms (1.63x), recursive_fib 245.5 to 210.8 ms
+(1.16x) and construct_churn about 1.38x. Note that `--corpus` times go through
+the host's default-IR `bench` call path and are insensitive to VM2 changes;
+measure direct scripts with `SLAG_VM=2` for interpreter A/B.
+
 The remaining VM2 lag on large programs is outside the steady rows: generic
 non-leaf calls still take the `FrameOutcome::Call` round trip, member reads
 outside int regions still probe the engine cell, and the object layout is still

@@ -389,6 +389,9 @@ pub struct Chunk {
     /// The body observes `this` itself or through a nested arrow function, so
     /// an ordinary function call must create and bind a function environment.
     pub needs_this: bool,
+    /// The frame slot holding `this` directly when the body has no nested
+    /// arrow observing it; `None` when `this` resolves through the environment.
+    pub this_slot: Option<u8>,
     /// The declared script slots and their global names, in slot order, for
     /// `SCRIPT_RELOAD` and intrinsic fallback syncs.
     pub script_slots: Box<[ScriptSlotPair]>,
