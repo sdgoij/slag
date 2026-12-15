@@ -1050,3 +1050,32 @@ jitless; `control/for_in.js` 0.985x; `objects/warm_store.js` 1.021x;
 `SLAG_VM=2` language 23726/23726, built-ins 23821/23821, annexB 1086/1086,
 intl402 3365/3365; runtime lib suite 1369 passed; clippy -D warnings and
 cargo fmt clean.
+
+## 2026-12-15 — VM2 masked-index and nested read superinstructions
+
+`opcost/dyn_key_read.js` (`s = (s + props[strs[k & 3]]) | 0`) was the top
+remaining laggard at ~1.10x. The loop prelude `k = i & MASK` and the nested
+computed accumulation each dispatched one op at a time (14 dispatches per
+iteration), and expression statements whose assignment result is discarded
+still emitted a result `MOVE` (`s = ... | 0;`, `o.d = i;`).
+
+- `compile_expr_discard` routes `ExprKind::Assign` through a discard flag in
+`compile_assign_inner` / `compile_assign_member`, suppressing the trailing
+result `MOVE` for both identifier and member assignments.
+- `LoadLoadAndStore` fuses `Load, Load, BIT_AND_NUM, Store` (the `k = i & MASK`
+prelude).
+- `AddNestedMaskedIndex` fuses the 9-step
+`Load, Load, Load, Load, LOAD_IMM, BIT_AND_NUM, GET_INDEX, GET_INDEX, ADD_NUM`
+nested read accumulation (`acc + obj[table[k & mask]]`); its executor body is
+out of line so `run_frame` does not grow (an inlined first cut moved
+`warm_store`/`compound_assign` by ~4–7% through layout). A `LoadImmAdd`
+pattern was tried and dropped (no measurable win, extra arm).
+
+Paired timing (direct file runs, rounds=7): `opcost/dyn_key_read.js`
+1.10x -> 0.947x default jitless (1M variant 1.17x -> 0.928x);
+`opcost/element_write.js` 1.05x; `objects/compound_assign.js` 1.063x;
+`language/statements/for-in/head-let-fresh-binding-per-iteration.js` 1.014x;
+`objects/warm_store.js` 1.075x; `opcost/baseline.js` 0.953x. Corpus
+differential 83 files, 0 mismatches; test262 under `SLAG_VM=2` language
+23726/23726, built-ins 23821/23821, annexB 1086/1086, intl402 3365/3365;
+runtime lib suite 1369 passed; clippy -D warnings and cargo fmt clean.

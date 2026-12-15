@@ -330,6 +330,24 @@ pub static PATTERNS: &[(SuperKind, &[PatternElem])] = &[
             Store,
         ],
     ),
+    (
+        SuperKind::LoadLoadAndStore,
+        &[Load, Load, Exact(op::BIT_AND_NUM), Store],
+    ),
+    (
+        SuperKind::AddNestedMaskedIndex,
+        &[
+            Load,
+            Load,
+            Load,
+            Load,
+            Exact(op::LOAD_IMM),
+            Exact(op::BIT_AND_NUM),
+            Exact(op::GET_INDEX),
+            Exact(op::GET_INDEX),
+            Exact(op::ADD_NUM),
+        ],
+    ),
 ];
 
 #[derive(Clone, Copy)]

@@ -1441,6 +1441,16 @@ impl Compiler {
         target: &Expr,
         value: &Expr,
     ) -> Result<u8, JsError> {
+        self.compile_assign_inner(assign, target, value, false)
+    }
+
+    fn compile_assign_inner(
+        &mut self,
+        assign: AssignOp,
+        target: &Expr,
+        value: &Expr,
+        discard: bool,
+    ) -> Result<u8, JsError> {
         match &target.kind {
             ExprKind::Ident(atom) => {
                 let dest = self.alloc()?;
@@ -1454,7 +1464,9 @@ impl Compiler {
                                 self.emit_set_function_name(value, *atom);
                             }
                             self.emit_store_binding(*atom, binding, value);
-                            self.emit(op::MOVE, dest, value, 0);
+                            if !discard {
+                                self.emit(op::MOVE, dest, value, 0);
+                            }
                         }
                         AssignOp::AndAssign | AssignOp::OrAssign | AssignOp::NullishAssign => {
                             return self.unsupported("logical assignment");
@@ -1479,7 +1491,9 @@ impl Compiler {
                                 self.emit_set_function_name(value, *atom);
                             }
                             self.emit_imm(op::STORE_GLOBAL_CHECKED, value, status, 0, name);
-                            self.emit(op::MOVE, dest, value, 0);
+                            if !discard {
+                                self.emit(op::MOVE, dest, value, 0);
+                            }
                         }
                         AssignOp::AndAssign | AssignOp::OrAssign | AssignOp::NullishAssign => {
                             return self.unsupported("logical assignment");
@@ -1497,7 +1511,7 @@ impl Compiler {
                 self.next_reg = base;
                 Ok(dest)
             }
-            ExprKind::Member(member) => self.compile_assign_member(assign, member, value),
+            ExprKind::Member(member) => self.compile_assign_member(assign, member, value, discard),
             _ => self.unsupported("this assignment target"),
         }
     }
@@ -1507,6 +1521,7 @@ impl Compiler {
         assign: AssignOp,
         member: &MemberExpr,
         value: &Expr,
+        discard: bool,
     ) -> Result<u8, JsError> {
         if member.optional {
             return self.unsupported("optional chaining");
@@ -1535,7 +1550,9 @@ impl Compiler {
             AssignOp::Assign => {
                 let value = self.compile_expr(value)?;
                 self.emit_set(object, &key, value);
-                self.emit(op::MOVE, dest, value, 0);
+                if !discard {
+                    self.emit(op::MOVE, dest, value, 0);
+                }
             }
             AssignOp::AndAssign | AssignOp::OrAssign | AssignOp::NullishAssign => {
                 return self.unsupported("logical assignment");
@@ -1560,6 +1577,10 @@ impl Compiler {
                 ExprKind::Paren(inner) => current = inner,
                 ExprKind::Update { op, target, .. } => {
                     self.compile_update(*op, true, target)?;
+                    return Ok(());
+                }
+                ExprKind::Assign { op, target, value } => {
+                    self.compile_assign_inner(*op, target, value, true)?;
                     return Ok(());
                 }
                 _ => {

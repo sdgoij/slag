@@ -1955,6 +1955,25 @@ fn run_frame(
                 )?;
                 super_store_step(agent, chunk, env, global_cells, regs, &s[5], strict)?;
             }
+            op::SUPER_LOAD_LOAD_AND_STORE => {
+                let insn = super_insn!();
+                let s = &insn.steps;
+                super_load_step(agent, chunk, env, global_cells, regs, &s[0], strict)?;
+                super_load_step(agent, chunk, env, global_cells, regs, &s[1], strict)?;
+                fast_binary_reg(
+                    agent,
+                    regs,
+                    s[2].a as usize,
+                    s[2].b as usize,
+                    s[2].c as usize,
+                    BinaryOp::BitAnd,
+                )?;
+                super_store_step(agent, chunk, env, global_cells, regs, &s[3], strict)?;
+            }
+            op::SUPER_ADD_NESTED_MASKED_INDEX => {
+                let insn = super_insn!();
+                super_add_nested_masked_index(agent, chunk, env, global_cells, regs, insn, strict)?;
+            }
             op::SUPER_GLOBAL_GLOBAL_GET_PROP => {
                 let insn = super_insn!();
                 let s = &insn.steps;
@@ -5188,6 +5207,56 @@ fn store_global_reg(
             Err(error)
         }
     }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn super_add_nested_masked_index(
+    agent: &mut crate::agent::Agent,
+    chunk: &Chunk,
+    env: EnvRef,
+    global_cells: GlobalCells,
+    registers: &mut [Value],
+    insn: &super::bytecode::SuperInsn,
+    strict: bool,
+) -> Result<(), JsError> {
+    let s = &insn.steps;
+    super_load_step(agent, chunk, env, global_cells, registers, &s[0], strict)?;
+    super_load_step(agent, chunk, env, global_cells, registers, &s[1], strict)?;
+    super_load_step(agent, chunk, env, global_cells, registers, &s[2], strict)?;
+    super_load_step(agent, chunk, env, global_cells, registers, &s[3], strict)?;
+    load_imm_reg(registers, s[4].a as usize, s[4].imm);
+    fast_binary_reg(
+        agent,
+        registers,
+        s[5].a as usize,
+        s[5].b as usize,
+        s[5].c as usize,
+        BinaryOp::BitAnd,
+    )?;
+    get_indexed_property_reg(
+        agent,
+        registers,
+        s[6].a as usize,
+        s[6].b as usize,
+        s[6].c as usize,
+    )?;
+    get_indexed_property_reg(
+        agent,
+        registers,
+        s[7].a as usize,
+        s[7].b as usize,
+        s[7].c as usize,
+    )?;
+    fast_binary_reg(
+        agent,
+        registers,
+        s[8].a as usize,
+        s[8].b as usize,
+        s[8].c as usize,
+        BinaryOp::Add,
+    )?;
+    Ok(())
 }
 
 #[inline(always)]
