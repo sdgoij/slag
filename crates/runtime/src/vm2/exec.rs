@@ -54,6 +54,7 @@ pub fn run(agent: &mut crate::agent::Agent, chunk: Chunk) -> Result<Value, JsErr
         builder: BuilderState::new(),
         for_in: Vec::new(),
         for_in_base: 0,
+        handlers: Vec::new(),
     });
     let mut state = ExecState {
         stack,
@@ -255,6 +256,13 @@ struct ForInCursor {
     active: bool,
 }
 
+struct TryHandler {
+    catch_ip: u32,
+    env: EnvRef,
+    env_stack_len: u32,
+    err_reg: u8,
+}
+
 struct Frame {
     chunk: ChunkRef,
     env: EnvRef,
@@ -266,6 +274,7 @@ struct Frame {
     builder: BuilderState,
     for_in: Vec<ForInCursor>,
     for_in_base: usize,
+    handlers: Vec<TryHandler>,
 }
 
 struct ExecState {
@@ -336,15 +345,29 @@ fn execute(agent: &mut crate::agent::Agent, state: &mut ExecState) -> Result<Val
         ) {
             Ok(outcome) => outcome,
             Err(error) => {
-                if let Some(frame) = frames.last_mut()
-                    && frame.builder.active
-                {
-                    let base = frame.base as usize;
-                    if let Some(regs) = stack.get_mut(base..) {
-                        frame.builder.materialize(regs);
+                match route_vm2_error(
+                    agent,
+                    stack,
+                    ints,
+                    env_stack,
+                    frames,
+                    stack_root,
+                    for_in_roots,
+                    *error,
+                ) {
+                    Ok(()) => continue,
+                    Err(error) => {
+                        if let Some(frame) = frames.last_mut()
+                            && frame.builder.active
+                        {
+                            let base = frame.base as usize;
+                            if let Some(regs) = stack.get_mut(base..) {
+                                frame.builder.materialize(regs);
+                            }
+                        }
+                        return Err(error);
                     }
                 }
-                return Err(*error);
             }
         };
         match outcome {
@@ -412,6 +435,66 @@ fn execute(agent: &mut crate::agent::Agent, state: &mut ExecState) -> Result<Val
                 return Err(malformed("function chunk fell off its end"));
             }
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn route_vm2_error(
+    agent: &mut crate::agent::Agent,
+    stack: &mut Vec<Value>,
+    ints: &mut Vec<f64>,
+    env_stack: &mut Vec<EnvRef>,
+    frames: &mut Vec<Frame>,
+    stack_root: &StackRoot,
+    for_in_roots: &ForInRoots,
+    mut error: JsError,
+) -> Result<(), JsError> {
+    loop {
+        if error.value.is_none() {
+            let value = crate::builtins::error::to_throwable(agent, &error)?;
+            error = error.with_value(value);
+        }
+        let Some(frame) = frames.last_mut() else {
+            return Err(error);
+        };
+        if let Some(handler) = frame.handlers.pop() {
+            let base = frame.base as usize;
+            if frame.builder.active
+                && let Some(regs) = stack.get_mut(base..)
+            {
+                frame.builder.materialize(regs);
+            }
+            let thrown = crate::promise::error_value(agent, &error);
+            env_stack.truncate(handler.env_stack_len as usize);
+            agent.running_context_mut()?.lexical_environment = handler.env;
+            frame.env = handler.env;
+            frame.ip = handler.catch_ip;
+            let Some(slot) = stack.get_mut(base + handler.err_reg as usize) else {
+                return Err(malformed("catch register out of range"));
+            };
+            *slot = thrown;
+            return Ok(());
+        }
+        if frames.len() == 1 {
+            return Err(error);
+        }
+        let Some(returning) = frames.pop() else {
+            return Err(error);
+        };
+        if returning.flags & FRAME_CONTEXT_PUSHED != 0 {
+            agent.roots.execution_context_stack.pop();
+        }
+        env_stack.truncate(returning.env_stack_base as usize);
+        for_in_roots
+            .lists
+            .borrow_mut()
+            .truncate(returning.for_in_base);
+        let base = returning.base as usize;
+        stack.truncate(base);
+        if ints.len() > base {
+            ints.truncate(base);
+        }
+        stack_root.set_len(stack.len());
     }
 }
 
@@ -592,6 +675,7 @@ fn push_vm2_frame(
         builder: BuilderState::new(),
         for_in: Vec::new(),
         for_in_base,
+        handlers: Vec::new(),
     });
     Ok(())
 }
@@ -615,6 +699,7 @@ fn run_frame(
         flags: frame_flags,
         builder,
         for_in: frame_for_in,
+        handlers: frame_handlers,
         ..
     } = frame;
     let base = *frame_base as usize;
@@ -1201,6 +1286,32 @@ fn run_frame(
             }
             op::THROW => {
                 return Err(crate::flow::uncaught_error(regs[a]).into());
+            }
+            op::TRY_PUSH => {
+                let catch_ip = imm!();
+                frame_handlers.push(TryHandler {
+                    catch_ip,
+                    env,
+                    env_stack_len: env_stack.len() as u32,
+                    err_reg: a as u8,
+                });
+            }
+            op::TRY_POP => {
+                if frame_handlers.pop().is_none() {
+                    return Err(malformed("try handler stack underflow").into());
+                }
+            }
+            op::CHECK_PROP_KEY => {
+                let base = regs[a];
+                if matches!(base.kind(), ValueKind::Null | ValueKind::Undefined) {
+                    return Err(JsError::new(
+                        ErrorKind::TypeError,
+                        "Cannot read properties of null".into(),
+                    )
+                    .into());
+                }
+                let key = regs[b];
+                regs[b] = convert_to_property_key(agent, key)?;
             }
             op::INIT_TDZ => {
                 regs[a] = Value::uninitialized();
@@ -5851,6 +5962,12 @@ fn get_indexed_property_slow(
     base_value: Value,
     index: Value,
 ) -> Result<(), JsError> {
+    if matches!(base_value.kind(), ValueKind::Null | ValueKind::Undefined) {
+        return Err(JsError::new(
+            ErrorKind::TypeError,
+            "Cannot read properties of null".into(),
+        ));
+    }
     let key = index_key(agent, index)?;
     let value = match (&key, base_value.kind()) {
         (PropertyKey::String(atom), ValueKind::Object(_) | ValueKind::Function(_)) => {
@@ -5927,6 +6044,12 @@ fn set_indexed_property_slow(
     stored: Value,
     strict: bool,
 ) -> Result<(), JsError> {
+    if matches!(base_value.kind(), ValueKind::Null | ValueKind::Undefined) {
+        return Err(JsError::new(
+            ErrorKind::TypeError,
+            "Cannot set properties of null".into(),
+        ));
+    }
     let key = index_key(agent, index)?;
     if let PropertyKey::String(atom) = key
         && crate::ir::Vm::fresh_store_atom(agent, &base_value, atom, stored)?
@@ -6631,6 +6754,7 @@ mod tests {
             builder: BuilderState::new(),
             for_in: Vec::new(),
             for_in_base: 0,
+            handlers: Vec::new(),
         }];
         let mut stack = vec![Value::Undefined, Value::Number(5.0)];
         let stack_root = StackRoot::new(&stack);

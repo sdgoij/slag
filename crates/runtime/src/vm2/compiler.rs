@@ -180,6 +180,7 @@ struct ScriptSlot {
 struct BreakTarget {
     jumps: Vec<usize>,
     env_depth: usize,
+    try_depth: usize,
 }
 
 struct LexicalScope {
@@ -232,6 +233,7 @@ struct Compiler {
     this_slot: Option<u8>,
     break_targets: Vec<BreakTarget>,
     env_depth: usize,
+    try_depth: usize,
     script_slots: Option<ScriptSlotState>,
     script_flushes: Vec<Box<[ScriptSlotPair]>>,
     this_writes: (usize, [crux::AtomId; 4]),
@@ -339,6 +341,7 @@ impl Compiler {
             this_slot: None,
             break_targets: Vec::new(),
             env_depth: 0,
+            try_depth: 0,
             script_slots: None,
             script_flushes: Vec::new(),
             this_writes: (0, [0; 4]),
@@ -1544,10 +1547,6 @@ impl Compiler {
         let base = self.next_reg;
         let object = self.compile_expr(&member.object)?;
         let key = self.compile_key(member)?;
-        if let Key::Computed(register) = &key {
-            let register = *register;
-            self.emit(op::TO_PROPERTY_KEY, register, register, 0);
-        }
         match assign {
             AssignOp::Assign => {
                 let value = self.compile_expr(value)?;
@@ -1560,6 +1559,9 @@ impl Compiler {
                 return self.unsupported("logical assignment");
             }
             _ => {
+                if let Key::Computed(register) = &key {
+                    self.emit(op::CHECK_PROP_KEY, object, *register, 0);
+                }
                 let old = self.alloc()?;
                 self.emit_get(old, object, &key);
                 let value = self.compile_expr(value)?;
@@ -1651,8 +1653,7 @@ impl Compiler {
                 let object = self.compile_expr(&member.object)?;
                 let key = self.compile_key(member)?;
                 if let Key::Computed(register) = &key {
-                    let register = *register;
-                    self.emit(op::TO_PROPERTY_KEY, register, register, 0);
+                    self.emit(op::CHECK_PROP_KEY, object, *register, 0);
                 }
                 if prefix {
                     self.emit_get(dest, object, &key);
@@ -2205,12 +2206,20 @@ impl Compiler {
             StmtKind::ClassDecl(_) => self.unsupported("class declarations"),
             StmtKind::Labeled { .. } => self.unsupported("labelled statements"),
             StmtKind::Break(None) => {
-                let Some(target) = self.break_targets.last() else {
+                let Some((target_env, target_try)) = self
+                    .break_targets
+                    .last()
+                    .map(|target| (target.env_depth, target.try_depth))
+                else {
                     return self.unsupported("`break`");
                 };
-                let exit_count = self.env_depth.saturating_sub(target.env_depth);
+                let exit_count = self.env_depth.saturating_sub(target_env);
                 for _ in 0..exit_count {
                     self.emit(op::EXIT_SCOPE, 0, 0, 0);
+                }
+                let try_exits = self.try_depth.saturating_sub(target_try);
+                for _ in 0..try_exits {
+                    self.emit(op::TRY_POP, 0, 0, 0);
                 }
                 let at = self.emit_imm(op::JUMP, 0, 0, 0, 0);
                 if let Some(target) = self.break_targets.last_mut() {
@@ -2227,7 +2236,11 @@ impl Compiler {
                 result
             }
             StmtKind::ForOf { .. } => self.unsupported("`for-of`"),
-            StmtKind::Try { .. } => self.unsupported("`try` statements"),
+            StmtKind::Try {
+                block,
+                handler,
+                finalizer,
+            } => self.compile_try(block, handler.as_ref(), finalizer.as_ref()),
             StmtKind::Switch {
                 discriminant,
                 cases,
@@ -2279,6 +2292,7 @@ impl Compiler {
         self.break_targets.push(BreakTarget {
             jumps: Vec::new(),
             env_depth: break_env_depth,
+            try_depth: self.try_depth,
         });
         let body_mark = test_mark.max(self.locals_top);
         self.next_reg = body_mark;
@@ -2310,7 +2324,72 @@ impl Compiler {
         Ok(())
     }
 
+    fn compile_try(
+        &mut self,
+        block: &syntax::ast::Block,
+        handler: Option<&syntax::ast::CatchClause>,
+        finalizer: Option<&syntax::ast::Block>,
+    ) -> Result<(), JsError> {
+        if finalizer.is_some() {
+            return self.unsupported("try/finally");
+        }
+        let Some(handler) = handler else {
+            return self.unsupported("try without catch");
+        };
+        let locals_mark = self.locals_top;
+        let mark = self.next_reg.max(self.locals_top);
+        self.next_reg = mark;
+        let err_reg = self.alloc_local()?;
+        let body_mark = self.next_reg.max(self.locals_top);
+        let push = self.emit_imm(op::TRY_PUSH, err_reg, 0, 0, 0);
+        self.try_depth += 1;
+        let body_result = self.compile_block(block);
+        self.try_depth -= 1;
+        body_result?;
+        self.emit(op::TRY_POP, 0, 0, 0);
+        let skip = self.emit_imm(op::JUMP, 0, 0, 0, 0);
+        let catch_at = self.here();
+        self.patch(push, catch_at);
+        self.next_reg = body_mark;
+        let param = match &handler.param {
+            Some(pattern) => Some(pattern_atom(pattern)?),
+            None => None,
+        };
+        let stmts: Vec<&Stmt> = handler.body.stmts.iter().collect();
+        let scope =
+            self.enter_lexical_scope_with(&stmts, param.map(|atom| (atom, BindingKind::Let)))?;
+        if let Some(atom) = param {
+            let Some(binding) = self.resolve_local(atom) else {
+                return self.unsupported("catch binding outside its scope");
+            };
+            self.emit_init_binding(atom, binding, err_reg);
+        }
+        let catch_mark = self.next_reg.max(self.locals_top);
+        self.next_reg = catch_mark;
+        let catch_result: Result<(), JsError> = handler
+            .body
+            .stmts
+            .iter()
+            .try_for_each(|stmt| self.compile_stmt(stmt));
+        self.next_reg = catch_mark.max(self.locals_top);
+        self.leave_lexical_scope(scope);
+        catch_result?;
+        let end = self.here();
+        self.patch(skip, end);
+        self.locals_top = locals_mark;
+        self.next_reg = mark.max(self.locals_top);
+        Ok(())
+    }
+
     fn enter_lexical_scope(&mut self, stmts: &[&Stmt]) -> Result<LexicalScope, JsError> {
+        self.enter_lexical_scope_with(stmts, None)
+    }
+
+    fn enter_lexical_scope_with(
+        &mut self,
+        stmts: &[&Stmt],
+        extra: Option<(crux::AtomId, BindingKind)>,
+    ) -> Result<LexicalScope, JsError> {
         let locals_mark = self.locals_top;
         let next_mark = self.next_reg;
         let mut captured = HashSet::new();
@@ -2340,6 +2419,9 @@ impl Compiler {
                 function,
             });
         };
+        if let Some((atom, kind)) = extra {
+            upsert(atom, kind, None);
+        }
         for stmt in stmts {
             match &stmt.kind {
                 StmtKind::VarDecl { kind, decls } if *kind != VarDeclKind::Var => {

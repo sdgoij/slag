@@ -371,6 +371,15 @@ pub mod op {
     /// Advance frame cursor `c` (base object in `r[b]`), writing the next live
     /// key into `r[a]`, or jumping to `imm` when exhausted.
     pub const FOR_IN_NEXT: u8 = FOR_IN_BEGIN + 1;
+    /// Enter a catch region: push a handler jumping to `imm` and writing the
+    /// thrown value into `r[a]`; snapshots the current environment.
+    pub const TRY_PUSH: u8 = FOR_IN_NEXT + 1;
+    /// Leave the innermost catch region normally.
+    pub const TRY_POP: u8 = TRY_PUSH + 1;
+    /// Check `r[a]` is not nullish, then convert `r[b]` in place to a
+    /// property-key value; for compound computed references, after the
+    /// nullish check and once for both the read and the write.
+    pub const CHECK_PROP_KEY: u8 = TRY_POP + 1;
 }
 
 const MAX_SUPER_STEPS: usize = 9;
@@ -840,6 +849,7 @@ pub const fn has_imm(opcode: u8) -> bool {
             | op::SET_FUNCTION_NAME
             | op::BUILDER_ENTER
             | op::FOR_IN_NEXT
+            | op::TRY_PUSH
     ) || (opcode >= op::SUPER_FIRST && opcode <= op::SUPER_LAST)
 }
 

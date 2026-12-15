@@ -380,6 +380,7 @@ fn is_jump(opcode: u8) -> bool {
             | op::INT_DEC_JUMP
             | op::BUILDER_ENTER
             | op::FOR_IN_NEXT
+            | op::TRY_PUSH
     )
 }
 

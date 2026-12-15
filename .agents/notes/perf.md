@@ -1147,3 +1147,35 @@ Paired timing (direct file runs, rounds=7):
 test262 under `SLAG_VM=2` language 23726/23726, built-ins 23821/23821,
 annexB 1086/1086, intl402 3365/3365; runtime lib suite 1369 passed; clippy
 -D warnings and cargo fmt clean.
+
+## 2026-12-15 — VM2 native try/catch lowering
+
+VM2 rejected any `try` statement, so every function containing one fell back
+to the legacy Step engine; the test262 harness preludes (`assert.throws`) and
+`control/try_catch_loop.js` therefore never exercised VM2.
+
+- New `TRY_PUSH`/`TRY_POP` opcodes keep per-frame handler records (catch pc,
+env at entry, env-stack length, error register). `TRY_PUSH` targets are
+protected and relocated by superinstruction fusion. On a `run_frame` error,
+`route_vm2_error` converts a kind-only error to a realm throwable at the
+throwing frame before unwinding, pops frames/contexts/env slots/for-in roots,
+and resumes the catching frame at its catch pc with the thrown value in the
+handler's register. Break paths pop handlers statically via `try_depth`.
+- The compiler lowers `try { } catch (e) { }` when there is no finalizer and
+the catch pattern is a simple identifier (empty catch and register/env
+bindings both work). `try/finally` still falls back.
+- Enabling try/catch exposed a pre-existing computed-member evaluation-order
+divergence in VM2: computed assignment/update keys were converted with
+`TO_PROPERTY_KEY` before the RHS/nullish check. Added `CHECK_PROP_KEY` (nullish
+check then in-place conversion) for compound/update refs and deferred simple
+assignment conversion to `SET_INDEX`; `get_indexed_property_slow` and
+`set_indexed_property_slow` now nullish-check before key conversion.
+
+Paired timing (direct file runs, rounds=5): `control/try_catch_loop.js`
+~1.05x fallback -> 0.661x default jitless; `language/statements/try/completion-values.js`
+still 1.005x (finally paths fall back); `opcost/baseline.js` 0.953x;
+`objects/compound_assign.js` 1.076x. Corpus differential 83 files, 0
+mismatches; test262 under `SLAG_VM=2` language 23726/23726, built-ins
+23821/23821 (incl. cross-realm `Proxy/revocable/tco-fn-realm`), annexB
+1086/1086, intl402 3365/3365; runtime lib suite 1369 passed; clippy -D
+warnings and cargo fmt clean.
