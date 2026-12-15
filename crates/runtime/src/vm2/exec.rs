@@ -51,6 +51,7 @@ pub fn run(agent: &mut crate::agent::Agent, chunk: Chunk) -> Result<Value, JsErr
         env_stack_base: 0,
         return_dest: 0,
         flags: if strict { FRAME_STRICT } else { 0 },
+        builder: BuilderState::new(),
     });
     let mut state = ExecState {
         stack,
@@ -140,6 +141,103 @@ impl StackRoot {
     }
 }
 
+struct BuilderState {
+    active: bool,
+    slot: usize,
+    buf: Vec<u16>,
+    rhs_ok: bool,
+    rhs_bits: u64,
+    rhs_unit: u16,
+}
+
+impl BuilderState {
+    fn new() -> Self {
+        Self {
+            active: false,
+            slot: 0,
+            buf: Vec::new(),
+            rhs_ok: false,
+            rhs_bits: 0,
+            rhs_unit: 0,
+        }
+    }
+
+    fn bind(&mut self, slot: usize, text: &Handle<JsString>) {
+        self.buf.clear();
+        self.buf.extend_from_slice(text.as_slice());
+        self.slot = slot;
+        self.active = true;
+        self.rhs_ok = false;
+    }
+
+    fn materialize(&mut self, regs: &mut [Value]) {
+        if !self.active {
+            return;
+        }
+        let text = Handle::new(JsString::from_utf16(&self.buf));
+        if let Some(slot) = regs.get_mut(self.slot) {
+            *slot = Value::String(text);
+        }
+        self.active = false;
+        self.buf.clear();
+        self.rhs_ok = false;
+    }
+
+    fn append(
+        &mut self,
+        agent: &mut crate::agent::Agent,
+        regs: &mut [Value],
+        slot: usize,
+        right: Value,
+    ) -> Result<(), JsError> {
+        if self.active
+            && self.slot == slot
+            && let Some(text) = right.as_string()
+        {
+            let bits = right.bits();
+            if self.rhs_ok && self.rhs_bits == bits {
+                self.buf.push(self.rhs_unit);
+                return Ok(());
+            }
+            let units = text.as_slice();
+            if units.len() == 1 {
+                self.rhs_ok = true;
+                self.rhs_bits = bits;
+                self.rhs_unit = units[0];
+            } else {
+                self.rhs_ok = false;
+            }
+            self.buf.extend_from_slice(units);
+            return Ok(());
+        }
+        if self.active {
+            self.materialize(regs);
+        }
+        let left = regs[slot];
+        let result = fast_binary_value(agent, BinaryOp::Add, left, right)?;
+        regs[slot] = result;
+        Ok(())
+    }
+
+    fn length(
+        &self,
+        agent: &mut crate::agent::Agent,
+        regs: &mut [Value],
+        dest: usize,
+        slot: usize,
+    ) -> Result<(), JsError> {
+        if self.active && self.slot == slot {
+            regs[dest] = Value::Number(self.buf.len() as f64);
+            return Ok(());
+        }
+        let base = regs[slot];
+        let key = PropertyKey::String(crux::string::length_atom());
+        let value = crate::context::get_property_key(agent, &base, &key, base)?;
+        regs[dest] = value;
+        Ok(())
+    }
+}
+
 struct Frame {
     chunk: ChunkRef,
     env: EnvRef,
@@ -148,6 +246,7 @@ struct Frame {
     env_stack_base: u32,
     return_dest: u8,
     flags: u8,
+    builder: BuilderState,
 }
 
 struct ExecState {
@@ -204,7 +303,7 @@ fn execute(agent: &mut crate::agent::Agent, state: &mut ExecState) -> Result<Val
         let Some(frame) = frames.last_mut() else {
             return Err(malformed("no active frame"));
         };
-        let outcome = run_frame(
+        let outcome = match run_frame(
             agent,
             stack,
             ints,
@@ -212,10 +311,30 @@ fn execute(agent: &mut crate::agent::Agent, state: &mut ExecState) -> Result<Val
             leaf_regs,
             frame,
             pending_call,
-        )
-        .map_err(|error| *error)?;
+        ) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                if let Some(frame) = frames.last_mut()
+                    && frame.builder.active
+                {
+                    let base = frame.base as usize;
+                    if let Some(regs) = stack.get_mut(base..) {
+                        frame.builder.materialize(regs);
+                    }
+                }
+                return Err(*error);
+            }
+        };
         match outcome {
             FrameOutcome::Return(value) => {
+                if let Some(frame) = frames.last_mut()
+                    && frame.builder.active
+                {
+                    let base = frame.base as usize;
+                    if let Some(regs) = stack.get_mut(base..) {
+                        frame.builder.materialize(regs);
+                    }
+                }
                 let Some(returning) = frames.pop() else {
                     return Err(malformed("no frame to return from"));
                 };
@@ -442,6 +561,7 @@ fn push_vm2_frame(
         env_stack_base,
         return_dest: setup.return_dest,
         flags,
+        builder: BuilderState::new(),
     });
     Ok(())
 }
@@ -461,6 +581,7 @@ fn run_frame(
         ip: frame_ip,
         base: frame_base,
         flags: frame_flags,
+        builder,
         ..
     } = frame;
     let base = *frame_base as usize;
@@ -1212,6 +1333,32 @@ fn run_frame(
                 };
                 backward_safe_point(agent, target, ip, &mut backward_ticks)?;
                 ip = target;
+            }
+            op::BUILDER_ENTER => {
+                let fallback = imm!() as usize;
+                let slot = a;
+                let guard1 = b;
+                let guard2 = c;
+                let guards_ok = (guard1 == 255 || regs.get(guard1).is_some_and(|v| v.is_number()))
+                    && (guard2 == 255 || regs.get(guard2).is_some_and(|v| v.is_number()));
+                let text = regs[slot].as_string();
+                if builder.active || !guards_ok || text.is_none() {
+                    ip = fallback;
+                } else if let Some(text) = text {
+                    builder.bind(slot, &text);
+                }
+            }
+            op::BUILDER_APPEND => {
+                let value = regs[b];
+                builder.append(agent, regs, a, value)?;
+            }
+            op::BUILDER_LENGTH => {
+                builder.length(agent, regs, a, b)?;
+            }
+            op::BUILDER_STORE => {
+                if builder.active {
+                    builder.materialize(regs);
+                }
             }
             op::INT_GET_PROP => {
                 let name = imm!();
@@ -5751,6 +5898,7 @@ mod tests {
             env_stack_base: 0,
             return_dest: 0,
             flags: 0,
+            builder: BuilderState::new(),
         }];
         let mut stack = vec![Value::Undefined, Value::Number(5.0)];
         let stack_root = StackRoot::new(&stack);

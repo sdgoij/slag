@@ -221,6 +221,18 @@ struct Compiler {
     script_slots: Option<ScriptSlotState>,
     script_flushes: Vec<Box<[ScriptSlotPair]>>,
     this_writes: (usize, [crux::AtomId; 4]),
+    builder: Option<BuilderCtx>,
+}
+
+#[derive(Clone, Copy)]
+struct BuilderCtx {
+    slot: u8,
+}
+
+struct BuilderLoopPlan {
+    slot: u8,
+    guard1: u8,
+    guard2: u8,
 }
 
 impl Compiler {
@@ -315,6 +327,7 @@ impl Compiler {
             script_slots: None,
             script_flushes: Vec::new(),
             this_writes: (0, [0; 4]),
+            builder: None,
         }
     }
 
@@ -1590,6 +1603,18 @@ impl Compiler {
         if member.optional {
             return self.unsupported("optional chaining");
         }
+        if let Some(slot) = self.builder.as_ref().map(|ctx| ctx.slot)
+            && let MemberProperty::Name(atom) = &member.property
+            && *atom == crux::string::length_atom()
+            && let ExprKind::Ident(base_atom) = &member.object.kind
+            && self.local_register(*base_atom) == Some(slot)
+        {
+            let dest = self.alloc()?;
+            let base = self.next_reg;
+            self.emit(op::BUILDER_LENGTH, dest, slot, 0);
+            self.next_reg = base;
+            return Ok(dest);
+        }
         if let Some(dest) = self.try_literal_member_fold(member)? {
             return Ok(dest);
         }
@@ -2064,6 +2089,16 @@ impl Compiler {
             StmtKind::Block(block) => self.compile_block(block),
             StmtKind::Empty => Ok(()),
             StmtKind::Expr(expr) => {
+                if let Some(slot) = self.builder.as_ref().map(|ctx| ctx.slot)
+                    && let Some((atom, value)) = builder_append_parts(expr)
+                    && self.local_register(atom) == Some(slot)
+                {
+                    let mark = self.next_reg;
+                    let value = self.compile_expr(value)?;
+                    self.emit(op::BUILDER_APPEND, slot, value, 0);
+                    self.next_reg = mark;
+                    return Ok(());
+                }
                 let value = self.compile_expr(expr)?;
                 if !self.is_function {
                     self.emit(op::MOVE, 0, value, 0);
@@ -3398,6 +3433,9 @@ impl Compiler {
         if self.fuse && self.try_compile_int_for(init, test, update, body)? {
             return Ok(());
         }
+        if self.try_compile_builder_for(init, test, update, body)? {
+            return Ok(());
+        }
         let mark = self.next_reg;
         if let Some(init) = init {
             match init {
@@ -3434,6 +3472,316 @@ impl Compiler {
             self.patch(branch, end);
         }
         Ok(())
+    }
+
+    fn local_register(&self, atom: crux::AtomId) -> Option<u8> {
+        match self.resolve_local(atom)? {
+            BindingRecord {
+                kind: BindingKind::Var | BindingKind::Param,
+                storage: Storage::Register(slot),
+            } => Some(slot),
+            _ => None,
+        }
+    }
+
+    fn builder_guard(&self, slot: u8, guards: &mut Vec<u8>) -> bool {
+        if guards.contains(&slot) {
+            return true;
+        }
+        if guards.len() >= 2 {
+            return false;
+        }
+        guards.push(slot);
+        true
+    }
+
+    fn builder_numeric_expr(
+        &self,
+        expr: &Expr,
+        s_atom: crux::AtomId,
+        s_slot: u8,
+        guards: &mut Vec<u8>,
+    ) -> bool {
+        match &expr.kind {
+            ExprKind::Paren(inner) => self.builder_numeric_expr(inner, s_atom, s_slot, guards),
+            ExprKind::Literal(syntax::ast::Literal::Number(_)) => true,
+            ExprKind::Ident(atom) => {
+                if *atom == s_atom {
+                    return false;
+                }
+                let Some(slot) = self.local_register(*atom) else {
+                    return false;
+                };
+                self.builder_guard(slot, guards)
+            }
+            ExprKind::Member(member) => {
+                if member.optional {
+                    return false;
+                }
+                let ExprKind::Ident(atom) = &member.object.kind else {
+                    return false;
+                };
+                matches!(&member.property, MemberProperty::Name(name) if *name == crux::string::length_atom())
+                    && self.local_register(*atom) == Some(s_slot)
+            }
+            ExprKind::Binary { op, left, right } => {
+                matches!(
+                    op,
+                    BinaryOp::Add
+                        | BinaryOp::Sub
+                        | BinaryOp::Mul
+                        | BinaryOp::Div
+                        | BinaryOp::Rem
+                        | BinaryOp::Exp
+                        | BinaryOp::BitAnd
+                        | BinaryOp::BitOr
+                        | BinaryOp::BitXor
+                        | BinaryOp::LeftShift
+                        | BinaryOp::RightShift
+                        | BinaryOp::UnsignedRightShift
+                ) && self.builder_numeric_expr(left, s_atom, s_slot, guards)
+                    && self.builder_numeric_expr(right, s_atom, s_slot, guards)
+            }
+            ExprKind::Unary {
+                op: UnaryOp::Minus | UnaryOp::Plus | UnaryOp::BitNot,
+                operand,
+            } => self.builder_numeric_expr(operand, s_atom, s_slot, guards),
+            _ => false,
+        }
+    }
+
+    fn builder_validate_stmt(
+        &self,
+        stmt: &Stmt,
+        s_atom: crux::AtomId,
+        s_slot: u8,
+        guards: &mut Vec<u8>,
+        appends: &mut usize,
+    ) -> bool {
+        match &stmt.kind {
+            StmtKind::Block(block) => block
+                .stmts
+                .iter()
+                .all(|stmt| self.builder_validate_stmt(stmt, s_atom, s_slot, guards, appends)),
+            StmtKind::Empty => true,
+            StmtKind::Expr(expr) => {
+                if let Some((atom, value)) = builder_append_parts(expr)
+                    && atom == s_atom
+                {
+                    *appends += 1;
+                    if matches!(&value.kind, ExprKind::Literal(syntax::ast::Literal::Str(_))) {
+                        return true;
+                    }
+                    return self.builder_numeric_expr(value, s_atom, s_slot, guards);
+                }
+                match &expr.kind {
+                    ExprKind::Assign { op, target, value } => {
+                        if !matches!(
+                            op,
+                            AssignOp::Assign
+                                | AssignOp::AddAssign
+                                | AssignOp::SubAssign
+                                | AssignOp::MulAssign
+                                | AssignOp::LeftShiftAssign
+                                | AssignOp::RightShiftAssign
+                                | AssignOp::BitAndAssign
+                                | AssignOp::BitXorAssign
+                                | AssignOp::BitOrAssign
+                        ) {
+                            return false;
+                        }
+                        let ExprKind::Ident(atom) = &target.kind else {
+                            return false;
+                        };
+                        let Some(slot) = self.local_register(*atom) else {
+                            return false;
+                        };
+                        slot != s_slot
+                            && self.builder_guard(slot, guards)
+                            && self.builder_numeric_expr(value, s_atom, s_slot, guards)
+                    }
+                    ExprKind::Update { target, .. } => {
+                        let ExprKind::Ident(atom) = &target.kind else {
+                            return false;
+                        };
+                        let Some(slot) = self.local_register(*atom) else {
+                            return false;
+                        };
+                        slot != s_slot && self.builder_guard(slot, guards)
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    fn builder_validate_update(
+        &self,
+        update: &Expr,
+        s_atom: crux::AtomId,
+        s_slot: u8,
+        guards: &mut Vec<u8>,
+    ) -> bool {
+        match &update.kind {
+            ExprKind::Update { target, .. } => {
+                let ExprKind::Ident(atom) = &target.kind else {
+                    return false;
+                };
+                let Some(slot) = self.local_register(*atom) else {
+                    return false;
+                };
+                slot != s_slot && self.builder_guard(slot, guards)
+            }
+            ExprKind::Assign { op, target, value } => {
+                if !matches!(
+                    op,
+                    AssignOp::Assign
+                        | AssignOp::AddAssign
+                        | AssignOp::SubAssign
+                        | AssignOp::MulAssign
+                        | AssignOp::LeftShiftAssign
+                        | AssignOp::RightShiftAssign
+                        | AssignOp::BitAndAssign
+                        | AssignOp::BitXorAssign
+                        | AssignOp::BitOrAssign
+                ) {
+                    return false;
+                }
+                let ExprKind::Ident(atom) = &target.kind else {
+                    return false;
+                };
+                let Some(slot) = self.local_register(*atom) else {
+                    return false;
+                };
+                slot != s_slot
+                    && self.builder_guard(slot, guards)
+                    && self.builder_numeric_expr(value, s_atom, s_slot, guards)
+            }
+            _ => false,
+        }
+    }
+
+    fn analyze_builder_for(
+        &self,
+        test: &Expr,
+        update: &Expr,
+        body: &Stmt,
+    ) -> Option<BuilderLoopPlan> {
+        if !self.is_function {
+            return None;
+        }
+        let mut append_atoms = Vec::new();
+        collect_builder_appends_stmt(body, &mut append_atoms);
+        if append_atoms.is_empty() {
+            return None;
+        }
+        let test = unwrap_paren_expr(test);
+        let ExprKind::Binary { op, left, right } = &test.kind else {
+            return None;
+        };
+        if !matches!(
+            op,
+            BinaryOp::LessThan
+                | BinaryOp::LessEqual
+                | BinaryOp::GreaterThan
+                | BinaryOp::GreaterEqual
+        ) {
+            return None;
+        }
+        for s_atom in append_atoms {
+            let Some(s_slot) = self.local_register(s_atom) else {
+                continue;
+            };
+            let mut guards = Vec::new();
+            let mut appends = 0;
+            if !self.builder_validate_stmt(body, s_atom, s_slot, &mut guards, &mut appends) {
+                continue;
+            }
+            if appends == 0 {
+                continue;
+            }
+            if !self.builder_numeric_expr(left, s_atom, s_slot, &mut guards)
+                || !self.builder_numeric_expr(right, s_atom, s_slot, &mut guards)
+            {
+                continue;
+            }
+            if !self.builder_validate_update(update, s_atom, s_slot, &mut guards) {
+                continue;
+            }
+            if guards.len() > 2 {
+                continue;
+            }
+            return Some(BuilderLoopPlan {
+                slot: s_slot,
+                guard1: guards.first().copied().unwrap_or(255),
+                guard2: guards.get(1).copied().unwrap_or(255),
+            });
+        }
+        None
+    }
+
+    fn try_compile_builder_for(
+        &mut self,
+        init: Option<&ForInit>,
+        test: Option<&Expr>,
+        update: Option<&Expr>,
+        body: &Stmt,
+    ) -> Result<bool, JsError> {
+        let (Some(test), Some(update)) = (test, update) else {
+            return Ok(false);
+        };
+        let Some(plan) = self.analyze_builder_for(test, update, body) else {
+            return Ok(false);
+        };
+        let mark = self.next_reg;
+        if let Some(init) = init {
+            match init {
+                ForInit::Expr(expr) => {
+                    self.compile_expr_discard(expr)?;
+                }
+                ForInit::VarDecl { kind, decls } => {
+                    if *kind != VarDeclKind::Var {
+                        return self.unsupported("`let`/`const` in for heads");
+                    }
+                    self.compile_var_decl(*kind, decls)?;
+                }
+            }
+            self.next_reg = mark.max(self.locals_top);
+        }
+        let enter = self.emit_imm(op::BUILDER_ENTER, plan.slot, plan.guard1, plan.guard2, 0);
+        self.builder = Some(BuilderCtx { slot: plan.slot });
+        let top = self.here();
+        let test_reg = self.compile_expr(test)?;
+        let branch = self.emit_imm(op::JUMP_IF_FALSE, test_reg, 0, 0, 0);
+        self.next_reg = mark.max(self.locals_top);
+        self.compile_stmt(body)?;
+        self.next_reg = mark.max(self.locals_top);
+        self.compile_expr_discard(update)?;
+        self.next_reg = mark.max(self.locals_top);
+        self.emit_imm(op::JUMP, 0, 0, 0, top);
+        let fast_exit = self.here();
+        self.patch(branch, fast_exit);
+        self.builder = None;
+        self.emit(op::BUILDER_STORE, plan.slot, 0, 0);
+        let skip = self.emit_imm(op::JUMP, 0, 0, 0, 0);
+        let fallback = self.here();
+        self.patch(enter, fallback);
+        let fallback_top = self.here();
+        let test_reg = self.compile_expr(test)?;
+        let branch = self.emit_imm(op::JUMP_IF_FALSE, test_reg, 0, 0, 0);
+        self.next_reg = mark.max(self.locals_top);
+        self.compile_stmt(body)?;
+        self.next_reg = mark.max(self.locals_top);
+        self.compile_expr_discard(update)?;
+        self.next_reg = mark.max(self.locals_top);
+        self.emit_imm(op::JUMP, 0, 0, 0, fallback_top);
+        let end = self.here();
+        self.patch(branch, end);
+        let after = self.here();
+        self.patch(skip, after);
+        self.next_reg = mark.max(self.locals_top);
+        Ok(true)
     }
 
     fn compile_while(&mut self, stmt: &Stmt, test: &Expr, body: &Stmt) -> Result<(), JsError> {
@@ -4467,6 +4815,38 @@ struct IntInvariantSite {
 
 const MAX_HOISTED_READS: usize = 32;
 const MAX_HOISTED_INVARIANTS: usize = 32;
+
+fn builder_append_parts(expr: &Expr) -> Option<(crux::AtomId, &Expr)> {
+    if let ExprKind::Assign {
+        op: AssignOp::AddAssign,
+        target,
+        value,
+    } = &expr.kind
+        && let ExprKind::Ident(atom) = &target.kind
+    {
+        Some((*atom, value))
+    } else {
+        None
+    }
+}
+
+fn collect_builder_appends_stmt(stmt: &Stmt, out: &mut Vec<crux::AtomId>) {
+    match &stmt.kind {
+        StmtKind::Block(block) => {
+            for stmt in &block.stmts {
+                collect_builder_appends_stmt(stmt, out);
+            }
+        }
+        StmtKind::Expr(expr) => {
+            if let Some((atom, _)) = builder_append_parts(expr)
+                && !out.contains(&atom)
+            {
+                out.push(atom);
+            }
+        }
+        _ => {}
+    }
+}
 
 fn collect_int_var_decls(stmt: &Stmt, out: &mut HashSet<crux::AtomId>) {
     match &stmt.kind {

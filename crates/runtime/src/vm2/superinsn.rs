@@ -267,6 +267,7 @@ fn is_jump(opcode: u8) -> bool {
             | op::INT_JUMP_IF_FALSE_GE
             | op::INT_INC_JUMP
             | op::INT_DEC_JUMP
+            | op::BUILDER_ENTER
     )
 }
 

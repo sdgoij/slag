@@ -999,6 +999,59 @@ mod tests {
     }
 
     #[test]
+    fn builder_loops_match_boxed_string_concatenation() {
+        assert_number_both(
+            "function f() {\
+               var s = '';\
+               var n = 0;\
+               for (var i = 0; i < 1000; i++) { s += 'x'; n += s.length; }\
+               return n;\
+             }\
+             f()",
+            500_500.0,
+        );
+        assert_text_both(
+            "function f() {\
+               var s = 5;\
+               var n = 0;\
+               for (var i = 0; i < 4; i++) { s += 'x'; n += s.length; }\
+               return s + '|' + n;\
+             }\
+             f()",
+            "5xxxx|14",
+        );
+        assert_text_both(
+            "function f() {\
+               var s = '';\
+               for (var i = 0; i < 4; i++) { s += i; }\
+               return s;\
+             }\
+             f()",
+            "0123",
+        );
+        assert_text_both(
+            "function f() {\
+               var s = '';\
+               var n = '5';\
+               for (var i = 0; i < 3; i++) { s += 'x'; n += s.length; }\
+               return s + '|' + n;\
+             }\
+             f()",
+            "xxx|5123",
+        );
+        assert_text_both(
+            "function f() {\
+               var s = '';\
+               var v = 7;\
+               for (var i = 0; i < 3; i++) { s += v; }\
+               return s;\
+             }\
+             f()",
+            "777",
+        );
+    }
+
+    #[test]
     fn number_regions_handle_f64_accumulation_and_loop_var_decls() {
         assert_number_both(
             "const K = 3;\

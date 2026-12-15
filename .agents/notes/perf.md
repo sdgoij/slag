@@ -635,3 +635,31 @@ default, `globals/declarative_read.js` 1.19x -> 0.55x, `control/nested_loops`
 `SLAG_VM=2` language 23726/23726, built-ins 23821/23821, annexB 1086/1086,
 intl402 3365/3365; runtime lib suite 1368 passed; crux lib suite 309 passed;
 clippy -D warnings and cargo fmt clean.
+
+## 2026-12-15 — VM2 string-builder lane for append loops
+
+`strings/concat_loop.js` was 1.98x slower than default jitless because every
+`s += "x"` ran `JsString::concat` and allocated a fresh string per iteration,
+while the default engine lowers loop-local appends to its string builder.
+VM2 now compiles an analogous guarded builder loop:
+
+- A `for` loop whose body appends a string literal (or numeric expression) to a
+  local accumulator and only reads it via `s.length`, with all other locals in
+  the test/body/update proven numeric at entry, emits `BUILDER_ENTER` (guards
+  the accumulator is a string and up to two numeric registers, else jumps to a
+  compiled boxed fallback loop), `BUILDER_APPEND`, `BUILDER_LENGTH` and
+  `BUILDER_STORE` around a fast loop plus a duplicated boxed fallback loop.
+- `BuilderState` lives on the VM2 `Frame`, holds a `Vec<u16>` buffer with a
+  cached one-unit append fast path, materializes to a `JsString` on store, and
+  falls back to the exact generic `+` (materializing first) if a non-string
+  operand appears. `execute` flushes an active builder if a frame returns or
+  errors.
+- `fuse_chunk` now remaps `BUILDER_ENTER`'s fallback immediate like the other
+  jump opcodes; without that, fusion shifted the fallback target into the
+  middle of the boxed loop (caught by the non-string-seed unit test).
+
+Paired timing (direct file runs): `tools/corpus/workloads/strings/concat_loop.js`
+1.98x -> 1.11x default; 2M-iteration variant 3.63x -> 1.34x. Corpus differential
+83 files, 0 mismatches; test262 under `SLAG_VM=2` language 23726/23726,
+built-ins 23821/23821, annexB 1086/1086, intl402 3365/3365; runtime lib suite
+1369 passed; clippy -D warnings and cargo fmt clean.

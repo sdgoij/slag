@@ -341,6 +341,17 @@ pub mod op {
     pub const INT_REM_WRAP: u8 = INT_MUL_WRAP + 1;
     /// `ints[a] = ToInt32(ints[b])` as a Number.
     pub const INT_TRUNC: u8 = INT_REM_WRAP + 1;
+    /// Guard a planned string-append loop: `r[a]` is a string, `r[b]`/`r[c]`
+    /// (255 = unused) are Numbers, else jump to `imm`. On success seed the
+    /// frame's builder from `r[a]`.
+    pub const BUILDER_ENTER: u8 = INT_TRUNC + 1;
+    /// Append `r[b]` to the builder owning register `r[a]` (a `+=` on the
+    /// accumulator).
+    pub const BUILDER_APPEND: u8 = BUILDER_ENTER + 1;
+    /// `r[a] =` live length of the builder owning `r[b]`.
+    pub const BUILDER_LENGTH: u8 = BUILDER_APPEND + 1;
+    /// Materialize the builder back into `r[a]` at loop exit.
+    pub const BUILDER_STORE: u8 = BUILDER_LENGTH + 1;
 }
 
 const MAX_SUPER_STEPS: usize = 9;
@@ -788,6 +799,7 @@ pub const fn has_imm(opcode: u8) -> bool {
             | op::RESOLVE_GLOBAL_ASSIGN
             | op::STORE_GLOBAL_CHECKED
             | op::SET_FUNCTION_NAME
+            | op::BUILDER_ENTER
     ) || (opcode >= op::SUPER_FIRST && opcode <= op::SUPER_LAST)
 }
 
