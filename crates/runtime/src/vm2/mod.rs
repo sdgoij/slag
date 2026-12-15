@@ -2055,7 +2055,7 @@ mod tests {
     fn unsupported_top_level_scripts_fall_back() {
         let mut agent = Agent::new();
         let _realm = agent.initialize_host_defined_realm().expect("realm");
-        let program = parser::parse_script("class A extends Object {}").expect("parse");
+        let program = parser::parse_script("class A extends Object { x = 1; }").expect("parse");
         assert!(matches!(
             super::try_run_script(&mut agent, &program, false),
             Ok(None)
@@ -3981,6 +3981,244 @@ mod tests {
 \
              outer()",
             1.0,
+        );
+    }
+
+    #[test]
+    fn derived_classes_wire_prototype_chain_and_statics() {
+        assert_text_both(
+            "class B {
+\
+             m() { return 1; }
+\
+             get g() { return 3; }
+\
+             static s() { return 2; }
+\
+             }
+\
+             class C extends B {
+\
+             n(x) { return x + 4; }
+\
+             static t() { return 5; }
+\
+             }
+\
+             var c = new C();
+\
+             [
+\
+               c.m(), c.g, C.s(), c.n(1), C.t(),
+\
+               c instanceof C, c instanceof B,
+\
+               Object.getPrototypeOf(C) === B,
+\
+               Object.getPrototypeOf(C.prototype) === B.prototype,
+\
+               C.prototype.constructor === C,
+\
+               C.name, C.length,
+\
+             ].join('|')",
+            "1|3|2|5|5|true|true|true|true|true|C|0",
+        );
+    }
+
+    #[test]
+    fn derived_constructor_and_super_methods_run_with_heritage() {
+        assert_text_both(
+            "class B {
+\
+             constructor(x) { this.x = x; }
+\
+             m() { return this.x; }
+\
+             }
+\
+             class C extends B {
+\
+             constructor(x) { super(x * 2); this.y = 1; }
+\
+             m() { return super.m() + 10; }
+\
+             n() { return this.x + this.y; }
+\
+             }
+\
+             var c = new C(3);
+\
+             [c.x, c.y, c.m(), c.n(), c instanceof B].join('|')",
+            "6|1|16|7|true",
+        );
+    }
+
+    #[test]
+    fn derived_class_handles_null_and_invalid_heritage() {
+        assert_text_both(
+            "var log = '';
+\
+             class N extends null {}
+\
+             try { new N(); } catch (e) { log += e instanceof TypeError ? 'T' : 'X'; }
+\
+             try {
+\
+               class M extends null { constructor() { super(); } }
+\
+               new M();
+\
+             } catch (e) { log += e instanceof TypeError ? 'T' : 'X'; }
+\
+             try { class A extends 1 {} } catch (e) { log += e instanceof TypeError ? 'T' : 'X'; }
+\
+             try { class A extends undefined {} } catch (e) { log += e instanceof TypeError ? 'T' : 'X'; }
+\
+             [
+\
+               Object.getPrototypeOf(N) === Function.prototype,
+\
+               Object.getPrototypeOf(N.prototype) === null,
+\
+               N.prototype.constructor === N,
+\
+               log,
+\
+             ].join('|')",
+            "true|true|true|TTTT",
+        );
+    }
+
+    #[test]
+    fn heritage_resolution_precedes_computed_element_names() {
+        assert_text_both(
+            "var log = '';
+\
+             var Base = function () {}.bind();
+\
+             Object.defineProperty(Base, 'prototype', {
+\
+               get: function () { log += 'P'; return null; },
+\
+               configurable: true,
+\
+             });
+\
+             class C extends (log += 'H', Base) {
+\
+               [(log += 'K', 'm')]() { return 7; }
+\
+             }
+\
+             var c = new C();
+\
+             [c.m(), log].join('|')",
+            "7|HPK",
+        );
+        assert_text_both(
+            "var log = '';
+\
+             var Base = function () {}.bind();
+\
+             Object.defineProperty(Base, 'prototype', {
+\
+               get: function () { log += 'P'; return 42; },
+\
+               configurable: true,
+\
+             });
+\
+             try {
+\
+               class C extends (log += 'H', Base) {
+\
+                 [(log += 'K', 'm')]() {}
+\
+               }
+\
+             } catch (e) { log += e instanceof TypeError ? 'T' : 'X'; }
+\
+             log",
+            "HPT",
+        );
+        assert_text_both(
+            "var log = '';
+\
+             try {
+\
+               class C extends (log += 'H', 5) {
+\
+                 [(log += 'K', 'm')]() {}
+\
+               }
+\
+             } catch (e) { log += e instanceof TypeError ? 'T' : 'X'; }
+\
+             try { class D extends (log += 'U', undefined) {} }
+\
+             catch (e) { log += e instanceof TypeError ? 'T' : 'X'; }
+\
+             log",
+            "HTUT",
+        );
+    }
+
+    #[test]
+    fn class_name_is_in_tdz_during_heritage_evaluation() {
+        assert_number_both(
+            "var out = 0;
+\
+             try { class C extends C {} }
+\
+             catch (e) { out = e instanceof ReferenceError ? 1 : 2; }
+\
+             var A = function () {};
+\
+             try { (class A extends A {}); }
+\
+             catch (e) { out = out * 10 + (e instanceof ReferenceError ? 1 : 2); }
+\
+             out",
+            11.0,
+        );
+    }
+
+    #[test]
+    fn class_state_restores_after_heritage_and_key_errors() {
+        assert_text_both(
+            "var log = '';
+\
+             function her() {
+\
+               try { throw new Error('h'); } catch (e) { log += 'h'; }
+\
+               return function () {};
+\
+             }
+\
+             class D extends her() {
+\
+               [(function () {
+\
+                 try { throw new Error('k'); } catch (e) { log += 'k'; return 'm'; }
+\
+               })()]() { return 9; }
+\
+             }
+\
+             var d = new D();
+\
+             var out = 0;
+\
+             try { class E extends (function () { throw new TypeError('x'); })() {} }
+\
+             catch (e) { out += e instanceof TypeError ? 1 : 2; }
+\
+             leaked_after_heritage_error = 4;
+\
+             [d.m(), log, out, leaked_after_heritage_error].join('|')",
+            "9|hk|1|4",
         );
     }
 

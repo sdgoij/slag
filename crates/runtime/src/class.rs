@@ -502,6 +502,49 @@ pub(crate) fn class_definition_evaluation_with_scope_and_factory(
     )
 }
 
+/// The factory-aware form of [`class_definition_evaluation_with_scope`] over
+/// a heritage whose expression and `resolve_heritage` already ran (spec
+/// 15.7.14 evaluates the superclass and reads its `prototype` before computed
+/// element names).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn class_definition_evaluation_with_scope_and_resolved_heritage_and_factory(
+    agent: &mut Agent,
+    class: &Class,
+    class_binding: Option<crux::string::AtomId>,
+    class_env: EnvRef,
+    class_private_env: Handle<crate::context::PrivateEnvironment>,
+    outer_private_env: Option<Handle<crate::context::PrivateEnvironment>>,
+    outer_env: EnvRef,
+    heritage: Heritage,
+    keys: &[Option<PropertyKey>],
+    factory: &mut dyn ClassFactory,
+) -> Result<Value, JsError> {
+    let scope = ClassScope {
+        class_env,
+        class_private_env,
+        outer_private_env,
+        outer_env,
+    };
+    let mut roots = crux::heap::RootScope::new();
+    scope.root(&mut roots);
+    if let Some(parent) = heritage.proto_parent {
+        roots.root_box(parent);
+    }
+    if let Some(super_constructor) = &heritage.super_constructor {
+        roots.root(super_constructor);
+    }
+    build_class(
+        agent,
+        class,
+        class_binding,
+        true,
+        scope,
+        heritage,
+        Some(keys),
+        factory,
+    )
+}
+
 /// The class scope environment, the class PrivateEnvironment, and the
 /// environments to restore once the definition completes (spec 15.7.14 steps
 /// 2-11).
@@ -584,9 +627,10 @@ fn setup_class_scope(
 
 /// The resolved heritage of a class definition: the class prototype's parent
 /// and the superclass constructor (spec 15.7.14 steps 12-20).
-struct Heritage {
-    proto_parent: Option<crux::handle::Handle<JsObject>>,
-    super_constructor: Option<Value>,
+#[derive(Clone, Copy)]
+pub(crate) struct Heritage {
+    pub(crate) proto_parent: Option<crux::handle::Handle<JsObject>>,
+    pub(crate) super_constructor: Option<Value>,
 }
 
 /// Evaluate the heritage expression with the class scope active (the class
@@ -611,7 +655,10 @@ fn evaluate_heritage(
 /// Resolve an already-evaluated heritage value: the superclass must be a
 /// constructor or *null*, and the class prototype inherits %Object.prototype%
 /// unless the heritage supplies a prototype (spec 15.7.14 steps 12-20).
-fn resolve_heritage(agent: &mut Agent, superclass: Option<Value>) -> Result<Heritage, JsError> {
+pub(crate) fn resolve_heritage(
+    agent: &mut Agent,
+    superclass: Option<Value>,
+) -> Result<Heritage, JsError> {
     let Some(superclass) = superclass else {
         let object_proto = agent
             .current_realm()?

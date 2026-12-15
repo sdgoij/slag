@@ -2757,9 +2757,6 @@ impl Compiler {
     }
 
     fn validate_class(&self, class: &Class) -> Result<(), JsError> {
-        if class.heritage.is_some() {
-            return self.unsupported("class heritage (`extends`)");
-        }
         if !class.decorators.is_empty() {
             return self.unsupported("class decorators");
         }
@@ -2866,6 +2863,13 @@ impl Compiler {
             .map_err(|_| unsupported_error("too many computed class element names"))?;
         let dest = self.alloc()?;
         let base = self.next_reg;
+        let has_heritage = class.heritage.is_some();
+        let (heritage_proto_reg, heritage_super_reg) = if has_heritage {
+            let regs = self.alloc_range(2)?;
+            (regs, regs + 1)
+        } else {
+            (0, 0)
+        };
         let key_base = if key_count > 0 {
             self.alloc_range(u16::from(key_count))?
         } else {
@@ -2879,10 +2883,19 @@ impl Compiler {
             default_constructor,
             key_base,
             key_count: u16::from(key_count),
+            has_heritage,
+            heritage_proto_reg,
+            heritage_super_reg,
         });
         self.emit_imm(op::CLASS_BEGIN, 0, 0, 0, site_index);
         let saved_strict = self.strict;
         self.strict = true;
+        if let Some(heritage) = &class.heritage {
+            let mark = self.next_reg;
+            let superclass = self.compile_expr(heritage)?;
+            self.emit_imm(op::CLASS_HERITAGE, superclass, 0, 0, site_index);
+            self.next_reg = mark;
+        }
         let mut key_index = 0u8;
         for element in &class.elements {
             if let Some(expr) = crate::ir::computed_public_name(element) {
@@ -8774,7 +8787,7 @@ mod tests {
 
     #[test]
     fn unsupported_construct_names_itself() {
-        let error = match compile("class C extends Object {}") {
+        let error = match compile("class C { x = 1; }") {
             Ok(_) => panic!("expected a compile error"),
             Err(error) => error,
         };
@@ -8786,9 +8799,30 @@ mod tests {
     }
 
     #[test]
+    fn heritage_class_compiles_with_class_heritage_op() {
+        let chunk = compile("class B {} class C extends B { [key]() {} }").expect("compile");
+        let site = chunk.classes.last().expect("class site");
+        assert!(site.has_heritage);
+        let mut ip = 0;
+        let mut saw_heritage = false;
+        let mut saw_key_before_heritage = false;
+        while ip < chunk.code.len() {
+            let (opcode, _, _, _) = super::super::bytecode::unpack(chunk.code[ip]);
+            if opcode == op::CLASS_HERITAGE {
+                saw_heritage = true;
+            }
+            if opcode == op::TO_PROPERTY_KEY && !saw_heritage {
+                saw_key_before_heritage = true;
+            }
+            ip += 1 + usize::from(super::super::bytecode::has_imm(opcode));
+        }
+        assert!(saw_heritage);
+        assert!(!saw_key_before_heritage);
+    }
+
+    #[test]
     fn unsupported_class_forms_decline_vm2() {
         for source in [
-            "class A extends Object {}",
             "class A { x = 1; }",
             "class A { #x = 1; }",
             "class A { #m() {} }",

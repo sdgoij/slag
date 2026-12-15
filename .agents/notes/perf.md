@@ -1299,3 +1299,21 @@ Verification: runtime lib suite 1383 passed; corpus differential 83 files, 0
 mismatches; targeted test262 under `SLAG_VM=2` class/definition 65/65,
 class/accessor-name-inst 45/45, expressions/class/method 42/42; clippy -D
 warnings and cargo fmt clean.
+
+## 2026-12-15 — VM2 class heritage
+
+VM2 now lowers `class ... extends ...`. After `CLASS_BEGIN` establishes the
+strict class environment, the compiler evaluates the heritage expression and
+emits a new `CLASS_HERITAGE` opcode that resolves it immediately
+(`IsConstructor`, superclass `prototype` read) before computed element names,
+matching spec 15.7.14. The resolved `Heritage` lives in `ClassEvalState` and
+is mirrored into two reserved frame registers for GC rooting. `class.rs`
+exposes `Heritage`/`resolve_heritage` and a factory-aware
+resolved-heritage entry point; raw-heritage callers keep their existing
+behavior. Derived/default-derived construction and `super` bodies continue
+on the safe IR fallback until their own slices.
+
+Verification: runtime lib suite 1390 passed; corpus differential 83 files, 0
+mismatches; targeted test262 under `SLAG_VM=2` statements/class/subclass
+145/145, statements/class/definition 65/65; clippy -D warnings and cargo fmt
+clean.

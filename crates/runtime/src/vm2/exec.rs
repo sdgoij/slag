@@ -279,6 +279,9 @@ struct ClassEvalState {
     class_private_env: Handle<PrivateEnvironment>,
     outer_private_env: Option<Handle<PrivateEnvironment>>,
     outer_env: EnvRef,
+    /// Resolved by `CLASS_HERITAGE` before computed keys; the matching
+    /// registers in the frame window keep its values rooted.
+    heritage: Option<crate::class::Heritage>,
 }
 
 enum ForOfEntry {
@@ -622,6 +625,7 @@ fn class_begin(
         class_private_env,
         outer_private_env,
         outer_env,
+        heritage: None,
     });
     Ok(class_env)
 }
@@ -643,18 +647,33 @@ fn class_finish(
         keys.push(Some(key));
     }
     let mut factory = Vm2ClassFactory { chunk, site };
-    crate::class::class_definition_evaluation_with_scope_and_factory(
-        agent,
-        &site.class,
-        site.binding,
-        state.class_env,
-        state.class_private_env,
-        state.outer_private_env,
-        state.outer_env,
-        None,
-        &keys,
-        &mut factory,
-    )
+    if let Some(heritage) = state.heritage {
+        crate::class::class_definition_evaluation_with_scope_and_resolved_heritage_and_factory(
+            agent,
+            &site.class,
+            site.binding,
+            state.class_env,
+            state.class_private_env,
+            state.outer_private_env,
+            state.outer_env,
+            heritage,
+            &keys,
+            &mut factory,
+        )
+    } else {
+        crate::class::class_definition_evaluation_with_scope_and_factory(
+            agent,
+            &site.class,
+            site.binding,
+            state.class_env,
+            state.class_private_env,
+            state.outer_private_env,
+            state.outer_env,
+            None,
+            &keys,
+            &mut factory,
+        )
+    }
 }
 
 struct Vm2ClassFactory<'a> {
@@ -2075,6 +2094,38 @@ fn run_frame(
                 };
                 env = class_begin(agent, &site.class, env, frame_classes)?;
                 strict = true;
+            }
+            op::CLASS_HERITAGE => {
+                let site_index = imm!() as usize;
+                let Some(site) = chunk.classes.get(site_index) else {
+                    return Err(malformed("class site index out of range").into());
+                };
+                if !site.has_heritage {
+                    return Err(malformed("CLASS_HERITAGE on a base class").into());
+                }
+                let Some(superclass) = regs.get(a).copied() else {
+                    return Err(malformed("class heritage register out of range").into());
+                };
+                let mut roots = crux::heap::RootScope::new();
+                roots.root_value(superclass);
+                let heritage = crate::class::resolve_heritage(agent, Some(superclass))?;
+                let proto = heritage
+                    .proto_parent
+                    .map(Value::Object)
+                    .unwrap_or(Value::Null);
+                let super_constructor = heritage.super_constructor.unwrap_or(Value::Undefined);
+                let Some(state) = frame_classes.last_mut() else {
+                    return Err(malformed("CLASS_HERITAGE without CLASS_BEGIN").into());
+                };
+                state.heritage = Some(heritage);
+                let Some(proto_slot) = regs.get_mut(site.heritage_proto_reg as usize) else {
+                    return Err(malformed("class heritage register out of range").into());
+                };
+                *proto_slot = proto;
+                let Some(super_slot) = regs.get_mut(site.heritage_super_reg as usize) else {
+                    return Err(malformed("class heritage register out of range").into());
+                };
+                *super_slot = super_constructor;
             }
             op::CLASS_FINISH => {
                 let site_index = imm!() as usize;
