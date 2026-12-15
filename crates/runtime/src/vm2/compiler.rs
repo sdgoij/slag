@@ -2762,8 +2762,17 @@ impl Compiler {
         }
         for element in &class.elements {
             match element {
-                ClassElement::Field { .. } => return self.unsupported("class fields"),
-                ClassElement::StaticBlock(_) => return self.unsupported("class static blocks"),
+                ClassElement::Field {
+                    decorators, name, ..
+                } => {
+                    if !decorators.is_empty() {
+                        return self.unsupported("class decorators");
+                    }
+                    if matches!(name, ClassElementName::Private(_)) {
+                        return self.unsupported("private class elements");
+                    }
+                }
+                ClassElement::StaticBlock(_) => {}
                 ClassElement::Method {
                     decorators, name, ..
                 }
@@ -2830,9 +2839,10 @@ impl Compiler {
                         FunctionCreation::Accessor,
                     )?)
                 }
-                ClassElement::Field { .. } | ClassElement::StaticBlock(_) => {
-                    unreachable!("class validation rejects fields and static blocks")
-                }
+                // Instance and static field initializers and static blocks stay on
+                // the existing runtime paths (function.rs/IR), so they carry no
+                // VM2 template; the None keeps the vector aligned to elements.
+                ClassElement::Field { .. } | ClassElement::StaticBlock(_) => None,
             };
             templates.push(template);
         }
@@ -8787,7 +8797,7 @@ mod tests {
 
     #[test]
     fn unsupported_construct_names_itself() {
-        let error = match compile("class C { x = 1; }") {
+        let error = match compile("class C { #x = 1; }") {
             Ok(_) => panic!("expected a compile error"),
             Err(error) => error,
         };
@@ -8821,13 +8831,45 @@ mod tests {
     }
 
     #[test]
+    fn class_fields_and_static_blocks_compile_with_null_templates() {
+        let chunk = compile(
+            "class A {\n\
+               x = 1;\n\
+               ['c']() { return 2; }\n\
+               static s = 3;\n\
+               static { this.t = 4; }\n\
+               [key] = 5;\n\
+             }",
+        )
+        .expect("compile");
+        let site = chunk.classes.last().expect("class site");
+        assert_eq!(site.elements.len(), 5);
+        assert!(site.elements[0].is_none(), "field carries no template");
+        assert!(site.elements[1].is_some(), "method template present");
+        assert!(
+            site.elements[2].is_none(),
+            "static field carries no template"
+        );
+        assert!(
+            site.elements[3].is_none(),
+            "static block carries no template"
+        );
+        assert!(
+            site.elements[4].is_none(),
+            "computed field carries no template"
+        );
+        assert_eq!(site.key_count, 2);
+    }
+
+    #[test]
     fn unsupported_class_forms_decline_vm2() {
         for source in [
-            "class A { x = 1; }",
             "class A { #x = 1; }",
             "class A { #m() {} }",
-            "class A { static {} }",
             "class A { accessor x; }",
+            "@dec class A {}",
+            "class A { @dec x = 1; }",
+            "class A { @dec m() {} }",
         ] {
             let program = parser::parse_script(source).expect("parse");
             let error = match compile_script(&program, false) {

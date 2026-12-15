@@ -2055,7 +2055,7 @@ mod tests {
     fn unsupported_top_level_scripts_fall_back() {
         let mut agent = Agent::new();
         let _realm = agent.initialize_host_defined_realm().expect("realm");
-        let program = parser::parse_script("class A extends Object { x = 1; }").expect("parse");
+        let program = parser::parse_script("class A extends Object { #x = 1; }").expect("parse");
         assert!(matches!(
             super::try_run_script(&mut agent, &program, false),
             Ok(None)
@@ -4238,5 +4238,164 @@ mod tests {
              out",
             111.0,
         );
+    }
+
+    #[test]
+    fn instance_fields_lower_in_order_with_this_args_and_captures() {
+        assert_number_both(
+            r#"
+            function make(base) {
+              let outer = 10;
+              class C {
+                a = base + outer;
+                b = this.a * 2;
+                constructor(v) { this.v = v; }
+                sum() { return this.a + this.b + this.v; }
+              }
+              return new C(3).sum();
+            }
+            make(1)
+            "#,
+            36.0,
+        );
+        assert_text_both(
+            r#"
+            var log = '';
+            class C {
+              x = (log += 'f', 1);
+              constructor() { log += 'c'; }
+            }
+            new C();
+            log
+            "#,
+            "fc",
+        );
+        assert_text_both(
+            r#"
+            class C {
+              x = 2;
+              f = function () { return this.x; };
+              g = () => this.x;
+            }
+            var c = new C();
+            [c.f(), c.g(), c.f.name, c.g.name].join('|')
+            "#,
+            "2|2|f|g",
+        );
+    }
+
+    #[test]
+    fn static_fields_and_blocks_run_in_source_order_with_constructor_this() {
+        assert_text_both(
+            r#"
+            var log = '';
+            class C {
+              static a = (log += 'a', 1);
+              static { log += 'b'; this.b = this.a + 1; }
+              static c = (log += 'c', this.b + 1);
+              static { log += 'd' + (this === C); }
+            }
+            [C.a, C.b, C.c, log].join('|')
+            "#,
+            "1|2|3|abcdtrue",
+        );
+    }
+
+    #[test]
+    fn computed_field_names_evaluate_in_source_order_with_other_elements() {
+        assert_text_both(
+            r#"
+            var log = '';
+            function key(name) {
+              return { toString() { log += name; return name; } };
+            }
+            class C {
+              [key('a')]() {}
+              [key('b')] = 1;
+              static [key('c')] = 2;
+              [key('d')]() {}
+              static [key('e')] = 3;
+              static { log += 's'; }
+            }
+            log + '|' + new C().b + C.c + C.e
+            "#,
+            "abcdes|123",
+        );
+    }
+
+    #[test]
+    fn fields_initialize_on_derived_and_default_constructors() {
+        assert_text_both(
+            r#"
+            class B { constructor(x) { this.x = x; } m() { return this.x; } }
+            class C extends B {
+              y = this.x + 1;
+              constructor(x) { super(x * 2); this.after = this.y + 1; }
+              n() { return this.y; }
+            }
+            var c = new C(3);
+            [c.x, c.y, c.after, c.n()].join('|')
+            "#,
+            "6|7|8|7",
+        );
+        assert_text_both(
+            r#"
+            class B { x = 5; m() { return this.x; } }
+            var b = new B();
+            b.x + '|' + b.m()
+            "#,
+            "5|5",
+        );
+        assert_text_both(
+            r#"
+            class B { a = 1; }
+            class C extends B { b = 2; }
+            var c = new C();
+            [c.a, c.b].join('|')
+            "#,
+            "1|2",
+        );
+        assert_text_both(
+            r#"
+            function make(k) {
+              class C {
+                f = k;
+                static s = k * 2;
+                static { this.t = k * 3; }
+              }
+              return [new C().f, C.s, C.t].join(':');
+            }
+            make(5)
+            "#,
+            "5:10:15",
+        );
+        assert_text_both(
+            r#"
+            var out;
+            { class C { x = 4; } out = new C().x; }
+            function f() { class C { x = 3; } return new C().x; }
+            out + '|' + f()
+            "#,
+            "4|3",
+        );
+    }
+
+    #[test]
+    fn private_fields_auto_accessors_and_decorators_still_decline_vm2() {
+        for source in [
+            "class A { #x = 1; }",
+            "class A { #m() {} }",
+            "class A { accessor x; }",
+            "@dec class A {}",
+            "class A { @dec x = 1; }",
+        ] {
+            let mut agent = Agent::new();
+            let _realm = agent.initialize_host_defined_realm().expect("realm");
+            let program = parser::parse_script(source).expect("parse");
+            assert!(
+                matches!(super::try_run_script(&mut agent, &program, false), Ok(None)),
+                "{source} must decline VM2"
+            );
+        }
     }
 }

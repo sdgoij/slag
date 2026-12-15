@@ -1317,3 +1317,22 @@ Verification: runtime lib suite 1390 passed; corpus differential 83 files, 0
 mismatches; targeted test262 under `SLAG_VM=2` statements/class/subclass
 145/145, statements/class/definition 65/65; clippy -D warnings and cargo fmt
 clean.
+
+## 2026-12-15 — VM2 class fields and static blocks
+
+VM2 class lowering now admits public instance fields, static fields and
+static blocks. `ClassSite.elements` carries `None` for field/static-block
+slots; instance field initializers remain AST `function::ClassField` entries
+evaluated by `initialize_instance_elements`, and static field/static block
+closures are still created through `DefaultClassFactory` (existing IR body
+path). Computed field/static-field names evaluate in source order with the
+other computed element names. Constructors carrying fields bypass the VM2
+construct fast path and use the existing IR construction route.
+
+Private fields/methods, auto-accessors and decorators still decline VM2 at
+the class boundary.
+
+Verification: runtime lib suite 1396 passed; corpus differential 83 files, 0
+mismatches; targeted test262 under `SLAG_VM=2` statements/class/elements
+1534/1534, expressions/class/elements 1428/1428; clippy -D warnings and cargo
+fmt clean.
