@@ -5301,14 +5301,14 @@ fn get_indexed_property_reg(
 ) -> Result<(), JsError> {
     let base_value = registers[b];
     let index = registers[c];
-    if let Some(value) = dense_index_load(base_value, index) {
-        registers[a] = value;
-        return Ok(());
-    }
     if let Some(number) = index.as_number()
         && number.fract() == 0.0
         && (0.0..4294967295.0).contains(&number)
     {
+        if let Some(value) = dense_index_load(base_value, index) {
+            registers[a] = value;
+            return Ok(());
+        }
         let numeric = number as u64;
         if let Some(value) = crate::ir::Vm::array_element_get(agent, &base_value, numeric) {
             registers[a] = value;
@@ -5334,7 +5334,20 @@ fn get_indexed_property_slow(
     index: Value,
 ) -> Result<(), JsError> {
     let key = index_key(agent, index)?;
-    let value = crate::context::get_property_key(agent, &base_value, &key, base_value)?;
+    let value = match (&key, base_value.kind()) {
+        (PropertyKey::String(atom), ValueKind::Object(_) | ValueKind::Function(_)) => {
+            match crate::ir::Vm::member_cell_get(agent, &base_value, *atom) {
+                Some(value) => value,
+                None => {
+                    let value =
+                        crate::context::get_property_key(agent, &base_value, &key, base_value)?;
+                    crate::ir::Vm::resolve_member_cell(agent, &base_value, *atom);
+                    value
+                }
+            }
+        }
+        _ => crate::context::get_property_key(agent, &base_value, &key, base_value)?,
+    };
     registers[dest] = value;
     Ok(())
 }
@@ -5575,7 +5588,8 @@ fn write_member_slot(object: &Handle<crux::object::JsObject>, slot: usize, value
 }
 
 /// The property key for an indexed read/write: the memoized decimal key for a
-/// non-negative integral Number, otherwise the general ToPropertyKey.
+/// non-negative integral Number, a cached interned atom for a String key, or
+/// the general ToPropertyKey.
 fn index_key(agent: &mut crate::agent::Agent, index: Value) -> Result<PropertyKey, JsError> {
     if let Some(number) = index.as_number()
         && number >= 0.0
@@ -5584,6 +5598,22 @@ fn index_key(agent: &mut crate::agent::Agent, index: Value) -> Result<PropertyKe
         && number <= u64::MAX as f64
     {
         return Ok(PropertyKey::from_index(number as u64));
+    }
+    if index.is_string() {
+        let cell_index = crate::ir::computed_read_cell_index(index.bits());
+        if let Some(cell) = agent.roots.computed_read_cells.get(cell_index) {
+            let cached = cell.get();
+            if cached.key.bits() == index.bits() {
+                return Ok(PropertyKey::String(cached.atom));
+            }
+        }
+        if let Some(string) = index.as_string() {
+            let atom = crux::intern(string.as_slice());
+            if let Some(cell) = agent.roots.computed_read_cells.get(cell_index) {
+                cell.set(crate::ir::ComputedReadCell { key: index, atom });
+            }
+            return Ok(PropertyKey::String(atom));
+        }
     }
     crate::context::to_property_key(agent, &index)
 }

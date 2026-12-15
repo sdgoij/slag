@@ -737,3 +737,29 @@ startup-dominated rows). Corpus differential 83 files, 0 mismatches; test262
 under `SLAG_VM=2` language 23726/23726, built-ins 23821/23821, annexB
 1086/1086, intl402 3365/3365; runtime lib suite 1369 passed; clippy
 -D warnings and cargo fmt clean.
+
+## 2026-12-15 — VM2 computed-member key and read caching
+
+`opcost/dyn_key_read.js` (`props[strs[k & 3]]`) ran 1.252x slower than
+default jitless. Everything past the numeric-index branch in
+`get_indexed_property_reg` fell to `get_indexed_property_slow`, which ran the
+full `to_property_key` (ToPrimitive + ToString + intern) on a String key every
+iteration and then the generic `get_property_key` lookup, never filling the
+computed-read key cell or the member caches the default engine warms.
+
+- `index_key` now consults the shared `agent.roots.computed_read_cells`
+  (key Value bits -> atom) for String keys before converting: a hit skips
+  `to_property_key` entirely, a miss interns directly and records the cell.
+- `get_indexed_property_slow` on a String atom read of an object/function goes
+  through `Vm::member_cell_get` (warm value cell + map cell) and
+  `Vm::resolve_member_cell` on a miss, matching `get_member_computed`.
+- `get_indexed_property_reg` only calls `dense_index_load` for integral
+  Numbers, so String keys skip the array-kind probe.
+
+Paired timing (direct file runs, rounds=5): `opcost/dyn_key_read.js`
+1.252x -> 1.071x default jitless; 1M-iteration variant (`scratch/dyn_key_big.js`)
+1.336x -> 1.053x; `opcost/element_read.js` 0.947x; `objects/proto_read.js`
+1.090x (unchanged within noise). Corpus differential 83 files, 0 mismatches;
+test262 under `SLAG_VM=2` language 23726/23726, built-ins 23821/23821, annexB
+1086/1086, intl402 3365/3365; runtime lib suite 1369 passed; clippy
+-D warnings and cargo fmt clean.
