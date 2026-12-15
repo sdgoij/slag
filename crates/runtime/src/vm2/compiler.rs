@@ -1465,7 +1465,7 @@ impl Compiler {
             ExprKind::Super => self.unsupported("`super`"),
             ExprKind::Class(class) => self.compile_class(class),
             ExprKind::New(new) => self.compile_new(new),
-            ExprKind::PrivateIn { .. } => self.unsupported("private brand checks"),
+            ExprKind::PrivateIn { name, object } => self.compile_private_in(*name, object),
             ExprKind::TaggedTemplate { tag, quasi } => self.compile_tagged_template(tag, quasi),
             ExprKind::Template(template) => self.compile_template(template),
             ExprKind::Yield { .. } => self.unsupported("`yield`"),
@@ -1630,8 +1630,8 @@ impl Compiler {
                         self.emit(op::GET_PROP_COMPUTED, block, block + 1, key);
                         self.next_reg = key_mark;
                     }
-                    MemberProperty::Private(_) => {
-                        return self.unsupported("private member calls");
+                    MemberProperty::Private(atom) => {
+                        self.emit_imm(op::GET_PRIVATE, block, block + 1, 0, *atom);
                     }
                 }
             }
@@ -2429,8 +2429,8 @@ impl Compiler {
                     self.emit(op::GET_INDEX, block, block + 1, key);
                     self.next_reg = mark;
                 }
-                MemberProperty::Private(_) => {
-                    return self.unsupported("private member calls");
+                MemberProperty::Private(atom) => {
+                    self.emit_imm(op::GET_PRIVATE, block, block + 1, 0, *atom);
                 }
             }
             let end = self.here();
@@ -2449,8 +2449,8 @@ impl Compiler {
                 self.emit(op::GET_INDEX, block, block + 1, key);
                 self.next_reg = mark;
             }
-            MemberProperty::Private(_) => {
-                return self.unsupported("private member calls");
+            MemberProperty::Private(atom) => {
+                self.emit_imm(op::GET_PRIVATE, block, block + 1, 0, *atom);
             }
         }
         Ok(())
@@ -2499,8 +2499,8 @@ impl Compiler {
                         self.emit(op::GET_INDEX, block, block + 1, key);
                         self.next_reg = mark;
                     }
-                    MemberProperty::Private(_) => {
-                        return self.unsupported("private member calls");
+                    MemberProperty::Private(atom) => {
+                        self.emit_imm(op::GET_PRIVATE, block, block + 1, 0, *atom);
                     }
                 }
             }
@@ -2762,33 +2762,15 @@ impl Compiler {
         }
         for element in &class.elements {
             match element {
-                ClassElement::Field {
-                    decorators, name, ..
-                } => {
+                ClassElement::Field { decorators, .. }
+                | ClassElement::Method { decorators, .. }
+                | ClassElement::Get { decorators, .. }
+                | ClassElement::Set { decorators, .. } => {
                     if !decorators.is_empty() {
                         return self.unsupported("class decorators");
-                    }
-                    if matches!(name, ClassElementName::Private(_)) {
-                        return self.unsupported("private class elements");
                     }
                 }
                 ClassElement::StaticBlock(_) => {}
-                ClassElement::Method {
-                    decorators, name, ..
-                }
-                | ClassElement::Get {
-                    decorators, name, ..
-                }
-                | ClassElement::Set {
-                    decorators, name, ..
-                } => {
-                    if !decorators.is_empty() {
-                        return self.unsupported("class decorators");
-                    }
-                    if matches!(name, ClassElementName::Private(_)) {
-                        return self.unsupported("private class elements");
-                    }
-                }
             }
         }
         Ok(())
@@ -3088,11 +3070,20 @@ impl Compiler {
 
     // ---- property-key plumbing ----
 
+    fn compile_private_in(&mut self, name: crux::AtomId, object: &Expr) -> Result<u8, JsError> {
+        let dest = self.alloc()?;
+        let base = self.next_reg;
+        let object = self.compile_expr(object)?;
+        self.emit_imm(op::PRIVATE_IN, dest, object, 0, name);
+        self.next_reg = base;
+        Ok(dest)
+    }
+
     fn compile_key(&mut self, member: &MemberExpr) -> Result<Key, JsError> {
         match &member.property {
             MemberProperty::Name(atom) => Ok(Key::Name(*atom)),
             MemberProperty::Computed(expr) => Ok(Key::Computed(self.compile_expr(expr)?)),
-            MemberProperty::Private(_) => self.unsupported("private member access"),
+            MemberProperty::Private(atom) => Ok(Key::Private(*atom)),
         }
     }
 
@@ -3105,6 +3096,9 @@ impl Compiler {
             Key::Computed(register) => {
                 self.emit(op::GET_INDEX, dest, object, *register);
             }
+            Key::Private(atom) => {
+                self.emit_imm(op::GET_PRIVATE, dest, object, 0, *atom);
+            }
         }
     }
 
@@ -3116,6 +3110,9 @@ impl Compiler {
             }
             Key::Computed(register) => {
                 self.emit(op::SET_INDEX, object, *register, value);
+            }
+            Key::Private(atom) => {
+                self.emit_imm(op::SET_PRIVATE, object, value, 0, *atom);
             }
         }
     }
@@ -8252,6 +8249,7 @@ fn assign_op_binary(op: AssignOp) -> Option<BinaryOp> {
 enum Key {
     Name(crux::AtomId),
     Computed(u8),
+    Private(crux::AtomId),
 }
 
 enum PreparedTarget {
@@ -8797,7 +8795,7 @@ mod tests {
 
     #[test]
     fn unsupported_construct_names_itself() {
-        let error = match compile("class C { #x = 1; }") {
+        let error = match compile("class C { @dec x = 1; }") {
             Ok(_) => panic!("expected a compile error"),
             Err(error) => error,
         };
@@ -8864,12 +8862,10 @@ mod tests {
     #[test]
     fn unsupported_class_forms_decline_vm2() {
         for source in [
-            "class A { #x = 1; }",
-            "class A { #m() {} }",
-            "class A { accessor x; }",
             "@dec class A {}",
             "class A { @dec x = 1; }",
             "class A { @dec m() {} }",
+            "class A { @dec accessor x; }",
         ] {
             let program = parser::parse_script(source).expect("parse");
             let error = match compile_script(&program, false) {
@@ -8881,6 +8877,58 @@ mod tests {
                 "{source}: expected an unsupported error, got {}",
                 error.message
             );
+        }
+    }
+
+    #[test]
+    fn private_class_elements_compile_with_private_ops() {
+        let chunk = compile(
+            "class A {\n\
+               #x = 1;\n\
+               #m() { return this.#x; }\n\
+               get() { return this.#x; }\n\
+               set(v) { this.#x = v; }\n\
+               static has(o) { return #x in o; }\n\
+             }",
+        )
+        .expect("compile");
+        let mut saw_get = false;
+        let mut saw_set = false;
+        let mut saw_in = false;
+        let mut scan = |source: &Chunk| {
+            let mut ip = 0;
+            while ip < source.code.len() {
+                let (opcode, _, _, _) = super::super::bytecode::unpack(source.code[ip]);
+                match opcode {
+                    op::GET_PRIVATE => saw_get = true,
+                    op::SET_PRIVATE => saw_set = true,
+                    op::PRIVATE_IN => saw_in = true,
+                    _ => {}
+                }
+                ip += 1 + usize::from(super::super::bytecode::has_imm(opcode));
+            }
+        };
+        scan(&chunk);
+        for template in &chunk.functions {
+            scan(&template.chunk);
+        }
+        assert!(saw_get, "private reads lower to GET_PRIVATE");
+        assert!(saw_set, "private writes lower to SET_PRIVATE");
+        assert!(saw_in, "private brand checks lower to PRIVATE_IN");
+    }
+
+    #[test]
+    fn auto_accessors_compile_to_their_desugared_elements() {
+        for source in [
+            "class A { accessor x = 1; }",
+            "class A { accessor #x = 1; }",
+        ] {
+            let chunk = compile(source).expect("compile");
+            let site = chunk.classes.last().expect("class site");
+            assert_eq!(site.elements.len(), 3, "{source}");
+            assert!(site.elements[0].is_none(), "storage field has no template");
+            assert!(site.elements[1].is_some(), "getter has a template");
+            assert!(site.elements[2].is_some(), "setter has a template");
         }
     }
 }

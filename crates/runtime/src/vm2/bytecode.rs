@@ -439,6 +439,12 @@ pub mod op {
     pub const CLASS_FINISH: u8 = CLASS_BEGIN + 1;
     /// Resolve class site `imm`'s heritage from `r[a]` immediately.
     pub const CLASS_HERITAGE: u8 = CLASS_FINISH + 1;
+    /// `r[a] = private_get(r[b], name[imm])`.
+    pub const GET_PRIVATE: u8 = CLASS_HERITAGE + 1;
+    /// `private_set(r[a], name[imm], r[b])`.
+    pub const SET_PRIVATE: u8 = GET_PRIVATE + 1;
+    /// `r[a] = #name[imm] in r[b]`.
+    pub const PRIVATE_IN: u8 = SET_PRIVATE + 1;
 }
 
 const MAX_SUPER_STEPS: usize = 9;
@@ -942,6 +948,9 @@ pub const fn has_imm(opcode: u8) -> bool {
             | op::CLASS_BEGIN
             | op::CLASS_FINISH
             | op::CLASS_HERITAGE
+            | op::GET_PRIVATE
+            | op::SET_PRIVATE
+            | op::PRIVATE_IN
     ) || (opcode >= op::SUPER_FIRST && opcode <= op::SUPER_LAST)
 }
 

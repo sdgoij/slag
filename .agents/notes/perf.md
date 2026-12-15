@@ -1336,3 +1336,22 @@ Verification: runtime lib suite 1396 passed; corpus differential 83 files, 0
 mismatches; targeted test262 under `SLAG_VM=2` statements/class/elements
 1534/1534, expressions/class/elements 1428/1428; clippy -D warnings and cargo
 fmt clean.
+
+## 2026-12-15 — VM2 private class elements
+
+VM2 now lowers private class elements. New `GET_PRIVATE`/`SET_PRIVATE` ops
+resolve the private name through the running private environment and call
+`context::private_get`/`private_set` (rooting operands across accessor calls);
+`PRIVATE_IN` implements `#name in obj` with the non-object TypeError check.
+The compiler lowers private member reads, plain/compound/logical assignments,
+prefix/postfix updates, private method calls with receiver `this`, optional
+chain private members and tagged-template private tags. Private fields,
+methods, accessors and parser-desugared auto-accessors (`accessor x`,
+`accessor #x`) compile natively; class/element decorators still decline VM2,
+and `super`/`new.target` remain per-template IR fallback. Instance fields and
+static initializers still execute on the existing AST/runtime path.
+
+Verification: runtime lib suite 1408 passed; corpus differential 83 files, 0
+mismatches; targeted test262 under `SLAG_VM=2`
+statements/class/elements/private 187/187, expressions/class/elements/private
+102/102; clippy -D warnings and cargo fmt clean.

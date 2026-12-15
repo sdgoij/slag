@@ -2055,7 +2055,8 @@ mod tests {
     fn unsupported_top_level_scripts_fall_back() {
         let mut agent = Agent::new();
         let _realm = agent.initialize_host_defined_realm().expect("realm");
-        let program = parser::parse_script("class A extends Object { #x = 1; }").expect("parse");
+        let program =
+            parser::parse_script("class A extends Object { @dec x = 1; }").expect("parse");
         assert!(matches!(
             super::try_run_script(&mut agent, &program, false),
             Ok(None)
@@ -4381,13 +4382,12 @@ mod tests {
     }
 
     #[test]
-    fn private_fields_auto_accessors_and_decorators_still_decline_vm2() {
+    fn decorated_class_elements_still_decline_vm2() {
         for source in [
-            "class A { #x = 1; }",
-            "class A { #m() {} }",
-            "class A { accessor x; }",
             "@dec class A {}",
             "class A { @dec x = 1; }",
+            "class A { @dec m() {} }",
+            "class A { @dec accessor x; }",
         ] {
             let mut agent = Agent::new();
             let _realm = agent.initialize_host_defined_realm().expect("realm");
@@ -4397,5 +4397,269 @@ mod tests {
                 "{source} must decline VM2"
             );
         }
+    }
+
+    #[test]
+    fn private_instance_fields_read_write_compound_update_and_logical() {
+        assert_text_both(
+            r#"
+            class C {
+              #x = 1;
+              constructor(v) { this.#x = v; }
+              read() { return this.#x; }
+              add(v) { this.#x += v; return this.#x; }
+              post() { return this.#x++; }
+              pre() { return ++this.#x; }
+              or(v) { this.#x ||= v; return this.#x; }
+              nullish(v) { this.#x = null; this.#x ??= v; return this.#x; }
+            }
+            var c = new C(2);
+            var a = c.add(3);
+            var b = c.post();
+            var d = c.pre();
+            var e = c.or(9);
+            var f = c.nullish(4);
+            [a, b, d, e, f, c.read()].join('|')
+            "#,
+            "5|5|7|7|4|4",
+        );
+        assert_text_both(
+            r#"
+            class C {
+              #u;
+              uninitialized() { return typeof this.#u; }
+              write(v) { this.#u = v; return this.#u; }
+            }
+            var c = new C();
+            [c.uninitialized(), c.write(6)].join('|')
+            "#,
+            "undefined|6",
+        );
+    }
+
+    #[test]
+    fn private_static_fields_and_methods_use_the_class_receiver() {
+        assert_text_both(
+            r#"
+            class C {
+              static #s = 10;
+              static #m() { return this.#s; }
+              static inc() { this.#s += 5; return this.#s; }
+              static read() { return C.#m(); }
+              static has(o) { return #s in o; }
+            }
+            var c = new C();
+            [C.inc(), C.read(), C.has(C), C.has(c)].join('|')
+            "#,
+            "15|15|true|false",
+        );
+    }
+
+    #[test]
+    fn private_getters_and_setters_run_on_private_access() {
+        assert_text_both(
+            r#"
+            var log = '';
+            class C {
+              #v = 0;
+              get #x() { log += 'g'; return this.#v; }
+              set #x(v) { log += 's'; this.#v = v; }
+              read() { return this.#x; }
+              write(v) { this.#x = v; }
+              bump() { return ++this.#x; }
+            }
+            var c = new C();
+            c.write(4);
+            var a = c.read();
+            var b = c.bump();
+            [a, b, c.read(), log].join('|')
+            "#,
+            "4|5|5|sggsg",
+        );
+    }
+
+    #[test]
+    fn private_method_calls_pass_the_receiver_as_this() {
+        assert_text_both(
+            r#"
+            class C {
+              #v;
+              constructor(v) { this.#v = v; }
+              #m(a) { return this.#v + a; }
+              call(a) { return this.#m(a); }
+              callOn(o, a) { return o.#m(a); }
+              once() {
+                var n = 0;
+                var self = this;
+                function get() { n++; return self; }
+                return get().#m(1) + n;
+              }
+            }
+            var c = new C(10);
+            var d = new C(20);
+            [c.call(2), c.callOn(d, 3), c.once()].join('|')
+            "#,
+            "12|23|12",
+        );
+    }
+
+    #[test]
+    fn private_in_checks_brands_and_requires_an_object() {
+        assert_text_both(
+            r#"
+            class C {
+              #x = 1;
+              static has(o) { return #x in o; }
+            }
+            var c = new C();
+            var out = '';
+            try { C.has(5); } catch (e) { out = e instanceof TypeError ? 'T' : 'X'; }
+            [C.has(c), C.has({}), C.has(new C()), out].join('|')
+            "#,
+            "true|false|true|T",
+        );
+    }
+
+    #[test]
+    fn wrong_brand_private_access_throws_type_error() {
+        assert_text_both(
+            r#"
+            class A {
+              #x = 1;
+              static get(o) { return o.#x; }
+              static set(o, v) { o.#x = v; }
+              static add(o, v) { o.#x += v; }
+            }
+            class B { #x = 2; }
+            var out = '';
+            try { A.get(new B()); } catch (e) { out += e instanceof TypeError ? 'T' : 'X'; }
+            try { A.set(new B(), 3); } catch (e) { out += e instanceof TypeError ? 'T' : 'X'; }
+            try { A.add(new B(), 3); } catch (e) { out += e instanceof TypeError ? 'T' : 'X'; }
+            try { A.get({}); } catch (e) { out += e instanceof TypeError ? 'T' : 'X'; }
+            out
+            "#,
+            "TTTT",
+        );
+    }
+
+    #[test]
+    fn private_names_are_isolated_between_classes_and_shadowed_by_inner_classes() {
+        assert_text_both(
+            r#"
+            class A { #x = 1; get() { return this.#x; } static is(o) { return #x in o; } }
+            class B { #x = 2; get() { return this.#x; } static is(o) { return #x in o; } }
+            var a = new A();
+            var b = new B();
+            [A.is(a), A.is(b), B.is(a), B.is(b), a.get(), b.get()].join('|')
+            "#,
+            "true|false|false|true|1|2",
+        );
+        assert_text_both(
+            r#"
+            class Outer {
+              #x = 7;
+              make() {
+                class Inner { #x = 9; own() { return this.#x; } }
+                class Reader { peek(o) { return o.#x; } }
+                return [new Inner().own(), new Reader().peek(new Outer())].join('|');
+              }
+            }
+            new Outer().make()
+            "#,
+            "9|7",
+        );
+    }
+
+    #[test]
+    fn private_access_works_inside_nested_arrows_and_functions() {
+        assert_number_both(
+            r#"
+            class C {
+              #v = 3;
+              arrow() { return (() => this.#v)(); }
+              fn() { return (function (self) { return self.#v; })(this); }
+            }
+            var c = new C();
+            c.arrow() + c.fn()
+            "#,
+            6.0,
+        );
+    }
+
+    #[test]
+    fn private_field_initializers_observe_declaration_order_and_constructors() {
+        assert_text_both(
+            r#"
+            var log = '';
+            class C {
+              #x = (log += 'f', 10);
+              #y = (log += 'y', this.#x + 1);
+              constructor() { log += 'c'; this.z = this.#x + this.#y; }
+            }
+            var c = new C();
+            [c.z, log].join('|')
+            "#,
+            "21|fyc",
+        );
+    }
+
+    #[test]
+    fn auto_accessors_support_reads_writes_updates_and_overrides() {
+        assert_text_both(
+            r#"
+            class C {
+              accessor x = 5;
+              bump() { return ++this.x; }
+              read() { return this.x; }
+            }
+            var c = new C();
+            var a = c.x;
+            c.x = 10;
+            var b = c.x;
+            var u = c.bump();
+            [a, b, u, c.read()].join('|')
+            "#,
+            "5|10|11|11",
+        );
+        assert_text_both(
+            r#"
+            class C { accessor x = 1; }
+            class D extends C {
+              get x() { return 42; }
+              set x(v) { this.saved = v; }
+            }
+            var d = new D();
+            d.x = 5;
+            [d.x, d.saved].join('|')
+            "#,
+            "42|5",
+        );
+        assert_text_both(
+            r#"
+            class C {
+              static accessor s = 2;
+              static bump() { return ++this.s; }
+            }
+            [C.s, C.bump(), C.s].join('|')
+            "#,
+            "2|3|3",
+        );
+        assert_text_both(
+            r#"
+            class C {
+              accessor #x = 4;
+              get() { return this.#x; }
+              set(v) { this.#x = v; }
+              bump() { return this.#x++; }
+            }
+            var c = new C();
+            var a = c.get();
+            c.set(8);
+            var b = c.get();
+            var p = c.bump();
+            [a, b, p, c.get()].join('|')
+            "#,
+            "4|8|8|9",
+        );
     }
 }

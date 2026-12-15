@@ -2145,6 +2145,18 @@ fn run_frame(
                 regs[a] = value;
                 sync_frame!();
             }
+            op::GET_PRIVATE => {
+                let atom = imm!();
+                get_private_reg(agent, regs, a, b, atom)?;
+            }
+            op::SET_PRIVATE => {
+                let atom = imm!();
+                set_private_reg(agent, regs, a, b, atom)?;
+            }
+            op::PRIVATE_IN => {
+                let atom = imm!();
+                private_in_reg(agent, regs, a, b, atom)?;
+            }
             op::INT_GET_PROP => {
                 let name = imm!();
                 let value = try_read_object_property(agent, chunk, regs[b], c, name)
@@ -7052,6 +7064,58 @@ fn set_named_property_slow(
     let key = PropertyKey::String(name_index);
     put_property(agent, base_value, key, stored_value, strict)?;
     update_member_cell(agent, chunk, site, &base_value, name_index, true);
+    Ok(())
+}
+
+fn get_private_reg(
+    agent: &mut crate::agent::Agent,
+    registers: &mut [Value],
+    a: usize,
+    b: usize,
+    atom: crux::AtomId,
+) -> Result<(), JsError> {
+    let object = registers[b];
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_value(object);
+    let name_id = crate::context::resolve_private_name(agent, atom)?.id;
+    registers[a] = crate::context::private_get(agent, &object, name_id)?;
+    Ok(())
+}
+
+fn set_private_reg(
+    agent: &mut crate::agent::Agent,
+    registers: &mut [Value],
+    a: usize,
+    b: usize,
+    atom: crux::AtomId,
+) -> Result<(), JsError> {
+    let object = registers[a];
+    let value = registers[b];
+    // `private_set` can run an accessor's setter (user code, allocating), so
+    // the operand copies are Rust locals for its duration.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_value(object);
+    roots.root_value(value);
+    let name_id = crate::context::resolve_private_name(agent, atom)?.id;
+    crate::context::private_set(agent, &object, name_id, value)
+}
+
+fn private_in_reg(
+    agent: &mut crate::agent::Agent,
+    registers: &mut [Value],
+    a: usize,
+    b: usize,
+    atom: crux::AtomId,
+) -> Result<(), JsError> {
+    let object = registers[b];
+    if !matches!(object.kind(), ValueKind::Object(_) | ValueKind::Function(_)) {
+        return Err(JsError::new(
+            ErrorKind::TypeError,
+            "Cannot use 'in' operator to search for a property in a non-object".into(),
+        ));
+    }
+    let name_id = crate::context::resolve_private_name(agent, atom)?.id;
+    registers[a] = Value::Boolean(crate::context::private_in(&object, name_id)?);
     Ok(())
 }
 
