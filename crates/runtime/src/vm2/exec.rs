@@ -5391,21 +5391,25 @@ fn get_indexed_property_reg(
     if let Some(number) = index.as_number()
         && number.fract() == 0.0
         && (0.0..4294967295.0).contains(&number)
+        && let Some(object) = base_value.as_object()
     {
-        if let Some(value) = dense_index_load(base_value, index) {
-            registers[a] = value;
-            return Ok(());
-        }
         let numeric = number as u64;
-        if let Some(value) = crate::ir::Vm::array_element_get(agent, &base_value, numeric) {
-            registers[a] = value;
-            return Ok(());
-        }
-        if let Some(object) = base_value.as_object()
-            && let ObjectKind::IntegerIndexed(slots) = &object.kind
-        {
-            registers[a] = object.typed_array_element_get(slots, numeric)?;
-            return Ok(());
+        match &object.kind {
+            ObjectKind::Array(_) => {
+                if let Some(value) = dense_index_load(base_value, index) {
+                    registers[a] = value;
+                    return Ok(());
+                }
+                if let Some(value) = crate::ir::Vm::array_element_get(agent, &base_value, numeric) {
+                    registers[a] = value;
+                    return Ok(());
+                }
+            }
+            ObjectKind::IntegerIndexed(slots) => {
+                registers[a] = object.typed_array_element_get(slots, numeric)?;
+                return Ok(());
+            }
+            _ => {}
         }
     }
     get_indexed_property_slow(agent, registers, a, base_value, index)
@@ -5451,24 +5455,26 @@ fn set_indexed_property_reg(
     let base_value = registers[a];
     let index = registers[b];
     let stored = registers[c];
-    if dense_index_store(base_value, index, stored) {
-        return Ok(());
-    }
     if let Some(number) = index.as_number()
         && number.fract() == 0.0
         && (0.0..4294967295.0).contains(&number)
         && let Some(object) = base_value.as_object()
     {
         let numeric = number as u64;
-        if matches!(object.kind, ObjectKind::Array(_))
-            && object.array_element_write(numeric, stored)?.is_some()
-        {
-            return Ok(());
-        }
-        if let ObjectKind::IntegerIndexed(slots) = &object.kind
-            && object.typed_array_element_set(slots, numeric, stored)?
-        {
-            return Ok(());
+        match &object.kind {
+            ObjectKind::Array(_) => {
+                if dense_index_store(base_value, index, stored)
+                    || object.array_element_write(numeric, stored)?.is_some()
+                {
+                    return Ok(());
+                }
+            }
+            ObjectKind::IntegerIndexed(slots)
+                if object.typed_array_element_set(slots, numeric, stored)? =>
+            {
+                return Ok(());
+            }
+            _ => {}
         }
     }
     set_indexed_property_slow(agent, base_value, index, stored, strict)

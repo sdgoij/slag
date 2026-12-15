@@ -793,3 +793,25 @@ Paired timing (direct file runs, rounds=4): `opcost/array_for_each.js`
 test262 under `SLAG_VM=2` language 23726/23726, built-ins 23821/23821, annexB
 1086/1086, intl402 3365/3365; runtime lib suite 1369 passed; clippy
 -D warnings and cargo fmt clean.
+
+## 2026-12-15 — VM2 indexed read/write kind dispatch
+
+`arrays/typed_array.js` was 1.186x slower than default jitless. Both
+`get_indexed_property_reg` and `set_indexed_property_reg` probed the dense
+array helpers first and then re-checked the object kind for the TypedArray
+path, so every typed-array element read/write paid a failed `dense_index_*`
+(and, on reads, a failed `array_element_get`) probe before reaching
+`typed_array_element_get`/`set`.
+
+Both handlers now dispatch on the receiver's `ObjectKind` inside the integral
+index branch: `Array` runs the dense helpers, `IntegerIndexed` goes straight to
+the typed-array accessor, and every other kind falls to the cold property path.
+Non-integral and non-number indices skip the object probes entirely.
+
+Paired timing (direct file runs, rounds=4): `arrays/typed_array.js`
+1.186x -> 1.040x default jitless; `opcost/element_write.js` 1.089x -> 1.064x;
+`opcost/element_read.js` 0.953x; `opcost/typed_array_for_each.js` 0.953x;
+`opcost/array_at.js` 0.995x. Corpus differential 83 files, 0 mismatches;
+test262 under `SLAG_VM=2` language 23726/23726, built-ins 23821/23821, annexB
+1086/1086, intl402 3365/3365; runtime lib suite 1369 passed; clippy
+-D warnings and cargo fmt clean.
