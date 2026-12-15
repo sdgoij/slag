@@ -2769,4 +2769,54 @@ mod tests {
             assert_eq!(error.kind, ErrorKind::TypeError, "fuse: {fuse}");
         }
     }
+
+    #[test]
+    fn literal_folds_and_object_fast_path_match_the_generic_path() {
+        assert_number_both(
+            "var n = 0;\
+             function bump() { n = n * 10 + 1; return n; }\
+             var o = { a: bump(), b: bump() };\
+             o.a * 100 + o.b * 10 + n",
+            221.0,
+        );
+        assert_number_both(
+            "var o = { a: 1, b: 2, c: 3, d: 4 };\
+             o.a + o.b * 10 + o.c * 100 + o.d * 1000",
+            4321.0,
+        );
+        assert_number_both("var o = { a: 1, a: 2 }; o.a", 2.0);
+        assert_number_both(
+            "var p = { x: 5 };\
+             var o = { __proto__: p, y: 6 };\
+             o.x * 10 + o.y",
+            56.0,
+        );
+        assert_text_both(
+            "var o = { f: function () { return 7; } }; o.f.name + ':' + o.f()",
+            "f:7",
+        );
+        assert_number_both("var o = { m() { return 8; } }; o.m()", 8.0);
+        assert_number_both("var k = 'z'; ({ [k]: 9 }).z", 9.0);
+        assert_number_both(
+            "var a = { x: 1 }; ({ ...a, y: 2 }).x + ({ ...a, y: 2 }).y",
+            3.0,
+        );
+        assert_number_both("var o = { a: 1, c: { d: 2 } }; o.a + o.c.d", 3.0);
+        assert_number_both(
+            "var n = 0;\
+             function t() { n++; return n; }\
+             var r = [t(), t()].length;\
+             r * 10 + n",
+            22.0,
+        );
+        assert_number_both("[1, , 3].length", 3.0);
+        assert_number_both(
+            "var n = 0;\
+             function t() { n++; return [n]; }\
+             var a = [t(), t()];\
+             a[1][0] * 10 + a[0][0] + n",
+            23.0,
+        );
+        assert_text_both("var o = { b: 1, a: 2 }; Object.keys(o).join(',')", "b,a");
+    }
 }

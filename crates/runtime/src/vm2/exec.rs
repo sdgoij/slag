@@ -695,6 +695,19 @@ fn run_frame(
                 let site_index = imm!() as usize;
                 object_define(agent, chunk, env, regs, a, b, c, site_index)?;
             }
+            op::OBJECT_FAST => {
+                let site = imm!() as usize;
+                let Some(names) = chunk.fast_objects.get(site) else {
+                    return Err(malformed("object fast site index out of range").into());
+                };
+                let object = {
+                    let Some(values) = regs.get(b..b + c) else {
+                        return Err(malformed("object fast value range out of bounds").into());
+                    };
+                    crate::ir::object_fast_create(agent, names.as_ref(), values)?
+                };
+                regs[a] = object;
+            }
             op::OBJECT_SPREAD => {
                 object_spread(agent, regs, a, b)?;
             }
@@ -4668,6 +4681,7 @@ mod tests {
             has_int_regions: false,
             templates: Vec::new(),
             object_sites: Vec::new(),
+            fast_objects: Vec::new(),
             template_objects: Vec::new(),
             context_free: false,
             needs_this: false,

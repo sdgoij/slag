@@ -429,6 +429,7 @@ mod tests {
             has_int_regions: false,
             templates: Vec::new(),
             object_sites: Vec::new(),
+            fast_objects: Vec::new(),
             template_objects: Vec::new(),
             context_free: false,
             needs_this: false,

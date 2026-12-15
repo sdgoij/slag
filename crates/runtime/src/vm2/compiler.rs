@@ -207,6 +207,7 @@ struct Compiler {
     call_sites: u32,
     templates: Vec<Box<[JsString]>>,
     object_sites: Vec<ObjectSite>,
+    fast_objects: Vec<Box<[crux::AtomId]>>,
     template_objects: Vec<syntax::ast::TemplateLiteral>,
     fuse: bool,
     is_function: bool,
@@ -299,6 +300,7 @@ impl Compiler {
             call_sites: 0,
             templates: Vec::new(),
             object_sites: Vec::new(),
+            fast_objects: Vec::new(),
             template_objects: Vec::new(),
             fuse,
             is_function: false,
@@ -384,6 +386,7 @@ impl Compiler {
             has_int_regions,
             templates: self.templates,
             object_sites: self.object_sites,
+            fast_objects: self.fast_objects,
             template_objects: self.template_objects,
             context_free,
             needs_this: self.needs_this,
@@ -1553,6 +1556,9 @@ impl Compiler {
         if member.optional {
             return self.unsupported("optional chaining");
         }
+        if let Some(dest) = self.try_literal_member_fold(member)? {
+            return Ok(dest);
+        }
         let dest = self.alloc()?;
         let base = self.next_reg;
         let object = self.compile_expr(&member.object)?;
@@ -1730,7 +1736,116 @@ impl Compiler {
         Ok(dest)
     }
 
+    fn try_literal_member_fold(&mut self, member: &MemberExpr) -> Result<Option<u8>, JsError> {
+        if matches!(member.object.kind, ExprKind::Super) {
+            return Ok(None);
+        }
+        let MemberProperty::Name(prop) = &member.property else {
+            return Ok(None);
+        };
+        let mut object = &member.object;
+        while let ExprKind::Paren(inner) = &object.kind {
+            object = inner;
+        }
+        match &object.kind {
+            ExprKind::Array(literal) => {
+                if *prop != literal_length_atom()
+                    || literal
+                        .elements
+                        .iter()
+                        .any(|element| matches!(element, ArrayElement::Spread(_)))
+                {
+                    return Ok(None);
+                }
+                let dest = self.alloc()?;
+                let base = self.next_reg;
+                for element in &literal.elements {
+                    if let ArrayElement::Expr(expr) = element {
+                        let mark = self.next_reg;
+                        self.compile_expr_discard(expr)?;
+                        self.next_reg = mark;
+                    }
+                }
+                self.emit_imm(
+                    op::LOAD_IMM,
+                    dest,
+                    0,
+                    0,
+                    (literal.elements.len() as i32) as u32,
+                );
+                self.next_reg = base;
+                Ok(Some(dest))
+            }
+            ExprKind::Object(literal) => {
+                let mut kept = None;
+                for (index, property) in literal.props.iter().enumerate() {
+                    let ObjectProperty::Init { key, .. } = property else {
+                        return Ok(None);
+                    };
+                    let Some(id) = static_property_atom(key)? else {
+                        return Ok(None);
+                    };
+                    if id == crux::proto_atom() {
+                        return Ok(None);
+                    }
+                    if id == *prop {
+                        kept = Some(index);
+                    }
+                }
+                let Some(kept) = kept else {
+                    return Ok(None);
+                };
+                let ObjectProperty::Init { value, .. } = &literal.props[kept] else {
+                    return Ok(None);
+                };
+                if crate::function::is_anonymous_function_definition(value) {
+                    return Ok(None);
+                }
+                let dest = self.alloc()?;
+                let base = self.next_reg;
+                for (index, property) in literal.props.iter().enumerate() {
+                    let ObjectProperty::Init { value, .. } = property else {
+                        return Ok(None);
+                    };
+                    let mark = self.next_reg;
+                    if index == kept {
+                        let value = self.compile_expr(value)?;
+                        self.emit(op::MOVE, dest, value, 0);
+                    } else {
+                        self.compile_expr_discard(value)?;
+                    }
+                    self.next_reg = mark;
+                }
+                self.next_reg = base;
+                Ok(Some(dest))
+            }
+            _ => Ok(None),
+        }
+    }
+
     fn compile_object(&mut self, literal: &syntax::ast::ObjectLiteral) -> Result<u8, JsError> {
+        if let Some(names) = crate::ir::fast_object_names(literal)
+            && names.len() <= 64
+        {
+            let count = names.len();
+            let dest = self.alloc()?;
+            let base = self.next_reg;
+            let values = self.alloc_range(count as u16)?;
+            for (index, property) in literal.props.iter().enumerate() {
+                let ObjectProperty::Init { value, .. } = property else {
+                    unreachable!("fast_object_names only passes Init props")
+                };
+                let mark = self.next_reg;
+                let value = self.compile_expr(value)?;
+                self.emit(op::MOVE, values + index as u8, value, 0);
+                self.next_reg = mark;
+            }
+            let site = self.fast_objects.len() as u32;
+            self.fast_objects.push(names);
+            self.emit_imm(op::OBJECT_FAST, dest, values, count as u8, site);
+            self.next_reg = base;
+            return Ok(dest);
+        }
         let dest = self.alloc()?;
         let base = self.next_reg;
         self.emit(op::NEW_OBJECT, dest, 0, 0);
@@ -3247,6 +3362,7 @@ fn fallback_chunk(creation: FunctionCreation) -> Chunk {
         has_int_regions: false,
         templates: Vec::new(),
         object_sites: Vec::new(),
+        fast_objects: Vec::new(),
         template_objects: Vec::new(),
         context_free: false,
         needs_this: creation == FunctionCreation::Arrow,
@@ -4081,6 +4197,24 @@ impl IntLoopPlan {
             .get(index)
             .map(|object| object.register)
             .ok_or_else(|| unsupported_error("int loop member object"))
+    }
+}
+
+fn literal_length_atom() -> crux::AtomId {
+    use std::sync::OnceLock;
+    static LENGTH: OnceLock<crux::AtomId> = OnceLock::new();
+    *LENGTH.get_or_init(|| crux::string::intern_utf8("length"))
+}
+
+fn static_property_atom(key: &PropertyName) -> Result<Option<crux::AtomId>, JsError> {
+    match key {
+        PropertyName::Ident(id) => Ok(Some(*id)),
+        PropertyName::Str(atom) => Ok(Some(*atom)),
+        PropertyName::Number(number) => {
+            let text = crux::convert::to_string(&Value::Number(*number))?;
+            Ok(Some(crux::intern(text.as_slice())))
+        }
+        PropertyName::Computed(_) => Ok(None),
     }
 }
 

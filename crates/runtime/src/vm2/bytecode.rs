@@ -330,6 +330,9 @@ pub mod op {
     pub const CALL_APPLY: u8 = SET_FUNCTION_NAME + 1;
     /// The `Function.prototype.call` sibling of `CALL_APPLY`.
     pub const CALL_CALL: u8 = CALL_APPLY + 1;
+    /// Create an object literal from `r[b..b+c]` with the property names in
+    /// `fast_objects[imm]`, in one batched shape adopt.
+    pub const OBJECT_FAST: u8 = CALL_CALL + 1;
 }
 
 const MAX_SUPER_STEPS: usize = 9;
@@ -384,6 +387,8 @@ pub struct Chunk {
     /// Method and accessor definitions addressed by the immediate of
     /// `OBJECT_DEFINE`.
     pub object_sites: Vec<ObjectSite>,
+    /// Property-name lists addressed by the immediate of `OBJECT_FAST`.
+    pub fast_objects: Vec<Box<[crux::AtomId]>>,
     /// Tagged-template parse sites addressed by the immediate of
     /// `TEMPLATE_OBJECT`.
     pub template_objects: Vec<syntax::ast::TemplateLiteral>,
@@ -688,6 +693,7 @@ pub const fn has_imm(opcode: u8) -> bool {
             | op::CALL_INTRINSIC
             | op::CALL_APPLY
             | op::CALL_CALL
+            | op::OBJECT_FAST
             | op::SUPER
             | op::INT_LOAD_IMM
             | op::INT_CHECK_TARGETS

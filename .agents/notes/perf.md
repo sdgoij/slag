@@ -377,3 +377,24 @@ Paired timing, min of 3 alternating runs (`--jitless`, `SLAG_VM=2`):
 Corpus differential 83 files, 0 mismatches; test262 under `SLAG_VM=2` language
 23726/23726 and built-ins 23821/23821; apply-filtered GC-stress/verify sweep
 9/9; runtime lib suite 1357 passed.
+
+## 2026-12-15 — VM2 literal folds and batched object literals
+
+VM2 compiled `[k].length` and `({ a: 1 }).a` as real allocations and defined
+every object literal property through the cold `OBJECT_DEFINE` helper, so
+`opcost/array_alloc.js` was 4.3x and `opcost/object_alloc.js` 2.3x slower than
+default jitless. The compiler now mirrors the default engine's literal-member
+folds (evaluating element/property expressions in order for side effects, then
+pushing the static length or selected property value) and adds an
+`OBJECT_FAST` op path that uses `crate::ir::fast_object_names` plus
+`crate::ir::object_fast_create` for all-static-key data literals up to 64
+properties, adopting the first `INLINE_FIELDS` fields vector-free in one shape
+fork. Other literals keep the sequential `OBJECT_DEFINE` path.
+
+Paired timing, min of 3 alternating runs (`--jitless`, `SLAG_VM=2`):
+`array_alloc` 64.5 → 15.2 ms (4.24x), `object_alloc` 31.0 → 14.3 ms (2.17x),
+`objects/destructure` 466.0 → 349.5 ms (1.33x), `object_spread_fresh` 64.3 →
+53.7 ms (1.20x), `object_keys_fresh` 119.7 → 101.3 ms (1.18x), `spread_assign`
+1.10x. Corpus differential 83 files, 0 mismatches; test262 under `SLAG_VM=2`
+language 23726/23726 and built-ins 23821/23821; literal-filtered
+GC-stress/verify sweep 52/52; runtime lib suite 1358 passed.
