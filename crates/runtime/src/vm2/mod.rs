@@ -2488,4 +2488,95 @@ mod tests {
             assert_eq!(error.kind, ErrorKind::TypeError, "fuse: {fuse}");
         }
     }
+
+    #[test]
+    fn proto_chain_reads_revalidate_against_chain_mutations() {
+        assert_number_both(
+            "var proto = { m: 2, n: 3 };\
+             var o = Object.create(proto);\
+             var s = 0;\
+             for (var i = 0; i < 1000; i++) { s += o.m + o.n; }\
+             proto.m = 10;\
+             for (var i = 0; i < 100; i++) { s += o.m; }\
+             o.m = 100;\
+             s += o.m;\
+             Reflect.deleteProperty(o, 'm');\
+             s += o.m;\
+             s",
+            6110.0,
+        );
+        assert_number_both(
+            "var proto = { get m() { return this.base + 1; } };\
+             var o = Object.create(proto);\
+             o.base = 41;\
+             var s = 0;\
+             for (var i = 0; i < 100; i++) { s += o.m; }\
+             o.base = 1;\
+             s += o.m;\
+             s",
+            4202.0,
+        );
+        assert_number_both(
+            "var p1 = { v: 5 };\
+             var p2 = { v: 9 };\
+             var o = Object.create(p1);\
+             var s = 0;\
+             for (var i = 0; i < 50; i++) { s += o.v; }\
+             Object.setPrototypeOf(o, p2);\
+             for (var i = 0; i < 10; i++) { s += o.v; }\
+             s",
+            340.0,
+        );
+        assert_number_both(
+            "var root = { v: 1 };\
+             var mid = Object.create(root);\
+             var o = Object.create(mid);\
+             var s = 0;\
+             for (var i = 0; i < 100; i++) { s += o.v; }\
+             mid.v = 7;\
+             for (var i = 0; i < 10; i++) { s += o.v; }\
+             o.__proto__ = root;\
+             s += o.v;\
+             var freshRoot = { v: 100 };\
+             o.__proto__ = freshRoot;\
+             s += o.v;\
+             s",
+            271.0,
+        );
+        assert_number_both(
+            "Object.prototype.zzz2 = 4;\
+             var o = {};\
+             var s = 0;\
+             for (var i = 0; i < 100; i++) { s += o.zzz2; }\
+             Object.prototype.zzz2 = 8;\
+             s += o.zzz2;\
+             Reflect.deleteProperty(Object.prototype, 'zzz2');\
+             s += (o.zzz2 === undefined ? 1 : 0);\
+             s",
+            409.0,
+        );
+        assert_number_both(
+            "var proto = { m: 2 };\
+             var o = Object.create(proto);\
+             var s = 0;\
+             for (var i = 0; i < 100; i++) { s += o.m; }\
+             Object.defineProperty(proto, 'm', { get: function () { return 11; } });\
+             s += o.m;\
+             s",
+            211.0,
+        );
+        assert_number_both(
+            "var backing = 5;\
+             var p = new Proxy({}, { get: function (t, k) {\
+               return k === 'v' ? backing : undefined;\
+             } });\
+             var o = Object.create(p);\
+             var s = 0;\
+             for (var i = 0; i < 10; i++) { s += o.v; }\
+             backing = 9;\
+             s += o.v;\
+             s",
+            59.0,
+        );
+    }
 }

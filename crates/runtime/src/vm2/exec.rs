@@ -3369,7 +3369,7 @@ fn try_read_primitive_property(
 
 #[inline(always)]
 fn try_read_object_property(
-    agent: &crate::agent::Agent,
+    agent: &mut crate::agent::Agent,
     chunk: &Chunk,
     base_value: Value,
     site: usize,
@@ -3407,6 +3407,14 @@ fn try_read_object_property(
             value = Some(found);
         }
     }
+    if value.is_none() {
+        // A prototype-chain read: the shared chain cache re-validates the
+        // walked links instead of re-walking them. Its value belongs to the
+        // found link and is stored in THAT link's member value cell, never in
+        // the receiver's (a JIT probe validates the receiver cell on identity,
+        // name and generation only, without the chain protection).
+        return crate::ir::Vm::member_chain_get(agent, &base_value, name);
+    }
     let value = value?;
     agent.roots.member_value_cells[read_index].set(crate::ir::MemberValueCell {
         id: object_id,
@@ -3419,7 +3427,7 @@ fn try_read_object_property(
 
 #[inline(always)]
 fn try_read_named_property(
-    agent: &crate::agent::Agent,
+    agent: &mut crate::agent::Agent,
     chunk: &Chunk,
     registers: &mut [Value],
     a: usize,
@@ -3478,6 +3486,7 @@ fn get_named_property_slow(
     };
     registers[a] = value;
     update_member_cell(agent, chunk, c, &base_value, name, false);
+    crate::ir::Vm::resolve_chain_cell(agent, &base_value, name);
     Ok(())
 }
 

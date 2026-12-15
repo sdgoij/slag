@@ -278,3 +278,25 @@ Paired timing, min of 3 alternating runs: `typed_array.js` 1681.0 → 234.0 ms
 default jitless 147.6 ms). Corpus differential 83 files, 0 mismatches; test262
 under `SLAG_VM=2` language 23726/23726 and built-ins 23821/23821; runtime lib
 suite 1353 passed.
+
+## 2026-12-15 — VM2 prototype-chain read cache
+
+VM2's named-read fast path only served own data properties, so a read that
+resolved on the prototype chain ran the full `get_property_key` chain walk on
+every iteration. The default interpreter already had a validated chain cache
+(`Vm::member_chain_get` / `Vm::resolve_chain_cell` in `ir/vm.rs`) that VM2 was
+not using. VM2's `try_read_object_property` now falls through to
+`member_chain_get` after its own-property checks, and `get_named_property_slow`
+records the resolved chain with `resolve_chain_cell`. The chain cache stores the
+resolution (links and slot) and re-reads the value live, keyed by receiver
+generation and per-link generations, so own shadowing, intermediate shadowing,
+prototype mutation, accessor conversion, `setPrototypeOf`/`__proto__` retargets
+and proxy traps all invalidate or bypass it. A chain-hit value is never written
+into the receiver's member value cell, which the JIT probe validates without
+chain protection.
+
+Paired timing, min of 3 alternating runs (`--jitless`, `SLAG_VM=2`):
+`objects/proto_read.js` 392.1 → 132.0 ms (2.97x; default jitless 139.0 ms).
+Corpus differential 83 files, 0 mismatches; test262 under `SLAG_VM=2` language
+23726/23726 and built-ins 23821/23821; prototype-filtered GC-stress/verify
+sweep 31/31; runtime lib suite 1354 passed.
