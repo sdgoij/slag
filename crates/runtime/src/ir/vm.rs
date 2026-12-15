@@ -3545,6 +3545,17 @@ impl Vm {
         let Some(atom) = name_atom(key) else {
             return Ok(false);
         };
+        Self::fresh_store_atom(agent, object, atom, *value)
+    }
+
+    /// The atom-keyed entry point of [`Self::fast_fresh_store`], shared with
+    /// VM2's named-property store path.
+    pub(crate) fn fresh_store_atom(
+        agent: &mut Agent,
+        object: &Value,
+        atom: crux::AtomId,
+        value: Value,
+    ) -> Result<bool, JsError> {
         let receiver = match object.kind() {
             ValueKind::Object(obj) => obj,
             ValueKind::Function(f) => {
@@ -3595,10 +3606,10 @@ impl Vm {
             {
                 return Ok(false);
             }
-            receiver.fresh_data_define_at(&property_key, *value)
+            receiver.fresh_data_define_at(&property_key, value)
         } else {
             // No chain: [[Set]] always defines on the receiver.
-            receiver.fresh_data_define_at(&property_key, *value)
+            receiver.fresh_data_define_at(&property_key, value)
         };
         let Some((slot, writable)) = defined else {
             return Ok(false);
@@ -3637,7 +3648,7 @@ impl Vm {
             id: receiver.id(),
             name: atom,
             generation: receiver.generation(),
-            value: *value,
+            value,
         });
         Ok(true)
     }
@@ -3923,6 +3934,44 @@ impl Vm {
             writable: 1,
             count: map.descriptor_count() as u32,
         };
+        Self::refresh_written_value_cell(agent, object, name, value);
+        true
+    }
+
+    /// Fill a deferred constructor-presize hole under the chain-verified shape
+    /// cell the fresh-define path recorded. Mirrors the JIT's fill gate: map
+    /// id, name, slot and writability are pinned by the map id; the chain-clean
+    /// record must match the receiver's direct prototype (identity and
+    /// generation), and no field above the target may already be written.
+    pub(crate) fn deferred_fill_store(
+        agent: &mut Agent,
+        object: &Handle<crux::object::JsObject>,
+        name: crux::AtomId,
+        field: usize,
+        value: Value,
+    ) -> bool {
+        let Some(map) = object.map.get() else {
+            return false;
+        };
+        let map_id = map.id();
+        let index = Self::member_map_cell_index(map_id, name);
+        let cell = agent.member_map_cells[index];
+        if cell.map_id != map_id
+            || cell.name != name
+            || cell.slot != field
+            || cell.clean == 0
+            || cell.writable == 0
+            || cell.count as usize != map.descriptor_count()
+        {
+            return false;
+        }
+        let (proto_id, proto_gen) = Self::member_map_proto(object);
+        if cell.proto_id != proto_id || cell.proto_gen != proto_gen {
+            return false;
+        }
+        if !object.deferred_field_fill_at(field, value) {
+            return false;
+        }
         Self::refresh_written_value_cell(agent, object, name, value);
         true
     }

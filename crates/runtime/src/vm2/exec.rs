@@ -3147,10 +3147,13 @@ fn instantiate_vm2_function(
             )?
         }
     };
-    if !template.fallback
-        && let ValueKind::Function(function) = value.kind()
-    {
-        register_vm2_function(function.id(), Rc::clone(template));
+    if let ValueKind::Function(function) = value.kind() {
+        if template.this_writes.0 > 0 {
+            crate::ir::store_construct_patterns(agent, function.id(), template.this_writes);
+        }
+        if !template.fallback {
+            register_vm2_function(function.id(), Rc::clone(template));
+        }
     }
     Ok(value)
 }
@@ -3256,6 +3259,9 @@ fn register_hoisted(
         let reference = resolve_binding_from(env, &name, strict)?;
         let value = get_value(agent, &reference)?;
         if let ValueKind::Function(function) = value.kind() {
+            if template.this_writes.0 > 0 {
+                crate::ir::store_construct_patterns(agent, function.id(), template.this_writes);
+            }
             register_vm2_function(function.id(), Rc::clone(template));
         }
     }
@@ -4353,9 +4359,23 @@ fn set_named_property_reg(
         && let Some(object) = base_value.as_object()
         && matches!(object.kind, ObjectKind::Ordinary)
         && object.map.get().is_some_and(|map| map.id() == cell.map_id)
-        && write_member_slot(&object, cell.slot, stored_value)
     {
-        return Ok(());
+        if write_member_slot(&object, cell.slot, stored_value) {
+            return Ok(());
+        }
+        if object.props_deferred.get()
+            && let Some(field) = object.in_fields.get(cell.slot)
+            && field.get().is_uninitialized()
+            && crate::ir::Vm::deferred_fill_store(
+                agent,
+                &object,
+                name_index,
+                cell.slot,
+                stored_value,
+            )
+        {
+            return Ok(());
+        }
     }
     set_named_property_slow(
         agent,
@@ -4379,6 +4399,10 @@ fn set_named_property_slow(
     base_value: Value,
     stored_value: Value,
 ) -> Result<(), JsError> {
+    if crate::ir::Vm::fresh_store_atom(agent, &base_value, name_index, stored_value)? {
+        update_member_cell(agent, chunk, site, &base_value, name_index, true);
+        return Ok(());
+    }
     let key = PropertyKey::String(name_index);
     put_property(agent, base_value, key, stored_value, strict)?;
     update_member_cell(agent, chunk, site, &base_value, name_index, true);

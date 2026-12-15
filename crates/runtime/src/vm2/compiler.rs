@@ -220,6 +220,7 @@ struct Compiler {
     env_depth: usize,
     script_slots: Option<ScriptSlotState>,
     script_flushes: Vec<Box<[ScriptSlotPair]>>,
+    this_writes: (usize, [crux::AtomId; 4]),
 }
 
 impl Compiler {
@@ -313,6 +314,7 @@ impl Compiler {
             env_depth: 0,
             script_slots: None,
             script_flushes: Vec::new(),
+            this_writes: (0, [0; 4]),
         }
     }
 
@@ -745,6 +747,7 @@ impl Compiler {
                 creation,
                 enclosing_strict: self.strict,
                 fallback: true,
+                this_writes: (0, [0; 4]),
             },
             Err(error) => return Err(error),
         };
@@ -1434,6 +1437,18 @@ impl Compiler {
     ) -> Result<u8, JsError> {
         if member.optional {
             return self.unsupported("optional chaining");
+        }
+        if matches!(assign, AssignOp::Assign)
+            && self.is_function
+            && !self.is_arrow
+            && matches!(member.object.kind, ExprKind::This)
+            && let MemberProperty::Name(name) = &member.property
+        {
+            let (count, names) = &mut self.this_writes;
+            if *count < 4 {
+                names[*count] = *name;
+                *count += 1;
+            }
         }
         let dest = self.alloc()?;
         let base = self.next_reg;
@@ -3509,6 +3524,7 @@ fn build_function_template(
     compiler.is_arrow = creation == FunctionCreation::Arrow;
     compiler.compile_function_body(&param_atoms, body_stmts.unwrap_or(&[]), arrow_expr)?;
     compiler.rewrite_direct_this();
+    let this_writes = compiler.this_writes;
     let chunk = Rc::new(compiler.finish());
     Ok(FunctionTemplate {
         chunk,
@@ -3516,6 +3532,7 @@ fn build_function_template(
         creation,
         enclosing_strict,
         fallback: false,
+        this_writes,
     })
 }
 
@@ -5080,6 +5097,17 @@ mod tests {
 
         let local = compile("function keep(a) { var b = a; return b; }").expect("compile");
         assert!(!local.functions[0].chunk.context_free);
+    }
+
+    #[test]
+    fn constructor_this_writes_are_recorded_for_vm2_bodies() {
+        let program =
+            parser::parse_script("function C(x) { this.x = x; this.y = x + 1; }").expect("parse");
+        let chunk = compile_script_with(&program, false, true).expect("compile");
+        let (count, names) = chunk.functions[0].this_writes;
+        assert_eq!(count, 2);
+        assert_eq!(crux::lookup(names[0]), JsString::from_utf8("x"));
+        assert_eq!(crux::lookup(names[1]), JsString::from_utf8("y"));
     }
 
     #[test]

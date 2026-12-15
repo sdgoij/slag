@@ -1544,6 +1544,46 @@ mod tests {
     }
 
     #[test]
+    fn constructor_presize_preserves_setters_order_and_skipped_fields() {
+        assert_number_both(
+            "function C(x) { this.a = x; }\
+             var called = 0;\
+             Object.defineProperty(C.prototype, 'a', {\
+               set: function (v) { called = v; },\
+             });\
+             var o = new C(7);\
+             called * 10 + (o.hasOwnProperty('a') ? 1 : 0)",
+            70.0,
+        );
+        assert_number_both(
+            "function C(x) { this.a = x; }\
+             var first = new C(1);\
+             var seen = 0;\
+             Object.defineProperty(C.prototype, 'a', {\
+               set: function (v) { seen = v; },\
+             });\
+             var second = new C(5);\
+             seen * 10 + (second.hasOwnProperty('a') ? 1 : 0) + first.a",
+            51.0,
+        );
+        assert_text_both(
+            "function C(x) { this.y = x; this.x = x + 1; }\
+             var o = new C(3);\
+             Object.keys(o).join(',') + ':' + o.x + ':' + o.y",
+            "y,x:4:3",
+        );
+        assert_number_both(
+            "function C(x) {\
+               this.a = x;\
+               if (x < 0) { this.b = x; }\
+             }\
+             var o = new C(3);\
+             ('b' in o ? 1 : 0) + o.a",
+            3.0,
+        );
+    }
+
+    #[test]
     fn nested_generator_keeps_its_own_loop_binding_local() {
         assert_number_both(
             "function bench() {\

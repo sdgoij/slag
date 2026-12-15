@@ -681,6 +681,10 @@ pub struct FunctionTemplate {
     /// The body contains a construct VM2 does not lower; the closure falls back
     /// to the default IR body instead of registering a VM2 chunk.
     pub fallback: bool,
+    /// The `this.<name> = ...` writes the body performs, for constructor
+    /// presize and store-cache pre-warm (same shape as the default body's
+    /// `this_writes`).
+    pub this_writes: (usize, [crux::AtomId; 4]),
 }
 
 /// How a function template is instantiated when its expression is evaluated.

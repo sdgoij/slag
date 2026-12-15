@@ -498,3 +498,36 @@ differential 83 files, 0 mismatches; test262 under `SLAG_VM=2` language
 generator-filtered `--gc-stress` and `--gc-verify` sweeps 1780/1780 each;
 runtime lib suite 1361 passed; crux heap suite 48 passed; clippy -D warnings and
 cargo fmt clean.
+
+## 2026-12-15 — VM2 constructor presize and fresh-store fast path
+
+`calls/construct_churn.js` was 2.03x slower than default jitless because VM2
+constructors never recorded their `this.*` property pattern, so
+`construct_this_object` never pre-sized the receiver map or entered the
+vector-free state, and every `this.x =` store ran the generic `[[Set]]` chain
+(`set_with_receiver_key`, `Map::find`, `ordinary_property_lookup`). The VM2
+compiler now records the first four `this.<name> = ...` writes in
+`FunctionTemplate.this_writes`; instantiation and hoisted-function registration
+call `store_construct_patterns`, so the existing constructor-map cache and
+store-cache pre-warm apply to VM2 bodies.
+
+On the store side, VM2's named-property fast path now fills a deferred
+presize hole when the member cell's map id matches: `Vm::deferred_fill_store`
+checks the clean chain-verified `MemberMapCell` (map id, name, slot,
+writability, descriptor count, direct-prototype identity and generation) and
+`JsObject::deferred_field_fill_at` rejects a fill below an already-written field
+so define order stays observable, then bumps the generation and refreshes the
+read-side value cell. The slow path first tries the shared
+`Vm::fresh_store_atom` (fresh-define fast path with chain probe) before falling
+back to `put_property`.
+
+Paired timing, min of 5 alternating runs (`--jitless`, absolute times drifted
+with host load, so compare ratios): `calls/construct_churn.js` 2.03x -> 0.93x
+default, `objects/spread_assign.js` 1.45x -> 1.18x; `calls/method_call.js`
+unchanged at 1.55x. Corpus differential 83 files, 0 mismatches; test262 under
+`SLAG_VM=2` language 23726/23726, built-ins 23821/23821, annexB 1086/1086,
+intl402 3365/3365; runtime lib suite 1363 passed; crux lib suite 309 passed;
+constructor-filtered `--gc-verify` 67/67 (the constructor-filtered `--gc-stress`
+sweep hits the same pre-existing `tagged-template/constructor-invocation`
+write-barrier miss and `for-await-of` async `RefCell` panic that reproduce on
+the default engine with `SLAG_VM` unset). clippy -D warnings and cargo fmt clean.

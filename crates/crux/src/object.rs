@@ -4264,6 +4264,32 @@ impl JsObject {
         true
     }
 
+    /// Fill a constructor-presize hole at a known descriptor ordinal in the
+    /// vector-free state. The caller validated the map id (which pins the
+    /// descriptor's key and writable attribute) and the prototype chain. A
+    /// hole below an already-written descriptor is refused: the deferred
+    /// rebuild emits written descriptors in ordinal order, so such a fill
+    /// must materialize through the full define path.
+    pub fn deferred_field_fill_at(&self, field: usize, value: Value) -> bool {
+        if !self.props_deferred.get() || field >= INLINE_FIELDS {
+            return false;
+        }
+        let Some(map) = self.map.get() else {
+            return false;
+        };
+        if field >= map.descriptor_count()
+            || !self.in_fields[field].get().is_uninitialized()
+            || !map.attrs_at(field).is_some_and(|attrs| attrs.writable())
+            || (field + 1..map.descriptor_count()).any(|higher| self.field_written(higher))
+        {
+            return false;
+        }
+        crate::heap::write_barrier(self, value);
+        self.in_fields[field].set(value);
+        self.bump_generation();
+        true
+    }
+
     /// Rebuild `properties` from the map descriptors and clear the
     /// `props_deferred` bit (Option-3 vector-free exit). While the bit is
     /// set the vector is empty and NOT authoritative: every own property is
