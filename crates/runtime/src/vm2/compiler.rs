@@ -44,7 +44,7 @@ pub(super) fn compile_script_with(
     fuse: bool,
 ) -> Result<Chunk, JsError> {
     let _guard = crate::ir::CompilingGuard::new();
-    if references_dynamic_binding(&program.body) {
+    if references_eval_anywhere(&program.body) || script_references_arguments(&program.body) {
         return Err(unsupported_error("`arguments` and direct `eval`"));
     }
     if !crate::script::annex_b_function_hoists(&program.body).is_empty() {
@@ -2882,6 +2882,26 @@ impl Compiler {
         self.emit_imm(op::CLASS_BEGIN, 0, 0, 0, site_index);
         let saved_strict = self.strict;
         self.strict = true;
+        // The class's own binding lives in the runtime class environment and
+        // shadows any enclosing binding of the same name during heritage and
+        // computed-key evaluation (spec 15.7.14 creates it uninitialized).
+        let class_name_scope = if let Some(name) = class.name {
+            let mut bindings = HashMap::new();
+            bindings.insert(
+                name,
+                BindingRecord {
+                    kind: BindingKind::Const,
+                    storage: Storage::Env,
+                },
+            );
+            self.scopes.push(Scope {
+                kind: ScopeKind::Block,
+                bindings,
+            });
+            true
+        } else {
+            false
+        };
         if let Some(heritage) = &class.heritage {
             let mark = self.next_reg;
             let superclass = self.compile_expr(heritage)?;
@@ -2899,6 +2919,9 @@ impl Compiler {
                 self.next_reg = mark;
                 key_index += 1;
             }
+        }
+        if class_name_scope {
+            self.scopes.pop();
         }
         self.strict = saved_strict;
         self.emit_imm(op::CLASS_FINISH, dest, 0, 0, site_index);
@@ -6710,11 +6733,403 @@ fn vm2_slots_safe(stmts: &[Stmt], gate: &ScriptGate) -> bool {
 fn references_dynamic_binding(stmts: &[Stmt]) -> bool {
     let eval = crux::intern_utf8("eval");
     let arguments = crux::intern_utf8("arguments");
+    let idents = referenced_identifiers(stmts);
+    idents.contains(&eval) || idents.contains(&arguments)
+}
+
+fn references_eval_anywhere(stmts: &[Stmt]) -> bool {
+    referenced_identifiers(stmts).contains(&crux::intern_utf8("eval"))
+}
+
+fn referenced_identifiers(stmts: &[Stmt]) -> HashSet<crux::AtomId> {
     let mut idents = HashSet::new();
     for stmt in stmts {
         walk_stmt(stmt, &mut idents, true);
     }
-    idents.contains(&eval) || idents.contains(&arguments)
+    idents
+}
+
+fn script_references_arguments(stmts: &[Stmt]) -> bool {
+    stmts_reference_arguments(stmts, false, crux::intern_utf8("arguments"))
+}
+
+fn function_scope_references_arguments(
+    params: &[BindingElement],
+    stmts: Option<&[Stmt]>,
+    arrow_expr: Option<&Expr>,
+) -> bool {
+    let arguments = crux::intern_utf8("arguments");
+    if params
+        .iter()
+        .any(|param| binding_element_references_arguments(param, true, arguments))
+    {
+        return true;
+    }
+    if arrow_expr.is_some_and(|expr| expr_references_arguments(expr, true, arguments)) {
+        return true;
+    }
+    stmts.is_some_and(|stmts| stmts_reference_arguments(stmts, true, arguments))
+}
+
+/// Whether a function's own lexical scope references `arguments`. Nested arrows
+/// inherit the enclosing `arguments` binding, so they are walked; nested
+/// ordinary functions, methods, accessors and class field/static-block bodies
+/// own their own scope and are skipped.
+fn stmts_reference_arguments(
+    stmts: &[Stmt],
+    descend_arrows: bool,
+    arguments: crux::AtomId,
+) -> bool {
+    stmts
+        .iter()
+        .any(|stmt| stmt_references_arguments(stmt, descend_arrows, arguments))
+}
+
+fn stmt_references_arguments(stmt: &Stmt, descend_arrows: bool, arguments: crux::AtomId) -> bool {
+    match &stmt.kind {
+        StmtKind::Block(block) => {
+            stmts_reference_arguments(&block.stmts, descend_arrows, arguments)
+        }
+        StmtKind::Empty | StmtKind::Break(_) | StmtKind::Continue(_) | StmtKind::Debugger => false,
+        StmtKind::Expr(expr) | StmtKind::Throw(expr) => {
+            expr_references_arguments(expr, descend_arrows, arguments)
+        }
+        StmtKind::If {
+            test,
+            consequent,
+            alternate,
+        } => {
+            expr_references_arguments(test, descend_arrows, arguments)
+                || stmt_references_arguments(consequent, descend_arrows, arguments)
+                || alternate.as_ref().is_some_and(|alternate| {
+                    stmt_references_arguments(alternate, descend_arrows, arguments)
+                })
+        }
+        StmtKind::VarDecl { decls, .. } | StmtKind::UsingDecl { decls, .. } => {
+            decls.iter().any(|decl| {
+                pattern_references_arguments(&decl.pattern, descend_arrows, arguments)
+                    || decl.init.as_ref().is_some_and(|init| {
+                        expr_references_arguments(init, descend_arrows, arguments)
+                    })
+            })
+        }
+        StmtKind::FunctionDecl(function) => function.name == Some(arguments),
+        StmtKind::ClassDecl(class) => {
+            class.name == Some(arguments)
+                || class_references_arguments(class, descend_arrows, arguments)
+        }
+        StmtKind::Return(expr) => expr
+            .as_ref()
+            .is_some_and(|expr| expr_references_arguments(expr, descend_arrows, arguments)),
+        StmtKind::Labeled { body, .. } => {
+            stmt_references_arguments(body, descend_arrows, arguments)
+        }
+        StmtKind::With { object, body } => {
+            expr_references_arguments(object, descend_arrows, arguments)
+                || stmt_references_arguments(body, descend_arrows, arguments)
+        }
+        StmtKind::While { test, body } => {
+            expr_references_arguments(test, descend_arrows, arguments)
+                || stmt_references_arguments(body, descend_arrows, arguments)
+        }
+        StmtKind::DoWhile { body, test } => {
+            stmt_references_arguments(body, descend_arrows, arguments)
+                || expr_references_arguments(test, descend_arrows, arguments)
+        }
+        StmtKind::For {
+            init,
+            test,
+            update,
+            body,
+        } => {
+            init.as_ref().is_some_and(|init| match init {
+                ForInit::Expr(expr) => expr_references_arguments(expr, descend_arrows, arguments),
+                ForInit::VarDecl { decls, .. } => decls.iter().any(|decl| {
+                    pattern_references_arguments(&decl.pattern, descend_arrows, arguments)
+                        || decl.init.as_ref().is_some_and(|init| {
+                            expr_references_arguments(init, descend_arrows, arguments)
+                        })
+                }),
+            }) || test
+                .as_ref()
+                .is_some_and(|test| expr_references_arguments(test, descend_arrows, arguments))
+                || update.as_ref().is_some_and(|update| {
+                    expr_references_arguments(update, descend_arrows, arguments)
+                })
+                || stmt_references_arguments(body, descend_arrows, arguments)
+        }
+        StmtKind::ForIn { left, right, body }
+        | StmtKind::ForOf {
+            left, right, body, ..
+        } => {
+            (match left {
+                ForBinding::Expr(expr) => {
+                    expr_references_arguments(expr, descend_arrows, arguments)
+                }
+                ForBinding::VarDecl { pattern, init, .. } => {
+                    pattern_references_arguments(pattern, descend_arrows, arguments)
+                        || init.as_ref().is_some_and(|init| {
+                            expr_references_arguments(init, descend_arrows, arguments)
+                        })
+                }
+            }) || expr_references_arguments(right, descend_arrows, arguments)
+                || stmt_references_arguments(body, descend_arrows, arguments)
+        }
+        StmtKind::Try {
+            block,
+            handler,
+            finalizer,
+        } => {
+            stmts_reference_arguments(&block.stmts, descend_arrows, arguments)
+                || handler.as_ref().is_some_and(|handler| {
+                    handler.param.as_ref().is_some_and(|param| {
+                        pattern_references_arguments(param, descend_arrows, arguments)
+                    }) || stmts_reference_arguments(&handler.body.stmts, descend_arrows, arguments)
+                })
+                || finalizer.as_ref().is_some_and(|finalizer| {
+                    stmts_reference_arguments(&finalizer.stmts, descend_arrows, arguments)
+                })
+        }
+        StmtKind::Switch {
+            discriminant,
+            cases,
+        } => {
+            expr_references_arguments(discriminant, descend_arrows, arguments)
+                || cases.iter().any(|case| {
+                    case.test.as_ref().is_some_and(|test| {
+                        expr_references_arguments(test, descend_arrows, arguments)
+                    }) || stmts_reference_arguments(&case.consequent, descend_arrows, arguments)
+                })
+        }
+    }
+}
+
+fn expr_references_arguments(expr: &Expr, descend_arrows: bool, arguments: crux::AtomId) -> bool {
+    match &expr.kind {
+        ExprKind::Ident(atom) => *atom == arguments,
+        ExprKind::Literal(_)
+        | ExprKind::This
+        | ExprKind::Super
+        | ExprKind::Function(_)
+        | ExprKind::MetaProperty { .. } => false,
+        ExprKind::Arrow { params, body, .. } => {
+            if !descend_arrows {
+                return false;
+            }
+            params
+                .iter()
+                .any(|param| binding_element_references_arguments(param, descend_arrows, arguments))
+                || match body {
+                    syntax::ast::ArrowBody::Expr(expr) => {
+                        expr_references_arguments(expr, descend_arrows, arguments)
+                    }
+                    syntax::ast::ArrowBody::Block(block) => {
+                        stmts_reference_arguments(&block.stmts, descend_arrows, arguments)
+                    }
+                }
+        }
+        ExprKind::Class(class) => class_references_arguments(class, descend_arrows, arguments),
+        ExprKind::Array(literal) => literal.elements.iter().any(|element| match element {
+            ArrayElement::Hole => false,
+            ArrayElement::Expr(expr) | ArrayElement::Spread(expr) => {
+                expr_references_arguments(expr, descend_arrows, arguments)
+            }
+        }),
+        ExprKind::Object(literal) => literal.props.iter().any(|property| match property {
+            ObjectProperty::Init { key, value, .. } => {
+                property_name_references_arguments(key, descend_arrows, arguments)
+                    || expr_references_arguments(value, descend_arrows, arguments)
+            }
+            ObjectProperty::Method { key, .. }
+            | ObjectProperty::Get { key, .. }
+            | ObjectProperty::Set { key, .. } => {
+                property_name_references_arguments(key, descend_arrows, arguments)
+            }
+            ObjectProperty::Spread(expr) => {
+                expr_references_arguments(expr, descend_arrows, arguments)
+            }
+        }),
+        ExprKind::Unary { operand, .. } => {
+            expr_references_arguments(operand, descend_arrows, arguments)
+        }
+        ExprKind::Update { target, .. } => {
+            expr_references_arguments(target, descend_arrows, arguments)
+        }
+        ExprKind::Binary { left, right, .. } | ExprKind::Logical { left, right, .. } => {
+            expr_references_arguments(left, descend_arrows, arguments)
+                || expr_references_arguments(right, descend_arrows, arguments)
+        }
+        ExprKind::Assign { target, value, .. } => {
+            expr_references_arguments(target, descend_arrows, arguments)
+                || expr_references_arguments(value, descend_arrows, arguments)
+        }
+        ExprKind::Conditional {
+            test,
+            consequent,
+            alternate,
+        } => {
+            expr_references_arguments(test, descend_arrows, arguments)
+                || expr_references_arguments(consequent, descend_arrows, arguments)
+                || expr_references_arguments(alternate, descend_arrows, arguments)
+        }
+        ExprKind::PrivateIn { object, .. } => {
+            expr_references_arguments(object, descend_arrows, arguments)
+        }
+        ExprKind::Call(call) => {
+            expr_references_arguments(&call.callee, descend_arrows, arguments)
+                || call.args.iter().any(|argument| match argument {
+                    Argument::Expr(expr) | Argument::Spread(expr) => {
+                        expr_references_arguments(expr, descend_arrows, arguments)
+                    }
+                })
+        }
+        ExprKind::New(new) => {
+            expr_references_arguments(&new.callee, descend_arrows, arguments)
+                || new.args.iter().any(|argument| match argument {
+                    Argument::Expr(expr) | Argument::Spread(expr) => {
+                        expr_references_arguments(expr, descend_arrows, arguments)
+                    }
+                })
+        }
+        ExprKind::Member(member) => {
+            expr_references_arguments(&member.object, descend_arrows, arguments)
+                || match &member.property {
+                    MemberProperty::Computed(key) => {
+                        expr_references_arguments(key, descend_arrows, arguments)
+                    }
+                    MemberProperty::Name(_) | MemberProperty::Private(_) => false,
+                }
+        }
+        ExprKind::TaggedTemplate { tag, quasi } => {
+            expr_references_arguments(tag, descend_arrows, arguments)
+                || quasi
+                    .exprs
+                    .iter()
+                    .any(|expr| expr_references_arguments(expr, descend_arrows, arguments))
+        }
+        ExprKind::Template(template) => template
+            .exprs
+            .iter()
+            .any(|expr| expr_references_arguments(expr, descend_arrows, arguments)),
+        ExprKind::Paren(inner) => expr_references_arguments(inner, descend_arrows, arguments),
+        ExprKind::Sequence(exprs) => exprs
+            .iter()
+            .any(|expr| expr_references_arguments(expr, descend_arrows, arguments)),
+        ExprKind::Yield { argument, .. } => argument
+            .as_ref()
+            .is_some_and(|argument| expr_references_arguments(argument, descend_arrows, arguments)),
+        ExprKind::Await(expr) => expr_references_arguments(expr, descend_arrows, arguments),
+        ExprKind::ImportCall {
+            specifier, options, ..
+        } => {
+            expr_references_arguments(specifier, descend_arrows, arguments)
+                || options.as_ref().is_some_and(|options| {
+                    expr_references_arguments(options, descend_arrows, arguments)
+                })
+        }
+    }
+}
+
+fn pattern_references_arguments(
+    pattern: &BindingPattern,
+    descend_arrows: bool,
+    arguments: crux::AtomId,
+) -> bool {
+    match pattern {
+        BindingPattern::Ident(atom) => *atom == arguments,
+        BindingPattern::Object(props) => props.iter().any(|prop| match prop {
+            ObjectBindingProperty::Property { key, element, .. } => {
+                matches!(key, PropertyName::Computed(expr) if expr_references_arguments(expr, descend_arrows, arguments))
+                    || binding_element_references_arguments(element, descend_arrows, arguments)
+            }
+            ObjectBindingProperty::Rest(element) => {
+                binding_element_references_arguments(element, descend_arrows, arguments)
+            }
+        }),
+        BindingPattern::Array(elements) => elements.iter().any(|element| match element {
+            ArrayBindingElement::Hole => false,
+            ArrayBindingElement::Element(element)
+            | ArrayBindingElement::Rest(element) => {
+                binding_element_references_arguments(element, descend_arrows, arguments)
+            }
+        }),
+    }
+}
+
+fn binding_element_references_arguments(
+    element: &BindingElement,
+    descend_arrows: bool,
+    arguments: crux::AtomId,
+) -> bool {
+    pattern_references_arguments(&element.pattern, descend_arrows, arguments)
+        || element
+            .init
+            .as_ref()
+            .is_some_and(|init| expr_references_arguments(init, descend_arrows, arguments))
+}
+
+fn property_name_references_arguments(
+    name: &PropertyName,
+    descend_arrows: bool,
+    arguments: crux::AtomId,
+) -> bool {
+    match name {
+        PropertyName::Computed(expr) => expr_references_arguments(expr, descend_arrows, arguments),
+        _ => false,
+    }
+}
+
+fn class_references_arguments(
+    class: &Class,
+    descend_arrows: bool,
+    arguments: crux::AtomId,
+) -> bool {
+    class
+        .decorators
+        .iter()
+        .any(|expr| expr_references_arguments(expr, descend_arrows, arguments))
+        || class
+            .heritage
+            .as_ref()
+            .is_some_and(|heritage| expr_references_arguments(heritage, descend_arrows, arguments))
+        || class.elements.iter().any(|element| match element {
+            ClassElement::Method {
+                decorators, name, ..
+            }
+            | ClassElement::Get {
+                decorators, name, ..
+            }
+            | ClassElement::Set {
+                decorators, name, ..
+            } => {
+                decorators
+                    .iter()
+                    .any(|expr| expr_references_arguments(expr, descend_arrows, arguments))
+                    || class_element_name_references_arguments(name, descend_arrows, arguments)
+            }
+            ClassElement::Field {
+                decorators, name, ..
+            } => {
+                decorators
+                    .iter()
+                    .any(|expr| expr_references_arguments(expr, descend_arrows, arguments))
+                    || class_element_name_references_arguments(name, descend_arrows, arguments)
+            }
+            ClassElement::StaticBlock(_) => false,
+        })
+}
+
+fn class_element_name_references_arguments(
+    name: &ClassElementName,
+    descend_arrows: bool,
+    arguments: crux::AtomId,
+) -> bool {
+    match name {
+        ClassElementName::Property(property) => {
+            property_name_references_arguments(property, descend_arrows, arguments)
+        }
+        ClassElementName::Private(_) => false,
+    }
 }
 
 fn build_function_template(
@@ -6776,6 +7191,9 @@ fn build_function_template(
         return Err(unsupported_error(
             "Annex B block and switch function declarations",
         ));
+    }
+    if function_scope_references_arguments(param_elems, body_stmts, arrow_expr) {
+        return Err(unsupported_error("`arguments`"));
     }
 
     if simple_params(param_elems) {
@@ -8653,22 +9071,94 @@ mod tests {
     }
 
     #[test]
-    fn arguments_and_eval_scripts_are_unsupported() {
+    fn eval_scripts_are_unsupported() {
         for source in [
             "var x = 1; eval(\"x = 2\");",
-            "function f() { return arguments.length; } f();",
-            "var f = () => arguments[0]; f(1);",
             "function g() { return eval(\"1\"); } g();",
+            "var f = () => eval(\"1\"); f();",
         ] {
             let program = parser::parse_script(source).expect("parse");
-            let error =
-                compile_script(&program, false).expect_err("arguments/eval must decline VM2");
+            let error = compile_script(&program, false).expect_err("eval must decline VM2");
             assert!(
                 is_unsupported(&error),
                 "source: {source}, message: {}",
                 error.message
             );
         }
+    }
+
+    #[test]
+    fn top_level_arguments_scripts_are_unsupported() {
+        for source in [
+            "arguments[0];",
+            "typeof arguments;",
+            "var arguments = 1; arguments;",
+            "arguments = 1;",
+        ] {
+            let program = parser::parse_script(source).expect("parse");
+            let error =
+                compile_script(&program, false).expect_err("top-level arguments must decline VM2");
+            assert!(
+                is_unsupported(&error),
+                "source: {source}, message: {}",
+                error.message
+            );
+        }
+    }
+
+    #[test]
+    fn nested_arguments_fall_back_per_function_template() {
+        let chunk = compile("function f() { return arguments.length; } f();").expect("compile");
+        assert!(chunk.functions[0].fallback);
+
+        let chunk = compile("var f = () => arguments[0]; f(1);").expect("compile");
+        assert_eq!(chunk.functions.len(), 1);
+        assert!(chunk.functions[0].fallback);
+
+        let chunk = compile(
+            "function outer(a) {
+\
+               function inner() { return arguments[0]; }
+\
+               return inner(a);
+\
+             }",
+        )
+        .expect("compile");
+        assert!(!chunk.functions[0].fallback, "outer has its own VM2 body");
+        assert!(
+            chunk.functions[0].chunk.functions[0].fallback,
+            "inner falls back on its own"
+        );
+
+        let chunk =
+            compile("function f() { return (() => arguments[1])(); } f(1, 2);").expect("compile");
+        assert!(
+            chunk.functions[0].fallback,
+            "an arrow inherits the enclosing function's arguments"
+        );
+
+        let chunk = compile("class C { m() { return arguments.length; } n() { return 1; } }")
+            .expect("compile");
+        assert_eq!(chunk.functions.len(), 3);
+        assert!(chunk.functions[0].fallback);
+        assert!(!chunk.functions[1].fallback);
+        assert!(!chunk.functions[2].fallback);
+
+        let chunk = compile(
+            "function f() {
+\
+               class C { [arguments[0]]() { return 1; } }
+\
+               return 1;
+\
+             }",
+        )
+        .expect("compile");
+        assert!(
+            chunk.functions[0].fallback,
+            "computed class keys evaluate in the enclosing scope"
+        );
     }
 
     #[test]

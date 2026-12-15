@@ -2256,21 +2256,138 @@ mod tests {
     fn arguments_and_eval_scripts_decline_vm2_and_run_default() {
         let mut agent = Agent::new();
         let realm = agent.initialize_host_defined_realm().expect("realm");
-        for (source, expected) in [
-            ("function f() { return arguments.length; } f(1, 2, 3)", 3.0),
-            ("eval('1 + 2')", 3.0),
+        for source in [
+            "eval('1 + 2')",
+            "function g() { return eval(\"1\"); } g();",
+            "var f = () => eval(\"1\"); f();",
+            "typeof arguments",
         ] {
-            let program = parser::parse_script(source).expect("parse");
-            let error = compiler::compile_script(&program, false)
-                .expect_err("arguments/eval must decline VM2");
-            assert!(compiler::is_unsupported(&error), "{}", error.message);
-            assert!(matches!(
-                super::try_run_script(&mut agent, &program, false),
-                Ok(None)
-            ));
-            let value = eval_default_in_realm(&mut agent, realm, source).expect("default path");
-            assert_eq!(value, Value::Number(expected), "source: {source}");
+            for fuse in [true, false] {
+                let program = parser::parse_script(source).expect("parse");
+                let error = compiler::compile_script_with(&program, false, fuse)
+                    .expect_err("eval/top-level arguments must decline VM2");
+                assert!(compiler::is_unsupported(&error), "{}", error.message);
+                assert!(matches!(
+                    super::try_run_script(&mut agent, &program, false),
+                    Ok(None)
+                ));
+            }
         }
+        let value =
+            eval_default_in_realm(&mut agent, realm, "eval('1 + 2')").expect("default path");
+        assert_eq!(value, Value::Number(3.0));
+        let typeof_arguments =
+            eval_default_in_realm(&mut agent, realm, "typeof arguments").expect("default path");
+        assert_eq!(
+            typeof_arguments
+                .as_string()
+                .expect("expected a string")
+                .to_string_lossy(),
+            "undefined"
+        );
+    }
+
+    #[test]
+    fn arguments_functions_fall_back_to_ir_with_fuse_parity() {
+        assert_number_both(
+            "function f(a, b) { return arguments.length + arguments[0] + arguments[2]; }\
+             f(1, 2, 3)",
+            7.0,
+        );
+        assert_number_both(
+            "var f = function (a) { return arguments[0] + arguments.length; }; f(4, 5)",
+            6.0,
+        );
+        assert_number_both(
+            "function outer(a) {\
+               function inner() { return arguments.length + arguments[0]; }\
+               return inner(a, 2);\
+             } outer(7)",
+            9.0,
+        );
+        assert_number_both(
+            "function outer(a) {\
+               function inner() { return arguments.length + a; }\
+               return inner(2, 3);\
+             } outer(7)",
+            9.0,
+        );
+        assert_number_both(
+            "function outer(a) {\
+               var inner = function () { return a + arguments[0]; };\
+               return inner(3);\
+             } outer(4)",
+            7.0,
+        );
+        assert_number_both(
+            "function f() { return (() => arguments[1])(); } f(1, 2)",
+            2.0,
+        );
+        assert_number_both(
+            "class C { m() { return arguments.length; } n() { return 40; } }\
+             var c = new C(); c.m(1, 2, 3) * 10 + c.n()",
+            70.0,
+        );
+        assert_number_both(
+            "var o = { m() { return arguments.length; }, get x() { return arguments.length; } };\
+             o.m(1, 2) * 10 + o.x",
+            20.0,
+        );
+        assert_number_both("function f(a) { arguments[0] = 9; return a; } f(1)", 9.0);
+        assert_number_both("function f(a) { a = 7; return arguments[0]; } f(1)", 7.0);
+        assert_number_both(
+            "function f(a) { 'use strict'; arguments[0] = 9; return a; } f(1)",
+            1.0,
+        );
+        assert_number_both(
+            "function f(a, b = 1) { arguments[0] = 9; return a; } f(1)",
+            1.0,
+        );
+        assert_number_both(
+            "function f() { var s = 0; for (var x of arguments) s += x; return s; } f(1, 2, 3)",
+            6.0,
+        );
+        assert_number_both(
+            "function f() { arguments.length = 1; return arguments.length; } f(1, 2)",
+            1.0,
+        );
+        assert_text_both(
+            "function f() { return typeof arguments.callee; } f()",
+            "function",
+        );
+
+        let outer = compiled_chunk(
+            "function outer(a) {\
+               function inner() { return arguments.length; }\
+               return inner(a);\
+             } outer(1)",
+            true,
+        );
+        assert!(!outer.functions[0].fallback, "outer stays VM2");
+        assert!(outer.functions[0].chunk.functions[0].fallback);
+
+        let class = compiled_chunk(
+            "class C { m() { return arguments.length; } n() { return 1; } } new C().m(1, 2)",
+            true,
+        );
+        assert!(class.functions[0].fallback);
+        assert!(!class.functions[1].fallback);
+        assert!(!class.functions[2].fallback);
+    }
+
+    #[test]
+    fn top_level_arrow_arguments_falls_back_with_fuse_parity() {
+        assert_text_both("var f = () => typeof arguments; f()", "undefined");
+        for fuse in [true, false] {
+            let error = run_vm2_with_fusion("var f = () => arguments[0]; f(1)", fuse)
+                .expect_err("top-level arrow arguments access must throw");
+            assert_eq!(error.kind, ErrorKind::ReferenceError, "fuse: {fuse}");
+        }
+        let mut agent = Agent::new();
+        let realm = agent.initialize_host_defined_realm().expect("realm");
+        let error = eval_default_in_realm(&mut agent, realm, "var f = () => arguments[0]; f(1)")
+            .expect_err("legacy top-level arrow arguments access must throw");
+        assert_eq!(error.kind, ErrorKind::ReferenceError);
     }
 
     #[test]
@@ -4660,6 +4777,43 @@ mod tests {
             [a, b, p, c.get()].join('|')
             "#,
             "4|8|8|9",
+        );
+    }
+
+    #[test]
+    fn class_name_binding_shadows_enclosing_locals_in_heritage_and_keys() {
+        assert_number_both(
+            r#"
+            function f() {
+              var x = 5;
+              try { var y = class x extends x {}; return 2; }
+              catch (e) { return e instanceof ReferenceError ? 1 : 3; }
+            }
+            f()
+            "#,
+            1.0,
+        );
+        assert_number_both(
+            r#"
+            function f() {
+              var x = 5;
+              try { class x { [x]() {} } return 2; }
+              catch (e) { return e instanceof ReferenceError ? 1 : 3; }
+            }
+            f()
+            "#,
+            1.0,
+        );
+        assert_number_both(
+            r#"
+            function f() {
+              var B = class {};
+              var x = class x extends B { get() { return x; } };
+              return new x().get() === x ? 1 : 2;
+            }
+            f()
+            "#,
+            1.0,
         );
     }
 }

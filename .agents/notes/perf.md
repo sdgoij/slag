@@ -1355,3 +1355,25 @@ Verification: runtime lib suite 1408 passed; corpus differential 83 files, 0
 mismatches; targeted test262 under `SLAG_VM=2`
 statements/class/elements/private 187/187, expressions/class/elements/private
 102/102; clippy -D warnings and cargo fmt clean.
+
+## 2026-12-15 — arguments fallback narrowed, class name shadowing fixed
+
+`arguments` no longer rejects whole scripts. `compile_script_with` now rejects
+on `eval` anywhere (unchanged conservative rule) or `arguments` in script
+lexical scope only; `build_function_template` returns an unsupported error
+when a function's own lexical scope references `arguments` (walking nested
+arrows because they inherit the binding, skipping nested ordinary
+functions/methods/accessors/class field/static-block bodies). Those templates
+become per-function IR fallbacks while the surrounding script/function runs
+on VM2. `vm2_slots_safe` stays conservative, so nested `arguments` disables
+script slots without disabling VM2.
+
+Also fixed a class-name TDZ regression exposed by the full language sweep:
+while compiling heritage and computed-key expressions, the class's own name
+is now mapped to a runtime class-environment binding so it shadows enclosing
+locals (`class x extends x {}` inside a function throws ReferenceError).
+
+Verification: runtime lib suite 1413 passed; corpus differential 83 files, 0
+mismatches; targeted test262 under `SLAG_VM=2` arguments 717/717; full
+language sweep 23726/23726 after the class-name fix; clippy -D warnings and
+cargo fmt clean.
