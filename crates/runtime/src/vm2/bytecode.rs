@@ -215,7 +215,7 @@ pub mod op {
     /// Dedicated opcodes for every fused superinstruction pattern, each with
     /// the pattern's operand record index as its immediate word.
     pub const SUPER_FIRST: u8 = 105;
-    pub const SUPER_LAST: u8 = super_op(SuperKind::GlobalGlobalGetPropAddStore);
+    pub const SUPER_LAST: u8 = super_op(SuperKind::AddMaskedIndexPropStore);
 
     pub const SUPER_GLOBAL_GLOBAL_IMM_AND_INDEX_ADD_STORE_MOVE_MOVE: u8 =
         super_op(SuperKind::GlobalGlobalImmAndIndexAddStoreMoveMove);
@@ -258,6 +258,7 @@ pub mod op {
     pub const SUPER_LOCAL_INC_STORE_JUMP: u8 = super_op(SuperKind::LocalIncStoreJump);
     pub const SUPER_GLOBAL_GLOBAL_GET_PROP_ADD_STORE: u8 =
         super_op(SuperKind::GlobalGlobalGetPropAddStore);
+    pub const SUPER_ADD_MASKED_INDEX_PROP_STORE: u8 = super_op(SuperKind::AddMaskedIndexPropStore);
     /// Member call to a recognized builtin intrinsic; the immediate packs the
     /// intrinsic index in its low byte and the call-site cache index above it.
     pub const CALL_INTRINSIC: u8 = SUPER_LAST + 1;
@@ -536,6 +537,7 @@ pub enum SuperKind {
     MemberAddRegSetProp,
     LocalIncStoreJump,
     GlobalGlobalGetPropAddStore,
+    AddMaskedIndexPropStore,
 }
 
 /// A fused instruction: its pattern tag and constituent steps in execution

@@ -280,6 +280,20 @@ pub static PATTERNS: &[(SuperKind, &[PatternElem])] = &[
             Store,
         ],
     ),
+    (
+        SuperKind::AddMaskedIndexPropStore,
+        &[
+            Load,
+            Load,
+            Load,
+            Exact(op::LOAD_IMM),
+            Exact(op::BIT_AND_NUM),
+            Exact(op::GET_INDEX),
+            Exact(op::GET_PROP_NAME),
+            Exact(op::ADD_NUM),
+            Store,
+        ],
+    ),
 ];
 
 #[derive(Clone, Copy)]

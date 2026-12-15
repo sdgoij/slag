@@ -1788,6 +1788,47 @@ fn run_frame(
                 )?;
                 super_store_step(agent, chunk, env, global_cells, regs, &s[4], strict)?;
             }
+            op::SUPER_ADD_MASKED_INDEX_PROP_STORE => {
+                let insn = super_insn!();
+                let s = &insn.steps;
+                super_load_step(agent, chunk, env, global_cells, regs, &s[0], strict)?;
+                super_load_step(agent, chunk, env, global_cells, regs, &s[1], strict)?;
+                super_load_step(agent, chunk, env, global_cells, regs, &s[2], strict)?;
+                load_imm_reg(regs, s[3].a as usize, s[3].imm);
+                fast_binary_reg(
+                    agent,
+                    regs,
+                    s[4].a as usize,
+                    s[4].b as usize,
+                    s[4].c as usize,
+                    BinaryOp::BitAnd,
+                )?;
+                get_indexed_property_reg(
+                    agent,
+                    regs,
+                    s[5].a as usize,
+                    s[5].b as usize,
+                    s[5].c as usize,
+                )?;
+                get_named_property_reg(
+                    agent,
+                    chunk,
+                    regs,
+                    s[6].a as usize,
+                    s[6].b as usize,
+                    s[6].c as usize,
+                    s[6].imm,
+                )?;
+                fast_binary_reg(
+                    agent,
+                    regs,
+                    s[7].a as usize,
+                    s[7].b as usize,
+                    s[7].c as usize,
+                    BinaryOp::Add,
+                )?;
+                super_store_step(agent, chunk, env, global_cells, regs, &s[8], strict)?;
+            }
             op::SUPER_GLOBAL_GLOBAL_GET_PROP => {
                 let insn = super_insn!();
                 let s = &insn.steps;

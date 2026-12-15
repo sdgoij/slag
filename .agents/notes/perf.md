@@ -815,3 +815,24 @@ Paired timing (direct file runs, rounds=4): `arrays/typed_array.js`
 test262 under `SLAG_VM=2` language 23726/23726, built-ins 23821/23821, annexB
 1086/1086, intl402 3365/3365; runtime lib suite 1369 passed; clippy
 -D warnings and cargo fmt clean.
+
+## 2026-12-15 — VM2 masked-indexed member accumulate superinstruction
+
+`objects/many_objects_read.js` (`s += os[i & 1023].w`) was 1.173x slower than
+default jitless. The loop body compiled to nine separate instructions —
+three loads, the mask immediate and `BIT_AND_NUM`, `GET_INDEX`,
+`GET_PROP_NAME`, `ADD_NUM`, `STORE_LOCAL` — plus its already-fused test and
+increment supers, so every iteration paid nine dispatches.
+
+`AddMaskedIndexPropStore` fuses that exact sequence:
+`Load, Load, Load, LOAD_IMM, BIT_AND_NUM, GET_INDEX, GET_PROP_NAME, ADD_NUM,
+Store`. The executor runs each constituent step through the same helpers and
+site operands; the pattern table's longest-match pass now produces it for
+array-of-object accumulate loops.
+
+Paired timing (direct file runs, rounds=4): `objects/many_objects_read.js`
+1.173x -> 1.042x default jitless; `objects/own_read.js` 0.667x,
+`arrays/index_loop.js` 0.770x, `arrays/typed_array.js` 1.059x. Corpus
+differential 83 files, 0 mismatches; test262 under `SLAG_VM=2` language
+23726/23726, built-ins 23821/23821, annexB 1086/1086, intl402 3365/3365;
+runtime lib suite 1369 passed; clippy -D warnings and cargo fmt clean.
