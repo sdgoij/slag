@@ -302,6 +302,23 @@ pub static PATTERNS: &[(SuperKind, &[PatternElem])] = &[
             Exact(op::JUMP_IF_TRUE),
         ],
     ),
+    (
+        SuperKind::LoadGetPropStore,
+        &[Load, Exact(op::GET_PROP_NAME), Store],
+    ),
+    (
+        SuperKind::AddSumStore,
+        &[
+            Load,
+            Load,
+            Load,
+            Exact(op::ADD_NUM),
+            Load,
+            Exact(op::ADD_NUM),
+            Exact(op::ADD_NUM),
+            Store,
+        ],
+    ),
 ];
 
 #[derive(Clone, Copy)]

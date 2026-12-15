@@ -879,3 +879,28 @@ Paired timing (direct file runs, rounds=5): `objects/warm_store.js`
 Corpus differential 83 files, 0 mismatches; test262 under `SLAG_VM=2` language
 23726/23726, built-ins 23821/23821, annexB 1086/1086, intl402 3365/3365;
 runtime lib suite 1369 passed; clippy -D warnings and cargo fmt clean.
+
+## 2026-12-15 — VM2 property-store and three-term accumulate superinstructions
+
+`objects/destructure.js` was 1.13–1.14x slower than default jitless. Its
+fresh-object loop did four `var x = o.p` reads as `Load, GET_PROP_NAME,
+STORE_LOCAL` and summed three locals with `Load, Load, Load, ADD_NUM, Load,
+ADD_NUM, ADD_NUM, STORE_LOCAL`, so each iteration paid separate dispatches for
+every load and store around the property reads and adds.
+
+- `LoadGetPropStore` fuses `Load, GET_PROP_NAME, Store` (the `var a = o.p`
+  shape); the longer pattern wins over the existing two-step `GlobalGetProp`.
+- `AddSumStore` fuses `Load, Load, Load, ADD_NUM, Load, ADD_NUM, ADD_NUM, Store`
+  (the `s += a + b + d` tail).
+
+Both executors run the constituent steps through the same helpers and site
+operands.
+
+Paired timing (direct file runs, rounds=5, two runs): `objects/destructure.js`
+1.135x -> 1.052x / 1.108x default jitless; `objects/warm_store.js` 1.080x;
+`objects/compound_assign.js` 1.072x; `globals/nested_read.js` 1.098–1.132x
+(layout/host drift on rows these patterns do not touch); `opcost/dyn_key_read.js`
+1.110–1.136x (drift). Corpus differential 83 files, 0 mismatches; test262
+under `SLAG_VM=2` language 23726/23726, built-ins 23821/23821, annexB
+1086/1086, intl402 3365/3365; runtime lib suite 1369 passed; clippy
+-D warnings and cargo fmt clean.
