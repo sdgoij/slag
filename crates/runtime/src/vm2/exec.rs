@@ -5709,7 +5709,7 @@ fn read_member_slot(object: &Handle<crux::object::JsObject>, slot: usize) -> Opt
     object.map_field(slot)
 }
 
-#[inline]
+#[inline(always)]
 fn write_member_slot(object: &Handle<crux::object::JsObject>, slot: usize, value: Value) -> bool {
     if object.props_deferred.get() {
         if slot >= INLINE_FIELDS || object.in_fields[slot].get().is_uninitialized() {

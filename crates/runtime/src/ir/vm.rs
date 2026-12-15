@@ -3979,6 +3979,7 @@ impl Vm {
     /// Refresh the read-side value cell after an in-place value write done
     /// outside this module (VM2's member-store fast path): the write changed
     /// no shape, so the generation stays current and the next read must hit.
+    #[inline(always)]
     pub(crate) fn note_in_place_member_store(
         agent: &mut Agent,
         object: &Handle<crux::object::JsObject>,
@@ -3993,6 +3994,7 @@ impl Vm {
     /// recorded generation stays current, and the next read (and the compiled
     /// probe) must hit without a re-resolve. A global receiver also refreshes
     /// the name-keyed global-value cell.
+    #[inline(always)]
     pub(crate) fn refresh_written_value_cell(
         agent: &mut Agent,
         object: &Handle<crux::object::JsObject>,

@@ -863,3 +863,19 @@ The switch slice accidentally dropped `#[inline(always)]` from
 attribute is restored in the follow-up fix (`control/switch_dispatch.js` now
 0.640x, `objects/destructure.js` 1.084x, `objects/warm_store.js` 1.104x,
 `globals/nested_read.js` 0.977x, `objects/compound_assign.js` 1.106x).
+
+## 2026-12-15 — Inline VM2 member-slot writes and value-cell refresh
+
+Profiling `objects/warm_store.js` showed `write_member_slot` (4.5%) and
+`note_in_place_member_store` (2.2%) as out-of-line calls on every warm member
+store from VM2's fast path. `write_member_slot` now carries
+`#[inline(always)]`, and `Vm::note_in_place_member_store` /
+`Vm::refresh_written_value_cell` are inlined into the callers that already
+inline the surrounding store path.
+
+Paired timing (direct file runs, rounds=5): `objects/warm_store.js`
+1.104x -> 1.054x default jitless; `objects/compound_assign.js` 1.106x ->
+1.081x; `objects/destructure.js` 1.135x; `globals/nested_read.js` 1.009x.
+Corpus differential 83 files, 0 mismatches; test262 under `SLAG_VM=2` language
+23726/23726, built-ins 23821/23821, annexB 1086/1086, intl402 3365/3365;
+runtime lib suite 1369 passed; clippy -D warnings and cargo fmt clean.
