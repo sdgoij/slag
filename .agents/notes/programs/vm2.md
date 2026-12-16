@@ -117,6 +117,38 @@ table); corpus differential 83 workloads, 0 mismatches; test262 under
 `SLAG_VM=2`: full language 23726/23726, annexB 1086/1086; clippy -D warnings and
 cargo fmt clean.
 
+## P3 slice: default-derived constructors, 2026-12-16
+
+`construct_fast_path` declined a synthesized default derived constructor
+(`class D extends B {}`) because it has no VM2 template, so `new_op` used the
+legacy construct path and ran the synthesized body there. `new_op` now runs
+the spec synthesis directly: read the live super constructor from the
+constructor's `[[Prototype]]`, `Construct` it with `new.target = D`, then run
+`InitializeInstanceElements` for `D`. Instance field initializer closures were
+a second cost: `initialize_instance_elements` calls them through
+`vm2::call_with_vm2` -> `try_call_function`, which built a full VM2 stack,
+frame and root guard for a constant body (~1 us per field). `try_call_function`
+now takes the leaf lane (`try_leaf_call`) for `leaf_eligible` chunks, falling
+through to the full setup on a miss.
+
+New feature row `tools/steady/features/default-derived.js` (500k `new
+Derived(i)` with one field). Same binary, `--suite features --compare-env
+SLAG_VM=2 --rounds 3 --mode jitless`:
+
+| row | default ns/op | VM2 ns/op | default/VM2 | prior |
+|---|---:|---:|---:|---:|
+| plain-class | 366.364 | 345.438 | 1.061 | 1.015 |
+| decorators | 363.766 | 343.122 | 1.060 | 1.022 |
+| fields | 3926.722 | 3450.148 | 1.138 | 1.063 |
+| plain-field | 1870.019 | 1009.174 | 1.853 | 1.450 |
+| default-derived | 1015.975 | 829.205 | 1.225 | new row |
+| eval-hot | 13.889 | 8.572 | 1.620 | 1.704 |
+| eval-direct | 768.447 | 11.866 | 64.762 | 54.534 (noise) |
+
+Gates: runtime lib suite 1495 passed; corpus differential 83 workloads, 0
+mismatches; test262 under `SLAG_VM=2`: language 23726/23726, built-ins
+23821/23821, annexB 1086/1086; clippy -D warnings and cargo fmt clean.
+
 ## Completed fallback slices (correctness first)
 
 | slice | commit | conformance | perf referee |
@@ -137,7 +169,7 @@ cargo fmt clean.
 | P0 | Promote feature referee rows into tracked tooling; enforce a perf line on every VM2 slice | rows runnable from clean checkout; checksums stable | **done** (`tools/steady/features/`, `run.js --suite/--compare-env`) |
 | P1 | Fix VM2 class/construct/method overhead | `plain-class`, `decorators`, `fields`, `plain-field`: default/VM2 ≥ 1.00 | **done** — all six feature rows ≥ 1.015; see P1 result below |
 | P2 | Recover steady `string` and `call` layout drift | `string` back toward the 2026-12-14 47 ns/op record; `call` ≥ 1.00 | **done** — string 94.9 → 58.5 ns/op (2.18x default), call 1.03x; residual VM2-only layout drift vs the 47.3 record remains |
-| P3 | Remaining fallback families: async/generators (`yield`/`await`/`for await`), base constructors with fields/private/decorators, direct eval inside functions, default-derived constructors | each admitted only with a referee row ≥ 1.00 or an explicit neutral note | pending |
+| P3 | Remaining fallback families: async/generators (`yield`/`await`/`for await`), base constructors with fields/private/decorators, direct eval inside functions, default-derived constructors | each admitted only with a referee row ≥ 1.00 or an explicit neutral note | **in progress** — default-derived admitted (1.23x, see slice below); fields 1.14x, plain-field 1.85x; remaining: async/generators, direct eval inside functions |
 | P4 | Structural design phases from `vm-design.md`: D6 object split to ~128 B, D7 single activation stack, D4 feedback cells, D9 template tier | phase-boundary same-session control; no row below phase-0 value | pending |
 
 ## Why P1 comes before more fallback admission

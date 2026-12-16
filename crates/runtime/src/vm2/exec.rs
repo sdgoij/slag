@@ -835,6 +835,18 @@ pub(crate) fn try_call_function(
     if is_class_constructor || is_async || is_generator {
         return Ok(None);
     }
+    let chunk = Rc::clone(&template.chunk);
+    if leaf_eligible(&chunk) {
+        let env = if chunk.env_leaf {
+            leaf_closure_env(agent, callee)
+        } else {
+            None
+        };
+        let mut scratch = [Value::Undefined; LEAF_REGISTERS];
+        if let Some(value) = try_leaf_call(&chunk, env, args, 0, args.len(), &mut scratch)? {
+            return Ok(Some(value));
+        }
+    }
     // The callee, receiver and arguments are the call's roots while it sets up
     // and runs: the VM2 stack roots its own copy only once constructed.
     let mut call_roots = crux::heap::RootScope::new();
@@ -847,7 +859,6 @@ pub(crate) fn try_call_function(
         .running_context()
         .ok()
         .map(|context| context.lexical_environment);
-    let chunk = Rc::clone(&template.chunk);
     let mut stack = args.to_vec();
     let mut ints: Vec<f64> = Vec::new();
     let stack_root = Rc::new(StackRoot::new(&stack));
@@ -1246,6 +1257,18 @@ fn is_derived_constructor(agent: &crate::agent::Agent, callee: &Value) -> bool {
     })
 }
 
+fn is_default_derived_constructor(agent: &crate::agent::Agent, callee: &Value) -> bool {
+    let ValueKind::Function(function) = callee.kind() else {
+        return false;
+    };
+    if !matches!(function.kind, crux::function::FunctionKind::EcmaScript) {
+        return false;
+    }
+    agent
+        .ecma_function(&function.id())
+        .is_some_and(|data| data.default_derived)
+}
+
 #[derive(Clone, Copy)]
 struct ConstructFastPath {
     derived: bool,
@@ -1266,11 +1289,8 @@ fn construct_fast_path(agent: &crate::agent::Agent, callee: &Value) -> Option<Co
         });
     }
     let data = agent.ecma_function(&function.id())?;
-    // The default derived constructor constructs and initializes through the
-    // legacy path. Every other constructor can run the VM2 frame: base
-    // constructors with instance fields, private methods and decorator
-    // initializers initialize them in `new_op` before the frame starts, and a
-    // derived constructor's initialize in `SUPER_CALL`.
+    // A default derived constructor never has a VM2 template; `new_op` runs
+    // its spec synthesis directly instead.
     if data.default_derived {
         return None;
     }
@@ -5126,38 +5146,61 @@ fn new_op(
     let callee = registers[block];
     let args_start_rel = block + 1;
     let args_end_rel = args_start_rel + argc;
-    if crate::function::is_constructor(agent, &callee)
-        && let Some(fast) = construct_fast_path(agent, &callee)
-        && let Some(pinned) = call_chunk_for(chunk, site, &callee)
-    {
-        let constructed = if fast.derived {
-            Value::Undefined
-        } else {
-            let constructed = crate::function::construct_this_object(agent, &callee)?;
-            if fast.initialize_instance {
-                // Root the new `this` in the caller's register window across
-                // the initializer calls, which may allocate. Spec 10.2.1
-                // steps 8-9: instance fields/private methods/decorator
-                // initializers run before the constructor body.
-                registers[dest] = constructed;
-                crate::function::initialize_instance_elements(agent, &constructed, &callee)?;
-            }
-            constructed
-        };
-        registers[dest] = constructed;
-        let args_start = u32::try_from(base + args_start_rel)
-            .map_err(|_| malformed("register window overflow"))?;
-        let argc = u8::try_from(argc).map_err(|_| malformed("too many call arguments"))?;
-        *frame_ip = ip;
-        *frame_env = env;
-        pending_call.callee = callee;
-        pending_call.chunk = Some(ChunkRef::Pinned(pinned));
-        pending_call.args_start = args_start;
-        pending_call.return_dest = dest as u8;
-        pending_call.argc = argc;
-        pending_call.this = constructed;
-        pending_call.construct = true;
-        return Ok(true);
+    if crate::function::is_constructor(agent, &callee) {
+        if is_default_derived_constructor(agent, &callee) {
+            let ValueKind::Function(function) = callee.kind() else {
+                return Ok(false);
+            };
+            let super_constructor = match function.object.get_prototype_of()? {
+                Some(proto) => proto.function_value().unwrap_or(Value::Object(proto)),
+                None => {
+                    return Err(JsError::new(
+                        ErrorKind::TypeError,
+                        "super() is only valid inside a derived constructor".into(),
+                    ));
+                }
+            };
+            let constructed = {
+                let arguments = &registers[args_start_rel..args_end_rel];
+                crate::function::construct(agent, &super_constructor, arguments, &callee)?
+            };
+            registers[dest] = constructed;
+            crate::function::initialize_instance_elements(agent, &constructed, &callee)?;
+            registers[dest] = constructed;
+            return Ok(false);
+        }
+        if let Some(fast) = construct_fast_path(agent, &callee)
+            && let Some(pinned) = call_chunk_for(chunk, site, &callee)
+        {
+            let constructed = if fast.derived {
+                Value::Undefined
+            } else {
+                let constructed = crate::function::construct_this_object(agent, &callee)?;
+                if fast.initialize_instance {
+                    // Root the new `this` in the caller's register window across
+                    // the initializer calls, which may allocate. Spec 10.2.1
+                    // steps 8-9: instance fields/private methods/decorator
+                    // initializers run before the constructor body.
+                    registers[dest] = constructed;
+                    crate::function::initialize_instance_elements(agent, &constructed, &callee)?;
+                }
+                constructed
+            };
+            registers[dest] = constructed;
+            let args_start = u32::try_from(base + args_start_rel)
+                .map_err(|_| malformed("register window overflow"))?;
+            let argc = u8::try_from(argc).map_err(|_| malformed("too many call arguments"))?;
+            *frame_ip = ip;
+            *frame_env = env;
+            pending_call.callee = callee;
+            pending_call.chunk = Some(ChunkRef::Pinned(pinned));
+            pending_call.args_start = args_start;
+            pending_call.return_dest = dest as u8;
+            pending_call.argc = argc;
+            pending_call.this = constructed;
+            pending_call.construct = true;
+            return Ok(true);
+        }
     }
     let result = {
         let arguments = &registers[args_start_rel..args_end_rel];

@@ -22,6 +22,7 @@ const FEATURE_WORKLOADS = [
   { name: 'decorators', file: 'features/decorators.js', ops: 3_000_000 },
   { name: 'fields', file: 'features/fields.js', ops: 500_000 },
   { name: 'plain-field', file: 'features/plain-field.js', ops: 500_000 },
+  { name: 'default-derived', file: 'features/default-derived.js', ops: 500_000 },
   { name: 'eval-hot', file: 'features/eval-hot.js', ops: 10_000_000 },
   { name: 'eval-direct', file: 'features/eval-direct.js', ops: 10_000_000 },
 ];

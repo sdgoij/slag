@@ -1675,3 +1675,26 @@ Gates: runtime lib suite 1494 passed (new compile test checks the embedded
 flush table); corpus differential 83 workloads, 0 mismatches; test262 under
 `SLAG_VM=2`: full language 23726/23726, annexB 1086/1086; clippy -D warnings
 and cargo fmt clean.
+
+## 2026-12-16 — P3 slice: default-derived constructors and leaf external calls
+
+Default derived constructors (`class D extends B {}`) had no VM2 template, so
+`new_op` sent them to the legacy construct path. It now runs the spec
+synthesis directly: `GetSuperConstructor` from the constructor's live
+`[[Prototype]]`, `Construct` with `new.target = D`, then
+`InitializeInstanceElements` for `D`. The other half of the class field cost
+was the external call lane: `initialize_instance_elements` calls compiled
+field initializer closures through `vm2::call_with_vm2`, whose
+`try_call_function` always built a full VM2 stack, frame and root guard even
+for a constant `x = 1` body (~1 us per field). `try_call_function` now tries
+the leaf lane (`try_leaf_call`) for `leaf_eligible` chunks and falls through to
+the full setup only when the leaf declines.
+
+New feature row `tools/steady/features/default-derived.js`. Same binary,
+`--suite features --compare-env SLAG_VM=2 --rounds 3 --mode jitless`: plain-class
+1.061x, decorators 1.060x, fields 1.138x (was 1.017x), plain-field 1.853x (was
+1.450x), default-derived 1.225x, eval-hot 1.620x, eval-direct 64.8x (noise).
+
+Gates: runtime lib suite 1495 passed; corpus differential 83 workloads, 0
+mismatches; test262 under `SLAG_VM=2`: language 23726/23726, built-ins
+23821/23821, annexB 1086/1086; clippy -D warnings and cargo fmt clean.

@@ -7276,4 +7276,32 @@ mod tests {
             125250.0,
         );
     }
+
+    #[test]
+    fn default_derived_constructor_runs_natively() {
+        assert_text_both(
+            "class B { constructor(n) { this.n = n; } } class D extends B {} String(new D(5).n)",
+            "5",
+        );
+        assert_text_both(
+            "class B {} class D extends B { x = 3; } var d = new D(); d.x + ':' + (d instanceof D)",
+            "3:true",
+        );
+        assert_text_both(
+            "class B { constructor() { this.from = 'base'; } } class D extends B {} Object.setPrototypeOf(D, function () { this.from = 'patch'; }); new D().from",
+            "patch",
+        );
+        assert_text_both(
+            "class B { constructor() { return { z: 9 }; } } class D extends B { x = 1; } var d = new D(); d.z + ':' + d.x + ':' + (d instanceof D)",
+            "9:1:false",
+        );
+        assert_text_both(
+            "class D extends null {} try { new D(); 'no' } catch (e) { String(e instanceof TypeError) }",
+            "true",
+        );
+        assert_number_both(
+            "class B { constructor(n) { this.n = n; } } class D extends B {} var s = 0; for (var i = 0; i < 500; i++) s = (s + new D(i).n) | 0; s",
+            124750.0,
+        );
+    }
 }
