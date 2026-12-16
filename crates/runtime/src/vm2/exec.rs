@@ -25,6 +25,7 @@ use crate::context::{
     initialize_referenced_binding, put_value, resolve_binding_from,
 };
 use crate::env::{EnvRecord, EnvRef, new_declarative_environment};
+use crate::flow::Completion;
 
 use super::bytecode::{
     BindingCell, CallCell, Chunk, ClassSite, FunctionCreation, FunctionSource, FunctionTemplate,
@@ -55,6 +56,7 @@ pub fn run(agent: &mut crate::agent::Agent, chunk: Chunk) -> Result<Value, JsErr
         ip: 0,
         base: 0,
         env: base_env,
+        base_env,
         env_stack_base: 0,
         return_dest: 0,
         flags: if strict { FRAME_STRICT } else { 0 },
@@ -78,6 +80,10 @@ pub fn run(agent: &mut crate::agent::Agent, chunk: Chunk) -> Result<Value, JsErr
     };
     register_hoisted(agent, &root, base_env, strict)?;
     let result = execute(agent, &mut state);
+    let result = match result {
+        Ok(value) => finish_script(agent, &base_env, Ok(Completion::Normal(value))),
+        Err(error) => finish_script(agent, &base_env, Err(error)),
+    };
     if result.is_err() {
         while let Some(frame) = state.frames.pop() {
             if frame.flags & FRAME_CONTEXT_PUSHED != 0 {
@@ -86,6 +92,124 @@ pub fn run(agent: &mut crate::agent::Agent, chunk: Chunk) -> Result<Value, JsErr
         }
     }
     result
+}
+
+fn error_with_throwable(agent: &mut crate::agent::Agent, error: JsError) -> JsError {
+    if error.value.is_some() {
+        return error;
+    }
+    match crate::builtins::error::to_throwable(agent, &error) {
+        Ok(value) => error.with_value(value),
+        Err(conversion) => conversion,
+    }
+}
+
+/// Dispose the script's base environment (spec 16.1.6 step 11) with the
+/// script's completion, folding a disposal throw into the completion.
+fn finish_script(
+    agent: &mut crate::agent::Agent,
+    base_env: &EnvRef,
+    completion: Result<Completion, JsError>,
+) -> Result<Value, JsError> {
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_box(*base_env);
+    let completion = match completion {
+        Ok(completion) => {
+            roots.root(&completion);
+            Ok(completion)
+        }
+        Err(error) => Err(error_with_throwable(agent, error)),
+    };
+    let completion = crate::eval::dispose_env_resources(agent, base_env, completion)?;
+    crate::flow::completion_to_result(completion)
+}
+
+/// Dispose one environment for a normal exit; a throwing disposer becomes the
+/// exit's abrupt completion.
+fn dispose_env_normal(agent: &mut crate::agent::Agent, env: &EnvRef) -> Result<(), JsError> {
+    if !env.has_disposable_resources() {
+        return Ok(());
+    }
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_box(*env);
+    let completion =
+        crate::eval::dispose_env_resources(agent, env, Ok(Completion::Normal(Value::Undefined)))?;
+    match completion {
+        Completion::Normal(_) | Completion::Empty => Ok(()),
+        Completion::Throw(value) => Err(crate::flow::uncaught_error(value)),
+        _ => Err(malformed("invalid completion from resource disposal")),
+    }
+}
+
+/// Dispose one environment while propagating `error`, converting an internal
+/// error to its throwable value first so two throws fold into a
+/// SuppressedError per DisposeResources (spec 9.4.3).
+fn dispose_env_on_error(agent: &mut crate::agent::Agent, env: &EnvRef, error: JsError) -> JsError {
+    if !env.has_disposable_resources() {
+        return error;
+    }
+    let error = error_with_throwable(agent, error);
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_box(*env);
+    match crate::eval::dispose_env_resources(agent, env, Err(error)) {
+        Err(error) => error,
+        Ok(Completion::Throw(value)) => crate::flow::uncaught_error(value),
+        Ok(other) => crate::flow::uncaught_error(other.value()),
+    }
+}
+
+/// Dispose the active environments from `env` outward to (but excluding)
+/// `target`, innermost first, folding every disposal error into `error`.
+fn dispose_envs_to_target(
+    agent: &mut crate::agent::Agent,
+    mut env: EnvRef,
+    target: &EnvRef,
+    mut error: JsError,
+) -> JsError {
+    while !EnvRef::ptr_eq(env, *target) {
+        let mut roots = crux::heap::RootScope::new();
+        roots.root_box(env);
+        roots.root_box(*target);
+        if let Ok(mut context) = agent.running_context_mut() {
+            context.lexical_environment = env;
+        }
+        error = dispose_env_on_error(agent, &env, error);
+        let Some(outer) = env.outer() else {
+            break;
+        };
+        env = outer;
+    }
+    error
+}
+
+/// Dispose the active environments a returning frame still holds above its
+/// base environment, folding a disposal error into the return.
+fn dispose_envs_for_return(
+    agent: &mut crate::agent::Agent,
+    mut env: EnvRef,
+    base_env: &EnvRef,
+    value: Value,
+) -> Result<(), JsError> {
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_box(*base_env);
+    roots.root_value(value);
+    let mut result: Result<Completion, JsError> = Ok(Completion::Return(value));
+    while !EnvRef::ptr_eq(env, *base_env) {
+        roots.root_box(env);
+        if let Ok(mut context) = agent.running_context_mut() {
+            context.lexical_environment = env;
+        }
+        result = crate::eval::dispose_env_resources(agent, &env, result);
+        let Some(outer) = env.outer() else {
+            break;
+        };
+        env = outer;
+    }
+    match result {
+        Ok(Completion::Throw(value)) => Err(crate::flow::uncaught_error(value)),
+        Ok(_) => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 const FRAME_CONTEXT_PUSHED: u8 = 1;
@@ -313,6 +437,9 @@ struct ForOfRoots {
 struct Frame {
     chunk: ChunkRef,
     env: EnvRef,
+    /// The environment the frame started in; active scopes above it are owned
+    /// by this frame and disposed when it returns or unwinds.
+    base_env: EnvRef,
     ip: u32,
     base: u32,
     env_stack_base: u32,
@@ -436,32 +563,34 @@ fn execute(agent: &mut crate::agent::Agent, state: &mut ExecState) -> Result<Val
                 let Some(mut returning) = frames.pop() else {
                     return Err(malformed("no frame to return from"));
                 };
+                let current_env = returning.env;
                 restore_class_states(agent, &mut returning.class_stack, 0);
                 let mut value = value;
-                let mut derived_error: Option<JsError> = None;
-                if returning.flags & FRAME_CONSTRUCT != 0 && returning.flags & FRAME_DERIVED != 0 {
+                let mut return_error: Option<JsError> =
+                    dispose_envs_for_return(agent, current_env, &returning.base_env, value).err();
+                if return_error.is_none()
+                    && returning.flags & FRAME_CONSTRUCT != 0
+                    && returning.flags & FRAME_DERIVED != 0
+                {
                     match value.kind() {
                         ValueKind::Object(_) | ValueKind::Function(_) => {}
                         ValueKind::Undefined => {
                             match resolve_this_binding_from_env(returning.env) {
                                 Ok(this) => value = this,
-                                Err(error) => derived_error = Some(error),
+                                Err(error) => return_error = Some(error),
                             }
                         }
                         _ => {
-                            derived_error = Some(JsError::new(
+                            return_error = Some(JsError::new(
                                 ErrorKind::TypeError,
                                 "Derived constructors may only return object or undefined".into(),
                             ));
                         }
                     }
                 }
-                let derived_error = match derived_error {
+                let return_error = match return_error {
                     Some(error) if error.value.is_none() => {
-                        match crate::builtins::error::to_throwable(agent, &error) {
-                            Ok(thrown) => Some(error.with_value(thrown)),
-                            Err(conversion) => Some(conversion),
-                        }
+                        Some(error_with_throwable(agent, error))
                     }
                     other => other,
                 };
@@ -481,7 +610,7 @@ fn execute(agent: &mut crate::agent::Agent, state: &mut ExecState) -> Result<Val
                     ints.truncate(base);
                 }
                 stack_root.set_len(stack.len());
-                if let Some(error) = derived_error {
+                if let Some(error) = return_error {
                     match route_vm2_error(
                         agent,
                         stack,
@@ -533,10 +662,14 @@ fn execute(agent: &mut crate::agent::Agent, state: &mut ExecState) -> Result<Val
             FrameOutcome::FallOff => {
                 if frames.len() == 1 {
                     let base = frames[0].base as usize;
-                    return stack
+                    let value = stack
                         .get(base)
                         .copied()
-                        .ok_or_else(|| malformed("root register window out of range"));
+                        .ok_or_else(|| malformed("root register window out of range"))?;
+                    let current_env = frames[0].env;
+                    let base_env = frames[0].base_env;
+                    dispose_envs_for_return(agent, current_env, &base_env, value)?;
+                    return Ok(value);
                 }
                 return Err(malformed("function chunk fell off its end"));
             }
@@ -578,8 +711,10 @@ fn route_vm2_error(
             {
                 frame.builder.materialize(regs);
             }
-            let thrown = crate::promise::error_value(agent, &error);
+            let current_env = frame.env;
             restore_class_states(agent, &mut frame.class_stack, handler.class_depth);
+            error = dispose_envs_to_target(agent, current_env, &handler.env, error);
+            let thrown = crate::promise::error_value(agent, &error);
             env_stack.truncate(handler.env_stack_len as usize);
             agent.running_context_mut()?.lexical_environment = handler.env;
             frame.env = handler.env;
@@ -591,17 +726,27 @@ fn route_vm2_error(
             return Ok(());
         }
         if frame_count == 1 {
+            let current_env = frame.env;
+            let base_env = frame.base_env;
             restore_class_states(agent, &mut frame.class_stack, 0);
+            let error = dispose_envs_to_target(agent, current_env, &base_env, error);
+            frame.env = base_env;
+            env_stack.truncate(frame.env_stack_base as usize);
+            if let Ok(mut context) = agent.running_context_mut() {
+                context.lexical_environment = base_env;
+            }
             return Err(error);
         }
         let Some(mut returning) = frames.pop() else {
             return Err(error);
         };
+        let current_env = returning.env;
         restore_class_states(agent, &mut returning.class_stack, 0);
+        error = dispose_envs_to_target(agent, current_env, &returning.base_env, error);
+        close_for_of_frame_throw(agent, for_of_roots, returning.for_of_base);
         if returning.flags & FRAME_CONTEXT_PUSHED != 0 {
             agent.roots.execution_context_stack.pop();
         }
-        close_for_of_frame_throw(agent, for_of_roots, returning.for_of_base);
         env_stack.truncate(returning.env_stack_base as usize);
         for_in_roots
             .lists
@@ -1156,6 +1301,7 @@ fn push_vm2_frame(
     frames.push(Frame {
         chunk: chunk_ref,
         env: frame_env,
+        base_env: frame_env,
         ip: 0,
         base: u32::try_from(new_base).map_err(|_| malformed("register window overflow"))?,
         env_stack_base,
@@ -1265,6 +1411,7 @@ fn run_frame(
 
     loop {
         let Some(word) = code.get(ip).copied() else {
+            *frame_env = env;
             return Ok(FrameOutcome::FallOff);
         };
         ip += 1;
@@ -1846,9 +1993,7 @@ fn run_frame(
             op::RETURN => {
                 close_for_of_for_return(agent, for_of_roots, *frame_for_of_base)?;
                 let value = regs[a];
-                if *frame_flags & FRAME_DERIVED != 0 {
-                    *frame_env = env;
-                }
+                *frame_env = env;
                 if a != 0 {
                     regs[0] = value;
                 }
@@ -1903,16 +2048,40 @@ fn run_frame(
                 let index = imm!();
                 init_binding(chunk, env, regs, a, index, strict)?;
             }
+            op::USING_INIT => {
+                let value = regs[a];
+                let mut roots = crux::heap::RootScope::new();
+                roots.root_value(value);
+                roots.root_box(env);
+                let resource = crate::eval::create_disposable_resource(
+                    agent,
+                    &value,
+                    crate::eval::DisposalKind::Sync,
+                )?;
+                roots.root_value(resource.value);
+                roots.root_value(resource.method);
+                env.add_disposable_resource(resource);
+            }
             op::ENTER_SCOPE => {
                 let index = imm!() as usize;
                 env = enter_scope(agent, chunk, env_stack, env, index)?;
+                *frame_env = env;
             }
             op::EXIT_SCOPE => {
-                env = exit_scope(agent, env_stack)?;
+                let exiting = env;
+                let old_env = env_stack
+                    .pop()
+                    .ok_or_else(|| malformed("scope stack underflow"))?;
+                let dispose_result = dispose_env_normal(agent, &exiting);
+                agent.running_context_mut()?.lexical_environment = old_env;
+                env = old_env;
+                *frame_env = old_env;
+                dispose_result?;
             }
             op::ENTER_PER_ITERATION => {
                 let index = imm!() as usize;
                 env = enter_per_iteration(agent, chunk, env, index)?;
+                *frame_env = env;
             }
             op::INT_LOAD_IMM => {
                 ints[a] = (imm!() as i32) as f64;
@@ -2242,6 +2411,7 @@ fn run_frame(
                     return Err(malformed("class site index out of range").into());
                 };
                 env = class_begin(agent, &site.class, env, frame_classes)?;
+                *frame_env = env;
                 strict = true;
             }
             op::CLASS_HERITAGE => {
@@ -3381,19 +3551,6 @@ fn enter_scope(
     agent.running_context_mut()?.lexical_environment = new_env;
     drop(roots);
     Ok(new_env)
-}
-
-#[cold]
-#[inline(never)]
-fn exit_scope(
-    agent: &mut crate::agent::Agent,
-    env_stack: &mut Vec<EnvRef>,
-) -> Result<EnvRef, JsError> {
-    let old_env = env_stack
-        .pop()
-        .ok_or_else(|| malformed("scope stack underflow"))?;
-    agent.running_context_mut()?.lexical_environment = old_env;
-    Ok(old_env)
 }
 
 #[inline(never)]
@@ -8319,6 +8476,7 @@ mod tests {
         let mut frames = vec![Frame {
             chunk: ChunkRef::Owned(Rc::new(caller)),
             env: caller_env,
+            base_env: caller_env,
             ip: 0,
             base: 0,
             env_stack_base: 0,

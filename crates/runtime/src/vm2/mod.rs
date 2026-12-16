@@ -64,6 +64,17 @@ mod tests {
         let program = parser::parse_script(source)?;
         let text = JsString::from_utf8(source);
         let strict = crate::script::script_is_strict(&text, &program);
+        eval_vm2_program_in_realm(agent, realm, &program, &text, strict, fuse)
+    }
+
+    fn eval_vm2_program_in_realm(
+        agent: &mut Agent,
+        realm: crux::handle::Handle<crate::realm::Realm>,
+        program: &Program,
+        text: &JsString,
+        strict: bool,
+        fuse: bool,
+    ) -> Result<Value, JsError> {
         let global_env = realm.global_env();
         agent.roots.execution_context_stack.push(ExecutionContext {
             function: None,
@@ -72,15 +83,15 @@ mod tests {
             lexical_environment: global_env,
             variable_environment: global_env,
             private_environment: None,
-            source: Some(std::rc::Rc::new(text)),
+            source: Some(std::rc::Rc::new(text.clone())),
             annex_b_hoistable: Default::default(),
             arguments_object: Default::default(),
             position: None,
         });
         let result = crux::function::with_agent(agent as *mut Agent as *mut (), || {
-            crate::script::global_declaration_instantiation(agent, &program, &global_env, strict)
+            crate::script::global_declaration_instantiation(agent, program, &global_env, strict)
                 .and_then(|()| {
-                    let chunk = compiler::compile_script_with(&program, strict, fuse)?;
+                    let chunk = compiler::compile_script_with(program, strict, fuse)?;
                     exec::run(agent, chunk)
                 })
         });
@@ -237,6 +248,358 @@ mod tests {
             block_const_assign.map_err(|error| error.kind),
             Err(ErrorKind::TypeError)
         );
+    }
+
+    #[test]
+    fn using_declarations_dispose_at_scope_exit() {
+        assert_text_both(
+            "var log = [];\n\
+             function d(n) { return { [Symbol.dispose]() { log.push(n); } }; }\n\
+             { using a = d('a'), b = d('b'); log.push('body'); }\n\
+             log.join(',')",
+            "body,b,a",
+        );
+        assert_text_both(
+            "var log = [];\n\
+             function d(n) { return { [Symbol.dispose]() { log.push(n); } }; }\n\
+             function f() { using x = d('f'); return 'ret'; }\n\
+             f() + ':' + log.join(',')",
+            "ret:f",
+        );
+        assert_text_both(
+            "var log = [];\n\
+             function d(n) { return { [Symbol.dispose]() { log.push(n); } }; }\n\
+             { using a = null; using b = undefined; log.push('ok'); }\n\
+             log.join(',')",
+            "ok",
+        );
+        assert_text_both(
+            "var names = [];\n\
+             try { { using x = 1; } } catch (e) { names.push(e.name); }\n\
+             try { { using x = {}; } } catch (e) { names.push(e.name); }\n\
+             try { { using x = { [Symbol.dispose]: true }; } } catch (e) { names.push(e.name); }\n\
+             names.join(',')",
+            "TypeError,TypeError,TypeError",
+        );
+    }
+
+    #[test]
+    fn using_declarations_handle_closures_and_recursion() {
+        assert_text_both(
+            "var out;\n\
+             var obj = { [Symbol.dispose]() {} };\n\
+             { using x = obj; out = () => x; }\n\
+             '' + (out() === obj)",
+            "true",
+        );
+        assert_text_both(
+            "var log = [];\n\
+             function rec(n) { using r = { [Symbol.dispose]() { log.push(n); } }; if (n > 0) rec(n - 1); }\n\
+             rec(2); log.join(',')",
+            "0,1,2",
+        );
+    }
+
+    #[test]
+    fn using_declarations_enforce_tdz_and_immutability() {
+        let read_tdz = run_vm2("{ x; using x = null; }");
+        assert_eq!(
+            read_tdz.map_err(|error| error.kind),
+            Err(ErrorKind::ReferenceError)
+        );
+        let self_init = run_vm2("{ using x = x; }");
+        assert_eq!(
+            self_init.map_err(|error| error.kind),
+            Err(ErrorKind::ReferenceError)
+        );
+        let assign = run_vm2("{ using x = null; x = 1; }");
+        assert_eq!(
+            assign.map_err(|error| error.kind),
+            Err(ErrorKind::TypeError)
+        );
+        assert_text_both(
+            "var seen = '';\n\
+             { function f() { return x + 1; } try { f(); } catch (e) { seen = e.name; } using x = null; }\n\
+             seen",
+            "ReferenceError",
+        );
+    }
+
+    #[test]
+    fn using_declarations_apply_named_evaluation() {
+        assert_text_both(
+            "Function.prototype[Symbol.dispose] = function () {};\n\
+             var names = [];\n\
+             { using f = function() {}; using c = class {}; names.push(f.name, c.name); }\n\
+             delete Function.prototype[Symbol.dispose];\n\
+             names.join(',')",
+            "f,c",
+        );
+    }
+
+    #[test]
+    fn using_declarations_dispose_on_transfer_and_fold_errors() {
+        assert_text_both(
+            "var log = [];\n\
+             function d(n) { return { [Symbol.dispose]() { log.push(n); } }; }\n\
+             function f() { try { { using x = d('x'); return 1; } } finally { log.push('fin'); } }\n\
+             f() + ':' + log.join(',')",
+            "1:x,fin",
+        );
+        assert_text_both(
+            "var log = [];\n\
+             function d(n) { return { [Symbol.dispose]() { log.push(n); } }; }\n\
+             for (let i = 0; i < 3; i++) { using x = d(i); if (i === 0) continue; if (i === 1) break; }\n\
+             log.join(',')",
+            "0,1",
+        );
+        assert_text_both(
+            "var errors = [];\n\
+             var e1 = new Error('body'), e2 = new Error('dispose');\n\
+             try { using x = { [Symbol.dispose]() { throw e2; } }; throw e1; }\n\
+             catch (e) { errors.push(e instanceof SuppressedError, e.error === e2, e.suppressed === e1); }\n\
+             errors.join(',')",
+            "true,true,true",
+        );
+        assert_text_both(
+            "function f() { using x = { [Symbol.dispose]() { throw new Error('d'); } }; return 1; }\n\
+             var out; try { f(); } catch (e) { out = e.message; }\n\
+             out",
+            "d",
+        );
+        assert_text_both(
+            "var log = [];\n\
+             try { { using x = { [Symbol.dispose]() { log.push('d'); } }; throw new Error('b'); } }\n\
+             catch (e) { log.push(e.message); }\n\
+             log.join(',')",
+            "d,b",
+        );
+    }
+
+    #[test]
+    fn using_declarations_lower_in_functions_methods_and_classes() {
+        assert_text_both(
+            "var log = [];\n\
+             function d(n) { return { [Symbol.dispose]() { log.push(n); } }; }\n\
+             var o = {\n\
+               m() { using x = d('m'); return 1; },\n\
+               get g() { using x = d('g'); return 2; },\n\
+               set s(v) { using x = d('s'); },\n\
+             };\n\
+             o.m(); o.g; o.s = 3;\n\
+             var af = () => { using x = d('a'); return 4; }; af();\n\
+             var fe = function () { using x = d('e'); }; fe();\n\
+             class B {}\n\
+             class D extends B { constructor() { using x = d('c'); super(); } }\n\
+             new D();\n\
+             log.join(',')",
+            "m,g,s,a,e,c",
+        );
+        assert_text_both(
+            "class B {}\n\
+             class D extends B { constructor() { using x = { [Symbol.dispose]() {} }; super(); return 1; } }\n\
+             try { new D(); } catch (e) { e.name }",
+            "TypeError",
+        );
+    }
+
+    #[test]
+    fn using_declarations_lower_in_switch_and_nested_blocks() {
+        assert_text_both(
+            "var log = [];\n\
+             function d(n) { return { [Symbol.dispose]() { log.push(n); } }; }\n\
+             switch (1) { case 1: { using x = d('case'); log.push('body'); } break; }\n\
+             { using x = d(1); { using y = d(2); log.push('inner'); } }\n\
+             log.join(',')",
+            "body,case,inner,2,1",
+        );
+    }
+
+    #[test]
+    fn using_declarations_fold_nested_scope_disposals() {
+        assert_text_both(
+            "var log = [];\n\
+             var e1 = new Error('e1'), e2 = new Error('e2'), e3 = new Error('e3');\n\
+             try {\n\
+               {\n\
+                 using a = { [Symbol.dispose]() { log.push('a'); throw e1; } };\n\
+                 {\n\
+                   using b = { [Symbol.dispose]() { log.push('b'); throw e2; } };\n\
+                   throw e3;\n\
+                 }\n\
+               }\n\
+             } catch (e) {\n\
+               log.push(String(e instanceof SuppressedError));\n\
+               log.push(String(e.error === e1));\n\
+               log.push(String(e.suppressed.error === e2));\n\
+               log.push(String(e.suppressed.suppressed === e3));\n\
+             }\n\
+             log.join(',')",
+            "b,a,true,true,true,true",
+        );
+        assert_text_both(
+            "var log = [];\n\
+             function f() {\n\
+               try {\n\
+                 using x = { [Symbol.dispose]() { log.push('d'); throw new Error('d'); } };\n\
+                 return 1;\n\
+               } finally {\n\
+                 log.push('fin');\n\
+               }\n\
+             }\n\
+             try { f(); } catch (e) { log.push(e.message); }\n\
+             log.join(',')",
+            "d,fin,d",
+        );
+    }
+
+    #[test]
+    fn using_declaration_for_head_lives_until_loop_end() {
+        assert_text_both(
+            "var log = [];\n\
+             var res = { [Symbol.dispose]() { log.push('disposed'); } };\n\
+             for (using r = res; log.length < 2; ) { log.push('body'); }\n\
+             log.join(',')",
+            "body,body,disposed",
+        );
+    }
+
+    #[test]
+    fn using_declarations_are_per_iteration_in_for_of() {
+        assert_text_both(
+            "var log = [];\n\
+             var res = { disposed: false, [Symbol.dispose]() { this.disposed = true; } };\n\
+             function* g() { yield res; log.push('after:' + res.disposed); }\n\
+             for (using x of g()) { log.push('body:' + res.disposed); }\n\
+             log.join(',')",
+            "body:false,after:true",
+        );
+        assert_text_both(
+            "var log = [];\n\
+             function d(n) { return { [Symbol.dispose]() { log.push(n); } }; }\n\
+             var i = 0;\n\
+             for (using x of [d(1), d(2), d(3)]) { log.push('b' + i); if (i++ === 0) continue; break; }\n\
+             log.join(',')",
+            "b0,1,b1,2",
+        );
+        assert_text_both(
+            "var log = [];\n\
+             function d(n) { return { [Symbol.dispose]() { log.push(n); } }; }\n\
+             function f() { for (using x of [d(1), d(2)]) { log.push('b'); return 1; } }\n\
+             f(); log.join(',')",
+            "b,1",
+        );
+        assert_text_both(
+            "var log = [];\n\
+             function d(n) { return { [Symbol.dispose]() { log.push(n); } }; }\n\
+             try { for (using x of [d(1)]) { log.push('b'); throw new Error('err'); } }\n\
+             catch (e) { log.push(e.message); }\n\
+             log.join(',')",
+            "b,1,err",
+        );
+    }
+
+    #[test]
+    fn using_declarations_lower_in_for_heads() {
+        assert_text_both(
+            "var log = [];\n\
+             function d(n) { return { [Symbol.dispose]() { log.push(n); } }; }\n\
+             for (using r = d('head'); false; ) {}\n\
+             log.join(',')",
+            "head",
+        );
+        assert_text_both(
+            "var log = [];\n\
+             function d(n) { return { [Symbol.dispose]() { log.push(n); } }; }\n\
+             for (using r = d('head'); ; ) { log.push('b'); break; }\n\
+             log.join(',')",
+            "b,head",
+        );
+        assert_text_both(
+            "var log = [];\n\
+             function d(n) { return { [Symbol.dispose]() { log.push(n); } }; }\n\
+             for (using x of [d(1), d(2)]) { log.push('it'); }\n\
+             log.join(',')",
+            "it,1,it,2",
+        );
+        assert_text_both(
+            "var objs = [{ [Symbol.dispose]() {} }, { [Symbol.dispose]() {} }, { [Symbol.dispose]() {} }];\n\
+             var fs = [];\n\
+             for (using x of objs) { fs.push(() => x); }\n\
+             fs.map(f => f() === objs[fs.indexOf(f)]).join(',')",
+            "true,true,true",
+        );
+    }
+
+    fn top_level_program(source: &str) -> Program {
+        let parsed = parser::parse_script(source).expect("parse");
+        let syntax::ast::Program { body, .. } = parsed;
+        let syntax::ast::Stmt { kind, .. } = body.into_iter().next().expect("block");
+        let syntax::ast::StmtKind::Block(block) = kind else {
+            panic!("expected block");
+        };
+        Program {
+            body: block.stmts,
+            span: block.span,
+        }
+    }
+
+    #[test]
+    fn using_top_level_script_disposes_base_environment() {
+        let source = "{ var disposed = 0; using r = { [Symbol.dispose]() { disposed = 1; } }; disposed = 2; disposed; }";
+        let program = top_level_program(source);
+        let text = JsString::from_utf8(source);
+        for fuse in [true, false] {
+            let mut agent = Agent::new();
+            let realm = agent.initialize_host_defined_realm().expect("realm");
+            let value = eval_vm2_program_in_realm(&mut agent, realm, &program, &text, false, fuse)
+                .unwrap_or_else(|error| panic!("script run fuse {fuse}: {error:?}"));
+            assert_eq!(value.as_number(), Some(2.0), "fuse {fuse}");
+            // The disposal ran after the script completion value was computed.
+            let probe = parser::parse_script("disposed").expect("probe parse");
+            let probed_text = JsString::from_utf8("disposed");
+            let probed =
+                eval_vm2_program_in_realm(&mut agent, realm, &probe, &probed_text, false, fuse)
+                    .expect("probe run");
+            assert_eq!(probed.as_number(), Some(1.0), "fuse {fuse}");
+        }
+    }
+
+    #[test]
+    fn using_top_level_script_binding_is_immutable() {
+        let source = "{ using r = null; r = 1; }";
+        let program = top_level_program(source);
+        let text = JsString::from_utf8(source);
+        for fuse in [true, false] {
+            let mut agent = Agent::new();
+            let realm = agent.initialize_host_defined_realm().expect("realm");
+            let error = eval_vm2_program_in_realm(&mut agent, realm, &program, &text, false, fuse)
+                .expect_err("immutable global using binding");
+            assert_eq!(error.kind, ErrorKind::TypeError, "fuse {fuse}");
+        }
+    }
+
+    #[test]
+    fn using_top_level_script_error_folds_and_replaces_completion() {
+        let source = "{ using r = { [Symbol.dispose]() { throw 'boom'; } }; 42; }";
+        let program = top_level_program(source);
+        let text = JsString::from_utf8(source);
+        for fuse in [true, false] {
+            let mut agent = Agent::new();
+            let realm = agent.initialize_host_defined_realm().expect("realm");
+            let result = eval_vm2_program_in_realm(&mut agent, realm, &program, &text, false, fuse);
+            let error = result
+                .err()
+                .unwrap_or_else(|| panic!("disposal throw must replace completion fuse {fuse}"));
+            let value = error
+                .value
+                .unwrap_or_else(|| panic!("fuse {fuse}: {error:?}"));
+            assert_eq!(
+                value.as_string().map(|s| s.to_string_lossy()),
+                Some("boom".to_string()),
+                "fuse {fuse}"
+            );
+        }
     }
 
     #[test]

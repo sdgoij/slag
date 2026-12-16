@@ -139,6 +139,26 @@ impl BindingKind {
     }
 }
 
+/// `using` declarations bind immutably with TDZ, like `const` (spec 15.14.2).
+fn lexical_decl_binding_kind(kind: VarDeclKind) -> BindingKind {
+    match kind {
+        VarDeclKind::Var => BindingKind::Var,
+        VarDeclKind::Let => BindingKind::Let,
+        VarDeclKind::Const | VarDeclKind::Using | VarDeclKind::AwaitUsing => BindingKind::Const,
+    }
+}
+
+fn stmt_is_using(stmt: &Stmt) -> bool {
+    matches!(
+        &stmt.kind,
+        StmtKind::UsingDecl { .. }
+            | StmtKind::VarDecl {
+                kind: VarDeclKind::Using | VarDeclKind::AwaitUsing,
+                ..
+            }
+    )
+}
+
 #[derive(Clone, Copy)]
 enum Storage {
     Register(u8),
@@ -1055,16 +1075,21 @@ impl Compiler {
             for stmt in stmts {
                 match &stmt.kind {
                     StmtKind::VarDecl { kind, decls } if *kind != VarDeclKind::Var => {
-                        let binding_kind = if *kind == VarDeclKind::Const {
-                            BindingKind::Const
-                        } else {
-                            BindingKind::Let
-                        };
+                        let binding_kind = lexical_decl_binding_kind(*kind);
                         for decl in decls {
                             let mut atoms = Vec::new();
                             pattern_atoms(&decl.pattern, &mut atoms);
                             for atom in atoms {
                                 upsert(atom, binding_kind, None, None);
+                            }
+                        }
+                    }
+                    StmtKind::UsingDecl { decls, .. } => {
+                        for decl in decls {
+                            let mut atoms = Vec::new();
+                            pattern_atoms(&decl.pattern, &mut atoms);
+                            for atom in atoms {
+                                upsert(atom, BindingKind::Const, None, None);
                             }
                         }
                     }
@@ -1077,6 +1102,7 @@ impl Compiler {
                 }
             }
         }
+        let has_using = arrow_expr.is_none() && stmts.iter().any(stmt_is_using);
 
         let arguments_atom = crux::intern_utf8("arguments");
         let top_lexicals = top_level_lexical_atoms(stmts);
@@ -1154,7 +1180,7 @@ impl Compiler {
             }
         }
 
-        let env_active = !env_bindings.is_empty();
+        let env_active = !env_bindings.is_empty() || has_using;
         self.scopes.push(Scope {
             kind: ScopeKind::Function,
             bindings: bindings.clone(),
@@ -1234,6 +1260,7 @@ impl Compiler {
                 for stmt in stmts {
                     self.compile_stmt(stmt)?;
                 }
+                self.emit_unwind_to(0)?;
                 self.emit(op::LOAD_UNDEFINED, 0, 0, 0);
                 self.emit(op::RETURN, 0, 0, 0);
             }
@@ -1397,16 +1424,21 @@ impl Compiler {
             for stmt in stmts {
                 match &stmt.kind {
                     StmtKind::VarDecl { kind, decls } if *kind != VarDeclKind::Var => {
-                        let binding_kind = if *kind == VarDeclKind::Const {
-                            BindingKind::Const
-                        } else {
-                            BindingKind::Let
-                        };
+                        let binding_kind = lexical_decl_binding_kind(*kind);
                         for decl in decls {
                             let mut atoms = Vec::new();
                             pattern_atoms(&decl.pattern, &mut atoms);
                             for atom in atoms {
                                 upsert(atom, binding_kind, None);
+                            }
+                        }
+                    }
+                    StmtKind::UsingDecl { decls, .. } => {
+                        for decl in decls {
+                            let mut atoms = Vec::new();
+                            pattern_atoms(&decl.pattern, &mut atoms);
+                            for atom in atoms {
+                                upsert(atom, BindingKind::Const, None);
                             }
                         }
                     }
@@ -1419,6 +1451,7 @@ impl Compiler {
                 }
             }
         }
+        let has_using = arrow_expr.is_none() && stmts.iter().any(stmt_is_using);
 
         let arguments_atom = crux::intern_utf8("arguments");
         let top_lexicals = top_level_lexical_atoms(stmts);
@@ -1486,12 +1519,13 @@ impl Compiler {
                 function_templates.insert(spec.atom, template);
             }
         }
+        let env_active = !env_bindings.is_empty() || has_using;
         self.scopes.push(Scope {
             kind: ScopeKind::Block,
             bindings: bindings.clone(),
-            has_env: !env_bindings.is_empty(),
+            has_env: env_active,
         });
-        if !env_bindings.is_empty() {
+        if env_active {
             let index = self.scope_defs.len() as u32;
             self.scope_defs.push(ScopeDef {
                 bindings: env_bindings,
@@ -1557,6 +1591,7 @@ impl Compiler {
                 for stmt in stmts {
                     self.compile_stmt(stmt)?;
                 }
+                self.emit_unwind_to(0)?;
                 self.emit(op::LOAD_UNDEFINED, 0, 0, 0);
                 self.emit(op::RETURN, 0, 0, 0);
             }
@@ -3803,19 +3838,15 @@ impl Compiler {
     }
 
     fn emit_return(&mut self, value: u8) -> Result<(), JsError> {
-        let Some(last_finally) = self
-            .unwind
-            .iter()
-            .position(|entry| matches!(entry, UnwindEntry::Try { finally: Some(_) }))
-        else {
+        if self.unwind.is_empty() {
             self.emit(op::RETURN, value, 0, 0);
             return Ok(());
-        };
+        }
         let saved_locals = self.locals_top;
         let temp = self.alloc_local()?;
         self.emit(op::MOVE, temp, value, 0);
         let mark = self.next_reg;
-        let result = self.emit_unwind_to(last_finally);
+        let result = self.emit_unwind_to(0);
         self.next_reg = mark.max(self.locals_top);
         if result.is_ok() {
             self.emit(op::RETURN, temp, 0, 0);
@@ -4121,7 +4152,7 @@ impl Compiler {
                 cases,
             } => self.compile_switch(discriminant, cases),
             StmtKind::With { .. } => self.unsupported("`with` statements"),
-            StmtKind::UsingDecl { .. } => self.unsupported("`using` declarations"),
+            StmtKind::UsingDecl { is_await, decls } => self.compile_using_decl(*is_await, decls),
             StmtKind::Debugger => Ok(()),
         }
     }
@@ -4426,16 +4457,21 @@ impl Compiler {
         for stmt in stmts {
             match &stmt.kind {
                 StmtKind::VarDecl { kind, decls } if *kind != VarDeclKind::Var => {
-                    let binding_kind = if *kind == VarDeclKind::Const {
-                        BindingKind::Const
-                    } else {
-                        BindingKind::Let
-                    };
+                    let binding_kind = lexical_decl_binding_kind(*kind);
                     for decl in decls {
                         let mut atoms = Vec::new();
                         pattern_atoms(&decl.pattern, &mut atoms);
                         for atom in atoms {
                             upsert(atom, binding_kind, None);
+                        }
+                    }
+                }
+                StmtKind::UsingDecl { decls, .. } => {
+                    for decl in decls {
+                        let mut atoms = Vec::new();
+                        pattern_atoms(&decl.pattern, &mut atoms);
+                        for atom in atoms {
+                            upsert(atom, BindingKind::Const, None);
                         }
                     }
                 }
@@ -4452,6 +4488,7 @@ impl Compiler {
                 _ => {}
             }
         }
+        let has_using = stmts.iter().any(|stmt| stmt_is_using(stmt));
 
         let mut bindings = HashMap::new();
         let mut env_bindings: Vec<EnvBindingDef> = Vec::new();
@@ -4495,7 +4532,7 @@ impl Compiler {
             }
         }
 
-        let env_active = !env_bindings.is_empty();
+        let env_active = !env_bindings.is_empty() || has_using;
         self.scopes.push(Scope {
             kind: ScopeKind::Block,
             bindings: bindings.clone(),
@@ -4604,9 +4641,8 @@ impl Compiler {
         decls: &[VarDeclarator],
     ) -> Result<(), JsError> {
         match kind {
-            VarDeclKind::Using | VarDeclKind::AwaitUsing => {
-                return self.unsupported("`using` declarations");
-            }
+            VarDeclKind::Using => return self.compile_using_decl(false, decls),
+            VarDeclKind::AwaitUsing => return self.compile_using_decl(true, decls),
             _ => {}
         }
         for declarator in decls {
@@ -4639,11 +4675,7 @@ impl Compiler {
                     }
                 }
                 VarDeclKind::Let | VarDeclKind::Const => {
-                    let binding_kind = if kind == VarDeclKind::Const {
-                        BindingKind::Const
-                    } else {
-                        BindingKind::Let
-                    };
+                    let binding_kind = lexical_decl_binding_kind(kind);
                     let value = match &declarator.init {
                         Some(init) => {
                             let named = simple_atom.is_some()
@@ -4675,6 +4707,55 @@ impl Compiler {
                     }
                 }
                 VarDeclKind::Using | VarDeclKind::AwaitUsing => unreachable!(),
+            }
+            self.next_reg = mark.max(self.locals_top);
+        }
+        Ok(())
+    }
+
+    fn compile_using_decl(
+        &mut self,
+        is_await: bool,
+        decls: &[VarDeclarator],
+    ) -> Result<(), JsError> {
+        if is_await {
+            return self.unsupported("`await using` declarations");
+        }
+        for declarator in decls {
+            let mark = self.next_reg;
+            let simple_atom = match &declarator.pattern {
+                BindingPattern::Ident(atom) => Some(*atom),
+                _ => None,
+            };
+            let value = match &declarator.init {
+                Some(init) => {
+                    let named = simple_atom.is_some()
+                        && crate::function::is_anonymous_function_definition(init);
+                    if let Some(atom) = simple_atom {
+                        self.begin_named_class_initializer(atom, init);
+                    }
+                    let value = self.compile_expr(init)?;
+                    if let Some(atom) = simple_atom
+                        && named
+                    {
+                        self.emit_set_function_name(value, atom);
+                    }
+                    value
+                }
+                None => {
+                    let temp = self.alloc()?;
+                    self.emit(op::LOAD_UNDEFINED, temp, 0, 0);
+                    temp
+                }
+            };
+            self.emit(op::USING_INIT, value, 0, 0);
+            match &declarator.pattern {
+                BindingPattern::Ident(atom) => {
+                    self.bind_pattern_ident(*atom, BindingKind::Const, value)?;
+                }
+                pattern => {
+                    self.compile_binding_pattern(pattern, value, BindingKind::Const)?;
+                }
             }
             self.next_reg = mark.max(self.locals_top);
         }
@@ -5965,13 +6046,13 @@ impl Compiler {
         body: &Stmt,
         labels: &[crux::AtomId],
     ) -> Result<(), JsError> {
+        if kind == VarDeclKind::AwaitUsing {
+            return self.unsupported("`await using` in for heads");
+        }
         let locals_mark = self.locals_top;
         let next_mark = self.next_reg;
-        let binding_kind = if kind == VarDeclKind::Const {
-            BindingKind::Const
-        } else {
-            BindingKind::Let
-        };
+        let binding_kind = lexical_decl_binding_kind(kind);
+        let has_using = kind == VarDeclKind::Using;
         let mut captured = HashSet::new();
         if let Some(test) = test {
             walk_expr(test, &mut captured, false);
@@ -6017,7 +6098,7 @@ impl Compiler {
                 },
             );
         }
-        let scope_index = if env_bindings.is_empty() {
+        let scope_index = if env_bindings.is_empty() && !has_using {
             None
         } else {
             let index = self.scope_defs.len() as u32;
@@ -6675,8 +6756,12 @@ impl Compiler {
                     atom: *atom,
                     kind: BindingKind::Const,
                 },
-                VarDeclKind::Using | VarDeclKind::AwaitUsing => {
-                    return self.unsupported("`using` in for-of heads");
+                VarDeclKind::Using => ForInHead::Lexical {
+                    atom: *atom,
+                    kind: BindingKind::Const,
+                },
+                VarDeclKind::AwaitUsing => {
+                    return self.unsupported("`await using` in for-of heads");
                 }
             },
             ForBinding::VarDecl { .. } => {
@@ -6687,6 +6772,13 @@ impl Compiler {
                 _ => return self.unsupported("member or complex for-of assignment targets"),
             },
         };
+        let using_head = matches!(
+            left,
+            ForBinding::VarDecl {
+                kind: VarDeclKind::Using,
+                ..
+            }
+        );
         let locals_mark = self.locals_top;
         let next_mark = self.next_reg;
         let mut scope_index = None;
@@ -6712,7 +6804,7 @@ impl Compiler {
             let binding = BindingRecord { kind, storage };
             bindings.insert(atom, binding);
             lexical_binding = Some((atom, binding));
-            if !env_bindings.is_empty() {
+            if !env_bindings.is_empty() || using_head {
                 let index = self.scope_defs.len() as u32;
                 self.scope_defs.push(ScopeDef {
                     bindings: env_bindings,
@@ -6781,6 +6873,9 @@ impl Compiler {
         let continue_unwind_len = self.unwind.len();
         let top = self.here();
         let next = self.emit_imm(op::FOR_OF_NEXT, key_reg, 0, 0, 0);
+        if using_head {
+            self.emit(op::USING_INIT, key_reg, 0, 0);
+        }
         if direct_slot.is_none() {
             if let Some((atom, binding)) = lexical_binding {
                 self.emit_init_binding(atom, binding, key_reg);
@@ -6814,7 +6909,12 @@ impl Compiler {
         body_result?;
         self.next_reg = body_mark.max(self.locals_top);
         let continue_at = self.here();
-        if let Some(index) = scope_index {
+        if using_head {
+            if let Some(index) = scope_index {
+                self.emit(op::EXIT_SCOPE, 0, 0, 0);
+                self.emit_imm(op::ENTER_SCOPE, 0, 0, 0, index);
+            }
+        } else if let Some(index) = scope_index {
             self.emit_imm(op::ENTER_PER_ITERATION, 0, 0, 0, index);
         }
         self.emit_imm(op::JUMP, 0, 0, 0, top);
@@ -10432,5 +10532,52 @@ mod tests {
             let ops = first_body_ops(source);
             assert!(!ops.contains(&op::ANNEX_B_COPY), "lexical only: {source}");
         }
+    }
+
+    #[test]
+    fn using_declarations_lower_natively() {
+        let block = compile("{ using x = null; }").expect("block using");
+        assert!(chunk_has_op(&block, op::USING_INIT));
+        assert!(chunk_has_op(&block, op::ENTER_SCOPE));
+        assert!(chunk_has_op(&block, op::EXIT_SCOPE));
+        assert!(!block.scopes.is_empty());
+        assert!(!block.context_free);
+
+        let body = first_body_ops("function f() { using x = null; return 1; }");
+        assert!(body.contains(&op::USING_INIT));
+        assert!(body.contains(&op::EXIT_SCOPE));
+
+        let captured = compile("var g; { using x = null; g = () => x; }").expect("captured");
+        assert!(chunk_has_op(&captured, op::USING_INIT));
+        assert!(!captured.functions.iter().any(|template| template.fallback));
+
+        for source in [
+            "for (using x = null; false; ) {}",
+            "for (using x of []) {}",
+            "switch (0) { case 0: { using x = null; } break; }",
+        ] {
+            let chunk = compile(source).unwrap_or_else(|error| panic!("compile {source}: {error}"));
+            let mut ops = Vec::new();
+            collect_chunk_ops(&chunk, &mut ops);
+            assert!(ops.contains(&op::USING_INIT), "native using: {source}");
+        }
+        let non_simple = compile("function f(a = 1) { using x = null; return a; }")
+            .expect("non-simple function");
+        assert!(!non_simple.functions[0].fallback);
+        let mut ops = Vec::new();
+        collect_chunk_ops(&non_simple.functions[0].chunk, &mut ops);
+        assert!(ops.contains(&op::USING_INIT));
+    }
+
+    #[test]
+    fn using_declarations_decline_await_using() {
+        let chunk = compile("async function f() { await using x = null; }").expect("compile");
+        assert!(chunk.functions[0].fallback);
+        let chunk =
+            compile("async function f() { for (await using x of []) {} }").expect("compile");
+        assert!(chunk.functions[0].fallback);
+        let chunk =
+            compile("async function f() { for await (using x of []) {} }").expect("compile");
+        assert!(chunk.functions[0].fallback);
     }
 }

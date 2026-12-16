@@ -166,12 +166,17 @@ pub fn bound_names(pattern: &BindingPattern, out: &mut Vec<JsString>) {
     }
 }
 
-/// spec 8.1.3 IsConstantDeclaration: `const` declarations bind immutably.
+/// spec 8.1.3 IsConstantDeclaration: `const` and `using` declarations bind
+/// immutably.
 pub fn is_constant_declaration(stmt: &Stmt) -> bool {
-    matches!(
-        &stmt.kind,
-        StmtKind::VarDecl { kind, .. } if *kind == VarDeclKind::Const
-    )
+    match &stmt.kind {
+        StmtKind::VarDecl { kind, .. } => matches!(
+            kind,
+            VarDeclKind::Const | VarDeclKind::Using | VarDeclKind::AwaitUsing
+        ),
+        StmtKind::UsingDecl { .. } => true,
+        _ => false,
+    }
 }
 
 /// ScriptIsStrict (spec 16.1.2): a directive prologue `"use strict"`. The

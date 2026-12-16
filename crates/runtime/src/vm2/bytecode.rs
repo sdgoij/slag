@@ -474,6 +474,9 @@ pub mod op {
     /// that record is the global environment and binds `name` lexically, the
     /// copy is skipped (the hoist was suppressed).
     pub const ANNEX_B_COPY: u8 = SUPER_CALL_SPREAD + 1;
+    /// Create a sync disposable resource for `r[a]` (CreateDisposableResource,
+    /// spec 9.3.1) and add it to the current environment's resource stack.
+    pub const USING_INIT: u8 = ANNEX_B_COPY + 1;
 }
 
 const MAX_SUPER_STEPS: usize = 9;

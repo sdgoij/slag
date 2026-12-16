@@ -1451,3 +1451,25 @@ Verification: runtime lib suite 1438 passed; corpus differential 83 files, 0
 mismatches; test262 under `SLAG_VM=2`: annexB 1086/1086,
 statements/function 451/451; full language sweep 23726/23726; clippy -D
 warnings and cargo fmt clean.
+
+## 2026-12-15 — VM2 using declarations
+
+VM2 now lowers synchronized `using` declarations. `using` names join lexical
+scopes as immutable (const-like) TDZ bindings in blocks, switch clauses,
+function bodies, script top level and for/for-of heads; scopes that directly
+contain `using` force a declarative environment record even when no binding is
+captured. Initializers lower with NamedEvaluation, then the new `USING_INIT`
+opcode calls `create_disposable_resource(Sync)` and registers the resource on
+the current environment before immutable pattern binding. Disposal uses
+`dispose_env_resources`/`Completion`: `EXIT_SCOPE` disposes normally; frame
+return/fall-off and error routing dispose abandoned active environments
+innermost-first and fold disposal errors into `SuppressedError`; `exec::run`
+disposes the script base/global environment with the script completion.
+`script.rs::is_constant_declaration` now treats `using`/`await using`
+declarations as constant so global/function instantiation matches the spec.
+`await using` declarations/heads still decline VM2 and fall back to IR.
+
+Verification: runtime lib suite 1454 passed; corpus differential 83 files, 0
+mismatches; test262 under `SLAG_VM=2`: `*using*` language 190/190,
+built-ins `*disposable*` 22/22, annexB 1086/1086; clippy -D warnings and cargo
+fmt clean.
