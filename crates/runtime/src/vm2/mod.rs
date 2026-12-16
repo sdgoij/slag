@@ -5281,4 +5281,266 @@ mod tests {
             "4|5|true|6|AMN",
         );
     }
+
+    #[test]
+    fn annex_b_block_functions_hoist_and_copy_natively() {
+        assert_text_both(
+            r#"
+            function f() {
+              var before = typeof g;
+              { function g() { return 1; } }
+              return before + ':' + typeof g + ':' + g();
+            }
+            f()
+            "#,
+            "undefined:function:1",
+        );
+        assert_text_both(
+            r#"
+            function f() { L: { break L; function g() {} } return typeof g; }
+            function h() { if (false) { function g() {} } return typeof g; }
+            function k() { { g = 1; function g() { return 2; } } return String(g); }
+            function m() { { function g() {} g = 5; } return typeof g; }
+            [f(), h(), k(), m()].join('|')
+            "#,
+            "undefined|undefined|1|function",
+        );
+        assert_text_both(
+            r#"
+            function dup() { { function g() { return 'a'; } function g() { return 'b'; } } return g(); }
+            function sib() {
+              var first;
+              { function g() { return 'a'; } }
+              first = g();
+              { function g() { return 'b'; } }
+              return first + g();
+            }
+            function cap() {
+              var getter = () => g;
+              { function g() { return 7; } }
+              return typeof g + ':' + getter()();
+            }
+            function blockCap() {
+              var arr = [];
+              { function g() { return 3; } arr.push(() => g); }
+              return arr[0]()();
+            }
+            [dup(), sib(), cap(), String(blockCap())].join('|')
+            "#,
+            "b|ab|function:7|3",
+        );
+    }
+
+    #[test]
+    fn annex_b_statement_functions_hoist_and_update() {
+        assert_text_both(
+            r#"
+            function f(cond) { if (cond) function g() { return 1; } return typeof g; }
+            function before() { var a = typeof g; if (false) function g() {} return a + ':' + typeof g; }
+            [f(true), f(false), before()].join('|')
+            "#,
+            "function|undefined|undefined:undefined",
+        );
+        assert_text_both(
+            r#"
+            function sum() {
+              var s = 0;
+              for (var i = 0; i < 3; i++) {
+                if (true) function g() { return i; }
+                s += g();
+              }
+              return s;
+            }
+            function values() {
+              var arr = [];
+              for (var i = 0; i < 3; i++) {
+                if (true) function g() { return i; }
+                arr.push(g);
+              }
+              return arr[0]() + ':' + arr[1]() + ':' + arr[2]();
+            }
+            function cap() {
+              var getter = () => g;
+              if (true) function g() { return 9; }
+              return getter()();
+            }
+            [String(sum()), values(), String(cap())].join('|')
+            "#,
+            "3|3:3:3|9",
+        );
+    }
+
+    #[test]
+    fn annex_b_strict_and_lexical_only_forms() {
+        assert_text_both(
+            "'use strict'; var r; { function f() { return 2; } r = f(); } typeof f + ':' + r",
+            "undefined:2",
+        );
+        assert_text_both(
+            "function f() { 'use strict'; var r; { function g() { return 3; } r = typeof g; } return r + ':' + typeof g; } f()",
+            "function:undefined",
+        );
+        for fuse in [true, false] {
+            let error = run_vm2_with_fusion("'use strict'; { function f() {} } f;", fuse)
+                .expect_err("strict block function stays scoped");
+            assert_eq!(error.kind, ErrorKind::ReferenceError);
+            let parse = run_vm2_with_fusion("'use strict'; if (true) function f() {}", fuse)
+                .expect_err("strict statement-position function is a syntax error");
+            assert_eq!(parse.kind, ErrorKind::SyntaxError);
+        }
+        assert_text_both(
+            r#"
+            function f() { { async function g() {} return typeof g; } }
+            function h() { { function* g() {} return typeof g; } }
+            function out1() { { async function g() {} } return typeof g; }
+            function out2() { { function* g() {} } return typeof g; }
+            [f(), h(), out1(), out2()].join('|')
+            "#,
+            "function|function|undefined|undefined",
+        );
+    }
+
+    #[test]
+    fn annex_b_conflicts_and_existing_bindings() {
+        assert_text_both(
+            r#"
+            function letConflict() {
+              let g = 1;
+              var inside;
+              { function g() { return 2; } inside = g(); }
+              return inside + ':' + g;
+            }
+            function constConflict() {
+              const g = 1;
+              var inside;
+              { function g() { return 2; } inside = g(); }
+              return inside + ':' + g;
+            }
+            function classConflict() {
+              class g {}
+              var keep = g;
+              var inside;
+              { function g() { return 2; } inside = g(); }
+              return inside + ':' + (g === keep);
+            }
+            function paramConflict(g) {
+              var inside;
+              { function g() { return 3; } inside = g(); }
+              return inside + ':' + g;
+            }
+            [letConflict(), constConflict(), classConflict(), paramConflict(1)].join('|')
+            "#,
+            "2:1|2:1|2:true|3:1",
+        );
+        assert_text_both(
+            r#"
+            function catchConflict() {
+              var inside = 0;
+              try { throw { x: 1 }; } catch ({ x }) {
+                { function x() { return 2; } inside = x(); }
+              }
+              return inside + ':' + typeof x;
+            }
+            function existingVar(cond) {
+              var g = 1;
+              if (cond) { function g() { return 2; } }
+              return typeof g === 'function' ? g() : String(g);
+            }
+            function existingFn() {
+              function g() { return 1; }
+              { function g() { return 2; } }
+              return g();
+            }
+            function nested() {
+              function inner() { { function g() { return 4; } } return typeof g; }
+              return typeof g + ':' + inner();
+            }
+            [catchConflict(), existingVar(false), existingVar(true), existingFn(), nested()].join('|')
+            "#,
+            "2:undefined|1|2|2|undefined:function",
+        );
+    }
+
+    #[test]
+    fn annex_b_non_simple_params_recursion_switch_and_label() {
+        assert_text_both(
+            r#"
+            function nonSimple(a = 1) { { function g() { return a; } } return typeof g + ':' + g(); }
+            function nonSimpleParam(a = 1) { { function a() { return 2; } } return typeof a + ':' + a; }
+            function nonSimpleStatement() { if (true) function g() { return 4; } return typeof g + ':' + g(); }
+            function nonSimpleCaptured(a = 1) {
+              var getter = () => g;
+              var arr = [];
+              { function g() { return a; } arr.push(() => g); }
+              return getter()() + ':' + arr[0]()();
+            }
+            function recBlock() { { function f(n) { return n <= 1 ? 1 : n * f(n - 1); } } return f(5); }
+            function recStatement() { if (true) function f(n) { return n <= 1 ? 1 : n * f(n - 1); } return f(5); }
+            function stmtSelf() {
+              if (true) function f() { return f; }
+              var old = f;
+              f = 1;
+              return typeof old() + ':' + (old() === old);
+            }
+            function blockSelf() {
+              var old;
+              { function f() { return f; } old = f; }
+              f = 1;
+              return old() === old;
+            }
+            function sw(x) {
+              switch (x) {
+                case 1: function g() { return 1; } break;
+                default: function g() { return 2; }
+              }
+              return typeof g === 'function' ? g() : String(g);
+            }
+            function lab() { label: function g() {} return typeof g; }
+            function blab() { { label: function g() {} } return typeof g; }
+            [
+              nonSimple(), String(nonSimpleParam()), nonSimpleStatement(),
+              nonSimpleCaptured(),
+              String(recBlock()), String(recStatement()),
+              stmtSelf(), String(blockSelf()),
+              String(sw(1)), String(sw(2)), String(sw(9)), lab(), blab(),
+            ].join('|')
+            "#,
+            "function:1|number:1|function:4|1:1|120|120|function:true|true|2|2|2|function|function",
+        );
+    }
+
+    #[test]
+    fn annex_b_script_global_forms() {
+        assert_text_both(
+            "{ function f() { return 4; } } typeof f + ':' + f()",
+            "function:4",
+        );
+        assert_text_both(
+            "if (true) function h() { return 5; } typeof h + ':' + h()",
+            "function:5",
+        );
+        assert_text_both(
+            "if (false) { function z() {} } typeof z + ':' + ('z' in globalThis)",
+            "undefined:true",
+        );
+        assert_text_both(
+            "var v = 1; { function v() { return 6; } } typeof v + ':' + v()",
+            "function:6",
+        );
+        assert_text_both(
+            "let f = 1; { function f() { return 2; } } typeof f",
+            "number",
+        );
+        assert_text_both(
+            r#"
+            var first = 0;
+            var current = 0;
+            if (true) function f() { first = f; f = 123; current = f; return 'decl'; }
+            var method = f;
+            method();
+            [typeof first, String(current), f()].join('|')
+            "#,
+            "function|123|decl",
+        );
+    }
 }

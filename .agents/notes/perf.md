@@ -1431,3 +1431,23 @@ IR path. The superclass constructor itself still runs through the IR path.
 Verification: runtime lib suite 1428 passed; corpus differential 83 files, 0
 mismatches; targeted test262 under `SLAG_VM=2` `*super*` 505/505,
 statements/class/subclass 145/145; clippy -D warnings and cargo fmt clean.
+
+## 2026-12-15 — VM2 Annex B function declarations
+
+Removed the VM2 Annex B rejection guards and lowered sloppy block/switch and
+statement-position function declarations. Each body records Annex B hoist
+targets by declaration span, adds var-scoped bindings (register or env,
+reusing existing var/param/function bindings, suppressed for parameters,
+`arguments`, lexicals and conflicts), and copies the block binding into the
+var target at declaration evaluation through the new `ANNEX_B_COPY` opcode
+(depth-addressed environment store; skips globals with a lexical declaration).
+Statement-position declarations build a transient block environment for
+self-reference independence and store the closure into the hoisted binding at
+evaluation time. Strict block functions stay lexical-only. Script Annex B
+targets global bindings and conservatively disables script slots when Annex B
+declarations are present. `async`/generator block functions remain lexical.
+
+Verification: runtime lib suite 1438 passed; corpus differential 83 files, 0
+mismatches; test262 under `SLAG_VM=2`: annexB 1086/1086,
+statements/function 451/451; full language sweep 23726/23726; clippy -D
+warnings and cargo fmt clean.

@@ -47,14 +47,11 @@ pub(super) fn compile_script_with(
     if references_eval_anywhere(&program.body) || script_references_arguments(&program.body) {
         return Err(unsupported_error("`arguments` and direct `eval`"));
     }
-    if !crate::script::annex_b_function_hoists(&program.body).is_empty() {
-        return Err(unsupported_error(
-            "Annex B block and switch function declarations",
-        ));
-    }
+    let annex_b = crate::script::annex_b_function_hoists(&program.body);
     let gate = analyze_script(&program.body).filter(|gate| {
         gate.slot_allowed
             && gate.slot_names.len() < usize::from(u8::MAX)
+            && annex_b.is_empty()
             && vm2_slots_safe(&program.body, gate)
     });
     let used_slots = gate.is_some();
@@ -83,6 +80,7 @@ fn compile_script_body(
         Some(gate) => Compiler::new_script_with_slots(strict, fuse, gate)?,
         None => Compiler::new_script(strict, fuse),
     };
+    compiler.setup_script_annex_b(program, strict);
     let mut seen = HashSet::new();
     let mut top_functions = Vec::new();
     for stmt in program.body.iter().rev() {
@@ -170,6 +168,20 @@ enum ForInHead {
 struct Scope {
     kind: ScopeKind,
     bindings: HashMap<crux::AtomId, BindingRecord>,
+    /// Whether entering this scope emitted an `ENTER_SCOPE` environment record.
+    /// The runtime environment depth above the frame's base environment is the
+    /// number of active scopes with this flag, which Annex B target stores use
+    /// to address their binding by depth.
+    has_env: bool,
+}
+
+#[derive(Clone, Copy)]
+struct AnnexTarget {
+    atom: crux::AtomId,
+    storage: Storage,
+    /// Environment depth above the frame's base environment when `storage` is
+    /// `Storage::Env`; unused for a register target.
+    env_depth: u16,
 }
 
 #[derive(Clone, Copy)]
@@ -271,6 +283,8 @@ struct Compiler {
     this_writes: (usize, [crux::AtomId; 4]),
     builder: Option<BuilderCtx>,
     for_in_slots: u32,
+    /// The live Annex B hoist targets of this body, keyed by declaration span.
+    annex_b: HashMap<(u32, u32), AnnexTarget>,
 }
 
 #[derive(Clone, Copy)]
@@ -290,6 +304,7 @@ impl Compiler {
         compiler.scopes.push(Scope {
             kind: ScopeKind::Script,
             bindings: HashMap::new(),
+            has_env: false,
         });
         compiler
     }
@@ -329,6 +344,7 @@ impl Compiler {
         compiler.scopes.push(Scope {
             kind: ScopeKind::Script,
             bindings,
+            has_env: false,
         });
         compiler.script_slots = Some(ScriptSlotState {
             all,
@@ -383,6 +399,7 @@ impl Compiler {
             this_writes: (0, [0; 4]),
             builder: None,
             for_in_slots: 0,
+            annex_b: HashMap::new(),
         }
     }
 
@@ -654,6 +671,103 @@ impl Compiler {
             .iter()
             .rev()
             .find_map(|scope| scope.bindings.get(&atom).copied())
+    }
+
+    /// The runtime environment depth above the frame's base environment: the
+    /// number of active scopes that pushed an `ENTER_SCOPE` record.
+    fn current_env_depth(&self) -> u16 {
+        self.scopes.iter().filter(|scope| scope.has_env).count() as u16
+    }
+
+    fn setup_script_annex_b(&mut self, program: &Program, strict: bool) {
+        if strict {
+            return;
+        }
+        let top_lexicals = top_level_lexical_atoms(&program.body);
+        let entries = annex_b_entries(&program.body, |atom| top_lexicals.contains(&atom));
+        let script_bindings = self
+            .scopes
+            .first()
+            .map(|scope| scope.bindings.clone())
+            .unwrap_or_default();
+        let mut map = HashMap::with_capacity(entries.len());
+        for (atom, span) in entries {
+            let target = match script_bindings.get(&atom).copied() {
+                Some(BindingRecord {
+                    storage: Storage::Register(slot),
+                    ..
+                }) => {
+                    if let Some(state) = self.script_slots.as_mut() {
+                        state.assigned.insert(atom);
+                    }
+                    AnnexTarget {
+                        atom,
+                        storage: Storage::Register(slot),
+                        env_depth: 0,
+                    }
+                }
+                _ => AnnexTarget {
+                    atom,
+                    storage: Storage::Env,
+                    env_depth: 0,
+                },
+            };
+            map.insert((span.start, span.end), target);
+        }
+        self.annex_b = map;
+    }
+
+    fn set_annex_b_targets(
+        &mut self,
+        entries: &[(crux::AtomId, crux::Span)],
+        bindings: &HashMap<crux::AtomId, BindingRecord>,
+        env_depth: u16,
+    ) {
+        let mut map = HashMap::with_capacity(entries.len());
+        for &(atom, span) in entries {
+            let Some(binding) = bindings.get(&atom).copied() else {
+                continue;
+            };
+            let target = match binding.storage {
+                Storage::Register(slot) => AnnexTarget {
+                    atom,
+                    storage: Storage::Register(slot),
+                    env_depth: 0,
+                },
+                Storage::Env => AnnexTarget {
+                    atom,
+                    storage: Storage::Env,
+                    env_depth,
+                },
+            };
+            map.insert((span.start, span.end), target);
+        }
+        self.annex_b = map;
+    }
+
+    /// Emit the Annex B B.3.3.3 copy of `value` into `target`. A register
+    /// target stores directly; an environment target addresses its record by
+    /// depth so an open block's same-name binding cannot capture the store.
+    fn emit_annex_b_store(&mut self, target: AnnexTarget, value: u8) -> Result<(), JsError> {
+        match target.storage {
+            Storage::Register(slot) => {
+                if slot != value {
+                    self.emit(op::STORE_LOCAL, slot, value, 0);
+                }
+                Ok(())
+            }
+            Storage::Env => {
+                let current = self.current_env_depth();
+                let hops = current.checked_sub(target.env_depth).ok_or_else(|| {
+                    unsupported_error("Annex B target outside the current environment")
+                })?;
+                let hops = u8::try_from(hops)
+                    .map_err(|_| unsupported_error("Annex B target environment too deep"))?;
+                let name = self.intern_name(target.atom);
+                self.emit_imm(op::ANNEX_B_COPY, value, hops, 0, name);
+                Ok(())
+            }
+        }
     }
 
     // ---- emission ----
@@ -964,6 +1078,41 @@ impl Compiler {
             }
         }
 
+        let arguments_atom = crux::intern_utf8("arguments");
+        let top_lexicals = top_level_lexical_atoms(stmts);
+        let top_functions = top_level_function_atoms(stmts);
+        let synthesizes_arguments = !self.is_arrow
+            && !param_atoms.contains(&arguments_atom)
+            && !(top_functions.contains(&arguments_atom) || top_lexicals.contains(&arguments_atom));
+        let mut annex_active: Vec<(crux::AtomId, crux::Span)> = Vec::new();
+        if arrow_expr.is_none() && !self.strict {
+            let entries = annex_b_entries(stmts, |atom| {
+                param_atoms.contains(&atom)
+                    || (atom == arguments_atom && synthesizes_arguments)
+                    || top_lexicals.contains(&atom)
+            });
+            let mut annex_add = Vec::new();
+            for (atom, span) in entries {
+                if let Some(&index) = spec_index.get(&atom) {
+                    if !specs[index].kind.is_lexical() {
+                        annex_active.push((atom, span));
+                    }
+                } else {
+                    annex_add.push(atom);
+                    annex_active.push((atom, span));
+                }
+            }
+            for atom in annex_add {
+                spec_index.insert(atom, specs.len());
+                specs.push(Spec {
+                    atom,
+                    kind: BindingKind::Var,
+                    param_slot: None,
+                    function: None,
+                });
+            }
+        }
+
         let mut bindings = HashMap::new();
         let mut env_bindings: Vec<EnvBindingDef> = Vec::new();
         let mut function_templates: HashMap<crux::AtomId, usize> = HashMap::new();
@@ -1009,6 +1158,7 @@ impl Compiler {
         self.scopes.push(Scope {
             kind: ScopeKind::Function,
             bindings: bindings.clone(),
+            has_env: env_active,
         });
 
         if env_active {
@@ -1019,6 +1169,8 @@ impl Compiler {
             self.emit_imm(op::ENTER_SCOPE, 0, 0, 0, scope_index as u32);
             self.unwind.push(UnwindEntry::Env);
         }
+        let annex_depth = self.current_env_depth();
+        self.set_annex_b_targets(&annex_active, &bindings, annex_depth);
 
         for spec in &specs {
             let binding = bindings[&spec.atom];
@@ -1145,6 +1297,7 @@ impl Compiler {
         self.scopes.push(Scope {
             kind: ScopeKind::Function,
             bindings: param_bindings.clone(),
+            has_env: !param_env_bindings.is_empty(),
         });
         if !param_env_bindings.is_empty() {
             let index = self.scope_defs.len() as u32;
@@ -1267,6 +1420,38 @@ impl Compiler {
             }
         }
 
+        let arguments_atom = crux::intern_utf8("arguments");
+        let top_lexicals = top_level_lexical_atoms(stmts);
+        let synthesizes_arguments = !self.is_arrow && !param_atoms.contains(&arguments_atom);
+        let mut annex_active: Vec<(crux::AtomId, crux::Span)> = Vec::new();
+        if arrow_expr.is_none() && !self.strict {
+            let entries = annex_b_entries(stmts, |atom| {
+                param_atoms.contains(&atom)
+                    || param_bindings.contains_key(&atom)
+                    || (atom == arguments_atom && synthesizes_arguments)
+                    || top_lexicals.contains(&atom)
+            });
+            let mut annex_add = Vec::new();
+            for (atom, span) in entries {
+                if let Some(&index) = spec_index.get(&atom) {
+                    if !specs[index].kind.is_lexical() {
+                        annex_active.push((atom, span));
+                    }
+                } else {
+                    annex_add.push(atom);
+                    annex_active.push((atom, span));
+                }
+            }
+            for atom in annex_add {
+                spec_index.insert(atom, specs.len());
+                specs.push(BodySpec {
+                    atom,
+                    kind: BindingKind::Var,
+                    function: None,
+                });
+            }
+        }
+
         let mut bindings = HashMap::new();
         let mut env_bindings = Vec::new();
         let mut function_templates = HashMap::new();
@@ -1304,6 +1489,7 @@ impl Compiler {
         self.scopes.push(Scope {
             kind: ScopeKind::Block,
             bindings: bindings.clone(),
+            has_env: !env_bindings.is_empty(),
         });
         if !env_bindings.is_empty() {
             let index = self.scope_defs.len() as u32;
@@ -1313,6 +1499,8 @@ impl Compiler {
             self.emit_imm(op::ENTER_SCOPE, 0, 0, 0, index);
             self.unwind.push(UnwindEntry::Env);
         }
+        let annex_depth = self.current_env_depth();
+        self.set_annex_b_targets(&annex_active, &bindings, annex_depth);
         for spec in &specs {
             let binding = bindings[&spec.atom];
             if spec.kind.is_lexical()
@@ -3252,6 +3440,7 @@ impl Compiler {
             self.scopes.push(Scope {
                 kind: ScopeKind::Block,
                 bindings,
+                has_env: false,
             });
             true
         } else {
@@ -3827,10 +4016,61 @@ impl Compiler {
                 Ok(())
             }
             StmtKind::FunctionDecl(f) => {
+                let key = (f.span.start, f.span.end);
+                let Some(target) = self.annex_b.get(&key).copied() else {
+                    return Ok(());
+                };
                 if f.statement_position {
-                    return self.unsupported("statement-position function declarations");
+                    if f.is_async || f.is_generator {
+                        return Ok(());
+                    }
+                    let template = self.compile_function_template(
+                        FunctionSource::Ordinary(f.clone()),
+                        FunctionCreation::Declaration,
+                        false,
+                    )?;
+                    let name_atom = f.name.unwrap_or(target.atom);
+                    let scope_index = self.scope_defs.len() as u32;
+                    self.scope_defs.push(ScopeDef {
+                        bindings: vec![EnvBindingDef {
+                            name: name_atom,
+                            mutable: true,
+                            strict: false,
+                        }],
+                    });
+                    self.scopes.push(Scope {
+                        kind: ScopeKind::Block,
+                        bindings: HashMap::new(),
+                        has_env: true,
+                    });
+                    self.emit_imm(op::ENTER_SCOPE, 0, 0, 0, scope_index);
+                    self.unwind.push(UnwindEntry::Env);
+                    let mark = self.next_reg;
+                    let temp = self.alloc()?;
+                    self.emit_imm(op::MAKE_FUNCTION, temp, 0, 0, template as u32);
+                    let name = self.intern_name(name_atom);
+                    self.emit_imm(op::INIT_BINDING, temp, 0, 0, name);
+                    let result = self.emit_annex_b_store(target, temp);
+                    self.emit(op::EXIT_SCOPE, 0, 0, 0);
+                    let popped = self.unwind.pop();
+                    debug_assert_eq!(popped, Some(UnwindEntry::Env));
+                    self.scopes.pop();
+                    self.next_reg = mark.max(self.locals_top);
+                    result
+                } else {
+                    let Some(atom) = f.name else {
+                        return Ok(());
+                    };
+                    let Some(binding) = self.resolve_local(atom) else {
+                        return Ok(());
+                    };
+                    let mark = self.next_reg;
+                    let value = self.alloc()?;
+                    self.emit_load_binding(atom, binding, value);
+                    let result = self.emit_annex_b_store(target, value);
+                    self.next_reg = mark.max(self.locals_top);
+                    result
                 }
-                Ok(())
             }
             StmtKind::ClassDecl(class) => {
                 let value = self.compile_class(class)?;
@@ -4122,6 +4362,7 @@ impl Compiler {
         self.scopes.push(Scope {
             kind: ScopeKind::Block,
             bindings,
+            has_env: env_active,
         });
         if env_active {
             let scope_index = self.scope_defs.len() as u32;
@@ -4258,6 +4499,7 @@ impl Compiler {
         self.scopes.push(Scope {
             kind: ScopeKind::Block,
             bindings: bindings.clone(),
+            has_env: env_active,
         });
 
         if env_active {
@@ -5787,6 +6029,7 @@ impl Compiler {
         self.scopes.push(Scope {
             kind: ScopeKind::Block,
             bindings: bindings.clone(),
+            has_env: scope_index.is_some(),
         });
         if let Some(index) = scope_index {
             self.emit_imm(op::ENTER_SCOPE, 0, 0, 0, index);
@@ -5914,6 +6157,7 @@ impl Compiler {
         self.scopes.push(Scope {
             kind: ScopeKind::Block,
             bindings,
+            has_env: scope_index.is_some(),
         });
         if let Some(index) = scope_index {
             self.emit_imm(op::ENTER_SCOPE, 0, 0, 0, index);
@@ -6149,6 +6393,7 @@ impl Compiler {
             self.scopes.push(Scope {
                 kind: ScopeKind::Block,
                 bindings,
+                has_env: scope_index.is_some(),
             });
             if let Some(index) = scope_index {
                 self.emit_imm(op::ENTER_SCOPE, 0, 0, 0, index);
@@ -6478,6 +6723,7 @@ impl Compiler {
             self.scopes.push(Scope {
                 kind: ScopeKind::Block,
                 bindings,
+                has_env: scope_index.is_some(),
             });
             if let Some(index) = scope_index {
                 self.emit_imm(op::ENTER_SCOPE, 0, 0, 0, index);
@@ -7035,6 +7281,63 @@ impl Compiler {
     }
 }
 
+fn annex_b_entries(
+    stmts: &[Stmt],
+    suppress: impl Fn(crux::AtomId) -> bool,
+) -> Vec<(crux::AtomId, crux::Span)> {
+    let mut out = Vec::new();
+    for (name, span, hoistable) in crate::script::annex_b_function_hoists(stmts) {
+        if !hoistable {
+            continue;
+        }
+        let atom = crux::intern_utf8(&name.to_string_lossy());
+        if suppress(atom) {
+            continue;
+        }
+        out.push((atom, span));
+    }
+    out
+}
+
+fn top_level_lexical_atoms(stmts: &[Stmt]) -> HashSet<crux::AtomId> {
+    let mut out = HashSet::new();
+    for stmt in stmts {
+        match &stmt.kind {
+            StmtKind::VarDecl { kind, decls } if *kind != VarDeclKind::Var => {
+                for decl in decls {
+                    let mut atoms = Vec::new();
+                    pattern_atoms(&decl.pattern, &mut atoms);
+                    out.extend(atoms);
+                }
+            }
+            StmtKind::UsingDecl { decls, .. } => {
+                for decl in decls {
+                    let mut atoms = Vec::new();
+                    pattern_atoms(&decl.pattern, &mut atoms);
+                    out.extend(atoms);
+                }
+            }
+            StmtKind::ClassDecl(class) => {
+                if let Some(name) = class.name {
+                    out.insert(name);
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn top_level_function_atoms(stmts: &[Stmt]) -> HashSet<crux::AtomId> {
+    stmts
+        .iter()
+        .filter_map(|stmt| match &stmt.kind {
+            StmtKind::FunctionDecl(function) => function.name,
+            _ => None,
+        })
+        .collect()
+}
+
 pub(crate) fn is_unsupported(error: &JsError) -> bool {
     error.kind == ErrorKind::SyntaxError && error.message.starts_with("VM2 does not implement")
 }
@@ -7557,11 +7860,6 @@ fn build_function_template(
         ),
     };
 
-    if body_stmts.is_some_and(|stmts| !crate::script::annex_b_function_hoists(stmts).is_empty()) {
-        return Err(unsupported_error(
-            "Annex B block and switch function declarations",
-        ));
-    }
     if function_scope_references_arguments(param_elems, body_stmts, arrow_expr) {
         return Err(unsupported_error("`arguments`"));
     }
@@ -9438,19 +9736,15 @@ mod tests {
     }
 
     #[test]
-    fn annex_b_block_functions_are_unsupported() {
-        for source in [
-            "{ function f() { return 1; } } f();",
-            "switch (1) { case 1: function f() { return 1; } } f();",
-        ] {
-            let program = parser::parse_script(source).expect("parse");
-            let error = compile_script(&program, false).expect_err("block function must decline");
-            assert!(
-                is_unsupported(&error),
-                "source: {source}, message: {}",
-                error.message
-            );
-        }
+    fn annex_b_block_functions_lower_natively() {
+        let program = parser::parse_script("{ function f() { return 1; } } f();").expect("parse");
+        let chunk = compile_script(&program, false).expect("block function compiles");
+        assert!(chunk_has_op(&chunk, op::ANNEX_B_COPY));
+        let program =
+            parser::parse_script("switch (1) { case 1: function f() { return 1; } } f();")
+                .expect("parse");
+        let chunk = compile_script(&program, false).expect("switch function compiles");
+        assert!(chunk_has_op(&chunk, op::ANNEX_B_COPY));
     }
 
     #[test]
@@ -10068,6 +10362,75 @@ mod tests {
                 chunk.functions[0].fallback,
                 "exotic super form must decline VM2: {source}"
             );
+        }
+    }
+
+    fn first_body_ops(source: &str) -> Vec<u8> {
+        let chunk = compile(source).unwrap_or_else(|error| panic!("compile {source}: {error}"));
+        let body = &chunk.functions[0];
+        assert!(!body.fallback, "body must lower natively: {source}");
+        let mut ops = Vec::new();
+        collect_chunk_ops(&body.chunk, &mut ops);
+        ops
+    }
+
+    #[test]
+    fn annex_b_block_function_hoists_copy_natively() {
+        let sloppy = first_body_ops(
+            "function f() { var getter = () => g; { function g() { return 1; } } return getter(); }",
+        );
+        assert!(sloppy.contains(&op::ANNEX_B_COPY));
+
+        let strict = first_body_ops(
+            "function f() { 'use strict'; var getter = () => g; { function g() { return 1; } } return getter(); }",
+        );
+        assert!(!strict.contains(&op::ANNEX_B_COPY));
+
+        let statement = first_body_ops(
+            "function f() { var getter = () => g; if (true) function g() { return 1; } return getter(); }",
+        );
+        assert!(statement.contains(&op::ANNEX_B_COPY));
+        assert!(statement.contains(&op::MAKE_FUNCTION));
+    }
+
+    #[test]
+    fn annex_b_hoists_are_per_body() {
+        let chunk = compile(
+            "function outer() { function inner() { var getter = () => g; { function g() {} } return getter(); } }",
+        )
+        .expect("compile");
+        let outer = &chunk.functions[0];
+        let mut outer_ops = Vec::new();
+        collect_chunk_ops(&outer.chunk, &mut outer_ops);
+        assert!(!outer_ops.contains(&op::ANNEX_B_COPY));
+        let inner = &outer.chunk.functions[0];
+        let mut inner_ops = Vec::new();
+        collect_chunk_ops(&inner.chunk, &mut inner_ops);
+        assert!(inner_ops.contains(&op::ANNEX_B_COPY));
+    }
+
+    #[test]
+    fn annex_b_conflicts_suppress_the_copy() {
+        for source in [
+            "function f() { var getter = () => g; let g = 1; { function g() {} } return getter; }",
+            "function f() { var getter = () => g; const g = 1; { function g() {} } return getter; }",
+            "function f() { var getter = () => g; class g {} { function g() {} } return getter; }",
+            "function f(g) { var getter = () => g; { function g() {} } return getter; }",
+            "function f() { var getter = () => g; try { throw 1; } catch ({ g }) { { function g() {} } } return getter; }",
+        ] {
+            let ops = first_body_ops(source);
+            assert!(!ops.contains(&op::ANNEX_B_COPY), "suppressed: {source}");
+        }
+    }
+
+    #[test]
+    fn annex_b_async_and_generator_block_functions_stay_lexical() {
+        for source in [
+            "function f() { var getter = () => g; { async function g() {} } return getter; }",
+            "function f() { var getter = () => g; { function* g() {} } return getter; }",
+        ] {
+            let ops = first_body_ops(source);
+            assert!(!ops.contains(&op::ANNEX_B_COPY), "lexical only: {source}");
         }
     }
 }

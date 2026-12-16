@@ -1295,6 +1295,10 @@ fn run_frame(
                 let index = imm!();
                 store_global_reg(agent, chunk, env, global_cells, regs, a, index, strict)?;
             }
+            op::ANNEX_B_COPY => {
+                let index = imm!();
+                annex_b_copy(chunk, env, regs, a, b, index)?;
+            }
             op::SCRIPT_FLUSH => {
                 let index = imm!() as usize;
                 script_flush_at(agent, chunk, env, global_cells, regs, index, strict)?;
@@ -3317,6 +3321,36 @@ fn init_binding(
     let value = registers[source];
     let reference = resolve_binding_from(env, &name, strict)?;
     initialize_referenced_binding(&reference, value)
+}
+
+/// Annex B.3.3.3: copy `source` into the binding `name` of the variable
+/// environment `hops` outer links above the current one. A global environment
+/// that still has a lexical declaration of the name skipped the hoist (the
+/// enclosing declaration instantiation did not create a var binding), so the
+/// copy is empty.
+#[cold]
+#[inline(never)]
+fn annex_b_copy(
+    chunk: &Chunk,
+    env: EnvRef,
+    registers: &[Value],
+    source: usize,
+    hops: usize,
+    index: u32,
+) -> Result<(), JsError> {
+    let name = name_of(chunk, index)?;
+    let value = registers[source];
+    let mut target = env;
+    for _ in 0..hops {
+        let Some(outer) = target.outer() else {
+            return Err(malformed("Annex B target environment out of range"));
+        };
+        target = outer;
+    }
+    if matches!(&*target, EnvRecord::Global(_)) && target.has_lexical_declaration(&name) {
+        return Ok(());
+    }
+    target.set_mutable_binding(&name, value, false)
 }
 
 #[cold]

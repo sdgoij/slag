@@ -469,6 +469,11 @@ pub mod op {
     /// Like `SUPER_CALL`, with the arguments in the array `r[b+1]` and the
     /// constructor in `r[b]`.
     pub const SUPER_CALL_SPREAD: u8 = SUPER_CALL + 1;
+    /// Annex B copy (B.3.3.3): store `r[a]` into binding `name[imm]` in the
+    /// environment record `b` outer links above the current environment. When
+    /// that record is the global environment and binds `name` lexically, the
+    /// copy is skipped (the hoist was suppressed).
+    pub const ANNEX_B_COPY: u8 = SUPER_CALL_SPREAD + 1;
 }
 
 const MAX_SUPER_STEPS: usize = 9;
@@ -977,6 +982,7 @@ pub const fn has_imm(opcode: u8) -> bool {
             | op::PRIVATE_IN
             | op::SUPER_GET_NAME
             | op::SUPER_SET_NAME
+            | op::ANNEX_B_COPY
     ) || (opcode >= op::SUPER_FIRST && opcode <= op::SUPER_LAST)
 }
 
