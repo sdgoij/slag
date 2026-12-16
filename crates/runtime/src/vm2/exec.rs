@@ -793,6 +793,159 @@ fn route_vm2_error(
     }
 }
 
+/// Call `callee` on VM2 when a compiled template is registered for it.
+/// `Ok(None)` means the callee is not a VM2 function (or its setup is not
+/// supported by a VM2 call), so the caller runs the legacy path.
+pub(crate) fn try_call_function(
+    agent: &mut crate::agent::Agent,
+    callee: &Value,
+    this: Value,
+    args: &[Value],
+) -> Result<Option<Value>, JsError> {
+    if agent.is_terminating() {
+        return Ok(None);
+    }
+    let ValueKind::Function(function) = callee.kind() else {
+        return Ok(None);
+    };
+    if !matches!(function.kind, crux::function::FunctionKind::EcmaScript) {
+        return Ok(None);
+    }
+    let fn_id = function.id();
+    let Some(template) = vm2_template_for_id(fn_id) else {
+        return Ok(None);
+    };
+    if template.fallback {
+        return Ok(None);
+    }
+    let Ok(argc) = u8::try_from(args.len()) else {
+        return Ok(None);
+    };
+    let (marked, is_class_constructor, is_async, is_generator) = {
+        let Some(data) = agent.ecma_function(&fn_id) else {
+            return Ok(None);
+        };
+        (
+            data.class_field_initializer,
+            data.is_class_constructor,
+            data.is_async,
+            data.is_generator,
+        )
+    };
+    if is_class_constructor || is_async || is_generator {
+        return Ok(None);
+    }
+    // The callee, receiver and arguments are the call's roots while it sets up
+    // and runs: the VM2 stack roots its own copy only once constructed.
+    let mut call_roots = crux::heap::RootScope::new();
+    call_roots.root(callee);
+    call_roots.root_value(this);
+    for arg in args {
+        call_roots.root(arg);
+    }
+    let saved_lexical = agent
+        .running_context()
+        .ok()
+        .map(|context| context.lexical_environment);
+    let chunk = Rc::clone(&template.chunk);
+    let mut stack = args.to_vec();
+    let mut ints: Vec<f64> = Vec::new();
+    let stack_root = Rc::new(StackRoot::new(&stack));
+    let for_in_roots = Rc::new(ForInRoots::default());
+    let for_of_roots = Rc::new(ForOfRoots::default());
+    let var_ref_roots = Rc::new(VarRefRoots::default());
+    let _root_guard = ActiveRootGuard::enter(
+        &chunk,
+        &stack_root,
+        Rc::clone(&for_in_roots),
+        Rc::clone(&for_of_roots),
+        Rc::clone(&var_ref_roots),
+    );
+    let mut frames = Vec::with_capacity(4);
+    let env_stack = Vec::with_capacity(4);
+    let mut setup = Vm2Call {
+        callee: *callee,
+        chunk: Some(ChunkRef::Owned(Rc::clone(&chunk))),
+        args_start: 0,
+        return_dest: 0,
+        argc,
+        this,
+        construct: false,
+    };
+    if let Err(error) = push_vm2_frame(
+        agent,
+        &mut stack,
+        &mut ints,
+        &env_stack,
+        &mut frames,
+        &mut setup,
+        &stack_root,
+        &var_ref_roots,
+        0,
+        0,
+    ) {
+        if is_malformed_error(&error) {
+            return Ok(None);
+        }
+        return Err(error);
+    }
+    let mut state = ExecState {
+        stack,
+        ints,
+        frames,
+        env_stack,
+        pending_call: Vm2Call::empty(),
+        stack_root,
+        leaf_regs: [Value::Undefined; LEAF_REGISTERS],
+        for_in_roots,
+        for_of_roots,
+        var_ref_roots,
+    };
+    let saved_depth = agent.field_initializer_depth;
+    agent.field_initializer_depth = if marked { saved_depth + 1 } else { 0 };
+    let result = execute(agent, &mut state);
+    agent.field_initializer_depth = saved_depth;
+    let result = finish_vm2_call(agent, result, &mut state.frames);
+    // A context-free root frame pushes no ExecutionContext, so an error
+    // unwind's restore of `lexical_environment` lands on the caller's context;
+    // restore the caller's own environment in every case.
+    if let Some(saved) = saved_lexical
+        && let Ok(mut context) = agent.running_context_mut()
+    {
+        context.lexical_environment = saved;
+    }
+    result
+}
+
+fn finish_vm2_call(
+    agent: &mut crate::agent::Agent,
+    result: Result<Value, JsError>,
+    frames: &mut Vec<Frame>,
+) -> Result<Option<Value>, JsError> {
+    while let Some(mut frame) = frames.pop() {
+        restore_class_states(agent, &mut frame.class_stack, 0);
+        if frame.flags & FRAME_CONTEXT_PUSHED != 0 {
+            agent.roots.execution_context_stack.pop();
+        }
+    }
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) => {
+            let error = if error.value.is_none() && !agent.pause_in_flight() {
+                let value = crate::builtins::error::to_throwable(agent, &error)?;
+                error.with_value(value)
+            } else {
+                error
+            };
+            Err(error)
+        }
+    }
+}
+
+fn is_malformed_error(error: &JsError) -> bool {
+    error.kind == ErrorKind::SyntaxError && error.message.starts_with("VM2 bytecode is malformed:")
+}
+
 fn restore_class_states(
     agent: &mut crate::agent::Agent,
     classes: &mut Vec<ClassEvalState>,
@@ -1004,36 +1157,36 @@ impl ClassFactory for Vm2ClassFactory<'_> {
         &mut self,
         agent: &mut crate::agent::Agent,
         slot: ClassSlot,
-        init: &syntax::ast::Expr,
+        _init: &syntax::ast::Expr,
         class_env: EnvRef,
-        strict: bool,
+        _strict: bool,
     ) -> Result<Value, JsError> {
-        <DefaultClassFactory as ClassFactory>::static_field_initializer(
-            &mut DefaultClassFactory,
-            agent,
-            slot,
-            init,
-            class_env,
-            strict,
-        )
+        let template = self.slot_template(slot)?;
+        instantiate_vm2_function(agent, &template, class_env)
     }
 
     fn static_block(
         &mut self,
         agent: &mut crate::agent::Agent,
         slot: ClassSlot,
-        block: &syntax::ast::Block,
+        _block: &syntax::ast::Block,
         class_env: EnvRef,
-        strict: bool,
+        _strict: bool,
     ) -> Result<Value, JsError> {
-        <DefaultClassFactory as ClassFactory>::static_block(
-            &mut DefaultClassFactory,
-            agent,
-            slot,
-            block,
-            class_env,
-            strict,
-        )
+        let template = self.slot_template(slot)?;
+        instantiate_vm2_function(agent, &template, class_env)
+    }
+
+    fn instance_field_initializer(
+        &mut self,
+        agent: &mut crate::agent::Agent,
+        slot: ClassSlot,
+        _init: &syntax::ast::Expr,
+        class_env: EnvRef,
+        _strict: bool,
+    ) -> Result<Option<Value>, JsError> {
+        let template = self.slot_template(slot)?;
+        Ok(Some(instantiate_vm2_function(agent, &template, class_env)?))
     }
 }
 
@@ -1220,10 +1373,19 @@ fn push_vm2_frame(
         *register = array;
     }
     let (frame_env, mut flags) = if context_free {
-        let Some(caller) = frames.last() else {
-            return Err(malformed("VM2 call without a caller frame"));
+        let env = match frames.last() {
+            Some(caller) => caller.env,
+            None => {
+                let ValueKind::Function(function) = setup.callee.kind() else {
+                    return Err(malformed("VM2 callee is not a function"));
+                };
+                let Some(data) = agent.ecma_function(&function.id()) else {
+                    return Err(malformed("VM2 function body is not registered"));
+                };
+                data.environment
+            }
         };
-        (caller.env, construct_flag)
+        (env, construct_flag)
     } else {
         let ValueKind::Function(function) = setup.callee.kind() else {
             return Err(malformed("VM2 callee is not a function"));
@@ -5517,6 +5679,10 @@ impl ChunkCacheEntry {
 
 const CHUNK_CACHE_LEN: usize = 256;
 
+fn vm2_template_for_id(fn_id: u64) -> Option<Rc<FunctionTemplate>> {
+    VM2_FUNCTIONS.with(|functions| functions.borrow().get(fn_id).cloned())
+}
+
 #[cold]
 #[inline(never)]
 fn vm2_chunk_for_id(fn_id: u64) -> Option<PinnedChunk> {
@@ -8756,5 +8922,111 @@ mod tests {
         let negative_zero =
             number_of(numeric_fast_binary_op(BinaryOp::Add, number(-0.0), number(-0.0)).unwrap());
         assert_eq!(negative_zero.to_bits(), (-0.0f64).to_bits());
+    }
+
+    fn script_agent_with_value(
+        source: &str,
+    ) -> (crate::agent::Agent, Handle<crate::realm::Realm>, Value) {
+        let mut agent = crate::agent::Agent::new();
+        let realm = agent.initialize_host_defined_realm().expect("realm");
+        let global_env = realm.global_env();
+        let program = parser::parse_script(source).expect("parse");
+        let text = JsString::from_utf8(source);
+        let strict = crate::script::script_is_strict(&text, &program);
+        agent.roots.execution_context_stack.push(ExecutionContext {
+            function: None,
+            realm,
+            script_or_module: None,
+            lexical_environment: global_env,
+            variable_environment: global_env,
+            private_environment: None,
+            source: Some(Rc::new(text)),
+            annex_b_hoistable: Default::default(),
+            arguments_object: Default::default(),
+            position: None,
+        });
+        let value = crate::script::global_declaration_instantiation(
+            &mut agent,
+            &program,
+            &global_env,
+            strict,
+        )
+        .and_then(|()| {
+            let chunk = super::super::compiler::compile_script(&program, strict)?;
+            run(&mut agent, chunk)
+        })
+        .expect("script run");
+        (agent, realm, value)
+    }
+
+    #[test]
+    fn standalone_vm2_call_binds_this_new_target_and_declines_legacy() {
+        let (mut agent, _realm, callee) = script_agent_with_value(
+            "function f(a) { return this.v + a + (new.target === undefined ? 10 : 0); } f;",
+        );
+        let outcome = crux::function::with_agent(
+            &mut agent as *mut crate::agent::Agent as *mut (),
+            || -> Result<(Option<Value>, Option<Value>), JsError> {
+                let this_obj = <crux::object::JsObject>::ordinary_object_create(None);
+                this_obj.create_data_property(&JsString::from_utf8("v"), Value::Number(5.0))?;
+                let called = try_call_function(
+                    &mut agent,
+                    &callee,
+                    Value::Object(this_obj),
+                    &[Value::Number(2.0)],
+                )?;
+                let legacy_program =
+                    parser::parse_script("(function legacy() { return 1; })").expect("parse");
+                let legacy = crate::eval::eval_program(
+                    &mut agent,
+                    &legacy_program,
+                    false,
+                    false,
+                    false,
+                    None,
+                )?;
+                let legacy_called = try_call_function(&mut agent, &legacy, Value::Undefined, &[])?;
+                Ok((called, legacy_called))
+            },
+        );
+        agent.roots.execution_context_stack.pop();
+        let (called, legacy_called) = outcome.expect("call outcome");
+        assert_eq!(called, Some(Value::Number(17.0)));
+        assert_eq!(legacy_called, None);
+    }
+
+    #[test]
+    fn standalone_vm2_call_balances_contexts_on_throw_and_runs_try_catch() {
+        let (mut agent, _realm, callee) = script_agent_with_value(
+            "function f(kind) { if (kind === 1) { throw new TypeError('x'); } try { throw kind; } catch (e) { return e + 1; } } f;",
+        );
+        let (before, caught, after_catch, thrown_is_err, thrown_has_value, after_throw) =
+            crux::function::with_agent(&mut agent as *mut crate::agent::Agent as *mut (), || {
+                let before = agent.roots.execution_context_stack.len();
+                let caught =
+                    try_call_function(&mut agent, &callee, Value::Undefined, &[Value::Number(4.0)]);
+                let after_catch = agent.roots.execution_context_stack.len();
+                let thrown =
+                    try_call_function(&mut agent, &callee, Value::Undefined, &[Value::Number(1.0)]);
+                let after_throw = agent.roots.execution_context_stack.len();
+                let (thrown_is_err, thrown_has_value) = match thrown {
+                    Ok(_) => (false, false),
+                    Err(error) => (true, error.value.is_some()),
+                };
+                (
+                    before,
+                    caught,
+                    after_catch,
+                    thrown_is_err,
+                    thrown_has_value,
+                    after_throw,
+                )
+            });
+        agent.roots.execution_context_stack.pop();
+        assert_eq!(caught.expect("catch call"), Some(Value::Number(5.0)));
+        assert_eq!(after_catch, before);
+        assert!(thrown_is_err, "kind 1 throws");
+        assert!(thrown_has_value, "the thrown error carries its value");
+        assert_eq!(after_throw, before);
     }
 }

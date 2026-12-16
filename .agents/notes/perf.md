@@ -1514,3 +1514,32 @@ mismatches; test262 under `SLAG_VM=2`: `*decorator*` 20/20,
 `*statements/class*` 4367/4367, `*expressions/class*` 4059/4059, annexB
 1086/1086, full language sweep 23726/23726; clippy -D warnings and cargo fmt
 clean.
+
+## 2026-12-15 — VM2 field and static initializer bodies
+
+VM2 now compiles and executes class field initializer expressions, static
+field initializers, and static blocks as strict zero-argument method
+templates on the class site. `compile_class` synthesizes `{ return expr; }`
+for fields with initializers (and the block body for static blocks) and
+stores their templates in `ClassSite.elements`; an init-less field stays
+`None`. `ClassFactory` gains `instance_field_initializer`; `build_class`
+creates precompiled instance closures, sets their private environment, the
+prototype home object (for `super`), and the `class_field_initializer`
+marker, and stores them as traced `ClassField::initializer` values while
+keeping the AST for fallback and name inference. `Vm2ClassFactory` now
+instantiates static field and static block templates instead of delegating
+to the legacy factory; unsupported bodies become fallback templates and run
+through the AST-backed closure path.
+
+Initializer calls from Rust/class.rs go through a standalone VM2 root call
+entry (`vm2::call_with_vm2` / `exec::try_call_function`) that sets up
+rooting, this/new.target binding, ExecutionContext cleanup, throwable
+conversion, and the `class_field_initializer` depth protocol, falling back
+to legacy `function::call` when the closure has no registered VM2 template.
+`push_vm2_frame` lets a context-free root call use the callee record's
+environment when there is no caller frame.
+
+Verification: runtime lib suite 1485 passed; corpus differential 83 files, 0
+mismatches; test262 under `SLAG_VM=2`: `*class*` 8749/8749, annexB
+1086/1086, full language sweep 23726/23726; clippy -D warnings and cargo fmt
+clean.

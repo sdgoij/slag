@@ -114,6 +114,9 @@ pub struct ClassField {
     /// leading `#`), for NamedEvaluation of a private field's initializer.
     pub private_atom: Option<crux::string::AtomId>,
     pub init: Option<syntax::ast::Expr>,
+    /// A precompiled zero-argument initializer closure for this field. When
+    /// present the instance path calls it instead of evaluating `init` as AST.
+    pub initializer: Option<Value>,
     pub environment: EnvRef,
     /// Field-decorator value initializers `(value) => value`, applied to the
     /// field's value in reverse order (proposal: field decorators).
@@ -128,6 +131,7 @@ impl Trace for ClassField {
             symbol.trace(visit);
         }
         self.environment.trace(visit);
+        self.initializer.trace(visit);
         self.decorator_inits.trace(visit);
         self.extra_inits.trace(visit);
     }
@@ -5480,9 +5484,16 @@ pub fn initialize_instance_elements(
         // with the current `this` (the running context already chains to the
         // class environment through the constructor's [[Environment]]). A
         // direct eval inside an initializer applies the "Eval Inside
-        // Initializer" early errors (spec 19.2.1.1).
-        let mut value = match &field.init {
-            Some(init) => {
+        // Initializer" early errors (spec 19.2.1.1). A precompiled initializer
+        // closure runs its own method body and carries that marker itself, so
+        // the call helper installs the depth context.
+        let mut value = match (&field.init, &field.initializer) {
+            (_, Some(closure)) => {
+                let mut roots = crux::heap::RootScope::new();
+                roots.root_value(*closure);
+                crate::vm2::call_with_vm2(agent, closure, Value::Object(obj), &[])?
+            }
+            (Some(init), None) => {
                 agent.field_initializer_depth += 1;
                 // The initializer runs in a function context of its own
                 // (spec 15.7.14 FieldDefinition): `new.target` is
@@ -5505,7 +5516,7 @@ pub fn initialize_instance_elements(
                 agent.field_initializer_depth -= 1;
                 result?
             }
-            None => Value::Undefined,
+            (None, None) => Value::Undefined,
         };
         // Field-decorator value initializers compose in reverse (proposal).
         for initializer in field.decorator_inits.iter().rev() {

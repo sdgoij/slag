@@ -46,6 +46,25 @@ pub fn try_run_script(
     exec::run(agent, chunk).map(Some)
 }
 
+/// Call `callee` through VM2 when it carries a registered VM2 template, and
+/// through the legacy call path otherwise. Used by the class initializer
+/// paths, whose closures are created from VM2 class templates but may be
+/// AST-backed fallbacks.
+pub(crate) fn call_with_vm2(
+    agent: &mut Agent,
+    callee: &Value,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    crux::function::with_agent(
+        agent as *mut Agent as *mut (),
+        || match exec::try_call_function(agent, callee, this, args)? {
+            Some(value) => Ok(value),
+            None => crate::function::call(agent, callee, this, args),
+        },
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use crux::error::ErrorKind;
@@ -4934,6 +4953,211 @@ mod tests {
             "#,
             "4|3",
         );
+    }
+
+    #[test]
+    fn instance_field_initializers_run_as_vm2_methods() {
+        assert_text_both(
+            r#"
+            class Base { get seed() { return 10; } }
+            class C extends Base {
+              #y = 1;
+              #x = this.#y + 1;
+              plain = this.#x + 1;
+              sup = super.seed + this.plain;
+              fn = function () {};
+              #klass = class {};
+              get klassName() { return this.#klass.name; }
+            }
+            var c = new C();
+            [c.plain, c.sup, c.fn.name, c.klassName].join('|')
+            "#,
+            "3|13|fn|#klass",
+        );
+        assert_text_both(
+            r#"
+            class C {
+              t = new.target;
+              arrow = () => new.target;
+              #n = 4;
+              get n() { return this.#n; }
+            }
+            var c = new C();
+            [c.t === undefined, c.arrow() === undefined, c.n].join('|')
+            "#,
+            "true|true|4",
+        );
+        assert_text_both(
+            r#"
+            var key = 'q';
+            class C { [key] = 5; [key + '2'] = this[key] + 1; }
+            var c = new C();
+            c.q + '|' + c.q2
+            "#,
+            "5|6",
+        );
+    }
+
+    #[test]
+    fn static_field_and_block_initializers_run_as_vm2_methods() {
+        assert_text_both(
+            r#"
+            class Base {
+              static get sseed() { return 20; }
+              static get sfield() { return 7; }
+            }
+            class C extends Base {
+              static #priv = 5;
+              static selfName = C.name;
+              static sup = super.sfield + 1;
+              static fn = function () {};
+              static klass = class {};
+              static { this.block = super.sfield + this.#priv; }
+              static readPriv() { return this.#priv; }
+            }
+            [C.selfName, C.sup, C.fn.name, C.klass.name, C.block, C.readPriv()].join('|')
+            "#,
+            "C|8|fn|klass|12|5",
+        );
+        assert_text_both(
+            r#"
+            class C {
+              static st = new.target;
+              static { this.blockT = new.target; }
+              static fn = function () {};
+            }
+            [C.st === undefined, C.blockT === undefined, C.fn.name].join('|')
+            "#,
+            "true|true|fn",
+        );
+    }
+
+    #[test]
+    fn auto_accessor_storage_initializers_and_decorators_run_on_vm2() {
+        assert_text_both(
+            r#"
+            function d(value, context) {
+              const get = value.get, set = value.set;
+              return {
+                get() { return 'G:' + get.call(this); },
+                set(v) { set.call(this, v * 2); },
+                init(v) { return (v === undefined ? 0 : v) + 100; }
+              };
+            }
+            class C {
+              accessor plain = 1;
+              accessor unset;
+              @d accessor wrapped = 2;
+              @d static accessor swrapped = 3;
+              static accessor sempty;
+            }
+            var c = new C();
+            c.unset = 5;
+            C.sempty = 6;
+            [c.plain, c.unset, c.wrapped, C.swrapped, C.sempty].join('|')
+            "#,
+            "1|5|G:102|G:103|6",
+        );
+    }
+
+    #[test]
+    fn field_decorator_transforms_vm2_initializer_values() {
+        assert_text_both(
+            r#"
+            function d(value, context) { return function (init) { return init + 1; }; }
+            class C { @d x = 41; @d static s = 50; }
+            [new C().x, C.s].join('|')
+            "#,
+            "42|51",
+        );
+    }
+
+    #[test]
+    fn field_initializer_errors_propagate_and_leave_vm2_usable() {
+        assert_text_both(
+            r#"
+            var caught = '';
+            class C { bad = (() => { throw new Error('f'); })(); }
+            try { new C(); } catch (e) { caught += e.message + ':'; }
+            try { class D { static bad = (() => { throw new Error('s'); })(); } } catch (e) { caught += e.message + ':'; }
+            try { class D2 { static { throw new Error('b'); } } } catch (e) { caught += e.message; }
+            class T { x = (() => { try { throw 3; } catch (e) { return e + 1; } })(); }
+            class Ok { x = 4; static y = 5; }
+            var o = new Ok();
+            caught + '|' + new T().x + '|' + o.x + '|' + Ok.y
+            "#,
+            "f:s:b|4|4|5",
+        );
+    }
+
+    #[test]
+    fn fallback_field_and_static_initializers_still_run() {
+        assert_text_both(
+            r#"
+            class C {
+              f = async function () { return 1; };
+              static g = function* () { yield 2; };
+              static { this.h = typeof this.g; }
+            }
+            var c = new C();
+            [typeof c.f, typeof C.g, C.h, c.f.name, C.g.name].join('|')
+            "#,
+            "function|function|function|f|g",
+        );
+    }
+
+    #[test]
+    fn legacy_construct_runs_vm2_instance_field_initializers() {
+        for fuse in [true, false] {
+            let mut agent = Agent::new();
+            let realm = agent.initialize_host_defined_realm().expect("realm");
+            let ctor = eval_vm2_in_realm(
+                &mut agent,
+                realm,
+                "class C { x = 41; y = this.x + 1; } C;",
+                fuse,
+            )
+            .expect("class");
+            let global_env = realm.global_env();
+            agent.roots.execution_context_stack.push(ExecutionContext {
+                function: None,
+                realm,
+                script_or_module: None,
+                lexical_environment: global_env,
+                variable_environment: global_env,
+                private_environment: None,
+                source: None,
+                annex_b_hoistable: Default::default(),
+                arguments_object: Default::default(),
+                position: None,
+            });
+            let (x, y) = crux::function::with_agent(
+                &mut agent as *mut Agent as *mut (),
+                || -> Result<(Option<f64>, Option<f64>), JsError> {
+                    let mut roots = crux::heap::RootScope::new();
+                    roots.root_value(ctor);
+                    let instance = crate::function::construct(&mut agent, &ctor, &[], &ctor)?;
+                    roots.root_value(instance);
+                    let x = crate::context::get_property(
+                        &mut agent,
+                        &instance,
+                        &JsString::from_utf8("x"),
+                        instance,
+                    )?;
+                    let y = crate::context::get_property(
+                        &mut agent,
+                        &instance,
+                        &JsString::from_utf8("y"),
+                        instance,
+                    )?;
+                    Ok((x.as_number(), y.as_number()))
+                },
+            )
+            .expect("construct");
+            agent.roots.execution_context_stack.pop();
+            assert_eq!(x, Some(41.0), "fuse {fuse}");
+            assert_eq!(y, Some(42.0), "fuse {fuse}");
+        }
     }
 
     #[test]

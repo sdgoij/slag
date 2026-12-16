@@ -3531,10 +3531,54 @@ impl Compiler {
                         false,
                     )?)
                 }
-                // Instance and static field initializers and static blocks stay on
-                // the existing runtime paths (function.rs/IR), so they carry no
-                // VM2 template; the None keeps the vector aligned to elements.
-                ClassElement::Field { .. } | ClassElement::StaticBlock(_) => None,
+                // A field initializer and a static block are zero-argument strict
+                // methods: `{ return expr; }` for a field, the block itself for a
+                // static block. A field with no initializer never consults the
+                // factory, so its slot stays None (the vector remains aligned to
+                // elements).
+                ClassElement::Field { init, .. } => match init {
+                    Some(init) => {
+                        let function = Function {
+                            span: init.span,
+                            name: None,
+                            params: Vec::new(),
+                            body: syntax::ast::Block {
+                                stmts: vec![Stmt {
+                                    span: init.span,
+                                    kind: StmtKind::Return(Some(init.clone())),
+                                }],
+                                span: init.span,
+                            },
+                            is_async: false,
+                            is_generator: false,
+                            statement_position: false,
+                            labelled_item: false,
+                        };
+                        Some(self.compile_class_function_template(
+                            FunctionSource::Ordinary(function),
+                            FunctionCreation::Method,
+                            false,
+                        )?)
+                    }
+                    None => None,
+                },
+                ClassElement::StaticBlock(block) => {
+                    let function = Function {
+                        span: block.span,
+                        name: None,
+                        params: Vec::new(),
+                        body: block.clone(),
+                        is_async: false,
+                        is_generator: false,
+                        statement_position: false,
+                        labelled_item: false,
+                    };
+                    Some(self.compile_class_function_template(
+                        FunctionSource::Ordinary(function),
+                        FunctionCreation::Method,
+                        false,
+                    )?)
+                }
             };
             templates.push(template);
         }
@@ -10481,11 +10525,12 @@ mod tests {
     }
 
     #[test]
-    fn class_fields_and_static_blocks_compile_with_null_templates() {
+    fn class_field_and_static_block_templates_compile() {
         let chunk = compile(
             "class A {\n\
                x = 1;\n\
                ['c']() { return 2; }\n\
+               y;\n\
                static s = 3;\n\
                static { this.t = 4; }\n\
                [key] = 5;\n\
@@ -10493,22 +10538,36 @@ mod tests {
         )
         .expect("compile");
         let site = chunk.classes.last().expect("class site");
-        assert_eq!(site.elements.len(), 5);
-        assert!(site.elements[0].is_none(), "field carries no template");
+        assert_eq!(site.elements.len(), 6);
+        assert!(site.elements[0].is_some(), "field template present");
         assert!(site.elements[1].is_some(), "method template present");
         assert!(
             site.elements[2].is_none(),
-            "static field carries no template"
+            "init-less field carries no template"
         );
+        assert!(site.elements[3].is_some(), "static field template present");
+        assert!(site.elements[4].is_some(), "static block template present");
         assert!(
-            site.elements[3].is_none(),
-            "static block carries no template"
-        );
-        assert!(
-            site.elements[4].is_none(),
-            "computed field carries no template"
+            site.elements[5].is_some(),
+            "computed field template present"
         );
         assert_eq!(site.key_count, 2);
+    }
+
+    #[test]
+    fn class_field_and_static_block_unsupported_bodies_fall_back() {
+        let chunk =
+            compile("class A { x = async function () {}; static { this.y = function* () {}; } }")
+                .expect("compile");
+        let site = chunk.classes.last().expect("class site");
+        assert_eq!(site.elements.len(), 2);
+        for index in [0, 1] {
+            let template_index = site.elements[index].expect("template slot present");
+            assert!(
+                chunk.functions[template_index].fallback,
+                "slot {index} falls back"
+            );
+        }
     }
 
     #[test]
@@ -10580,10 +10639,22 @@ mod tests {
             let chunk = compile(source).expect("compile");
             let site = chunk.classes.last().expect("class site");
             assert_eq!(site.elements.len(), 3, "{source}");
-            assert!(site.elements[0].is_none(), "storage field has no template");
+            assert!(
+                site.elements[0].is_some(),
+                "storage field with an initializer has a template"
+            );
             assert!(site.elements[1].is_some(), "getter has a template");
             assert!(site.elements[2].is_some(), "setter has a template");
         }
+        let chunk = compile("class A { accessor x; }").expect("compile");
+        let site = chunk.classes.last().expect("class site");
+        assert_eq!(site.elements.len(), 3);
+        assert!(
+            site.elements[0].is_none(),
+            "init-less auto-accessor storage has no template"
+        );
+        assert!(site.elements[1].is_some());
+        assert!(site.elements[2].is_some());
     }
 
     fn collect_chunk_ops(chunk: &Chunk, ops: &mut Vec<u8>) {

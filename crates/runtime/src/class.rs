@@ -56,6 +56,7 @@ pub(crate) enum ClassSlotKind {
     Method,
     Getter,
     Setter,
+    InstanceFieldInitializer,
     StaticFieldInitializer,
     StaticBlock,
 }
@@ -92,12 +93,10 @@ pub(crate) struct AccessorRequest<'a> {
 /// implement this trait with closures precompiled from `(ClassSlot, AST)`
 /// without re-parsing.
 ///
-/// Instance field initializers stay AST-based in this slice: `build_class`
-/// records each instance field as a `function::ClassField { init, environment }`
-/// on the constructor's `[[Fields]]`, which the instance construction path
-/// evaluates per instance. A later slice will add an instance-field operation
-/// here and store a precompiled initializer instead; `build_class` does not
-/// call the factory for instance fields yet.
+/// Instance field initializers use the same seam: a precompiled factory
+/// returns a zero-argument method closure, which `build_class` stores as the
+/// field's initializer on the constructor's `[[Fields]]`; returning `None`
+/// keeps the legacy AST evaluation in `function.rs`.
 pub(crate) trait ClassFactory {
     fn class_constructor(
         &mut self,
@@ -155,6 +154,20 @@ pub(crate) trait ClassFactory {
         class_env: EnvRef,
         strict: bool,
     ) -> Result<Value, JsError>;
+
+    /// Create the initializer closure for an instance field whose `init` is
+    /// present. Returning `None` records the field as AST-backed for the
+    /// legacy evaluator.
+    fn instance_field_initializer(
+        &mut self,
+        _agent: &mut Agent,
+        _slot: ClassSlot,
+        _init: &Expr,
+        _class_env: EnvRef,
+        _strict: bool,
+    ) -> Result<Option<Value>, JsError> {
+        Ok(None)
+    }
 }
 
 /// The existing `function.rs` closure construction, used by every engine path
@@ -720,6 +733,48 @@ pub(crate) fn resolve_heritage(
     }
 }
 
+/// Build the precompiled closure for an instance field initializer and apply
+/// the method setup every field initializer needs: the class's private
+/// environment, the prototype as [[HomeObject]] (so `super.prop` resolves
+/// against the superclass prototype), and [[ClassFieldInitializerName]]
+/// marking (spec 15.7.10 step 8). Returns `None` when the factory keeps the
+/// AST-backed path.
+#[allow(clippy::too_many_arguments)]
+fn instance_field_initializer_closure(
+    agent: &mut Agent,
+    factory: &mut dyn ClassFactory,
+    element_index: usize,
+    init: &Option<Expr>,
+    class_env: EnvRef,
+    class_private_env: &Handle<crate::context::PrivateEnvironment>,
+    proto: &Handle<JsObject>,
+    roots: &mut crux::heap::RootScope,
+    strict: bool,
+) -> Result<Option<Value>, JsError> {
+    let Some(init) = init else {
+        return Ok(None);
+    };
+    let Some(closure) = factory.instance_field_initializer(
+        agent,
+        ClassSlot::element(element_index, ClassSlotKind::InstanceFieldInitializer),
+        init,
+        class_env,
+        strict,
+    )?
+    else {
+        return Ok(None);
+    };
+    roots.root_value(closure);
+    set_private_environment(agent, &closure, class_private_env)?;
+    make_method(agent, &closure, Value::Object(*proto))?;
+    if let ValueKind::Function(function) = closure.kind()
+        && let Some(mut data) = agent.ecma_function_mut(&function.id())
+    {
+        data.class_field_initializer = true;
+    }
+    Ok(Some(closure))
+}
+
 /// Build the constructor and its prototype (spec 15.7.14 steps 21-44). When
 /// `precomputed_keys` is present the computed element names were already
 /// evaluated (the resumable-VM path); otherwise they are evaluated inline.
@@ -1074,11 +1129,23 @@ fn build_class(
                     extra_inits: Vec::new(),
                 });
             } else {
+                let initializer = instance_field_initializer_closure(
+                    agent,
+                    factory,
+                    element_index,
+                    init,
+                    class_env,
+                    &class_private_env,
+                    &proto,
+                    &mut roots,
+                    strict,
+                )?;
                 fields.push(crate::function::ClassField {
                     name: PropertyKey::from_utf8(""),
                     private_name: Some(storage_id),
                     private_atom: Some(*storage),
                     init: init.clone(),
+                    initializer,
                     environment: class_env,
                     decorator_inits,
                     extra_inits: Vec::new(),
@@ -1319,6 +1386,21 @@ fn build_class(
                 } else {
                     (Vec::new(), Vec::new())
                 };
+                let initializer = if is_static {
+                    None
+                } else {
+                    instance_field_initializer_closure(
+                        agent,
+                        factory,
+                        element_index,
+                        init,
+                        class_env,
+                        &class_private_env,
+                        &proto,
+                        &mut roots,
+                        strict,
+                    )?
+                };
                 if let Some(name_id) = private_id {
                     let ClassElementName::Private(atom) = name else {
                         unreachable!("private id implies a private name");
@@ -1345,6 +1427,7 @@ fn build_class(
                             private_name: Some(name_id),
                             private_atom: Some(*atom),
                             init: init.clone(),
+                            initializer,
                             environment: class_env,
                             decorator_inits,
                             extra_inits,
@@ -1369,6 +1452,7 @@ fn build_class(
                         private_name: None,
                         private_atom: None,
                         init: init.clone(),
+                        initializer,
                         environment: class_env,
                         decorator_inits,
                         extra_inits,
@@ -1839,7 +1923,7 @@ fn evaluate_static_field_initializer(
     {
         data.class_field_initializer = true;
     }
-    crate::function::call(agent, &closure, *receiver, &[])
+    crate::vm2::call_with_vm2(agent, &closure, *receiver, &[])
 }
 
 /// PrivateFieldAdd (spec 10.2.10) on a receiver (object or constructor).
@@ -1973,7 +2057,7 @@ fn evaluate_static_block(
     // so `super.prop` in a static block resolves against the superclass
     // (spec 15.7.13 step 4).
     make_method(agent, &closure, *ctor)?;
-    crate::function::call(agent, &closure, *ctor, &[])?;
+    crate::vm2::call_with_vm2(agent, &closure, *ctor, &[])?;
     Ok(())
 }
 
@@ -2061,6 +2145,18 @@ mod tests {
             self.slots.push(slot);
             DefaultClassFactory.static_block(agent, slot, block, class_env, strict)
         }
+
+        fn instance_field_initializer(
+            &mut self,
+            _agent: &mut Agent,
+            slot: ClassSlot,
+            _init: &Expr,
+            _class_env: EnvRef,
+            _strict: bool,
+        ) -> Result<Option<Value>, JsError> {
+            self.slots.push(slot);
+            Ok(None)
+        }
     }
 
     fn parse_classes(source: &str) -> Vec<Class> {
@@ -2094,6 +2190,7 @@ mod tests {
             m() { return this.x + 1; }\n\
             get g() { return this.x * 2; }\n\
             set g(v) { this.x = v; }\n\
+            inst = 5;\n\
             static s = 21;\n\
             static { this.t = 2; }\n\
         }\n\
@@ -2120,8 +2217,9 @@ mod tests {
                 ClassSlot::element(1, ClassSlotKind::Method),
                 ClassSlot::element(2, ClassSlotKind::Getter),
                 ClassSlot::element(3, ClassSlotKind::Setter),
-                ClassSlot::element(4, ClassSlotKind::StaticFieldInitializer),
-                ClassSlot::element(5, ClassSlotKind::StaticBlock),
+                ClassSlot::element(4, ClassSlotKind::InstanceFieldInitializer),
+                ClassSlot::element(5, ClassSlotKind::StaticFieldInitializer),
+                ClassSlot::element(6, ClassSlotKind::StaticBlock),
             ]
         );
 
@@ -2135,6 +2233,14 @@ mod tests {
         let instance =
             crate::function::construct(&mut agent, &ctor, &[Value::Number(3.0)], &ctor).unwrap();
         roots.root_value(instance);
+        let inst = get_property(
+            &mut agent,
+            &instance,
+            &JsString::from_utf8("inst"),
+            instance,
+        )
+        .unwrap();
+        assert_eq!(inst.as_number(), Some(5.0));
         let method = get_property(&mut agent, &proto, &JsString::from_utf8("m"), proto).unwrap();
         let result = crate::function::call(&mut agent, &method, instance, &[]).unwrap();
         assert_eq!(result.as_number(), Some(4.0));

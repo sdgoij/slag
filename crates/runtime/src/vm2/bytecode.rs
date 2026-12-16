@@ -839,9 +839,10 @@ pub struct EnvBindingDef {
 }
 
 /// A class definition site: the AST, the NamedEvaluation/binding name, the
-/// precompiled element templates indexed by element position, the synthesized
-/// base default constructor template, and the registers holding the computed
-/// public keys in source order.
+/// precompiled element templates indexed by element position (methods,
+/// accessors, field initializers and static blocks; `None` only for a field
+/// with no initializer), the synthesized base default constructor template,
+/// and the registers holding the computed public keys in source order.
 #[derive(Debug)]
 pub struct ClassSite {
     pub class: syntax::ast::Class,
