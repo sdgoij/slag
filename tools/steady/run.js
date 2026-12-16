@@ -16,6 +16,18 @@ const WORKLOADS = [
   { name: 'string', file: 'string.js', ops: 2_000_000 },
 ];
 
+// VM2 fallback-family referee rows. `ops` is the measured iteration count.
+const FEATURE_WORKLOADS = [
+  { name: 'plain-class', file: 'features/plain-class.js', ops: 3_000_000 },
+  { name: 'decorators', file: 'features/decorators.js', ops: 3_000_000 },
+  { name: 'fields', file: 'features/fields.js', ops: 500_000 },
+  { name: 'plain-field', file: 'features/plain-field.js', ops: 500_000 },
+  { name: 'eval-hot', file: 'features/eval-hot.js', ops: 10_000_000 },
+  { name: 'eval-direct', file: 'features/eval-direct.js', ops: 10_000_000 },
+];
+
+const SUITES = { steady: WORKLOADS, features: FEATURE_WORKLOADS };
+
 const DIR = __dirname;
 
 function usage(message) {
@@ -24,13 +36,18 @@ function usage(message) {
   }
   console.error(
     'usage: node tools/steady/run.js --bin <path> [--rounds <n>] [--mode jitless|default]\n' +
-      '       node tools/steady/run.js --pair <binA> <binB> [--rounds <n>] [--mode jitless|default]'
+      '         [--suite steady|features|all] [--compare-env NAME=VALUE]\n' +
+      '       node tools/steady/run.js --pair <binA> <binB> [--rounds <n>] [--mode jitless|default]\n' +
+      '         [--suite steady|features|all]\n' +
+      '\n' +
+      '--compare-env runs the same --bin twice per round: A with NAME unset and B with\n' +
+      'NAME=VALUE, interleaved, and reports A/B with matching checksums.'
   );
   process.exit(2);
 }
 
 function parseArgs(argv) {
-  const options = { bin: null, pair: null, rounds: 5, mode: 'jitless' };
+  const options = { bin: null, pair: null, rounds: 5, mode: 'jitless', suite: 'steady', compareEnv: null };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     const value = () => {
@@ -64,6 +81,21 @@ function parseArgs(argv) {
           usage('--mode is jitless or default');
         }
         break;
+      case '--suite':
+        options.suite = value();
+        if (!Object.prototype.hasOwnProperty.call(SUITES, options.suite) && options.suite !== 'all') {
+          usage('--suite is steady, features or all');
+        }
+        break;
+      case '--compare-env': {
+        const raw = value();
+        const match = /^([A-Za-z_][A-Za-z0-9_]*)=(.+)$/.exec(raw);
+        if (!match) {
+          usage('--compare-env needs NAME=VALUE');
+        }
+        options.compareEnv = { name: match[1], value: match[2] };
+        break;
+      }
       default:
         usage('unknown argument ' + arg);
     }
@@ -74,11 +106,29 @@ function parseArgs(argv) {
   if (!options.bin && !options.pair) {
     usage('--bin is required');
   }
+  if (options.compareEnv && !options.bin) {
+    usage('--compare-env needs --bin (not --pair)');
+  }
   return options;
 }
 
-function runOnce(bin, workload, mode) {
+function workloadsFor(options) {
+  if (options.suite === 'all') {
+    return [...WORKLOADS, ...FEATURE_WORKLOADS];
+  }
+  return SUITES[options.suite];
+}
+
+function runOnce(bin, workload, mode, envOverride) {
   const args = mode === 'jitless' ? ['--jitless', path.join(DIR, workload.file)] : [path.join(DIR, workload.file)];
+  const env = { ...process.env };
+  if (envOverride) {
+    if (envOverride.value === null) {
+      delete env[envOverride.name];
+    } else {
+      env[envOverride.name] = envOverride.value;
+    }
+  }
   const started = process.hrtime.bigint();
   const result = spawnSync(bin, args, {
     cwd: DIR,
@@ -86,7 +136,7 @@ function runOnce(bin, workload, mode) {
     timeout: RUN_TIMEOUT_MS,
     killSignal: 'SIGKILL',
     maxBuffer: 1 << 20,
-    env: { ...process.env },
+    env,
     windowsHide: true,
   });
   const ms = Number(process.hrtime.bigint() - started) / 1e6;
@@ -144,14 +194,14 @@ function formatSpread(cell) {
   return spread(cell).toFixed(1) + '%';
 }
 
-function printSingle(options, cells) {
-  console.log('steady: mode=' + options.mode + ' rounds=' + options.rounds);
+function printSingle(options, cells, workloads) {
+  console.log('steady: suite=' + options.suite + ' mode=' + options.mode + ' rounds=' + options.rounds);
   console.log('bin: ' + options.bin);
   console.log('spread = (max - min) / min across the rounds');
   const header = 'workload'.padEnd(12) + 'ns/op'.padStart(12) + 'checksum'.padStart(18) + 'spread'.padStart(10);
   console.log(header);
   console.log('-'.repeat(header.length));
-  for (const workload of WORKLOADS) {
+  for (const workload of workloads) {
     const cell = cells.get(workload.name);
     console.log(
       workload.name.padEnd(12) +
@@ -162,11 +212,10 @@ function printSingle(options, cells) {
   }
 }
 
-function printPair(options, cells) {
-  const [a, b] = options.pair;
-  console.log('steady: mode=' + options.mode + ' rounds=' + options.rounds);
-  console.log('A: ' + a);
-  console.log('B: ' + b);
+function printPair(options, cells, workloads, labelA, labelB) {
+  console.log('steady: suite=' + options.suite + ' mode=' + options.mode + ' rounds=' + options.rounds);
+  console.log('A: ' + labelA);
+  console.log('B: ' + labelB);
   console.log('ratio = A ns/op / B ns/op; spread = (max - min) / min across the rounds');
   const header =
     'workload'.padEnd(12) +
@@ -178,7 +227,7 @@ function printPair(options, cells) {
     'checksum'.padStart(18);
   console.log(header);
   console.log('-'.repeat(header.length));
-  for (const workload of WORKLOADS) {
+  for (const workload of workloads) {
     const cell = cells.get(workload.name);
     const aNs = nsPerOp(cell.a, workload);
     const bNs = nsPerOp(cell.b, workload);
@@ -194,25 +243,24 @@ function printPair(options, cells) {
   }
 }
 
-function runSingle(options) {
-  const cells = new Map(WORKLOADS.map((workload) => [workload.name, emptyCell()]));
+function runSingle(options, workloads) {
+  const cells = new Map(workloads.map((workload) => [workload.name, emptyCell()]));
   for (let round = 0; round < options.rounds; round++) {
-    for (const workload of WORKLOADS) {
+    for (const workload of workloads) {
       record(cells.get(workload.name), runOnce(options.bin, workload, options.mode), workload.name);
     }
   }
-  printSingle(options, cells);
+  printSingle(options, cells, workloads);
 }
 
-function runPair(options) {
-  const [a, b] = options.pair;
-  const cells = new Map(WORKLOADS.map((workload) => [workload.name, { a: emptyCell(), b: emptyCell() }]));
+function runInterleaved(options, workloads, entries, labelA, labelB) {
+  const cells = new Map(workloads.map((workload) => [workload.name, { a: emptyCell(), b: emptyCell() }]));
   for (let round = 0; round < options.rounds; round++) {
-    const order = round % 2 === 0 ? [[a, 'a'], [b, 'b']] : [[b, 'b'], [a, 'a']];
-    for (const workload of WORKLOADS) {
+    const order = round % 2 === 0 ? [entries[0], entries[1]] : [entries[1], entries[0]];
+    for (const workload of workloads) {
       const cell = cells.get(workload.name);
-      for (const [bin, key] of order) {
-        record(cell[key], runOnce(bin, workload, options.mode), workload.name);
+      for (const [bin, envOverride, key] of order) {
+        record(cell[key], runOnce(bin, workload, options.mode, envOverride), workload.name);
       }
       if (cell.a.checksum !== cell.b.checksum) {
         throw new Error(
@@ -221,15 +269,46 @@ function runPair(options) {
       }
     }
   }
-  printPair(options, cells);
+  printPair(options, cells, workloads, labelA, labelB);
+}
+
+function runPair(options, workloads) {
+  const [a, b] = options.pair;
+  runInterleaved(
+    options,
+    workloads,
+    [
+      [a, null, 'a'],
+      [b, null, 'b'],
+    ],
+    a,
+    b
+  );
+}
+
+function runSeam(options, workloads) {
+  const { name, value } = options.compareEnv;
+  runInterleaved(
+    options,
+    workloads,
+    [
+      [options.bin, { name, value: null }, 'a'],
+      [options.bin, { name, value }, 'b'],
+    ],
+    options.bin + ' (unset ' + name + ')',
+    options.bin + ' (' + name + '=' + value + ')'
+  );
 }
 
 const options = parseArgs(process.argv.slice(2));
+const workloads = workloadsFor(options);
 try {
-  if (options.pair) {
-    runPair(options);
+  if (options.compareEnv) {
+    runSeam(options, workloads);
+  } else if (options.pair) {
+    runPair(options, workloads);
   } else {
-    runSingle(options);
+    runSingle(options, workloads);
   }
 } catch (error) {
   console.error('steady: ' + error.message);

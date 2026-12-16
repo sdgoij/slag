@@ -11,9 +11,11 @@
 
 - Same binary, same session, interleaved `default` vs `SLAG_VM=2`, `--jitless`,
   min of 3 alternating runs; compare checksums on every run.
-- Rows: the six steady rows (`node tools/steady/run.js`) plus the feature rows
-  for the VM2 fallback families (`plain-class`, `decorators`, `fields`,
-  `eval-hot`, `eval-direct`).
+- Rows: the six steady rows (`--suite steady`) plus the feature rows for the
+  VM2 fallback families (`--suite features`): `plain-class`, `decorators`,
+  `fields`, `plain-field`, `eval-hot`, `eval-direct`. All are run from one
+  tracked command:
+  `node tools/steady/run.js --bin target/release/slag.exe --suite all --compare-env SLAG_VM=2 --rounds 3 --mode jitless`.
 - A slice that lands without a referee number must record "no perf delta
   measured" here; do not infer a win from conformance.
 
@@ -45,8 +47,9 @@ Feature rows (same binary, interleaved min of 3, `--jitless`):
 | `eval-hot` (10M loop + `var keep = eval`) | 138.4 | 84.4 | 1.64x | VM2 faster |
 | `eval-direct` (10M loop + one top-level `eval`) | 7787.3 | 110.1 | 70.76x | VM2 faster (default is uncertified generic) |
 
-The referee files are currently in `scratch/vm2-feature-bench/`; P0 below is
-to promote them into the tracked tree before using them as a gate.
+The referee files live in `tools/steady/features/`; `run.js --compare-env`
+measures A with `SLAG_VM` unset and B with `SLAG_VM=2` on the same binary,
+interleaved, with checksums checked per row.
 
 ## Completed fallback slices (correctness first)
 
@@ -65,7 +68,7 @@ to promote them into the tracked tree before using them as a gate.
 
 | # | Phase | Referee / kill | Status |
 |---|---|---|---|
-| P0 | Promote feature referee rows into tracked tooling; enforce a perf line on every VM2 slice | rows runnable from clean checkout; checksums stable | in progress |
+| P0 | Promote feature referee rows into tracked tooling; enforce a perf line on every VM2 slice | rows runnable from clean checkout; checksums stable | **done** (`tools/steady/features/`, `run.js --suite/--compare-env`) |
 | P1 | Fix VM2 class/construct/method overhead | `plain-class`, `decorators`, `fields`, `plain-field`: default/VM2 ≥ 1.00 | **blocker**; `plain-class` already 2.65x slower with no decorators/fields |
 | P2 | Recover steady `string` and `call` layout drift | `string` back toward the 2026-12-14 47 ns/op record; `call` < 0.9 | next |
 | P3 | Remaining fallback families: async/generators (`yield`/`await`/`for await`), base constructors with fields/private/decorators, direct eval inside functions, default-derived constructors | each admitted only with a referee row ≥ 1.00 or an explicit neutral note | pending |
@@ -81,9 +84,9 @@ new fallback admission is correctness work only and is called out as such.
 
 ## Open tracing / measurement gaps
 
-- `tools/steady/run.js` compares two binaries, not two env settings of one
-  binary; the current steady comparison used three alternating single-binary
-  runs. P0 should add a same-binary mode/flag or wrapper so the protocol is
-  one command.
-- Corpus differential does not include the feature rows above; add them as
-  tracked workloads with numeric outputs once P0 lands.
+- The feature rows are in the steady runner, not the 83-row corpus
+  differential; keep them out of corpus parity unless a numeric corpus
+  workload adds coverage.
+- CPU pinning is not enforced by the runner; each row still prints per-mode
+  spread, and a spread above the 2% layout canary should trigger a rerun
+  before a conclusion is recorded.

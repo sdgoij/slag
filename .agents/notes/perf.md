@@ -1590,7 +1590,8 @@ The steady `string` row regressed 47.31 → 88.975 ns/op on VM2 compared with
 the 2026-12-14 record (default stayed ~122 ns/op), a 1.88x VM2 regression
 against that record. The other steady rows held or improved slightly.
 
-Direct feature rows (`scratch/vm2-feature-bench/`, same binary, min of 3):
+Direct feature rows (`tools/steady/features/`, run with
+`node tools/steady/run.js --bin target/release/slag.exe --suite features --compare-env SLAG_VM=2 --rounds 3 --mode jitless`):
 
 | feature row | default ms | VM2 ms | default/VM2 | verdict |
 |---|---:|---:|---:|---|
