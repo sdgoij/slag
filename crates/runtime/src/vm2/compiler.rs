@@ -3290,16 +3290,17 @@ impl Compiler {
             if sync {
                 self.emit_script_reload();
             }
-        } else if let Some(intrinsic) = intrinsic {
-            if sync {
-                self.emit_script_flush();
-            }
+        } else if let Some(intrinsic) = intrinsic
+            && (!sync || self.script_flushes.len() < usize::from(u16::MAX))
+        {
             let site = self.alloc_call_site();
-            let imm = intrinsic as u32 | (site << 8);
-            self.emit_imm(op::CALL_INTRINSIC, dest, block, argc as u8, imm);
+            let mut imm = intrinsic as u32 | (site << 8);
             if sync {
-                self.emit_script_reload();
+                let pairs = self.script_flush_pairs();
+                let table = self.intern_script_flush(pairs);
+                imm |= (table + 1) << 16;
             }
+            self.emit_imm(op::CALL_INTRINSIC, dest, block, argc as u8, imm);
         } else {
             if sync {
                 self.emit_script_flush();
@@ -10535,6 +10536,31 @@ mod tests {
         assert_eq!(chunk.script_slots.len(), 2);
         assert!(!chunk_has_op(&chunk, op::SCRIPT_RELOAD));
         assert_eq!(chunk.script_flushes.len(), 1);
+    }
+
+    #[test]
+    fn intrinsic_calls_embed_script_sync_in_the_immediate() {
+        let chunk = compile(
+            "var str = 'abcdefghijklmnopqrstuvwxyz012345';\n\
+             var s = 0;\n\
+             for (var i = 0; i < 4; i++) { s += str.charCodeAt(i & 31); }\n\
+             s",
+        )
+        .expect("compile");
+        assert_eq!(chunk.script_slots.len(), 3);
+        let mut found = false;
+        let mut ip = 0;
+        while ip < chunk.code.len() {
+            let (opcode, _, _, _) = super::super::bytecode::unpack(chunk.code[ip]);
+            let has_imm = super::super::bytecode::has_imm(opcode);
+            if opcode == op::CALL_INTRINSIC {
+                let imm = chunk.code[ip + 1];
+                assert!(imm >> 16 != 0, "intrinsic call must carry its flush table");
+                found = true;
+            }
+            ip += 1 + usize::from(has_imm);
+        }
+        assert!(found, "string workload compiles an intrinsic call");
     }
 
     #[test]

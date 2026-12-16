@@ -1649,3 +1649,29 @@ array 31.424 (1.28x), string 94.905 (1.32x). `call` no longer lags default;
 Gates: runtime lib suite 1493 passed; corpus differential 83 workloads, 0
 mismatches; test262 under `SLAG_VM=2`: full language 23726/23726, annexB
 1086/1086; clippy -D warnings and cargo fmt clean.
+
+## 2026-12-16 — P2: intrinsic calls keep the sync-free matched path
+
+The 2026-12-15 intrinsic-member-call rework moved `CALL_INTRINSIC`'s script
+sync from the instruction immediate to explicit `SCRIPT_FLUSH`/`SCRIPT_RELOAD`
+ops around every call. The steady `string` loop therefore flushed `s` and
+reloaded all three script slots each iteration even though the call resolved
+to the matched `charCodeAt` intrinsic and ran no user code. The compiler now
+encodes the flush table in the immediate again (`intrinsic | site << 8 |
+(table + 1) << 16`, with the old explicit-op fallback when the 16-bit field
+would overflow). The executor already had both halves: matched calls skip the
+sync, and a mismatch falls back to `call_intrinsic_slow`, which flushes before
+and reloads after the call.
+
+Same binary, `--suite steady --compare-env SLAG_VM=2 --rounds 5 --mode
+jitless` (noisy host; runner prints spreads): arith 8.953 ns/op (1.61x over
+default), prop_read 2.258 (1.37x), prop_write 11.549 (1.49x), call 46.613
+(1.03x), array 33.557 (1.25x), string 58.476 (2.18x, down from 94.905). The
+residual vs the 2026-12-14 47.31 ns/op string record tracks the same VM2-only
+drift on array and call (15-24%) while default stayed flat, so it is dispatch
+layout growth rather than script sync.
+
+Gates: runtime lib suite 1494 passed (new compile test checks the embedded
+flush table); corpus differential 83 workloads, 0 mismatches; test262 under
+`SLAG_VM=2`: full language 23726/23726, annexB 1086/1086; clippy -D warnings
+and cargo fmt clean.

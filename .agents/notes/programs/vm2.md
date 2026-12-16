@@ -67,8 +67,8 @@ jitless`:
 
 Steady rows (`--suite steady`, same flags): arith 8.568 ns/op (1.58x over
 default), prop_read 2.111 (1.35x), prop_write 11.211 (1.48x), call 45.493
-(1.04x), array 31.424 (1.28x), string 94.905 (1.32x). The `string` row is
-still ~2x worse than the 2026-12-14 record, which is P2.
+(1.04x), array 31.424 (1.28x), string 94.905 (1.32x). The `string` row was
+still ~2x worse than the 2026-12-14 record, which became P2.
 
 What fixed it: VM2 had disabled `GlobalCells` for any body chunk containing
 a class (`chunk.classes.is_empty()`), so top-level scripts with classes lost
@@ -80,6 +80,42 @@ Base constructors with fields/private methods/decorator initializers now
 use the VM2 construct fast path and run `InitializeInstanceElements` in
 `new_op` before the constructor frame; derived constructors still initialize
 through `SUPER_CALL`.
+
+## P2 result, 2026-12-16
+
+Root cause: the 2026-12-15 intrinsic-member-call rework changed `CALL_INTRINSIC`
+from carrying its script flush table in the immediate to explicit
+`SCRIPT_FLUSH`/`SCRIPT_RELOAD` ops around every call. That is correct but made
+the steady `string` loop flush `s` and reload all three script slots on every
+iteration, even when the call resolved to the matched `charCodeAt` intrinsic
+and ran no user code. The executor still supports the imm-embedded table:
+matched intrinsic calls stay sync-free, and a mismatch falls back to
+`call_intrinsic_slow` which flushes and reloads synchronously. Restored the
+compiler encoding (`intrinsic | site << 8 | (table + 1) << 16`), keeping the
+explicit-op fallback when the flush table would exceed the 16-bit field.
+
+Same binary, `--suite steady --compare-env SLAG_VM=2 --rounds 5 --mode
+jitless` (host was noisy; spreads printed by the runner):
+
+| row | default ns/op | VM2 ns/op | default/VM2 | VM2 prior |
+|---|---:|---:|---:|---:|
+| arith | 14.418 | 8.953 | 1.610 | 8.568 |
+| prop_read | 3.095 | 2.258 | 1.371 | 2.111 |
+| prop_write | 17.164 | 11.549 | 1.486 | 11.211 |
+| call | 47.973 | 46.613 | 1.029 | 45.493 |
+| array | 41.764 | 33.557 | 1.245 | 31.424 |
+| string | 127.522 | 58.476 | 2.181 | 94.905 |
+
+`string` improved 94.9 → 58.5 ns/op (1.62x) against the same-binary default.
+The residual against the 2026-12-14 47.31 ns/op record is shared with `array`
+and `call` (VM2-only drift of 15-24% while default stayed flat), i.e. hot-loop
+layout growth from the fallback-family opcodes, not script sync; it stays
+listed under the measurement gaps below.
+
+Gates: runtime lib suite 1494 passed (new compile test pins the embedded flush
+table); corpus differential 83 workloads, 0 mismatches; test262 under
+`SLAG_VM=2`: full language 23726/23726, annexB 1086/1086; clippy -D warnings and
+cargo fmt clean.
 
 ## Completed fallback slices (correctness first)
 
@@ -100,7 +136,7 @@ through `SUPER_CALL`.
 |---|---|---|---|
 | P0 | Promote feature referee rows into tracked tooling; enforce a perf line on every VM2 slice | rows runnable from clean checkout; checksums stable | **done** (`tools/steady/features/`, `run.js --suite/--compare-env`) |
 | P1 | Fix VM2 class/construct/method overhead | `plain-class`, `decorators`, `fields`, `plain-field`: default/VM2 ≥ 1.00 | **done** — all six feature rows ≥ 1.015; see P1 result below |
-| P2 | Recover steady `string` and `call` layout drift | `string` back toward the 2026-12-14 47 ns/op record; `call` ≥ 1.00 | next (`call` now 1.04x; `string` still 94.9 vs 47.3 ns/op) |
+| P2 | Recover steady `string` and `call` layout drift | `string` back toward the 2026-12-14 47 ns/op record; `call` ≥ 1.00 | **done** — string 94.9 → 58.5 ns/op (2.18x default), call 1.03x; residual VM2-only layout drift vs the 47.3 record remains |
 | P3 | Remaining fallback families: async/generators (`yield`/`await`/`for await`), base constructors with fields/private/decorators, direct eval inside functions, default-derived constructors | each admitted only with a referee row ≥ 1.00 or an explicit neutral note | pending |
 | P4 | Structural design phases from `vm-design.md`: D6 object split to ~128 B, D7 single activation stack, D4 feedback cells, D9 template tier | phase-boundary same-session control; no row below phase-0 value | pending |
 
