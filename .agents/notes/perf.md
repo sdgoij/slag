@@ -1391,3 +1391,23 @@ the shared env for `() => new.target` chains. Ordinary functions keep the
 Verification: runtime lib suite 1418 passed; corpus differential 83 files, 0
 mismatches; targeted test262 under `SLAG_VM=2` expressions/new.target 14/14,
 expressions/super 94/94; clippy -D warnings and cargo fmt clean.
+
+## 2026-12-15 — VM2 super property and method access
+
+VM2 now lowers `super` property and method access. New `SUPER_THIS_CHECK`,
+`SUPER_BASE`, `SUPER_GET_NAME`/`SUPER_GET_COMPUTED`,
+`SUPER_SET_NAME`/`SUPER_SET_COMPUTED` and `SUPER_DELETE` ops back reads,
+plain/compound/logical writes, prefix/postfix updates, calls (name, computed,
+parenthesized, spread) and `delete super.x`; `SUPER_BASE`/`SUPER_THIS_CHECK`
+preserve legacy evaluation order (this check before computed keys, base
+capture before key coercion). Compiling any `super` usage forces the
+`FunctionEnv` path (`needs_this`/`captured_this`) so `get_super_base` and
+`resolve_this_binding` see the method home object and receiver; arrow
+propagation covers arrows nested in methods. `super()` constructor calls,
+tagged super templates, optional super chains and super private forms still
+fall back to IR per template; fields/static initializers remain on the
+existing runtime path.
+
+Verification: runtime lib suite 1424 passed; corpus differential 83 files, 0
+mismatches; targeted test262 under `SLAG_VM=2` `*super*` 505/505,
+statements/class/super 8/8; clippy -D warnings and cargo fmt clean.

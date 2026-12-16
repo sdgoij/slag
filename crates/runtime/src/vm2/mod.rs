@@ -4857,6 +4857,233 @@ mod tests {
     }
 
     #[test]
+    fn super_property_access_and_calls_use_receiver_this() {
+        assert_text_both(
+            r#"
+            var log = '';
+            class B {
+              constructor() { this.x = 1; this._p = 5; }
+              m(t) { return 'B.m:' + this.x + ':' + t; }
+              get g() { return 'B.g:' + this.x; }
+              set s(v) { log += 's(' + v + ',' + (this === obj) + ')'; }
+              get p() { return this._p; }
+              set p(v) { this._p = v; }
+              static sm(t) { return 'B.sm:' + this.name + ':' + t; }
+              static get sg() { return 'B.sg:' + this.name; }
+            }
+            class C extends B {
+              constructor() { super(); this.x = 2; }
+              callM(t) { return super.m(t); }
+              callMComputed(k, t) { return super[k](t); }
+              callMParen(t) { return (super.m)(t); }
+              callMSpread(t) { return super.m(...[t]); }
+              static callSM(t) { return super.sm(t); }
+              static readSG() { return super.sg; }
+              readG() { return super.g; }
+              writeS(v) { super.s = v; return log; }
+              writeP(v) { super.p = v; return this._p; }
+              compound(v) { return super.p += v; }
+              pre() { return ++super.p; }
+              post() { return super.p++; }
+              computedRead(k) { return super[k]; }
+              arrow(t) { return (() => super.m(t))(); }
+              del() {
+                try { delete super.p; return 'no'; }
+                catch (e) { return e instanceof ReferenceError ? 'ref' : 'bad'; }
+              }
+              delComputed(k) {
+                try { delete super[k]; return 'no'; }
+                catch (e) { return e instanceof ReferenceError ? 'ref' : 'bad'; }
+              }
+            }
+            var obj = new C();
+            [
+              obj.callM('a'), obj.callMComputed('m', 'b'), obj.callMParen('c'),
+              obj.callMSpread('d'), obj.arrow('f'),
+              C.callSM('e'), C.readSG(), obj.readG(), obj.writeS('q'),
+              obj.del(), obj.delComputed('p'),
+            ].join('|')
+            "#,
+            "B.m:2:a|B.m:2:b|B.m:2:c|B.m:2:d|B.m:2:f|B.sm:C:e|B.sg:C|B.g:2|s(q,true)|ref|ref",
+        );
+        assert_text_both(
+            r#"
+            class B {
+              get p() { return this._p; }
+              set p(v) { this._p = v; }
+            }
+            class C extends B {
+              constructor() { super(); this._p = 5; }
+              writeP(v) { super.p = v; return this._p; }
+              compound(v) { return super.p += v; }
+              pre() { return ++super.p; }
+              post() { return super.p++; }
+              computedRead(k) { return super[k]; }
+            }
+            var obj = new C();
+            [obj.writeP(7), obj.compound(3), obj.pre(), obj.post(), obj.computedRead('p')].join('|')
+            "#,
+            "7|10|11|11|12",
+        );
+        assert_text_both(
+            r#"
+            var log = '';
+            class B {
+              get p() { return this._p; }
+              set p(v) { this._p = v; }
+            }
+            class C extends B {
+              constructor() { super(); this._p = 0; }
+              andAssign(v) { return super.p &&= (log += 'A', v); }
+              orAssign(v) { return super.p ||= (log += 'O', v); }
+              nullishAssign(v) { return super.p ??= (log += 'N', v); }
+              writeP(v) { super.p = v; }
+              readP() { return super.p; }
+            }
+            var c = new C();
+            var a = [c.andAssign(9), c.readP()].join(':');
+            log = '';
+            var b = [c.orAssign(5), c.readP(), log].join(':');
+            c.writeP(6);
+            log = '';
+            var d = [c.nullishAssign(8), c.readP(), log].join(':');
+            c.writeP(null);
+            log = '';
+            var e = [c.nullishAssign(4), c.readP(), log].join(':');
+            [a, b, d, e].join('|')
+            "#,
+            "0:0|5:5:O|6:6:|4:4:N",
+        );
+    }
+
+    #[test]
+    fn super_deep_chain_and_static_and_accessor_inheritance() {
+        assert_text_both(
+            r#"
+            class A {
+              constructor() { this.tag = 'A'; }
+              m() { return 'A' + this.tag; }
+              get v() { return 'Av'; }
+              static sm() { return 'sA'; }
+            }
+            class B extends A {
+              constructor() { super(); this.tag += 'B'; }
+              m() { return 'B>' + super.m(); }
+              get v() { return 'Bv>' + super.v; }
+              static sm() { return 'sB>' + super.sm(); }
+            }
+            class C extends B {
+              constructor() { super(); this.tag += 'C'; }
+              m() { return 'C>' + super.m(); }
+              get v() { return 'Cv>' + super.v; }
+              static sm() { return 'sC>' + super.sm(); }
+            }
+            var c = new C();
+            [c.m(), C.sm(), c.v, c.tag].join('|')
+            "#,
+            "C>B>AABC|sC>sB>sA|Cv>Bv>Av|ABC",
+        );
+    }
+
+    #[test]
+    fn super_in_object_methods_arrows_base_constructor_and_derived_fallback() {
+        assert_text_both(
+            r#"
+            var proto = { m() { return 'proto:' + this.x; }, get g() { return 'g:' + this.x; } };
+            var obj = {
+              __proto__: proto,
+              x: 3,
+              m() { return 'obj:' + super.m(); },
+              ar() { return (() => super.m())(); },
+              get gg() { return super.g; },
+            };
+            [obj.m(), obj.ar(), obj.gg].join('|')
+            "#,
+            "obj:proto:3|proto:3|g:3",
+        );
+        assert_text_both(
+            r#"
+            var captured = '';
+            class B {
+              constructor() { captured = super.toString(); this.ok = captured === '[object Object]'; }
+              static s() { return super.toString === Object.prototype.toString ? 'o' : 'f'; }
+            }
+            var b = new B();
+            [b.ok, B.s(), b instanceof B].join('|')
+            "#,
+            "true|f|true",
+        );
+        assert_text_both(
+            r#"
+            class B { constructor(x) { this.x = x; } m() { return this.x; } }
+            class D extends B { constructor(x) { super(x); } n() { return super.m() + 1; } }
+            var d = new D(4);
+            [d.x, d.n(), d instanceof B].join('|')
+            "#,
+            "4|5|true",
+        );
+    }
+
+    #[test]
+    fn super_computed_key_ordering_matches_the_super_base_capture() {
+        assert_text_both(
+            r#"
+            var proto = { p: 'ok' };
+            var proto2 = { p: 'bad' };
+            var obj = { __proto__: proto, m() { return super[key]; } };
+            var key = { toString() { Object.setPrototypeOf(obj, proto2); return 'p'; } };
+            obj.m()
+            "#,
+            "ok",
+        );
+        assert_text_both(
+            r#"
+            var result = '';
+            var proto = { set p(v) { result = 'ok'; } };
+            var proto2 = { set p(v) { result = 'bad'; } };
+            var obj = { __proto__: proto, m() { super[key] = 10; } };
+            var key = { toString() { Object.setPrototypeOf(obj, proto2); return 'p'; } };
+            obj.m();
+            result
+            "#,
+            "ok",
+        );
+        assert_number_both(
+            r#"
+            var proto = { p: 1 };
+            var proto2 = { p: -1 };
+            var obj = { __proto__: proto, m() { return super[key] += 1; } };
+            var key = { toString() { Object.setPrototypeOf(obj, proto2); return 'p'; } };
+            obj.m()
+            "#,
+            2.0,
+        );
+        assert_number_both(
+            r#"
+            var proto = { p: 1 };
+            var proto2 = { p: -1 };
+            var obj = { __proto__: proto, m() { return ++super[key]; } };
+            var key = { toString() { Object.setPrototypeOf(obj, proto2); return 'p'; } };
+            obj.m()
+            "#,
+            2.0,
+        );
+        assert_text_both(
+            r#"
+            var caught, evaluated = false;
+            class C extends Object {
+              constructor() {
+                try { super[(evaluated = true, 'x')]; } catch (e) { caught = e; }
+              }
+            }
+            try { new C(); } catch (_) {}
+            [caught instanceof ReferenceError, evaluated].join('|')
+            "#,
+            "true|false",
+        );
+    }
+
+    #[test]
     fn class_name_binding_shadows_enclosing_locals_in_heritage_and_keys() {
         assert_number_both(
             r#"

@@ -1624,6 +1624,14 @@ impl Compiler {
         }
     }
 
+    fn mark_super_env(&mut self) {
+        // `super` resolves the running method's FunctionEnv home object and
+        // this binding, so the frame must create one instead of rewriting
+        // `this` into a direct slot.
+        self.needs_this = true;
+        self.captured_this = true;
+    }
+
     fn compile_tagged_template(
         &mut self,
         tag: &Expr,
@@ -1632,6 +1640,14 @@ impl Compiler {
         let mut tag = tag;
         while let ExprKind::Paren(inner) = &tag.kind {
             tag = inner;
+        }
+        if matches!(&unwrap_paren_expr(tag).kind, ExprKind::Super)
+            || matches!(
+                &unwrap_paren_expr(tag).kind,
+                ExprKind::Member(member) if matches!(member.object.kind, ExprKind::Super)
+            )
+        {
+            return self.unsupported("tagged super template");
         }
         let substitutions = quasi.exprs.len();
         let argc = substitutions.saturating_add(1);
@@ -1790,7 +1806,28 @@ impl Compiler {
 
     fn compile_delete_member(&mut self, member: &MemberExpr, dest: u8) -> Result<(), JsError> {
         if matches!(member.object.kind, ExprKind::Super) {
-            return self.unsupported("`super`");
+            if member.optional || chain_has_optional(&member.object) {
+                return self.unsupported("optional chaining");
+            }
+            self.mark_super_env();
+            let mark = self.next_reg;
+            match &member.property {
+                MemberProperty::Name(_) => {}
+                MemberProperty::Computed(key) => {
+                    self.emit(op::SUPER_THIS_CHECK, 0, 0, 0);
+                    self.compile_expr(key)?;
+                    self.emit(op::SUPER_DELETE, 0, 0, 0);
+                    self.next_reg = mark.max(self.locals_top);
+                    return Ok(());
+                }
+                MemberProperty::Private(_) => {
+                    return self.unsupported("super private member");
+                }
+            }
+            self.emit(op::SUPER_THIS_CHECK, 0, 0, 0);
+            self.emit(op::SUPER_DELETE, 0, 0, 0);
+            self.next_reg = mark.max(self.locals_top);
+            return Ok(());
         }
         if member.optional || chain_has_optional(&member.object) {
             return self.compile_delete_optional_member(member, dest);
@@ -2061,6 +2098,9 @@ impl Compiler {
         if member.optional {
             return self.unsupported("optional chaining");
         }
+        if matches!(member.object.kind, ExprKind::Super) {
+            return self.compile_assign_super(assign, member, value, discard);
+        }
         if matches!(assign, AssignOp::Assign)
             && self.is_function
             && !self.is_arrow
@@ -2197,6 +2237,9 @@ impl Compiler {
             ExprKind::Member(member) => {
                 if member.optional {
                     return self.unsupported("optional chaining");
+                }
+                if matches!(member.object.kind, ExprKind::Super) {
+                    return self.compile_update_super(update, prefix, member);
                 }
                 let dest = self.alloc()?;
                 let base = self.next_reg;
@@ -2357,6 +2400,9 @@ impl Compiler {
         if member.optional {
             return self.unsupported("optional chaining");
         }
+        if matches!(member.object.kind, ExprKind::Super) {
+            return self.compile_super_member(member);
+        }
         if let Some(slot) = self.builder.as_ref().map(|ctx| ctx.slot)
             && let MemberProperty::Name(atom) = &member.property
             && *atom == crux::string::length_atom()
@@ -2377,6 +2423,192 @@ impl Compiler {
         let object = self.compile_expr(&member.object)?;
         let key = self.compile_key(member)?;
         self.emit_get(dest, object, &key);
+        self.next_reg = base;
+        Ok(dest)
+    }
+
+    fn compile_super_member(&mut self, member: &MemberExpr) -> Result<u8, JsError> {
+        if member.optional || chain_has_optional(&member.object) {
+            return self.unsupported("optional chaining");
+        }
+        self.mark_super_env();
+        let dest = self.alloc()?;
+        let base = self.next_reg;
+        match &member.property {
+            MemberProperty::Name(atom) => {
+                let base_reg = self.alloc()?;
+                self.emit(op::SUPER_BASE, base_reg, 0, 0);
+                self.emit_imm(op::SUPER_GET_NAME, dest, base_reg, 0, *atom);
+            }
+            MemberProperty::Computed(key) => {
+                let base_reg = self.alloc()?;
+                self.emit(op::SUPER_THIS_CHECK, 0, 0, 0);
+                let key_reg = self.compile_expr(key)?;
+                self.emit(op::SUPER_BASE, base_reg, 0, 0);
+                self.emit(op::SUPER_GET_COMPUTED, dest, base_reg, key_reg);
+            }
+            MemberProperty::Private(_) => return self.unsupported("super private member"),
+        }
+        self.next_reg = base;
+        Ok(dest)
+    }
+
+    fn compile_super_member_callee(
+        &mut self,
+        member: &MemberExpr,
+        block: u8,
+    ) -> Result<(), JsError> {
+        if member.optional || chain_has_optional(&member.object) {
+            return self.unsupported("optional chaining");
+        }
+        self.mark_super_env();
+        let mark = self.next_reg;
+        let base_reg = self.alloc()?;
+        match &member.property {
+            MemberProperty::Name(atom) => {
+                self.emit(op::LOAD_THIS, block + 1, 0, 0);
+                self.emit(op::SUPER_BASE, base_reg, 0, 0);
+                self.emit_imm(op::SUPER_GET_NAME, block, base_reg, 0, *atom);
+            }
+            MemberProperty::Computed(key) => {
+                self.emit(op::LOAD_THIS, block + 1, 0, 0);
+                let key_reg = self.compile_expr(key)?;
+                self.emit(op::SUPER_BASE, base_reg, 0, 0);
+                self.emit(op::SUPER_GET_COMPUTED, block, base_reg, key_reg);
+            }
+            MemberProperty::Private(_) => return self.unsupported("super private member"),
+        }
+        self.next_reg = mark;
+        Ok(())
+    }
+
+    fn convert_super_key(&mut self, key: &SuperKey) {
+        if let SuperKey::Computed(register) = key {
+            self.emit(op::TO_PROPERTY_KEY, *register, *register, 0);
+        }
+    }
+
+    fn emit_super_get(&mut self, dest: u8, base_reg: u8, key: &SuperKey) {
+        match key {
+            SuperKey::Name(atom) => {
+                self.emit_imm(op::SUPER_GET_NAME, dest, base_reg, 0, *atom);
+            }
+            SuperKey::Computed(register) => {
+                self.emit(op::SUPER_GET_COMPUTED, dest, base_reg, *register);
+            }
+        }
+    }
+
+    fn emit_super_set(&mut self, base_reg: u8, key: &SuperKey, value: u8) {
+        match key {
+            SuperKey::Name(atom) => {
+                self.emit_imm(op::SUPER_SET_NAME, base_reg, value, 0, *atom);
+            }
+            SuperKey::Computed(register) => {
+                self.emit(op::SUPER_SET_COMPUTED, base_reg, *register, value);
+            }
+        }
+    }
+
+    fn compile_assign_super(
+        &mut self,
+        assign: AssignOp,
+        member: &MemberExpr,
+        value: &Expr,
+        discard: bool,
+    ) -> Result<u8, JsError> {
+        if member.optional || chain_has_optional(&member.object) {
+            return self.unsupported("optional chaining");
+        }
+        if matches!(&member.property, MemberProperty::Private(_)) {
+            return self.unsupported("super private member");
+        }
+        self.mark_super_env();
+        let dest = self.alloc()?;
+        let base = self.next_reg;
+        let base_reg = self.alloc()?;
+        self.emit(op::SUPER_BASE, base_reg, 0, 0);
+        let key = match &member.property {
+            MemberProperty::Name(atom) => SuperKey::Name(*atom),
+            MemberProperty::Computed(expr) => SuperKey::Computed(self.compile_expr(expr)?),
+            MemberProperty::Private(_) => unreachable!("rejected above"),
+        };
+        match assign {
+            AssignOp::Assign => {
+                let value_reg = self.compile_expr(value)?;
+                self.emit_super_set(base_reg, &key, value_reg);
+                if !discard {
+                    self.emit(op::MOVE, dest, value_reg, 0);
+                }
+            }
+            AssignOp::AndAssign | AssignOp::OrAssign | AssignOp::NullishAssign => {
+                self.convert_super_key(&key);
+                let old = self.alloc()?;
+                self.emit_super_get(old, base_reg, &key);
+                self.emit(op::MOVE, dest, old, 0);
+                let skip = self.emit_logical_skip(assign, old);
+                let new_value = self.compile_expr(value)?;
+                self.emit_super_set(base_reg, &key, new_value);
+                self.emit(op::MOVE, dest, new_value, 0);
+                let end = self.here();
+                self.patch(skip, end);
+            }
+            _ => {
+                self.convert_super_key(&key);
+                let old = self.alloc()?;
+                self.emit_super_get(old, base_reg, &key);
+                let value_reg = self.compile_expr(value)?;
+                let binary = binary_opcode(crate::expr::compound_binary(assign));
+                self.emit(binary, dest, old, value_reg);
+                self.emit_super_set(base_reg, &key, dest);
+            }
+        }
+        self.next_reg = base;
+        Ok(dest)
+    }
+
+    fn compile_update_super(
+        &mut self,
+        update: UpdateOp,
+        prefix: bool,
+        member: &MemberExpr,
+    ) -> Result<u8, JsError> {
+        if member.optional || chain_has_optional(&member.object) {
+            return self.unsupported("optional chaining");
+        }
+        if matches!(&member.property, MemberProperty::Private(_)) {
+            return self.unsupported("super private member");
+        }
+        self.mark_super_env();
+        let opcode = match update {
+            UpdateOp::Increment => op::INC,
+            UpdateOp::Decrement => op::DEC,
+        };
+        let dest = self.alloc()?;
+        let base = self.next_reg;
+        let base_reg = self.alloc()?;
+        self.emit(op::SUPER_BASE, base_reg, 0, 0);
+        let key = match &member.property {
+            MemberProperty::Name(atom) => SuperKey::Name(*atom),
+            MemberProperty::Computed(expr) => {
+                let register = self.compile_expr(expr)?;
+                self.emit(op::TO_PROPERTY_KEY, register, register, 0);
+                SuperKey::Computed(register)
+            }
+            MemberProperty::Private(_) => unreachable!("rejected above"),
+        };
+        let old = self.alloc()?;
+        self.emit_super_get(old, base_reg, &key);
+        self.emit(op::TO_NUMERIC, dest, old, 0);
+        if prefix {
+            self.emit(opcode, dest, 0, 0);
+            self.emit_super_set(base_reg, &key, dest);
+        } else {
+            let next = self.alloc()?;
+            self.emit(op::MOVE, next, dest, 0);
+            self.emit(opcode, next, 0, 0);
+            self.emit_super_set(base_reg, &key, next);
+        }
         self.next_reg = base;
         Ok(dest)
     }
@@ -2403,18 +2635,26 @@ impl Compiler {
     }
 
     fn compile_spread_call(&mut self, call: &syntax::ast::CallExpr) -> Result<u8, JsError> {
+        if matches!(unwrap_paren_expr(&call.callee).kind, ExprKind::Super) {
+            return self.unsupported("`super()`");
+        }
         let sync = self.script_sync_point(&call.callee);
         let dest = self.alloc()?;
         let base = self.next_reg;
         let block = self.alloc_range(3)?;
         match &call.callee.kind {
-            ExprKind::Member(member) if !matches!(member.object.kind, ExprKind::Super) => {
+            ExprKind::Member(member) if matches!(member.object.kind, ExprKind::Super) => {
+                self.compile_super_member_callee(member, block)?;
+            }
+            ExprKind::Member(member) => {
                 self.compile_member_callee(member, block)?;
             }
             _ => {
                 if let ExprKind::Member(member) = &unwrap_paren_expr(&call.callee).kind
-                    && !matches!(member.object.kind, ExprKind::Super)
+                    && matches!(member.object.kind, ExprKind::Super)
                 {
+                    self.compile_super_member_callee(member, block)?;
+                } else if let ExprKind::Member(member) = &unwrap_paren_expr(&call.callee).kind {
                     self.compile_member_callee(member, block)?;
                 } else {
                     self.compile_expr_to(&call.callee, block)?;
@@ -2486,6 +2726,9 @@ impl Compiler {
         if call.optional {
             return self.unsupported("optional calls");
         }
+        if matches!(unwrap_paren_expr(&call.callee).kind, ExprKind::Super) {
+            return self.unsupported("`super()`");
+        }
         if call
             .args
             .iter()
@@ -2504,6 +2747,11 @@ impl Compiler {
         let mut intrinsic = None;
         let mut apply_kind = None;
         match &call.callee.kind {
+            ExprKind::Member(member)
+                if !member.optional && matches!(member.object.kind, ExprKind::Super) =>
+            {
+                self.compile_super_member_callee(member, block)?;
+            }
             ExprKind::Member(member) if !member.optional => {
                 self.compile_expr_to(&member.object, block + 1)?;
                 match &member.property {
@@ -2531,9 +2779,12 @@ impl Compiler {
                 }
             }
             _ => {
-                if let ExprKind::Member(member) = &unwrap_paren_expr(&call.callee).kind
-                    && !matches!(member.object.kind, ExprKind::Super)
+                let unwrapped = unwrap_paren_expr(&call.callee);
+                if let ExprKind::Member(member) = &unwrapped.kind
+                    && matches!(member.object.kind, ExprKind::Super)
                 {
+                    self.compile_super_member_callee(member, block)?;
+                } else if let ExprKind::Member(member) = &unwrapped.kind {
                     self.compile_member_callee(member, block)?;
                 } else {
                     self.compile_expr_to(&call.callee, block)?;
@@ -8696,6 +8947,12 @@ enum Key {
     Private(crux::AtomId),
 }
 
+/// A super property key operand (private super properties are declined).
+enum SuperKey {
+    Name(crux::AtomId),
+    Computed(u8),
+}
+
 enum PreparedTarget {
     Local {
         atom: crux::AtomId,
@@ -9516,6 +9773,147 @@ mod tests {
             assert!(site.elements[0].is_none(), "storage field has no template");
             assert!(site.elements[1].is_some(), "getter has a template");
             assert!(site.elements[2].is_some(), "setter has a template");
+        }
+    }
+
+    fn collect_chunk_ops(chunk: &Chunk, ops: &mut Vec<u8>) {
+        let mut ip = 0;
+        while ip < chunk.code.len() {
+            let (opcode, _, _, _) = super::super::bytecode::unpack(chunk.code[ip]);
+            ops.push(opcode);
+            ip += 1 + usize::from(super::super::bytecode::has_imm(opcode));
+        }
+    }
+
+    #[test]
+    fn super_forms_lower_to_super_ops_and_force_function_env() {
+        let chunk = compile(
+            "class A {\n\
+               constructor() { super.toString(); }\n\
+               m() { return super.x; }\n\
+             }\n\
+             class B extends A {\n\
+               readName() { return super.y; }\n\
+               readComputed(k) { return super[k]; }\n\
+               callName() { return super.m(); }\n\
+               callComputed(k) { return super[k](); }\n\
+               callParen() { return (super.m)(); }\n\
+               callSpread(a) { return super.m(...a); }\n\
+               assignName(v) { return super.y = v; }\n\
+               assignComputed(k, v) { return super[k] = v; }\n\
+               compoundName(v) { return super.y += v; }\n\
+               compoundComputed(k, v) { return super[k] += v; }\n\
+               updateName() { return ++super.y; }\n\
+               updateComputed(k) { return super[k]--; }\n\
+               andName(v) { return super.y &&= v; }\n\
+               orComputed(k, v) { return super[k] ||= v; }\n\
+               nullishName(v) { return super.y ??= v; }\n\
+               deleteName() { return delete super.y; }\n\
+               deleteComputed(k) { return delete super[k]; }\n\
+               get g() { return super.y; }\n\
+               set s(v) { super.y = v; }\n\
+             }",
+        )
+        .expect("compile");
+        fn walk(chunk: &Chunk, saw: &mut [bool; 7]) {
+            let mut ops = Vec::new();
+            collect_chunk_ops(chunk, &mut ops);
+            let mut has_super_op = false;
+            for opcode in ops {
+                let slot = match opcode {
+                    op::SUPER_THIS_CHECK => Some(0),
+                    op::SUPER_BASE => Some(1),
+                    op::SUPER_GET_NAME => Some(2),
+                    op::SUPER_GET_COMPUTED => Some(3),
+                    op::SUPER_SET_NAME => Some(4),
+                    op::SUPER_SET_COMPUTED => Some(5),
+                    op::SUPER_DELETE => Some(6),
+                    _ => None,
+                };
+                if let Some(slot) = slot {
+                    saw[slot] = true;
+                    has_super_op = true;
+                }
+            }
+            if has_super_op {
+                assert!(chunk.needs_this, "super body must force a FunctionEnv");
+                assert!(chunk.this_slot.is_none(), "super body must skip this_slot");
+                assert!(!chunk.context_free);
+            }
+            for template in &chunk.functions {
+                assert!(!template.fallback, "super method must stay on VM2");
+                walk(&template.chunk, saw);
+            }
+        }
+        let mut saw = [false; 7];
+        walk(&chunk, &mut saw);
+        for (index, seen) in saw.iter().enumerate() {
+            assert!(*seen, "missing super op slot {index}");
+        }
+
+        let arrow =
+            compile("class C { m() { return () => super.x; } }").expect("compile arrow super");
+        let method = arrow
+            .functions
+            .iter()
+            .find(|template| !template.chunk.functions.is_empty())
+            .expect("method with arrow");
+        assert!(!method.fallback);
+        assert!(method.chunk.needs_this, "arrow super forces method env");
+        assert!(method.chunk.this_slot.is_none());
+        let inner = &method.chunk.functions[0];
+        assert!(!inner.fallback);
+        assert!(inner.chunk.needs_this);
+        let mut ops = Vec::new();
+        collect_chunk_ops(&inner.chunk, &mut ops);
+        assert!(ops.contains(&op::SUPER_GET_NAME));
+
+        let object = compile("var o = { m() { return super.x; }, get g() { return super.y; } };")
+            .expect("compile object super");
+        let method = object
+            .functions
+            .iter()
+            .find(|template| {
+                !template.fallback && {
+                    let mut ops = Vec::new();
+                    collect_chunk_ops(&template.chunk, &mut ops);
+                    ops.contains(&op::SUPER_GET_NAME)
+                }
+            })
+            .expect("object method super lowers natively");
+        assert!(method.chunk.needs_this);
+    }
+
+    #[test]
+    fn super_call_declines_derived_constructor_but_method_lowers() {
+        for source in [
+            "class B { m() { return 1; } } class D extends B { constructor() { super(); } n() { return super.m(); } }",
+            "class B { m() { return 1; } } class D extends B { constructor() { super(...[1]); } n() { return super.m(); } }",
+        ] {
+            let chunk = compile(source).expect("compile");
+            assert!(
+                chunk.functions.iter().any(|template| template.fallback),
+                "derived constructor must fall back: {source}"
+            );
+            let native = chunk.functions.iter().any(|template| {
+                if template.fallback {
+                    return false;
+                }
+                let mut ops = Vec::new();
+                collect_chunk_ops(&template.chunk, &mut ops);
+                ops.contains(&op::SUPER_GET_NAME)
+            });
+            assert!(native, "super method must lower natively: {source}");
+        }
+        for source in [
+            "class C { m() { return super.tag`x`; } }",
+            "class C { m() { return super.m?.(); } }",
+        ] {
+            let chunk = compile(source).expect("compile");
+            assert!(
+                chunk.functions[0].fallback,
+                "exotic super form must decline VM2: {source}"
+            );
         }
     }
 }

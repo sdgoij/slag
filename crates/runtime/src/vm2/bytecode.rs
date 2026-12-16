@@ -447,6 +447,20 @@ pub mod op {
     pub const PRIVATE_IN: u8 = SET_PRIVATE + 1;
     /// `r[a] = GetNewTarget()`.
     pub const LOAD_NEW_TARGET: u8 = PRIVATE_IN + 1;
+    /// Throw a ReferenceError when the running `this` binding is uninitialized.
+    pub const SUPER_THIS_CHECK: u8 = LOAD_NEW_TARGET + 1;
+    /// `r[a] = GetSuperBase()` after the this-binding check.
+    pub const SUPER_BASE: u8 = SUPER_THIS_CHECK + 1;
+    /// `r[a] = super[name[imm]]` through base `r[b]`.
+    pub const SUPER_GET_NAME: u8 = SUPER_BASE + 1;
+    /// `r[a] = super[r[c]]` through base `r[b]`.
+    pub const SUPER_GET_COMPUTED: u8 = SUPER_GET_NAME + 1;
+    /// `super[name[imm]] = r[b]` through base `r[a]`.
+    pub const SUPER_SET_NAME: u8 = SUPER_GET_COMPUTED + 1;
+    /// `super[r[b]] = r[c]` through base `r[a]`.
+    pub const SUPER_SET_COMPUTED: u8 = SUPER_SET_NAME + 1;
+    /// `delete super.x` — throw a ReferenceError.
+    pub const SUPER_DELETE: u8 = SUPER_SET_COMPUTED + 1;
 }
 
 const MAX_SUPER_STEPS: usize = 9;
@@ -953,6 +967,8 @@ pub const fn has_imm(opcode: u8) -> bool {
             | op::GET_PRIVATE
             | op::SET_PRIVATE
             | op::PRIVATE_IN
+            | op::SUPER_GET_NAME
+            | op::SUPER_SET_NAME
     ) || (opcode >= op::SUPER_FIRST && opcode <= op::SUPER_LAST)
 }
 

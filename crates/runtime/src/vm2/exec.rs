@@ -1296,6 +1296,34 @@ fn run_frame(
             op::LOAD_NEW_TARGET => {
                 regs[a] = crate::context::get_new_target(agent)?;
             }
+            op::SUPER_THIS_CHECK => {
+                crate::context::resolve_this_binding(agent)?;
+            }
+            op::SUPER_BASE => {
+                crate::context::resolve_this_binding(agent)?;
+                regs[a] = crate::context::get_super_base(agent)?;
+            }
+            op::SUPER_GET_NAME => {
+                let atom = imm!();
+                super_get_name_reg(agent, regs, a, b, atom)?;
+            }
+            op::SUPER_GET_COMPUTED => {
+                super_get_computed_reg(agent, regs, a, b, c)?;
+            }
+            op::SUPER_SET_NAME => {
+                let atom = imm!();
+                super_set_name_reg(agent, regs, a, b, atom, strict)?;
+            }
+            op::SUPER_SET_COMPUTED => {
+                super_set_computed_reg(agent, regs, a, b, c, strict)?;
+            }
+            op::SUPER_DELETE => {
+                return Err(JsError::new(
+                    ErrorKind::ReferenceError,
+                    "Unsupported reference to 'super'".into(),
+                )
+                .into());
+            }
             op::TYPEOF_NAME => {
                 let index = imm!();
                 regs[a] = typeof_name(agent, chunk, env, index, strict)?;
@@ -5972,6 +6000,96 @@ fn put_property(
         name,
         strict,
         this_value: None,
+        private_name: None,
+    };
+    put_value(agent, &reference, value)
+}
+
+fn super_get_name_reg(
+    agent: &mut crate::agent::Agent,
+    registers: &mut [Value],
+    dest: usize,
+    base_slot: usize,
+    atom: crux::AtomId,
+) -> Result<(), JsError> {
+    let base = registers[base_slot];
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_value(base);
+    let this = crate::context::resolve_this_binding(agent)?;
+    roots.root_value(this);
+    let value = crate::context::get_property(agent, &base, &crux::lookup(atom), this)?;
+    registers[dest] = value;
+    Ok(())
+}
+
+fn super_get_computed_reg(
+    agent: &mut crate::agent::Agent,
+    registers: &mut [Value],
+    dest: usize,
+    base_slot: usize,
+    key_slot: usize,
+) -> Result<(), JsError> {
+    let base = registers[base_slot];
+    let key_value = registers[key_slot];
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_value(base);
+    roots.root_value(key_value);
+    let key = crate::context::to_property_key(agent, &key_value)?;
+    let this = crate::context::resolve_this_binding(agent)?;
+    roots.root_value(this);
+    let value = crate::context::get_property_key(agent, &base, &key, this)?;
+    registers[dest] = value;
+    Ok(())
+}
+
+fn super_set_name_reg(
+    agent: &mut crate::agent::Agent,
+    registers: &mut [Value],
+    base_slot: usize,
+    value_slot: usize,
+    atom: crux::AtomId,
+    strict: bool,
+) -> Result<(), JsError> {
+    let base = registers[base_slot];
+    let value = registers[value_slot];
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_value(base);
+    roots.root_value(value);
+    let this = crate::context::resolve_this_binding(agent)?;
+    roots.root_value(this);
+    let reference = Reference {
+        base: ReferenceBase::Value(base),
+        name: PropertyKey::String(atom),
+        strict,
+        this_value: Some(this),
+        private_name: None,
+    };
+    put_value(agent, &reference, value)
+}
+
+fn super_set_computed_reg(
+    agent: &mut crate::agent::Agent,
+    registers: &mut [Value],
+    base_slot: usize,
+    key_slot: usize,
+    value_slot: usize,
+    strict: bool,
+) -> Result<(), JsError> {
+    let base = registers[base_slot];
+    let key_value = registers[key_slot];
+    let value = registers[value_slot];
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_value(base);
+    roots.root_value(key_value);
+    roots.root_value(value);
+    let key = crate::context::to_property_key(agent, &key_value)?;
+    let this = crate::context::resolve_this_binding(agent)?;
+    roots.root_value(this);
+    let reference = Reference {
+        base: ReferenceBase::Value(base),
+        name: key,
+        strict,
+        this_value: Some(this),
         private_name: None,
     };
     put_value(agent, &reference, value)
