@@ -461,6 +461,14 @@ pub mod op {
     pub const SUPER_SET_COMPUTED: u8 = SUPER_SET_NAME + 1;
     /// `delete super.x` — throw a ReferenceError.
     pub const SUPER_DELETE: u8 = SUPER_SET_COMPUTED + 1;
+    /// `r[a] = GetSuperConstructor()`.
+    pub const SUPER_CTOR: u8 = SUPER_DELETE + 1;
+    /// Construct `r[b]` with the arguments in `r[b+1..b+1+c]` and the running
+    /// `new.target`, then bind and return the constructed `this` in `r[a]`.
+    pub const SUPER_CALL: u8 = SUPER_CTOR + 1;
+    /// Like `SUPER_CALL`, with the arguments in the array `r[b+1]` and the
+    /// constructor in `r[b]`.
+    pub const SUPER_CALL_SPREAD: u8 = SUPER_CALL + 1;
 }
 
 const MAX_SUPER_STEPS: usize = 9;

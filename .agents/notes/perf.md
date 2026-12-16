@@ -1411,3 +1411,23 @@ existing runtime path.
 Verification: runtime lib suite 1424 passed; corpus differential 83 files, 0
 mismatches; targeted test262 under `SLAG_VM=2` `*super*` 505/505,
 statements/class/super 8/8; clippy -D warnings and cargo fmt clean.
+
+## 2026-12-15 — VM2 derived super() and construct fast path
+
+VM2 now lowers derived-constructor `super(...)` and `super(...spread)` with
+`SUPER_CTOR`, `SUPER_CALL` and `SUPER_CALL_SPREAD` (super constructor resolved
+before arguments; construct with the running `new.target`, bind `this`, then
+`initialize_instance_elements`). Derived constructor templates keep `this` in
+a `FunctionEnv`, and derived VM2 construct frames start with an uninitialized
+`this` (no pre-created object, no initial binding); `SUPER_CALL` binds it and
+subsequent `this`/super access works. Derived frame returns are validated after
+the callee frame is popped: object/function wins, `undefined` resolves the
+bound `this`, other primitives throw TypeError. The construct fast path now
+admits explicit derived constructors, including classes with fields/private
+methods/decorator initializers (initialized by `SUPER_CALL`); base constructors
+with fields/private/decorators and `default_derived` constructors stay on the
+IR path. The superclass constructor itself still runs through the IR path.
+
+Verification: runtime lib suite 1428 passed; corpus differential 83 files, 0
+mismatches; targeted test262 under `SLAG_VM=2` `*super*` 505/505,
+statements/class/subclass 145/145; clippy -D warnings and cargo fmt clean.

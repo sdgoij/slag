@@ -91,6 +91,7 @@ pub fn run(agent: &mut crate::agent::Agent, chunk: Chunk) -> Result<Value, JsErr
 const FRAME_CONTEXT_PUSHED: u8 = 1;
 const FRAME_STRICT: u8 = 2;
 const FRAME_CONSTRUCT: u8 = 4;
+const FRAME_DERIVED: u8 = 8;
 
 const LEAF_REGISTERS: usize = 256;
 
@@ -436,6 +437,34 @@ fn execute(agent: &mut crate::agent::Agent, state: &mut ExecState) -> Result<Val
                     return Err(malformed("no frame to return from"));
                 };
                 restore_class_states(agent, &mut returning.class_stack, 0);
+                let mut value = value;
+                let mut derived_error: Option<JsError> = None;
+                if returning.flags & FRAME_CONSTRUCT != 0 && returning.flags & FRAME_DERIVED != 0 {
+                    match value.kind() {
+                        ValueKind::Object(_) | ValueKind::Function(_) => {}
+                        ValueKind::Undefined => {
+                            match resolve_this_binding_from_env(returning.env) {
+                                Ok(this) => value = this,
+                                Err(error) => derived_error = Some(error),
+                            }
+                        }
+                        _ => {
+                            derived_error = Some(JsError::new(
+                                ErrorKind::TypeError,
+                                "Derived constructors may only return object or undefined".into(),
+                            ));
+                        }
+                    }
+                }
+                let derived_error = match derived_error {
+                    Some(error) if error.value.is_none() => {
+                        match crate::builtins::error::to_throwable(agent, &error) {
+                            Ok(thrown) => Some(error.with_value(thrown)),
+                            Err(conversion) => Some(conversion),
+                        }
+                    }
+                    other => other,
+                };
                 if returning.flags & FRAME_CONTEXT_PUSHED != 0 {
                     agent.roots.execution_context_stack.pop();
                 }
@@ -452,9 +481,27 @@ fn execute(agent: &mut crate::agent::Agent, state: &mut ExecState) -> Result<Val
                     ints.truncate(base);
                 }
                 stack_root.set_len(stack.len());
+                if let Some(error) = derived_error {
+                    match route_vm2_error(
+                        agent,
+                        stack,
+                        ints,
+                        env_stack,
+                        frames,
+                        stack_root,
+                        for_in_roots,
+                        for_of_roots,
+                        error,
+                    ) {
+                        Ok(()) => continue,
+                        Err(error) => return Err(error),
+                    }
+                }
                 if let Some(caller) = frames.last() {
                     let slot = caller.base as usize + returning.return_dest as usize;
-                    let value = if returning.flags & FRAME_CONSTRUCT != 0 {
+                    let value = if returning.flags & FRAME_CONSTRUCT != 0
+                        && returning.flags & FRAME_DERIVED == 0
+                    {
                         let constructed = stack[slot];
                         match value.kind() {
                             ValueKind::Object(_) | ValueKind::Function(_) => value,
@@ -858,6 +905,21 @@ fn reject_class_constructor_call(
     Ok(())
 }
 
+fn is_derived_constructor(agent: &crate::agent::Agent, callee: &Value) -> bool {
+    let ValueKind::Function(function) = callee.kind() else {
+        return false;
+    };
+    if !matches!(function.kind, crux::function::FunctionKind::EcmaScript) {
+        return false;
+    }
+    agent.ecma_function(&function.id()).is_some_and(|data| {
+        matches!(
+            data.constructor_kind,
+            crate::function::ConstructorKind::Derived
+        ) || data.default_derived
+    })
+}
+
 fn construct_fast_path_allowed(agent: &crate::agent::Agent, callee: &Value) -> bool {
     let ValueKind::Function(function) = callee.kind() else {
         return true;
@@ -868,12 +930,16 @@ fn construct_fast_path_allowed(agent: &crate::agent::Agent, callee: &Value) -> b
     let Some(data) = agent.ecma_function(&function.id()) else {
         return false;
     };
+    if data.default_derived {
+        return false;
+    }
+    // A derived constructor's fields/private methods run from `SUPER_CALL`'s
+    // InitializeInstanceElements, so they do not need the IR path.
     if matches!(
         data.constructor_kind,
         crate::function::ConstructorKind::Derived
-    ) || data.default_derived
-    {
-        return false;
+    ) {
+        return true;
     }
     match &data.class_parts {
         Some(parts) => {
@@ -923,6 +989,7 @@ fn push_vm2_frame(
         )
     };
     let construct = setup.construct;
+    let derived = construct && is_derived_constructor(agent, &setup.callee);
     let this = setup.this;
     let new_target = if construct {
         setup.callee
@@ -931,7 +998,11 @@ fn push_vm2_frame(
     };
     setup.construct = false;
     setup.this = Value::Undefined;
-    let construct_flag = if construct { FRAME_CONSTRUCT } else { 0 };
+    let construct_flag = if construct {
+        FRAME_CONSTRUCT | if derived { FRAME_DERIVED } else { 0 }
+    } else {
+        0
+    };
     let new_base = stack.len();
     let new_len = new_base
         .checked_add(registers)
@@ -950,7 +1021,7 @@ fn push_vm2_frame(
     {
         return Err(malformed("call argument range out of bounds"));
     }
-    let mut context_free = context_free_word && copy == params;
+    let mut context_free = context_free_word && copy == params && !derived;
     for index in 0..copy {
         let value = stack[args_start + index];
         if context_free && !value.is_number() {
@@ -1014,8 +1085,12 @@ fn push_vm2_frame(
             (script_mod, parse_text)
         };
         let binds_this = needs_this && this_mode != crate::function::ThisMode::Lexical;
-        let frame_this = this_slot.is_some() && this_mode != crate::function::ThisMode::Lexical;
-        let frame_env = if binds_this && !frame_this {
+        let frame_this =
+            this_slot.is_some() && !derived && this_mode != crate::function::ThisMode::Lexical;
+        let frame_env = if (binds_this || derived)
+            && this_mode != crate::function::ThisMode::Lexical
+            && !frame_this
+        {
             crate::env::new_function_environment(Some(closure_env), setup.callee, new_target, false)
         } else {
             closure_env
@@ -1032,7 +1107,7 @@ fn push_vm2_frame(
             arguments_object: Default::default(),
             position: None,
         });
-        if binds_this {
+        if binds_this && !derived {
             let bound = (|| -> Result<Option<Value>, JsError> {
                 let bound_this = if this_mode == crate::function::ThisMode::Sloppy {
                     match this.kind() {
@@ -1323,6 +1398,42 @@ fn run_frame(
                     "Unsupported reference to 'super'".into(),
                 )
                 .into());
+            }
+            op::SUPER_CTOR => {
+                regs[a] = crate::context::get_super_constructor(agent)?;
+            }
+            op::SUPER_CALL => {
+                let block = b;
+                let Some(super_ctor) = regs.get(block).copied() else {
+                    return Err(malformed("super call constructor register out of range").into());
+                };
+                let Some(args_end) = block.checked_add(1).and_then(|start| start.checked_add(c))
+                else {
+                    return Err(malformed("super call argument range overflow").into());
+                };
+                let Some(args) = regs.get(block + 1..args_end) else {
+                    return Err(malformed("super call argument range out of bounds").into());
+                };
+                let result = super_call(agent, super_ctor, args)?;
+                let Some(slot) = regs.get_mut(a) else {
+                    return Err(malformed("super call destination register out of range").into());
+                };
+                *slot = result;
+            }
+            op::SUPER_CALL_SPREAD => {
+                let block = b;
+                let Some(super_ctor) = regs.get(block).copied() else {
+                    return Err(malformed("super spread constructor register out of range").into());
+                };
+                let Some(arguments_array) = regs.get(block + 1).copied() else {
+                    return Err(malformed("super spread arguments register out of range").into());
+                };
+                let values = array_values(agent, &arguments_array)?;
+                let result = super_call(agent, super_ctor, &values)?;
+                let Some(slot) = regs.get_mut(a) else {
+                    return Err(malformed("super spread destination register out of range").into());
+                };
+                *slot = result;
             }
             op::TYPEOF_NAME => {
                 let index = imm!();
@@ -1731,6 +1842,9 @@ fn run_frame(
             op::RETURN => {
                 close_for_of_for_return(agent, for_of_roots, *frame_for_of_base)?;
                 let value = regs[a];
+                if *frame_flags & FRAME_DERIVED != 0 {
+                    *frame_env = env;
+                }
                 if a != 0 {
                     regs[0] = value;
                 }
@@ -4481,7 +4595,11 @@ fn new_op(
         && construct_fast_path_allowed(agent, &callee)
         && let Some(pinned) = call_chunk_for(chunk, site, &callee)
     {
-        let constructed = crate::function::construct_this_object(agent, &callee)?;
+        let constructed = if is_derived_constructor(agent, &callee) {
+            Value::Undefined
+        } else {
+            crate::function::construct_this_object(agent, &callee)?
+        };
         registers[dest] = constructed;
         let args_start = u32::try_from(base + args_start_rel)
             .map_err(|_| malformed("register window overflow"))?;
@@ -5044,6 +5162,48 @@ fn const_error(name: &JsString) -> JsError {
             name.to_string_lossy()
         ),
     )
+}
+
+fn resolve_this_binding_from_env(mut env: EnvRef) -> Result<Value, JsError> {
+    loop {
+        if env.has_this_binding() {
+            return env.get_this_binding();
+        }
+        let Some(outer) = env.outer() else {
+            return Err(JsError::new(
+                ErrorKind::ReferenceError,
+                "No this binding".into(),
+            ));
+        };
+        env = outer;
+    }
+}
+
+fn super_call(
+    agent: &mut crate::agent::Agent,
+    super_ctor: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_value(super_ctor);
+    for arg in args {
+        roots.root_value(*arg);
+    }
+    let new_target = crate::context::get_new_target(agent)?;
+    roots.root_value(new_target);
+    let result = crate::function::construct(agent, &super_ctor, args, &new_target)?;
+    roots.root_value(result);
+    let this_env = crate::context::get_this_environment(agent)?;
+    this_env.bind_this_value(result)?;
+    let constructor_function = match &*this_env {
+        EnvRecord::Function(function_env) => Some(function_env.function_object.get()),
+        _ => None,
+    };
+    if let Some(constructor_function) = constructor_function {
+        roots.root_value(constructor_function);
+        crate::function::initialize_instance_elements(agent, &result, &constructor_function)?;
+    }
+    Ok(result)
 }
 
 #[derive(Clone, Copy)]

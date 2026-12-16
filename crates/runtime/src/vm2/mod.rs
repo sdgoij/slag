@@ -5119,4 +5119,166 @@ mod tests {
             1.0,
         );
     }
+
+    #[test]
+    fn derived_constructor_super_call_binding_and_return_rules() {
+        assert_text_both(
+            r#"
+            function kind(e) { return e instanceof ReferenceError ? 'R' : e instanceof TypeError ? 'T' : 'X'; }
+            function check(fn) { try { var v = fn(); return 'ok' + (v === undefined ? 'u' : ':' + v); } catch (e) { return kind(e); } }
+            class B { constructor() { this.v = 7; } m() { return 5; } }
+            class DThis extends B { constructor() { this.a = 1; } }
+            class DSuperProp extends B { constructor() { super.m(); } }
+            class DAfter extends B { constructor() { super(); this.a = this.v + 1; } }
+            class DTwice extends B { constructor() { super(); super(); } }
+            class DObject extends B { constructor() { return { z: 9 }; } }
+            class DUndef extends B { constructor() { return undefined; } }
+            class DPrimBefore extends B { constructor() { return 5; } }
+            class DPrimAfter extends B { constructor() { super(); return 5; } }
+            class DDefault extends B {}
+            var caught = false;
+            class DCatch extends B { constructor() { super(); try { return 0; } catch (e) { caught = true; } } }
+            class DCatchSuper extends B { constructor() { try { return 0; } catch (e) { super(); } } }
+            [
+              check(function () { new DThis(); }),
+              check(function () { new DSuperProp(); }),
+              check(function () { return new DAfter().a; }),
+              check(function () { new DTwice(); }),
+              check(function () { return new DObject().z; }),
+              check(function () { new DUndef(); }),
+              check(function () { new DPrimBefore(); }),
+              check(function () { new DPrimAfter(); }),
+              check(function () { return new DDefault().v; }),
+              check(function () { new DCatch(); }),
+              check(function () { new DCatchSuper(); }),
+              caught,
+            ].join('|')
+            "#,
+            "R|R|ok:8|R|ok:9|R|T|T|ok:7|T|T|false",
+        );
+    }
+
+    #[test]
+    fn derived_constructor_super_call_fields_private_and_arrows() {
+        assert_text_both(
+            r#"
+            class B { constructor() { this.x = 10; } }
+            class D extends B {
+              y = this.x + 1;
+              #p = this.x * 2;
+              constructor(makeObj) {
+                super();
+                this.after = this.y;
+                if (makeObj) { return { custom: 1 }; }
+              }
+              p() { return this.#p; }
+            }
+            var d = new D(false);
+            var o = new D(true);
+            var fieldInits = 0;
+            function bump() { fieldInits += 1; return 5; }
+            class F extends B { w = bump(); constructor() { super(); return { custom: 2 }; } }
+            var f = new F();
+            var skipped = 0;
+            function mark() { skipped += 1; return 1; }
+            class E extends B {
+              publicField = 5;
+              #priv = 6;
+              skippedField = mark();
+              constructor() { return { kept: true }; }
+              static hasPriv(o) { return #priv in o; }
+            }
+            var e = new E();
+            class BA { constructor(x) { this.x = x; } }
+            class DA extends BA {
+              constructor(x) {
+                var f = () => { super(x); this.y = this.x + 1; };
+                f();
+              }
+            }
+            var da = new DA(4);
+            [
+              d.x, d.y, d.after, d.p(), o.custom,
+              f.custom, fieldInits,
+              e.kept, 'publicField' in e, E.hasPriv(e), skipped,
+              da.x, da.y, da instanceof BA,
+            ].join('|')
+            "#,
+            "10|11|11|20|1|2|1|true|false|false|0|4|5|true",
+        );
+    }
+
+    #[test]
+    fn derived_constructor_super_call_spread_order_new_target_and_builtins() {
+        assert_text_both(
+            r#"
+            var log = '';
+            class B { constructor(v) { this.v = v; log += 'B'; } }
+            class Other { constructor(v) { this.o = v; log += 'O'; } }
+            var args = ['a', 2];
+            class D extends B {
+              constructor() { super(...args); this.arg = this.v; }
+            }
+            var d = new D();
+            function mutateAnd(v) { Object.setPrototypeOf(E, Other); return v; }
+            class E extends B {
+              constructor() { super(mutateAnd(1)); }
+            }
+            var e = new E();
+            [
+              d.v, d.arg, d instanceof D, log,
+              e.v, typeof e.o, e instanceof B,
+              Object.getPrototypeOf(E) === Other,
+            ].join('|')
+            "#,
+            "a|a|true|BB|1|undefined|true|true",
+        );
+        assert_text_both(
+            r#"
+            class Base { constructor() { this.b = new.target; } }
+            class Derived extends Base {
+              constructor() { super(); this.d = new.target; this.a = (() => new.target)(); }
+              m() { return new.target; }
+            }
+            var d = new Derived();
+            class A { fa = 1; }
+            class AB extends A { fb = 2; constructor() { super(); this.sum = this.fa + this.fb; this.nt = new.target; } }
+            var ab = new AB();
+            class Err extends Error { constructor(m) { super(m); this.name = 'E'; } }
+            var err = new Err('boom');
+            var X = function () {};
+            var rx = Reflect.construct(Derived, [], X);
+            [
+              d.b === Derived, d.d === Derived, d.a === Derived, d.m() === undefined,
+              ab.fa, ab.fb, ab.sum, ab.nt === AB,
+              err instanceof Err, err instanceof Error, err.message, err.name,
+              rx.b === X, rx.d === X, rx.a === X,
+            ].join('|')
+            "#,
+            "true|true|true|true|1|2|3|true|true|true|boom|E|true|true|true",
+        );
+    }
+
+    #[test]
+    fn derived_constructor_super_call_deep_chain() {
+        assert_text_both(
+            r#"
+            class B { constructor(x) { this.x = x; } m() { return 1; } }
+            class D extends B {
+              constructor(x) {
+                var f = () => { super(x); this.y = this.x + 1; };
+                f();
+              }
+              n() { return super.m() + this.y; }
+            }
+            var d = new D(4);
+            class A { constructor() { this.tag = 'A'; } }
+            class M extends A { constructor() { super(); this.tag += 'M'; } }
+            class N extends M { constructor() { super(); this.tag += 'N'; } }
+            var n = new N();
+            [d.x, d.y, d instanceof B, d.n(), n.tag].join('|')
+            "#,
+            "4|5|true|6|AMN",
+        );
+    }
 }

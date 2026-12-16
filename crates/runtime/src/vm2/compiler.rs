@@ -98,6 +98,7 @@ fn compile_script_body(
         let index = compiler.compile_function_template(
             FunctionSource::Ordinary(function.clone()),
             FunctionCreation::Declaration,
+            false,
         )?;
         if let Some(name) = function.name {
             compiler.hoisted.push(HoistedFunction {
@@ -815,8 +816,15 @@ impl Compiler {
         &mut self,
         source: FunctionSource,
         creation: FunctionCreation,
+        derived_constructor: bool,
     ) -> Result<usize, JsError> {
-        let template = match build_function_template(&source, creation, self.strict, self.fuse) {
+        let template = match build_function_template(
+            &source,
+            creation,
+            self.strict,
+            self.fuse,
+            derived_constructor,
+        ) {
             Ok(template) => template,
             Err(error) if is_unsupported(&error) => FunctionTemplate {
                 chunk: Rc::new(fallback_chunk(creation)),
@@ -991,6 +999,7 @@ impl Compiler {
                 let template = self.compile_function_template(
                     FunctionSource::Ordinary(function.clone()),
                     FunctionCreation::Declaration,
+                    false,
                 )?;
                 function_templates.insert(spec.atom, template);
             }
@@ -1287,6 +1296,7 @@ impl Compiler {
                 let template = self.compile_function_template(
                     FunctionSource::Ordinary(function.clone()),
                     FunctionCreation::Declaration,
+                    false,
                 )?;
                 function_templates.insert(spec.atom, template);
             }
@@ -1430,6 +1440,7 @@ impl Compiler {
                 let template = self.compile_function_template(
                     FunctionSource::Ordinary(function.clone()),
                     FunctionCreation::Expression,
+                    false,
                 )?;
                 let dest = self.alloc()?;
                 self.emit_imm(op::MAKE_FUNCTION, dest, 0, 0, template as u32);
@@ -1451,6 +1462,7 @@ impl Compiler {
                         span: expr.span,
                     },
                     FunctionCreation::Arrow,
+                    false,
                 )?;
                 let dest = self.alloc()?;
                 self.emit_imm(op::MAKE_FUNCTION, dest, 0, 0, template as u32);
@@ -2634,9 +2646,56 @@ impl Compiler {
         Ok(())
     }
 
+    fn compile_super_call(&mut self, call: &syntax::ast::CallExpr) -> Result<u8, JsError> {
+        self.mark_super_env();
+        let sync = self.script_sync_point(&call.callee);
+        let dest = self.alloc()?;
+        let base = self.next_reg;
+        let argc = call.args.len();
+        if argc > 200 {
+            return self.unsupported("calls with more than 200 arguments");
+        }
+        let block = self.alloc_range(1 + argc as u16)?;
+        self.emit(op::SUPER_CTOR, block, 0, 0);
+        for (index, argument) in call.args.iter().enumerate() {
+            let Argument::Expr(argument) = argument else {
+                return self.unsupported("spread arguments");
+            };
+            self.compile_expr_to(argument, block + 1 + index as u8)?;
+        }
+        if sync {
+            self.emit_script_flush();
+        }
+        self.emit(op::SUPER_CALL, dest, block, argc as u8);
+        if sync {
+            self.emit_script_reload();
+        }
+        self.next_reg = base.max(self.locals_top);
+        Ok(dest)
+    }
+
+    fn compile_super_spread_call(&mut self, call: &syntax::ast::CallExpr) -> Result<u8, JsError> {
+        self.mark_super_env();
+        let sync = self.script_sync_point(&call.callee);
+        let dest = self.alloc()?;
+        let base = self.next_reg;
+        let block = self.alloc_range(2)?;
+        self.emit(op::SUPER_CTOR, block, 0, 0);
+        self.compile_arguments_array(&call.args, block + 1)?;
+        if sync {
+            self.emit_script_flush();
+        }
+        self.emit(op::SUPER_CALL_SPREAD, dest, block, 0);
+        if sync {
+            self.emit_script_reload();
+        }
+        self.next_reg = base.max(self.locals_top);
+        Ok(dest)
+    }
+
     fn compile_spread_call(&mut self, call: &syntax::ast::CallExpr) -> Result<u8, JsError> {
         if matches!(unwrap_paren_expr(&call.callee).kind, ExprKind::Super) {
-            return self.unsupported("`super()`");
+            return self.compile_super_spread_call(call);
         }
         let sync = self.script_sync_point(&call.callee);
         let dest = self.alloc()?;
@@ -2727,7 +2786,14 @@ impl Compiler {
             return self.unsupported("optional calls");
         }
         if matches!(unwrap_paren_expr(&call.callee).kind, ExprKind::Super) {
-            return self.unsupported("`super()`");
+            if call
+                .args
+                .iter()
+                .any(|argument| matches!(argument, Argument::Spread(_)))
+            {
+                return self.compile_spread_call(call);
+            }
+            return self.compile_super_call(call);
         }
         if call
             .args
@@ -3025,10 +3091,11 @@ impl Compiler {
         &mut self,
         source: FunctionSource,
         creation: FunctionCreation,
+        derived_constructor: bool,
     ) -> Result<usize, JsError> {
         let saved = self.strict;
         self.strict = true;
-        let result = self.compile_function_template(source, creation);
+        let result = self.compile_function_template(source, creation, derived_constructor);
         self.strict = saved;
         result
     }
@@ -3056,14 +3123,23 @@ impl Compiler {
     fn compile_class(&mut self, class: &Class) -> Result<u8, JsError> {
         self.validate_class(class)?;
         let binding = self.pending_class_name.take().or(class.name);
+        let has_heritage = class.heritage.is_some();
 
         let mut templates = Vec::with_capacity(class.elements.len());
         for element in &class.elements {
             let template = match element {
-                ClassElement::Method { function, .. } => {
+                ClassElement::Method {
+                    is_static,
+                    name,
+                    function,
+                    ..
+                } => {
+                    let derived_constructor =
+                        !*is_static && has_heritage && is_class_constructor_element(name, function);
                     Some(self.compile_class_function_template(
                         FunctionSource::Ordinary(function.clone()),
                         FunctionCreation::Method,
+                        derived_constructor,
                     )?)
                 }
                 ClassElement::Get { body, span, .. } => {
@@ -3074,6 +3150,7 @@ impl Compiler {
                             span: *span,
                         },
                         FunctionCreation::Accessor,
+                        false,
                     )?)
                 }
                 ClassElement::Set {
@@ -3096,6 +3173,7 @@ impl Compiler {
                             span: *span,
                         },
                         FunctionCreation::Accessor,
+                        false,
                     )?)
                 }
                 // Instance and static field initializers and static blocks stay on
@@ -3121,6 +3199,7 @@ impl Compiler {
         let default_constructor = self.compile_class_function_template(
             FunctionSource::Ordinary(default_constructor_function),
             FunctionCreation::Method,
+            false,
         )?;
 
         let key_count = class
@@ -3132,7 +3211,6 @@ impl Compiler {
             .map_err(|_| unsupported_error("too many computed class element names"))?;
         let dest = self.alloc()?;
         let base = self.next_reg;
-        let has_heritage = class.heritage.is_some();
         let (heritage_proto_reg, heritage_super_reg) = if has_heritage {
             let regs = self.alloc_range(2)?;
             (regs, regs + 1)
@@ -3269,6 +3347,7 @@ impl Compiler {
                     let template = self.compile_function_template(
                         FunctionSource::Ordinary(function.clone()),
                         FunctionCreation::Method,
+                        false,
                     )?;
                     let site =
                         self.push_object_site(site_key, template, ObjectSiteKind::Method, false);
@@ -3285,6 +3364,7 @@ impl Compiler {
                             span: *span,
                         },
                         FunctionCreation::Accessor,
+                        false,
                     )?;
                     let site =
                         self.push_object_site(site_key, template, ObjectSiteKind::Get, false);
@@ -3313,6 +3393,7 @@ impl Compiler {
                             span: *span,
                         },
                         FunctionCreation::Accessor,
+                        false,
                     )?;
                     let site =
                         self.push_object_site(site_key, template, ObjectSiteKind::Set, false);
@@ -4167,6 +4248,7 @@ impl Compiler {
                 let template = self.compile_function_template(
                     FunctionSource::Ordinary(function.clone()),
                     FunctionCreation::Declaration,
+                    false,
                 )?;
                 function_templates.insert(spec.atom, template);
             }
@@ -7409,11 +7491,22 @@ fn class_element_name_references_arguments(
     }
 }
 
+fn is_class_constructor_element(name: &ClassElementName, function: &Function) -> bool {
+    let named_constructor = match name {
+        ClassElementName::Property(PropertyName::Ident(atom) | PropertyName::Str(atom)) => {
+            crux::lookup(*atom) == JsString::from_utf8("constructor")
+        }
+        _ => false,
+    };
+    named_constructor && !function.is_async && !function.is_generator
+}
+
 fn build_function_template(
     source: &FunctionSource,
     creation: FunctionCreation,
     enclosing_strict: bool,
     fuse: bool,
+    derived_constructor: bool,
 ) -> Result<FunctionTemplate, JsError> {
     let (param_elems, body_stmts, arrow_expr, body_strict): (
         &[BindingElement],
@@ -7494,6 +7587,13 @@ fn build_function_template(
     let mut compiler = Compiler::new(body_strict, params_count, initial_slots, fuse);
     compiler.is_function = true;
     compiler.is_arrow = creation == FunctionCreation::Arrow;
+    // A derived constructor's `this` is uninitialized until `super()` binds
+    // it: keep `this` in a FunctionEnv instead of a direct frame slot so a
+    // read before `super()` throws and `SUPER_CALL` can bind it.
+    if derived_constructor {
+        compiler.needs_this = true;
+        compiler.captured_this = true;
+    }
     compiler.compile_function_body(param_elems, body_stmts.unwrap_or(&[]), arrow_expr)?;
     compiler.rewrite_direct_this();
     let this_writes = compiler.this_writes;
@@ -9885,15 +9985,50 @@ mod tests {
     }
 
     #[test]
-    fn super_call_declines_derived_constructor_but_method_lowers() {
-        for source in [
-            "class B { m() { return 1; } } class D extends B { constructor() { super(); } n() { return super.m(); } }",
-            "class B { m() { return 1; } } class D extends B { constructor() { super(...[1]); } n() { return super.m(); } }",
+    fn super_call_lowers_derived_constructor_and_method() {
+        for (source, call_op) in [
+            (
+                "class B { m() { return 1; } } class D extends B { constructor() { super(); } n() { return super.m(); } }",
+                op::SUPER_CALL,
+            ),
+            (
+                "class B { m() { return 1; } } class D extends B { constructor() { super(...[1]); } n() { return super.m(); } }",
+                op::SUPER_CALL_SPREAD,
+            ),
         ] {
             let chunk = compile(source).expect("compile");
             assert!(
-                chunk.functions.iter().any(|template| template.fallback),
-                "derived constructor must fall back: {source}"
+                !chunk.functions.iter().any(|template| template.fallback),
+                "derived constructor and methods lower natively: {source}"
+            );
+            let ctor = chunk
+                .functions
+                .iter()
+                .find(|template| {
+                    let mut ops = Vec::new();
+                    collect_chunk_ops(&template.chunk, &mut ops);
+                    ops.contains(&call_op)
+                })
+                .unwrap_or_else(|| panic!("constructor must emit {call_op}: {source}"));
+            assert!(ctor.chunk.needs_this, "derived ctor forces a FunctionEnv");
+            assert!(
+                ctor.chunk.this_slot.is_none(),
+                "derived ctor skips this_slot"
+            );
+            assert!(!ctor.chunk.context_free);
+            let mut ops = Vec::new();
+            collect_chunk_ops(&ctor.chunk, &mut ops);
+            let ctor_index = ops
+                .iter()
+                .position(|opcode| *opcode == op::SUPER_CTOR)
+                .expect("super constructor op");
+            let call_index = ops
+                .iter()
+                .position(|opcode| *opcode == call_op)
+                .expect("super call op");
+            assert!(
+                ctor_index < call_index,
+                "super ctor resolves before args/call"
             );
             let native = chunk.functions.iter().any(|template| {
                 if template.fallback {
@@ -9905,6 +10040,25 @@ mod tests {
             });
             assert!(native, "super method must lower natively: {source}");
         }
+        let derived_this =
+            compile("class B {} class D extends B { constructor() { this.x = 1; } }")
+                .expect("compile derived this");
+        let ctor = derived_this
+            .functions
+            .iter()
+            .find(|template| chunk_has_op(&template.chunk, op::LOAD_THIS))
+            .expect("derived constructor keeps LOAD_THIS");
+        assert!(!ctor.fallback);
+        assert!(ctor.chunk.needs_this);
+        assert!(ctor.chunk.this_slot.is_none());
+        let base = compile("class B { constructor() { this.x = 1; } }").expect("compile base this");
+        let ctor = base
+            .functions
+            .iter()
+            .find(|template| chunk_has_op(&template.chunk, op::LOAD_LOCAL))
+            .expect("base constructor keeps its direct this slot");
+        assert!(!ctor.fallback);
+        assert!(ctor.chunk.this_slot.is_some());
         for source in [
             "class C { m() { return super.tag`x`; } }",
             "class C { m() { return super.m?.(); } }",
