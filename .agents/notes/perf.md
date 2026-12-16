@@ -1568,3 +1568,43 @@ Verification: runtime lib suite 1491 passed; corpus differential 83 files,
 0 mismatches; test262 under `SLAG_VM=2`: `*eval*` 1166/1166, annexB
 1086/1086, full language sweep 23726/23726; clippy -D warnings and cargo
 fmt clean.
+
+## 2026-12-16 — VM2 fallback-family performance check (unflattering)
+
+The fallback slices above were gated on correctness only and landed without
+performance referee rows. The live tracking plan is
+`.agents/notes/programs/vm2.md`. Same-session interleaved runs, same
+`target/release/slag.exe` binary, `--jitless`, min of 3 alternating runs,
+checksums matched on every row:
+
+| steady row | default ns/op | VM2 ns/op | VM2/default |
+|---|---:|---:|---:|
+| arith | 12.934 | 8.381 | 0.65 |
+| prop_read | 2.724 | 1.915 | 0.70 |
+| prop_write | 16.035 | 10.729 | 0.67 |
+| call | 45.084 | 44.421 | 0.99 |
+| array | 37.723 | 30.699 | 0.81 |
+| string | 121.687 | 88.975 | 0.73 |
+
+The steady `string` row regressed 47.31 → 88.975 ns/op on VM2 compared with
+the 2026-12-14 record (default stayed ~122 ns/op), a 1.88x VM2 regression
+against that record. The other steady rows held or improved slightly.
+
+Direct feature rows (`scratch/vm2-feature-bench/`, same binary, min of 3):
+
+| feature row | default ms | VM2 ms | default/VM2 | verdict |
+|---|---:|---:|---:|---|
+| plain-class (3M `new C().m(i)`) | 1173.0 | 3108.0 | 0.38x | VM2 2.65x slower |
+| decorators (3M decorated method loop) | 1149.8 | 3013.5 | 0.38x | VM2 2.62x slower |
+| fields (500k derived ctor with fields) | 2011.6 | 2304.3 | 0.87x | VM2 1.15x slower |
+| plain-field (500k base ctor with field) | 998.0 | 1569.5 | 0.64x | VM2 1.57x slower |
+| eval-hot (10M loop + `var keep = eval`) | 138.4 | 84.4 | 1.64x | VM2 faster |
+| eval-direct (10M loop + one top-level eval) | 7787.3 | 110.1 | 70.76x | VM2 faster (default uncertified generic) |
+
+Landing fallback families on VM2 is not a performance win on class-shaped
+rows: plain-class already shows a 2.65x VM2 regression with no decorators or
+fields, so the overhead is in VM2's class construction/method path. P1 in
+the VM2 program is to clear that before more fallback admission; P2 is the
+steady string layout drift; P3 is async/generators, base constructors with
+fields, and direct eval inside functions; P4 is the object/activation/template
+phases from `vm-design.md`.
