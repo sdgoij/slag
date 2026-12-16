@@ -434,6 +434,10 @@ pub struct EcmaFunction {
     /// [[Construct]] passes the arguments without the iterator protocol
     /// (spec 15.7.14 step 23 note).
     pub default_derived: bool,
+    /// The synthesized `constructor() {}` of a base class with no explicit
+    /// constructor; its [[Construct]] only creates `this` and runs instance
+    /// element initialization.
+    pub default_base: bool,
     pub realm: Handle<Realm>,
     pub is_async: bool,
     pub is_generator: bool,
@@ -2372,6 +2376,31 @@ pub(crate) fn default_constructor_body(derived: bool) -> std::rc::Rc<Block> {
 }
 
 /// Like `instantiate_class_constructor`, marking the synthesized default
+/// base constructor whose [[Construct]] has no body to run.
+pub fn instantiate_default_base_constructor(
+    agent: &mut Agent,
+    environment: EnvRef,
+    enclosing_strict: bool,
+    source: Option<JsString>,
+) -> Result<Value, JsError> {
+    let value = instantiate_class_constructor_with(
+        agent,
+        std::rc::Rc::from(Vec::<BindingElement>::new()),
+        default_constructor_body(false),
+        environment,
+        enclosing_strict,
+        false,
+        source,
+    )?;
+    if let Some(function) = value.as_function()
+        && let Some(mut data) = agent.ecma_function_mut(&function.id())
+    {
+        data.default_base = true;
+    }
+    Ok(value)
+}
+
+/// Like `instantiate_class_constructor`, marking the synthesized default
 /// derived constructor whose [[Construct]] bypasses the iterator protocol.
 pub fn instantiate_default_derived_constructor(
     agent: &mut Agent,
@@ -2642,6 +2671,7 @@ fn register_function(
         class_parts: None,
         private_environment,
         default_derived: false,
+        default_base: false,
         realm,
         is_async: kind.is_async,
         is_generator: kind.is_generator,
@@ -3167,6 +3197,7 @@ pub fn instantiate_arrow(
         class_parts: None,
         private_environment,
         default_derived: false,
+        default_base: false,
         realm,
         is_async,
         is_generator: false,

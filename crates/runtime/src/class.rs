@@ -204,14 +204,7 @@ impl ClassFactory for DefaultClassFactory {
                 agent, class_env, strict, source,
             )
         } else {
-            instantiate_class_constructor(
-                agent,
-                std::rc::Rc::from(Vec::<BindingElement>::new()),
-                crate::function::default_constructor_body(false),
-                class_env,
-                strict,
-                source,
-            )
+            crate::function::instantiate_default_base_constructor(agent, class_env, strict, source)
         }
     }
 

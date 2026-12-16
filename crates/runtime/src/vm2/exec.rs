@@ -17,7 +17,7 @@ use crux::object::{INLINE_FIELDS, ObjectKind, PropertyKind};
 use crux::property::PropertyKey;
 use crux::string::JsString;
 use crux::value::{Value, ValueKind};
-use syntax::ast::{BinaryOp, BindingElement, Function as FunctionAst, UnaryOp};
+use syntax::ast::{BinaryOp, Function as FunctionAst, UnaryOp};
 
 use crate::class::{AccessorRequest, ClassFactory, ClassSlot, DefaultClassFactory};
 use crate::context::{
@@ -1127,13 +1127,8 @@ impl ClassFactory for Vm2ClassFactory<'_> {
             );
         }
         let template = self.template_at(self.site.default_constructor)?;
-        let value = crate::function::instantiate_class_constructor(
-            agent,
-            std::rc::Rc::from(Vec::<BindingElement>::new()),
-            crate::function::default_constructor_body(false),
-            class_env,
-            strict,
-            source,
+        let value = crate::function::instantiate_default_base_constructor(
+            agent, class_env, strict, source,
         )?;
         attach_vm2_function_template(agent, &value, &template);
         Ok(value)
@@ -1267,6 +1262,18 @@ fn is_default_derived_constructor(agent: &crate::agent::Agent, callee: &Value) -
     agent
         .ecma_function(&function.id())
         .is_some_and(|data| data.default_derived)
+}
+
+fn is_default_base_constructor(agent: &crate::agent::Agent, callee: &Value) -> bool {
+    let ValueKind::Function(function) = callee.kind() else {
+        return false;
+    };
+    if !matches!(function.kind, crux::function::FunctionKind::EcmaScript) {
+        return false;
+    }
+    agent
+        .ecma_function(&function.id())
+        .is_some_and(|data| data.default_base)
 }
 
 #[derive(Clone, Copy)]
@@ -5164,6 +5171,13 @@ fn new_op(
                 let arguments = &registers[args_start_rel..args_end_rel];
                 crate::function::construct(agent, &super_constructor, arguments, &callee)?
             };
+            registers[dest] = constructed;
+            crate::function::initialize_instance_elements(agent, &constructed, &callee)?;
+            registers[dest] = constructed;
+            return Ok(false);
+        }
+        if is_default_base_constructor(agent, &callee) {
+            let constructed = crate::function::construct_this_object(agent, &callee)?;
             registers[dest] = constructed;
             crate::function::initialize_instance_elements(agent, &constructed, &callee)?;
             registers[dest] = constructed;

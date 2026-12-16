@@ -149,6 +149,33 @@ Gates: runtime lib suite 1495 passed; corpus differential 83 workloads, 0
 mismatches; test262 under `SLAG_VM=2`: language 23726/23726, built-ins
 23821/23821, annexB 1086/1086; clippy -D warnings and cargo fmt clean.
 
+## P3 slice: default base constructors, 2026-12-16
+
+A class with no explicit constructor had its synthesized base constructor
+compiled to a VM2 template and still pushed a full VM2 frame for every `new`.
+`EcmaFunctionData.default_base` now marks it, and `new_op` synthesizes the
+construct directly: create `this` with `new.target = C`, run
+`InitializeInstanceElements` for `C`, return the object with no frame push.
+Synthesized constructors also no longer re-create the empty body per default
+class (`instantiate_default_base_constructor`).
+
+Same binary, `--suite features --compare-env SLAG_VM=2 --rounds 3 --mode
+jitless`:
+
+| row | default ns/op | VM2 ns/op | default/VM2 | prior |
+|---|---:|---:|---:|---:|
+| plain-class | 359.909 | 280.674 | 1.282 | 1.061 |
+| decorators | 357.959 | 278.899 | 1.283 | 1.060 |
+| fields | 4060.673 | 3409.582 | 1.191 | 1.138 |
+| plain-field | 1832.398 | 968.200 | 1.893 | 1.853 |
+| default-derived | 1004.654 | 799.658 | 1.256 | 1.225 |
+| eval-hot | 13.337 | 8.556 | 1.559 | 1.620 |
+| eval-direct | 736.452 | 12.453 | 59.137 | 64.762 (noise) |
+
+Gates: runtime lib suite 1496 passed; corpus differential 83 workloads, 0
+mismatches; test262 under `SLAG_VM=2`: language 23726/23726, built-ins
+23821/23821, annexB 1086/1086; clippy -D warnings and cargo fmt clean.
+
 ## Completed fallback slices (correctness first)
 
 | slice | commit | conformance | perf referee |
@@ -169,7 +196,7 @@ mismatches; test262 under `SLAG_VM=2`: language 23726/23726, built-ins
 | P0 | Promote feature referee rows into tracked tooling; enforce a perf line on every VM2 slice | rows runnable from clean checkout; checksums stable | **done** (`tools/steady/features/`, `run.js --suite/--compare-env`) |
 | P1 | Fix VM2 class/construct/method overhead | `plain-class`, `decorators`, `fields`, `plain-field`: default/VM2 ≥ 1.00 | **done** — all six feature rows ≥ 1.015; see P1 result below |
 | P2 | Recover steady `string` and `call` layout drift | `string` back toward the 2026-12-14 47 ns/op record; `call` ≥ 1.00 | **done** — string 94.9 → 58.5 ns/op (2.18x default), call 1.03x; residual VM2-only layout drift vs the 47.3 record remains |
-| P3 | Remaining fallback families: async/generators (`yield`/`await`/`for await`), base constructors with fields/private/decorators, direct eval inside functions, default-derived constructors | each admitted only with a referee row ≥ 1.00 or an explicit neutral note | **in progress** — default-derived admitted (1.23x, see slice below); fields 1.14x, plain-field 1.85x; remaining: async/generators, direct eval inside functions |
+| P3 | Remaining fallback families: async/generators (`yield`/`await`/`for await`), base constructors with fields/private/decorators, direct eval inside functions, default-derived and default-base constructors | each admitted only with a referee row ≥ 1.00 or an explicit neutral note | **in progress** — default-derived 1.26x and default-base 1.28x/1.19x admitted; remaining: async/generators, direct eval inside functions |
 | P4 | Structural design phases from `vm-design.md`: D6 object split to ~128 B, D7 single activation stack, D4 feedback cells, D9 template tier | phase-boundary same-session control; no row below phase-0 value | pending |
 
 ## Why P1 comes before more fallback admission

@@ -7278,6 +7278,23 @@ mod tests {
     }
 
     #[test]
+    fn default_base_constructor_runs_natively() {
+        assert_text_both(
+            "class C {} var c = new C(); String(c instanceof C && Object.getPrototypeOf(c) === C.prototype)",
+            "true",
+        );
+        assert_number_both("class C { x = 1; } new C().x", 1.0);
+        assert_number_both(
+            "class B { constructor(n) { this.n = n; } } class C extends B {} new C(4).n",
+            4.0,
+        );
+        assert_number_both(
+            "class C { x = 2; } var s = 0; for (var i = 0; i < 100; i++) s += new C().x; s",
+            200.0,
+        );
+    }
+
+    #[test]
     fn default_derived_constructor_runs_natively() {
         assert_text_both(
             "class B { constructor(n) { this.n = n; } } class D extends B {} String(new D(5).n)",

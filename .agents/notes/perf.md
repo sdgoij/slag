@@ -1698,3 +1698,20 @@ New feature row `tools/steady/features/default-derived.js`. Same binary,
 Gates: runtime lib suite 1495 passed; corpus differential 83 workloads, 0
 mismatches; test262 under `SLAG_VM=2`: language 23726/23726, built-ins
 23821/23821, annexB 1086/1086; clippy -D warnings and cargo fmt clean.
+
+## 2026-12-16 — default base constructors construct without a frame
+
+A base class with no explicit constructor carried a VM2 template for the
+synthesized `constructor() {}` and pushed a full VM2 frame on every `new`.
+The default base constructor is now marked (`default_base`) and `new_op`
+synthesizes it directly: create `this` with the callee as `new_target`, run
+`InitializeInstanceElements`, return with no frame push. Both the VM2 and
+legacy class factories use `instantiate_default_base_constructor`.
+
+Same binary, `--suite features --compare-env SLAG_VM=2 --rounds 3 --mode
+jitless`: plain-class 1.282x (was 1.061x), decorators 1.283x (was 1.060x),
+fields 1.191x, plain-field 1.893x, default-derived 1.256x, eval-hot 1.559x.
+
+Gates: runtime lib suite 1496 passed; corpus differential 83 workloads, 0
+mismatches; test262 under `SLAG_VM=2`: language 23726/23726, built-ins
+23821/23821, annexB 1086/1086; clippy -D warnings and cargo fmt clean.
