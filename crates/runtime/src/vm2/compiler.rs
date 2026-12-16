@@ -3468,28 +3468,15 @@ impl Compiler {
         result
     }
 
-    fn validate_class(&self, class: &Class) -> Result<(), JsError> {
-        if !class.decorators.is_empty() {
-            return self.unsupported("class decorators");
-        }
-        for element in &class.elements {
-            match element {
-                ClassElement::Field { decorators, .. }
-                | ClassElement::Method { decorators, .. }
-                | ClassElement::Get { decorators, .. }
-                | ClassElement::Set { decorators, .. } => {
-                    if !decorators.is_empty() {
-                        return self.unsupported("class decorators");
-                    }
-                }
-                ClassElement::StaticBlock(_) => {}
-            }
-        }
-        Ok(())
-    }
-
     fn compile_class(&mut self, class: &Class) -> Result<u8, JsError> {
-        self.validate_class(class)?;
+        if self.is_function && class_has_decorators(class) {
+            // Decorator expressions are evaluated by the legacy AST evaluator
+            // against the running ExecutionContext's lexical environment, so
+            // the enclosing function must carry a FunctionEnv for `this`,
+            // `new.target`, and `super` and keep `this` out of a direct slot.
+            self.needs_this = true;
+            self.captured_this = true;
+        }
         let binding = self.pending_class_name.take().or(class.name);
         let has_heritage = class.heritage.is_some();
 
@@ -9108,9 +9095,24 @@ fn walk_property_name(key: &PropertyName, out: &mut HashSet<crux::AtomId>, in_fu
     }
 }
 
+fn class_has_decorators(class: &Class) -> bool {
+    !class.decorators.is_empty()
+        || class.elements.iter().any(|element| match element {
+            ClassElement::Field { decorators, .. }
+            | ClassElement::Method { decorators, .. }
+            | ClassElement::Get { decorators, .. }
+            | ClassElement::Set { decorators, .. } => !decorators.is_empty(),
+            ClassElement::StaticBlock(_) => false,
+        })
+}
+
 fn walk_class(class: &Class, out: &mut HashSet<crux::AtomId>, in_function: bool) {
+    // Decorator expressions run through the legacy AST evaluator, which
+    // resolves identifiers against the environment chain rather than the
+    // frame's registers; treat their references as captured regardless of the
+    // surrounding walk's direct-evaluation flag.
     for decorator in &class.decorators {
-        walk_expr(decorator, out, in_function);
+        walk_expr(decorator, out, true);
     }
     if let Some(heritage) = &class.heritage {
         walk_expr(heritage, out, in_function);
@@ -9124,7 +9126,7 @@ fn walk_class(class: &Class, out: &mut HashSet<crux::AtomId>, in_function: bool)
                 ..
             } => {
                 for decorator in decorators {
-                    walk_expr(decorator, out, in_function);
+                    walk_expr(decorator, out, true);
                 }
                 walk_class_element_name(name, out, in_function);
                 walk_function(function, out);
@@ -9136,7 +9138,7 @@ fn walk_class(class: &Class, out: &mut HashSet<crux::AtomId>, in_function: bool)
                 ..
             } => {
                 for decorator in decorators {
-                    walk_expr(decorator, out, in_function);
+                    walk_expr(decorator, out, true);
                 }
                 walk_class_element_name(name, out, in_function);
                 let mut inner = HashSet::new();
@@ -9155,7 +9157,7 @@ fn walk_class(class: &Class, out: &mut HashSet<crux::AtomId>, in_function: bool)
                 ..
             } => {
                 for decorator in decorators {
-                    walk_expr(decorator, out, in_function);
+                    walk_expr(decorator, out, true);
                 }
                 walk_class_element_name(name, out, in_function);
                 let mut inner = HashSet::new();
@@ -9182,7 +9184,7 @@ fn walk_class(class: &Class, out: &mut HashSet<crux::AtomId>, in_function: bool)
                 ..
             } => {
                 for decorator in decorators {
-                    walk_expr(decorator, out, in_function);
+                    walk_expr(decorator, out, true);
                 }
                 walk_class_element_name(name, out, in_function);
                 if let Some(init) = init {
@@ -10445,7 +10447,7 @@ mod tests {
 
     #[test]
     fn unsupported_construct_names_itself() {
-        let error = match compile("class C { @dec x = 1; }") {
+        let error = match compile("typeof arguments") {
             Ok(_) => panic!("expected a compile error"),
             Err(error) => error,
         };
@@ -10510,7 +10512,7 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_class_forms_decline_vm2() {
+    fn decorated_class_forms_compile_on_vm2() {
         for source in [
             "@dec class A {}",
             "class A { @dec x = 1; }",
@@ -10518,16 +10520,18 @@ mod tests {
             "class A { @dec accessor x; }",
         ] {
             let program = parser::parse_script(source).expect("parse");
-            let error = match compile_script(&program, false) {
-                Ok(_) => panic!("expected VM2 to decline {source}"),
-                Err(error) => error,
-            };
-            assert!(
-                is_unsupported(&error),
-                "{source}: expected an unsupported error, got {}",
-                error.message
-            );
+            compile_script(&program, false)
+                .unwrap_or_else(|error| panic!("expected {source} to compile: {}", error.message));
         }
+        let chunk = compile("function f() { @dec class A {} return A; } f()").expect("compile");
+        let body = &chunk.functions[0].chunk;
+        assert!(body.needs_this, "decorator expressions need a FunctionEnv");
+        assert!(
+            body.this_slot.is_none(),
+            "decorator expressions keep `this` out of a direct slot"
+        );
+        assert!(!body.context_free);
+        assert!(!body.env_leaf);
     }
 
     #[test]

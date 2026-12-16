@@ -2418,8 +2418,7 @@ mod tests {
     fn unsupported_top_level_scripts_fall_back() {
         let mut agent = Agent::new();
         let _realm = agent.initialize_host_defined_realm().expect("realm");
-        let program =
-            parser::parse_script("class A extends Object { @dec x = 1; }").expect("parse");
+        let program = parser::parse_script("typeof arguments").expect("parse");
         assert!(matches!(
             super::try_run_script(&mut agent, &program, false),
             Ok(None)
@@ -4938,21 +4937,514 @@ mod tests {
     }
 
     #[test]
-    fn decorated_class_elements_still_decline_vm2() {
-        for source in [
-            "@dec class A {}",
-            "class A { @dec x = 1; }",
-            "class A { @dec m() {} }",
-            "class A { @dec accessor x; }",
-        ] {
-            let mut agent = Agent::new();
-            let _realm = agent.initialize_host_defined_realm().expect("realm");
-            let program = parser::parse_script(source).expect("parse");
-            assert!(
-                matches!(super::try_run_script(&mut agent, &program, false), Ok(None)),
-                "{source} must decline VM2"
-            );
-        }
+    fn decorated_class_elements_run_on_vm2() {
+        assert_text_both(
+            r#"
+            function d(value, context) { return value; }
+            @d class A {}
+            class B { @d x = 1; }
+            class C { @d m() { return 2; } }
+            class D { @d accessor x = 3; }
+            [typeof A, new B().x, new C().m(), new D().x].join('|')
+            "#,
+            "function|1|2|3",
+        );
+    }
+
+    #[test]
+    fn class_decorators_context_order_replacement_and_init() {
+        assert_text_both(
+            r#"
+            let seen;
+            function d(value, context) {
+              seen = context.kind + ':' + context.name + ':' + (context.access === undefined) + ':' + Object.keys(context).sort().join(',');
+            }
+            @d class C {}
+            seen;
+            "#,
+            "class:C:true:addInitializer,kind,name",
+        );
+        assert_text_both(
+            r#"
+            let log = [];
+            function a(value, context) { log.push('a'); }
+            function b(value, context) { log.push('b'); }
+            @a @b class C {}
+            log.join(',');
+            "#,
+            "b,a",
+        );
+        assert_number_both(
+            r#"
+            function d(value, context) { return class extends value { extra() { return 7; } }; }
+            @d class C {}
+            new C().extra();
+            "#,
+            7.0,
+        );
+        assert_number_both(
+            r#"
+            let seen;
+            function d(value, context) { context.addInitializer(function () { seen = this.x; }); }
+            @d class C { static x = 5; }
+            seen;
+            "#,
+            5.0,
+        );
+        assert_text_both(
+            r#"
+            let seen;
+            function d(value, context) { seen = String(context.name); }
+            let C = @d class {};
+            seen;
+            "#,
+            "undefined",
+        );
+    }
+
+    #[test]
+    fn element_decorators_shape_replacement_and_initializers() {
+        assert_text_both(
+            r#"
+            let seen = [];
+            function d(value, context) { seen.push(context.kind + ':' + context.name + ':' + Object.keys(context.access).sort().join(',')); return value; }
+            class C { @d m() {} @d get g() { return 1; } @d set s(v) {} @d f; }
+            seen.join(' ');
+            "#,
+            "method:m:get,has getter:g:get,has setter:s:has,set field:f:get,has,set",
+        );
+        assert_text_both(
+            r#"
+            function d(value, context) { return function () { return 'wrapped'; }; }
+            class C { @d m() { return 'orig'; } }
+            new C().m();
+            "#,
+            "wrapped",
+        );
+        assert_text_both(
+            r#"
+            function dg(value, context) { return function () { return 'G:' + value.call(this); }; }
+            function ds(value, context) { return function (v) { value.call(this, v * 2); }; }
+            class C {
+              @dg get g() { return this._x; }
+              @ds set s(v) { this._x = v; }
+            }
+            let c = new C();
+            c.s = 5;
+            c.g;
+            "#,
+            "G:10",
+        );
+        assert_number_both(
+            r#"
+            function d(value, context) { return function (init) { return init + 1; }; }
+            class C { @d f = 41; }
+            new C().f;
+            "#,
+            42.0,
+        );
+        assert_text_both(
+            r#"
+            let order = [];
+            function d(value, context) { context.addInitializer(function () { order.push('init'); }); return value; }
+            class C { @d m() {} f = (order.push('field'), 1); }
+            new C();
+            order.join(',');
+            "#,
+            "init,field",
+        );
+        assert_text_both(
+            r#"
+            let order = [];
+            function d(value, context) { context.addInitializer(function () { order.push('init'); }); return value; }
+            class C { @d static m() {} static f = (order.push('field'), 1); }
+            order.join(',');
+            "#,
+            "init,field",
+        );
+        assert_text_both(
+            r#"
+            let log = [];
+            function a(value, context) { log.push('a'); return value; }
+            function b(value, context) { log.push('b'); return value; }
+            class C { @a @b m() {} }
+            log.join(',');
+            "#,
+            "b,a",
+        );
+        assert_text_both(
+            r#"
+            function d(value, context) { return 5; }
+            let message;
+            try { class C { @d m() {} } message = 'no-throw'; } catch (e) { message = e.constructor.name; }
+            message;
+            "#,
+            "TypeError",
+        );
+    }
+
+    #[test]
+    fn accessor_decorators_wrap_get_set_init_and_access() {
+        assert_text_both(
+            r#"
+            let seen;
+            function d(value, context) { seen = context.kind + ':' + context.name + ':' + Object.keys(value).sort().join(',') + ':' + Object.keys(context.access).sort().join(','); return value; }
+            class C { @d accessor x = 1; }
+            seen;
+            "#,
+            "accessor:x:get,set:get,has,set",
+        );
+        assert_text_both(
+            r#"
+            function d(value, context) {
+              const get = value.get, set = value.set;
+              return { get() { return 'G:' + get.call(this); }, set(v) { set.call(this, v * 2); }, init(v) { return v + 100; } };
+            }
+            class C { @d accessor x = 1; }
+            let c = new C();
+            let before = c.x;
+            c.x = 5;
+            before + ',' + c.x;
+            "#,
+            "G:101,G:10",
+        );
+        assert_text_both(
+            r#"
+            let acc;
+            function d(value, context) { acc = context.access; return value; }
+            class C { @d accessor x = 7; }
+            let c = new C();
+            let first = acc.get(c);
+            acc.set(c, 3);
+            acc.has(c) + ',' + first + ',' + c.x;
+            "#,
+            "true,7,3",
+        );
+        assert_text_both(
+            r#"
+            let log = [];
+            function k(name) { log.push(name); return name; }
+            function d(value, context) { return value; }
+            class C { @d accessor [k('a')] = 1; [k('b')]() { return 'B'; } }
+            let c = new C();
+            log.join(',') + '|' + c.a + '|' + typeof c.b;
+            "#,
+            "a,b|1|function",
+        );
+    }
+
+    #[test]
+    fn private_element_decorators_context_and_replacement() {
+        assert_text_both(
+            r#"
+            let seen = [];
+            function d(value, context) { seen.push(context.kind + ':' + context.name + ':' + context.private + ':' + Object.keys(context.access).sort().join(',')); return value; }
+            class C { @d #m() {} @d #f; }
+            seen.join(' ');
+            "#,
+            "method:#m:true:get,has field:#f:true:get,has,set",
+        );
+        assert_text_both(
+            r#"
+            let acc;
+            function d(value, context) { acc = context.access; return value; }
+            class C { @d #f = 41; get() { return this.#f; } }
+            let c = new C();
+            acc.set(c, 99);
+            acc.get(c) + ',' + c.get() + ',' + acc.has(c);
+            "#,
+            "99,99,true",
+        );
+        assert_text_both(
+            r#"
+            let acc;
+            function d(value, context) { acc = context.access; return value; }
+            class C { @d #m() { return 'M'; } call() { return this.#m(); } }
+            let c = new C();
+            acc.has(c) + ',' + acc.has({}) + ',' + acc.get(c).call(c);
+            "#,
+            "true,false,M",
+        );
+        assert_number_both(
+            r#"
+            function d(value, context) { return function (init) { return init * 2; }; }
+            class C { @d #f = 21; get() { return this.#f; } }
+            new C().get();
+            "#,
+            42.0,
+        );
+        assert_text_both(
+            r#"
+            function d(value, context) { return function () { return 'W'; }; }
+            class C { @d #m() { return 'M'; } call() { return this.#m(); } }
+            new C().call();
+            "#,
+            "W",
+        );
+        assert_text_both(
+            r#"
+            let seen;
+            function d(value, context) { seen = context.kind + ':' + context.name + ':' + context.private + ':' + Object.keys(value).sort().join(',') + ':' + Object.keys(context.access).sort().join(','); return value; }
+            class C { @d accessor #x = 5; getX() { return this.#x; } }
+            new C().getX() + '|' + seen;
+            "#,
+            "5|accessor:#x:true:get,set:get,has,set",
+        );
+        assert_text_both(
+            r#"
+            function d(value, context) { const get = value.get, set = value.set; return { get() { return 'G:' + get.call(this); }, set(v) { set.call(this, v); } }; }
+            class C { @d accessor #x = 1; getX() { return this.#x; } setX(v) { this.#x = v; } }
+            let c = new C(); let before = c.getX(); c.setX(9); before + ',' + c.getX();
+            "#,
+            "G:1,G:9",
+        );
+    }
+
+    #[test]
+    fn decorator_expressions_capture_function_locals() {
+        assert_text_both(
+            r#"
+            function f(tag) {
+              let local = 'L';
+              var count = 0;
+              function make(a, b, c) {
+                return function (klass) {
+                  count += c;
+                  return class extends klass { m() { return a + b + count; } };
+                };
+              }
+              @make(tag, local, count + 2) class C {}
+              return count + '|' + new C().m();
+            }
+            f('P');
+            "#,
+            "2|PL2",
+        );
+        assert_text_both(
+            r#"
+            var out;
+            {
+              let dec = function (klass) { return class extends klass { m() { return 'B'; } }; };
+              @dec class C {}
+              out = new C().m();
+            }
+            out;
+            "#,
+            "B",
+        );
+        assert_text_both(
+            r#"
+            var out = [];
+            for (let dec of [
+              function (klass) { return class extends klass { m() { return 'L1'; } }; },
+              function (klass) { return class extends klass { m() { return 'L2'; } }; }
+            ]) {
+              @dec class C {}
+              out.push(new C().m());
+            }
+            out.join(',');
+            "#,
+            "L1,L2",
+        );
+        assert_text_both(
+            r#"
+            var out = '';
+            try {
+              throw function (klass) { return class extends klass { m() { return 'C'; } }; };
+            } catch (e) {
+              @e class C {}
+              out = new C().m();
+            }
+            out;
+            "#,
+            "C",
+        );
+        assert_text_both(
+            r#"
+            function f(base) {
+              let suffix = '!';
+              @((() => function (klass) { return class extends klass { m() { return base + suffix; } }; })()) class C {}
+              return new C().m();
+            }
+            f('A');
+            "#,
+            "A!",
+        );
+        assert_text_both(
+            r#"
+            function f() {
+              let prefix = 'P';
+              function d(klass) {
+                return class extends klass { m() { return prefix; } };
+              }
+              @d class C {}
+              return new C().m();
+            }
+            f();
+            "#,
+            "P",
+        );
+        assert_text_both(
+            r#"
+            var seen = '';
+            var obj = {
+              tag: 'T',
+              run() {
+                @((seen = this.tag, function (klass) { return klass; })) class C {}
+                return seen;
+              }
+            };
+            obj.run();
+            "#,
+            "T",
+        );
+    }
+
+    #[test]
+    fn decorator_expressions_see_new_target_and_super() {
+        assert_text_both(
+            r#"
+            var ok = false;
+            function F() {
+              @((ok = new.target === F, function (klass) { return klass; })) class C {}
+            }
+            new F();
+            ok ? 'true' : 'false';
+            "#,
+            "true",
+        );
+        assert_text_both(
+            r#"
+            var seen = '';
+            class Base { tag() { return 'B'; } }
+            class Derived extends Base {
+              m() {
+                @((seen = super.tag(), function (klass) { return klass; })) class C {}
+                return seen;
+              }
+            }
+            new Derived().m();
+            "#,
+            "B",
+        );
+    }
+
+    #[test]
+    fn script_level_decorators_resolve_global_bindings() {
+        assert_text_both(
+            r#"
+            let topLet = 'L';
+            var topVar = 'V';
+            function topFn() { return 'F'; }
+            let seen = '';
+            @((value, context) => { seen = topLet + topVar + topFn(); return value; }) class C {}
+            seen + '|' + typeof C;
+            "#,
+            "LVF|function",
+        );
+        assert_text_both(
+            r#"
+            let topLet = 'L';
+            var topVar = 'V';
+            function topFn() { return 'F'; }
+            function d(value, context) { return value; }
+            @d class C {}
+            topLet + topVar + topFn() + typeof C;
+            "#,
+            "LVFfunction",
+        );
+    }
+
+    #[test]
+    fn decorator_errors_route_through_try_catch() {
+        assert_text_both(
+            r#"
+            var log = [];
+            function bad() { throw new Error('boom'); }
+            try {
+              @bad class C {}
+              log.push('class-ok');
+            } catch (e) {
+              log.push('caught:' + e.message);
+            }
+            log.push('after');
+            log.join(',');
+            "#,
+            "caught:boom,after",
+        );
+        assert_text_both(
+            r#"
+            var log = [];
+            function bad() { throw new TypeError('kaboom'); }
+            try {
+              class D { @bad m() {} }
+              log.push('class-ok');
+            } catch (e) {
+              log.push(e.name + ':' + e.message);
+            }
+            log.push('after');
+            log.join(',');
+            "#,
+            "TypeError:kaboom,after",
+        );
+        assert_text_both(
+            r#"
+            function f() {
+              let msg = 'local';
+              function boom() { throw new Error(msg); }
+              try { @boom class C {} } catch (e) { return e.message; }
+              return 'none';
+            }
+            f();
+            "#,
+            "local",
+        );
+    }
+
+    #[test]
+    fn decorator_expressions_resolve_with_bindings() {
+        assert_text_both(
+            r#"
+            var holder = {
+              dec: function (klass) { return class extends klass { m() { return 'W'; } }; },
+              tag: 'before'
+            };
+            var result;
+            with (holder) {
+              @dec class C {}
+              tag = 'after';
+              result = tag + ':' + new C().m() + ':' + typeof C;
+            }
+            result + '|' + holder.tag;
+            "#,
+            "after:W:function|after",
+        );
+    }
+
+    #[test]
+    fn decorator_evaluation_order_matches_class_definition() {
+        assert_text_both(
+            r#"
+            var log = [];
+            function key(n) { log.push('key:' + n); return n; }
+            function make(tag) {
+              log.push('expr:' + tag);
+              return function (value, context) {
+                log.push('call:' + tag);
+                if (tag === 'class') context.addInitializer(function () { log.push('class-init'); });
+                if (tag === 'static') context.addInitializer(function () { log.push('static-extra'); });
+                return tag === 'method' || tag === 'class' ? value : undefined;
+              };
+            }
+            @make('class') class C {
+              @(make('method')) [key('m')]() {}
+              @(make('field')) [key('f')] = (log.push('field-init'), 1);
+              @make('static') static s = (log.push('static-init'), 2);
+            }
+            log.join(',');
+            "#,
+            "key:m,key:f,expr:method,call:method,expr:field,call:field,expr:static,call:static,expr:class,call:class,static-init,static-extra,class-init",
+        );
     }
 
     #[test]

@@ -1494,3 +1494,23 @@ Verification: runtime lib suite 1465 passed; corpus differential 83 files, 0
 mismatches; test262 under `SLAG_VM=2`: `*statements/with*` 181/181,
 `*with*` language 706/706, annexB 1086/1086; clippy -D warnings and cargo fmt
 clean.
+
+## 2026-12-15 — VM2 decorators
+
+VM2 now admits class and element decorators instead of declining them.
+Decorator expressions stay on the existing `class.rs`/`decorators.rs` legacy
+AST evaluation path inside `build_class`; the compiler exposes the frame
+state that path needs. Decorator expressions are walked as captured regardless
+of the surrounding walk's in-function flag, so bindings referenced by
+decorators live in environment records (params, block/loop/catch scopes, and
+nested closure captures alike). A decorated
+class inside a function sets `needs_this`/`captured_this`, giving the frame
+a `FunctionEnv` for `this`, `new.target` and `super` and keeping `this` out
+of the direct slot path; existing arrow propagation carries the env
+requirement outward. No new opcodes or `Chunk` fields were needed.
+
+Verification: runtime lib suite 1475 passed; corpus differential 83 files, 0
+mismatches; test262 under `SLAG_VM=2`: `*decorator*` 20/20,
+`*statements/class*` 4367/4367, `*expressions/class*` 4059/4059, annexB
+1086/1086, full language sweep 23726/23726; clippy -D warnings and cargo fmt
+clean.
