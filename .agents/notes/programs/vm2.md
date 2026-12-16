@@ -51,6 +51,36 @@ The referee files live in `tools/steady/features/`; `run.js --compare-env`
 measures A with `SLAG_VM` unset and B with `SLAG_VM=2` on the same binary,
 interleaved, with checksums checked per row.
 
+### P1 result, 2026-12-16
+
+Same binary, `--suite features --compare-env SLAG_VM=2 --rounds 3 --mode
+jitless`:
+
+| row | default ns/op | VM2 ns/op | default/VM2 | prior |
+|---|---:|---:|---:|---:|
+| plain-class | 374.774 | 369.130 | 1.015 | 0.38x |
+| decorators | 375.057 | 367.103 | 1.022 | 0.38x |
+| fields | 4369.517 | 4110.684 | 1.063 | 0.87x |
+| plain-field | 1940.590 | 1338.453 | 1.450 | 0.64x |
+| eval-hot | 14.810 | 8.693 | 1.704 | 1.64x |
+| eval-direct | 727.962 | 13.349 | 54.534 | 70.76x (noise) |
+
+Steady rows (`--suite steady`, same flags): arith 8.568 ns/op (1.58x over
+default), prop_read 2.111 (1.35x), prop_write 11.211 (1.48x), call 45.493
+(1.04x), array 31.424 (1.28x), string 94.905 (1.32x). The `string` row is
+still ~2x worse than the 2026-12-14 record, which is P2.
+
+What fixed it: VM2 had disabled `GlobalCells` for any body chunk containing
+a class (`chunk.classes.is_empty()`), so top-level scripts with classes lost
+the global-value cell fast path outside the class scope; default retains
+its script-global path. `GlobalCells` now records the frame entry environment
+and only serves a cell/binding path while the current environment is
+pointer-equal to it (class environments disable cells while active).
+Base constructors with fields/private methods/decorator initializers now
+use the VM2 construct fast path and run `InitializeInstanceElements` in
+`new_op` before the constructor frame; derived constructors still initialize
+through `SUPER_CALL`.
+
 ## Completed fallback slices (correctness first)
 
 | slice | commit | conformance | perf referee |
@@ -69,8 +99,8 @@ interleaved, with checksums checked per row.
 | # | Phase | Referee / kill | Status |
 |---|---|---|---|
 | P0 | Promote feature referee rows into tracked tooling; enforce a perf line on every VM2 slice | rows runnable from clean checkout; checksums stable | **done** (`tools/steady/features/`, `run.js --suite/--compare-env`) |
-| P1 | Fix VM2 class/construct/method overhead | `plain-class`, `decorators`, `fields`, `plain-field`: default/VM2 ≥ 1.00 | **blocker**; `plain-class` already 2.65x slower with no decorators/fields |
-| P2 | Recover steady `string` and `call` layout drift | `string` back toward the 2026-12-14 47 ns/op record; `call` < 0.9 | next |
+| P1 | Fix VM2 class/construct/method overhead | `plain-class`, `decorators`, `fields`, `plain-field`: default/VM2 ≥ 1.00 | **done** — all six feature rows ≥ 1.015; see P1 result below |
+| P2 | Recover steady `string` and `call` layout drift | `string` back toward the 2026-12-14 47 ns/op record; `call` ≥ 1.00 | next (`call` now 1.04x; `string` still 94.9 vs 47.3 ns/op) |
 | P3 | Remaining fallback families: async/generators (`yield`/`await`/`for await`), base constructors with fields/private/decorators, direct eval inside functions, default-derived constructors | each admitted only with a referee row ≥ 1.00 or an explicit neutral note | pending |
 | P4 | Structural design phases from `vm-design.md`: D6 object split to ~128 B, D7 single activation stack, D4 feedback cells, D9 template tier | phase-boundary same-session control; no row below phase-0 value | pending |
 

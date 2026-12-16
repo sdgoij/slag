@@ -1609,3 +1609,43 @@ the VM2 program is to clear that before more fallback admission; P2 is the
 steady string layout drift; P3 is async/generators, base constructors with
 fields, and direct eval inside functions; P4 is the object/activation/template
 phases from `vm-design.md`.
+
+## 2026-12-16 — P0/P1: same-binary referee rows and VM2 class/global-cell fix
+
+P0: the feature workloads are now tracked under `tools/steady/features/`
+(`plain-class`, `decorators`, `fields`, `plain-field`, `eval-hot`,
+`eval-direct`) and `tools/steady/run.js` supports `--suite steady|features|all`
+and `--compare-env NAME=VALUE`, which runs the same binary interleaved with
+the variable unset (A) and set (B) with checksum checks.
+
+P1 root cause: `run_frame` disabled `GlobalCells` whenever `chunk.classes`
+was non-empty, so any top-level script containing a class lost the global-cell
+fast path for the whole frame, including code outside the class. The default
+engine keeps its script-global path even when slot certification fails.
+`GlobalCells` now records the entry environment and only serves cells/binding
+paths while the current environment is pointer-equal to it; a class
+environment temporarily disables fast cells while active. Base constructors
+with fields/private methods/decorator initializers now take the VM2 construct
+fast path and run `InitializeInstanceElements` in `new_op` before the
+constructor frame (derived constructors still initialize via `SUPER_CALL`).
+
+Same-binary feature rows (`--suite features --compare-env SLAG_VM=2 --rounds
+3 --mode jitless`):
+
+| row | default ns/op | VM2 ns/op | default/VM2 | prior |
+|---|---:|---:|---:|---:|
+| plain-class | 374.774 | 369.130 | 1.015 | 0.38x |
+| decorators | 375.057 | 367.103 | 1.022 | 0.38x |
+| fields | 4369.517 | 4110.684 | 1.063 | 0.87x |
+| plain-field | 1940.590 | 1338.453 | 1.450 | 0.64x |
+| eval-hot | 14.810 | 8.693 | 1.704 | 1.64x |
+| eval-direct | 727.962 | 13.349 | 54.534 | 70.76x (noise) |
+
+Steady rows on the same binary: arith 8.568 ns/op (1.58x over default),
+prop_read 2.111 (1.35x), prop_write 11.211 (1.48x), call 45.493 (1.04x),
+array 31.424 (1.28x), string 94.905 (1.32x). `call` no longer lags default;
+`string` remains near 2x the 2026-12-14 47.31 ns/op record (P2).
+
+Gates: runtime lib suite 1493 passed; corpus differential 83 workloads, 0
+mismatches; test262 under `SLAG_VM=2`: full language 23726/23726, annexB
+1086/1086; clippy -D warnings and cargo fmt clean.

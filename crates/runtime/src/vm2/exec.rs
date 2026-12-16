@@ -1246,35 +1246,48 @@ fn is_derived_constructor(agent: &crate::agent::Agent, callee: &Value) -> bool {
     })
 }
 
-fn construct_fast_path_allowed(agent: &crate::agent::Agent, callee: &Value) -> bool {
+#[derive(Clone, Copy)]
+struct ConstructFastPath {
+    derived: bool,
+    initialize_instance: bool,
+}
+
+fn construct_fast_path(agent: &crate::agent::Agent, callee: &Value) -> Option<ConstructFastPath> {
     let ValueKind::Function(function) = callee.kind() else {
-        return true;
+        return Some(ConstructFastPath {
+            derived: false,
+            initialize_instance: false,
+        });
     };
     if !matches!(function.kind, crux::function::FunctionKind::EcmaScript) {
-        return true;
+        return Some(ConstructFastPath {
+            derived: false,
+            initialize_instance: false,
+        });
     }
-    let Some(data) = agent.ecma_function(&function.id()) else {
-        return false;
-    };
+    let data = agent.ecma_function(&function.id())?;
+    // The default derived constructor constructs and initializes through the
+    // legacy path. Every other constructor can run the VM2 frame: base
+    // constructors with instance fields, private methods and decorator
+    // initializers initialize them in `new_op` before the frame starts, and a
+    // derived constructor's initialize in `SUPER_CALL`.
     if data.default_derived {
-        return false;
+        return None;
     }
-    // A derived constructor's fields/private methods run from `SUPER_CALL`'s
-    // InitializeInstanceElements, so they do not need the IR path.
-    if matches!(
+    let derived = matches!(
         data.constructor_kind,
         crate::function::ConstructorKind::Derived
-    ) {
-        return true;
-    }
-    match &data.class_parts {
-        Some(parts) => {
-            parts.fields.is_empty()
-                && parts.private_methods.is_empty()
-                && parts.decorator_initializers.is_empty()
-        }
-        None => true,
-    }
+    );
+    let initialize_instance = !derived
+        && data.class_parts.as_ref().is_some_and(|parts| {
+            !parts.fields.is_empty()
+                || !parts.private_methods.is_empty()
+                || !parts.decorator_initializers.is_empty()
+        });
+    Some(ConstructFastPath {
+        derived,
+        initialize_instance,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1562,8 +1575,7 @@ fn run_frame(
     // the chunk creates no env of its own and no entry-chain record binds any
     // name the chunk reads globally. `None` sends every global access through
     // the full resolve.
-    let global_cells = if chunk.scopes.is_empty() && chunk.classes.is_empty() && !chunk.dynamic_env
-    {
+    let global_cells = if chunk.scopes.is_empty() && !chunk.dynamic_env {
         global_cells_for_frame(env, chunk)
     } else {
         GlobalCells::NONE
@@ -5115,13 +5127,22 @@ fn new_op(
     let args_start_rel = block + 1;
     let args_end_rel = args_start_rel + argc;
     if crate::function::is_constructor(agent, &callee)
-        && construct_fast_path_allowed(agent, &callee)
+        && let Some(fast) = construct_fast_path(agent, &callee)
         && let Some(pinned) = call_chunk_for(chunk, site, &callee)
     {
-        let constructed = if is_derived_constructor(agent, &callee) {
+        let constructed = if fast.derived {
             Value::Undefined
         } else {
-            crate::function::construct_this_object(agent, &callee)?
+            let constructed = crate::function::construct_this_object(agent, &callee)?;
+            if fast.initialize_instance {
+                // Root the new `this` in the caller's register window across
+                // the initializer calls, which may allocate. Spec 10.2.1
+                // steps 8-9: instance fields/private methods/decorator
+                // initializers run before the constructor body.
+                registers[dest] = constructed;
+                crate::function::initialize_instance_elements(agent, &constructed, &callee)?;
+            }
+            constructed
         };
         registers[dest] = constructed;
         let args_start = u32::try_from(base + args_start_rel)
@@ -6946,19 +6967,33 @@ fn update_global_cell(
 
 #[derive(Clone, Copy)]
 struct GlobalCells {
+    /// The frame entry environment the cached paths were computed from. Cached
+    /// global cells and binding paths are only valid while the current
+    /// environment is still this record; a class environment temporarily
+    /// replaces it and could shadow a name.
+    entry: Option<EnvRef>,
     env: Option<EnvRef>,
     unshadowed: u64,
 }
 
 impl GlobalCells {
     const NONE: Self = Self {
+        entry: None,
         env: None,
         unshadowed: 0,
     };
 
     #[inline(always)]
-    fn env_for(&self, name_index: u32) -> Option<EnvRef> {
+    fn at_entry(&self, current_env: EnvRef) -> bool {
+        self.entry.is_some_and(|entry| entry.ptr_eq(current_env))
+    }
+
+    #[inline(always)]
+    fn env_for(&self, name_index: u32, current_env: EnvRef) -> Option<EnvRef> {
         let env = self.env?;
+        if !self.at_entry(current_env) {
+            return None;
+        }
         (name_index < 64 && (self.unshadowed >> name_index) & 1 != 0).then_some(env)
     }
 }
@@ -6968,6 +7003,7 @@ fn global_cells_for_frame(env: EnvRef, chunk: &Chunk) -> GlobalCells {
     if chunk.dynamic_env || names.is_empty() || names.len() > 64 {
         return GlobalCells::NONE;
     }
+    let entry = Some(env);
     let mut unshadowed = if names.len() == 64 {
         u64::MAX
     } else {
@@ -6983,7 +7019,11 @@ fn global_cells_for_frame(env: EnvRef, chunk: &Chunk) -> GlobalCells {
         }
     }
     if unshadowed == 0 {
-        return GlobalCells::NONE;
+        return GlobalCells {
+            entry,
+            env: None,
+            unshadowed: 0,
+        };
     }
     let mut current = env;
     let mut hops: u16 = 0;
@@ -6992,14 +7032,25 @@ fn global_cells_for_frame(env: EnvRef, chunk: &Chunk) -> GlobalCells {
             EnvRecord::Global(_) => {
                 return if unshadowed != 0 {
                     GlobalCells {
+                        entry,
                         env: Some(current),
                         unshadowed,
                     }
                 } else {
-                    GlobalCells::NONE
+                    GlobalCells {
+                        entry,
+                        env: None,
+                        unshadowed: 0,
+                    }
                 };
             }
-            EnvRecord::Object(_) => return GlobalCells::NONE,
+            EnvRecord::Object(_) => {
+                return GlobalCells {
+                    entry,
+                    env: None,
+                    unshadowed: 0,
+                };
+            }
             EnvRecord::Declarative(declarative) => {
                 for (index, entry) in names.iter().enumerate() {
                     if (unshadowed >> index) & 1 == 0 {
@@ -7032,10 +7083,18 @@ fn global_cells_for_frame(env: EnvRef, chunk: &Chunk) -> GlobalCells {
             }
         }
         if unshadowed == 0 {
-            return GlobalCells::NONE;
+            return GlobalCells {
+                entry,
+                env: None,
+                unshadowed: 0,
+            };
         }
         let Some(outer) = current.outer() else {
-            return GlobalCells::NONE;
+            return GlobalCells {
+                entry,
+                env: None,
+                unshadowed: 0,
+            };
         };
         hops = hops.saturating_add(1);
         current = outer;
@@ -7239,7 +7298,7 @@ fn load_global_reg(
     name_index: u32,
     strict: bool,
 ) -> Result<(), JsError> {
-    let binding = if chunk.dynamic_env {
+    let binding = if chunk.dynamic_env || !global_cells.at_entry(env) {
         None
     } else {
         chunk
@@ -7260,7 +7319,7 @@ fn load_global_reg(
         return Ok(());
     }
     let atom = global_atom_from_chunk(chunk, name_index)?;
-    let cell_env = global_cells.env_for(name_index);
+    let cell_env = global_cells.env_for(name_index, env);
     if let Some(value) = global_cell_load(agent, cell_env, atom) {
         registers[dest] = value;
         return Ok(());
@@ -7330,7 +7389,7 @@ fn store_global_reg(
     strict: bool,
 ) -> Result<(), JsError> {
     let value = registers[source];
-    let binding = if chunk.dynamic_env {
+    let binding = if chunk.dynamic_env || !global_cells.at_entry(env) {
         None
     } else {
         chunk
@@ -7353,7 +7412,13 @@ fn store_global_reg(
         return store_global_slow(agent, env, atom, name, value, strict);
     }
     let atom = global_atom_from_chunk(chunk, name_index)?;
-    match global_cell_store(agent, global_cells.env_for(name_index), atom, value, strict) {
+    match global_cell_store(
+        agent,
+        global_cells.env_for(name_index, env),
+        atom,
+        value,
+        strict,
+    ) {
         Ok(true) => Ok(()),
         Ok(false) => {
             let name = global_name_from_chunk(chunk, name_index)?;

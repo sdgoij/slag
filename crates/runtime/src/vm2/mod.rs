@@ -7179,4 +7179,101 @@ mod tests {
             "function|123|decl",
         );
     }
+
+    #[test]
+    fn class_chunks_keep_global_cells_outside_class_env() {
+        assert_text_both("class C { static self = C; } String(C.self === C)", "true");
+        assert_text_both(
+            "function f() { class C { static self = C; } return C.self === C; } String(f())",
+            "true",
+        );
+        assert_text_both(
+            "var threw = false; try { class C { [C]() {} } } catch (e) { threw = e instanceof ReferenceError; } String(threw)",
+            "true",
+        );
+        assert_text_both(
+            "function f() { var threw = false; try { class C { [C]() {} } } catch (e) { threw = e instanceof ReferenceError; } return threw; } String(f())",
+            "true",
+        );
+        assert_text_both(
+            "function f() { var X = 1; class C { [X]() { return 2; } } return new C()[X](); } String(f())",
+            "2",
+        );
+        assert_text_both(
+            "function outer() { var C = 'outer'; function inner() { class C { static self = C; } return C.self === C; } return inner() + ':' + C; } String(outer())",
+            "true:outer",
+        );
+        assert_text_both(
+            "function f() { let C = 5; let D = class C { static self = C; static outer = C === 5; }; return (D.self === D) + ':' + D.outer; } String(f())",
+            "true:false",
+        );
+        assert_text_both(
+            "function f() { var x = 1; class C { static { x = 2; } } return x; } String(f())",
+            "2",
+        );
+        assert_text_both("var x = 1; class C { static { x = 2; } } String(x)", "2");
+        assert_number_both(
+            "class C { m(x) { return x + 1; } } var s = 0; for (var i = 0; i < 100; i++) s = (s + new C().m(i)) | 0; s",
+            5050.0,
+        );
+        assert_text_both("class C { static { x = 5; } } var x = 0; String(x)", "0");
+        assert_text_both("class C { static { x = 5; } } var x; String(x)", "5");
+        assert_text_both(
+            "class C { static v = 1; } var v = 2; String(C.v + ':' + v)",
+            "1:2",
+        );
+        assert_text_both(
+            "class C { static m() { return x; } } var x = 1; var a = C.m(); x = 7; var b = C.m(); String(a + ':' + b)",
+            "1:7",
+        );
+        assert_text_both(
+            "class C { m() { return x; } } var x = 1; var c = new C(); var a = c.m(); x = 7; var b = c.m(); String(a + ':' + b)",
+            "1:7",
+        );
+    }
+
+    #[test]
+    fn base_constructor_fast_path_initializes_instance_elements() {
+        assert_text_both(
+            "class C { x = 1; constructor(n) { this.n = n; } sum() { return this.x + this.n; } } String(new C(2).sum())",
+            "3",
+        );
+        assert_text_both(
+            "var log = ''; class C { a = (log += 'a', 1); constructor() { log += 'c' + this.a; } } new C(); log",
+            "ac1",
+        );
+        assert_text_both(
+            "class C { #p = 4; #m() { return this.#p + 1; } constructor() { this.seen = this.#m(); this.has = #p in this; } } var c = new C(); String(c.seen + ':' + c.has)",
+            "5:true",
+        );
+        assert_text_both(
+            "function d(value, context) { return function (init) { return init + 1; }; } class C { #p = 5; #m() { return this.#p + 1; } @d f = 10; read() { return this.#m() + ':' + this.f; } } new C().read()",
+            "6:11",
+        );
+        assert_number_both(
+            "class C { x = 7; #m() { return this.x + 1; } get() { return this.#m(); } } new C().get()",
+            8.0,
+        );
+        assert_number_both("class C { x = 7; } new C().x", 7.0);
+        assert_text_both(
+            "var n = 0; class B { b = (n += 1, 1); } class D extends B { d = (n += 1, 2); constructor() { super(); } } var x = new D(); x.b + x.d + ':' + n",
+            "3:2",
+        );
+        assert_text_both(
+            "var n = 0; class B {} class D extends B { d = (n += 1, 5); } var x = new D(); x.d + ':' + n",
+            "5:1",
+        );
+        assert_text_both(
+            "var log = ''; class C { a = (log += 'a', 1); b = (() => { log += 'b'; throw new Error('boom'); })(); constructor() { log += 'c'; } } var caught = ''; try { new C(); } catch (e) { caught = e.message; } log + ':' + caught",
+            "ab:boom",
+        );
+        assert_text_both(
+            "var log = ''; class C { x = (log += 'x', 1); constructor(n) { this.n = eval('n'); } } var c = new C(2); c.x + ':' + c.n + ':' + log",
+            "1:2:x",
+        );
+        assert_number_both(
+            "class C { x = 1; constructor(n) { this.n = n; } sum() { return this.x + this.n; } } var s = 0; for (var i = 0; i < 500; i++) s = (s + new C(i).sum()) | 0; s",
+            125250.0,
+        );
+    }
 }
