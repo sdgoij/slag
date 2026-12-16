@@ -534,6 +534,7 @@ mod tests {
             consts: Vec::new(),
             registers: 4,
             strict: false,
+            dynamic_env: false,
             params: 0,
             scopes: Vec::new(),
             functions: Vec::new(),

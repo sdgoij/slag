@@ -48,8 +48,10 @@ pub(super) fn compile_script_with(
         return Err(unsupported_error("`arguments` and direct `eval`"));
     }
     let annex_b = crate::script::annex_b_function_hoists(&program.body);
+    let has_with = stmts_contain_with(&program.body);
     let gate = analyze_script(&program.body).filter(|gate| {
-        gate.slot_allowed
+        !has_with
+            && gate.slot_allowed
             && gate.slot_names.len() < usize::from(u8::MAX)
             && annex_b.is_empty()
             && vm2_slots_safe(&program.body, gate)
@@ -80,6 +82,7 @@ fn compile_script_body(
         Some(gate) => Compiler::new_script_with_slots(strict, fuse, gate)?,
         None => Compiler::new_script(strict, fuse),
     };
+    compiler.has_with = stmts_contain_with(&program.body);
     compiler.setup_script_annex_b(program, strict);
     let mut seen = HashSet::new();
     let mut top_functions = Vec::new();
@@ -214,6 +217,7 @@ struct ScriptSlot {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum UnwindEntry {
     Env,
+    With,
     ForOf,
     Try { finally: Option<u32> },
 }
@@ -305,6 +309,15 @@ struct Compiler {
     for_in_slots: u32,
     /// The live Annex B hoist targets of this body, keyed by declaration span.
     annex_b: HashMap<(u32, u32), AnnexTarget>,
+    /// This body itself contains a `with` statement: every local binding of
+    /// the body lives in an environment record and identifier operations
+    /// resolve dynamically.
+    has_with: bool,
+    /// An enclosing body may hold a `with` environment in this body's closure
+    /// chain, so free identifiers may resolve through a with object.
+    may_with_closure: bool,
+    /// Number of `with` statements currently being compiled in this body.
+    with_depth: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -420,6 +433,9 @@ impl Compiler {
             builder: None,
             for_in_slots: 0,
             annex_b: HashMap::new(),
+            has_with: false,
+            may_with_closure: false,
+            with_depth: 0,
         }
     }
 
@@ -474,11 +490,13 @@ impl Compiler {
         let binding_cells = (0..self.global_names.len())
             .map(|_| std::cell::Cell::new(BindingCell::default()))
             .collect();
+        let dynamic_env = self.has_with || self.may_with_closure;
         let context_free = self.is_function
             && !self.needs_this
             && self.scope_defs.is_empty()
             && context_free_code(&self.code, &self.consts, false);
         let env_leaf = !context_free
+            && !dynamic_env
             && self.is_function
             && !self.needs_this
             && self.scope_defs.is_empty()
@@ -496,6 +514,7 @@ impl Compiler {
             consts: self.consts,
             registers: self.max_reg,
             strict: self.strict,
+            dynamic_env,
             params: self.params,
             scopes: self.scope_defs,
             functions: self.functions,
@@ -895,6 +914,29 @@ impl Compiler {
 
     // ---- binding plumbing ----
 
+    /// Whether an identifier operation must resolve the reference dynamically
+    /// rather than using its statically resolved storage: the body's own
+    /// `with` can shadow any local, and an enclosing closure's `with` can
+    /// shadow free names.
+    fn dynamic_ident_target(&self, atom: crux::AtomId) -> bool {
+        self.has_with || (self.may_with_closure && self.resolve_local(atom).is_none())
+    }
+
+    fn emit_resolve_ident_push(&mut self, atom: crux::AtomId) {
+        let name = self.intern_name(atom);
+        self.emit_imm(op::RESOLVE_IDENT_PUSH, 0, 0, 0, name);
+    }
+
+    /// Compile a direct identifier call's callee and receiver from a captured
+    /// reference (spec 13.4.3 step 4.b: a with binding supplies the object as
+    /// `this`).
+    fn emit_ident_call_target(&mut self, atom: crux::AtomId, block: u8) {
+        self.emit_resolve_ident_push(atom);
+        self.emit(op::GET_REF_VALUE, block, 0, 0);
+        self.emit(op::GET_REF_THIS, block + 1, 0, 0);
+        self.emit(op::POP_REF, 0, 0, 0);
+    }
+
     fn emit_load_binding(&mut self, atom: crux::AtomId, binding: BindingRecord, dest: u8) {
         match binding.storage {
             Storage::Register(slot) => {
@@ -952,12 +994,14 @@ impl Compiler {
         creation: FunctionCreation,
         derived_constructor: bool,
     ) -> Result<usize, JsError> {
+        let enclosing_with = self.with_depth > 0 || self.may_with_closure;
         let template = match build_function_template(
             &source,
             creation,
             self.strict,
             self.fuse,
             derived_constructor,
+            enclosing_with,
         ) {
             Ok(template) => template,
             Err(error) if is_unsupported(&error) => FunctionTemplate {
@@ -1145,7 +1189,7 @@ impl Compiler {
 
         for spec in &specs {
             let captured = names.contains(&spec.atom);
-            let storage = if captured {
+            let storage = if self.has_with || captured {
                 Storage::Env
             } else if let Some(slot) = spec.param_slot {
                 Storage::Register(slot)
@@ -1159,7 +1203,7 @@ impl Compiler {
                     storage,
                 },
             );
-            if captured {
+            if self.has_with || captured {
                 let strict_const = spec.kind == BindingKind::Const;
                 env_bindings.push(EnvBindingDef {
                     name: spec.atom,
@@ -1180,7 +1224,7 @@ impl Compiler {
             }
         }
 
-        let env_active = !env_bindings.is_empty() || has_using;
+        let env_active = !env_bindings.is_empty() || has_using || self.has_with;
         self.scopes.push(Scope {
             kind: ScopeKind::Function,
             bindings: bindings.clone(),
@@ -1303,7 +1347,7 @@ impl Compiler {
         let mut param_bindings = HashMap::new();
         let mut param_env_bindings = Vec::new();
         for atom in &param_atoms {
-            let storage = if names.contains(atom) {
+            let storage = if self.has_with || names.contains(atom) {
                 param_env_bindings.push(EnvBindingDef {
                     name: *atom,
                     mutable: true,
@@ -1321,12 +1365,13 @@ impl Compiler {
                 },
             );
         }
+        let param_env_active = !param_env_bindings.is_empty() || self.has_with;
         self.scopes.push(Scope {
             kind: ScopeKind::Function,
             bindings: param_bindings.clone(),
-            has_env: !param_env_bindings.is_empty(),
+            has_env: param_env_active,
         });
-        if !param_env_bindings.is_empty() {
+        if param_env_active {
             let index = self.scope_defs.len() as u32;
             self.scope_defs.push(ScopeDef {
                 bindings: param_env_bindings,
@@ -1490,7 +1535,7 @@ impl Compiler {
         let mut function_templates = HashMap::new();
         for spec in &specs {
             let captured = names.contains(&spec.atom);
-            let storage = if captured {
+            let storage = if self.has_with || captured {
                 let strict_const = spec.kind == BindingKind::Const;
                 env_bindings.push(EnvBindingDef {
                     name: spec.atom,
@@ -1519,7 +1564,7 @@ impl Compiler {
                 function_templates.insert(spec.atom, template);
             }
         }
-        let env_active = !env_bindings.is_empty() || has_using;
+        let env_active = !env_bindings.is_empty() || has_using || self.has_with;
         self.scopes.push(Scope {
             kind: ScopeKind::Block,
             bindings: bindings.clone(),
@@ -1872,6 +1917,10 @@ impl Compiler {
         tag: &Expr,
         quasi: &syntax::ast::TemplateLiteral,
     ) -> Result<u8, JsError> {
+        let direct_ident = match &tag.kind {
+            ExprKind::Ident(atom) if self.dynamic_ident_target(*atom) => Some(*atom),
+            _ => None,
+        };
         let mut tag = tag;
         while let ExprKind::Paren(inner) = &tag.kind {
             tag = inner;
@@ -1913,8 +1962,12 @@ impl Compiler {
                 }
             }
             _ => {
-                self.compile_expr_to(tag, block)?;
-                self.emit(op::LOAD_UNDEFINED, block + 1, 0, 0);
+                if let Some(atom) = direct_ident {
+                    self.emit_ident_call_target(atom, block);
+                } else {
+                    self.compile_expr_to(tag, block)?;
+                    self.emit(op::LOAD_UNDEFINED, block + 1, 0, 0);
+                }
             }
         }
         self.next_reg = mark;
@@ -2018,7 +2071,7 @@ impl Compiler {
         let base = self.next_reg;
         let result = match &operand.kind {
             ExprKind::Ident(atom) => {
-                if self.resolve_local(*atom).is_some() {
+                if !self.has_with && self.resolve_local(*atom).is_some() {
                     self.emit(op::LOAD_FALSE, dest, 0, 0);
                 } else {
                     let index = self.intern_global_name(*atom);
@@ -2223,6 +2276,11 @@ impl Compiler {
             ExprKind::Ident(atom) => {
                 let dest = self.alloc()?;
                 let base = self.next_reg;
+                if self.dynamic_ident_target(*atom) {
+                    self.compile_ident_assign_dynamic(*atom, assign, value, discard, dest)?;
+                    self.next_reg = base;
+                    return Ok(dest);
+                }
                 match self.resolve_local(*atom) {
                     Some(binding) => match assign {
                         AssignOp::Assign => {
@@ -2321,6 +2379,62 @@ impl Compiler {
             }
             _ => self.unsupported("this assignment target"),
         }
+    }
+
+    fn compile_ident_assign_dynamic(
+        &mut self,
+        atom: crux::AtomId,
+        assign: AssignOp,
+        value: &Expr,
+        discard: bool,
+        dest: u8,
+    ) -> Result<(), JsError> {
+        match assign {
+            AssignOp::Assign => {
+                self.emit_resolve_ident_push(atom);
+                let named = crate::function::is_anonymous_function_definition(value);
+                self.begin_named_class_initializer(atom, value);
+                let value = self.compile_expr(value)?;
+                if named {
+                    self.emit_set_function_name(value, atom);
+                }
+                self.emit(op::STORE_REF_POP, value, 0, 0);
+                if !discard {
+                    self.emit(op::MOVE, dest, value, 0);
+                }
+            }
+            AssignOp::AndAssign | AssignOp::OrAssign | AssignOp::NullishAssign => {
+                self.emit_resolve_ident_push(atom);
+                let old = self.alloc()?;
+                self.emit(op::GET_REF_VALUE, old, 0, 0);
+                self.emit(op::MOVE, dest, old, 0);
+                let skip = self.emit_logical_skip(assign, old);
+                let named = crate::function::is_anonymous_function_definition(value);
+                self.begin_named_class_initializer(atom, value);
+                let new_value = self.compile_expr(value)?;
+                if named {
+                    self.emit_set_function_name(new_value, atom);
+                }
+                self.emit(op::STORE_REF_POP, new_value, 0, 0);
+                self.emit(op::MOVE, dest, new_value, 0);
+                let done = self.emit_imm(op::JUMP, 0, 0, 0, 0);
+                let skip_at = self.here();
+                self.patch(skip, skip_at);
+                self.emit(op::POP_REF, 0, 0, 0);
+                let end = self.here();
+                self.patch(done, end);
+            }
+            _ => {
+                self.emit_resolve_ident_push(atom);
+                let old = self.alloc()?;
+                self.emit(op::GET_REF_VALUE, old, 0, 0);
+                let value = self.compile_expr(value)?;
+                let binary = binary_opcode(crate::expr::compound_binary(assign));
+                self.emit(binary, dest, old, value);
+                self.emit(op::STORE_REF_POP, dest, 0, 0);
+            }
+        }
+        Ok(())
     }
 
     fn compile_assign_member(
@@ -2434,6 +2548,24 @@ impl Compiler {
             ExprKind::Ident(atom) => {
                 let dest = self.alloc()?;
                 let base = self.next_reg;
+                if self.dynamic_ident_target(*atom) {
+                    self.emit_resolve_ident_push(*atom);
+                    if prefix {
+                        self.emit(op::GET_REF_VALUE, dest, 0, 0);
+                        self.emit(opcode, dest, 0, 0);
+                        self.emit(op::STORE_REF_POP, dest, 0, 0);
+                    } else {
+                        let old = self.alloc()?;
+                        self.emit(op::GET_REF_VALUE, old, 0, 0);
+                        self.emit(op::TO_NUMERIC, dest, old, 0);
+                        let next = self.alloc()?;
+                        self.emit(op::MOVE, next, dest, 0);
+                        self.emit(opcode, next, 0, 0);
+                        self.emit(op::STORE_REF_POP, next, 0, 0);
+                    }
+                    self.next_reg = base;
+                    return Ok(dest);
+                }
                 match self.resolve_local(*atom) {
                     Some(binding) => {
                         if prefix {
@@ -2580,6 +2712,12 @@ impl Compiler {
                         }
                         self.emit(op::MOVE, block, callee, 0);
                         self.emit(op::MOVE, block + 1, this, 0);
+                    }
+                    ExprKind::Ident(atom) if self.dynamic_ident_target(*atom) => {
+                        self.emit_ident_call_target(*atom, block);
+                        if call.optional {
+                            self.emit_chain_guard(block, skip_jumps);
+                        }
                     }
                     _ => {
                         if let ExprKind::Member(member) = &unwrap_paren_expr(&call.callee).kind
@@ -2932,7 +3070,11 @@ impl Compiler {
                 self.compile_member_callee(member, block)?;
             }
             _ => {
-                if let ExprKind::Member(member) = &unwrap_paren_expr(&call.callee).kind
+                if let ExprKind::Ident(atom) = &call.callee.kind
+                    && self.dynamic_ident_target(*atom)
+                {
+                    self.emit_ident_call_target(*atom, block);
+                } else if let ExprKind::Member(member) = &unwrap_paren_expr(&call.callee).kind
                     && matches!(member.object.kind, ExprKind::Super)
                 {
                     self.compile_super_member_callee(member, block)?;
@@ -3066,6 +3208,9 @@ impl Compiler {
                         self.emit_imm(op::GET_PRIVATE, block, block + 1, 0, *atom);
                     }
                 }
+            }
+            ExprKind::Ident(atom) if self.dynamic_ident_target(*atom) => {
+                self.emit_ident_call_target(*atom, block);
             }
             _ => {
                 let unwrapped = unwrap_paren_expr(&call.callee);
@@ -3786,6 +3931,9 @@ impl Compiler {
                 UnwindEntry::Env => {
                     self.emit(op::EXIT_SCOPE, 0, 0, 0);
                 }
+                UnwindEntry::With => {
+                    self.emit(op::LEAVE_WITH, 0, 0, 0);
+                }
                 UnwindEntry::ForOf => {
                     self.emit(op::FOR_OF_CLOSE, 0, 0, 0);
                 }
@@ -4151,10 +4299,36 @@ impl Compiler {
                 discriminant,
                 cases,
             } => self.compile_switch(discriminant, cases),
-            StmtKind::With { .. } => self.unsupported("`with` statements"),
+            StmtKind::With { object, body } => self.compile_with(object, body),
             StmtKind::UsingDecl { is_await, decls } => self.compile_using_decl(*is_await, decls),
             StmtKind::Debugger => Ok(()),
         }
+    }
+
+    fn compile_with(&mut self, object: &Expr, body: &Stmt) -> Result<(), JsError> {
+        let mark = self.next_reg;
+        let object = self.compile_expr(object)?;
+        self.emit(op::ENTER_WITH, object, 0, 0);
+        self.scopes.push(Scope {
+            kind: ScopeKind::Block,
+            bindings: HashMap::new(),
+            has_env: true,
+        });
+        self.unwind.push(UnwindEntry::With);
+        self.with_depth += 1;
+        if !self.is_function {
+            // WithStatement returns Completion(UpdateEmpty(body, undefined)).
+            self.emit(op::LOAD_UNDEFINED, 0, 0, 0);
+        }
+        let result = self.compile_stmt(body);
+        self.with_depth -= 1;
+        result?;
+        self.emit(op::LEAVE_WITH, 0, 0, 0);
+        let popped = self.unwind.pop();
+        debug_assert_eq!(popped, Some(UnwindEntry::With));
+        self.scopes.pop();
+        self.next_reg = mark.max(self.locals_top);
+        Ok(())
     }
 
     fn compile_switch(
@@ -4371,7 +4545,7 @@ impl Compiler {
         let mut bindings = HashMap::new();
         let mut env_bindings = Vec::new();
         for atom in &unique {
-            let storage = if captured.contains(atom) {
+            let storage = if self.has_with || captured.contains(atom) {
                 env_bindings.push(EnvBindingDef {
                     name: *atom,
                     mutable: true,
@@ -4389,7 +4563,7 @@ impl Compiler {
                 },
             );
         }
-        let env_active = !env_bindings.is_empty();
+        let env_active = !env_bindings.is_empty() || self.has_with;
         self.scopes.push(Scope {
             kind: ScopeKind::Block,
             bindings,
@@ -4493,7 +4667,7 @@ impl Compiler {
         let mut bindings = HashMap::new();
         let mut env_bindings: Vec<EnvBindingDef> = Vec::new();
         for spec in &specs {
-            let storage = if captured.contains(&spec.atom) {
+            let storage = if self.has_with || captured.contains(&spec.atom) {
                 if spec.kind == BindingKind::Const {
                     env_bindings.push(EnvBindingDef {
                         name: spec.atom,
@@ -4532,7 +4706,7 @@ impl Compiler {
             }
         }
 
-        let env_active = !env_bindings.is_empty() || has_using;
+        let env_active = !env_bindings.is_empty() || has_using || self.has_with;
         self.scopes.push(Scope {
             kind: ScopeKind::Block,
             bindings: bindings.clone(),
@@ -4659,18 +4833,33 @@ impl Compiler {
                         if let Some(atom) = simple_atom {
                             self.begin_named_class_initializer(atom, init);
                         }
-                        let value = self.compile_expr(init)?;
-                        if let Some(atom) = simple_atom {
+                        if let Some(atom) = simple_atom
+                            && self.dynamic_ident_target(atom)
+                        {
+                            // spec 14.3.2: the identifier's binding resolves
+                            // before the initializer runs, so a `with` object
+                            // property deleted while it evaluates is recreated
+                            // through the captured reference.
+                            self.emit_resolve_ident_push(atom);
+                            let value = self.compile_expr(init)?;
                             if named {
                                 self.emit_set_function_name(value, atom);
                             }
-                            self.bind_pattern_ident(atom, BindingKind::Var, value)?;
+                            self.emit(op::STORE_REF_POP, value, 0, 0);
                         } else {
-                            self.compile_binding_pattern(
-                                &declarator.pattern,
-                                value,
-                                BindingKind::Var,
-                            )?;
+                            let value = self.compile_expr(init)?;
+                            if let Some(atom) = simple_atom {
+                                if named {
+                                    self.emit_set_function_name(value, atom);
+                                }
+                                self.bind_pattern_ident(atom, BindingKind::Var, value)?;
+                            } else {
+                                self.compile_binding_pattern(
+                                    &declarator.pattern,
+                                    value,
+                                    BindingKind::Var,
+                                )?;
+                            }
                         }
                     }
                 }
@@ -4832,6 +5021,13 @@ impl Compiler {
         Ok(())
     }
 
+    /// A variable-binding pattern's identifier resolves through the `with`
+    /// chain before the element's value is read, so the captured reference
+    /// (not a later resolution) receives the initialized value.
+    fn binding_pattern_captures_ref(&self, kind: BindingKind, pattern: &BindingPattern) -> bool {
+        kind == BindingKind::Var && self.has_with && matches!(pattern, BindingPattern::Ident(_))
+    }
+
     fn compile_binding_element(
         &mut self,
         pattern: &BindingPattern,
@@ -4935,14 +5131,28 @@ impl Compiler {
                         None => None,
                     };
                     let compiled_key = self.compile_pattern_key(key, key_slot)?;
-                    let temp = self.alloc()?;
-                    self.emit_get(temp, value, &compiled_key);
-                    self.compile_binding_element(
-                        &element.pattern,
-                        element.init.as_ref(),
-                        temp,
-                        kind,
-                    )?;
+                    if self.binding_pattern_captures_ref(kind, &element.pattern) {
+                        let BindingPattern::Ident(atom) = &element.pattern else {
+                            unreachable!("captured binding pattern is an identifier")
+                        };
+                        let atom = *atom;
+                        self.emit_resolve_ident_push(atom);
+                        let temp = self.alloc()?;
+                        self.emit_get(temp, value, &compiled_key);
+                        if let Some(init) = &element.init {
+                            self.apply_default_to_value(temp, init, Some(atom))?;
+                        }
+                        self.emit(op::STORE_REF_POP, temp, 0, 0);
+                    } else {
+                        let temp = self.alloc()?;
+                        self.emit_get(temp, value, &compiled_key);
+                        self.compile_binding_element(
+                            &element.pattern,
+                            element.init.as_ref(),
+                            temp,
+                            kind,
+                        )?;
+                    }
                     self.next_reg = mark.max(self.locals_top);
                     index += 1;
                 }
@@ -4958,9 +5168,20 @@ impl Compiler {
                 None => (0, 0),
             };
             self.emit(op::NEW_ARRAY, keys_array, key_base, count);
+            let capture_rest = self.binding_pattern_captures_ref(kind, &element.pattern);
+            if capture_rest {
+                let BindingPattern::Ident(atom) = &element.pattern else {
+                    unreachable!("captured binding pattern is an identifier")
+                };
+                self.emit_resolve_ident_push(*atom);
+            }
             let temp = self.alloc()?;
             self.emit(op::OBJECT_REST, temp, value, keys_array);
-            self.compile_binding_element(&element.pattern, None, temp, kind)?;
+            if capture_rest {
+                self.emit(op::STORE_REF_POP, temp, 0, 0);
+            } else {
+                self.compile_binding_element(&element.pattern, None, temp, kind)?;
+            }
         }
         self.next_reg = base.max(self.locals_top);
         Ok(())
@@ -4982,19 +5203,43 @@ impl Compiler {
                     self.emit(op::ITER_NEXT, temp, 0, 0);
                 }
                 ArrayBindingElement::Element(element) => {
-                    let temp = self.alloc()?;
-                    self.emit(op::ITER_NEXT, temp, 0, 0);
-                    self.compile_binding_element(
-                        &element.pattern,
-                        element.init.as_ref(),
-                        temp,
-                        kind,
-                    )?;
+                    if self.binding_pattern_captures_ref(kind, &element.pattern) {
+                        let BindingPattern::Ident(atom) = &element.pattern else {
+                            unreachable!("captured binding pattern is an identifier")
+                        };
+                        let atom = *atom;
+                        self.emit_resolve_ident_push(atom);
+                        let temp = self.alloc()?;
+                        self.emit(op::ITER_NEXT, temp, 0, 0);
+                        if let Some(init) = &element.init {
+                            self.apply_default_to_value(temp, init, Some(atom))?;
+                        }
+                        self.emit(op::STORE_REF_POP, temp, 0, 0);
+                    } else {
+                        let temp = self.alloc()?;
+                        self.emit(op::ITER_NEXT, temp, 0, 0);
+                        self.compile_binding_element(
+                            &element.pattern,
+                            element.init.as_ref(),
+                            temp,
+                            kind,
+                        )?;
+                    }
                 }
                 ArrayBindingElement::Rest(element) => {
-                    let temp = self.alloc()?;
-                    self.emit(op::ITER_REST, temp, 0, 0);
-                    self.compile_binding_element(&element.pattern, None, temp, kind)?;
+                    if self.binding_pattern_captures_ref(kind, &element.pattern) {
+                        let BindingPattern::Ident(atom) = &element.pattern else {
+                            unreachable!("captured binding pattern is an identifier")
+                        };
+                        self.emit_resolve_ident_push(*atom);
+                        let temp = self.alloc()?;
+                        self.emit(op::ITER_REST, temp, 0, 0);
+                        self.emit(op::STORE_REF_POP, temp, 0, 0);
+                    } else {
+                        let temp = self.alloc()?;
+                        self.emit(op::ITER_REST, temp, 0, 0);
+                        self.compile_binding_element(&element.pattern, None, temp, kind)?;
+                    }
                 }
             }
             self.next_reg = mark.max(self.locals_top);
@@ -5012,21 +5257,27 @@ impl Compiler {
             target = inner;
         }
         match &target.kind {
-            ExprKind::Ident(atom) => match self.resolve_local(*atom) {
-                Some(binding) => Ok(PreparedTarget::Local {
-                    atom: *atom,
-                    binding,
-                }),
-                None => {
-                    let status = self.alloc()?;
-                    let name = self.intern_global_name(*atom);
-                    self.emit_imm(op::RESOLVE_GLOBAL_ASSIGN, status, 0, 0, name);
-                    Ok(PreparedTarget::Global {
-                        atom: *atom,
-                        status,
-                    })
+            ExprKind::Ident(atom) => {
+                if self.dynamic_ident_target(*atom) {
+                    self.emit_resolve_ident_push(*atom);
+                    return Ok(PreparedTarget::Ref);
                 }
-            },
+                match self.resolve_local(*atom) {
+                    Some(binding) => Ok(PreparedTarget::Local {
+                        atom: *atom,
+                        binding,
+                    }),
+                    None => {
+                        let status = self.alloc()?;
+                        let name = self.intern_global_name(*atom);
+                        self.emit_imm(op::RESOLVE_GLOBAL_ASSIGN, status, 0, 0, name);
+                        Ok(PreparedTarget::Global {
+                            atom: *atom,
+                            status,
+                        })
+                    }
+                }
+            }
             ExprKind::Member(member) => {
                 if member.optional {
                     return self.unsupported("optional chaining");
@@ -5058,6 +5309,9 @@ impl Compiler {
             PreparedTarget::Global { atom, status } => {
                 let name = self.intern_global_name(atom);
                 self.emit_imm(op::STORE_GLOBAL_CHECKED, value, status, 0, name);
+            }
+            PreparedTarget::Ref => {
+                self.emit(op::STORE_REF_POP, value, 0, 0);
             }
             PreparedTarget::Member { object, key } => {
                 self.emit_set(object, &key, value);
@@ -6079,7 +6333,7 @@ impl Compiler {
         let mut bindings = HashMap::new();
         let mut env_bindings = Vec::new();
         for atom in &specs {
-            let storage = if captured.contains(atom) {
+            let storage = if self.has_with || captured.contains(atom) {
                 let strict_const = binding_kind == BindingKind::Const;
                 env_bindings.push(EnvBindingDef {
                     name: *atom,
@@ -6098,7 +6352,7 @@ impl Compiler {
                 },
             );
         }
-        let scope_index = if env_bindings.is_empty() && !has_using {
+        let scope_index = if env_bindings.is_empty() && !has_using && !self.has_with {
             None
         } else {
             let index = self.scope_defs.len() as u32;
@@ -6208,7 +6462,7 @@ impl Compiler {
         let mut env_bindings = Vec::new();
         for atom in atoms {
             let strict_const = binding_kind == BindingKind::Const;
-            let storage = if captured.contains(atom) {
+            let storage = if self.has_with || captured.contains(atom) {
                 env_bindings.push(EnvBindingDef {
                     name: *atom,
                     mutable: !strict_const,
@@ -6226,7 +6480,7 @@ impl Compiler {
                 },
             );
         }
-        let scope_index = if env_bindings.is_empty() {
+        let scope_index = if env_bindings.is_empty() && !self.has_with {
             None
         } else {
             let index = self.scope_defs.len() as u32;
@@ -6449,7 +6703,7 @@ impl Compiler {
             walk_stmt(body, &mut captured, false);
             let mut bindings = HashMap::new();
             let mut env_bindings = Vec::new();
-            let storage = if captured.contains(&atom) {
+            let storage = if self.has_with || captured.contains(&atom) {
                 let strict_const = kind == BindingKind::Const;
                 env_bindings.push(EnvBindingDef {
                     name: atom,
@@ -6463,7 +6717,7 @@ impl Compiler {
             let binding = BindingRecord { kind, storage };
             bindings.insert(atom, binding);
             lexical_binding = Some((atom, binding));
-            if !env_bindings.is_empty() {
+            if !env_bindings.is_empty() || self.has_with {
                 let index = self.scope_defs.len() as u32;
                 self.scope_defs.push(ScopeDef {
                     bindings: env_bindings,
@@ -6790,7 +7044,7 @@ impl Compiler {
             walk_stmt(body, &mut captured, false);
             let mut bindings = HashMap::new();
             let mut env_bindings = Vec::new();
-            let storage = if captured.contains(&atom) {
+            let storage = if self.has_with || captured.contains(&atom) {
                 let strict_const = kind == BindingKind::Const;
                 env_bindings.push(EnvBindingDef {
                     name: atom,
@@ -6804,7 +7058,7 @@ impl Compiler {
             let binding = BindingRecord { kind, storage };
             bindings.insert(atom, binding);
             lexical_binding = Some((atom, binding));
-            if !env_bindings.is_empty() || using_head {
+            if !env_bindings.is_empty() || using_head || self.has_with {
                 let index = self.scope_defs.len() as u32;
                 self.scope_defs.push(ScopeDef {
                     bindings: env_bindings,
@@ -7451,6 +7705,7 @@ fn fallback_chunk(creation: FunctionCreation) -> Chunk {
         consts: Vec::new(),
         registers: 1,
         strict: false,
+        dynamic_env: false,
         params: 0,
         scopes: Vec::new(),
         functions: Vec::new(),
@@ -7479,13 +7734,62 @@ fn fallback_chunk(creation: FunctionCreation) -> Chunk {
     }
 }
 
+/// Whether `stmts` contain a `with` statement at any depth, without entering
+/// nested function, arrow, method or class bodies (those compile separately
+/// and analyse their own statements).
+fn stmts_contain_with(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(stmt_contains_with)
+}
+
+fn stmt_contains_with(stmt: &Stmt) -> bool {
+    match &stmt.kind {
+        StmtKind::With { .. } => true,
+        StmtKind::Block(block) => stmts_contain_with(&block.stmts),
+        StmtKind::If {
+            consequent,
+            alternate,
+            ..
+        } => {
+            stmt_contains_with(consequent)
+                || alternate
+                    .as_ref()
+                    .is_some_and(|alternate| stmt_contains_with(alternate))
+        }
+        StmtKind::While { body, .. }
+        | StmtKind::DoWhile { body, .. }
+        | StmtKind::For { body, .. }
+        | StmtKind::ForIn { body, .. }
+        | StmtKind::ForOf { body, .. }
+        | StmtKind::Labeled { body, .. } => stmt_contains_with(body),
+        StmtKind::Try {
+            block,
+            handler,
+            finalizer,
+        } => {
+            stmts_contain_with(&block.stmts)
+                || handler
+                    .as_ref()
+                    .is_some_and(|handler| stmts_contain_with(&handler.body.stmts))
+                || finalizer
+                    .as_ref()
+                    .is_some_and(|finalizer| stmts_contain_with(&finalizer.stmts))
+        }
+        StmtKind::Switch { cases, .. } => cases
+            .iter()
+            .any(|case| stmts_contain_with(&case.consequent)),
+        StmtKind::FunctionDecl(_) | StmtKind::ClassDecl(_) => false,
+        _ => false,
+    }
+}
+
 fn vm2_slots_safe(stmts: &[Stmt], gate: &ScriptGate) -> bool {
     let eval = crux::intern_utf8("eval");
     let arguments = crux::intern_utf8("arguments");
-    if gate
-        .declared
-        .iter()
-        .any(|name| *name == eval || *name == arguments)
+    if stmts_contain_with(stmts)
+        || gate
+            .declared
+            .iter()
+            .any(|name| *name == eval || *name == arguments)
     {
         return false;
     }
@@ -7910,6 +8214,7 @@ fn build_function_template(
     enclosing_strict: bool,
     fuse: bool,
     derived_constructor: bool,
+    enclosing_with: bool,
 ) -> Result<FunctionTemplate, JsError> {
     let (param_elems, body_stmts, arrow_expr, body_strict): (
         &[BindingElement],
@@ -7985,6 +8290,8 @@ fn build_function_template(
     let mut compiler = Compiler::new(body_strict, params_count, initial_slots, fuse);
     compiler.is_function = true;
     compiler.is_arrow = creation == FunctionCreation::Arrow;
+    compiler.has_with = body_stmts.is_some_and(stmts_contain_with);
+    compiler.may_with_closure = enclosing_with;
     // A derived constructor's `this` is uninitialized until `super()` binds
     // it: keep `this` in a FunctionEnv instead of a direct frame slot so a
     // read before `super()` throws and `SUPER_CALL` can bind it.
@@ -8320,7 +8627,11 @@ fn walk_stmt(stmt: &Stmt, out: &mut HashSet<crux::AtomId>, in_function: bool) {
                 walk_expr(expr, out, in_function);
             }
         }
-        StmtKind::Labeled { body, .. } | StmtKind::With { body, .. } => {
+        StmtKind::Labeled { body, .. } => {
+            walk_stmt(body, out, in_function);
+        }
+        StmtKind::With { object, body } => {
+            walk_expr(object, out, in_function);
             walk_stmt(body, out, in_function);
         }
         StmtKind::While { test, body } => {
@@ -9460,6 +9771,7 @@ enum PreparedTarget {
         atom: crux::AtomId,
         status: u8,
     },
+    Ref,
     Member {
         object: u8,
         key: Key,
@@ -10579,5 +10891,158 @@ mod tests {
         let chunk =
             compile("async function f() { for await (using x of []) {} }").expect("compile");
         assert!(chunk.functions[0].fallback);
+    }
+
+    #[test]
+    fn with_statements_lower_natively() {
+        let script = compile("var x = 1; with ({ x: 2 }) { x; } x").expect("with script");
+        assert!(chunk_has_op(&script, op::ENTER_WITH));
+        assert!(chunk_has_op(&script, op::LEAVE_WITH));
+        assert!(script.dynamic_env);
+        assert!(script.script_slots.is_empty(), "with disables script slots");
+
+        let chunk = compile(
+            "function f(o) {\
+               var x = 1; let y = 2;\
+               function g() { return x; }\
+               with (o) { x = 3; y = 4; g(); delete x; typeof y; }\
+               return x;\
+             } f({});",
+        )
+        .expect("with function");
+        assert!(!chunk.functions[0].fallback);
+        let body = &chunk.functions[0].chunk;
+        assert!(body.dynamic_env);
+        assert!(!body.context_free);
+        assert!(!body.env_leaf);
+        assert!(!body.method_leaf);
+        let mut ops = Vec::new();
+        collect_chunk_ops(body, &mut ops);
+        for expected in [
+            op::ENTER_WITH,
+            op::LEAVE_WITH,
+            op::ENTER_SCOPE,
+            op::RESOLVE_IDENT_PUSH,
+            op::GET_REF_VALUE,
+            op::GET_REF_THIS,
+            op::POP_REF,
+            op::STORE_REF_POP,
+            op::DELETE_IDENT,
+        ] {
+            assert!(ops.contains(&expected), "missing op {expected}");
+        }
+        for local_op in [
+            op::LOAD_LOCAL,
+            op::STORE_LOCAL,
+            op::LOAD_LEXICAL,
+            op::STORE_LEXICAL,
+            op::INIT_LEXICAL,
+        ] {
+            assert!(
+                !ops.contains(&local_op),
+                "with body must keep bindings in env records (found {local_op})"
+            );
+        }
+        let names: HashSet<crux::AtomId> = body
+            .scopes
+            .iter()
+            .flat_map(|scope| scope.bindings.iter().map(|binding| binding.name))
+            .collect();
+        for name in ["o", "x", "y", "g"] {
+            assert!(
+                names.contains(&crux::intern_utf8(name)),
+                "missing env binding {name}"
+            );
+        }
+
+        let nonsimple =
+            compile("function f(a = 1) { with ({}) { return a; } } f();").expect("nonsimple");
+        assert!(!nonsimple.functions[0].fallback);
+        assert!(nonsimple.functions[0].chunk.dynamic_env);
+        let mut ops = Vec::new();
+        collect_chunk_ops(&nonsimple.functions[0].chunk, &mut ops);
+        assert!(ops.contains(&op::ENTER_WITH));
+        assert!(!ops.contains(&op::LOAD_LOCAL));
+
+        let arrow = compile("var f = () => { with ({}) { 1; } }; f();").expect("arrow");
+        assert!(!arrow.functions[0].fallback);
+        assert!(chunk_has_op(&arrow.functions[0].chunk, op::ENTER_WITH));
+
+        let method =
+            compile("var o = { m() { with ({}) { return 1; } } }; o.m();").expect("method");
+        assert!(!method.functions[0].fallback);
+        assert!(chunk_has_op(&method.functions[0].chunk, op::ENTER_WITH));
+    }
+
+    #[test]
+    fn with_analysis_is_per_body_and_keeps_nested_locals_fast() {
+        let chunk = compile(
+            "function outer(o) {\
+               function inner() { var v = 1; return v; }\
+               with (o) {}\n               return inner();\
+             } outer({});",
+        )
+        .expect("outer with");
+        let outer = &chunk.functions[0];
+        assert!(!outer.fallback);
+        assert!(outer.chunk.dynamic_env);
+        let inner = &outer.chunk.functions[0];
+        assert!(!inner.fallback);
+        assert!(
+            !inner.chunk.dynamic_env,
+            "inner sees no with in its closure"
+        );
+        assert!(inner.chunk.scopes.is_empty());
+        assert!(chunk_has_op(&inner.chunk, op::LOAD_LOCAL));
+        assert!(chunk_has_op(&inner.chunk, op::STORE_LOCAL));
+        assert!(!chunk_has_op(&inner.chunk, op::ENTER_WITH));
+
+        let inside = compile(
+            "function outer(o) {\
+               with (o) {\
+                 function inner() { var v = 1; return v; }\
+                 return inner();\
+               }\
+             } outer({});",
+        )
+        .expect("nested in with");
+        let outer = &inside.functions[0];
+        assert!(!outer.fallback);
+        let inner = &outer.chunk.functions[0];
+        assert!(!inner.fallback);
+        assert!(inner.chunk.dynamic_env, "inner may capture the with env");
+        assert!(
+            inner.chunk.scopes.is_empty(),
+            "inner locals stay in registers"
+        );
+        assert!(chunk_has_op(&inner.chunk, op::LOAD_LOCAL));
+        assert!(chunk_has_op(&inner.chunk, op::STORE_LOCAL));
+        assert!(!chunk_has_op(&inner.chunk, op::ENTER_SCOPE));
+
+        let numeric = compile(
+            "function outer(o) {\
+               with (o) { function inner(a) { return a + 1; } return inner(1); }\
+             } outer({});",
+        )
+        .expect("numeric inner in with");
+        let numeric_inner = &numeric.functions[0].chunk.functions[0];
+        assert!(numeric_inner.chunk.dynamic_env);
+        assert!(
+            numeric_inner.chunk.context_free,
+            "pure numeric inner body remains context-free"
+        );
+
+        let nested_fn = compile(
+            "function outer() { function inner() { with ({}) { 1; } } return inner(); } outer();",
+        )
+        .expect("with only inside inner");
+        let outer = &nested_fn.functions[0];
+        assert!(!outer.chunk.dynamic_env, "outer body has no with");
+        let inner = &outer.chunk.functions[0];
+        assert!(inner.chunk.dynamic_env);
+        assert!(chunk_has_op(&inner.chunk, op::ENTER_WITH));
+
+        assert!(parser::parse_script("'use strict'; with ({}) {}").is_err());
+        assert!(!compile("var x = 1; x + 1").expect("plain").dynamic_env);
     }
 }

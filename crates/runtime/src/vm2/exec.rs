@@ -44,11 +44,13 @@ pub fn run(agent: &mut crate::agent::Agent, chunk: Chunk) -> Result<Value, JsErr
     let stack_root = Rc::new(StackRoot::new(&stack));
     let for_in_roots = Rc::new(ForInRoots::default());
     let for_of_roots = Rc::new(ForOfRoots::default());
+    let var_ref_roots = Rc::new(VarRefRoots::default());
     let _root_guard = ActiveRootGuard::enter(
         &root,
         &stack_root,
         Rc::clone(&for_in_roots),
         Rc::clone(&for_of_roots),
+        Rc::clone(&var_ref_roots),
     );
     let mut frames = Vec::with_capacity(4);
     frames.push(Frame {
@@ -58,6 +60,7 @@ pub fn run(agent: &mut crate::agent::Agent, chunk: Chunk) -> Result<Value, JsErr
         env: base_env,
         base_env,
         env_stack_base: 0,
+        ref_base: 0,
         return_dest: 0,
         flags: if strict { FRAME_STRICT } else { 0 },
         builder: BuilderState::new(),
@@ -77,6 +80,7 @@ pub fn run(agent: &mut crate::agent::Agent, chunk: Chunk) -> Result<Value, JsErr
         leaf_regs: [Value::Undefined; LEAF_REGISTERS],
         for_in_roots,
         for_of_roots,
+        var_ref_roots,
     };
     register_hoisted(agent, &root, base_env, strict)?;
     let result = execute(agent, &mut state);
@@ -395,6 +399,7 @@ struct TryHandler {
     catch_ip: u32,
     env: EnvRef,
     env_stack_len: u32,
+    ref_len: u32,
     err_reg: u8,
     class_depth: usize,
 }
@@ -434,6 +439,14 @@ struct ForOfRoots {
     entries: RefCell<Vec<ForOfEntry>>,
 }
 
+/// The frame's live identifier references (ResolveBinding results held across
+/// an RHS evaluation). Rooted by the VM2 root source and truncated on frame
+/// return, handler transfer and error unwinding.
+#[derive(Default)]
+struct VarRefRoots {
+    refs: RefCell<Vec<Reference>>,
+}
+
 struct Frame {
     chunk: ChunkRef,
     env: EnvRef,
@@ -443,6 +456,7 @@ struct Frame {
     ip: u32,
     base: u32,
     env_stack_base: u32,
+    ref_base: usize,
     return_dest: u8,
     flags: u8,
     builder: BuilderState,
@@ -463,6 +477,7 @@ struct ExecState {
     leaf_regs: [Value; LEAF_REGISTERS],
     for_in_roots: Rc<ForInRoots>,
     for_of_roots: Rc<ForOfRoots>,
+    var_ref_roots: Rc<VarRefRoots>,
 }
 
 enum FrameOutcome {
@@ -506,6 +521,7 @@ fn execute(agent: &mut crate::agent::Agent, state: &mut ExecState) -> Result<Val
         leaf_regs,
         for_in_roots,
         for_of_roots,
+        var_ref_roots,
     } = state;
     loop {
         let Some(frame) = frames.last_mut() else {
@@ -521,6 +537,7 @@ fn execute(agent: &mut crate::agent::Agent, state: &mut ExecState) -> Result<Val
             pending_call,
             for_in_roots,
             for_of_roots,
+            var_ref_roots,
         ) {
             Ok(outcome) => outcome,
             Err(error) => {
@@ -533,6 +550,7 @@ fn execute(agent: &mut crate::agent::Agent, state: &mut ExecState) -> Result<Val
                     stack_root,
                     for_in_roots,
                     for_of_roots,
+                    var_ref_roots,
                     *error,
                 ) {
                     Ok(()) => continue,
@@ -564,6 +582,7 @@ fn execute(agent: &mut crate::agent::Agent, state: &mut ExecState) -> Result<Val
                     return Err(malformed("no frame to return from"));
                 };
                 let current_env = returning.env;
+                var_ref_roots.refs.borrow_mut().truncate(returning.ref_base);
                 restore_class_states(agent, &mut returning.class_stack, 0);
                 let mut value = value;
                 let mut return_error: Option<JsError> =
@@ -620,6 +639,7 @@ fn execute(agent: &mut crate::agent::Agent, state: &mut ExecState) -> Result<Val
                         stack_root,
                         for_in_roots,
                         for_of_roots,
+                        var_ref_roots,
                         error,
                     ) {
                         Ok(()) => continue,
@@ -655,6 +675,7 @@ fn execute(agent: &mut crate::agent::Agent, state: &mut ExecState) -> Result<Val
                     frames,
                     pending_call,
                     stack_root,
+                    var_ref_roots,
                     for_in_base,
                     for_of_base,
                 )?;
@@ -687,6 +708,7 @@ fn route_vm2_error(
     stack_root: &StackRoot,
     for_in_roots: &ForInRoots,
     for_of_roots: &ForOfRoots,
+    var_ref_roots: &VarRefRoots,
     mut error: JsError,
 ) -> Result<(), JsError> {
     loop {
@@ -716,6 +738,10 @@ fn route_vm2_error(
             error = dispose_envs_to_target(agent, current_env, &handler.env, error);
             let thrown = crate::promise::error_value(agent, &error);
             env_stack.truncate(handler.env_stack_len as usize);
+            var_ref_roots
+                .refs
+                .borrow_mut()
+                .truncate(handler.ref_len as usize);
             agent.running_context_mut()?.lexical_environment = handler.env;
             frame.env = handler.env;
             frame.ip = handler.catch_ip;
@@ -732,6 +758,7 @@ fn route_vm2_error(
             let error = dispose_envs_to_target(agent, current_env, &base_env, error);
             frame.env = base_env;
             env_stack.truncate(frame.env_stack_base as usize);
+            var_ref_roots.refs.borrow_mut().truncate(frame.ref_base);
             if let Ok(mut context) = agent.running_context_mut() {
                 context.lexical_environment = base_env;
             }
@@ -741,6 +768,7 @@ fn route_vm2_error(
             return Err(error);
         };
         let current_env = returning.env;
+        var_ref_roots.refs.borrow_mut().truncate(returning.ref_base);
         restore_class_states(agent, &mut returning.class_stack, 0);
         error = dispose_envs_to_target(agent, current_env, &returning.base_env, error);
         close_for_of_frame_throw(agent, for_of_roots, returning.for_of_base);
@@ -1105,6 +1133,7 @@ fn push_vm2_frame(
     frames: &mut Vec<Frame>,
     setup: &mut Vm2Call,
     stack_root: &StackRoot,
+    var_ref_roots: &VarRefRoots,
     for_in_base: usize,
     for_of_base: usize,
 ) -> Result<(), JsError> {
@@ -1298,6 +1327,7 @@ fn push_vm2_frame(
     }
     let env_stack_base =
         u32::try_from(env_stack.len()).map_err(|_| malformed("scope stack overflow"))?;
+    let ref_base = var_ref_roots.refs.borrow().len();
     frames.push(Frame {
         chunk: chunk_ref,
         env: frame_env,
@@ -1305,6 +1335,7 @@ fn push_vm2_frame(
         ip: 0,
         base: u32::try_from(new_base).map_err(|_| malformed("register window overflow"))?,
         env_stack_base,
+        ref_base,
         return_dest: setup.return_dest,
         flags,
         builder: BuilderState::new(),
@@ -1328,6 +1359,7 @@ fn run_frame(
     pending_call: &mut Vm2Call,
     for_in_roots: &ForInRoots,
     for_of_roots: &ForOfRoots,
+    var_ref_roots: &VarRefRoots,
 ) -> Result<FrameOutcome, Box<JsError>> {
     let Frame {
         chunk,
@@ -1368,7 +1400,8 @@ fn run_frame(
     // the chunk creates no env of its own and no entry-chain record binds any
     // name the chunk reads globally. `None` sends every global access through
     // the full resolve.
-    let global_cells = if chunk.scopes.is_empty() && chunk.classes.is_empty() {
+    let global_cells = if chunk.scopes.is_empty() && chunk.classes.is_empty() && !chunk.dynamic_env
+    {
         global_cells_for_frame(env, chunk)
     } else {
         GlobalCells::NONE
@@ -2008,6 +2041,7 @@ fn run_frame(
                     catch_ip,
                     env,
                     env_stack_len: env_stack.len() as u32,
+                    ref_len: var_ref_roots.refs.borrow().len() as u32,
                     err_reg: a as u8,
                     class_depth: frame_classes.len(),
                 });
@@ -2061,6 +2095,76 @@ fn run_frame(
                 roots.root_value(resource.value);
                 roots.root_value(resource.method);
                 env.add_disposable_resource(resource);
+            }
+            op::ENTER_WITH => {
+                let value = regs[a];
+                let mut roots = crux::heap::RootScope::new();
+                roots.root_value(value);
+                roots.root_box(env);
+                let object_value = crate::context::to_object(agent, &value)?;
+                roots.root_value(object_value);
+                let object = crate::context::as_object(&object_value).ok_or_else(|| {
+                    JsError::new(
+                        ErrorKind::TypeError,
+                        "Cannot use 'with' on a non-object value".into(),
+                    )
+                })?;
+                let with_env = crate::env::new_object_environment(object, true, Some(env));
+                roots.root_box(with_env);
+                env_stack.push(env);
+                agent.running_context_mut()?.lexical_environment = with_env;
+                env = with_env;
+                *frame_env = with_env;
+            }
+            op::LEAVE_WITH => {
+                let old_env = env_stack
+                    .pop()
+                    .ok_or_else(|| malformed("with stack underflow"))?;
+                agent.running_context_mut()?.lexical_environment = old_env;
+                env = old_env;
+                *frame_env = old_env;
+            }
+            op::RESOLVE_IDENT_PUSH => {
+                let index = imm!();
+                let name = name_of(chunk, index)?;
+                let reference = resolve_binding_from(env, &name, strict)?;
+                var_ref_roots.refs.borrow_mut().push(reference);
+            }
+            op::GET_REF_VALUE => {
+                let reference = var_ref_roots
+                    .refs
+                    .borrow()
+                    .last()
+                    .cloned()
+                    .ok_or_else(|| malformed("reference stack underflow"))?;
+                let value = get_value(agent, &reference)?;
+                regs[a] = value;
+            }
+            op::GET_REF_THIS => {
+                let reference = var_ref_roots
+                    .refs
+                    .borrow()
+                    .last()
+                    .cloned()
+                    .ok_or_else(|| malformed("reference stack underflow"))?;
+                regs[a] = crate::context::get_this_value(&reference);
+            }
+            op::POP_REF => {
+                if var_ref_roots.refs.borrow_mut().pop().is_none() {
+                    return Err(malformed("reference stack underflow").into());
+                }
+            }
+            op::STORE_REF_POP => {
+                let reference = var_ref_roots
+                    .refs
+                    .borrow_mut()
+                    .pop()
+                    .ok_or_else(|| malformed("reference stack underflow"))?;
+                let value = regs[a];
+                let mut roots = crux::heap::RootScope::new();
+                roots.root(&reference);
+                roots.root_value(value);
+                put_value(agent, &reference, value)?;
             }
             op::ENTER_SCOPE => {
                 let index = imm!() as usize;
@@ -2311,7 +2415,7 @@ fn run_frame(
             }
             op::DELETE_IDENT => {
                 let index = imm!() as usize;
-                delete_ident(agent, chunk, regs, a, index, strict)?;
+                delete_ident(agent, chunk, env, regs, a, index, strict)?;
             }
             op::ARRAY_BEGIN => {
                 let array = crate::builtins::array::array_create(agent, 0.0)?;
@@ -4010,6 +4114,7 @@ fn delete_prop_computed(
 fn delete_ident(
     agent: &mut crate::agent::Agent,
     chunk: &Chunk,
+    env: EnvRef,
     registers: &mut [Value],
     dest: usize,
     index: usize,
@@ -4018,7 +4123,7 @@ fn delete_ident(
     let Some(entry) = chunk.global_names.get(index) else {
         return Err(malformed("delete name index out of range"));
     };
-    let reference = crate::context::resolve_binding(agent, &entry.name, strict)?;
+    let reference = resolve_binding_from(env, &entry.name, strict)?;
     let deleted = crate::context::delete_property_or_throw(agent, &reference)?;
     let Some(slot) = registers.get_mut(dest) else {
         return Err(malformed("delete destination register out of range"));
@@ -6629,7 +6734,7 @@ impl GlobalCells {
 
 fn global_cells_for_frame(env: EnvRef, chunk: &Chunk) -> GlobalCells {
     let names = &chunk.global_names;
-    if names.is_empty() || names.len() > 64 {
+    if chunk.dynamic_env || names.is_empty() || names.len() > 64 {
         return GlobalCells::NONE;
     }
     let mut unshadowed = if names.len() == 64 {
@@ -6903,11 +7008,15 @@ fn load_global_reg(
     name_index: u32,
     strict: bool,
 ) -> Result<(), JsError> {
-    let binding = chunk
-        .binding_cells
-        .get(name_index as usize)
-        .map(|cell| cell.get())
-        .filter(|cell| cell.is_env());
+    let binding = if chunk.dynamic_env {
+        None
+    } else {
+        chunk
+            .binding_cells
+            .get(name_index as usize)
+            .map(|cell| cell.get())
+            .filter(|cell| cell.is_env())
+    };
     if let Some(binding) = binding {
         if let Some(value) = env_binding_read(env, binding) {
             registers[dest] = value;
@@ -6990,11 +7099,15 @@ fn store_global_reg(
     strict: bool,
 ) -> Result<(), JsError> {
     let value = registers[source];
-    let binding = chunk
-        .binding_cells
-        .get(name_index as usize)
-        .map(|cell| cell.get())
-        .filter(|cell| cell.is_env());
+    let binding = if chunk.dynamic_env {
+        None
+    } else {
+        chunk
+            .binding_cells
+            .get(name_index as usize)
+            .map(|cell| cell.get())
+            .filter(|cell| cell.is_env())
+    };
     if let Some(binding) = binding {
         let name = global_name_from_chunk(chunk, name_index)?;
         if let Some(result) = env_binding_store(env, binding, &name, value, strict) {
@@ -8077,6 +8190,7 @@ struct ActiveRoot {
     chunk: Rc<Chunk>,
     for_in: Rc<ForInRoots>,
     for_of: Rc<ForOfRoots>,
+    var_refs: Rc<VarRefRoots>,
 }
 
 thread_local! {
@@ -8119,6 +8233,13 @@ impl RootSource for Vm2RootSource {
                                     record.next.trace(visit);
                                 }
                             }
+                        }
+                    } else {
+                        crux::heap::note_aborted_trace();
+                    }
+                    if let Ok(refs) = root.var_refs.refs.try_borrow() {
+                        for reference in refs.iter() {
+                            reference.trace(visit);
                         }
                     } else {
                         crux::heap::note_aborted_trace();
@@ -8181,6 +8302,7 @@ impl ActiveRootGuard {
         stack: &Rc<StackRoot>,
         for_in: Rc<ForInRoots>,
         for_of: Rc<ForOfRoots>,
+        var_refs: Rc<VarRefRoots>,
     ) -> Self {
         crux::heap::register_root_source(&VM2_ROOTS);
         ACTIVE_ROOTS.with(|roots| {
@@ -8189,6 +8311,7 @@ impl ActiveRootGuard {
                 chunk: Rc::clone(chunk),
                 for_in,
                 for_of,
+                var_refs,
             });
         });
         Self
@@ -8265,6 +8388,7 @@ mod tests {
             consts: vec![Value::String(Handle::new(JsString::from_utf8("x")))],
             registers: 4,
             strict: false,
+            dynamic_env: false,
             params: 0,
             scopes: Vec::new(),
             functions: Vec::new(),
@@ -8480,6 +8604,7 @@ mod tests {
             ip: 0,
             base: 0,
             env_stack_base: 0,
+            ref_base: 0,
             return_dest: 0,
             flags: 0,
             builder: BuilderState::new(),
@@ -8511,6 +8636,7 @@ mod tests {
             &mut frames,
             &mut setup,
             &stack_root,
+            &VarRefRoots::default(),
             0,
             0,
         )

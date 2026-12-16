@@ -5872,6 +5872,326 @@ mod tests {
         );
     }
 
+    fn assert_matches_default(source: &str) {
+        let mut expected_agent = Agent::new();
+        let expected_realm = expected_agent
+            .initialize_host_defined_realm()
+            .expect("default realm");
+        let expected = eval_default_in_realm(&mut expected_agent, expected_realm, source)
+            .map_err(|error| error.kind);
+        for fuse in [true, false] {
+            let actual = run_vm2_with_fusion(source, fuse).map_err(|error| error.kind);
+            assert_eq!(actual, expected, "source: {source}, fuse: {fuse}");
+        }
+    }
+
+    #[test]
+    fn with_bindings_reads_getters_prototype_and_unscopables() {
+        assert_number_both("var o = { x: 3 }; var r; with (o) { r = x; } r", 3.0);
+        assert_text_both(
+            "var o = { get x() { return this === o ? 4 : 0; } }; var r; with (o) { r = x; } String(r)",
+            "4",
+        );
+        assert_number_both(
+            "var p = { x: 3 }; var o = Object.create(p); var r; with (o) { r = x; } r",
+            3.0,
+        );
+        assert_number_both(
+            "var o = { x: 1, [Symbol.unscopables]: { x: true } }; var x = 2; var r; with (o) { r = x; } r",
+            2.0,
+        );
+        assert_number_both(
+            "var o = { x: 1, [Symbol.unscopables]: { x: false } }; var r; with (o) { r = x; } r",
+            1.0,
+        );
+        assert_text_both(
+            "var o = { x: 2 }; var x = 1; var r = []; with (o) { r.push(x); delete o.x; r.push(x); } r.join(',')",
+            "2,1",
+        );
+        assert_number_both("var o = {}; var x = 5; var r; with (o) { r = x; } r", 5.0);
+        assert_text_both(
+            "function f() { let x = 7; let o = {}; let r; with (o) { r = x; } return r; } String(f())",
+            "7",
+        );
+    }
+
+    #[test]
+    fn with_boxes_primitives_and_rejects_nullish() {
+        assert_text_both("var r; with (42) { r = toString(); } r", "42");
+        assert_text_both("var r; with ('ab') { r = toUpperCase(); } r", "AB");
+        for source in ["with (null) {}", "with (undefined) {}"] {
+            for fuse in [true, false] {
+                let error = run_vm2_with_fusion(source, fuse).expect_err("nullish with");
+                assert_eq!(
+                    error.kind,
+                    ErrorKind::TypeError,
+                    "source: {source}, fuse: {fuse}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn with_nested_scopes_shadowing_and_closures() {
+        assert_text_both(
+            "var a = { x: 1 }, b = { x: 2, y: 3 }; var r; with (a) { with (b) { r = [x, y].join(','); } } r",
+            "2,3",
+        );
+        assert_text_both(
+            "var o = { a: 1 }; var r; with (o) { let a = 2; r = a; } r + ':' + o.a",
+            "2:1",
+        );
+        assert_text_both(
+            "var o = { x: 1 }; function f() { with (o) { var x = 2; } return x; } f() + ':' + o.x",
+            "undefined:2",
+        );
+        assert_text_both(
+            "var o = {}; function f() { with (o) { var x = 2; } return x; } f() + ':' + ('x' in o)",
+            "2:false",
+        );
+        assert_text_both(
+            "var o = { v: 7 }; var r; with (o) { let x = 8; r = () => x + v; } o.v = 9; String(r())",
+            "17",
+        );
+        assert_text_both(
+            "var o = { v: 5 }; function f() { with (o) { function g() { return v; } return g(); } } String(f())",
+            "5",
+        );
+        assert_text_both(
+            "var o = { f: function () { return this === o; }, g: 3 }; var r; with (o) { (function () { r = f() + ':' + g; })(); } r",
+            "true:3",
+        );
+        assert_text_both(
+            "function f() { return 1; }\
+             var o = { f: function () { return this === o ? 'o' : 'no'; } };\
+             var r; with (o) { r = f(); } r + ':' + f()",
+            "o:1",
+        );
+        assert_text_both(
+            "function outer() { with ({}) { { function g() { return 5; } } } return g(); } String(outer())",
+            "5",
+        );
+    }
+
+    #[test]
+    fn with_identifier_calls_and_delete_typeof() {
+        assert_text_both(
+            "var o = { f: function () { return this === o; } }; var r; with (o) { r = f(); } String(r)",
+            "true",
+        );
+        assert_text_both(
+            "var log = []; var o = { f: function (a, b) { log.push(this === o, a, b); return 'ok'; } };\
+             with (o) { f(log.push('arg1'), log.push('arg2')); } log.join(',')",
+            "arg1,arg2,true,1,2",
+        );
+        assert_text_both(
+            "var log = []; var o = { get f() { log.push('get'); return function () { log.push('call'); }; } };\
+             with (o) { f(log.push('arg')); } log.join(',')",
+            "get,arg,call",
+        );
+        assert_text_both(
+            "var o = { a: 1 }; var r = []; with (o) { r.push(delete a, typeof a, delete missing, typeof missing); }\
+             r.join(',')",
+            "true,undefined,true,undefined",
+        );
+        assert_text_both(
+            "var x = 1; var o = {}; var r; with (o) { r = [x, typeof x, delete x]; } r.join(',')",
+            "1,number,false",
+        );
+        assert_text_both(
+            "var o = {}; Object.defineProperty(o, 'x', { value: 1, configurable: false });\
+             var r; with (o) { r = delete x; } String(r)",
+            "false",
+        );
+    }
+
+    #[test]
+    fn with_assignments_resolve_references_before_rhs() {
+        assert_text_both(
+            "var o = { x: 2 }; var r = [];\
+             with (o) { r.push(x++, x, ++x, x, x += 3, x, x &&= 9, x, x ||= 10); }\
+             r.join(',') + ':' + o.x",
+            "2,3,4,4,7,7,9,9,9:9",
+        );
+        assert_text_both(
+            "var log = []; var o = { set x(v) { log.push('set', v, this === o); } };\
+             with (o) { x = 5; } log.join(',')",
+            "set,5,true",
+        );
+        assert_text_both(
+            "var o = { x: 1 }; with (o) { x = (delete o.x, 2); } String(o.x) + ':' + ('x' in o)",
+            "2:true",
+        );
+        assert_text_both(
+            "var o = {}; var x = 10; with (o) { x = (o.x = 5, 7); } String(o.x) + ':' + String(x)",
+            "5:7",
+        );
+        assert_text_both(
+            "var o = { x: 1 }; with (o) { var x = (delete o.x, 2); }\
+             String(o.x) + ':' + ('x' in o)",
+            "2:true",
+        );
+        assert_text_both(
+            "var o = {}; var z = 5; with (o) { var z = (o.z = 9, 4); } String(o.z) + ':' + String(z)",
+            "9:4",
+        );
+        assert_text_both(
+            "var o = { x: 1 }; var r; with (o) { (function () { x = (delete o.x, 5); })(); }\
+             String(o.x) + ':' + ('x' in o)",
+            "5:true",
+        );
+        assert_matches_default(
+            "var o = { x: 1 }; with (o) { x = (delete o.x, 2); } String(o.x) + ':' + ('x' in o)",
+        );
+        assert_matches_default(
+            "var o = {}; var x = 10; with (o) { x = (o.x = 5, 7); } String(o.x) + ':' + String(x)",
+        );
+        assert_matches_default(
+            "var o = { x: 0 }; with (o) { for (var x in { a: 1, b: 2 }) {} } String(o.x) + ':' + String(this.x)",
+        );
+    }
+
+    #[test]
+    fn with_binding_pattern_evaluation_order() {
+        assert_text_both(
+            "var log = [];\
+             var sourceKey = { toString: () => { log.push('sourceKey'); return 'p'; } };\
+             var source = { get p() { log.push('get source'); return undefined; } };\
+             var env = new Proxy({}, { has(t, pk) { log.push('binding::' + pk); return false; } });\
+             var defaultValue = 0; var varTarget;\
+             with (env) { var { [sourceKey]: varTarget = defaultValue } = source; }\
+             log.join(',')",
+            "binding::source,binding::sourceKey,sourceKey,binding::varTarget,get source,binding::defaultValue",
+        );
+        assert_text_both(
+            "var log = [];\
+             var source = { get p() { log.push('get source'); return undefined; } };\
+             var env = new Proxy({}, { has(t, pk) { log.push('binding::' + pk); return false; } });\
+             var defaultValue = 0; var varTarget;\
+             with (env) { var { p: varTarget = defaultValue } = source; }\
+             log.join(',')",
+            "binding::source,binding::varTarget,get source,binding::defaultValue",
+        );
+        assert_text_both(
+            "var log = [];\
+             var it = { [Symbol.iterator]() { let done = false; return { next() {\
+               log.push('next'); return done ? { done: true } : (done = true, { value: undefined, done: false });\
+             } }; } };\
+             var env = new Proxy({}, { has(t, pk) { log.push('binding::' + pk); return false; } });\
+             var defaultValue = 0; var varTarget;\
+             with (env) { var [varTarget = defaultValue] = it; }\
+             log.join(',')",
+            "binding::it,binding::varTarget,next,binding::defaultValue",
+        );
+    }
+
+    #[test]
+    fn with_control_flow_unwinds_the_environment() {
+        assert_number_both("function f(o) { with (o) { return x; } } f({ x: 4 })", 4.0);
+        assert_text_both(
+            "var o = { x: 2 }; function f() { with (o) {\
+               for (var i = 0; i < 5; i++) { if (i === 1) continue; if (i === 3) break; }\
+               return x; } } String(f())",
+            "2",
+        );
+        assert_text_both(
+            "var o = { x: 1 }; var r; outer: { with (o) { r = x; break outer; } r = 99; } String(r)",
+            "1",
+        );
+        assert_text_both(
+            "function f() { var x = 2; var r; try { with ({ x: 9 }) { throw 1; } }\
+             catch (e) { r = x + ':' + e; } return r; } f()",
+            "2:1",
+        );
+        assert_text_both(
+            "var log = []; var o = { x: 1 }; with (o) { try { log.push(x); throw 'e'; }\
+             catch (e) { log.push(e, x); } finally { log.push('f', x); } } log.join(',')",
+            "1,e,1,f,1",
+        );
+        assert_text_both(
+            "var log = []; var d = { [Symbol.dispose]() { log.push('d'); } };\
+             with ({ x: 1 }) { { using u = d; log.push('body', x); } } log.join(',')",
+            "body,1,d",
+        );
+        assert_text_both(
+            "var log = []; function d(n) { return { [Symbol.dispose]() { log.push(n); } }; }\
+             function f() { using a = d('a'); with ({ x: 1 }) { log.push('in', x); } log.push('out'); }\
+             f(); log.join(',')",
+            "in,1,out,a",
+        );
+        assert_text_both(
+            "var r = []; with ({}) { for (let i = 0; i < 3; i++) { r.push(() => i); } }\
+             var s = ''; for (var k = 0; k < 3; k++) s += r[k](); s",
+            "012",
+        );
+    }
+
+    #[test]
+    fn with_lowers_in_functions_arrows_methods_and_script_top() {
+        assert_number_both(
+            "var o = { x: 3 }; var f = () => { var r; with (o) { r = x; } return r; }; f()",
+            3.0,
+        );
+        assert_number_both(
+            "var o = { x: 4 }; var obj = { m() { var r; with (o) { r = x; } return r; } }; obj.m()",
+            4.0,
+        );
+        assert_text_both(
+            "var o = { x: 5 }; function f(a = 1, b = 2) { with (o) { return [x, a, b].join(','); } } f()",
+            "5,1,2",
+        );
+        assert_number_both(
+            "var obj = { get x() { with ({ y: 3 }) { return y + 1; } }, set x(v) { with ({}) { this.saved = v; } } };\
+             obj.x = 9; obj.x * 10 + obj.saved",
+            49.0,
+        );
+        assert_text_both(
+            "var o = { x: 1 }; function F() { with (o) { this.x = x + 1; } } var inst = new F();\
+             inst.x + ':' + o.x",
+            "2:1",
+        );
+        assert_number_both(
+            "var o = { x: 6 }; var r; with (o) { r = (function () { return arguments.length + (x - 6); })(1, 2); } r",
+            2.0,
+        );
+        assert_number_both("with ({ x: 1 }) { var y = x + 1; } y", 2.0);
+        assert_text_both(
+            "with ({ x: 1 }) { let z = x + 1; var r = z; } String(r)",
+            "2",
+        );
+        assert_number_both(
+            "let v = 3; var r; with ({ v: 4 }) { r = v; } r * 10 + v",
+            43.0,
+        );
+    }
+
+    #[test]
+    fn with_statement_completion_value_is_normalized() {
+        for fuse in [true, false] {
+            assert_eq!(
+                run_vm2_with_fusion("1; with ({}) { }", fuse).expect("compile"),
+                Value::Undefined
+            );
+            assert_eq!(
+                run_vm2_with_fusion("2; with ({}) { 3; }", fuse).expect("compile"),
+                Value::Number(3.0)
+            );
+            assert_eq!(
+                run_vm2_with_fusion(
+                    "1; do { 2; with ({}) { 3; break; } 4; } while (false);",
+                    fuse
+                )
+                .expect("compile"),
+                Value::Number(3.0)
+            );
+            assert_eq!(
+                run_vm2_with_fusion("5; do { 6; with ({}) { break; } 7; } while (false);", fuse)
+                    .expect("compile"),
+                Value::Undefined
+            );
+        }
+    }
+
     #[test]
     fn annex_b_script_global_forms() {
         assert_text_both(

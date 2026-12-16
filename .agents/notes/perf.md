@@ -1473,3 +1473,24 @@ Verification: runtime lib suite 1454 passed; corpus differential 83 files, 0
 mismatches; test262 under `SLAG_VM=2`: `*using*` language 190/190,
 built-ins `*disposable*` 22/22, annexB 1086/1086; clippy -D warnings and cargo
 fmt clean.
+
+## 2026-12-15 — VM2 with statements
+
+VM2 now lowers `with` statements. Per-body analysis detects `with` (skipping
+nested function/class bodies) and forces that body's local bindings into
+environment records (params, vars, lexicals, catch/loop heads, Annex B and
+using scopes), while nested functions keep local registers and only resolve
+free names dynamically when their closure chain may contain a with object.
+`ENTER_WITH`/`LEAVE_WITH` push/pop the object environment (`new_object_environment`
+with @@unscopables support and nullish TypeError). Identifier operations use
+uncached dynamic resolution (`dynamic_env` disables binding/global cell caches)
+and a rooted per-frame reference stack (`RESOLVE_IDENT_PUSH`, `GET_REF_VALUE`,
+`GET_REF_THIS`, `POP_REF`, `STORE_REF_POP`) for reference-before-RHS assignment,
+compound/logical/update, destructuring stores, identifier calls (with-object
+`this`), `typeof` and `delete`. With environments participate in unwind/return/
+try/catch paths, and script slot certification is disabled for `with` scripts.
+
+Verification: runtime lib suite 1465 passed; corpus differential 83 files, 0
+mismatches; test262 under `SLAG_VM=2`: `*statements/with*` 181/181,
+`*with*` language 706/706, annexB 1086/1086; clippy -D warnings and cargo fmt
+clean.

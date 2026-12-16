@@ -477,6 +477,23 @@ pub mod op {
     /// Create a sync disposable resource for `r[a]` (CreateDisposableResource,
     /// spec 9.3.1) and add it to the current environment's resource stack.
     pub const USING_INIT: u8 = ANNEX_B_COPY + 1;
+    /// `env = new_object_environment(ToObject(r[a]), true, Some(env))` — enter
+    /// a `with` scope, throwing a TypeError for null/undefined.
+    pub const ENTER_WITH: u8 = USING_INIT + 1;
+    /// Pop the innermost `with` environment pushed by `ENTER_WITH`.
+    pub const LEAVE_WITH: u8 = ENTER_WITH + 1;
+    /// Resolve `name[imm]` through the current environment chain and push the
+    /// live `Reference` on the frame's reference stack.
+    pub const RESOLVE_IDENT_PUSH: u8 = LEAVE_WITH + 1;
+    /// `r[a] = GetValue(top reference)`.
+    pub const GET_REF_VALUE: u8 = RESOLVE_IDENT_PUSH + 1;
+    /// `r[a] = GetThisValue(top reference)`.
+    pub const GET_REF_THIS: u8 = GET_REF_VALUE + 1;
+    /// Pop the innermost reference without a store (a short-circuited logical
+    /// assignment or a discarded resolution).
+    pub const POP_REF: u8 = GET_REF_THIS + 1;
+    /// `PutValue(pop reference, r[a])` — store through a captured reference.
+    pub const STORE_REF_POP: u8 = POP_REF + 1;
 }
 
 const MAX_SUPER_STEPS: usize = 9;
@@ -497,6 +514,11 @@ pub struct Chunk {
     /// Number of frame slots the body uses, `0..=256`.
     pub registers: u16,
     pub strict: bool,
+    /// The body contains a `with` statement or was compiled inside a body
+    /// whose closure environment may contain a `with` record. Per-chunk
+    /// binding-path and global-cell caches stay disabled so a cached chain
+    /// shape can never bypass a `with` binding object.
+    pub dynamic_env: bool,
     /// Number of leading argument registers for a function body.
     pub params: u16,
     /// Captured-binding environment shapes addressed by `ENTER_SCOPE`.
@@ -986,6 +1008,7 @@ pub const fn has_imm(opcode: u8) -> bool {
             | op::SUPER_GET_NAME
             | op::SUPER_SET_NAME
             | op::ANNEX_B_COPY
+            | op::RESOLVE_IDENT_PUSH
     ) || (opcode >= op::SUPER_FIRST && opcode <= op::SUPER_LAST)
 }
 
