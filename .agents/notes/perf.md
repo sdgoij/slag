@@ -1377,3 +1377,17 @@ Verification: runtime lib suite 1413 passed; corpus differential 83 files, 0
 mismatches; targeted test262 under `SLAG_VM=2` arguments 717/717; full
 language sweep 23726/23726 after the class-name fix; clippy -D warnings and
 cargo fmt clean.
+
+## 2026-12-15 — VM2 new.target and FunctionEnv plumbing
+
+`ExprKind::MetaProperty` now lowers `new.target` to `LOAD_NEW_TARGET`
+(`context::get_new_target`); `import.meta` still declines VM2. Compiling
+`new.target` sets `needs_this`/`captured_this` so the function frame builds a
+`FunctionEnv` carrying `this` and `[[NewTarget]]` instead of using the direct
+`this_slot` path; existing arrow propagation makes enclosing functions create
+the shared env for `() => new.target` chains. Ordinary functions keep the
+`this_slot`/method-leaf fast paths when they do not use `new.target`.
+
+Verification: runtime lib suite 1418 passed; corpus differential 83 files, 0
+mismatches; targeted test262 under `SLAG_VM=2` expressions/new.target 14/14,
+expressions/super 94/94; clippy -D warnings and cargo fmt clean.

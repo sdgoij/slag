@@ -2420,6 +2420,82 @@ mod tests {
     }
 
     #[test]
+    fn new_target_plain_construct_and_this_binding() {
+        assert_number_both(
+            "function F() { this.t = new.target; }\n\
+             function G() { return new.target; }\n\
+             var plain = G();\n\
+             var instance = new F();\n\
+             (plain === undefined && instance.t === F && instance instanceof F && new G() === G) ? 1 : 0",
+            1.0,
+        );
+        assert_text_both(
+            "function sloppy() { return [new.target === undefined, this === globalThis].join(','); }\n\
+             function strict() { 'use strict'; return [new.target === undefined, this === undefined].join(','); }\n\
+             function boxed() { return [new.target === undefined, typeof this, this.valueOf()].join(','); }\n\
+             var o = { x: 5, f: function () { return [new.target === undefined, this.x].join(','); } };\n\
+             [sloppy(), strict(), strict.call(null), sloppy.call(3), boxed.call(4), o.f(),\n\
+              o.f.call({ x: 9 }), sloppy.apply({})].join('|')",
+            "true,true|true,true|true,false|true,false|true,object,4|true,5|true,9|true,false",
+        );
+    }
+
+    #[test]
+    fn new_target_in_nested_arrows_and_functions() {
+        assert_number_both(
+            "function F() { var read = () => new.target; return read(); }\n\
+             var fromNew = new F(); var fromCall = F();\n\
+             (fromNew === F && fromCall === undefined) ? 1 : 0",
+            1.0,
+        );
+        assert_number_both(
+            "function outer() {\n\
+               var chain = () => () => new.target;\n\
+               function inner() { return new.target; }\n\
+               function Inner() { if (new.target) { this.own = new.target; } }\n\
+               var viaNew = new Inner();\n\
+               return {\n\
+                 ok: chain()() === new.target && inner() === undefined && viaNew.own === Inner && Inner() === undefined,\n\
+                 target: new.target,\n\
+               };\n\
+             }\n\
+             var plain = outer();\n\
+             var constructed = new outer();\n\
+             (plain.ok && plain.target === undefined && constructed.ok && constructed.target === outer) ? 1 : 0",
+            1.0,
+        );
+    }
+
+    #[test]
+    fn new_target_in_classes_methods_accessors_and_function_expressions() {
+        assert_number_both(
+            "class C { constructor() { this.t = new.target; this.arrow = (() => new.target)(); }\n\
+               m() { return new.target; } n() { return (() => new.target)(); } get g() { return new.target; } }\n\
+             var c = new C();\n\
+             (c.t === C && c.arrow === C && c.m() === undefined && c.n() === undefined && c.g === undefined) ? 1 : 0",
+            1.0,
+        );
+        assert_number_both(
+            "class B { constructor() { this.b = new.target; } }\n\
+             class D extends B { constructor() { super(); this.d = new.target; } }\n\
+             var d = new D(); (d.b === D && d.d === D) ? 1 : 0",
+            1.0,
+        );
+        assert_text_both(
+            "var o = {\n\
+               m() { return new.target === undefined ? 'm' : 'bad'; },\n\
+               get g() { return new.target === undefined ? 'g' : 'bad'; },\n\
+               set s(v) { this.setTarget = new.target; },\n\
+             };\n\
+             o.s = 1;\n\
+             var F = function () { this.t = new.target; };\n\
+             var instance = new F();\n\
+             [o.m(), o.g, o.setTarget === undefined, instance.t === F].join('|')",
+            "m|g|true|true",
+        );
+    }
+
+    #[test]
     fn typeof_parenthesized_unresolvable_is_undefined() {
         assert_text_both("typeof (x)", "undefined");
         assert_text_both("typeof (((missing)))", "undefined");

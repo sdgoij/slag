@@ -1470,13 +1470,35 @@ impl Compiler {
             ExprKind::Template(template) => self.compile_template(template),
             ExprKind::Yield { .. } => self.unsupported("`yield`"),
             ExprKind::Await(_) => self.unsupported("`await`"),
-            ExprKind::MetaProperty { .. } => self.unsupported("`new.target`/`import.meta`"),
+            ExprKind::MetaProperty { meta, property } => {
+                let dest = self.alloc()?;
+                self.emit_meta_property(*meta, *property, dest)?;
+                Ok(dest)
+            }
             ExprKind::ImportCall {
                 specifier,
                 options,
                 phase,
             } => self.compile_import_call(specifier, options.as_deref(), *phase),
         }
+    }
+
+    fn emit_meta_property(
+        &mut self,
+        meta: crux::AtomId,
+        property: crux::AtomId,
+        dest: u8,
+    ) -> Result<(), JsError> {
+        if meta == crux::intern_utf8("import") && property == crux::intern_utf8("meta") {
+            return self.unsupported("`import.meta`");
+        }
+        // `new.target` reads the enclosing function's [[NewTarget]], which
+        // lives on its FunctionEnv; force the frame to create and carry one
+        // instead of rewriting `this` into a direct frame slot.
+        self.needs_this = true;
+        self.captured_this = true;
+        self.emit(op::LOAD_NEW_TARGET, dest, 0, 0);
+        Ok(())
     }
 
     fn compile_import_call(
@@ -1592,6 +1614,10 @@ impl Compiler {
             ExprKind::This => {
                 self.needs_this = true;
                 self.emit(op::LOAD_THIS, dest, 0, 0);
+                Ok(true)
+            }
+            ExprKind::MetaProperty { meta, property } => {
+                self.emit_meta_property(*meta, *property, dest)?;
                 Ok(true)
             }
             _ => Ok(false),
@@ -9159,6 +9185,77 @@ mod tests {
             chunk.functions[0].fallback,
             "computed class keys evaluate in the enclosing scope"
         );
+    }
+
+    #[test]
+    fn new_target_lowers_to_load_new_target_and_forces_function_env() {
+        let chunk = compile("function f() { return new.target; } f();").expect("compile");
+        let f = &chunk.functions[0];
+        assert!(!f.fallback);
+        assert!(f.chunk.needs_this);
+        assert!(f.chunk.this_slot.is_none());
+        assert!(!f.chunk.context_free);
+        assert!(!f.chunk.env_leaf);
+        assert!(!f.chunk.method_leaf);
+        assert!(chunk_has_op(&f.chunk, op::LOAD_NEW_TARGET));
+
+        let ordinary = compile("function f() { return this.x; } f();").expect("compile");
+        let ordinary_body = &ordinary.functions[0].chunk;
+        assert!(ordinary_body.needs_this);
+        assert!(
+            ordinary_body.this_slot.is_some(),
+            "plain `this` keeps the direct this slot"
+        );
+        assert!(ordinary_body.method_leaf);
+
+        let arrow = compile("function f() { return () => new.target; } f();").expect("compile");
+        let outer = &arrow.functions[0];
+        assert!(!outer.fallback);
+        assert!(
+            outer.chunk.needs_this,
+            "an arrow's new.target forces the parent FunctionEnv"
+        );
+        assert!(outer.chunk.this_slot.is_none());
+        let inner = &outer.chunk.functions[0];
+        assert!(!inner.fallback);
+        assert!(inner.chunk.needs_this);
+        assert!(chunk_has_op(&inner.chunk, op::LOAD_NEW_TARGET));
+
+        let nested =
+            compile("function f() { return () => () => new.target; } f();").expect("compile");
+        let outer = &nested.functions[0];
+        assert!(!outer.fallback);
+        assert!(outer.chunk.needs_this);
+        let middle = &outer.chunk.functions[0];
+        assert!(!middle.fallback);
+        assert!(
+            middle.chunk.needs_this,
+            "nested arrows propagate new.target to the ordinary function"
+        );
+        let inner = &middle.chunk.functions[0];
+        assert!(!inner.fallback);
+        assert!(chunk_has_op(&inner.chunk, op::LOAD_NEW_TARGET));
+    }
+
+    #[test]
+    fn import_meta_still_declines_vm2() {
+        assert!(parser::parse_script("function f() { return import.meta; }").is_err());
+        let module =
+            parser::parse_module("function f() { return import.meta; }").expect("parse module");
+        let body = module
+            .body
+            .into_iter()
+            .filter_map(|item| match item {
+                syntax::ast::ModuleItem::Stmt(stmt) => Some(stmt),
+                _ => None,
+            })
+            .collect();
+        let program = Program {
+            body,
+            span: module.span,
+        };
+        let chunk = compile_script_with(&program, false, true).expect("compile");
+        assert!(chunk.functions[0].fallback, "import.meta must decline VM2");
     }
 
     #[test]

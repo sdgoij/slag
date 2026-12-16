@@ -1293,6 +1293,9 @@ fn run_frame(
             op::LOAD_THIS => {
                 regs[a] = crate::context::resolve_this_binding(agent)?;
             }
+            op::LOAD_NEW_TARGET => {
+                regs[a] = crate::context::get_new_target(agent)?;
+            }
             op::TYPEOF_NAME => {
                 let index = imm!();
                 regs[a] = typeof_name(agent, chunk, env, index, strict)?;

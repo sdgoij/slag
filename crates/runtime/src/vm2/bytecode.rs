@@ -445,6 +445,8 @@ pub mod op {
     pub const SET_PRIVATE: u8 = GET_PRIVATE + 1;
     /// `r[a] = #name[imm] in r[b]`.
     pub const PRIVATE_IN: u8 = SET_PRIVATE + 1;
+    /// `r[a] = GetNewTarget()`.
+    pub const LOAD_NEW_TARGET: u8 = PRIVATE_IN + 1;
 }
 
 const MAX_SUPER_STEPS: usize = 9;
