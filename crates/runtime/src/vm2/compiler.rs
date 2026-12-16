@@ -16,9 +16,10 @@ use crux::string::JsString;
 use crux::value::Value;
 use syntax::ast::{
     Argument, ArrayBindingElement, ArrayElement, AssignOp, BinaryOp, BindingElement,
-    BindingPattern, Class, ClassElement, ClassElementName, Expr, ExprKind, ForBinding, ForInit,
-    Function, LogicalOp, MemberExpr, MemberProperty, ObjectBindingProperty, ObjectProperty,
-    Program, PropertyName, Stmt, StmtKind, UnaryOp, UpdateOp, VarDeclKind, VarDeclarator,
+    BindingPattern, CallExpr, Class, ClassElement, ClassElementName, Expr, ExprKind, ForBinding,
+    ForInit, Function, LogicalOp, MemberExpr, MemberProperty, ObjectBindingProperty,
+    ObjectProperty, Program, PropertyName, Stmt, StmtKind, UnaryOp, UpdateOp, VarDeclKind,
+    VarDeclarator,
 };
 
 use super::bytecode::{
@@ -44,20 +45,22 @@ pub(super) fn compile_script_with(
     fuse: bool,
 ) -> Result<Chunk, JsError> {
     let _guard = crate::ir::CompilingGuard::new();
-    if references_eval_anywhere(&program.body) || script_references_arguments(&program.body) {
-        return Err(unsupported_error("`arguments` and direct `eval`"));
+    if script_references_arguments(&program.body) {
+        return Err(unsupported_error("`arguments`"));
     }
     let annex_b = crate::script::annex_b_function_hoists(&program.body);
     let has_with = stmts_contain_with(&program.body);
+    let eval_env = contains_direct_eval_stmts(&program.body);
     let gate = analyze_script(&program.body).filter(|gate| {
         !has_with
+            && !eval_env
             && gate.slot_allowed
             && gate.slot_names.len() < usize::from(u8::MAX)
             && annex_b.is_empty()
             && vm2_slots_safe(&program.body, gate)
     });
     let used_slots = gate.is_some();
-    match compile_script_body(program, strict, fuse, gate) {
+    match compile_script_body(program, strict, fuse, gate, eval_env) {
         Ok(chunk) => Ok(chunk),
         Err(error)
             if used_slots
@@ -66,7 +69,7 @@ pub(super) fn compile_script_with(
                     .message
                     .contains("more than 256 registers in one body") =>
         {
-            compile_script_body(program, strict, fuse, None)
+            compile_script_body(program, strict, fuse, None, eval_env)
         }
         Err(error) => Err(error),
     }
@@ -77,11 +80,13 @@ fn compile_script_body(
     strict: bool,
     fuse: bool,
     gate: Option<ScriptGate>,
+    eval_env: bool,
 ) -> Result<Chunk, JsError> {
     let mut compiler = match gate {
         Some(gate) => Compiler::new_script_with_slots(strict, fuse, gate)?,
         None => Compiler::new_script(strict, fuse),
     };
+    compiler.eval_env = eval_env;
     compiler.has_with = stmts_contain_with(&program.body);
     compiler.setup_script_annex_b(program, strict);
     let mut seen = HashSet::new();
@@ -313,6 +318,11 @@ struct Compiler {
     /// the body lives in an environment record and identifier operations
     /// resolve dynamically.
     has_with: bool,
+    /// This body is a script containing a direct `eval` call somewhere in its
+    /// subtree: every local binding of the script body must live in an
+    /// environment record so the eval code can see and mutate it. Unlike
+    /// `has_with`, identifier resolution stays static.
+    eval_env: bool,
     /// An enclosing body may hold a `with` environment in this body's closure
     /// chain, so free identifiers may resolve through a with object.
     may_with_closure: bool,
@@ -434,6 +444,7 @@ impl Compiler {
             for_in_slots: 0,
             annex_b: HashMap::new(),
             has_with: false,
+            eval_env: false,
             may_with_closure: false,
             with_depth: 0,
         }
@@ -490,7 +501,7 @@ impl Compiler {
         let binding_cells = (0..self.global_names.len())
             .map(|_| std::cell::Cell::new(BindingCell::default()))
             .collect();
-        let dynamic_env = self.has_with || self.may_with_closure;
+        let dynamic_env = self.has_with || self.may_with_closure || self.eval_env;
         let context_free = self.is_function
             && !self.needs_this
             && self.scope_defs.is_empty()
@@ -922,6 +933,14 @@ impl Compiler {
         self.has_with || (self.may_with_closure && self.resolve_local(atom).is_none())
     }
 
+    /// Whether every binding created by this body must live in an environment
+    /// record even when no closure captures it: a `with` body resolves
+    /// dynamically, and a script with a direct `eval` call must expose its
+    /// bindings to the eval code.
+    fn force_env(&self) -> bool {
+        self.has_with || self.eval_env
+    }
+
     fn emit_resolve_ident_push(&mut self, atom: crux::AtomId) {
         let name = self.intern_name(atom);
         self.emit_imm(op::RESOLVE_IDENT_PUSH, 0, 0, 0, name);
@@ -1189,7 +1208,7 @@ impl Compiler {
 
         for spec in &specs {
             let captured = names.contains(&spec.atom);
-            let storage = if self.has_with || captured {
+            let storage = if self.force_env() || captured {
                 Storage::Env
             } else if let Some(slot) = spec.param_slot {
                 Storage::Register(slot)
@@ -1203,7 +1222,7 @@ impl Compiler {
                     storage,
                 },
             );
-            if self.has_with || captured {
+            if self.force_env() || captured {
                 let strict_const = spec.kind == BindingKind::Const;
                 env_bindings.push(EnvBindingDef {
                     name: spec.atom,
@@ -1224,7 +1243,7 @@ impl Compiler {
             }
         }
 
-        let env_active = !env_bindings.is_empty() || has_using || self.has_with;
+        let env_active = !env_bindings.is_empty() || has_using || self.force_env();
         self.scopes.push(Scope {
             kind: ScopeKind::Function,
             bindings: bindings.clone(),
@@ -1235,6 +1254,7 @@ impl Compiler {
             let scope_index = self.scope_defs.len();
             self.scope_defs.push(ScopeDef {
                 bindings: env_bindings,
+                catch_param: false,
             });
             self.emit_imm(op::ENTER_SCOPE, 0, 0, 0, scope_index as u32);
             self.unwind.push(UnwindEntry::Env);
@@ -1347,7 +1367,7 @@ impl Compiler {
         let mut param_bindings = HashMap::new();
         let mut param_env_bindings = Vec::new();
         for atom in &param_atoms {
-            let storage = if self.has_with || names.contains(atom) {
+            let storage = if self.force_env() || names.contains(atom) {
                 param_env_bindings.push(EnvBindingDef {
                     name: *atom,
                     mutable: true,
@@ -1365,7 +1385,7 @@ impl Compiler {
                 },
             );
         }
-        let param_env_active = !param_env_bindings.is_empty() || self.has_with;
+        let param_env_active = !param_env_bindings.is_empty() || self.force_env();
         self.scopes.push(Scope {
             kind: ScopeKind::Function,
             bindings: param_bindings.clone(),
@@ -1375,6 +1395,7 @@ impl Compiler {
             let index = self.scope_defs.len() as u32;
             self.scope_defs.push(ScopeDef {
                 bindings: param_env_bindings,
+                catch_param: false,
             });
             self.emit_imm(op::ENTER_SCOPE, 0, 0, 0, index);
             self.unwind.push(UnwindEntry::Env);
@@ -1535,7 +1556,7 @@ impl Compiler {
         let mut function_templates = HashMap::new();
         for spec in &specs {
             let captured = names.contains(&spec.atom);
-            let storage = if self.has_with || captured {
+            let storage = if self.force_env() || captured {
                 let strict_const = spec.kind == BindingKind::Const;
                 env_bindings.push(EnvBindingDef {
                     name: spec.atom,
@@ -1564,7 +1585,7 @@ impl Compiler {
                 function_templates.insert(spec.atom, template);
             }
         }
-        let env_active = !env_bindings.is_empty() || has_using || self.has_with;
+        let env_active = !env_bindings.is_empty() || has_using || self.force_env();
         self.scopes.push(Scope {
             kind: ScopeKind::Block,
             bindings: bindings.clone(),
@@ -1574,6 +1595,7 @@ impl Compiler {
             let index = self.scope_defs.len() as u32;
             self.scope_defs.push(ScopeDef {
                 bindings: env_bindings,
+                catch_param: false,
             });
             self.emit_imm(op::ENTER_SCOPE, 0, 0, 0, index);
             self.unwind.push(UnwindEntry::Env);
@@ -2689,6 +2711,7 @@ impl Compiler {
                     return self.unsupported("calls with more than 200 arguments");
                 }
                 let sync = self.script_sync_point(&call.callee);
+                let direct_eval = is_direct_eval_call(call);
                 let dest = self.alloc()?;
                 let base = self.next_reg;
                 let block = if has_spread {
@@ -2742,7 +2765,11 @@ impl Compiler {
                     if sync {
                         self.emit_script_flush();
                     }
-                    self.emit(op::CALL_SPREAD, dest, block, 0);
+                    if direct_eval {
+                        self.emit(op::EVAL_CALL_SPREAD, dest, block, 0);
+                    } else {
+                        self.emit(op::CALL_SPREAD, dest, block, 0);
+                    }
                     if sync {
                         self.emit_script_reload();
                     }
@@ -2756,8 +2783,12 @@ impl Compiler {
                     if sync {
                         self.emit_script_flush();
                     }
-                    let site = self.alloc_call_site();
-                    self.emit_imm(op::CALL, dest, block, argc as u8, site);
+                    if direct_eval {
+                        self.emit(op::EVAL_CALL, dest, block, argc as u8);
+                    } else {
+                        let site = self.alloc_call_site();
+                        self.emit_imm(op::CALL, dest, block, argc as u8, site);
+                    }
                     if sync {
                         self.emit_script_reload();
                     }
@@ -3058,6 +3089,7 @@ impl Compiler {
         if matches!(unwrap_paren_expr(&call.callee).kind, ExprKind::Super) {
             return self.compile_super_spread_call(call);
         }
+        let direct_eval = is_direct_eval_call(call);
         let sync = self.script_sync_point(&call.callee);
         let dest = self.alloc()?;
         let base = self.next_reg;
@@ -3090,7 +3122,11 @@ impl Compiler {
         if sync {
             self.emit_script_flush();
         }
-        self.emit(op::CALL_SPREAD, dest, block, 0);
+        if direct_eval {
+            self.emit(op::EVAL_CALL_SPREAD, dest, block, 0);
+        } else {
+            self.emit(op::CALL_SPREAD, dest, block, 0);
+        }
         if sync {
             self.emit_script_reload();
         }
@@ -3168,6 +3204,7 @@ impl Compiler {
             return self.compile_spread_call(call);
         }
         let sync = self.script_sync_point(&call.callee);
+        let direct_eval = is_direct_eval_call(call);
         let dest = self.alloc()?;
         let base = self.next_reg;
         let argc = call.args.len();
@@ -3232,7 +3269,15 @@ impl Compiler {
             };
             self.compile_expr_to(argument, block + 2 + index as u8)?;
         }
-        if let Some(kind) = apply_kind {
+        if direct_eval {
+            if sync {
+                self.emit_script_flush();
+            }
+            self.emit(op::EVAL_CALL, dest, block, argc as u8);
+            if sync {
+                self.emit_script_reload();
+            }
+        } else if let Some(kind) = apply_kind {
             if sync {
                 self.emit_script_flush();
             }
@@ -4247,6 +4292,7 @@ impl Compiler {
                             mutable: true,
                             strict: false,
                         }],
+                        catch_param: false,
                     });
                     self.scopes.push(Scope {
                         kind: ScopeKind::Block,
@@ -4576,7 +4622,7 @@ impl Compiler {
         let mut bindings = HashMap::new();
         let mut env_bindings = Vec::new();
         for atom in &unique {
-            let storage = if self.has_with || captured.contains(atom) {
+            let storage = if self.force_env() || captured.contains(atom) {
                 env_bindings.push(EnvBindingDef {
                     name: *atom,
                     mutable: true,
@@ -4594,7 +4640,7 @@ impl Compiler {
                 },
             );
         }
-        let env_active = !env_bindings.is_empty() || self.has_with;
+        let env_active = !env_bindings.is_empty() || self.force_env();
         self.scopes.push(Scope {
             kind: ScopeKind::Block,
             bindings,
@@ -4604,6 +4650,7 @@ impl Compiler {
             let scope_index = self.scope_defs.len() as u32;
             self.scope_defs.push(ScopeDef {
                 bindings: env_bindings,
+                catch_param: true,
             });
             self.emit_imm(op::ENTER_SCOPE, 0, 0, 0, scope_index);
             self.unwind.push(UnwindEntry::Env);
@@ -4698,7 +4745,7 @@ impl Compiler {
         let mut bindings = HashMap::new();
         let mut env_bindings: Vec<EnvBindingDef> = Vec::new();
         for spec in &specs {
-            let storage = if self.has_with || captured.contains(&spec.atom) {
+            let storage = if self.force_env() || captured.contains(&spec.atom) {
                 if spec.kind == BindingKind::Const {
                     env_bindings.push(EnvBindingDef {
                         name: spec.atom,
@@ -4737,7 +4784,7 @@ impl Compiler {
             }
         }
 
-        let env_active = !env_bindings.is_empty() || has_using || self.has_with;
+        let env_active = !env_bindings.is_empty() || has_using || self.force_env();
         self.scopes.push(Scope {
             kind: ScopeKind::Block,
             bindings: bindings.clone(),
@@ -4748,6 +4795,7 @@ impl Compiler {
             let scope_index = self.scope_defs.len();
             self.scope_defs.push(ScopeDef {
                 bindings: env_bindings,
+                catch_param: false,
             });
             self.emit_imm(op::ENTER_SCOPE, 0, 0, 0, scope_index as u32);
             self.unwind.push(UnwindEntry::Env);
@@ -6364,7 +6412,7 @@ impl Compiler {
         let mut bindings = HashMap::new();
         let mut env_bindings = Vec::new();
         for atom in &specs {
-            let storage = if self.has_with || captured.contains(atom) {
+            let storage = if self.force_env() || captured.contains(atom) {
                 let strict_const = binding_kind == BindingKind::Const;
                 env_bindings.push(EnvBindingDef {
                     name: *atom,
@@ -6383,12 +6431,13 @@ impl Compiler {
                 },
             );
         }
-        let scope_index = if env_bindings.is_empty() && !has_using && !self.has_with {
+        let scope_index = if env_bindings.is_empty() && !has_using && !self.force_env() {
             None
         } else {
             let index = self.scope_defs.len() as u32;
             self.scope_defs.push(ScopeDef {
                 bindings: env_bindings,
+                catch_param: false,
             });
             Some(index)
         };
@@ -6493,7 +6542,7 @@ impl Compiler {
         let mut env_bindings = Vec::new();
         for atom in atoms {
             let strict_const = binding_kind == BindingKind::Const;
-            let storage = if self.has_with || captured.contains(atom) {
+            let storage = if self.force_env() || captured.contains(atom) {
                 env_bindings.push(EnvBindingDef {
                     name: *atom,
                     mutable: !strict_const,
@@ -6511,12 +6560,13 @@ impl Compiler {
                 },
             );
         }
-        let scope_index = if env_bindings.is_empty() && !self.has_with {
+        let scope_index = if env_bindings.is_empty() && !self.force_env() {
             None
         } else {
             let index = self.scope_defs.len() as u32;
             self.scope_defs.push(ScopeDef {
                 bindings: env_bindings,
+                catch_param: false,
             });
             Some(index)
         };
@@ -6734,7 +6784,7 @@ impl Compiler {
             walk_stmt(body, &mut captured, false);
             let mut bindings = HashMap::new();
             let mut env_bindings = Vec::new();
-            let storage = if self.has_with || captured.contains(&atom) {
+            let storage = if self.force_env() || captured.contains(&atom) {
                 let strict_const = kind == BindingKind::Const;
                 env_bindings.push(EnvBindingDef {
                     name: atom,
@@ -6748,10 +6798,11 @@ impl Compiler {
             let binding = BindingRecord { kind, storage };
             bindings.insert(atom, binding);
             lexical_binding = Some((atom, binding));
-            if !env_bindings.is_empty() || self.has_with {
+            if !env_bindings.is_empty() || self.force_env() {
                 let index = self.scope_defs.len() as u32;
                 self.scope_defs.push(ScopeDef {
                     bindings: env_bindings,
+                    catch_param: false,
                 });
                 scope_index = Some(index);
                 rhs_tdz_scope = expr_mentions_atom(right, atom);
@@ -7075,7 +7126,7 @@ impl Compiler {
             walk_stmt(body, &mut captured, false);
             let mut bindings = HashMap::new();
             let mut env_bindings = Vec::new();
-            let storage = if self.has_with || captured.contains(&atom) {
+            let storage = if self.force_env() || captured.contains(&atom) {
                 let strict_const = kind == BindingKind::Const;
                 env_bindings.push(EnvBindingDef {
                     name: atom,
@@ -7089,10 +7140,11 @@ impl Compiler {
             let binding = BindingRecord { kind, storage };
             bindings.insert(atom, binding);
             lexical_binding = Some((atom, binding));
-            if !env_bindings.is_empty() || using_head || self.has_with {
+            if !env_bindings.is_empty() || using_head || self.force_env() {
                 let index = self.scope_defs.len() as u32;
                 self.scope_defs.push(ScopeDef {
                     bindings: env_bindings,
+                    catch_param: false,
                 });
                 scope_index = Some(index);
                 rhs_tdz_scope = expr_mentions_atom(right, atom);
@@ -7834,16 +7886,337 @@ fn references_dynamic_binding(stmts: &[Stmt]) -> bool {
     idents.contains(&eval) || idents.contains(&arguments)
 }
 
-fn references_eval_anywhere(stmts: &[Stmt]) -> bool {
-    referenced_identifiers(stmts).contains(&crux::intern_utf8("eval"))
-}
-
 fn referenced_identifiers(stmts: &[Stmt]) -> HashSet<crux::AtomId> {
     let mut idents = HashSet::new();
     for stmt in stmts {
         walk_stmt(stmt, &mut idents, true);
     }
     idents
+}
+
+/// Whether `callee` (parentheses stripped) is the identifier `eval`.
+fn is_eval_ident(callee: &Expr) -> bool {
+    let mut callee = callee;
+    while let ExprKind::Paren(inner) = &callee.kind {
+        callee = inner;
+    }
+    matches!(&callee.kind, ExprKind::Ident(atom) if *atom == crux::intern_utf8("eval"))
+}
+
+/// Whether `call` is a syntactically direct `eval` call: the callee is the
+/// identifier `eval` (parentheses transparent) and the call is not optional.
+fn is_direct_eval_call(call: &CallExpr) -> bool {
+    !call.optional && is_eval_ident(&call.callee)
+}
+
+/// Whether `stmts` contain a direct `eval` call anywhere in their subtree,
+/// including nested functions, arrows, classes, decorators and field/static
+/// initializers.
+fn contains_direct_eval_stmts(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(stmt_has_direct_eval)
+}
+
+fn function_source_has_direct_eval(
+    params: &[BindingElement],
+    stmts: Option<&[Stmt]>,
+    arrow_expr: Option<&Expr>,
+) -> bool {
+    params.iter().any(binding_element_has_direct_eval)
+        || stmts.is_some_and(contains_direct_eval_stmts)
+        || arrow_expr.is_some_and(expr_has_direct_eval)
+}
+
+fn stmt_has_direct_eval(stmt: &Stmt) -> bool {
+    match &stmt.kind {
+        StmtKind::Block(block) => contains_direct_eval_stmts(&block.stmts),
+        StmtKind::Empty | StmtKind::Break(_) | StmtKind::Continue(_) | StmtKind::Debugger => false,
+        StmtKind::Expr(expr) | StmtKind::Throw(expr) => expr_has_direct_eval(expr),
+        StmtKind::If {
+            test,
+            consequent,
+            alternate,
+        } => {
+            expr_has_direct_eval(test)
+                || stmt_has_direct_eval(consequent)
+                || alternate
+                    .as_ref()
+                    .is_some_and(|alternate| stmt_has_direct_eval(alternate))
+        }
+        StmtKind::VarDecl { decls, .. } | StmtKind::UsingDecl { decls, .. } => {
+            decls.iter().any(|decl| {
+                pattern_has_direct_eval(&decl.pattern)
+                    || decl.init.as_ref().is_some_and(expr_has_direct_eval)
+            })
+        }
+        StmtKind::FunctionDecl(function) => function_has_direct_eval(function),
+        StmtKind::ClassDecl(class) => class_has_direct_eval(class),
+        StmtKind::Return(expr) => expr.as_ref().is_some_and(expr_has_direct_eval),
+        StmtKind::Labeled { body, .. } => stmt_has_direct_eval(body),
+        StmtKind::While { test, body } => expr_has_direct_eval(test) || stmt_has_direct_eval(body),
+        StmtKind::DoWhile { body, test } => {
+            stmt_has_direct_eval(body) || expr_has_direct_eval(test)
+        }
+        StmtKind::For {
+            init,
+            test,
+            update,
+            body,
+        } => {
+            init.as_ref().is_some_and(|init| match init {
+                ForInit::Expr(expr) => expr_has_direct_eval(expr),
+                ForInit::VarDecl { decls, .. } => decls.iter().any(|decl| {
+                    pattern_has_direct_eval(&decl.pattern)
+                        || decl.init.as_ref().is_some_and(expr_has_direct_eval)
+                }),
+            }) || test.as_ref().is_some_and(expr_has_direct_eval)
+                || update.as_ref().is_some_and(expr_has_direct_eval)
+                || stmt_has_direct_eval(body)
+        }
+        StmtKind::ForIn { left, right, body }
+        | StmtKind::ForOf {
+            left, right, body, ..
+        } => {
+            for_binding_has_direct_eval(left)
+                || expr_has_direct_eval(right)
+                || stmt_has_direct_eval(body)
+        }
+        StmtKind::Try {
+            block,
+            handler,
+            finalizer,
+        } => {
+            contains_direct_eval_stmts(&block.stmts)
+                || handler.as_ref().is_some_and(|handler| {
+                    handler.param.as_ref().is_some_and(pattern_has_direct_eval)
+                        || contains_direct_eval_stmts(&handler.body.stmts)
+                })
+                || finalizer
+                    .as_ref()
+                    .is_some_and(|finalizer| contains_direct_eval_stmts(&finalizer.stmts))
+        }
+        StmtKind::Switch {
+            discriminant,
+            cases,
+        } => {
+            expr_has_direct_eval(discriminant)
+                || cases.iter().any(|case| {
+                    case.test.as_ref().is_some_and(expr_has_direct_eval)
+                        || contains_direct_eval_stmts(&case.consequent)
+                })
+        }
+        StmtKind::With { object, body } => {
+            expr_has_direct_eval(object) || stmt_has_direct_eval(body)
+        }
+    }
+}
+
+fn for_binding_has_direct_eval(left: &ForBinding) -> bool {
+    match left {
+        ForBinding::Expr(expr) => expr_has_direct_eval(expr),
+        ForBinding::VarDecl { pattern, init, .. } => {
+            pattern_has_direct_eval(pattern) || init.as_ref().is_some_and(expr_has_direct_eval)
+        }
+    }
+}
+
+fn function_has_direct_eval(function: &Function) -> bool {
+    function.params.iter().any(binding_element_has_direct_eval)
+        || contains_direct_eval_stmts(&function.body.stmts)
+}
+
+fn class_has_direct_eval(class: &Class) -> bool {
+    class.decorators.iter().any(expr_has_direct_eval)
+        || class.heritage.as_ref().is_some_and(expr_has_direct_eval)
+        || class.elements.iter().any(|element| match element {
+            ClassElement::Method {
+                decorators,
+                name,
+                function,
+                ..
+            } => {
+                decorators.iter().any(expr_has_direct_eval)
+                    || class_element_name_has_direct_eval(name)
+                    || function_has_direct_eval(function)
+            }
+            ClassElement::Get {
+                decorators,
+                name,
+                body,
+                ..
+            } => {
+                decorators.iter().any(expr_has_direct_eval)
+                    || class_element_name_has_direct_eval(name)
+                    || contains_direct_eval_stmts(&body.stmts)
+            }
+            ClassElement::Set {
+                decorators,
+                name,
+                param,
+                init,
+                body,
+                ..
+            } => {
+                decorators.iter().any(expr_has_direct_eval)
+                    || class_element_name_has_direct_eval(name)
+                    || pattern_has_direct_eval(param)
+                    || init.as_ref().is_some_and(expr_has_direct_eval)
+                    || contains_direct_eval_stmts(&body.stmts)
+            }
+            ClassElement::Field {
+                decorators,
+                name,
+                init,
+                ..
+            } => {
+                decorators.iter().any(expr_has_direct_eval)
+                    || class_element_name_has_direct_eval(name)
+                    || init.as_ref().is_some_and(expr_has_direct_eval)
+            }
+            ClassElement::StaticBlock(block) => contains_direct_eval_stmts(&block.stmts),
+        })
+}
+
+fn class_element_name_has_direct_eval(name: &ClassElementName) -> bool {
+    match name {
+        ClassElementName::Property(property) => property_name_has_direct_eval(property),
+        ClassElementName::Private(_) => false,
+    }
+}
+
+fn expr_has_direct_eval(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Literal(_)
+        | ExprKind::Ident(_)
+        | ExprKind::This
+        | ExprKind::Super
+        | ExprKind::MetaProperty { .. } => false,
+        ExprKind::Array(literal) => literal.elements.iter().any(|element| match element {
+            ArrayElement::Hole => false,
+            ArrayElement::Expr(expr) | ArrayElement::Spread(expr) => expr_has_direct_eval(expr),
+        }),
+        ExprKind::Object(literal) => literal.props.iter().any(|property| match property {
+            ObjectProperty::Init { key, value, .. } => {
+                property_name_has_direct_eval(key) || expr_has_direct_eval(value)
+            }
+            ObjectProperty::Method { key, function } => {
+                property_name_has_direct_eval(key) || function_has_direct_eval(function)
+            }
+            ObjectProperty::Get { key, body, .. } => {
+                property_name_has_direct_eval(key) || contains_direct_eval_stmts(&body.stmts)
+            }
+            ObjectProperty::Set {
+                key,
+                param,
+                init,
+                body,
+                ..
+            } => {
+                property_name_has_direct_eval(key)
+                    || pattern_has_direct_eval(param)
+                    || init.as_ref().is_some_and(expr_has_direct_eval)
+                    || contains_direct_eval_stmts(&body.stmts)
+            }
+            ObjectProperty::Spread(expr) => expr_has_direct_eval(expr),
+        }),
+        ExprKind::Function(function) => function_has_direct_eval(function),
+        ExprKind::Class(class) => class_has_direct_eval(class),
+        ExprKind::Unary { operand, .. } => expr_has_direct_eval(operand),
+        ExprKind::Update { target, .. } => expr_has_direct_eval(target),
+        ExprKind::Binary { left, right, .. } | ExprKind::Logical { left, right, .. } => {
+            expr_has_direct_eval(left) || expr_has_direct_eval(right)
+        }
+        ExprKind::Assign { target, value, .. } => {
+            expr_has_direct_eval(target) || expr_has_direct_eval(value)
+        }
+        ExprKind::Conditional {
+            test,
+            consequent,
+            alternate,
+        } => {
+            expr_has_direct_eval(test)
+                || expr_has_direct_eval(consequent)
+                || expr_has_direct_eval(alternate)
+        }
+        ExprKind::PrivateIn { object, .. } => expr_has_direct_eval(object),
+        ExprKind::Call(call) => {
+            is_direct_eval_call(call)
+                || expr_has_direct_eval(&call.callee)
+                || call.args.iter().any(argument_has_direct_eval)
+        }
+        ExprKind::New(new) => {
+            expr_has_direct_eval(&new.callee) || new.args.iter().any(argument_has_direct_eval)
+        }
+        ExprKind::Member(member) => {
+            expr_has_direct_eval(&member.object)
+                || match &member.property {
+                    MemberProperty::Computed(key) => expr_has_direct_eval(key),
+                    MemberProperty::Name(_) | MemberProperty::Private(_) => false,
+                }
+        }
+        ExprKind::TaggedTemplate { tag, quasi } => {
+            expr_has_direct_eval(tag) || quasi.exprs.iter().any(expr_has_direct_eval)
+        }
+        ExprKind::Template(template) => template.exprs.iter().any(expr_has_direct_eval),
+        ExprKind::Arrow { params, body, .. } => {
+            params.iter().any(binding_element_has_direct_eval)
+                || match body {
+                    syntax::ast::ArrowBody::Expr(expr) => expr_has_direct_eval(expr),
+                    syntax::ast::ArrowBody::Block(block) => {
+                        contains_direct_eval_stmts(&block.stmts)
+                    }
+                }
+        }
+        ExprKind::Paren(inner) => expr_has_direct_eval(inner),
+        ExprKind::Sequence(exprs) => exprs.iter().any(expr_has_direct_eval),
+        ExprKind::Yield { argument, .. } => argument
+            .as_ref()
+            .is_some_and(|argument| expr_has_direct_eval(argument)),
+        ExprKind::Await(expr) => expr_has_direct_eval(expr),
+        ExprKind::ImportCall {
+            specifier, options, ..
+        } => {
+            expr_has_direct_eval(specifier)
+                || options
+                    .as_ref()
+                    .is_some_and(|options| expr_has_direct_eval(options))
+        }
+    }
+}
+
+fn argument_has_direct_eval(argument: &Argument) -> bool {
+    match argument {
+        Argument::Expr(expr) | Argument::Spread(expr) => expr_has_direct_eval(expr),
+    }
+}
+
+fn pattern_has_direct_eval(pattern: &BindingPattern) -> bool {
+    match pattern {
+        BindingPattern::Ident(_) => false,
+        BindingPattern::Object(props) => props.iter().any(|prop| match prop {
+            ObjectBindingProperty::Property { key, element, .. } => {
+                property_name_has_direct_eval(key) || binding_element_has_direct_eval(element)
+            }
+            ObjectBindingProperty::Rest(element) => binding_element_has_direct_eval(element),
+        }),
+        BindingPattern::Array(elements) => elements.iter().any(|element| match element {
+            ArrayBindingElement::Hole => false,
+            ArrayBindingElement::Element(element) | ArrayBindingElement::Rest(element) => {
+                binding_element_has_direct_eval(element)
+            }
+        }),
+    }
+}
+
+fn binding_element_has_direct_eval(element: &BindingElement) -> bool {
+    pattern_has_direct_eval(&element.pattern)
+        || element.init.as_ref().is_some_and(expr_has_direct_eval)
+}
+
+fn property_name_has_direct_eval(name: &PropertyName) -> bool {
+    match name {
+        PropertyName::Computed(expr) => expr_has_direct_eval(expr),
+        _ => false,
+    }
 }
 
 fn script_references_arguments(stmts: &[Stmt]) -> bool {
@@ -8298,6 +8671,9 @@ fn build_function_template(
 
     if function_scope_references_arguments(param_elems, body_stmts, arrow_expr) {
         return Err(unsupported_error("`arguments`"));
+    }
+    if function_source_has_direct_eval(param_elems, body_stmts, arrow_expr) {
+        return Err(unsupported_error("direct `eval`"));
     }
 
     if simple_params(param_elems) {
@@ -10206,20 +10582,78 @@ mod tests {
     }
 
     #[test]
-    fn eval_scripts_are_unsupported() {
-        for source in [
-            "var x = 1; eval(\"x = 2\");",
-            "function g() { return eval(\"1\"); } g();",
-            "var f = () => eval(\"1\"); f();",
+    fn eval_scripts_lower_natively() {
+        let chunk = compile("var x = 1; eval(\"x = 2\");").expect("eval script compiles");
+        assert!(chunk_has_op(&chunk, op::EVAL_CALL));
+        assert!(chunk.dynamic_env);
+        assert!(chunk.script_slots.is_empty(), "eval disables script slots");
+
+        let spaced = compile("eval(...[\"1 + 2\"])").expect("spread eval compiles");
+        assert!(chunk_has_op(&spaced, op::EVAL_CALL_SPREAD));
+        assert!(spaced.dynamic_env);
+
+        let chunk = compile("eval('1'); { let x = 1; x }").expect("block eval compiles");
+        assert!(chunk.dynamic_env);
+        assert!(chunk.script_slots.is_empty(), "eval disables script slots");
+        let env_names: HashSet<crux::AtomId> = chunk
+            .scopes
+            .iter()
+            .flat_map(|scope| scope.bindings.iter().map(|binding| binding.name))
+            .collect();
+        assert!(
+            env_names.contains(&crux::intern_utf8("x")),
+            "block lexical must live in an env record"
+        );
+        assert!(
+            chunk_has_op(&chunk, op::ENTER_SCOPE),
+            "eval script enters a scope"
+        );
+        assert!(
+            !chunk_has_op(&chunk, op::INIT_LEXICAL),
+            "eval script keeps block lexicals in env records"
+        );
+
+        for (source, fallback_index) in [
+            ("function g() { return eval(\"1\"); } g();", 0usize),
+            ("var f = () => eval(\"1\"); f();", 0),
+            (
+                "function outer() { function inner() { return eval(\"1\"); } return inner(); } outer();",
+                0,
+            ),
+            ("var o = { m() { return eval(\"1\"); } }; o.m();", 0),
+            ("class C { constructor() { eval(\"1\"); } } new C();", 0),
+            ("class C { f = eval(\"1\"); } new C();", 0),
+            ("class C { static { eval(\"1\"); } }", 0),
         ] {
-            let program = parser::parse_script(source).expect("parse");
-            let error = compile_script(&program, false).expect_err("eval must decline VM2");
+            let chunk = compile(source).unwrap_or_else(|error| panic!("compile {source}: {error}"));
             assert!(
-                is_unsupported(&error),
-                "source: {source}, message: {}",
-                error.message
+                chunk.functions[fallback_index].fallback,
+                "direct eval falls back per template: {source}"
+            );
+            assert!(!chunk_has_op(&chunk, op::EVAL_CALL), "{source}");
+        }
+
+        for source in [
+            "function f() { return (0, eval)(\"1\"); } f();",
+            "function f() { const e = eval; return e(\"1\"); } f();",
+        ] {
+            let chunk = compile(source).unwrap_or_else(|error| panic!("compile {source}: {error}"));
+            assert!(
+                !chunk.functions[0].fallback,
+                "indirect eval stays native: {source}"
             );
         }
+
+        let heritage = compile("class C extends (eval(\"Object\"), Object) {}").expect("heritage");
+        assert!(chunk_has_op(&heritage, op::EVAL_CALL));
+        assert!(heritage.dynamic_env);
+        let key = compile("class C { [eval(\"'m'\")]() { return 1; } }").expect("computed key");
+        assert!(chunk_has_op(&key, op::EVAL_CALL));
+        assert!(key.dynamic_env);
+        let decorator = compile("function d(v) { return v; } @(eval(\"d\")) class C {}")
+            .expect("decorator eval");
+        assert!(decorator.dynamic_env);
+        assert!(!chunk_has_op(&decorator, op::EVAL_CALL));
     }
 
     #[test]

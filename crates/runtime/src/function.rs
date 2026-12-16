@@ -3513,8 +3513,12 @@ pub(crate) fn call_inner(
                         if agent.current_realm()?.intrinsics.get("%eval%").as_ref() == Some(callee)
                         {
                             let source = args.first().cloned().unwrap_or(Value::Undefined);
-                            let text = crate::context::to_string(agent, &source)?;
-                            return crate::script::perform_eval(agent, &text, false, false);
+                            // spec 19.2.1.1 step 2: a non-string argument is
+                            // returned as-is — eval never coerces.
+                            let ValueKind::String(text) = source.kind() else {
+                                return Ok(source);
+                            };
+                            return crate::script::perform_eval(agent, text.as_ref(), false, false);
                         }
                         // `%evalScript%` (test262's `$262.evalScript` host
                         // operation): evaluate as a Script — global

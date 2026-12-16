@@ -1940,6 +1940,23 @@ fn run_frame(
                 }
                 regs[a] = call_generic(agent, callee, this, regs, args_start_rel, args_end_rel)?;
             }
+            op::EVAL_CALL => {
+                let block = b;
+                let argc = c;
+                let Some(callee) = regs.get(block).copied() else {
+                    return Err(malformed("eval call callee register out of range").into());
+                };
+                let Some(this) = regs.get(block + 1).copied() else {
+                    return Err(malformed("eval call receiver register out of range").into());
+                };
+                let args_start_rel = block + 2;
+                let args_end_rel = args_start_rel + argc;
+                let Some(args) = regs.get(args_start_rel..args_end_rel) else {
+                    return Err(malformed("eval call argument window out of range").into());
+                };
+                let result = eval_call_dispatch(agent, callee, this, args, strict)?;
+                regs[a] = result;
+            }
             op::NEW => {
                 let site = imm!() as usize;
                 let cur_ip = ip as u32;
@@ -2624,6 +2641,21 @@ fn run_frame(
                     return Err(malformed("call spread destination register out of range").into());
                 };
                 *slot = result;
+            }
+            op::EVAL_CALL_SPREAD => {
+                let block = b;
+                let Some(callee) = regs.get(block).copied() else {
+                    return Err(malformed("eval spread callee register out of range").into());
+                };
+                let Some(this) = regs.get(block + 1).copied() else {
+                    return Err(malformed("eval spread receiver register out of range").into());
+                };
+                let Some(arguments_array) = regs.get(block + 2).copied() else {
+                    return Err(malformed("eval spread arguments register out of range").into());
+                };
+                let values = array_values(agent, &arguments_array)?;
+                let result = eval_call_dispatch(agent, callee, this, &values, strict)?;
+                regs[a] = result;
             }
             op::NEW_SPREAD => {
                 let Some(callee) = regs.get(b).copied() else {
@@ -3798,13 +3830,16 @@ fn enter_scope(
     old_env: EnvRef,
     index: usize,
 ) -> Result<EnvRef, JsError> {
-    let defs = match chunk.scopes.get(index) {
-        Some(def) => def.bindings.clone(),
+    let (defs, catch_param) = match chunk.scopes.get(index) {
+        Some(def) => (def.bindings.clone(), def.catch_param),
         None => return Err(malformed("scope index out of range")),
     };
     let new_env = new_declarative_environment(Some(old_env));
     let mut roots = crux::heap::RootScope::new();
     roots.root_box(new_env);
+    if catch_param {
+        new_env.mark_catch_param_env();
+    }
     for binding in &defs {
         let name = crux::lookup(binding.name);
         if binding.mutable {
@@ -4567,6 +4602,36 @@ fn call_generic(
 ) -> Result<Value, JsError> {
     let arguments = &registers[args_start..args_end];
     call_function_or_builtin(agent, &callee, this, arguments)
+}
+
+/// Dispatch a syntactically direct `eval` call: when the resolved callee is
+/// the current realm's `%eval%` intrinsic, run the direct-eval path (the
+/// first argument evaluated as a Script in the running context, a non-string
+/// returned unchanged); otherwise perform an ordinary call with the resolved
+/// receiver (a shadowing `eval` binding, including a `with` object method).
+fn eval_call_dispatch(
+    agent: &mut crate::agent::Agent,
+    callee: Value,
+    this: Value,
+    args: &[Value],
+    strict: bool,
+) -> Result<Value, JsError> {
+    let intrinsic = {
+        let realm = agent.current_realm()?;
+        realm.intrinsics.get("%eval%").as_ref() == Some(&callee)
+    };
+    if !intrinsic {
+        return call_function_or_builtin(agent, &callee, this, args);
+    }
+    let source = args.first().copied().unwrap_or(Value::Undefined);
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_value(source);
+    match source.kind() {
+        ValueKind::String(source_string) => {
+            crate::script::perform_eval(agent, source_string.as_ref(), strict, true)
+        }
+        _ => Ok(source),
+    }
 }
 
 #[inline(never)]

@@ -2634,19 +2634,14 @@ mod tests {
     }
 
     #[test]
-    fn arguments_and_eval_scripts_decline_vm2_and_run_default() {
+    fn arguments_scripts_decline_vm2_and_run_default() {
         let mut agent = Agent::new();
         let realm = agent.initialize_host_defined_realm().expect("realm");
-        for source in [
-            "eval('1 + 2')",
-            "function g() { return eval(\"1\"); } g();",
-            "var f = () => eval(\"1\"); f();",
-            "typeof arguments",
-        ] {
+        for source in ["typeof arguments", "arguments[0]"] {
             for fuse in [true, false] {
                 let program = parser::parse_script(source).expect("parse");
                 let error = compiler::compile_script_with(&program, false, fuse)
-                    .expect_err("eval/top-level arguments must decline VM2");
+                    .expect_err("top-level arguments must decline VM2");
                 assert!(compiler::is_unsupported(&error), "{}", error.message);
                 assert!(matches!(
                     super::try_run_script(&mut agent, &program, false),
@@ -2654,9 +2649,6 @@ mod tests {
                 ));
             }
         }
-        let value =
-            eval_default_in_realm(&mut agent, realm, "eval('1 + 2')").expect("default path");
-        assert_eq!(value, Value::Number(3.0));
         let typeof_arguments =
             eval_default_in_realm(&mut agent, realm, "typeof arguments").expect("default path");
         assert_eq!(
@@ -2666,6 +2658,251 @@ mod tests {
                 .to_string_lossy(),
             "undefined"
         );
+    }
+
+    #[test]
+    fn top_level_direct_eval_reads_and_mutates_script_bindings() {
+        assert_text_both(
+            r#"
+            let a = 1; const b = 2; var c = 3;
+            function f() { return 4; }
+            class K { m() { return 5; } }
+            eval("a = 10; c = 30; var d = 40; function g() { return 50; }");
+            [a, b, c, d, typeof g, g(), new K().m(), f()].join('|')
+            "#,
+            "10|2|30|40|function|50|5|4",
+        );
+        assert_number_both("let x = 2; eval('x = x * 3'); x", 6.0);
+        assert_number_both(
+            "var n = 0; for (var i = 0; i < 3; i++) n += eval('i'); n",
+            3.0,
+        );
+        assert_text_both(
+            r#"
+            var out = [];
+            for (var i = 0; i < 30; i++) { var o = { v: i }; out.push(eval("o.v")); }
+            out.length + ':' + out[10] + ':' + out[29]
+            "#,
+            "30:10:29",
+        );
+    }
+
+    #[test]
+    fn top_level_direct_eval_result_strictness_and_errors() {
+        assert_text_both(
+            "var o = {}; [String(eval(o) === o), String(eval()), String(eval(42)), \
+             String(eval('1', '2'))].join('|')",
+            "true|undefined|42|1",
+        );
+        assert_number_both("eval('1; 2; 3')", 3.0);
+        assert_number_both("'use strict'; var x = 1; eval('var x = 2'); x", 1.0);
+        assert_text_both(
+            r#"
+            'use strict';
+            var caught = '';
+            try { eval("undeclaredEvalStrict = 1"); } catch (e) { caught = e.name; }
+            caught
+            "#,
+            "ReferenceError",
+        );
+        assert_text_both(
+            r#"
+            var out = '';
+            try { eval('let let = 1'); } catch (e) { out += e.name + ':'; }
+            try { eval('throw new TypeError("t")'); } catch (e) { out += e.name; }
+            out
+            "#,
+            "SyntaxError:TypeError",
+        );
+        assert_text_both(
+            r#"
+            var log = [];
+            function d(n) { return { [Symbol.dispose]() { log.push(n); } }; }
+            { using x = d(1); eval("log.push(2)"); }
+            log.join(',')
+            "#,
+            "2,1",
+        );
+    }
+
+    #[test]
+    fn top_level_direct_eval_in_nested_scopes_with_and_classes() {
+        assert_text_both(
+            r#"
+            var out = [];
+            { let x = 1; eval("x = 2"); out.push(x); }
+            for (let i = 0; i < 3; i++) { out.push(eval("i")); }
+            try { throw 5; } catch (e) { eval("e = e + 1"); out.push(e); }
+            switch (1) { case 1: let s = 1; eval("s = 9"); out.push(s); break; }
+            out.join(',')
+            "#,
+            "2,0,1,2,6,9",
+        );
+        assert_text_both(
+            r#"
+            try { throw null; } catch (err) {
+              eval('function err() {}');
+              eval('function* err() {}');
+              eval('async function err() {}');
+              eval('async function* err() {}');
+              eval('var err;');
+              eval('for (var err; false; ) {}');
+              eval('for (var err in []) {}');
+              eval('for (var err of []) {}');
+            }
+            typeof err
+            "#,
+            "function",
+        );
+        assert_text_both(
+            r#"
+            var seen = '';
+            var obj = { x: 7 };
+            with (obj) { eval("seen = x"); }
+            seen + ':' + obj.x
+            "#,
+            "7:7",
+        );
+        assert_text_both(
+            r#"
+            var r;
+            with ({ eval: function (s) { return this.tag + ':' + s; }, tag: 'with' }) {
+              r = eval('ignored');
+            }
+            r
+            "#,
+            "with:ignored",
+        );
+        assert_text_both(
+            "function eval(s) { return 'shadow:' + s; } eval('arg')",
+            "shadow:arg",
+        );
+        assert_text_both(
+            r#"
+            var out = [];
+            class B {}
+            class C extends (eval("B"), B) {
+              #p = eval("5");
+              [eval("'n'")]() { return eval("this.#p + 1"); }
+              static { eval("out.push('sb')"); }
+            }
+            out.push(new C().n());
+            out.join('|')
+            "#,
+            "sb|6",
+        );
+        assert_text_both(
+            r#"
+            function d(v) { return function (k) { k.tag = v; return k; }; }
+            @d(eval("'tagged'")) class C {}
+            C.tag
+            "#,
+            "tagged",
+        );
+    }
+
+    #[test]
+    fn function_templates_with_direct_eval_fall_back_and_run() {
+        assert_text_both(
+            r#"
+            function f(a) {
+              var b = 2;
+              eval("a = a + 1; b = b + 2; var c = 3; function g() { return 4; }");
+              return [a, b, c, g(), arguments[0]].join(',');
+            }
+            f(10)
+            "#,
+            "11,4,3,4,11",
+        );
+        assert_text_both(
+            "function f(a, b) { return eval('arguments.length + \":\" + arguments[1]'); } f(1, 2)",
+            "2:2",
+        );
+        assert_number_both(
+            "function outer() { var v = 1; function inner() { eval('v = v + 1'); } inner(); return v; } outer()",
+            2.0,
+        );
+        assert_text_both(
+            r#"
+            function F() {
+              this.x = 5;
+              this.get = () => eval("this.x + ':' + (new.target === F)");
+            }
+            var f = new F();
+            f.get()
+            "#,
+            "5:true",
+        );
+        assert_text_both(
+            r#"
+            class Base { m() { return 'base'; } }
+            class C extends Base {
+              #p = 7;
+              m() { return eval("super.m() + ':' + this.#p"); }
+            }
+            new C().m()
+            "#,
+            "base:7",
+        );
+        assert_number_both("function f(a = eval('2 + 3')) { return a; } f()", 5.0);
+        assert_number_both(
+            "function f() { 'use strict'; var x = 1; eval('var x = 9; x = 8'); return x; } f()",
+            1.0,
+        );
+        assert_text_both(
+            r#"
+            class C {
+              #p = eval("3");
+              f = eval("4");
+              static s = eval("this === C");
+              static { eval("this.t = 'sb'"); }
+              m() { return eval("this.f + this.#p"); }
+            }
+            var c = new C();
+            [c.f, String(C.s), C.t, c.m()].join('|')
+            "#,
+            "4|true|sb|7",
+        );
+        assert_text_both(
+            "function add(a, b) { return a + b; } function e() { return eval('add(2, 3)'); } e() + ':' + add(1, 1)",
+            "5:2",
+        );
+        assert_number_both(
+            r#"
+            class B { constructor(x) { this.x = x; } }
+            class C extends B { constructor() { eval("super(4)"); } }
+            new C().x
+            "#,
+            4.0,
+        );
+    }
+
+    #[test]
+    fn indirect_eval_runs_globally_from_script_and_vm2_functions() {
+        assert_number_both("(0, eval)('1 + 2')", 3.0);
+        assert_text_both(
+            "var gx = 'g'; function f() { var x = 1; return (0, eval)(\"typeof x + ':' + gx\"); } f()",
+            "undefined:g",
+        );
+        assert_text_both(
+            "const e = eval; e('var addedByIndirect = 5'); String(addedByIndirect)",
+            "5",
+        );
+        assert_number_both("globalThis.eval('2 + 3')", 5.0);
+        assert_number_both("var args = ['3 + 4']; (0, eval)(...args)", 7.0);
+        assert_text_both(
+            "var o = {}; var s = new String('1 + 1'); \
+             [String((0, eval)(o) === o), String((0, eval)(s) === s)].join('|')",
+            "true|true",
+        );
+    }
+
+    #[test]
+    fn direct_eval_spread_and_shadowed_spread() {
+        assert_number_both("eval(...['1 + 2'])", 3.0);
+        assert_number_both("var args = ['3 + 4']; eval(...args)", 7.0);
+        assert_number_both("eval('1', '2')", 1.0);
+        assert_number_both("function eval(a, b) { return a + b; } eval(...[1, 2])", 3.0);
     }
 
     #[test]

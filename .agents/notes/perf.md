@@ -1543,3 +1543,28 @@ Verification: runtime lib suite 1485 passed; corpus differential 83 files, 0
 mismatches; test262 under `SLAG_VM=2`: `*class*` 8749/8749, annexB
 1086/1086, full language sweep 23726/23726; clippy -D warnings and cargo fmt
 clean.
+
+## 2026-12-15 — VM2 eval
+
+VM2 no longer rejects a whole script for `eval`. A script containing any
+syntactic direct eval call anywhere in its subtree forces every script-body
+binding into environment records, disables script slots, and sets
+`dynamic_env`. Top-level direct eval calls lower to new `EVAL_CALL` /
+`EVAL_CALL_SPREAD` opcodes: when the callee is the realm `%eval%`
+intrinsic, the executor calls `perform_eval(agent, source, strict, true)`
+(non-string arguments returned unchanged); otherwise it performs an
+ordinary call preserving the resolved receiver (shadowed and `with` eval).
+Indirect eval stays on the normal call path. Any function-shaped template
+(ordinary function, arrow, method, accessor, constructor, field/static
+initializer) whose AST subtree contains a syntactic direct eval call is
+emitted as a legacy AST fallback template, preserving `arguments`, local
+`var` declarations, `this`/`new.target`/`super`/private env, and
+sloppy/strict eval semantics. Catch-parameter `ScopeDef`s are marked so
+Annex B.3.5 exempts them from direct eval's var/lexical collision check.
+Also fixed indirect `%eval%` dispatch in `function::call_inner` to return
+non-string arguments unchanged per spec.
+
+Verification: runtime lib suite 1491 passed; corpus differential 83 files,
+0 mismatches; test262 under `SLAG_VM=2`: `*eval*` 1166/1166, annexB
+1086/1086, full language sweep 23726/23726; clippy -D warnings and cargo
+fmt clean.

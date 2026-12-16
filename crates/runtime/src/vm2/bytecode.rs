@@ -494,6 +494,12 @@ pub mod op {
     pub const POP_REF: u8 = GET_REF_THIS + 1;
     /// `PutValue(pop reference, r[a])` — store through a captured reference.
     pub const STORE_REF_POP: u8 = POP_REF + 1;
+    /// Direct eval call: `r[a] = eval_call(r[b], this = r[b+1], args = r[b+2 .. b+2+c])`.
+    /// Runs the direct-eval path when `r[b]` is `%eval%`, otherwise a normal call.
+    pub const EVAL_CALL: u8 = STORE_REF_POP + 1;
+    /// Spread-argument sibling of `EVAL_CALL`: `r[b]` = callee, `r[b+1]` = this,
+    /// `r[b+2]` = the argument array.
+    pub const EVAL_CALL_SPREAD: u8 = EVAL_CALL + 1;
 }
 
 const MAX_SUPER_STEPS: usize = 9;
@@ -828,6 +834,9 @@ impl Default for CallCell {
 #[derive(Debug)]
 pub struct ScopeDef {
     pub bindings: Vec<EnvBindingDef>,
+    /// This is a catch clause's parameter environment (Annex B.3.5 exempts it
+    /// from direct eval's var/lexical collision check).
+    pub catch_param: bool,
 }
 
 /// One binding created uninitialized when a captured scope is entered.
