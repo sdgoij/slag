@@ -1,9 +1,9 @@
 # ADR 016 — A body compiles only past a work/consult gate and within a step cap, its tier is chosen by shape, and a perf change is judged per row against a referee
 
 - Date: 2026-12-12
-- Status: Accepted — the work/consult gate, the size cap, and the by-shape tier router are landed and
-  default-on; the per-row acceptance rule is the standing gate. Lifetime-aware admission is **not** landed:
-  the two-window rule was measured and refused, and cost-aware admission is a plan.
+- Status: Accepted — the work gate, the size cap, and the by-shape tier router are landed and
+  default-on; the per-row acceptance rule is the standing gate. Lifetime-aware admission landed
+  2026-12-17 as a size-scaled work gate (executed-step accounting, no consult floor).
 
 ## Context
 
@@ -23,13 +23,15 @@ plan", but its §7 records what landed.
 
 ## Decision
 
-**When to compile (the tier gate).** `lookup_info` (`crates/runtime/src/jit.rs`) defers a body unless one of
-these holds: work `≥ JIT_WORK_THRESHOLD` (16 384 executed-work units — a consult adds the body's
-straight-line step count, each interpreted loop back edge adds one, `work_threshold_for`); consults `≥
-JIT_COMPILE_THRESHOLD` (256); it is a looping script body (`is_script && has_loop`), exempt and tiering up
-regardless; or it is a first-consult loop body at or under `EAGER_MAX_STEPS` (512) within the
-`EAGER_COMPILE_BUDGET_MS` (100 ms) warm-up budget. A body over `JIT_MAX_COMPILE_STEPS` (128 debug / 4096
-release) is never compiled, except a self-tail-call body whose iterations are unbounded within one call.
+**When to compile (the tier gate).** `lookup_info` (`crates/runtime/src/jit.rs`) defers a body unless
+its interpreted work reaches `work_threshold_for(steps)` — `max(JIT_WORK_THRESHOLD` (16 384),
+`steps * JIT_WORK_PER_STEP` (8 192))`. A consult adds the body's straight-line step count and each
+interpreted loop back edge adds the body's step count too, so work counts executed steps rather than
+calls or iterations; there is no separate consult-count threshold. A looping script body
+(`is_script && has_loop`) is exempt and tiers up regardless; a first-consult loop body at or under
+`EAGER_MAX_STEPS` (512) may also compile within the `EAGER_COMPILE_BUDGET_MS` (100 ms) warm-up budget.
+A body over `JIT_MAX_COMPILE_STEPS` (128 debug / 4096 release) is never compiled, except a
+self-tail-call body whose iterations are unbounded within one call.
 
 **Which tier (the shape router).** `JitEngine::compile_counted` (`crates/jit/src/compiler.rs`) runs the
 optimizing lift only when `self.opt` (`SLAG_OPT`, **on by default** — `JitEngine::new` uses `unwrap_or(true)`)
@@ -68,8 +70,8 @@ Negative / open:
   is not built.
 - **Measured negative results:** the flat two-window rule was implemented and refused — codegens −7.6%, but
   code-load +5.8% against deltablue −6.4% and typescript −2.6%, because it *delays* compiles rather than
-  eliminating them (§1.1). The size-scaled `JIT_WORK_PER_STEP` term was measured and rejected (zlib −8–13%,
-  ~+3% on typescript; its doc). Both are reverted, not landed.
+  eliminating them (§1.1). The earlier `JIT_WORK_PER_STEP` rejection (16-32 steps) predates the
+executed-step accounting below; the revised gate is landed.
 - The work threshold is still documented at ~0.4 ms per compile while the consult-floor doc records 12-173 ms.
   Note vs code: the constant is stale and the 256 consult floor is the compensating control — follow the code.
 - Cross-binary A/B cannot price anything below release layout (~5 ms), so a change without a switchable seam
@@ -87,6 +89,25 @@ Negative / open:
 | One global tier (all optimizing or all register) | The opt tier wins only on the nested-loop stencil (navier 1.32x) and loses on single-loop/large bodies; the router keeps both |
 | Judge on the corpus total | `head-let` alone swings ±20%, swamping a session's gains; quote the row table (skill) |
 | Compare to a remembered handoff number | Rows drift 15-20% between runs of the same binary; a stale reference produced a false "−19%" (skill) |
+
+## Amendment 2026-12-17 — lifetime-aware size-scaled work gate
+
+The earlier flat gate priced every compile alike and let one long loop round count the same as running
+the whole body. Released compile costs measured on the Octane storm rows are ~0.1-0.16 ms per Step,
+so a 1 000-step body costs 100-200 ms to compile while a 10-step body costs ~1 ms. The gate now
+counts executed steps consistently (`note_loop_work` adds the body's step count per back edge) and
+requires `steps * 8 192` executed-work units in addition to the 16 384 floor; the 256-consult trigger
+is removed because it bypassed the cost model. `SLAG_JIT_WORK_PER_STEP` remains the same-binary seam.
+
+VM same-binary baseline versus new (compile-ms diagnostic sums over a run): box2d cms 2 986 -> 2 007 ms
+(compiled 214 -> 107), gbemu 2 028 -> 1 336 ms (212 -> 115), pdfjs 950 -> 667 ms (107 -> 66),
+typescript 13 218 -> 9 107 ms (719 -> 460), regexp 2 349 -> 405 ms (28 -> 13). Octane scores rose on
+box2d (828 -> 1 204), gbemu (1 955 -> 2 218), pdfjs (1 042 -> 1 099), mandreel (2 340 -> 3 474) and
+typescript (2 642 -> 2 687); richards, splay, navier-stokes and deltablue stayed within noise in
+interleaved repeats. Corpus differential 83/83, `mismatches=0`.
+
+The eager warm-up budget remains (100 ms / 512 steps) because a one-shot loop body has no second
+consult; the deopt/re-specialization rebuild storm is the next phase-4 slice.
 
 ## References
 

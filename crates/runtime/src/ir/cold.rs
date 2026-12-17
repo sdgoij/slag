@@ -1911,6 +1911,7 @@ impl Vm {
         step: &Step,
         track_work: bool,
         work_limit: u32,
+        work_step: u32,
     ) -> Result<StepControl, JsError> {
         match step {
             Step::DebugCheck { span } => {
@@ -2439,61 +2440,61 @@ impl Vm {
             }
             Step::JumpIfLtImm { slot, imm, target } => {
                 if *target < self.ip && track_work {
-                    self.note_loop_work(body, work_limit);
+                    self.note_loop_work(body, work_limit, work_step);
                 }
                 self.jump_if_rel_imm(agent, BinaryOp::LessThan, *slot, *imm, *target)?
             }
             Step::JumpIfEqImm { slot, imm, target } => {
                 if *target < self.ip && track_work {
-                    self.note_loop_work(body, work_limit);
+                    self.note_loop_work(body, work_limit, work_step);
                 }
                 self.jump_if_strict_eq_imm(*slot, *imm, false, *target)?
             }
             Step::JumpIfNeqImm { slot, imm, target } => {
                 if *target < self.ip && track_work {
-                    self.note_loop_work(body, work_limit);
+                    self.note_loop_work(body, work_limit, work_step);
                 }
                 self.jump_if_strict_eq_imm(*slot, *imm, true, *target)?
             }
             Step::JumpIfLeImm { slot, imm, target } => {
                 if *target < self.ip && track_work {
-                    self.note_loop_work(body, work_limit);
+                    self.note_loop_work(body, work_limit, work_step);
                 }
                 self.jump_if_rel_imm(agent, BinaryOp::LessEqual, *slot, *imm, *target)?
             }
             Step::JumpIfGtImm { slot, imm, target } => {
                 if *target < self.ip && track_work {
-                    self.note_loop_work(body, work_limit);
+                    self.note_loop_work(body, work_limit, work_step);
                 }
                 self.jump_if_rel_imm(agent, BinaryOp::GreaterThan, *slot, *imm, *target)?
             }
             Step::JumpIfGeImm { slot, imm, target } => {
                 if *target < self.ip && track_work {
-                    self.note_loop_work(body, work_limit);
+                    self.note_loop_work(body, work_limit, work_step);
                 }
                 self.jump_if_rel_imm(agent, BinaryOp::GreaterEqual, *slot, *imm, *target)?
             }
             Step::JumpIfLtGlobalImm { name, imm, target } => {
                 if *target < self.ip && track_work {
-                    self.note_loop_work(body, work_limit);
+                    self.note_loop_work(body, work_limit, work_step);
                 }
                 self.jump_if_rel_global(agent, BinaryOp::LessThan, *name, *imm, *target)?
             }
             Step::JumpIfLeGlobalImm { name, imm, target } => {
                 if *target < self.ip && track_work {
-                    self.note_loop_work(body, work_limit);
+                    self.note_loop_work(body, work_limit, work_step);
                 }
                 self.jump_if_rel_global(agent, BinaryOp::LessEqual, *name, *imm, *target)?
             }
             Step::JumpIfGtGlobalImm { name, imm, target } => {
                 if *target < self.ip && track_work {
-                    self.note_loop_work(body, work_limit);
+                    self.note_loop_work(body, work_limit, work_step);
                 }
                 self.jump_if_rel_global(agent, BinaryOp::GreaterThan, *name, *imm, *target)?
             }
             Step::JumpIfGeGlobalImm { name, imm, target } => {
                 if *target < self.ip && track_work {
-                    self.note_loop_work(body, work_limit);
+                    self.note_loop_work(body, work_limit, work_step);
                 }
                 self.jump_if_rel_global(agent, BinaryOp::GreaterEqual, *name, *imm, *target)?
             }
@@ -2504,7 +2505,7 @@ impl Vm {
                 target,
             } => {
                 if *target < self.ip && track_work {
-                    self.note_loop_work(body, work_limit);
+                    self.note_loop_work(body, work_limit, work_step);
                 }
                 self.jump_if_rel_limit(agent, *op, *slot, *limit, *target)?
             }
@@ -2679,7 +2680,7 @@ impl Vm {
                 let value = self.pop();
                 if truthy(&value) {
                     if *target < self.ip && track_work {
-                        self.note_loop_work(body, work_limit);
+                        self.note_loop_work(body, work_limit, work_step);
                     }
                     self.ip = *target;
                 }
@@ -2689,7 +2690,7 @@ impl Vm {
                 if !truthy(&value) {
                     self.stack.push(value);
                     if *target < self.ip && track_work {
-                        self.note_loop_work(body, work_limit);
+                        self.note_loop_work(body, work_limit, work_step);
                     }
                     self.ip = *target;
                 } else {
@@ -2703,7 +2704,7 @@ impl Vm {
                 if is_nullish(&value) {
                     self.stack.push(value);
                     if *target < self.ip && track_work {
-                        self.note_loop_work(body, work_limit);
+                        self.note_loop_work(body, work_limit, work_step);
                     }
                     self.ip = *target;
                 }
@@ -2713,7 +2714,7 @@ impl Vm {
                 if !is_nullish(&value) {
                     self.stack.push(value);
                     if *target < self.ip && track_work {
-                        self.note_loop_work(body, work_limit);
+                        self.note_loop_work(body, work_limit, work_step);
                     }
                     self.ip = *target;
                 } else {

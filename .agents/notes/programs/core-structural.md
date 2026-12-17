@@ -179,6 +179,12 @@ phase-1 expectation are revised.
   backtracking/literal-search shapes and loses on simple loops and capture
   repeats, so `SLAG_REGEXP_VM` defaults off. It is not a blanket regexp win;
   see `.agents/notes/regexp-vm.md`.
-- **Next**: the compile model (phase 4) and `P2` (phases 1–2) per the revised
-  order; the P3 capture/simple-loop work is a contained follow-up, not a
-  prerequisite.
+- **Phase 4 (compile/benefit model), first slice landed 2026-12-17**: the tier-up gate now counts
+  interpreted steps consistently (a loop back edge adds the body's step count) and scales the work
+  threshold by body size (`steps * 8192` plus the 16 384 floor); the 256-consult trigger is removed.
+  Compile-ms diagnostic sums on the VM: box2d 2 986→2 007 ms, gbemu 2 028→1 336 ms, pdfjs 950→667 ms,
+  typescript 13 218→9 107 ms, regexp 2 349→405 ms; Octane scores rose on box2d/gbemu/pdfjs/mandreel/
+  typescript with the other rows within noise. Remaining phase-4 work: gate deopt/re-specialization
+  rebuilds and shrink the remaining compile share toward the ≤10% kill criterion.
+- **Next**: the rest of phase 4 (rebuild storm and residual compile share) before P2; the P3
+  capture/simple-loop work is a contained follow-up, not a prerequisite.

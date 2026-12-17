@@ -445,13 +445,15 @@ have swallowed it. If you add a fusion that swallows an effect, audit every
 ## 40. Tier-up is work-based; a script body is the only first-consult compile
 
 `lookup_info` no longer keys on `has_loop`. `CompiledBody::jit_work`
-accumulates the body's step count per consult plus one per interpreted loop
-back-edge, and a body compiles when it reaches `JIT_WORK_THRESHOLD` (default
-16 384) or `JIT_COMPILE_THRESHOLD` (default 16) consults. The exception is a
-script/module top-level body with a loop: it is entered once and has no second
-consult, so it keeps the first-consult rule (one compile per script). An
-eviction clears `jit_work` as well as `jit_calls`, or an evicted body would
-immediately recompile — the eviction thrash the reset exists to prevent.
+accumulates interpreted steps (the body's step count per consult and per
+interpreted loop back-edge), and a body compiles when it reaches
+`work_threshold_for(steps)` = `max(JIT_WORK_THRESHOLD` (default 16 384),
+`steps * JIT_WORK_PER_STEP` (default 8 192))`. There is no separate consult
+threshold. The exception is a script/module top-level body with a loop: it is
+entered once and has no second consult, so it keeps the first-consult rule (one
+compile per script). An eviction clears `jit_work` as well as `jit_calls`, or
+an evicted body would immediately recompile — the eviction thrash the reset
+exists to prevent.
 
 Traps, all paid for in the 2026-12-01 arc:
 
@@ -475,8 +477,8 @@ Traps, all paid for in the 2026-12-01 arc:
   still do. A test that asserts the production deferral policy calls
   `runtime::jit::force_lazy_compilation_for_tests()` first; the flag is
   thread-local so parallel tests do not race.
-- **`SLAG_JIT_WORK` / `SLAG_JIT_THRESHOLD` are the same-binary seams** for a
-  policy sweep; `SLAG_JIT_STATS=1` prints the compile/refuse/evict/deopt
+- **`SLAG_JIT_WORK` / `SLAG_JIT_WORK_PER_STEP` are the same-binary seams** for
+  a policy sweep; `SLAG_JIT_STATS=1` prints the compile/refuse/evict/deopt
   counters at exit.
 - **The step cap is a throughput knob, not a safety rail.** Release's
   `JIT_MAX_COMPILE_STEPS` is 4 096. At 1 024, `zlib`'s nine 1.3k-3k-step
@@ -484,9 +486,13 @@ Traps, all paid for in the 2026-12-01 arc:
   bounded); at 4 096 it reads 14.7 s, and the full row 146 s -> 65 s. 8 192 is
   worse (its 7.7k-step body compiles for a 5.5% loss), and `typescript` pays
   ~8% for the larger cap because its compiler bodies are large and cold. The
-  cap and the work threshold are a pair: a size-scaled threshold
-  (`SLAG_JIT_WORK_PER_STEP`) was measured at 16 and 32 and costs `zlib` 8-13%
-  to recover ~3% on `typescript`, so it defaults to 0.
+  cap and the work threshold are a pair: the size-scaled term
+  (`SLAG_JIT_WORK_PER_STEP`, default 8 192 interpreted steps per body step)
+  makes large bodies earn back their much larger compile while small bodies
+  stay on the floor; measured on the Octane storm rows it cut compile time by
+  roughly half to two-thirds (box2d 3.0 -> 2.0 s, gbemu 2.0 -> 1.3 s,
+  typescript 13.2 -> 9.1 s, regexp 2.3 -> 0.4 s) with box2d/gbemu/pdfjs scores
+  up 6-45%.
 - **A heap frame's capacity is reused across calls, and `INLINE_FRAME` is 16.**
   `setup_frame` resizes the pooled `Vm`'s previous `Frame::Heap` instead of
   allocating a `Vec`, and only when its capacity covers the scope; the fill

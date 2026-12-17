@@ -145,6 +145,43 @@ per-body side table, `PushStr(u32)` into `consts`.
 - **Why.** Cranelift's cost is per step and per CFG edge, not per input byte. A
   smaller step array saves memory; it does not reduce lift, SSA or regalloc
   work.
+
+## 2026-12-17 — phase 4 slice: lifetime-aware size-scaled work gate
+
+The tier-up gate priced every compile alike and counted one per interpreted loop
+back edge regardless of body size. Release compiles measured ~0.1-0.16 ms per
+`Step` on the Octane storm rows (a 1 000-step body costs 100-200 ms; a 10-step
+body ~1 ms), while interpreted steps cost ~10-40 ns, so the flat
+`JIT_WORK_THRESHOLD` and the 256-consult trigger admitted bodies that could not
+repay a compile. `note_loop_work` now adds the body's step count per back edge
+(work counts executed steps consistently) and `work_threshold_for(steps)` is
+`max(16 384, steps * 8 192)`; the consult trigger is removed entirely (the
+`SLAG_JIT_THRESHOLD` seam is gone). `SLAG_JIT_WORK_PER_STEP` stays as the
+same-binary seam.
+
+VM measurements, `/root/slag-main` baseline vs the slice binary with the
+default 8 192 (the `compile-ms` diagnostic sum over one run; Octane score):
+
+| row | compile ms | compiled bodies | score |
+|---|---:|---:|---:|
+| box2d | 2986 → 2007 | 214 → 107 | 828 → 1204 |
+| gbemu | 2028 → 1336 | 212 → 115 | 1955 → 2218 |
+| pdfjs | 950 → 667 | 107 → 66 | 1042 → 1099 |
+| typescript | 13218 → 9107 | 719 → 460 | 2642 → 2687 |
+| mandreel | 4203 → 1686 | 115 → 58 | 2340 → 3474 |
+| regexp | 2349 → 405 | 28 → 13 | 43.6 → 45.2 |
+
+richards, splay, navier-stokes and deltablue scores stayed within the interleaved
+repeat noise; `SLAG_JIT_WORK_PER_STEP` sweep values 2048-65536 showed the same
+direction, with 65536 costing deltablue ~30% (small hot bodies delayed) and 8192
+holding it within noise. Corpus differential `node tools/corpus/bench.js`:
+83 rows, `mismatches=0`; runtime lib 1231 passed, jit crate 435 passed, clippy
+and fmt clean.
+
+The eager first-consult budget (100 ms / 512 steps) is retained for one-shot
+loop bodies. Remaining phase-4 work: the deopt/re-specialization rebuild storm
+(typescript still recompiles 43 bodies, box2d 9) and the residual compile share
+above the 10% kill criterion.
 - **Disposition.** Reverted on the local tree and on the VM. The patch is kept
   at `scratch/t1t6.patch` (sha256 `c7681c83…`), the raw runs at
   `scratch/vm-step-compaction-{old,new}.txt`. A retry needs a lever that cuts

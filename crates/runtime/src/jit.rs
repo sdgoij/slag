@@ -2010,37 +2010,19 @@ pub const JIT_INLINE_HEADROOM: usize = 4;
 /// recursion falls back to the interpreter.
 pub const MAX_JIT_DEPTH: usize = 128;
 
-/// The number of interpreted consultations a body must receive before it is
-/// promoted to compiled code, regardless of how much work it has run. This
-/// is the second half of the tier-up gate; [`JIT_WORK_THRESHOLD`] is the
-/// first. See `.notes/archive/perf/jit-compile-threshold.md`.
+/// The number of executed-work units a body must reach before it is
+/// compiled. Each consult adds the body's straight-line step count and each
+/// interpreted loop back edge adds the body's step count too, so work counts
+/// interpreted steps rather than calls or iterations. A flat floor of this
+/// value keeps tiny bodies from compiling after a few fast calls; the
+/// size-scaled term in [`work_threshold_for`] makes larger bodies earn back
+/// their proportionally larger compile.
 ///
-/// Measured (2026-12-11): a real compile costs 12-173 ms per body, not the
-/// ~0.4 ms this floor was priced for, so a body promoted on its 16th consult
-/// almost never repaid one. Raising the floor to 256 (work threshold
-/// unchanged) cut ~260 codegens across the Octane churn rows and measured
-/// pdfjs +20%, gbemu +6%, code-load +6%, with richards/navier/deltablue/
-/// typescript neutral and crypto -5% (its helpers are call-hot, and the extra
-/// 240 calls delay their compile). The compile-bound rows gain more than the
-/// call-hot row loses.
-pub(crate) const JIT_COMPILE_THRESHOLD: u32 = 256;
-
-/// The executed-work count a body must reach before it is compiled. A
-/// consult contributes the body's straight-line step count and each
-/// interpreted loop back edge contributes one more. This is what lets a body
-/// that runs one long loop inside a single call tier up on its second call
-/// while a body with a short loop stays interpreted: the previous policy
-/// compiled every loop body on its first consult, so whole programs made of
-/// thousands of short-lived functions paid a Cranelift compile each
-/// (`typescript` spent ~62% of its run in codegen). A compile's cost varies
-/// widely: the measurement recorded on [`JIT_COMPILE_THRESHOLD`] is 12-173 ms
-/// per body, not the ~0.4 ms this work count was originally priced against,
-/// so the work count alone cannot show that a compile repays. The 256-consult
-/// floor is the compensating control for that under-charge (ADR 016).
+/// `SLAG_JIT_WORK` overrides it for A/B measurement.
 pub(crate) const JIT_WORK_THRESHOLD: u32 = 16_384;
 
 /// Read a u32 tuning knob once, so a hot path never takes the environment
-/// lock or allocates. `SLAG_JIT_THRESHOLD` / `SLAG_JIT_WORK` override the
+/// lock or allocates. `SLAG_JIT_WORK` / `SLAG_JIT_WORK_PER_STEP` override the
 /// tier-up thresholds for A/B measurement.
 fn env_u32(name: &str, default: u32) -> u32 {
     std::env::var(name)
@@ -2092,14 +2074,6 @@ fn eager_compilation() -> bool {
     FORCE_EAGER.with(|flag| flag.get())
 }
 
-pub(crate) fn compile_threshold() -> u32 {
-    if eager_compilation() {
-        return 0;
-    }
-    static VALUE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *VALUE.get_or_init(|| env_u32("SLAG_JIT_THRESHOLD", JIT_COMPILE_THRESHOLD))
-}
-
 pub(crate) fn work_threshold() -> u32 {
     if eager_compilation() {
         return 0;
@@ -2108,19 +2082,15 @@ pub(crate) fn work_threshold() -> u32 {
     *VALUE.get_or_init(|| env_u32("SLAG_JIT_WORK", JIT_WORK_THRESHOLD))
 }
 
-/// Extra executed work required per body step. Compile cost grows with the
-/// step count, so in principle a large body should run proportionally longer
-/// before the compile repays. Measured, a size-scaled threshold is not the
-/// lever it looks like: 16-32 extra work units per step delayed `zlib`'s hot
-/// 3k-step body enough to cost it 8-13%, and recovered only ~3% on
-/// `typescript`. The flat threshold plus the 4096 cap is the better trade
-/// (zlib -51%, typescript +8%); the seam is kept for a future cap policy.
-/// `SLAG_JIT_WORK_PER_STEP` overrides it.
-///
-/// The term only defers the *work* gate: a body still compiles once
-/// `compile_threshold` consults accumulate, so the knob can postpone a
-/// compile by at most that many consults, never indefinitely.
-const JIT_WORK_PER_STEP: u32 = 0;
+/// Extra executed-work units required per body step. Compile cost grows with
+/// the step count, so a body of `steps` steps must execute `steps * K`
+/// interpreted steps before it compiles. Measured release compiles cost
+/// ~0.1-0.16 ms per Step while interpreted steps cost ~10-40 ns, so without a
+/// size-scaled gate the flat floor compiles bodies that cannot repay: on the
+/// Octane churn rows 62 large bodies compiled through the work gate alone
+/// accounted for 2.7 s of 3.2 s of codegen. `SLAG_JIT_WORK_PER_STEP` overrides
+/// it (0 restores a flat work threshold; `SLAG_JIT_WORK=0` disables the gate).
+const JIT_WORK_PER_STEP: u32 = 8_192;
 
 fn work_per_step() -> u32 {
     static VALUE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
@@ -8839,7 +8809,6 @@ pub(crate) fn lookup_info(
         if !eager
             && !(ir.is_script && ir.has_loop)
             && ir.jit_work.get() < work_threshold_for(ir.steps.len())
-            && calls < compile_threshold()
         {
             if std::env::var("SLAG_JIT_STATS").is_ok_and(|level| level == "3") {
                 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -10099,13 +10068,13 @@ mod tests {
     }
 
     #[test]
-    fn lookup_info_gates_straight_line_bodies_below_the_threshold() {
-        // Cut 69: a straight-line body (`has_loop` false) is run
-        // interpreted until its consult count reaches the threshold —
-        // `lookup_info` returns null without consulting the hook, and the
-        // count is NOT cached (`jit_info` stays 0), so every consult
-        // re-counts. The (K+1)th consult compiles, and the set pointer then
-        // skips the hook.
+    fn lookup_info_gates_straight_line_bodies_below_the_work_threshold() {
+        // A straight-line body (`has_loop` false) runs interpreted until it
+        // executes enough work. Repeated calls alone no longer promote it
+        // early: `lookup_info` returns null without consulting the hook, and
+        // the miss is not cached (`jit_info` stays 0) so every consult counts
+        // work again. Once the work threshold is reached the next consult
+        // compiles, and the set pointer then skips the hook.
         FAKE_LOOKUP_CALLS.store(0, std::sync::atomic::Ordering::Relaxed);
         let hook = JitHook {
             cache: std::ptr::null_mut(),
@@ -10114,10 +10083,11 @@ mod tests {
             helpers: &JIT_SLOW_PATHS as *const JitSlowPaths,
         };
         let body = make_body(vec![crate::ir::Step::Push(Value::Undefined)], false);
-        for _ in 0..JIT_COMPILE_THRESHOLD {
+        let threshold = work_threshold_for(body.steps.len());
+        for _ in 0..300 {
             assert!(lookup_info(hook, &body, false).is_null());
         }
-        assert_eq!(body.jit_calls.get(), JIT_COMPILE_THRESHOLD);
+        assert_eq!(body.jit_calls.get(), 300);
         assert_eq!(
             body.jit_info.get(),
             0,
@@ -10128,6 +10098,7 @@ mod tests {
             0,
             "the hook is not consulted below the threshold"
         );
+        body.jit_work.set(threshold);
         let ptr = lookup_info(hook, &body, false);
         assert!(!ptr.is_null());
         assert_eq!(fake_lookup_calls(), 1);
@@ -10356,7 +10327,7 @@ mod tests {
             vec![crate::ir::Step::Push(Value::Undefined); JIT_MAX_COMPILE_STEPS],
             true,
         );
-        at_cap.jit_work.set(work_threshold());
+        at_cap.jit_work.set(work_threshold_for(at_cap.steps.len()));
         assert!(!lookup_info(hook, &at_cap, false).is_null());
         assert_eq!(fake_cap_lookup_calls(), 1);
         // A body with a self-tail-call is exempt whatever its size: its
@@ -10368,7 +10339,9 @@ mod tests {
             vec![crate::ir::Step::Push(Value::Undefined); JIT_MAX_COMPILE_STEPS + 1];
         oversized_tail_call.push(crate::ir::Step::TailCallSelf { argc: 1 });
         let tail_call = make_body(oversized_tail_call, true);
-        tail_call.jit_work.set(work_threshold());
+        tail_call
+            .jit_work
+            .set(work_threshold_for(tail_call.steps.len()));
         assert!(!lookup_info(hook, &tail_call, false).is_null());
         assert_eq!(fake_cap_lookup_calls(), 2);
     }
@@ -10406,17 +10379,18 @@ mod tests {
         body.jit_calls.set(0);
         body.jit_work.set(0);
         let consulted = fake_evict_lookup_calls();
-        for _ in 0..JIT_COMPILE_THRESHOLD {
+        for _ in 0..300 {
             assert!(lookup_info(hook, &body, false).is_null());
         }
         assert_eq!(
             fake_evict_lookup_calls(),
             consulted,
-            "an evicted loop body waits for the threshold"
+            "an evicted loop body waits for the work threshold"
         );
+        body.jit_work.set(work_threshold_for(body.steps.len()));
         assert!(
             !lookup_info(hook, &body, false).is_null(),
-            "the (K+1)th consult recompiles it"
+            "re-earning the work threshold recompiles it"
         );
         assert_eq!(fake_evict_lookup_calls(), consulted + 1);
     }

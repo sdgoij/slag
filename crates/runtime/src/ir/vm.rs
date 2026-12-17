@@ -1803,10 +1803,11 @@ impl Vm {
     /// Callers gate this on a local `track_work` (a register, not a `Vm`
     /// field), so `--jitless` pays no memory access at a back edge.
     #[inline]
-    pub(crate) fn note_loop_work(&self, body: &CompiledBody, work_limit: u32) {
+    pub(crate) fn note_loop_work(&self, body: &CompiledBody, work_limit: u32, work_step: u32) {
         let work = body.jit_work.get();
         if work < work_limit {
-            body.jit_work.set(work.saturating_add(1));
+            body.jit_work
+                .set(work.saturating_add(work_step).min(work_limit));
         }
     }
 
@@ -6149,8 +6150,9 @@ impl Vm {
         // must not touch memory for it. Read once per activation; the hook
         // cannot change during a run.
         let track_work = agent.jit_hook.is_some();
+        let work_step = body.steps.len().clamp(1, u32::MAX as usize) as u32;
         let work_limit = if track_work {
-            crate::jit::work_threshold()
+            crate::jit::work_threshold_for(work_step as usize)
         } else {
             0
         };
@@ -6528,7 +6530,7 @@ impl Vm {
                             agent.maybe_collect();
                         }
                         if track_work {
-                            self.note_loop_work(body, work_limit);
+                            self.note_loop_work(body, work_limit, work_step);
                         }
                     }
                     self.ip = *target
@@ -6537,7 +6539,7 @@ impl Vm {
                     let value = self.pop();
                     if !truthy(&value) {
                         if *target < self.ip && track_work {
-                            self.note_loop_work(body, work_limit);
+                            self.note_loop_work(body, work_limit, work_step);
                         }
                         self.ip = *target;
                     }
@@ -6561,7 +6563,7 @@ impl Vm {
                     }
                     // The head is the loop's back edge: one executed iteration.
                     if track_work {
-                        self.note_loop_work(body, work_limit);
+                        self.note_loop_work(body, work_limit, work_step);
                     }
                     // The fused canonical loop head: increment, re-test, and
                     // jump back (or out) in one dispatch — the body dispatches
@@ -6860,7 +6862,7 @@ impl Vm {
                 | Step::InvalidAssignmentTarget
                 | Step::Await { .. }
                 | Step::ImportMeta) => {
-                    match self.cold_misc(agent, body, step, track_work, work_limit)? {
+                    match self.cold_misc(agent, body, step, track_work, work_limit, work_step)? {
                         StepControl::Next => {}
                         StepControl::Outcome(outcome) => return Ok(outcome),
                     }

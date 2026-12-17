@@ -186,16 +186,20 @@ verdict when it is at rest. Traps:
   catch and unit reasoning does not — `JIT_DUMP_CLIF=1` shows it as the load
   offset in the cache gate.
 
-## 17. The compile threshold (Cut 69) — the gate in `lookup_info`
+## 17. The work gate in `lookup_info`
 
 `lookup_info` (`runtime/src/jit.rs`) is the single choke point all four JIT
 decision sites call (`run_jit_body`, `run_jit_resume`, `run_jit_leaf` via
-`try_jit_leaf`, and `leaf_call_probe`). Since Cut 69 it gates
-STRAIGHT-LINE bodies behind a consult counter:
+`try_jit_leaf`, and `leaf_call_probe`). It gates every body behind
+interpreted work: a consult adds the body's step count, each loop back-edge
+adds the same count, and the threshold is `max(JIT_WORK_THRESHOLD,
+steps * JIT_WORK_PER_STEP)`. There is no separate consult-count threshold.
 
 ```rust
-// in lookup_info, replacing the known==0 branch:
-if ir.jit_calls.get() < JIT_COMPILE_THRESHOLD && !ir.has_loop {
+// in lookup_info, inside the known==0 branch:
+if !eager && !(ir.is_script && ir.has_loop)
+    && ir.jit_work.get() < work_threshold_for(ir.steps.len())
+{
     ir.jit_calls.set(ir.jit_calls.get().saturating_add(1));
     return std::ptr::null();   // NOT cached: the next consult re-counts
 }

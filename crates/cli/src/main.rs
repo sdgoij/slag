@@ -315,10 +315,10 @@ fn run(command: Command) -> Result<(), u8> {
                     "  SLAG_INT_CMP=0            disable the int32 comparison lane (default: on)"
                 );
                 eprintln!(
-                    "  SLAG_JIT_WORK=N           executed-work count that earns a compile (default: 16384)"
+                    "  SLAG_JIT_WORK=N           executed-work floor that earns a compile (default: 16384)"
                 );
                 eprintln!(
-                    "  SLAG_JIT_THRESHOLD=N      consult count that earns a compile (default: 256)"
+                    "  SLAG_JIT_WORK_PER_STEP=N  executed work per body step required (default: 8192)"
                 );
                 eprintln!(
                     "  SLAG_JIT_VERIFY=1         keep Cranelift's IR verifier in release (default: off)"
