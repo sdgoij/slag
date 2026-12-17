@@ -205,6 +205,12 @@ phase-1 expectation are revised.
   not cloned on fork). An eager clone-on-fork version regressed VM corpus
   `objects/spread_assign` +12.6%; the lazy form is neutral there and gbemu +3.2% on Octane
   (deltablue/box2d/earley within noise). Descriptor-vector cloning on fork remains O(n²).
-- **Next**: Phase 2 (P2b) environment half — per-env `AtomId → slot` index (and `(depth, slot)`
-  resolution for uncertified bodies); P3 capture/simple-loop work is a contained follow-up, not a
-  prerequisite.
+- **Phase 2 (P2b), environment half landed 2026-12-17**: lazy thresholded (8) name→slot index on
+  `DeclarativeEnv`/`EnvNames` (dynamic index in boxed `EnvExtras`, shared index boxed on the names
+  table, invalidated on mutation/snapshot rebuild, small-table scan inlined). Record sizes stayed
+  80/32 bytes; the first inline-index version regressed VM spread_assign +9.2%, fixed by boxing and
+  inlining (single-row 12-rep neutral; corpus subset 16 rows within noise). Gates: runtime 1238,
+  jit 435, corpus 83 rows `mismatches=0`.
+- **Next**: Phase 2 (P2b) remaining piece — emit `(depth, slot)` for uncertified bodies so the
+  fallback resolves by index, not name; P3 capture/simple-loop work is a contained follow-up, not
+  a prerequisite.

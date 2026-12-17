@@ -75,7 +75,8 @@ Negative:
 - Cold resolution used a linear `Map::find`/`field_offset` scan; a lazy per-map `AtomId → ordinal`
   index now makes string-key lookups O(1) (symbol keys keep the scan; 2026-12-17), while building a
   shape is still O(n²) copies because forks clone the descriptor vector (audit #3); every own lookup of
-  a vector-free object routes through it (`object.rs:3130`).
+  a vector-free object routes through it (`object.rs:3130`). Environment name lookups were linear too;
+  a lazy thresholded name→slot index now serves `DeclarativeEnv`/`EnvNames` (2026-12-17).
 - Three representations of one property set (map descriptors, inline fields, vector) with a documented
   invariant; `property_slot` materializes a deferred object, and the pinned-field map-id re-check must stay as
   the backstop (skill §4, §1).

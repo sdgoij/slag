@@ -4950,6 +4950,7 @@ impl Builder<'_> {
                     ));
                 }
             }
+            declarative.invalidate_name_index();
             if let EnvRecord::Function(function) = &*env {
                 *function.this_value.borrow_mut() = state.0;
                 function.this_binding_status.set(state.1);
@@ -5048,6 +5049,7 @@ impl Builder<'_> {
                 ));
             }
         }
+        global.declarative.invalidate_name_index();
         // A declarative binding changes what a name resolves to without touching
         // the global object, and a compiled global read validates against that
         // object's generation alone (see `GlobalEnv::bump_declarative_generation`)

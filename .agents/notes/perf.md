@@ -294,3 +294,30 @@ runs): construct_churn −2.1 to −2.7%, many_objects_read −5.3/+1.0/−2.3%
 (noisy), spread_assign +0.7/+0.7/−1.7%, other rows within ~±3% noise. Gates:
 crux 313 passed, runtime 1232 passed, jit 434 passed, corpus 83 rows
 `mismatches=0`, clippy and fmt clean.
+
+## 2026-12-17 — phase 2 (P2b) slice: lazy per-environment name index
+
+`DeclarativeEnv` resolved binding names by linear content-equality scans over
+`bindings` or the shared `EnvNames` slot table (up to d·N comparisons at depth
+d). Both now carry a lazy `FxHasher` name→slot index keyed by `JsString` content,
+built only past `NAME_INDEX_THRESHOLD` (8) entries so the small scopes that
+dominate calls stay on the original linear scan. The dynamic index lives in the
+already lazily boxed `EnvExtras`; the shared table's index is a
+`OnceCell<Box<NameIndex>>` shared by every per-iteration copy. Structural
+mutations (`materialize_shared`, create/push, delete, and the snapshot
+rebuilder) invalidate or maintain the index; TDZ, const/strict errors, and
+deletable-binding behavior are unchanged. Small-table lookup helpers are inlined
+and the indexed branch is split out (`#[inline(never)]`) so the <8 path matches
+the old scan cost.
+
+VM single-row check caught a real regression twice. First, putting the index
+inline in `DeclarativeEnv`/`EnvNames` grew them (120/80 → 80/32 bytes restored)
+and `objects/spread_assign.js` ran +9.2/+5.7/+8.4%; after boxing it in
+`EnvExtras` and `OnceCell<Box<_>>` the row was still +2.3–4.6% in jit/register
+(jitless neutral) from helper overhead; inlining the small-table path brought a
+12-rep single-row check to neutral (old 53.55 ms vs env 52.28 ms median). Corpus
+subset on the VM (16 env/object rows, 5 interleaved reps × 2 runs): all rows
+within noise, `spread_assign` −2.1/+2.7%. No Octane sweep was run for this
+slice; the Octane env tables are mostly below the index threshold. Gates:
+runtime 1238 passed, jit 435 passed, corpus 83 rows `mismatches=0`, clippy and
+fmt clean.

@@ -4,11 +4,13 @@
 //! Records are shared (outer environments are referenced by many inner
 //! ones), so `EnvRef` is an `Rc` and mutable state lives behind `RefCell`.
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
 
 use crux::error::{ErrorKind, JsError};
 use crux::handle::Handle;
-use crux::heap::{GcAny, Trace};
+use crux::heap::{FxHasher, GcAny, Trace};
 use crux::object::JsObject;
 use crux::property::{PropertyDescriptor, PropertyKey};
 use crux::string::JsString;
@@ -18,6 +20,15 @@ use crate::agent::Agent;
 
 /// A shared reference to an Environment Record.
 pub type EnvRef = Handle<EnvRecord>;
+
+/// A name-to-slot index for a binding table. Lazily built only once a table is
+/// larger than [`NAME_INDEX_THRESHOLD`], so the small scopes that dominate
+/// function calls never pay for a map allocation.
+type NameIndex = HashMap<JsString, usize, BuildHasherDefault<FxHasher>>;
+
+/// Binding tables below this width keep their linear scan: hashing and a map
+/// allocation would cost more than a handful of comparison checks.
+const NAME_INDEX_THRESHOLD: usize = 8;
 
 /// The Environment Record type hierarchy (spec 9.2.1).
 #[derive(Debug)]
@@ -560,10 +571,10 @@ pub struct DeclarativeEnv {
     /// can bounds-check the run through one fixed-offset load instead of
     /// reaching the shared names table.
     pub(crate) run_len: std::cell::Cell<u32>,
-    /// `using` and Annex B state, allocated on first use. Ordinary scopes —
-    /// every block, every per-iteration copy, every function record — carry
-    /// neither, and the two vectors were half of the record's footprint; the
-    /// record's size is what every environment allocation pays for.
+    /// `using`, Annex B, and lazy name-index state, allocated on first use.
+    /// Ordinary scopes — every block, every per-iteration copy, every function
+    /// record — carry none of them, and the record's size is what every
+    /// environment allocation pays for.
     extras: RefCell<Option<Box<EnvExtras>>>,
     /// The environment of a catch parameter: direct-eval vars may share the
     /// catch parameter's name (Annex B.3.5), so the eval var-vs-lexical walk
@@ -595,6 +606,10 @@ pub struct EnvNames {
     /// is the only shape a later copy may inherit: a body's capture context is
     /// a fixed-shape record too, and its table holds different names.
     per_iteration: bool,
+    /// Lazy, boxed name-to-slot index, shared by every per-iteration copy of
+    /// this loop head. The entries are immutable for the table's lifetime, so
+    /// one index serves every copy; boxing keeps the names table itself small.
+    index: OnceCell<Box<NameIndex>>,
 }
 
 /// One slot's name and flags in a fixed-shape record.
@@ -621,6 +636,7 @@ impl EnvNames {
         Self {
             entries: entries.into_boxed_slice(),
             per_iteration: true,
+            index: OnceCell::new(),
         }
     }
 
@@ -630,11 +646,40 @@ impl EnvNames {
         Self {
             entries: entries.into_boxed_slice(),
             per_iteration: false,
+            index: OnceCell::new(),
         }
     }
 
     fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    #[inline(always)]
+    fn index_of(&self, name: &JsString) -> Option<usize> {
+        if self.entries.len() < NAME_INDEX_THRESHOLD {
+            return self.entries.iter().position(|entry| entry.name == *name);
+        }
+        self.index_of_indexed(name)
+    }
+
+    // `JsString`'s interior mutability is its flatten cache; its hash and
+    // equality are over immutable content.
+    #[allow(clippy::mutable_key_type)]
+    #[inline(never)]
+    fn index_of_indexed(&self, name: &JsString) -> Option<usize> {
+        self.index
+            .get_or_init(|| {
+                let mut index = NameIndex::with_capacity_and_hasher(
+                    self.entries.len(),
+                    BuildHasherDefault::default(),
+                );
+                for (position, entry) in self.entries.iter().enumerate() {
+                    index.entry(entry.name.clone()).or_insert(position);
+                }
+                Box::new(index)
+            })
+            .get(name)
+            .copied()
     }
 }
 
@@ -655,6 +700,11 @@ struct EnvExtras {
     /// hoisted into the variable environment. FunctionDeclaration evaluation
     /// copies the block binding into the var binding for these names.
     annex_b_functions: Vec<JsString>,
+    /// Lazy name-to-slot index for the dynamic `bindings` vector. Cleared on
+    /// every structural mutation (create, push, delete); value writes leave
+    /// the shape untouched. A shared-layout record keeps its index on the
+    /// shared `EnvNames` table instead.
+    name_index: Option<Box<NameIndex>>,
 }
 
 impl Trace for EnvExtras {
@@ -732,11 +782,77 @@ impl DeclarativeEnv {
             ));
         }
         *self.bindings.borrow_mut() = bindings;
+        self.invalidate_name_index();
         self.shared.set(None);
         self.slots.set(std::ptr::null_mut());
         self.run_len.set(0);
     }
 
+    #[inline(always)]
+    fn index_position(&self, bindings: &[(JsString, Binding)], name: &JsString) -> Option<usize> {
+        if bindings.len() < NAME_INDEX_THRESHOLD {
+            return bindings.iter().position(|(n, _)| n == name);
+        }
+        self.index_position_indexed(bindings, name)
+    }
+
+    // See `EnvNames::index_of` for the `mutable_key_type` rationale.
+    #[allow(clippy::mutable_key_type)]
+    #[inline(never)]
+    fn index_position_indexed(
+        &self,
+        bindings: &[(JsString, Binding)],
+        name: &JsString,
+    ) -> Option<usize> {
+        self.with_extras(|extras| {
+            let map = extras.name_index.get_or_insert_with(|| {
+                let mut map = NameIndex::with_capacity_and_hasher(
+                    bindings.len(),
+                    BuildHasherDefault::default(),
+                );
+                for (position, (binding_name, _)) in bindings.iter().enumerate() {
+                    map.entry(binding_name.clone()).or_insert(position);
+                }
+                Box::new(map)
+            });
+            map.get(name).copied()
+        })
+    }
+
+    #[inline(always)]
+    fn dynamic_index_of(&self, name: &JsString) -> Option<usize> {
+        let bindings = self.bindings.borrow();
+        self.index_position(&bindings, name)
+    }
+
+    /// Keep a live index in step with an appended binding (the index already
+    /// saw this table's earlier entries; a fresh table has none to update).
+    /// A table below the threshold cannot have an index, so this skips the
+    /// extras borrow entirely on the small-scope path; it never allocates.
+    #[inline]
+    fn note_binding_pushed(&self, name: &JsString, position: usize) {
+        if position < NAME_INDEX_THRESHOLD {
+            return;
+        }
+        let mut extras = self.extras.borrow_mut();
+        if let Some(extras) = extras.as_mut()
+            && let Some(map) = extras.name_index.as_mut()
+        {
+            map.entry(name.clone()).or_insert(position);
+        }
+    }
+
+    /// Drop a cached index after a direct structural mutation (the snapshot
+    /// rebuilder appends bindings without going through the create methods).
+    /// Only clears an already-present field: never allocates the extras box.
+    #[inline]
+    pub(crate) fn invalidate_name_index(&self) {
+        if let Some(extras) = self.extras.borrow_mut().as_mut() {
+            extras.name_index = None;
+        }
+    }
+
+    #[inline]
     fn with_extras<R>(&self, f: impl FnOnce(&mut EnvExtras) -> R) -> R {
         let mut extras = self.extras.borrow_mut();
         f(extras.get_or_insert_with(Default::default))
@@ -783,13 +899,9 @@ impl DeclarativeEnv {
     /// block-function hoist must not overwrite it).
     pub fn mark_parameter(&self, name: &JsString) {
         self.materialize_shared();
-        if let Some((_, binding)) = self
-            .bindings
-            .borrow_mut()
-            .iter_mut()
-            .find(|(n, _)| n == name)
-        {
-            binding.parameter = true;
+        let mut bindings = self.bindings.borrow_mut();
+        if let Some(index) = self.index_position(&bindings, name) {
+            bindings[index].1.parameter = true;
         }
     }
 
@@ -797,10 +909,9 @@ impl DeclarativeEnv {
         if self.shared_names().is_some() {
             return false;
         }
-        self.bindings
-            .borrow()
-            .iter()
-            .any(|(n, b)| n == name && b.parameter)
+        let bindings = self.bindings.borrow();
+        self.index_position(&bindings, name)
+            .is_some_and(|index| bindings[index].1.parameter)
     }
 
     /// The value of the binding at `index` (the certified body's capture
@@ -856,11 +967,12 @@ impl DeclarativeEnv {
         }
     }
 
+    #[inline]
     fn has_binding(&self, name: &JsString) -> bool {
         if let Some(shared) = self.shared.get() {
-            return shared.entries.iter().any(|entry| entry.name == *name);
+            return shared.index_of(name).is_some();
         }
-        self.bindings.borrow().iter().any(|(n, _)| n == name)
+        self.dynamic_index_of(name).is_some()
     }
 
     /// Tasklist 2.3: whether this capture context carries a certified body's
@@ -886,17 +998,23 @@ impl DeclarativeEnv {
                 format!("Binding {:?} already exists", name.to_string_lossy()),
             ));
         }
-        self.bindings.borrow_mut().push((
-            name.clone(),
-            Binding {
-                value: None,
-                mutable: true,
-                strict: false,
-                deletable,
-                indirect: None,
-                parameter: false,
-            },
-        ));
+        let position = {
+            let mut bindings = self.bindings.borrow_mut();
+            let position = bindings.len();
+            bindings.push((
+                name.clone(),
+                Binding {
+                    value: None,
+                    mutable: true,
+                    strict: false,
+                    deletable,
+                    indirect: None,
+                    parameter: false,
+                },
+            ));
+            position
+        };
+        self.note_binding_pushed(name, position);
         Ok(())
     }
 
@@ -908,17 +1026,23 @@ impl DeclarativeEnv {
                 format!("Binding {:?} already exists", name.to_string_lossy()),
             ));
         }
-        self.bindings.borrow_mut().push((
-            name.clone(),
-            Binding {
-                value: None,
-                mutable: false,
-                strict,
-                deletable: false,
-                indirect: None,
-                parameter: false,
-            },
-        ));
+        let position = {
+            let mut bindings = self.bindings.borrow_mut();
+            let position = bindings.len();
+            bindings.push((
+                name.clone(),
+                Binding {
+                    value: None,
+                    mutable: false,
+                    strict,
+                    deletable: false,
+                    indirect: None,
+                    parameter: false,
+                },
+            ));
+            position
+        };
+        self.note_binding_pushed(name, position);
         Ok(())
     }
 
@@ -930,22 +1054,28 @@ impl DeclarativeEnv {
     /// per-iteration creator's arguments.
     pub fn push_initialized_binding(&self, name: &JsString, value: Value) {
         self.materialize_shared();
-        self.bindings.borrow_mut().push((
-            name.clone(),
-            Binding {
-                value: Some(value),
-                mutable: true,
-                strict: false,
-                deletable: false,
-                indirect: None,
-                parameter: false,
-            },
-        ));
+        let position = {
+            let mut bindings = self.bindings.borrow_mut();
+            let position = bindings.len();
+            bindings.push((
+                name.clone(),
+                Binding {
+                    value: Some(value),
+                    mutable: true,
+                    strict: false,
+                    deletable: false,
+                    indirect: None,
+                    parameter: false,
+                },
+            ));
+            position
+        };
+        self.note_binding_pushed(name, position);
     }
 
     fn initialize_binding(&self, name: &JsString, value: Value) -> Result<(), JsError> {
         if let Some(shared) = self.shared.get() {
-            let Some(index) = shared.entries.iter().position(|entry| entry.name == *name) else {
+            let Some(index) = shared.index_of(name) else {
                 return Err(JsError::new(
                     ErrorKind::ReferenceError,
                     format!("Binding {:?} does not exist", name.to_string_lossy()),
@@ -956,16 +1086,13 @@ impl DeclarativeEnv {
             return Ok(());
         }
         let mut bindings = self.bindings.borrow_mut();
-        let binding = bindings
-            .iter_mut()
-            .find(|(n, _)| n == name)
-            .ok_or_else(|| {
-                JsError::new(
-                    ErrorKind::ReferenceError,
-                    format!("Binding {:?} does not exist", name.to_string_lossy()),
-                )
-            })?;
-        binding.1.value = Some(value);
+        let Some(index) = self.index_position(&bindings, name) else {
+            return Err(JsError::new(
+                ErrorKind::ReferenceError,
+                format!("Binding {:?} does not exist", name.to_string_lossy()),
+            ));
+        };
+        bindings[index].1.value = Some(value);
         Ok(())
     }
 
@@ -976,7 +1103,7 @@ impl DeclarativeEnv {
         strict: bool,
     ) -> Result<(), JsError> {
         if let Some(shared) = self.shared.get() {
-            let Some(index) = shared.entries.iter().position(|entry| entry.name == *name) else {
+            let Some(index) = shared.index_of(name) else {
                 // spec step 1: sloppy code creates the missing binding.
                 if strict {
                     return Err(JsError::new(
@@ -1015,7 +1142,9 @@ impl DeclarativeEnv {
                 Ok(())
             };
         }
-        let Some(index) = self.bindings.borrow().iter().position(|(n, _)| n == name) else {
+        let mut bindings = self.bindings.borrow_mut();
+        let Some(index) = self.index_position(&bindings, name) else {
+            drop(bindings);
             // spec step 1: sloppy code creates the missing binding.
             if strict {
                 return Err(JsError::new(
@@ -1026,7 +1155,6 @@ impl DeclarativeEnv {
             self.create_mutable_binding(name, true)?;
             return self.initialize_binding(name, value);
         };
-        let mut bindings = self.bindings.borrow_mut();
         let binding = &mut bindings[index].1;
         // spec step 2: a strict binding forces strict semantics.
         let strict = strict || binding.strict;
@@ -1058,11 +1186,12 @@ impl DeclarativeEnv {
     /// binding mutation (create/init/set/delete), so a cached index is only
     /// used while its cell's generation is current; a delete shifts the
     /// vector and therefore invalidates the cell.
+    #[inline]
     pub fn index_of(&self, name: &JsString) -> Option<usize> {
         if let Some(shared) = self.shared.get() {
-            return shared.entries.iter().position(|entry| entry.name == *name);
+            return shared.index_of(name);
         }
-        self.bindings.borrow().iter().position(|(n, _)| n == name)
+        self.dynamic_index_of(name)
     }
 
     /// Write the binding at a cached index. `None` means the shape moved (the
@@ -1149,7 +1278,7 @@ impl DeclarativeEnv {
 
     fn get_binding_value(&self, name: &JsString, _strict: bool) -> Result<Value, JsError> {
         if let Some(shared) = self.shared.get() {
-            let Some(index) = shared.entries.iter().position(|entry| entry.name == *name) else {
+            let Some(index) = shared.index_of(name) else {
                 return Err(JsError::new(
                     ErrorKind::ReferenceError,
                     format!("{:?} is not defined", name.to_string_lossy()),
@@ -1169,12 +1298,13 @@ impl DeclarativeEnv {
             return Ok(value);
         }
         let bindings = self.bindings.borrow();
-        let binding = bindings.iter().find(|(n, _)| n == name).ok_or_else(|| {
-            JsError::new(
+        let Some(position) = self.index_position(&bindings, name) else {
+            return Err(JsError::new(
                 ErrorKind::ReferenceError,
                 format!("{:?} is not defined", name.to_string_lossy()),
-            )
-        })?;
+            ));
+        };
+        let binding = &bindings[position];
         if let Some(indirect) = &binding.1.indirect {
             return indirect.0.get_binding_value(&indirect.1, true);
         }
@@ -1193,13 +1323,14 @@ impl DeclarativeEnv {
     fn delete_binding(&self, name: &JsString) -> Result<bool, JsError> {
         self.materialize_shared();
         let mut bindings = self.bindings.borrow_mut();
-        let Some(index) = bindings.iter().position(|(n, _)| n == name) else {
+        let Some(index) = self.index_position(&bindings, name) else {
             return Ok(true);
         };
         if !bindings[index].1.deletable {
             return Ok(false);
         }
         bindings.remove(index);
+        self.invalidate_name_index();
         Ok(true)
     }
 
@@ -1220,17 +1351,23 @@ impl DeclarativeEnv {
                 format!("Binding {:?} already exists", name.to_string_lossy()),
             ));
         }
-        self.bindings.borrow_mut().push((
-            name.clone(),
-            Binding {
-                value: Some(Value::Undefined),
-                mutable: false,
-                strict: true,
-                deletable: false,
-                indirect: Some(Box::new((target, target_name.clone()))),
-                parameter: false,
-            },
-        ));
+        let position = {
+            let mut bindings = self.bindings.borrow_mut();
+            let position = bindings.len();
+            bindings.push((
+                name.clone(),
+                Binding {
+                    value: Some(Value::Undefined),
+                    mutable: false,
+                    strict: true,
+                    deletable: false,
+                    indirect: Some(Box::new((target, target_name.clone()))),
+                    parameter: false,
+                },
+            ));
+            position
+        };
+        self.note_binding_pushed(name, position);
         Ok(())
     }
 }
@@ -2280,5 +2417,342 @@ mod tests {
         assert_eq!(d.slot_value(1), None);
         assert!(unsafe { (*cursor).get() }.is_null());
         assert!(d.shared_run().is_none());
+    }
+
+    #[test]
+    fn indexed_declarative_lookups_survive_structural_mutations() {
+        let env = declarative();
+        let names: Vec<JsString> = (0..12).map(|i| name(&format!("x{i}"))).collect();
+        for n in &names {
+            env.create_mutable_binding(n, false).unwrap();
+        }
+        for (i, n) in names.iter().enumerate() {
+            env.initialize_binding(n, Value::Number(i as f64)).unwrap();
+        }
+        let d = declarative_of(&env);
+        // Above the index threshold, every lookup goes through the index.
+        for (i, n) in names.iter().enumerate() {
+            assert!(env.has_binding(n).unwrap());
+            assert_eq!(d.index_of(n), Some(i));
+            assert_eq!(
+                env.get_binding_value(n, true).unwrap(),
+                Value::Number(i as f64)
+            );
+        }
+        // Duplicate creates keep the original error kind and message.
+        let err = env.create_mutable_binding(&name("x5"), true).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::TypeError);
+        assert_eq!(err.message, "Binding \"x5\" already exists");
+        let err = env.create_immutable_binding(&name("x5"), true).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::TypeError);
+        assert_eq!(err.message, "Binding \"x5\" already exists");
+
+        // Value writes and parameter flags do not change the shape.
+        env.set_mutable_binding(&name("x7"), Value::Number(77.0), true)
+            .unwrap();
+        assert_eq!(d.index_of(&name("x7")), Some(7));
+        assert_eq!(
+            env.get_binding_value(&name("x7"), true).unwrap(),
+            Value::Number(77.0)
+        );
+        env.mark_parameter(&name("x3"));
+        assert!(env.is_parameter_binding(&name("x3")));
+        assert_eq!(d.index_of(&name("x3")), Some(3));
+
+        // Appending a binding keeps a live index in step.
+        env.create_mutable_binding(&name("tail"), true).unwrap();
+        env.initialize_binding(&name("tail"), Value::Number(100.0))
+            .unwrap();
+        assert_eq!(d.index_of(&name("tail")), Some(12));
+        assert_eq!(
+            env.get_binding_value(&name("tail"), true).unwrap(),
+            Value::Number(100.0)
+        );
+        assert!(env.delete_binding(&name("tail")).unwrap());
+        assert!(!env.has_binding(&name("tail")).unwrap());
+        assert_eq!(d.index_of(&name("tail")), None);
+
+        // Deleting from the middle shifts later slots; the index must rebuild
+        // against the moved positions.
+        let env2 = declarative();
+        for n in &names {
+            env2.create_mutable_binding(n, true).unwrap();
+        }
+        for (i, n) in names.iter().enumerate() {
+            env2.initialize_binding(n, Value::Number(i as f64)).unwrap();
+        }
+        let d2 = declarative_of(&env2);
+        assert_eq!(d2.index_of(&name("x5")), Some(5));
+        assert!(env2.delete_binding(&name("x5")).unwrap());
+        for (i, n) in names.iter().enumerate() {
+            if i == 5 {
+                assert!(!env2.has_binding(n).unwrap());
+                assert_eq!(d2.index_of(n), None);
+                continue;
+            }
+            let expected = if i < 5 { i } else { i - 1 };
+            assert_eq!(d2.index_of(n), Some(expected));
+            assert_eq!(
+                env2.get_binding_value(n, true).unwrap(),
+                Value::Number(i as f64)
+            );
+        }
+    }
+
+    #[test]
+    fn indexed_errors_and_tdz_match_linear_semantics() {
+        let env = declarative();
+        for i in 0..9 {
+            let n = name(&format!("x{i}"));
+            env.create_mutable_binding(&n, false).unwrap();
+            env.initialize_binding(&n, Value::Number(i as f64)).unwrap();
+        }
+        env.create_mutable_binding(&name("tdz"), true).unwrap();
+        let err = env.get_binding_value(&name("tdz"), true).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::ReferenceError);
+        assert_eq!(err.message, "Cannot access \"tdz\" before initialization");
+        let err = env
+            .set_mutable_binding(&name("tdz"), Value::Number(1.0), false)
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::ReferenceError);
+
+        env.create_immutable_binding(&name("c"), false).unwrap();
+        env.initialize_binding(&name("c"), Value::Number(1.0))
+            .unwrap();
+        env.set_mutable_binding(&name("c"), Value::Number(2.0), false)
+            .unwrap();
+        assert_eq!(
+            env.get_binding_value(&name("c"), true).unwrap(),
+            Value::Number(1.0)
+        );
+        let err = env
+            .set_mutable_binding(&name("c"), Value::Number(2.0), true)
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::TypeError);
+        assert_eq!(err.message, "Assignment to constant variable \"c\"");
+    }
+
+    #[test]
+    fn indexed_function_and_module_records_delegate_to_declarative() {
+        let env = new_function_environment(None, Value::Undefined, Value::Undefined, false);
+        for i in 0..10 {
+            let n = name(&format!("p{i}"));
+            env.create_mutable_binding(&n, i == 0).unwrap();
+            env.initialize_binding(&n, Value::Number(i as f64)).unwrap();
+        }
+        let EnvRecord::Function(function) = &*env else {
+            panic!("a function environment")
+        };
+        for i in 0..10 {
+            let n = name(&format!("p{i}"));
+            assert_eq!(function.declarative.index_of(&n), Some(i));
+            assert_eq!(
+                env.get_binding_value(&n, true).unwrap(),
+                Value::Number(i as f64)
+            );
+        }
+        env.set_mutable_binding(&name("p4"), Value::Number(40.0), true)
+            .unwrap();
+        assert_eq!(
+            env.get_binding_value(&name("p4"), true).unwrap(),
+            Value::Number(40.0)
+        );
+        assert!(env.delete_binding(&name("p0")).unwrap());
+        assert_eq!(function.declarative.index_of(&name("p1")), Some(0));
+        assert_eq!(
+            env.get_binding_value(&name("p9"), true).unwrap(),
+            Value::Number(9.0)
+        );
+
+        let module = new_module_environment(None);
+        for i in 0..10 {
+            let n = name(&format!("m{i}"));
+            module.create_mutable_binding(&n, false).unwrap();
+            module
+                .initialize_binding(&n, Value::Number(i as f64))
+                .unwrap();
+        }
+        let EnvRecord::Module(module_env) = &*module else {
+            panic!("a module environment")
+        };
+        assert_eq!(module_env.declarative.index_of(&name("m7")), Some(7));
+        assert_eq!(
+            module.get_binding_value(&name("m7"), true).unwrap(),
+            Value::Number(7.0)
+        );
+    }
+
+    #[test]
+    fn indexed_shared_env_names_serve_copies_and_materialize_cleanly() {
+        let source = declarative();
+        let names: Vec<JsString> = (0..10).map(|i| name(&format!("a{i}"))).collect();
+        for (i, n) in names.iter().enumerate() {
+            source.create_mutable_binding(n, false).unwrap();
+            source
+                .initialize_binding(n, Value::Number(i as f64))
+                .unwrap();
+        }
+        let fixed_env = fixed_env_from_names(&names, |index| Value::Number(index as f64));
+        for (i, n) in names.iter().enumerate() {
+            assert!(fixed_env.has_binding(n).unwrap());
+            assert_eq!(
+                fixed_env.get_binding_value(n, true).unwrap(),
+                Value::Number(i as f64)
+            );
+        }
+        let fixed_decl = declarative_of(&fixed_env);
+        assert_eq!(fixed_decl.index_of(&name("a5")), Some(5));
+        // A structural mutation materializes the shared run into bindings.
+        fixed_env
+            .create_mutable_binding(&name("extra"), true)
+            .unwrap();
+        fixed_env
+            .initialize_binding(&name("extra"), Value::Number(99.0))
+            .unwrap();
+        assert!(fixed_decl.shared_names().is_none());
+        assert_eq!(
+            fixed_env.get_binding_value(&name("a9"), true).unwrap(),
+            Value::Number(9.0)
+        );
+        assert_eq!(fixed_decl.index_of(&name("extra")), Some(10));
+        assert!(fixed_env.delete_binding(&name("extra")).unwrap());
+        assert_eq!(fixed_decl.index_of(&name("extra")), None);
+        assert_eq!(fixed_decl.index_of(&name("a0")), Some(0));
+
+        // Per-iteration copies share the names table (and its lazy index).
+        let iter_env = new_per_iteration_environment(None, &source, &names).unwrap();
+        for (i, n) in names.iter().enumerate() {
+            assert!(iter_env.has_binding(n).unwrap());
+            assert_eq!(
+                iter_env.get_binding_value(n, true).unwrap(),
+                Value::Number(i as f64)
+            );
+        }
+        let iter_decl = declarative_of(&iter_env);
+        assert_eq!(iter_decl.index_of(&name("a7")), Some(7));
+        let iter_env2 = new_per_iteration_environment(None, &iter_env, &names).unwrap();
+        let iter_decl2 = declarative_of(&iter_env2);
+        assert!(iter_decl.shared_names().is_some());
+        assert!(iter_decl2.shared_names().is_some());
+        iter_env
+            .set_mutable_binding(&name("a2"), Value::Number(22.0), true)
+            .unwrap();
+        assert_eq!(
+            iter_env.get_binding_value(&name("a2"), true).unwrap(),
+            Value::Number(22.0)
+        );
+        assert_eq!(
+            iter_env2.get_binding_value(&name("a2"), true).unwrap(),
+            Value::Number(2.0)
+        );
+        iter_env
+            .create_mutable_binding(&name("extra"), true)
+            .unwrap();
+        iter_env
+            .initialize_binding(&name("extra"), Value::Number(99.0))
+            .unwrap();
+        assert!(iter_decl.shared_names().is_none());
+        assert_eq!(
+            iter_env.get_binding_value(&name("a9"), true).unwrap(),
+            Value::Number(9.0)
+        );
+        assert_eq!(
+            iter_env.get_binding_value(&name("extra"), true).unwrap(),
+            Value::Number(99.0)
+        );
+        assert_eq!(iter_decl.index_of(&name("extra")), Some(10));
+    }
+
+    fn fixed_env_from_names(names: &[JsString], value_at: impl Fn(usize) -> Value) -> EnvRef {
+        let entries: Vec<SlotName> = names
+            .iter()
+            .map(|n| SlotName {
+                name: n.clone(),
+                mutable: true,
+                strict: false,
+            })
+            .collect();
+        new_fixed_environment(None, Handle::new(EnvNames::fixed(entries)), value_at)
+    }
+
+    #[test]
+    fn large_binding_set_uses_indexed_lookups() {
+        let env = declarative();
+        let count = 200;
+        for i in 0..count {
+            let n = name(&format!("binding_{i}"));
+            env.create_mutable_binding(&n, false).unwrap();
+            env.initialize_binding(&n, Value::Number(i as f64)).unwrap();
+        }
+        let d = declarative_of(&env);
+        for i in 0..count {
+            let n = name(&format!("binding_{i}"));
+            assert_eq!(d.index_of(&n), Some(i));
+            assert_eq!(
+                env.get_binding_value(&n, true).unwrap(),
+                Value::Number(i as f64)
+            );
+            env.set_mutable_binding(&n, Value::Number((i * 2) as f64), true)
+                .unwrap();
+        }
+        assert!(!env.has_binding(&name("missing")).unwrap());
+        assert_eq!(d.index_of(&name("missing")), None);
+        env.create_immutable_binding(&name("const_large"), true)
+            .unwrap();
+        env.initialize_binding(&name("const_large"), Value::Number(1.0))
+            .unwrap();
+        let err = env
+            .set_mutable_binding(&name("const_large"), Value::Number(2.0), false)
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::TypeError);
+        assert_eq!(
+            err.message,
+            "Assignment to constant variable \"const_large\""
+        );
+    }
+
+    #[test]
+    fn lazy_indexes_do_not_inflate_environment_records() {
+        // The index storage is lazy and off the per-record footprint: 80 is
+        // the pre-index DeclarativeEnv size and EnvNames carries only a
+        // pointer-sized boxed index slot.
+        if std::mem::size_of::<usize>() == 8 {
+            assert_eq!(std::mem::size_of::<DeclarativeEnv>(), 80);
+            assert_eq!(std::mem::size_of::<EnvNames>(), 32);
+        }
+
+        // Small scopes never allocate the extras box for lookups or clears.
+        let env = declarative();
+        env.create_mutable_binding(&name("small"), true).unwrap();
+        env.initialize_binding(&name("small"), Value::Number(1.0))
+            .unwrap();
+        assert!(env.has_binding(&name("small")).unwrap());
+        assert_eq!(
+            env.get_binding_value(&name("small"), true).unwrap(),
+            Value::Number(1.0)
+        );
+        let d = declarative_of(&env);
+        assert!(d.extras.borrow().is_none(), "small scopes stay compact");
+        assert!(env.delete_binding(&name("small")).unwrap());
+        d.invalidate_name_index();
+        assert!(d.extras.borrow().is_none());
+
+        // At the threshold the index lives in the lazily allocated extras box.
+        let big = declarative();
+        for i in 0..NAME_INDEX_THRESHOLD {
+            let n = name(&format!("b{i}"));
+            big.create_mutable_binding(&n, false).unwrap();
+            big.initialize_binding(&n, Value::Number(i as f64)).unwrap();
+        }
+        let big_d = declarative_of(&big);
+        assert!(big.has_binding(&name("b0")).unwrap());
+        assert!(
+            big_d
+                .extras
+                .borrow()
+                .as_ref()
+                .is_some_and(|extras| extras.name_index.is_some()),
+            "a large table builds its index in extras"
+        );
     }
 }
