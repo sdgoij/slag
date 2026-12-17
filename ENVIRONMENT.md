@@ -86,6 +86,7 @@ Most write to **stderr**. The two census counters (`JIT_HELPER_STATS`, `SLAG_JIT
 | `SLAG_JIT_DEOPT_TRACE` | trace each deopt (`jit-deopt step=<n> depth=<n>`). |
 | `SLAG_CACHED_BODY` | S3-A seam for the certified call lane: `=0` re-resolves the callee through `ecma_functions` on every visit instead of reading the record-owned body/environment side table. Only for a same-binary A/B (`tools/corpus/seam_ab.py`, `scratch/seam_cached.py`). |
 | `SLAG_JIT_STATS` | print one `jit-stats compiled=… refused=… evicted=… deopted=…` line at exit. `=2` also logs each compile's steps/work/calls, `=3` also logs the first 32 deferred consults. |
+| `SLAG_CALL_CENSUS` | print one `call-census` line at exit with per-lane call counts (`step_leaf`, `reg_leaf`, `jit_leaf`, `inline_push_ok/fail`, `cert_nested_ok/fail`, `pool_take/return`); inert unless set. |
 
 A quick recipe for a body that runs slower than expected:
 

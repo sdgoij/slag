@@ -815,6 +815,68 @@ impl Trace for SlotRun {
     }
 }
 
+/// The cold per-activation state, allocated only when a feature that needs it
+/// actually runs (destructuring, suspending class evaluation, `yield*`,
+/// pending-control snapshots, parked builders/control state, pauses, scope
+/// disposal). Keeping the whole set behind one optional box lets [`Vm::reset`]
+/// drop it with one store instead of clearing a dozen vectors on every run.
+#[derive(Debug, Default)]
+pub(crate) struct VmCold {
+    pub(crate) pending_saves: Vec<(usize, usize, Option<PendingControl>)>,
+    pub(crate) destructure_done: Vec<bool>,
+    pub(crate) destructure_obj_stack: Vec<Value>,
+    pub(crate) destructure_assign_keys: Vec<Value>,
+    pub(crate) destructure_excluded: Vec<Vec<crux::property::PropertyKey>>,
+    pub(crate) yield_star_stack: Vec<YieldStarState>,
+    pub(crate) class_stack: Vec<ClassEvalState>,
+    pub(crate) saved_builders: Vec<Builder>,
+    pub(crate) saved_control: Vec<SavedControl>,
+    pub(crate) pending_disposal: Option<PendingDisposal>,
+    pub(crate) pending_catch_disposal: Option<(EnvRef, usize)>,
+    pub(crate) pause_site: Option<PauseSite>,
+    pub(crate) pending_throw: Option<JsError>,
+}
+
+impl VmCold {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.pending_saves.is_empty()
+            && self.destructure_done.is_empty()
+            && self.destructure_obj_stack.is_empty()
+            && self.destructure_assign_keys.is_empty()
+            && self.destructure_excluded.is_empty()
+            && self.yield_star_stack.is_empty()
+            && self.class_stack.is_empty()
+            && self.saved_builders.is_empty()
+            && self.saved_control.is_empty()
+            && self.pending_disposal.is_none()
+            && self.pending_catch_disposal.is_none()
+            && self.pause_site.is_none()
+            && self.pending_throw.is_none()
+    }
+}
+
+impl Trace for VmCold {
+    fn trace(&self, visit: &mut dyn FnMut(GcAny)) {
+        for (_, _, top) in &self.pending_saves {
+            if let Some(control) = top {
+                control.trace(visit);
+            }
+        }
+        self.destructure_obj_stack.trace(visit);
+        self.destructure_assign_keys.trace(visit);
+        self.yield_star_stack.trace(visit);
+        self.class_stack.trace(visit);
+        self.saved_control.trace(visit);
+        self.pending_disposal.trace(visit);
+        if let Some((env, _)) = &self.pending_catch_disposal {
+            env.trace(visit);
+        }
+        if let Some(error) = &self.pending_throw {
+            error.value.trace(visit);
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Vm {
     pub ip: usize,
@@ -875,14 +937,6 @@ pub struct Vm {
     /// Pending control transfers awaiting their finally (a stack: nested
     /// finallys push their own pending instead of overwriting an outer one).
     pub pending: Vec<PendingControl>,
-    /// The per-handler pending-control snapshots a finally body saves at its
-    /// start (see `SaveCompletion`): the stack length plus the record the
-    /// finally is draining, so a contained transfer that popped it can be
-    /// undone when the body completes normally. Storing one record (not the
-    /// whole stack) keeps the per-iteration cost O(1) for a self-tail-call
-    /// loop, where a compiled back edge re-enters the body without resetting
-    /// the Vm's control stacks.
-    pub pending_saves: Vec<(usize, usize, Option<PendingControl>)>,
     pub thrown: Option<Value>,
     pub resume_abrupt: Option<ResumeAbrupt>,
     /// Whether the innermost for-of is stepping its iterator (`ForOfNext`):
@@ -911,21 +965,6 @@ pub struct Vm {
     pub for_of_boundaries: Vec<(usize, usize)>,
     pub async_for_of_boundaries: Vec<(usize, usize)>,
     pub destructure_stack: Vec<crate::expr::IteratorRecord>,
-    /// Whether each destructure's iterator was exhausted by an element step;
-    /// an exhausted iterator is not closed (spec 13.15.5.2 step 5).
-    pub destructure_done: Vec<bool>,
-    pub destructure_obj_stack: Vec<Value>,
-    /// Stored converted keys of an object-pattern assignment (`[k]: t = ...`)
-    /// whose computed keys evaluated before the target reference and are read
-    /// back after it.
-    pub destructure_assign_keys: Vec<Value>,
-    /// Per object-pattern frame of runtime-computed keys (the `[k]: v`
-    /// properties), merged into `DestructureObjRest`'s exclusion set so the
-    /// rest copy skips them too.
-    pub destructure_excluded: Vec<Vec<crux::property::PropertyKey>>,
-    pub yield_star_stack: Vec<YieldStarState>,
-    /// Pending class definitions whose heritage/computed names suspend.
-    pub class_stack: Vec<ClassEvalState>,
     /// The pending `switch` discriminant (spec 13.12.11 case-block
     /// evaluation), as a raw `Value` so the compiled `SwitchTest` can read it
     /// with one load; `switch_disc_set` is the presence bit the interpreter and
@@ -950,14 +989,6 @@ pub struct Vm {
     /// [`Vm::global_reads_are_unshadowed`]. Mirrors the JIT's
     /// `JitCallContext::globals_unshadowed`.
     pub(crate) globals_unshadowed: bool,
-    /// The in-flight disposal of a scope's `using` resources at an
-    /// async-disposal suspension: the VM suspends with `Suspension::Await`
-    /// per async dispose, and `run_abrupt` resumes the driver.
-    pub pending_disposal: Option<PendingDisposal>,
-    /// A caught throw that discarded the try block's envs: `CatchBind`
-    /// disposes them (folding into the thrown value, spec 9.4.3) before
-    /// binding the parameter. `(saved_env, env_depth)` of the try frame.
-    pub pending_catch_disposal: Option<(EnvRef, usize)>,
     /// A call step's activation withdrawn by `fast_call_core`'s general path
     /// (see [`PendingCall`]): `run_inner_impl` performs it with the dispatch
     /// frame popped. `None` whenever a step is dispatching, and always `None`
@@ -976,14 +1007,6 @@ pub struct Vm {
     /// debug point there defers rather than unwinding state no one can
     /// restore (`.notes/chromium-facade.md` section 14.4).
     pub(crate) pause_ok: bool,
-    /// Where this activation's result goes once it resumes: the call site it
-    /// was performing when a stop below it reached `complete_call`. `None`
-    /// when nothing was called from here.
-    pause_site: Option<PauseSite>,
-    /// A throw to deliver into this activation's next step: the activation
-    /// below it threw while the host was resuming the run, so the call step's
-    /// error is routed exactly as a throwing call's would be.
-    pending_throw: Option<JsError>,
     /// Cut 45: the next body of a JIT tail-call chain — a compiled body's
     /// `tail_call` helper replaced the frame (via `tail_prepare_ordinary`)
     /// and stashed the callee's body here; `run_compiled_body` loops on it
@@ -1039,11 +1062,6 @@ pub struct Vm {
     /// The active string builder for a planned `s += e` append loop (see
     /// [`Builder`]). `owner == usize::MAX` outside such a loop.
     pub(crate) builder: Builder,
-    /// Active string builders parked for the duration of a nested run on this
-    /// Vm (see [`VmScratch::builder_saved`]). Only a `s += f(...)` append loop
-    /// has a builder live across a call, so this is empty on the common path;
-    /// `Builder` holds UTF-16 units and has no GC edges, so it needs no trace.
-    saved_builders: Vec<Builder>,
     /// Completion-register saves for the `finally` blocks currently running
     /// (nested finallys push in order).
     pub(crate) completion_stack: Vec<(Value, bool)>,
@@ -1064,10 +1082,6 @@ pub struct Vm {
     /// has an `arguments` slot, read by `Step::CreateArguments`. Distinct
     /// from `args` — the in-flight argument-construction stack.
     pub(crate) call_args: Vec<Value>,
-    /// C1c: the per-activation control state a nested compiled run took off
-    /// the live stacks (see [`SavedControl`]); traced so a collection during
-    /// the nested run keeps the caller's `try`/iterator state alive.
-    saved_control: Vec<SavedControl>,
     /// Same-stack interpreter call frames: the callers of bodies the driver is
     /// currently running in one `run_inner_impl` loop (see
     /// [`InlineCallFrame`]). Empty whenever no such call is open.
@@ -1078,6 +1092,8 @@ pub struct Vm {
     /// It persists across a withdrawn (non-self) call for the same reason the
     /// frames do: activations nest LIFO.
     reg_self_pcs: Vec<u32>,
+    /// Cold per-activation state (see [`VmCold`]), allocated only when used.
+    cold: Option<Box<VmCold>>,
 }
 
 impl Trace for Vm {
@@ -1094,11 +1110,6 @@ impl Trace for Vm {
         self.completion.trace(visit);
         self.try_stack.trace(visit);
         self.pending.trace(visit);
-        for (_, _, top) in &self.pending_saves {
-            if let Some(control) = top {
-                control.trace(visit);
-            }
-        }
         self.thrown.trace(visit);
         self.resume_abrupt.trace(visit);
         // The suspended-loop/iteration stacks hold live values and iterator
@@ -1113,15 +1124,7 @@ impl Trace for Vm {
         self.for_of_stack.trace(visit);
         self.async_for_of_stack.trace(visit);
         self.destructure_stack.trace(visit);
-        self.destructure_obj_stack.trace(visit);
-        self.destructure_assign_keys.trace(visit);
-        self.yield_star_stack.trace(visit);
-        self.class_stack.trace(visit);
         self.switch_disc.trace(visit);
-        self.pending_disposal.trace(visit);
-        if let Some((env, _)) = &self.pending_catch_disposal {
-            env.trace(visit);
-        }
         self.acc.trace(visit);
         for (value, _) in &self.completion_stack {
             value.trace(visit);
@@ -1132,13 +1135,12 @@ impl Trace for Vm {
         self.var_ref_stack.trace(visit);
         self.call_args.trace(visit);
         self.pending_call.trace(visit);
-        if let Some(error) = &self.pending_throw {
-            error.value.trace(visit);
-        }
         self.current_function.trace(visit);
         self.current_new_target.trace(visit);
-        self.saved_control.trace(visit);
         self.inline_calls.trace(visit);
+        if let Some(cold) = &self.cold {
+            cold.trace(visit);
+        }
     }
 }
 
@@ -1250,6 +1252,29 @@ fn define_fast() -> bool {
 }
 
 impl Vm {
+    /// The cold per-activation state, if any feature has created it.
+    #[inline]
+    pub(crate) fn cold(&self) -> Option<&VmCold> {
+        self.cold.as_deref()
+    }
+
+    /// Mutable access to the cold state when it exists. Read sites that can
+    /// treat an absent state as empty use this; creation sites use
+    /// [`ensure_cold`](Self::ensure_cold).
+    #[inline]
+    pub(crate) fn cold_mut(&mut self) -> Option<&mut VmCold> {
+        self.cold.as_deref_mut()
+    }
+
+    /// The cold state, allocated on first use.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn ensure_cold(&mut self) -> &mut VmCold {
+        self.cold
+            .get_or_insert_with(|| Box::new(VmCold::default()))
+            .as_mut()
+    }
+
     pub fn new(lexical_env: EnvRef, strict: bool) -> Self {
         Self {
             ip: 0,
@@ -1270,7 +1295,6 @@ impl Vm {
             completion: Value::Undefined,
             try_stack: Vec::new(),
             pending: Vec::new(),
-            pending_saves: Vec::new(),
             thrown: None,
             resume_abrupt: None,
             for_of_stepping: false,
@@ -1282,24 +1306,15 @@ impl Vm {
             for_of_boundaries: Vec::new(),
             async_for_of_boundaries: Vec::new(),
             destructure_stack: Vec::new(),
-            destructure_done: Vec::new(),
-            destructure_obj_stack: Vec::new(),
-            destructure_assign_keys: Vec::new(),
-            destructure_excluded: Vec::new(),
-            yield_star_stack: Vec::new(),
-            class_stack: Vec::new(),
             switch_disc: Value::Undefined,
             switch_disc_set: false,
             chain_short: false,
-            pending_disposal: None,
-            pending_catch_disposal: None,
             strict,
             completion_is_empty: true,
             acc: Value::Undefined,
             loop_counter: 0.0,
             loop_num: 0.0,
             builder: Builder::inactive(),
-            saved_builders: Vec::new(),
             completion_stack: Vec::new(),
             list_stack: Vec::new(),
             var_ref_stack: Vec::new(),
@@ -1309,14 +1324,12 @@ impl Vm {
             pending_call: None,
             reg_resume: None,
             pause_ok: false,
-            pause_site: None,
-            pending_throw: None,
             tail_replaced: None,
             current_function: None,
             current_new_target: None,
-            saved_control: Vec::new(),
             inline_calls: Vec::new(),
             reg_self_pcs: Vec::new(),
+            cold: None,
         }
     }
 
@@ -1334,8 +1347,8 @@ impl Vm {
         let control_saved = self.has_control_state();
         let builder_saved = self.builder.owner != usize::MAX;
         if builder_saved {
-            self.saved_builders
-                .push(std::mem::replace(&mut self.builder, Builder::inactive()));
+            let builder = std::mem::replace(&mut self.builder, Builder::inactive());
+            self.ensure_cold().saved_builders.push(builder);
         }
         let scratch = VmScratch {
             ip: self.ip,
@@ -1351,7 +1364,7 @@ impl Vm {
             stack_len: self.stack.len(),
             array_index_len: self.array_index_stack.len(),
             var_ref_len: self.var_ref_stack.len(),
-            class_len: self.class_stack.len(),
+            class_len: self.cold().map_or(0, |cold| cold.class_stack.len()),
             control_saved,
             env_len: self.env_stack.len(),
             env_swapped: false,
@@ -1433,7 +1446,6 @@ impl Vm {
     pub(crate) fn is_control_free(&self) -> bool {
         self.try_stack.is_empty()
             && self.pending.is_empty()
-            && self.pending_saves.is_empty()
             && self.thrown.is_none()
             && self.resume_abrupt.is_none()
             && !self.for_of_stepping
@@ -1445,15 +1457,18 @@ impl Vm {
             && self.for_of_boundaries.is_empty()
             && self.async_for_of_boundaries.is_empty()
             && self.destructure_stack.is_empty()
-            && self.destructure_done.is_empty()
-            && self.destructure_obj_stack.is_empty()
-            && self.destructure_assign_keys.is_empty()
-            && self.destructure_excluded.is_empty()
-            && self.yield_star_stack.is_empty()
             && self.completion_stack.is_empty()
             && self.list_stack.is_empty()
-            && self.pending_disposal.is_none()
-            && self.pending_catch_disposal.is_none()
+            && self.cold().is_none_or(|cold| {
+                cold.pending_saves.is_empty()
+                    && cold.destructure_done.is_empty()
+                    && cold.destructure_obj_stack.is_empty()
+                    && cold.destructure_assign_keys.is_empty()
+                    && cold.destructure_excluded.is_empty()
+                    && cold.yield_star_stack.is_empty()
+                    && cold.pending_disposal.is_none()
+                    && cold.pending_catch_disposal.is_none()
+            })
             && self.env_stack.len() == 1
     }
 
@@ -1464,7 +1479,6 @@ impl Vm {
     pub(crate) fn clear_control_state(&mut self) {
         self.try_stack.clear();
         self.pending.clear();
-        self.pending_saves.clear();
         self.thrown = None;
         self.resume_abrupt = None;
         self.for_of_stepping = false;
@@ -1476,15 +1490,24 @@ impl Vm {
         self.for_of_boundaries.clear();
         self.async_for_of_boundaries.clear();
         self.destructure_stack.clear();
-        self.destructure_done.clear();
-        self.destructure_obj_stack.clear();
-        self.destructure_assign_keys.clear();
-        self.destructure_excluded.clear();
-        self.yield_star_stack.clear();
         self.completion_stack.clear();
         self.list_stack.clear();
-        self.pending_disposal = None;
-        self.pending_catch_disposal = None;
+        let drop_cold = if let Some(cold) = self.cold.as_deref_mut() {
+            cold.pending_saves.clear();
+            cold.destructure_done.clear();
+            cold.destructure_obj_stack.clear();
+            cold.destructure_assign_keys.clear();
+            cold.destructure_excluded.clear();
+            cold.yield_star_stack.clear();
+            cold.pending_disposal = None;
+            cold.pending_catch_disposal = None;
+            cold.is_empty()
+        } else {
+            false
+        };
+        if drop_cold {
+            self.cold = None;
+        }
     }
 
     /// Push the caller's per-activation control state onto `saved_control` and
@@ -1492,10 +1515,10 @@ impl Vm {
     #[cold]
     #[inline(never)]
     fn save_control_state(&mut self) {
-        self.saved_control.push(SavedControl {
+        let mut saved = SavedControl {
             try_stack: std::mem::take(&mut self.try_stack),
             pending: std::mem::take(&mut self.pending),
-            pending_saves: std::mem::take(&mut self.pending_saves),
+            pending_saves: Vec::new(),
             thrown: self.thrown.take(),
             resume_abrupt: self.resume_abrupt.take(),
             for_of_stepping: self.for_of_stepping,
@@ -1507,20 +1530,34 @@ impl Vm {
             for_of_boundaries: std::mem::take(&mut self.for_of_boundaries),
             async_for_of_boundaries: std::mem::take(&mut self.async_for_of_boundaries),
             destructure_stack: std::mem::take(&mut self.destructure_stack),
-            destructure_done: std::mem::take(&mut self.destructure_done),
-            destructure_obj_stack: std::mem::take(&mut self.destructure_obj_stack),
-            destructure_assign_keys: std::mem::take(&mut self.destructure_assign_keys),
-            destructure_excluded: std::mem::take(&mut self.destructure_excluded),
-            yield_star_stack: std::mem::take(&mut self.yield_star_stack),
+            destructure_done: Vec::new(),
+            destructure_obj_stack: Vec::new(),
+            destructure_assign_keys: Vec::new(),
+            destructure_excluded: Vec::new(),
+            yield_star_stack: Vec::new(),
             completion_stack: std::mem::take(&mut self.completion_stack),
             list_stack: std::mem::take(&mut self.list_stack),
-            pending_disposal: self.pending_disposal.take(),
-            pending_catch_disposal: self.pending_catch_disposal.take(),
+            pending_disposal: None,
+            pending_catch_disposal: None,
             env_stack: std::mem::replace(
                 &mut self.env_stack,
                 EnvStack::with_base(self.lexical_env),
             ),
-        });
+        };
+        let mut cold = match self.cold.take() {
+            Some(cold) => cold,
+            None => Box::new(VmCold::default()),
+        };
+        saved.pending_saves = std::mem::take(&mut cold.pending_saves);
+        saved.destructure_done = std::mem::take(&mut cold.destructure_done);
+        saved.destructure_obj_stack = std::mem::take(&mut cold.destructure_obj_stack);
+        saved.destructure_assign_keys = std::mem::take(&mut cold.destructure_assign_keys);
+        saved.destructure_excluded = std::mem::take(&mut cold.destructure_excluded);
+        saved.yield_star_stack = std::mem::take(&mut cold.yield_star_stack);
+        saved.pending_disposal = cold.pending_disposal.take();
+        saved.pending_catch_disposal = cold.pending_catch_disposal.take();
+        cold.saved_control.push(saved);
+        self.cold = Some(cold);
         self.for_of_stepping = false;
         self.async_for_of_stepping = false;
         self.destructure_stepping = false;
@@ -1552,8 +1589,8 @@ impl Vm {
         self.loop_num = scratch.loop_num;
         if scratch.builder_saved {
             self.builder = self
-                .saved_builders
-                .pop()
+                .cold_mut()
+                .and_then(|cold| cold.saved_builders.pop())
                 .expect("an active builder is saved before a nested run");
         } else if self.builder.owner != usize::MAX {
             // The caller had no builder; drop whatever the nested run left.
@@ -1573,7 +1610,9 @@ impl Vm {
         self.stack.truncate(scratch.stack_len);
         self.array_index_stack.truncate(scratch.array_index_len);
         self.var_ref_stack.truncate(scratch.var_ref_len);
-        self.class_stack.truncate(scratch.class_len);
+        if let Some(cold) = self.cold.as_deref_mut() {
+            cold.class_stack.truncate(scratch.class_len);
+        }
         // C1c: restore the caller's saved `env_stack` wholesale, else reset the
         // shared one to the caller's base — but only when the nested run can
         // have moved it (the lane swapped in the callee's environment, or the
@@ -1591,13 +1630,16 @@ impl Vm {
     #[cold]
     #[inline(never)]
     fn restore_control_state(&mut self) {
-        let control = self
+        let mut cold = self
+            .cold
+            .take()
+            .expect("a nested run's saved control state is pushed before it runs");
+        let control = cold
             .saved_control
             .pop()
             .expect("a nested run's saved control state is pushed before it runs");
         self.try_stack = control.try_stack;
         self.pending = control.pending;
-        self.pending_saves = control.pending_saves;
         self.thrown = control.thrown;
         self.resume_abrupt = control.resume_abrupt;
         self.for_of_stepping = control.for_of_stepping;
@@ -1609,16 +1651,18 @@ impl Vm {
         self.for_of_boundaries = control.for_of_boundaries;
         self.async_for_of_boundaries = control.async_for_of_boundaries;
         self.destructure_stack = control.destructure_stack;
-        self.destructure_done = control.destructure_done;
-        self.destructure_obj_stack = control.destructure_obj_stack;
-        self.destructure_assign_keys = control.destructure_assign_keys;
-        self.destructure_excluded = control.destructure_excluded;
-        self.yield_star_stack = control.yield_star_stack;
+        cold.pending_saves = control.pending_saves;
+        cold.destructure_done = control.destructure_done;
+        cold.destructure_obj_stack = control.destructure_obj_stack;
+        cold.destructure_assign_keys = control.destructure_assign_keys;
+        cold.destructure_excluded = control.destructure_excluded;
+        cold.yield_star_stack = control.yield_star_stack;
+        cold.pending_disposal = control.pending_disposal;
+        cold.pending_catch_disposal = control.pending_catch_disposal;
         self.completion_stack = control.completion_stack;
         self.list_stack = control.list_stack;
-        self.pending_disposal = control.pending_disposal;
-        self.pending_catch_disposal = control.pending_catch_disposal;
         self.env_stack = control.env_stack;
+        self.cold = if cold.is_empty() { None } else { Some(cold) };
     }
 
     /// Reset a pooled Vm for a new run (the per-call reuse): the Vec
@@ -1631,6 +1675,9 @@ impl Vm {
         // call's fresh run, which reuses this Vm) does not trace stale
         // frame locals as roots.
         self.clear_frame();
+        // One drop instead of clearing every cold vector: a pooled Vm starts
+        // with no cold state at all.
+        self.cold = None;
         self.ip = 0;
         self.stack.clear();
         self.leaf_frame_base = None;
@@ -1649,7 +1696,6 @@ impl Vm {
         self.completion = Value::Undefined;
         self.try_stack.clear();
         self.pending.clear();
-        self.pending_saves.clear();
         self.thrown = None;
         self.resume_abrupt = None;
         self.for_of_stepping = false;
@@ -1661,23 +1707,14 @@ impl Vm {
         self.for_of_boundaries.clear();
         self.async_for_of_boundaries.clear();
         self.destructure_stack.clear();
-        self.destructure_done.clear();
-        self.destructure_obj_stack.clear();
-        self.destructure_assign_keys.clear();
-        self.destructure_excluded.clear();
-        self.yield_star_stack.clear();
-        self.class_stack.clear();
         self.switch_disc = Value::Undefined;
         self.switch_disc_set = false;
         self.chain_short = false;
-        self.pending_disposal = None;
-        self.pending_catch_disposal = None;
         self.strict = strict;
         self.completion_is_empty = true;
         self.acc = Value::Undefined;
         self.loop_counter = 0.0;
         self.builder = Builder::inactive();
-        self.saved_builders.clear();
         self.completion_stack.clear();
         self.list_stack.clear();
         self.var_ref_stack.clear();
@@ -1687,11 +1724,8 @@ impl Vm {
         self.pending_call = None;
         self.reg_resume = None;
         self.pause_ok = false;
-        self.pause_site = None;
-        self.pending_throw = None;
         self.current_function = None;
         self.current_new_target = None;
-        self.saved_control.clear();
         self.inline_calls.clear();
         self.reg_self_pcs.clear();
     }
@@ -1724,8 +1758,9 @@ impl Vm {
         self.pending_call = None;
         self.reg_resume = None;
         self.pause_ok = false;
-        self.pause_site = None;
-        self.pending_throw = None;
+        // A leaf is gated not to touch cold state; clear it defensively in
+        // case an error path left one behind.
+        self.cold = None;
         self.leaf_frame_base = None;
         self.leaf_frame_offset = 0;
         self.global = None;
@@ -1734,7 +1769,6 @@ impl Vm {
         self.acc = Value::Undefined;
         self.loop_counter = 0.0;
         self.loop_num = 0.0;
-        self.saved_builders.clear();
     }
 
     /// Reset in place for pooling when no running context is available to
@@ -4846,7 +4880,10 @@ impl Vm {
     ) -> Result<VmOutcome, JsError> {
         match resume {
             Resume::Normal(value) => {
-                if self.pending_disposal.is_some() {
+                if self
+                    .cold()
+                    .is_some_and(|cold| cold.pending_disposal.is_some())
+                {
                     // The awaited async-dispose settled: keep driving the
                     // scope disposal.
                     return self.resume_pending_disposal(agent, body, Ok(value));
@@ -4855,7 +4892,10 @@ impl Vm {
                 self.run_inner(agent, body)
             }
             Resume::Throw(value) => {
-                if self.pending_disposal.is_some() {
+                if self
+                    .cold()
+                    .is_some_and(|cold| cold.pending_disposal.is_some())
+                {
                     // A rejected async-dispose is a throwing disposal, folded
                     // into the disposal completion — never routed through the
                     // body's handler table.
@@ -4911,7 +4951,11 @@ impl Vm {
         let mut first_error: Option<JsError> = None;
         while let Some(index) = self.destructure_stack.len().checked_sub(1) {
             let iterator = self.destructure_stack[index].clone();
-            let done = self.destructure_done.get(index).copied().unwrap_or(false);
+            let done = self
+                .cold()
+                .and_then(|cold| cold.destructure_done.get(index))
+                .copied()
+                .unwrap_or(false);
             if !done {
                 if completion_is_return && first_error.is_none() {
                     if let Err(error) = iterator_close(agent, &iterator) {
@@ -4922,11 +4966,15 @@ impl Vm {
                 }
             }
             self.destructure_stack.pop();
-            self.destructure_done.pop();
+            if let Some(cold) = self.cold_mut() {
+                cold.destructure_done.pop();
+            }
         }
-        self.destructure_obj_stack.clear();
-        self.destructure_assign_keys.clear();
-        self.destructure_excluded.clear();
+        if let Some(cold) = self.cold_mut() {
+            cold.destructure_obj_stack.clear();
+            cold.destructure_assign_keys.clear();
+            cold.destructure_excluded.clear();
+        }
         match first_error {
             Some(error) => Err(error),
             None => Ok(()),
@@ -4943,7 +4991,11 @@ impl Vm {
         let mut close_error: Option<JsError> = None;
         while let Some(index) = self.destructure_stack.len().checked_sub(1) {
             let iterator = self.destructure_stack[index].clone();
-            let done = self.destructure_done.get(index).copied().unwrap_or(false);
+            let done = self
+                .cold()
+                .and_then(|cold| cold.destructure_done.get(index))
+                .copied()
+                .unwrap_or(false);
             if !done
                 && let Err(e) = crate::expr::iterator_close_throw(agent, &iterator)
                 && close_error.is_none()
@@ -4951,11 +5003,15 @@ impl Vm {
                 close_error = Some(e);
             }
             self.destructure_stack.pop();
-            self.destructure_done.pop();
+            if let Some(cold) = self.cold_mut() {
+                cold.destructure_done.pop();
+            }
         }
-        self.destructure_obj_stack.clear();
-        self.destructure_assign_keys.clear();
-        self.destructure_excluded.clear();
+        if let Some(cold) = self.cold_mut() {
+            cold.destructure_obj_stack.clear();
+            cold.destructure_assign_keys.clear();
+            cold.destructure_excluded.clear();
+        }
         match close_error {
             Some(error) => Err(error),
             None => Ok(()),
@@ -5113,6 +5169,26 @@ impl Vm {
     /// (`Some` only for a tail-call replacement); the pop restores it.
     #[allow(clippy::too_many_arguments)]
     fn try_push_inline_call(
+        &mut self,
+        agent: &mut Agent,
+        callee: Value,
+        this: Value,
+        arg_start: usize,
+        argc: usize,
+        below: usize,
+        caller: Option<std::rc::Rc<CompiledBody>>,
+    ) -> Result<Option<std::rc::Rc<CompiledBody>>, JsError> {
+        let result =
+            self.try_push_inline_call_impl(agent, callee, this, arg_start, argc, below, caller);
+        match &result {
+            Ok(Some(_)) => crate::call_census::count(crate::call_census::INLINE_PUSH_OK),
+            Ok(None) | Err(_) => crate::call_census::count(crate::call_census::INLINE_PUSH_FAIL),
+        }
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_push_inline_call_impl(
         &mut self,
         agent: &mut Agent,
         callee: Value,
@@ -5469,7 +5545,8 @@ impl Vm {
             // result, a throw starts the handler search from that step, exactly
             // as a callee that threw in place would (`.notes/chromium-facade.md`
             // section 14.4).
-            if let Some(error) = self.pending_throw.take()
+            let pending_throw = self.cold_mut().and_then(|cold| cold.pending_throw.take());
+            if let Some(error) = pending_throw
                 && let Some(outcome) = self.route_step_error(agent, current.get(), error)?
             {
                 return Ok(outcome);
@@ -5724,6 +5801,22 @@ impl Vm {
     /// `Ok(None)` when the callee is not an ordinary certified body the nested
     /// run can serve (the caller then takes `call_inner`).
     fn run_certified_call_nested(
+        &mut self,
+        agent: &mut Agent,
+        callee: &Value,
+        this: Value,
+        arg_start: usize,
+        argc: usize,
+    ) -> Result<Option<Value>, JsError> {
+        let result = self.run_certified_call_nested_impl(agent, callee, this, arg_start, argc);
+        match &result {
+            Ok(Some(_)) => crate::call_census::count(crate::call_census::CERT_NESTED_OK),
+            Ok(None) | Err(_) => crate::call_census::count(crate::call_census::CERT_NESTED_FAIL),
+        }
+        result
+    }
+
+    fn run_certified_call_nested_impl(
         &mut self,
         agent: &mut Agent,
         callee: &Value,
@@ -6048,7 +6141,7 @@ impl Vm {
     /// Park-safe view of the call site: the activation's own result lands
     /// where the call's did (`complete_call`'s truncate-and-push).
     pub(crate) fn take_pause_site(&mut self) -> Option<PauseSite> {
-        self.pause_site.take()
+        self.cold_mut().and_then(|cold| cold.pause_site.take())
     }
 
     /// Land a resumed call's result at the call site it was performing.
@@ -6060,13 +6153,13 @@ impl Vm {
     /// Hand a resumed activation the throw its callee produced, for the driver
     /// to route through the handler table as a throwing call's error is.
     pub(crate) fn set_pending_throw(&mut self, error: JsError) {
-        self.pending_throw = Some(error);
+        self.ensure_cold().pending_throw = Some(error);
     }
 
     /// Remember the call site a stop below this activation interrupted, so the
     /// level this activation parks can deliver the callee's result into it.
     pub(crate) fn set_pause_site(&mut self, arg_start: usize, below: usize) {
-        self.pause_site = Some(PauseSite { arg_start, below });
+        self.ensure_cold().pause_site = Some(PauseSite { arg_start, below });
     }
 
     /// Whether a call record is waiting to be performed — a step withdrew an
@@ -6938,7 +7031,7 @@ impl Vm {
         completion: Completion,
         resume: DisposalResume,
     ) -> Result<Option<VmOutcome>, JsError> {
-        self.pending_disposal = Some(PendingDisposal {
+        self.ensure_cold().pending_disposal = Some(PendingDisposal {
             resources,
             index: 0,
             completion,
@@ -6955,11 +7048,14 @@ impl Vm {
         body: &CompiledBody,
     ) -> Result<Option<VmOutcome>, JsError> {
         loop {
-            let Some(pending) = self.pending_disposal.as_ref() else {
+            let Some(pending) = self.cold().and_then(|cold| cold.pending_disposal.as_ref()) else {
                 return Ok(None);
             };
             if pending.index >= pending.resources.len() {
-                let pending = self.pending_disposal.take().unwrap();
+                let pending = self
+                    .cold_mut()
+                    .and_then(|cold| cold.pending_disposal.take())
+                    .unwrap();
                 let completion = pending.completion;
                 return Ok(match pending.resume {
                     DisposalResume::ApplyCompletion => match completion {
@@ -7004,7 +7100,10 @@ impl Vm {
                 if resource.hint == crate::env::DisposalHint::Sync {
                     // Dispose with an undefined method and sync hint: no call
                     // and no await (spec 9.4.4 steps 1-4).
-                    self.pending_disposal.as_mut().unwrap().index += 1;
+                    self.cold_mut()
+                        .and_then(|cold| cold.pending_disposal.as_mut())
+                        .expect("pending disposal")
+                        .index += 1;
                     continue;
                 }
                 // Async hint: Dispose returns undefined but still
@@ -7018,11 +7117,17 @@ impl Vm {
                 Err(error) => {
                     let value = crate::promise::error_value(agent, &error);
                     self.fold_disposal_error(agent, value)?;
-                    self.pending_disposal.as_mut().unwrap().index += 1;
+                    self.cold_mut()
+                        .and_then(|cold| cold.pending_disposal.as_mut())
+                        .expect("pending disposal")
+                        .index += 1;
                 }
                 Ok(value) => {
                     if resource.hint == crate::env::DisposalHint::Sync {
-                        self.pending_disposal.as_mut().unwrap().index += 1;
+                        self.cold_mut()
+                            .and_then(|cold| cold.pending_disposal.as_mut())
+                            .expect("pending disposal")
+                            .index += 1;
                         continue;
                     }
                     let promise_ctor = agent
@@ -7049,10 +7154,16 @@ impl Vm {
         if let Err(value) = result {
             self.fold_disposal_error(agent, value)?;
         }
-        let Some(pending) = self.pending_disposal.as_mut() else {
+        if self
+            .cold()
+            .is_none_or(|cold| cold.pending_disposal.is_none())
+        {
             return self.run_inner(agent, body);
-        };
-        pending.index += 1;
+        }
+        self.cold_mut()
+            .and_then(|cold| cold.pending_disposal.as_mut())
+            .expect("pending disposal")
+            .index += 1;
         match self.drive_pending_disposal(agent, body)? {
             Some(outcome) => Ok(outcome),
             None => self.run_inner(agent, body),
@@ -7064,8 +7175,8 @@ impl Vm {
     /// (spec 9.4.3 step 1.b).
     fn fold_disposal_error(&mut self, agent: &mut Agent, new_error: Value) -> Result<(), JsError> {
         let pending = self
-            .pending_disposal
-            .as_mut()
+            .cold_mut()
+            .and_then(|cold| cold.pending_disposal.as_mut())
             .ok_or_else(|| JsError::new(ErrorKind::TypeError, "no disposal in flight".into()))?;
         pending.completion = match std::mem::replace(&mut pending.completion, Completion::Empty) {
             Completion::Throw(original) => Completion::Throw(
@@ -8118,6 +8229,7 @@ impl Vm {
                 LeafFrame::Pushed(args),
             );
         }
+        crate::call_census::count(crate::call_census::STEP_LEAF);
         // Cut 34: the leaf's frame is a flat segment on the value stack, so
         // the caller's `frame` is never swapped — no 256-byte copy per call.
         // Slots `0..frame_size` are pushed in order (this slot, params,
@@ -8294,6 +8406,7 @@ impl Vm {
         frame: LeafFrame<'_>,
     ) -> Result<Completion, JsError> {
         let scope = ir.scope.as_ref().expect("a register body is certified");
+        crate::call_census::count(crate::call_census::REG_LEAF);
         // Cut 35 slice 23: capture the caller's offset BEFORE the frame
         // match may set it (`CallerSlots` writes the base into the field).
         let caller_leaf_frame_offset = self.leaf_frame_offset;
@@ -11703,6 +11816,7 @@ impl Vm {
             };
             let value = Self::leaf_completion_result(completion)?;
             self.stack.push(value);
+            crate::call_census::count(crate::call_census::JIT_LEAF);
             return Ok(true);
         }
         self.leaf_frame_base = caller_leaf_frame_base;
@@ -11723,6 +11837,7 @@ impl Vm {
             return Err(ctx.error.take().expect("a pending JIT error is present"));
         }
         self.stack.push(Value::from_bits(result));
+        crate::call_census::count(crate::call_census::JIT_LEAF);
         Ok(true)
     }
 
@@ -12561,7 +12676,7 @@ impl Vm {
                     // Leave the try block's envs on the stack: `CatchBind`
                     // disposes their `using` resources (folding into the
                     // thrown value) before restoring the saved environment.
-                    self.pending_catch_disposal = Some((saved_env, env_depth));
+                    self.ensure_cold().pending_catch_disposal = Some((saved_env, env_depth));
                     self.thrown = Some(value);
                     self.strict = saved_strict;
                     let catch_start = body
@@ -13926,5 +14041,80 @@ fn for_binding_contains_suspension(binding: &ForBinding) -> bool {
     match binding {
         ForBinding::Expr(expr) => expr_contains_suspension(expr),
         ForBinding::VarDecl { init, .. } => init.as_ref().is_some_and(expr_contains_suspension),
+    }
+}
+
+#[cfg(test)]
+mod cold_state_tests {
+    use super::*;
+
+    /// The Vm is copied/moved through pool boxes and hot call paths, so its
+    /// size is a hot-path property. The cold activation fields are all behind
+    /// one `Option<Box<VmCold>>` pointer and the reset drops them in one
+    /// store instead of clearing a dozen vectors per run.
+    #[test]
+    fn the_vm_stays_small_and_keeps_cold_state_out_of_line() {
+        let size = std::mem::size_of::<Vm>();
+        // 1440 bytes before the cold split; ~1048 expected, 1056 measured.
+        assert!(
+            size <= 1056,
+            "Vm grew to {size} bytes; cold activation state belongs behind \
+             Vm::cold so reset drops it with one store"
+        );
+        assert_eq!(
+            std::mem::size_of::<Option<Box<VmCold>>>(),
+            std::mem::size_of::<usize>(),
+            "the cold state must be one pointer wide in Vm"
+        );
+        assert!(
+            std::mem::size_of::<VmCold>() >= 9 * std::mem::size_of::<Vec<Value>>(),
+            "VmCold must carry the moved vectors out of line"
+        );
+    }
+
+    #[test]
+    fn fresh_and_pooled_vms_have_no_cold_state() {
+        let env = new_declarative_environment(None);
+        let mut vm = Vm::new(env, false);
+        assert!(vm.cold.is_none(), "a fresh Vm starts cold-free");
+        let scratch = vm.save_scratch();
+        vm.restore_scratch(scratch);
+        assert!(
+            vm.cold.is_none(),
+            "the hot scratch save must not allocate cold state"
+        );
+        vm.ensure_cold().destructure_done.push(true);
+        vm.ensure_cold().pending_disposal = Some(PendingDisposal {
+            resources: Vec::new(),
+            index: 0,
+            completion: Completion::Empty,
+            resume: DisposalResume::ApplyCompletion,
+        });
+        assert!(vm.cold.is_some());
+        vm.reset(env, false);
+        assert!(vm.cold.is_none(), "reset must drop the cold state");
+
+        let mut agent = Agent::new();
+        agent.initialize_host_defined_realm().unwrap();
+        let mut pooled = agent.take_vm(env, false);
+        assert!(pooled.cold.is_none(), "a fresh pooled Vm is cold-free");
+        pooled.ensure_cold().destructure_done.push(true);
+        agent.return_vm(pooled);
+        let restored = agent.take_vm(env, false);
+        assert!(restored.cold.is_none(), "a returned pooled Vm is cold-free");
+    }
+
+    #[test]
+    fn cold_values_are_traced_when_present() {
+        let mut vm = Vm::new(new_declarative_environment(None), false);
+        let value = Value::String(Handle::new(crux::string::JsString::from_utf8("cold")));
+        vm.ensure_cold().pending_throw =
+            Some(JsError::new(ErrorKind::TypeError, "cold".into()).with_value(value));
+        let mut visited = 0usize;
+        crux::heap::Trace::trace(&vm, &mut |_| visited += 1);
+        assert!(
+            visited >= 1,
+            "the cold pending_throw value must be traced from Vm::trace"
+        );
     }
 }

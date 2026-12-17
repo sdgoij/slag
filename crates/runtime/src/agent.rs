@@ -3294,6 +3294,7 @@ impl Agent {
         lexical_env: crate::env::EnvRef,
         strict: bool,
     ) -> Box<crate::ir::Vm> {
+        crate::call_census::count(crate::call_census::POOL_TAKE);
         match self.roots.vm_pool.borrow_mut().pop() {
             // `return_vm` fully reset the pooled Vm before it was pooled, so
             // only the per-run env and strictness need re-pointing.
@@ -3312,6 +3313,7 @@ impl Agent {
     /// must keep using [`return_vm`](Self::return_vm) — an unwind can leave
     /// the value stack past the call site.
     pub(crate) fn return_leaf_vm(&mut self, mut vm: Box<crate::ir::Vm>) {
+        crate::call_census::count(crate::call_census::POOL_RETURN);
         vm.clean_after_leaf();
         self.roots.vm_pool.borrow_mut().push(vm);
     }
@@ -3319,6 +3321,7 @@ impl Agent {
     /// Return a Vm to the pool after its run finished (the next run reuses
     /// its Vec capacities and inline frame).
     pub(crate) fn return_vm(&mut self, mut vm: Box<crate::ir::Vm>) {
+        crate::call_census::count(crate::call_census::POOL_RETURN);
         // GC-4: the pooled Vm must not trace the finished run's stale state —
         // a frame slot, value-stack entry, or scope-env binding holding a
         // WeakRef/FinalizationRegistry target would keep it alive until the

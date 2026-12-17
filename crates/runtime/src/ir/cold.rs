@@ -679,7 +679,7 @@ impl Vm {
                 // when one of those expressions throws).
                 let saved_strict = self.strict;
                 self.strict = true;
-                self.class_stack.push(ClassEvalState {
+                self.ensure_cold().class_stack.push(ClassEvalState {
                     class_env,
                     class_private_env,
                     outer_private_env,
@@ -690,7 +690,8 @@ impl Vm {
             }
             Step::ClassHeritage => {
                 let value = self.pop();
-                let Some(state) = self.class_stack.last_mut() else {
+                let Some(state) = self.cold_mut().and_then(|cold| cold.class_stack.last_mut())
+                else {
                     return Err(JsError::new(
                         ErrorKind::SyntaxError,
                         "ClassHeritage without a pending class".into(),
@@ -721,12 +722,15 @@ impl Vm {
                     keys.push(Some(key));
                 }
                 keys.reverse();
-                let state = self.class_stack.pop().ok_or_else(|| {
-                    JsError::new(
-                        ErrorKind::SyntaxError,
-                        "ClassFinish without a pending class".into(),
-                    )
-                })?;
+                let state = self
+                    .cold_mut()
+                    .and_then(|cold| cold.class_stack.pop())
+                    .ok_or_else(|| {
+                        JsError::new(
+                            ErrorKind::SyntaxError,
+                            "ClassFinish without a pending class".into(),
+                        )
+                    })?;
                 self.lexical_env = state.outer_env;
                 self.strict = state.saved_strict;
                 if let Ok(mut context) = agent.running_context_mut() {
@@ -772,7 +776,7 @@ impl Vm {
                 let value = self.pop();
                 let iterator = get_iterator(agent, &value)?;
                 self.destructure_stack.push(iterator);
-                self.destructure_done.push(false);
+                self.ensure_cold().destructure_done.push(false);
             }
             Step::DestructureNext => {
                 let index = self.destructure_stack.len().checked_sub(1).ok_or_else(|| {
@@ -784,7 +788,12 @@ impl Vm {
                 // An exhausted iterator is not stepped again (spec
                 // 13.15.5.5 step 1); the element still receives
                 // *undefined* so its default initializer can run.
-                if self.destructure_done.get(index).copied().unwrap_or(false) {
+                if self
+                    .cold()
+                    .and_then(|cold| cold.destructure_done.get(index))
+                    .copied()
+                    .unwrap_or(false)
+                {
                     self.stack.push(Value::Undefined);
                 } else {
                     let iterator = self.destructure_stack[index].clone();
@@ -802,7 +811,7 @@ impl Vm {
                             // The iterator is exhausted but the element still
                             // receives *undefined*: a default initializer must
                             // run (and may suspend) even after exhaustion.
-                            self.destructure_done[index] = true;
+                            self.ensure_cold().destructure_done[index] = true;
                             self.stack.push(Value::Undefined);
                         }
                         Err(error) => return Err(error),
@@ -828,7 +837,12 @@ impl Vm {
                 let mut collected = Vec::new();
                 // An exhausted iterator collects nothing without stepping
                 // again (spec 13.15.5.5 RestElement step 1).
-                let stepped = if self.destructure_done.get(index).copied().unwrap_or(false) {
+                let stepped = if self
+                    .cold()
+                    .and_then(|cold| cold.destructure_done.get(index))
+                    .copied()
+                    .unwrap_or(false)
+                {
                     Ok(())
                 } else {
                     // An abrupt step during the rest collection leaves the
@@ -850,7 +864,9 @@ impl Vm {
                     Err(error) => return Err(error),
                 }
                 self.destructure_stack.pop();
-                self.destructure_done.pop();
+                if let Some(cold) = self.cold_mut() {
+                    cold.destructure_done.pop();
+                }
                 let array = crate::builtins::array::array_from_values(agent, &collected)?;
                 self.stack.push(array);
             }
@@ -862,29 +878,41 @@ impl Vm {
                         "Cannot destructure null or undefined".into(),
                     ));
                 }
-                self.destructure_obj_stack.push(value);
-                self.destructure_excluded.push(Vec::new());
+                let cold = self.ensure_cold();
+                cold.destructure_obj_stack.push(value);
+                cold.destructure_excluded.push(Vec::new());
             }
             Step::DestructureObjKey { key } => {
-                let object = self.destructure_obj_stack.last().cloned().ok_or_else(|| {
-                    JsError::new(
-                        ErrorKind::SyntaxError,
-                        "DestructureObjKey without an object".into(),
-                    )
-                })?;
+                let object = self
+                    .cold()
+                    .and_then(|cold| cold.destructure_obj_stack.last())
+                    .cloned()
+                    .ok_or_else(|| {
+                        JsError::new(
+                            ErrorKind::SyntaxError,
+                            "DestructureObjKey without an object".into(),
+                        )
+                    })?;
                 let value = crate::context::get_property_key(agent, &object, key, object)?;
                 self.stack.push(value);
             }
             Step::DestructureObjKeyComputed => {
                 let key = self.pop();
-                let object = self.destructure_obj_stack.last().cloned().ok_or_else(|| {
-                    JsError::new(
-                        ErrorKind::SyntaxError,
-                        "DestructureObjKeyComputed without an object".into(),
-                    )
-                })?;
+                let object = self
+                    .cold()
+                    .and_then(|cold| cold.destructure_obj_stack.last())
+                    .cloned()
+                    .ok_or_else(|| {
+                        JsError::new(
+                            ErrorKind::SyntaxError,
+                            "DestructureObjKeyComputed without an object".into(),
+                        )
+                    })?;
                 let key = crate::context::to_property_key(agent, &key)?;
-                if let Some(frame) = self.destructure_excluded.last_mut() {
+                if let Some(frame) = self
+                    .cold_mut()
+                    .and_then(|cold| cold.destructure_excluded.last_mut())
+                {
                     frame.push(key.clone());
                 }
                 let value = crate::context::get_property_key(agent, &object, &key, object)?;
@@ -892,37 +920,54 @@ impl Vm {
             }
             Step::DestructureObjKeyStore => {
                 let key = self.pop();
-                self.destructure_assign_keys.push(key);
+                self.ensure_cold().destructure_assign_keys.push(key);
             }
             Step::DestructureObjKeyGet => {
-                let key = self.destructure_assign_keys.pop().ok_or_else(|| {
-                    JsError::new(
-                        ErrorKind::SyntaxError,
-                        "DestructureObjKeyGet without a stored key".into(),
-                    )
-                })?;
-                let object = self.destructure_obj_stack.last().cloned().ok_or_else(|| {
-                    JsError::new(
-                        ErrorKind::SyntaxError,
-                        "DestructureObjKeyGet without an object".into(),
-                    )
-                })?;
+                let key = self
+                    .cold_mut()
+                    .and_then(|cold| cold.destructure_assign_keys.pop())
+                    .ok_or_else(|| {
+                        JsError::new(
+                            ErrorKind::SyntaxError,
+                            "DestructureObjKeyGet without a stored key".into(),
+                        )
+                    })?;
+                let object = self
+                    .cold()
+                    .and_then(|cold| cold.destructure_obj_stack.last())
+                    .cloned()
+                    .ok_or_else(|| {
+                        JsError::new(
+                            ErrorKind::SyntaxError,
+                            "DestructureObjKeyGet without an object".into(),
+                        )
+                    })?;
                 let key = crate::context::to_property_key(agent, &key)?;
-                if let Some(frame) = self.destructure_excluded.last_mut() {
+                if let Some(frame) = self
+                    .cold_mut()
+                    .and_then(|cold| cold.destructure_excluded.last_mut())
+                {
                     frame.push(key.clone());
                 }
                 let value = crate::context::get_property_key(agent, &object, &key, object)?;
                 self.stack.push(value);
             }
             Step::DestructureObjRest { excluded } => {
-                let object = self.destructure_obj_stack.last().cloned().ok_or_else(|| {
-                    JsError::new(
-                        ErrorKind::SyntaxError,
-                        "DestructureObjRest without an object".into(),
-                    )
-                })?;
+                let object = self
+                    .cold()
+                    .and_then(|cold| cold.destructure_obj_stack.last())
+                    .cloned()
+                    .ok_or_else(|| {
+                        JsError::new(
+                            ErrorKind::SyntaxError,
+                            "DestructureObjRest without an object".into(),
+                        )
+                    })?;
                 let mut all = excluded.clone();
-                if let Some(frame) = self.destructure_excluded.last() {
+                if let Some(frame) = self
+                    .cold()
+                    .and_then(|cold| cold.destructure_excluded.last())
+                {
                     all.extend(frame.iter().cloned());
                 }
                 let rest = crate::binding::rest_object(agent)?;
@@ -935,20 +980,28 @@ impl Vm {
             }
             Step::DestructureClose => {
                 if let Some(index) = self.destructure_stack.len().checked_sub(1) {
-                    let done = self.destructure_done.get(index).copied().unwrap_or(false);
+                    let done = self
+                        .cold()
+                        .and_then(|cold| cold.destructure_done.get(index))
+                        .copied()
+                        .unwrap_or(false);
                     // Pop before closing: a throwing `return` then reaches
                     // `run_inner` with an empty destructure stack, so the
                     // error-path close does not close it a second time.
                     let iterator = self.destructure_stack.pop().unwrap();
-                    self.destructure_done.pop();
+                    if let Some(cold) = self.cold_mut() {
+                        cold.destructure_done.pop();
+                    }
                     if !done {
                         iterator_close(agent, &iterator)?;
                     }
                 }
             }
             Step::DestructureObjEnd => {
-                self.destructure_obj_stack.pop();
-                self.destructure_excluded.pop();
+                if let Some(cold) = self.cold_mut() {
+                    cold.destructure_obj_stack.pop();
+                    cold.destructure_excluded.pop();
+                }
             }
             // The dispatcher's or-pattern admits only this family's
             // variants; anything else is a wiring mistake, not a case.
@@ -988,14 +1041,14 @@ impl Vm {
                         CtlResult::Done(outcome) => return Ok(StepControl::Outcome(outcome)),
                     },
                 };
-                self.yield_star_stack.push(YieldStarState {
+                self.ensure_cold().yield_star_stack.push(YieldStarState {
                     iterator,
                     received: Value::Undefined,
                     resumed_return: false,
                 });
             }
             Step::YieldStarNext { done } => {
-                let Some(state) = self.yield_star_stack.last() else {
+                let Some(state) = self.cold().and_then(|cold| cold.yield_star_stack.last()) else {
                     return Err(JsError::new(
                         ErrorKind::SyntaxError,
                         "YieldStarNext without a delegation".into(),
@@ -1048,7 +1101,9 @@ impl Vm {
                             CtlResult::Done(outcome) => return Ok(StepControl::Outcome(outcome)),
                         },
                     };
-                    self.yield_star_stack.pop();
+                    if let Some(cold) = self.cold_mut() {
+                        cold.yield_star_stack.pop();
+                    }
                     self.stack.push(value);
                     self.ip = *done;
                 } else {
@@ -1066,13 +1121,17 @@ impl Vm {
                 let received = self.pop();
                 match self.resume_abrupt.take() {
                     None => {
-                        if let Some(state) = self.yield_star_stack.last_mut() {
+                        if let Some(state) = self
+                            .cold_mut()
+                            .and_then(|cold| cold.yield_star_stack.last_mut())
+                        {
                             state.received = received;
                         }
                         self.ip = *loop_top;
                     }
                     Some(ResumeAbrupt::Throw(value)) => {
-                        let Some(state) = self.yield_star_stack.last() else {
+                        let Some(state) = self.cold().and_then(|cold| cold.yield_star_stack.last())
+                        else {
                             return Err(JsError::new(
                                 ErrorKind::SyntaxError,
                                 "YieldStarResume without a delegation".into(),
@@ -1146,7 +1205,9 @@ impl Vm {
                                         }
                                     },
                                 };
-                                self.yield_star_stack.pop();
+                                if let Some(cold) = self.cold_mut() {
+                                    cold.yield_star_stack.pop();
+                                }
                                 self.stack.push(value);
                                 self.ip = *done;
                             } else {
@@ -1166,7 +1227,9 @@ impl Vm {
                                     }
                                 }
                             }
-                            self.yield_star_stack.pop();
+                            if let Some(cold) = self.cold_mut() {
+                                cold.yield_star_stack.pop();
+                            }
                             let violation = JsError::new(
                                 ErrorKind::TypeError,
                                 "yield* protocol violation: iterator has no throw method".into(),
@@ -1180,7 +1243,8 @@ impl Vm {
                         }
                     }
                     Some(ResumeAbrupt::Return(value)) => {
-                        let Some(state) = self.yield_star_stack.last() else {
+                        let Some(state) = self.cold().and_then(|cold| cold.yield_star_stack.last())
+                        else {
                             return Err(JsError::new(
                                 ErrorKind::SyntaxError,
                                 "YieldStarResume without a delegation".into(),
@@ -1257,7 +1321,9 @@ impl Vm {
                                         }
                                     },
                                 };
-                                self.yield_star_stack.pop();
+                                if let Some(cold) = self.cold_mut() {
+                                    cold.yield_star_stack.pop();
+                                }
                                 match self.control_transfer(agent, body, Ctl::Return { value })? {
                                     CtlResult::Continue => return Ok(StepControl::Next),
                                     CtlResult::Done(outcome) => {
@@ -1272,7 +1338,9 @@ impl Vm {
                             // No return method: the delegation completes
                             // with the return completion carrying the
                             // received value (spec 15.5.5 return case).
-                            self.yield_star_stack.pop();
+                            if let Some(cold) = self.cold_mut() {
+                                cold.yield_star_stack.pop();
+                            }
                             match self.control_transfer(agent, body, Ctl::Return { value })? {
                                 CtlResult::Continue => return Ok(StepControl::Next),
                                 CtlResult::Done(outcome) => {
@@ -1286,14 +1354,14 @@ impl Vm {
             Step::AsyncYieldStarBegin => {
                 let value = self.pop();
                 let iterator = get_async_iterator_record(agent, &value)?;
-                self.yield_star_stack.push(YieldStarState {
+                self.ensure_cold().yield_star_stack.push(YieldStarState {
                     iterator,
                     received: Value::Undefined,
                     resumed_return: false,
                 });
             }
             Step::AsyncYieldStarNext { done: _ } => {
-                let Some(state) = self.yield_star_stack.last() else {
+                let Some(state) = self.cold().and_then(|cold| cold.yield_star_stack.last()) else {
                     return Err(JsError::new(
                         ErrorKind::SyntaxError,
                         "AsyncYieldStarNext without a delegation".into(),
@@ -1341,10 +1409,12 @@ impl Vm {
                         },
                     };
                     let resumed_return = self
-                        .yield_star_stack
-                        .last()
+                        .cold()
+                        .and_then(|cold| cold.yield_star_stack.last())
                         .is_some_and(|state| state.resumed_return);
-                    self.yield_star_stack.pop();
+                    if let Some(cold) = self.cold_mut() {
+                        cold.yield_star_stack.pop();
+                    }
                     if resumed_return {
                         // spec 15.5.5 return case: a done return result
                         // completes the body with a return completion of
@@ -1378,7 +1448,10 @@ impl Vm {
                 let received = self.pop();
                 match self.resume_abrupt.take() {
                     None => {
-                        if let Some(state) = self.yield_star_stack.last_mut() {
+                        if let Some(state) = self
+                            .cold_mut()
+                            .and_then(|cold| cold.yield_star_stack.last_mut())
+                        {
                             state.received = received;
                             state.resumed_return = false;
                         }
@@ -1386,7 +1459,9 @@ impl Vm {
                     }
                     Some(ResumeAbrupt::Throw(value)) => {
                         let (iterator,) = {
-                            let Some(state) = self.yield_star_stack.last() else {
+                            let Some(state) =
+                                self.cold().and_then(|cold| cold.yield_star_stack.last())
+                            else {
                                 return Err(JsError::new(
                                     ErrorKind::SyntaxError,
                                     "AsyncYieldStarResume without a delegation".into(),
@@ -1394,7 +1469,10 @@ impl Vm {
                             };
                             (state.iterator.clone(),)
                         };
-                        if let Some(state) = self.yield_star_stack.last_mut() {
+                        if let Some(state) = self
+                            .cold_mut()
+                            .and_then(|cold| cold.yield_star_stack.last_mut())
+                        {
                             state.resumed_return = false;
                         }
                         let throw_method = crate::context::get_property(
@@ -1416,7 +1494,9 @@ impl Vm {
                             )));
                         }
                         iterator_close(agent, &iterator)?;
-                        self.yield_star_stack.pop();
+                        if let Some(cold) = self.cold_mut() {
+                            cold.yield_star_stack.pop();
+                        }
                         // spec 15.5.5 throw case, no-throw branch: after
                         // closing, the protocol violation is a TypeError.
                         let violation = JsError::new(
@@ -1430,7 +1510,9 @@ impl Vm {
                     }
                     Some(ResumeAbrupt::Return(value)) => {
                         let iterator = {
-                            let Some(state) = self.yield_star_stack.last() else {
+                            let Some(state) =
+                                self.cold().and_then(|cold| cold.yield_star_stack.last())
+                            else {
                                 return Err(JsError::new(
                                     ErrorKind::SyntaxError,
                                     "AsyncYieldStarResume without a delegation".into(),
@@ -1438,7 +1520,10 @@ impl Vm {
                             };
                             state.iterator.clone()
                         };
-                        if let Some(state) = self.yield_star_stack.last_mut() {
+                        if let Some(state) = self
+                            .cold_mut()
+                            .and_then(|cold| cold.yield_star_stack.last_mut())
+                        {
                             state.resumed_return = true;
                         }
                         let return_method = crate::context::get_property(
@@ -1459,7 +1544,9 @@ impl Vm {
                                 Suspension::Await(inner),
                             )));
                         }
-                        self.yield_star_stack.pop();
+                        if let Some(cold) = self.cold_mut() {
+                            cold.yield_star_stack.pop();
+                        }
                         // spec 15.5.5 return case step b: no return
                         // method — await the received value, then return
                         // it (the driver resumes with `Resume::Return`).
@@ -2389,7 +2476,8 @@ impl Vm {
                 // an enclosing one).
                 let saved_len = self.pending.len();
                 let saved_top = self.pending.last().cloned();
-                if let Some(entry) = self
+                let cold = self.ensure_cold();
+                if let Some(entry) = cold
                     .pending_saves
                     .iter_mut()
                     .find(|(key, _, _)| key == handler)
@@ -2397,7 +2485,7 @@ impl Vm {
                     entry.1 = saved_len;
                     entry.2 = saved_top;
                 } else {
-                    self.pending_saves.push((*handler, saved_len, saved_top));
+                    cold.pending_saves.push((*handler, saved_len, saved_top));
                 }
             }
             Step::RestoreCompletion { handler } => {
@@ -2405,12 +2493,13 @@ impl Vm {
                     self.completion = value;
                     self.completion_is_empty = empty;
                 }
-                if let Some(position) = self
-                    .pending_saves
-                    .iter()
-                    .position(|(key, _, _)| key == handler)
-                {
-                    let (_, saved_len, saved_top) = self.pending_saves.swap_remove(position);
+                let removed = self.cold_mut().and_then(|cold| {
+                    cold.pending_saves
+                        .iter()
+                        .position(|(key, _, _)| key == handler)
+                        .map(|position| cold.pending_saves.swap_remove(position))
+                });
+                if let Some((_, saved_len, saved_top)) = removed {
                     if self.pending.len() > saved_len {
                         self.pending.truncate(saved_len);
                     }
@@ -3227,7 +3316,10 @@ impl Vm {
                 // their `using` resources first, folding into the thrown
                 // value (spec 9.4.3 on the try block's abrupt
                 // completion), so the catch observes the folded error.
-                if let Some((saved_env, depth)) = self.pending_catch_disposal.take() {
+                if let Some((saved_env, depth)) = self
+                    .cold_mut()
+                    .and_then(|cold| cold.pending_catch_disposal.take())
+                {
                     let mut resources = Vec::new();
                     for index in (depth..self.env_stack.len()).rev() {
                         if let Some(env) = self.env_stack.get(index) {

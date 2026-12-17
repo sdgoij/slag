@@ -241,7 +241,10 @@ phase-1 expectation are revised.
   Fixes `promise_churn` (−6–10%) and improves closure/object corpus rows (−0.6 to −5.8%);
   Octane is neutral within noise (five-rep vs `7825343a`: deltablue −4.2%, gbemu −0.4%,
   box2d +2.5%, richards +0.6%).
-- **Next**: decide whether to close phase 5 (boxing/shrinking has delivered class-320/512
-  aligned layouts and corpus wins, but Octane deltas are small/noisy) and move to phase 6
-  (activation/call model), or attempt the immutable function-record split. P3 capture/simple-loop
-  work remains a contained follow-up.
+- **Phase 6 prerequisites landed 2026-12-17**: `SLAG_CALL_CENSUS` counts the call lanes at
+  exit; `VmCold` moves 13 cold fields behind `Option<Box<VmCold>>`, `Vm` 1440→1056 B, reset
+  drops the cold box. Census: calls corpus pooled `pool_take=48k` vs `jit_leaf=992k`; raytrace
+  `pool_take=2.96M` (pooled ladder dominant). VM performance neutral within noise. Gates green.
+- **Next**: phase 6 activation-stack slice starting with args/locals for non-resumable,
+  control-free ordinary calls (pooled-ladder rows like raytrace); keep suspension/control/JIT
+  lanes on owned Vm. P3 capture/simple-loop work remains a contained follow-up.

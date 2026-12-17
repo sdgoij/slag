@@ -426,3 +426,22 @@ class. VM: `builtins/promise_churn` 24-rep 3.982→3.576 ms (−10%) and subset
 vs the class-320 base: deltablue −3.1%, gbemu −2.1%, box2d +0.7%, richards
 −2.3%). Landed for the corpus wins and the aligned Function class; guard pins
 `Function == 488`, `JsObject == 304`.
+
+## 2026-12-17 — phase 6 prerequisites: call census and VmCold
+
+Added `SLAG_CALL_CENSUS` (once-read env seam; relaxed counters for step/reg/JIT
+leaf, same-stack push, certified nested, pooled take/return; dumps one
+`call-census` line at exit). Census on the calls corpus: `jit_leaf=991814`,
+`cert_nested_ok=13372`, `cert_nested_fail=14161`, `pool_take=48171` — the pooled
+ladder is a small fraction there. Raytrace: `pool_take=2960692`, `pool_return`
+matching, `inline_push_fail=621898`, `cert_nested_fail=758702` — the pooled
+ladder is the dominant call path on that row.
+
+Split 13 cold fields out of `Vm` into `Option<Box<VmCold>>` (`pending_saves`,
+destructure state, `yield_star_stack`, `class_stack`, `saved_builders`,
+`saved_control`, disposal/pause/throw state). `Vm` 1440→**1056 B**; `Vm::reset`
+drops the cold box instead of clearing those headers when absent; no JIT offset
+field moved. No semantic change; gates runtime 1241, jit 435, crux 320, corpus
+83 rows `mismatches=0`, clippy/fmt clean. VM performance was neutral within
+noise: raytrace 480→484 (6-rep); deltablue +0.9%, gbemu −1.8% (3-rep); closure
+subset mixed (−3.9% promise, +4.6% frame_render, others ±2%).

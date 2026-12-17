@@ -1823,6 +1823,12 @@ pub fn dump_closure_phases() {
     crate::function::phases::dump();
 }
 
+/// Print the call-path census (`SLAG_CALL_CENSUS=1`): one compact line of
+/// process-wide lane counts. Inert unless the variable is set.
+pub fn dump_call_census() {
+    crate::call_census::dump();
+}
+
 /// The runtime's slow-path table, installed into every `JitHook`.
 pub static JIT_SLOW_PATHS: JitSlowPaths = JitSlowPaths {
     binary_slow,
@@ -6897,7 +6903,8 @@ extern "C" fn save_completion(ctx: *mut c_void, handler: u64) -> u64 {
     let handler = handler as usize;
     let saved_len = vm.pending.len();
     let saved_top = vm.pending.last().cloned();
-    if let Some(entry) = vm
+    let cold = vm.ensure_cold();
+    if let Some(entry) = cold
         .pending_saves
         .iter_mut()
         .find(|(key, _, _)| *key == handler)
@@ -6905,7 +6912,7 @@ extern "C" fn save_completion(ctx: *mut c_void, handler: u64) -> u64 {
         entry.1 = saved_len;
         entry.2 = saved_top;
     } else {
-        vm.pending_saves.push((handler, saved_len, saved_top));
+        cold.pending_saves.push((handler, saved_len, saved_top));
     }
     Value::Undefined.bits()
 }
@@ -6914,12 +6921,13 @@ extern "C" fn restore_completion(ctx: *mut c_void, handler: u64) -> u64 {
     let ctx = unsafe { ctx_of(ctx) };
     let vm = unsafe { &mut *ctx.vm };
     let handler = handler as usize;
-    if let Some(position) = vm
-        .pending_saves
-        .iter()
-        .position(|(key, _, _)| *key == handler)
-    {
-        let (_, saved_len, saved_top) = vm.pending_saves.swap_remove(position);
+    let removed = vm.cold_mut().and_then(|cold| {
+        cold.pending_saves
+            .iter()
+            .position(|(key, _, _)| *key == handler)
+            .map(|position| cold.pending_saves.swap_remove(position))
+    });
+    if let Some((_, saved_len, saved_top)) = removed {
         if vm.pending.len() > saved_len {
             vm.pending.truncate(saved_len);
         }
@@ -6943,7 +6951,10 @@ extern "C" fn catch_bind(ctx: *mut c_void, step: u64) -> u64 {
     // A caught throw discarded the try block's envs: restore to the try
     // entry state (a certified body's envs hold no `using` resources, so
     // there is nothing to dispose) before binding the parameter.
-    if let Some((saved_env, depth)) = vm.pending_catch_disposal.take() {
+    if let Some((saved_env, depth)) = vm
+        .cold_mut()
+        .and_then(|cold| cold.pending_catch_disposal.take())
+    {
         vm.restore_env(saved_env, depth);
     }
     let thrown = vm.thrown.take().unwrap_or(Value::Undefined);
@@ -7369,7 +7380,7 @@ extern "C" fn destructure_begin(ctx: *mut c_void, value: u64) -> u64 {
     match crate::expr::get_iterator(agent, &value) {
         Ok(iterator) => {
             vm.destructure_stack.push(iterator);
-            vm.destructure_done.push(false);
+            vm.ensure_cold().destructure_done.push(false);
             Value::Undefined.bits()
         }
         Err(error) => slow_error(ctx, error),
@@ -7397,7 +7408,12 @@ extern "C" fn destructure_next(ctx: *mut c_void) -> u64 {
     };
     // An exhausted iterator is not stepped again (spec 13.15.5.5 step 1);
     // the element still receives *undefined* so its default can run.
-    if vm.destructure_done.get(index).copied().unwrap_or(false) {
+    if vm
+        .cold()
+        .and_then(|cold| cold.destructure_done.get(index))
+        .copied()
+        .unwrap_or(false)
+    {
         return Value::Undefined.bits();
     }
     let iterator = vm.destructure_stack[index].clone();
@@ -7409,7 +7425,7 @@ extern "C" fn destructure_next(ctx: *mut c_void) -> u64 {
         }
         Ok(None) => {
             vm.destructure_stepping = false;
-            vm.destructure_done[index] = true;
+            vm.ensure_cold().destructure_done[index] = true;
             Value::Undefined.bits()
         }
         Err(error) => slow_error(ctx, error),
@@ -7438,7 +7454,12 @@ extern "C" fn destructure_rest(ctx: *mut c_void) -> u64 {
     let mut collected = Vec::new();
     // An exhausted iterator collects nothing without stepping again (spec
     // 13.15.5.5 RestElement step 1).
-    if !vm.destructure_done.get(index).copied().unwrap_or(false) {
+    if !vm
+        .cold()
+        .and_then(|cold| cold.destructure_done.get(index))
+        .copied()
+        .unwrap_or(false)
+    {
         vm.destructure_stepping = true;
         loop {
             match crate::expr::iterator_step(agent, &iterator) {
@@ -7450,7 +7471,9 @@ extern "C" fn destructure_rest(ctx: *mut c_void) -> u64 {
     }
     vm.destructure_stepping = false;
     vm.destructure_stack.pop();
-    vm.destructure_done.pop();
+    if let Some(cold) = vm.cold_mut() {
+        cold.destructure_done.pop();
+    }
     match crate::builtins::array::array_from_values(agent, &collected) {
         Ok(value) => value.bits(),
         Err(error) => slow_error(ctx, error),
@@ -7473,8 +7496,9 @@ extern "C" fn destructure_obj_coercible(ctx: *mut c_void, value: u64) -> u64 {
             ),
         );
     }
-    vm.destructure_obj_stack.push(value);
-    vm.destructure_excluded.push(Vec::new());
+    let cold = vm.ensure_cold();
+    cold.destructure_obj_stack.push(value);
+    cold.destructure_excluded.push(Vec::new());
     Value::Undefined.bits()
 }
 
@@ -7493,7 +7517,11 @@ extern "C" fn destructure_obj_key(ctx: *mut c_void, step: u64) -> u64 {
             ),
         );
     };
-    let Some(object) = vm.destructure_obj_stack.last().cloned() else {
+    let Some(object) = vm
+        .cold()
+        .and_then(|cold| cold.destructure_obj_stack.last())
+        .cloned()
+    else {
         return slow_error(
             ctx,
             JsError::new(
@@ -7515,7 +7543,11 @@ extern "C" fn destructure_obj_key_computed(ctx: *mut c_void, key: u64) -> u64 {
     let agent = unsafe { &mut *ctx.agent };
     let vm = unsafe { &mut *ctx.vm };
     let key = Value::from_bits(key);
-    let Some(object) = vm.destructure_obj_stack.last().cloned() else {
+    let Some(object) = vm
+        .cold()
+        .and_then(|cold| cold.destructure_obj_stack.last())
+        .cloned()
+    else {
         return slow_error(
             ctx,
             JsError::new(
@@ -7526,7 +7558,10 @@ extern "C" fn destructure_obj_key_computed(ctx: *mut c_void, key: u64) -> u64 {
     };
     match crate::context::to_property_key(agent, &key) {
         Ok(key) => {
-            if let Some(frame) = vm.destructure_excluded.last_mut() {
+            if let Some(frame) = vm
+                .cold_mut()
+                .and_then(|cold| cold.destructure_excluded.last_mut())
+            {
                 frame.push(key.clone());
             }
             match crate::context::get_property_key(agent, &object, &key, object) {
@@ -7545,7 +7580,9 @@ extern "C" fn destructure_obj_key_computed(ctx: *mut c_void, key: u64) -> u64 {
 extern "C" fn destructure_obj_key_store(ctx: *mut c_void, key: u64) -> u64 {
     let ctx = unsafe { ctx_of(ctx) };
     let vm = unsafe { &mut *ctx.vm };
-    vm.destructure_assign_keys.push(Value::from_bits(key));
+    vm.ensure_cold()
+        .destructure_assign_keys
+        .push(Value::from_bits(key));
     Value::Undefined.bits()
 }
 
@@ -7555,7 +7592,10 @@ extern "C" fn destructure_obj_key_get(ctx: *mut c_void) -> u64 {
     let ctx = unsafe { ctx_of(ctx) };
     let agent = unsafe { &mut *ctx.agent };
     let vm = unsafe { &mut *ctx.vm };
-    let Some(key) = vm.destructure_assign_keys.pop() else {
+    let Some(key) = vm
+        .cold_mut()
+        .and_then(|cold| cold.destructure_assign_keys.pop())
+    else {
         return slow_error(
             ctx,
             JsError::new(
@@ -7564,7 +7604,11 @@ extern "C" fn destructure_obj_key_get(ctx: *mut c_void) -> u64 {
             ),
         );
     };
-    let Some(object) = vm.destructure_obj_stack.last().cloned() else {
+    let Some(object) = vm
+        .cold()
+        .and_then(|cold| cold.destructure_obj_stack.last())
+        .cloned()
+    else {
         return slow_error(
             ctx,
             JsError::new(
@@ -7575,7 +7619,10 @@ extern "C" fn destructure_obj_key_get(ctx: *mut c_void) -> u64 {
     };
     match crate::context::to_property_key(agent, &key) {
         Ok(key) => {
-            if let Some(frame) = vm.destructure_excluded.last_mut() {
+            if let Some(frame) = vm
+                .cold_mut()
+                .and_then(|cold| cold.destructure_excluded.last_mut())
+            {
                 frame.push(key.clone());
             }
             match crate::context::get_property_key(agent, &object, &key, object) {
@@ -7604,7 +7651,11 @@ extern "C" fn destructure_obj_rest(ctx: *mut c_void, step: u64) -> u64 {
             ),
         );
     };
-    let Some(object) = vm.destructure_obj_stack.last().cloned() else {
+    let Some(object) = vm
+        .cold()
+        .and_then(|cold| cold.destructure_obj_stack.last())
+        .cloned()
+    else {
         return slow_error(
             ctx,
             JsError::new(
@@ -7614,7 +7665,7 @@ extern "C" fn destructure_obj_rest(ctx: *mut c_void, step: u64) -> u64 {
         );
     };
     let mut all = excluded.clone();
-    if let Some(frame) = vm.destructure_excluded.last() {
+    if let Some(frame) = vm.cold().and_then(|cold| cold.destructure_excluded.last()) {
         all.extend(frame.iter().cloned());
     }
     match crate::binding::rest_object(agent) {
@@ -7639,9 +7690,15 @@ extern "C" fn destructure_close(ctx: *mut c_void) -> u64 {
     let Some(index) = vm.destructure_stack.len().checked_sub(1) else {
         return Value::Undefined.bits();
     };
-    let done = vm.destructure_done.get(index).copied().unwrap_or(false);
+    let done = vm
+        .cold()
+        .and_then(|cold| cold.destructure_done.get(index))
+        .copied()
+        .unwrap_or(false);
     let iterator = vm.destructure_stack.pop().unwrap();
-    vm.destructure_done.pop();
+    if let Some(cold) = vm.cold_mut() {
+        cold.destructure_done.pop();
+    }
     if !done && let Err(error) = crate::expr::iterator_close(agent, &iterator) {
         return slow_error(ctx, error);
     }
@@ -7653,8 +7710,10 @@ extern "C" fn destructure_close(ctx: *mut c_void) -> u64 {
 extern "C" fn destructure_obj_end(ctx: *mut c_void) -> u64 {
     let ctx = unsafe { ctx_of(ctx) };
     let vm = unsafe { &mut *ctx.vm };
-    vm.destructure_obj_stack.pop();
-    vm.destructure_excluded.pop();
+    if let Some(cold) = vm.cold_mut() {
+        cold.destructure_obj_stack.pop();
+        cold.destructure_excluded.pop();
+    }
     Value::Undefined.bits()
 }
 

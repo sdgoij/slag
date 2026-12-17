@@ -14,6 +14,7 @@ pub mod async_await;
 pub mod async_generator;
 pub mod binding;
 pub mod builtins;
+pub mod call_census;
 pub mod class;
 pub mod context;
 pub mod decorators;

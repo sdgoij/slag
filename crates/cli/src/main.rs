@@ -812,10 +812,14 @@ fn dump_jit_diagnostics(context: &Context) {
     // source. It records in the INTERPRETER, so a single-file run reports it
     // here too; inert unless the variable is set.
     jit::dump_feedback_summary();
+    // The call-path lane census (`SLAG_CALL_CENSUS`); inert unless set.
+    runtime::jit::dump_call_census();
 }
 
 #[cfg(not(feature = "jit"))]
-fn dump_jit_diagnostics(_context: &Context) {}
+fn dump_jit_diagnostics(_context: &Context) {
+    runtime::jit::dump_call_census();
+}
 
 fn finish_gc_trace() {
     if !crux::heap::gc_trace_enabled() {
@@ -1157,6 +1161,8 @@ fn run_corpus(dir: &std::path::Path, jit: bool, options: &Options) -> Result<(),
     // The closure-creation phase instrument (`SLAG_CLOSURE_PHASES`); inert
     // unless the variable is set.
     runtime::jit::dump_closure_phases();
+    // The call-path lane census (`SLAG_CALL_CENSUS`); inert unless set.
+    runtime::jit::dump_call_census();
     // The M1 member-probe census (`SLAG_MEMBER_STATS`): classifies why a
     // compiled member read/store missed to the helper; inert unless set.
     runtime::jit::dump_member_stats();
