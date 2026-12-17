@@ -4986,7 +4986,7 @@ extern "C" fn load_ident(ctx: *mut c_void, name: u64) -> u64 {
     let name_atom = name as crux::AtomId;
     let name_string = crux::lookup(name_atom);
     let reference =
-        match crate::context::resolve_binding_from(vm.lexical_env, &name_string, vm.strict) {
+        match crate::context::resolve_binding_from_atom(vm.lexical_env, name_atom, vm.strict) {
             Ok(reference) => reference,
             Err(error) => return slow_error(ctx, error),
         };
@@ -5061,9 +5061,9 @@ extern "C" fn typeof_ident(ctx: *mut c_void, name: u64) -> u64 {
     let ctx = unsafe { ctx_of(ctx) };
     let agent = unsafe { &mut *ctx.agent };
     let vm = unsafe { &mut *ctx.vm };
-    let reference = match crate::context::resolve_binding_from(
+    let reference = match crate::context::resolve_binding_from_atom(
         vm.lexical_env,
-        &crux::lookup(name as crux::AtomId),
+        name as crux::AtomId,
         vm.strict,
     ) {
         Ok(reference) => reference,
@@ -5082,11 +5082,8 @@ extern "C" fn typeof_ident(ctx: *mut c_void, name: u64) -> u64 {
 extern "C" fn resolve_var_ident(ctx: *mut c_void, name: u64) -> u64 {
     let ctx = unsafe { ctx_of(ctx) };
     let vm = unsafe { &mut *ctx.vm };
-    match crate::context::resolve_binding_from(
-        vm.lexical_env,
-        &crux::lookup(name as crux::AtomId),
-        vm.strict,
-    ) {
+    match crate::context::resolve_binding_from_atom(vm.lexical_env, name as crux::AtomId, vm.strict)
+    {
         Ok(reference) => {
             vm.var_ref_stack.push(reference);
             0
@@ -5132,9 +5129,9 @@ extern "C" fn update_ident(ctx: *mut c_void, name: u64, op: u64, prefix: u64, ol
         Ok(result) => result,
         Err(error) => return slow_error(ctx, error),
     };
-    let reference = match crate::context::resolve_binding_from(
+    let reference = match crate::context::resolve_binding_from_atom(
         vm.lexical_env,
-        &crux::lookup(name as crux::AtomId),
+        name as crux::AtomId,
         vm.strict,
     ) {
         Ok(reference) => reference,
@@ -8086,7 +8083,8 @@ extern "C" fn get_super_name(ctx: *mut c_void, base: u64, name: u64) -> u64 {
     let base = Value::from_bits(base);
     match vm.vm_this_binding(agent) {
         Ok(this) => {
-            match crate::context::get_property(agent, &base, &crux::lookup(name as u32), this) {
+            let key = crux::property::PropertyKey::String(name as crux::AtomId);
+            match crate::context::get_property_key(agent, &base, &key, this) {
                 Ok(value) => value.bits(),
                 Err(error) => slow_error(ctx, error),
             }
@@ -8315,7 +8313,7 @@ extern "C" fn resolve_super_ref_name(ctx: *mut c_void, name: u64) -> u64 {
         Ok((this, base)) => {
             vm.var_ref_stack.push(crate::context::Reference {
                 base: crate::context::ReferenceBase::Value(base),
-                name: crux::property::PropertyKey::from_js_string(&crux::lookup(name as u32)),
+                name: crux::property::PropertyKey::String(name as crux::AtomId),
                 strict: vm.strict,
                 this_value: Some(this),
                 private_name: None,

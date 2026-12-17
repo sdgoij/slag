@@ -393,7 +393,12 @@ impl Vm {
             Step::GetSuperName { name } => {
                 let base = self.pop();
                 let this = self.vm_this_binding(agent)?;
-                let value = crate::context::get_property(agent, &base, &crux::lookup(*name), this)?;
+                let value = crate::context::get_property_key(
+                    agent,
+                    &base,
+                    &PropertyKey::String(*name),
+                    this,
+                )?;
                 self.stack.push(value);
             }
             Step::GetSuperComputed => {
@@ -516,7 +521,7 @@ impl Vm {
                 let base = self.vm_super_base(agent)?;
                 self.var_ref_stack.push(crate::context::Reference {
                     base: crate::context::ReferenceBase::Value(base),
-                    name: PropertyKey::from_js_string(&crux::lookup(*name)),
+                    name: PropertyKey::String(*name),
                     strict: self.strict,
                     this_value: Some(this),
                     private_name: None,
@@ -1980,7 +1985,7 @@ impl Vm {
                 // binding), preserving the reference-before-RHS rule.
                 if !(body.env_constant && self.globals_unshadowed) {
                     let reference =
-                        crate::context::resolve_binding(agent, &crux::lookup(*name), self.strict)?;
+                        crate::context::resolve_binding_atom(agent, *name, self.strict)?;
                     self.var_ref_stack.push(reference);
                 }
             }
@@ -2174,8 +2179,7 @@ impl Vm {
                 }
             }
             Step::ResolveVarIdent { name } => {
-                let reference =
-                    crate::context::resolve_binding(agent, &crux::lookup(*name), self.strict)?;
+                let reference = crate::context::resolve_binding_atom(agent, *name, self.strict)?;
                 self.var_ref_stack.push(reference);
             }
             Step::ResolveMemberRefComputed => {
@@ -2287,8 +2291,7 @@ impl Vm {
             Step::UpdateIdent { name, op, prefix } => {
                 let old = self.pop();
                 let (old_numeric, new) = update_value(agent, op, &old)?;
-                let reference =
-                    crate::context::resolve_binding(agent, &crux::lookup(*name), self.strict)?;
+                let reference = crate::context::resolve_binding_atom(agent, *name, self.strict)?;
                 crate::context::put_value(agent, &reference, new)?;
                 self.stack.push(if *prefix { new } else { old_numeric });
             }
@@ -2309,8 +2312,7 @@ impl Vm {
                 self.stack.push(if *prefix { new } else { old_numeric });
             }
             Step::DeleteIdent { name } => {
-                let reference =
-                    crate::context::resolve_binding(agent, &crux::lookup(*name), self.strict)?;
+                let reference = crate::context::resolve_binding_atom(agent, *name, self.strict)?;
                 let deleted = crate::context::delete_property_or_throw(agent, &reference)?;
                 self.stack.push(Value::Boolean(deleted));
             }
@@ -2338,8 +2340,7 @@ impl Vm {
             Step::TypeofIdent { name } => {
                 // spec 13.5.3.2 step 1: an unresolvable reference is
                 // "undefined", not a ReferenceError.
-                let reference =
-                    crate::context::resolve_binding(agent, &crux::lookup(*name), self.strict)?;
+                let reference = crate::context::resolve_binding_atom(agent, *name, self.strict)?;
                 let value = match &reference.base {
                     crate::context::ReferenceBase::Unresolvable => Value::Undefined,
                     _ => crate::context::get_value(agent, &reference)?,
@@ -2918,7 +2919,7 @@ impl Vm {
                 }
                 let reference = crate::context::Reference {
                     base: crate::context::ReferenceBase::Value(object),
-                    name: PropertyKey::from_js_string(&crux::lookup(*name)),
+                    name: PropertyKey::String(*name),
                     strict: self.strict,
                     this_value: None,
                     private_name: None,

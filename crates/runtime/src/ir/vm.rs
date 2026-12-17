@@ -2079,7 +2079,7 @@ impl Vm {
         let global_value = Value::Object(global);
         Ok(crate::context::Reference {
             base: crate::context::ReferenceBase::Value(global_value),
-            name: PropertyKey::from_js_string(&crux::lookup(name)),
+            name: PropertyKey::String(name),
             strict: self.strict,
             this_value: Some(global_value),
             private_name: None,
@@ -2393,7 +2393,7 @@ impl Vm {
             // not on the object at all. The old fallback read the object only,
             // so the optimizing tier's env-independent `GlobalLoad` returned
             // `undefined` for a spliced `IdentLoad` of a lexical global.
-            Some(env) => crate::context::resolve_binding_from(env, &name_string, self.strict)?,
+            Some(env) => crate::context::resolve_binding_from_atom(env, name, self.strict)?,
             None => self.global_reference(agent, name)?,
         };
         let value = crate::context::get_value(agent, &reference)?;
@@ -2502,8 +2502,7 @@ impl Vm {
             // both of which may allocate; see `store_global_value`.
             let mut roots = crux::heap::RootScope::new();
             roots.root_value(value);
-            let reference =
-                crate::context::resolve_binding(agent, &crux::lookup(name), self.strict)?;
+            let reference = crate::context::resolve_binding_atom(agent, name, self.strict)?;
             crate::context::put_value(agent, &reference, value)?;
             reference
         };
@@ -6111,7 +6110,7 @@ impl Vm {
         {
             return Ok(value);
         }
-        let reference = crate::context::resolve_binding(agent, &crux::lookup(name), self.strict)?;
+        let reference = crate::context::resolve_binding_atom(agent, name, self.strict)?;
         let value = crate::context::get_value(agent, &reference)?;
         if env_constant
             && self.globals_unshadowed
@@ -7087,7 +7086,7 @@ impl Vm {
         op: AssignOp,
         set_name: bool,
     ) -> Result<(), JsError> {
-        let reference = crate::context::resolve_binding(agent, &crux::lookup(name), self.strict)?;
+        let reference = crate::context::resolve_binding_atom(agent, name, self.strict)?;
         match op {
             AssignOp::Assign => {
                 let value = self.pop();
@@ -7303,10 +7302,10 @@ impl Vm {
                         {
                             value
                         } else {
-                            crate::context::get_property(
+                            crate::context::get_property_key(
                                 agent,
                                 &object,
-                                &crux::lookup(name),
+                                &PropertyKey::String(name),
                                 object,
                             )?
                         }
@@ -13581,11 +13580,7 @@ pub(crate) fn pattern_of_target(target: &Expr) -> Result<BindingPattern, JsError
             }
             Ok(BindingPattern::Array(elements))
         }
-        ExprKind::Ident(id) => {
-            let name = crux::lookup(*id);
-            let atom = crux::intern(name.as_slice());
-            Ok(BindingPattern::Ident(atom))
-        }
+        ExprKind::Ident(id) => Ok(BindingPattern::Ident(*id)),
         ExprKind::Paren(inner) => pattern_of_target(inner),
         ExprKind::Member(member) => {
             // Member expressions are valid assignment targets too, but

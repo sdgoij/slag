@@ -249,3 +249,27 @@ time improved (gbemu 5.4→4.8 s, box2d 5.6→4.8 s, pdfjs 5.7→5.3 s, typescri
 49.7→46.1 s, regexp 38.2→37.4 s). Compile share is still above the phase-4 kill
 criterion: gbemu 1246/4815 ms (~26%), mandreel 1650/14902 ms (~11%), box2d
 2012/4863 ms (~41%), typescript 8501/46061 ms (~18%). Phase 4 remains open.
+
+## 2026-12-17 — phase 1 (P2a): atom-keyed identifier/member fallbacks
+
+`PropertyKey::String(AtomId)` was already atom-keyed, and `member_reference`
+already skipped re-interning, but the cold fallback paths still round-tripped:
+`get_member_name` did `crux::lookup(name)` → `get_property(&JsString)` →
+`PropertyKey::from_js_string` → `intern` (global lock), and identifier
+resolution did `crux::lookup(name)` → `resolve_binding` → `from_js_string`.
+The fallbacks now keep the atom: `get_member_name` uses `get_property_key` with
+`PropertyKey::String(name)`; `context` gained `resolve_binding_atom` /
+`resolve_binding_from_atom` sharing `identifier_reference` with an optional
+atom; the VM, cold, and JIT identifier/super/global paths pass atoms directly
+(`pattern_of_target` no longer looks up and re-interns). Host-facing `&JsString`
+APIs and env binding tables remain string-keyed.
+
+VM same-commit A/B (`bcea3a5f` vs the P2a binary, 3 rotated reps, 6 affected
+rows; score medians): richards 680→703 (+3.4%), earley-boyer 554→575 (+3.8%),
+regexp 44.8→45.6 (+1.8%), raytrace 471→484 (+2.8%), gbemu 2346→2281 (−2.8%),
+deltablue 684→667 (−2.5%). Compile counts and compile-ms were unchanged; the
+deltas are within repeat noise. Gates on `main`: `cargo test -p runtime --lib`
+1232 passed, `cargo test -p jit --lib` 434 passed (one pre-existing failure
+`installed_jit_certified_callee_inside_caller_control_state_matches_the_interpreter`
+confirmed on the clean tree), corpus 83 rows `mismatches=0`, clippy and fmt
+clean.

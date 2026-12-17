@@ -193,7 +193,12 @@ phase-1 expectation are revised.
   geomean +6.9% over the 5213fb40 baseline, k4096 +0.4% over k8192 within noise while compiling
   more bodies; mandreel wall time is the one caveat (14.9 s vs baseline 13.8 s at k8192, 14.4 s
   at k4096). Remaining phase-4 work: shrink the residual compile share toward the ≤10% kill
-  criterion (gbemu ~26%, box2d ~41%, typescript ~18%, mandreel ~11%) and decide whether large hot
-  bodies belong on the register tier.
-- **Next**: the rest of phase 4 (rebuild storm and residual compile share) before P2; the P3
-  capture/simple-loop work is a contained follow-up, not a prerequisite.
+  criterion (gbemu ~26%, box2d ~41%, typescript ~18%, mandreel ~11%).
+- **Phase 4 stopped (2026-12-17)**: the residual compile-share kill fired; the landed gate slices
+  stay, but no further phase-4 investment. **Phase 1 (P2a) landed 2026-12-17**: cold
+  identifier/member fallbacks keep the `AtomId` instead of `lookup` → `from_js_string` →
+  `intern`; VM 3-rep A/B on 6 rows was within noise (richards +3.4%, earley +3.8%, regexp
+  +1.8%, raytrace +2.8%, gbemu −2.8%, deltablue −2.5%), compile counts unchanged, corpus 83
+  rows `mismatches=0`. Host `&JsString` APIs and env binding tables remain string-keyed.
+- **Next**: Phase 2 (P2b) — per-shape `AtomId → slot` index and per-env `AtomId → slot` index
+  (the structural half); P3 capture/simple-loop work is a contained follow-up, not a prerequisite.

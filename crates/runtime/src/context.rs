@@ -676,11 +676,17 @@ fn string_name(key: &crux::property::PropertyKey) -> JsString {
     }
 }
 
-/// GetIdentifierReference (spec 9.2.7.1): walks the environment chain from
-/// `env` looking for a binding of `name`.
-pub fn get_identifier_reference(
+fn reference_key_for(atom: Option<crux::AtomId>, name: &JsString) -> crux::property::PropertyKey {
+    match atom {
+        Some(id) => crux::property::PropertyKey::String(id),
+        None => crux::property::PropertyKey::from_js_string(name),
+    }
+}
+
+fn identifier_reference(
     env: Option<EnvRef>,
     name: &JsString,
+    atom: Option<crux::AtomId>,
     strict: bool,
 ) -> Result<Reference, JsError> {
     let mut current = env;
@@ -688,7 +694,7 @@ pub fn get_identifier_reference(
         let Some(env_record) = current else {
             return Ok(Reference {
                 base: ReferenceBase::Unresolvable,
-                name: crux::property::PropertyKey::from_js_string(name),
+                name: reference_key_for(atom, name),
                 strict,
                 this_value: None,
                 private_name: None,
@@ -697,7 +703,7 @@ pub fn get_identifier_reference(
         if env_record.has_binding(name)? {
             return Ok(Reference {
                 base: ReferenceBase::Environment(env_record),
-                name: crux::property::PropertyKey::from_js_string(name),
+                name: reference_key_for(atom, name),
                 strict,
                 this_value: None,
                 private_name: None,
@@ -705,6 +711,16 @@ pub fn get_identifier_reference(
         }
         current = env_record.outer();
     }
+}
+
+/// GetIdentifierReference (spec 9.2.7.1): walks the environment chain from
+/// `env` looking for a binding of `name`.
+pub fn get_identifier_reference(
+    env: Option<EnvRef>,
+    name: &JsString,
+    strict: bool,
+) -> Result<Reference, JsError> {
+    identifier_reference(env, name, None, strict)
 }
 
 /// spec 6.2.5.4 GetValue on a Reference Record. Accessor properties whose
@@ -1249,6 +1265,17 @@ pub fn resolve_binding(agent: &Agent, name: &JsString, strict: bool) -> Result<R
     get_identifier_reference(Some(env), name, strict)
 }
 
+/// [`resolve_binding`] for a name already held as an atom: the reference keeps
+/// the atom instead of re-interning its text.
+pub fn resolve_binding_atom(
+    agent: &Agent,
+    name: crux::AtomId,
+    strict: bool,
+) -> Result<Reference, JsError> {
+    let env = agent.running_context()?.lexical_environment;
+    resolve_binding_from_atom(env, name, strict)
+}
+
 /// [`resolve_binding`] against an explicit lexical environment, for the
 /// compiled slow paths: they must resolve from the *running body's* env
 /// (`Vm::lexical_env`), not the current `ExecutionContext`'s. A nested compiled
@@ -1262,6 +1289,16 @@ pub fn resolve_binding_from(
     strict: bool,
 ) -> Result<Reference, JsError> {
     get_identifier_reference(Some(env), name, strict)
+}
+
+/// [`resolve_binding_from`] for a name already held as an atom.
+pub fn resolve_binding_from_atom(
+    env: EnvRef,
+    name: crux::AtomId,
+    strict: bool,
+) -> Result<Reference, JsError> {
+    let text = crux::lookup(name);
+    identifier_reference(Some(env), &text, Some(name), strict)
 }
 
 /// spec 9.4.3 GetThisEnvironment: the innermost environment with a `this`
@@ -1631,6 +1668,34 @@ mod tests {
         let missing = get_identifier_reference(None, &name("nope"), true).unwrap();
         assert!(matches!(missing.base, ReferenceBase::Unresolvable));
         assert!(get_value(&mut agent, &missing).is_err());
+    }
+
+    #[test]
+    fn atom_binding_resolution_keeps_the_atom_key() {
+        let outer = new_declarative_environment(None);
+        let binding = "atom_binding_probe";
+        let atom = crux::string::intern_utf8(binding);
+        outer.create_mutable_binding(&name(binding), false).unwrap();
+        outer
+            .initialize_binding(&name(binding), Value::Number(7.0))
+            .unwrap();
+
+        let reference = resolve_binding_from_atom(outer, atom, true).unwrap();
+        assert!(matches!(reference.base, ReferenceBase::Environment(_)));
+        assert_eq!(reference.name, crux::property::PropertyKey::String(atom));
+        let mut agent = Agent::new();
+        assert_eq!(
+            get_value(&mut agent, &reference).unwrap(),
+            Value::Number(7.0)
+        );
+
+        let missing_atom = crux::string::intern_utf8("atom_binding_missing");
+        let missing = resolve_binding_from_atom(outer, missing_atom, true).unwrap();
+        assert!(matches!(missing.base, ReferenceBase::Unresolvable));
+        assert_eq!(
+            missing.name,
+            crux::property::PropertyKey::String(missing_atom)
+        );
     }
 
     #[test]

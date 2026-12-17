@@ -86,7 +86,7 @@ Negative:
 | Alternative | Why not |
 |-------------|---------|
 | Per-shape `atom → slot` descriptor index (audit #3) | Proposed, not landed: `Map::find` is still linear. The object vector has a lazy `property_index` at 16+, but the `Map` does not (`map.rs:211`) |
-| Make `AtomId` the key end to end (audit #2) | Already partly true: `PropertyKey::String(AtomId)` is atom-keyed and `member_reference` avoids re-interning; `from_js_string` survives only on `&JsString` entry points (`property.rs:43`) |
+| Make `AtomId` the key end to end (audit #2) | Landed in the identifier/member fallbacks (P2a, 2026-12-17): `get_member_name`, global/super paths, and `resolve_binding_atom` keep the atom; `from_js_string` remains on `&JsString` host entry points and env binding tables |
 | Record `named_version` / warm a vector receiver's chain cell | Implemented and measured: cut `GetMemberName` calls 71%, richards unchanged at +1.4%/+1.6% noise — reverted (`perf-call-member.md` §M1 follow-up) |
 | Typed (unboxed) member reads with a value-tag guard | Rejected as scoped: no generation bump on a type change, the recorder sees only interpreted reads, >2/3 of that ceiling is non-Number (`member-type-feedback.md`) |
 | A hidden-class-chain IC with no linear fallback | Out of scope: the audit prices it as a shape index (audit #3), and the measured member lane bounds the payoff |
