@@ -53,6 +53,14 @@ writes*:
 Do not re-open a size lever expecting speed. Clippy also rejects `Box<HashMap>`
 (`box_collection`), so a memory-only box needs an explicit justification.
 
+- Boxing a field that is hot for some allocation kind regresses that row: the
+  2026-12-17 `FunctionExt` attempt moved `home_object` + `resolver` out of
+  `Function` (536→504 payload) but every promise-resolving function uses
+  `resolver`, so each paid an extra 64 B box and allocation (592 B total vs
+  560) — VM `builtins/promise_churn` regressed +28–44%. It was reverted
+  (`scratch/funcext.patch`). Count the extension box's arena class against the
+  shrunk payload before moving a field.
+
 ## 3. The one that could pay is read density
 
 A smaller `Property` (40 -> ~24) shrinks every property-vector entry and

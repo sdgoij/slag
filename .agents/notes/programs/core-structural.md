@@ -221,6 +221,10 @@ phase-1 expectation are revised.
   −11.1%), `Function` 584→536 B (class 608→560, −7.9%); `property_index` stays inline (moving it
   regressed `many_objects_read` +4.2% and `object_alloc` +5.5% via extra 112 B boxes).
   `construct_churn` −2.2% in 12 reps, gates green.
-- **Next**: Phase 5 remaining — lazy authoritative `Props` store (the 160 B inline vector; target
-  object ~184–200 B) and/or `FunctionExt` for `home_object`/`resolver` (Function class 560→512),
-  then immutable function record split. P3 capture/simple-loop work remains a contained follow-up.
+- **Phase 5 `FunctionExt` attempted and reverted 2026-12-17**: boxing
+  `home_object`/`resolver` regressed VM `builtins/promise_churn` +28–44% (every resolving
+  function uses resolver and paid an extra 64 B box; total 592 vs 560). Patch at
+  `scratch/funcext.patch`, not carried.
+- **Next**: Phase 5 — lazy authoritative `Props` store (the 160 B inline vector; target object
+  ~184–200 B), and revisit the immutable function-record split with a different lever than boxing
+  these two fields. P3 capture/simple-loop work remains a contained follow-up.

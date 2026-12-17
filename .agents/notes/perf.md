@@ -358,3 +358,16 @@ only the three cold fields removed both regressions (`many_objects_read` −4.5%
 a 12-rep single-row check, `object_alloc` −0.3%) and gave `construct_churn`
 −2.2% in 12 interleaved reps (corpus subset otherwise neutral). Gates: crux 319,
 runtime 1238, jit 435, corpus 83 rows `mismatches=0`, clippy/fmt clean.
+
+## 2026-12-17 — phase 5 attempt: FunctionExt (reverted)
+
+Moving `Function`'s `home_object` (16 B) and `resolver` (24 B) into a lazy
+`FunctionExt` box lowered `Function` 536→504 B payload (class 560→528), but
+every promise-resolving function uses `resolver`, so it paid an extra 64-byte
+`FunctionExt` box and allocation: total 592 B vs 560, not smaller. VM corpus
+`builtins/promise_churn.js` regressed +43.9% in the 8-rep subset run and
+3.51→4.50 ms (+28%) in a 12-rep single-row check; `closure_capture` +4.9% and
+`direct_leaf` +3.2% were also not wins. Gates were green (crux 323, runtime
+1238, jit 435, corpus 83 `mismatches=0`), but the slice is reverted and not
+carried; patch kept at `scratch/funcext.patch`. The object/closure split needs
+a different lever than boxing these two fields.
