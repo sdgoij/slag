@@ -200,5 +200,11 @@ phase-1 expectation are revised.
   `intern`; VM 3-rep A/B on 6 rows was within noise (richards +3.4%, earley +3.8%, regexp
   +1.8%, raytrace +2.8%, gbemu −2.8%, deltablue −2.5%), compile counts unchanged, corpus 83
   rows `mismatches=0`. Host `&JsString` APIs and env binding tables remain string-keyed.
-- **Next**: Phase 2 (P2b) — per-shape `AtomId → slot` index and per-env `AtomId → slot` index
-  (the structural half); P3 capture/simple-loop work is a contained follow-up, not a prerequisite.
+- **Phase 2 (P2b), shape half landed 2026-12-17**: `Map::find`/`field_offset` now use a lazy
+  per-map `AtomId → ordinal` index (symbol keys keep the linear fallback; cleared on mutation;
+  not cloned on fork). An eager clone-on-fork version regressed VM corpus
+  `objects/spread_assign` +12.6%; the lazy form is neutral there and gbemu +3.2% on Octane
+  (deltablue/box2d/earley within noise). Descriptor-vector cloning on fork remains O(n²).
+- **Next**: Phase 2 (P2b) environment half — per-env `AtomId → slot` index (and `(depth, slot)`
+  resolution for uncertified bodies); P3 capture/simple-loop work is a contained follow-up, not a
+  prerequisite.

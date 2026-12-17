@@ -273,3 +273,24 @@ deltas are within repeat noise. Gates on `main`: `cargo test -p runtime --lib`
 `installed_jit_certified_callee_inside_caller_control_state_matches_the_interpreter`
 confirmed on the clean tree), corpus 83 rows `mismatches=0`, clippy and fmt
 clean.
+
+## 2026-12-17 — phase 2 (P2b) slice: lazy per-map descriptor index
+
+`Map::find` and `Map::field_offset` were linear scans over the descriptor
+vector, so a cold own-property lookup on an n-property shape was O(n). `Map`
+now holds a lazy `OnceCell<HashMap<AtomId, usize, FxHasher>>` built on the first
+string-key lookup (first ordinal per atom, preserving duplicate-key order),
+cleared whenever a descriptor is added; symbol keys keep the linear fallback.
+Forks do not clone the index; each child builds it lazily on its first lookup.
+The first eager version cloned the index on every fork and the VM corpus caught
+it: `objects/spread_assign.js` 48.9→55.1 ms (+12.6%). The lazy version restores
+it (49.2→49.6, +0.7%). The descriptor-vector clone on fork is unchanged, so
+shape *build* is still O(n²) copies (audit #3); this slice is the lookup half.
+
+VM 3-rep interleaved A/B against P2a (score medians): gbemu 2373→2448 (+3.2%),
+deltablue 668→660 (−1.2%), box2d 1040→1037 (−0.3%), earley-boyer 544→542
+(−0.4%). Corpus subset on the VM (16 env/object rows, 5 interleaved reps × 3
+runs): construct_churn −2.1 to −2.7%, many_objects_read −5.3/+1.0/−2.3%
+(noisy), spread_assign +0.7/+0.7/−1.7%, other rows within ~±3% noise. Gates:
+crux 313 passed, runtime 1232 passed, jit 434 passed, corpus 83 rows
+`mismatches=0`, clippy and fmt clean.

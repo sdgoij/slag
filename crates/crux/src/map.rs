@@ -14,7 +14,7 @@
 //! carrying the map those keys occupy the vector prefix in descriptor order —
 //! see `JsObject`'s transition discipline).
 
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
 use std::collections::HashMap;
 use std::hash::BuildHasherDefault;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -65,6 +65,11 @@ pub struct Map {
     /// the object's property vector (the descriptor ordinal is the vector
     /// slot for every map-carrying object).
     descriptors: Vec<MapEntry>,
+    /// Lazy string-key lookup index: atom → the ordinal of the first
+    /// descriptor with that key in `descriptors`. Built on first string-key
+    /// lookup and cleared whenever descriptors change; forks start empty.
+    /// Symbol keys are absent here and keep the linear descriptor scan.
+    descriptor_index: OnceCell<HashMap<AtomId, usize, BuildHasherDefault<FxHasher>>>,
     /// Prototype of objects described by this map.
     prototype: Option<Handle<JsObject>>,
     /// Transition tree: (property name, attributes) → child map created when
@@ -169,6 +174,7 @@ impl Map {
         Handle::new(Self {
             id: MAP_ID_COUNTER.fetch_add(1, Ordering::Relaxed),
             descriptors: Vec::new(),
+            descriptor_index: OnceCell::new(),
             prototype,
             transitions: HashMap::default(),
             composite: HashMap::default(),
@@ -207,17 +213,39 @@ impl Map {
         self.descriptors.is_empty()
     }
 
+    fn descriptor_index(&self) -> &HashMap<AtomId, usize, BuildHasherDefault<FxHasher>> {
+        self.descriptor_index.get_or_init(|| {
+            let mut index = HashMap::default();
+            for (ordinal, (key, _, _)) in self.descriptors.iter().enumerate() {
+                if let PropertyKey::String(atom) = key {
+                    index.entry(*atom).or_insert(ordinal);
+                }
+            }
+            index
+        })
+    }
+
     /// Look up a property key in this map's descriptors.
     pub fn find(&self, key: &PropertyKey) -> Option<usize> {
-        self.descriptors.iter().position(|(k, _, _)| k == key)
+        match key {
+            PropertyKey::String(atom) => self.descriptor_index().get(atom).copied(),
+            PropertyKey::Symbol(_) => self.descriptors.iter().position(|(k, _, _)| k == key),
+        }
     }
 
     /// Return the field offset for a property key in this map's descriptors,
     /// or `None` if the key is not described by this map.
     pub fn field_offset(&self, key: &PropertyKey) -> Option<usize> {
-        self.descriptors
-            .iter()
-            .find_map(|(k, offset, _)| if k == key { Some(*offset) } else { None })
+        match key {
+            PropertyKey::String(atom) => self
+                .descriptor_index()
+                .get(atom)
+                .and_then(|&ordinal| self.descriptors.get(ordinal).map(|(_, offset, _)| *offset)),
+            PropertyKey::Symbol(_) => self
+                .descriptors
+                .iter()
+                .find_map(|(k, offset, _)| if k == key { Some(*offset) } else { None }),
+        }
     }
 
     /// The descriptor at `index`, in descriptor order (the order keys were
@@ -240,6 +268,7 @@ impl Map {
         if let PropertyKey::Symbol(symbol) = &key {
             crate::heap::write_barrier_handle(self, *symbol);
         }
+        self.descriptor_index.take();
         self.descriptors.push((key, field, attrs));
         self.generation.set(self.generation.get().wrapping_add(1));
         field
@@ -800,5 +829,164 @@ mod tests {
             MapAttrs::new(true, true, true),
         );
         assert!(map.generation() > gen0);
+    }
+
+    #[test]
+    fn find_and_field_offset_across_chained_transitions_and_direct_descriptors() {
+        let attrs = MapAttrs::new(true, true, true);
+        let mut current = Map::new_empty(None);
+        for (i, name) in ["a", "b", "c", "d", "e"].iter().enumerate() {
+            let key = PropertyKey::from_utf8(name);
+            current = current.get_or_create_child(key, attrs).unwrap();
+            assert_eq!(current.find(&PropertyKey::from_utf8(name)), Some(i));
+            assert_eq!(current.field_offset(&PropertyKey::from_utf8(name)), Some(i));
+        }
+        for (i, name) in ["a", "b", "c", "d", "e"].iter().enumerate() {
+            let key = PropertyKey::from_utf8(name);
+            assert_eq!(current.find(&key), Some(i));
+            assert_eq!(current.field_offset(&key), Some(i));
+        }
+        assert_eq!(current.find(&PropertyKey::from_utf8("z")), None);
+        assert_eq!(current.field_offset(&PropertyKey::from_utf8("z")), None);
+
+        let mut direct = Map::new_empty(None);
+        let x = PropertyKey::from_utf8("x");
+        let y = PropertyKey::from_utf8("y");
+        assert_eq!(direct.add_descriptor(x.clone(), 0, attrs), 0);
+        assert_eq!(direct.add_descriptor(y.clone(), 0, attrs), 1);
+        assert_eq!(direct.find(&x), Some(0));
+        assert_eq!(direct.find(&y), Some(1));
+        assert_eq!(direct.field_offset(&x), Some(0));
+        assert_eq!(direct.field_offset(&y), Some(1));
+        assert_eq!(direct.find(&PropertyKey::from_utf8("missing")), None);
+    }
+
+    #[test]
+    fn index_handles_many_descriptors() {
+        let attrs = MapAttrs::new(true, true, true);
+        let mut map = Map::new_empty(None);
+        for i in 0..64 {
+            let key = PropertyKey::from_utf8(&format!("p{i}"));
+            assert_eq!(map.add_descriptor(key, 0, attrs), i);
+        }
+        assert_eq!(map.descriptor_count(), 64);
+        for i in 0..64 {
+            let key = PropertyKey::from_utf8(&format!("p{i}"));
+            assert_eq!(map.find(&key), Some(i));
+            assert_eq!(map.field_offset(&key), Some(i));
+        }
+        assert_eq!(map.find(&PropertyKey::from_utf8("p64")), None);
+        assert_eq!(map.field_offset(&PropertyKey::from_utf8("p64")), None);
+    }
+
+    #[test]
+    fn symbol_keys_use_the_linear_fallback() {
+        let attrs = MapAttrs::new(true, true, true);
+        let mut map = Map::new_empty(None);
+        let sym1 = Handle::new(crate::symbol::Symbol::new(None));
+        let sym2 = Handle::new(crate::symbol::Symbol::new(None));
+        map.add_descriptor(PropertyKey::from_utf8("x"), 0, attrs);
+        assert_eq!(map.add_descriptor(PropertyKey::Symbol(sym1), 0, attrs), 1);
+        assert_eq!(map.add_descriptor(PropertyKey::Symbol(sym2), 0, attrs), 2);
+        assert_eq!(map.find(&PropertyKey::from_utf8("x")), Some(0));
+        assert_eq!(map.find(&PropertyKey::Symbol(sym1)), Some(1));
+        assert_eq!(map.find(&PropertyKey::Symbol(sym2)), Some(2));
+        assert_eq!(map.field_offset(&PropertyKey::Symbol(sym1)), Some(1));
+        assert_eq!(map.field_offset(&PropertyKey::Symbol(sym2)), Some(2));
+        let other = Handle::new(crate::symbol::Symbol::new(None));
+        assert_eq!(map.find(&PropertyKey::Symbol(other)), None);
+        assert_eq!(map.field_offset(&PropertyKey::Symbol(other)), None);
+    }
+
+    #[test]
+    fn duplicate_descriptor_keys_keep_the_first_ordinal() {
+        let attrs = MapAttrs::new(true, true, true);
+        let x = PropertyKey::from_utf8("x");
+        let y = PropertyKey::from_utf8("y");
+        let mut map = Map::new_empty(None);
+        assert_eq!(map.add_descriptor(x.clone(), 0, attrs), 0);
+        assert_eq!(map.add_descriptor(y.clone(), 0, attrs), 1);
+        assert_eq!(map.add_descriptor(x.clone(), 0, attrs), 2);
+        assert_eq!(map.find(&x), Some(0));
+        assert_eq!(map.field_offset(&x), Some(0));
+        assert_eq!(map.find(&y), Some(1));
+        assert_eq!(map.field_offset(&y), Some(1));
+        assert_eq!(map.find(&PropertyKey::from_utf8("missing")), None);
+    }
+
+    #[test]
+    fn duplicate_key_transitions_keep_the_index_in_sync() {
+        let mut parent = Map::new_empty(None);
+        let key = PropertyKey::from_utf8("constructor");
+        let attrs_a = MapAttrs::new(true, true, true);
+        let attrs_b = MapAttrs::new(true, false, true);
+        let mut child_a = parent.get_or_create_child(key.clone(), attrs_a).unwrap();
+        let mut child_b = parent.get_or_create_child(key.clone(), attrs_b).unwrap();
+        assert_eq!(child_a.find(&key), Some(0));
+        assert_eq!(child_b.find(&key), Some(0));
+        assert_eq!(child_a.field_offset(&key), Some(0));
+        assert_eq!(child_b.field_offset(&key), Some(0));
+        let y = PropertyKey::from_utf8("y");
+        let child_ay = child_a.get_or_create_child(y.clone(), attrs_a).unwrap();
+        let child_by = child_b.get_or_create_child(y.clone(), attrs_a).unwrap();
+        assert_eq!(child_ay.find(&key), Some(0));
+        assert_eq!(child_ay.find(&y), Some(1));
+        assert_eq!(child_ay.field_offset(&key), Some(0));
+        assert_eq!(child_ay.field_offset(&y), Some(1));
+        assert_eq!(child_by.find(&key), Some(0));
+        assert_eq!(child_by.find(&y), Some(1));
+    }
+
+    #[test]
+    fn child_map_after_get_or_create_child_returns_the_right_offsets() {
+        let attrs = MapAttrs::new(true, true, true);
+        let mut map = Map::new_empty(None);
+        let a = PropertyKey::from_utf8("a");
+        let b = PropertyKey::from_utf8("b");
+        let c = PropertyKey::from_utf8("c");
+        map.add_descriptor(a.clone(), 0, attrs);
+        let mut child = map.get_or_create_child(b.clone(), attrs).unwrap();
+        assert_eq!(child.find(&a), Some(0));
+        assert_eq!(child.find(&b), Some(1));
+        assert_eq!(child.field_offset(&a), Some(0));
+        assert_eq!(child.field_offset(&b), Some(1));
+        assert_eq!(child.find(&c), None);
+        let grandchild = child.get_or_create_child(c.clone(), attrs).unwrap();
+        assert_eq!(grandchild.find(&a), Some(0));
+        assert_eq!(grandchild.find(&b), Some(1));
+        assert_eq!(grandchild.find(&c), Some(2));
+        assert_eq!(grandchild.field_offset(&a), Some(0));
+        assert_eq!(grandchild.field_offset(&b), Some(1));
+        assert_eq!(grandchild.field_offset(&c), Some(2));
+    }
+
+    #[test]
+    fn forked_child_builds_its_own_index_lazily_and_mutation_invalidates() {
+        let attrs = MapAttrs::new(true, true, true);
+        let mut map = Map::new_empty(None);
+        let a = PropertyKey::from_utf8("a");
+        map.add_descriptor(a.clone(), 0, attrs);
+        assert_eq!(map.find(&a), Some(0));
+        assert!(map.descriptor_index.get().is_some());
+        let b = PropertyKey::from_utf8("b");
+        let mut child = map.get_or_create_child(b.clone(), attrs).unwrap();
+        assert!(child.descriptor_index.get().is_none());
+        assert_eq!(child.find(&a), Some(0));
+        assert!(child.descriptor_index.get().is_some());
+        assert_eq!(child.find(&b), Some(1));
+        assert_eq!(child.field_offset(&a), Some(0));
+        assert_eq!(child.field_offset(&b), Some(1));
+
+        let c = PropertyKey::from_utf8("c");
+        child.add_descriptor(c.clone(), 0, attrs);
+        assert!(child.descriptor_index.get().is_none());
+        assert_eq!(child.find(&c), Some(2));
+        assert_eq!(child.field_offset(&a), Some(0));
+        assert_eq!(child.find(&PropertyKey::from_utf8("missing")), None);
+
+        child.add_descriptor(a.clone(), 0, attrs);
+        assert_eq!(child.find(&a), Some(0));
+        assert_eq!(child.field_offset(&a), Some(0));
+        assert_eq!(child.find(&c), Some(2));
     }
 }
