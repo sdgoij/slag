@@ -211,6 +211,11 @@ phase-1 expectation are revised.
   80/32 bytes; the first inline-index version regressed VM spread_assign +9.2%, fixed by boxing and
   inlining (single-row 12-rep neutral; corpus subset 16 rows within noise). Gates: runtime 1238,
   jit 435, corpus 83 rows `mismatches=0`.
-- **Next**: Phase 2 (P2b) remaining piece — emit `(depth, slot)` for uncertified bodies so the
-  fallback resolves by index, not name; P3 capture/simple-loop work is a contained follow-up, not
-  a prerequisite.
+- **Phase 2 (P2b) env-slot emission attempted and reverted 2026-12-17**: post-emission rewrite
+  of uncertified bodies to `(depth, slot, name)` env-slot steps with exact name fallback passed
+  gates (runtime 1247, jit 435, corpus 83 `mismatches=0`) but measured neutral-to-negative on the
+  VM Octane rows (deltablue −0.7%, gbemu −0.7%, box2d −2.0%, earley-boyer −1.0%) and neutral on
+  the 16-row corpus subset; patch kept at `scratch/envslot.patch`, not carried.
+- **Next**: Phase 5 — object/closure split (`JsObject` 416 B, `Function` 584 B; caches to side
+  tables, immutable function record split, target object ~120–160 B). P3 capture/simple-loop work
+  remains a contained follow-up.

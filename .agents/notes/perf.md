@@ -321,3 +321,20 @@ within noise, `spread_assign` −2.1/+2.7%. No Octane sweep was run for this
 slice; the Octane env tables are mostly below the index threshold. Gates:
 runtime 1238 passed, jit 435 passed, corpus 83 rows `mismatches=0`, clippy and
 fmt clean.
+
+## 2026-12-17 — phase 2 (P2b) attempt: static env-slot steps (reverted)
+
+Implemented the remaining P2b compiler slice as a post-emission rewrite of
+uncertified bodies: build the initial strict/sloppy function env frame layout
+from `function_declaration_instantiation`, track `EnterBlock`/`LeaveBlock`
+frames, and rewrite `LoadIdent`/`StoreIdent`/`AssignIdent`/`UpdateIdent`/
+`ResolveVarIdent` to `LoadEnvSlot`/`StoreEnvSlot`/`ResolveEnvSlot`/
+`UpdateEnvSlot` with `(depth, slot, name)` and name-keyed fallback for shape
+mismatch; bodies with `with`, loop/per-iteration environments, catch handlers,
+async/generator, or non-simple params kept the name path. Gates were green
+(runtime 1247, jit 435, corpus 83 rows `mismatches=0`, clippy/fmt), but the
+VM A/B against `734d90c3` on 4 Octane rows was neutral-to-negative: deltablue
+672→667 (−0.7%), gbemu 2361→2344 (−0.7%), box2d 1045→1024 (−2.0%),
+earley-boyer 583→577 (−1.0%); compiled-body counts unchanged. Corpus subset
+16 rows was neutral (`construct_churn` −6.9/+2.5/−0.3%, other rows within
+noise). Reverted and not carried; patch kept at `scratch/envslot.patch`.
