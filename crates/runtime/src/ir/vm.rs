@@ -547,6 +547,12 @@ pub(crate) struct VmScratch {
     array_index_len: usize,
     var_ref_len: usize,
     class_len: usize,
+    /// The caller's `args` vector length at save (the in-flight vector-call
+    /// argument builder). A nested run appends entries above it; restore
+    /// truncates whatever it left behind.
+    args_len: usize,
+    /// The caller's `args_base_stack` depth at save.
+    args_base_len: usize,
     /// Whether [`Vm::save_scratch`] moved the caller's per-activation control
     /// state onto `Vm::saved_control` (the C1c isolation). When false, restore
     /// resets the shared `env_stack` only if the nested run changed it.
@@ -1365,6 +1371,8 @@ impl Vm {
             array_index_len: self.array_index_stack.len(),
             var_ref_len: self.var_ref_stack.len(),
             class_len: self.cold().map_or(0, |cold| cold.class_stack.len()),
+            args_len: self.args.len(),
+            args_base_len: self.args_base_stack.len(),
             control_saved,
             env_len: self.env_stack.len(),
             env_swapped: false,
@@ -1612,6 +1620,12 @@ impl Vm {
         self.var_ref_stack.truncate(scratch.var_ref_len);
         if let Some(cold) = self.cold.as_deref_mut() {
             cold.class_stack.truncate(scratch.class_len);
+        }
+        if self.args.len() != scratch.args_len {
+            self.args.truncate(scratch.args_len);
+        }
+        if self.args_base_stack.len() != scratch.args_base_len {
+            self.args_base_stack.truncate(scratch.args_base_len);
         }
         // C1c: restore the caller's saved `env_stack` wholesale, else reset the
         // shared one to the caller's base — but only when the nested run can
@@ -5808,7 +5822,8 @@ impl Vm {
         arg_start: usize,
         argc: usize,
     ) -> Result<Option<Value>, JsError> {
-        let result = self.run_certified_call_nested_impl(agent, callee, this, arg_start, argc);
+        let result =
+            self.run_certified_call_nested_impl(agent, callee, this, arg_start, argc, false);
         match &result {
             Ok(Some(_)) => crate::call_census::count(crate::call_census::CERT_NESTED_OK),
             Ok(None) | Err(_) => crate::call_census::count(crate::call_census::CERT_NESTED_FAIL),
@@ -5816,6 +5831,7 @@ impl Vm {
         result
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_certified_call_nested_impl(
         &mut self,
         agent: &mut Agent,
@@ -5823,6 +5839,7 @@ impl Vm {
         this: Value,
         arg_start: usize,
         argc: usize,
+        box_primitive_this: bool,
     ) -> Result<Option<Value>, JsError> {
         let ValueKind::Function(function) = callee.kind() else {
             return Ok(None);
@@ -5889,22 +5906,6 @@ impl Vm {
         // run.
         debug_assert!(arg_start + argc <= self.stack.len());
         let scope = ir.scope.as_ref().expect("a certified body has a scope");
-        // OrdinaryCallBindThis (spec 10.2.1.1), resolved before any mutation so
-        // a primitive receiver — which needs boxing, and thus allocation —
-        // falls back to `call_inner` instead of being quietly mis-bound.
-        let this_value = if scope.this_slot.is_some() {
-            if strict {
-                this
-            } else {
-                match this.kind() {
-                    ValueKind::Undefined | ValueKind::Null => Value::Object(realm.global_object),
-                    ValueKind::Object(_) | ValueKind::Function(_) => this,
-                    _ => return Ok(None),
-                }
-            }
-        } else {
-            Value::Undefined
-        };
         // The capture context and execution context `ordinary_call`'s certified
         // branch builds (the body's own `source`, so a closure it creates
         // resolves its span against the right text). The transient arg slice
@@ -5929,6 +5930,34 @@ impl Vm {
                 arguments_object: Default::default(),
                 position: None,
             });
+        // OrdinaryCallBindThis (spec 10.2.1.1), after the context push so the
+        // slow sloppy coercion's global object resolves in the callee's realm
+        // exactly as `ordinary_call` does. A primitive receiver needs boxing
+        // (`to_object` allocates); the certified lane declines it so the
+        // caller takes the funnel, while the general nested lane opts in.
+        let this_value = if scope.this_slot.is_some() {
+            if strict {
+                this
+            } else {
+                match this.kind() {
+                    ValueKind::Undefined | ValueKind::Null => Value::Object(realm.global_object),
+                    ValueKind::Object(_) | ValueKind::Function(_) => this,
+                    _ if box_primitive_this => match crate::context::to_object(agent, &this) {
+                        Ok(value) => value,
+                        Err(error) => {
+                            agent.roots.execution_context_stack.pop();
+                            return Err(error);
+                        }
+                    },
+                    _ => {
+                        agent.roots.execution_context_stack.pop();
+                        return Ok(None);
+                    }
+                }
+            }
+        } else {
+            Value::Undefined
+        };
         // C3.2: carve the callee's frame as a flat `vm.stack` segment (the leaf
         // lane's layout) and install it as `leaf_frame_base`, so the caller's
         // `vm.frame` is never touched — no frame park. `save_scratch` records
@@ -6054,6 +6083,520 @@ impl Vm {
         run.map(Some)
     }
 
+    /// The general shared-Vm nested activation for an ordinary EcmaScript
+    /// call: tried after the certified lane declines. A certified callee runs
+    /// the carved-frame shape (with sloppy primitive `this` boxing admitted);
+    /// a scope-less env-path IR or AST body builds the caller-visible function
+    /// environment and runs on this Vm's env machinery. `Ok(None)` leaves the
+    /// Vm untouched and hands the call to `call_inner`'s pooled funnel.
+    pub(crate) fn run_nested_call(
+        &mut self,
+        agent: &mut Agent,
+        callee: &Value,
+        this: Value,
+        arg_start: usize,
+        argc: usize,
+    ) -> Result<Option<Value>, JsError> {
+        let result = self.run_nested_call_impl(agent, callee, this, arg_start, argc);
+        match &result {
+            Ok(Some(_)) => crate::call_census::count(crate::call_census::NESTED_OK),
+            Ok(None) | Err(_) => crate::call_census::count(crate::call_census::NESTED_FAIL),
+        }
+        result
+    }
+
+    fn run_nested_call_impl(
+        &mut self,
+        agent: &mut Agent,
+        callee: &Value,
+        this: Value,
+        arg_start: usize,
+        argc: usize,
+    ) -> Result<Option<Value>, JsError> {
+        let ValueKind::Function(function) = callee.kind() else {
+            return Ok(None);
+        };
+        if agent.debug_attached.get() {
+            return Ok(None);
+        }
+        if !matches!(function.kind, crux::function::FunctionKind::EcmaScript) {
+            return Ok(None);
+        }
+        if agent.realm_count.get() != 1 || agent.is_terminating() {
+            return Ok(None);
+        }
+        let (
+            ir,
+            old_env,
+            this_mode,
+            realm,
+            private_environment,
+            strict,
+            params,
+            body,
+            declaring_script_or_module,
+            parse_text,
+        ) = {
+            let Some(data) = agent.ecma_function(&function.id()) else {
+                return Ok(None);
+            };
+            if data.is_generator
+                || data.is_async
+                || data.is_class_constructor
+                || data.class_field_initializer
+            {
+                return Ok(None);
+            }
+            (
+                data.ir.clone(),
+                data.environment,
+                data.this_mode,
+                data.realm,
+                data.private_environment,
+                data.strict,
+                data.params.clone(),
+                data.body.clone(),
+                data.declaring_script_or_module.clone(),
+                data.parse_text().cloned(),
+            )
+        };
+        if let Some(ir) = &ir {
+            let nested_ok = ir.nested_gate.get().map_or_else(
+                || {
+                    let gate = (ir.nested_call_eligible(), ir.touches_semantic_control());
+                    ir.nested_gate.set(Some(gate));
+                    gate.0
+                },
+                |gate| gate.0,
+            );
+            if !nested_ok {
+                return Ok(None);
+            }
+        }
+        if ir.as_ref().is_some_and(|ir| ir.scope.is_some()) {
+            return self.run_certified_call_nested_impl(agent, callee, this, arg_start, argc, true);
+        }
+        // Env-path body (scope-less IR or AST): mirror ordinary_call's slow
+        // path: function environment, context push, this binding, declaration
+        // instantiation, then the body on this Vm's env machinery.
+        debug_assert!(arg_start + argc <= self.stack.len());
+        let function_value = Value::Function(function);
+        let function_env = crate::env::new_function_environment(
+            Some(old_env),
+            function_value,
+            Value::Undefined,
+            this_mode == crate::function::ThisMode::Lexical,
+        );
+        let caller_script_or_module = agent
+            .running_context()
+            .ok()
+            .and_then(|context| context.script_or_module.clone());
+        let script_or_module = declaring_script_or_module.or(caller_script_or_module);
+        let source = parse_text.or_else(|| {
+            agent
+                .running_context()
+                .ok()
+                .and_then(|context| context.source.clone())
+        });
+        agent
+            .roots
+            .execution_context_stack
+            .push(crate::context::ExecutionContext {
+                function: Some(function_value),
+                realm,
+                script_or_module,
+                lexical_environment: function_env,
+                variable_environment: function_env,
+                private_environment,
+                source,
+                annex_b_hoistable: Default::default(),
+                arguments_object: Default::default(),
+                position: None,
+            });
+        // Copy the arguments out of `self.stack` so the mutable Vm work below
+        // does not overlap the borrow; the originals stay on the value stack
+        // (rooted) for the duration.
+        let mut args_buf = [Value::Undefined; 3];
+        let args_owned: Vec<Value>;
+        let args: &[Value] = if argc <= args_buf.len() {
+            args_buf[..argc].copy_from_slice(&self.stack[arg_start..arg_start + argc]);
+            &args_buf[..argc]
+        } else {
+            args_owned = self.stack[arg_start..arg_start + argc].to_vec();
+            &args_owned[..]
+        };
+        let saved_field_depth = agent.field_initializer_depth;
+        agent.field_initializer_depth = 0;
+        let setup = (|| -> Result<(), JsError> {
+            if this_mode != crate::function::ThisMode::Lexical {
+                let bound_this = if this_mode == crate::function::ThisMode::Sloppy {
+                    match this.kind() {
+                        ValueKind::Undefined | ValueKind::Null => {
+                            let global = agent.running_context()?.realm.global_object;
+                            Value::Object(global)
+                        }
+                        ValueKind::Object(_) | ValueKind::Function(_) => this,
+                        _ => crate::context::to_object(agent, &this)?,
+                    }
+                } else {
+                    this
+                };
+                function_env.bind_this_value(bound_this)?;
+            }
+            crate::function::function_declaration_instantiation(
+                agent,
+                &function_value,
+                &params,
+                &body,
+                this_mode,
+                strict,
+                args,
+                &function_env,
+            )
+        })();
+        let mut run = match setup {
+            Ok(()) => {
+                // `function_declaration_instantiation` installs the body's
+                // lexical environment on the running context (a separate
+                // record for non-simple parameter lists and sloppy functions);
+                // `run_compiled_body` reads it from there, not the function
+                // environment the context was pushed with.
+                let body_env = agent
+                    .running_context()
+                    .map(|context| context.lexical_environment);
+                match body_env {
+                    Ok(body_env) => {
+                        let control_free = self.is_control_free();
+                        let scratch = if control_free {
+                            let mut scratch = self.save_scratch();
+                            scratch.mark_env_swapped();
+                            scratch
+                        } else {
+                            self.save_scratch_full()
+                        };
+                        let saved = (
+                            self.lexical_env,
+                            self.body_context,
+                            self.current_function,
+                            self.current_new_target,
+                            self.strict,
+                            self.pause_ok,
+                        );
+                        let saved_call_args = std::mem::take(&mut self.call_args);
+                        let saved_nested = self.nested_frame;
+                        let saved_leaf_base = self.leaf_frame_base;
+                        let saved_leaf_offset = self.leaf_frame_offset;
+                        self.pause_ok = false;
+                        self.lexical_env = body_env;
+                        self.env_stack.reset(body_env);
+                        self.body_context = None;
+                        self.current_function = Some(function_value);
+                        self.current_new_target = None;
+                        self.strict = strict;
+                        self.nested_frame = None;
+                        self.leaf_frame_base = None;
+                        self.leaf_frame_offset = 0;
+                        let outcome = match &ir {
+                            Some(ir) => crate::function::run_compiled_body_on(
+                                agent,
+                                self,
+                                ir,
+                                &[],
+                                None,
+                                function_value,
+                                body_env,
+                                false,
+                            ),
+                            None => crate::function::evaluate_body(agent, &body, strict),
+                        };
+                        let (
+                            lexical_env,
+                            body_context,
+                            current_function,
+                            current_new_target,
+                            saved_strict,
+                            saved_pause_ok,
+                        ) = saved;
+                        self.lexical_env = lexical_env;
+                        self.body_context = body_context;
+                        self.current_function = current_function;
+                        self.current_new_target = current_new_target;
+                        self.strict = saved_strict;
+                        self.pause_ok = saved_pause_ok;
+                        self.call_args = saved_call_args;
+                        self.nested_frame = saved_nested;
+                        self.leaf_frame_base = saved_leaf_base;
+                        self.leaf_frame_offset = saved_leaf_offset;
+                        if control_free {
+                            self.clear_control_state();
+                        }
+                        self.restore_scratch(scratch);
+                        outcome
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+            Err(error) => Err(error),
+        };
+        agent.field_initializer_depth = saved_field_depth;
+        // A kind-only engine error escapes with the callee's realm context still
+        // current; build it while it is (mirrors `ordinary_call`). A stop's
+        // marker is not an engine error and must not be translated.
+        run = match run {
+            Err(error) if error.value.is_none() && !agent.pause_in_flight() => {
+                match crate::builtins::error::to_throwable(agent, &error) {
+                    Ok(value) => Err(error.with_value(value)),
+                    Err(conversion) => Err(conversion),
+                }
+            }
+            other => other,
+        };
+        agent.roots.execution_context_stack.pop();
+        run.map(Some)
+    }
+
+    /// The shared-Vm nested activation for a certified base constructor: the
+    /// construct mirror of `run_certified_call_nested`, mirroring
+    /// `ordinary_construct`'s certified branch. Non-certified, derived, class
+    /// field, and class constructor shapes decline (`Ok(None)`) and keep the
+    /// pooled funnel.
+    fn run_nested_construct(
+        &mut self,
+        agent: &mut Agent,
+        callee: &Value,
+        args: &[Value],
+    ) -> Result<Option<Value>, JsError> {
+        let result = self.run_nested_construct_impl(agent, callee, args);
+        match &result {
+            Ok(Some(_)) => crate::call_census::count(crate::call_census::NESTED_CONSTRUCT_OK),
+            Ok(None) | Err(_) => {
+                crate::call_census::count(crate::call_census::NESTED_CONSTRUCT_FAIL)
+            }
+        }
+        result
+    }
+
+    fn run_nested_construct_impl(
+        &mut self,
+        agent: &mut Agent,
+        callee: &Value,
+        args: &[Value],
+    ) -> Result<Option<Value>, JsError> {
+        let ValueKind::Function(function) = callee.kind() else {
+            return Ok(None);
+        };
+        if agent.debug_attached.get() {
+            return Ok(None);
+        }
+        if !matches!(function.kind, crux::function::FunctionKind::EcmaScript) {
+            return Ok(None);
+        }
+        if agent.realm_count.get() != 1 || agent.is_terminating() {
+            return Ok(None);
+        }
+        let (ir, environment, realm, strict, parse_text) = {
+            let Some(data) = agent.ecma_function(&function.id()) else {
+                return Ok(None);
+            };
+            if data.is_async
+                || data.is_generator
+                || data.this_mode == crate::function::ThisMode::Lexical
+                || (data.is_method && !data.is_class_constructor)
+                || data.class_field_initializer
+                || data.constructor_kind != crate::function::ConstructorKind::Base
+                || !data.fields().is_empty()
+                || !data.private_methods().is_empty()
+            {
+                return Ok(None);
+            }
+            let Some(ir) = data.ir.clone() else {
+                return Ok(None);
+            };
+            if ir.scope.is_none() {
+                return Ok(None);
+            }
+            (
+                ir,
+                data.environment,
+                data.realm,
+                data.strict,
+                data.parse_text().cloned(),
+            )
+        };
+        let (nested_ok, semantic) = ir.nested_gate.get().unwrap_or_else(|| {
+            let gate = (ir.nested_call_eligible(), ir.touches_semantic_control());
+            ir.nested_gate.set(Some(gate));
+            gate
+        });
+        if !nested_ok {
+            return Ok(None);
+        }
+        // construct_inner resets the class-field-initializer depth for a
+        // normal callee before the constructor runs; the prototype read in
+        // `construct_this_object` and the body must both see 0.
+        let saved_field_depth = agent.field_initializer_depth;
+        agent.field_initializer_depth = 0;
+        let this = match crate::function::construct_this_object(agent, callee) {
+            Ok(this) => this,
+            Err(error) => {
+                agent.field_initializer_depth = saved_field_depth;
+                return Err(error);
+            }
+        };
+        let mut this_roots = crux::heap::RootScope::new();
+        this_roots.root_value(this);
+        let scope = ir.scope.as_ref().expect("a certified body has a scope");
+        let body_env = match scope.new_body_context(&environment, args) {
+            Ok(Some(context)) => context,
+            Ok(None) => environment,
+            Err(error) => {
+                agent.field_initializer_depth = saved_field_depth;
+                return Err(error);
+            }
+        };
+        let function_value = Value::Function(function);
+        agent
+            .roots
+            .execution_context_stack
+            .push(crate::context::ExecutionContext {
+                function: Some(function_value),
+                realm,
+                script_or_module: None,
+                lexical_environment: body_env,
+                variable_environment: body_env,
+                private_environment: None,
+                source: parse_text,
+                annex_b_hoistable: Default::default(),
+                arguments_object: Default::default(),
+                position: None,
+            });
+        let base = self.stack.len();
+        let control_free = self.is_control_free();
+        let scratch = if control_free {
+            let mut scratch = self.save_scratch();
+            scratch.mark_env_swapped();
+            scratch
+        } else {
+            self.save_scratch_full()
+        };
+        self.stack.resize(base + scope.frame_size, Value::Undefined);
+        for slot in 0..scope.frame_size {
+            let value = if Some(slot) == scope.this_slot {
+                this
+            } else if slot < scope.arity.min(args.len()) {
+                args[slot]
+            } else if slot < scope.arity {
+                Value::Undefined
+            } else if scope.tdz_store.get(slot).copied().unwrap_or(false) {
+                Value::uninitialized()
+            } else {
+                Value::Undefined
+            };
+            self.stack[base + slot] = value;
+        }
+        let saved_leaf_base = self.leaf_frame_base;
+        let saved_leaf_offset = self.leaf_frame_offset;
+        self.leaf_frame_base = Some(base);
+        self.leaf_frame_offset = 0;
+        let saved_nested = self.nested_frame;
+        self.nested_frame = None;
+        let saved_call_args = std::mem::take(&mut self.call_args);
+        if scope.arguments_slot.is_some() {
+            self.call_args = args.to_vec();
+        }
+        let saved = (
+            self.lexical_env,
+            self.body_context,
+            self.current_function,
+            self.current_new_target,
+            self.strict,
+            self.pause_ok,
+        );
+        self.pause_ok = false;
+        self.lexical_env = body_env;
+        self.env_stack.reset(body_env);
+        self.body_context = Some(body_env);
+        self.current_function = Some(function_value);
+        self.current_new_target = Some(*callee);
+        self.strict = strict;
+        let outcome = match self.start(agent, &ir) {
+            Ok(VmOutcome::Completed(completion)) => {
+                let result = crate::eval::dispose_env_resources(agent, &body_env, Ok(completion));
+                match result {
+                    Ok(completion) => match completion {
+                        Completion::Return(value) => match value.kind() {
+                            ValueKind::Object(_) | ValueKind::Function(_) => Ok(value),
+                            _ => Ok(this),
+                        },
+                        Completion::Normal(_) | Completion::Empty => Ok(this),
+                        Completion::Throw(value) => Err(crate::flow::uncaught_error(value)),
+                        Completion::Break { .. } | Completion::Continue { .. } => {
+                            Err(JsError::new(
+                                ErrorKind::SyntaxError,
+                                "Illegal break/continue statement".into(),
+                            ))
+                        }
+                    },
+                    Err(error) => Err(error),
+                }
+            }
+            Ok(VmOutcome::Suspended(_)) => Err(JsError::new(
+                ErrorKind::TypeError,
+                "constructor body suspended unexpectedly".into(),
+            )),
+            Ok(VmOutcome::TailCall(_)) => Err(JsError::new(
+                ErrorKind::TypeError,
+                "tail call escaped the driver".into(),
+            )),
+            Ok(VmOutcome::Call) => Err(JsError::new(
+                ErrorKind::TypeError,
+                "withdrawn call escaped the driver".into(),
+            )),
+            Ok(VmOutcome::Paused(_)) => Err(JsError::new(
+                ErrorKind::TypeError,
+                "constructor body paused unexpectedly".into(),
+            )),
+            Err(error) => {
+                if agent.pause_in_flight() {
+                    Err(error)
+                } else {
+                    Err(crate::function::body_error_after_disposal(
+                        agent, &body_env, error,
+                    ))
+                }
+            }
+        };
+        let (
+            lexical_env,
+            body_context,
+            current_function,
+            current_new_target,
+            saved_strict,
+            saved_pause_ok,
+        ) = saved;
+        self.lexical_env = lexical_env;
+        self.body_context = body_context;
+        self.current_function = current_function;
+        self.current_new_target = current_new_target;
+        self.strict = saved_strict;
+        self.pause_ok = saved_pause_ok;
+        agent.field_initializer_depth = saved_field_depth;
+        self.call_args = saved_call_args;
+        self.nested_frame = saved_nested;
+        self.leaf_frame_base = saved_leaf_base;
+        self.leaf_frame_offset = saved_leaf_offset;
+        if control_free {
+            if semantic {
+                self.clear_control_state();
+            } else {
+                self.list_stack.clear();
+            }
+        }
+        self.restore_scratch(scratch);
+        agent.roots.execution_context_stack.pop();
+        outcome.map(Some)
+    }
+
     /// Perform a call recorded by [`Vm::fast_call_core`] and land its result
     /// exactly as the in-place path would: read the arguments off the stack,
     /// run the recorded callable, then replace the call site (`below` values
@@ -6095,15 +6638,20 @@ impl Vm {
                 if resumable {
                     agent.set_pause_ticket(true);
                 }
-                let run =
-                    match self.run_certified_call_nested(agent, &callee, this, arg_start, argc) {
+                let run = match self
+                    .run_certified_call_nested(agent, &callee, this, arg_start, argc)
+                {
+                    Ok(Some(value)) => Ok(value),
+                    Ok(None) => match self.run_nested_call(agent, &callee, this, arg_start, argc) {
                         Ok(Some(value)) => Ok(value),
                         Ok(None) => {
                             let args = &self.stack[arg_start..arg_start + argc];
                             crate::function::call_inner(agent, &callee, this, args)
                         }
                         Err(error) => Err(error),
-                    };
+                    },
+                    Err(error) => Err(error),
+                };
                 if resumable {
                     agent.clear_pause_ticket();
                 }
@@ -9838,7 +10386,11 @@ impl Vm {
                 }
                 Ok(None) => {
                     self.stack.truncate(push_at);
-                    crate::function::construct(agent, &callee, args, &callee)
+                    match self.run_nested_construct(agent, &callee, args) {
+                        Ok(Some(value)) => Ok(value),
+                        Ok(None) => crate::function::construct(agent, &callee, args, &callee),
+                        Err(error) => Err(error),
+                    }
                 }
                 Err(error) => {
                     self.stack.truncate(push_at);
@@ -9865,6 +10417,11 @@ impl Vm {
             // and the single-realm guard preserves the cross-realm owning-
             // realm push.
             return ctor(agent, &callee, args, &callee);
+        }
+        match self.run_nested_construct(agent, &callee, args) {
+            Ok(Some(value)) => return Ok(value),
+            Ok(None) => {}
+            Err(error) => return Err(error),
         }
         // A `new` of an ordinary function runs its body on a `Vm` of its own, so
         // the construct can be parked and resumed (see `LevelKind::Construct`).

@@ -700,3 +700,40 @@ read `123`, and the old flag reads `23`.
 Rule: a lane that installs a new running function rebuilds every field derived
 from `ctx.current_function` from that body. Anything else can serve a call
 through a lane whose contract the callee does not meet.
+
+## 47. The general nested activation lane (phase 6) — calls and constructs on the caller Vm
+
+After the certified lane declines, `call_slow` and the interpreter's
+`complete_call` try `Vm::run_nested_call`, and `step_construct_from_args` tries
+`Vm::run_nested_construct`, instead of `call_inner`/ordinary_construct taking a
+pooled `Box<Vm>`. Certified callees reuse the carved-frame shape (now with sloppy
+primitive-`this` boxing); a scope-less IR/AST callee mirrors `ordinary_call`'s slow
+path on the caller's Vm (function env, `bind_this_value`,
+`function_declaration_instantiation`, context push, then `run_compiled_body_on`
+with the env path / `evaluate_body`). The construct lane mirrors
+`ordinary_construct`'s certified branch and always creates the receiver with
+`new_target == callee` (the only new_target these steps carry).
+
+Traps this lane added:
+
+- **Every shared-Vm nested lane must unwind `Vm::args` and `args_base_stack`.**
+  `VmScratch` now carries both watermarks and `restore_scratch` truncates them, so
+  `CompiledBody::nested_call_eligible` can admit `Step::Call`/`Construct`/
+  `TaggedTemplate`/`ArgsBase`/`ArgsPush`/`ArgsSpread` (previously excluded from
+  the interpreter lane while the JIT certified lane already allowed them). Keep
+  the tail-call/`SuperCall`/`Yield`/`Await` exclusions: a nested activation has no
+  parked level and no frame replacement.
+- **The compiled `EnterTry` fast path must write `TryFrame::saved_strict`.**
+  It stored the handler, env and depth but left the bool byte as whatever the
+  fresh `Vec` held; the nested lanes allocate try-stack buffers more often and
+  LLVM's bool-validity trap surfaced it as a spurious `Vec<TryFrame>::remove`
+  panic in gbemu. The store loads `VM_STRICT_OFFSET` into
+  `TRY_FRAME_SAVED_STRICT_OFFSET`; pinned by
+  `compiled_enter_try_initializes_saved_strict`. A new field of `TryFrame` needs
+  the same audit: the interpreter fills it in `TryFrame { .. }`, the compiled
+  fast path writes its offsets by hand.
+- **A nested activation cannot park.** `pause_ok` is cleared for the run, and
+  `debug_attached`, terminating, cross-realm, generator/async, class
+  constructor/field-initializer, tail/super-call, and non-certified constructor
+  shapes decline to the pooled funnel. Keep the gate conservative: a wrong answer
+  here shows up as a caller's control state or `args` vector leaking.

@@ -1203,6 +1203,104 @@ mod tests {
     }
 
     #[test]
+    fn compiled_enter_try_initializes_saved_strict() {
+        // The compiled `EnterTry` fast path stores the handler, saved env,
+        // and env depth itself, but must also write `saved_strict`: leaving a
+        // bool field as arbitrary heap bytes is UB the optimizer can trap on
+        // when the frame is later copied or removed.
+        let engine = JitEngine::with_opt(false).expect("native isa");
+        let mut body = make_body(vec![Step::EnterTry { handler: 0 }], 0);
+        body.handlers.push(runtime::ir::Handler {
+            start: 0,
+            try_end: 1,
+            catch: None,
+            finally: None,
+            finally_end: 1,
+        });
+        let body = std::rc::Rc::new(body);
+        let compiled = engine.compile(&body, &helpers_all()).expect("lowers");
+        let mut agent = runtime::Agent::new();
+        agent.initialize_host_defined_realm().expect("realm");
+        let env = runtime::env::new_declarative_environment(None);
+        let mut vm = runtime::ir::Vm::new(env, true);
+        vm.try_stack.push(runtime::ir::TryFrame {
+            handler: 0,
+            saved_env: env,
+            env_depth: 0,
+            saved_strict: false,
+        });
+        vm.try_stack.clear();
+        let strict_off = std::mem::offset_of!(runtime::ir::TryFrame, saved_strict);
+        // SAFETY: the cleared vector still has capacity for one frame, whose
+        // allocation is live and is the slot the machine code writes.
+        unsafe {
+            *vm.try_stack.as_mut_ptr().cast::<u8>().add(strict_off) = 2;
+        }
+        let mut frame = vec![0u64; 1];
+        let mut stack = vec![0u64; 65];
+        let mut ctx = runtime::jit::JitCallContext {
+            pending: false,
+            error: None,
+            agent: &mut agent as *mut runtime::Agent,
+            vm: &mut vm as *mut runtime::ir::Vm,
+            global_object: std::ptr::null_mut(),
+            global_bits: 0,
+            global_value_cells: std::ptr::null_mut(),
+            member_value_cells: std::ptr::null_mut(),
+            computed_read_cells: std::ptr::null_mut(),
+            member_map_cells: std::ptr::null_mut(),
+            member_chain_cells: std::ptr::null_mut(),
+            member_chain_map_cells: std::ptr::null_mut(),
+            globals_unshadowed: false,
+            buf_end: std::ptr::null_mut(),
+            leaf_epoch: 0,
+            leaf_records: test_leaf_records(),
+            member_read_records: test_member_read_records(),
+            member_store_records: test_member_store_records(),
+            leaf_gen: 0,
+            body: std::rc::Rc::as_ptr(&body),
+            tail: false,
+            current_function: 0,
+            self_entry: 0,
+            self_stack_usage: 0,
+            self_inline_ok: false,
+            apply_builtin_bits: 0,
+            call_builtin_bits: 0,
+            intrinsic_bits: runtime::jit::zero_intrinsic_bits_ptr(),
+            string_prototype_bits: 0,
+            dispatch_value: 0,
+            suspension: None,
+            suspend_sp: 0,
+            resume_kind: 0,
+            resume_ip: 0,
+            reg_resume: 0,
+            resume_sp: 0,
+            resume_value: 0,
+            gc_ticks: runtime::jit::JIT_GC_PROBE_INTERVAL,
+            alloc_count: crux::heap::alloc_counter_ptr(),
+            spec_step: u64::MAX,
+        };
+        // SAFETY: the buffers and context outlive the call; `body` and `vm`
+        // are live for the whole call.
+        unsafe {
+            compiled.call(
+                frame.as_mut_ptr(),
+                stack.as_mut_ptr(),
+                (&mut ctx as *mut runtime::jit::JitCallContext) as *mut std::os::raw::c_void,
+            );
+        }
+        assert_eq!(
+            vm.try_stack.len(),
+            1,
+            "the compiled EnterTry pushed a frame"
+        );
+        // SAFETY: the one frame is live and its `saved_strict` byte is read
+        // raw so an uninitialized byte cannot itself be a UB bool load.
+        let saved_strict = unsafe { *vm.try_stack.as_ptr().cast::<u8>().add(strict_off) };
+        assert_eq!(saved_strict, 1, "saved_strict mirrors Vm::strict");
+    }
+
+    #[test]
     fn compile_and_run_binary_add() {
         let engine = JitEngine::with_opt(false).expect("native isa");
         let body = make_body(

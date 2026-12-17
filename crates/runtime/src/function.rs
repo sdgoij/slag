@@ -4316,7 +4316,11 @@ fn ordinary_call(
 
 /// OrdinaryCallEvaluateBody: evaluate the body; a `return` completion is the
 /// result, any other normal completion yields *undefined* (spec 15.2.2).
-fn evaluate_body(agent: &mut Agent, body: &Block, strict: bool) -> Result<Value, JsError> {
+pub(crate) fn evaluate_body(
+    agent: &mut Agent,
+    body: &Block,
+    strict: bool,
+) -> Result<Value, JsError> {
     let completion = eval_statement_list(agent, &body.stmts, strict)?;
     body_completion_to_value(completion)
 }
@@ -4751,7 +4755,11 @@ pub(crate) fn create_mapped_arguments_object(
 
 /// Dispose a body environment after an abrupt engine error, folding disposal
 /// errors into the error (spec 9.4.3) and returning the resulting error.
-fn body_error_after_disposal(agent: &mut Agent, env: &EnvRef, error: JsError) -> JsError {
+pub(crate) fn body_error_after_disposal(
+    agent: &mut Agent,
+    env: &EnvRef,
+    error: JsError,
+) -> JsError {
     match crate::eval::dispose_env_resources(agent, env, Err(error)) {
         Ok(Completion::Throw(value)) => crate::flow::uncaught_error(value),
         Ok(_) => JsError::new(ErrorKind::TypeError, "Uncaught disposal error".into()),

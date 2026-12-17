@@ -32,6 +32,7 @@ split** — an older note that cites `slag-jit` §18 means §18, wherever it liv
 §31-§34  reference/opt-tier.md
 §35-§36  reference/member-reads.md
 §37      reference/opt-tier.md
+§47      reference/call-lanes.md
 ```
 
 | file | what is in it | open it when |
@@ -147,6 +148,13 @@ Each of these has a section in the file named; none is guessable from the code.
   `self_entry`/`self_inline_ok`, so a body with a `this` slot was served by
   `self_call_inline`, which never binds `this` — Octane's splay walker lost its
   deepest node *silently*, from the second nested call on.
+- **The general nested activation lane runs calls and constructs on the caller
+  Vm** (`call-lanes.md` §47): `VmScratch` now unwinds the `args`/`args_base_stack`
+  watermarks, so `nested_call_eligible` admits vector-call/construct steps, and
+  `run_nested_call`/`run_nested_construct` mirror `ordinary_call`'s env path and
+  `ordinary_construct`'s certified path. The compiled `EnterTry` fast path must
+  also write `TryFrame::saved_strict` (an unwritten bool byte tripped LLVM's
+  validity trap as a `Vec<TryFrame>::remove` panic in gbemu).
 - **Nothing may deopt inside a fused construct argument run** (`opt-tier.md`
   §39): the `ArgsBase; <args>; ArgsPush*; Construct` fusion drops the VM's
   argument boundary, so a guard on a step in the run resumes the interpreter

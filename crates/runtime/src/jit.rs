@@ -550,6 +550,7 @@ pub const VM_TRY_STACK_LEN_OFFSET: usize = std::mem::offset_of!(Vm, try_stack) +
 pub const VM_TRY_STACK_PTR_OFFSET: usize = std::mem::offset_of!(Vm, try_stack) + VEC_PTR_OFFSET;
 pub const VM_TRY_STACK_CAP_OFFSET: usize = std::mem::offset_of!(Vm, try_stack) + VEC_CAP_OFFSET;
 pub const VM_LEXICAL_ENV_OFFSET: usize = std::mem::offset_of!(Vm, lexical_env);
+pub const VM_STRICT_OFFSET: usize = std::mem::offset_of!(Vm, strict);
 pub const VM_BODY_CONTEXT_OFFSET: usize = std::mem::offset_of!(Vm, body_context);
 /// The two compiled context-read caches (see `ir::SlotRun`).
 pub const VM_CTX_RUN_OFFSET: usize = std::mem::offset_of!(Vm, ctx_run);
@@ -3393,6 +3394,21 @@ extern "C" fn call_slow(
         // with `argc` slots.
         vm.stack.push(Value::from_bits(unsafe { *args.add(i) }));
     }
+    if direct_eval == 0 {
+        let callee_value = Value::from_bits(callee);
+        let this_value = Value::from_bits(this);
+        match vm.run_nested_call(agent, &callee_value, this_value, entry_len + 2, argc) {
+            Ok(Some(result)) => {
+                vm.stack.truncate(entry_len);
+                return result.bits();
+            }
+            Ok(None) => {}
+            Err(error) => {
+                vm.stack.truncate(entry_len);
+                return slow_error(ctx, error);
+            }
+        }
+    }
     match vm.do_call_fast(agent, argc, direct_eval != 0) {
         Ok(()) => {
             // The general path withdrew the activation instead of performing
@@ -3768,7 +3784,7 @@ fn certified_lane_inline(
     // `handlers` cannot touch those stacks (the gate), so the common call keeps
     // the one-length fast path.
     let callee_control = !body.handlers.is_empty();
-    let (scratch, saved, control_free, buf_base, args_len, args_base_len) = unsafe {
+    let (scratch, saved, control_free, buf_base) = unsafe {
         let vm = &mut *ctx.vm;
         let base = vm.stack.len();
         // C0c: the region is a `vm.stack` segment above the caller's own
@@ -3802,14 +3818,7 @@ fn certified_lane_inline(
         vm.current_function = Some(callee_value);
         vm.current_new_target = construct.then_some(callee_value);
         vm.strict = strict;
-        (
-            scratch,
-            saved,
-            control_free,
-            base,
-            vm.args.len(),
-            vm.args_base_stack.len(),
-        )
+        (scratch, saved, control_free, base)
     };
     lane_stats::lap(&mut mark, lane_stats::PH_SCRATCH);
     unsafe {
@@ -4026,14 +4035,9 @@ fn certified_lane_inline(
         }
         // A callee building an argument vector (`ArgsBase`/`ArgsPush`, a
         // `Call`, `Construct`, a tagged template) appends above the caller's
-        // entries and a balanced run leaves the length where it found it — so
-        // the common call pays one compare. An abrupt exit mid-build leaves
-        // entries behind (and a caller mid-`ArgsSpread` keeps its own
-        // half-built vector below them), and the watermark unwinds them.
-        if vm.args.len() != args_len {
-            vm.args.truncate(args_len);
-            vm.args_base_stack.truncate(args_base_len);
-        }
+        // entries; `restore_scratch`'s watermark unwinds whatever an abrupt
+        // exit left behind (and a caller mid-`ArgsSpread` keeps its own
+        // half-built vector below them).
         vm.restore_scratch(scratch);
     }
     if nested.pending {

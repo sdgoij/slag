@@ -245,6 +245,20 @@ phase-1 expectation are revised.
   exit; `VmCold` moves 13 cold fields behind `Option<Box<VmCold>>`, `Vm` 1440→1056 B, reset
   drops the cold box. Census: calls corpus pooled `pool_take=48k` vs `jit_leaf=992k`; raytrace
   `pool_take=2.96M` (pooled ladder dominant). VM performance neutral within noise. Gates green.
-- **Next**: phase 6 activation-stack slice starting with args/locals for non-resumable,
-  control-free ordinary calls (pooled-ladder rows like raytrace); keep suspension/control/JIT
-  lanes on owned Vm. P3 capture/simple-loop work remains a contained follow-up.
+- **Phase 6 activation slice landed 2026-12-17**: `VmScratch` carries the `args` /
+  `args_base_stack` watermarks and `nested_call_eligible` admits vector-call/construct
+  steps; a general shared-Vm nested lane (`Vm::run_nested_call`) runs certified and
+  env-path/AST ordinary calls on the caller's Vm, and `Vm::run_nested_construct`
+  does the same for certified base constructors; `complete_call`, `call_slow`, and
+  `step_construct_from_args` route to them. Compiled `EnterTry` now initializes
+  `TryFrame::saved_strict`. VM census: raytrace `pool_take` 3.27M→1, gbemu 12k→1,
+  raytrace `--jitless` 5.47M→1. A/B: raytrace +5.0–7.1% (11-rep/5-rep), raytrace
+  `--jitless` +11.9%; gbemu/box2d/deltablue/navier within ±2%, corpus subset geomean
+  −1.0%, closures −0.2%. Gates green. Still on the pooled funnel: top-level/eval,
+  host-originated calls without a caller Vm, generators/async, class constructors
+  and derived/field constructors, cross-realm, debug-attached, terminating,
+  tail-call/`SuperCall`/`Yield`/`Await`, non-certified constructors.
+- **Next**: remove the remaining pooled-Vm shapes (host/builtin-originated calls via
+  a shared activation Vm, non-certified constructors, class/derived constructs) and
+  consolidate the five leaf lanes onto the shared activation model. P3 capture/
+  simple-loop work remains a contained follow-up.

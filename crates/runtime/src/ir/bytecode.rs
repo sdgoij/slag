@@ -2548,16 +2548,17 @@ impl CompiledBody {
     }
 
     /// C3a: whether the body may run as a nested interpreter activation on the
-    /// caller's own `Vm` (the withdrawn interpreter call, `complete_call`).
-    /// Unlike the compiled lanes' `has_shared_vm_step_hazard`, the C3a run
-    /// isolates the caller's full control state (a watermark/clear, not the
-    /// lane's narrowed env-only save), so the control-flow steps (`try`/for-in/
-    /// for-of/destructure) are admissible. Excluded are only the steps that
-    /// either frame-replace through `Vm::reset` (`TailCall*`, which would clear
-    /// the caller's parked frame and control state and truncate its value
-    /// stack) or build/consume the shared `Vm::args` vector (which the caller
-    /// may hold live for an outer in-progress call). A resumable body never
-    /// reaches here — generators/async are refused by the caller's record gate.
+    /// caller's own `Vm` (the withdrawn interpreter call, `complete_call`, and
+    /// the JIT's general nested lane). Unlike the compiled lanes'
+    /// `has_shared_vm_step_hazard`, the nested run isolates the caller's full
+    /// control state (a watermark/clear, not the lane's narrowed env-only
+    /// save), so the control-flow steps (`try`/for-in/for-of/destructure) and
+    /// the `Vm::args` vector call builders (`save_scratch`'s watermark unwinds
+    /// them) are admissible. Excluded are only the steps that either
+    /// frame-replace through `Vm::reset` (`TailCall*`, which would clear the
+    /// caller's parked frame and control state and truncate its value stack),
+    /// build a constructor frame (`SuperCall`), or suspend (a resumable body
+    /// is refused by the caller's record gate as well).
     pub(crate) fn nested_call_eligible(&self) -> bool {
         !self.steps.iter().any(|step| {
             matches!(
@@ -2571,13 +2572,9 @@ impl CompiledBody {
                     | Step::TailCallSelfVector
                     | Step::TailCallSelfCheckVector
                     | Step::TailTaggedTemplate(_)
-                    | Step::ArgsBase
-                    | Step::ArgsPush
-                    | Step::ArgsSpread
-                    | Step::Call { .. }
-                    | Step::Construct { .. }
-                    | Step::TaggedTemplate(_)
                     | Step::SuperCall
+                    | Step::Yield { .. }
+                    | Step::Await { .. }
             )
         })
     }
@@ -2591,8 +2588,8 @@ impl CompiledBody {
     /// - `env_constant` — `lexical_env` is fixed for the run (the per-step
     ///   context sync is skipped and no per-iteration env can replace the one
     ///   installed at entry);
-    /// - `nested_call_eligible` — no `TailCall*` frame replacement and no
-    ///   `Vm::args` vector step;
+    /// - `nested_call_eligible` — no `TailCall*`/`SuperCall` frame replacement
+    ///   and no suspend step;
     /// - no semantic control — `try`/for-in/for-of/destructure/yield/await
     ///   leave the shared control stacks populated, which the pop would have to
     ///   park and swap instead of clearing;

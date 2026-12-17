@@ -445,3 +445,51 @@ field moved. No semantic change; gates runtime 1241, jit 435, crux 320, corpus
 83 rows `mismatches=0`, clippy/fmt clean. VM performance was neutral within
 noise: raytrace 480→484 (6-rep); deltablue +0.9%, gbemu −1.8% (3-rep); closure
 subset mixed (−3.9% promise, +4.6% frame_render, others ±2%).
+
+## 2026-12-17 — phase 6 activation slice: nested calls and constructs on the caller Vm
+
+Ordinary non-leaf calls and certified base-constructor constructs now run as
+nested activations on the caller's `Vm` instead of taking/resetting a pooled
+`Box<Vm>` (VM: 6 vCPU EPYC, node v24.24.0; baseline `/root/slag-vmcold` = `463d10a4`):
+
+- `VmScratch` carries `args_len`/`args_base_len` watermarks and `restore_scratch`
+truncates `Vm::args`/`args_base_stack`; the manual JIT-lane watermark goes away.
+`CompiledBody::nested_call_eligible` now admits `Call`, `Construct`,
+`TaggedTemplate`, `ArgsBase`, `ArgsPush`, `ArgsSpread` (tail/super-call and
+`Yield`/`Await` stay excluded), so the same-stack and interpreter nested lanes
+match what the JIT certified lane already isolated.
+- New general lane `Vm::run_nested_call` (certified callees reuse the carved-frame
+shape with sloppy primitive `this` boxing; scope-less IR/AST bodies mirror
+`ordinary_call`'s slow path: function env, `bind_this_value`,
+`function_declaration_instantiation`, context push, then `run_compiled_body_on`
+/ `evaluate_body`). Full control-state isolation via `save_scratch_full` when
+the caller has state, env-field/`call_args`/frame-pointer save+restore, exact
+`ordinary_call` error mapping. `complete_call` and `call_slow` route to it
+before `call_inner`; `step_construct_from_args` routes to a new
+`Vm::run_nested_construct` (certified base constructor mirror of
+`ordinary_construct`) before `function::construct`.
+- `TryFrame::saved_strict` is now written by the compiled `EnterTry` fast path
+(`crates/jit/src/compiler.rs`, `VM_STRICT_OFFSET`): the nested lanes allocate
+try-stack buffers more often and LLVM's bool-validity trap turned the unwritten
+byte into a spurious `Vec<TryFrame>::remove` panic in gbemu. Regression test
+`compiled_enter_try_initializes_saved_strict`.
+
+Census (`SLAG_CALL_CENSUS=1`, confirmed on the final binary):
+
+| Row | base `pool_take` | new `pool_take` | new lane counts |
+|---|---:|---:|---|
+| raytrace | 3,274,756 | **1** | `cert_nested_ok=668k`, `nested_ok=62k`, `nested_construct_ok=2.66M` |
+| gbemu | 12,041 | **1** | `cert_nested_ok=2.30M`, `nested_ok=251k`, `nested_construct_ok=25` |
+| raytrace `--jitless` | 5,471,863 | **1** | `inline_push_ok=3.08M`, `nested_construct_ok=2.86M` |
+
+A/B (interleaved, medians): raytrace 5-rep 462→495 (**+7.1%**), extended 11-rep
+459→482 (**+5.0%**); raytrace `--jitless` 5-rep 394→441 (**+11.9%**). Others within
+the noisy band: gbemu −1.2%, box2d +0.5%, deltablue −1.8%, regexp +2.2%,
+richards +2.6%, navier-stokes +1.2%. Corpus subset (16 workloads, 5 reps)
+geomean **−1.0%** (no mismatches; `construct_churn` −4.4%, `spread_assign` −2.6%,
+`warm_store` +2.2%); closures (8 rows) geomean −0.2% (`apply_call` −4.5%,
+`promise_churn` +2.8%). Gates: crux 320, runtime 1247, jit 436, corpus 83 rows
+`mismatches=0`, clippy/fmt clean. Shapes deliberately still on the pooled path:
+top-level/eval, host/builtin-originated calls with no caller Vm, generators/async,
+class constructors/derived/fields, cross-realm, debug-attached, terminating,
+tail-call/`SuperCall`/`Yield`/`Await` bodies, non-certified constructors.

@@ -997,3 +997,147 @@ fn a_template_literal_is_pooled_once_per_body() {
         Some("ababab".to_string())
     );
 }
+
+/// The general nested lane runs a scope-less env-path body on the caller's Vm:
+/// sloppy `this`, `arguments`, and a closure capturing a local that outlives
+/// the call must match `ordinary_call`'s environment-path semantics.
+#[test]
+fn nested_env_path_call_binds_this_arguments_and_closures() {
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    let sample = agent
+        .run_script(
+            "(function callee(a) {\n                 with ({}) {}\n                 arguments;\n                 return a;\n             })",
+        )
+        .expect("the env-path sample");
+    let ValueKind::Function(function) = sample.kind() else {
+        panic!("the script must return the function");
+    };
+    let uncertified = agent
+        .ecma_function(&function.id())
+        .expect("the function record")
+        .ir
+        .as_ref()
+        .is_some_and(|ir| ir.scope.is_none());
+    assert!(uncertified, "`with` must force the environment path");
+    let result = agent
+        .run_script(
+            "(function () {\n                 function callee(a) {\n                     with ({}) {}\n                     var len = arguments.length;\n                     var isGlobal = this === globalThis;\n                     var make = function (b) {\n                         return function () { return String(isGlobal) + ':' + len + ':' + a + '+' + b; };\n                     };\n                     return make(1);\n                 }\n                 var obj = { callee: callee };\n                 var closure = obj.callee(4);\n                 return closure() + '|' + callee(5)();\n             })()",
+        )
+        .expect("the env-path nested call");
+    assert_eq!(
+        result.as_string().map(|s| s.to_string_lossy()),
+        Some("false:1:4+1|true:1:5+1".to_string())
+    );
+}
+
+/// A nested vector-form call (`Step::Call` over a spread argument list) and a
+/// try/throw escaping a nested body must both work on the shared Vm, and the
+/// gate must admit the vector-call body.
+#[test]
+fn nested_body_with_vector_call_and_escaping_throw() {
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    let spread = agent
+        .run_script(
+            "(function (list) {\n                 function sum() {\n                     var s = 0;\n                     for (var i = 0; i < arguments.length; i++) s += arguments[i];\n                     return s;\n                 }\n                 function callSum() { return sum(...list, 100); }\n                 return callSum;\n             })([1, 2, 3])",
+        )
+        .expect("the spread-call script");
+    let ValueKind::Function(function) = spread.kind() else {
+        panic!("the script must return the function");
+    };
+    {
+        let record = agent
+            .ecma_function(&function.id())
+            .expect("the function record");
+        let ir = record.ir.as_ref().expect("a compiled body");
+        assert!(
+            ir.steps
+                .iter()
+                .any(|step| matches!(step, Step::Call { .. })),
+            "the spread call site must lower to Step::Call"
+        );
+        assert!(
+            ir.nested_call_eligible(),
+            "the nested lane gate must admit a vector-call body"
+        );
+    }
+    let result = agent
+        .run_script(
+            "(function () {\n                 function sum() {\n                     var s = 0;\n                     for (var i = 0; i < arguments.length; i++) s += arguments[i];\n                     return s;\n                 }\n                 function spreadCaller(list) { return sum(...list, 100); }\n                 function thrower(x) {\n                     try { throw x; } catch (e) {\n                         if (x === 'rethrow') throw e + '!';\n                         return 'caught:' + e;\n                     }\n                 }\n                 function tryCaller(v) { return thrower(v); }\n                 var caught;\n                 try { tryCaller('rethrow'); } catch (e) { caught = 'outer:' + e; }\n                 return spreadCaller([1, 2, 3]) + '|' + tryCaller('ok') + '|' + caught;\n             })()",
+        )
+        .expect("the vector-call and throw script");
+    assert_eq!(
+        result.as_string().map(|s| s.to_string_lossy()),
+        Some("106|caught:ok|outer:rethrow!".to_string())
+    );
+}
+
+/// A nested call made from inside a caller's `try` and `for-of` must park and
+/// restore the caller's control state, so the catch, iterator, and the loop
+/// after it all see their own state.
+#[test]
+fn nested_call_inside_caller_try_and_for_of_restores_control_state() {
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    let result = agent
+        .run_script(
+            "(function () {\n                 function add(a, b) { return a + b; }\n                 var log = [];\n                 try {\n                     for (var x of [1, 2, 3]) {\n                         log.push(add(x, 10));\n                         if (x === 2) throw { tag: 'stop' };\n                     }\n                 } catch (e) {\n                     log.push(e.tag);\n                 }\n                 var sum = 0;\n                 for (var y of [4, 5]) sum += add(y, 1);\n                 return log.join(',') + '|' + sum;\n             })()",
+        )
+        .expect("the nested-control-state script");
+    assert_eq!(
+        result.as_string().map(|s| s.to_string_lossy()),
+        Some("11,12,stop|11".to_string())
+    );
+}
+
+/// A nested base-constructor activation returns the receiver for a primitive or
+/// missing return and the returned object for an object return.
+#[test]
+fn nested_construct_base_constructor_returns_the_receiver() {
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    let result = agent
+        .run_script(
+            "(function () {\n                 function Point(x, y) { this.x = x; this.y = y; }\n                 function RetObj(x) { this.x = x; return { y: x + 1 }; }\n                 function RetPrim(x) { this.x = x; return 5; }\n                 var p = new Point(3, 4);\n                 var o = new RetObj(8);\n                 var q = new RetPrim(9);\n                 return p.x + ':' + p.y + '|' + o.x + ':' + o.y + '|' + q.x;\n             })()",
+        )
+        .expect("the nested construct script");
+    assert_eq!(
+        result.as_string().map(|s| s.to_string_lossy()),
+        Some("3:4|undefined:9|9".to_string())
+    );
+}
+
+/// A callee invoked while the caller is mid-`ArgsBase`/`ArgsSpread` must not
+/// unwind the caller's partially built argument vector or boundary stack.
+#[test]
+fn nested_call_preserves_the_callers_partial_argument_vector() {
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    let result = agent
+        .run_script(
+            "(function () {\n                 function id(x) { return x; }\n                 function sum() {\n                     var s = 0;\n                     for (var i = 0; i < arguments.length; i++) s += arguments[i];\n                     return s;\n                 }\n                 return sum(1, ...id([2, 3]), 4);\n             })()",
+        )
+        .expect("the mid-args caller script");
+    assert_eq!(result.as_number(), Some(10.0));
+}
+
+/// `restore_scratch` must unwind a nested run's `Vm::args` / `args_base_stack`
+/// appends back to the caller's watermark.
+#[test]
+fn restore_scratch_unwinds_the_args_watermark() {
+    let mut vm = Vm::new(crate::env::new_declarative_environment(None), false);
+    vm.args.push(Value::Number(1.0));
+    vm.args_base_stack.push(0);
+    let scratch = vm.save_scratch();
+    vm.args.push(Value::Number(2.0));
+    vm.args_base_stack.push(1);
+    vm.restore_scratch(scratch);
+    assert_eq!(vm.args.len(), 1, "the caller's built args survive");
+    assert_eq!(
+        vm.args_base_stack.len(),
+        1,
+        "the caller's argument boundary survives"
+    );
+    assert_eq!(vm.args[0].as_number(), Some(1.0));
+}

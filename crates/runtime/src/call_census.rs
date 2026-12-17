@@ -15,8 +15,12 @@ pub(crate) const CERT_NESTED_OK: usize = 5;
 pub(crate) const CERT_NESTED_FAIL: usize = 6;
 pub(crate) const POOL_TAKE: usize = 7;
 pub(crate) const POOL_RETURN: usize = 8;
+pub(crate) const NESTED_OK: usize = 9;
+pub(crate) const NESTED_FAIL: usize = 10;
+pub(crate) const NESTED_CONSTRUCT_OK: usize = 11;
+pub(crate) const NESTED_CONSTRUCT_FAIL: usize = 12;
 
-const NAMES: [&str; 9] = [
+const NAMES: [&str; 13] = [
     "step_leaf",
     "reg_leaf",
     "jit_leaf",
@@ -26,6 +30,10 @@ const NAMES: [&str; 9] = [
     "cert_nested_fail",
     "pool_take",
     "pool_return",
+    "nested_ok",
+    "nested_fail",
+    "nested_construct_ok",
+    "nested_construct_fail",
 ];
 
 static COUNTS: [AtomicU64; NAMES.len()] = [const { AtomicU64::new(0) }; NAMES.len()];

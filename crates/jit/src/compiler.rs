@@ -53,9 +53,9 @@ use runtime::jit::{
     VM_BUILDER_OFFSET, VM_COMPLETION_IS_EMPTY_OFFSET, VM_COMPLETION_OFFSET, VM_CTX_RUN_OFFSET,
     VM_DESTRUCTURE_STACK_LEN_OFFSET, VM_ENV_STACK_LEN_OFFSET, VM_FOR_IN_STACK_LEN_OFFSET,
     VM_FOR_OF_BOUNDARIES_LEN_OFFSET, VM_FOR_OF_STACK_LEN_OFFSET, VM_IP_OFFSET, VM_LEX_RUN_OFFSET,
-    VM_LEXICAL_ENV_OFFSET, VM_PENDING_LEN_OFFSET, VM_STACK_LEN_OFFSET, VM_SWITCH_DISC_OFFSET,
-    VM_SWITCH_DISC_SET_OFFSET, VM_TRY_STACK_CAP_OFFSET, VM_TRY_STACK_LEN_OFFSET,
-    VM_TRY_STACK_PTR_OFFSET,
+    VM_LEXICAL_ENV_OFFSET, VM_PENDING_LEN_OFFSET, VM_STACK_LEN_OFFSET, VM_STRICT_OFFSET,
+    VM_SWITCH_DISC_OFFSET, VM_SWITCH_DISC_SET_OFFSET, VM_TRY_STACK_CAP_OFFSET,
+    VM_TRY_STACK_LEN_OFFSET, VM_TRY_STACK_PTR_OFFSET,
 };
 use syntax::ast::{AssignOp, BinaryOp, UnaryOp, UpdateOp};
 use target_lexicon::PointerWidth;
@@ -70,6 +70,7 @@ const TRY_FRAME_SIZE: usize = std::mem::size_of::<TryFrame>();
 const TRY_FRAME_HANDLER_OFFSET: usize = std::mem::offset_of!(TryFrame, handler);
 const TRY_FRAME_SAVED_ENV_OFFSET: usize = std::mem::offset_of!(TryFrame, saved_env);
 const TRY_FRAME_ENV_DEPTH_OFFSET: usize = std::mem::offset_of!(TryFrame, env_depth);
+const TRY_FRAME_SAVED_STRICT_OFFSET: usize = std::mem::offset_of!(TryFrame, saved_strict);
 
 /// Build one native ISA for `opt_level`. The Cranelift verifier re-checks IR
 /// this crate generates, so release builds skip it (it was ~6% of codegen);
@@ -6439,6 +6440,21 @@ impl<'a> Lowerer<'a> {
             env_depth,
             frame,
             Offset32::new(TRY_FRAME_ENV_DEPTH_OFFSET as i32),
+        );
+        // `saved_strict` is a `bool`: leaving it unwritten left arbitrary
+        // heap bytes in the frame, and an invalid bool is UB the optimizer
+        // catches on any later read/copy of the frame.
+        let saved_strict = self.builder.ins().load(
+            types::I8,
+            MemFlagsData::new(),
+            vm,
+            Offset32::new(VM_STRICT_OFFSET as i32),
+        );
+        self.builder.ins().store(
+            MemFlagsData::new(),
+            saved_strict,
+            frame,
+            Offset32::new(TRY_FRAME_SAVED_STRICT_OFFSET as i32),
         );
         let next = self.builder.ins().iadd_imm_s(len, 1);
         self.store_vm(vm, VM_TRY_STACK_LEN_OFFSET, next);
