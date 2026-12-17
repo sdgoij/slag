@@ -188,8 +188,12 @@ phase-1 expectation are revised.
   now resets `jit_work`/`jit_calls`, so a rebuilt body must re-earn its work threshold as an
   interpreted body; typescript compile 9141→8365 ms and evicted bodies 43→37, box2d 2162→1990 ms
   and evicted 8→7, pdfjs 705→645 ms and evicted 3→2, deltablue 375→339 ms. The same reset on the
-  re-specialization path was removed after it made splay abort in `object_fast`. Remaining phase-4
-  work: shrink the residual compile share toward the ≤10% kill criterion (typescript is
-  still ~8 s of codegen) and decide whether large hot bodies belong on the register tier.
+  re-specialization path was removed after it made splay abort in `object_fast`. A three-rep
+  interleaved VM sweep (15 rows × baseline vs k8192 vs k4096) confirmed keeping `8192`: score
+  geomean +6.9% over the 5213fb40 baseline, k4096 +0.4% over k8192 within noise while compiling
+  more bodies; mandreel wall time is the one caveat (14.9 s vs baseline 13.8 s at k8192, 14.4 s
+  at k4096). Remaining phase-4 work: shrink the residual compile share toward the ≤10% kill
+  criterion (gbemu ~26%, box2d ~41%, typescript ~18%, mandreel ~11%) and decide whether large hot
+  bodies belong on the register tier.
 - **Next**: the rest of phase 4 (rebuild storm and residual compile share) before P2; the P3
   capture/simple-loop work is a contained follow-up, not a prerequisite.

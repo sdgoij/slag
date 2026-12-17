@@ -208,3 +208,44 @@ evicted 8→7, score 933→1069; gbemu 1334→1237 ms, score 2258→2365; pdfjs
   `scratch/vm-step-compaction-{old,new}.txt`. A retry needs a lever that cuts
   per-step work (fewer executed steps through superinstructions or fused ops,
   or a cheaper lift), not a smaller step.
+
+## 2026-12-17 — phase 4 slice: three-rep VM confirmation of the work gate
+
+Interleaved sweep on the VM: baseline `/root/slag-main` (5213fb40) versus
+`/root/slag-p4-deopt` (`bcea3a5f`, default `SLAG_JIT_WORK_PER_STEP=8192`) and the
+same binary with `SLAG_JIT_WORK_PER_STEP=4096`, 15 Octane rows, three rotated
+reps per arm (135 runs), medians reported. (One `crypto` k4096 rep died rc=-9
+with a 32.8 s wall outlier; the median uses the other two.)
+
+Score geomean: base 1 165.0, k8192 1 245.0 (+6.9% vs base), k4096 1 250.1
+(+7.3% vs base, +0.4% vs k8192 — within noise). The per-row medians:
+
+| row | base | k8192 | k4096 | k8192 cms | k4096 cms | k8192 compiled | k4096 compiled |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| richards | 676 | 699 | 747 | 169 | 156 | 24 | 25 |
+| deltablue | 668 | 633 | 672 | 358 | 339 | 68 | 67 |
+| crypto | 2188 | 2188 | 2273 | 503 | 529 | 41 | 46 |
+| raytrace | 452 | 464 | 477 | 284 | 293 | 32 | 32 |
+| earley-boyer | 553 | 552 | 555 | 265 | 260 | 53 | 54 |
+| regexp | 43.3 | 45.1 | 45.5 | 415 | 480 | 9 | 10 |
+| splay | 2844 | 2838 | 2902 | 131 | 130 | 23 | 23 |
+| navier-stokes | 6671 | 6579 | 6504 | 112 | 110 | 11 | 13 |
+| pdfjs | 1033 | 1117 | 1043 | 645 | 760 | 55 | 70 |
+| mandreel | 2318 | 3561 | 3412 | 1650 | 2228 | 47 | 56 |
+| gbemu | 2037 | 2328 | 2252 | 1246 | 1453 | 114 | 144 |
+| code-load | 2052 | 2038 | 2024 | 102 | 104 | 16 | 17 |
+| box2d | 801 | 1059 | 1049 | 2012 | 2080 | 102 | 111 |
+| zlib | 2333 | 2279 | 2319 | 1864 | 1651 | 21 | 21 |
+| typescript | 2605 | 2814 | 2779 | 8501 | 9533 | 365 | 416 |
+
+**Decision: keep the 8192 default.** The 4096 variant buys +2–7% on the small
+rows (richards, deltablue, crypto, raytrace, splay, zlib) but loses 1–7% on the
+storm rows (pdfjs, mandreel, gbemu, box2d, typescript) while compiling more
+bodies and spending 1 s more compile on typescript; its geomean edge is +0.4%.
+
+Caveat: `mandreel` wall time is 14.9 s at k8192 versus 13.8 s at base (+8%)
+despite the score gain 2318→3561; k4096 is 14.4 s. The other storm rows' wall
+time improved (gbemu 5.4→4.8 s, box2d 5.6→4.8 s, pdfjs 5.7→5.3 s, typescript
+49.7→46.1 s, regexp 38.2→37.4 s). Compile share is still above the phase-4 kill
+criterion: gbemu 1246/4815 ms (~26%), mandreel 1650/14902 ms (~11%), box2d
+2012/4863 ms (~41%), typescript 8501/46061 ms (~18%). Phase 4 remains open.
