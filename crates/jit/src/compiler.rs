@@ -3038,7 +3038,7 @@ impl<'a> Lowerer<'a> {
             crux::value::UNINITIALIZED_BITS as i64,
         );
         // The higher-field check: every field above `field_slot` must be an
-        // unwritten hole. `INLINE_FIELDS` is 4, so fields 1..3 always exist
+        // unwritten hole. `INLINE_FIELDS` is 7, so fields 1..6 always exist
         // and the loads below are in bounds for any validated slot; field i
         // only constrains the fill when the fill targets a slot below i
         // (`hole_i` OR `field_slot >= i`).

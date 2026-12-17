@@ -407,12 +407,10 @@ impl<'s> LocalHandle<'s, Object> {
         };
         match property.kind {
             PropertyKind::Data { value, .. } => Some(Local::from_engine(api::Local::from(value))),
-            PropertyKind::Accessor {
-                get: Some(getter), ..
-            } => {
+            PropertyKind::Accessor { get, .. } if !get.is_undefined() => {
                 let realm = crate::realm_of(scope);
                 let receiver = *self.engine().value();
-                match realm.with_agent(|_agent| crux::function::call(&getter, receiver, &[])) {
+                match realm.with_agent(|_agent| crux::function::call(&get, receiver, &[])) {
                     Ok(value) => Some(Local::from_engine(api::Local::from(value))),
                     Err(error) => {
                         crate::throw(scope, &error);
@@ -420,9 +418,7 @@ impl<'s> LocalHandle<'s, Object> {
                     }
                 }
             }
-            PropertyKind::Accessor { get: None, .. } => {
-                Some(Local::from_engine(api::Local::undefined()))
-            }
+            PropertyKind::Accessor { .. } => Some(Local::from_engine(api::Local::undefined())),
         }
     }
 
@@ -859,7 +855,9 @@ fn attributes_of(property: &Property) -> PropertyAttribute {
         PropertyKind::Data {
             writable: false, ..
         } => attributes |= PropertyAttribute::READ_ONLY,
-        PropertyKind::Accessor { set: None, .. } => attributes |= PropertyAttribute::READ_ONLY,
+        PropertyKind::Accessor { set, .. } if set.is_undefined() => {
+            attributes |= PropertyAttribute::READ_ONLY
+        }
         _ => {}
     }
     if !property.enumerable {

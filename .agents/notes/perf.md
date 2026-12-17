@@ -387,3 +387,28 @@ row-set run was +10.1% JIT, register tier +0.4%). Other targets were neutral
 +0.6%). Reverted per the kill criterion; patch kept at
 `scratch/propcompact.patch`. Phase 5's boxing/shrinking levers have not paid;
 see the object-layout skill for the read-density trap.
+
+## 2026-12-17 — phase 5 slice: 64-byte-aligned class-320 object (landed)
+
+Diagnosed the compact-`Property` regression: it was the box class, not the
+`Property` representation. The compact build put `JsObject` at 352 B payload /
+368 B class (not a multiple of 64) and VM `objects/many_objects_read` (20
+interleaved reps, JIT) went 8.34→9.09 ms; padding `Props` or `JsObject` back to
+class 384 restored 8.44/8.36 ms. CLIF dumps had identical size/structure and
+only offset immediates changed (all >127, same encoding).
+
+Landed the next 64-aligned class 320 B (payload 304 B) by combining three
+changes: compact `Property` (40→32 B, `Props` 144 B), `property_index` moved
+into the lazy `ObjectExt` (56→96 B payload, class 112), and `INLINE_FIELDS`
+8→7 (saves 8 B). Final guards: `JsObject` 304 B (class 320), `Function` 472 B,
+`ObjectExt` 96 B, `Props` 144 B, `Property` 32 B, entry 48 B.
+
+VM results vs `7825343a`: `many_objects_read` neutral (20-rep 8.28→8.30 ms),
+`spread_assign` −7.5 to −7.9%, `construct_churn` −1.1%, `object_alloc` +0.5%,
+`own_read`/`warm_store`/`obj_prop` within noise. Octane 3-rep scores:
+deltablue 647→690 (+6.6%), box2d 1008→1078 (+6.9%), gbemu 2298→2359 (+2.7%),
+richards 700→714 (+2.0%). `builtins/promise_churn` is noisy across process
+contexts (24-rep single-row +10%, 6-rep batch −9%); padding `Function` back to
+its old 560 B class restored the single-row number, so watch Function class
+496 as a follow-up. Gates: crux 320, runtime 1238, jit 435, corpus 83 rows
+`mismatches=0`, clippy/fmt clean.

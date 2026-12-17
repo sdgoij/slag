@@ -642,10 +642,10 @@ impl Intrinsics {
                         self.name_member(&format!("%{stem}{member}%"), *value)
                     }
                     PropertyKind::Accessor { get, set } => {
-                        if let Some(get) = get {
+                        if !get.is_undefined() {
                             self.name_member(&format!("%get {stem}{member}%"), *get);
                         }
-                        if let Some(set) = set {
+                        if !set.is_undefined() {
                             self.name_member(&format!("%set {stem}{member}%"), *set);
                         }
                     }

@@ -3296,11 +3296,11 @@ fn get_own_property_with(
         PropertyKind::Data { value, .. } => Ok(Some(JsValue(value))),
         // An own accessor is authoritative, so the getter runs without a chain
         // walk (`get_property_key` makes the same choice).
-        PropertyKind::Accessor {
-            get: Some(getter), ..
-        } if crux::value::is_callable(&getter) => {
+        PropertyKind::Accessor { get, .. }
+            if !get.is_undefined() && crux::value::is_callable(&get) =>
+        {
             let receiver = object.as_value().into_value();
-            crate::function::call_callback(agent, &getter, receiver, &[])
+            crate::function::call_callback(agent, &get, receiver, &[])
                 .map(|value| Some(JsValue(value)))
         }
         PropertyKind::Accessor { .. } => Ok(Some(JsValue::undefined())),
@@ -3722,12 +3722,14 @@ fn empty_items_text(count: u64) -> String {
 /// How Node labels an accessor it refuses to invoke while inspecting.
 fn console_accessor_text(property: &crux::object::Property) -> String {
     match &property.kind {
-        crux::object::PropertyKind::Accessor { get, set } => match (get.is_some(), set.is_some()) {
-            (true, true) => "[Getter/Setter]".to_string(),
-            (true, false) => "[Getter]".to_string(),
-            (false, true) => "[Setter]".to_string(),
-            (false, false) => "[Getter]".to_string(),
-        },
+        crux::object::PropertyKind::Accessor { get, set } => {
+            match (!get.is_undefined(), !set.is_undefined()) {
+                (true, true) => "[Getter/Setter]".to_string(),
+                (true, false) => "[Getter]".to_string(),
+                (false, true) => "[Setter]".to_string(),
+                (false, false) => "[Getter]".to_string(),
+            }
+        }
         _ => "[Getter]".to_string(),
     }
 }

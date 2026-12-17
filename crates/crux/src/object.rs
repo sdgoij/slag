@@ -170,9 +170,10 @@ pub enum PropertyKind {
         value: Value,
         writable: bool,
     },
+    /// Absent accessor halves are canonicalized to `Value::Undefined`.
     Accessor {
-        get: Option<Value>,
-        set: Option<Value>,
+        get: Value,
+        set: Value,
     },
 }
 
@@ -189,10 +190,10 @@ impl Trace for PropertyKind {
         match self {
             PropertyKind::Data { value, .. } => value.trace(visit),
             PropertyKind::Accessor { get, set } => {
-                if let Some(get) = get {
+                if !get.is_undefined() {
                     get.trace(visit);
                 }
-                if let Some(set) = set {
+                if !set.is_undefined() {
                     set.trace(visit);
                 }
             }
@@ -230,7 +231,7 @@ const INLINE_PROPS: usize = 2;
 /// keys a map may describe before their values are stored (pre-described
 /// fields only exist as in-object holes).
 ///
-/// Sixteen slots: a descriptor below this is a single-load
+/// Seven slots: a descriptor below this is a single-load
 /// machine-addressable in-object field served by the compiled shape gate,
 /// and the vector-free field-only state covers ordinary records up to this
 /// many keys. Keys past the cap are Option-1 vector-pinned (the probe
@@ -239,7 +240,7 @@ const INLINE_PROPS: usize = 2;
 /// cost is the Cells on every `JsObject` of every kind; the field/vector
 /// boundary, the vector-free materialize threshold, and the JIT shape gate
 /// all follow this constant.
-pub const INLINE_FIELDS: usize = 8;
+pub const INLINE_FIELDS: usize = 7;
 
 /// The own-property vector plus a lock-free mirror of its length.
 ///
@@ -562,8 +563,12 @@ impl Property {
         // A completed accessor descriptor fills missing getter/setter fields
         // with *undefined*; storing those as absent keeps the stored form
         // canonical.
-        let get = get.filter(|v| !v.is_undefined());
-        let set = set.filter(|v| !v.is_undefined());
+        let get = get
+            .filter(|v| !v.is_undefined())
+            .unwrap_or(Value::Undefined);
+        let set = set
+            .filter(|v| !v.is_undefined())
+            .unwrap_or(Value::Undefined);
         Self {
             kind: PropertyKind::Accessor { get, set },
             enumerable,
@@ -599,14 +604,14 @@ impl Property {
 
     pub fn getter(&self) -> Option<Value> {
         match &self.kind {
-            PropertyKind::Accessor { get, .. } => *get,
+            PropertyKind::Accessor { get, .. } => (!get.is_undefined()).then_some(*get),
             PropertyKind::Data { .. } => None,
         }
     }
 
     pub fn setter(&self) -> Option<Value> {
         match &self.kind {
-            PropertyKind::Accessor { set, .. } => *set,
+            PropertyKind::Accessor { set, .. } => (!set.is_undefined()).then_some(*set),
             PropertyKind::Data { .. } => None,
         }
     }
@@ -625,8 +630,8 @@ impl Property {
             PropertyKind::Accessor { get, set } => PropertyDescriptor {
                 value: None,
                 writable: None,
-                get: Some((*get).unwrap_or(Value::Undefined)),
-                set: Some((*set).unwrap_or(Value::Undefined)),
+                get: Some(*get),
+                set: Some(*set),
                 enumerable: Some(self.enumerable),
                 configurable: Some(self.configurable),
             },
@@ -648,8 +653,14 @@ impl Property {
                 configurable,
             })
         } else if desc.is_accessor_descriptor() {
-            let get = desc.get.filter(|v| !v.is_undefined());
-            let set = desc.set.filter(|v| !v.is_undefined());
+            let get = desc
+                .get
+                .filter(|v| !v.is_undefined())
+                .unwrap_or(Value::Undefined);
+            let set = desc
+                .set
+                .filter(|v| !v.is_undefined())
+                .unwrap_or(Value::Undefined);
             Some(Property {
                 kind: PropertyKind::Accessor { get, set },
                 enumerable,
@@ -1254,6 +1265,15 @@ pub struct ObjectExt {
     /// and the API-wrapper bit (`v8::Object::IsApiWrapper`), or `None` for an
     /// object no embedder template made.
     internal_fields: Cell<Option<Handle<InternalFields>>>,
+    /// Lazy key→position index over the owning object's `properties`, built
+    /// on the first lookup once the vector is large enough and invalidated by
+    /// structural changes (insert/delete). Value updates in place keep it
+    /// valid. The property order vector stays authoritative; the index is a
+    /// derived cache, so an absent extension (or a `None` slot) means not
+    /// built. A read never allocates the extension; the first build does.
+    property_index: RefCell<
+        Option<std::collections::HashMap<PropertyKey, usize, BuildHasherDefault<FxHasher>>>,
+    >,
 }
 
 impl ObjectExt {
@@ -1262,6 +1282,7 @@ impl ObjectExt {
             private_elements: RefCell::new(Vec::new()),
             boxed: Cell::new(None),
             internal_fields: Cell::new(None),
+            property_index: RefCell::new(None),
         }
     }
 }
@@ -1271,15 +1292,32 @@ impl Trace for ObjectExt {
         self.private_elements.trace(visit);
         self.boxed.trace(visit);
         self.internal_fields.trace(visit);
+        // The index duplicates keys already traced through the owner's
+        // `properties`, but trace its symbol keys defensively: a symbol box
+        // that a derived cache still holds must not be swept if the borrow is
+        // unavailable mid-collection.
+        if let Ok(index) = self.property_index.try_borrow()
+            && let Some(map) = index.as_ref()
+        {
+            for key in map.keys() {
+                key.trace(visit);
+            }
+        }
     }
 
     fn heap_size(&self) -> usize {
         // Out-of-line storage owned by this extension box. Every live GC box
         // reports its own heap_size through `Heap::payload_bytes`, so the
         // owning `JsObject` must not add these again.
-        self.private_elements.try_borrow().map_or(0, |elements| {
+        let private_bytes = self.private_elements.try_borrow().map_or(0, |elements| {
             elements.capacity() * std::mem::size_of::<PrivateElement>()
-        })
+        });
+        let index_bytes = self.property_index.try_borrow().map_or(0, |index| {
+            index.as_ref().map_or(0, |map| {
+                map.capacity() * std::mem::size_of::<(PropertyKey, usize)>()
+            })
+        });
+        private_bytes + index_bytes
     }
 }
 
@@ -1381,17 +1419,11 @@ pub struct JsObject {
     /// `pub` so the JIT's inline vector-free store gate reads it in place
     /// (`offset_of!`).
     pub props_deferred: Cell<bool>,
-    /// Lazy key→position index over `properties`, built on the first lookup
-    /// once the vector is large enough and invalidated by structural changes
-    /// (insert/delete). Value updates in place keep it valid. The property
-    /// order vector stays authoritative.
-    property_index: RefCell<
-        Option<std::collections::HashMap<PropertyKey, usize, BuildHasherDefault<FxHasher>>>,
-    >,
     /// Cold per-object state in a lazily allocated GC box: [[PrivateElements]],
-    /// the boxed-primitive mirror, and the host internal fields. `None` for a
-    /// fresh object; the accessors allocate it only when a cold feature is
-    /// written, so the common object never pays for it.
+    /// the boxed-primitive mirror, the host internal fields, and the lazy
+    /// property key index. `None` for a fresh object; the accessors allocate
+    /// it only when a cold feature is written or the index is built, so the
+    /// common object never pays for it.
     ext: Cell<Option<Handle<ObjectExt>>>,
     /// A weak back-reference to the owning handle, so internal methods that
     /// need `this` as a language value (accessor invocation, the arguments
@@ -1414,7 +1446,7 @@ pub struct JsObject {
     /// object that drops to dictionary mode loses its map (`drop_map`), and
     /// that is precisely what an access-checked host object does: every define
     /// on a template instance changes its attributes. The `u32` keeps the
-    /// payload inside the 448-byte arena class (see the guard test at the end
+    /// payload inside the 320-byte arena class (see the guard test at the end
     /// of this file).
     realm: Cell<u32>,
 }
@@ -1528,6 +1560,62 @@ impl JsObject {
             .and_then(|ext| ext.internal_fields.get())
             .and_then(|fields| fields.fields.borrow().get(index).copied())
             .unwrap_or(0)
+    }
+
+    /// Look up `key` in the lazy property index, building it from `props` on
+    /// first use (the only path that allocates the extension for the index).
+    fn property_index_lookup(&self, props: &SmallProps, key: &PropertyKey) -> Option<usize> {
+        if let Some(ext) = self.ext.get()
+            && let Some(map) = ext.property_index.borrow().as_ref()
+        {
+            return map.get(key).copied();
+        }
+        let ext = self.ext_or_init();
+        // SAFETY: `self.ext` holds a traced handle to the box for the whole
+        // borrow of `self`, and the arena never moves a box.
+        let ext: &ObjectExt = unsafe { &*ext.as_ptr() };
+        let mut slot = ext.property_index.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(
+                props
+                    .iter()
+                    .enumerate()
+                    .map(|(position, (name, _))| (name.clone(), position))
+                    .collect(),
+            );
+        }
+        slot.as_ref().unwrap().get(key).copied()
+    }
+
+    /// Insert a newly appended key into the property index when it is already
+    /// built. Never allocates the extension or builds the index.
+    fn property_index_insert(&self, key: &PropertyKey, position: usize) {
+        let Some(ext) = self.ext.get() else {
+            return;
+        };
+        if let Some(index) = &mut *ext.property_index.borrow_mut() {
+            index.insert(key.clone(), position);
+        }
+    }
+
+    /// Invalidate the lazy property index. A no-op when the extension (or the
+    /// index) was never built.
+    fn clear_property_index(&self) {
+        let Some(ext) = self.ext.get() else {
+            return;
+        };
+        *ext.property_index.borrow_mut() = None;
+    }
+
+    /// Whether the lazy property index has been built. A read: it never
+    /// allocates the extension.
+    #[cfg(test)]
+    fn property_index_built(&self) -> bool {
+        self.ext.get().is_some_and(|ext| {
+            ext.property_index
+                .try_borrow()
+                .is_ok_and(|index| index.is_some())
+        })
     }
 
     /// A shared borrow of [[PrivateElements]], or `None` when the object has
@@ -1660,15 +1748,8 @@ impl Trace for JsObject {
         {
             return true;
         }
-        if self
-            .property_index
-            .try_borrow()
-            .map(|index| index.is_some())
-            .unwrap_or(true)
-        {
-            return true;
-        }
-        // A cold extension owns out-of-line storage of its own (and, for a
+        // A cold extension owns out-of-line storage of its own (private
+        // elements, the lazy property index, host internal fields, and, for a
         // primitive wrapper, the dead-wrapper id the Drop queues). Return true
         // so `drop_in_place::<JsObject>` runs whenever one is present.
         self.ext.get().is_some()
@@ -1761,7 +1842,6 @@ impl JsObject {
             is_prototype: Cell::new(false),
             properties: Props::new(),
             props_deferred: Cell::new(false),
-            property_index: RefCell::new(None),
             ext: Cell::new(None),
             self_handle: Cell::new(None),
             function_self: Cell::new(None),
@@ -1817,10 +1897,6 @@ impl JsObject {
             std::ptr::write(
                 std::ptr::addr_of_mut!((*this).props_deferred),
                 Cell::new(false),
-            );
-            std::ptr::write(
-                std::ptr::addr_of_mut!((*this).property_index),
-                RefCell::new(None),
             );
             std::ptr::write(std::ptr::addr_of_mut!((*this).ext), Cell::new(None));
             std::ptr::write(std::ptr::addr_of_mut!((*this).self_handle), Cell::new(None));
@@ -2217,7 +2293,6 @@ impl JsObject {
             is_prototype: Cell::new(false),
             properties: Props::new(),
             props_deferred: Cell::new(false),
-            property_index: RefCell::new(None),
             ext: Cell::new(None),
             self_handle: Cell::new(None),
             function_self: Cell::new(None),
@@ -2244,7 +2319,6 @@ impl JsObject {
             is_prototype: Cell::new(false),
             properties: Props::new(),
             props_deferred: Cell::new(false),
-            property_index: RefCell::new(None),
             ext: Cell::new(None),
             self_handle: Cell::new(None),
             function_self: Cell::new(None),
@@ -2327,10 +2401,6 @@ impl JsObject {
                 std::ptr::write(
                     std::ptr::addr_of_mut!((*this).props_deferred),
                     Cell::new(false),
-                );
-                std::ptr::write(
-                    std::ptr::addr_of_mut!((*this).property_index),
-                    RefCell::new(None),
                 );
                 std::ptr::write(std::ptr::addr_of_mut!((*this).ext), Cell::new(None));
                 std::ptr::write(std::ptr::addr_of_mut!((*this).self_handle), Cell::new(None));
@@ -2548,7 +2618,6 @@ impl JsObject {
             is_prototype: Cell::new(false),
             properties: Props::new(),
             props_deferred: Cell::new(false),
-            property_index: RefCell::new(None),
             ext: Cell::new(None),
             self_handle: Cell::new(None),
             function_self: Cell::new(None),
@@ -2592,7 +2661,6 @@ impl JsObject {
             is_prototype: Cell::new(false),
             properties: Props::new(),
             props_deferred: Cell::new(false),
-            property_index: RefCell::new(None),
             ext: Cell::new(None),
             self_handle: Cell::new(None),
             function_self: Cell::new(None),
@@ -2629,7 +2697,6 @@ impl JsObject {
             is_prototype: Cell::new(false),
             properties: Props::new(),
             props_deferred: Cell::new(false),
-            property_index: RefCell::new(None),
             ext: Cell::new(None),
             self_handle: Cell::new(None),
             function_self: Cell::new(None),
@@ -2747,7 +2814,6 @@ impl JsObject {
             is_prototype: Cell::new(false),
             properties: Props::new(),
             props_deferred: Cell::new(false),
-            property_index: RefCell::new(None),
             ext: Cell::new(None),
             self_handle: Cell::new(None),
             function_self: Cell::new(None),
@@ -2824,7 +2890,6 @@ impl JsObject {
             is_prototype: Cell::new(false),
             properties: Props::new(),
             props_deferred: Cell::new(false),
-            property_index: RefCell::new(None),
             ext: Cell::new(None),
             self_handle: Cell::new(None),
             function_self: Cell::new(None),
@@ -2938,7 +3003,6 @@ impl JsObject {
             is_prototype: Cell::new(false),
             properties: Props::new(),
             props_deferred: Cell::new(false),
-            property_index: RefCell::new(None),
             ext: Cell::new(None),
             self_handle: Cell::new(None),
             function_self: Cell::new(None),
@@ -3267,26 +3331,9 @@ impl JsObject {
         if props.is_empty() {
             return None;
         }
-        let index = self.property_index.borrow();
         if props.len() >= INDEX_THRESHOLD {
-            if index.is_none() {
-                drop(index);
-                let mut slot = self.property_index.borrow_mut();
-                if slot.is_none() {
-                    *slot = Some(
-                        props
-                            .iter()
-                            .enumerate()
-                            .map(|(position, (name, _))| (name.clone(), position))
-                            .collect(),
-                    );
-                }
-                return props
-                    .get(*slot.as_ref().unwrap().get(key)?)
-                    .map(|(_, p)| p.clone());
-            }
             return props
-                .get(*index.as_ref().unwrap().get(key)?)
+                .get(self.property_index_lookup(&props, key)?)
                 .map(|(_, p)| p.clone());
         }
         props
@@ -3308,24 +3355,7 @@ impl JsObject {
         const INDEX_THRESHOLD: usize = 16;
         let props = self.properties.borrow();
         if props.len() >= INDEX_THRESHOLD {
-            let index = self.property_index.borrow();
-            match index.as_ref() {
-                Some(map) => map.get(key).copied(),
-                None => {
-                    drop(index);
-                    let mut slot = self.property_index.borrow_mut();
-                    if slot.is_none() {
-                        *slot = Some(
-                            props
-                                .iter()
-                                .enumerate()
-                                .map(|(position, (name, _))| (name.clone(), position))
-                                .collect(),
-                        );
-                    }
-                    slot.as_ref().unwrap().get(key).copied()
-                }
-            }
+            self.property_index_lookup(&props, key)
         } else {
             props.iter().position(|(name, _)| name == key)
         }
@@ -3434,9 +3464,7 @@ impl JsObject {
                     configurable: true,
                 },
             ));
-            if let Some(index_map) = &mut *self.property_index.borrow_mut() {
-                index_map.insert(key.clone(), position);
-            }
+            self.property_index_insert(&key, position);
             if let Some((_, length_prop)) = props.first_mut()
                 && let PropertyKind::Data { value: slot, .. } = &mut length_prop.kind
             {
@@ -3711,7 +3739,7 @@ impl JsObject {
             rebuilt.push((name.clone(), property.clone()));
         }
         *props = rebuilt;
-        *self.property_index.borrow_mut() = None;
+        self.clear_property_index();
         self.bump_generation();
     }
 
@@ -4075,24 +4103,7 @@ impl JsObject {
         {
             let mut props = self.properties.borrow_mut();
             let position = if props.len() >= 16 {
-                let index = self.property_index.borrow();
-                match index.as_ref() {
-                    Some(map) => map.get(key).copied(),
-                    None => {
-                        drop(index);
-                        let mut slot = self.property_index.borrow_mut();
-                        if slot.is_none() {
-                            *slot = Some(
-                                props
-                                    .iter()
-                                    .enumerate()
-                                    .map(|(position, (name, _))| (name.clone(), position))
-                                    .collect(),
-                            );
-                        }
-                        slot.as_ref().unwrap().get(key).copied()
-                    }
-                }
+                self.property_index_lookup(&props, key)
             } else {
                 props.iter().position(|(name, _)| name == key)
             };
@@ -4150,24 +4161,7 @@ impl JsObject {
         }
         let mut props = self.properties.borrow_mut();
         let position = if props.len() >= 16 {
-            let index = self.property_index.borrow();
-            match index.as_ref() {
-                Some(map) => map.get(key).copied(),
-                None => {
-                    drop(index);
-                    let mut slot = self.property_index.borrow_mut();
-                    if slot.is_none() {
-                        *slot = Some(
-                            props
-                                .iter()
-                                .enumerate()
-                                .map(|(position, (name, _))| (name.clone(), position))
-                                .collect(),
-                        );
-                    }
-                    slot.as_ref().unwrap().get(key).copied()
-                }
-            }
+            self.property_index_lookup(&props, key)
         } else {
             props.iter().position(|(name, _)| name == key)
         };
@@ -4466,7 +4460,7 @@ impl JsObject {
             ));
         }
         *props = rebuilt;
-        *self.property_index.borrow_mut() = None;
+        self.clear_property_index();
     }
 
     /// Whether `receiver` is this object, which is the phase a host hook is
@@ -5106,14 +5100,10 @@ impl JsObject {
         ));
         drop(props);
         // The lazy index's incremental maintenance (an append shifts
-        // nothing, so the new key maps to its pushed position). Only pay
-        // the RefCell borrow for the index when it already exists — for
-        // fresh objects the index starts as None and is built lazily.
-        if self.property_index.borrow().is_some()
-            && let Some(index) = &mut *self.property_index.borrow_mut()
-        {
-            index.insert(key.clone(), position);
-        }
+        // nothing, so the new key maps to its pushed position). Only touch
+        // the extension when the index already exists — for fresh objects the
+        // extension is absent and the index is built lazily.
+        self.property_index_insert(key, position);
         self.bump_generation();
         // A vector-only append is not described by the map, so its position
         // is not one a shape-keyed cell may pin — `field` is `None` then.
@@ -5262,7 +5252,7 @@ impl JsObject {
                     if let Some(index) = props.iter().position(|(name, _)| name == key) {
                         if props[index].1.configurable {
                             props.remove(index);
-                            *self.property_index.borrow_mut() = None;
+                            self.clear_property_index();
                             self.drop_map_if_mapped(key);
                             self.bump_generation();
                             self.bump_named_version();
@@ -5319,7 +5309,7 @@ impl JsObject {
         if let Some(index) = props.iter().position(|(name, _)| name == key) {
             if props[index].1.configurable {
                 props.remove(index);
-                *self.property_index.borrow_mut() = None;
+                self.clear_property_index();
                 self.drop_map_if_mapped(key);
                 self.bump_generation();
                 self.bump_named_version();
@@ -5554,8 +5544,10 @@ pub(crate) fn barrier_property(target: &JsObject, property: &Property) {
     match &property.kind {
         PropertyKind::Data { value, .. } => crate::heap::write_barrier(target, *value),
         PropertyKind::Accessor { get, set } => {
-            for value in [get, set].into_iter().flatten() {
-                crate::heap::write_barrier(target, *value);
+            for value in [get, set] {
+                if !value.is_undefined() {
+                    crate::heap::write_barrier(target, *value);
+                }
             }
         }
     }
@@ -5613,9 +5605,7 @@ fn validate_and_apply(
         // the new key maps to its pushed position (a full rebuild would make
         // sequential fills O(n^2) — the property-escape fixtures build
         // 10k-element arrays).
-        if let Some(index) = &mut *obj.property_index.borrow_mut() {
-            index.insert(key.clone(), position);
-        }
+        obj.property_index_insert(key, position);
         return Ok(true);
     };
     // spec step 3: an empty descriptor leaves the property untouched.
@@ -5691,31 +5681,14 @@ fn validate_and_apply(
         next.configurable = configurable;
     }
     if let (Some(get), PropertyKind::Accessor { get: slot, .. }) = (&desc.get, &mut next.kind) {
-        *slot = Some(*get).filter(|v| !v.is_undefined());
+        *slot = *get;
     }
     if let (Some(set), PropertyKind::Accessor { set: slot, .. }) = (&desc.set, &mut next.kind) {
-        *slot = Some(*set).filter(|v| !v.is_undefined());
+        *slot = *set;
     }
     let mut props = obj.properties.borrow_mut();
     let position = if props.len() >= 16 {
-        let index = obj.property_index.borrow();
-        match index.as_ref() {
-            Some(map) => map.get(key).copied(),
-            None => {
-                drop(index);
-                let mut slot = obj.property_index.borrow_mut();
-                if slot.is_none() {
-                    *slot = Some(
-                        props
-                            .iter()
-                            .enumerate()
-                            .map(|(position, (name, _))| (name.clone(), position))
-                            .collect(),
-                    );
-                }
-                slot.as_ref().unwrap().get(key).copied()
-            }
-        }
+        obj.property_index_lookup(&props, key)
     } else {
         props.iter().position(|(name, _)| name == key)
     };
@@ -5738,10 +5711,13 @@ fn ordinary_get(obj: &JsObject, key: &PropertyKey, receiver: Value) -> Result<Va
     if let Some(desc) = obj.get_own_property_key(key)? {
         return match desc.kind {
             PropertyKind::Data { value, .. } => Ok(value),
-            PropertyKind::Accessor { get, .. } => match get {
-                Some(getter) if is_callable(&getter) => call(&getter, receiver, &[]),
-                _ => Ok(Value::Undefined),
-            },
+            PropertyKind::Accessor { get, .. } => {
+                if !get.is_undefined() && is_callable(&get) {
+                    call(&get, receiver, &[])
+                } else {
+                    Ok(Value::Undefined)
+                }
+            }
         };
     }
     match obj.get_prototype_of()? {
@@ -5792,12 +5768,11 @@ fn ordinary_set_with_own_descriptor(
             receiver_data_write(&receiver, key, value, throw)
         }
         // spec steps 3a-3e: an accessor — invoke the setter.
-        PropertyKind::Accessor { set, .. } => match set {
-            Some(setter) if is_callable(&setter) => {
-                call(&setter, receiver, &[value])?;
+        PropertyKind::Accessor { set, .. } => {
+            if !set.is_undefined() && is_callable(&set) {
+                call(&set, receiver, &[value])?;
                 Ok(true)
-            }
-            _ => {
+            } else {
                 if throw {
                     return Err(JsError::new(
                         ErrorKind::TypeError,
@@ -5809,7 +5784,7 @@ fn ordinary_set_with_own_descriptor(
                 }
                 Ok(false)
             }
-        },
+        }
     }
 }
 
@@ -6091,9 +6066,7 @@ fn array_define_own_property(
             // nothing) instead of invalidating: the next member lookup on a
             // growing array would rebuild it from scratch, making sequential
             // fills O(n^2).
-            if let Some(index) = &mut *array.property_index.borrow_mut() {
-                index.insert(key.clone(), position);
-            }
+            array.property_index_insert(key, position);
             // `length` is always the first entry; update it in place.
             if let Some((_, length_prop)) = props.first_mut()
                 && let PropertyKind::Data { value: slot, .. } = &mut length_prop.kind
@@ -6250,7 +6223,7 @@ fn array_set_length(array: &JsObject, desc: &PropertyDescriptor) -> Result<bool,
                 *slot = Value::Number(new_length as f64);
             }
             drop(props);
-            *array.property_index.borrow_mut() = None;
+            array.clear_property_index();
             array.bump_generation();
             if !new_writable {
                 let writable_false = PropertyDescriptor {
@@ -6642,7 +6615,7 @@ fn typed_array_delete(
     if let Some(position) = props.iter().position(|(name, _)| name == key) {
         if props[position].1.configurable {
             props.remove(position);
-            *obj.property_index.borrow_mut() = None;
+            obj.clear_property_index();
             obj.bump_named_version();
             return Ok(true);
         }
@@ -7107,7 +7080,7 @@ mod tests {
     }
 
     #[test]
-    fn property_index_is_a_derived_cache_without_an_extension() {
+    fn property_index_is_a_derived_cache_in_the_lazy_extension() {
         // Below the threshold, structural changes and clears never allocate.
         let small = JsObject::ordinary_object_create(None);
         small
@@ -7116,7 +7089,7 @@ mod tests {
         assert!(small.delete(&key("a")).unwrap());
         assert!(small.get(&key("a")).unwrap().is_undefined());
         assert!(small.ext.get().is_none(), "below threshold: no extension");
-        assert!(small.property_index.borrow().is_none());
+        assert!(!small.property_index_built());
 
         // Filling below the index threshold still does not build the index
         // (or allocate the extension).
@@ -7130,9 +7103,9 @@ mod tests {
                 .unwrap();
         }
         assert!(indexed.ext.get().is_none());
-        assert!(indexed.property_index.borrow().is_none());
-        // Past the threshold the lazy index builds inline on a lookup; the
-        // extension is never allocated by the index.
+        assert!(!indexed.property_index_built());
+        // Past the threshold the lazy index builds on a lookup, allocating the
+        // extension box lazily for it.
         for i in 15..20 {
             indexed
                 .create_data_property(
@@ -7142,24 +7115,37 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(indexed.get(&key("k7")).unwrap().as_number(), Some(7.0));
-        assert!(indexed.property_index.borrow().is_some());
+        assert!(indexed.property_index_built());
         assert!(
-            indexed.ext.get().is_none(),
-            "building the index must not allocate the extension"
+            indexed.ext.get().is_some(),
+            "building the index allocates the extension"
         );
         // Structural changes: insert keeps it, delete clears it, next lookup
-        // rebuilds it — all without creating the extension.
+        // rebuilds it; the cleared extension stays installed.
         indexed
             .create_data_property(&key("k20"), Value::Number(20.0))
             .unwrap();
-        assert!(indexed.property_index.borrow().is_some());
+        assert!(indexed.property_index_built());
         assert!(indexed.delete(&key("k3")).unwrap());
-        assert!(indexed.property_index.borrow().is_none());
-        assert!(indexed.ext.get().is_none(), "clearing keeps no extension");
+        assert!(!indexed.property_index_built());
+        assert!(indexed.ext.get().is_some(), "clearing keeps the extension");
         assert!(indexed.get(&key("k3")).unwrap().is_undefined());
-        assert!(indexed.property_index.borrow().is_some());
+        assert!(indexed.property_index_built());
         assert_eq!(indexed.get(&key("k4")).unwrap().as_number(), Some(4.0));
-        assert!(indexed.ext.get().is_none());
+        assert!(indexed.ext.get().is_some());
+
+        // A cold field that allocated the extension does not make the index
+        // look built; the clear is a no-op until the index is built.
+        let cold = JsObject::ordinary_object_create(None);
+        cold.private_element_add(PrivateElement {
+            name_id: 1,
+            kind: PrivateElementKind::Field(Value::Number(1.0)),
+        })
+        .unwrap();
+        assert!(cold.ext.get().is_some());
+        assert!(!cold.property_index_built());
+        cold.clear_property_index();
+        assert!(!cold.property_index_built());
     }
 
     #[test]
@@ -7195,7 +7181,11 @@ mod tests {
             ext_heap,
             "payload_bytes counts the extension's storage once"
         );
-        // The property index is inline on JsObject, not extension storage.
+        // The property index lives in the extension box, so building it adds
+        // map storage to the extension's heap_size (counted once through
+        // payload_bytes, never added by JsObject::heap_size).
+        let before_index = crate::heap::with_heap(|heap| heap.payload_bytes());
+        let object_heap_before = Trace::heap_size(&*object);
         for i in 0..20 {
             object
                 .create_data_property(
@@ -7205,13 +7195,29 @@ mod tests {
                 .unwrap();
         }
         object.get(&key("v19")).unwrap();
-        assert!(object.property_index.borrow().is_some());
+        assert!(object.property_index_built());
         let ext_heap_after = Trace::heap_size(&*object.ext.get().unwrap());
+        let index_bytes = {
+            let ext = object.ext.get().unwrap();
+            let index = ext.property_index.borrow();
+            index.as_ref().unwrap().capacity() * std::mem::size_of::<(PropertyKey, usize)>()
+        };
+        assert!(
+            index_bytes > 0,
+            "building the index gives the extension map storage"
+        );
         assert_eq!(
-            ext_heap_after, ext_heap,
-            "the index is inline, not extension storage"
+            ext_heap_after,
+            ext_heap + index_bytes,
+            "index storage is reported by the extension"
         );
         assert_eq!(Trace::heap_size(&*object), object.properties.heap_size());
+        let after_index = crate::heap::with_heap(|heap| heap.payload_bytes());
+        assert_eq!(
+            after_index - before_index,
+            (Trace::heap_size(&*object) - object_heap_before) + (ext_heap_after - ext_heap),
+            "payload_bytes counts the index storage once"
+        );
     }
 
     struct StressGuard;
@@ -7282,7 +7288,7 @@ mod tests {
                 }
                 other => panic!("expected a private field, got {other:?}"),
             }
-            assert!(object.property_index.borrow().is_some());
+            assert!(object.property_index_built());
         }
         // Barrier path: promote the object/extension, then store a young
         // private-element value and verify a minor keeps it.
@@ -7405,14 +7411,23 @@ mod tests {
     #[test]
     #[cfg(target_pointer_width = "64")]
     fn the_internal_field_slot_costs_no_arena_bytes() {
-        // Moving the three cold fields (private_elements, boxed,
-        // internal_fields) into a lazily allocated `ObjectExt` box shrinks the
-        // payload from 416 to 368 B (arena class 384) and `Function` to 536 B
-        // (arena class 560). The extension itself is 56 B (arena class 80) and
-        // only exists on objects that use a cold field.
-        assert_eq!(std::mem::size_of::<JsObject>(), 368);
-        assert_eq!(std::mem::size_of::<crate::function::Function>(), 536);
-        assert_eq!(std::mem::size_of::<ObjectExt>(), 56);
+        // Moving the cold fields (private_elements, boxed, internal_fields,
+        // and the lazy property index) into a lazily allocated `ObjectExt`
+        // box, canonicalizing absent accessor halves to `Value::Undefined`,
+        // and trimming `INLINE_FIELDS` from 8 to 7 shrinks the payload from
+        // 416 to 304 B (arena class 320; 304 + 16-byte GcHeader = 320) and
+        // `Function` to 472 B. The extension itself is 96 B and only exists on
+        // objects that use a cold field or build the property index.
+        assert_eq!(std::mem::size_of::<JsObject>(), 304);
+        assert_eq!(std::mem::size_of::<crate::function::Function>(), 472);
+        assert_eq!(std::mem::size_of::<ObjectExt>(), 96);
+        assert_eq!(std::mem::size_of::<Props>(), 144);
+        assert_eq!(std::mem::size_of::<Property>(), 32);
+        assert_eq!(std::mem::size_of::<(PropertyKey, Property)>(), 48);
+        assert_eq!(
+            PROPS_LEN_OFFSET,
+            std::mem::offset_of!(JsObject, properties) + std::mem::offset_of!(Props, len)
+        );
     }
 
     #[test]
@@ -7656,11 +7671,11 @@ mod tests {
                 .unwrap();
             assert_eq!(value.as_number(), Some(i as f64));
         }
-        assert!(obj.property_index.borrow().is_some());
+        assert!(obj.property_index_built());
         // An in-place value update keeps the index valid.
         obj.set_key(&PropertyKey::from_utf8("k5"), Value::Number(500.0), false)
             .unwrap();
-        assert!(obj.property_index.borrow().is_some());
+        assert!(obj.property_index_built());
         assert_eq!(
             obj.get_key(&PropertyKey::from_utf8("k5"))
                 .unwrap()
@@ -7672,17 +7687,17 @@ mod tests {
         // the new key resolves through it.
         obj.create_data_property(&JsString::from_utf8("k24"), Value::Number(24.0))
             .unwrap();
-        assert!(obj.property_index.borrow().is_some());
+        assert!(obj.property_index_built());
         assert_eq!(
             obj.get_key(&PropertyKey::from_utf8("k24"))
                 .unwrap()
                 .as_number(),
             Some(24.0)
         );
-        assert!(obj.property_index.borrow().is_some());
+        assert!(obj.property_index_built());
         // A delete invalidates; the removed key is gone, the rest remain.
         obj.delete(&JsString::from_utf8("k10")).unwrap();
-        assert!(obj.property_index.borrow().is_none());
+        assert!(!obj.property_index_built());
         assert_eq!(
             obj.get_key(&PropertyKey::from_utf8("k10")).unwrap().kind(),
             ValueKind::Undefined
@@ -7693,9 +7708,9 @@ mod tests {
                 .as_number(),
             Some(11.0)
         );
-        // The lookup rebuilt the derived index inline (still no extension).
-        assert!(obj.property_index.borrow().is_some());
-        assert!(obj.ext.get().is_none());
+        // The lookup rebuilt the derived index in the extension.
+        assert!(obj.property_index_built());
+        assert!(obj.ext.get().is_some());
     }
 
     #[test]
@@ -8143,14 +8158,23 @@ mod tests {
                 )
                 .expect("define");
         }
-        // Building the lazy key index stays inline (no extension), and the
-        // inline index still makes the payload own Rust-heap storage.
+        // Building the lazy key index allocates the extension box, which owns
+        // the index table; the extension presence makes the object drop.
         indexed.get(&key("v19")).expect("lookup");
-        assert!(indexed.property_index.borrow().is_some());
-        assert!(indexed.ext.get().is_none());
+        assert!(indexed.property_index_built());
+        assert!(indexed.ext.get().is_some());
         assert!(
             (*indexed).drop_releases_heap(),
-            "a built key index owns its table"
+            "a built key index lives in the extension the object must drop"
+        );
+        // Clearing the index keeps the extension installed, so the object
+        // still drops.
+        indexed.delete(&key("v19")).expect("delete");
+        assert!(!indexed.property_index_built());
+        assert!(indexed.ext.get().is_some());
+        assert!(
+            (*indexed).drop_releases_heap(),
+            "an installed extension still needs the drop"
         );
     }
 
@@ -9152,6 +9176,59 @@ mod tests {
         assert!(obj.set(&key("x"), Value::Number(5.0), false).unwrap());
         assert_eq!(obj.get(&key("x")).unwrap(), Value::Number(5.0));
         assert_eq!(storage.borrow().clone(), Value::Number(5.0));
+    }
+
+    #[test]
+    fn accessor_halves_canonicalize_absent_to_undefined() {
+        // An absent half is stored as `Value::Undefined`, while the public
+        // accessors and descriptors still report absence exactly as before.
+        let bare = Property::accessor(Some(Value::Undefined), None, true, true);
+        assert!(bare.is_accessor());
+        assert_eq!(bare.getter(), None);
+        assert_eq!(bare.setter(), None);
+        let desc = bare.to_descriptor();
+        assert_eq!(desc.get, Some(Value::Undefined));
+        assert_eq!(desc.set, Some(Value::Undefined));
+
+        let getter = builtin("get x", |_, _| Ok(Value::Number(1.0)));
+        let one_sided = Property::accessor(Some(getter), Some(Value::Undefined), true, true);
+        assert_eq!(one_sided.getter(), Some(getter));
+        assert_eq!(one_sided.setter(), None);
+        let round_trip = Property::from_descriptor(&one_sided.to_descriptor()).unwrap();
+        assert_eq!(round_trip, one_sided);
+
+        // A define that supplies `get: undefined` clears the stored getter and
+        // leaves the setter-side presence semantics unchanged.
+        let obj = JsObject::ordinary_object_create(None);
+        let setter = builtin("set x", |_, _| Ok(Value::Undefined));
+        obj.define_property(
+            &key("x"),
+            &PropertyDescriptor {
+                value: None,
+                writable: None,
+                get: Some(getter),
+                set: Some(setter),
+                enumerable: Some(true),
+                configurable: Some(true),
+            },
+        )
+        .unwrap();
+        obj.define_property(
+            &key("x"),
+            &PropertyDescriptor {
+                value: None,
+                writable: None,
+                get: Some(Value::Undefined),
+                set: None,
+                enumerable: None,
+                configurable: None,
+            },
+        )
+        .unwrap();
+        let stored = obj.get_own_property(&key("x")).unwrap().unwrap();
+        assert_eq!(stored.getter(), None);
+        assert_eq!(stored.setter(), Some(setter));
+        assert_eq!(stored.to_descriptor().get, Some(Value::Undefined));
     }
 
     #[test]

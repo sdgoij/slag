@@ -834,10 +834,8 @@ pub fn get_property_key(
                     // property up again). A missing or non-callable getter is
                     // left to the general path below, which answers exactly.
                     crux::object::PropertyKind::Accessor { get, .. } => {
-                        if let Some(getter) = get
-                            && crux::value::is_callable(&getter)
-                        {
-                            return crate::function::call_callback(agent, &getter, receiver, &[]);
+                        if !get.is_undefined() && crux::value::is_callable(&get) {
+                            return crate::function::call_callback(agent, &get, receiver, &[]);
                         }
                     }
                 }
@@ -941,14 +939,11 @@ fn find_ecma_accessor(
                 AccessorKind::Get => get,
                 AccessorKind::Set => set,
             };
-            let Some(accessor) = accessor else {
-                return Ok(None);
-            };
             // The comment above promises a *callable* accessor; a stored
             // `undefined` getter/setter (an accessor redefine with
             // `get: undefined`) must fall through to the crux [[Get]]/[[Set]],
             // which returns undefined / ignores the write.
-            if !crux::value::is_callable(&accessor) {
+            if accessor.is_undefined() || !crux::value::is_callable(&accessor) {
                 return Ok(None);
             }
             return Ok(Some(accessor));

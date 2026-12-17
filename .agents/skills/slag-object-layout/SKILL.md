@@ -23,14 +23,15 @@ size from 16 to 4096, and **a swept slot is reused by class before the bump
 advances** — so in a steady-state loop an allocation is a free-list pop, not
 `0.125 ns/byte` of payload.
 
-At `INLINE_FIELDS` 8 the `JsObject` payload is **368 B** (`mem::size_of`, no
-padding) after the 2026-12-17 `ObjectExt` slice: `kind` 16, `id` 8, the hot
-`Cell`-handles, `in_fields` 64, `properties` 160 (`Props`: two inline
-`(PropertyKey 16, Property 40)` entries + len + the `Vec`), `property_index`
-inline, plus the small tails. `private_elements`/`boxed`/`internal_fields` live
-in a lazily allocated `ObjectExt` (56 B payload, class 80 with header) that fresh
-objects never allocate. A guard test pinning the payload size (currently 368) is the
-cheap way to notice a layout regression.
+After the 2026-12-17 class-320 slice the `JsObject` payload is **304 B**
+(`mem::size_of`): `kind` 16, `id` 8, the hot `Cell`-handles, `INLINE_FIELDS` 7
+(`in_fields` 56), `properties` 144 (`Props`: two inline `(PropertyKey 16,
+Property 32)` entries + len + the `Vec`), plus the small tails.
+`property_index`, `private_elements`, `boxed` and `internal_fields` live in a
+lazily allocated `ObjectExt` (96 B payload, class 112 with header) that fresh
+objects never allocate. With the 16 B `GcHeader` the box is **320 B = 5 × 64**.
+A guard test pinning the payload size (currently 304) is the cheap way to notice
+a layout regression.
 
 ## 2. The trap: shrinking a field is speed-neutral
 
@@ -39,16 +40,18 @@ writes*:
 
 - `INLINE_FIELDS` 16 -> 8 removed 64 B of `in_fields`, which is written on
   every object init → a real 2-7% on creation.
-- `property_index` must stay inline. The 2026-12-17 `ObjectExt` slice first
-  moved it along with the other cold fields; that regressed
-  `objects/many_objects_read` +4.2% and `opcost/object_alloc` +5.5% in the JIT
-  (register tier neutral) because every object that builds a lookup index now
-  allocated an extra 112 B GC box. Keeping it inline and moving only
-  `private_elements`/`boxed`/`internal_fields` (56 B -> 8 B `ext` handle) gave
-  `JsObject` 416 -> 368 B (arena box 432 -> 384, ~11%), `Function` 584 -> 536 B
-  (box 608 -> 560), no corpus regressions, and `construct_churn` -2.2%. Slot
-  reuse still makes the class pop cheap; the win is the removed per-object
-  cold-state footprint, not a faster init.
+- **The arena box class should stay 64-byte aligned.** The 2026-12-17
+  `ObjectExt` slice first landed the object at 368 B payload / 384 B class
+  (6 × 64): `private_elements`/`boxed`/`internal_fields` moved to `ObjectExt`
+  (56 B) and `property_index` stayed inline; `construct_churn` -2.2%. Then the
+  compact-`Property` attempt produced 352 B payload / **368 B class** and
+  regressed `objects/many_objects_read` +6.3–9% in the JIT over 20 reps —
+  padding either `Props` or `JsObject` back to class 384 restored baseline
+  (8.34 -> 8.36/8.44 ms). The landed class-320 slice combines compact
+  `Property` (32 B), `property_index` moved into `ObjectExt` (96 B payload),
+  and `INLINE_FIELDS` 8->7: 304 B payload, box **320 B = 5 × 64**. Slot reuse
+  still makes the class pop cheap; the win is the removed per-object
+  cold-state footprint and aligned stride, not a faster init.
 
 Do not re-open a size lever expecting speed. Clippy also rejects `Box<HashMap>`
 (`box_collection`), so a memory-only box needs an explicit justification.
@@ -68,12 +71,14 @@ A smaller `Property` (40 -> ~24) shrinks every property-vector entry and
 cheaper allocation. Judge it against read-heavy rows
 (`objects/many_objects_read`, `opcost/prop_read`), never a create loop.
 
-The 2026-12-17 attempt shrank `Property` 40→32 B by canonicalizing absent
-accessor halves to `Value::Undefined` (`JsObject` 368→352, class 384→368). It
-passed all gates but VM `objects/many_objects_read` regressed **+6.3%** in the
-JIT over 20 interleaved reps (register tier flat) and was reverted
-(`scratch/propcompact.patch`). Smaller entries do not automatically pay; the
-JIT code layout/immediate changes can dominate a tight member-read loop.
+The 2026-12-17 compact-`Property` work canonicalizes absent accessor halves to
+`Value::Undefined` (`Property` 40→32 B, entry 56→48 B). Alone it left `JsObject`
+at 352 B / class 368 (not 64-aligned) and regressed `many_objects_read` +6.3–9%
+in the JIT; the landed class-320 slice (`Property` 32 B + `property_index` in
+`ObjectExt` + `INLINE_FIELDS` 7) restores alignment and measures neutral there,
+−7.5–9% on `objects/spread_assign`, and +2–7% on four Octane rows (deltablue
++6.6%, box2d +6.9%, gbemu +2.7%, richards +2.0%). `promise_churn` is noisy and
+not conclusive; watch it on the next slice.
 
 ## 4. Measuring a layout change
 
@@ -121,11 +126,12 @@ the calibration, and its `callee_total` implies a 4–5x inflation. **Do not
 attribute sub-100 ns work with it**; it is useful only for ordering ("the box is
 bigger than the record build"), never for a number.
 
-What *is* solid from that pass: `size_of::<JsObject>()` (368 B payload after
-the `ObjectExt` slice; 416 before) and `size_of::<Function>()` (536 B payload,
-560 arena box) — ~10x a V8 object header — and a micro that keeps 1 M boxes live
-reads 110 ns per 432-byte payload purely from first-touch pages, so a "box cost"
-micro is only meaningful with recycling in the loop.
+What *is* solid from that pass: `size_of::<JsObject>()` (304 B payload after
+the class-320 slice; 368 after `ObjectExt`, 416 before) and
+`size_of::<Function>()` (472 B payload, 496 arena box) — ~10x a V8 object
+header — and a micro that keeps 1 M boxes live reads 110 ns per 432-byte
+payload purely from first-touch pages, so a "box cost" micro is only meaningful
+with recycling in the loop.
 
 ## 6. Making a length addressable: the `Props` mirror
 
@@ -149,8 +155,8 @@ len)`. Two properties of that shape are what make it safe to expose:
   long" into "non-empty", which is the conservative answer for a `== 0` test.
 
 Cost at the time was 424 → 432 B (the guard test then pinned 432); after the
-2026-12-17 `ObjectExt` slice the guard pins **368 B** with the mirror still
-inline, and the arena class is 384. Measured on unaffected rows:
+2026-12-17 class-320 slice the guard pins **304 B** with the mirror still
+inline, and the arena class is 320 (5 × 64). Measured on unaffected rows:
 +0.6 / +1.5 / +1.6% (cross-binary layout noise), with the array rows it exists for
 moving -22 to -42%.
 

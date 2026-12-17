@@ -230,6 +230,12 @@ phase-1 expectation are revised.
   (class 384→368) with green gates, but VM `objects/many_objects_read` regressed +6.3% in the JIT
   (20 interleaved reps; register flat). Patch at `scratch/propcompact.patch`, not carried.
   Phase 5 boxing/shrinking levers have not paid beyond the landed `ObjectExt` slice.
-- **Next**: decide whether to close phase 5 at the `ObjectExt` result and move to phase 6
-  (activation/call model), or try a different object lever (e.g. the immutable function-record split
-  with a non-boxing design). P3 capture/simple-loop work remains a contained follow-up.
+- **Phase 5 class-320 slice landed 2026-12-17**: diagnosed the `PropertyKind` regression as
+  class-368 alignment; combined compact `Property` (32 B), `property_index` into `ObjectExt`
+  (96 B), and `INLINE_FIELDS` 7 to reach `JsObject` 304 B payload / **320 B box class**
+  (`Function` 472 B). VM: many_objects neutral, spread_assign −7.5–7.9%, construct_churn −1.1%;
+  Octane 3-rep deltablue +6.6%, box2d +6.9%, gbemu +2.7%, richards +2.0%. `promise_churn`
+  noisy (watch Function class 496). Gates green.
+- **Next**: decide whether to continue phase 5 (Function class / immutable record split, check
+  `promise_churn`) or move to phase 6 (activation/call model). P3 capture/simple-loop work remains
+  a contained follow-up.

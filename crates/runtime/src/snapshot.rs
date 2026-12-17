@@ -2210,11 +2210,8 @@ fn class_member(
             PropertyKind::Accessor { get, set } => [(get, Form::Getter), (set, Form::Setter)]
                 .into_iter()
                 .find(|(member, _)| {
-                    member
-                        .as_ref()
-                        .and_then(|member| member.as_function())
-                        .map(|member| member.id())
-                        == Some(id)
+                    !member.is_undefined()
+                        && member.as_function().map(|member| member.id()) == Some(id)
                 })
                 .map(|(_, form)| form),
         };
@@ -2927,7 +2924,11 @@ fn key_value(key: &PropertyKey) -> Value {
 fn property_values(property: &Property) -> Vec<Value> {
     match &property.kind {
         PropertyKind::Data { value, .. } => vec![*value],
-        PropertyKind::Accessor { get, set } => get.iter().chain(set.iter()).copied().collect(),
+        PropertyKind::Accessor { get, set } => [get, set]
+            .into_iter()
+            .filter(|value| !value.is_undefined())
+            .copied()
+            .collect(),
     }
 }
 
@@ -4163,8 +4164,16 @@ fn stored_property(
         PropertyKind::Accessor { get, set } => {
             flags |= FLAG_ACCESSOR;
             (
-                get.map_or(NO_REF, |value| serial_in(realm, serials, value)),
-                set.map_or(NO_REF, |value| serial_in(realm, serials, value)),
+                if get.is_undefined() {
+                    NO_REF
+                } else {
+                    serial_in(realm, serials, *get)
+                },
+                if set.is_undefined() {
+                    NO_REF
+                } else {
+                    serial_in(realm, serials, *set)
+                },
             )
         }
     };
@@ -6605,12 +6614,8 @@ impl Builder<'_> {
                     })?;
                 match (&property.kind, form) {
                     (PropertyKind::Data { value, .. }, Form::Method) => value.as_function(),
-                    (PropertyKind::Accessor { get, .. }, Form::Getter) => {
-                        get.as_ref().and_then(|value| value.as_function())
-                    }
-                    (PropertyKind::Accessor { set, .. }, Form::Setter) => {
-                        set.as_ref().and_then(|value| value.as_function())
-                    }
+                    (PropertyKind::Accessor { get, .. }, Form::Getter) => get.as_function(),
+                    (PropertyKind::Accessor { set, .. }, Form::Setter) => set.as_function(),
                     _ => None,
                 }
                 .ok_or_else(|| {
