@@ -7415,11 +7415,13 @@ mod tests {
         // and the lazy property index) into a lazily allocated `ObjectExt`
         // box, canonicalizing absent accessor halves to `Value::Undefined`,
         // and trimming `INLINE_FIELDS` from 8 to 7 shrinks the payload from
-        // 416 to 304 B (arena class 320; 304 + 16-byte GcHeader = 320) and
-        // `Function` to 472 B. The extension itself is 96 B and only exists on
-        // objects that use a cold field or build the property index.
+        // 416 to 304 B (arena class 320; 304 + 16-byte GcHeader = 320).
+        // `Function` carries a 16-byte pad: 472 + pad = 488 payload, and
+        // 488 + 16-byte GcHeader = 504 rounded to the 512 B class (8 x 64).
+        // The extension itself is 96 B and only exists on objects that use a
+        // cold field or build the property index.
         assert_eq!(std::mem::size_of::<JsObject>(), 304);
-        assert_eq!(std::mem::size_of::<crate::function::Function>(), 472);
+        assert_eq!(std::mem::size_of::<crate::function::Function>(), 488);
         assert_eq!(std::mem::size_of::<ObjectExt>(), 96);
         assert_eq!(std::mem::size_of::<Props>(), 144);
         assert_eq!(std::mem::size_of::<Property>(), 32);

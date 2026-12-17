@@ -40,7 +40,12 @@ writes*:
 
 - `INLINE_FIELDS` 16 -> 8 removed 64 B of `in_fields`, which is written on
   every object init → a real 2-7% on creation.
-- **The arena box class should stay 64-byte aligned.** The 2026-12-17
+- **The arena box class should stay 64-byte aligned.** This held for `Function`
+  too: after the class-320 object slice `Function` was 472 B payload → class
+  496, and `promise_churn` regressed; a 16-byte pad to 488 B payload → 504 B +
+  header → **512 B class (8 × 64)** fixed it (−6 to −10%) and improved the
+  closure/object corpus rows, while Octane stayed neutral within noise. The
+  landed sizes are `JsObject` 304 B (class 320), `Function` 488 B (class 512). The 2026-12-17
   `ObjectExt` slice first landed the object at 368 B payload / 384 B class
   (6 × 64): `private_elements`/`boxed`/`internal_fields` moved to `ObjectExt`
   (56 B) and `property_index` stayed inline; `construct_churn` -2.2%. Then the
@@ -128,10 +133,10 @@ bigger than the record build"), never for a number.
 
 What *is* solid from that pass: `size_of::<JsObject>()` (304 B payload after
 the class-320 slice; 368 after `ObjectExt`, 416 before) and
-`size_of::<Function>()` (472 B payload, 496 arena box) — ~10x a V8 object
-header — and a micro that keeps 1 M boxes live reads 110 ns per 432-byte
-payload purely from first-touch pages, so a "box cost" micro is only meaningful
-with recycling in the loop.
+`size_of::<Function>()` (488 B payload including its 16-byte alignment pad,
+512 arena box) — ~10x a V8 object header — and a micro that keeps 1 M boxes
+live reads 110 ns per 432-byte payload purely from first-touch pages, so a
+"box cost" micro is only meaningful with recycling in the loop.
 
 ## 6. Making a length addressable: the `Props` mirror
 

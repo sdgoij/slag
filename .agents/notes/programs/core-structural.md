@@ -236,6 +236,12 @@ phase-1 expectation are revised.
   (`Function` 472 B). VM: many_objects neutral, spread_assign −7.5–7.9%, construct_churn −1.1%;
   Octane 3-rep deltablue +6.6%, box2d +6.9%, gbemu +2.7%, richards +2.0%. `promise_churn`
   noisy (watch Function class 496). Gates green.
-- **Next**: decide whether to continue phase 5 (Function class / immutable record split, check
-  `promise_churn`) or move to phase 6 (activation/call model). P3 capture/simple-loop work remains
-  a contained follow-up.
+- **Phase 5 Function class alignment landed 2026-12-17**: 16-byte pad moves `Function` from
+  class 496 to the 64-aligned **512 B class** (488 B payload, still 48 B below the old 560 B).
+  Fixes `promise_churn` (−6–10%) and improves closure/object corpus rows (−0.6 to −5.8%);
+  Octane is neutral within noise (five-rep vs `7825343a`: deltablue −4.2%, gbemu −0.4%,
+  box2d +2.5%, richards +0.6%).
+- **Next**: decide whether to close phase 5 (boxing/shrinking has delivered class-320/512
+  aligned layouts and corpus wins, but Octane deltas are small/noisy) and move to phase 6
+  (activation/call model), or attempt the immutable function-record split. P3 capture/simple-loop
+  work remains a contained follow-up.

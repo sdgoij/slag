@@ -412,3 +412,17 @@ contexts (24-rep single-row +10%, 6-rep batch −9%); padding `Function` back to
 its old 560 B class restored the single-row number, so watch Function class
 496 as a follow-up. Gates: crux 320, runtime 1238, jit 435, corpus 83 rows
 `mismatches=0`, clippy/fmt clean.
+
+## 2026-12-17 — phase 5 follow-up: align the Function box to class 512
+
+After the class-320 object slice, `Function` was 472 B payload → class 496
+(7.75 × 64, not 64-byte aligned). A 16-byte pad puts it at 488 B payload →
+504 B with header → **512 B class (8 × 64)** and still 48 B below the old 560 B
+class. VM: `builtins/promise_churn` 24-rep 3.982→3.576 ms (−10%) and subset
+−6.0%; `apply_call` −5.8%, `construct_churn` −1.5 to −2.3%, `many_objects_read`
+−3.5%, `spread_assign` −0.8 to −3.3%, `warm_store` −1.9%, `own_read` −0.6%,
+`method_call` +0.4%. Octane is neutral within the noisy band: 5-rep vs
+`7825343a` deltablue −4.2%, gbemu −0.4%, box2d +2.5%, richards +0.6% (8-rep
+vs the class-320 base: deltablue −3.1%, gbemu −2.1%, box2d +0.7%, richards
+−2.3%). Landed for the corpus wins and the aligned Function class; guard pins
+`Function == 488`, `JsObject == 304`.
