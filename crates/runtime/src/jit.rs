@@ -9200,6 +9200,11 @@ pub(crate) fn run_jit_body(
         ir.deopt_retries
             .set(ir.deopt_retries.get().saturating_add(1));
         ir.jit_info.set(0);
+        // Rebuilds cost another whole compile: reset the tier-up work so the
+        // body runs interpreted until it re-earns a compile, instead of
+        // rebuilding on the very next consult after a failed speculation.
+        ir.jit_work.set(0);
+        ir.jit_calls.set(0);
         if JIT_DEOPT_TRACE.load(std::sync::atomic::Ordering::Relaxed) {
             eprintln!(
                 "jit-deopt step={} depth={} caller_depth={} {}",

@@ -182,6 +182,27 @@ The eager first-consult budget (100 ms / 512 steps) is retained for one-shot
 loop bodies. Remaining phase-4 work: the deopt/re-specialization rebuild storm
 (typescript still recompiles 43 bodies, box2d 9) and the residual compile share
 above the 10% kill criterion.
+
+## 2026-12-17 — phase 4 slice: deopt rebuilds re-earn the work threshold
+
+A deoptimized compiled entry cleared `jit_info` but left `jit_work` above the
+threshold, so the next consult rebuilt the body immediately — another whole
+compile for a body that might have just stopped being hot. The deopt branch in
+`run_jit_body` now resets `jit_work` and `jit_calls` as well, so the body runs
+interpreted until it re-earns `work_threshold_for(steps)` before rebuilding.
+
+The same reset on the re-specialization offer path was implemented and then
+removed: resetting work from inside a running compiled body before a respec
+rebuild made `splay` abort in `runtime::jit::object_fast` ("object_fast on a
+non-ObjectFast step"); `SLAG_INLINE=0` suppressed the crash, `SLAG_OPT=0` too,
+and removing the respec reset restored splay. That path stays as it was.
+
+VM same-binary A/B against the previous slice (`/root/slag-p4-prev` vs the
+rebuilt binary, `SLAG_JIT_WORK_PER_STEP=8192`, compile-ms diagnostic sums):
+typescript 9141→8365 ms, evicted 43→37, score 2774→2840; box2d 2162→1990 ms,
+evicted 8→7, score 933→1069; gbemu 1334→1237 ms, score 2258→2365; pdfjs
+705→645 ms, evicted 3→2, score 1014→1090; deltablue 375→339 ms, score
+617→639. splay runs clean (2864). Runtime lib 1231 and jit 435 passed.
 - **Disposition.** Reverted on the local tree and on the VM. The patch is kept
   at `scratch/t1t6.patch` (sha256 `c7681c83…`), the raw runs at
   `scratch/vm-step-compaction-{old,new}.txt`. A retry needs a lever that cuts

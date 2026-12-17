@@ -107,7 +107,11 @@ typescript (2 642 -> 2 687); richards, splay, navier-stokes and deltablue stayed
 interleaved repeats. Corpus differential 83/83, `mismatches=0`.
 
 The eager warm-up budget remains (100 ms / 512 steps) because a one-shot loop body has no second
-consult; the deopt/re-specialization rebuild storm is the next phase-4 slice.
+consult; a deopt invalidation now resets `jit_work`/`jit_calls` so a rebuild must re-earn the work
+threshold as an interpreted body (typescript compile 9 141→8 365 ms, evicted 43→37; box2d
+2 162→1 990 ms, evicted 8→7; pdfjs 705→645 ms, evicted 3→2; deltablue 375→339 ms). The same reset
+on the re-specialization path was rejected: it made `splay` abort in `object_fast`. The residual
+compile share is the next phase-4 slice.
 
 ## References
 
