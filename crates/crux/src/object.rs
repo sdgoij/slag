@@ -1234,6 +1234,55 @@ impl Trace for InternalFields {
     fn trace(&self, _visit: &mut dyn FnMut(GcAny)) {}
 }
 
+/// Cold per-object state, kept in its own lazily allocated GC box so the
+/// common object never carries (or touches) these fields inline. A fresh
+/// `JsObject` has `ext == None`; a read of a cold field returns the empty
+/// answer without allocating, and the first write allocates the box through
+/// `JsObject::ext_or_init`.
+pub struct ObjectExt {
+    /// [[PrivateElements]] (spec 10.1.4): private fields and methods added
+    /// by InitializeInstanceElements.
+    private_elements: RefCell<Vec<PrivateElement>>,
+    /// The wrapped value of a primitive wrapper object (spec 10.4.2
+    /// [[NumberData]]/[[BooleanData]]/[[BigIntData]]), mirrored on the object
+    /// so crux's ToPrimitive/ToNumber coerce a boxed primitive without
+    /// invoking the agent-dispatched `valueOf`. Set once right after creation,
+    /// then read-only. The BigInt variant stores a GC handle (a `Copy` handle
+    /// into the heap), so `boxed` is a trace edge.
+    boxed: Cell<Option<BoxedPrimitive>>,
+    /// The host's internal fields (`v8::Object::SetAlignedPointerInInternalField`)
+    /// and the API-wrapper bit (`v8::Object::IsApiWrapper`), or `None` for an
+    /// object no embedder template made.
+    internal_fields: Cell<Option<Handle<InternalFields>>>,
+}
+
+impl ObjectExt {
+    fn new() -> Self {
+        Self {
+            private_elements: RefCell::new(Vec::new()),
+            boxed: Cell::new(None),
+            internal_fields: Cell::new(None),
+        }
+    }
+}
+
+impl Trace for ObjectExt {
+    fn trace(&self, visit: &mut dyn FnMut(GcAny)) {
+        self.private_elements.trace(visit);
+        self.boxed.trace(visit);
+        self.internal_fields.trace(visit);
+    }
+
+    fn heap_size(&self) -> usize {
+        // Out-of-line storage owned by this extension box. Every live GC box
+        // reports its own heap_size through `Heap::payload_bytes`, so the
+        // owning `JsObject` must not add these again.
+        self.private_elements.try_borrow().map_or(0, |elements| {
+            elements.capacity() * std::mem::size_of::<PrivateElement>()
+        })
+    }
+}
+
 /// An ECMAScript object. Equality is identity: each object carries a unique
 /// `id` (mirroring `Symbol`), so `Handle<JsObject>` equality and the derived
 /// `PartialEq` on `Value` are identity tests.
@@ -1339,9 +1388,11 @@ pub struct JsObject {
     property_index: RefCell<
         Option<std::collections::HashMap<PropertyKey, usize, BuildHasherDefault<FxHasher>>>,
     >,
-    /// [[PrivateElements]] (spec 10.1.4): private fields and methods added
-    /// by InitializeInstanceElements.
-    pub private_elements: RefCell<Vec<PrivateElement>>,
+    /// Cold per-object state in a lazily allocated GC box: [[PrivateElements]],
+    /// the boxed-primitive mirror, and the host internal fields. `None` for a
+    /// fresh object; the accessors allocate it only when a cold feature is
+    /// written, so the common object never pays for it.
+    ext: Cell<Option<Handle<ObjectExt>>>,
     /// A weak back-reference to the owning handle, so internal methods that
     /// need `this` as a language value (accessor invocation, the arguments
     /// mapping) can recover the real handle instead of a copy. Strong under
@@ -1358,20 +1409,6 @@ pub struct JsObject {
     /// which the collector handles). A lock-free `Cell` (write-once, the
     /// handle is `Copy`).
     pub function_self: Cell<Option<Handle<crate::function::Function>>>,
-    /// The wrapped value of a primitive wrapper object (spec 10.4.2
-    /// [[NumberData]]/[[BooleanData]]/[[BigIntData]]), mirrored on the object
-    /// so crux's ToPrimitive/ToNumber coerce a boxed primitive without
-    /// invoking the agent-dispatched `valueOf`. A lock-free `Cell`: set once
-    /// right after creation, then read-only. The BigInt variant stores a GC
-    /// handle (a `Copy` handle into the heap), so `boxed` is a trace edge.
-    pub boxed: Cell<Option<BoxedPrimitive>>,
-    /// The host's internal fields (`v8::Object::SetAlignedPointerInInternalField`)
-    /// and the API-wrapper bit (`v8::Object::IsApiWrapper`), or `None` for an
-    /// object no embedder template made. A `Cell`-handle rather than a
-    /// collection: the payload goes 424 to 432 bytes, and with the 16-byte
-    /// `GcHeader` both round to the same 448-byte arena class, so an object that
-    /// never carries host fields allocates exactly as it did before.
-    pub internal_fields: Cell<Option<Handle<InternalFields>>>,
     /// The realm this object was created in ([`JsObject::realm`]); 0 is "no
     /// realm". A field rather than a lookup through the shape, because an
     /// object that drops to dictionary mode loses its map (`drop_map`), and
@@ -1390,20 +1427,63 @@ pub const PROPS_LEN_OFFSET: usize =
     std::mem::offset_of!(JsObject, properties) + std::mem::offset_of!(Props, len);
 
 impl JsObject {
+    /// The handle naming the box this object lives in, for rooting `self`
+    /// across a lazy allocation. Every public constructor links `self_handle`;
+    /// the payload fallback covers a boxed object built without one.
+    fn rooted_self_handle(&self) -> Handle<JsObject> {
+        self.self_handle
+            .get()
+            .unwrap_or_else(|| unsafe { Handle::<JsObject>::from_payload(self) })
+    }
+
+    /// The extension box, allocating and installing it on first use. The
+    /// allocation can trigger a `--gc-stress` collection, so `self` is rooted
+    /// across it, and the new edge is recorded with the write barrier.
+    fn ext_or_init(&self) -> Handle<ObjectExt> {
+        if let Some(ext) = self.ext.get() {
+            return ext;
+        }
+        let mut roots = crate::heap::RootScope::new();
+        roots.root_box(self.rooted_self_handle());
+        let ext = Handle::new(ObjectExt::new());
+        roots.root_box(ext);
+        crate::heap::write_barrier_handle(self, ext);
+        self.ext.set(Some(ext));
+        ext
+    }
+
+    /// The wrapped primitive of a primitive-wrapper object, or `None`.
+    pub fn boxed_primitive(&self) -> Option<BoxedPrimitive> {
+        self.ext.get().and_then(|ext| ext.boxed.get())
+    }
+
+    /// Record the wrapped primitive of a primitive-wrapper object.
+    pub fn set_boxed_primitive(&self, value: BoxedPrimitive) {
+        let mut roots = crate::heap::RootScope::new();
+        roots.root(&value);
+        let ext = self.ext_or_init();
+        if let BoxedPrimitive::BigInt(bigint) = value {
+            crate::heap::write_barrier_handle(&*ext, bigint);
+        }
+        ext.boxed.set(Some(value));
+    }
+
     /// How many internal fields this object carries
     /// (`v8::Object::InternalFieldCount`); 0 for an object no embedder template
     /// made.
     pub fn internal_field_count(&self) -> usize {
-        self.internal_fields
+        self.ext
             .get()
+            .and_then(|ext| ext.internal_fields.get())
             .map_or(0, |fields| fields.fields.borrow().len())
     }
 
     /// Whether an embedder template made this object
     /// (`v8::Object::IsApiWrapper`).
     pub fn is_api_wrapper(&self) -> bool {
-        self.internal_fields
+        self.ext
             .get()
+            .and_then(|ext| ext.internal_fields.get())
             .is_some_and(|fields| fields.api_wrapper)
     }
 
@@ -1411,15 +1491,26 @@ impl JsObject {
     /// is an API wrapper. The engine calls this once, at creation: a second call
     /// would drop the host's pointers, so it does nothing.
     pub fn set_internal_fields(&self, count: usize, api_wrapper: bool) {
-        if self.internal_fields.get().is_none() {
-            self.internal_fields
-                .set(Some(Handle::new(InternalFields::new(count, api_wrapper))));
+        if self
+            .ext
+            .get()
+            .and_then(|ext| ext.internal_fields.get())
+            .is_some()
+        {
+            return;
         }
+        let mut roots = crate::heap::RootScope::new();
+        roots.root_box(self.rooted_self_handle());
+        let ext = self.ext_or_init();
+        let fields = Handle::new(InternalFields::new(count, api_wrapper));
+        roots.root_box(fields);
+        crate::heap::write_barrier_handle(&*ext, fields);
+        ext.internal_fields.set(Some(fields));
     }
 
     /// Write one internal field. `false` when the object has no such field.
     pub fn set_internal_field(&self, index: usize, pointer: usize) -> bool {
-        let Some(fields) = self.internal_fields.get() else {
+        let Some(fields) = self.ext.get().and_then(|ext| ext.internal_fields.get()) else {
             return false;
         };
         let mut fields = fields.fields.borrow_mut();
@@ -1432,10 +1523,73 @@ impl JsObject {
 
     /// The pointer in one internal field, 0 when the object has no such field.
     pub fn internal_field(&self, index: usize) -> usize {
-        self.internal_fields
+        self.ext
             .get()
+            .and_then(|ext| ext.internal_fields.get())
             .and_then(|fields| fields.fields.borrow().get(index).copied())
             .unwrap_or(0)
+    }
+
+    /// A shared borrow of [[PrivateElements]], or `None` when the object has
+    /// no extension box (hence no private elements). Reads never allocate.
+    pub fn private_elements(&self) -> Option<Ref<'_, Vec<PrivateElement>>> {
+        let ext = self.ext.get()?;
+        // SAFETY: `self.ext` holds a traced handle to the box for the whole
+        // borrow of `self`, and the arena never moves a box.
+        let ext: &ObjectExt = unsafe { &*ext.as_ptr() };
+        Some(ext.private_elements.borrow())
+    }
+
+    /// Replace an existing private field's value in place (PrivateSet for a
+    /// Field element). The write barrier targets the extension box, which owns
+    /// the vector's edges. Returns false when the object has no such element.
+    pub fn replace_private_field(&self, name_id: u64, value: Value) -> bool {
+        let Some(ext) = self.ext.get() else {
+            return false;
+        };
+        let mut elements = ext.private_elements.borrow_mut();
+        let Some(existing) = elements
+            .iter_mut()
+            .find(|existing| existing.name_id == name_id)
+        else {
+            return false;
+        };
+        crate::heap::write_barrier(&*ext, value);
+        existing.kind = PrivateElementKind::Field(value);
+        true
+    }
+
+    /// Merge a private accessor into an existing element of the same name
+    /// (spec 15.7.14 steps 33-37), or add it when absent.
+    pub fn merge_private_accessor_element(&self, element: PrivateElement) -> Result<(), JsError> {
+        let accessor = match &element.kind {
+            PrivateElementKind::Accessor { get, set } => Some((*get, *set)),
+            _ => None,
+        };
+        if let Some((get, set)) = accessor
+            && let Some(ext) = self.ext.get()
+        {
+            let mut elements = ext.private_elements.borrow_mut();
+            if let Some(existing) = elements
+                .iter_mut()
+                .find(|existing| existing.name_id == element.name_id)
+                && let PrivateElementKind::Accessor {
+                    get: existing_get,
+                    set: existing_set,
+                } = &mut existing.kind
+            {
+                for value in [get, set].into_iter().flatten() {
+                    crate::heap::write_barrier(&*ext, value);
+                }
+                if get.is_some() {
+                    *existing_get = get;
+                } else {
+                    *existing_set = set;
+                }
+                return Ok(());
+            }
+        }
+        self.private_element_add(element)
     }
 }
 
@@ -1462,28 +1616,22 @@ impl Trace for JsObject {
             }
         }
         self.properties.trace(visit);
-        self.private_elements.trace(visit);
         // The strong function back-reference keeps the function alive while
         // its object part is reachable; `self_handle` is a self-cycle
-        // (redundant to mark). The wrapper mirror's BigInt is a GC handle, so
-        // `boxed` is a heap edge too. The internal-fields box holds host
-        // pointers, so its own trace visits nothing, but the box must be marked
-        // or the sweep would free it under the object.
+        // (redundant to mark). The cold extension box carries the private
+        // elements, the boxed mirror and the host fields; tracing the handle
+        // marks the box, whose own trace visits those edges.
         self.function_self.trace(visit);
-        self.boxed.trace(visit);
-        if let Some(fields) = self.internal_fields.get() {
-            fields.trace(visit);
+        if let Some(ext) = self.ext.get() {
+            ext.trace(visit);
         }
     }
 
     fn heap_size(&self) -> usize {
-        // The out-of-line storage a JsObject owns: its property vector (once
-        // spilled), private elements and any boxed payload behind `kind`
-        // (which reports through its own box).
-        let private = self.private_elements.try_borrow().map_or(0, |elements| {
-            elements.capacity() * std::mem::size_of::<PrivateElement>()
-        });
-        self.properties.heap_size() + private
+        // Only the out-of-line storage this box itself owns. The extension
+        // box is a separate GC box and `Heap::payload_bytes` walks every live
+        // box, so adding its `heap_size` here would double-count it.
+        self.properties.heap_size()
     }
 
     fn request_finalize(&self) {
@@ -1520,10 +1668,10 @@ impl Trace for JsObject {
         {
             return true;
         }
-        self.private_elements
-            .try_borrow()
-            .map(|elements| elements.capacity() != 0)
-            .unwrap_or(true)
+        // A cold extension owns out-of-line storage of its own (and, for a
+        // primitive wrapper, the dead-wrapper id the Drop queues). Return true
+        // so `drop_in_place::<JsObject>` runs whenever one is present.
+        self.ext.get().is_some()
     }
 }
 
@@ -1562,7 +1710,7 @@ impl Drop for JsObject {
         // wrappers register: `boxed` is set once at creation and never
         // cleared, so the check is a cheap filter that keeps ordinary
         // objects (the construct hot path) off the queue.
-        if self.boxed.get().is_some() {
+        if self.boxed_primitive().is_some() {
             // `try_with`: a heap teardown can run this at thread exit, after the
             // queue's own TLS slot is gone. A dead id nobody will drain is
             // harmless.
@@ -1599,7 +1747,6 @@ impl JsObject {
         Self {
             id: next_object_id(),
             kind: ObjectKind::Ordinary,
-            internal_fields: Cell::new(None),
             realm: Cell::new(realm_for(prototype)),
             array_dense: Cell::new(None),
             typed_array: Cell::new(None),
@@ -1615,10 +1762,9 @@ impl JsObject {
             properties: Props::new(),
             props_deferred: Cell::new(false),
             property_index: RefCell::new(None),
-            private_elements: RefCell::new(Vec::new()),
+            ext: Cell::new(None),
             self_handle: Cell::new(None),
             function_self: Cell::new(None),
-            boxed: Cell::new(None),
         }
     }
 
@@ -1637,10 +1783,6 @@ impl JsObject {
         unsafe {
             std::ptr::write(std::ptr::addr_of_mut!((*this).id), next_object_id());
             std::ptr::write(std::ptr::addr_of_mut!((*this).kind), ObjectKind::Ordinary);
-            std::ptr::write(
-                std::ptr::addr_of_mut!((*this).internal_fields),
-                Cell::new(None),
-            );
             std::ptr::write(
                 std::ptr::addr_of_mut!((*this).realm),
                 Cell::new(realm_for(prototype)),
@@ -1680,16 +1822,12 @@ impl JsObject {
                 std::ptr::addr_of_mut!((*this).property_index),
                 RefCell::new(None),
             );
-            std::ptr::write(
-                std::ptr::addr_of_mut!((*this).private_elements),
-                RefCell::new(Vec::new()),
-            );
+            std::ptr::write(std::ptr::addr_of_mut!((*this).ext), Cell::new(None));
             std::ptr::write(std::ptr::addr_of_mut!((*this).self_handle), Cell::new(None));
             std::ptr::write(
                 std::ptr::addr_of_mut!((*this).function_self),
                 Cell::new(None),
             );
-            std::ptr::write(std::ptr::addr_of_mut!((*this).boxed), Cell::new(None));
         }
     }
 
@@ -2065,7 +2203,6 @@ impl JsObject {
         Self {
             id: next_object_id(),
             kind,
-            internal_fields: Cell::new(None),
             realm: Cell::new(realm_for(prototype)),
             array_dense: Cell::new(None),
             typed_array: Cell::new(None),
@@ -2081,10 +2218,9 @@ impl JsObject {
             properties: Props::new(),
             props_deferred: Cell::new(false),
             property_index: RefCell::new(None),
-            private_elements: RefCell::new(Vec::new()),
+            ext: Cell::new(None),
             self_handle: Cell::new(None),
             function_self: Cell::new(None),
-            boxed: Cell::new(None),
         }
     }
 
@@ -2094,7 +2230,6 @@ impl JsObject {
         let object = Handle::new(Self {
             id: next_object_id(),
             kind: ObjectKind::IsHTMLDDA,
-            internal_fields: Cell::new(None),
             realm: Cell::new(realm_for(prototype)),
             array_dense: Cell::new(None),
             typed_array: Cell::new(None),
@@ -2110,10 +2245,9 @@ impl JsObject {
             properties: Props::new(),
             props_deferred: Cell::new(false),
             property_index: RefCell::new(None),
-            private_elements: RefCell::new(Vec::new()),
+            ext: Cell::new(None),
             self_handle: Cell::new(None),
             function_self: Cell::new(None),
-            boxed: Cell::new(None),
         });
         Self::link_self_handle(&object);
         object
@@ -2157,10 +2291,6 @@ impl JsObject {
                     ObjectKind::Array(slots),
                 );
                 std::ptr::write(
-                    std::ptr::addr_of_mut!((*this).internal_fields),
-                    Cell::new(None),
-                );
-                std::ptr::write(
                     std::ptr::addr_of_mut!((*this).realm),
                     Cell::new(realm_for(prototype)),
                 );
@@ -2202,16 +2332,12 @@ impl JsObject {
                     std::ptr::addr_of_mut!((*this).property_index),
                     RefCell::new(None),
                 );
-                std::ptr::write(
-                    std::ptr::addr_of_mut!((*this).private_elements),
-                    RefCell::new(Vec::new()),
-                );
+                std::ptr::write(std::ptr::addr_of_mut!((*this).ext), Cell::new(None));
                 std::ptr::write(std::ptr::addr_of_mut!((*this).self_handle), Cell::new(None));
                 std::ptr::write(
                     std::ptr::addr_of_mut!((*this).function_self),
                     Cell::new(None),
                 );
-                std::ptr::write(std::ptr::addr_of_mut!((*this).boxed), Cell::new(None));
             }
         });
         Self::link_self_handle(&array);
@@ -2408,7 +2534,6 @@ impl JsObject {
         let string = Handle::new(Self {
             id: next_object_id(),
             kind: ObjectKind::String(string_value),
-            internal_fields: Cell::new(None),
             realm: Cell::new(realm_for(prototype)),
             array_dense: Cell::new(None),
             typed_array: Cell::new(None),
@@ -2424,10 +2549,9 @@ impl JsObject {
             properties: Props::new(),
             props_deferred: Cell::new(false),
             property_index: RefCell::new(None),
-            private_elements: RefCell::new(Vec::new()),
+            ext: Cell::new(None),
             self_handle: Cell::new(None),
             function_self: Cell::new(None),
-            boxed: Cell::new(None),
         });
         roots.root_box(string);
         Self::link_self_handle(&string);
@@ -2454,7 +2578,6 @@ impl JsObject {
         let proxy = Handle::new(Self {
             id: next_object_id(),
             kind: ObjectKind::Proxy(slots_handle),
-            internal_fields: Cell::new(None),
             realm: Cell::new(realm_for(None)),
             array_dense: Cell::new(None),
             typed_array: Cell::new(None),
@@ -2470,10 +2593,9 @@ impl JsObject {
             properties: Props::new(),
             props_deferred: Cell::new(false),
             property_index: RefCell::new(None),
-            private_elements: RefCell::new(Vec::new()),
+            ext: Cell::new(None),
             self_handle: Cell::new(None),
             function_self: Cell::new(None),
-            boxed: Cell::new(None),
         });
         Self::link_self_handle(&proxy);
         proxy
@@ -2493,7 +2615,6 @@ impl JsObject {
         let object = Handle::new(Self {
             id: next_object_id(),
             kind: ObjectKind::IntegerIndexed(slots_handle),
-            internal_fields: Cell::new(None),
             realm: Cell::new(realm_for(prototype)),
             array_dense: Cell::new(None),
             typed_array: Cell::new(Some(slots_handle)),
@@ -2509,10 +2630,9 @@ impl JsObject {
             properties: Props::new(),
             props_deferred: Cell::new(false),
             property_index: RefCell::new(None),
-            private_elements: RefCell::new(Vec::new()),
+            ext: Cell::new(None),
             self_handle: Cell::new(None),
             function_self: Cell::new(None),
-            boxed: Cell::new(None),
         });
         roots.root_box(object);
         Self::link_self_handle(&object);
@@ -2613,7 +2733,6 @@ impl JsObject {
         let object = Handle::new(Self {
             id: next_object_id(),
             kind: ObjectKind::ModuleNamespace(slots_handle),
-            internal_fields: Cell::new(None),
             realm: Cell::new(realm_for(None)),
             array_dense: Cell::new(None),
             typed_array: Cell::new(None),
@@ -2629,10 +2748,9 @@ impl JsObject {
             properties: Props::new(),
             props_deferred: Cell::new(false),
             property_index: RefCell::new(None),
-            private_elements: RefCell::new(Vec::new()),
+            ext: Cell::new(None),
             self_handle: Cell::new(None),
             function_self: Cell::new(None),
-            boxed: Cell::new(None),
         });
         roots.root_box(object);
         Self::link_self_handle(&object);
@@ -2692,7 +2810,6 @@ impl JsObject {
         let obj = Handle::new(Self {
             id: next_object_id(),
             kind: ObjectKind::Arguments(slots_handle),
-            internal_fields: Cell::new(None),
             realm: Cell::new(realm_for(prototype)),
             array_dense: Cell::new(None),
             typed_array: Cell::new(None),
@@ -2708,10 +2825,9 @@ impl JsObject {
             properties: Props::new(),
             props_deferred: Cell::new(false),
             property_index: RefCell::new(None),
-            private_elements: RefCell::new(Vec::new()),
+            ext: Cell::new(None),
             self_handle: Cell::new(None),
             function_self: Cell::new(None),
-            boxed: Cell::new(None),
         });
         Self::link_self_handle(&obj);
         roots.root_box(obj);
@@ -2808,7 +2924,6 @@ impl JsObject {
         let obj = Handle::new(Self {
             id: next_object_id(),
             kind: ObjectKind::Arguments(slots_handle),
-            internal_fields: Cell::new(None),
             realm: Cell::new(realm_for(prototype)),
             array_dense: Cell::new(None),
             typed_array: Cell::new(None),
@@ -2824,10 +2939,9 @@ impl JsObject {
             properties: Props::new(),
             props_deferred: Cell::new(false),
             property_index: RefCell::new(None),
-            private_elements: RefCell::new(Vec::new()),
+            ext: Cell::new(None),
             self_handle: Cell::new(None),
             function_self: Cell::new(None),
-            boxed: Cell::new(None),
         });
         Self::link_self_handle(&obj);
         roots.root_box(obj);
@@ -5009,7 +5123,23 @@ impl JsObject {
     /// PrivateFieldAdd/PrivateMethodOrAccessorAdd storage (spec 10.2.10,
     /// 10.2.13): append a private element, rejecting a duplicate name.
     pub fn private_element_add(&self, element: PrivateElement) -> Result<(), JsError> {
-        let mut elements = self.private_elements.borrow_mut();
+        if let Some(ext) = self.ext.get()
+            && ext
+                .private_elements
+                .borrow()
+                .iter()
+                .any(|existing| existing.name_id == element.name_id)
+        {
+            return Err(JsError::new(
+                ErrorKind::TypeError,
+                "Cannot add private member to an object that already has it".into(),
+            ));
+        }
+        let mut roots = crate::heap::RootScope::new();
+        roots.root_box(self.rooted_self_handle());
+        roots.root(&element);
+        let ext = self.ext_or_init();
+        let mut elements = ext.private_elements.borrow_mut();
         if elements
             .iter()
             .any(|existing| existing.name_id == element.name_id)
@@ -5019,14 +5149,15 @@ impl JsObject {
                 "Cannot add private member to an object that already has it".into(),
             ));
         }
-        // A private field/method value (or an accessor pair) is a heap edge.
+        // A private field/method value (or an accessor pair) is a heap edge
+        // of the extension box that owns the vector.
         match &element.kind {
             PrivateElementKind::Field(value) | PrivateElementKind::Method(value) => {
-                crate::heap::write_barrier(self, *value);
+                crate::heap::write_barrier(&*ext, *value);
             }
             PrivateElementKind::Accessor { get, set } => {
                 for value in [get, set].into_iter().flatten() {
-                    crate::heap::write_barrier(self, *value);
+                    crate::heap::write_barrier(&*ext, *value);
                 }
             }
         }
@@ -5040,8 +5171,7 @@ impl JsObject {
     /// The private element for `name_id`, if the object has been initialized
     /// by the declaring class.
     pub fn private_element(&self, name_id: u64) -> Option<PrivateElement> {
-        self.private_elements
-            .borrow()
+        self.private_elements()?
             .iter()
             .find(|element| element.name_id == name_id)
             .cloned()
@@ -5050,10 +5180,8 @@ impl JsObject {
     /// Whether `name_id` is in the object's [[PrivateElements]] — the `#x in
     /// obj` brand check (spec 13.11.1).
     pub fn has_private_element(&self, name_id: u64) -> bool {
-        self.private_elements
-            .borrow()
-            .iter()
-            .any(|element| element.name_id == name_id)
+        self.private_elements()
+            .is_some_and(|elements| elements.iter().any(|element| element.name_id == name_id))
     }
 
     /// spec 7.3.6 DefinePropertyOrThrow.
@@ -6798,12 +6926,17 @@ mod tests {
         let object = JsObject::ordinary_object_create(None);
         assert_eq!(object.internal_field_count(), 0);
         assert!(!object.is_api_wrapper());
+        assert!(object.ext.get().is_none(), "cold reads never allocate");
         assert!(
             !object.set_internal_field(0, 0x1122),
             "an object with no fields rejects a write"
         );
 
         object.set_internal_fields(2, true);
+        assert!(
+            object.ext.get().is_some(),
+            "the write allocates the extension"
+        );
         assert_eq!(object.internal_field_count(), 2);
         assert!(object.is_api_wrapper());
         assert_eq!(object.internal_field(0), 0, "a fresh field reads null");
@@ -6819,6 +6952,364 @@ mod tests {
         object.set_internal_fields(4, false);
         assert_eq!(object.internal_field_count(), 2);
         assert!(object.is_api_wrapper());
+    }
+
+    fn extension_box_count() -> usize {
+        let mut count = 0;
+        crate::heap::with_heap(|heap| {
+            heap.for_each_live_box(|_, name, _, _| {
+                if name == std::any::type_name::<ObjectExt>() {
+                    count += 1;
+                }
+            });
+        });
+        count
+    }
+
+    #[test]
+    fn fresh_objects_keep_the_extension_unallocated() {
+        let before = extension_box_count();
+        let mut handles = Vec::new();
+        for _ in 0..32 {
+            let object = JsObject::ordinary_object_create(None);
+            assert!(object.ext.get().is_none());
+            // Every moved-field read answers empty without allocating.
+            assert_eq!(object.internal_field_count(), 0);
+            assert!(!object.is_api_wrapper());
+            assert!(object.boxed_primitive().is_none());
+            assert!(object.private_elements().is_none());
+            assert!(!object.has_private_element(1));
+            assert!(object.private_element(1).is_none());
+            assert_eq!(object.internal_field(0), 0);
+            // Small property lookups and deletes do not create the extension.
+            object
+                .create_data_property(&key("a"), Value::Number(1.0))
+                .unwrap();
+            assert_eq!(object.get(&key("a")).unwrap().as_number(), Some(1.0));
+            assert!(object.delete(&key("a")).unwrap());
+            assert!(object.ext.get().is_none());
+            handles.push(object);
+        }
+        let arrays: Vec<_> = (0..8)
+            .map(|_| JsObject::array_create(None, 0.0).unwrap())
+            .collect();
+        let buffer = crate::typed_array::SharedBuffer::new(4);
+        let typed = JsObject::integer_indexed_object_create(
+            TypedArraySlots {
+                buffer_object: Value::Undefined,
+                buffer,
+                element_type: crate::typed_array::ElementType::Uint8,
+                byte_length: 4,
+                byte_offset: 0,
+                auto_length: false,
+                array_length: 4,
+            },
+            None,
+        )
+        .unwrap();
+        assert!(typed.ext.get().is_none());
+        assert!(arrays.iter().all(|array| array.ext.get().is_none()));
+        assert_eq!(
+            extension_box_count(),
+            before,
+            "creating fresh objects/arrays/TypedArrays allocated no extension box"
+        );
+        drop((handles, arrays, typed));
+    }
+
+    #[test]
+    fn cold_fields_round_trip_through_the_extension() {
+        // Private elements.
+        let private = JsObject::ordinary_object_create(None);
+        assert!(private.ext.get().is_none());
+        private
+            .private_element_add(PrivateElement {
+                name_id: 7,
+                kind: PrivateElementKind::Field(Value::Number(42.0)),
+            })
+            .unwrap();
+        assert!(private.ext.get().is_some());
+        assert!(private.has_private_element(7));
+        assert_eq!(private.private_element(7).unwrap().name_id, 7);
+        assert!(
+            private
+                .private_element_add(PrivateElement {
+                    name_id: 7,
+                    kind: PrivateElementKind::Field(Value::Number(0.0)),
+                })
+                .is_err(),
+            "a duplicate private name is rejected"
+        );
+        assert!(private.replace_private_field(7, Value::Number(99.0)));
+        match private.private_element(7).unwrap().kind {
+            PrivateElementKind::Field(value) => assert_eq!(value.as_number(), Some(99.0)),
+            other => panic!("expected a field, got {other:?}"),
+        }
+        assert!(!private.replace_private_field(99, Value::Number(0.0)));
+        // Accessor merge updates the existing element's get/set halves.
+        private
+            .merge_private_accessor_element(PrivateElement {
+                name_id: 8,
+                kind: PrivateElementKind::Accessor {
+                    get: Some(Value::Number(1.0)),
+                    set: None,
+                },
+            })
+            .unwrap();
+        private
+            .merge_private_accessor_element(PrivateElement {
+                name_id: 8,
+                kind: PrivateElementKind::Accessor {
+                    get: None,
+                    set: Some(Value::Number(2.0)),
+                },
+            })
+            .unwrap();
+        match private.private_element(8).unwrap().kind {
+            PrivateElementKind::Accessor { get, set } => {
+                assert_eq!(get.and_then(|v| v.as_number()), Some(1.0));
+                assert_eq!(set.and_then(|v| v.as_number()), Some(2.0));
+            }
+            other => panic!("expected an accessor, got {other:?}"),
+        }
+
+        // Boxed primitive.
+        let wrapper = JsObject::ordinary_object_create(None);
+        assert!(wrapper.ext.get().is_none());
+        wrapper.set_boxed_primitive(BoxedPrimitive::Boolean(true));
+        assert!(wrapper.ext.get().is_some());
+        assert!(matches!(
+            wrapper.boxed_primitive(),
+            Some(BoxedPrimitive::Boolean(true))
+        ));
+    }
+
+    #[test]
+    fn a_dead_boxed_wrapper_still_reaches_the_dead_wrapper_queue() {
+        let _ = take_dead_wrapper_ids();
+        let id;
+        {
+            let wrapper = JsObject::ordinary_object_create(None);
+            wrapper.set_boxed_primitive(BoxedPrimitive::Number(1.5));
+            assert!(
+                (*wrapper).drop_releases_heap(),
+                "the extension carrying `boxed` must run the JsObject drop"
+            );
+            id = wrapper.id();
+        }
+        crate::heap::with_heap_mut(|heap| {
+            heap.collect(&[]);
+        });
+        assert!(
+            take_dead_wrapper_ids().contains(&id),
+            "the dead wrapper id is queued at sweep"
+        );
+    }
+
+    #[test]
+    fn property_index_is_a_derived_cache_without_an_extension() {
+        // Below the threshold, structural changes and clears never allocate.
+        let small = JsObject::ordinary_object_create(None);
+        small
+            .create_data_property(&key("a"), Value::Number(1.0))
+            .unwrap();
+        assert!(small.delete(&key("a")).unwrap());
+        assert!(small.get(&key("a")).unwrap().is_undefined());
+        assert!(small.ext.get().is_none(), "below threshold: no extension");
+        assert!(small.property_index.borrow().is_none());
+
+        // Filling below the index threshold still does not build the index
+        // (or allocate the extension).
+        let indexed = JsObject::ordinary_object_create(None);
+        for i in 0..15 {
+            indexed
+                .create_data_property(
+                    &JsString::from_utf8(&format!("k{i}")),
+                    Value::Number(i as f64),
+                )
+                .unwrap();
+        }
+        assert!(indexed.ext.get().is_none());
+        assert!(indexed.property_index.borrow().is_none());
+        // Past the threshold the lazy index builds inline on a lookup; the
+        // extension is never allocated by the index.
+        for i in 15..20 {
+            indexed
+                .create_data_property(
+                    &JsString::from_utf8(&format!("k{i}")),
+                    Value::Number(i as f64),
+                )
+                .unwrap();
+        }
+        assert_eq!(indexed.get(&key("k7")).unwrap().as_number(), Some(7.0));
+        assert!(indexed.property_index.borrow().is_some());
+        assert!(
+            indexed.ext.get().is_none(),
+            "building the index must not allocate the extension"
+        );
+        // Structural changes: insert keeps it, delete clears it, next lookup
+        // rebuilds it — all without creating the extension.
+        indexed
+            .create_data_property(&key("k20"), Value::Number(20.0))
+            .unwrap();
+        assert!(indexed.property_index.borrow().is_some());
+        assert!(indexed.delete(&key("k3")).unwrap());
+        assert!(indexed.property_index.borrow().is_none());
+        assert!(indexed.ext.get().is_none(), "clearing keeps no extension");
+        assert!(indexed.get(&key("k3")).unwrap().is_undefined());
+        assert!(indexed.property_index.borrow().is_some());
+        assert_eq!(indexed.get(&key("k4")).unwrap().as_number(), Some(4.0));
+        assert!(indexed.ext.get().is_none());
+    }
+
+    #[test]
+    fn extension_heap_size_is_counted_once() {
+        let mut roots = crate::heap::RootScope::new();
+        let object = JsObject::ordinary_object_create(None);
+        roots.root_box(object);
+        // Drain unrelated dead boxes so payload_bytes measures this object.
+        crate::heap::with_heap_mut(|heap| {
+            heap.collect(&[]);
+        });
+        let before = crate::heap::with_heap(|heap| heap.payload_bytes());
+        object
+            .private_element_add(PrivateElement {
+                name_id: 1,
+                kind: PrivateElementKind::Field(Value::Number(1.0)),
+            })
+            .unwrap();
+        let ext = object.ext.get().expect("extension box");
+        let ext_heap = Trace::heap_size(&*ext);
+        assert!(
+            ext_heap >= std::mem::size_of::<PrivateElement>(),
+            "the extension reports its private-element buffer"
+        );
+        assert_eq!(
+            Trace::heap_size(&*object),
+            object.properties.heap_size(),
+            "JsObject::heap_size does not add the extension"
+        );
+        let after = crate::heap::with_heap(|heap| heap.payload_bytes());
+        assert_eq!(
+            after - before,
+            ext_heap,
+            "payload_bytes counts the extension's storage once"
+        );
+        // The property index is inline on JsObject, not extension storage.
+        for i in 0..20 {
+            object
+                .create_data_property(
+                    &JsString::from_utf8(&format!("v{i}")),
+                    Value::Number(i as f64),
+                )
+                .unwrap();
+        }
+        object.get(&key("v19")).unwrap();
+        assert!(object.property_index.borrow().is_some());
+        let ext_heap_after = Trace::heap_size(&*object.ext.get().unwrap());
+        assert_eq!(
+            ext_heap_after, ext_heap,
+            "the index is inline, not extension storage"
+        );
+        assert_eq!(Trace::heap_size(&*object), object.properties.heap_size());
+    }
+
+    struct StressGuard;
+
+    impl StressGuard {
+        fn enable() -> Self {
+            crate::heap::enable_stress_collector(Box::new(|fresh| {
+                crate::heap::with_heap_mut(|heap| {
+                    heap.collect(&[fresh]);
+                });
+            }));
+            Self
+        }
+    }
+
+    impl Drop for StressGuard {
+        fn drop(&mut self) {
+            crate::heap::disable_stress_collector();
+        }
+    }
+
+    #[test]
+    fn extension_contents_survive_gc_stress_and_a_minor() {
+        let mut roots = crate::heap::RootScope::new();
+        let object = JsObject::ordinary_object_create(None);
+        roots.root_box(object);
+        let bigint = Handle::new(crate::BigInt::from(123456789u64));
+        roots.root_box(bigint);
+        {
+            let _stress = StressGuard::enable();
+            // Lazy extension allocation plus each cold store is exercised
+            // with a major collection after every allocation.
+            object.set_internal_fields(1, true);
+            assert!(object.set_internal_field(0, 0xabcd));
+            object.set_boxed_primitive(BoxedPrimitive::BigInt(bigint));
+            object
+                .private_element_add(PrivateElement {
+                    name_id: 5,
+                    kind: PrivateElementKind::Field(Value::String(Handle::new(
+                        JsString::from_utf8("young"),
+                    ))),
+                })
+                .unwrap();
+            for i in 0..20 {
+                object
+                    .create_data_property(
+                        &JsString::from_utf8(&format!("k{i}")),
+                        Value::Number(i as f64),
+                    )
+                    .unwrap();
+            }
+            assert_eq!(object.get(&key("k19")).unwrap().as_number(), Some(19.0));
+            assert_eq!(object.internal_field(0), 0xabcd);
+            assert!(object.is_api_wrapper());
+            match object.boxed_primitive() {
+                Some(BoxedPrimitive::BigInt(handle)) => {
+                    assert_eq!(handle.as_ref(), bigint.as_ref())
+                }
+                other => panic!("expected a BigInt wrapper, got {other:?}"),
+            }
+            match object.private_element(5).unwrap().kind {
+                PrivateElementKind::Field(value) => {
+                    let text = value.as_string().expect("a private field string value");
+                    assert_eq!(
+                        text.as_slice().to_vec(),
+                        JsString::from_utf8("young").as_slice().to_vec()
+                    )
+                }
+                other => panic!("expected a private field, got {other:?}"),
+            }
+            assert!(object.property_index.borrow().is_some());
+        }
+        // Barrier path: promote the object/extension, then store a young
+        // private-element value and verify a minor keeps it.
+        crate::heap::with_heap_mut(|heap| {
+            heap.collect(&[]);
+        });
+        let young = Value::String(Handle::new(JsString::from_utf8("younger")));
+        let mut minor_roots = crate::heap::RootScope::new();
+        minor_roots.root_value(young);
+        assert!(object.replace_private_field(5, young));
+        assert!(
+            crate::heap::remembered_count() >= 1,
+            "storing a young value into the old extension remembers it"
+        );
+        crate::heap::with_heap_mut(|heap| {
+            heap.collect_minor(&[]);
+        });
+        match object.private_element(5).unwrap().kind {
+            PrivateElementKind::Field(value) => {
+                let text = value.as_string().expect("a private field string value");
+                assert_eq!(
+                    text.as_slice().to_vec(),
+                    JsString::from_utf8("younger").as_slice().to_vec()
+                )
+            }
+            other => panic!("expected a surviving private field, got {other:?}"),
+        }
     }
 
     #[test]
@@ -6914,13 +7405,14 @@ mod tests {
     #[test]
     #[cfg(target_pointer_width = "64")]
     fn the_internal_field_slot_costs_no_arena_bytes() {
-        // The `Props` length mirror is the payload's last addition: 416 B,
-        // which is 16 B of padding under the hasher change (the
-        // `property_index` map now uses the 8-byte `FxHasher` instead of the
-        // 16-byte `RandomState`). With the 16-byte `GcHeader` that is 432 —
-        // the arena's 448-byte class — so there is now 16 B of headroom before
-        // any further field moves every object up a class.
-        assert_eq!(std::mem::size_of::<JsObject>(), 416);
+        // Moving the three cold fields (private_elements, boxed,
+        // internal_fields) into a lazily allocated `ObjectExt` box shrinks the
+        // payload from 416 to 368 B (arena class 384) and `Function` to 536 B
+        // (arena class 560). The extension itself is 56 B (arena class 80) and
+        // only exists on objects that use a cold field.
+        assert_eq!(std::mem::size_of::<JsObject>(), 368);
+        assert_eq!(std::mem::size_of::<crate::function::Function>(), 536);
+        assert_eq!(std::mem::size_of::<ObjectExt>(), 56);
     }
 
     #[test]
@@ -7201,6 +7693,9 @@ mod tests {
                 .as_number(),
             Some(11.0)
         );
+        // The lookup rebuilt the derived index inline (still no extension).
+        assert!(obj.property_index.borrow().is_some());
+        assert!(obj.ext.get().is_none());
     }
 
     #[test]
@@ -7624,16 +8119,35 @@ mod tests {
         );
 
         let private = JsObject::ordinary_object_create(None);
-        private.private_elements.borrow_mut().reserve(1);
+        assert!(
+            !(*private).drop_releases_heap(),
+            "a fresh object owns nothing"
+        );
+        private
+            .private_element_add(PrivateElement {
+                name_id: 1,
+                kind: PrivateElementKind::Field(Value::Number(1.0)),
+            })
+            .expect("private element");
         assert!(
             (*private).drop_releases_heap(),
-            "a reserved private-element vector owns its buffer"
+            "an object with a private-element extension owns its buffer"
         );
 
         let indexed = JsObject::ordinary_object_create(None);
-        *indexed.property_index.borrow_mut() = Some(std::collections::HashMap::with_hasher(
-            BuildHasherDefault::default(),
-        ));
+        for i in 0..20 {
+            indexed
+                .create_data_property(
+                    &JsString::from_utf8(&format!("v{i}")),
+                    Value::Number(i as f64),
+                )
+                .expect("define");
+        }
+        // Building the lazy key index stays inline (no extension), and the
+        // inline index still makes the payload own Rust-heap storage.
+        indexed.get(&key("v19")).expect("lookup");
+        assert!(indexed.property_index.borrow().is_some());
+        assert!(indexed.ext.get().is_none());
         assert!(
             (*indexed).drop_releases_heap(),
             "a built key index owns its table"

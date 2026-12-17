@@ -120,7 +120,7 @@ fn ordinary_to_primitive(
         if let crate::object::ObjectKind::String(text) = &obj.kind {
             return Ok(Value::String(*text));
         }
-        if let Some(boxed) = obj.boxed.get() {
+        if let Some(boxed) = obj.boxed_primitive() {
             return Ok(match boxed {
                 crate::object::BoxedPrimitive::Number(n) => Value::Number(n),
                 crate::object::BoxedPrimitive::BigInt(b) => Value::BigInt(b),

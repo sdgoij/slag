@@ -368,9 +368,7 @@ pub fn to_object(agent: &mut Agent, value: &Value) -> Result<Value, JsError> {
             // The wrapper is only a Rust local across `insert`/boxing work.
             let mut roots = crux::heap::RootScope::new();
             roots.root_box(object);
-            object
-                .boxed
-                .set(Some(crux::object::BoxedPrimitive::Boolean(b)));
+            object.set_boxed_primitive(crux::object::BoxedPrimitive::Boolean(b));
             agent.boolean_data.insert(object.id(), b);
             Ok(Value::Object(object))
         }
@@ -393,9 +391,7 @@ pub fn to_object(agent: &mut Agent, value: &Value) -> Result<Value, JsError> {
             let object = JsObject::ordinary_object_create(proto);
             let mut roots = crux::heap::RootScope::new();
             roots.root_box(object);
-            object
-                .boxed
-                .set(Some(crux::object::BoxedPrimitive::Number(n)));
+            object.set_boxed_primitive(crux::object::BoxedPrimitive::Number(n));
             agent.number_data.insert(object.id(), n);
             Ok(Value::Object(object))
         }
@@ -410,11 +406,9 @@ pub fn to_object(agent: &mut Agent, value: &Value) -> Result<Value, JsError> {
             // reads its id.
             let mut roots = crux::heap::RootScope::new();
             roots.root_box(object);
-            object
-                .boxed
-                .set(Some(crux::object::BoxedPrimitive::BigInt(Handle::new(
-                    b.as_ref().clone(),
-                ))));
+            object.set_boxed_primitive(crux::object::BoxedPrimitive::BigInt(Handle::new(
+                b.as_ref().clone(),
+            )));
             agent.register_bigint(object.id(), b.as_ref().clone());
             Ok(Value::Object(object))
         }
@@ -1400,12 +1394,9 @@ pub fn private_set(
             // the collector has promoted must be remembered, or a minor sweeps
             // it out from under the live object (the A2 verifier's miss).
             // `private_element_add` does this on the install path; this one
-            // replaces an element in place and has to do it too.
-            crux::heap::write_barrier(&*receiver, value);
-            let mut elements = receiver.private_elements.borrow_mut();
-            if let Some(existing) = elements.iter_mut().find(|e| e.name_id == name_id) {
-                existing.kind = crux::object::PrivateElementKind::Field(value);
-            }
+            // replaces an element in place and has to do it too (the barrier
+            // targets the extension box that owns the vector).
+            receiver.replace_private_field(name_id, value);
             Ok(())
         }
         crux::object::PrivateElementKind::Method(_) => {

@@ -23,12 +23,14 @@ size from 16 to 4096, and **a swept slot is reused by class before the bump
 advances** — so in a steady-state loop an allocation is a free-list pop, not
 `0.125 ns/byte` of payload.
 
-At `INLINE_FIELDS` 8 the `JsObject` payload is **408 B** (`mem::size_of`, no
-padding): `kind` 16, `id` 8, four `Cell`-handles 8 each, `in_fields` 64,
-`properties` 152 (`SmallProps`: two inline `(PropertyKey 16, Property 40)`
-entries + len + the `Vec`), `property_index` 56 (`RefCell<Option<HashMap>>`),
-`private_elements` 32 (`RefCell<Vec>`), plus the small tails. A guard test
-pinning the payload size is the cheap way to notice a layout regression.
+At `INLINE_FIELDS` 8 the `JsObject` payload is **368 B** (`mem::size_of`, no
+padding) after the 2026-12-17 `ObjectExt` slice: `kind` 16, `id` 8, the hot
+`Cell`-handles, `in_fields` 64, `properties` 160 (`Props`: two inline
+`(PropertyKey 16, Property 40)` entries + len + the `Vec`), `property_index`
+inline, plus the small tails. `private_elements`/`boxed`/`internal_fields` live
+in a lazily allocated `ObjectExt` (56 B payload, class 64) that fresh objects
+never allocate. A guard test pinning the payload size (currently 368) is the
+cheap way to notice a layout regression.
 
 ## 2. The trap: shrinking a field is speed-neutral
 
@@ -37,13 +39,16 @@ writes*:
 
 - `INLINE_FIELDS` 16 -> 8 removed 64 B of `in_fields`, which is written on
   every object init → a real 2-7% on creation.
-- Boxing `property_index` (`RefCell<Option<HashMap>>` 56 B ->
-  `RefCell<Option<Box<HashMap>>>` 16 B) is **neutral**: the payload fell
-  408 -> 368 B (arena box 432 -> 384, ~11%) yet `{a:i}`, a 24-property literal,
-  `[]` and `new Array(3)` all measured within noise. Two reasons: slot reuse
-  makes the class pop the cost, not the bytes; and `RefCell::new(None)` for
-  `Option<HashMap>` optimizes to an 8-byte discriminant write (the map fields
-  are unread when `None`), so a smaller field does not shrink the init writes.
+- `property_index` must stay inline. The 2026-12-17 `ObjectExt` slice first
+  moved it along with the other cold fields; that regressed
+  `objects/many_objects_read` +4.2% and `opcost/object_alloc` +5.5% in the JIT
+  (register tier neutral) because every object that builds a lookup index now
+  allocated an extra 112 B GC box. Keeping it inline and moving only
+  `private_elements`/`boxed`/`internal_fields` (56 B -> 8 B `ext` handle) gave
+  `JsObject` 416 -> 368 B (arena box 432 -> 384, ~11%), `Function` 584 -> 536 B
+  (box 608 -> 560), no corpus regressions, and `construct_churn` -2.2%. Slot
+  reuse still makes the class pop cheap; the win is the removed per-object
+  cold-state footprint, not a faster init.
 
 Do not re-open a size lever expecting speed. Clippy also rejects `Box<HashMap>`
 (`box_collection`), so a memory-only box needs an explicit justification.
@@ -101,10 +106,11 @@ the calibration, and its `callee_total` implies a 4–5x inflation. **Do not
 attribute sub-100 ns work with it**; it is useful only for ordering ("the box is
 bigger than the record build"), never for a number.
 
-What *is* solid from that pass: `size_of::<JsObject>() = 432` and
-`size_of::<Function>() = 600` — ~10x a V8 object header — and a micro that keeps
-1 M boxes live reads 110 ns per 432-byte payload purely from first-touch pages,
-so a "box cost" micro is only meaningful with recycling in the loop.
+What *is* solid from that pass: `size_of::<JsObject>()` (368 B payload after
+the `ObjectExt` slice; 416 before) and `size_of::<Function>()` (536 B payload,
+560 arena box) — ~10x a V8 object header — and a micro that keeps 1 M boxes live
+reads 110 ns per 432-byte payload purely from first-touch pages, so a "box cost"
+micro is only meaningful with recycling in the loop.
 
 ## 6. Making a length addressable: the `Props` mirror
 
@@ -127,9 +133,9 @@ len)`. Two properties of that shape are what make it safe to expose:
 - **`u32`, saturating.** `u32::try_from(len).unwrap_or(u32::MAX)` only turns "very
   long" into "non-empty", which is the conservative answer for a `== 0` test.
 
-Cost: the payload goes 424 → 432 B. With the 16-byte `GcHeader` that is 448 — the
-same arena class — so the mirror is free, and 432 is the **last** byte of
-headroom (see the guard test, which now pins 432). Measured on unaffected rows:
+Cost at the time was 424 → 432 B (the guard test then pinned 432); after the
+2026-12-17 `ObjectExt` slice the guard pins **368 B** with the mirror still
+inline, and the arena class is 384. Measured on unaffected rows:
 +0.6 / +1.5 / +1.6% (cross-binary layout noise), with the array rows it exists for
 moving -22 to -42%.
 

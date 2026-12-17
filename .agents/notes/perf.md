@@ -338,3 +338,23 @@ VM A/B against `734d90c3` on 4 Octane rows was neutral-to-negative: deltablue
 earley-boyer 583→577 (−1.0%); compiled-body counts unchanged. Corpus subset
 16 rows was neutral (`construct_churn` −6.9/+2.5/−0.3%, other rows within
 noise). Reverted and not carried; patch kept at `scratch/envslot.patch`.
+
+## 2026-12-17 — phase 5 slice: lazy ObjectExt for cold object state
+
+Moved three cold `JsObject` fields into a lazily allocated GC box `ObjectExt`
+(`private_elements` 32 B, `boxed` 16 B, `internal_fields` 8 B; 56 B payload):
+`JsObject` payload 416→**368 B** (arena class 432→**384**, −11.1%) and the
+embedded object takes `Function` 584→**536 B** (class 608→**560**, −7.9%).
+Fresh objects keep `ext == None`, so ordinary allocation never pays the extension
+box; reads of cold fields do not allocate, writes/installations use `ext_or_init`
+with `RootScope` + write barrier, `ObjectExt` is traced, and `drop_releases_heap`
+returns true when an extension exists.
+
+The first version also moved `property_index` (40 B) into the extension. That
+regressed `objects/many_objects_read` +4.2% and `opcost/object_alloc` +5.5% in
+the JIT (register tier neutral) because every object that builds a property index
+now allocated an extra 112 B GC box. Keeping `property_index` inline and moving
+only the three cold fields removed both regressions (`many_objects_read` −4.5% in
+a 12-rep single-row check, `object_alloc` −0.3%) and gave `construct_churn`
+−2.2% in 12 interleaved reps (corpus subset otherwise neutral). Gates: crux 319,
+runtime 1238, jit 435, corpus 83 rows `mismatches=0`, clippy/fmt clean.

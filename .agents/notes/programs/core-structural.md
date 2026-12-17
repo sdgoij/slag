@@ -216,6 +216,11 @@ phase-1 expectation are revised.
   gates (runtime 1247, jit 435, corpus 83 `mismatches=0`) but measured neutral-to-negative on the
   VM Octane rows (deltablue −0.7%, gbemu −0.7%, box2d −2.0%, earley-boyer −1.0%) and neutral on
   the 16-row corpus subset; patch kept at `scratch/envslot.patch`, not carried.
-- **Next**: Phase 5 — object/closure split (`JsObject` 416 B, `Function` 584 B; caches to side
-  tables, immutable function record split, target object ~120–160 B). P3 capture/simple-loop work
-  remains a contained follow-up.
+- **Phase 5 (object/closure split), first slice landed 2026-12-17**: lazy `ObjectExt` holds
+  `private_elements`/`boxed`/`internal_fields`; `JsObject` 416→368 B payload (class 432→384,
+  −11.1%), `Function` 584→536 B (class 608→560, −7.9%); `property_index` stays inline (moving it
+  regressed `many_objects_read` +4.2% and `object_alloc` +5.5% via extra 112 B boxes).
+  `construct_churn` −2.2% in 12 reps, gates green.
+- **Next**: Phase 5 remaining — lazy authoritative `Props` store (the 160 B inline vector; target
+  object ~184–200 B) and/or `FunctionExt` for `home_object`/`resolver` (Function class 560→512),
+  then immutable function record split. P3 capture/simple-loop work remains a contained follow-up.
