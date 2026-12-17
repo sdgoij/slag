@@ -7654,6 +7654,123 @@ run(); run(); run(); run(); run(); run(); run(); run(); run();";
         assert!(compiled >= 1, "{compiled} bodies");
     }
 
+    fn vector_tail_chain_script() -> String {
+        let params: Vec<String> = std::iter::once("n".to_string())
+            .chain((0..64).map(|i| format!("a{i}")))
+            .collect();
+        let call_args: Vec<String> = std::iter::once("n - 1".to_string())
+            .chain((0..64).map(|i| {
+                if i == 0 {
+                    "a0 + 1".to_string()
+                } else {
+                    format!("a{i}")
+                }
+            }))
+            .collect();
+        let initial_args: Vec<String> = std::iter::once("100000".to_string())
+            .chain((0..64).map(|i| i.to_string()))
+            .collect();
+        format!(
+            "\"use strict\"; (function g({}) {{ if (n === 0) {{ return a0 + a1 + a63; }} return g({}); }})({});",
+            params.join(", "),
+            call_args.join(", "),
+            initial_args.join(", "),
+        )
+    }
+
+    #[test]
+    fn installed_jit_nested_tail_call_chains_match_with_and_without_a_hook() {
+        let vector = vector_tail_chain_script();
+        let cases: [(String, f64); 3] = [
+            (
+                "\"use strict\"; (function f(n) { if (n === 0) { return 0; } return f(n - 1); })(100000);"
+                    .to_string(),
+                0.0,
+            ),
+            (vector, 100064.0),
+            (
+                "\"use strict\"; var count = 0; (function f(n) { if (n === 0) { count += 1; return; } \
+                 function getF() { return f; } return getF()(n - 1); }(100000)); count;"
+                    .to_string(),
+                1.0,
+            ),
+        ];
+        for (source, expected) in cases {
+            let mut plain = runtime::Agent::new();
+            plain.initialize_host_defined_realm().expect("realm");
+            let no_hook = plain.run_script(&source).expect("interp runs");
+            let (with_hook, compiled) =
+                with_jit_agent(|agent| agent.run_script(&source).expect("jit runs"));
+            assert_eq!(with_hook, no_hook, "jit vs interpreter:\n{source}");
+            assert_eq!(
+                with_hook.as_number(),
+                Some(expected),
+                "wrong result:\n{source}"
+            );
+            assert!(compiled >= 1, "{compiled} bodies compiled:\n{source}");
+        }
+    }
+
+    #[test]
+    fn installed_jit_nested_tail_call_preserves_the_callers_state() {
+        let source = "'use strict';\n\
+            function chain(n) { if (n <= 0) return 5; return chain(n - 1); }\n\
+            function outer(seed) {\n\
+              var total = seed;\n\
+              var arr = [chain(3), 7, chain(2)];\n\
+              var v = chain(4);\n\
+              var o = { k: 1 };\n\
+              var log = '';\n\
+              try {\n\
+                for (var x of [1, 2, 3]) {\n\
+                  let k = x * 10;\n\
+                  o.k += chain(x);\n\
+                  total += chain(x) + k;\n\
+                  log += x;\n\
+                }\n\
+              } catch (e) { log += 'caught'; }\n\
+              return total + ':' + arr.join(',') + ':' + v + ':' + o.k + ':' + log;\n\
+            }\n\
+            outer(10);";
+        let mut plain = runtime::Agent::new();
+        plain.initialize_host_defined_realm().expect("realm");
+        let no_hook = plain.run_script(source).expect("interp runs");
+        let (with_hook, _) = with_jit_agent(|agent| agent.run_script(source).expect("jit runs"));
+        assert_eq!(with_hook, no_hook, "jit vs interpreter");
+        assert_eq!(
+            with_hook.as_string().map(|s| s.to_string_lossy()),
+            Some("85:5,7,5:5:16:123".to_string())
+        );
+    }
+
+    #[test]
+    fn installed_jit_nested_tail_call_alternates_frame_sizes() {
+        // A compiled nested activation alternating between a wide and a narrow
+        // callee: the tail frame replacement re-carves on `vm.stack` at the
+        // activation's preserve-floor, so a wider callee frame must survive
+        // `run_jit_body`'s tail-replacement cleanup.
+        let source = "\"use strict\";\n\
+            function big(n, a, b, c, d, e, f, g, h) {\n\
+              if (n <= 0) { return a + b + c + d + e + f + g + h; }\n\
+              return small(n - 1, a, b);\n\
+            }\n\
+            function small(n, a, b) {\n\
+              if (n <= 0) { return a + b; }\n\
+              return big(n - 1, a, b, 1, 2, 3, 4, 5, 6);\n\
+            }\n\
+            var out = 0;\n\
+            for (var i = 0; i < 40; i++) { out += big(4, 1, 2, 3, 4, 5, 6, 7, 8); }\n\
+            big(100000, 1, 2, 3, 4, 5, 6, 7, 8);";
+        let mut plain = runtime::Agent::new();
+        plain.initialize_host_defined_realm().expect("realm");
+        let no_hook = plain.run_script(source).expect("interp runs");
+        let (with_hook, compiled) =
+            with_jit_agent(|agent| agent.run_script(source).expect("jit runs"));
+        assert_eq!(with_hook, no_hook, "jit vs interpreter");
+        assert_eq!(with_hook.as_number(), Some(24.0));
+        assert!(compiled >= 2, "{compiled} bodies compiled");
+    }
+
     #[test]
     fn installed_jit_runs_a_tail_call_through_a_closure() {
         // The tco-call-args shape: `getF()(n - 1)` — closure creation plus a

@@ -755,7 +755,17 @@ Traps this lane added:
   `stack_cap`). `call_census::mark_call_origin` tags VM-fallback/bound-forward
   origins so they are not retried as host calls; the tag is active only under
   `SLAG_CALL_CENSUS`, so an untagged fallback just repeats a declined gate.
-- **`TailCall*` bodies cannot nest yet.** `tail_prepare_ordinary`/
-  `tail_call_self_rebind` call `Vm::reset`, which clears the shared Vm's value
-  stack and `Vm::cold` (`SavedControl`) — pdfjs's 143k remaining pool takes are
-  this family; fixing it needs reset isolation, not a gate relaxation.
+- **Nested tail frame replacement keeps the caller's state below a floor.**
+  `Vm::nested_floor` holds the outer stack/vector/args/class/inline-frame
+  lengths; `reset_for_tail_call` uses `Vm::reset_nested` when nested, which
+  truncates those stacks to the floor, preserves outer `cold.saved_control` /
+  `saved_builders`, and leaves the outer `Vm::frame` alone. A certified tailed
+  callee re-carves its frame on `vm.stack` at the floor
+  (`carve_nested_frame`); an env-path callee clears `leaf_frame_base` /
+  `nested_frame`. `Vm::reset` stays unchanged outside nested activations.
+  The JIT mirrors this: `run_jit_body` does not truncate to the old frame top
+  when `leaf_frame_base` is set after `ctx.tail`, and `tail_call_self_vector`
+  rebinds against `leaf_frame_base` when active. Same-stack eligibility still
+  excludes tail bodies (their parked frames live on the reset stacks).
+- **`TailCall*` bodies are eligible for the nested lane; the census `nested_tail`
+  bucket should stay 0.** A decline there means a gate regressed.

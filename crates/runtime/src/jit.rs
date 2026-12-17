@@ -6090,25 +6090,40 @@ extern "C" fn tail_call_self_vector(ctx: *mut c_void) -> u64 {
     // Rebind the frame IN PLACE: the JIT's frame pointer stays live across
     // the jump, so a `reset`/`setup_frame` (which can reallocate the buffer)
     // is out — the machine code's re-entry block re-seeds the per-run
-    // variables instead, exactly like the fast-form self jump.
-    let frame = match &mut vm.frame {
-        crate::ir::Frame::Inline(buf) => buf.as_mut_ptr(),
-        crate::ir::Frame::Heap(vec) => vec.as_mut_ptr(),
+    // variables instead, exactly like the fast-form self jump. A nested
+    // certified activation's frame is carved on `vm.stack` and addressed by
+    // `leaf_frame_base`, so the rebind targets that segment instead of the
+    // outer caller's `vm.frame`.
+    let frame_len = scope.frame_size;
+    let frame = match vm.leaf_frame_base {
+        Some(base) => base
+            .checked_add(frame_len)
+            .filter(|end| *end <= vm.stack.len())
+            .and_then(|end| vm.stack.get_mut(base..end)),
+        None => match &mut vm.frame {
+            crate::ir::Frame::Inline(buf) => buf.get_mut(..frame_len),
+            crate::ir::Frame::Heap(vec) => vec.get_mut(..frame_len),
+        },
+    };
+    let Some(frame) = frame else {
+        return slow_error(
+            ctx,
+            JsError::new(
+                ErrorKind::TypeError,
+                "self-tail-call frame is unavailable".into(),
+            ),
+        );
     };
     // The parameter slots copy straight from the argument vector; the
     // remaining slots go back to their entry state (tdz-aware).
     let params = scope.arity.min(argc);
-    // SAFETY: `args` holds `argc` slots and the frame holds `frame_size`;
-    // the buffers are distinct allocations.
-    unsafe { std::ptr::copy_nonoverlapping(args.as_ptr(), frame, params) };
-    for slot in params..scope.frame_size {
-        let value = if scope.tdz_store.get(slot).copied().unwrap_or(false) {
+    frame[..params].copy_from_slice(&args[..params]);
+    for (slot, value) in frame.iter_mut().enumerate().skip(params) {
+        *value = if scope.tdz_store.get(slot).copied().unwrap_or(false) {
             Value::uninitialized()
         } else {
             Value::Undefined
         };
-        // SAFETY: the frame buffer holds `frame_size` slots.
-        unsafe { *frame.add(slot) = value };
     }
     let _ = agent;
     1
@@ -9208,7 +9223,16 @@ pub(crate) fn run_jit_body(
         return Err(ctx.error.take().expect("a pending JIT error is present"));
     }
     if ctx.tail {
-        vm.stack.truncate(work_base);
+        // A nested activation's tail replacement re-carved the callee's frame
+        // on `vm.stack` at the activation's preserve-floor (`leaf_frame_base`
+        // is `Some`) and `reset_nested` already dropped the old frame and
+        // working region; truncating to `work_base` (the OLD frame top) would
+        // cut a wider new frame. A top-level or env-path replacement leaves
+        // `leaf_frame_base` clear and the reset already emptied or truncated
+        // the stack, so the old truncate is a no-op there.
+        if vm.leaf_frame_base.is_none() {
+            vm.stack.truncate(work_base);
+        }
         return Ok(JitRunOutcome::TailReplaced);
     }
     if result == DISPATCH_SUSPEND {

@@ -2267,10 +2267,11 @@ pub struct CompiledBody {
     /// JIT can size its working area and the interpreter can bound an
     /// activation's stack growth without recomputing it per call.
     pub max_stack: usize,
-    /// C3: the cached `(nested_call_eligible, touches_semantic_control)` verdict
-    /// the interpreter's nested-call carve consults (both are pure functions of
-    /// the step list, so they are computed once instead of scanned per call).
-    pub nested_gate: std::cell::Cell<Option<(bool, bool)>>,
+    /// C3: the cached `(nested_call_eligible, touches_semantic_control,
+    /// has_tail_frame_replacement)` verdict the interpreter's nested-call carve
+    /// consults (all are pure functions of the step list, so they are computed
+    /// once instead of scanned per call).
+    pub nested_gate: std::cell::Cell<Option<(bool, bool, bool)>>,
     /// Cached `same_stack_eligible` verdict: the gate is a pure function of the
     /// step list (`env_constant` and `scope` are fixed at compile time), and it
     /// is consulted on every withdrawn call to this body. Recomputing it means
@@ -2547,20 +2548,14 @@ impl CompiledBody {
         })
     }
 
-    /// C3a: whether the body may run as a nested interpreter activation on the
-    /// caller's own `Vm` (the withdrawn interpreter call, `complete_call`, and
-    /// the JIT's general nested lane). Unlike the compiled lanes'
-    /// `has_shared_vm_step_hazard`, the nested run isolates the caller's full
-    /// control state (a watermark/clear, not the lane's narrowed env-only
-    /// save), so the control-flow steps (`try`/for-in/for-of/destructure) and
-    /// the `Vm::args` vector call builders (`save_scratch`'s watermark unwinds
-    /// them) are admissible. Excluded are only the steps that either
-    /// frame-replace through `Vm::reset` (`TailCall*`, which would clear the
-    /// caller's parked frame and control state and truncate its value stack),
-    /// build a constructor frame (`SuperCall`), or suspend (a resumable body
-    /// is refused by the caller's record gate as well).
-    pub(crate) fn nested_call_eligible(&self) -> bool {
-        !self.steps.iter().any(|step| {
+    /// Whether the body contains a tail-call step that replaces the running
+    /// frame (`TailCall*`, `TailTaggedTemplate`). A nested activation running
+    /// such a body records a preserve-floor so its tail frame replacement
+    /// keeps the caller's suspended state; the same-stack lane keeps excluding
+    /// these bodies because its parked caller frames live on the shared stacks
+    /// the replacement resets.
+    pub(crate) fn has_tail_frame_replacement(&self) -> bool {
+        self.steps.iter().any(|step| {
             matches!(
                 step,
                 Step::TailCallFast { .. }
@@ -2572,9 +2567,28 @@ impl CompiledBody {
                     | Step::TailCallSelfVector
                     | Step::TailCallSelfCheckVector
                     | Step::TailTaggedTemplate(_)
-                    | Step::SuperCall
-                    | Step::Yield { .. }
-                    | Step::Await { .. }
+            )
+        })
+    }
+
+    /// C3a: whether the body may run as a nested interpreter activation on the
+    /// caller's own `Vm` (the withdrawn interpreter call, `complete_call`, and
+    /// the JIT's general nested lane). Unlike the compiled lanes'
+    /// `has_shared_vm_step_hazard`, the nested run isolates the caller's full
+    /// control state (a watermark/clear, not the lane's narrowed env-only
+    /// save), so the control-flow steps (`try`/for-in/for-of/destructure) and
+    /// the `Vm::args` vector call builders (`save_scratch`'s watermark unwinds
+    /// them) are admissible. Tail-call bodies are admitted too: the lane
+    /// records a preserve-floor so `tail_prepare_ordinary`/self-rebind reset
+    /// only this activation and keep the caller's suspended state. Excluded
+    /// are only the steps that build a constructor frame (`SuperCall`) or
+    /// suspend (a resumable body is refused by the caller's record gate as
+    /// well).
+    pub(crate) fn nested_call_eligible(&self) -> bool {
+        !self.steps.iter().any(|step| {
+            matches!(
+                step,
+                Step::SuperCall | Step::Yield { .. } | Step::Await { .. }
             )
         })
     }
@@ -2588,8 +2602,10 @@ impl CompiledBody {
     /// - `env_constant` — `lexical_env` is fixed for the run (the per-step
     ///   context sync is skipped and no per-iteration env can replace the one
     ///   installed at entry);
-    /// - `nested_call_eligible` — no `TailCall*`/`SuperCall` frame replacement
-    ///   and no suspend step;
+    /// - `nested_call_eligible` and no tail-call frame replacement — a nested
+    ///   activation admits tail bodies by keeping the caller's state below a
+    ///   preserve-floor, but a same-stack frame parks the caller on the shared
+    ///   stacks the replacement resets, and `SuperCall`/suspend stay excluded;
     /// - no semantic control — `try`/for-in/for-of/destructure/yield/await
     ///   leave the shared control stacks populated, which the pop would have to
     ///   park and swap instead of clearing;
@@ -2601,6 +2617,7 @@ impl CompiledBody {
         }
         let verdict = self.env_constant
             && self.nested_call_eligible()
+            && !self.has_tail_frame_replacement()
             && !self.touches_semantic_control()
             && !self
                 .steps

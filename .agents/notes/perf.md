@@ -545,3 +545,45 @@ needs a reset-isolation redesign before nesting. Also still pooled: derived
 constructors, constructors with fields/private methods/decorators, class field
 initializers, generators/async, cross-realm, debug-attached, terminating,
 `SuperCall`/`Yield`/`Await` bodies.
+
+## 2026-12-17 — phase 6 slice 3: tail-call frame replacement inside nested activations
+
+Admitted `TailCall*`/`TailTaggedTemplate` bodies to the nested lanes by keeping
+the caller's suspended state below a preserve-floor during an in-place tail
+replacement (the last large pool family, pdfjs's 143k):
+
+- `Vm::nested_floor: Option<NestedFloor>` (stack/array-index/var-ref/class/args/
+args-base/inline-calls/reg-self-pc lengths, 32 B) is installed by the nested
+lanes for bodies with a tail-call step and restored on exit. `reset_for_tail_call`
+uses `Vm::reset_nested` when nested: truncates the shared stacks to the floor,
+preserves outer `cold.saved_control`/`saved_builders`, and keeps the outer
+`Vm::frame` untouched; certified tailed callees re-carve their frame on
+`vm.stack` at the floor (`carve_nested_frame`), env-path callees clear the frame
+pointers. `Vm::reset` is unchanged outside nested activations.
+- `CompiledBody::nested_call_eligible` admits tail steps (keeping `SuperCall`/
+`Yield`/`Await` out); `same_stack_eligible` still excludes tail bodies because
+its parked frames live on the stacks a replacement resets.
+- JIT: `run_jit_body` skips truncating to the old frame top when
+`leaf_frame_base` is set after a nested tail replacement, and
+`tail_call_self_vector` rebinds against `leaf_frame_base` when active.
+- `Vm` grew 1056→1088 B (the size guard was raised); tests cover 100K-deep
+nested self/vector/closure tail chains (interpreter and JIT), caller frame/
+control/array-literal state preservation, host callbacks, tail tagged templates,
+throw/disposal, and wide/narrow frame alternation.
+
+Census (`SLAG_CALL_CENSUS=1`): pdfjs `pool_take` 143,126→**1** (`pool_call_vm_fallback`
+143,050→0, `nested_tail` 255,584→0); box2d/typescript/raytrace/gbemu stay at 1.
+
+A/B vs `/root/slag-nested2` (interleaved): pdfjs 5-rep 1279→1230 (−3.8%), 15-rep
+median 1256→1243 (−1.0%); box2d 3-rep −3.3%, 15-rep 1059→1038 (−2.0%);
+typescript +0.9%, gbemu +1.6%, deltablue −1.6%, raytrace −1.0%, regexp +4.5%.
+Corpus subset (5 reps): workloads geomean **−1.21%**, closures −0.73%, props
+−0.43%, three −0.34%; `closure_capture` +2.27% at 5 reps and +2.03% at 15 reps
+with identical lane counters (zero activity) — layout noise from the 32 B `Vm`
+growth. Gates: crux 320, runtime 1257, jit 440 (twice), corpus 83 rows
+`mismatches=0`, clippy/fmt clean.
+
+Remaining pooled shapes are now the eval/script/module entries and the declined
+families only: derived constructors, constructors with instance fields/private
+methods/decorators, class field initializers, generators/async, cross-realm,
+debug-attached, terminating, `SuperCall`/`Yield`/`Await` bodies.

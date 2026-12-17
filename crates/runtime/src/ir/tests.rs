@@ -1259,8 +1259,239 @@ fn nested_bound_call_unwraps_target_and_preserves_this_and_args() {
     );
 }
 
+fn nested_tail_gate_sample(source: &str) {
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    let value = agent.run_script(source).expect("the tail-body sample");
+    let ValueKind::Function(function) = value.kind() else {
+        panic!("the sample must return a function");
+    };
+    let record = agent
+        .ecma_function(&function.id())
+        .expect("the function record");
+    let ir = record.ir.as_ref().expect("a compiled body");
+    assert!(ir.scope.is_some(), "the sample must certify:\n{source}");
+    assert!(
+        ir.has_tail_frame_replacement(),
+        "the sample must contain a tail-call step:\n{source}"
+    );
+    assert!(
+        ir.nested_call_eligible(),
+        "the nested gate must admit a tail-call body:\n{source}"
+    );
+    assert!(
+        !ir.same_stack_eligible(),
+        "the same-stack lane must exclude a tail-call body:\n{source}"
+    );
+}
+
+fn vector_tail_chain_function() -> String {
+    let params: Vec<String> = std::iter::once("n".to_string())
+        .chain((0..64).map(|i| format!("a{i}")))
+        .collect();
+    let call_args: Vec<String> = std::iter::once("n - 1".to_string())
+        .chain((0..64).map(|i| {
+            if i == 0 {
+                "a0 + 1".to_string()
+            } else {
+                format!("a{i}")
+            }
+        }))
+        .collect();
+    format!(
+        "(function g({}) {{ \"use strict\"; if (n === 0) {{ return a0 + a1 + a63; }} return g({}); }})",
+        params.join(", "),
+        call_args.join(", "),
+    )
+}
+
+fn vector_tail_chain_call() -> String {
+    let initial_args: Vec<String> = std::iter::once("100000".to_string())
+        .chain((0..64).map(|i| i.to_string()))
+        .collect();
+    format!(
+        "{}({});",
+        vector_tail_chain_function(),
+        initial_args.join(", ")
+    )
+}
+
+/// The nested lane admits tail-call bodies (the lane records a preserve-floor
+/// for the frame replacement), while the same-stack lane keeps excluding them
+/// because its parked caller frames live on the shared stacks the replacement
+/// resets.
+#[test]
+fn nested_gate_admits_tail_call_bodies_but_not_the_same_stack_lane() {
+    nested_tail_gate_sample(
+        "(function f(n) { 'use strict'; if (n === 0) { return 0; } return f(n - 1); })",
+    );
+    nested_tail_gate_sample(&vector_tail_chain_function());
+    nested_tail_gate_sample(
+        "(function f(n) { 'use strict'; if (n === 0) { return 0; } function getF() { return f; } return getF()(n - 1); })",
+    );
+    nested_tail_gate_sample(
+        "(function useTag(x) { 'use strict'; function tag(strings, v) { return strings[0] + v; } return tag\u{0060}a${x}\u{0060}; })",
+    );
+}
+
+/// A 100K-deep tail-call chain started by a JS call (so the chain runs on a
+/// nested activation on the caller's Vm) must complete with bounded native
+/// stack: direct self, vector-form, computed/closure, and env-path bodies.
+#[test]
+fn nested_tail_call_chains_complete_at_depth() {
+    let env_path =
+        "(function f(n) { 'use strict'; class C {} if (n === 0) { return 3; } return f(n - 1); })(10000);"
+            .to_string();
+    let cases: Vec<(String, f64)> = vec![
+        (
+            "(function f(n) { 'use strict'; if (n === 0) { return 0; } return f(n - 1); })(100000);"
+                .to_string(),
+            0.0,
+        ),
+        (vector_tail_chain_call(), 100064.0),
+        (
+            "var count = 0; (function f(n) { 'use strict'; if (n === 0) { count += 1; return; } \
+             function getF() { return f; } return getF()(n - 1); }(100000)); count;"
+                .to_string(),
+            1.0,
+        ),
+        (env_path, 3.0),
+    ];
+    for (source, expected) in cases {
+        let mut agent = Agent::new();
+        agent.initialize_host_defined_realm().unwrap();
+        let value = agent
+            .run_script(&source)
+            .expect("the deep nested tail-call chain");
+        assert_eq!(value.as_number(), Some(expected), "wrong result:\n{source}");
+    }
+}
+
+/// A nested tail-call body must keep the outer certified caller's frame
+/// locals, its in-progress array literal and member-assignment reference, and
+/// its parked `try`/for-of/block-env control state intact.
+#[test]
+fn nested_tail_call_preserves_callers_frame_control_and_literal_state() {
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    let result = agent
+        .run_script(
+            "'use strict';\n\
+             function chain(n) { if (n <= 0) return 5; return chain(n - 1); }\n\
+             function outer(seed) {\n\
+               var total = seed;\n\
+               var arr = [chain(3), 7, chain(2)];\n\
+               var v = chain(4);\n\
+               var o = { k: 1 };\n\
+               var log = '';\n\
+               try {\n\
+                 for (var x of [1, 2, 3]) {\n\
+                   let k = x * 10;\n\
+                   o.k += chain(x);\n\
+                   total += chain(x) + k;\n\
+                   log += x;\n\
+                 }\n\
+               } catch (e) { log += 'caught'; }\n\
+               return total + ':' + arr.join(',') + ':' + v + ':' + o.k + ':' + log;\n\
+             }\n\
+             outer(10);",
+        )
+        .expect("the nested tail-call state script");
+    assert_eq!(
+        result.as_string().map(|s| s.to_string_lossy()),
+        Some("85:5,7,5:5:16:123".to_string())
+    );
+}
+
+/// An abrupt throw from deep inside a nested tail-call chain propagates to
+/// the caller's catch/finally intact, and an env-path caller's `using`
+/// resource is disposed on the way out.
+#[test]
+fn nested_tail_call_throw_propagates_and_disposes() {
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    let result = agent
+        .run_script(
+            "(function () {\n\
+               var log = [];\n\
+               function boom(n) {\n\
+                 'use strict';\n\
+                 if (n <= 0) { throw { tag: 'bang', msg: 'deep' }; }\n\
+                 return boom(n - 1);\n\
+               }\n\
+               function outer() {\n\
+                 try {\n\
+                   return boom(100);\n\
+                 } catch (e) {\n\
+                   log.push('caught:' + e.tag + ':' + e.msg);\n\
+                   return 'recovered';\n\
+                 } finally {\n\
+                   log.push('finally');\n\
+                 }\n\
+               }\n\
+               function outerUsing() {\n\
+                 with ({}) {}\n\
+                 using r = { [Symbol.dispose]() { log.push('dispose'); } };\n\
+                 try { boom(50); } catch (e) { log.push('caught2:' + e.tag); }\n\
+               }\n\
+               var r = outer();\n\
+               outerUsing();\n\
+               return r + '|' + log.join(',');\n\
+             })()",
+        )
+        .expect("the nested tail-call throw script");
+    assert_eq!(
+        result.as_string().map(|s| s.to_string_lossy()),
+        Some("recovered|caught:bang:deep,finally,caught2:bang,dispose".to_string())
+    );
+}
+
+/// A tail-call body entered from a builtin callback (`Array.prototype.map`)
+/// runs through the host nested lane with its own preserve-floor and returns
+/// the chain's value to the callback loop.
+#[test]
+fn nested_tail_call_body_from_a_builtin_callback() {
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    let result = agent
+        .run_script(
+            "(function () {\n\
+               'use strict';\n\
+               function loop(n) { if (n <= 0) { return 1; } return loop(n - 1); }\n\
+               function cb(x) { return loop(x + 40); }\n\
+               return [1, 2, 3].map(cb).join(',');\n\
+             })()",
+        )
+        .expect("the callback tail-call script");
+    assert_eq!(
+        result.as_string().map(|s| s.to_string_lossy()),
+        Some("1,1,1".to_string())
+    );
+}
+
+/// A tagged template in tail position (`TailTaggedTemplate`) also runs on the
+/// nested lane and returns the tag call's value.
+#[test]
+fn nested_tail_tagged_template_runs_on_the_shared_vm() {
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    let result = agent
+        .run_script(
+            "(function useTag(x) {\n\
+               'use strict';\n\
+               function tag(strings, v) { return strings[0] + v + strings[1]; }\n\
+               return tag\u{0060}a${x}\u{0060};\n\
+             })(5)",
+        )
+        .expect("the tail tagged-template script");
+    assert_eq!(
+        result.as_string().map(|s| s.to_string_lossy()),
+        Some("a5".to_string())
+    );
+}
+
 /// Certified and env-path constructors that create capturing closures run on
-/// the caller's Vm from inside the caller's `try`/`for-of` state, and both the
+/// the caller's Vm from inside the caller's `try`/for-of state, and both the
 /// closure's capture context and the caller's control state survive.
 #[test]
 fn nested_construct_capture_context_and_caller_control_state() {

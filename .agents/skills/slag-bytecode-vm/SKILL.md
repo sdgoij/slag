@@ -741,17 +741,18 @@ boxes (`Vm` must still be `Trace`, and `vec_box` does not change that).
   `WeakRef` to a frame-slot object created in a non-leaf call, 64 calls under
   `--gc-stress`) reports the same single-live target on both sides of the
   change.
-- The pool is now the **fallback**, not the main call path: ordinary calls and
-  certified base constructs run as nested activations on the caller's `Vm`
-  (`Vm::run_nested_call` / `Vm::run_nested_construct`), with `VmScratch`
-  carrying the `args`/`args_base_stack` watermarks and full `SavedControl`
-  isolation when the caller has control state. A new nested activation lane must
-  save/restore every per-activation Vm field and env field it writes (see
-  `slag-jit/reference/call-lanes.md` §47); what still takes a pooled Vm: script/
-  eval entries, host/builtin-originated calls without a caller Vm, generators/
-  async, class/derived/field constructors, cross-realm, debug-attached,
-  terminating, tail-call/`SuperCall`/`Yield`/`Await` bodies, non-certified
-  constructors.
+- The pool is now the **fallback**, not the main call path: ordinary calls
+  (certified, env-path, bound chains, tail-call bodies) and base constructs run as
+  nested activations on the caller's `Vm` (`Vm::run_nested_call` /
+  `Vm::run_nested_construct`), host callbacks re-enter the innermost active Vm,
+  and nested tail replacements preserve the caller below `Vm::nested_floor`.
+  `VmScratch` carries the `args`/`args_base_stack` watermarks and full
+  `SavedControl` isolation when the caller has control state. A new nested
+  activation lane must save/restore every per-activation Vm field and env field
+  it writes (see `slag-jit/reference/call-lanes.md` §47); what still takes a
+  pooled Vm: script/eval/module entries, generators/async, class/derived/field
+  constructors, cross-realm, debug-attached, terminating, `SuperCall`/`Yield`/
+  `Await` bodies.
 
 ## 17. A nested closure's `this` bails the ENCLOSING body's scope certification
 

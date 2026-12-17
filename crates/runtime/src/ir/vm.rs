@@ -1115,6 +1115,44 @@ pub struct Vm {
     reg_self_pcs: Vec<u32>,
     /// Cold per-activation state (see [`VmCold`]), allocated only when used.
     cold: Option<Box<VmCold>>,
+    /// The preserve-floor of the current nested activation (see
+    /// [`NestedFloor`]): present while a nested lane runs a body whose steps
+    /// include a tail-call frame replacement.
+    nested_floor: Option<NestedFloor>,
+}
+
+/// The shared-`Vm` state a nested activation's tail-call frame replacement
+/// must preserve instead of clearing (the nested counterpart of `Vm::reset`):
+/// the outer activations' value-stack and vector prefixes and their parked
+/// same-stack frames. Captured when the nested lane starts an activation whose
+/// body contains a tail-call step; plain lengths with no GC edges, so nothing
+/// here is traced.
+#[derive(Debug, Clone, Copy)]
+struct NestedFloor {
+    stack_floor: u32,
+    array_index_len: u32,
+    var_ref_len: u32,
+    class_len: u32,
+    args_len: u32,
+    args_base_len: u32,
+    inline_calls_len: u32,
+    reg_self_pcs_len: u32,
+}
+
+impl NestedFloor {
+    fn capture(vm: &Vm, stack_floor: usize) -> Self {
+        let len_u32 = |len: usize| u32::try_from(len).unwrap_or(u32::MAX);
+        Self {
+            stack_floor: len_u32(stack_floor),
+            array_index_len: len_u32(vm.array_index_stack.len()),
+            var_ref_len: len_u32(vm.var_ref_stack.len()),
+            class_len: len_u32(vm.cold().map_or(0, |cold| cold.class_stack.len())),
+            args_len: len_u32(vm.args.len()),
+            args_base_len: len_u32(vm.args_base_stack.len()),
+            inline_calls_len: len_u32(vm.inline_calls.len()),
+            reg_self_pcs_len: len_u32(vm.reg_self_pcs.len()),
+        }
+    }
 }
 
 impl Trace for Vm {
@@ -1351,6 +1389,7 @@ impl Vm {
             inline_calls: Vec::new(),
             reg_self_pcs: Vec::new(),
             cold: None,
+            nested_floor: None,
         }
     }
 
@@ -1757,6 +1796,145 @@ impl Vm {
         self.current_new_target = None;
         self.inline_calls.clear();
         self.reg_self_pcs.clear();
+    }
+
+    /// Record the preserve-floor for the nested activation about to run and
+    /// return the previous floor (nested activations nest).
+    fn install_nested_floor(&mut self, stack_floor: usize) -> Option<NestedFloor> {
+        let floor = NestedFloor::capture(self, stack_floor);
+        self.nested_floor.replace(floor)
+    }
+
+    /// Reset this Vm for a tail-call frame replacement: the pooled reset when
+    /// no nested activation is active, the nested reset (which keeps the
+    /// caller's suspended state) when one is.
+    fn reset_for_tail_call(&mut self, lexical_env: EnvRef, strict: bool) {
+        if let Some(floor) = self.nested_floor {
+            self.reset_nested(lexical_env, strict, floor);
+        } else {
+            self.reset(lexical_env, strict);
+        }
+    }
+
+    /// The nested-activation counterpart of [`Vm::reset`]: reset the current
+    /// activation's per-run fields while preserving the suspended caller's
+    /// state below `floor` (its value stack and vector prefixes, its parked
+    /// same-stack frames, its `Vm::cold` saved control/builder entries, and
+    /// its `Vm::frame`). The frame pointers are cleared here; a certified
+    /// tailed callee re-carves its frame on the shared stack afterwards
+    /// ([`Self::carve_nested_frame`]), while an env-path callee leaves them
+    /// cleared.
+    fn reset_nested(&mut self, lexical_env: EnvRef, strict: bool, floor: NestedFloor) {
+        if let Some(cold) = self.cold.as_deref_mut() {
+            cold.pending_saves.clear();
+            cold.destructure_done.clear();
+            cold.destructure_obj_stack.clear();
+            cold.destructure_assign_keys.clear();
+            cold.destructure_excluded.clear();
+            cold.yield_star_stack.clear();
+            cold.class_stack.truncate(floor.class_len as usize);
+            cold.pending_disposal = None;
+            cold.pending_catch_disposal = None;
+            cold.pause_site = None;
+            cold.pending_throw = None;
+            let drop_cold = cold.is_empty();
+            if drop_cold {
+                self.cold = None;
+            }
+        }
+        self.ip = 0;
+        self.stack.truncate(floor.stack_floor as usize);
+        self.leaf_frame_base = None;
+        self.leaf_frame_offset = 0;
+        self.nested_frame = None;
+        self.args.truncate(floor.args_len as usize);
+        self.lexical_env = lexical_env;
+        self.env_stack.reset(lexical_env);
+        self.body_context = None;
+        self.ctx_run = SlotRun::EMPTY;
+        self.lex_run = SlotRun::EMPTY;
+        self.global = None;
+        self.globals_unshadowed = false;
+        self.completion = Value::Undefined;
+        self.try_stack.clear();
+        self.pending.clear();
+        self.thrown = None;
+        self.resume_abrupt = None;
+        self.for_of_stepping = false;
+        self.async_for_of_stepping = false;
+        self.destructure_stepping = false;
+        self.for_in_stack.clear();
+        self.for_of_stack.clear();
+        self.async_for_of_stack.clear();
+        self.for_of_boundaries.clear();
+        self.async_for_of_boundaries.clear();
+        self.destructure_stack.clear();
+        self.switch_disc = Value::Undefined;
+        self.switch_disc_set = false;
+        self.chain_short = false;
+        self.strict = strict;
+        self.completion_is_empty = true;
+        self.acc = Value::Undefined;
+        self.loop_counter = 0.0;
+        self.loop_num = 0.0;
+        self.builder = Builder::inactive();
+        self.completion_stack.clear();
+        self.list_stack.clear();
+        self.var_ref_stack.truncate(floor.var_ref_len as usize);
+        self.array_index_stack
+            .truncate(floor.array_index_len as usize);
+        self.args_base_stack.truncate(floor.args_base_len as usize);
+        self.call_args.clear();
+        self.pending_call = None;
+        self.reg_resume = None;
+        self.pause_ok = false;
+        self.current_function = None;
+        self.current_new_target = None;
+        self.inline_calls.truncate(floor.inline_calls_len as usize);
+        self.reg_self_pcs.truncate(floor.reg_self_pcs_len as usize);
+    }
+
+    /// Carve a certified tail-replaced callee's frame on the shared value
+    /// stack at the nested activation's preserve-floor (mirroring the
+    /// certified nested lane's carve), so the outer caller's `vm.frame` is
+    /// never touched.
+    fn carve_nested_frame(
+        &mut self,
+        floor: NestedFloor,
+        scope: &ScopeInfo,
+        args: &[Value],
+        this_value: Option<Value>,
+    ) -> Result<(), JsError> {
+        let base = floor.stack_floor as usize;
+        let end = base
+            .checked_add(scope.frame_size)
+            .filter(|end| *end <= self.stack_cap)
+            .ok_or_else(|| {
+                JsError::new(
+                    ErrorKind::RangeError,
+                    "Maximum call stack size exceeded".into(),
+                )
+            })?;
+        self.stack.truncate(base);
+        self.stack.resize(end, Value::Undefined);
+        for slot in 0..scope.frame_size {
+            let value = if Some(slot) == scope.this_slot {
+                this_value.unwrap_or(Value::Undefined)
+            } else if slot < scope.arity.min(args.len()) {
+                args[slot]
+            } else if slot < scope.arity {
+                Value::Undefined
+            } else if scope.tdz_store.get(slot).copied().unwrap_or(false) {
+                Value::uninitialized()
+            } else {
+                Value::Undefined
+            };
+            self.stack[base + slot] = value;
+        }
+        self.leaf_frame_base = Some(base);
+        self.leaf_frame_offset = 0;
+        self.nested_frame = None;
+        Ok(())
     }
 
     /// Re-point a pooled Vm at a new run's env and strictness. The pool hands
@@ -5877,7 +6055,7 @@ impl Vm {
         if agent.realm_count.get() != 1 || agent.is_terminating() {
             return Ok(None);
         }
-        let (ir, old_env, realm, strict, parse_text, callee_semantic_control) = {
+        let (ir, old_env, realm, strict, parse_text, callee_semantic_control, has_tail) = {
             let Some(data) = agent.ecma_function(&function.id()) else {
                 return Ok(None);
             };
@@ -5898,8 +6076,12 @@ impl Vm {
             }
             // The gate is a pure function of the step list; compute it once and
             // cache it on the body (the carve runs on every withdrawn call).
-            let (nested_ok, semantic) = ir.nested_gate.get().unwrap_or_else(|| {
-                let gate = (ir.nested_call_eligible(), ir.touches_semantic_control());
+            let (nested_ok, semantic, has_tail) = ir.nested_gate.get().unwrap_or_else(|| {
+                let gate = (
+                    ir.nested_call_eligible(),
+                    ir.touches_semantic_control(),
+                    ir.has_tail_frame_replacement(),
+                );
                 ir.nested_gate.set(Some(gate));
                 gate
             });
@@ -5913,6 +6095,7 @@ impl Vm {
                 data.strict,
                 data.parse_text().cloned(),
                 semantic,
+                has_tail,
             )
         };
         // The withdrawn call left its arguments at `arg_start` on the value
@@ -5992,6 +6175,11 @@ impl Vm {
         } else {
             self.save_scratch_full()
         };
+        let saved_floor = if has_tail {
+            Some(self.install_nested_floor(base))
+        } else {
+            None
+        };
         // Fill the frame in place above the call site: `this`, params (missing
         // stay `undefined`), `var`s `undefined`, `let`/`const` in the TDZ —
         // `leaf_frame`'s layout. Reading args by index (not a held slice) keeps
@@ -6061,6 +6249,9 @@ impl Vm {
             body_env,
             true,
         );
+        if let Some(previous) = saved_floor {
+            self.nested_floor = previous;
+        }
         let (lexical_env, body_context, current_function, current_new_target, strict, field_depth) =
             saved_env_fields;
         self.lexical_env = lexical_env;
@@ -6343,19 +6534,22 @@ impl Vm {
                 data.parse_text().cloned(),
             )
         };
+        let mut body_has_tail = false;
         if let Some(ir) = &ir {
-            let nested_ok = ir.nested_gate.get().map_or_else(
-                || {
-                    let gate = (ir.nested_call_eligible(), ir.touches_semantic_control());
-                    ir.nested_gate.set(Some(gate));
-                    gate.0
-                },
-                |gate| gate.0,
-            );
-            if !nested_ok {
+            let gate = ir.nested_gate.get().unwrap_or_else(|| {
+                let gate = (
+                    ir.nested_call_eligible(),
+                    ir.touches_semantic_control(),
+                    ir.has_tail_frame_replacement(),
+                );
+                ir.nested_gate.set(Some(gate));
+                gate
+            });
+            if !gate.0 {
                 Self::count_nested_gate_decline(ir);
                 return Ok(None);
             }
+            body_has_tail = gate.2;
         }
         if ir.as_ref().is_some_and(|ir| ir.scope.is_some()) {
             return self.run_certified_call_nested_impl(agent, callee, this, arg_start, argc, true);
@@ -6458,6 +6652,11 @@ impl Vm {
                         } else {
                             self.save_scratch_full()
                         };
+                        let saved_floor = if body_has_tail {
+                            Some(self.install_nested_floor(self.stack.len()))
+                        } else {
+                            None
+                        };
                         let saved = (
                             self.lexical_env,
                             self.body_context,
@@ -6493,6 +6692,9 @@ impl Vm {
                             ),
                             None => crate::function::evaluate_body(agent, &body, strict),
                         };
+                        if let Some(previous) = saved_floor {
+                            self.nested_floor = previous;
+                        }
                         let (
                             lexical_env,
                             body_context,
@@ -6583,12 +6785,15 @@ impl Vm {
                 _ => {}
             }
         }
-        let slot = if tail {
-            crate::call_census::NESTED_TAIL
-        } else if super_call {
+        // Tail-call bodies are admitted to the nested lanes now (the lane
+        // records a preserve-floor), so a decline here is a `SuperCall` or a
+        // suppressible body; the tail bucket stays for the census schema.
+        let slot = if super_call {
             crate::call_census::NESTED_SUPER
         } else if suspend {
             crate::call_census::NESTED_SUSPEND
+        } else if tail {
+            crate::call_census::NESTED_TAIL
         } else {
             crate::call_census::NESTED_INELIGIBLE
         };
@@ -6669,8 +6874,12 @@ impl Vm {
         let certified = ir.as_ref().is_some_and(|ir| ir.scope.is_some());
         if certified {
             let ir = ir.as_ref().expect("the certified branch has an IR");
-            let (nested_ok, semantic) = ir.nested_gate.get().unwrap_or_else(|| {
-                let gate = (ir.nested_call_eligible(), ir.touches_semantic_control());
+            let (nested_ok, semantic, has_tail) = ir.nested_gate.get().unwrap_or_else(|| {
+                let gate = (
+                    ir.nested_call_eligible(),
+                    ir.touches_semantic_control(),
+                    ir.has_tail_frame_replacement(),
+                );
                 ir.nested_gate.set(Some(gate));
                 gate
             });
@@ -6725,6 +6934,11 @@ impl Vm {
                 scratch
             } else {
                 self.save_scratch_full()
+            };
+            let saved_floor = if has_tail {
+                Some(self.install_nested_floor(base))
+            } else {
+                None
             };
             self.stack.resize(base + scope.frame_size, Value::Undefined);
             for slot in 0..scope.frame_size {
@@ -6814,6 +7028,9 @@ impl Vm {
                     }
                 }
             };
+            if let Some(previous) = saved_floor {
+                self.nested_floor = previous;
+            }
             let (
                 lexical_env,
                 body_context,
@@ -6867,9 +7084,13 @@ impl Vm {
         } else {
             crate::call_census::count(crate::call_census::CTOR_ENV_AST);
         }
-        let semantic = if let Some(ir) = &ir_for_run {
-            let (nested_ok, semantic) = ir.nested_gate.get().unwrap_or_else(|| {
-                let gate = (ir.nested_call_eligible(), ir.touches_semantic_control());
+        let (semantic, body_has_tail) = if let Some(ir) = &ir_for_run {
+            let (nested_ok, semantic, has_tail) = ir.nested_gate.get().unwrap_or_else(|| {
+                let gate = (
+                    ir.nested_call_eligible(),
+                    ir.touches_semantic_control(),
+                    ir.has_tail_frame_replacement(),
+                );
                 ir.nested_gate.set(Some(gate));
                 gate
             });
@@ -6877,9 +7098,9 @@ impl Vm {
                 crate::call_census::count(crate::call_census::CTOR_INELIGIBLE);
                 return Ok(None);
             }
-            semantic
+            (semantic, has_tail)
         } else {
-            false
+            (false, false)
         };
         let saved_field_depth = agent.field_initializer_depth;
         agent.field_initializer_depth = 0;
@@ -6949,6 +7170,11 @@ impl Vm {
                     } else {
                         self.save_scratch_full()
                     };
+                    let saved_floor = if body_has_tail {
+                        Some(self.install_nested_floor(self.stack.len()))
+                    } else {
+                        None
+                    };
                     let saved = (
                         self.lexical_env,
                         self.body_context,
@@ -6972,6 +7198,9 @@ impl Vm {
                     self.leaf_frame_base = None;
                     self.leaf_frame_offset = 0;
                     let outcome = self.start(agent, ir);
+                    if let Some(previous) = saved_floor {
+                        self.nested_floor = previous;
+                    }
                     let (
                         lexical_env,
                         body_context,
@@ -11741,17 +11970,25 @@ impl Vm {
             };
             // Reuse this Vm as the callee's fresh Vm (a normal call would
             // grab a pooled Vm), then bind the frame/args/this exactly like
-            // `run_compiled_body`.
-            self.reset(body_env, strict);
+            // `run_compiled_body`. Inside a nested activation the reset keeps
+            // the caller's suspended state and the frame is re-carved on the
+            // shared stack at the activation's preserve-floor instead of
+            // touching the outer caller's `vm.frame`.
+            let nested_floor = self.nested_floor;
+            self.reset_for_tail_call(body_env, strict);
             self.body_context = Some(body_env);
             self.current_function = Some(Value::Function(*function));
-            if scope.frame_size > 0 {
+            if let Some(floor) = nested_floor {
+                self.carve_nested_frame(floor, scope, args, this_value)?;
+            } else if scope.frame_size > 0 {
                 self.setup_frame(scope, args);
             }
             if scope.arguments_slot.is_some() {
                 self.call_args = args.to_vec();
             }
-            if let (Some(slot), Some(tv)) = (scope.this_slot, this_value) {
+            if nested_floor.is_none()
+                && let (Some(slot), Some(tv)) = (scope.this_slot, this_value)
+            {
                 *self.frame.get_mut(slot) = tv;
             }
             self.ip = 0;
@@ -11843,7 +12080,7 @@ impl Vm {
         // env itself — mirror `run_compiled_body`, which resets the pooled
         // Vm with the context's lexical env after instantiation.
         let body_env = agent.running_context()?.lexical_environment;
-        self.reset(body_env, strict);
+        self.reset_for_tail_call(body_env, strict);
         self.current_function = Some(Value::Function(*function));
         self.ip = 0;
         Ok(Some(ir))
@@ -11909,9 +12146,12 @@ impl Vm {
         let mut roots = crux::heap::RootScope::new();
         roots.root(&env);
         roots.root_slice(args);
-        self.reset(env, body.strict);
+        let nested_floor = self.nested_floor;
+        self.reset_for_tail_call(env, body.strict);
         self.body_context = Some(env);
-        if scope.frame_size > 0 {
+        if let Some(floor) = nested_floor {
+            self.carve_nested_frame(floor, scope, args, None)?;
+        } else if scope.frame_size > 0 {
             self.setup_frame(scope, args);
         }
         self.ip = 0;
@@ -15084,9 +15324,11 @@ mod cold_state_tests {
     #[test]
     fn the_vm_stays_small_and_keeps_cold_state_out_of_line() {
         let size = std::mem::size_of::<Vm>();
-        // 1440 bytes before the cold split; ~1048 expected, 1056 measured.
+        // 1440 bytes before the cold split; 1056 after it; 1088 with the
+        // 32-byte `NestedFloor` that tail-call frame replacement inside a
+        // nested activation preserves the caller's state by.
         assert!(
-            size <= 1056,
+            size <= 1088,
             "Vm grew to {size} bytes; cold activation state belongs behind \
              Vm::cold so reset drops it with one store"
         );

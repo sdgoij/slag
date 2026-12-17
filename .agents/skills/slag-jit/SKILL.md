@@ -157,8 +157,10 @@ Each of these has a section in the file named; none is guessable from the code.
   validity trap as a `Vec<TryFrame>::remove` panic in gbemu). The lane also
   covers env-path constructors, bound-chain unwrap, and host callbacks on the
   active Vm via `current_active_vm`/`try_host_nested_call`/`try_host_leaf_entry`;
-  `TailCall*` bodies still take the pooled funnel because `Vm::reset` would
-  destroy the shared Vm's stack and `SavedControl`.
+  `TailCall*` bodies are nested too: a per-activation `Vm::nested_floor` makes
+  `reset_for_tail_call` preserve the caller's stacks/`SavedControl`/frame while
+  the certified callee re-carves its frame on `vm.stack` (JIT tail cleanup and
+  `tail_call_self_vector` rebind against `leaf_frame_base`).
 - **Nothing may deopt inside a fused construct argument run** (`opt-tier.md`
   §39): the `ArgsBase; <args>; ArgsPush*; Construct` fusion drops the VM's
   argument boundary, so a guard on a step in the run resumes the interpreter

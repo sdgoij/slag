@@ -270,8 +270,19 @@ phase-1 expectation are revised.
   needs reset isolation), derived/fields/private/decorator constructors, class
   field initializers, generators/async, cross-realm, debug-attached, terminating,
   `SuperCall`/`Yield`/`Await`, eval/script/module entries.
-- **Next**: make `TailCall*` frame replacement safe on a shared Vm (stop
-  `Vm::reset` from destroying the caller's stack/`SavedControl`) to close pdfjs's
-  143k, then cover base-class constructors with instance fields; then consolidate
-  the leaf lanes onto the shared activation model. P3 capture/simple-loop work
-  remains a contained follow-up.
+- **Phase 6 slice 3 landed 2026-12-17**: nested tail-call frame replacement via a
+  per-nested-activation preserve-floor (`Vm::nested_floor`, `reset_for_tail_call`,
+  `reset_nested`, `carve_nested_frame`); `nested_call_eligible` admits
+  `TailCall*`/`TailTaggedTemplate`, `same_stack_eligible` keeps excluding them;
+  JIT tail cleanup/self-vector handle `leaf_frame_base`. `Vm` 1056→1088 B.
+  Census: pdfjs `pool_take` 143k→1 (`nested_tail` 255k→0); every Octane row now
+  has `pool_take=1` (the eval/script entry). A/B: pdfjs 15-rep −1.0%, box2d
+  15-rep −2.0%, others ±4% noise; corpus subset geomean −1.2% (closures −0.7%).
+  Gates green. Remaining pooled shapes are the declined families only: derived
+  constructors, constructors with instance fields/private methods/decorators,
+  class field initializers, generators/async, cross-realm, debug-attached,
+  terminating, `SuperCall`/`Yield`/`Await` bodies, and top-level/eval/module.
+- **Next**: cover base-class constructors with instance fields (and decide
+  whether the 32 B `Vm` growth should move `NestedFloor` behind `Vm::cold`); then
+  consolidate the leaf lanes onto the shared activation model. P3 capture/
+  simple-loop work remains a contained follow-up.
