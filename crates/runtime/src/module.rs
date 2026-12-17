@@ -1906,7 +1906,10 @@ fn execute_module_body(
     // the run finishes and `attach_await` registers the state; root it.
     let mut state_roots = crux::heap::RootScope::new();
     let state = Rc::new(RefCell::new(AsyncFunctionState {
-        vm: Some(agent.take_vm(env, strict)),
+        vm: Some({
+            crate::call_census::count(crate::call_census::POOL_MODULE);
+            agent.take_vm(env, strict)
+        }),
         body: Rc::new(body),
         context,
         promise,

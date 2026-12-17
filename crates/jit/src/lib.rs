@@ -12454,6 +12454,34 @@ run(); run(); run(); run(); run(); run(); run(); run(); run();";
     }
 
     #[test]
+    fn installed_jit_bound_call_and_env_path_construct_from_compiled_sites() {
+        // A JIT call site calling a bound function unwraps it in the nested
+        // activation lane, and a JIT construct site with a scope-less
+        // constructor runs the env-path construct lane on the caller's Vm.
+        let (value, compiled) = with_jit_agent(|agent| {
+            agent
+                .run_script(
+                    "function add(a, b) { return this.k + a + b; }\n\
+                     var bound = add.bind({ k: 10 }, 2);\n\
+                     function boundCaller(x) { return bound(x); }\n\
+                     var total = 0;\n\
+                     for (var i = 0; i < 20000; i++) total += boundCaller(i);\n\
+                     function Ctor(x) { with ({}) {} this.x = x; this.len = arguments.length; }\n\
+                     function makeCtor(x) { return new Ctor(x, x + 1); }\n\
+                     var last = null;\n\
+                     for (var j = 0; j < 20000; j++) last = makeCtor(j);\n\
+                     total + ':' + last.x + ':' + last.len;",
+                )
+                .expect("runs")
+        });
+        assert_eq!(
+            value.as_string().map(|s| s.to_string_lossy()),
+            Some("200230000:19999:2".to_string())
+        );
+        assert!(compiled >= 1, "{compiled} bodies");
+    }
+
+    #[test]
     fn a_call_reports_the_heap_value_live_across_it() {
         // `LoadLocal 2` leaves a value on the stack, the call consumes the
         // three values above it, and the add consumes the call's result plus

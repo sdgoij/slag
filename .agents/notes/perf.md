@@ -493,3 +493,55 @@ geomean **−1.0%** (no mismatches; `construct_churn` −4.4%, `spread_assign` �
 top-level/eval, host/builtin-originated calls with no caller Vm, generators/async,
 class constructors/derived/fields, cross-realm, debug-attached, terminating,
 tail-call/`SuperCall`/`Yield`/`Await` bodies, non-certified constructors.
+
+## 2026-12-17 — phase 6 slice 2: remaining pooled call/construct shapes
+
+Attribution first (reason counters in `call_census`): box2d's 283k `pool_take`
+was 100% host-originated (`pool_call_callback=198k` getters/array callbacks +
+`pool_leaf=85k` callback leaves); typescript's 39.6k was all `pool_ctor_slow`
+(scope-less env-path constructors); pdfjs's 149k was 143k `pool_call_vm_fallback`
+from bodies containing `TailCall*` (plus 5.5k leaf callbacks, 290 host, 15 bound);
+code-load 329 is mostly `pool_eval`; gbemu's 15,961 `nested_construct_fail` are
+builtin constructors that never take a pooled Vm.
+
+Landed:
+- `Vm::run_nested_construct` now mirrors `ordinary_construct`'s slow branch for
+  env-path constructors on the caller Vm (function env, `bind_this_value`,
+  `function_declaration_instantiation`, context push, scope-less IR run or AST
+  walk, disposal, base return rule). Derived/fields/private-methods/decorators
+  still decline.
+- `Vm::run_nested_call` unwraps nested `FunctionKind::Bound` chains (inner bound
+  args prepended, innermost bound `this` wins, target/this/args rooted, combined
+  args pushed on the Vm stack) and routes an eligible target through the lane.
+- Host/builtin-originated calls: `ir::current_active_vm()` returns the innermost
+  `ACTIVE_RUNS` Vm (raw-pointer discipline documented at the function, mirroring
+  `JitCallContext::vm`); `call_inner` routes host-origin EcmaScript/bound callees
+  through `Vm::try_host_nested_call`, and `try_leaf_call_cached` runs a certified
+  leaf callback on the active Vm (`try_host_leaf_entry`) when `can_inline_leaf`
+  and stack headroom hold instead of taking a pooled leaf Vm. Call-origin tags
+  (`call_census::mark_call_origin`) keep VM-fallback and bound-forward origins off
+  the host retry; declined shapes still take the pooled funnel.
+- Bound/env-path/active-Vm tests: 4 in `ir/tests.rs`, 1 e2e in `crates/jit/src/lib.rs`.
+
+Census (`SLAG_CALL_CENSUS=1`, final binary `/root/slag-nested2`): box2d
+`pool_take` 283,474→**1** (`host_nested_ok=198k`, `host_leaf_active=85k`);
+typescript 39,646→**1** (`ctor_env_ir=39,645`); pdfjs 148,871→**143,126**
+(tail-call bodies still pooled); code-load 329→292; raytrace/gbemu 1.
+
+A/B vs `/root/slag-nested1` (interleaved, 5-rep targets / 3-rep controls):
+box2d −0.7%, pdfjs +0.1%, typescript +0.3%; raytrace −1.2%, gbemu −1.6%,
+deltablue +3.2%, regexp −1.1%, richards −0.8%, navier-stokes −1.0% — all within
+the noisy band; the eliminated pool traffic was too small a share of wall time
+to move these rows. Corpus subset (16 rows, 5 reps) geomean +0.9% (closures
++3.7% at 5 reps, +1.1% at 15 reps); 15-rep rechecks of the flagged rows were
+neutral except `spread_assign`, a reproducible +4–6% binary-layout swing with
+zero lane activity (`nested_ok=host_nested_ok=0`, `pool_take=1`). Gates: crux 320,
+runtime 1251, jit 437, corpus 83 rows `mismatches=0`, clippy/fmt clean.
+
+Gaps: bodies with `TailCall*`/`TailTaggedTemplate` still take a pooled Vm
+(pdfjs 143k) — `tail_prepare_ordinary`/`tail_call_self_rebind` call `Vm::reset`,
+which clears the shared Vm's value stack and `Vm::cold` (`SavedControl`) and
+needs a reset-isolation redesign before nesting. Also still pooled: derived
+constructors, constructors with fields/private methods/decorators, class field
+initializers, generators/async, cross-realm, debug-attached, terminating,
+`SuperCall`/`Yield`/`Await` bodies.

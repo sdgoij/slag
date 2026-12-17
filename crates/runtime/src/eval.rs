@@ -82,6 +82,7 @@ pub fn eval_program(
     // resumed run has to push it back (see `resume_paused`).
     let context = agent.running_context()?.clone();
     let env = context.lexical_environment;
+    crate::call_census::count(crate::call_census::POOL_EVAL);
     let mut vm = agent.take_vm(env, strict);
     // Only a starter that can park and resume this activation declares it
     // parkable (`script_evaluation`'s ticket); a direct eval's body takes no
@@ -511,6 +512,7 @@ pub fn evaluate_paused_at(agent: &mut Agent, level: usize, source: &str) -> Resu
     agent.roots.execution_context_stack.push(context);
     let result = (|| -> Result<Value, JsError> {
         let env = agent.running_context()?.lexical_environment;
+        crate::call_census::count(crate::call_census::POOL_EVAL);
         let mut vm = agent.take_vm(env, strict);
         vm.set_frame_values(&frame);
         let outcome = vm.start(agent, &body);

@@ -1141,3 +1141,154 @@ fn restore_scratch_unwinds_the_args_watermark() {
     );
     assert_eq!(vm.args[0].as_number(), Some(1.0));
 }
+
+/// A scope-less env-path constructor runs as a nested activation on the
+/// caller's Vm: `this`, `new.target`, `arguments`, a closure capturing locals,
+/// and the base-constructor return rule must all match `ordinary_construct`.
+#[test]
+fn nested_env_path_construct_binds_this_captures_arguments_and_return_rule() {
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    let sample = agent
+        .run_script("(function Ctor(a) { with ({}) {} })")
+        .expect("the env-path constructor sample");
+    let ValueKind::Function(function) = sample.kind() else {
+        panic!("the script must return the constructor");
+    };
+    let uncertified = agent
+        .ecma_function(&function.id())
+        .expect("the function record")
+        .ir
+        .as_ref()
+        .is_some_and(|ir| ir.scope.is_none());
+    assert!(uncertified, "`with` must force the environment path");
+    let result = agent
+        .run_script(
+            "(function () {\n\
+                 function Ctor(a) {\n\
+                     with ({}) {}\n\
+                     this.a = a;\n\
+                     this.nt = new.target === Ctor;\n\
+                     var doubled = a * 2;\n\
+                     this.len = arguments.length;\n\
+                     this.read = () => doubled + a + arguments.length;\n\
+                 }\n\
+                 function RetObj(a) { with ({}) {} this.a = a; return { b: a + 1 }; }\n\
+                 function RetPrim(a) { with ({}) {} this.a = a; return a + 1; }\n\
+                 var c = new Ctor(3, 4);\n\
+                 var o = new RetObj(5);\n\
+                 var p = new RetPrim(6);\n\
+                 return c.a + ':' + c.len + ':' + c.read() + ':' + c.nt + '|'\n\
+                     + o.a + ':' + o.b + '|' + p.a;\n\
+             })()",
+        )
+        .expect("the env-path constructor script");
+    assert_eq!(
+        result.as_string().map(|s| s.to_string_lossy()),
+        Some("3:2:11:true|undefined:6|6".to_string())
+    );
+}
+
+/// An env-path constructor that throws disposes its `using` resources, maps the
+/// throw back to the caller, and leaves the caller's try/for-of state intact.
+#[test]
+fn nested_env_path_construct_throw_disposes_using_and_restores_caller() {
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    let result = agent
+        .run_script(
+            "(function () {\n\
+                 var log = [];\n\
+                 function Failing(x) {\n\
+                     with ({}) {}\n\
+                     using resource = { [Symbol.dispose]() { log.push('dispose:' + x); } };\n\
+                     this.x = x;\n\
+                     if (x === 2) throw { tag: 'boom' };\n\
+                 }\n\
+                 var out = [];\n\
+                 try {\n\
+                     for (var i of [1, 2, 3]) {\n\
+                         var c = new Failing(i);\n\
+                         out.push(c.x);\n\
+                     }\n\
+                 } catch (e) {\n\
+                     out.push('caught:' + e.tag);\n\
+                 }\n\
+                 return log.join(',') + '|' + out.join(',');\n\
+             })()",
+        )
+        .expect("the throwing env-path constructor script");
+    assert_eq!(
+        result.as_string().map(|s| s.to_string_lossy()),
+        Some("dispose:1,dispose:2|1,caught:boom".to_string())
+    );
+}
+
+/// A bound function called from a stepped call site unwraps its target's bound
+/// arguments and receiver (through a nested bound chain), falls back to the
+/// general path for a non-EcmaScript target, and keeps the class-constructor
+/// error when called without `new`.
+#[test]
+fn nested_bound_call_unwraps_target_and_preserves_this_and_args() {
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    let result = agent
+        .run_script(
+            "(function () {\n\
+                 function add(a, b) { return this.base + a + b; }\n\
+                 function sum(a, b, c) { return this.k + ':' + a + ',' + b + ',' + c; }\n\
+                 var bound = add.bind({ base: 10 }, 2);\n\
+                 var inner = sum.bind({ k: 1 }, 3);\n\
+                 var chained = inner.bind(null, 4);\n\
+                 var last = 0;\n\
+                 for (var i = 0; i < 2000; i++) last = bound(i);\n\
+                 var m = Math.max.bind(null, 5);\n\
+                 var obj = { base: 100, f: add };\n\
+                 var mbound = obj.f.bind(obj, 5);\n\
+                 class K { constructor() { this.z = 1; } }\n\
+                 var bk = K.bind(null);\n\
+                 var err = '';\n\
+                 try { bk(); } catch (e) { err = e.name; }\n\
+                 return last + '|' + chained(5) + '|' + m(2, 9) + '|' + mbound(7) + '|' + err;\n\
+             })()",
+        )
+        .expect("the bound-call script");
+    assert_eq!(
+        result.as_string().map(|s| s.to_string_lossy()),
+        Some("2011|1:3,4,5|9|112|TypeError".to_string())
+    );
+}
+
+/// Certified and env-path constructors that create capturing closures run on
+/// the caller's Vm from inside the caller's `try`/`for-of` state, and both the
+/// closure's capture context and the caller's control state survive.
+#[test]
+fn nested_construct_capture_context_and_caller_control_state() {
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    let result = agent
+        .run_script(
+            "(function () {\n\
+                 function Cap(x) { var self = this; this.x = x; this.read = () => self.x + x; }\n\
+                 function EnvCap(x) { with ({}) {} var self = this; this.x = x; this.read = () => self.x + x; }\n\
+                 var out = [];\n\
+                 try {\n\
+                     for (var i of [1, 2, 3]) {\n\
+                         var a = new Cap(i);\n\
+                         var b = new EnvCap(i);\n\
+                         out.push(a.read() + '/' + b.read());\n\
+                         if (i === 2) throw { tag: 'stop' };\n\
+                     }\n\
+                 } catch (e) {\n\
+                     out.push('caught:' + e.tag);\n\
+                 }\n\
+                 var tail = new EnvCap(9).read();\n\
+                 return out.join(',') + '|' + tail;\n\
+             })()",
+        )
+        .expect("the capture-context construct script");
+    assert_eq!(
+        result.as_string().map(|s| s.to_string_lossy()),
+        Some("2/2,4/4,caught:stop|18".to_string())
+    );
+}

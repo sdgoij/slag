@@ -3238,7 +3238,10 @@ pub(crate) fn call_callback(
 ) -> Result<Value, JsError> {
     match crate::builtins::function::try_fast_call(agent, callee, this, args) {
         Some(result) => result,
-        None => call(agent, callee, this, args),
+        None => {
+            crate::call_census::mark_call_origin(crate::call_census::ORIGIN_CALLBACK);
+            call(agent, callee, this, args)
+        }
     }
 }
 
@@ -3316,6 +3319,7 @@ pub(crate) fn call_inner(
     this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
+    let call_origin = crate::call_census::take_call_origin();
     // A termination request is observed at a call as well as at a loop's back
     // edge: a body with no loop of its own — a module whose whole text is one
     // statement — has this as its only check point.
@@ -3355,6 +3359,13 @@ pub(crate) fn call_inner(
             other => other,
         };
         agent.roots.execution_context_stack.pop();
+        return result;
+    }
+    if call_origin != crate::call_census::ORIGIN_VM_FALLBACK
+        && call_origin != crate::call_census::ORIGIN_BOUND_FORWARD
+        && let Some(vm) = crate::ir::current_active_vm()
+        && let Some(result) = crate::ir::Vm::try_host_nested_call(vm, agent, callee, this, args)
+    {
         return result;
     }
     match callee.kind() {
@@ -3422,6 +3433,19 @@ pub(crate) fn call_inner(
                 } else if is_generator {
                     crate::generator::call_generator(agent, &function, this, args)
                 } else {
+                    crate::call_census::count(match call_origin {
+                        crate::call_census::ORIGIN_VM_FALLBACK => {
+                            crate::call_census::POOL_CALL_VM_FALLBACK
+                        }
+                        crate::call_census::ORIGIN_BOUND_FORWARD => {
+                            crate::call_census::POOL_CALL_BOUND_FORWARD
+                        }
+                        crate::call_census::ORIGIN_CALLBACK => {
+                            crate::call_census::POOL_CALL_CALLBACK
+                        }
+                        crate::call_census::ORIGIN_APPLY => crate::call_census::POOL_CALL_APPLY,
+                        _ => crate::call_census::POOL_CALL_HOST,
+                    });
                     ordinary_call(agent, &function, this, args, fast)
                 };
                 agent.field_initializer_depth = saved_depth;
@@ -3434,6 +3458,7 @@ pub(crate) fn call_inner(
             } => {
                 let mut all = bound_args.clone();
                 all.extend_from_slice(args);
+                crate::call_census::mark_call_origin(crate::call_census::ORIGIN_BOUND_FORWARD);
                 call(agent, target, *bound_this, &all)
             }
             _ => {
@@ -5077,6 +5102,7 @@ fn ordinary_construct(
             position: None,
         });
         let result = (|| -> Result<Value, JsError> {
+            crate::call_census::count(crate::call_census::POOL_CTOR_CERT);
             let mut vm = agent.take_vm(body_env, strict);
             // Only a `new` the declaring step could resume declares the body
             // parkable (`Agent::pause_resumable_callee`); nothing else can be.
@@ -5288,6 +5314,7 @@ fn ordinary_construct(
                     .is_none_or(|scope| scope.context_names.is_empty()) =>
             {
                 let body_env = agent.running_context()?.lexical_environment;
+                crate::call_census::count(crate::call_census::POOL_CTOR_SLOW);
                 let mut vm = agent.take_vm(body_env, data.strict);
                 // Only a `new` the declaring step could resume declares the body
                 // parkable (`Agent::pause_resumable_callee`).

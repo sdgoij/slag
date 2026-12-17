@@ -384,6 +384,21 @@ thread_local! {
     static COMPILING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// The Vm of the innermost active run, when one is registered.
+///
+/// A host-originated call (a builtin callback, getter, or `apply`) runs while
+/// the caller's activation is suspended inside a step or JIT helper, so the
+/// caller Vm is alive and its state is quiescent until the helper returns.
+/// The returned pointer is the `ACTIVE_RUNS` entry's address; re-entering a
+/// nested activation through it mirrors the JIT helpers' `JitCallContext::vm`
+/// raw-pointer discipline: the caller's Rust frame does not touch the Vm across
+/// the helper call, and the nested lane saves and restores every field it
+/// touches before returning to that frame. Callers must keep the re-entry
+/// narrow (an idle activation, single realm, no debugger, stack headroom).
+pub(crate) fn current_active_vm() -> Option<*mut Vm> {
+    ACTIVE_RUNS.with(|stack| stack.borrow().last().map(|run| run.vm as *mut Vm))
+}
+
 /// Whether a body is currently being compiled: a collection then skips
 /// allocations so the half-built `steps` buffer's literals are not swept.
 pub(crate) fn is_compiling() -> bool {
@@ -6083,6 +6098,131 @@ impl Vm {
         run.map(Some)
     }
 
+    /// Try to run a host-originated call on the innermost active Vm through the
+    /// nested activation lane. `None` means the lane declined (the caller then
+    /// takes the pooled funnel, unchanged); an `Err` is the callee's throw and
+    /// must propagate. The arguments are pushed onto the active Vm's stack for
+    /// the lane window (rooted by the Vm's trace) and unwound before returning.
+    pub(crate) fn try_host_nested_call(
+        vm: *mut Vm,
+        agent: &mut Agent,
+        callee: &Value,
+        this: Value,
+        args: &[Value],
+    ) -> Option<Result<Value, JsError>> {
+        if agent.debug_attached.get() || agent.realm_count.get() != 1 || agent.is_terminating() {
+            return None;
+        }
+        let ValueKind::Function(function) = callee.kind() else {
+            return None;
+        };
+        if !matches!(
+            function.kind,
+            crux::function::FunctionKind::EcmaScript | crux::function::FunctionKind::Bound { .. }
+        ) {
+            return None;
+        }
+        // SAFETY: `vm` came from an `ACTIVE_RUNS` entry whose caller activation
+        // is suspended in this helper; no Rust frame reads or writes the Vm
+        // until this function returns, and the nested lane restores every Vm
+        // field it touches (see `current_active_vm`).
+        let vm = unsafe { &mut *vm };
+        if vm
+            .stack
+            .len()
+            .checked_add(args.len())
+            .is_none_or(|len| len > vm.stack_cap)
+        {
+            return None;
+        }
+        let push_at = vm.stack.len();
+        vm.stack.extend_from_slice(args);
+        let result = vm.run_nested_call(agent, callee, this, push_at, args.len());
+        vm.stack.truncate(push_at);
+        match result {
+            Ok(Some(value)) => {
+                crate::call_census::count(crate::call_census::HOST_NESTED_OK);
+                Some(Ok(value))
+            }
+            Ok(None) => {
+                crate::call_census::count(crate::call_census::HOST_NESTED_FAIL);
+                None
+            }
+            Err(error) => {
+                crate::call_census::count(crate::call_census::HOST_NESTED_FAIL);
+                Some(Err(error))
+            }
+        }
+    }
+
+    /// Run a certified leaf entry for a host-originated call on the innermost
+    /// active Vm when that Vm is in a state that admits an in-place leaf (all
+    /// control stacks clear, a single environment). `None` leaves the caller
+    /// on the pooled leaf Vm.
+    pub(crate) fn try_host_leaf_entry(
+        vm: *mut Vm,
+        agent: &mut Agent,
+        entry: &LeafEntry,
+        func: &Value,
+        this_arg: Value,
+        arg_list: &[Value],
+        interpreted: bool,
+    ) -> Option<Result<Value, JsError>> {
+        if agent.debug_attached.get() || agent.realm_count.get() != 1 || agent.is_terminating() {
+            return None;
+        }
+        let ValueKind::Function(function) = func.kind() else {
+            return None;
+        };
+        if !matches!(function.kind, crux::function::FunctionKind::EcmaScript) {
+            return None;
+        }
+        let scope = entry.ir.scope.as_ref()?;
+        // SAFETY: as in `try_host_nested_call`; `can_inline_leaf` below is the
+        // leaf lane's own precondition (the stacks a leaf's abrupt completions
+        // scan are empty and the environment stack has one entry).
+        let vm = unsafe { &mut *vm };
+        if !vm.can_inline_leaf() {
+            return None;
+        }
+        let need = 2usize
+            .checked_add(arg_list.len())
+            .and_then(|n| n.checked_add(scope.frame_size))
+            .and_then(|n| n.checked_add(entry.ir.max_stack))
+            .and_then(|n| n.checked_add(1024))?;
+        if vm
+            .stack
+            .len()
+            .checked_add(need)
+            .is_none_or(|len| len > vm.stack_cap)
+        {
+            return None;
+        }
+        let base = vm.stack.len();
+        let argc = arg_list.len();
+        vm.stack.push(this_arg);
+        vm.stack.push(*func);
+        vm.stack.extend_from_slice(arg_list);
+        let run = if interpreted {
+            vm.run_leaf_entry_interpreted(agent, argc, this_arg, entry.clone(), 2)
+        } else {
+            vm.run_leaf_entry(agent, argc, this_arg, entry.clone(), 2)
+        };
+        let result = run.and_then(|()| {
+            vm.stack.pop().ok_or_else(|| {
+                JsError::new(
+                    ErrorKind::TypeError,
+                    "the leaf call produced no result".into(),
+                )
+            })
+        });
+        vm.stack.truncate(base);
+        if result.is_ok() {
+            crate::call_census::count(crate::call_census::HOST_LEAF_ACTIVE);
+        }
+        Some(result)
+    }
+
     /// The general shared-Vm nested activation for an ordinary EcmaScript
     /// call: tried after the certified lane declines. A certified callee runs
     /// the carved-frame shape (with sloppy primitive `this` boxing admitted);
@@ -6100,7 +6240,11 @@ impl Vm {
         let result = self.run_nested_call_impl(agent, callee, this, arg_start, argc);
         match &result {
             Ok(Some(_)) => crate::call_census::count(crate::call_census::NESTED_OK),
-            Ok(None) | Err(_) => crate::call_census::count(crate::call_census::NESTED_FAIL),
+            Ok(None) => crate::call_census::count(crate::call_census::NESTED_FAIL),
+            Err(_) => {
+                crate::call_census::count(crate::call_census::NESTED_FAIL);
+                crate::call_census::count(crate::call_census::NESTED_ERROR);
+            }
         }
         result
     }
@@ -6114,15 +6258,52 @@ impl Vm {
         argc: usize,
     ) -> Result<Option<Value>, JsError> {
         let ValueKind::Function(function) = callee.kind() else {
+            crate::call_census::count(crate::call_census::NESTED_NO_FUNCTION);
             return Ok(None);
         };
         if agent.debug_attached.get() {
+            crate::call_census::count(crate::call_census::NESTED_DEBUG);
             return Ok(None);
         }
         if !matches!(function.kind, crux::function::FunctionKind::EcmaScript) {
+            if matches!(function.kind, crux::function::FunctionKind::Bound { .. }) {
+                crate::call_census::count(crate::call_census::NESTED_BOUND_UNWRAP);
+                let mut target = *callee;
+                let mut bound_this = this;
+                let mut args: Vec<Value> = self.stack[arg_start..arg_start + argc].to_vec();
+                while let ValueKind::Function(next_function) = target.kind() {
+                    let crux::function::FunctionKind::Bound {
+                        target: next_target,
+                        bound_this: next_this,
+                        bound_args,
+                    } = &next_function.kind
+                    else {
+                        break;
+                    };
+                    let next_target = *next_target;
+                    let next_this = *next_this;
+                    let mut expanded = bound_args.clone();
+                    expanded.extend_from_slice(&args);
+                    args = expanded;
+                    target = next_target;
+                    bound_this = next_this;
+                }
+                let mut bound_roots = crux::heap::RootScope::new();
+                bound_roots.root(&target);
+                bound_roots.root_value(bound_this);
+                bound_roots.root_slice(&args);
+                let push_at = self.stack.len();
+                let total = args.len();
+                self.stack.extend_from_slice(&args);
+                let result = self.run_nested_call_impl(agent, &target, bound_this, push_at, total);
+                self.stack.truncate(push_at);
+                return result;
+            }
+            crate::call_census::count(crate::call_census::NESTED_NON_ECMA);
             return Ok(None);
         }
         if agent.realm_count.get() != 1 || agent.is_terminating() {
+            crate::call_census::count(crate::call_census::NESTED_REALM_TERM);
             return Ok(None);
         }
         let (
@@ -6138,13 +6319,15 @@ impl Vm {
             parse_text,
         ) = {
             let Some(data) = agent.ecma_function(&function.id()) else {
+                crate::call_census::count(crate::call_census::NESTED_NO_RECORD);
                 return Ok(None);
             };
-            if data.is_generator
-                || data.is_async
-                || data.is_class_constructor
-                || data.class_field_initializer
-            {
+            if data.is_generator || data.is_async {
+                crate::call_census::count(crate::call_census::NESTED_RESUMABLE);
+                return Ok(None);
+            }
+            if data.is_class_constructor || data.class_field_initializer {
+                crate::call_census::count(crate::call_census::NESTED_CLASS);
                 return Ok(None);
             }
             (
@@ -6170,6 +6353,7 @@ impl Vm {
                 |gate| gate.0,
             );
             if !nested_ok {
+                Self::count_nested_gate_decline(ir);
                 return Ok(None);
             }
         }
@@ -6369,11 +6553,46 @@ impl Vm {
         let result = self.run_nested_construct_impl(agent, callee, args);
         match &result {
             Ok(Some(_)) => crate::call_census::count(crate::call_census::NESTED_CONSTRUCT_OK),
-            Ok(None) | Err(_) => {
-                crate::call_census::count(crate::call_census::NESTED_CONSTRUCT_FAIL)
+            Ok(None) => crate::call_census::count(crate::call_census::NESTED_CONSTRUCT_FAIL),
+            Err(_) => {
+                crate::call_census::count(crate::call_census::NESTED_CONSTRUCT_FAIL);
+                crate::call_census::count(crate::call_census::CTOR_ERROR);
             }
         }
         result
+    }
+
+    fn count_nested_gate_decline(ir: &CompiledBody) {
+        if !crate::call_census::enabled() {
+            return;
+        }
+        let (mut tail, mut super_call, mut suspend) = (false, false, false);
+        for step in &ir.steps {
+            match step {
+                Step::TailCallFast { .. }
+                | Step::TailCall { .. }
+                | Step::TailCallFastGlobal { .. }
+                | Step::TailCallFastSlot { .. }
+                | Step::TailCallSelf { .. }
+                | Step::TailCallSelfCheck { .. }
+                | Step::TailCallSelfVector
+                | Step::TailCallSelfCheckVector
+                | Step::TailTaggedTemplate(_) => tail = true,
+                Step::SuperCall => super_call = true,
+                Step::Yield { .. } | Step::Await { .. } => suspend = true,
+                _ => {}
+            }
+        }
+        let slot = if tail {
+            crate::call_census::NESTED_TAIL
+        } else if super_call {
+            crate::call_census::NESTED_SUPER
+        } else if suspend {
+            crate::call_census::NESTED_SUSPEND
+        } else {
+            crate::call_census::NESTED_INELIGIBLE
+        };
+        crate::call_census::count(slot);
     }
 
     fn run_nested_construct_impl(
@@ -6383,57 +6602,285 @@ impl Vm {
         args: &[Value],
     ) -> Result<Option<Value>, JsError> {
         let ValueKind::Function(function) = callee.kind() else {
+            crate::call_census::count(crate::call_census::CTOR_NO_FUNCTION);
             return Ok(None);
         };
         if agent.debug_attached.get() {
+            crate::call_census::count(crate::call_census::CTOR_DEBUG);
             return Ok(None);
         }
         if !matches!(function.kind, crux::function::FunctionKind::EcmaScript) {
+            if matches!(function.kind, crux::function::FunctionKind::Bound { .. }) {
+                crate::call_census::count(crate::call_census::CTOR_BOUND);
+            } else {
+                crate::call_census::count(crate::call_census::CTOR_NON_ECMA);
+            }
             return Ok(None);
         }
         if agent.realm_count.get() != 1 || agent.is_terminating() {
+            crate::call_census::count(crate::call_census::CTOR_REALM_TERM);
             return Ok(None);
         }
         let (ir, environment, realm, strict, parse_text) = {
             let Some(data) = agent.ecma_function(&function.id()) else {
+                crate::call_census::count(crate::call_census::CTOR_NO_RECORD);
                 return Ok(None);
             };
-            if data.is_async
-                || data.is_generator
-                || data.this_mode == crate::function::ThisMode::Lexical
-                || (data.is_method && !data.is_class_constructor)
-                || data.class_field_initializer
-                || data.constructor_kind != crate::function::ConstructorKind::Base
-                || !data.fields().is_empty()
-                || !data.private_methods().is_empty()
-            {
+            if data.is_async || data.is_generator {
+                crate::call_census::count(crate::call_census::CTOR_RESUMABLE);
                 return Ok(None);
             }
-            let Some(ir) = data.ir.clone() else {
+            if data.this_mode == crate::function::ThisMode::Lexical {
+                crate::call_census::count(crate::call_census::CTOR_LEXICAL);
                 return Ok(None);
-            };
-            if ir.scope.is_none() {
+            }
+            if data.is_method && !data.is_class_constructor {
+                crate::call_census::count(crate::call_census::CTOR_METHOD);
+                return Ok(None);
+            }
+            if data.class_field_initializer {
+                crate::call_census::count(crate::call_census::CTOR_FIELD_INIT);
+                return Ok(None);
+            }
+            if data.constructor_kind != crate::function::ConstructorKind::Base {
+                crate::call_census::count(crate::call_census::CTOR_DERIVED);
+                return Ok(None);
+            }
+            if !data.fields().is_empty() {
+                crate::call_census::count(crate::call_census::CTOR_FIELDS);
+                return Ok(None);
+            }
+            if !data.private_methods().is_empty() {
+                crate::call_census::count(crate::call_census::CTOR_PRIVATE_METHODS);
+                return Ok(None);
+            }
+            if !data.decorator_initializers().is_empty() {
+                crate::call_census::count(crate::call_census::CTOR_DECORATORS);
                 return Ok(None);
             }
             (
-                ir,
+                data.ir.clone(),
                 data.environment,
                 data.realm,
                 data.strict,
                 data.parse_text().cloned(),
             )
         };
-        let (nested_ok, semantic) = ir.nested_gate.get().unwrap_or_else(|| {
-            let gate = (ir.nested_call_eligible(), ir.touches_semantic_control());
-            ir.nested_gate.set(Some(gate));
-            gate
-        });
-        if !nested_ok {
-            return Ok(None);
+        let certified = ir.as_ref().is_some_and(|ir| ir.scope.is_some());
+        if certified {
+            let ir = ir.as_ref().expect("the certified branch has an IR");
+            let (nested_ok, semantic) = ir.nested_gate.get().unwrap_or_else(|| {
+                let gate = (ir.nested_call_eligible(), ir.touches_semantic_control());
+                ir.nested_gate.set(Some(gate));
+                gate
+            });
+            if !nested_ok {
+                crate::call_census::count(crate::call_census::CTOR_INELIGIBLE);
+                return Ok(None);
+            }
+            // construct_inner resets the class-field-initializer depth for a
+            // normal callee before the constructor runs; the prototype read in
+            // `construct_this_object` and the body must both see 0.
+            let saved_field_depth = agent.field_initializer_depth;
+            agent.field_initializer_depth = 0;
+            let this = match crate::function::construct_this_object(agent, callee) {
+                Ok(this) => this,
+                Err(error) => {
+                    agent.field_initializer_depth = saved_field_depth;
+                    return Err(error);
+                }
+            };
+            let mut this_roots = crux::heap::RootScope::new();
+            this_roots.root_value(this);
+            let scope = ir.scope.as_ref().expect("a certified body has a scope");
+            let body_env = match scope.new_body_context(&environment, args) {
+                Ok(Some(context)) => context,
+                Ok(None) => environment,
+                Err(error) => {
+                    agent.field_initializer_depth = saved_field_depth;
+                    return Err(error);
+                }
+            };
+            let function_value = Value::Function(function);
+            agent
+                .roots
+                .execution_context_stack
+                .push(crate::context::ExecutionContext {
+                    function: Some(function_value),
+                    realm,
+                    script_or_module: None,
+                    lexical_environment: body_env,
+                    variable_environment: body_env,
+                    private_environment: None,
+                    source: parse_text,
+                    annex_b_hoistable: Default::default(),
+                    arguments_object: Default::default(),
+                    position: None,
+                });
+            let base = self.stack.len();
+            let control_free = self.is_control_free();
+            let scratch = if control_free {
+                let mut scratch = self.save_scratch();
+                scratch.mark_env_swapped();
+                scratch
+            } else {
+                self.save_scratch_full()
+            };
+            self.stack.resize(base + scope.frame_size, Value::Undefined);
+            for slot in 0..scope.frame_size {
+                let value = if Some(slot) == scope.this_slot {
+                    this
+                } else if slot < scope.arity.min(args.len()) {
+                    args[slot]
+                } else if slot < scope.arity {
+                    Value::Undefined
+                } else if scope.tdz_store.get(slot).copied().unwrap_or(false) {
+                    Value::uninitialized()
+                } else {
+                    Value::Undefined
+                };
+                self.stack[base + slot] = value;
+            }
+            let saved_leaf_base = self.leaf_frame_base;
+            let saved_leaf_offset = self.leaf_frame_offset;
+            self.leaf_frame_base = Some(base);
+            self.leaf_frame_offset = 0;
+            let saved_nested = self.nested_frame;
+            self.nested_frame = None;
+            let saved_call_args = std::mem::take(&mut self.call_args);
+            if scope.arguments_slot.is_some() {
+                self.call_args = args.to_vec();
+            }
+            let saved = (
+                self.lexical_env,
+                self.body_context,
+                self.current_function,
+                self.current_new_target,
+                self.strict,
+                self.pause_ok,
+            );
+            self.pause_ok = false;
+            self.lexical_env = body_env;
+            self.env_stack.reset(body_env);
+            self.body_context = Some(body_env);
+            self.current_function = Some(function_value);
+            self.current_new_target = Some(*callee);
+            self.strict = strict;
+            let outcome = match self.start(agent, ir) {
+                Ok(VmOutcome::Completed(completion)) => {
+                    let result =
+                        crate::eval::dispose_env_resources(agent, &body_env, Ok(completion));
+                    match result {
+                        Ok(completion) => match completion {
+                            Completion::Return(value) => match value.kind() {
+                                ValueKind::Object(_) | ValueKind::Function(_) => Ok(value),
+                                _ => Ok(this),
+                            },
+                            Completion::Normal(_) | Completion::Empty => Ok(this),
+                            Completion::Throw(value) => Err(crate::flow::uncaught_error(value)),
+                            Completion::Break { .. } | Completion::Continue { .. } => {
+                                Err(JsError::new(
+                                    ErrorKind::SyntaxError,
+                                    "Illegal break/continue statement".into(),
+                                ))
+                            }
+                        },
+                        Err(error) => Err(error),
+                    }
+                }
+                Ok(VmOutcome::Suspended(_)) => Err(JsError::new(
+                    ErrorKind::TypeError,
+                    "constructor body suspended unexpectedly".into(),
+                )),
+                Ok(VmOutcome::TailCall(_)) => Err(JsError::new(
+                    ErrorKind::TypeError,
+                    "tail call escaped the driver".into(),
+                )),
+                Ok(VmOutcome::Call) => Err(JsError::new(
+                    ErrorKind::TypeError,
+                    "withdrawn call escaped the driver".into(),
+                )),
+                Ok(VmOutcome::Paused(_)) => Err(JsError::new(
+                    ErrorKind::TypeError,
+                    "constructor body paused unexpectedly".into(),
+                )),
+                Err(error) => {
+                    if agent.pause_in_flight() {
+                        Err(error)
+                    } else {
+                        Err(crate::function::body_error_after_disposal(
+                            agent, &body_env, error,
+                        ))
+                    }
+                }
+            };
+            let (
+                lexical_env,
+                body_context,
+                current_function,
+                current_new_target,
+                saved_strict,
+                saved_pause_ok,
+            ) = saved;
+            self.lexical_env = lexical_env;
+            self.body_context = body_context;
+            self.current_function = current_function;
+            self.current_new_target = current_new_target;
+            self.strict = saved_strict;
+            self.pause_ok = saved_pause_ok;
+            agent.field_initializer_depth = saved_field_depth;
+            self.call_args = saved_call_args;
+            self.nested_frame = saved_nested;
+            self.leaf_frame_base = saved_leaf_base;
+            self.leaf_frame_offset = saved_leaf_offset;
+            if control_free {
+                if semantic {
+                    self.clear_control_state();
+                } else {
+                    self.list_stack.clear();
+                }
+            }
+            self.restore_scratch(scratch);
+            agent.roots.execution_context_stack.pop();
+            return outcome.map(Some);
         }
-        // construct_inner resets the class-field-initializer depth for a
-        // normal callee before the constructor runs; the prototype read in
-        // `construct_this_object` and the body must both see 0.
+        let (this_mode, params, body, declaring_script_or_module, private_environment) = {
+            let Some(data) = agent.ecma_function(&function.id()) else {
+                crate::call_census::count(crate::call_census::CTOR_NO_RECORD);
+                return Ok(None);
+            };
+            (
+                data.this_mode,
+                data.params.clone(),
+                data.body.clone(),
+                data.declaring_script_or_module.clone(),
+                data.private_environment,
+            )
+        };
+        let ir_for_run = ir.filter(|ir| {
+            ir.scope
+                .as_ref()
+                .is_none_or(|scope| scope.context_names.is_empty())
+        });
+        if ir_for_run.is_some() {
+            crate::call_census::count(crate::call_census::CTOR_ENV_IR);
+        } else {
+            crate::call_census::count(crate::call_census::CTOR_ENV_AST);
+        }
+        let semantic = if let Some(ir) = &ir_for_run {
+            let (nested_ok, semantic) = ir.nested_gate.get().unwrap_or_else(|| {
+                let gate = (ir.nested_call_eligible(), ir.touches_semantic_control());
+                ir.nested_gate.set(Some(gate));
+                gate
+            });
+            if !nested_ok {
+                crate::call_census::count(crate::call_census::CTOR_INELIGIBLE);
+                return Ok(None);
+            }
+            semantic
+        } else {
+            false
+        };
         let saved_field_depth = agent.field_initializer_depth;
         agent.field_initializer_depth = 0;
         let this = match crate::function::construct_this_object(agent, callee) {
@@ -6445,156 +6892,168 @@ impl Vm {
         };
         let mut this_roots = crux::heap::RootScope::new();
         this_roots.root_value(this);
-        let scope = ir.scope.as_ref().expect("a certified body has a scope");
-        let body_env = match scope.new_body_context(&environment, args) {
-            Ok(Some(context)) => context,
-            Ok(None) => environment,
-            Err(error) => {
-                agent.field_initializer_depth = saved_field_depth;
-                return Err(error);
-            }
-        };
         let function_value = Value::Function(function);
+        let old_env = environment;
+        let function_env = crate::env::new_function_environment(
+            Some(old_env),
+            function_value,
+            *callee,
+            this_mode == crate::function::ThisMode::Lexical,
+        );
+        let caller_script_or_module = agent
+            .running_context()
+            .ok()
+            .and_then(|context| context.script_or_module.clone());
+        let script_or_module = declaring_script_or_module.or(caller_script_or_module);
+        let source = parse_text.or_else(|| {
+            agent
+                .running_context()
+                .ok()
+                .and_then(|context| context.source.clone())
+        });
         agent
             .roots
             .execution_context_stack
             .push(crate::context::ExecutionContext {
                 function: Some(function_value),
                 realm,
-                script_or_module: None,
-                lexical_environment: body_env,
-                variable_environment: body_env,
-                private_environment: None,
-                source: parse_text,
+                script_or_module,
+                lexical_environment: function_env,
+                variable_environment: function_env,
+                private_environment,
+                source,
                 annex_b_hoistable: Default::default(),
                 arguments_object: Default::default(),
                 position: None,
             });
-        let base = self.stack.len();
-        let control_free = self.is_control_free();
-        let scratch = if control_free {
-            let mut scratch = self.save_scratch();
-            scratch.mark_env_swapped();
-            scratch
-        } else {
-            self.save_scratch_full()
-        };
-        self.stack.resize(base + scope.frame_size, Value::Undefined);
-        for slot in 0..scope.frame_size {
-            let value = if Some(slot) == scope.this_slot {
-                this
-            } else if slot < scope.arity.min(args.len()) {
-                args[slot]
-            } else if slot < scope.arity {
-                Value::Undefined
-            } else if scope.tdz_store.get(slot).copied().unwrap_or(false) {
-                Value::uninitialized()
-            } else {
-                Value::Undefined
-            };
-            self.stack[base + slot] = value;
-        }
-        let saved_leaf_base = self.leaf_frame_base;
-        let saved_leaf_offset = self.leaf_frame_offset;
-        self.leaf_frame_base = Some(base);
-        self.leaf_frame_offset = 0;
-        let saved_nested = self.nested_frame;
-        self.nested_frame = None;
-        let saved_call_args = std::mem::take(&mut self.call_args);
-        if scope.arguments_slot.is_some() {
-            self.call_args = args.to_vec();
-        }
-        let saved = (
-            self.lexical_env,
-            self.body_context,
-            self.current_function,
-            self.current_new_target,
-            self.strict,
-            self.pause_ok,
-        );
-        self.pause_ok = false;
-        self.lexical_env = body_env;
-        self.env_stack.reset(body_env);
-        self.body_context = Some(body_env);
-        self.current_function = Some(function_value);
-        self.current_new_target = Some(*callee);
-        self.strict = strict;
-        let outcome = match self.start(agent, &ir) {
-            Ok(VmOutcome::Completed(completion)) => {
-                let result = crate::eval::dispose_env_resources(agent, &body_env, Ok(completion));
-                match result {
-                    Ok(completion) => match completion {
-                        Completion::Return(value) => match value.kind() {
-                            ValueKind::Object(_) | ValueKind::Function(_) => Ok(value),
-                            _ => Ok(this),
-                        },
-                        Completion::Normal(_) | Completion::Empty => Ok(this),
-                        Completion::Throw(value) => Err(crate::flow::uncaught_error(value)),
-                        Completion::Break { .. } | Completion::Continue { .. } => {
-                            Err(JsError::new(
-                                ErrorKind::SyntaxError,
-                                "Illegal break/continue statement".into(),
-                            ))
+        let result = (|| -> Result<Value, JsError> {
+            function_env.bind_this_value(this)?;
+            crate::function::function_declaration_instantiation(
+                agent,
+                &function_value,
+                &params,
+                &body,
+                this_mode,
+                strict,
+                args,
+                &function_env,
+            )?;
+            let completed = match &ir_for_run {
+                Some(ir) => {
+                    let body_env = agent.running_context()?.lexical_environment;
+                    let control_free = self.is_control_free();
+                    let scratch = if control_free {
+                        let mut scratch = self.save_scratch();
+                        scratch.mark_env_swapped();
+                        scratch
+                    } else {
+                        self.save_scratch_full()
+                    };
+                    let saved = (
+                        self.lexical_env,
+                        self.body_context,
+                        self.current_function,
+                        self.current_new_target,
+                        self.strict,
+                        self.pause_ok,
+                    );
+                    let saved_call_args = std::mem::take(&mut self.call_args);
+                    let saved_nested = self.nested_frame;
+                    let saved_leaf_base = self.leaf_frame_base;
+                    let saved_leaf_offset = self.leaf_frame_offset;
+                    self.pause_ok = false;
+                    self.lexical_env = body_env;
+                    self.env_stack.reset(body_env);
+                    self.body_context = None;
+                    self.current_function = Some(function_value);
+                    self.current_new_target = Some(*callee);
+                    self.strict = strict;
+                    self.nested_frame = None;
+                    self.leaf_frame_base = None;
+                    self.leaf_frame_offset = 0;
+                    let outcome = self.start(agent, ir);
+                    let (
+                        lexical_env,
+                        body_context,
+                        current_function,
+                        current_new_target,
+                        saved_strict,
+                        saved_pause_ok,
+                    ) = saved;
+                    self.lexical_env = lexical_env;
+                    self.body_context = body_context;
+                    self.current_function = current_function;
+                    self.current_new_target = current_new_target;
+                    self.strict = saved_strict;
+                    self.pause_ok = saved_pause_ok;
+                    self.call_args = saved_call_args;
+                    self.nested_frame = saved_nested;
+                    self.leaf_frame_base = saved_leaf_base;
+                    self.leaf_frame_offset = saved_leaf_offset;
+                    if control_free {
+                        if semantic {
+                            self.clear_control_state();
+                        } else {
+                            self.list_stack.clear();
                         }
-                    },
-                    Err(error) => Err(error),
+                    }
+                    self.restore_scratch(scratch);
+                    match outcome {
+                        Ok(VmOutcome::Completed(completion)) => {
+                            crate::eval::dispose_env_resources(agent, &body_env, Ok(completion))?
+                        }
+                        Ok(VmOutcome::Suspended(_)) => {
+                            return Err(JsError::new(
+                                ErrorKind::TypeError,
+                                "constructor body suspended unexpectedly".into(),
+                            ));
+                        }
+                        Ok(VmOutcome::TailCall(_)) => {
+                            return Err(JsError::new(
+                                ErrorKind::TypeError,
+                                "tail call escaped the driver".into(),
+                            ));
+                        }
+                        Ok(VmOutcome::Call) => {
+                            return Err(JsError::new(
+                                ErrorKind::TypeError,
+                                "withdrawn call escaped the driver".into(),
+                            ));
+                        }
+                        Ok(VmOutcome::Paused(_)) => {
+                            return Err(JsError::new(
+                                ErrorKind::TypeError,
+                                "constructor body paused unexpectedly".into(),
+                            ));
+                        }
+                        Err(error) => {
+                            if agent.pause_in_flight() {
+                                return Err(error);
+                            }
+                            return Err(crate::function::body_error_after_disposal(
+                                agent, &body_env, error,
+                            ));
+                        }
+                    }
                 }
+                None => crate::eval::eval_statement_list(agent, &body.stmts, strict)?,
+            };
+            match completed {
+                Completion::Return(value) => match value.kind() {
+                    ValueKind::Object(_) | ValueKind::Function(_) => Ok(value),
+                    _ => Ok(this),
+                },
+                Completion::Normal(_) | Completion::Empty => Ok(this),
+                Completion::Throw(value) => Err(crate::flow::uncaught_error(value)),
+                Completion::Break { .. } | Completion::Continue { .. } => Err(JsError::new(
+                    ErrorKind::SyntaxError,
+                    "Illegal break/continue statement".into(),
+                )),
             }
-            Ok(VmOutcome::Suspended(_)) => Err(JsError::new(
-                ErrorKind::TypeError,
-                "constructor body suspended unexpectedly".into(),
-            )),
-            Ok(VmOutcome::TailCall(_)) => Err(JsError::new(
-                ErrorKind::TypeError,
-                "tail call escaped the driver".into(),
-            )),
-            Ok(VmOutcome::Call) => Err(JsError::new(
-                ErrorKind::TypeError,
-                "withdrawn call escaped the driver".into(),
-            )),
-            Ok(VmOutcome::Paused(_)) => Err(JsError::new(
-                ErrorKind::TypeError,
-                "constructor body paused unexpectedly".into(),
-            )),
-            Err(error) => {
-                if agent.pause_in_flight() {
-                    Err(error)
-                } else {
-                    Err(crate::function::body_error_after_disposal(
-                        agent, &body_env, error,
-                    ))
-                }
-            }
-        };
-        let (
-            lexical_env,
-            body_context,
-            current_function,
-            current_new_target,
-            saved_strict,
-            saved_pause_ok,
-        ) = saved;
-        self.lexical_env = lexical_env;
-        self.body_context = body_context;
-        self.current_function = current_function;
-        self.current_new_target = current_new_target;
-        self.strict = saved_strict;
-        self.pause_ok = saved_pause_ok;
+        })();
         agent.field_initializer_depth = saved_field_depth;
-        self.call_args = saved_call_args;
-        self.nested_frame = saved_nested;
-        self.leaf_frame_base = saved_leaf_base;
-        self.leaf_frame_offset = saved_leaf_offset;
-        if control_free {
-            if semantic {
-                self.clear_control_state();
-            } else {
-                self.list_stack.clear();
-            }
-        }
-        self.restore_scratch(scratch);
         agent.roots.execution_context_stack.pop();
-        outcome.map(Some)
+        result.map(Some)
     }
 
     /// Perform a call recorded by [`Vm::fast_call_core`] and land its result
@@ -6646,6 +7105,9 @@ impl Vm {
                         Ok(Some(value)) => Ok(value),
                         Ok(None) => {
                             let args = &self.stack[arg_start..arg_start + argc];
+                            crate::call_census::mark_call_origin(
+                                crate::call_census::ORIGIN_VM_FALLBACK,
+                            );
                             crate::function::call_inner(agent, &callee, this, args)
                         }
                         Err(error) => Err(error),
@@ -6668,9 +7130,19 @@ impl Vm {
                         crux::function::FunctionKind::Builtin {
                             call: Some(native), ..
                         } => native(agent as *mut Agent as *mut (), &this, args),
-                        _ => crate::function::call_inner(agent, &callee, this, args),
+                        _ => {
+                            crate::call_census::mark_call_origin(
+                                crate::call_census::ORIGIN_VM_FALLBACK,
+                            );
+                            crate::function::call_inner(agent, &callee, this, args)
+                        }
                     },
-                    _ => crate::function::call_inner(agent, &callee, this, args),
+                    _ => {
+                        crate::call_census::mark_call_origin(
+                            crate::call_census::ORIGIN_VM_FALLBACK,
+                        );
+                        crate::function::call_inner(agent, &callee, this, args)
+                    }
                 }
             }
         };

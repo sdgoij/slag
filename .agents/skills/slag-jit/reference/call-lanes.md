@@ -737,3 +737,25 @@ Traps this lane added:
   constructor/field-initializer, tail/super-call, and non-certified constructor
   shapes decline to the pooled funnel. Keep the gate conservative: a wrong answer
   here shows up as a caller's control state or `args` vector leaking.
+- **Env-path constructors mirror `ordinary_construct`'s slow branch, not a
+  simplification.** `Vm::run_nested_construct` builds the FunctionEnv with
+  `new_target == callee`, binds `this`, runs `function_declaration_instantiation`,
+  runs scope-less IR when `ir.scope.context_names` is empty (else the AST walk),
+  and applies disposal + the base return rule. Derived constructors, instance
+  fields, private methods, decorators, and class field initializers still decline.
+- **Bound chains unwrap by prepending inner bound args and keeping the innermost
+  bound `this`**; root target/this/args, push the combined args on the Vm stack,
+  and fall back unchanged when the innermost target is ineligible.
+- **Host/builtin-originated calls re-enter the innermost `ACTIVE_RUNS` Vm via a
+  raw pointer** (`current_active_vm`, `try_host_nested_call`, `try_host_leaf_entry`).
+  The caller activation is suspended in the helper and every field the nested
+  lane touches is saved/restored (`VmScratch`/`SavedControl`), mirroring the
+  `JitCallContext::vm` discipline; the leaf entry additionally requires
+  `can_inline_leaf()` and stack headroom (`run_jit_body` reserves to
+  `stack_cap`). `call_census::mark_call_origin` tags VM-fallback/bound-forward
+  origins so they are not retried as host calls; the tag is active only under
+  `SLAG_CALL_CENSUS`, so an untagged fallback just repeats a declined gate.
+- **`TailCall*` bodies cannot nest yet.** `tail_prepare_ordinary`/
+  `tail_call_self_rebind` call `Vm::reset`, which clears the shared Vm's value
+  stack and `Vm::cold` (`SavedControl`) — pdfjs's 143k remaining pool takes are
+  this family; fixing it needs reset isolation, not a gate relaxation.

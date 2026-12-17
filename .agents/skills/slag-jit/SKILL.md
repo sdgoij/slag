@@ -154,7 +154,11 @@ Each of these has a section in the file named; none is guessable from the code.
   `run_nested_call`/`run_nested_construct` mirror `ordinary_call`'s env path and
   `ordinary_construct`'s certified path. The compiled `EnterTry` fast path must
   also write `TryFrame::saved_strict` (an unwritten bool byte tripped LLVM's
-  validity trap as a `Vec<TryFrame>::remove` panic in gbemu).
+  validity trap as a `Vec<TryFrame>::remove` panic in gbemu). The lane also
+  covers env-path constructors, bound-chain unwrap, and host callbacks on the
+  active Vm via `current_active_vm`/`try_host_nested_call`/`try_host_leaf_entry`;
+  `TailCall*` bodies still take the pooled funnel because `Vm::reset` would
+  destroy the shared Vm's stack and `SavedControl`.
 - **Nothing may deopt inside a fused construct argument run** (`opt-tier.md`
   §39): the `ArgsBase; <args>; ArgsPush*; Construct` fusion drops the VM's
   argument boundary, so a guard on a step in the run resumes the interpreter

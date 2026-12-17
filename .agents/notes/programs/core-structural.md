@@ -258,7 +258,20 @@ phase-1 expectation are revised.
   host-originated calls without a caller Vm, generators/async, class constructors
   and derived/field constructors, cross-realm, debug-attached, terminating,
   tail-call/`SuperCall`/`Yield`/`Await`, non-certified constructors.
-- **Next**: remove the remaining pooled-Vm shapes (host/builtin-originated calls via
-  a shared activation Vm, non-certified constructors, class/derived constructs) and
-  consolidate the five leaf lanes onto the shared activation model. P3 capture/
-  simple-loop work remains a contained follow-up.
+- **Phase 6 slice 2 landed 2026-12-17**: env-path constructors (`run_nested_construct`
+  mirrors `ordinary_construct`'s slow branch), bound-chain unwrap in
+  `run_nested_call`, and host/builtin callbacks on the innermost active Vm
+  (`current_active_vm`, `try_host_nested_call`, `try_host_leaf_entry`; call-origin
+  tags keep VM-fallback/bound-forward origins off the host retry). Census: box2d
+  `pool_take` 283k→1, typescript 39.6k→1, pdfjs 149k→143k, code-load 329→292.
+  Octane neutral (box2d −0.7%, pdfjs +0.1%, typescript +0.3%; controls ±3%),
+  corpus subset +0.9% with a `spread_assign` +4–6% layout swing on zero lane
+  activity. Gates green. Remaining pooled shapes: `TailCall*` bodies (pdfjs 143k,
+  needs reset isolation), derived/fields/private/decorator constructors, class
+  field initializers, generators/async, cross-realm, debug-attached, terminating,
+  `SuperCall`/`Yield`/`Await`, eval/script/module entries.
+- **Next**: make `TailCall*` frame replacement safe on a shared Vm (stop
+  `Vm::reset` from destroying the caller's stack/`SavedControl`) to close pdfjs's
+  143k, then cover base-class constructors with instance fields; then consolidate
+  the leaf lanes onto the shared activation model. P3 capture/simple-loop work
+  remains a contained follow-up.

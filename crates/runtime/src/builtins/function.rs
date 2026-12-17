@@ -548,7 +548,10 @@ fn apply(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsErr
     if matches!(arg_array.kind(), ValueKind::Undefined | ValueKind::Null) {
         return match try_fast_call(agent, &func, this_arg, &[]) {
             Some(result) => result,
-            None => crate::function::call(agent, &func, this_arg, &[]),
+            None => {
+                crate::call_census::mark_call_origin(crate::call_census::ORIGIN_APPLY);
+                crate::function::call(agent, &func, this_arg, &[])
+            }
         };
     }
     let arg_list = create_list_from_array_like(agent, &arg_array)?;
@@ -557,7 +560,10 @@ fn apply(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsErr
     roots.root_slice(&arg_list);
     match try_fast_call(agent, &func, this_arg, &arg_list) {
         Some(result) => result,
-        None => crate::function::call(agent, &func, this_arg, &arg_list),
+        None => {
+            crate::call_census::mark_call_origin(crate::call_census::ORIGIN_APPLY);
+            crate::function::call(agent, &func, this_arg, &arg_list)
+        }
     }
 }
 
@@ -574,7 +580,10 @@ fn call_method(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value,
     let rest = args.get(1..).unwrap_or(&[]);
     match try_fast_call(agent, &func, this_arg, rest) {
         Some(result) => result,
-        None => crate::function::call(agent, &func, this_arg, rest),
+        None => {
+            crate::call_census::mark_call_origin(crate::call_census::ORIGIN_APPLY);
+            crate::function::call(agent, &func, this_arg, rest)
+        }
     }
 }
 
@@ -625,7 +634,10 @@ impl CallbackVm {
             Some(result) => result,
             None => match try_builtin_call(agent, callee, this, args) {
                 Some(result) => result,
-                None => crate::function::call(agent, callee, this, args),
+                None => {
+                    crate::call_census::mark_call_origin(crate::call_census::ORIGIN_CALLBACK);
+                    crate::function::call(agent, callee, this, args)
+                }
             },
         }
     }
@@ -799,6 +811,21 @@ fn try_leaf_call_cached(
             entry
         }
     };
+    let interpreted = entry.ir.steps.len() <= crate::ir::CALLBACK_INTERPRET_AT_MOST_STEPS;
+    if slot.is_none()
+        && let Some(vm) = crate::ir::current_active_vm()
+        && let Some(result) = crate::ir::Vm::try_host_leaf_entry(
+            vm,
+            agent,
+            &entry,
+            func,
+            this_arg,
+            arg_list,
+            interpreted,
+        )
+    {
+        return Some(result);
+    }
     let env = {
         let Ok(context) = agent.running_context() else {
             return None;
@@ -810,7 +837,10 @@ fn try_leaf_call_cached(
             vm.rebind(env, entry.strict);
             vm
         }
-        None => agent.take_vm(env, entry.strict),
+        None => {
+            crate::call_census::count(crate::call_census::POOL_LEAF);
+            agent.take_vm(env, entry.strict)
+        }
     };
     // GC-2: the leaf's arguments and result live on this pooled Vm's
     // stack, which the precise tracer cannot see — register the Vm as an
@@ -831,7 +861,6 @@ fn try_leaf_call_cached(
     // three-step body does not repay (21.0 ms against 18.1 ms on
     // `opcost/array_for_each`'s shape). Above the threshold the compiled body
     // is the winner and keeps the lane.
-    let interpreted = entry.ir.steps.len() <= crate::ir::CALLBACK_INTERPRET_AT_MOST_STEPS;
     let result = {
         vm.stack.push(this_arg);
         vm.stack.push(*func);

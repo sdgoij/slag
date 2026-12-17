@@ -277,7 +277,10 @@ pub fn call_async_function(
                 // call used to build a fresh `Vm` and drop it, so every call
                 // paid an allocation and a free of that reservation (490 ns
                 // measured). A pooled Vm keeps the capacity between calls.
-                vm: Some(agent.take_vm(run_env, data.strict)),
+                vm: Some({
+                    crate::call_census::count(crate::call_census::POOL_ASYNC);
+                    agent.take_vm(run_env, data.strict)
+                }),
                 body,
                 context,
                 promise: capability.promise,
