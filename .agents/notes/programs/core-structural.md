@@ -225,6 +225,11 @@ phase-1 expectation are revised.
   `home_object`/`resolver` regressed VM `builtins/promise_churn` +28–44% (every resolving
   function uses resolver and paid an extra 64 B box; total 592 vs 560). Patch at
   `scratch/funcext.patch`, not carried.
-- **Next**: Phase 5 — lazy authoritative `Props` store (the 160 B inline vector; target object
-  ~184–200 B), and revisit the immutable function-record split with a different lever than boxing
-  these two fields. P3 capture/simple-loop work remains a contained follow-up.
+- **Phase 5 `PropertyKind` compaction attempted and reverted 2026-12-17**: canonical
+  `Value::Undefined` accessor sentinel shrank `Property` 40→32 B and `JsObject` 368→352 B
+  (class 384→368) with green gates, but VM `objects/many_objects_read` regressed +6.3% in the JIT
+  (20 interleaved reps; register flat). Patch at `scratch/propcompact.patch`, not carried.
+  Phase 5 boxing/shrinking levers have not paid beyond the landed `ObjectExt` slice.
+- **Next**: decide whether to close phase 5 at the `ObjectExt` result and move to phase 6
+  (activation/call model), or try a different object lever (e.g. the immutable function-record split
+  with a non-boxing design). P3 capture/simple-loop work remains a contained follow-up.

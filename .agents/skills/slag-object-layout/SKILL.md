@@ -28,8 +28,8 @@ padding) after the 2026-12-17 `ObjectExt` slice: `kind` 16, `id` 8, the hot
 `Cell`-handles, `in_fields` 64, `properties` 160 (`Props`: two inline
 `(PropertyKey 16, Property 40)` entries + len + the `Vec`), `property_index`
 inline, plus the small tails. `private_elements`/`boxed`/`internal_fields` live
-in a lazily allocated `ObjectExt` (56 B payload, class 64) that fresh objects
-never allocate. A guard test pinning the payload size (currently 368) is the
+in a lazily allocated `ObjectExt` (56 B payload, class 80 with header) that fresh
+objects never allocate. A guard test pinning the payload size (currently 368) is the
 cheap way to notice a layout regression.
 
 ## 2. The trap: shrinking a field is speed-neutral
@@ -67,6 +67,13 @@ A smaller `Property` (40 -> ~24) shrinks every property-vector entry and
 `SmallProps`, so if it pays it pays as **cache density on reads**, not as a
 cheaper allocation. Judge it against read-heavy rows
 (`objects/many_objects_read`, `opcost/prop_read`), never a create loop.
+
+The 2026-12-17 attempt shrank `Property` 40→32 B by canonicalizing absent
+accessor halves to `Value::Undefined` (`JsObject` 368→352, class 384→368). It
+passed all gates but VM `objects/many_objects_read` regressed **+6.3%** in the
+JIT over 20 interleaved reps (register tier flat) and was reverted
+(`scratch/propcompact.patch`). Smaller entries do not automatically pay; the
+JIT code layout/immediate changes can dominate a tight member-read loop.
 
 ## 4. Measuring a layout change
 

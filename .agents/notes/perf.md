@@ -371,3 +371,19 @@ every promise-resolving function uses `resolver`, so it paid an extra 64-byte
 1238, jit 435, corpus 83 `mismatches=0`), but the slice is reverted and not
 carried; patch kept at `scratch/funcext.patch`. The object/closure split needs
 a different lever than boxing these two fields.
+
+## 2026-12-17 — phase 5 attempt: compact PropertyKind (reverted)
+
+Canonicalized absent accessor halves to `Value::Undefined` instead of
+`Option<Value>`: `PropertyKind` 32→24 B, `Property` 40→32 B, entry 56→48 B,
+`Props` 160→144 B, `JsObject` 368→352 B payload (class 384→368) and `Function`
+536→520 B (class 560→544). Only `object.rs` plus snapshot/accessor consumers
+changed; no `Map`/JIT source/format changes. Gates were green (crux 320,
+runtime 1238, jit 435, corpus 83 rows `mismatches=0`, clippy/fmt), but the VM
+A/B against `7825343a` regressed `objects/many_objects_read` in the JIT:
+8.43→8.96 ms median over 20 interleaved single-row reps (+6.3%; the 12-rep
+row-set run was +10.1% JIT, register tier +0.4%). Other targets were neutral
+(`construct_churn` −0.8%, `own_read` −0.9%, `warm_store` −0.5%, `obj_prop`
++0.6%). Reverted per the kill criterion; patch kept at
+`scratch/propcompact.patch`. Phase 5's boxing/shrinking levers have not paid;
+see the object-layout skill for the read-density trap.
