@@ -632,3 +632,24 @@ jitless object-path regressions, and recent slices' "within noise" acceptances
 added to that. Gate future slices against a pinned baseline binary (not only
 the previous commit), and do not accept an unexplained regression without a
 mechanism.
+
+### Follow-up experiment: outline the register-loop bits (negative)
+
+Tried three same-session variants on head and measured 8-rep interleaved
+`own_read` (jitless), `spread_assign`, `warm_store`, `proto_read`,
+`globals/declarative_read`, `strings/concat_loop` (jitless + jit), and
+`opcost --jitless` against month/head:
+
+| variant | own_read | spread | warm | proto | decl | concat jl/jit | opcost jl |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| month | 27.0 | 59.6 | 63.8 | 65.9 | 13.1 | 7.1 / 5.1 | 81 |
+| head | 32.9 | 67.0 | 68.2 | 69.7 | 13.7 | 2.7 / 1.1 | 90 |
+| A: `builder_unwind` cold + `#[inline(never)]` | 32.0 | 62.7 | 65.7 | 68.4 | 12.5 | 2.6 / 1.1 | 94 |
+| B: A + out-of-line `builder_length_slow` | 32.0 | 64.2 | 66.8 | 68.6 | 13.9 | 2.6 / 1.0 | 92 |
+| C: dispatcher `run_leaf_ops_inner` `#[inline(never)]` | 34.5 | 62.7 | 75.4 | 70.0 | 13.5 | 2.8 / 1.1 | 98 |
+
+None recovers the interpreter cost; the layout/codegen sensitivity lives in
+the ~21 KB register-loop dispatch itself (C shrinks `run_leaf_body` 23.8→3.3 KB
+but is slower), not in the two small new helpers. A/B/C reverted; `vm.rs`
+unchanged. Continuing to chase this by moving helper boundaries is not paying
+— the lever is a structural reduction of the register-dispatch hot path.
