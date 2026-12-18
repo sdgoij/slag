@@ -1008,6 +1008,15 @@ pub(crate) fn create_list_from_array_like(
             "CreateListFromArrayLike called on non-object".into(),
         ));
     }
+    // `apply(this, arguments)` is a common ES5 forwarding shape; an arguments
+    // object without mapped parameter bindings has its indices as own data
+    // properties, so read them directly instead of boxing an index string and
+    // walking the exotic [[Get]] hooks per element.
+    if let ValueKind::Object(obj) = value.kind()
+        && let Some(values) = obj.arguments_fast_list()
+    {
+        return Ok(values);
+    }
     let length = get_property_key(agent, value, &PropertyKey::from_utf8("length"), *value)?;
     let length = to_length(to_number(&length)?);
     // The list is built before the call; a `ToLength`-sized preallocation
@@ -1159,6 +1168,59 @@ mod tests {
         // apply with a non-object argArray is a TypeError.
         errors("(function () {}).apply(null, 'x')");
         errors("Function.prototype.call.call(1)");
+    }
+
+    #[test]
+    fn apply_forwards_arguments_objects() {
+        assert_eq!(
+            value(
+                "var f = function () { return (function (a, b) { return a * 10 + b; }).apply(null, arguments); }; f(4, 5)"
+            )
+            .as_number(),
+            Some(45.0)
+        );
+        // A sloppy mapped arguments object (formals present): the mapping
+        // still aliases the parameters while apply forwards the values.
+        assert_eq!(
+            value(
+                "var g = function (a, b) { var r = (function (x, y) { return x * 10 + y; }).apply(null, arguments); a = 7; return r + arguments[0] * 100; }; g(6, 7)"
+            )
+            .as_number(),
+            Some(767.0)
+        );
+        assert_eq!(
+            value(
+                "var h = function () { 'use strict'; return (function (a, b) { return a + b; }).apply(null, arguments); }; h(8, 9)"
+            )
+            .as_number(),
+            Some(17.0)
+        );
+        assert_eq!(
+            value(
+                "var k = function () { arguments[1] = 9; return (function (a, b) { return a * 10 + b; }).apply(null, arguments); }; k(4, 5)"
+            )
+            .as_number(),
+            Some(49.0)
+        );
+    }
+
+    #[test]
+    fn deleting_mapped_arguments_properties_before_any_set() {
+        let text = |source: &str| value(source).as_string().map(|text| text.to_string_lossy());
+        assert_eq!(
+            text(
+                "(function f(a){ delete arguments[0]; return [String(arguments[0]), '0' in arguments].join(','); })(1)"
+            ),
+            Some("undefined,false".to_string())
+        );
+        assert_eq!(
+            text("(function f(){ delete arguments.length; return String(arguments.length); })()"),
+            Some("undefined".to_string())
+        );
+        assert_eq!(
+            text("(function f(a){ delete arguments[0]; a = 5; return String(arguments[0]); })(1)"),
+            Some("undefined".to_string())
+        );
     }
 
     #[test]

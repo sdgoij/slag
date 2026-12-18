@@ -3962,7 +3962,7 @@ fn write_arguments(
             "its kind is not the one this record is for",
         ));
     };
-    let mapped = slots.parameter_map.is_some();
+    let mapped = slots.is_mapped();
     let count = arguments_element_count(&object)?;
     body.push(REC_ARGUMENTS);
     body.push(u8::from(mapped));
@@ -7440,6 +7440,10 @@ mod tests {
             panic!("a restored arguments object is still an arguments exotic");
         };
         assert!(
+            !slots.is_mapped(),
+            "a strict body's object is the unmapped form"
+        );
+        assert!(
             slots.parameter_map.is_none(),
             "a strict body's object has no parameter map"
         );
@@ -7504,6 +7508,10 @@ mod tests {
             panic!("a restored mapped arguments object is still an arguments exotic");
         };
         assert!(
+            slots.is_mapped(),
+            "a sloppy simple-parameter body's object is still the mapped form"
+        );
+        assert!(
             slots.parameter_map.is_some(),
             "a sloppy simple-parameter body's object keeps its parameter map"
         );
@@ -7540,6 +7548,63 @@ mod tests {
             Some(2.0),
             "an index no parameter covers does not write one"
         );
+    }
+
+    /// A mapped arguments object with zero formals and a deleted small index
+    /// still travels as the mapped form, and the deleted index comes back
+    /// absent rather than as `undefined`.
+    #[test]
+    fn a_mapped_arguments_object_without_formals_round_trips() {
+        let mut isolate = api::Isolate::new();
+        let context = api::Context::new(&mut isolate).expect("a realm");
+        let realm = *context.realm();
+        let value = context
+            .try_eval("(function () { var a = arguments; delete a[0]; return a; })(1, 2)")
+            .expect("a mapped arguments object")
+            .into_value();
+
+        let back = round_trip(&isolate, &realm, value);
+        let back = back.as_object().expect("an object");
+        let ObjectKind::Arguments(slots) = &back.kind else {
+            panic!("a restored mapped arguments object is still an arguments exotic");
+        };
+        assert!(
+            slots.is_mapped(),
+            "a sloppy zero-formal wrapper's arguments object is the mapped form"
+        );
+        let read = |source: &str| run_restored(&isolate, &realm, Value::Object(back), source);
+        assert_eq!(read("restored.length").as_number(), Some(2.0));
+        assert_eq!(read("0 in restored").as_boolean(), Some(false));
+        assert!(read("restored[0]").is_undefined());
+        assert_eq!(read("1 in restored").as_boolean(), Some(true));
+        assert_eq!(read("restored[1]").as_number(), Some(2.0));
+    }
+
+    /// The mapped form with zero formals and zero passed arguments: no
+    /// indices, an empty length, and still the mapped exotic.
+    #[test]
+    fn a_mapped_arguments_object_with_no_args_round_trips() {
+        let mut isolate = api::Isolate::new();
+        let context = api::Context::new(&mut isolate).expect("a realm");
+        let realm = *context.realm();
+        let value = context
+            .try_eval("(function () { return arguments; })()")
+            .expect("a mapped arguments object")
+            .into_value();
+
+        let back = round_trip(&isolate, &realm, value);
+        let back = back.as_object().expect("an object");
+        let ObjectKind::Arguments(slots) = &back.kind else {
+            panic!("a restored mapped arguments object is still an arguments exotic");
+        };
+        assert!(
+            slots.is_mapped(),
+            "a sloppy zero-formal wrapper's arguments object is the mapped form"
+        );
+        let read = |source: &str| run_restored(&isolate, &realm, Value::Object(back), source);
+        assert_eq!(read("restored.length").as_number(), Some(0.0));
+        assert_eq!(read("0 in restored").as_boolean(), Some(false));
+        assert!(read("restored[0]").is_undefined());
     }
 
     #[test]

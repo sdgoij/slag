@@ -396,12 +396,13 @@ impl Map {
 /// so a slot can never name a map the prune dropped.
 struct EmptyMapCache {
     direct: Vec<EmptyMapSlot>,
-    entries: Vec<(Option<u64>, Handle<Map>)>,
+    entries: Vec<(u64, Handle<Map>)>,
 }
 
 /// One direct-mapped slot, 16 bytes so the whole table stays a few cache
 /// lines. `map: None` marks the slot empty (object ids can be any `u64`,
-/// including 0); `key` is `u64::MAX` for the null prototype, which has no id.
+/// including 0); `key` carries the prototype identity and the arguments-kind
+/// bit.
 #[derive(Clone, Copy)]
 struct EmptyMapSlot {
     key: u64,
@@ -412,8 +413,21 @@ struct EmptyMapSlot {
 /// handful of slots would do — the size only spreads distinct prototypes.
 const EMPTY_MAP_DIRECT_SLOTS: usize = 64;
 
-fn empty_map_key(prototype: Option<Handle<JsObject>>) -> u64 {
-    prototype.map(|p| p.id()).unwrap_or(u64::MAX)
+/// The top bit of an empty-map cache key marks the Arguments exotic's shape.
+/// Object ids are dense increasing integers and the null prototype keeps its
+/// own reserved key, so reserving bit 63 keeps every (prototype, kind) pair
+/// distinct without changing the slot layout.
+const ARGUMENTS_MAP_KEY_BIT: u64 = 1 << 63;
+
+fn empty_map_key(prototype: Option<Handle<JsObject>>, arguments: bool) -> u64 {
+    let proto = prototype
+        .map(|p| p.id() & !ARGUMENTS_MAP_KEY_BIT)
+        .unwrap_or(!ARGUMENTS_MAP_KEY_BIT);
+    if arguments {
+        proto | ARGUMENTS_MAP_KEY_BIT
+    } else {
+        proto
+    }
 }
 
 impl EmptyMapCache {
@@ -461,7 +475,7 @@ impl EmptyMapCache {
         // the same thing an insert does.
         for index in 0..self.entries.len() {
             let (key, map) = self.entries[index];
-            self.fill(key.unwrap_or(u64::MAX), map);
+            self.fill(key, map);
         }
     }
 }
@@ -476,11 +490,30 @@ fn with_empty_map_cache<R>(body: impl FnOnce(&std::cell::RefCell<EmptyMapCache>)
 /// same prototype share one empty map; objects with different prototypes
 /// (including null vs. null) get separate maps.
 pub fn canonical_empty_map(prototype: Option<Handle<JsObject>>) -> Handle<Map> {
+    canonical_empty_map_of_kind(prototype, false)
+}
+
+/// Get or create the canonical empty map for an Arguments exotic object.
+///
+/// Arguments objects carry populated maps whose in-object fields can be stale
+/// for mapped indices (the parameter-map accessors own those reads), so a
+/// compiled member probe that validates by map id must never see an ordinary
+/// object share their shape. The map itself is an empty shape like
+/// [`canonical_empty_map`]; only the cache key and its transition tree are
+/// separate.
+pub fn canonical_arguments_empty_map(prototype: Option<Handle<JsObject>>) -> Handle<Map> {
+    canonical_empty_map_of_kind(prototype, true)
+}
+
+fn canonical_empty_map_of_kind(
+    prototype: Option<Handle<JsObject>>,
+    arguments: bool,
+) -> Handle<Map> {
     // Every constructor that takes a prototype funnels through here, so this
     // is where a new link is registered with the elements protector before any
     // child can record a clean-chain verdict against it.
     crate::object::mark_prototype(prototype.as_ref());
-    let key = empty_map_key(prototype);
+    let key = empty_map_key(prototype, arguments);
     // The cache lookup must not hold its borrow across `Map::new_empty`: a
     // `--gc-stress` collection fires inside the allocation, and the sweep's
     // cache prune (`drop_unmarked_empty_maps`) needs the borrow.
@@ -494,7 +527,7 @@ pub fn canonical_empty_map(prototype: Option<Handle<JsObject>>) -> Handle<Map> {
         let found = cache
             .entries
             .iter()
-            .find(|(k, _)| k.unwrap_or(u64::MAX) == key)
+            .find(|(k, _)| *k == key)
             .map(|(_, handle)| *handle);
         if let Some(map) = found {
             cache.fill(key, map);
@@ -515,7 +548,7 @@ pub fn canonical_empty_map(prototype: Option<Handle<JsObject>>) -> Handle<Map> {
     let handle = Map::new_empty(prototype);
     with_empty_map_cache(|cache| {
         let mut cache = cache.borrow_mut();
-        cache.entries.push((prototype.map(|p| p.id()), handle));
+        cache.entries.push((key, handle));
         cache.fill(key, handle);
     });
     handle
@@ -794,6 +827,26 @@ mod tests {
         assert_ne!(m1.id(), m2.id());
     }
 
+    #[test]
+    fn canonical_arguments_empty_map_is_distinct_and_cached() {
+        for proto in [None, Some(JsObject::ordinary_object_create(None))] {
+            let ordinary = canonical_empty_map(proto);
+            let arguments = canonical_arguments_empty_map(proto);
+            assert_ne!(
+                arguments.id(),
+                ordinary.id(),
+                "the Arguments shape must not share an id with an ordinary object"
+            );
+            assert_eq!(canonical_arguments_empty_map(proto).id(), arguments.id());
+        }
+        let proto1 = JsObject::ordinary_object_create(None);
+        let proto2 = JsObject::ordinary_object_create(None);
+        assert_ne!(
+            canonical_arguments_empty_map(Some(proto1)).id(),
+            canonical_arguments_empty_map(Some(proto2)).id()
+        );
+    }
+
     /// The direct-mapped fast path must agree with the authoritative list for
     /// every prototype, including ones that share a slot (more prototypes than
     /// slots) and a repeat ask after the list has been re-scanned.
@@ -804,19 +857,25 @@ mod tests {
             .collect();
         let first: Vec<_> = protos
             .iter()
-            .map(|proto| canonical_empty_map(Some(*proto)).id())
+            .map(|proto| {
+                (
+                    canonical_empty_map(Some(*proto)).id(),
+                    canonical_arguments_empty_map(Some(*proto)).id(),
+                )
+            })
             .collect();
         // A second pass hits the direct slots (and the collision fallback for
         // the prototypes that share one).
-        for (proto, id) in protos.iter().zip(&first) {
-            assert_eq!(canonical_empty_map(Some(*proto)).id(), *id);
+        for (proto, (ordinary, arguments)) in protos.iter().zip(&first) {
+            assert_eq!(canonical_empty_map(Some(*proto)).id(), *ordinary);
+            assert_eq!(canonical_arguments_empty_map(Some(*proto)).id(), *arguments);
         }
-        // Every prototype has its own map, so a slot collision can never serve
-        // the wrong one.
-        let mut ids = first.clone();
+        // Every (prototype, kind) pair has its own map, so a slot collision
+        // can never serve the wrong one.
+        let mut ids: Vec<_> = first.iter().flat_map(|(a, b)| [*a, *b]).collect();
         ids.sort_unstable();
         ids.dedup();
-        assert_eq!(ids.len(), first.len());
+        assert_eq!(ids.len(), first.len() * 2);
     }
 
     #[test]

@@ -903,6 +903,14 @@ pub fn length_atom() -> AtomId {
     *LENGTH.get_or_init(|| intern_utf8("length"))
 }
 
+/// The interned `"callee"` atom: every mapped arguments object created defines
+/// this name, so a per-call `PropertyKey::from_utf8("callee")` interning is a
+/// per-call fixed cost on the arguments path.
+pub fn callee_atom() -> AtomId {
+    static CALLEE: OnceLock<AtomId> = OnceLock::new();
+    *CALLEE.get_or_init(|| intern_utf8("callee"))
+}
+
 /// The interned `lastIndex` atom: the regexp match protocol reads and writes
 /// that name on every `test`/`exec`, so a per-call `JsString` encode for it is
 /// a per-call allocation in the hottest builtin loop there is.

@@ -1048,3 +1048,53 @@ Measured 2026-12-18 on the VM (`/root/slag-nested4` = `da26b1b5` vs
 
   No code changes. Next: the phase-0 VM Octane sweep, then `core-runtime.md`
   phase 1 (mapped arguments + apply).
+
+  ## 2026-12-18 — Phase 1: mapped arguments and the apply fast path
+
+  `core-runtime.md` phase 1 landed (crux, runtime, snapshot, tests):
+  - `ArgumentsSlots` gains `mapped: bool`; `parameter_map` is `None` unless at
+    least one index maps a formal (the zero-formal wrapper in raytrace keeps no
+    parameter-map object and pays no map lookup per property op). Mappedness is
+    read with `is_mapped()` in snapshot encode/tests.
+  - `mapped_arguments_object_create` / `unmapped_arguments_object_create`
+    define index/length/callee through `fresh_arguments_data_define` (fresh
+    map/field path) using cached `length`/`callee`/index atoms, skip the
+    duplicate `@@iterator` define, and the runtime joins `@@iterator` once
+    (`attach_arguments_iterator`). The env-path call setup uses the runtime
+    `create_unmapped_arguments_object` and drops its own iterator define.
+  - New `JsObject::arguments_fast_list()` reads own data indices/length for
+    `parameter_map.is_none()` arguments objects; `create_list_from_array_like`
+    and `Vm::do_call_apply` use it (no index-key boxing, no exotic [[Get]]
+    per element); `get_key` gets an Arguments no-map fast path.
+  - Review-found bug fixed: `delete_key`'s Arguments arm materializes the
+    vector-free property state first (fresh mapped arguments ignored
+    `delete arguments[i]`/`length`/`callee`; snapshot restore relied on it for
+    absent elements). Arguments objects also use a separate
+    `canonical_arguments_empty_map` (arguments-kind bit in the EmptyMapCache
+    key) so a compiled map-id cell filled from an Ordinary object can never
+    hit a mapped Arguments shape with stale `in_fields`.
+  - Gates: fmt/clippy clean; crux 326 (was 322), runtime 1276 (was 1273),
+    jit 448; corpus 83 rows `mismatches=0`.
+
+  Measured on the VM (`/root/slag-lane1b` = `b3a7b5c2` vs `/root/slag-args2`,
+  interleaved):
+  - raytrace jit: 497 -> 758 median (+52.5%; min +46.5%; wall 6.55 s -> 4.30 s;
+    pre-fix `/root/slag-args1` +58.6%, same range). raytrace `--jitless`:
+    464 -> 634.5 median (+36.8%; min +38.7%; wall 6.60 s -> 5.28 s).
+  - deltablue -2.7% median / -1.1% min (3 reps, noise); pdfjs +1.6% median /
+    -1.1% min; gbemu +0.8% median / +2.7% min.
+
+  Post-fix profile (`perf` raytrace_jit, `/root/perf/raytrace_jit_p1fix.*`):
+  dso JIT 13.13% (9.05 baseline), slag 80.54% (74.29), libc 3.67% (14.71),
+  kernel 2.53% (1.89). Self: `define_property_key` 0% (5.77),
+  `get_own_property_key` 0.25% (4.34), `ordinary_property_lookup` 1.14%
+  (2.85), `validate_and_apply` 0% (2.11), `JsString::from_utf8` 0.04%
+  (2.90), EmptyMapCache heap-cell 0.61% (1.93), crux object+map 20.59%
+  (28.36), object+map+string+libc 28.37% (48.6). Inclusive:
+  `create_mapped_arguments_object` 18.63% (31.3), `do_call_apply` 10.47%
+  (14.6), `define_property_key` 0% (16.8).
+
+  Referee status: mapped arguments + apply inclusive 29.1% vs 45.9% baseline
+  (target <=10% not yet reached). Residual: `Map::find` 4.44%,
+  `Map::get_or_create_child` 4.11%, `define_fresh` 2.43%, `index_atom` 2.26%,
+  plus mapped-with-formals parameter-map closures; phase 2/3 territory.

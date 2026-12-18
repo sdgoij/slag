@@ -11875,6 +11875,20 @@ impl Vm {
                         return self.do_call_fast(agent, length, false);
                     }
                 }
+                // An arguments object with no mapped parameter bindings has
+                // its indices as own data properties, so the list pushes
+                // straight onto the stack like the dense-array path above
+                // (no index-key boxing and no per-element exotic [[Get]]).
+                if let ValueKind::Object(obj) = arg_array.kind()
+                    && let Some(values) = obj.arguments_fast_list()
+                {
+                    let length = values.len();
+                    self.stack.truncate(arg_start - 2);
+                    self.stack.push(args[0]);
+                    self.stack.push(callee);
+                    self.stack.extend_from_slice(&values);
+                    return self.do_call_fast(agent, length, false);
+                }
                 // The list lives in a local the stack scan cannot see only
                 // until the extend below roots the values on the scanned
                 // stack; `create_list_from_array_like` suppresses stress for

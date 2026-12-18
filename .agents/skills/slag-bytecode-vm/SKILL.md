@@ -1129,6 +1129,31 @@ Traps:
   a different function (a leaf run pushes no context), so the caller's
   recorded object is never clobbered.
 
+## 23. Fresh arguments objects: deferred storage, isolated maps, optional parameter map
+
+- `ArgumentsSlots` carries `mapped: bool`; `parameter_map` is `None` unless at
+  least one index actually aliases a formal (zero-formal wrappers and calls
+  with fewer passed arguments than formals have no map object). Never use
+  `parameter_map.is_some()` as mappedness — use `is_mapped()` (snapshot does).
+- Small mapped arguments objects created through `fresh_arguments_data_define`
+  live in the vector-free `props_deferred` map/field state, not in
+  `properties`. `delete_key`'s Arguments arm must `materialize_properties()`
+  before scanning `self.properties`, or `delete arguments[i]`/`length`/
+  `callee` silently no-ops and snapshot restore leaves absent indices behind.
+- Arguments shapes start from `canonical_arguments_empty_map(prototype)`, not
+  `canonical_empty_map`: the Arguments kind bit in the EmptyMapCache key keeps
+  their map ids out of the Ordinary transition tree. Their `in_fields` can be
+  stale for mapped indices (the parameter-map accessors own those reads), so a
+  compiled map-id cell filled from an Ordinary object must never validate on
+  an Arguments map.
+- `fresh_arguments_data_define` skips the Arguments [[DefineOwnProperty]]
+  hooks and assumes an absent, unmapped key; only the creation-time index/
+  length/callee defines and the runtime's single `@@iterator` join may call it
+  (the parameter map has no entries during object-level defines).
+- `arguments_fast_list` is the CreateListFromArrayLike/apply fast path and
+  declines mapped (`parameter_map.is_some()`), accessor/absent indices and
+  non-number/out-of-range lengths to the spec [[Get]] loop.
+
 ## Validation loop
 
 `cargo clippy --workspace --all-targets -- -D warnings` clean, then

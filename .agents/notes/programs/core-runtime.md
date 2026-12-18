@@ -1,7 +1,7 @@
 # The core-runtime program: object model, baseline tier, and call lanes
 
 - Date: 2026-12-18
-- Status: Proposed
+- Status: In progress: Phase 1 landed 2026-12-18; phases 2-6 pending
 - Benchmark home: `root@donoteat.nl` (6x AMD EPYC-Milan, 24 GB RAM, Ubuntu 24.04.5), node v24.24.0, rust 1.98.0.
 - Baseline commit: `b3a7b5c2` (`main`).
 - Supersedes: the phase order of [`core-structural.md`](core-structural.md) after its phase 4 stopped (2026-12-17). Its landed phases (1, 2, 5, 6) and its never-worse invariants stay.
@@ -391,3 +391,25 @@ slot-indexed inline record). Budget: 1-2 weeks.
   re-verified; clippy and fmt clean.
 - Each phase's rollback path removed only after its gate; the perf journal
   entry and the area docs land with the phase.
+
+## 10. Status
+
+- **Phase 1 landed 2026-12-18**: mapped arguments + apply fast path.
+  `ArgumentsSlots.mapped` separates mappedness from the now-optional
+  `parameter_map`; creation uses `fresh_arguments_data_define` with cached
+  atoms; the runtime attaches `@@iterator` once; `arguments_fast_list` feeds
+  `create_list_from_array_like` and `Vm::do_call_apply`; `delete_key`
+  materializes deferred Arguments first; Arguments shapes use a separate
+  `canonical_arguments_empty_map` (arguments-kind bit in EmptyMapCache key) so
+  JIT map-id cells cannot serve stale mapped fields. Gates: crux 326, runtime
+  1276, jit 448, corpus 83 rows `mismatches=0`, fmt/clippy clean.
+  Measured on VM (`/root/slag-lane1b` -> `/root/slag-args2`, interleaved):
+  raytrace jit +52.5% median / +46.5% min, raytrace `--jitless` +36.8% / +38.7%,
+  deltablue -2.7% median (3 reps), pdfjs +1.6%, gbemu +0.8%. Profile
+  (`/root/perf/raytrace_jit_p1fix.*`): create_mapped_arguments_object 31.3%
+  -> 18.63% inclusive, do_call_apply 14.6% -> 10.47%, define_property_key
+  16.8% -> 0%, crux object+map+string+libc 48.6% -> 28.37%, libc dso 14.7%
+  -> 3.67%. Referee mapped-arguments+apply <= 10% is not yet met (29.1%);
+  residual is Map::find/get_or_create_child/define_fresh/index_atom (phase 2/3)
+  and the mapped-with-formals parameter-map closures. Phase 1 gate passed
+  (raytrace >= 1.4x, corpus neutral), so Phase 2 is next.

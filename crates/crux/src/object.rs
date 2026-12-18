@@ -21,11 +21,10 @@ use crate::handle::Handle;
 use crate::heap::{FxHasher, GcAny, Trace};
 use crate::host::LookupPhase;
 use crate::host_array::HostArrayOps;
-use crate::map::canonical_empty_map;
-use crate::map::{Map, MapAttrs};
+use crate::map::{Map, MapAttrs, canonical_arguments_empty_map, canonical_empty_map};
 use crate::ops::{same_value, same_value_zero};
 use crate::property::{PropertyDescriptor, PropertyKey};
-use crate::string::{AtomId, JsString, length_atom, lookup};
+use crate::string::{AtomId, JsString, callee_atom, length_atom, lookup};
 use crate::symbol::well_known;
 use crate::value::{Value, ValueKind, is_callable};
 
@@ -723,15 +722,29 @@ pub enum ObjectKind {
 /// name.
 #[derive(Clone)]
 pub struct ArgumentsSlots {
+    /// Present only when at least one index maps a formal parameter binding;
+    /// a sloppy arguments object whose formals map nothing (a zero-formal
+    /// wrapper, or more formals than arguments passed) keeps `None` and pays
+    /// no parameter-map lookup on every property operation.
     pub parameter_map: Option<Handle<JsObject>>,
+    /// Whether this is the mapped (sloppy simple-parameter) arguments form,
+    /// independent of whether any index currently maps a formal.
+    pub mapped: bool,
     pub env: Option<crate::heap::GcAny>,
     pub formals: Vec<crate::string::JsString>,
+}
+
+impl ArgumentsSlots {
+    pub fn is_mapped(&self) -> bool {
+        self.mapped
+    }
 }
 
 impl std::fmt::Debug for ArgumentsSlots {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ArgumentsSlots")
             .field("parameter_map", &self.parameter_map.is_some())
+            .field("mapped", &self.mapped)
             .field("env", &self.env.is_some())
             .field("formals", &self.formals)
             .finish()
@@ -2856,7 +2869,23 @@ impl JsObject {
         make_getter: impl Fn(&JsString) -> Value,
         make_setter: impl Fn(&JsString) -> Value,
     ) -> Result<Handle<JsObject>, JsError> {
-        let map = JsObject::ordinary_object_create(None);
+        // spec 10.4.4.2 steps 18-24: the parameter map; the last parameter of a
+        // duplicated name wins the mapping, and only passed arguments map.
+        // Resolve the entries before allocating: a mapped arguments object
+        // whose formals map nothing needs no parameter-map object at all.
+        let mut mapped_names: Vec<JsString> = Vec::new();
+        let mut mapped_entries: Vec<(usize, &JsString)> = Vec::new();
+        let mut index = formals.len() as isize - 1;
+        while index >= 0 {
+            let name = &formals[index as usize];
+            if !mapped_names.contains(name) {
+                mapped_names.push(name.clone());
+                if (index as usize) < args.len() {
+                    mapped_entries.push((index as usize, name));
+                }
+            }
+            index -= 1;
+        }
         // `map` lives inside the arguments object's slots only after the object
         // is built, and that construction resolves the canonical empty map (a
         // GC allocation); the object itself is then a bare handle across the
@@ -2866,9 +2895,16 @@ impl JsObject {
             roots.root_box(prototype);
         }
         roots.root_value(func);
-        roots.root_box(map);
+        let map = if mapped_entries.is_empty() {
+            None
+        } else {
+            let map = JsObject::ordinary_object_create(None);
+            roots.root_box(map);
+            Some(map)
+        };
         let slots_handle = Handle::new(ArgumentsSlots {
-            parameter_map: Some(map),
+            parameter_map: map,
+            mapped: true,
             env: None,
             formals: formals.to_vec(),
         });
@@ -2880,7 +2916,7 @@ impl JsObject {
             array_dense: Cell::new(None),
             typed_array: Cell::new(None),
             prototype: Cell::new(prototype),
-            map: Cell::new(Some(canonical_empty_map(prototype))),
+            map: Cell::new(Some(canonical_arguments_empty_map(prototype))),
             in_fields: [const { Cell::new(Value::uninitialized()) }; INLINE_FIELDS],
             extensible: Cell::new(true),
             immutable_prototype: Cell::new(false),
@@ -2896,80 +2932,77 @@ impl JsObject {
         });
         Self::link_self_handle(&obj);
         roots.root_box(obj);
-        // spec steps 15-16: index properties first, then length. The map is
-        // still empty, so these defines do not touch the mappings.
+        // spec steps 15-16: index properties first, then length. The object is
+        // fresh and the parameter map has no entries yet, so these defines skip
+        // the [[DefineOwnProperty]] mapping hooks.
         for (index, value) in args.iter().enumerate() {
-            obj.create_data_property(&JsString::from_utf8(&index.to_string()), *value)?;
-        }
-        obj.define_property(
-            &JsString::from_utf8("length"),
-            &PropertyDescriptor {
-                value: Some(Value::Number(args.len() as f64)),
-                writable: Some(true),
-                get: None,
-                set: None,
-                enumerable: Some(false),
-                configurable: Some(true),
-            },
-        )?;
-        // spec steps 18-24: the parameter map; the last parameter of a
-        // duplicated name wins the mapping, and only passed arguments map.
-        let mut mapped_names: Vec<JsString> = Vec::new();
-        let mut index = formals.len() as isize - 1;
-        while index >= 0 {
-            let name = &formals[index as usize];
-            if !mapped_names.contains(name) {
-                mapped_names.push(name.clone());
-                if (index as usize) < args.len() {
-                    let getter = make_getter(name);
-                    roots.root_value(getter);
-                    let setter = make_setter(name);
-                    roots.root_value(setter);
-                    map.define_property(
-                        &JsString::from_utf8(&index.to_string()),
-                        &PropertyDescriptor {
-                            value: None,
-                            writable: None,
-                            get: Some(getter),
-                            set: Some(setter),
-                            enumerable: Some(false),
-                            configurable: Some(true),
-                        },
-                    )?;
-                }
+            let key = PropertyKey::from_index(index as u64);
+            if !obj.fresh_arguments_data_define(&key, *value, true, true, true) {
+                obj.define_property_key(&key, &PropertyDescriptor::data(*value))?;
             }
-            index -= 1;
         }
-        // spec steps 25-26: @@iterator and callee. %Array.prototype.values%
-        // joins with Phase 8.
-        obj.define_property_key(
-            &PropertyKey::Symbol(well_known("iterator")),
-            &PropertyDescriptor {
-                value: Some(Value::Undefined),
-                writable: Some(true),
-                get: None,
-                set: None,
-                enumerable: Some(false),
-                configurable: Some(true),
-            },
-        )?;
-        obj.define_property(
-            &JsString::from_utf8("callee"),
-            &PropertyDescriptor {
-                value: Some(func),
-                writable: Some(true),
-                get: None,
-                set: None,
-                enumerable: Some(false),
-                configurable: Some(true),
-            },
-        )?;
+        let length_key = PropertyKey::String(length_atom());
+        let length_value = Value::Number(args.len() as f64);
+        if !obj.fresh_arguments_data_define(&length_key, length_value, true, false, true) {
+            obj.define_property_key(
+                &length_key,
+                &PropertyDescriptor {
+                    value: Some(length_value),
+                    writable: Some(true),
+                    get: None,
+                    set: None,
+                    enumerable: Some(false),
+                    configurable: Some(true),
+                },
+            )?;
+        }
+        // spec step 26: `callee` is an ordinary data property on the mapped
+        // form; @@iterator is joined by the runtime (it needs the realm's
+        // %Array.prototype.values%, which crux cannot name).
+        let callee_key = PropertyKey::String(callee_atom());
+        if !obj.fresh_arguments_data_define(&callee_key, func, true, false, true) {
+            obj.define_property_key(
+                &callee_key,
+                &PropertyDescriptor {
+                    value: Some(func),
+                    writable: Some(true),
+                    get: None,
+                    set: None,
+                    enumerable: Some(false),
+                    configurable: Some(true),
+                },
+            )?;
+        }
+        // spec steps 18-24: the parameter map is populated after every
+        // object-level property define, so it has no entries while those
+        // define (the fresh-define contract requires an unmapped key).
+        if let Some(map) = map.as_ref() {
+            for (index, name) in mapped_entries.iter() {
+                let name: &JsString = name;
+                let getter = make_getter(name);
+                roots.root_value(getter);
+                let setter = make_setter(name);
+                roots.root_value(setter);
+                map.define_property_key(
+                    &PropertyKey::from_index(*index as u64),
+                    &PropertyDescriptor {
+                        value: None,
+                        writable: None,
+                        get: Some(getter),
+                        set: Some(setter),
+                        enumerable: Some(false),
+                        configurable: Some(true),
+                    },
+                )?;
+            }
+        }
         Ok(obj)
     }
 
     /// CreateUnmappedArgumentsObject (spec 10.4.4.9): an ordinary object
-    /// with index properties, `length`, @@iterator, and a throwing `callee`
-    /// accessor.
+    /// with index properties and `length`, plus a throwing `callee` accessor;
+    /// @@iterator is attached by the runtime (it needs the realm's
+    /// %Array.prototype.values%, which crux cannot name).
     pub fn unmapped_arguments_object_create(
         prototype: Option<Handle<JsObject>>,
         args: &[Value],
@@ -2982,6 +3015,7 @@ impl JsObject {
         roots.root_value(thrower);
         let slots_handle = Handle::new(ArgumentsSlots {
             parameter_map: None,
+            mapped: false,
             env: None,
             formals: Vec::new(),
         });
@@ -2993,7 +3027,7 @@ impl JsObject {
             array_dense: Cell::new(None),
             typed_array: Cell::new(None),
             prototype: Cell::new(prototype),
-            map: Cell::new(Some(canonical_empty_map(prototype))),
+            map: Cell::new(Some(canonical_arguments_empty_map(prototype))),
             in_fields: [const { Cell::new(Value::uninitialized()) }; INLINE_FIELDS],
             extensible: Cell::new(true),
             immutable_prototype: Cell::new(false),
@@ -3009,33 +3043,32 @@ impl JsObject {
         });
         Self::link_self_handle(&obj);
         roots.root_box(obj);
-        obj.define_property(
-            &JsString::from_utf8("length"),
-            &PropertyDescriptor {
-                value: Some(Value::Number(args.len() as f64)),
-                writable: Some(true),
-                get: None,
-                set: None,
-                enumerable: Some(false),
-                configurable: Some(true),
-            },
-        )?;
         for (index, value) in args.iter().enumerate() {
-            obj.create_data_property(&JsString::from_utf8(&index.to_string()), *value)?;
+            let key = PropertyKey::from_index(index as u64);
+            if !obj.fresh_arguments_data_define(&key, *value, true, true, true) {
+                obj.define_property_key(&key, &PropertyDescriptor::data(*value))?;
+            }
         }
+        let length_key = PropertyKey::String(length_atom());
+        let length_value = Value::Number(args.len() as f64);
+        if !obj.fresh_arguments_data_define(&length_key, length_value, true, false, true) {
+            obj.define_property_key(
+                &length_key,
+                &PropertyDescriptor {
+                    value: Some(length_value),
+                    writable: Some(true),
+                    get: None,
+                    set: None,
+                    enumerable: Some(false),
+                    configurable: Some(true),
+                },
+            )?;
+        }
+        // spec 10.4.4.9 step 7: `callee` is a throwing accessor; @@iterator is
+        // joined by the runtime (it needs the realm's %Array.prototype.values%).
+        let callee_key = PropertyKey::String(callee_atom());
         obj.define_property_key(
-            &PropertyKey::Symbol(well_known("iterator")),
-            &PropertyDescriptor {
-                value: Some(Value::Undefined),
-                writable: Some(true),
-                get: None,
-                set: None,
-                enumerable: Some(false),
-                configurable: Some(true),
-            },
-        )?;
-        obj.define_property(
-            &JsString::from_utf8("callee"),
+            &callee_key,
             &PropertyDescriptor {
                 value: None,
                 writable: None,
@@ -3046,6 +3079,48 @@ impl JsObject {
             },
         )?;
         Ok(obj)
+    }
+
+    /// The own indexed values of an arguments object whose indices are plain
+    /// data properties (no mapped parameter bindings), for
+    /// CreateListFromArrayLike / `Function.prototype.apply` fast paths.
+    ///
+    /// Returns `None` when the spec [[Get]] path must run: a mapped parameters
+    /// object, an accessor or missing element, or a `length` that is not a
+    /// non-negative integer within the caller's cap. No GC allocation occurs
+    /// here (the Vec and interner memo may allocate Rust memory), so the
+    /// returned values need only be rooted by the caller before its next GC
+    /// allocation.
+    pub fn arguments_fast_list(&self) -> Option<Vec<Value>> {
+        let ObjectKind::Arguments(slots) = &self.kind else {
+            return None;
+        };
+        if slots.parameter_map.is_some() {
+            return None;
+        }
+        // `.ok()??` maps a lookup error to the spec fallback that then reads
+        // through the ordinary [[Get]] path; these own lookups are infallible
+        // for an arguments object, so the two answers agree.
+        let length_property = self.ordinary_get_own_property(&length_key()).ok()??;
+        let PropertyKind::Data { value, .. } = length_property.kind else {
+            return None;
+        };
+        let length = value.as_number()?;
+        if !length.is_finite() || length < 0.0 || length.fract() != 0.0 || length > (1 << 20) as f64
+        {
+            return None;
+        }
+        let length = length as usize;
+        let mut values = Vec::with_capacity(length);
+        for index in 0..length {
+            let key = PropertyKey::from_index(index as u64);
+            let property = self.ordinary_get_own_property(&key).ok()??;
+            let PropertyKind::Data { value, .. } = property.kind else {
+                return None;
+            };
+            values.push(value);
+        }
+        Some(values)
     }
 
     /// spec 7.3.10 IsExtensible.
@@ -4043,6 +4118,16 @@ impl JsObject {
         {
             return Ok(value);
         }
+        // The arguments exotic without a parameter map has no [[Get]] hook
+        // beyond the ordinary own property; serve its data properties here
+        // without constructing the receiver or running the exotic dispatch.
+        if let ObjectKind::Arguments(slots) = &self.kind
+            && slots.parameter_map.is_none()
+            && let Some(property) = self.ordinary_get_own_property(key)?
+            && let PropertyKind::Data { value, .. } = property.kind
+        {
+            return Ok(value);
+        }
         self.get_with_receiver_key(key, self.self_value())
     }
 
@@ -4795,7 +4880,8 @@ impl JsObject {
     /// machinery. Returns false when the receiver is not extensible (the
     /// caller then falls back to the full [[Set]]).
     pub fn fresh_data_define(&self, key: &PropertyKey, value: Value) -> bool {
-        self.define_fresh(key, value, true, true, true).is_some()
+        self.define_fresh(key, value, true, true, true, false)
+            .is_some()
     }
 
     /// [`Self::fresh_data_define`] reporting where the key landed and whether
@@ -4808,7 +4894,7 @@ impl JsObject {
         key: &PropertyKey,
         value: Value,
     ) -> Option<(Option<usize>, bool)> {
-        self.define_fresh(key, value, true, true, true)
+        self.define_fresh(key, value, true, true, true, false)
     }
 
     /// Append a fresh data property with EXPLICIT attributes on an ordinary,
@@ -4828,7 +4914,39 @@ impl JsObject {
         enumerable: bool,
         configurable: bool,
     ) -> bool {
-        self.define_fresh(key, value, writable, enumerable, configurable)
+        self.define_fresh(key, value, writable, enumerable, configurable, false)
+            .is_some()
+    }
+
+    /// Creation-time fresh data define for an Arguments exotic: only its
+    /// constructor paths use it (the index, length and callee properties,
+    /// while the parameter map has no entries yet) or the runtime's @@iterator
+    /// join. It skips the Arguments [[DefineOwnProperty]] mapping hooks, so
+    /// the caller must guarantee the key is absent and unmapped; `false` tells
+    /// the caller to fall back to the full define.
+    pub fn fresh_arguments_data_define(
+        &self,
+        key: &PropertyKey,
+        value: Value,
+        writable: bool,
+        enumerable: bool,
+        configurable: bool,
+    ) -> bool {
+        debug_assert!(
+            self.ordinary_get_own_property(key)
+                .expect("fresh arguments own lookup")
+                .is_none(),
+            "fresh_arguments_data_define requires an absent key"
+        );
+        if let ObjectKind::Arguments(slots) = &self.kind
+            && let Some(map) = slots.parameter_map.as_ref()
+        {
+            debug_assert!(
+                !map.has_own_property_key(key).unwrap_or(true),
+                "fresh_arguments_data_define requires an unmapped key"
+            );
+        }
+        self.define_fresh(key, value, writable, enumerable, configurable, true)
             .is_some()
     }
 
@@ -4999,8 +5117,11 @@ impl JsObject {
         writable: bool,
         enumerable: bool,
         configurable: bool,
+        allow_arguments: bool,
     ) -> Option<(Option<usize>, bool)> {
-        if !matches!(self.kind, ObjectKind::Ordinary) || !self.extensible.get() {
+        let kind_ok = matches!(self.kind, ObjectKind::Ordinary)
+            || (allow_arguments && matches!(self.kind, ObjectKind::Arguments(_)));
+        if !kind_ok || !self.extensible.get() {
             return None;
         }
         if matches!(key, PropertyKey::String(_)) {
@@ -5247,6 +5368,11 @@ impl JsObject {
                     .map(|map| map.has_own_property_key(key))
                     .transpose()?
                     .unwrap_or(false);
+                // A fresh mapped arguments object lives in the vector-free
+                // state (`properties` empty, values in `in_fields`); deleting
+                // from the empty vector would silently no-op. The ordinary
+                // delete path materializes first for the same reason.
+                self.materialize_properties();
                 let result = {
                     let mut props = self.properties.borrow_mut();
                     if let Some(index) = props.iter().position(|(name, _)| name == key) {
@@ -10228,6 +10354,147 @@ mod tests {
         assert!(args.delete(&key("0")).unwrap());
         *binding.borrow_mut() = Value::Number(30.0);
         assert_eq!(args.get(&key("0")).unwrap(), Value::Undefined);
+    }
+
+    #[test]
+    fn mapped_arguments_without_formals_skip_the_parameter_map() {
+        let args = JsObject::mapped_arguments_object_create(
+            None,
+            Value::Number(9.0),
+            &[],
+            &[Value::Number(1.0), Value::Number(2.0)],
+            |_| builtin("get", |_, _| Ok(Value::Undefined)),
+            |_| builtin("set", |_, _| Ok(Value::Undefined)),
+        )
+        .unwrap();
+        let ObjectKind::Arguments(slots) = &args.kind else {
+            panic!("an arguments exotic");
+        };
+        assert!(slots.is_mapped());
+        assert!(slots.parameter_map.is_none());
+        assert_eq!(args.get(&key("0")).unwrap(), Value::Number(1.0));
+        assert_eq!(args.get(&key("length")).unwrap(), Value::Number(2.0));
+        assert_eq!(args.get(&key("callee")).unwrap(), Value::Number(9.0));
+        let list = args.arguments_fast_list().expect("plain index data");
+        assert_eq!(list, vec![Value::Number(1.0), Value::Number(2.0)]);
+    }
+
+    #[test]
+    fn mapped_arguments_delete_before_any_define_without_formals() {
+        let args = JsObject::mapped_arguments_object_create(
+            None,
+            Value::Number(9.0),
+            &[],
+            &[Value::Number(1.0), Value::Number(2.0)],
+            |_| builtin("get", |_, _| Ok(Value::Undefined)),
+            |_| builtin("set", |_, _| Ok(Value::Undefined)),
+        )
+        .unwrap();
+        for name in ["0", "length", "callee"] {
+            let property = key(name);
+            let property_key = PropertyKey::from_js_string(&property);
+            assert!(
+                args.delete(&property).unwrap(),
+                "deleting a fresh deferred arguments property succeeds"
+            );
+            assert!(
+                args.ordinary_get_own_property(&property_key)
+                    .unwrap()
+                    .is_none(),
+                "the deleted property is gone"
+            );
+            assert!(!args.has_own_property_key(&property_key).unwrap());
+        }
+    }
+
+    #[test]
+    fn mapped_arguments_delete_before_any_define_with_formals_detaches_mapping() {
+        let args = JsObject::mapped_arguments_object_create(
+            None,
+            Value::Number(9.0),
+            &[key("a")],
+            &[Value::Number(1.0), Value::Number(2.0)],
+            |_| builtin("get", |_, _| Ok(Value::Undefined)),
+            |_| builtin("set", |_, _| Ok(Value::Undefined)),
+        )
+        .unwrap();
+        let index_key = PropertyKey::from_index(0);
+        let ObjectKind::Arguments(slots) = &args.kind else {
+            panic!("an arguments exotic");
+        };
+        let parameter_map = slots.parameter_map.as_ref().expect("a parameter map");
+        assert!(parameter_map.has_own_property_key(&index_key).unwrap());
+        for name in ["0", "length", "callee"] {
+            let property = key(name);
+            let property_key = PropertyKey::from_js_string(&property);
+            assert!(args.delete(&property).unwrap());
+            assert!(
+                args.ordinary_get_own_property(&property_key)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(!args.has_own_property_key(&property_key).unwrap());
+        }
+        assert!(
+            !parameter_map.has_own_property_key(&index_key).unwrap(),
+            "deleting a mapped index detaches it from the parameter map"
+        );
+    }
+
+    #[test]
+    fn arguments_share_an_isolated_map_shape() {
+        let ordinary = JsObject::ordinary_object_create(None);
+        let ordinary_map = ordinary.map.get().expect("ordinary map").id();
+        let arguments_map = crate::map::canonical_arguments_empty_map(None);
+        assert_ne!(
+            arguments_map.id(),
+            ordinary_map,
+            "an Arguments object's base map must not be an ordinary object's map"
+        );
+        let make = || {
+            JsObject::mapped_arguments_object_create(
+                None,
+                Value::Undefined,
+                &[],
+                &[Value::Number(1.0)],
+                |_| builtin("get", |_, _| Ok(Value::Undefined)),
+                |_| builtin("set", |_, _| Ok(Value::Undefined)),
+            )
+            .unwrap()
+        };
+        let first = make();
+        let second = make();
+        assert_eq!(
+            first.map.get().expect("arguments map").id(),
+            second.map.get().expect("arguments map").id(),
+            "two Arguments objects with the same keys share their shape"
+        );
+    }
+
+    #[test]
+    fn arguments_fast_list_declines_mapped_and_deleted_indices() {
+        let mapped = JsObject::mapped_arguments_object_create(
+            None,
+            Value::Undefined,
+            &[JsString::from_utf8("a")],
+            &[Value::Number(1.0)],
+            |_| builtin("get", |_, _| Ok(Value::Undefined)),
+            |_| builtin("set", |_, _| Ok(Value::Undefined)),
+        )
+        .unwrap();
+        assert!(mapped.arguments_fast_list().is_none());
+        let unmapped = JsObject::unmapped_arguments_object_create(
+            None,
+            &[Value::Number(1.0), Value::Number(2.0)],
+            Value::Undefined,
+        )
+        .unwrap();
+        assert_eq!(
+            unmapped.arguments_fast_list().unwrap(),
+            vec![Value::Number(1.0), Value::Number(2.0)]
+        );
+        unmapped.delete(&key("1")).unwrap();
+        assert!(unmapped.arguments_fast_list().is_none());
     }
 
     #[test]

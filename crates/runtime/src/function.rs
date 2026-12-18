@@ -4659,23 +4659,7 @@ pub(crate) fn create_unmapped_arguments_object(
         args,
         thrower,
     )?);
-    // spec 10.4.4.9: @@iterator is %Array.prototype.values% (a Phase 8
-    // join the crux creation site cannot make).
-    if let Some(obj) = crate::context::as_object(&value)
-        && let Some(values) = realm.intrinsics.get("%Array.prototype.values%")
-    {
-        obj.define_property_key(
-            &crux::property::PropertyKey::Symbol(crux::symbol::well_known("iterator")),
-            &crux::property::PropertyDescriptor {
-                value: Some(values),
-                writable: Some(true),
-                get: None,
-                set: None,
-                enumerable: Some(false),
-                configurable: Some(true),
-            },
-        )?;
-    }
+    attach_arguments_iterator(&value, &realm)?;
     Ok(value)
 }
 
@@ -4760,11 +4744,26 @@ pub(crate) fn create_mapped_arguments_object(
         let mut slots = *slots;
         slots.env = Some(env.as_any());
     }
-    if let Some(obj) = crate::context::as_object(&value)
-        && let Some(values) = realm.intrinsics.get("%Array.prototype.values%")
-    {
+    attach_arguments_iterator(&value, &realm)?;
+    Ok(value)
+}
+
+/// spec 10.4.4.2 step 25 / 10.4.4.9 step 6: join @@iterator to the realm's
+/// %Array.prototype.values%. The runtime joins it because crux cannot name a
+/// realm intrinsic; the fast define keeps the fresh arguments object's
+/// deferred property storage without the full define path.
+fn attach_arguments_iterator(value: &Value, realm: &crate::realm::Realm) -> Result<(), JsError> {
+    let Some(obj) = crate::context::as_object(value) else {
+        return Ok(());
+    };
+    let values = realm
+        .intrinsics
+        .get("%Array.prototype.values%")
+        .unwrap_or(Value::Undefined);
+    let key = crux::property::PropertyKey::Symbol(crux::symbol::well_known("iterator"));
+    if !obj.fresh_arguments_data_define(&key, values, true, false, true) {
         obj.define_property_key(
-            &crux::property::PropertyKey::Symbol(crux::symbol::well_known("iterator")),
+            &key,
             &crux::property::PropertyDescriptor {
                 value: Some(values),
                 writable: Some(true),
@@ -4775,7 +4774,7 @@ pub(crate) fn create_mapped_arguments_object(
             },
         )?;
     }
-    Ok(value)
+    Ok(())
 }
 
 /// Dispose a body environment after an abrupt engine error, folding disposal
@@ -5621,14 +5620,6 @@ pub(crate) fn function_declaration_instantiation(
 ) -> Result<(), JsError> {
     let simple = is_simple_parameter_list(params);
 
-    // Per spec 10.4.4.2/10.4.4.7 the arguments object is an ordinary object
-    // with %Object.prototype% as its prototype.
-    let arguments_prototype = agent
-        .current_realm()
-        .ok()
-        .and_then(|realm| realm.intrinsics.get("%Object.prototype%"))
-        .and_then(|value| crate::context::as_object(&value));
-
     // BoundNames of the formal parameters.
     let mut param_names: Vec<JsString> = Vec::new();
     for param in params {
@@ -5697,24 +5688,7 @@ pub(crate) fn function_declaration_instantiation(
         // `param_bindings`, and a sloppy `var arguments` must collide with it.
         let arguments_obj = if !simple || crate::script::body_observes_arguments(body) {
             if strict || !simple {
-                // spec 10.4.4.9: the `callee` accessor's get/set is the shared
-                // %ThrowTypeError% — the same object as Function.prototype's
-                // caller/arguments throwers (ThrowTypeError/unique-per-realm-*).
-                let thrower = agent
-                    .current_realm()?
-                    .intrinsics
-                    .get("%ThrowTypeError%")
-                    .ok_or_else(|| {
-                        JsError::new(
-                            ErrorKind::TypeError,
-                            "%ThrowTypeError% intrinsic missing".into(),
-                        )
-                    })?;
-                Value::Object(JsObject::unmapped_arguments_object_create(
-                    arguments_prototype,
-                    args,
-                    thrower,
-                )?)
+                create_unmapped_arguments_object(agent, args)?
             } else {
                 create_mapped_arguments_object(
                     agent,
@@ -5733,27 +5707,6 @@ pub(crate) fn function_declaration_instantiation(
             param_env.create_mutable_binding(&JsString::from_utf8("arguments"), false)?;
         }
         param_env.mark_parameter(&JsString::from_utf8("arguments"));
-        // spec 10.4.4.7/10.4.4.9: the arguments object's @@iterator is
-        // %Array.prototype.values% (a Phase 8 join the crux creation sites
-        // cannot make).
-        if let Some(obj) = crate::context::as_object(&arguments_obj)
-            && let Some(values) = agent
-                .current_realm()?
-                .intrinsics
-                .get("%Array.prototype.values%")
-        {
-            obj.define_property_key(
-                &crux::property::PropertyKey::Symbol(crux::symbol::well_known("iterator")),
-                &crux::property::PropertyDescriptor {
-                    value: Some(values),
-                    writable: Some(true),
-                    get: None,
-                    set: None,
-                    enumerable: Some(false),
-                    configurable: Some(true),
-                },
-            )?;
-        }
         param_env.initialize_binding(&JsString::from_utf8("arguments"), arguments_obj)?;
         // The legacy `Function.prototype.arguments` accessor serves this
         // activation's object from the execution context. `undefined` is the
