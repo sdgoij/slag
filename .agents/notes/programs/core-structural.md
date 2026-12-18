@@ -172,9 +172,12 @@ phase-1 expectation are revised.
   `.agents/notes/perf.md`; the 14 Octane rows remain a phase-0 task.
 - **Phase 3 (P1), first slice landed** (`acf81ebb`): the constant pool and
   `Step::PushConst`, behind `SLAG_CONST_POOL`. The VM literal probe is ~1.8–2.0x
-  on the loop and the corpus is neutral (`mismatches=0`). The payload-index and
-  `Step`-shrink slices remain; the phase-3 kill (codegen ms/body) is measured
-  only after the shrink.
+  on the loop and the corpus is neutral (`mismatches=0`). **Step compaction
+  (the payload-index + Step ≤32 B slice) was attempted and rolled back**: `Step`
+  184→24 B and step storage 7.66x smaller, all gates green, but the codegen
+  kill failed (compile ms/body −2 to +3% on the compile-heavy rows) because
+  Cranelift's cost is per step/edge, not per input byte. Phase 3 is closed on
+  that kill; do not re-open Step compaction without a new codegen mechanism.
 - **Phase 7 (P3): first slice landed opt-in** (`7e92c82c`): the Pike VM wins on
   backtracking/literal-search shapes and loses on simple loops and capture
   repeats, so `SLAG_REGEXP_VM` defaulted off. **Follow-up landed 2026-12-18**:
@@ -327,10 +330,20 @@ phase-1 expectation are revised.
   `nested_construct_ok` 0→200k; scored rows unaffected (`ctor_derived=0`).
   Gates green (runtime 1269).
 - **Phase 6 status**: pooled-Vm call and construct lanes are closed for every
-  scored row (`pool_take=1` from eval/script entries) and for the derived
-  constructor shapes (slice 5 above). Remaining declines: builtin constructors,
-  class-field-initializer constructors, generators/async, cross-realm,
-  debug-attached, terminating, and eval/module entries. **Phase 7 (P3) follow-up
-  landed 2026-12-18** (see above). **Next**: builtin constructors,
-  class-field-initializer constructors, generators/async, or
-  cross-realm/debug/terminating/eval entries; keep the pinned-baseline gate.
+  scored row (`pool_take=1` from eval/script entries) and for derived
+  constructors (slice 5). Remaining declines are non-ECMAScript/builtin
+  constructors (no pooled Vm in `function::construct`), class-field-initializer
+  constructors, generators/async, cross-realm, debug-attached, terminating, and
+  eval/module entries. **Phase 7 (P3) follow-up landed 2026-12-18** (see above).
+- **Scoreboard 2026-12-18**: head (`60c5a38d`) is +12.4% geomean over
+  pre-program `5213fb40` on a single-rep Octane sweep (deltablue +7%, raytrace
+  +7%, earley +10%, regexp +6%, pdfjs +26%, mandreel +51%, gbemu +26%, box2d
+  +40%, typescript +11%; richards/crypto/code-load/zlib flat). Call census:
+  every scored row has `pool_take=1`; remaining construct declines are
+  non-ECMAScript (builtin) callees handled without a pooled Vm. The certified
+  JIT lane frame build (`SLAG_LANE_STATS=1`, pre-entry only) is now the largest
+  remaining component on the big-gap rows: **43.5% deltablue** (8.38M calls,
+  272 cyc each), **16.1% earley-boyer**, **14.7% raytrace**, 6.0% box2d, 1.6%
+  gbemu, 0.6% regexp. **Next**: the C1 certified-lane frame-build rework (see
+  `.agents/notes/perf.md` 2026-12-18), plus a fresh jit/reg tier split; keep the
+  pinned-baseline gate.

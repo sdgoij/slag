@@ -824,3 +824,66 @@ Measured 2026-12-18 on the VM (`/root/slag-nested4` = `da26b1b5` vs
     TDZ recovery, return rules, super throw/try/catch, tail body, GC stress).
     Gates: crux 320, runtime 1269, jit 440, corpus 83 rows `mismatches=0`,
     clippy/fmt clean.
+
+  ## 2026-12-18 — scoreboard after phase 6/7 and the lane frame-build share
+
+  Octane single-rep sweep on the VM (`/root/slag-derived1` = `60c5a38d` versus
+  `/root/slag-main/target/release/slag` = `5213fb40`; node not re-run this round,
+  so the survey's node numbers are from node 22.23.1 while the VM has v24.24.0):
+
+  | row | head | preprog | head/pre |
+  |---|---:|---:|---:|
+  | richards | 653 | 679 | 0.96 |
+  | deltablue | 694 | 647 | 1.07 |
+  | crypto | 2245 | 2281 | 0.98 |
+  | raytrace | 515 | 480 | 1.07 |
+  | earley-boyer | 599 | 544 | 1.10 |
+  | regexp | 45.9 | 43.2 | 1.06 |
+  | splay | (Splay line; sweep parsed SplayLatency) | | |
+  | navier-stokes | 6779 | 6541 | 1.04 |
+  | pdfjs | 1248 | 992 | 1.26 |
+  | mandreel | 3398 | 2256 | 1.51 |
+  | gbemu | 2447 | 1944 | 1.26 |
+  | code-load | 2051 | 2060 | 1.00 |
+  | box2d | 1136 | 813 | 1.40 |
+  | zlib | 2336 | 2356 | 0.99 |
+  | typescript | 2918 | 2619 | 1.11 |
+
+  Geomean head/preprog = **+12.4%** (splay excluded because `splay.js` prints both
+  `Splay:` and `SplayLatency:` and the sweep captured the wrong line; a direct
+  re-run had head/month `Splay` 1488/1643 single rep, within noise). The month
+  binary (`14995ec9`) fails or prints no score on crypto, raytrace, earley-boyer,
+  pdfjs, box2d and typescript (old engine bugs, e.g. raytrace
+  `TypeError: Cannot read properties of null`), so its rows are not comparable;
+  where it works head is 1.9-7.6x the month score (richards 653 vs 86, deltablue
+  694 vs 229, navier 6779 vs 104, mandreel 3398 vs 1879, zlib 2336 vs 964, gbemu
+  2447 vs 1428).
+
+  Call census on the scored rows still shows `pool_take=1` (the eval entry).
+  Remaining construct declines are non-ECMAScript callees (`ctor_non_ecma`:
+  gbemu 15 960, pdfjs 998, mandreel 11) which go to `function::construct` without
+  a pooled Vm, so they are not a call-lane lever. On the corpus subset the
+  `pool_call_host` hits are the harness's own top-level host calls (no active Vm),
+  not a lane gap.
+
+  `SLAG_LANE_STATS=1` on head shows the certified-lane frame build
+  (`certified_lane_inline`, pre-entry only, so it excludes the post-call
+  `restore_scratch`) is now the largest single runtime component on the big-gap
+  rows:
+
+  | row | lane calls | pre_cyc/call | whole_cyc/call | frame_build % of exec |
+  |---|---:|---:|---:|---:|
+  | deltablue | 8.38M | 272 | 1018 | **43.5%** |
+  | earley-boyer | 15.97M hit + 186k miss | 395 | 95377 | **16.1%** |
+  | raytrace | 2.14M hit | 514 | 19887 | **14.7%** |
+  | box2d | 1.29M hit | 511 | 6436 | 6.0% |
+  | gbemu | 160k hit | 439 | 1019 | 1.6% |
+  | regexp | 1.23M hit | 445 | 5510 | 0.6% |
+
+  Phase costs per call (deltablue): lookup 52 cyc, this 43, scratch 30, resize 40,
+  fill 28, ctx 57. This motivates the next structural phase: the C1 rework of the
+  certified-lane frame build (the `certified_lane_inline` comment's own referee).
+  Also note the JIT/register tier split and node comparison have not been
+  re-measured after the phase-4..6 changes; the corpus table still shows
+  mean jit gap 14.2 vs jitless 3.3, i.e. node's compiled tiers outstrip ours by
+  more than its interpreter does.
