@@ -1170,3 +1170,26 @@ Measured 2026-12-18 on the VM (`/root/slag-nested4` = `da26b1b5` vs
   arguments creation) is the next Phase 2 target. Phase 2 referees:
   object+map 19.75% (target <=14%), object+map+string+libc 24.87% (target
   <=24%).
+
+  ## 2026-12-18 — fix: root fresh arguments objects across @@iterator attach
+
+  CI "GC stress smoke" failed on `2dc97352` at "Stress the Array built-ins"
+  (5 pass / 28 crash of 33; deterministic). Minimal repro
+  `function f(a){ return arguments[0]; } f(1);` under `--gc-stress` panicked
+  in `string.rs` (out-of-bounds atom id from a recycled getter closure).
+  Root cause: `attach_arguments_iterator` defines the `@@iterator` symbol on
+  the freshly created arguments object after the crux constructor's internal
+  `RootScope` dropped; the symbol map fork allocates, and the per-allocation
+  stress collection sweeps the unrooted object, its `ArgumentsSlots`, and
+  getter/setter closures. The gap was introduced with the Phase 1 arguments
+  move; `2dc97352`'s map/string changes only exposed it by allocating there.
+
+  Fix (`crates/runtime/src/function.rs`): open a `RootScope` and root the
+  fresh object across `attach_arguments_iterator` (and the env attach) in
+  both `create_mapped_arguments_object` and
+  `create_unmapped_arguments_object`. Regression test
+  `arguments_iterator_attach_keeps_the_fresh_object_rooted_under_gc_stress`
+  covers mapped, strict/unmapped and `arguments.length`; fails without the
+  fix, passes with it. CI sweeps re-run: built-ins Array 33/33, language
+  array 25/25 (`--gc-stress --gc-verify`); crux 339, runtime 1279, jit 448,
+  corpus 83 rows `mismatches=0`, fmt/clippy clean.

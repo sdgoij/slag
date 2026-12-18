@@ -47,6 +47,20 @@ keep across an allocation — one local or a buffer — must be in a `RootScope`
 (`root_value`/`root_box`/`root_slice`) or the refcounted `root_keep_alive`,
 or reachable from a registered root source or pin.
 
+## A fresh crux-created object is unrooted when the constructor returns
+
+A `JsObject::*_create` helper opens its own `RootScope` while it builds the
+object and defines its properties, but that scope drops at return. The
+caller's `let value = Value::Object(helper(...))` is not a root. If the
+runtime then calls anything that allocates before storing `value` somewhere
+traced — for example `attach_arguments_iterator` defining a new symbol key,
+which forks a child map — a `--gc-stress` collection sweeps the object and
+anything only it reaches (its `ArgumentsSlots`, parameter map, accessor
+closures). The stale getter later reads a recycled slot (seen 2026-12-18 as
+an out-of-bounds interner lookup in `string.rs`). Root the value in a
+`RootScope` right after the constructor returns and keep that scope alive
+across the follow-up allocation/define.
+
 ## The A2 verifier is a symptom, not always the diagnosis
 
 `write-barrier miss: N old box(es) hold a young reference the barrier never

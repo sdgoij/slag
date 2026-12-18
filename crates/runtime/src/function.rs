@@ -4659,6 +4659,10 @@ pub(crate) fn create_unmapped_arguments_object(
         args,
         thrower,
     )?);
+    // The @@iterator join can fork a map (a GC allocation): keep the fresh
+    // arguments object rooted across it.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_value(value);
     attach_arguments_iterator(&value, &realm)?;
     Ok(value)
 }
@@ -4735,6 +4739,10 @@ pub(crate) fn create_mapped_arguments_object(
         make_getter,
         make_setter,
     )?);
+    // The @@iterator join can fork a map (a GC allocation): keep the fresh
+    // arguments object rooted across it and the env attach below.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_value(value);
     // GC-2: root the parameter environment from the arguments object itself
     // (the accessor closures capture its handle; `ArgumentsSlots::env` keeps
     // the box alive for exactly the object's lifetime).
@@ -6007,6 +6015,26 @@ mod tests {
 
     fn number(value: f64) -> Value {
         Value::Number(value)
+    }
+
+    #[test]
+    fn arguments_iterator_attach_keeps_the_fresh_object_rooted_under_gc_stress() {
+        let mut agent = Agent::new();
+        agent.initialize_host_defined_realm().unwrap();
+        agent.set_gc_stress(true);
+        let mapped = agent.run_script(
+            "function f(a) { var keep = []; for (var i = 0; i < 64; i++) keep.push({ i: i }); return arguments[0]; } f(1);",
+        );
+        let unmapped = agent.run_script(
+            "function g(a) { 'use strict'; var keep = []; for (var i = 0; i < 64; i++) keep.push({ i: i }); return arguments[0]; } g(1);",
+        );
+        let length = agent.run_script(
+            "function h(a) { var keep = []; for (var i = 0; i < 64; i++) keep.push({ i: i }); return arguments.length; } h(1);",
+        );
+        agent.set_gc_stress(false);
+        assert_eq!(mapped.unwrap(), number(1.0));
+        assert_eq!(unmapped.unwrap(), number(1.0));
+        assert_eq!(length.unwrap(), number(1.0));
     }
 
     #[test]
