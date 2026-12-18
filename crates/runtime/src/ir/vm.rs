@@ -2086,6 +2086,19 @@ impl Vm {
         }
     }
 
+    /// Pin the value-stack buffer to `stack_cap` so pushes during this
+    /// activation cannot reallocate it. A host frame (a builtin's `args`, or
+    /// the active-run trace) may hold slices into `stack` across a re-entrant
+    /// host call on this Vm, so the buffer must not move under them — the same
+    /// reservation the JIT entries make before baking pointers into the region.
+    #[inline]
+    pub(crate) fn pin_value_stack(&mut self) {
+        if self.stack.capacity() < self.stack_cap {
+            self.stack
+                .reserve(self.stack_cap.saturating_sub(self.stack.len()));
+        }
+    }
+
     /// The activation-granularity value-stack guard: called once when a body
     /// starts, before any of its slots are pushed. A body's per-step stack
     /// effect is bounded by its `max_stack` (see [`max_stack_usage`]), so this
@@ -5346,6 +5359,7 @@ impl Vm {
         // The value-stack side of the same guard: a body's `max_stack` bounds
         // every slot it can push, so one check at entry bounds the run.
         self.check_value_stack(body.max_stack)?;
+        self.pin_value_stack();
         // The pause protocol's depth: only the outermost activation can be
         // parked (see `Agent::vm_depth`), so a point above it defers a request
         // rather than unwinding frames that have nowhere to go.
@@ -6118,6 +6132,17 @@ impl Vm {
         // run.
         debug_assert!(arg_start + argc <= self.stack.len());
         let scope = ir.scope.as_ref().expect("a certified body has a scope");
+        if self
+            .stack
+            .len()
+            .checked_add(scope.frame_size)
+            .is_none_or(|end| end > self.stack_cap)
+        {
+            return Err(JsError::new(
+                ErrorKind::RangeError,
+                "Maximum call stack size exceeded".into(),
+            ));
+        }
         // The capture context and execution context `ordinary_call`'s certified
         // branch builds (the body's own `source`, so a closure it creates
         // resolves its span against the right text). The transient arg slice
@@ -6332,11 +6357,15 @@ impl Vm {
         // until this function returns, and the nested lane restores every Vm
         // field it touches (see `current_active_vm`).
         let vm = unsafe { &mut *vm };
-        if vm
-            .stack
-            .len()
-            .checked_add(args.len())
-            .is_none_or(|len| len > vm.stack_cap)
+        // A pushed slot must not reallocate the buffer: host frames above this
+        // re-entry may hold slices into the active stack. The activation entry
+        // pins the buffer to `stack_cap`; decline if that invariant does not hold.
+        if vm.stack.capacity() < vm.stack_cap
+            || vm
+                .stack
+                .len()
+                .checked_add(args.len())
+                .is_none_or(|len| len > vm.stack_cap)
         {
             return None;
         }
@@ -6387,7 +6416,7 @@ impl Vm {
         // leaf lane's own precondition (the stacks a leaf's abrupt completions
         // scan are empty and the environment stack has one entry).
         let vm = unsafe { &mut *vm };
-        if !vm.can_inline_leaf() {
+        if vm.stack.capacity() < vm.stack_cap || !vm.can_inline_leaf() {
             return None;
         }
         let need = 2usize
@@ -9637,6 +9666,7 @@ impl Vm {
         args: &[Value],
     ) -> Result<Completion, JsError> {
         let scope = ir.scope.as_ref().expect("a leaf is certified");
+        self.pin_value_stack();
         // Cut 35 slice 1: a body lowered to register ops runs on the
         // dedicated executor, which touches far fewer fields (no `ip`, no
         // completion, no `strict`, no `chain_short`/array-index/arguments
@@ -12792,6 +12822,7 @@ impl Vm {
         let ir = entry.ir;
         let strict = entry.strict;
         let environment = entry.environment;
+        self.pin_value_stack();
         // Cut 35 slice 1: a register leaf runs on the small dedicated
         // executor with no `run_leaf_call`/`run_leaf_body` indirection
         // and no completion round-trip (a register body always completes
