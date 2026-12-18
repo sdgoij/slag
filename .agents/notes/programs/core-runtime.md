@@ -425,3 +425,17 @@ slot-indexed inline record). Budget: 1-2 weeks.
   (object+map target <= 14%, currently ~21%; object+map+string+libc target
   <= 24%, currently ~26%). Next slice: cached intrinsics and arguments-shape
   batch creation, then the broader property lookup/define core.
+- **Phase 2 slice 2 landed 2026-12-18**: cached `%ThrowTypeError%` /
+  `%Array.prototype.values%` intrinsics (plus `%Object.prototype%` getter
+  reuse) and arguments-shape batch adoption through the arguments composite
+  cache. Gates: crux 339, runtime 1278, jit 448, corpus 83 rows
+  `mismatches=0`, fmt/clippy clean. VM (`/root/slag-args3` ->
+  `/root/slag-args4`): raytrace jit 6-rep +7.4% median / +8.8% min (6/6
+  pairs); raytrace jitless -0.7% median; box2d -0.5% (5 reps); gbemu -2.9%
+  (3 reps, compile-heavy, walls near equal); deltablue control +3.0%.
+  Profile: Intrinsics::get 3.30% -> 0.12%, create_mapped_arguments_object
+  inclusive 19.56% -> 12.56%, Map::find 3.81% -> 1.96%,
+  get_or_create_child 2.72% -> 1.26%, define_fresh 4.41% -> 1.70%.
+  Remaining Phase 2 referees: object+map 19.75% (target <= 14%),
+  object+map+string+libc 24.87% (target <= 24%); next target
+  `Map::composite_child` self-time 3.53% plus broader property lookup/define.

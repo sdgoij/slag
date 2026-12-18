@@ -226,6 +226,13 @@ pub struct Intrinsics {
     /// (`array_create` — array literals, `new Array`, the array builtins)
     /// reads it, and `Intrinsics::get` allocates a JsString per call.
     array_prototype: RefCell<Option<Value>>,
+    /// The realm's %ThrowTypeError% and %Array.prototype.values%, cached after
+    /// the first resolution like `object_prototype`: every `arguments` object
+    /// creation reads both (the thrower for the `callee` accessor pair, the
+    /// iterator method for `@@iterator`), and `Intrinsics::get` hashes and
+    /// allocates per call.
+    throw_type_error: RefCell<Option<Value>>,
+    array_prototype_values: RefCell<Option<Value>>,
     /// The realm's %Promise% constructor and %Promise.prototype%, cached after
     /// the first resolution. Every promise creation reads both
     /// (`NewPromiseCapability`, `PromiseResolve`, the async-function return),
@@ -324,6 +331,8 @@ impl Trace for Intrinsics {
         self.entries.trace(visit);
         self.object_prototype.trace(visit);
         self.array_prototype.trace(visit);
+        self.throw_type_error.trace(visit);
+        self.array_prototype_values.trace(visit);
         self.promise_constructor.trace(visit);
         self.promise_prototype.trace(visit);
         match self.function_prototypes.try_borrow() {
@@ -430,6 +439,30 @@ impl Intrinsics {
         let value = self.get("%Array.prototype%")?;
         self.cache_barrier(value);
         *self.array_prototype.borrow_mut() = Some(value);
+        Some(value)
+    }
+
+    /// The realm's %ThrowTypeError% value, cached after the first resolution
+    /// (see the struct field).
+    pub fn throw_type_error(&self) -> Option<Value> {
+        if let Some(value) = self.throw_type_error.borrow().as_ref() {
+            return Some(*value);
+        }
+        let value = self.get("%ThrowTypeError%")?;
+        self.cache_barrier(value);
+        *self.throw_type_error.borrow_mut() = Some(value);
+        Some(value)
+    }
+
+    /// The realm's %Array.prototype.values% value, cached after the first
+    /// resolution (see the struct field).
+    pub fn array_prototype_values(&self) -> Option<Value> {
+        if let Some(value) = self.array_prototype_values.borrow().as_ref() {
+            return Some(*value);
+        }
+        let value = self.get("%Array.prototype.values%")?;
+        self.cache_barrier(value);
+        *self.array_prototype_values.borrow_mut() = Some(value);
         Some(value)
     }
 
@@ -1024,6 +1057,38 @@ mod tests {
         intrinsics.define("%Object.prototype%", Value::Undefined);
         assert!(!intrinsics.is_empty());
         assert_eq!(intrinsics.get("%Object.prototype%"), Some(Value::Undefined));
+    }
+
+    #[test]
+    fn cached_intrinsics_match_get_on_a_fresh_realm() {
+        let mut agent = Agent::new();
+        let realm = agent.initialize_host_defined_realm().unwrap();
+        for (name, cached) in [
+            ("%Object.prototype%", realm.intrinsics.object_prototype()),
+            ("%ThrowTypeError%", realm.intrinsics.throw_type_error()),
+            (
+                "%Array.prototype.values%",
+                realm.intrinsics.array_prototype_values(),
+            ),
+        ] {
+            let resolved = realm.intrinsics.get(name);
+            assert!(resolved.is_some(), "{name} should be installed");
+            assert_eq!(cached, resolved, "{name} cache disagrees with get()");
+        }
+    }
+
+    #[test]
+    fn cached_intrinsics_leave_missing_uncached() {
+        let intrinsics = Intrinsics::default();
+        assert!(intrinsics.throw_type_error().is_none());
+        assert!(intrinsics.array_prototype_values().is_none());
+        // A miss must not be cached as absent: a later define is still seen.
+        let thrower = Value::Boolean(true);
+        intrinsics.define("%ThrowTypeError%", thrower);
+        assert_eq!(intrinsics.throw_type_error(), Some(thrower));
+        let values = Value::Number(1.0);
+        intrinsics.define("%Array.prototype.values%", values);
+        assert_eq!(intrinsics.array_prototype_values(), Some(values));
     }
 
     /// A realm whose host asks for a host-defined global object gets one: the

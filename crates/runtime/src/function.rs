@@ -4646,9 +4646,9 @@ pub(crate) fn create_unmapped_arguments_object(
     let realm = agent.current_realm()?;
     let arguments_prototype = realm
         .intrinsics
-        .get("%Object.prototype%")
+        .object_prototype()
         .and_then(|value| crate::context::as_object(&value));
-    let thrower = realm.intrinsics.get("%ThrowTypeError%").ok_or_else(|| {
+    let thrower = realm.intrinsics.throw_type_error().ok_or_else(|| {
         JsError::new(
             ErrorKind::TypeError,
             "%ThrowTypeError% intrinsic missing".into(),
@@ -4680,7 +4680,7 @@ pub(crate) fn create_mapped_arguments_object(
     let realm = agent.current_realm()?;
     let arguments_prototype = realm
         .intrinsics
-        .get("%Object.prototype%")
+        .object_prototype()
         .and_then(|value| crate::context::as_object(&value));
     let make_getter = {
         move |name: &JsString| -> Value {
@@ -4758,7 +4758,7 @@ fn attach_arguments_iterator(value: &Value, realm: &crate::realm::Realm) -> Resu
     };
     let values = realm
         .intrinsics
-        .get("%Array.prototype.values%")
+        .array_prototype_values()
         .unwrap_or(Value::Undefined);
     let key = crux::property::PropertyKey::Symbol(crux::symbol::well_known("iterator"));
     if !obj.fresh_arguments_data_define(&key, values, true, false, true) {

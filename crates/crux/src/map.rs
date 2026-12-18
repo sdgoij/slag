@@ -98,15 +98,20 @@ pub struct Map {
     /// function/prototype shapes per property append, and the keys are atom
     /// ids / symbol pointers — not attacker-controlled.
     transitions: HashMap<(PropertyKey, MapAttrs), Handle<Map>, BuildHasherDefault<FxHasher>>,
-    /// Whole-literal composite transitions (G3): a `Step::ObjectFast`'s key
-    /// list → the FINAL child shape, so an object literal resolves its shape
-    /// with one lookup instead of one per key. Only the all-default-attributes
-    /// fork a literal makes (`MapAttrs::new(true, true, true)`) is keyed, and
-    /// only the vector-free head's key list (a literal longer than
-    /// `INLINE_FIELDS` skips the cache, as its tail keys go through the
-    /// property vector). Bounded so an adversarial literal set cannot grow the
-    /// shared canonical empty map without limit. The entries keep the shapes
-    /// alive (each child reaches its parent through `back_pointer`).
+    /// Batch composite transitions (G3): a key list → the FINAL child shape,
+    /// so a literal or arguments shape resolves with one lookup instead of
+    /// one per key. Keys carry no attributes: the shape is defined by the
+    /// owning base map and the key list. The ordinary canonical empty map
+    /// caches the all-default-attributes fork a `Step::ObjectFast` literal
+    /// makes (`MapAttrs::new(true, true, true)`); the arguments canonical
+    /// empty map caches arguments shapes (indices, `length`, and the mapped
+    /// form's `callee`, with mappedness encoded by the trailing `callee`
+    /// atom). Only the vector-free head's key list is cached (a literal
+    /// longer than `INLINE_FIELDS` skips the cache, as its tail keys go
+    /// through the property vector). Bounded so an adversarial literal set
+    /// cannot grow the shared canonical empty map without limit. The entries
+    /// keep the shapes alive (each child reaches its parent through
+    /// `back_pointer`).
     composite: HashMap<Box<[AtomId]>, Handle<Map>, BuildHasherDefault<FxHasher>>,
     /// Back-pointer to the parent map in the transition tree.
     back_pointer: Option<Handle<Map>>,
@@ -420,14 +425,17 @@ impl Map {
         self.generation.get()
     }
 
-    /// The cached whole-literal shape for exactly `names` (G3), if the
-    /// composite transition was recorded. The caller must use only the
-    /// all-default-attributes fork a `Step::ObjectFast` makes.
+    /// The cached batch shape for exactly `names` (G3), if the composite
+    /// transition was recorded. The key carries no attributes: callers must
+    /// use only the fork their base map's composite writer defines (the
+    /// all-default literal fork on the ordinary empty map, the arguments
+    /// shape on the arguments empty map).
     pub fn composite_child(&self, names: &[AtomId]) -> Option<Handle<Map>> {
         self.composite.get(names).copied()
     }
 
-    /// Record the whole-literal shape for `names` (G3). A no-op once the
+    /// Record the batch shape for `names` (G3), matching the base map's
+    /// composite writer contract (see `composite_child`). A no-op once the
     /// cache is at its cap, so a program with many distinct literal shapes
     /// cannot grow the shared canonical empty map without limit (the uncached
     /// shapes still resolve through the transition tree).

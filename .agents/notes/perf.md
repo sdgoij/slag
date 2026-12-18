@@ -1133,3 +1133,40 @@ Measured 2026-12-18 on the VM (`/root/slag-nested4` = `da26b1b5` vs
   28.41% -> 26.11%, object+map 22.16% -> 21.43%. `Intrinsics::get` 2.55% ->
   3.30% is now the next Phase 2 target. Profile was recorded before the LRU
   eviction fix (only affects >4 cached transitions).
+
+  ## 2026-12-18 — Phase 2 slice 2: cached intrinsics and arguments shapes
+
+  `core-runtime.md` phase 2 second slice:
+  - `Intrinsics` caches `%ThrowTypeError%` and `%Array.prototype.values%`
+    (`throw_type_error`/`array_prototype_values`, barrier + trace, misses not
+    cached); `%Object.prototype%` callers use the existing cached getter.
+    Arguments creation/attach no longer probe the intrinsic table per call.
+  - `mapped/unmapped_arguments_object_create` batch-adopt the arguments shape
+    through the arguments canonical empty map's composite cache (indices,
+    `length`, mapped `callee`; mappedness encoded by the trailing `callee`
+    atom) and write the inline fields/map in one step. Counts above the
+    inline field area keep the per-property loop; the unmapped `callee`
+    accessor and runtime `@@iterator` attach stay after adoption.
+  - Gates: fmt/clippy clean; crux 339, runtime 1278, jit 448; corpus 83 rows
+    `mismatches=0`; arguments-filtered crux/runtime tests pass with
+    `--test-threads=1`.
+
+  Measured on VM (`/root/slag-args3` -> `/root/slag-args4`, interleaved):
+  - raytrace jit: 6-rep +7.4% median / +8.8% min (6/6 pairs higher; wall
+    4.27 -> 4.23 s); raytrace `--jitless` 4-rep -0.7% median / +2.9% min
+    (mixed pairs).
+  - box2d 5-rep -0.5% median / -2.0% min (within the row's noise); gbemu
+    3-rep -2.9% median / -2.0% min (all pairs lower, walls near equal;
+    compile-heavy row outside this slice); deltablue control +3.0% median /
+    -2.5% min; pdfjs +1.8% median.
+
+  Profile (`raytrace_jit_p2a.*` -> `raytrace_jit_p2b.*`, jit):
+  `Intrinsics::get` 3.30% -> 0.12%, `create_mapped_arguments_object`
+  inclusive 19.56% -> 12.56%, `fresh_arguments_data_define` inclusive 7.82%
+  (+1.28% second entry) -> 1.47%, `Map::find` 3.81% -> 1.96%,
+  `Map::get_or_create_child` 2.72% -> 1.26%, `define_fresh` 4.41% -> 1.70%,
+  `index_atom` 0.89% -> 0.40%; crux object+map+string+libc 26.11% -> 24.87%.
+  New `Map::composite_child` self-time 3.53% (hashing the names key per
+  arguments creation) is the next Phase 2 target. Phase 2 referees:
+  object+map 19.75% (target <=14%), object+map+string+libc 24.87% (target
+  <=24%).

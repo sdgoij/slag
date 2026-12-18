@@ -180,7 +180,7 @@ fn iter_result_shape(agent: &Agent, realm: Option<Handle<Realm>>) -> Option<Iter
         return Some(IterResultShape { empty, full });
     }
     let proto = realm
-        .and_then(|realm| realm.intrinsics.get("%Object.prototype%"))
+        .and_then(|realm| realm.intrinsics.object_prototype())
         .and_then(|value| as_object(&value));
     let attrs = MapAttrs::new(true, true, true);
     let empty = canonical_empty_map(proto);

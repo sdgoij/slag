@@ -364,7 +364,7 @@ pub(crate) fn rest_object(agent: &Agent) -> Result<crux::handle::Handle<JsObject
     let proto = agent
         .current_realm()?
         .intrinsics
-        .get("%Object.prototype%")
+        .object_prototype()
         .and_then(|value| crate::context::as_object(&value));
     Ok(JsObject::ordinary_object_create(proto))
 }
