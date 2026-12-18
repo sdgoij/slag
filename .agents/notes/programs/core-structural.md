@@ -175,10 +175,16 @@ phase-1 expectation are revised.
   on the loop and the corpus is neutral (`mismatches=0`). The payload-index and
   `Step`-shrink slices remain; the phase-3 kill (codegen ms/body) is measured
   only after the shrink.
-- **Phase 7 (P3): scoped and landed opt-in** (`7e92c82c`): the Pike VM wins on
+- **Phase 7 (P3): first slice landed opt-in** (`7e92c82c`): the Pike VM wins on
   backtracking/literal-search shapes and loses on simple loops and capture
-  repeats, so `SLAG_REGEXP_VM` defaults off. It is not a blanket regexp win;
-  see `.agents/notes/regexp-vm.md`.
+  repeats, so `SLAG_REGEXP_VM` defaulted off. **Follow-up landed 2026-12-18**:
+  a whole-program `ScanPlan` for simple unbounded linear repeats, inline `Caps`
+  (four groups inline, boxed fallback), `SmallStack` thread lists, and a
+  shape-based default heuristic (`SLAG_REGEXP_VM=0/1` force AST/VM, unset:
+  scan-plan shapes and mandatory nested repeats take the VM). `opcost/regexp_test`
+  −45.3% jit / −51.2% jitless (15 reps), Octane `regexp` parity (45.65 vs 45.8
+  median), crate harness capture/simple-loop shapes 1.6–4.7x.
+  See `.agents/notes/regexp-vm.md` and `.agents/notes/perf.md`.
 - **Phase 4 (compile/benefit model), first slice landed 2026-12-17**: the tier-up gate now counts
   interpreted steps consistently (a loop back edge adds the body's step count) and scales the work
   threshold by body size (`steps * 8192` plus the 16 384 floor); the 256-consult trigger is removed.
@@ -311,5 +317,6 @@ phase-1 expectation are revised.
   row (`pool_take=1` from eval/script entries); remaining declines are derived
   `SuperCall` constructors, builtin constructors, class-field initializers,
   generators/async, cross-realm, debug-attached, terminating, and eval/module
-  entries. **Next**: P3 capture/simple-loop work (contained follow-up) or the
-  remaining derived-constructor/`SuperCall` lane; keep the pinned-baseline gate.
+  entries. **Phase 7 (P3) follow-up landed 2026-12-18** (see above). **Next**:
+  the remaining derived-constructor/`SuperCall` lane; keep the pinned-baseline
+  gate.

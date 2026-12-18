@@ -735,3 +735,43 @@ corpus subset 5-rep plus 15-rep rechecks within ±2% except `spread_assign` jit
 ±0.6%. `NestedFloor`-behind-`Vm::cold` shrink tested and reverted (own_read
 jitless 27.0→29.1 ms at 8 reps); `Vm` stays 1088 B. Gates: crux 320, runtime
 1261, jit 440, corpus 83 rows `mismatches=0`, clippy/fmt clean.
+
+## 2026-12-18 — phase 7 (P3) follow-up: scan plan, inline captures, heuristic
+
+The first P3 slice (opt-in, default off) lost 1.8–2.8x on simple long loops and
+10–14x on capture repeats because every thread cloned a `Vec<Option<usize>>` and
+capture slots allocated per call. Landed in `crates/regexp/src/lib.rs` and
+`crates/regexp/src/vm.rs`:
+
+- **Scan plan**: a whole-program `ScanPlan` (prefix epsilon ops, one unbounded
+  linear repeat of up to 16 atoms, suffix epsilon ops, `Match`) compiles
+  greedy/lazy repeats over char/any/class atoms into a tight per-atom loop with
+  atom-boundary capture tracking (`[usize; MAX_SCAN_ATOMS + 1]` bounds), suffix
+  backtracking without re-scanning the body, and exact capture save/clear
+  semantics. Whole-program shapes only: alternation, nested/bounded repeats,
+  lookarounds, a boundary inside the body, or non-owned captures decline to the
+  general VM (which can still decline to the AST).
+- **Inline captures**: `Caps` keeps up to four capture groups (8 `u32` slots)
+  inline with a boxed fallback, `u32::MAX` as the non-participating sentinel,
+  and a `MAX_INPUT` guard keeping inputs ≥ `u32::MAX` on the AST engine. Thread
+  lists, the closure stack, and `visited` use `SmallStack`/inline arrays.
+- **Heuristic**: `SLAG_REGEXP_VM=0` forces the AST engine, `=1` forces the VM,
+  and unset uses `auto_prefers_vm`: scan-plan shapes and mandatory nested
+  repeats (`min >= 2`) take the VM, other shapes stay on the AST engine.
+
+Measured 2026-12-18 on the VM (`/root/slag-nested4` = `da26b1b5` vs
+`/root/slag-regexp1`):
+
+- `opcost/regexp_test` 15 interleaved reps: 26.73 → 14.63 ms jit (−45.3%),
+  37.08 → 18.09 ms jitless (−51.2%).
+- Octane `regexp` 8 interleaved reps: score median 45.8 → 45.65 (min 45.4
+  both), wall 36.25 s → 36.27 s — parity (the sub-agent's forced-VM run scored
+  41.0).
+- Crate harness (`tests/perf.rs`): `/a+/` ~2.9x, `[a-z]+` ~4.7x (short row),
+  `[a-zA-Z_0-9]+` ~1.6x, `/a*$/` ~1.8x, `/(a+)/` ~1.6x, `/(ab)+/` ~1.7x,
+  `(a+){3,}b` ~52x; boolean lanes allocate 0, `exec` only the result vector.
+- Corpus subset 16 rows 5-rep jit: within ±2.2% (`declarative_read` +2.2%,
+  `construct_churn` +1.2%, `spread_assign` −3.9%, `warm_store` −3.2%);
+  jitless `construct_churn` +10% in the sub-agent's run (layout swing, no
+  regexp activity). Corpus 83 rows `mismatches=0`; regexp tests 52 pass in all
+  three seam modes; gates: crux 320, runtime 1261, jit 440, clippy/fmt clean.

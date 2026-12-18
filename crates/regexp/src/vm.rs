@@ -39,6 +39,7 @@
 //! leftmost-first result, including capture spans.
 
 use crate::engine::{canonicalize, class_membership, ranges_contain, read_char_at};
+use crate::small_stack::SmallStack;
 use crate::{Node, Regex};
 
 /// One instruction of the compiled program.
@@ -76,10 +77,39 @@ pub(crate) enum Inst {
 /// without bound. A pattern above it falls back to the AST matcher.
 const MAX_INSTS: usize = 100_000;
 
-/// Compile `node` to an [`Inst`] program, or `None` when it uses a construct
-/// the VM does not implement (backreference, lookaround, or a `\q{…}` string
-/// class) or the unroll would exceed [`MAX_INSTS`].
-pub(crate) fn compile_program(node: &Node) -> Option<Vec<Inst>> {
+/// A simple linear repeat body longer than this keeps the general VM path:
+/// the scan fast path tracks atom boundaries in a fixed stack array.
+const MAX_SCAN_ATOMS: usize = 16;
+
+/// Value stored in a capture slot that did not participate.
+const NONE: u32 = u32::MAX;
+
+/// Capture offsets are stored as `u32` with [`NONE`] reserved, so inputs at or
+/// above this length stay on the AST engine.
+pub(crate) const MAX_INPUT: usize = u32::MAX as usize;
+
+/// Inline capture capacity (four capturing groups); patterns with more groups
+/// fall back to a boxed slice.
+const INLINE_SLOTS: usize = 8;
+
+/// A compiled VM program: either a general instruction list or a whole-program
+/// simple-repeat scan plan.
+#[derive(Debug)]
+pub(crate) struct Program {
+    insts: Vec<Inst>,
+    scan: Option<ScanPlan>,
+}
+
+/// Compile `node` to a [`Program`], or `None` when it uses a construct the VM
+/// does not implement (backreference, lookaround, or a `\q{…}` string class)
+/// or the unroll would exceed [`MAX_INSTS`].
+pub(crate) fn compile_program(node: &Node) -> Option<Program> {
+    if let Some(scan) = compile_scan_program(node) {
+        return Some(Program {
+            insts: Vec::new(),
+            scan: Some(scan),
+        });
+    }
     let mut compiler = Compiler {
         insts: Vec::new(),
         declined: false,
@@ -89,7 +119,475 @@ pub(crate) fn compile_program(node: &Node) -> Option<Vec<Inst>> {
     if compiler.declined {
         return None;
     }
-    Some(compiler.insts)
+    Some(Program {
+        insts: compiler.insts,
+        scan: None,
+    })
+}
+
+/// Capture slots stored inline for the common group counts, with a boxed
+/// fallback for patterns with many groups.
+#[derive(Debug, Clone)]
+enum Caps {
+    Empty,
+    Inline([u32; INLINE_SLOTS]),
+    Heap(Box<[u32]>),
+}
+
+impl Caps {
+    fn new(n_slots: usize) -> Self {
+        if n_slots == 0 {
+            Caps::Empty
+        } else if n_slots <= INLINE_SLOTS {
+            Caps::Inline([NONE; INLINE_SLOTS])
+        } else {
+            Caps::Heap(vec![NONE; n_slots].into_boxed_slice())
+        }
+    }
+
+    fn set(&mut self, slot: usize, value: u32) {
+        match self {
+            Caps::Empty => {}
+            Caps::Inline(slots) => {
+                if let Some(entry) = slots.get_mut(slot) {
+                    *entry = value;
+                }
+            }
+            Caps::Heap(slots) => {
+                if let Some(entry) = slots.get_mut(slot) {
+                    *entry = value;
+                }
+            }
+        }
+    }
+
+    fn clear(&mut self, slot: usize) {
+        self.set(slot, NONE);
+    }
+
+    fn get(&self, slot: usize) -> Option<usize> {
+        let value = match self {
+            Caps::Empty => NONE,
+            Caps::Inline(slots) => slots.get(slot).copied().unwrap_or(NONE),
+            Caps::Heap(slots) => slots.get(slot).copied().unwrap_or(NONE),
+        };
+        (value != NONE).then_some(value as usize)
+    }
+}
+
+/// A zero-width operation around the simple-repeat scan.
+#[derive(Debug)]
+enum EpsOp {
+    Save(usize),
+    Start { multiline: bool },
+    End { multiline: bool },
+    WordBoundary { extra_folded: bool },
+    NotWordBoundary { extra_folded: bool },
+}
+
+impl EpsOp {
+    fn apply(&self, caps: &mut Caps, pos: usize, input: &[u16], unicode: bool) -> bool {
+        match self {
+            EpsOp::Save(slot) => {
+                caps.set(*slot, pos as u32);
+                true
+            }
+            EpsOp::Start { multiline } => {
+                pos == 0
+                    || (*multiline && pos > 0 && is_line_terminator_at(input, unicode, pos - 1))
+            }
+            EpsOp::End { multiline } => {
+                pos == input.len()
+                    || (*multiline
+                        && pos < input.len()
+                        && is_line_terminator_at(input, unicode, pos))
+            }
+            EpsOp::WordBoundary { extra_folded } => {
+                let before = pos > 0 && is_word_char_at(input, unicode, pos - 1, *extra_folded);
+                let after =
+                    pos < input.len() && is_word_char_at(input, unicode, pos, *extra_folded);
+                before != after
+            }
+            EpsOp::NotWordBoundary { extra_folded } => {
+                let before = pos > 0 && is_word_char_at(input, unicode, pos - 1, *extra_folded);
+                let after =
+                    pos < input.len() && is_word_char_at(input, unicode, pos, *extra_folded);
+                before == after
+            }
+        }
+    }
+}
+
+fn apply_ops(ops: &[EpsOp], caps: &mut Caps, pos: usize, input: &[u16], unicode: bool) -> bool {
+    for op in ops {
+        if !op.apply(caps, pos, input, unicode) {
+            return false;
+        }
+    }
+    true
+}
+
+/// One consuming atom in a simple linear repeat body.
+#[derive(Debug)]
+enum ScanAtom {
+    Char { cp: u32, fold: bool },
+    Any { dot_all: bool },
+    Class(crate::CharClass),
+}
+
+impl ScanAtom {
+    fn matches(&self, c: u32, unicode: bool) -> bool {
+        match self {
+            ScanAtom::Char { cp, fold } => {
+                let c = if *fold { canonicalize(unicode, c) } else { c };
+                c == *cp
+            }
+            ScanAtom::Any { dot_all } => *dot_all || !unicode::is_line_terminator(c),
+            ScanAtom::Class(class) => class_membership(class, c, unicode),
+        }
+    }
+
+    fn end_at(&self, input: &[u16], pos: usize, unicode: bool) -> Option<usize> {
+        let (c, len) = read_char_at(input, pos, unicode)?;
+        if self.matches(c, unicode) {
+            Some(pos + len)
+        } else {
+            None
+        }
+    }
+}
+
+/// A capture group inside a simple linear repeat body, expressed as atom
+/// boundary indices within one iteration.
+#[derive(Debug)]
+struct ScanCapture {
+    index: usize,
+    start_atom: usize,
+    end_atom: usize,
+}
+
+/// A whole-program fast path: epsilon operations, one unbounded linear repeat,
+/// epsilon operations, then `Match`.
+#[derive(Debug)]
+struct ScanPlan {
+    prefix: Vec<EpsOp>,
+    suffix: Vec<EpsOp>,
+    atoms: Vec<ScanAtom>,
+    captures: Vec<ScanCapture>,
+    min: usize,
+    greedy: bool,
+}
+
+impl ScanPlan {
+    fn run(&self, input: &[u16], start: usize, unicode: bool, n_captures: usize) -> Option<Run> {
+        let mut caps = Caps::new(2 * n_captures);
+        if !apply_ops(&self.prefix, &mut caps, start, input, unicode) {
+            return None;
+        }
+        if self.greedy {
+            self.run_greedy(input, start, unicode, caps)
+        } else {
+            self.run_lazy(input, start, unicode, caps)
+        }
+    }
+
+    fn match_iteration(
+        &self,
+        input: &[u16],
+        pos: usize,
+        unicode: bool,
+        bounds: Option<&mut [usize]>,
+    ) -> Option<usize> {
+        let mut cur = pos;
+        match bounds {
+            Some(bounds) => {
+                if let Some(first) = bounds.first_mut() {
+                    *first = pos;
+                }
+                for (i, atom) in self.atoms.iter().enumerate() {
+                    cur = atom.end_at(input, cur, unicode)?;
+                    if let Some(slot) = bounds.get_mut(i + 1) {
+                        *slot = cur;
+                    }
+                }
+            }
+            None => {
+                for atom in &self.atoms {
+                    cur = atom.end_at(input, cur, unicode)?;
+                }
+            }
+        }
+        Some(cur)
+    }
+
+    fn set_body_captures(&self, caps: &mut Caps, bounds: &[usize]) {
+        for capture in &self.captures {
+            let base = 2 * (capture.index - 1);
+            if let (Some(&start), Some(&end)) =
+                (bounds.get(capture.start_atom), bounds.get(capture.end_atom))
+            {
+                caps.set(base, start as u32);
+                caps.set(base + 1, end as u32);
+            }
+        }
+    }
+
+    fn clear_body_captures(&self, caps: &mut Caps) {
+        for capture in &self.captures {
+            let base = 2 * (capture.index - 1);
+            caps.clear(base);
+            caps.clear(base + 1);
+        }
+    }
+
+    fn body_captures(&self, caps: &Caps, bounds: Option<&[usize]>) -> Caps {
+        let mut out = caps.clone();
+        match bounds {
+            Some(bounds) => self.set_body_captures(&mut out, bounds),
+            None => self.clear_body_captures(&mut out),
+        }
+        out
+    }
+
+    fn run_greedy(&self, input: &[u16], start: usize, unicode: bool, caps: Caps) -> Option<Run> {
+        let track = !self.captures.is_empty();
+        let len = self.atoms.len() + 1;
+        let mut bounds = [0usize; MAX_SCAN_ATOMS + 1];
+        let mut last_bounds = [0usize; MAX_SCAN_ATOMS + 1];
+        let mut cur = start;
+        let mut count = 0usize;
+        while let Some(end) =
+            self.match_iteration(input, cur, unicode, track.then_some(&mut bounds))
+        {
+            if track {
+                last_bounds[..len].copy_from_slice(&bounds[..len]);
+            }
+            cur = end;
+            count += 1;
+        }
+        if count < self.min {
+            return None;
+        }
+        let last = if count == 0 {
+            None
+        } else {
+            Some(last_bounds.as_slice())
+        };
+        let mut candidate = self.body_captures(&caps, last);
+        if apply_ops(&self.suffix, &mut candidate, cur, input, unicode) {
+            return Some(Run {
+                end: cur,
+                caps: candidate,
+            });
+        }
+        if count <= self.min {
+            return None;
+        }
+        let mut starts: Vec<usize> = Vec::with_capacity(count);
+        let mut p = start;
+        for _ in 0..count {
+            starts.push(p);
+            p = self.match_iteration(input, p, unicode, None)?;
+        }
+        for j in (self.min..count).rev() {
+            let (end, bounds) = if j == 0 {
+                (start, None)
+            } else {
+                let istart = starts.get(j - 1).copied()?;
+                let end = self.match_iteration(input, istart, unicode, Some(&mut bounds))?;
+                (end, Some(bounds.as_slice()))
+            };
+            let mut candidate = self.body_captures(&caps, bounds);
+            if apply_ops(&self.suffix, &mut candidate, end, input, unicode) {
+                return Some(Run {
+                    end,
+                    caps: candidate,
+                });
+            }
+        }
+        None
+    }
+
+    fn run_lazy(&self, input: &[u16], start: usize, unicode: bool, caps: Caps) -> Option<Run> {
+        let track = !self.captures.is_empty();
+        let len = self.atoms.len() + 1;
+        let mut bounds = [0usize; MAX_SCAN_ATOMS + 1];
+        let mut last_bounds = [0usize; MAX_SCAN_ATOMS + 1];
+        let mut cur = start;
+        let mut count = 0usize;
+        loop {
+            if count >= self.min {
+                let last = if count == 0 {
+                    None
+                } else {
+                    Some(last_bounds.as_slice())
+                };
+                let mut candidate = self.body_captures(&caps, last);
+                if apply_ops(&self.suffix, &mut candidate, cur, input, unicode) {
+                    return Some(Run {
+                        end: cur,
+                        caps: candidate,
+                    });
+                }
+            }
+            let end = self.match_iteration(input, cur, unicode, track.then_some(&mut bounds))?;
+            if track {
+                last_bounds[..len].copy_from_slice(&bounds[..len]);
+            }
+            cur = end;
+            count += 1;
+        }
+    }
+}
+
+struct PatternParts {
+    prefix: Vec<EpsOp>,
+    suffix: Vec<EpsOp>,
+    repeat: Option<(Vec<ScanAtom>, Vec<ScanCapture>, u32, bool)>,
+}
+
+impl PatternParts {
+    fn push_eps(&mut self, op: EpsOp) {
+        if self.repeat.is_some() {
+            self.suffix.push(op);
+        } else {
+            self.prefix.push(op);
+        }
+    }
+
+    fn walk(&mut self, node: &Node) -> Option<()> {
+        match node {
+            Node::Empty => Some(()),
+            Node::Start { multiline } => {
+                self.push_eps(EpsOp::Start {
+                    multiline: *multiline,
+                });
+                Some(())
+            }
+            Node::End { multiline } => {
+                self.push_eps(EpsOp::End {
+                    multiline: *multiline,
+                });
+                Some(())
+            }
+            Node::WordBoundary { extra_folded } => {
+                self.push_eps(EpsOp::WordBoundary {
+                    extra_folded: *extra_folded,
+                });
+                Some(())
+            }
+            Node::NotWordBoundary { extra_folded } => {
+                self.push_eps(EpsOp::NotWordBoundary {
+                    extra_folded: *extra_folded,
+                });
+                Some(())
+            }
+            Node::Sequence(nodes) => {
+                for node in nodes {
+                    self.walk(node)?;
+                }
+                Some(())
+            }
+            Node::Capture { index, node } => {
+                let base = 2 * (index - 1);
+                self.push_eps(EpsOp::Save(base));
+                self.walk(node)?;
+                self.push_eps(EpsOp::Save(base + 1));
+                Some(())
+            }
+            Node::Repeat {
+                node,
+                min,
+                max: None,
+                greedy,
+                owned_captures,
+            } => {
+                if self.repeat.is_some() {
+                    return None;
+                }
+                let mut atoms = Vec::new();
+                let mut captures = Vec::new();
+                linearize_body(node, &mut atoms, &mut captures)?;
+                if atoms.is_empty() || atoms.len() > MAX_SCAN_ATOMS {
+                    return None;
+                }
+                let mut seen: Vec<usize> = captures.iter().map(|c| c.index).collect();
+                seen.sort_unstable();
+                let mut owned = owned_captures.clone();
+                owned.sort_unstable();
+                if seen != owned {
+                    return None;
+                }
+                self.repeat = Some((atoms, captures, *min, *greedy));
+                Some(())
+            }
+            _ => None,
+        }
+    }
+}
+
+fn linearize_body(
+    node: &Node,
+    atoms: &mut Vec<ScanAtom>,
+    captures: &mut Vec<ScanCapture>,
+) -> Option<()> {
+    match node {
+        Node::Empty => Some(()),
+        Node::Char { cp, fold } => {
+            atoms.push(ScanAtom::Char {
+                cp: *cp,
+                fold: *fold,
+            });
+            Some(())
+        }
+        Node::Any { dot_all } => {
+            atoms.push(ScanAtom::Any { dot_all: *dot_all });
+            Some(())
+        }
+        Node::Class(class) => {
+            if !class.strings.is_empty() {
+                return None;
+            }
+            atoms.push(ScanAtom::Class(class.clone()));
+            Some(())
+        }
+        Node::Sequence(nodes) => {
+            for node in nodes {
+                linearize_body(node, atoms, captures)?;
+            }
+            Some(())
+        }
+        Node::Capture { index, node } => {
+            let start_atom = atoms.len();
+            linearize_body(node, atoms, captures)?;
+            let end_atom = atoms.len();
+            captures.push(ScanCapture {
+                index: *index,
+                start_atom,
+                end_atom,
+            });
+            Some(())
+        }
+        _ => None,
+    }
+}
+
+fn compile_scan_program(node: &Node) -> Option<ScanPlan> {
+    let mut parts = PatternParts {
+        prefix: Vec::new(),
+        suffix: Vec::new(),
+        repeat: None,
+    };
+    parts.walk(node)?;
+    let (atoms, captures, min, greedy) = parts.repeat?;
+    Some(ScanPlan {
+        prefix: parts.prefix,
+        suffix: parts.suffix,
+        atoms,
+        captures,
+        min: min as usize,
+        greedy,
+    })
 }
 
 struct Compiler {
@@ -361,18 +859,31 @@ fn can_match_empty(node: &Node) -> bool {
 #[derive(Debug, Clone)]
 struct Thread {
     pc: usize,
-    caps: Vec<Option<usize>>,
+    caps: Caps,
 }
 
 /// The result of one anchored VM attempt.
 struct Run {
     end: usize,
-    caps: Vec<Option<usize>>,
+    caps: Caps,
 }
 
 /// Run the program anchored at `start`, returning the end position plus the
 /// capture slots of the highest-priority accepting path.
 fn run(
+    program: &Program,
+    input: &[u16],
+    start: usize,
+    unicode: bool,
+    n_captures: usize,
+) -> Option<Run> {
+    if let Some(scan) = &program.scan {
+        return scan.run(input, start, unicode, n_captures);
+    }
+    run_insts(&program.insts, input, start, unicode, n_captures)
+}
+
+fn run_insts(
     insts: &[Inst],
     input: &[u16],
     start: usize,
@@ -382,22 +893,24 @@ fn run(
     if insts.is_empty() {
         return None;
     }
-    let initial_caps = if n_captures == 0 {
-        Vec::new()
+    let initial_caps = Caps::new(2 * n_captures);
+    const VISITED_INLINE: usize = 64;
+    let mut visited_inline = [0u32; VISITED_INLINE];
+    let mut visited_heap = Vec::new();
+    let visited: &mut [u32] = if insts.len() <= VISITED_INLINE {
+        &mut visited_inline[..insts.len()]
     } else {
-        vec![None; 2 * n_captures]
+        visited_heap.resize(insts.len(), 0);
+        &mut visited_heap
     };
-    let mut visited = vec![0u32; insts.len()];
     let mut generation: u32 = 1;
-    let mut clist: Vec<Thread> = Vec::new();
-    let mut nlist: Vec<Thread> = Vec::new();
-    // One scratch stack reused by every closure in this attempt: allocating it
-    // per consumed character would dominate a long repeat.
-    let mut closure: Vec<(usize, Vec<Option<usize>>)> = Vec::new();
+    let mut clist: SmallStack<Thread, 8> = SmallStack::new();
+    let mut nlist: SmallStack<Thread, 8> = SmallStack::new();
+    let mut closure: SmallStack<(usize, Caps), 8> = SmallStack::new();
     add_thread(
         &mut clist,
         insts,
-        &mut visited,
+        visited,
         generation,
         0,
         initial_caps,
@@ -410,7 +923,7 @@ fn run(
     let mut matched: Option<Run> = None;
     let mut pos = start;
     loop {
-        if clist.is_empty() {
+        if clist.len() == 0 {
             break;
         }
         generation = generation.wrapping_add(1);
@@ -421,9 +934,9 @@ fn run(
         nlist.clear();
         let next = read_char_at(input, pos, unicode);
         let mut consumed = false;
-        for thread in &clist {
-            match &insts[thread.pc] {
-                Inst::Match => {
+        for thread in clist.as_slice() {
+            match insts.get(thread.pc) {
+                Some(Inst::Match) => {
                     // This is the highest-priority accepting thread at this
                     // position. Threads below it are lower priority and can
                     // never improve the result, so stop here and keep only the
@@ -434,7 +947,7 @@ fn run(
                     });
                     break;
                 }
-                inst => {
+                Some(inst) => {
                     if let Some((c, len)) = next
                         && inst_matches(inst, c, unicode)
                     {
@@ -442,7 +955,7 @@ fn run(
                         add_thread(
                             &mut nlist,
                             insts,
-                            &mut visited,
+                            visited,
                             generation,
                             thread.pc + 1,
                             thread.caps.clone(),
@@ -453,16 +966,17 @@ fn run(
                         );
                     }
                 }
+                None => {}
             }
         }
         if !consumed {
             break;
         }
-        debug_assert!(nlist.is_empty() || next.is_some());
+        debug_assert!(nlist.len() > 0 || next.is_some());
         // Every thread that consumed at `pos` advanced by the same number of
         // units (the length of the input character at `pos`).
         pos += next.map(|(_, len)| len).unwrap_or(1);
-        if nlist.is_empty() {
+        if nlist.len() == 0 {
             break;
         }
         std::mem::swap(&mut clist, &mut nlist);
@@ -488,50 +1002,54 @@ fn inst_matches(inst: &Inst, c: u32, unicode: bool) -> bool {
 /// thread to reach it dominates every later one.
 #[allow(clippy::too_many_arguments)]
 fn add_thread(
-    list: &mut Vec<Thread>,
+    list: &mut SmallStack<Thread, 8>,
     insts: &[Inst],
     visited: &mut [u32],
     generation: u32,
     start_pc: usize,
-    caps: Vec<Option<usize>>,
+    caps: Caps,
     pos: usize,
     input: &[u16],
     unicode: bool,
-    stack: &mut Vec<(usize, Vec<Option<usize>>)>,
+    stack: &mut SmallStack<(usize, Caps), 8>,
 ) {
     stack.clear();
     stack.push((start_pc, caps));
     while let Some((pc, caps)) = stack.pop() {
-        if visited[pc] == generation {
+        if visited.get(pc).copied() == Some(generation) {
             continue;
         }
-        visited[pc] = generation;
-        match &insts[pc] {
-            Inst::Jmp(target) => stack.push((*target, caps)),
-            Inst::Split { first, second } => {
+        if let Some(entry) = visited.get_mut(pc) {
+            *entry = generation;
+        } else {
+            continue;
+        }
+        match insts.get(pc) {
+            Some(Inst::Jmp(target)) => stack.push((*target, caps)),
+            Some(Inst::Split { first, second }) => {
                 // Depth-first, first branch first, so the stack (LIFO) pushes
                 // the second branch underneath.
                 stack.push((*second, caps.clone()));
                 stack.push((*first, caps));
             }
-            Inst::Save(slot) => {
+            Some(Inst::Save(slot)) => {
                 let mut next = caps;
-                next[*slot] = Some(pos);
+                next.set(*slot, pos as u32);
                 stack.push((pc + 1, next));
             }
-            Inst::Clear(slot) => {
+            Some(Inst::Clear(slot)) => {
                 let mut next = caps;
-                next[*slot] = None;
+                next.clear(*slot);
                 stack.push((pc + 1, next));
             }
-            Inst::Start { multiline } => {
+            Some(Inst::Start { multiline }) => {
                 if pos == 0
                     || (*multiline && pos > 0 && is_line_terminator_at(input, unicode, pos - 1))
                 {
                     stack.push((pc + 1, caps));
                 }
             }
-            Inst::End { multiline } => {
+            Some(Inst::End { multiline }) => {
                 if pos == input.len()
                     || (*multiline
                         && pos < input.len()
@@ -540,7 +1058,7 @@ fn add_thread(
                     stack.push((pc + 1, caps));
                 }
             }
-            Inst::WordBoundary { extra_folded } => {
+            Some(Inst::WordBoundary { extra_folded }) => {
                 let before = pos > 0 && is_word_char_at(input, unicode, pos - 1, *extra_folded);
                 let after =
                     pos < input.len() && is_word_char_at(input, unicode, pos, *extra_folded);
@@ -548,7 +1066,7 @@ fn add_thread(
                     stack.push((pc + 1, caps));
                 }
             }
-            Inst::NotWordBoundary { extra_folded } => {
+            Some(Inst::NotWordBoundary { extra_folded }) => {
                 let before = pos > 0 && is_word_char_at(input, unicode, pos - 1, *extra_folded);
                 let after =
                     pos < input.len() && is_word_char_at(input, unicode, pos, *extra_folded);
@@ -557,9 +1075,10 @@ fn add_thread(
                 }
             }
             // Consuming instructions and Match are the thread-list leaves.
-            Inst::Char { .. } | Inst::Any { .. } | Inst::Class(_) | Inst::Match => {
+            Some(Inst::Char { .. } | Inst::Any { .. } | Inst::Class(_) | Inst::Match) => {
                 list.push(Thread { pc, caps });
             }
+            None => {}
         }
     }
 }
@@ -586,8 +1105,8 @@ fn to_match(re: &Regex, run: &Run, start: usize) -> crate::Match {
     out[0] = Some((start, run.end));
     for (index, slot) in out.iter_mut().enumerate().skip(1) {
         let base = 2 * (index - 1);
-        let start_slot = run.caps.get(base).copied().flatten();
-        let end_slot = run.caps.get(base + 1).copied().flatten();
+        let start_slot = run.caps.get(base);
+        let end_slot = run.caps.get(base + 1);
         if let (Some(s), Some(e)) = (start_slot, end_slot) {
             *slot = Some((s.min(e), s.max(e)));
         }
@@ -598,7 +1117,7 @@ fn to_match(re: &Regex, run: &Run, start: usize) -> crate::Match {
 /// The leftmost search shared by the VM entry points: advance `index` until an
 /// anchored attempt matches, applying the pattern's leading-unit prefilter and
 /// the spec's AdvanceStringIndex step.
-fn search_run(re: &Regex, insts: &[Inst], input: &[u16], start: usize) -> Option<(usize, Run)> {
+fn search_run(re: &Regex, program: &Program, input: &[u16], start: usize) -> Option<(usize, Run)> {
     let unicode = re.flags.has_unicode();
     let mut index = start;
     while index <= input.len() {
@@ -609,7 +1128,7 @@ fn search_run(re: &Regex, insts: &[Inst], input: &[u16], start: usize) -> Option
             index = re.advance_string_index(input, index);
             continue;
         }
-        if let Some(run) = run(insts, input, index, unicode, re.capturing_groups) {
+        if let Some(run) = run(program, input, index, unicode, re.capturing_groups) {
             return Some((index, run));
         }
         if index >= input.len() {
@@ -622,51 +1141,123 @@ fn search_run(re: &Regex, insts: &[Inst], input: &[u16], start: usize) -> Option
 
 pub(crate) fn exec(
     re: &Regex,
-    insts: &[Inst],
+    program: &Program,
     input: &[u16],
     start: usize,
 ) -> Option<crate::Match> {
     let unicode = re.flags.has_unicode();
-    let run = run(insts, input, start, unicode, re.capturing_groups)?;
+    let run = run(program, input, start, unicode, re.capturing_groups)?;
     Some(to_match(re, &run, start))
 }
 
-pub(crate) fn exec_end(re: &Regex, insts: &[Inst], input: &[u16], start: usize) -> Option<usize> {
+pub(crate) fn exec_end(
+    re: &Regex,
+    program: &Program,
+    input: &[u16],
+    start: usize,
+) -> Option<usize> {
     let unicode = re.flags.has_unicode();
-    run(insts, input, start, unicode, re.capturing_groups).map(|run| run.end)
+    run(program, input, start, unicode, re.capturing_groups).map(|run| run.end)
 }
 
 pub(crate) fn search(
     re: &Regex,
-    insts: &[Inst],
+    program: &Program,
     input: &[u16],
     start: usize,
 ) -> Option<(usize, crate::Match)> {
-    let (index, run) = search_run(re, insts, input, start)?;
+    let (index, run) = search_run(re, program, input, start)?;
     Some((index, to_match(re, &run, index)))
 }
 
 pub(crate) fn search_end(
     re: &Regex,
-    insts: &[Inst],
+    program: &Program,
     input: &[u16],
     start: usize,
 ) -> Option<(usize, usize)> {
-    let (index, run) = search_run(re, insts, input, start)?;
+    let (index, run) = search_run(re, program, input, start)?;
     Some((index, run.end))
 }
 
-/// Whether the VM seam is on. `SLAG_REGEXP_VM` is read once (default off);
-/// `SLAG_REGEXP_VM=1` opts in. Default off until the capture and simple-loop
-/// paths are competitive; see `.agents/notes/regexp-vm.md`.
-pub(crate) fn enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        matches!(
-            std::env::var("SLAG_REGEXP_VM").as_deref(),
-            Ok("1") | Ok("true") | Ok("on") | Ok("yes")
-        )
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mode {
+    Ast,
+    Vm,
+    Auto,
+}
+
+pub(crate) fn mode_from(value: Option<&str>) -> Mode {
+    match value {
+        Some("0") | Some("false") | Some("off") | Some("no") => Mode::Ast,
+        Some("1") | Some("true") | Some("on") | Some("yes") => Mode::Vm,
+        _ => Mode::Auto,
+    }
+}
+
+/// The VM seam. `SLAG_REGEXP_VM=0` forces the AST engine, `=1` forces the VM
+/// wherever a program compiles, and an unset seam uses the shape heuristic.
+pub(crate) fn mode() -> Mode {
+    static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let value = std::env::var("SLAG_REGEXP_VM").ok();
+        mode_from(value.as_deref())
     })
+}
+
+/// Whether the default (unset seam) selects the VM for this pattern. The scan
+/// plan wins on whole-program simple loops, and a nested repeat under a
+/// mandatory count (`min >= 2`) is where the AST failure memo is disabled and
+/// backtracking can blow up. Other shapes measure equal or slower on the VM
+/// and stay on the AST engine.
+pub(crate) fn auto_prefers_vm(program: &Node) -> bool {
+    compile_scan_program(program).is_some() || has_nested_repeat_under_mandatory(program)
+}
+
+fn has_nested_repeat_under_mandatory(node: &Node) -> bool {
+    if let Node::Repeat {
+        node: body, min, ..
+    } = node
+    {
+        if *min >= 2 && contains_repeat(body) {
+            return true;
+        }
+        if has_nested_repeat_under_mandatory(body) {
+            return true;
+        }
+    }
+    match node {
+        Node::Sequence(nodes) => nodes.iter().any(has_nested_repeat_under_mandatory),
+        Node::Alternate(alts) => alts
+            .iter()
+            .any(|alt| alt.iter().any(has_nested_repeat_under_mandatory)),
+        Node::Capture { node, .. }
+        | Node::Lookahead { node, .. }
+        | Node::Lookbehind { node, .. } => has_nested_repeat_under_mandatory(node),
+        _ => false,
+    }
+}
+
+fn contains_repeat(node: &Node) -> bool {
+    match node {
+        Node::Repeat { .. } => true,
+        Node::Sequence(nodes) => nodes.iter().any(contains_repeat),
+        Node::Alternate(alts) => alts.iter().any(|alt| alt.iter().any(contains_repeat)),
+        Node::Capture { node, .. }
+        | Node::Lookahead { node, .. }
+        | Node::Lookbehind { node, .. } => contains_repeat(node),
+        _ => false,
+    }
+}
+
+/// Whether a mode selects the VM for this pattern before checking whether a
+/// program compiles.
+pub(crate) fn selects(mode: Mode, program: &Node) -> bool {
+    match mode {
+        Mode::Ast => false,
+        Mode::Vm => true,
+        Mode::Auto => auto_prefers_vm(program),
+    }
 }
 
 #[cfg(test)]
@@ -712,8 +1303,51 @@ mod tests {
             ("(a*)*", ""),
             ("(a?)+", ""),
             ("(a){2,3}", ""),
+            ("(a)+?", ""),
+            ("(a)*?", ""),
+            ("(a){2,}", ""),
+            ("((a)+)", ""),
+            ("((ab)+)", ""),
+            ("(a(b))+", ""),
+            ("((a)b)+", ""),
+            ("((a)(b))+", ""),
+            ("((a)(b)(c)(d)(e))+", ""),
+            ("(a)(b)(c)(d)(e)(f)", ""),
+            ("(a)(b)(c)(d)(e)|x", ""),
+            ("(a(b))*", ""),
+            ("(a)*$", ""),
+            ("(a)+$", ""),
+            ("(ab)+$", ""),
+            ("((a)+)$", ""),
+            ("(a(b))+$", ""),
+            ("a+?$", ""),
+            ("(a)+?$", ""),
+            ("a{3,}", ""),
+            ("a{3,}?", ""),
+            ("(ab){2,}", ""),
+            ("(a{2,})", ""),
+            ("(a){2,}", ""),
             ("(ab)+", ""),
+            ("(ab)+?", ""),
+            ("(ab)*?", ""),
+            ("a+?", ""),
+            ("a*?", ""),
+            ("a+?b", ""),
+            ("a*$", ""),
+            ("a+$", ""),
+            ("^a+$", "m"),
+            ("^a*$", "m"),
+            ("^a+", "m"),
+            ("a+\\b", ""),
+            ("\\ba+", ""),
+            ("[a-z]+?", ""),
+            ("[^a]+", ""),
+            (".+", ""),
+            (".+?", ""),
             ("(?:ab)+", ""),
+            ("(?:ab)*?", ""),
+            ("\\u{1F600}+?", "u"),
+            ("\\u{1F600}*", "u"),
             ("(?:a*)*", ""),
             ("(?:a?)+", ""),
             ("(a?){2}", ""),
@@ -768,8 +1402,14 @@ mod tests {
             "a\nb",
             " a ",
             "\u{1F600}x",
+            "\u{1F600}\u{1F600}",
             "abbabb",
             "xyz",
+            "aa\naa",
+            "a\r\nb",
+            "abab",
+            "ababb",
+            "bbbb",
         ]
     }
 
@@ -870,6 +1510,110 @@ mod tests {
     fn a_long_unroll_declines_rather_than_growing_unbounded() {
         let re = compile(&units("a{200000}"), flags("")).unwrap();
         assert!(compile_program(&re.program).is_none());
+    }
+
+    #[test]
+    fn simple_repeat_shapes_use_the_scan_plan() {
+        for (pattern, flag_text) in [
+            ("a+", ""),
+            ("a*", ""),
+            ("a{2,}", ""),
+            ("a+?", ""),
+            ("[a-z]+", ""),
+            ("[a-z]+?", ""),
+            ("\\p{L}+", "u"),
+            (".+", ""),
+            ("(a+)", ""),
+            ("((a)+)", ""),
+            ("(ab)+", ""),
+            ("((ab)+)", ""),
+            ("(a(b))+", ""),
+            ("(?:ab)+", ""),
+            ("a*$", ""),
+            ("^a+$", "m"),
+            ("\\ba+", ""),
+        ] {
+            let re = compile(&units(pattern), flags(flag_text)).unwrap();
+            let program = compile_program(&re.program).unwrap();
+            assert!(
+                program.scan.is_some(),
+                "/{pattern}/{flag_text} should use the scan plan"
+            );
+        }
+        for (pattern, flag_text) in [
+            ("a|b", ""),
+            ("(a|b)+", ""),
+            ("a+b", ""),
+            ("(a+)+", ""),
+            ("(a+){3,}b", ""),
+            ("a{2,4}", ""),
+            ("a?", ""),
+        ] {
+            let re = compile(&units(pattern), flags(flag_text)).unwrap();
+            if let Some(program) = compile_program(&re.program) {
+                assert!(
+                    program.scan.is_none(),
+                    "/{pattern}/{flag_text} should use the general VM path"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn default_heuristic_picks_engine_by_shape() {
+        for (pattern, flag_text) in [
+            ("", ""),
+            ("a", ""),
+            (".", ""),
+            ("[a-z]", ""),
+            ("^", ""),
+            ("$", ""),
+            ("\\b", ""),
+            ("\\B", ""),
+            ("abc", ""),
+            ("a|b", ""),
+            ("\\d{6}", ""),
+            ("a*a*a*a*b", ""),
+            ("(a+)+b", ""),
+            ("(\\d*)(\\D*)", "g"),
+            ("\\bQBZPbageby_cynprubyqre\\b", ""),
+            ("(?:(\\w+):\\/\\/)([^\\/:]*)(:(\\d+))?", ""),
+        ] {
+            let re = compile(&units(pattern), flags(flag_text)).unwrap();
+            assert!(
+                !selects(Mode::Auto, &re.program),
+                "/{pattern}/{flag_text} should default to the AST engine"
+            );
+            assert!(!selects(Mode::Ast, &re.program));
+            assert!(selects(Mode::Vm, &re.program));
+        }
+        for (pattern, flag_text) in [
+            ("a+", ""),
+            ("(ab)+", ""),
+            ("a*$", ""),
+            ("(a+)", ""),
+            ("^a+$", "m"),
+            ("\\s+", ""),
+            ("\\p{L}+", "u"),
+            ("(a+){3,}b", ""),
+            ("(a+){2}b", ""),
+        ] {
+            let re = compile(&units(pattern), flags(flag_text)).unwrap();
+            assert!(
+                selects(Mode::Auto, &re.program),
+                "/{pattern}/{flag_text} should default to the VM"
+            );
+            assert!(selects(Mode::Vm, &re.program));
+            assert!(!selects(Mode::Ast, &re.program));
+        }
+        assert_eq!(mode_from(None), Mode::Auto);
+        assert_eq!(mode_from(Some("weird")), Mode::Auto);
+        for forced_ast in ["0", "false", "off", "no"] {
+            assert_eq!(mode_from(Some(forced_ast)), Mode::Ast);
+        }
+        for forced_vm in ["1", "true", "on", "yes"] {
+            assert_eq!(mode_from(Some(forced_vm)), Mode::Vm);
+        }
     }
 
     /// A deterministic pseudo-random generator over the VM's grammar. It keeps

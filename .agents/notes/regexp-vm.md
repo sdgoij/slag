@@ -1,7 +1,9 @@
 # The RegExp Pike VM — first slice
 
 - Date: 2026-12-13
-- Status: landed behind an opt-in seam (`SLAG_REGEXP_VM`, default off) — phase 1 of `.notes/regexp-vm-program.md`
+- Status: first slice landed behind an opt-in seam; follow-up landed 2026-12-18
+  (shape-based default, scan plan, inline captures — see `perf.md` and the
+  follow-up section below)
 
 ADR 011 recorded the pre-VM state (`Regex.program: Node`, AST backtracking with
 an `Rc` continuation copy per choice point). This note records the first slice of
@@ -61,6 +63,28 @@ The VM is a clear win where the AST backtracks badly and a loss on simple long
 loops and capture repeats, so the seam defaults off. The follow-up is the
 capture-slot and simple-repeat paths, then a dispatch heuristic that uses the VM
 only on the shapes where it wins.
+
+## Follow-up (2026-12-18)
+
+- `Caps`: capture slots are inline for up to four groups (8 `u32` slots) with a
+  boxed fallback, `u32::MAX` as the non-participating sentinel, and a
+  `MAX_INPUT` guard (`input.len() < u32::MAX`) that keeps very long inputs on
+  the AST engine.
+- `ScanPlan`: whole-program simple linear repeats (an unbounded repeat of up to
+  16 char/any/class atoms framed by epsilon ops and `Match`) run a tight atom
+  loop with atom-boundary capture bounds and suffix backtracking without
+  re-scanning the body. Greedy and lazy repeats are both handled; any
+  alternation, nested/bounded repeat, lookaround, boundary in the body, or
+  non-owned capture declines to the general VM.
+- Thread lists, the closure stack, and the `visited` array use
+  `SmallStack`/inline storage instead of per-attempt `Vec`s.
+- Dispatch: `SLAG_REGEXP_VM=0` forces the AST engine, `=1` forces the VM, and
+  unset selects the VM by shape (`auto_prefers_vm`: scan-plan shapes and
+  mandatory nested repeats with `min >= 2`).
+- Measured: `/a+/` ~2.9x, `[a-z]+` ~4.7x, `[a-zA-Z_0-9]+` ~1.6x, `/a*$/`
+  ~1.8x, `/(a+)/` ~1.6x, `/(ab)+/` ~1.7x, `(a+){3,}b` ~52x in the crate
+  harness; `opcost/regexp_test` −45.3% jit / −51.2% jitless; Octane `regexp`
+  parity. Details and the measurement record are in `perf.md`.
 
 ## Notes
 

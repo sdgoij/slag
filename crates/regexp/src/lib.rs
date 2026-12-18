@@ -318,10 +318,10 @@ pub struct Regex {
     /// the UTF-16 units any match must start with (None = no skip, e.g. the
     /// pattern can match empty). See `engine::search_prefilter`.
     pub(crate) prefilter: Option<Vec<(u32, u32)>>,
-    /// The Pike-VM instruction program, compiled lazily on first use when
-    /// `SLAG_REGEXP_VM` is enabled. `None` when the pattern uses a construct the
-    /// VM declines; the entry points then use the AST matcher.
-    pub(crate) vm: std::sync::OnceLock<Option<std::sync::Arc<Vec<vm::Inst>>>>,
+    /// The Pike-VM program, compiled lazily on first use when the seam or the
+    /// default shape heuristic selects it. `None` when the pattern uses a
+    /// construct the VM declines; the entry points then use the AST matcher.
+    pub(crate) vm: std::sync::OnceLock<Option<std::sync::Arc<vm::Program>>>,
 }
 
 /// The result of a successful `exec`: capture spans in code units.
@@ -347,25 +347,43 @@ pub fn compile_with_flags(pattern: &[u16], flags: &[u16]) -> Result<Regex, Error
 }
 
 impl Regex {
-    /// The compiled Pike-VM program, or `None` when the seam is off or the
-    /// pattern uses a construct the VM declines. Compiled on first use, so a
-    /// run with the seam off never pays for it.
-    fn vm_program(&self) -> Option<&[vm::Inst]> {
-        if !vm::enabled() {
-            return None;
+    /// The compiled Pike-VM program, or `None` when the seam is off, the shape
+    /// heuristic chooses the AST engine, or the pattern uses a construct the
+    /// VM declines. Compiled on first use, so a run that stays on the AST
+    /// engine never pays for it.
+    fn vm_program(&self) -> Option<&vm::Program> {
+        match vm::mode() {
+            vm::Mode::Ast => None,
+            vm::Mode::Vm => self.compiled_vm_program(),
+            vm::Mode::Auto => self
+                .vm
+                .get_or_init(|| {
+                    if vm::selects(vm::Mode::Auto, &self.program) {
+                        vm::compile_program(&self.program).map(std::sync::Arc::new)
+                    } else {
+                        None
+                    }
+                })
+                .as_ref()
+                .map(|program| program.as_ref()),
         }
+    }
+
+    fn compiled_vm_program(&self) -> Option<&vm::Program> {
         let program = &self.program;
         self.vm
             .get_or_init(|| vm::compile_program(program).map(std::sync::Arc::new))
             .as_ref()
-            .map(|program| program.as_slice())
+            .map(|program| program.as_ref())
     }
 
     /// Run the matcher at a specific code-unit index, returning the capture
     /// spans or `None` (spec RegExpBuiltinExec's matcher invocation). The
     /// runtime drives the lastIndex search loop with this.
     pub fn exec_at(&self, input: &[u16], start: usize) -> Option<Match> {
-        if let Some(program) = self.vm_program() {
+        if input.len() < vm::MAX_INPUT
+            && let Some(program) = self.vm_program()
+        {
             return vm::exec(self, program, input, start);
         }
         engine::exec(self, input, start)
@@ -376,7 +394,9 @@ impl Regex {
     /// leading-char prefilter so positions where no match can start are
     /// skipped without a full matcher attempt.
     pub fn search_at(&self, input: &[u16], start: usize) -> Option<(usize, Match)> {
-        if let Some(program) = self.vm_program() {
+        if input.len() < vm::MAX_INPUT
+            && let Some(program) = self.vm_program()
+        {
             return vm::search(self, program, input, start);
         }
         engine::search(self, input, start)
@@ -386,7 +406,9 @@ impl Regex {
     /// capture (`RegExp.prototype.test`): the match start and end only, and a
     /// backref-free pattern runs without a capture buffer or its undo trail.
     pub fn search_end_at(&self, input: &[u16], start: usize) -> Option<(usize, usize)> {
-        if let Some(program) = self.vm_program() {
+        if input.len() < vm::MAX_INPUT
+            && let Some(program) = self.vm_program()
+        {
             return vm::search_end(self, program, input, start);
         }
         engine::search_end(self, input, start)
@@ -394,7 +416,9 @@ impl Regex {
 
     /// The boolean half of `exec_at` (a sticky search): the match end only.
     pub fn match_end_at(&self, input: &[u16], start: usize) -> Option<usize> {
-        if let Some(program) = self.vm_program() {
+        if input.len() < vm::MAX_INPUT
+            && let Some(program) = self.vm_program()
+        {
             return vm::exec_end(self, program, input, start);
         }
         engine::exec_end(self, input, start)
@@ -407,7 +431,9 @@ impl Regex {
         input: &[u16],
         start: usize,
     ) -> Result<Option<Match>, BudgetExceeded> {
-        if let Some(program) = self.vm_program() {
+        if input.len() < vm::MAX_INPUT
+            && let Some(program) = self.vm_program()
+        {
             // The Pike VM is linear-time and consumes no step budget.
             return Ok(vm::exec(self, program, input, start));
         }
@@ -420,7 +446,9 @@ impl Regex {
         input: &[u16],
         start: usize,
     ) -> Result<Option<(usize, Match)>, BudgetExceeded> {
-        if let Some(program) = self.vm_program() {
+        if input.len() < vm::MAX_INPUT
+            && let Some(program) = self.vm_program()
+        {
             return Ok(vm::search(self, program, input, start));
         }
         engine::search_checked(self, input, start)
@@ -432,7 +460,9 @@ impl Regex {
         input: &[u16],
         start: usize,
     ) -> Result<Option<(usize, usize)>, BudgetExceeded> {
-        if let Some(program) = self.vm_program() {
+        if input.len() < vm::MAX_INPUT
+            && let Some(program) = self.vm_program()
+        {
             return Ok(vm::search_end(self, program, input, start));
         }
         engine::search_end_checked(self, input, start)
@@ -444,7 +474,9 @@ impl Regex {
         input: &[u16],
         start: usize,
     ) -> Result<Option<usize>, BudgetExceeded> {
-        if let Some(program) = self.vm_program() {
+        if input.len() < vm::MAX_INPUT
+            && let Some(program) = self.vm_program()
+        {
             return Ok(vm::exec_end(self, program, input, start));
         }
         engine::exec_end_checked(self, input, start)

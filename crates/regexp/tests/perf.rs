@@ -29,8 +29,8 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
 #[global_allocator]
 static GLOBAL: Counting = Counting;
 
-/// Report the allocations one engine call performs.
-fn count_allocs(label: &str, mut f: impl FnMut()) {
+/// Measure the allocations one engine call performs.
+fn measure_allocs(mut f: impl FnMut()) -> f64 {
     const ITERS: usize = 1000;
     for _ in 0..10 {
         f();
@@ -40,10 +40,14 @@ fn count_allocs(label: &str, mut f: impl FnMut()) {
         f();
     }
     let end = ALLOCS.load(std::sync::atomic::Ordering::Relaxed);
-    println!(
-        "{label:<32} {:.2} allocs/call",
-        (end - start) as f64 / ITERS as f64
-    );
+    (end - start) as f64 / ITERS as f64
+}
+
+/// Report the allocations one engine call performs.
+fn count_allocs(label: &str, f: impl FnMut()) -> f64 {
+    let per_call = measure_allocs(f);
+    println!("{label:<32} {per_call:.2} allocs/call");
+    per_call
 }
 
 fn bench(name: &str, iters: u32, mut f: impl FnMut()) {
@@ -96,6 +100,31 @@ fn perf() {
         count_allocs("allocs: test /[a-z]+/ on 8 units", || {
             let _ = r3.search_end_at(&input, 0);
         });
+        let forced_ast = matches!(
+            std::env::var("SLAG_REGEXP_VM").as_deref(),
+            Ok("0") | Ok("false") | Ok("off") | Ok("no")
+        );
+        let a10k: Vec<u16> = vec![b'a' as u16; 10_000];
+        let cap = re("(a+)", "");
+        let cap_boolean = count_allocs("allocs: /(a+)/ match_end_at", || {
+            let _ = cap.match_end_at(&a10k, 0);
+        });
+        let cap_exec = count_allocs("allocs: /(a+)/ exec", || {
+            let m = cap.exec(&a10k, 0).unwrap();
+            assert_eq!(m[1], Some((0, a10k.len())));
+        });
+        if !forced_ast {
+            assert_eq!(cap_boolean, 0.0, "capture repeat boolean lane allocates");
+            assert_eq!(cap_exec, 1.0, "exec should only allocate the result vector");
+        }
+        let ab: Vec<u16> = "ab".repeat(5_000).encode_utf16().collect();
+        let ab_cap = re("(ab)+", "");
+        let ab_boolean = count_allocs("allocs: /(ab)+/ match_end_at", || {
+            let _ = ab_cap.match_end_at(&ab, 0);
+        });
+        if !forced_ast {
+            assert_eq!(ab_boolean, 0.0, "linear capture repeat allocates");
+        }
         let empty0: Vec<u16> = Vec::new();
         count_allocs("allocs: test /a/ on empty", || {
             let _ = r.search_end_at(&empty0, 0);
