@@ -570,14 +570,14 @@ fn descriptor_to_property(desc: &JSPropertyDescriptor) -> Property {
     let configurable = desc.flags & JS_PROP_CONFIGURABLE != 0;
     if desc.flags & (JS_PROP_HAS_GET | JS_PROP_HAS_SET) != 0 {
         let get = if desc.flags & JS_PROP_HAS_GET != 0 {
-            abi::jsvalue_to_value(desc.getter)
+            abi::jsvalue_to_value(desc.getter).unwrap_or(CruxValue::Undefined)
         } else {
-            None
+            CruxValue::Undefined
         };
         let set = if desc.flags & JS_PROP_HAS_SET != 0 {
-            abi::jsvalue_to_value(desc.setter)
+            abi::jsvalue_to_value(desc.setter).unwrap_or(CruxValue::Undefined)
         } else {
-            None
+            CruxValue::Undefined
         };
         Property {
             kind: PropertyKind::Accessor { get, set },
