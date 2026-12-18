@@ -406,6 +406,12 @@ arguments state.
   checks). Register-op semantics mirror the step semantics 1:1 — when you
   extend `LeafOp`, extend both `lower_leaf_ops` and `run_leaf_ops` and
   keep the mirror exact.
+- **Do not wrap `run_leaf_ops_inner` in `let result = …; if result.is_err()
+  …; result`.** `Result<Completion, JsError>` is 48 bytes; binding it and
+  returning the binding makes the wrapper materialize and copy it on every
+  `RunRegBody` visit (measured `opcost --jitless` 78→91 ms, `own_read`
+  jitless 27→33 ms). Match on the call result directly and handle the error
+  in the `Err` arm (the append-loop builder flush belongs there).
 
 ## 9. Fused global calls reorder GetValue after the arguments (Cut 35 slice 2)
 

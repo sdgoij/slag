@@ -653,3 +653,52 @@ the ~21 KB register-loop dispatch itself (C shrinks `run_leaf_body` 23.8→3.3 K
 but is slower), not in the two small new helpers. A/B/C reverted; `vm.rs`
 unchanged. Continuing to chase this by moving helper boundaries is not paying
 — the lever is a structural reduction of the register-dispatch hot path.
+
+### Root cause found: the leaf-run wrapper's `Result` copy (fixed)
+
+`perf stat` on `opcost.js --jitless` showed the bad commit executing +6.1M
+instructions at IPC 5.35→4.78 with unchanged branch-miss rate; `perf annotate`
+put 59–64% of cycles on the `movupd` copies of the 48-byte
+`Result<Completion, JsError>` at the `run_leaf_ops` wrapper. The 0c67d209 shape
+
+```rust
+let result = self.run_leaf_ops_inner(…);
+if result.is_err() && … { self.builder_store(owner); }
+result
+```
+
+materializes and re-copies the whole `Result` on every `RunRegBody` visit. The
+fix matches on the call directly:
+
+```rust
+match self.run_leaf_ops_inner(…) {
+    Ok(completion) => Ok(completion),
+    Err(error) => { self.builder_unwind(); Err(error) }
+}
+```
+
+(semantics unchanged: `builder_unwind` is the same owner check + `builder_store`
+as the error path, only on `Err`).
+
+Measured on the VM, 8 interleaved reps, medians (ms):
+
+| row | mode | month | head | fixed |
+|---|---|---:|---:|---:|
+| `objects/own_read` | jitless | 26.63 | 33.17 | **27.01** (−18.5% vs head) |
+| `objects/spread_assign` | jitless | 58.37 | 64.19 | **61.26** (−4.6%) |
+| `objects/warm_store` | jitless | 63.15 | 67.05 | **64.56** (−3.7%) |
+| `objects/proto_read` | jitless | 65.54 | 67.65 | **66.08** (−2.3%) |
+| `globals/declarative_read` | jitless | 13.08 | 13.63 | **12.50** (−8.3%) |
+| `strings/concat_loop` | jitless | 7.24 | 2.75 | **2.66** |
+| `strings/concat_loop` | jit | 5.48 | 1.06 | **1.04** |
+| `opcost.js` | jitless | 77.15 | 91.06 | **77.79** (−14.6%) |
+
+Independent 6-rep recheck: `own_read` 32.63→27.24, `opcost --jitless`
+94.5→74.6 (month 26.58 / 78.6). Corpus subset jit+jitless and Octane controls
+(5-rep / 3-rep interleaved) were flat-to-better vs head; flagged tiny rows were
+rechecked at 15 reps and were layout noise. A parallel structural split
+(`run_leaf_ops_inner` cold arms out-of-line, `run_leaf_body` 23.8→14.3 KB) did
+not recover the targets on its own and was slower on the object rows, so it was
+reverted; the `Result`-match fix is the whole change (`crates/runtime/src/ir/vm.rs`).
+Gates: crux 320, runtime 1257 (one pre-existing parallel static flake passed on
+rerun), jit 440, corpus 83 rows `mismatches=0`, clippy/fmt clean.

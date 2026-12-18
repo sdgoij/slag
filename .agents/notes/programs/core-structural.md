@@ -292,7 +292,13 @@ phase-1 expectation are revised.
   alignment flags (`-align-all-functions=5`, `-align-all-blocks=5`) do not fix
   it. Recorded in `.agents/notes/perf.md`; future gates compare against a pinned
   baseline binary, not only the previous commit.
-- **Next**: recover the interpreter/register-loop layout cost (shrink/outline the
-  giant dispatch rather than chasing alignment flags), then cover base-class
-  constructors with instance fields and decide whether `NestedFloor` moves into
-  `Vm::cold`. P3 capture/simple-loop work remains a contained follow-up.
+- **Register-loop regression root-caused and fixed 2026-12-18**: the
+  `run_leaf_ops` wrapper's `let result = …; if result.is_err(); result` copied the
+  48-byte `Result<Completion, JsError>` on every `RunRegBody` visit. Matching on
+  the call directly recovered `own_read` jitless 33.2→27.0 ms and `opcost
+  --jitless` 91.1→77.8 ms (month 26.6 / 77.2), `spread_assign` −4.6%, `warm_store`
+  −3.7%, `proto_read` −2.3%, globals −8.3%, `strings/concat_loop` unchanged. The
+  parallel split prototype was slower and reverted; the match is the whole change.
+- **Next**: cover base-class constructors with instance fields and decide whether
+  `NestedFloor` moves into `Vm::cold`. P3 capture/simple-loop work remains a
+  contained follow-up.

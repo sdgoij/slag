@@ -9811,7 +9811,6 @@ impl Vm {
         start: usize,
         caller: Option<&std::rc::Rc<CompiledBody>>,
     ) -> Result<Completion, JsError> {
-        let result = self.run_leaf_ops_inner::<SUSPENDING, WHOLE_BODY>(agent, ops, start, caller);
         // An exception unwinding out of a planned append loop must not leave the
         // accumulator at its unmaterialized seed: `s` seen by a `catch` has to
         // be the string built so far, not what it was at loop entry. The
@@ -9820,11 +9819,13 @@ impl Vm {
         // propagates. The pre-generalization plan only admitted non-throwing
         // bodies, so this is a new requirement of a body that also reads
         // `s.length` or does other work.
-        if result.is_err() && self.builder.owner != usize::MAX {
-            let owner = self.builder.owner;
-            self.builder_store(owner);
+        match self.run_leaf_ops_inner::<SUSPENDING, WHOLE_BODY>(agent, ops, start, caller) {
+            Ok(completion) => Ok(completion),
+            Err(error) => {
+                self.builder_unwind();
+                Err(error)
+            }
         }
-        result
     }
 
     #[inline(always)]
