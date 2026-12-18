@@ -2656,6 +2656,42 @@ total;";
     }
 
     #[test]
+    fn opt_tier_spliced_object_literal_callee_matches_the_interpreter() {
+        // A callee returning a whole object literal lifts to `Op::NewObject`,
+        // whose `object_fast` helper reads the property names payload from the
+        // running body at the op's step index. Spliced into the caller, that
+        // index is the callee's step (wrong body: a panic or wrong names), so
+        // the splice must refuse such a callee; a hot monomorphic call site
+        // returning `{ v: x, w: x + 1 }` must still return the right values
+        // and property names.
+        let source = "\
+function bump(x) { return x + 1; } \
+function make(x) { return { v: x, w: bump(x) }; } \
+function drive(n) { \
+    var s = 0; \
+    for (var i = 0; i < n; i++) { var o = make(i); s += o.v + o.w + o.v; } \
+    return s; \
+} \
+function outer() { \
+    var t = 0; \
+    for (var r = 0; r < 100; r++) t += drive(200); \
+    return t; \
+} \
+outer();";
+        let interp = {
+            let mut agent = runtime::Agent::new();
+            agent.initialize_host_defined_realm().expect("realm");
+            agent.run_script(source).expect("interp runs")
+        };
+        let (value, compiled) = with_jit_agent(|agent| agent.run_script(source).expect("runs"));
+        assert_eq!(
+            value, interp,
+            "the object-literal callee's splice refusal must match the interpreter"
+        );
+        assert!(compiled >= 1, "{compiled} bodies compiled");
+    }
+
+    #[test]
     fn opt_tier_construct_fast_lifts_to_construct_args() {
         // A plain `new C(a, b)` inside nested loops is lifted to
         // `Op::ConstructArgs` (the step's stack args become the op's operand

@@ -941,3 +941,29 @@ Measured 2026-12-18 on the VM (`/root/slag-nested4` = `da26b1b5` vs
     `construct_fast_survives_gc_stress` (runtime) plus four jit/opt-lift tests.
     Gates: crux 320, runtime 1272, jit 444, corpus 83 rows `mismatches=0`,
     clippy/fmt clean, `--features step-stats` builds.
+
+  ## 2026-12-18 — fix: trial-inline splice refused an object-literal callee
+
+  `spliceable` allowed `Op::NewObject`, the whole-literal object create
+  (`Step::ObjectFast` lifted). Its lowering (`emit_new_object` -> `Helper::ObjectFast`)
+  reads the property-names payload from the running body's step at the op's
+  `Imm::Int(step)` index; after the callee's IR is spliced into a caller that
+  index names the CALLER's step, so `runtime::jit::object_fast` aborts
+  (`object_fast on a non-ObjectFast step`) or reads another step's names. This is
+  the same signature as the earlier respec-path splay abort recorded 2026-12-17
+  (`perf.md` above); that slice was reverted, this is the root cause.
+  `Op::NewArray` carries the element count, not a step index, so it stays
+  spliceable.
+
+  Fix (`crates/jit/src/opt/pass/inline.rs`): refuse `Op::NewObject` in
+  `spliceable` with census label `NewObject`. Since `would_splice` accepts only
+  `spliceable` callees, a warm call site to an object-literal callee no longer
+  triggers the opt-tier respec rebuild either.
+
+  Tests: `opt::pass::inline::tests::leaves_an_object_literal_callee_alone` (unit)
+  and `tests::opt_tier_spliced_object_literal_callee_matches_the_interpreter`
+  (end-to-end: with the allowlist entry restored the test process aborts in
+  `runtime::jit::object_fast` at `jit.rs:6369` with
+  `object_fast on a non-ObjectFast step`; with the fix it passes). Gates: jit 446
+  (444 + 2), runtime 1272, crux 320, corpus 83 rows `mismatches=0`, clippy/fmt
+  clean.

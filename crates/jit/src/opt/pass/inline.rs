@@ -630,6 +630,11 @@ pub(crate) fn spliceable(callee: &Callee) -> Result<(), &'static str> {
                         return Err("IdentLoad");
                     }
                 }
+                // A whole-literal object create lowers to `object_fast`, whose
+                // step index indexes the CALLER's running body once spliced —
+                // the payload read is the callee's step, so it panics (or reads
+                // the wrong names). `NewArray` carries the count, not a step.
+                Op::NewObject => return Err("NewObject"),
                 Op::Const
                 | Op::Canon
                 // Already the env-independent global read (a spliced callee, or
@@ -673,7 +678,6 @@ pub(crate) fn spliceable(callee: &Callee) -> Result<(), &'static str> {
                 | Op::ElementLoad
                 | Op::ElementKey
                 | Op::ElementStore
-                | Op::NewObject
                 | Op::NewArray
                 | Op::ArrayBegin
                 | Op::ArrayElement
@@ -732,6 +736,7 @@ fn op_blocker(op: Op) -> &'static str {
         Op::StringSub => "StringSub",
         Op::StringTemplate => "StringTemplate",
         Op::TaggedTemplate => "TaggedTemplate",
+        Op::NewObject => "NewObject",
         Op::Construct => "Construct",
         Op::ConstructArgs => "ConstructArgs",
         Op::FrameStore => "FrameStore",
@@ -1321,6 +1326,54 @@ mod tests {
             );
             assert!(ops(&func).contains(&Op::Call));
         }
+    }
+
+    /// A callee that creates a whole object literal must not be spliced: a
+    /// whole-literal object create lowers to `object_fast`, whose step index
+    /// indexes the running body once spliced, so the property names payload
+    /// read is the callee's step in the caller's body (a panic or wrong names).
+    /// `NewArray` carries its count, not a step, so it stays spliceable.
+    #[test]
+    fn leaves_an_object_literal_callee_alone() {
+        let mut f = Function::new();
+        let e = f.entry();
+        {
+            let mut b = Builder::new(&mut f);
+            let v = b.emit(
+                e,
+                Op::Const,
+                &[],
+                Type::Number,
+                Effects::pure(),
+                Imm::Float(1.0),
+            );
+            let obj = b.emit(
+                e,
+                Op::NewObject,
+                &[v],
+                Type::Object,
+                Op::NewObject.default_effects(),
+                Imm::Int(0),
+            );
+            b.term(e, Term::Return(Some(obj)));
+        }
+        let callee = Callee {
+            ir: Rc::new(f),
+            arity: 0,
+            this_slot: None,
+            globals_unshadowed: true,
+            sites: Rc::new(Vec::new()),
+            steps: 2,
+        };
+        assert_eq!(spliceable(&callee), Err("NewObject"));
+        let mut func = caller_ir();
+        let mut resolve = |_id: u64| Some(callee.clone());
+        assert!(
+            !run(&mut func, &site(), &mut resolve),
+            "the object-literal callee must refuse the splice"
+        );
+        assert!(ops(&func).contains(&Op::Call));
+        assert!(!ops(&func).contains(&Op::NewObject));
     }
 
     /// A `IdentLoad` callee is spliced only when the resolver's compile-time walk

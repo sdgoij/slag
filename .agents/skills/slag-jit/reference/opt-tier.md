@@ -57,6 +57,20 @@ wrong) in the caller. `spliceable` therefore refuses any callee holding
   only sound deopt target. A callee whose guard *is* consumed by arithmetic stays
   refused — re-running the outer call would re-fire the getter the guard followed
   (the read a `GuardType` trails may be a getter).
+- **An op whose lowering reads the running body by step index is not
+  spliceable.** `Op::NewObject` (`object_fast`) reads the property-names payload
+  from the running body at `Imm::Int(step)`; spliced into the caller, that index
+  is the callee's step, so `object_fast` aborts (`object_fast on a non-ObjectFast
+  step`) or reads the wrong names. `spliceable` refuses `Op::NewObject` (census
+  label `NewObject`); `would_splice` then refuses the respec rebuild too. This
+  was the root cause of the splay respec abort (`perf.md` 2026-12-17).
+  `Op::NewArray` carries the element count rather than a step index and stays
+  spliceable. Any new op that lowers via `step_at(ctx, step)` (like the helper
+  behind `Op::NewObject`; the template-join and function-decl payloads are
+  already outside the allowlist) must be refused here — the allowlist admits by
+  default, so add it to `op_blocker` and the refusal arm. Pinned by
+  `leaves_an_object_literal_callee_alone` and
+  `opt_tier_spliced_object_literal_callee_matches_the_interpreter`.
 
 ## 24. The lift-coverage census is a stack-delta count, not the real lift rate
 
