@@ -1008,3 +1008,43 @@ Measured 2026-12-18 on the VM (`/root/slag-nested4` = `da26b1b5` vs
     and `installed_jit_certified_lane_per_iteration_closure_env_matches_the_interpreter`.
     Gates: jit 448, runtime 1272, crux 320, corpus 83 rows `mismatches=0`,
     clippy/fmt clean.
+
+  ## 2026-12-18 — perf profile baseline and tier-gate re-check
+
+  The phases 4-6 tier-gate re-check and a real `perf` profile at `b3a7b5c2`
+  (VM, node v24.24.0). Plan of record and full tables:
+  `.agents/notes/programs/core-runtime.md`. Raw data: `/root/perf/*.data`,
+  flat reports `*.flat.txt`, `/root/perf/*.stat`; profiled binary
+  `/root/slag-prof-target/prof/slag` (release codegen + DWARF).
+
+  Tier split (2 rounds, VM, score medians), jit/reg and jit/jitless:
+  richards 0.971 / 2.889, deltablue 1.174 / 2.377, raytrace 1.027 / 1.151,
+  earley-boyer 0.992 / 1.258, splay 0.985 / 1.075, navier-stokes 1.333 /
+  8.850, gbemu 0.980 / 0.940, box2d 0.829 / 0.837, pdfjs 0.969 / 0.939.
+  box2d violates `jit/reg >= 0.95`: 5-rep interleaved A/B default 1030 vs
+  all-register 1172 (+13.8%), no-opt-nested 1182 (+14.8%), no-respec 1074
+  (+4.3%) — the gate's nested-loop `<= 320`-step opt admission loses ~14%.
+  Navier's opt win is the 129-192-step nested body (`SLAG_OPT_MAX_STEPS`
+  sweep: 128 -> 4801, 192 -> 6162, 320 -> 6546). Gate on beats gate off on
+  7 of 8 rows (off/on 0.748 box2d .. 0.989 gbemu; navier 1.058 within
+  noise). Gate policy is kept; it is not re-tuned in this program.
+
+  `perf` self-time by dso (jit): deltablue JIT 24.6% / slag 68.7 / libc 4.9
+  / kernel 1.7; raytrace 9.1 / 74.3 / 14.7 / 1.9; gbemu 9.0 / 78.3 / 4.9 /
+  7.8; box2d 18.6 / 71.9 / 5.8 / 3.6; navier 87.1 / 9.3 / 0.5 / 3.1.
+  Engine self-time (jit): compile 37.2% box2d, 22.8% gbemu, 16.0% deltablue;
+  deltablue call lanes 24.2% (`certified_lane_inline` 12.26% self); raytrace
+  `crux::object`+`crux::map` 28.4% + libc 14.7% + string 5.5%; raytrace
+  inclusive `step_construct_from_args` 62.5%, `create_mapped_arguments_object`
+  31.3%, `define_property_key` 16.8%, `do_call_apply` 14.6%; gbemu
+  `record_call_site` 3.76%, `has_lane_step_hazard` 2.58%,
+  `restore_control_state` 1.62%, 3 refused bodies (83/195/321 steps).
+  Compile census: box2d 2099 ms in 4.8 s (120 compiled, 7 evicted, 9
+  deopted); gbemu 1208 ms in 4.6 s (115, 10, 3); deltablue 347 ms in 2.0 s
+  (78, 15, 3). `perf stat` jit vs jitless cycles: raytrace -2.5% (instr
+  -13.6%, IPC 2.26/2.54), gbemu -10.8% (instr -31.5%, IPC 3.08/4.01),
+  box2d +16.1% (instr -10.9%, IPC 2.24/2.92, branch-misses 1.39%/0.80%),
+  navier -51.9%.
+
+  No code changes. Next: the phase-0 VM Octane sweep, then `core-runtime.md`
+  phase 1 (mapped arguments + apply).

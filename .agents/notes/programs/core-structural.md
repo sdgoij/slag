@@ -370,3 +370,7 @@ phase-1 expectation are revised.
   gbemu, 0.6% regexp. **Next**: the C1 certified-lane frame-build rework (see
   `.agents/notes/perf.md` 2026-12-18), plus a fresh jit/reg tier split; keep the
   pinned-baseline gate.
+- **Successor program 2026-12-18**: the tier-gate re-check and `perf` profile at
+  `b3a7b5c2` are recorded in `.agents/notes/perf.md`; the next structural work
+  is `.agents/notes/programs/core-runtime.md` (object model, baseline tier,
+  call lanes).

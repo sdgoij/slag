@@ -1,0 +1,393 @@
+# The core-runtime program: object model, baseline tier, and call lanes
+
+- Date: 2026-12-18
+- Status: Proposed
+- Benchmark home: `root@donoteat.nl` (6x AMD EPYC-Milan, 24 GB RAM, Ubuntu 24.04.5), node v24.24.0, rust 1.98.0.
+- Baseline commit: `b3a7b5c2` (`main`).
+- Supersedes: the phase order of [`core-structural.md`](core-structural.md) after its phase 4 stopped (2026-12-17). Its landed phases (1, 2, 5, 6) and its never-worse invariants stay.
+
+## 0. The thesis
+
+The previous program fixed the fallback's data structures and the
+call/activation plumbing. A `perf` profile at `b3a7b5c2` says the remaining gap
+is not the JIT's dispatch loop: on the object-heavy rows only 9-25% of samples
+are in generated JIT code (`raytrace` 9%, `gbemu` 9%, `box2d` 19%, `deltablue`
+25%), while the rest is the shared Rust runtime: object/shape/property
+machinery, string creation and interning, glibc allocation, the Cranelift
+compiler, and the certified-lane frame build. Only `navier-stokes` (pure
+numeric, optimizing tier) is 87% JIT code, and it is 8.85x the interpreter.
+
+The compiled tiers are thin wrappers over the same slow core the interpreter
+uses. V8 gets those operations fast with maps (in-object properties, shared
+descriptor arrays, transition caches, inline caches), pointer compression, a
+page bump allocator, a fast baseline compiler (Sparkplug: no IR, no register
+allocator), background compilation, and lightweight arguments/call frames. This
+program rebuilds those cores instead of tuning the gate or another helper call.
+
+## 1. Target
+
+- **Primary metric**: the Octane geomean `node/slag` over the rows that score in
+  both engines on the VM (`node v24.24.0`). Phase 0 records the baseline `G0`;
+  the program target is **`G0 / 2`** (the gap halved), with no scored row below
+  its `b3a7b5c2` score at a phase boundary. The last recorded sweep is the
+  2026-12-11 survey's 64.5x on Windows; the VM baseline is re-measured in
+  Phase 0 and is the number of record.
+- **Never worse**: `jit/reg >= 0.95` on every scored row at a phase boundary
+  (the baseline violates it on `box2d`: `jit/reg = 0.829`; Phase 4's tier/cost
+  work must resolve it, or a gate correction ships before that boundary);
+  corpus differential `mismatches=0` across jit/register/jitless/node; test262
+  0 fail / 0 crash / 0 hang; `cargo clippy --workspace --all-targets -- -D
+  warnings` and `cargo fmt --all --check` clean; docs in the same commit.
+- **Not a target**: a single row's headline, a micro-benchmark, the corpus
+  total, another gate knob, or a helper-call-count cut without a wall change.
+
+**Mechanism referees** (self-time in the `perf` profile at `b3a7b5c2`; measure
+the same build and rows after each phase):
+
+| Referee | Baseline (b3a7b5c2) | Target |
+|---|---|---|
+| Object/property core on raytrace (`crux::object`+`crux::map` + `crux::string` + libc) | 28.4% + 5.5% + 14.7% = 48.6% | <= 24% (halved) |
+| Mapped arguments + apply path on raytrace (inclusive) | `create_mapped_arguments_object` 31.3% + `do_call_apply` 14.6% = 45.9% | <= 10% |
+| Allocator/copy share (libc + kernel) | raytrace 16.5%, box2d 9.5%, gbemu 12.6% | halve all three |
+| Main-thread compile self-time | box2d 37.2%, gbemu 22.8%, deltablue 16.0% | <= 5% each |
+| Call-lane machinery (`runtime::jit` + call-lane `Vm`) on deltablue | 24.2% | <= 10% |
+| Per-call feedback/lane scans on gbemu (`record_call_site` 3.76% + `has_lane_step_hazard` 2.58% + `restore_control_state` 1.62%) | 8.0% | <= 1% combined |
+| Tier split on box2d (`jit/reg`) | 0.829 | >= 0.95 |
+| JIT vs interpreter on box2d/gbemu/pdfjs (`jit/jitless`) | 0.837 / 0.940 / 0.939 | >= 1.0 |
+
+## 2. Measured baseline (2026-12-18, HEAD `b3a7b5c2`, VM)
+
+The profile binary is `HEAD` built with `cargo build --profile prof -p cli`
+(`CARGO_PROFILE_PROF_DEBUG=2` for call graphs; release codegen preserved) from
+`/root/slag-p2b-env-src`; `/root/slag-lane1b` is the release binary of the same
+source. `perf record -F 999 -g --call-graph dwarf,16384`; rows are
+`/root/zoo/bench/<row>.js`; raw data is in `/root/perf/*.data` with flat
+reports `*.flat.txt`. Hardware counters come from `perf stat` on
+`/root/slag-lane1b`.
+
+### 2.1 Tier split (2 rounds rotated, default gate, score median)
+
+Higher score = faster; `reg` is `SLAG_OPT=0`, `jitless` is `--jitless`.
+
+| row | jit | reg | jitless | jit/reg | jit/jitless |
+|---|---:|---:|---:|---:|---:|
+| richards | 703.5 | 724.5 | 243.5 | 0.971 | 2.889 |
+| deltablue | 740.5 | 630.5 | 311.5 | 1.174 | 2.377 |
+| raytrace | 517.5 | 504.0 | 449.5 | 1.027 | 1.151 |
+| earley-boyer | 635.5 | 640.5 | 505.0 | 0.992 | 1.258 |
+| splay | 3352 | 3403 | 3117.5 | 0.985 | 1.075 |
+| navier-stokes | 6646 | 4987.5 | 751 | 1.333 | 8.850 |
+| gbemu | 2462 | 2511 | 2620 | 0.980 | 0.940 |
+| box2d | 1048.5 | 1265.5 | 1253 | 0.829 | 0.837 |
+| pdfjs | 1225.5 | 1265 | 1304.5 | 0.969 | 0.939 |
+
+Not measured in the split (slow rows, measure at Phase 0): crypto, regexp,
+mandreel, code-load, zlib, typescript.
+
+### 2.2 Tier gate (`SLAG_TIER_GATE=0` = lift everything; 3 rounds interleaved)
+
+| row | gate on | gate off | off/on |
+|---|---:|---:|---:|
+| deltablue | 729 | 662 | 0.908 |
+| raytrace | 508 | 466 | 0.917 |
+| earley-boyer | 631 | 610 | 0.967 |
+| splay | 3282 | 3240 | 0.987 |
+| box2d | 1128 | 844 | 0.748 |
+| gbemu | 2368 | 2343 | 0.989 |
+| pdfjs | 1246 | 1206 | 0.968 |
+| navier-stokes | 6256 | 6618 | 1.058 |
+
+Gate policy is still right on 7 of 8 rows. Follow-ups (5 interleaved reps):
+
+- box2d: default 1030 (963..1093), all-register (`SLAG_OPT=0`) 1172 (+13.8%),
+  no-opt-nested (`SLAG_OPT_MAX_STEPS=1`) 1182 (+14.8%), no-respec
+  (`SLAG_INLINE=0`) 1074 (+4.3%). The gate's nested-loop `<= 320`-step opt
+  admission is a net ~14% loss on box2d; respec `force_opt` costs ~4%.
+- navier-stokes: default 6446 (6356..6625), all-register 4908 (-23.9%),
+  no-opt-nested 4961 (-23.0%), no-respec 6586 (+2.2%, within noise). The
+  nested-loop opt body is the whole win. `SLAG_OPT_MAX_STEPS` sweep (2 reps):
+  cap 1 -> 5044, 64 -> 4857.5, 128 -> 4801, 192 -> 6162.5, 256 -> 6290.5,
+  320 -> 6546.5: the winning opt body is between 129 and 192 steps.
+- The gate policy itself is not re-tuned in this program; box2d's `jit/reg`
+  failure is recorded and must be resolved by the tier/cost phase.
+
+### 2.3 Compile census (`SLAG_JIT_STATS=1`, `SLAG_JIT_COVERAGE=1`, `SLAG_JIT_COMPILE_MS=1`)
+
+| row | wall | compile_ms | compile/wall | compiled | evicted | deopted | coverage bodies |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| box2d | 4.8 s | 2098.6 | 44% | 120 | 7 | 9 | 95 |
+| gbemu | 4.6 s | 1207.5 | 26% | 115 | 10 | 3 (3 refused) | 101 |
+| deltablue | 2.0 s | 346.8 | 17% | 78 | 15 | 3 | 53 |
+| pdfjs | 5.0 s | 641.1 | 13% | 63 | 2 | 3 | 53 |
+| raytrace | 6.3 s | 291.0 | 5% | 42 | 0 | 0 | 32 |
+| splay | 3.0 s | 142.1 | 5% | 28 | 0 | 0 | 22 |
+
+`JIT_DUMP_CLIF=1` on gbemu reports 3 per-step refusals: `unsupported step`
+(83, 195 and 321 steps).
+
+### 2.4 `perf` self-time by dso
+
+| row | mode | JIT code | slag binary | libc | kernel |
+|---|---|---:|---:|---:|---:|
+| deltablue | jit | 24.6% | 68.7% | 4.9% | 1.7% |
+| raytrace | jit | 9.1% | 74.3% | 14.7% | 1.9% |
+| raytrace | jitless | 0% | 83.9% | 14.5% | 1.6% |
+| gbemu | jit | 9.0% | 78.3% | 4.9% | 7.8% |
+| gbemu | jitless | 0% | 90.2% | 4.0% | 5.8% |
+| box2d | jit | 18.6% | 71.9% | 5.8% | 3.6% |
+| box2d | jitless | 0% | 91.3% | 4.0% | 4.7% |
+| navier-stokes | jit | 87.1% | 9.3% | 0.5% | 3.1% |
+| navier-stokes | jitless | 0% | 96.9% | 1.0% | 2.1% |
+
+`perf` labels JIT code `[JIT] tid` in the dso report. In the flat symbol
+report, JIT addresses are the high hex addresses (`>= 0x100000000`); the small
+hex addresses in libc are stripped libc internals (for example `0xab1fc` is
+inside glibc's malloc locker: `lock cmpxchg` / lock wake; `0x188599` is an AVX2
+byte-compare routine).
+
+### 2.5 Engine self-time split (jit rows, percent of samples)
+
+`call lanes` = `runtime::jit` + the per-call `Vm` scaffolding
+(`run_nested_construct`, `run_certified_call_nested_impl`, `save_scratch`,
+`restore_scratch`, `run_leaf_entry`, etc.). `runtime other` includes the
+interpreter's step helpers and `has_lane_step_hazard` / `record_call_site` /
+`restore_control_state`.
+
+| row | compile | interp loop | vm member ops | call lanes | crux obj/map | crux string+other | runtime other | libc | JIT code | kernel |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| deltablue | 16.0 | 1.7 | 7.6 | 24.2 | 6.4 | 5.5 | 6.0 | 4.9 | 25.1 | 1.7 |
+| raytrace | 3.9 | 3.7 | 4.6 | 11.1 | 28.4 | 10.8 | 11.1 | 14.7 | 8.5 | 1.8 |
+| gbemu | 22.8 | 15.0 | 13.1 | 4.4 | 4.2 | 4.1 | 12.7 | 4.8 | 8.8 | 7.7 |
+| box2d | 37.2 | 5.2 | 6.6 | 5.4 | 5.6 | 3.9 | 6.5 | 5.9 | 19.0 | 3.6 |
+| navier-stokes | 4.6 | 2.0 | 0 | 0 | 0 | 0 | 1.6 | 0.6 | 87.9 | 3.1 |
+
+### 2.6 Hardware counters (`perf stat`, release binary)
+
+| row | cycles jit / jitless | instructions jit / jitless | IPC jit / jitless | branch-misses jit / jitless |
+|---|---|---|---|---|
+| raytrace | 27.88B / 28.60B (-2.5%) | 62.92B / 72.77B (-13.6%) | 2.26 / 2.54 | 0.86% / 0.71% |
+| gbemu | 20.40B / 22.87B (-10.8%) | 62.77B / 91.67B (-31.5%) | 3.08 / 4.01 | 0.70% / 0.29% |
+| box2d | 20.61B / 17.76B (+16.1%) | 46.24B / 51.93B (-10.9%) | 2.24 / 2.92 | 1.39% / 0.80% |
+| navier-stokes | 8.98B / 18.69B (-51.9%) | 37.63B / 77.54B (-51.5%) | 4.19 / 4.15 | 0.16% / 0.12% |
+| deltablue | 8.77B / - | 24.08B / - | 2.75 / - | 0.98% / - |
+
+`cache-misses` is not supported by the VM's PMU (always 0); `cycles`,
+`instructions`, `branches` and `branch-misses` are.
+
+### 2.7 Hot symbols and inclusive paths
+
+- **raytrace_jit** inclusive: `step_construct_from_args` 62.5%,
+  `run_nested_construct` 61.3%, `create_mapped_arguments_object` 31.3% (1.47%
+  self), `JsObject::define_property_key` 16.8% inclusive / 5.77% self,
+  `do_call_apply` 14.6%. Self: `get_own_property_key` 4.34%,
+  `ordinary_property_lookup` 2.85%, `validate_and_apply` 2.11%,
+  `ordinary_get_own_property` 1.84%, `has_own_property_key` 1.68%,
+  `with_heap_cell<RefCell<EmptyMapCache>>`/`canonical_empty_map` 1.93%,
+  `JsString::from_utf8` 2.90%, `intern` 1.41%, `Map::find` 0.92%,
+  `Map::field_offset` 0.86%. libc: `0xab1fc` malloc lock path 3.82%,
+  `malloc` 1.88%, `realloc` 1.49%, `0x188599` AVX2 compare 1.17%,
+  `cfree` 0.53%. `raytrace_jitless`: `run_inner_inner` 14.13% and the same
+  object/member costs.
+- **deltablue_jit**: `certified_lane_inline` 12.26% self (19.33% inclusive),
+  `certified_call` 1.16% self (18.63% inclusive), `save_scratch` 1.52%,
+  `restore_scratch` 1.16%, `record_call_site` 1.16%,
+  `run_certified_call_nested_impl` 1.05%, `get_member_name` 3.19%,
+  `chain_cell_read` 2.24%, `Value::kind` 1.61%, `run_inner_inner` 1.27%.
+- **gbemu_jit**: `run_inner_inner` 13.85% self, `get_member_name` 4.33%,
+  `record_call_site` 3.76%, `member_cell_get` 2.74%,
+  `CompiledBody::has_lane_step_hazard` 2.58%,
+  `JsObject::has_own_property_atom` 2.25%, `restore_control_state` 1.62%,
+  `run_certified_call_nested_impl` 1.09%. Also 3 bodies refused by the
+  per-step tier (`unsupported step`).
+- **box2d_jit**: `regalloc2::ion::Env::run` 5.03%, `run_inner_inner` 4.79%,
+  `regalloc2::ion::Env::try_to_allocate_bundle_to_reg` 2.96%,
+  `regalloc2::ion::Env::init` 2.90%, `cranelift::egraph::elaborate` 2.07%,
+  `InstDataEtorIter::next` 1.73%, `BTreeMap::range` 1.38%,
+  `certified_lane_inline` 1.38%, `member_cell_get` 1.24%,
+  `machinst::compile` 1.21%.
+- **navier_jit**: JIT code 87.9%, compile 4.6%, kernel 3.1%, interpreter 2.0%.
+  **navier_jitless**: `run_inner_inner` 37.97%, `update_value` 8.89%,
+  `cold_misc` 7.61%, `trunc` 5.36%, `get_member_computed` 5.25%,
+  `crux::string::intern` 4.56%, `apply_binary` 2.54%, `lookup` 2.39%,
+  `assign_computed_plain` 2.37%, `to_primitive` 2.15%,
+  `array_element_get` 2.09%, `abstract_relational` 2.07%.
+- **gbemu_jitless**: `run_inner_inner` 33.18%, `get_member_name` 6.28%,
+  `has_own_property_atom` 2.84%, `member_cell_get` 2.73%, `cold_misc` 2.61%,
+  `update_value` 2.37%, `decode_element` 1.76%, `trunc` 1.73%.
+- **box2d_jitless**: `run_inner_inner` 32.68%, `get_member_name` 8.94%,
+  `member_cell_get` 6.54%, `member_cell_get_map` 2.84%,
+  `try_push_inline_call` 1.63%, `warm_store_put` 1.61%.
+
+Key root causes visible in source:
+
+- `raytrace.js:439` uses the ES5 idiom
+  `function() { this.initialize.apply(this, arguments); }` (Prototype's
+  `Class.create`). `create_mapped_arguments_object` (`runtime/src/function.rs:4689`,
+  `crux/src/object.rs:2851`) builds a parameter-map object, allocates two
+  `Function::create_builtin` closures per formal parameter, allocates
+  `JsString::from_utf8` for every index/name, and runs full
+  `define_property_key`/`define_property` for every argument, length, getter/
+  setter, `@@iterator` and `callee`.
+- Both compiled tiers go through Cranelift (`jit/src/compiler.rs: lower` then
+  `assemble`), with `opt_level=speed`; there is no fast non-optimizing baseline
+  compiler and compilation runs synchronously on the executing thread.
+- `CompiledBody::self_call_eligible` calls `has_shared_vm_step_hazard()` which
+  scans every step of the body on each call (`ir/bytecode.rs:2383`); only
+  `certified_callee_eligible` caches its verdict.
+- The interpreter's `CallFast` path calls `record_call_site` per call
+  (`ir/vm.rs:3106`), which builds `callee_call_info` and clones the body `Rc`;
+  it is active in JIT mode because feedback recording is on.
+- Property keys and arguments still go through `JsString::from_utf8`/`intern`/
+  `lookup` on hot paths, including computed member reads in `--jitless`.
+
+## 3. Out of scope
+
+- Tier-gate knobs (`SLAG_TIER_GATE`, `SLAG_TIER_GATE_LOOPS`,
+  `SLAG_OPT_MAX_STEPS`, respec thresholds) and one-row gate patches. box2d's
+  `jit/reg` failure is fixed by the tier/cost phase, not by retuning the gate.
+- Step compaction (closed by the phase-3 kill), the superinstruction pass
+  (refused, 0% of scored jit rows), helper-call-count cuts with no wall change.
+- A from-scratch VM rewrite: keep the interpreter oracle and the tier
+  architecture; delete special cases only when the core makes them obsolete.
+- Corpus-total tuning, micro-benchmark headline work, docs-only follow-ups for
+  a landed change.
+
+## 4. Phase table
+
+| # | Phase | Change | Referee | Expected | Gate / kill |
+|---|---|---|---|---|---|
+| 0 | Baseline | VM Octane node/slag sweep (15 rows) + profile baseline (this section) | `G0`; all §2 numbers | reproducible baseline | VM idle; prof binary release codegen; record in `perf.md` |
+| 1 | Mapped arguments + apply | Store arguments indices in `ArgumentsSlots`/object slots; no per-formal getter/setter `Function` allocation, no parameter-map object with accessor defines, no `from_utf8` per index; fast `Function.prototype.apply` over an arguments object | raytrace inclusive `create_mapped_arguments_object` 31.3% + `do_call_apply` 14.6% -> <=10%; `define_property_key` 16.8% inclusive down | raytrace row >=1.4x, jitless too; corpus neutral | <15% raytrace gain or any corpus mismatch -> revert |
+| 2 | Object/shape/property core | Shared descriptor arrays and transition-cached shapes; fresh-object define as direct slot/transition without descriptor validation; fast `get_own_property_key`/`ordinary_property_lookup`/`has_own_property_key`; remove `RefCell`/heap-cell empty-map lookup; ensure the shape atom index serves hot `Map::find`/`field_offset` | raytrace `crux::object`+`crux::map` 28.4% -> <=14%; define/get/validate self-time halved; box2d/gbemu member ops down | raytrace +30-50% with phase 1; box2d/gbemu +5-15% | <20% reduction on referees -> stop before phase 3 |
+| 3 | Allocation + string keys | GC-arena/bump allocation for objects, property storage and strings instead of per-object libc malloc/realloc/memcpy; no per-object property-vector clone; `PropertyKey::Atom` end-to-end on define/get; no `JsString::from_utf8`/`intern` on hot paths (including argument indices) | libc(+kernel) share raytrace 16.5% -> <=8%, box2d 9.5%, gbemu 12.6% -> half; `from_utf8`+`intern`+`lookup` raytrace 5.5% -> <=2%; navier_jitless intern/lookup 8.2% -> <=2% | raytrace +20-40%, alloc-heavy rows +10-20%, jitless rows better | allocation share not -30% -> stop |
+| 4 | Baseline tier + background compile | Sparkplug-style fast codegen for the per-step tier (two linear passes, no IR/regalloc, fixed frame slots, shared helper calls) or move Cranelift compilation off the main thread; optimize-tier admission by cost; resolve box2d's nested-loop opt admission and the 3 gbemu unsupported-step refusals | compile self-time box2d 37.2% / gbemu 22.8% / deltablue 16.0% -> <=5% each; `compile_ms`/wall; jit/reg >=0.95 all rows | box2d/gbemu/pdfjs jit >= jitless; storm rows +15-25%; deltablue +5-10% | compile share not <=5% on box2d/gbemu -> stop |
+| 5 | Call lanes + feedback | Compile calls as direct native call sequences with a fixed frame layout instead of the certified-lane `JitCallContext`/frame build; precompute lane eligibility on the body; move feedback recording off the interpreter hot path | deltablue call-lane 24.2% -> <=10% (`certified_lane_inline` 12.26% -> <=3%); gbemu `record_call_site`+`has_lane_step_hazard`+`restore_control_state` 8.0% -> <=1% | deltablue +10-20%, raytrace/gbemu call paths +5-10% | <20% on call-heavy rows -> stop |
+| 6 | Interpreter per-step cost (contingent) | Only if jitless rows still dominate after 1-5: address `run_inner_inner` 33-38% and step helpers (`update_value`, `cold_misc`, `trunc`, `get_member_computed`, ...) | jitless self-time table in §2.5/§2.7 | to be set from phase 1-5 results | only if jitless still dominates the geomean; <10% -> stop |
+
+### Phase detail
+
+**Phase 1 — Mapped arguments + apply.** `create_mapped_arguments_object` is
+called for every sloppy call whose body observes `arguments`; the common ES5
+constructor wrapper passes it straight to `initialize.apply(this, arguments)`.
+Model the parameter map inside `ArgumentsSlots` (no visible object with
+accessor descriptors; no two builtin closures per formal), keep index values on
+the object, define `length`/`@@iterator`/`callee` through the fast fresh-object
+path, and let `apply` read the argument indices and length directly. This is a
+spec-conforming implementation of CreateMappedArgumentsObject, not a benchmark
+hack; it also removes the `define_property_key`, `from_utf8` and allocator
+samples that currently pile up under it. Rollback seam: keep the old builder
+behind an env seam until the phase gate. Budget: 2-3 days.
+
+**Phase 2 — Object/shape/property core.** Turn the shape into a shared,
+immutable descriptor table with transition cache and per-map atom index used
+unconditionally; make fresh-object property definition a slot append/transition
+rather than `validate_and_apply`/descriptor-scan work; replace the
+`with_heap_cell<RefCell<EmptyMapCache>>`/`canonical_empty_map` lookup with a
+direct canonical map; make `get_own_property_key`/`ordinary_property_lookup`/
+`has_own_property_key` short paths for maps with the atom index. This is the
+core V8's objects-and-maps design exists for: in-object slots, shared
+descriptor arrays, transition trees, dense maps. Rollback seam: old path behind
+the existing property-entry seam until phase gate. Budget: 1-2 weeks.
+
+**Phase 3 — Allocation + string keys.** Objects, `Props` vectors and strings are
+still served by glibc (`0xab1fc` malloc locker, `malloc`, `realloc`, `memcpy`).
+Move JS-object/property/string storage to the GC arena/bump allocator, avoid
+cloning descriptor/property vectors per object, and carry `AtomId` property
+keys end to end on define/get so no `JsString::from_utf8`/`intern`/`lookup`
+runs per property operation (including argument index names and computed
+member keys). Budget: 1-2 weeks.
+
+**Phase 4 — Baseline tier + background compile.** 37% of box2d and 23% of
+gbemu is regalloc2/Cranelift on the main thread. Split the tier: a fast
+baseline lowering from `Step`s with fixed slots and direct helper calls (no
+IR/regalloc), compiling in two linear passes like Sparkplug; keep the
+optimizing tier for bodies whose hot-loop shape (navier stencil) pays after
+the cost model. Then move the Cranelift compile off the main thread with the
+GC-safe handoff. Also use the cost model to stop the box2d nested-loop
+admission loss and support the 3 refused gbemu bodies (83/195/321 steps).
+Budget: 2 weeks (4a baseline codegen, 4b background compile), each subphase has
+its own gate.
+
+**Phase 5 — Call lanes + feedback.** The certified-lane frame build
+(`certified_lane_inline` 12.3% self on deltablue) and its scratch save/restore
+are per-call Rust machinery. Emit calls with a fixed native frame layout and a
+direct call sequence; cache `self_call_eligible`/hazard verdicts on
+`CompiledBody`; stop `record_call_site` from doing a `Rc` clone and map insert
+on every interpreted call (only record at sites the inliner will read, or use a
+slot-indexed inline record). Budget: 1-2 weeks.
+
+## 5. Dependencies and ordering
+
+- Phase 1 is independent and validates the fresh-object define path before the
+  wider core change; phase 2 needs no new external dependency; phase 3 rides on
+  phase 2's shared shapes; phases 4 and 5 change the compiled-tier conventions
+  and should follow 2/3 (they can run in parallel only if write sets are split
+  cleanly); phase 6 is contingent on the phase 1-5 geomean.
+- Phase 0's VM Octane sweep is a precondition for quoting `G0`; every phase
+  boundary refreshes the same sweep and the profile referees.
+
+## 6. Budget, rollback, unit of work
+
+- Budget: Phase 0 one day; phases 1-5 roughly 6-9 weeks, one phase at a time.
+  Phase 6 only with a new written budget.
+- Rollback: each phase keeps the old path behind an env/feature seam or the old
+  builder until its phase gate passes; a phase that misses its kill is deleted
+  at its rollback commit, not carried.
+- Unit: one phase per commit series; the per-commit 2% row gate is re-scoped to
+  the phase boundary (intermediate commits say which rows regressed and why in
+  the commit message); corpus differential, test262, clippy and fmt are never
+  waived; docs ship in the same commits.
+
+## 7. Measurement protocol
+
+- **Profile build**: `. /root/.cargo/env && cd /root/slag-p2b-env-src &&
+  CARGO_TARGET_DIR=/root/slag-prof-target CARGO_PROFILE_PROF_DEBUG=2 cargo
+  build --profile prof -p cli` (~3 min). The profile inherits release codegen
+  with line tables; do not quote timings from a different build.
+- **Record**: `perf record -F 999 -g --call-graph dwarf,16384 -o
+  /root/perf/<name>.data -- <prof-bin> [--jitless] /root/zoo/bench/<row>.js`.
+- **Flat self-time**: `perf report --stdio -i <data> --no-children --sort
+  symbol --call-graph none`; **inclusive**: add `--children`; **dso split**:
+  `--sort dso`. Demangle with `c++filt`.
+- **Counters**: `perf stat -e cycles,instructions,branches,branch-misses --
+  /root/slag-lane1b <args> <row>.js` (cache-misses is 0 on this VM).
+- **Compile/census**: `SLAG_JIT_STATS=1 SLAG_JIT_COVERAGE=1
+  SLAG_JIT_COMPILE_MS=1 <bin> <row>.js`.
+- **Row comparisons**: same-binary seams first (env switches in one binary),
+  interleaved rounds, min-of-N; two-binary A/B only as a gate and never below
+  the release-layout floor; keep a control row. Small rows (<5 ms) use the
+  same-binary seam only.
+- **Profile referees are primary**: wall scores drift; self-time shares on the
+  same recorded row with the same prof binary are the structural evidence for
+  a phase. Record both at every phase boundary.
+
+## 8. Risks
+
+- Object/shape changes reach GC tracing, `crates/jit/src/cells.rs` fixed
+  offsets, the snapshot writer and the v8 facade; gates: full runtime/jit/crux
+  tests, `--gc-stress`, test262, corpus differential.
+- Baseline compiler surface: support the per-step tier's existing step subset
+  first, fall back per body to the old tier/interpreter while in progress; the
+  interpreter remains the equivalence oracle (`--jit-bench`).
+- Background compilation needs GC-safe handoff; 4a (synchronous fast baseline)
+  delivers most of the compile-share win without that risk; 4b is separate.
+- Mapped arguments must preserve spec aliasing and test262 Annex B/strict
+  behavior; keep the old path behind the seam until the phase gate.
+- box2d's `jit/reg = 0.829` is a baseline violation of the never-worse rule;
+  phase 4's tier/cost work must resolve it, otherwise a gate correction lands
+  before the phase-4 boundary.
+- Keep the corpus rows and other Octane rows in the gate; one row's big win is
+  not the program's target.
+
+## 9. Definition of done
+
+- `G0` recorded on the VM with node v24.24.0 and the 15-row protocol; the final
+  Octane geomean re-measured with the same protocol; `<= G0 / 2` or a recorded
+  miss.
+- Every mechanism referee in §1 met (or its phase killed and deleted) with the
+  date, build and commands in `.agents/notes/perf.md`.
+- Tier split: `jit/reg >= 0.95` on every scored row; `jit >= jitless` on
+  box2d/gbemu/pdfjs; corpus 83 rows `mismatches=0`; test262 pass counts
+  re-verified; clippy and fmt clean.
+- Each phase's rollback path removed only after its gate; the perf journal
+  entry and the area docs land with the phase.
