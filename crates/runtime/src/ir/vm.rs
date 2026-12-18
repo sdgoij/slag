@@ -8206,6 +8206,7 @@ impl Vm {
                 | Step::CallFastSlotStore { .. }
                 | Step::CallFastGlobalStore { .. }
                 | Step::Construct { .. }
+                | Step::ConstructFast { .. }
                 | Step::ImportCall { .. }) => match self.cold_call(agent, body, step)? {
                     StepControl::Next => {}
                     StepControl::Outcome(outcome) => return Ok(outcome),
@@ -11309,6 +11310,62 @@ impl Vm {
             agent.clear_pause_ticket();
         }
         result
+    }
+
+    /// The plain-argument construct path (`ConstructFast`): the callee and
+    /// `argc` arguments are on the value stack as `[..., callee, arg1..argN]`.
+    /// The arguments are copied into a stack buffer (the construct core may
+    /// push onto or reallocate `self.stack`, so a slice into it would dangle;
+    /// the buffer avoids the vector form's `split_off` allocation) and the
+    /// shared construct core replaces the whole region with the result.
+    pub(crate) fn do_construct_fast(
+        &mut self,
+        agent: &mut Agent,
+        argc: usize,
+        span: crux::Span,
+    ) -> Result<(), JsError> {
+        self.set_site(agent, span);
+        let n = self.stack.len();
+        let callee_index = n - argc - 1;
+        let callee = self.stack[callee_index];
+        let mut args_buf: std::mem::MaybeUninit<[Value; FAST_CALL_MAX_ARGS]> =
+            std::mem::MaybeUninit::uninit();
+        let args: std::borrow::Cow<'_, [Value]> = if argc <= FAST_CALL_MAX_ARGS {
+            std::borrow::Cow::Borrowed(Self::copy_args_to_uninit(
+                &mut args_buf,
+                &self.stack[callee_index + 1..n],
+            ))
+        } else {
+            std::borrow::Cow::Owned(self.stack[callee_index + 1..n].to_vec())
+        };
+        self.stack.truncate(callee_index);
+        // A `new` whose body runs on a `Vm` of its own can be parked and
+        // resumed, so this step declares it parkable, the same way the vector
+        // `Step::Construct` does.
+        let resumable = self.pause_ok && agent.pause_resumable_callee(&callee);
+        if resumable {
+            agent.set_pause_ticket(true);
+        }
+        let result = self.step_construct_from_args(agent, callee, &args, None);
+        if resumable {
+            agent.clear_pause_ticket();
+        }
+        match result {
+            Ok(result) => {
+                self.stack.push(result);
+                Ok(())
+            }
+            Err(error) => {
+                // A stop below this step: the constructed object lands where
+                // the step's result would, so the resume pushes it here (the
+                // callee/args region was truncated above).
+                if agent.pause_in_flight() {
+                    let site = self.stack.len();
+                    self.set_pause_site(site, 0);
+                }
+                Err(error)
+            }
+        }
     }
 
     /// The fast-call path (`CallFast`): the 0-2 arguments are already on the

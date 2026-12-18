@@ -135,6 +135,9 @@ struct Abi {
     /// `(vm, record, map_id, slot, name)` — the `SLAG_PROP_IC` L0 record fill.
     sig_record_fill: SigRef,
     sig_tdz: SigRef,
+    /// The `(vm, callee, args, argc, sp)` signature of the fused
+    /// `construct_args` helper (`Op::ConstructArgs`).
+    sig_construct_args: SigRef,
     /// The `(vm, callee, this, argc, args, direct_eval)` signature of the
     /// general `call_slow` helper.
     sig_call_slow: SigRef,
@@ -193,6 +196,7 @@ fn lower(
         sig_bool: builder.import_signature(helper_sig(&[types::I64; 2], conv)),
         sig_record_fill: builder.import_signature(helper_sig(&[types::I64; 5], conv)),
         sig_tdz: builder.import_signature(helper_sig(&[types::I64; 1], conv)),
+        sig_construct_args: builder.import_signature(helper_sig(&[types::I64; 5], conv)),
         sig_call_slow: builder.import_signature(helper_sig(&[types::I64; 6], conv)),
         sig_entry: builder.import_signature(helper_sig(&[types::I64; 3], conv)),
     };
@@ -2168,13 +2172,14 @@ fn lower_inst(
                 );
             }
             let argc_imm = builder.ins().iconst(types::I64, argc as i64);
+            let sp = builder.ins().iadd_imm_u(abi.work, (argc * 8) as i64);
             call_helper(
                 builder,
                 helpers,
                 abi,
-                abi.sig_binary,
+                abi.sig_construct_args,
                 Helper::ConstructArgs,
-                &[callee, abi.work, argc_imm],
+                &[callee, abi.work, argc_imm, sp],
             )?
         }
         // The certified for-of/for-in heads/bind/close: opaque helpers, all

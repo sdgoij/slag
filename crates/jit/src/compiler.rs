@@ -903,6 +903,7 @@ fn step_name(step: &Step) -> &'static str {
         Step::CallIntrinsic { .. } => "CallIntrinsic",
         Step::CallApply { .. } => "CallApply",
         Step::Construct { .. } => "Construct",
+        Step::ConstructFast { .. } => "ConstructFast",
         Step::TaggedTemplate(_) | Step::TailTaggedTemplate(_) => "TaggedTemplate",
         Step::CallFastGlobal { .. }
         | Step::CallFastSlot { .. }
@@ -1135,6 +1136,9 @@ struct Lowerer<'a> {
     sig_set_comp: SigRef,
     sig_rmw: SigRef,
     sig_call: SigRef,
+    /// The `(vm, callee, args, argc, sp) -> value` signature of the fused
+    /// `construct_args` helper (`Step::ConstructFast`).
+    sig_construct_args: SigRef,
     /// The `(vm, callee, this, argc, args_ptr, direct_eval) -> value`
     /// signature of `call_slow` (Cut 62: a direct-eval `CallFast` site
     /// passes the flag through; the compiler never emits one — direct eval
@@ -1312,6 +1316,7 @@ impl<'a> Lowerer<'a> {
         let sig_set_name = builder.import_signature(helper_sig(&[types::I64; 4], conv));
         let sig_set_comp = builder.import_signature(helper_sig(&[types::I64; 4], conv));
         let sig_rmw = builder.import_signature(helper_sig(&[types::I64; 5], conv));
+        let sig_construct_args = builder.import_signature(helper_sig(&[types::I64; 5], conv));
         let sig_call = builder.import_signature(helper_sig(&[types::I64; 5], conv));
         let sig_call_slow = builder.import_signature(helper_sig(&[types::I64; 6], conv));
         let sig_call_apply = builder.import_signature(helper_sig(&[types::I64; 6], conv));
@@ -1480,6 +1485,7 @@ impl<'a> Lowerer<'a> {
             sig_set_comp,
             sig_rmw,
             sig_call,
+            sig_construct_args,
             sig_call_slow,
             sig_call_apply,
             sig_apply_args,
@@ -9621,6 +9627,32 @@ impl<'a> Lowerer<'a> {
                     Helper::CallVector,
                     &[this, callee, direct_eval_imm],
                 )?;
+                self.push(result);
+                self.fall_through(index);
+            }
+            Step::ConstructFast { argc, span: _ } => {
+                // The plain-argument construct: `[..., callee, a1..aN]` in the
+                // compiled working region below `sp`. The `construct_args`
+                // helper runs the shared construct core with the arguments in
+                // place (no `ArgsBase`/`ArgsPush` vector, no VM argument
+                // boundary), and its result replaces the whole region.
+                let sp = self.builder.use_var(self.sp_var);
+                let args_ptr = self.builder.ins().iadd_imm_s(sp, -((*argc as i64) * 8));
+                let callee_ptr = self.builder.ins().iadd_imm_s(sp, -((*argc as i64 + 1) * 8));
+                let callee = self.builder.ins().load(
+                    types::I64,
+                    MemFlagsData::new(),
+                    callee_ptr,
+                    Offset32::new(0),
+                );
+                let argc_imm = self.builder.ins().iconst(types::I64, i64::from(*argc));
+                let pre_call_offset = self.stack_offset(callee_ptr);
+                let result = self.call_slow(
+                    self.sig_construct_args,
+                    Helper::ConstructArgs,
+                    &[callee, args_ptr, argc_imm, callee_ptr],
+                )?;
+                self.set_sp_offset(pre_call_offset);
                 self.push(result);
                 self.fall_through(index);
             }

@@ -832,6 +832,9 @@ fn stack_delta(step: &Step) -> Result<i32, Unsupported> {
             direct_eval: false,
             ..
         } => -(*argc as i32) - 1,
+        // A `ConstructFast` pops the callee + `argc` args and pushes the
+        // constructed value (net `-argc`).
+        Step::ConstructFast { argc, .. } => -(*argc as i32),
         // The slot/global call forms pop only the `argc` args (`this` is
         // `undefined` and the callee reads the frame/global).
         Step::CallFastSlot { argc, .. }
@@ -2181,6 +2184,22 @@ fn emit_step(
             );
             stack.push(result);
         }
+        Step::ConstructFast { argc, .. } => {
+            let argc = *argc as usize;
+            if stack.len() < argc + 1 {
+                return Err(Unsupported::Stack);
+            }
+            let args = stack.split_off(stack.len() - (argc + 1));
+            let result = builder.emit(
+                block,
+                Op::ConstructArgs,
+                &args,
+                Type::Unknown,
+                Op::ConstructArgs.default_effects(),
+                Imm::None,
+            );
+            stack.push(result);
+        }
         // The certified for-of/for-in head/bind/close steps (the fetch steps are
         // terminators — `TermRec::Fetch`). All are opaque helper ops: the
         // fetch step's element flow never rides the SSA operand stack.
@@ -3487,6 +3506,44 @@ mod tests {
         assert!(
             !ops.contains(&Op::GuardType),
             "no guard inside the fused run: {ops:?}"
+        );
+    }
+
+    /// A `ConstructFast` step (`[callee, a1..aN]` on the operand stack) lifts
+    /// to `Op::ConstructArgs` with the callee first, matching the old
+    /// `ArgsBase`/`ArgsPush`/`Construct` fusion's operand order and no read
+    /// guard inside the region.
+    #[test]
+    fn a_construct_fast_step_lifts_to_construct_args() {
+        let member = crux::intern(&[u16::from(b'x')]);
+        let b = body(
+            vec![
+                Step::LoadLocal { slot: 0 },
+                Step::LoadLocal { slot: 1 },
+                Step::GetMemberName { name: member },
+                Step::Push(Value::Number(1.0)),
+                Step::ConstructFast {
+                    argc: 2,
+                    span: crux::Span::empty(0),
+                },
+                Step::Return,
+            ],
+            2,
+        );
+        let func = lift_impl(&b, true).expect("lifts");
+        let entry = func.entry();
+        let ops = ops(&func, entry);
+        assert!(ops.contains(&Op::ConstructArgs), "the step lifts: {ops:?}");
+        let inst = func
+            .block(entry)
+            .insts
+            .iter()
+            .find(|inst| inst.op == Op::ConstructArgs)
+            .expect("a ConstructArgs instruction");
+        assert_eq!(inst.args.len(), 3, "callee + two arguments");
+        assert!(
+            ops.contains(&Op::GuardType),
+            "the member read is still guarded: {ops:?}"
         );
     }
 

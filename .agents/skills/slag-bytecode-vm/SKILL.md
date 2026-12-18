@@ -141,9 +141,14 @@ compilations of the same source text.
 `CallFast { argc, direct_eval }` expects `[this, callee, arg1..argN]` on
 the value stack and reads the argument slice in place (no args-vector
 build, no `Vec` alloc). `compile_arguments(args, allow_fast)` returns
-`Some(argc)` for 0-2 plain arguments, `None` for the vector form —
-`allow_fast` is false for `Construct` and `SuperCall`, whose VM handlers
-still pop from `args_base_stack`. `BinaryImm { op, imm }` is emitted only
+`Some(argc)` for ≤ `FAST_CALL_MAX_ARGS` (64) plain arguments, `None` for the
+vector form — `allow_fast` is false only for `SuperCall`, whose VM handler still
+pops from `args_base_stack`. `new` with plain arguments uses the same fast form:
+`Step::ConstructFast { argc, span }` expects `[callee, arg1..argN]` and runs the
+shared construct core without the vector protocol (`do_construct_fast` in the
+interpreter, `Helper::ConstructArgs` in the per-step JIT, `Op::ConstructArgs`
+in the opt lift); spread or >64 arguments keep `ArgsBase`/`ArgsPush`/`Construct`.
+`BinaryImm { op, imm }` is emitted only
 when the RHS is a `Number` literal (a `Str`/`Null`/`Boolean` RHS goes
 through coercions and must stay a generic `Binary`).
 

@@ -2108,3 +2108,175 @@ fn nested_construct_derived_survive_gc_stress() {
     );
     assert_eq!(result.as_number(), Some(256.0));
 }
+
+/// The plain `new C(a, b, c)` compiles to the fused `ConstructFast` step with
+/// the callee and arguments on the value stack — no `ArgsBase`/`ArgsPush`
+/// vector protocol. The 0-argument form is fused too, and a spread or more
+/// than `FAST_CALL_MAX_ARGS` plain arguments keep the vector `Construct`.
+#[test]
+fn plain_constructs_compile_to_construct_fast() {
+    for (source, expected) in [
+        ("new C();", 0u8),
+        ("new C(1);", 1),
+        ("new C(1, 2, 3);", 3),
+        ("new C(1, 2, 3, 4, 5, 6, 7, 8);", 8),
+    ] {
+        let program = parser::parse_script(source).expect("parse");
+        let body = compile_statements(&program.body, false, true, false).expect("compile");
+        assert!(
+            body.steps
+                .iter()
+                .any(|step| matches!(step, Step::ConstructFast { argc, .. } if *argc == expected)),
+            "{source}: expected ConstructFast argc={expected}, got {:?}",
+            body.steps
+        );
+        assert!(
+            !body.steps.iter().any(|step| matches!(
+                step,
+                Step::ArgsBase | Step::ArgsPush | Step::ArgsSpread | Step::Construct { .. }
+            )),
+            "{source}: plain construct must not emit the argument vector: {:?}",
+            body.steps
+        );
+    }
+
+    let program = parser::parse_script("new C(...xs);").expect("parse spread");
+    let body = compile_statements(&program.body, false, true, false).expect("compile spread");
+    assert!(
+        body.steps
+            .iter()
+            .any(|step| matches!(step, Step::ArgsSpread)),
+        "the spread construct must keep the vector argument protocol: {:?}",
+        body.steps
+    );
+    assert!(
+        body.steps
+            .iter()
+            .any(|step| matches!(step, Step::Construct { .. })),
+        "the spread construct must keep Step::Construct: {:?}",
+        body.steps
+    );
+    assert!(
+        !body
+            .steps
+            .iter()
+            .any(|step| matches!(step, Step::ConstructFast { .. })),
+        "a spread construct must not fuse: {:?}",
+        body.steps
+    );
+
+    let wide_args = (0..=FAST_CALL_MAX_ARGS)
+        .map(|index| index.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let program = parser::parse_script(&format!("new C({wide_args});")).expect("parse wide");
+    let body = compile_statements(&program.body, false, true, false).expect("compile wide");
+    assert!(
+        body.steps
+            .iter()
+            .any(|step| matches!(step, Step::Construct { .. })),
+        "an over-cap construct must keep Step::Construct"
+    );
+    assert!(
+        !body
+            .steps
+            .iter()
+            .any(|step| matches!(step, Step::ConstructFast { .. })),
+        "an over-cap construct must not fuse"
+    );
+}
+
+/// The interpreter runs the fused construct step for plain `new` shapes with
+/// 0/1/3/8 arguments, base and derived constructors, and propagates a
+/// constructor throw. The warm function's own IR proves the body carries
+/// `ConstructFast` rather than the vector form.
+#[test]
+fn construct_fast_matches_the_interpreter_and_runs_the_new_step() {
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+
+    let sample = agent
+        .run_script(
+            "(function bench(x) {\n\
+                 function Vec3(a, b, c) { this.s = a + b + c; }\n\
+                 var v = new Vec3(x, x + 1, x + 2);\n\
+                 return v.s;\n\
+             })",
+        )
+        .expect("the bench script");
+    let ValueKind::Function(function) = sample.kind() else {
+        panic!("the script must return bench");
+    };
+    {
+        let record = agent
+            .ecma_function(&function.id())
+            .expect("the bench record");
+        let ir = record.ir.as_ref().expect("the compiled bench body");
+        assert!(
+            ir.steps
+                .iter()
+                .any(|step| matches!(step, Step::ConstructFast { argc: 3, .. })),
+            "the interpreter body must carry ConstructFast: {:?}",
+            ir.steps
+        );
+        assert!(
+            !ir.steps.iter().any(|step| matches!(
+                step,
+                Step::Construct { .. } | Step::ArgsBase | Step::ArgsPush
+            )),
+            "the plain construct must not use the vector steps: {:?}",
+            ir.steps
+        );
+    }
+
+    let value = agent
+        .run_script(
+            "(function () {\n\
+                 function Vec3(x, y, z) { this.x = x; this.y = y; this.z = z; this.sum = x + y + z; }\n\
+                 function Zero() { this.n = 0; }\n\
+                 function One(a) { this.a = a; }\n\
+                 function Eight(a, b, c, d, e, f, g, h) { this.total = a + b + c + d + e + f + g + h; }\n\
+                 class Base { constructor(v) { this.v = v; } }\n\
+                 class Derived extends Base { constructor(v) { super(v + 1); this.w = v * 2; } }\n\
+                 var z = new Zero();\n\
+                 var o = new One(7);\n\
+                 var t = new Vec3(1, 2, 3);\n\
+                 var e = new Eight(1, 2, 3, 4, 5, 6, 7, 8);\n\
+                 var d = new Derived(5);\n\
+                 var caught = '';\n\
+                 function Boom(a, b) { throw new Error('boom' + a + b); }\n\
+                 try { new Boom(1, 2); } catch (err) { caught = err.message; }\n\
+                 return z.n * 100000 + o.a * 10000 + t.sum * 100 + e.total\n\
+                     + d.v * 10 + d.w + (caught === 'boom12' ? 1 : 0) * 1000000\n\
+                     + (d instanceof Derived ? 1 : 0);\n\
+             })()",
+        )
+        .expect("the construct arities script");
+    assert_eq!(value.as_number(), Some(1_070_707.0));
+}
+
+/// The fused construct's callee and arguments stay rooted across a collection:
+/// the handler moves them out of the GC-visible value stack into a Rust buffer
+/// before the construct core roots and runs the constructor.
+#[test]
+fn construct_fast_survives_gc_stress() {
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    agent.set_gc_stress(true);
+    let result = agent.run_script(
+        "(function () {\n\
+             function Box(a, b, c) { this.a = a; this.b = b; this.c = c; }\n\
+             function Zero() { this.z = 'zero'; }\n\
+             var total = 0;\n\
+             for (var i = 0; i < 8; i++) {\n\
+                 var b = new Box({ v: i }, 's' + i, i + 1);\n\
+                 var z = new Zero();\n\
+                 total += b.a.v + b.c + b.b.length + z.z.length;\n\
+             }\n\
+             return total;\n\
+         })()",
+    );
+    agent.set_gc_stress(false);
+    let result = result.expect("the gc-stress construct script");
+    assert_eq!(result.as_number(), Some(112.0));
+}

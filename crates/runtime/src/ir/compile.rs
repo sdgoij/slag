@@ -5106,11 +5106,17 @@ impl Compiler {
                 // construct step.
                 let sync = self.script_sync_point(&new.callee);
                 self.compile_expr(&new.callee)?;
-                self.compile_arguments(&new.args, false)?;
+                let argc = self.compile_arguments(&new.args, true)?;
                 if sync {
                     self.emit_script_global_flush();
                 }
-                self.emit(Step::Construct { span: new.span });
+                match argc {
+                    Some(argc) => self.emit(Step::ConstructFast {
+                        argc: argc as u8,
+                        span: new.span,
+                    }),
+                    None => self.emit(Step::Construct { span: new.span }),
+                }
                 if sync {
                     self.emit_script_global_reload();
                 }
@@ -6733,10 +6739,10 @@ impl Compiler {
 
     /// Compile call arguments. Returns the argument layout: `Some(argc)` when
     /// the plain (non-spread) arguments were pushed onto the value stack
-    /// (the `CallFast` form), `None` when they went into the VM's argument
-    /// vector (`ArgsBase` + `ArgsPush`/`ArgsSpread`, the `Call`/`Construct`/
-    /// `SuperCall` form). `allow_fast` is false when the consumer needs the
-    /// vector form regardless (constructs and super calls).
+    /// (the `CallFast`/`ConstructFast` form), `None` when they went into the
+    /// VM's argument vector (`ArgsBase` + `ArgsPush`/`ArgsSpread`, the
+    /// `Call`/`Construct`/`SuperCall` form). `allow_fast` is false when the
+    /// consumer needs the vector form regardless (super calls).
     fn compile_arguments(
         &mut self,
         args: &[Argument],
@@ -7914,6 +7920,11 @@ pub fn max_stack_usage(steps: &[Step]) -> usize {
             // arguments are in the Vm's vector), popped and replaced by the
             // result — net 0.
             Step::Construct { .. } => {}
+            // The fast construct pops the callee and `argc` stack args and
+            // pushes the constructed value.
+            Step::ConstructFast { argc, .. } => {
+                depth = depth.saturating_sub(*argc as usize + 1).saturating_add(1);
+            }
             // A tagged template pops the tag + its `this` (2) and pushes the
             // result (1) — net -1.
             Step::TaggedTemplate(_) | Step::TailTaggedTemplate(_) => {
@@ -8207,6 +8218,7 @@ pub fn body_has_call_step(steps: &[Step]) -> bool {
                 | Step::CallFastSlotStore { .. }
                 | Step::CallFastGlobalStore { .. }
                 | Step::Construct { .. }
+                | Step::ConstructFast { .. }
         )
     })
 }
@@ -8956,6 +8968,7 @@ pub(crate) fn steps_are_leaf(steps: &[Step]) -> bool {
                 | Step::TailCallSelfCheckVector
                 | Step::TailTaggedTemplate(_)
                 | Step::Construct { .. }
+                | Step::ConstructFast { .. }
                 | Step::SuperCall
                 | Step::PushSuperCtor
                 | Step::TaggedTemplate(_)

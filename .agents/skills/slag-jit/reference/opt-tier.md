@@ -420,7 +420,16 @@ value is unchanged either way, so only the timing (and the disappearance of
 The lift fuses `ArgsBase; <args>; ArgsPush*; Construct` into one
 `Op::ConstructArgs`, whose arguments ride the working region. The fusion is sound
 only because the fused op also *drops* the VM's argument boundary: the
-`construct_args` helper never touches `args_base_stack`.
+`construct_args` helper never touches `args_base_stack`. The bytecode compiler
+now emits `Step::ConstructFast { argc, span }` directly for plain arguments ≤
+`FAST_CALL_MAX_ARGS`; the lift maps it to the same `Op::ConstructArgs` in
+`emit_step` (`stack_delta = -argc`), so the `pending_construct_args` fusion only
+covers the remaining vector-form runs (spread / over-cap / old bodies).
+`construct_args` takes `(ctx, callee, args, argc, sp)` where `sp` is the frame
+carve base: the per-step tier passes the result slot at the bottom of the
+`[callee, args..]` region (so `sp < args_end` and the helper copies the arguments
+to a stack buffer before the frame can overlap them), while the opt tier passes
+the end of the argument run and reads them in place.
 
 Everything the run swallows is then invisible to a deopt. A guard emitted
 anywhere between that `ArgsBase` and the `Construct` resumes the INTERPRETER at

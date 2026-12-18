@@ -739,6 +739,15 @@ Traps this lane added:
   field-initializer, and builtin-constructor shapes decline to the pooled funnel.
   Keep the gate conservative: a wrong answer here shows up as a caller's control
   state or `args` vector leaking.
+- **Compiled plain `new` is `Step::ConstructFast`** (`[callee, a1..aN]` on the
+  value stack, ≤64 plain args): the interpreter (`Vm::do_construct_fast`),
+  per-step JIT (`Helper::ConstructArgs` with the args in the working region /
+  helpers) and opt lift (`Op::ConstructArgs`) all run
+  `step_construct_from_args` without the `Vm::args` vector. `construct_args`
+  takes `(ctx, callee, args, argc, sp)`: the per-step tier passes the result
+  slot as `sp` (overlapping the args, so the helper copies them to a stack
+  buffer before the frame carve); the opt tier passes end-of-args and reads in
+  place. Spread/over-cap constructs keep the vector `Construct`.
 - **Env-path constructors mirror `ordinary_construct`'s slow branch, not a
   simplification.** `Vm::run_nested_construct` builds the FunctionEnv with
   `new_target == callee`, binds `this`, runs `function_declaration_instantiation`,

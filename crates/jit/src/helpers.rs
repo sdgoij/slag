@@ -1039,10 +1039,13 @@ pub struct JitHelpers {
     pub resolve_super_ref_computed:
         Option<extern "C" fn(vm: *mut c_void, base: u64, key: u64) -> u64>,
     /// The fused plain-argument construct: `args` points at the JIT buffer's
-    /// argument region (`argc` slots) and the constructor runs without the
-    /// interpreter's `ArgsBase`/`ArgsPush` vector.
-    pub construct_args:
-        Option<extern "C" fn(vm: *mut c_void, callee: u64, args: *mut u64, argc: u64) -> u64>,
+    /// argument region (`argc` slots), `sp` is the frame-carve base (the
+    /// result slot in the per-step tier, the end of the argument run in the
+    /// optimizing tier), and the constructor runs without the interpreter's
+    /// `ArgsBase`/`ArgsPush` vector.
+    pub construct_args: Option<
+        extern "C" fn(vm: *mut c_void, callee: u64, args: *mut u64, argc: u64, sp: u64) -> u64,
+    >,
 }
 
 impl JitHelpers {
@@ -2313,13 +2316,26 @@ pub extern "C" fn test_resolve_super_ref_name(_vm: *mut c_void, _name: u64) -> u
     Value::Undefined.bits()
 }
 
-pub extern "C" fn test_construct_args(
+/// Sums its numeric arguments — proves the `args` pointer/`argc` ABI the
+/// `ConstructFast` lowering passes, mirroring [`test_call_slow`]. The caller
+/// (compiled test code and the test harness) guarantees `args` points at
+/// `argc` valid slots.
+#[cfg(test)]
+pub(crate) extern "C" fn test_construct_args(
     _vm: *mut c_void,
     _callee: u64,
-    _args: *mut u64,
-    _argc: u64,
+    args: *mut u64,
+    argc: u64,
+    _sp: u64,
 ) -> u64 {
-    Value::Undefined.bits()
+    let mut sum = 0.0;
+    for i in 0..argc {
+        // SAFETY: the test harness passes a buffer with `argc` slots.
+        sum += Value::from_bits(unsafe { *args.add(i as usize) })
+            .as_number()
+            .unwrap_or(0.0);
+    }
+    Value::Number(sum).bits()
 }
 
 pub extern "C" fn test_resolve_super_ref_computed(_vm: *mut c_void, _base: u64, _key: u64) -> u64 {

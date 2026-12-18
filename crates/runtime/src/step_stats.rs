@@ -207,6 +207,7 @@ pub fn tag(step: &Step) -> Bucket {
         | Step::CallFastGlobalStore { .. }
         | Step::Call { .. }
         | Step::Construct { .. }
+        | Step::ConstructFast { .. }
         | Step::CallApply { .. }
         | Step::TaggedTemplate { .. } => Bucket::Call,
 
@@ -286,7 +287,7 @@ pub fn tag(step: &Step) -> Bucket {
 /// needs the per-variant counts per row, which the bucket histogram cannot
 /// give.
 #[cfg(feature = "step-stats")]
-pub const VARIANT_COUNT: usize = 237;
+pub const VARIANT_COUNT: usize = 238;
 
 /// The variant names, indexed like [`variant_index`].
 #[cfg(feature = "step-stats")]
@@ -528,6 +529,7 @@ pub const VARIANT_NAMES: [&str; VARIANT_COUNT] = [
     "GetSuperKeyComputed",
     "PushSuperCtor",
     "PushConst",
+    "ConstructFast",
 ];
 
 /// The index [`count_step`] counts `step` under. The match is exhaustive,
@@ -772,6 +774,7 @@ pub fn variant_index(step: &Step) -> usize {
         Step::GetSuperKeyComputed => 234,
         Step::PushSuperCtor => 235,
         Step::PushConst(_) => 236,
+        Step::ConstructFast { .. } => 237,
     }
 }
 

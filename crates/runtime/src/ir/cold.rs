@@ -316,6 +316,9 @@ impl Vm {
                 }
                 *self.frame_get_mut(*store_slot) = result;
             }
+            Step::ConstructFast { argc, span } => {
+                self.do_construct_fast(agent, *argc as usize, *span)?;
+            }
             Step::Construct { span } => {
                 self.set_site(agent, *span);
                 let callee = self.pop();

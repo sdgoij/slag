@@ -887,3 +887,57 @@ Measured 2026-12-18 on the VM (`/root/slag-nested4` = `da26b1b5` vs
   re-measured after the phase-4..6 changes; the corpus table still shows
   mean jit gap 14.2 vs jitless 3.3, i.e. node's compiled tiers outstrip ours by
   more than its interpreter does.
+
+  ## 2026-12-18 — compiled tier: fused plain-argument construct (`ConstructFast`)
+
+  The helper census of compiled per-step code (`JIT_HELPER_STATS=1`, raytrace)
+  showed every plain `new X(a,b,c)` went through the interpreter's vector
+  protocol: `ArgsBase` + one `ArgsPush` helper per argument + `Construct` (raytrace:
+  ArgsBase 2,701,074, ArgsPush 6,523,483, Construct 2,701,074). The optimizing tier
+  already fused plain-arg constructs to `Op::ConstructArgs` (helper
+  `construct_args`), but the bytecode compiler emitted the vector form for all
+  constructs and the per-step compiler lowered it to `Helper::Construct`.
+
+  - `Step::ConstructFast { argc: u8, span }` (`ir/bytecode.rs`): value-stack layout
+    `[callee, arg1..argN]`, plain args only, ≤ `FAST_CALL_MAX_ARGS` (64).
+    `compile.rs` `ExprKind::New` emits it for plain args (spread and >64 keep the
+    vector `ArgsBase`/`ArgsPush`/`Construct`); the script-global sync flush/reload
+    ordering is unchanged.
+  - Interpreter: `Vm::do_construct_fast` (cold call family) pops callee + args into
+    a `[Value; FAST_CALL_MAX_ARGS]` stack buffer (Cow/Vec fallback above cap),
+    avoiding the vector `split_off` allocation, and runs `step_construct_from_args`
+    with the same resumable/pause-ticket and pause-site contract as
+    `Step::Construct`.
+  - Per-step Cranelift compiler lowers `ConstructFast` to `Helper::ConstructArgs`
+    with the args in the working region (mirroring `Op::ConstructArgs`);
+    step_stats variant 237 (`VARIANT_COUNT = 238`); `has_lane_step_hazard` treats
+    it as no shared-Vm hazard (args ride the value stack — same as `CallFast`).
+  - Opt lift: `ConstructFast -> Op::ConstructArgs` (`stack_delta = -argc`).
+  - `construct_args` helper ABI gained `sp` (the carve base): the per-step layout
+    puts args on the value stack, so its result-slot base overlaps the args; the
+    helper copies the argument slice to a stack buffer when `sp < args_end`, while
+    the opt tier passes end-of-args and reads in place. Without the explicit `sp`
+    the shared construct-leaf room check failed on the per-step layout.
+
+  Measured on the VM (`/root/slag-derived1` = `60c5a38d` vs `/root/slag-construct1`):
+
+  - helper census raytrace: ArgsBase 2,701,074→0, ArgsPush 6,523,483→0,
+    Construct 2,701,074→0, ConstructArgs 0→2,701,011, total helpers
+    28,469,179→19,244,568 (−32.4%). box2d: ArgsBase/ArgsPush/Construct →0,
+    ConstructArgs 3,861→70,625, total 16,344,008→16,224,855.
+  - construct probe (`/root/construct_probe.js`, 15 interleaved reps): jit min
+    303.6→290.4 ms (−4.3%), med 323.3→302.3 ms (−6.5%) (independent 6-rep check
+    −3.3% / −5.9%); jitless −0.9% min / +0.1% med.
+  - raytrace jit 8 reps: +1.2% min / +1.0% med (layout-level; consistent with the
+    "helper count is not the cost" note in `slag-jit/SKILL.md` — the removed
+    calls were ~1.5 ns each and the work inside the helper dominates); jitless
+    +0.1% / −0.5%. box2d jit +0.1% / −0.8%; jitless +0.1% / +0.5%.
+  - corpus `calls/construct_churn` internal ms 48.04→47.86 jit (wall +1.5%),
+    110.79→110.19 jitless; `opcost.js` control within ±1.1%; the quiet corpus row
+    (3.5 ms, below the cross-binary validity floor) swung −6.9% jitless (layout).
+  - Octane spot: raytrace score med 481→493, box2d 1042→1047.5.
+  - tests: `plain_constructs_compile_to_construct_fast`,
+    `construct_fast_matches_the_interpreter_and_runs_the_new_step`,
+    `construct_fast_survives_gc_stress` (runtime) plus four jit/opt-lift tests.
+    Gates: crux 320, runtime 1272, jit 444, corpus 83 rows `mismatches=0`,
+    clippy/fmt clean, `--features step-stats` builds.

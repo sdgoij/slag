@@ -2656,6 +2656,44 @@ total;";
     }
 
     #[test]
+    fn opt_tier_construct_fast_lifts_to_construct_args() {
+        // A plain `new C(a, b)` inside nested loops is lifted to
+        // `Op::ConstructArgs` (the step's stack args become the op's operand
+        // list) and lowered through the shared `construct_args` helper; the
+        // result must agree with the interpreter.
+        let source = "function V(x, y) { this.s = x + y; } \
+                      function f(n) { \
+                        var t = 0; \
+                        for (var i = 0; i < n; i++) { \
+                          for (var j = 0; j < 2; j++) { \
+                            var v = new V(i, j); \
+                            t += v.s; \
+                          } \
+                        } \
+                        return t; \
+                      } \
+                      var out = 0; \
+                      for (var k = 0; k < 4; k++) out += f(10); \
+                      out;";
+        let interp = {
+            let mut agent = runtime::Agent::new();
+            agent.initialize_host_defined_realm().expect("realm");
+            agent.run_script(source).expect("interp runs")
+        };
+        let (value, compiled, opt_compiled) =
+            with_opt_jit_agent_counts(|agent| agent.run_script(source).expect("runs"));
+        assert_eq!(
+            value, interp,
+            "the lifted ConstructFast must match the interpreter"
+        );
+        assert!(compiled >= 1, "{compiled} bodies compiled");
+        assert!(
+            opt_compiled >= 1,
+            "the constructing body must lift (got {opt_compiled})"
+        );
+    }
+
+    #[test]
     fn opt_tier_construct_args_match_the_interpreter() {
         // The lift fuses a plain `new` argument run (`ArgsBase; ArgsPush*;
         // Construct`) into `Op::ConstructArgs`, whose arguments ride the
@@ -6024,10 +6062,79 @@ run(); run(); run(); run(); run(); run(); run(); run(); run();";
     }
 
     #[test]
+    fn installed_jit_construct_fast_lowers_and_passes_args_by_pointer() {
+        // `[callee, 1, 2, 3] -> ConstructFast(argc=3)`: the test double sums
+        // the numeric arguments, proving the `args` pointer/`argc` ABI and
+        // the net `-argc` stack effect. The 0-arg form returns 0.
+        let engine = JitEngine::with_opt(false).expect("native isa");
+        let body = make_body(
+            vec![
+                Step::Push(Value::Number(1.0)),
+                Step::Push(Value::Number(1.0)),
+                Step::Push(Value::Number(2.0)),
+                Step::Push(Value::Number(3.0)),
+                Step::ConstructFast {
+                    argc: 3,
+                    span: crux::Span::new(0, 0),
+                },
+                Step::Return,
+            ],
+            0,
+        );
+        let compiled = engine.compile(&body, &helpers_all()).expect("lowers");
+        assert_eq!(run(&compiled, 0), Value::Number(6.0).bits());
+
+        let body = make_body(
+            vec![
+                Step::Push(Value::Number(42.0)),
+                Step::ConstructFast {
+                    argc: 0,
+                    span: crux::Span::new(0, 0),
+                },
+                Step::Return,
+            ],
+            0,
+        );
+        let compiled = engine.compile(&body, &helpers_all()).expect("lowers");
+        assert_eq!(run(&compiled, 0), Value::Number(0.0).bits());
+    }
+
+    #[test]
+    fn installed_jit_construct_fast_matches_the_interpreter() {
+        // A per-step compiled loop body with plain `new` constructs (the
+        // fused `ConstructFast` step calling `construct_args`) must agree
+        // with the interpreter across 0-arg and 3-arg shapes.
+        let source = "function Vec(x, y, z) { this.x = x; this.y = y; this.z = z; }\n\
+                      function Zero() { this.n = 7; }\n\
+                      function bench(n) {\n\
+                        var s = 0;\n\
+                        for (var i = 0; i < n; i++) {\n\
+                          var v = new Vec(i, i + 1, i + 2);\n\
+                          var z = new Zero();\n\
+                          s += v.x + v.y + v.z + z.n;\n\
+                        }\n\
+                        return s;\n\
+                      }\n\
+                      bench(100);";
+        let interp = {
+            let mut agent = runtime::Agent::new();
+            agent.initialize_host_defined_realm().expect("realm");
+            agent.run_script(source).expect("interp runs")
+        };
+        let (value, compiled) = with_jit_agent(|agent| agent.run_script(source).expect("runs"));
+        assert_eq!(
+            value, interp,
+            "the fused construct must match the interpreter"
+        );
+        assert_eq!(value.as_number(), Some(15850.0));
+        assert!(compiled >= 2, "{compiled} bodies");
+    }
+
+    #[test]
     fn installed_jit_construct_in_a_loop_compiles_and_runs() {
-        // `Step::Construct` in a certified loop body: `new Point(i)` per
-        // iteration (the vector-form construct — ArgsBase/ArgsPush build the
-        // Vm argument vector, the helper runs the construct machinery).
+        // `Step::ConstructFast` in a certified loop body: `new Point(i)` per
+        // iteration (the fused plain-argument construct — the callee and args
+        // ride the stack and the helper runs the construct machinery).
         let (value, compiled) = with_jit_agent(|agent| {
             agent
                 .run_script(

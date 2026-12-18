@@ -335,6 +335,21 @@ phase-1 expectation are revised.
   constructors (no pooled Vm in `function::construct`), class-field-initializer
   constructors, generators/async, cross-realm, debug-attached, terminating, and
   eval/module entries. **Phase 7 (P3) follow-up landed 2026-12-18** (see above).
+- **Compiled-tier helper density studied 2026-12-18**: `JIT_HELPER_STATS=1`
+  on the scored rows shows compiled per-step code calls Rust helpers per
+  operation: raytrace `AssignMemberName` 8.14M, `ArgsPush` 6.52M, `ArgsBase`
+  2.70M, `Construct` 2.70M, `GetMemberName` 3.08M, `CertifiedCall` 2.24M;
+  deltablue `GetMemberName` 7.93M, `CertifiedCall` 7.73M, `LeafCallFill` 5.50M.
+  **First slice landed**: `Step::ConstructFast` fuses plain-argument `new` in the
+  bytecode compiler and lowers to the existing `construct_args` helper in the
+  per-step tier / `Op::ConstructArgs` in the opt lift; interpreter
+  `do_construct_fast` avoids the vector `split_off` allocation. Helper census
+  raytrace total 28.47M→19.24M (−32.4%; ArgsBase/ArgsPush/Construct →0,
+  ConstructArgs 2.70M); construct probe jit −4.3% min / −6.5% med, broad
+  Octane rows flat/layout-neutral (helper call overhead is ~1.5 ns; see
+  `slag-jit/SKILL.md`). Gates green (runtime 1272, jit 444). Remaining helper
+  families for later slices: member store (`AssignMemberName`), member read
+  (`GetMemberName`), `CertifiedCall`/`LeafCallFill`.
 - **Scoreboard 2026-12-18**: head (`60c5a38d`) is +12.4% geomean over
   pre-program `5213fb40` on a single-rep Octane sweep (deltablue +7%, raytrace
   +7%, earley +10%, regexp +6%, pdfjs +26%, mandreel +51%, gbemu +26%, box2d

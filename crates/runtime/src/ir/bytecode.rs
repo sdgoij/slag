@@ -676,6 +676,16 @@ pub enum Step {
     Construct {
         span: crux::Span,
     },
+    /// The plain-argument construct: `[..., callee, arg1..argN]` on the
+    /// value stack (the `CallFast` layout without the receiver), 0..=
+    /// `FAST_CALL_MAX_ARGS` plain arguments and no spreads. The handler pops
+    /// the callee and args into a small stack buffer and runs the shared
+    /// construct core, skipping the `ArgsBase`/`ArgsPush` vector protocol
+    /// and its `split_off` allocation.
+    ConstructFast {
+        argc: u8,
+        span: crux::Span,
+    },
     TaggedTemplate(syntax::ast::TemplateLiteral),
     /// Create a function expression's closure against the current lexical
     /// environment (spec 15.2.5). `strict` is the enclosing code's
@@ -2486,6 +2496,9 @@ impl CompiledBody {
             {
                 return false;
             }
+            // `ConstructFast` carries its arguments on the value stack, not in
+            // `Vm::args`, so it adds no shared-Vm argument hazard (the same
+            // admission `CallFast` gets).
             matches!(
                 step,
                 Step::EnterTry { .. }
