@@ -4,10 +4,11 @@
 use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::fmt;
+use std::hash::BuildHasherDefault;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::handle::Handle;
-use crate::heap::{GcAny, Trace};
+use crate::heap::{FxHasher, GcAny, Trace};
 
 /// A JavaScript string: a sequence of UTF-16 code units (spec 6.1.4).
 ///
@@ -858,27 +859,62 @@ pub fn intern_utf8(text: &str) -> AtomId {
 // index strings over and over — each miss pays the lock. The interner is
 // append-only, so the index → atom mapping is stable and the memo can never
 // go stale.
-thread_local! {
-    static INDEX_ATOM_MEMO: std::cell::RefCell<std::collections::HashMap<u64, AtomId>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
+//
+// Indices below the bound — the only ones arguments objects and small arrays
+// hit — sit in a fixed array so the hot path never hashes. The bound is 128
+// rather than 64 because the profile's arguments/array loops reach into the
+// double digits, and a larger table costs only 512 bytes per thread.
+// `INDEX_ATOM_UNSET` (`u32::MAX`) is the unset sentinel: the append-only
+// interner would need 4,294,967,295 distinct atoms to hand it out.
+const INDEX_ATOM_SMALL_BOUND: usize = 128;
+const INDEX_ATOM_UNSET: AtomId = u32::MAX;
+
+// Bound the fallback memo's memory (the distinct indices per program are
+// usually a few hundred; the property-escape fixtures' chunked `buildString`
+// reuses ~10k).
+const INDEX_ATOM_MEMO_CAP: usize = 65536;
+
+struct IndexAtomMemo {
+    small: [AtomId; INDEX_ATOM_SMALL_BOUND],
+    large: HashMap<u64, AtomId, BuildHasherDefault<FxHasher>>,
 }
 
-// Bound the memo's memory (the distinct indices per program are usually a
-// few hundred; the property-escape fixtures' chunked `buildString` reuses
-// ~10k).
-const INDEX_ATOM_MEMO_CAP: usize = 65536;
+impl IndexAtomMemo {
+    fn new() -> Self {
+        Self {
+            small: [INDEX_ATOM_UNSET; INDEX_ATOM_SMALL_BOUND],
+            large: HashMap::default(),
+        }
+    }
+}
+
+thread_local! {
+    static INDEX_ATOM_MEMO: std::cell::RefCell<IndexAtomMemo> =
+        std::cell::RefCell::new(IndexAtomMemo::new());
+}
 
 pub fn index_atom(index: u64) -> AtomId {
     INDEX_ATOM_MEMO.with(|memo| {
         let mut memo = memo.borrow_mut();
-        if let Some(id) = memo.get(&index) {
-            return *id;
+        if index < INDEX_ATOM_SMALL_BOUND as u64 {
+            let slot = index as usize;
+            let cached = memo.small[slot];
+            if cached != INDEX_ATOM_UNSET {
+                return cached;
+            }
+            let id = intern_utf8(&index.to_string());
+            debug_assert_ne!(id, INDEX_ATOM_UNSET);
+            memo.small[slot] = id;
+            return id;
+        }
+        if let Some(&id) = memo.large.get(&index) {
+            return id;
         }
         let id = intern_utf8(&index.to_string());
-        if memo.len() >= INDEX_ATOM_MEMO_CAP {
-            memo.clear();
+        if memo.large.len() >= INDEX_ATOM_MEMO_CAP {
+            memo.large.clear();
         }
-        memo.insert(index, id);
+        memo.large.insert(index, id);
         id
     })
 }
@@ -951,8 +987,17 @@ pub fn lookup(id: AtomId) -> JsString {
 mod tests {
     use super::*;
 
+    fn reset_index_atom_memo() {
+        INDEX_ATOM_MEMO.with(|memo| {
+            let mut memo = memo.borrow_mut();
+            memo.small.fill(INDEX_ATOM_UNSET);
+            memo.large.clear();
+        });
+    }
+
     #[test]
     fn index_atom_matches_intern_and_is_stable() {
+        reset_index_atom_memo();
         // The memoized canonical-index atom must agree with the general
         // interner (a numeric key on the array's map and a string key from
         // elsewhere must collide) and stay stable across calls.
@@ -963,6 +1008,63 @@ mod tests {
         }
         // The `length` key is not a canonical index string.
         assert_ne!(index_atom(0), intern_utf8("length"));
+    }
+
+    #[test]
+    fn index_atom_small_cache_boundaries_and_fallback() {
+        reset_index_atom_memo();
+        // Small indices fill the fixed cache; the bound itself falls through
+        // to the Fx-hashed fallback memo. Both must agree with the interner
+        // and be stable on repeat.
+        let bound = INDEX_ATOM_SMALL_BOUND as u64;
+        for index in [0u64, bound - 1, bound, 1_000_000_000_000] {
+            let id = index_atom(index);
+            assert_eq!(id, index_atom(index));
+            assert_eq!(id, intern_utf8(&index.to_string()));
+            assert_ne!(id, INDEX_ATOM_UNSET);
+        }
+        INDEX_ATOM_MEMO.with(|memo| {
+            let memo = memo.borrow();
+            assert_ne!(memo.small[0], INDEX_ATOM_UNSET);
+            assert_ne!(memo.small[INDEX_ATOM_SMALL_BOUND - 1], INDEX_ATOM_UNSET);
+            assert!(!memo.large.contains_key(&(bound - 1)));
+            assert!(memo.large.contains_key(&bound));
+            assert!(memo.large.contains_key(&1_000_000_000_000));
+        });
+    }
+
+    #[test]
+    fn index_atom_fallback_memo_clears_at_cap() {
+        reset_index_atom_memo();
+        let index = 2_000_000_000_002u64;
+        INDEX_ATOM_MEMO.with(|memo| {
+            let mut memo = memo.borrow_mut();
+            for offset in 0..INDEX_ATOM_MEMO_CAP as u64 {
+                memo.large.insert(1_000_000_000_000 + offset, 0);
+            }
+            assert_eq!(memo.large.len(), INDEX_ATOM_MEMO_CAP);
+        });
+        let id = index_atom(index);
+        assert_eq!(id, intern_utf8(&index.to_string()));
+        INDEX_ATOM_MEMO.with(|memo| {
+            let memo = memo.borrow();
+            assert_eq!(memo.large.len(), 1);
+            assert!(!memo.large.contains_key(&1_000_000_000_000));
+            assert_eq!(memo.large.get(&index), Some(&id));
+        });
+    }
+
+    #[test]
+    fn property_key_from_index_agrees_with_index_atom() {
+        reset_index_atom_memo();
+        let bound = INDEX_ATOM_SMALL_BOUND as u64;
+        for index in [0u64, 7, bound - 1, bound, 1_000_000_000_000] {
+            assert_eq!(
+                crate::property::PropertyKey::from_index(index),
+                crate::property::PropertyKey::String(index_atom(index))
+            );
+            assert_eq!(index_atom(index), intern_utf8(&index.to_string()));
+        }
     }
 
     #[test]

@@ -413,3 +413,15 @@ slot-indexed inline record). Budget: 1-2 weeks.
   residual is Map::find/get_or_create_child/define_fresh/index_atom (phase 2/3)
   and the mapped-with-formals parameter-map closures. Phase 1 gate passed
   (raytrace >= 1.4x, corpus neutral), so Phase 2 is next.
+- **Phase 2 in progress (slice 1 landed 2026-12-18)**: small-map linear
+  lookup (`<= 8` descriptors), 4-entry LRU transition cache covering string
+  and symbol keys, and the fixed-table `index_atom` memo. Gates: crux 335,
+  runtime 1276, jit 448, corpus 83 rows `mismatches=0`, fmt/clippy clean.
+  VM (`/root/slag-args2` -> `/root/slag-args3`): raytrace jit +6.3%/+2.4%
+  median (min +2.6/+3.1), raytrace jitless +4.1%, box2d 7-rep +3.5%,
+  deltablue control within noise. Profile: Map::get_or_create_child 4.11%
+  -> 2.72%, index_atom 2.26% -> 0.89%, Map::find 4.44% -> 3.81%, crux
+  object+map+string+libc 28.41% -> 26.11%. Phase 2 referees not yet met
+  (object+map target <= 14%, currently ~21%; object+map+string+libc target
+  <= 24%, currently ~26%). Next slice: cached intrinsics and arguments-shape
+  batch creation, then the broader property lookup/define core.

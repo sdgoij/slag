@@ -1098,3 +1098,38 @@ Measured 2026-12-18 on the VM (`/root/slag-nested4` = `da26b1b5` vs
   (target <=10% not yet reached). Residual: `Map::find` 4.44%,
   `Map::get_or_create_child` 4.11%, `define_fresh` 2.43%, `index_atom` 2.26%,
   plus mapped-with-formals parameter-map closures; phase 2/3 territory.
+
+  ## 2026-12-18 — Phase 2 slice 1: shape lookups and index atoms
+
+  `core-runtime.md` phase 2 first slice (crux map/string):
+  - `Map::find`/`field_offset` linearly scan maps with <= 8 descriptors
+    instead of allocating the lazy atom index (most argument/object shapes);
+    maps past the limit still build/use the index.
+  - The single `last_transition` cell is a 4-entry LRU transition cache keyed
+    by `(PropertyKey, MapAttrs)` covering string and symbol keys. Hits move to
+    slot 0; insertion evicts slot 3. Cached children and symbol keys keep
+    their write barriers and are traced.
+  - `index_atom` memo: fixed `[AtomId; 128]` small table for the hot argument
+    and array indices (no hashing), plus an FxHashMap fallback memo with the
+    65536-entry cap clear. Tests reset the thread-local memo per test.
+  - Gates: fmt/clippy clean; crux 335, runtime 1276, jit 448; corpus 83 rows
+    `mismatches=0`.
+
+  Measured on VM (`/root/slag-args2` = Phase 1 vs `/root/slag-args3`,
+  interleaved):
+  - raytrace jit: 6-rep +6.3% median / +2.6% min, 4-rep +2.4% / +3.1% min
+    (wall 4.25 -> 4.22 s); raytrace `--jitless` 4-rep +4.1% median (one
+    outlier -5.6%).
+  - box2d jit: a first 3-rep read of -14.4% median did not reproduce; 7-rep
+    interleaved +3.5% median / +4.8% min (base 1097-1347, cand 1150-1353;
+    the row's run-to-run spread is ~20%).
+  - deltablue control: -1.4% (3-rep) and +1.9% (3-rep), equal walls; gbemu
+    +0.0% (3 reps); pdfjs +2.1% median (3 reps, one outlier).
+
+  Profile (`raytrace_jit_p1fix.*` -> `raytrace_jit_p2a.*`, jit):
+  `Map::find` 4.44% -> 3.81%, `Map::get_or_create_child` 4.11% -> 2.72%,
+  `Map::field_offset` 1.09% -> 0.78%, `index_atom` 2.26% -> 0.89%,
+  `ordinary_property_lookup` 1.14% -> 0.90%; crux object+map+string+libc
+  28.41% -> 26.11%, object+map 22.16% -> 21.43%. `Intrinsics::get` 2.55% ->
+  3.30% is now the next Phase 2 target. Profile was recorded before the LRU
+  eviction fix (only affects >4 cached transitions).

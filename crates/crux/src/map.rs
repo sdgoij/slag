@@ -53,6 +53,19 @@ impl MapAttrs {
 /// A hidden class descriptor: (property key, field offset, attributes).
 pub type MapEntry = (PropertyKey, usize, MapAttrs);
 
+/// Maps with at most this many descriptors answer `find`/`field_offset` with
+/// a linear scan instead of allocating and probing a lazy hash index. The
+/// common hot shapes (argument objects, freshly constructed objects) have only
+/// a handful of descriptors, where scanning a few `AtomId`s is cheaper than
+/// building the `HashMap` (and avoids the per-map hash-table allocation).
+const SMALL_MAP_LINEAR_SCAN_LIMIT: usize = 8;
+
+/// Number of recent transition edges a map remembers inline. A define loop
+/// asks each parent for the same small set of children repeatedly; a few
+/// slots cover the common variants (e.g. different argument counts) without
+/// the single-entry cache thrashing across them.
+const TRANSITION_CACHE_CAP: usize = 4;
+
 /// A map (V8 hidden class): the shape of objects that share this map.
 ///
 /// Maps are heap-allocated and identity-compared. Two objects with the same
@@ -66,9 +79,11 @@ pub struct Map {
     /// slot for every map-carrying object).
     descriptors: Vec<MapEntry>,
     /// Lazy string-key lookup index: atom → the ordinal of the first
-    /// descriptor with that key in `descriptors`. Built on first string-key
-    /// lookup and cleared whenever descriptors change; forks start empty.
-    /// Symbol keys are absent here and keep the linear descriptor scan.
+    /// descriptor with that key in `descriptors`. Only built on a map with
+    /// more than `SMALL_MAP_LINEAR_SCAN_LIMIT` descriptors (small maps scan
+    /// linearly, avoiding the hash-table allocation); cleared whenever
+    /// descriptors change; forks start empty. Symbol keys are absent here and
+    /// keep the linear descriptor scan.
     descriptor_index: OnceCell<HashMap<AtomId, usize, BuildHasherDefault<FxHasher>>>,
     /// Prototype of objects described by this map.
     prototype: Option<Handle<JsObject>>,
@@ -97,22 +112,23 @@ pub struct Map {
     back_pointer: Option<Handle<Map>>,
     /// Generation counter: bumped when this map's shape changes.
     generation: Cell<u32>,
-    /// The most recent STRING-KEY transition, probed before `transitions`.
-    /// A define loop rebuilds one shape sequence per iteration, so each
-    /// parent map is asked for the same child on every iteration; the
-    /// HashMap probe (an FxHash of the whole key plus a control-byte match)
-    /// is pure overhead on that repeat, and a map forks exactly the children
-    /// its shape supports, so one entry covers the repeat. Symbol keys keep
-    /// the HashMap path (a symbol is a heap edge the cell would have to
-    /// trace for every map); the cell's child is already kept alive by
-    /// `transitions`, and it is traced below anyway.
-    last_transition: Cell<Option<TransitionChild>>,
+    /// Recent transition edges in least-recently-used order (slot 0 is most
+    /// recent), probed before `transitions` for both string and symbol keys.
+    /// A define loop rebuilds one shape sequence per iteration, so each parent
+    /// map is asked for the same child on every iteration; the HashMap probe
+    /// (an FxHash of the whole key plus a control-byte match) is pure overhead
+    /// on that repeat, and a map forks exactly the children its shape
+    /// supports. A hit moves to slot 0; a miss inserts at slot 0 and shifts
+    /// the rest right, so the least-recently-used entry falls off the end. The
+    /// entries keep their child and key handles alive (they are also held by
+    /// `transitions`, and are traced below).
+    transition_cache: [Option<TransitionChild>; TRANSITION_CACHE_CAP],
 }
 
-/// A map's most recent string-key transition (see `Map::last_transition`).
-#[derive(Debug, Clone, Copy)]
+/// A cached transition edge (see `Map::transition_cache`).
+#[derive(Debug)]
 pub struct TransitionChild {
-    pub atom: AtomId,
+    pub key: PropertyKey,
     pub attrs: MapAttrs,
     pub child: Handle<Map>,
 }
@@ -151,8 +167,9 @@ impl Trace for Map {
         for child in self.composite.values() {
             child.trace(visit);
         }
-        if let Some(last) = self.last_transition.get() {
-            last.child.trace(visit);
+        for cached in self.transition_cache.iter().flatten() {
+            cached.key.trace(visit);
+            cached.child.trace(visit);
         }
         if let Some(bp) = self.back_pointer {
             bp.trace(visit);
@@ -180,7 +197,7 @@ impl Map {
             composite: HashMap::default(),
             back_pointer,
             generation: Cell::new(0),
-            last_transition: Cell::new(None),
+            transition_cache: std::array::from_fn(|_| None),
         })
     }
 
@@ -227,6 +244,9 @@ impl Map {
 
     /// Look up a property key in this map's descriptors.
     pub fn find(&self, key: &PropertyKey) -> Option<usize> {
+        if self.descriptors.len() <= SMALL_MAP_LINEAR_SCAN_LIMIT {
+            return self.descriptors.iter().position(|(k, _, _)| k == key);
+        }
         match key {
             PropertyKey::String(atom) => self.descriptor_index().get(atom).copied(),
             PropertyKey::Symbol(_) => self.descriptors.iter().position(|(k, _, _)| k == key),
@@ -236,6 +256,12 @@ impl Map {
     /// Return the field offset for a property key in this map's descriptors,
     /// or `None` if the key is not described by this map.
     pub fn field_offset(&self, key: &PropertyKey) -> Option<usize> {
+        if self.descriptors.len() <= SMALL_MAP_LINEAR_SCAN_LIMIT {
+            return self
+                .descriptors
+                .iter()
+                .find_map(|(k, offset, _)| if k == key { Some(*offset) } else { None });
+        }
         match key {
             PropertyKey::String(atom) => self
                 .descriptor_index()
@@ -294,11 +320,57 @@ impl Map {
         // descriptor count is the child's field offset for the new key).
         child.descriptors = self.descriptors.clone();
         child.add_descriptor(key.clone(), 0, attrs);
-        // The transition table stores a young child map in a possibly-old
-        // parent: an old->young edge the minor collector must know about.
+        // The transition table stores a young child map (and possibly a young
+        // symbol key) in a possibly-old parent: an old->young edge the minor
+        // collector must know about.
         crate::heap::write_barrier_handle(self, child);
+        if let PropertyKey::Symbol(symbol) = &key {
+            crate::heap::write_barrier_handle(self, *symbol);
+        }
         self.transitions.insert((key, attrs), child);
         child
+    }
+
+    /// Probe the small transition cache for `(key, attrs)`. A hit moves to
+    /// slot 0 so a repeated shape walk stays on the first comparison and the
+    /// hot edge survives the next eviction.
+    fn cached_transition(&mut self, key: &PropertyKey, attrs: MapAttrs) -> Option<Handle<Map>> {
+        for index in 0..self.transition_cache.len() {
+            if let Some(entry) = &self.transition_cache[index]
+                && &entry.key == key
+                && entry.attrs == attrs
+            {
+                let child = entry.child;
+                if index != 0 {
+                    let entry = self.transition_cache[index].take();
+                    for slot in (1..=index).rev() {
+                        let previous = self.transition_cache[slot - 1].take();
+                        self.transition_cache[slot] = previous;
+                    }
+                    self.transition_cache[0] = entry;
+                }
+                return Some(child);
+            }
+        }
+        None
+    }
+
+    /// Record a transition edge as the most recent in the small cache: insert
+    /// at slot 0 and shift the rest right, dropping the least-recently-used
+    /// tail entry when full. Both the key (for symbols) and the child are heap
+    /// handles stored in a possibly-old map box, so their write barriers are
+    /// kept.
+    fn cache_transition(&mut self, key: PropertyKey, attrs: MapAttrs, child: Handle<Map>) {
+        if let PropertyKey::Symbol(symbol) = &key {
+            crate::heap::write_barrier_handle(self, *symbol);
+        }
+        crate::heap::write_barrier_handle(self, child);
+        let entry = TransitionChild { key, attrs, child };
+        for index in (1..self.transition_cache.len()).rev() {
+            let previous = self.transition_cache[index - 1].take();
+            self.transition_cache[index] = previous;
+        }
+        self.transition_cache[0] = Some(entry);
     }
 
     /// Get or create a child map for a new property key. A map describes
@@ -312,28 +384,16 @@ impl Map {
         key: PropertyKey,
         attrs: MapAttrs,
     ) -> Option<Handle<Map>> {
-        let atom = match &key {
-            PropertyKey::String(atom) => Some(*atom),
-            _ => None,
-        };
         // The repeat-transition fast path: a define loop rebuilding one shape
-        // sequence asks each parent for the same child every iteration.
-        if let Some(atom) = atom
-            && let Some(last) = self.last_transition.get()
-            && last.atom == atom
-            && last.attrs == attrs
-        {
-            return Some(last.child);
+        // sequence asks each parent for the same child every iteration. It
+        // covers both string and symbol keys.
+        if let Some(child) = self.cached_transition(&key, attrs) {
+            return Some(child);
         }
         if let Some(child) = self.transitions.get(&(key.clone(), attrs)) {
-            if let Some(atom) = atom {
-                self.last_transition.set(Some(TransitionChild {
-                    atom,
-                    attrs,
-                    child: *child,
-                }));
-            }
-            return Some(*child);
+            let child = *child;
+            self.cache_transition(key, attrs, child);
+            return Some(child);
         }
         // The offset must come from the box layout, never a literal.
         let back = unsafe { Handle::<Map>::from_payload(self) };
@@ -343,14 +403,15 @@ impl Map {
         // descriptor count is the child's field offset for the new key).
         child.descriptors = self.descriptors.clone();
         child.add_descriptor(key.clone(), 0, attrs);
-        // The transition table stores a young child map in a possibly-old
-        // parent: an old->young edge the minor collector must know about.
+        // The transition table stores a young child map (and possibly a young
+        // symbol key) in a possibly-old parent: an old->young edge the minor
+        // collector must know about.
         crate::heap::write_barrier_handle(self, child);
-        self.transitions.insert((key, attrs), child);
-        if let Some(atom) = atom {
-            self.last_transition
-                .set(Some(TransitionChild { atom, attrs, child }));
+        if let PropertyKey::Symbol(symbol) = &key {
+            crate::heap::write_barrier_handle(self, *symbol);
         }
+        self.transitions.insert((key.clone(), attrs), child);
+        self.cache_transition(key, attrs, child);
         Some(child)
     }
 
@@ -939,6 +1000,41 @@ mod tests {
     }
 
     #[test]
+    fn small_maps_scan_linearly_and_crossing_the_threshold_builds_the_index() {
+        let attrs = MapAttrs::new(true, true, true);
+        let mut map = Map::new_empty(None);
+        for i in 0..SMALL_MAP_LINEAR_SCAN_LIMIT {
+            let ordinal = map.add_descriptor(PropertyKey::from_utf8(&format!("p{i}")), 0, attrs);
+            assert_eq!(ordinal, i);
+        }
+        assert_eq!(map.descriptor_count(), SMALL_MAP_LINEAR_SCAN_LIMIT);
+        let last = PropertyKey::from_utf8(&format!("p{}", SMALL_MAP_LINEAR_SCAN_LIMIT - 1));
+        assert_eq!(map.find(&last), Some(SMALL_MAP_LINEAR_SCAN_LIMIT - 1));
+        assert_eq!(
+            map.field_offset(&last),
+            Some(SMALL_MAP_LINEAR_SCAN_LIMIT - 1)
+        );
+        assert_eq!(map.find(&PropertyKey::from_utf8("missing")), None);
+        assert_eq!(map.field_offset(&PropertyKey::from_utf8("missing")), None);
+        assert!(
+            map.descriptor_index.get().is_none(),
+            "a map at the limit scans linearly without allocating the index"
+        );
+
+        let extra = PropertyKey::from_utf8(&format!("p{}", SMALL_MAP_LINEAR_SCAN_LIMIT));
+        assert_eq!(
+            map.add_descriptor(extra.clone(), 0, attrs),
+            SMALL_MAP_LINEAR_SCAN_LIMIT
+        );
+        assert_eq!(map.find(&extra), Some(SMALL_MAP_LINEAR_SCAN_LIMIT));
+        assert_eq!(map.field_offset(&extra), Some(SMALL_MAP_LINEAR_SCAN_LIMIT));
+        assert!(
+            map.descriptor_index.get().is_some(),
+            "one descriptor past the limit uses the lazy index"
+        );
+    }
+
+    #[test]
     fn symbol_keys_use_the_linear_fallback() {
         let attrs = MapAttrs::new(true, true, true);
         let mut map = Map::new_empty(None);
@@ -948,10 +1044,36 @@ mod tests {
         assert_eq!(map.add_descriptor(PropertyKey::Symbol(sym1), 0, attrs), 1);
         assert_eq!(map.add_descriptor(PropertyKey::Symbol(sym2), 0, attrs), 2);
         assert_eq!(map.find(&PropertyKey::from_utf8("x")), Some(0));
+        assert!(
+            map.descriptor_index.get().is_none(),
+            "small maps stay on the linear scan for string keys too"
+        );
         assert_eq!(map.find(&PropertyKey::Symbol(sym1)), Some(1));
         assert_eq!(map.find(&PropertyKey::Symbol(sym2)), Some(2));
         assert_eq!(map.field_offset(&PropertyKey::Symbol(sym1)), Some(1));
         assert_eq!(map.field_offset(&PropertyKey::Symbol(sym2)), Some(2));
+        let other = Handle::new(crate::symbol::Symbol::new(None));
+        assert_eq!(map.find(&PropertyKey::Symbol(other)), None);
+        assert_eq!(map.field_offset(&PropertyKey::Symbol(other)), None);
+    }
+
+    #[test]
+    fn find_and_field_offset_handle_strings_and_symbols_past_the_threshold() {
+        let attrs = MapAttrs::new(true, true, true);
+        let mut map = Map::new_empty(None);
+        for i in 0..=SMALL_MAP_LINEAR_SCAN_LIMIT {
+            map.add_descriptor(PropertyKey::from_utf8(&format!("p{i}")), 0, attrs);
+        }
+        let sym = Handle::new(crate::symbol::Symbol::new(None));
+        let sym_ordinal = map.add_descriptor(PropertyKey::Symbol(sym), 0, attrs);
+        assert_eq!(sym_ordinal, SMALL_MAP_LINEAR_SCAN_LIMIT + 1);
+        let string_key = PropertyKey::from_utf8("p0");
+        let symbol_key = PropertyKey::Symbol(sym);
+        assert_eq!(map.find(&string_key), Some(0));
+        assert!(map.descriptor_index.get().is_some());
+        assert_eq!(map.field_offset(&string_key), Some(0));
+        assert_eq!(map.find(&symbol_key), Some(sym_ordinal));
+        assert_eq!(map.field_offset(&symbol_key), Some(sym_ordinal));
         let other = Handle::new(crate::symbol::Symbol::new(None));
         assert_eq!(map.find(&PropertyKey::Symbol(other)), None);
         assert_eq!(map.field_offset(&PropertyKey::Symbol(other)), None);
@@ -1023,29 +1145,260 @@ mod tests {
     fn forked_child_builds_its_own_index_lazily_and_mutation_invalidates() {
         let attrs = MapAttrs::new(true, true, true);
         let mut map = Map::new_empty(None);
+        for i in 0..SMALL_MAP_LINEAR_SCAN_LIMIT {
+            map.add_descriptor(PropertyKey::from_utf8(&format!("p{i}")), 0, attrs);
+        }
         let a = PropertyKey::from_utf8("a");
-        map.add_descriptor(a.clone(), 0, attrs);
-        assert_eq!(map.find(&a), Some(0));
+        let a_ordinal = map.add_descriptor(a.clone(), 0, attrs);
+        assert_eq!(a_ordinal, SMALL_MAP_LINEAR_SCAN_LIMIT);
+        assert_eq!(map.descriptor_count(), SMALL_MAP_LINEAR_SCAN_LIMIT + 1);
+        assert_eq!(map.find(&a), Some(a_ordinal));
         assert!(map.descriptor_index.get().is_some());
+
         let b = PropertyKey::from_utf8("b");
         let mut child = map.get_or_create_child(b.clone(), attrs).unwrap();
         assert!(child.descriptor_index.get().is_none());
-        assert_eq!(child.find(&a), Some(0));
+        assert_eq!(child.find(&a), Some(a_ordinal));
         assert!(child.descriptor_index.get().is_some());
-        assert_eq!(child.find(&b), Some(1));
-        assert_eq!(child.field_offset(&a), Some(0));
-        assert_eq!(child.field_offset(&b), Some(1));
+        let b_ordinal = a_ordinal + 1;
+        assert_eq!(child.find(&b), Some(b_ordinal));
+        assert_eq!(child.field_offset(&a), Some(a_ordinal));
+        assert_eq!(child.field_offset(&b), Some(b_ordinal));
 
         let c = PropertyKey::from_utf8("c");
-        child.add_descriptor(c.clone(), 0, attrs);
+        let c_ordinal = child.add_descriptor(c.clone(), 0, attrs);
+        assert_eq!(c_ordinal, b_ordinal + 1);
         assert!(child.descriptor_index.get().is_none());
-        assert_eq!(child.find(&c), Some(2));
-        assert_eq!(child.field_offset(&a), Some(0));
+        assert_eq!(child.find(&c), Some(c_ordinal));
+        assert_eq!(child.field_offset(&a), Some(a_ordinal));
         assert_eq!(child.find(&PropertyKey::from_utf8("missing")), None);
 
         child.add_descriptor(a.clone(), 0, attrs);
-        assert_eq!(child.find(&a), Some(0));
-        assert_eq!(child.field_offset(&a), Some(0));
-        assert_eq!(child.find(&c), Some(2));
+        assert_eq!(child.find(&a), Some(a_ordinal));
+        assert_eq!(child.field_offset(&a), Some(a_ordinal));
+        assert_eq!(child.find(&c), Some(c_ordinal));
+    }
+
+    fn cached_transition_keys(map: &Map) -> Vec<PropertyKey> {
+        map.transition_cache
+            .iter()
+            .flatten()
+            .map(|entry| entry.key.clone())
+            .collect()
+    }
+
+    #[test]
+    fn transition_cache_evicts_least_recently_used_and_promotes_hits() {
+        let attrs = MapAttrs::new(true, true, true);
+        let key = |name: &str| PropertyKey::from_utf8(name);
+        let a = key("a");
+        let b = key("b");
+        let c = key("c");
+        let d = key("d");
+        let e = key("e");
+
+        // Four distinct transitions fill the cache, newest at slot 0.
+        let mut parent = Map::new_empty(None);
+        let child_a = parent.get_or_create_child(a.clone(), attrs).unwrap();
+        let child_b = parent.get_or_create_child(b.clone(), attrs).unwrap();
+        let child_c = parent.get_or_create_child(c.clone(), attrs).unwrap();
+        let child_d = parent.get_or_create_child(d.clone(), attrs).unwrap();
+        assert_eq!(
+            cached_transition_keys(&parent),
+            vec![d.clone(), c.clone(), b.clone(), a.clone()]
+        );
+
+        // A fifth insertion evicts the least-recently-used (first-inserted)
+        // entry `a` and keeps the four most recent entries cached.
+        let child_e = parent.get_or_create_child(e.clone(), attrs).unwrap();
+        assert_eq!(
+            cached_transition_keys(&parent),
+            vec![e.clone(), d.clone(), c.clone(), b.clone()]
+        );
+        assert_eq!(parent.transitions.len(), 5);
+        // Even after eviction every edge still resolves to its original child.
+        assert_eq!(
+            parent.get_or_create_child(a.clone(), attrs).unwrap().id(),
+            child_a.id()
+        );
+        assert_eq!(
+            parent.get_or_create_child(b.clone(), attrs).unwrap().id(),
+            child_b.id()
+        );
+        assert_eq!(
+            parent.get_or_create_child(c.clone(), attrs).unwrap().id(),
+            child_c.id()
+        );
+        assert_eq!(
+            parent.get_or_create_child(d.clone(), attrs).unwrap().id(),
+            child_d.id()
+        );
+        assert_eq!(
+            parent.get_or_create_child(e.clone(), attrs).unwrap().id(),
+            child_e.id()
+        );
+
+        // A cache hit promotes its entry, so the next insertion evicts the
+        // actual least-recently-used edge rather than the promoted one.
+        let mut parent = Map::new_empty(None);
+        let child_a = parent.get_or_create_child(a.clone(), attrs).unwrap();
+        let _ = parent.get_or_create_child(b.clone(), attrs).unwrap();
+        let _ = parent.get_or_create_child(c.clone(), attrs).unwrap();
+        let _ = parent.get_or_create_child(d.clone(), attrs).unwrap();
+        assert_eq!(
+            parent.get_or_create_child(a.clone(), attrs).unwrap().id(),
+            child_a.id()
+        );
+        assert_eq!(
+            cached_transition_keys(&parent),
+            vec![a.clone(), d.clone(), c.clone(), b.clone()]
+        );
+        let _ = parent.get_or_create_child(e.clone(), attrs).unwrap();
+        assert_eq!(
+            cached_transition_keys(&parent),
+            vec![e.clone(), a.clone(), d.clone(), c.clone()]
+        );
+        assert_eq!(
+            parent.transitions.len(),
+            5,
+            "all five shapes remain in the transition map"
+        );
+    }
+
+    #[test]
+    fn transition_cache_repeats_string_and_symbol_children() {
+        let attrs = MapAttrs::new(true, true, true);
+        let mut parent = Map::new_empty(None);
+        let string_key = PropertyKey::from_utf8("length");
+        let symbol = Handle::new(crate::symbol::Symbol::new(None));
+        let symbol_key = PropertyKey::Symbol(symbol);
+
+        let string_child = parent
+            .get_or_create_child(string_key.clone(), attrs)
+            .unwrap();
+        let string_again = parent
+            .get_or_create_child(string_key.clone(), attrs)
+            .unwrap();
+        assert_eq!(string_child.id(), string_again.id());
+
+        let symbol_child = parent
+            .get_or_create_child(symbol_key.clone(), attrs)
+            .unwrap();
+        let symbol_again = parent
+            .get_or_create_child(symbol_key.clone(), attrs)
+            .unwrap();
+        assert_eq!(symbol_child.id(), symbol_again.id());
+        assert_ne!(string_child.id(), symbol_child.id());
+        assert_eq!(parent.transitions.len(), 2);
+        let cached = parent
+            .transition_cache
+            .iter()
+            .filter(|slot| slot.is_some())
+            .count();
+        assert_eq!(cached, 2, "both repeated transitions stay cached");
+    }
+
+    #[test]
+    fn transition_cache_holds_multiple_children_and_eviction_preserves_identity() {
+        let attrs = MapAttrs::new(true, true, true);
+        let attrs_non_enum = MapAttrs::new(true, false, true);
+        let mut parent = Map::new_empty(None);
+        let a = PropertyKey::from_utf8("a");
+        let b = PropertyKey::from_utf8("b");
+        let c = PropertyKey::from_utf8("c");
+        let d = PropertyKey::from_utf8("d");
+        let sym = Handle::new(crate::symbol::Symbol::new(None));
+        let sym_key = PropertyKey::Symbol(sym);
+
+        let child_a = parent.get_or_create_child(a.clone(), attrs).unwrap();
+        let child_sym = parent.get_or_create_child(sym_key.clone(), attrs).unwrap();
+        let child_a_non_enum = parent
+            .get_or_create_child(a.clone(), attrs_non_enum)
+            .unwrap();
+        let child_b = parent.get_or_create_child(b.clone(), attrs).unwrap();
+        assert_eq!(parent.transitions.len(), 4);
+        assert_ne!(child_a.id(), child_a_non_enum.id());
+        assert_ne!(child_a.id(), child_sym.id());
+
+        // Repeated lookups hit the multi-entry cache and return the same maps.
+        assert_eq!(
+            parent.get_or_create_child(a.clone(), attrs).unwrap().id(),
+            child_a.id()
+        );
+        assert_eq!(
+            parent
+                .get_or_create_child(sym_key.clone(), attrs)
+                .unwrap()
+                .id(),
+            child_sym.id()
+        );
+        assert_eq!(
+            parent
+                .get_or_create_child(a.clone(), attrs_non_enum)
+                .unwrap()
+                .id(),
+            child_a_non_enum.id()
+        );
+        assert_eq!(
+            parent.get_or_create_child(b.clone(), attrs).unwrap().id(),
+            child_b.id()
+        );
+
+        // A new shape is created through the transition map; older entries
+        // still resolve to the same child after a cache slot is evicted.
+        let child_c = parent.get_or_create_child(c.clone(), attrs).unwrap();
+        let child_c_again = parent.get_or_create_child(c.clone(), attrs).unwrap();
+        assert_eq!(child_c.id(), child_c_again.id());
+        assert_eq!(parent.transitions.len(), 5);
+        assert_eq!(
+            parent.get_or_create_child(a.clone(), attrs).unwrap().id(),
+            child_a.id()
+        );
+        assert_eq!(
+            parent
+                .get_or_create_child(sym_key.clone(), attrs)
+                .unwrap()
+                .id(),
+            child_sym.id()
+        );
+        let child_d = parent.get_or_create_child(d.clone(), attrs).unwrap();
+        assert_eq!(
+            parent.get_or_create_child(d, attrs).unwrap().id(),
+            child_d.id()
+        );
+        assert_eq!(
+            parent.get_or_create_child(b, attrs).unwrap().id(),
+            child_b.id()
+        );
+    }
+
+    #[test]
+    fn trace_visits_cached_transition_children_and_symbol_keys() {
+        let attrs = MapAttrs::new(true, true, true);
+        let mut parent = Map::new_empty(None);
+        let string_key = PropertyKey::from_utf8("s");
+        let symbol = Handle::new(crate::symbol::Symbol::new(None));
+        let symbol_key = PropertyKey::Symbol(symbol);
+
+        let string_child = parent.get_or_create_child(string_key, attrs).unwrap();
+        let symbol_child = parent.get_or_create_child(symbol_key, attrs).unwrap();
+        assert_eq!(parent.transition_cache.iter().flatten().count(), 2);
+        // Drop the transition map so only the cache owns the edges; the trace
+        // must still visit both child maps and the cached symbol key handle.
+        parent.transitions.clear();
+        let mut visited = Vec::new();
+        Trace::trace(&*parent, &mut |any| visited.push(any.addr()));
+        assert!(
+            visited.contains(&string_child.as_any().addr()),
+            "cached string-key child must be traced"
+        );
+        assert!(
+            visited.contains(&symbol_child.as_any().addr()),
+            "cached symbol-key child must be traced"
+        );
+        assert!(
+            visited.contains(&symbol.as_any().addr()),
+            "cached symbol key handle must be traced"
+        );
     }
 }
