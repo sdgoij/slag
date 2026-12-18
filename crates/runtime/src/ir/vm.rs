@@ -13204,7 +13204,7 @@ impl Vm {
         };
         let mut ctx = crate::jit::JitCallContext {
             pending: false,
-            error: None,
+            error: crate::jit::none_jit_error(),
             agent: agent as *mut Agent,
             vm: self as *mut Vm,
             global_object: global.as_ptr() as *mut std::os::raw::c_void,

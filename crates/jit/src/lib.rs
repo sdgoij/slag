@@ -6613,6 +6613,66 @@ run(); run(); run(); run(); run(); run(); run(); run(); run();";
     }
 
     #[test]
+    fn installed_jit_certified_lane_cached_frame_bindings_match_the_interpreter() {
+        // The cached certified lane (the call site's record + side table) fills
+        // the callee frame from the cached descriptor: provided and missing
+        // arguments, TDZ slots, the bound `this` slot, a non-leaf body (it calls
+        // a helper), and a caller holding `try` state. Differential against the
+        // interpreter, with the folded answer asserted so a shared wrong value
+        // cannot hide.
+        let source = "function leaf(v) { return v + 1; }\n\
+             function objMethod(a, b) {\n\
+               let tdz = leaf(a);\n\
+               const k = this.base;\n\
+               return tdz + k + (b === undefined ? 50 : b);\n\
+             }\n\
+             var o = { base: 7, m: objMethod };\n\
+             function bench() {\n\
+               var s = 0;\n\
+               for (var i = 0; i < 200; i++) {\n\
+                 try { s += o.m(i); } catch (e) { s = -1; }\n\
+               }\n\
+               return s;\n\
+             }\n\
+             bench();";
+        let (jit_value, compiled) = run_self_call_program(source, true);
+        let (interp_value, _) = run_self_call_program(source, false);
+        assert_eq!(jit_value, interp_value, "jit vs interpreter");
+        assert_eq!(jit_value, 31500.0);
+        assert!(
+            compiled >= 2,
+            "{compiled} bodies (bench + objMethod) must compile"
+        );
+    }
+
+    #[test]
+    fn installed_jit_certified_lane_per_iteration_closure_env_matches_the_interpreter() {
+        // A per-iteration closure captures a fresh environment each iteration.
+        // Its body reads that environment through the lane's env swap; the side
+        // table's `callee_id` gate misses for each fresh closure, so the lane
+        // resolves the live environment through the derived path while still
+        // using the record's cached entry/frame descriptor.
+        let source = "function helper(x) { return x * 2; }\n\
+             function bench() {\n\
+               var total = 0;\n\
+               for (let i = 0; i < 500; i++) {\n\
+                 let f = function (x) { return helper(x + i); };\n\
+                 total += f(1);\n\
+               }\n\
+               return total;\n\
+             }\n\
+             bench();";
+        let (jit_value, compiled) = run_self_call_program(source, true);
+        let (interp_value, _) = run_self_call_program(source, false);
+        assert_eq!(jit_value, interp_value, "jit vs interpreter");
+        assert_eq!(jit_value, 250500.0);
+        assert!(
+            compiled >= 2,
+            "{compiled} bodies (bench + helper/f) must compile"
+        );
+    }
+
+    #[test]
     fn installed_jit_a_certified_construct_matches_the_interpreter() {
         // C2: a call to a certified base constructor runs its compiled body as
         // a nested frame on the caller's `Vm` (the construct mirror of the

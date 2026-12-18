@@ -967,3 +967,44 @@ Measured 2026-12-18 on the VM (`/root/slag-nested4` = `da26b1b5` vs
   `object_fast on a non-ObjectFast step`; with the fix it passes). Gates: jit 446
   (444 + 2), runtime 1272, crux 320, corpus 83 rows `mismatches=0`, clippy/fmt
   clean.
+
+  ## 2026-12-18 — certified-lane frame-build slice
+
+  The `SLAG_LANE_STATS` profile put the per-call certified-lane frame build at
+  41.9% of deltablue's exec (pre-entry; the restore was unmeasured).
+  `phase_restore` is now reported too: **63 cycles** vs 254 pre-entry on
+  deltablue.
+
+  Landed in `crates/runtime/src/jit.rs` (+ one ctx literal in `ir/vm.rs`):
+  - decode the callee once (`decode_lane_callee`) in `certified_call` /
+    `call_slow` / `certified_construct_lane` and pass `&Function` to
+    `certified_lane_inline`, now a `const CONSTRUCT: bool` generic; the derived
+    resolution is outlined cold (`resolve_derived_lane_callee`);
+    `resolve_cached_callee` / `certified_body_for` take the already-computed
+    id/site/slot, are inlined, and the second `function.body_site()` call is
+    gone; `record_body_matches_site` / `record_slot_from_site` reuse the
+    decoded site.
+  - `none_jit_error()`: a static fully-initialized `Option<JsError>` read out of
+    a `Sync` wrapper replaces `error: None` in every `JitCallContext` literal
+    (rustc otherwise materializes a 48-byte undef-payload temporary and copies
+    it, a store-forwarding stall on the hot lane).
+  - the lane's stack segment is extended with a capacity check + explicit
+    `Undefined` writes + `set_len` instead of `Vec::resize` + a per-call
+    `reserve(stack_cap - len)` (the caller activation already pins the stack to
+    `stack_cap`; debug-asserted).
+  - `lane_stats::begin()` reads the on-switch once per call (avoids a second
+    atomic load in `note_cached`); `body_stats::on()` hoisted once; `#[inline]`
+    hints on the lane helpers.
+
+  Measured on the VM (`/root/slag-lane0b` = HEAD `d87e4ba4` vs
+  `/root/slag-lane1b`):
+  - `SLAG_LANE_STATS=1` deltablue: `pre_cyc` 269.5→253.6 (−5.9%), `phase_lookup`
+    41.7→37.1, `phase_this` 37.1→31.6, `phase_fill` 43.4→29.5, `phase_resize`
+    38.3→44.8 (noise), `phase_ctx` 57.1→57.4; `frame_build_pct_of_exec`
+    41.89→40.70; `phase_restore` 63.2.
+  - deltablue jit, 8 interleaved reps: score max 713→760 (+6.6%), median
+    690.5→731.5 (+5.9%) (one old rep scored 595); wall med 2050→2048 ms.
+  - 2 new tests: `installed_jit_certified_lane_cached_frame_bindings_match_the_interpreter`
+    and `installed_jit_certified_lane_per_iteration_closure_env_matches_the_interpreter`.
+    Gates: jit 448, runtime 1272, crux 320, corpus 83 rows `mismatches=0`,
+    clippy/fmt clean.

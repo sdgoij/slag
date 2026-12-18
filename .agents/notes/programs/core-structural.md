@@ -350,6 +350,14 @@ phase-1 expectation are revised.
   `slag-jit/SKILL.md`). Gates green (runtime 1272, jit 444). Remaining helper
   families for later slices: member store (`AssignMemberName`), member read
   (`GetMemberName`), `CertifiedCall`/`LeafCallFill`.
+- **Certified-lane frame-build slice 2026-12-18**: cut the per-call frame
+  build in `certified_lane_inline` (single callee decode passed as `&Function`,
+  const-generic `CONSTRUCT`, inlined cached resolution with precomputed
+  id/site/slot, cold-outlined derived resolver, `none_jit_error()` context init,
+  capacity-checked explicit stack fill instead of `resize` + per-call `reserve`,
+  `lane_stats::begin`, plus a new `phase_restore` measurement at 63 cycles vs
+  254 pre-entry on deltablue). Deltablue `pre_cyc` 269.5→253.6 (−5.9%), score
+  median 690.5→731.5 (+5.9%, 8 interleaved reps); gates green (jit 448).
 - **Scoreboard 2026-12-18**: head (`60c5a38d`) is +12.4% geomean over
   pre-program `5213fb40` on a single-rep Octane sweep (deltablue +7%, raytrace
   +7%, earley +10%, regexp +6%, pdfjs +26%, mandreel +51%, gbemu +26%, box2d

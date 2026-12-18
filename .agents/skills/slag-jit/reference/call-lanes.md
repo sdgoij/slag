@@ -739,6 +739,16 @@ Traps this lane added:
   field-initializer, and builtin-constructor shapes decline to the pooled funnel.
   Keep the gate conservative: a wrong answer here shows up as a caller's control
   state or `args` vector leaking.
+- **The per-call `JitCallContext` literal must not write `error: None` inline.**
+  rustc materializes a 48-byte `Option<JsError>` temporary whose payload bytes
+  are undef and copies it into the context — a store-forwarding stall on the hot
+  lane. Use `crate::jit::none_jit_error()` (a fully initialized static `None`
+  read out) at every context literal (`certified_lane_inline`, `run_jit_body`,
+  `run_jit_resume`, `run_leaf_body`). The lane's frame build is measured by
+  `SLAG_LANE_STATS=1`, which now also reports `phase_restore` (the post-call
+  `restore_scratch`/env restore); on deltablue it is ~63 cycles vs ~254 pre-entry
+  and the lane decodes the callee once (`decode_lane_callee`) before the cached
+  resolution.
 - **Compiled plain `new` is `Step::ConstructFast`** (`[callee, a1..aN]` on the
   value stack, ≤64 plain args): the interpreter (`Vm::do_construct_fast`),
   per-step JIT (`Helper::ConstructArgs` with the args in the working region /

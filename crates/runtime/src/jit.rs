@@ -304,23 +304,23 @@ fn store_certified(
 /// S3-A: the record-owned body, live environment and realm global for
 /// `function`, when the fresh descriptor and the side entry both still name it.
 /// Returns a clone of the cached `Rc` plus the entry's environment and global.
+#[inline]
 fn certified_body_for(
     agent: &Agent,
-    function: &crux::function::Function,
+    id: u64,
+    site: u64,
+    slot: usize,
     info: &CertifiedInlineInfo,
 ) -> Option<(
     std::rc::Rc<CompiledBody>,
     crate::env::EnvRef,
     crux::handle::Handle<crux::object::JsObject>,
 )> {
-    let id = function.id();
-    let site = function.body_site();
     // `callee_id` is the discriminator the site alone cannot supply: a swept
     // box recycled by another closure can present the same `body_site`.
     if info.entry == 0 || info.callee_id != id || info.body_site != site {
         return None;
     }
-    let slot = leaf_record_slot(site) & (LEAF_CALL_RECORDS - 1);
     let bodies = agent.certified_bodies.borrow();
     let entry = bodies.get(slot)?.as_ref()?;
     if entry.callee_id != id || entry.body_site != site {
@@ -337,10 +337,13 @@ fn certified_body_for(
 /// body plus the cached environment, strictness and global object — or `None`
 /// to fall back to the `ecma_functions` lookup. Every refusal here is a
 /// fallback, never a lane abandonment.
+#[inline]
 fn resolve_cached_callee(
     agent: &Agent,
-    function: &crux::function::Function,
+    id: u64,
+    site: u64,
     info: &CertifiedInlineInfo,
+    stats_on: bool,
 ) -> Option<(
     std::rc::Rc<CompiledBody>,
     crate::env::EnvRef,
@@ -353,8 +356,9 @@ fn resolve_cached_callee(
     if !agent.cached_body || agent.realm_count.get() != 1 {
         return None;
     }
-    let resolved = certified_body_for(agent, function, info);
-    if lane_stats::on() {
+    let slot = leaf_record_slot(site) & (LEAF_CALL_RECORDS - 1);
+    let resolved = certified_body_for(agent, id, site, slot, info);
+    if stats_on {
         lane_stats::note_cached(resolved.is_some());
     }
     let (body, environment, global) = resolved?;
@@ -649,6 +653,30 @@ pub const VM_DESTRUCTURE_STACK_LEN_OFFSET: usize =
 pub const VM_ENV_STACK_LEN_OFFSET: usize =
     std::mem::offset_of!(Vm, env_stack) + std::mem::offset_of!(EnvStack, len);
 pub const AGENT_REALM_COUNT_OFFSET: usize = std::mem::offset_of!(Agent, realm_count);
+
+/// A statically initialized `None` for [`JitCallContext::error`]. Writing
+/// `error: None` inline in the per-call context literal makes rustc materialize
+/// a 48-byte temporary whose payload is undef and then copy it across the
+/// stack (the partial store followed by a wide load stalls store forwarding on
+/// the hot lane); copying the bytes out of this fully initialized slot avoids
+/// that without changing the context layout.
+struct SyncNoneError(Option<JsError>);
+
+// SAFETY: the value is a read-only `None` that is never mutated or exposed;
+// copying it out only produces independent empty `Option`s that own nothing.
+unsafe impl Sync for SyncNoneError {}
+
+static NO_JIT_ERROR: SyncNoneError = SyncNoneError(None);
+
+/// A valid, fully initialized `None` for [`JitCallContext::error`]. The copy
+/// owns nothing (`None` holds no error), so callers only initialize a fresh
+/// context's `error` field with it.
+#[inline(always)]
+pub(crate) fn none_jit_error() -> Option<JsError> {
+    // SAFETY: `NO_JIT_ERROR` is a static, fully initialized `None`; `ptr::read`
+    // produces a fresh `None` and leaves the static untouched.
+    unsafe { std::ptr::read(&NO_JIT_ERROR.0) }
+}
 
 /// The per-call context the Vm passes to a compiled body as its `ctx`
 /// argument. `pending` is offset 0 — the compiled code's error-check ABI.
@@ -2622,6 +2650,7 @@ mod lane_stats {
     static TICK: AtomicU64 = AtomicU64::new(0);
     static SAMPLES: AtomicU64 = AtomicU64::new(0);
     static PRE_CYCLES: AtomicU64 = AtomicU64::new(0);
+    static RESTORE_CYCLES: AtomicU64 = AtomicU64::new(0);
     static WHOLE_CYCLES: AtomicU64 = AtomicU64::new(0);
     static CACHED_HITS: AtomicU64 = AtomicU64::new(0);
     static CACHED_MISSES: AtomicU64 = AtomicU64::new(0);
@@ -2654,6 +2683,7 @@ mod lane_stats {
         }
     }
 
+    #[inline]
     pub fn on() -> bool {
         match STATE.load(Ordering::Relaxed) {
             0 => {
@@ -2666,7 +2696,22 @@ mod lane_stats {
         }
     }
 
+    /// Read the on-switch once and count the call, deciding whether this one is
+    /// timed. Returns `(on, sample_t0, mark)`; `on` lets the caller avoid
+    /// re-reading the atomic at its own `note_cached` site.
+    #[inline]
+    pub fn begin() -> (bool, Option<u64>, Option<u64>) {
+        let on = on();
+        if on && tick() {
+            let first = now();
+            (true, Some(first), Some(first))
+        } else {
+            (on, None, None)
+        }
+    }
+
     /// Count every call (the denominator) and decide whether this one is timed.
+    #[inline]
     pub fn tick() -> bool {
         // Record the start of the measured window once (the first certified
         // call, i.e. after the compile spike).
@@ -2697,8 +2742,15 @@ mod lane_stats {
         WHOLE_CYCLES.fetch_add(cycles, Ordering::Relaxed);
     }
 
+    /// The post-call restore (`nested_frame`/env-field/cursor restore). Timed
+    /// separately because `pre_cyc` stops at the callee entry.
+    pub fn note_restore(cycles: u64) {
+        RESTORE_CYCLES.fetch_add(cycles, Ordering::Relaxed);
+    }
+
     /// Record the ticks since the previous lap into `phase` and advance the
     /// mark. A no-op on an unsampled call (`mark` is `None`).
+    #[inline]
     pub fn lap(mark: &mut Option<u64>, phase: usize) {
         if let Some(prev) = *mark {
             let now = now();
@@ -2714,6 +2766,7 @@ mod lane_stats {
         let calls = CALLS.load(Ordering::Relaxed);
         let samples = SAMPLES.load(Ordering::Relaxed).max(1);
         let pre = PRE_CYCLES.load(Ordering::Relaxed) as f64 / samples as f64;
+        let restore = RESTORE_CYCLES.load(Ordering::Relaxed) as f64 / samples as f64;
         let whole = WHOLE_CYCLES.load(Ordering::Relaxed) as f64 / samples as f64;
         // The clean share: total frame-build ticks (per-call mean x all calls)
         // over the whole measured execution window, same TSC timebase. `whole`
@@ -2741,6 +2794,7 @@ mod lane_stats {
             let cyc = PHASES[i].load(Ordering::Relaxed) as f64 / samples as f64;
             eprintln!("\tlane\tphase_{name}\t{cyc:.1}");
         }
+        eprintln!("\tlane\tphase_restore\t{restore:.1}");
     }
 }
 
@@ -2806,6 +2860,7 @@ mod body_stats {
         }
     }
 
+    #[inline]
     pub fn on() -> bool {
         match STATE.load(Ordering::Relaxed) {
             0 => {
@@ -3285,8 +3340,8 @@ extern "C" fn call_slow(
     // A callee that is not an ECMAScript function — an engine builtin, a bound
     // function, a proxy — can never be a lane target. Gate the record probe on
     // the kind first: `record_certified` dereferences the callee's body site
-    // through the box and `certified_lane_inline` repeats the decode, all of it
-    // wasted on a builtin (method) call, the common slow-call shape.
+    // through the box, all of it wasted on a builtin (method) call, the common
+    // slow-call shape. The decoded function is reused by the lane below.
     if direct_eval == 0
         && let Some(function) = callee_function
         && matches!(function.kind, crux::function::FunctionKind::EcmaScript)
@@ -3307,8 +3362,16 @@ extern "C" fn call_slow(
             Some((info, same)) => (Some(info), same),
             None => (None, true),
         };
-        let outcome =
-            certified_lane_inline(ctx, callee, this, args, argc, info.as_ref(), same, false);
+        let outcome = certified_lane_inline::<false>(
+            ctx,
+            callee,
+            &function,
+            this,
+            args,
+            argc,
+            info.as_ref(),
+            same,
+        );
         if slow_trace_on() {
             use std::sync::atomic::{AtomicUsize, Ordering};
             static N: AtomicUsize = AtomicUsize::new(0);
@@ -3552,9 +3615,77 @@ fn self_call_inline(ctx: &mut JitCallContext, args: *mut u64, argc: u64) -> Opti
 /// Whether the lane frame fill writes only the slots that differ from the
 /// `Undefined` the stack resize already wrote (`SLAG_LANE_SPARSE_FILL=0`
 /// restores the fill-every-slot loop).
+#[inline]
 fn lane_sparse_fill() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("SLAG_LANE_SPARSE_FILL").map_or(true, |v| v != "0"))
+}
+
+/// Decode `callee` once for the lanes: a non-function or non-ECMAScript callee
+/// can never be a lane target (its call returns a builtin result, not a run of
+/// an ECMAScript body).
+#[inline]
+fn decode_lane_callee(callee: u64) -> Option<crux::handle::Handle<crux::function::Function>> {
+    let callee_value = Value::from_bits(callee);
+    let ValueKind::Function(function) = callee_value.kind() else {
+        return None;
+    };
+    if !matches!(function.kind, crux::function::FunctionKind::EcmaScript) {
+        return None;
+    }
+    Some(function)
+}
+
+/// The derived (non-side-table) callee resolution: the `ecma_functions`
+/// lookup, the generator/async/class/construct eligibility gates and the
+/// cross-realm `arguments` check. Outlined as one cold unit so the hot cached
+/// lane does not carry it in its instruction footprint.
+#[cold]
+#[inline(never)]
+fn resolve_derived_lane_callee(
+    agent: &mut Agent,
+    id: u64,
+    construct: bool,
+) -> Option<(
+    std::rc::Rc<CompiledBody>,
+    crate::env::EnvRef,
+    bool,
+    crux::handle::Handle<crux::object::JsObject>,
+)> {
+    let data = agent.ecma_function(&id)?;
+    if data.is_generator || data.is_async {
+        return None;
+    }
+    if construct {
+        // C2: the construct gate (base kind, no fields/private methods, a
+        // constructible definition with a non-lexical `this`, and the
+        // shared-lane eligibility) — a non-leaf certified base constructor
+        // is admitted here, unlike the leaf-only `construct_inline`.
+        if !data.certified_construct_eligible() {
+            return None;
+        }
+    } else if data.is_class_constructor {
+        return None;
+    }
+    let body = data.ir.clone()?;
+    let realm = data.realm;
+    // An unmapped-`arguments` object is built from the *current* realm's
+    // intrinsics (`%Object.prototype%`, `%ThrowTypeError%`), and a lane run
+    // pushes no context, so `current_realm` is the caller's: a cross-realm
+    // callee would build its object in the wrong realm. Refuse that case —
+    // the funnel pushes the callee's realm and is correct. The cached path
+    // skips this check: `certified_body_for` only serves one realm.
+    if body
+        .scope
+        .as_ref()
+        .is_some_and(|scope| scope.arguments_slot.is_some())
+        && !agent
+            .current_realm()
+            .is_ok_and(|current| current.as_ptr() == realm.as_ptr())
+    {
+        return None;
+    }
+    Some((body, data.environment, data.strict, realm.global_object))
 }
 
 /// The shared certified-body lane: a call (`construct == false`) or a base
@@ -3575,37 +3706,21 @@ fn lane_sparse_fill() -> bool {
 /// interpreter path, which ports and promotes it); `Err` only from
 /// `construct_this_object`'s prototype read.
 #[allow(clippy::too_many_arguments)]
-fn certified_lane_inline(
+fn certified_lane_inline<const CONSTRUCT: bool>(
     ctx: &mut JitCallContext,
     callee: u64,
+    function: &crux::function::Function,
     this: u64,
     args: *mut u64,
     argc: u64,
     cached: Option<&CertifiedInlineInfo>,
     // Whether `callee` IS the closure the descriptor was probed from.
     same_callee: bool,
-    construct: bool,
 ) -> Result<Option<u64>, JsError> {
+    let callee_value = Value::from_bits(callee);
     // C1 measurement: time the frame build (everything above `entry`) on a
     // sampled basis. See `lane_stats`.
-    let (sample_t0, mut mark) = if lane_stats::on() && lane_stats::tick() {
-        let first = lane_stats::now();
-        (Some(first), Some(first))
-    } else {
-        (None, None)
-    };
-    // A callee that is not an ECMAScript function — an engine builtin, a bound
-    // function, a proxy — can never be a lane target, and the value decode is
-    // the cheapest discriminator, so it comes before the depth/hook reads: the
-    // lane probe runs on *every* `call_slow`, and a builtin call (a `Math`/
-    // `Map`/`String` method) is the common one to reach here.
-    let callee_value = Value::from_bits(callee);
-    let ValueKind::Function(function) = callee_value.kind() else {
-        return Ok(None);
-    };
-    if !matches!(function.kind, crux::function::FunctionKind::EcmaScript) {
-        return Ok(None);
-    }
+    let (stats_on, sample_t0, mut mark) = lane_stats::begin();
     let agent = unsafe { &mut *ctx.agent };
     if agent.jit_depth >= MAX_JIT_DEPTH || agent.is_terminating() {
         return Ok(None);
@@ -3613,15 +3728,17 @@ fn certified_lane_inline(
     let Some(hook) = agent.jit_hook else {
         return Ok(None);
     };
+    let id = function.id();
+    let site = function.body_site();
     // S3-A: the record's side table can hand back the compiled body its
     // verdict was derived from, skipping the `ecma_functions` lookup and its
     // `Rc` clone — the lane's per-call cost once the record is warm. Any
     // refusal falls through to the derived lookup below, never abandons the
     // lane.
-    let cached_callee = if construct {
+    let cached_callee = if CONSTRUCT {
         None
     } else {
-        cached.and_then(|info| resolve_cached_callee(agent, &function, info))
+        cached.and_then(|info| resolve_cached_callee(agent, id, site, info, stats_on))
     };
     // Resolve the callee's registered record: a generator/async body's
     // call/construct produces an iterator or a promise rather than a run of
@@ -3632,51 +3749,17 @@ fn certified_lane_inline(
         if let Some((body, environment, strict, global)) = cached_callee {
             (body, environment, strict, global)
         } else {
-            let Some(data) = agent.ecma_function(&function.id()) else {
+            let Some(resolved) = resolve_derived_lane_callee(agent, id, CONSTRUCT) else {
                 return Ok(None);
             };
-            if data.is_generator || data.is_async {
-                return Ok(None);
-            }
-            if construct {
-                // C2: the construct gate (base kind, no fields/private methods, a
-                // constructible definition with a non-lexical `this`, and the
-                // shared-lane eligibility) — a non-leaf certified base constructor
-                // is admitted here, unlike the leaf-only `construct_inline`.
-                if !data.certified_construct_eligible() {
-                    return Ok(None);
-                }
-            } else if data.is_class_constructor {
-                return Ok(None);
-            }
-            let Some(body) = data.ir.clone() else {
-                return Ok(None);
-            };
-            let realm = data.realm;
-            // An unmapped-`arguments` object is built from the *current* realm's
-            // intrinsics (`%Object.prototype%`, `%ThrowTypeError%`), and a lane run
-            // pushes no context, so `current_realm` is the caller's: a cross-realm
-            // callee would build its object in the wrong realm. Refuse that case —
-            // the funnel pushes the callee's realm and is correct. The cached path
-            // skips this check: `certified_body_for` only serves one realm.
-            if body
-                .scope
-                .as_ref()
-                .is_some_and(|scope| scope.arguments_slot.is_some())
-                && !agent
-                    .current_realm()
-                    .is_ok_and(|current| current.as_ptr() == realm.as_ptr())
-            {
-                return Ok(None);
-            }
-            (body, data.environment, data.strict, realm.global_object)
+            resolved
         };
     // The lane's gate: the self gate minus the `this` requirement (bound
     // below) plus the super/`ThisValue` machinery it cannot install. The
     // call-site probe already ran it (cached); the derived path re-runs it. A
     // construct already ran it inside `certified_construct_eligible` above, so
     // it is not re-scanned here.
-    if cached.is_none() && !construct && !body.certified_callee_eligible() {
+    if cached.is_none() && !CONSTRUCT && !body.certified_callee_eligible() {
         return Ok(None);
     }
     let Some(scope) = body.scope.as_ref() else {
@@ -3691,8 +3774,7 @@ fn certified_lane_inline(
     let (entry, stack_usage, frame_len) = if let Some(cached) = cached {
         // The box-address identity can match a recycled box whose descriptor
         // is another body's; the id is the exact discriminator.
-        if cached.fill_ok == 0 || cached.body_site == 0 || cached.body_site != function.body_site()
-        {
+        if cached.fill_ok == 0 || cached.body_site == 0 || cached.body_site != site {
             return Ok(None);
         }
         (
@@ -3744,7 +3826,7 @@ fn certified_lane_inline(
         ),
         None => (strict, scope.this_slot, scope.arity),
     };
-    let this_value: Option<Value> = if construct {
+    let this_value: Option<Value> = if CONSTRUCT {
         // C2: the receiver is created here — after every refusal above, so a
         // declined construct leaves no receiver behind (`construct_this_object`
         // reads the constructor's `prototype`, an observable getter). A direct
@@ -3818,16 +3900,35 @@ fn certified_lane_inline(
         vm.env_stack.reset(environment);
         vm.body_context = Some(environment);
         vm.current_function = Some(callee_value);
-        vm.current_new_target = construct.then_some(callee_value);
+        vm.current_new_target = CONSTRUCT.then_some(callee_value);
         vm.strict = strict;
         (scratch, saved, control_free, base)
     };
     lane_stats::lap(&mut mark, lane_stats::PH_SCRATCH);
     unsafe {
         let vm = &mut *ctx.vm;
-        vm.stack.resize(buf_base + buf_len, Value::Undefined);
-        vm.stack
-            .reserve(vm.stack_cap.saturating_sub(vm.stack.len()));
+        // The caller's compiled activation pinned `vm.stack` to `stack_cap`
+        // (`run_jit_body`/`run_jit_leaf`/`run_inner`), so extending the stack
+        // to `buf_base + buf_len` cannot reallocate the backing buffer under
+        // its baked pointers and the per-call `reserve` that used to re-pin it
+        // is redundant. The capacity check keeps the raw write safe even if
+        // that invariant is ever broken.
+        debug_assert!(
+            vm.stack.capacity() >= vm.stack_cap,
+            "the caller's activation must pin vm.stack to stack_cap"
+        );
+        let target = buf_base + buf_len;
+        if vm.stack.capacity() < target {
+            vm.stack.reserve(target - vm.stack.len());
+        }
+        // Write through a raw pointer instead of a `&mut [Value]` over the
+        // uninitialized tail: `Value`'s validity invariant is then never
+        // asserted on bytes that hold no value yet.
+        let slots = vm.stack.as_mut_ptr().add(buf_base);
+        for slot in 0..buf_len {
+            slots.add(slot).write(Value::Undefined);
+        }
+        vm.stack.set_len(target);
     }
     let buf_ptr = unsafe { (&mut *ctx.vm).stack.as_mut_ptr().add(buf_base) };
     lane_stats::lap(&mut mark, lane_stats::PH_RESIZE);
@@ -3941,14 +4042,20 @@ fn certified_lane_inline(
     // `run_jit_body`: the path is enabled only for a body whose frame has no
     // `this`/`arguments` slot and no hazard step, because `self_call_inline`
     // rebuilds the frame from the arguments alone and would leave the `this`
-    // slot `undefined`.
+    // slot `undefined`. Resolved before the context literal so no lazy call
+    // sits between sourcing `error` and storing it into the context.
+    let globals_unshadowed = cached.map_or_else(
+        || Vm::global_reads_are_unshadowed(environment, &body.ident_names),
+        |c| same_callee && c.globals_unshadowed != 0,
+    );
     let self_ok = match cached {
         Some(cached) => cached.self_ok != 0,
         None => body.self_call_eligible(),
     };
+    let error = none_jit_error();
     let mut nested = JitCallContext {
         pending: false,
-        error: None,
+        error,
         agent: ctx.agent,
         vm: ctx.vm,
         global_object: global.as_ptr() as *mut c_void,
@@ -3958,10 +4065,7 @@ fn certified_lane_inline(
         member_map_cells: ctx.member_map_cells,
         member_chain_cells: ctx.member_chain_cells,
         member_chain_map_cells: ctx.member_chain_map_cells,
-        globals_unshadowed: cached.map_or_else(
-            || Vm::global_reads_are_unshadowed(environment, &body.ident_names),
-            |c| same_callee && c.globals_unshadowed != 0,
-        ),
+        globals_unshadowed,
         buf_end: (buf_ptr as usize + buf_len * std::mem::size_of::<Value>()) as *mut c_void,
         leaf_epoch: 0,
         leaf_records: ctx.leaf_records,
@@ -3996,7 +4100,8 @@ fn certified_lane_inline(
     if let Some(t0) = sample_t0 {
         lane_stats::note_pre(lane_stats::now().wrapping_sub(t0));
     }
-    if body_stats::on() {
+    let body_stats_on = body_stats::on();
+    if body_stats_on {
         body_stats::enter(
             function.body_site(),
             frame_len as u32,
@@ -4012,11 +4117,12 @@ fn certified_lane_inline(
             (&mut nested as *mut JitCallContext) as *mut c_void,
         )
     };
+    let restore_t0 = sample_t0.map(|_| lane_stats::now());
     agent.jit_depth -= 1;
     if let Some(t0) = sample_t0 {
         lane_stats::note_whole(lane_stats::now().wrapping_sub(t0));
     }
-    if body_stats::on() {
+    if body_stats_on {
         body_stats::leave();
     }
     unsafe {
@@ -4042,6 +4148,9 @@ fn certified_lane_inline(
         // half-built vector below them).
         vm.restore_scratch(scratch);
     }
+    if let Some(t0) = restore_t0 {
+        lane_stats::note_restore(lane_stats::now().wrapping_sub(t0));
+    }
     if nested.pending {
         return Ok(Some(slow_error(
             ctx,
@@ -4059,7 +4168,7 @@ fn certified_lane_inline(
     // C2: a base constructor's return rule (spec 10.2.1 [[Construct]] steps
     // 15-21): an object/function return wins; anything else falls back to the
     // receiver the lane created. A call returns the value unchanged.
-    if construct {
+    if CONSTRUCT {
         let value = Value::from_bits(result);
         return Ok(Some(
             match value.kind() {
@@ -4087,13 +4196,18 @@ extern "C" fn certified_call(
     slot: u64,
 ) -> u64 {
     let ctx = unsafe { ctx_of(ctx) };
+    let Some(function) = decode_lane_callee(callee) else {
+        return u64::MAX;
+    };
+    let site = function.body_site();
+    let record_slot = record_slot_from_site(slot, site);
     // Defense in depth: the machine code validated the record's identity, code
     // generation and `fill_ok` before branching here, and no JS runs between
     // that gate and this call.
-    // SAFETY: `record_slot_of` masks below `LEAF_CALL_RECORDS`, and
-    // `leaf_records` is the running agent's table, live for this run.
-    let cache_entry = unsafe { &*ctx.leaf_records.add(record_slot_of(callee, slot)) };
-    if !record_body_matches(ctx, cache_entry, callee)
+    // SAFETY: `record_slot` masks below `LEAF_CALL_RECORDS`, and `leaf_records`
+    // is the running agent's table, live for this run.
+    let cache_entry = unsafe { &*ctx.leaf_records.add(record_slot) };
+    if !record_body_matches_site(ctx, cache_entry, site)
         || cache_entry.certified.entry == 0
         || cache_entry.certified.fill_ok == 0
     {
@@ -4114,15 +4228,15 @@ extern "C" fn certified_call(
             unsafe { &mut *ctx.agent }.bump_leaf_gen();
         }
     }
-    certified_lane_inline(
+    certified_lane_inline::<false>(
         ctx,
         callee,
+        &function,
         this,
         args,
         argc,
         Some(&cache_entry.certified),
         record_matches(ctx, cache_entry, callee),
-        false,
     )
     .ok()
     .flatten()
@@ -4142,14 +4256,17 @@ pub(crate) fn certified_construct_lane(
     args: *const u64,
     argc: usize,
 ) -> Result<Option<u64>, JsError> {
-    certified_lane_inline(
+    let Some(function) = decode_lane_callee(callee) else {
+        return Ok(None);
+    };
+    certified_lane_inline::<true>(
         ctx,
         callee,
+        &function,
         0,
         args as *mut u64,
         argc as u64,
         None,
-        true,
         true,
     )
 }
@@ -4403,7 +4520,15 @@ fn fill_leaf_frame(
 /// [`record_matches`], never applied.
 #[inline]
 fn record_slot_of(callee: u64, slot: u64) -> usize {
-    debug_assert_eq!(slot as usize, leaf_record_slot(callee_body_site(callee)));
+    record_slot_from_site(slot, callee_body_site(callee))
+}
+
+/// [`record_slot_of`] when the caller already decoded the callee's body site
+/// (the hot certified lane decodes it once for both the record and its
+/// identity checks).
+#[inline]
+fn record_slot_from_site(slot: u64, site: u64) -> usize {
+    debug_assert_eq!(slot as usize, leaf_record_slot(site));
     (slot as usize) & (LEAF_CALL_RECORDS - 1)
 }
 
@@ -4422,9 +4547,14 @@ fn record_matches(ctx: &JitCallContext, record: &LeafCallRecord, callee: u64) ->
 /// Whether `record` describes the body the live `callee` runs.
 #[inline]
 fn record_body_matches(ctx: &JitCallContext, record: &LeafCallRecord, callee: u64) -> bool {
-    record.code_gen == ctx.leaf_gen
-        && record.body_site != u64::MAX
-        && record.body_site == callee_body_site(callee)
+    record_body_matches_site(ctx, record, callee_body_site(callee))
+}
+
+/// [`record_body_matches`] when the caller already decoded the callee's body
+/// site.
+#[inline]
+fn record_body_matches_site(ctx: &JitCallContext, record: &LeafCallRecord, site: u64) -> bool {
+    record.code_gen == ctx.leaf_gen && record.body_site != u64::MAX && record.body_site == site
 }
 
 /// The record's certified descriptor for `callee`, when the record still
@@ -9011,6 +9141,7 @@ pub(crate) enum JitRunOutcome {
 /// `call_apply` slow path (always correct). The intrinsic functions are
 /// installed once per realm at bootstrap and never reassigned, so the bits
 /// stay valid for the whole run.
+#[inline]
 pub(crate) fn call_apply_intrinsic_bits(agent: &Agent) -> (u64, u64) {
     let Ok(realm) = agent.current_realm() else {
         return (0, 0);
@@ -9032,6 +9163,7 @@ pub(crate) fn call_apply_intrinsic_bits(agent: &Agent) -> (u64, u64) {
 /// The realm's %String.prototype% as a NaN-boxed `Value` word (0 when no realm
 /// is current), the snapshot the compiled string member read keys its cell by.
 /// See [`JitCallContext::string_prototype_bits`].
+#[inline]
 pub(crate) fn string_prototype_bits(agent: &Agent) -> u64 {
     agent
         .current_realm()
@@ -9048,6 +9180,7 @@ static ZERO_INTRINSIC_BITS: [u64; INTRINSIC_COUNT] = [0; INTRINSIC_COUNT];
 /// A pointer to the current realm's `intrinsic_bits` array (filled once per
 /// realm), or the static zeros when no realm is current — the pointer the
 /// compiled `CallIntrinsic` site dereferences at `kind as usize * 8`.
+#[inline]
 pub(crate) fn realm_intrinsic_bits_ptr(agent: &Agent) -> *const u64 {
     let Ok(realm) = agent.current_realm() else {
         return ZERO_INTRINSIC_BITS.as_ptr();
@@ -9189,7 +9322,7 @@ pub(crate) fn run_jit_body(
         };
         JitCallContext {
             pending: false,
-            error: None,
+            error: none_jit_error(),
             agent: agent as *mut Agent,
             vm: vm as *mut Vm,
             global_object: global.as_ptr() as *mut c_void,
@@ -9541,7 +9674,7 @@ pub(crate) fn run_jit_resume(
     };
     let mut ctx = JitCallContext {
         pending: false,
-        error: None,
+        error: none_jit_error(),
         agent: agent as *mut Agent,
         vm: vm as *mut Vm,
         global_object: global.as_ptr() as *mut c_void,
