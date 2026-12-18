@@ -756,7 +756,7 @@ boxes (`Vm` must still be `Trace`, and `vec_box` does not change that).
   `SavedControl` isolation when the caller has control state. A new nested
   activation lane must save/restore every per-activation Vm field and env field
   it writes (see `slag-jit/reference/call-lanes.md` §47); what still takes a
-  pooled Vm: script/eval/module entries, generators/async, class/derived/field
+  pooled Vm: script/eval/module entries, generators/async, derived and builtin
   constructors, cross-realm, debug-attached, terminating, `SuperCall`/`Yield`/
   `Await` bodies.
 

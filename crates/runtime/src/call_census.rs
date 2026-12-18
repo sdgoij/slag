@@ -43,8 +43,9 @@ pub(crate) const CTOR_LEXICAL: usize = 32;
 pub(crate) const CTOR_METHOD: usize = 33;
 pub(crate) const CTOR_FIELD_INIT: usize = 34;
 pub(crate) const CTOR_DERIVED: usize = 35;
-pub(crate) const CTOR_FIELDS: usize = 36;
-pub(crate) const CTOR_PRIVATE_METHODS: usize = 37;
+// Slots 36, 37, and 52 are retired (`ctor_fields`, `ctor_private_methods`,
+// `ctor_decorators`); their names stay in `NAMES` so the printed schema keeps
+// its indices.
 pub(crate) const CTOR_ENV_AST: usize = 38;
 pub(crate) const CTOR_ENV_IR: usize = 39;
 pub(crate) const CTOR_INELIGIBLE: usize = 40;
@@ -59,7 +60,6 @@ pub(crate) const POOL_ASYNC: usize = 48;
 pub(crate) const POOL_EVAL: usize = 49;
 pub(crate) const POOL_MODULE: usize = 50;
 pub(crate) const POOL_LEAF: usize = 51;
-pub(crate) const CTOR_DECORATORS: usize = 52;
 pub(crate) const POOL_CALL_CALLBACK: usize = 53;
 pub(crate) const POOL_CALL_APPLY: usize = 54;
 pub(crate) const HOST_NESTED_OK: usize = 55;

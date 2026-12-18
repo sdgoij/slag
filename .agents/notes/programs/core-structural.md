@@ -299,6 +299,17 @@ phase-1 expectation are revised.
   --jitless` 91.1→77.8 ms (month 26.6 / 77.2), `spread_assign` −4.6%, `warm_store`
   −3.7%, `proto_read` −2.3%, globals −8.3%, `strings/concat_loop` unchanged. The
   parallel split prototype was slower and reverted; the match is the whole change.
-- **Next**: cover base-class constructors with instance fields and decide whether
-  `NestedFloor` moves into `Vm::cold`. P3 capture/simple-loop work remains a
-  contained follow-up.
+- **Phase 6 slice 4 landed 2026-12-18**: class-field base constructors nested
+  (`run_nested_construct_impl` mirrors `ordinary_construct`'s slow branch:
+  FunctionEnv + `initialize_instance_elements` before declaration instantiation,
+  frame carved on `vm.stack` for certified-scope bodies, full isolation).
+  Field-ctor probe `pool_take` 400k→1, jit −6.5% / jitless −8.8%; scored rows
+  unchanged (`ctor_fields` was already 0 there; builtin `ctor_non_ecma` and
+  derived `SuperCall` remain pooled). `NestedFloor`-behind-`Vm::cold` tested and
+  reverted (own_read jitless +5%); `Vm` stays 1088 B. Gates green.
+- **Phase 6 status**: pooled-Vm call/construct lanes are closed for every scored
+  row (`pool_take=1` from eval/script entries); remaining declines are derived
+  `SuperCall` constructors, builtin constructors, class-field initializers,
+  generators/async, cross-realm, debug-attached, terminating, and eval/module
+  entries. **Next**: P3 capture/simple-loop work (contained follow-up) or the
+  remaining derived-constructor/`SuperCall` lane; keep the pinned-baseline gate.

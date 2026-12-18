@@ -741,8 +741,14 @@ Traps this lane added:
   simplification.** `Vm::run_nested_construct` builds the FunctionEnv with
   `new_target == callee`, binds `this`, runs `function_declaration_instantiation`,
   runs scope-less IR when `ir.scope.context_names` is empty (else the AST walk),
-  and applies disposal + the base return rule. Derived constructors, instance
-  fields, private methods, decorators, and class field initializers still decline.
+  and applies disposal + the base return rule. Base class constructors with
+  instance fields/private methods/decorator initializers take this slow branch
+  too: `initialize_instance_elements` runs after `bind_this_value` and before
+  declaration instantiation and before the caller Vm is mutated (field
+  initializers may call back into JS via the host active-Vm lane); a
+  certified-scope body with empty `context_names` then carves its frame on
+  `vm.stack` (`leaf_frame_base = Some(base)`), not `self.frame`. Derived
+  (`SuperCall`) and builtin constructors still decline.
 - **Bound chains unwrap by prepending inner bound args and keeping the innermost
   bound `this`**; root target/this/args, push the combined args on the Vm stack,
   and fall back unchanged when the innermost target is ineligible.

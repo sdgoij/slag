@@ -6826,7 +6826,7 @@ impl Vm {
             crate::call_census::count(crate::call_census::CTOR_REALM_TERM);
             return Ok(None);
         }
-        let (ir, environment, realm, strict, parse_text) = {
+        let (ir, environment, realm, strict, parse_text, has_instance_elements) = {
             let Some(data) = agent.ecma_function(&function.id()) else {
                 crate::call_census::count(crate::call_census::CTOR_NO_RECORD);
                 return Ok(None);
@@ -6851,27 +6851,16 @@ impl Vm {
                 crate::call_census::count(crate::call_census::CTOR_DERIVED);
                 return Ok(None);
             }
-            if !data.fields().is_empty() {
-                crate::call_census::count(crate::call_census::CTOR_FIELDS);
-                return Ok(None);
-            }
-            if !data.private_methods().is_empty() {
-                crate::call_census::count(crate::call_census::CTOR_PRIVATE_METHODS);
-                return Ok(None);
-            }
-            if !data.decorator_initializers().is_empty() {
-                crate::call_census::count(crate::call_census::CTOR_DECORATORS);
-                return Ok(None);
-            }
             (
                 data.ir.clone(),
                 data.environment,
                 data.realm,
                 data.strict,
                 data.parse_text().cloned(),
+                !data.fields().is_empty() || !data.private_methods().is_empty(),
             )
         };
-        let certified = ir.as_ref().is_some_and(|ir| ir.scope.is_some());
+        let certified = !has_instance_elements && ir.as_ref().is_some_and(|ir| ir.scope.is_some());
         if certified {
             let ir = ir.as_ref().expect("the certified branch has an IR");
             let (nested_ok, semantic, has_tail) = ir.nested_gate.get().unwrap_or_else(|| {
@@ -7149,6 +7138,7 @@ impl Vm {
             });
         let result = (|| -> Result<Value, JsError> {
             function_env.bind_this_value(this)?;
+            crate::function::initialize_instance_elements(agent, &this, &function_value)?;
             crate::function::function_declaration_instantiation(
                 agent,
                 &function_value,
@@ -7162,6 +7152,28 @@ impl Vm {
             let completed = match &ir_for_run {
                 Some(ir) => {
                     let body_env = agent.running_context()?.lexical_environment;
+                    let scope = ir.scope.as_ref();
+                    let vm_env = match scope {
+                        Some(_) => {
+                            agent.running_context_mut()?.lexical_environment = environment;
+                            environment
+                        }
+                        None => body_env,
+                    };
+                    let base = self.stack.len();
+                    let frame_end = match scope {
+                        Some(scope) => Some(
+                            base.checked_add(scope.frame_size)
+                                .filter(|end| *end <= self.stack_cap)
+                                .ok_or_else(|| {
+                                    JsError::new(
+                                        ErrorKind::RangeError,
+                                        "Maximum call stack size exceeded".into(),
+                                    )
+                                })?,
+                        ),
+                        None => None,
+                    };
                     let control_free = self.is_control_free();
                     let scratch = if control_free {
                         let mut scratch = self.save_scratch();
@@ -7171,10 +7183,27 @@ impl Vm {
                         self.save_scratch_full()
                     };
                     let saved_floor = if body_has_tail {
-                        Some(self.install_nested_floor(self.stack.len()))
+                        Some(self.install_nested_floor(base))
                     } else {
                         None
                     };
+                    if let (Some(scope), Some(frame_end)) = (scope, frame_end) {
+                        self.stack.resize(frame_end, Value::Undefined);
+                        for slot in 0..scope.frame_size {
+                            let value = if Some(slot) == scope.this_slot {
+                                this
+                            } else if slot < scope.arity.min(args.len()) {
+                                args[slot]
+                            } else if slot < scope.arity {
+                                Value::Undefined
+                            } else if scope.tdz_store.get(slot).copied().unwrap_or(false) {
+                                Value::uninitialized()
+                            } else {
+                                Value::Undefined
+                            };
+                            self.stack[base + slot] = value;
+                        }
+                    }
                     let saved = (
                         self.lexical_env,
                         self.body_context,
@@ -7184,18 +7213,21 @@ impl Vm {
                         self.pause_ok,
                     );
                     let saved_call_args = std::mem::take(&mut self.call_args);
+                    if scope.is_some_and(|scope| scope.arguments_slot.is_some()) {
+                        self.call_args = args.to_vec();
+                    }
                     let saved_nested = self.nested_frame;
                     let saved_leaf_base = self.leaf_frame_base;
                     let saved_leaf_offset = self.leaf_frame_offset;
                     self.pause_ok = false;
-                    self.lexical_env = body_env;
-                    self.env_stack.reset(body_env);
-                    self.body_context = None;
+                    self.lexical_env = vm_env;
+                    self.env_stack.reset(vm_env);
+                    self.body_context = scope.map(|_| environment);
                     self.current_function = Some(function_value);
-                    self.current_new_target = Some(*callee);
+                    self.current_new_target = None;
                     self.strict = strict;
                     self.nested_frame = None;
-                    self.leaf_frame_base = None;
+                    self.leaf_frame_base = scope.map(|_| base);
                     self.leaf_frame_offset = 0;
                     let outcome = self.start(agent, ir);
                     if let Some(previous) = saved_floor {

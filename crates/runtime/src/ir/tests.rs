@@ -1523,3 +1523,194 @@ fn nested_construct_capture_context_and_caller_control_state() {
         Some("2/2,4/4,caught:stop|18".to_string())
     );
 }
+
+/// A base class constructor with public and private instance fields runs as a
+/// nested activation: field initializers read `this`, call user JS while nested,
+/// initialize private fields/methods, and name anonymous function fields. The
+/// base return rule still holds, and the caller's try/for-of state survives.
+#[test]
+fn nested_construct_class_fields_public_private_and_initializers() {
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    let result = agent
+        .run_script(
+            "(function () {\n\
+                 function bump(v) { return v + 1; }\n\
+                 class Item {\n\
+                     a = 1;\n\
+                     b = this.a + 2;\n\
+                     bumped = bump(5);\n\
+                     #secret = 10;\n\
+                     fn = function () { return this.a; };\n\
+                     arrow = (m) => m + this.#secret;\n\
+                     #priv() { return this.#secret + 1; }\n\
+                     constructor(x) {\n\
+                         this.x = x;\n\
+                         this.bumpResult = bump(x);\n\
+                         this.closed = () => x + this.bumpResult;\n\
+                     }\n\
+                     readSecret() { return this.#priv(); }\n\
+                 }\n\
+                 class RetObj {\n\
+                     w = 1;\n\
+                     constructor() { this.w = 2; return { tag: 'obj' }; }\n\
+                 }\n\
+                 class RetPrim {\n\
+                     w = 1;\n\
+                     constructor() { this.w = 2; return 5; }\n\
+                 }\n\
+                 var out = [];\n\
+                 try {\n\
+                     for (var i of [2, 3]) {\n\
+                         var it = new Item(i);\n\
+                         out.push(it.a + ':' + it.b + ':' + it.bumped + ':'\n\
+                             + it.bumpResult + ':' + it.closed() + ':'\n\
+                             + it.arrow(1) + ':' + it.readSecret() + ':'\n\
+                             + it.fn.name + ':' + it.x);\n\
+                         if (i === 3) throw { tag: 'stop' };\n\
+                     }\n\
+                 } catch (e) { out.push('caught:' + e.tag); }\n\
+                 var ro = new RetObj();\n\
+                 var rp = new RetPrim();\n\
+                 return out.join(',') + '|' + ro.tag + '|' + rp.w;\n\
+             })()",
+        )
+        .expect("the class-fields construct script");
+    assert_eq!(
+        result.as_string().map(|s| s.to_string_lossy()),
+        Some("1:3:6:3:5:11:11:fn:2,1:3:6:4:7:11:11:fn:3,caught:stop|obj|2".to_string())
+    );
+}
+
+/// A field initializer that throws aborts the construct before the body, maps
+/// the throw back to the caller, and leaves the caller's control state and the
+/// next constructor's lifecycle intact.
+#[test]
+fn nested_construct_class_field_initializer_throw_restores_caller() {
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    let result = agent
+        .run_script(
+            "(function () {\n\
+                 var order = [];\n\
+                 function boom() { order.push('init'); throw { tag: 'field' }; }\n\
+                 class ThrowFields {\n\
+                     first = 1;\n\
+                     second = boom();\n\
+                     constructor() { order.push('body'); }\n\
+                 }\n\
+                 var out = [];\n\
+                 try {\n\
+                     for (var i of [1, 2]) {\n\
+                         out.push('pre:' + i);\n\
+                         var t = new ThrowFields();\n\
+                         out.push('post');\n\
+                     }\n\
+                 } catch (e) { out.push('caught:' + e.tag); }\n\
+                 class Ok { v = 7; }\n\
+                 out.push('ok:' + new Ok().v);\n\
+                 return order.join(',') + '|' + out.join(',');\n\
+             })()",
+        )
+        .expect("the throwing field-initializer script");
+    assert!(
+        agent.roots.vm_pool.borrow().len() <= 1,
+        "the nested construct lane must not take a pooled Vm"
+    );
+    assert_eq!(
+        result.as_string().map(|s| s.to_string_lossy()),
+        Some("init|pre:1,caught:field,ok:7".to_string())
+    );
+}
+
+/// A base class constructor with fields whose body ends in a tail call installs
+/// the nested preserve-floor and returns the tail-called object through the
+/// base constructor's object-return rule.
+#[test]
+fn nested_construct_class_fields_with_tail_body() {
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    let sample = agent
+        .run_script(
+            "(class TailCtor { a = 10; constructor(x) { this.a = x; return finish(this.a + 1); } })",
+        )
+        .expect("the tail-body class sample");
+    let ValueKind::Function(function) = sample.kind() else {
+        panic!("the script must return a constructor");
+    };
+    {
+        let record = agent
+            .ecma_function(&function.id())
+            .expect("the constructor record");
+        let ir = record.ir.as_ref().expect("a compiled constructor body");
+        assert!(
+            ir.scope.is_some(),
+            "the class-field constructor body must be certified"
+        );
+        assert!(
+            ir.has_tail_frame_replacement(),
+            "the return-position call must lower to a tail-call step"
+        );
+    }
+    let result = agent
+        .run_script(
+            "(function () {\n\
+                 function finish(v) { return { out: v }; }\n\
+                 class TailCtor {\n\
+                     a = 10;\n\
+                     constructor(x) {\n\
+                         this.a = x;\n\
+                         return finish(this.a + 1);\n\
+                     }\n\
+                 }\n\
+                 var r = new TailCtor(4);\n\
+                 return r.out + '|' + (r instanceof TailCtor);\n\
+             })()",
+        )
+        .expect("the tail-body class-fields script");
+    assert!(
+        agent.roots.vm_pool.borrow().len() <= 1,
+        "the nested construct lane must not take a pooled Vm"
+    );
+    assert_eq!(
+        result.as_string().map(|s| s.to_string_lossy()),
+        Some("5|false".to_string())
+    );
+}
+
+/// The nested construct slow path keeps `this`, the function env, and the
+/// freshly evaluated field values rooted when a collection lands during field
+/// initialization or the constructor body.
+#[test]
+fn nested_construct_class_fields_survive_gc_stress() {
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    agent.set_gc_stress(true);
+    let result = agent.run_script(
+        "(function () {\n\
+             function make(v) { return { v: v + 1 }; }\n\
+             class Box {\n\
+                 tag = 'b' + 1;\n\
+                 obj = make(4);\n\
+                 #n = 9;\n\
+                 constructor(x) {\n\
+                     this.x = x;\n\
+                     this.fn = () => x + this.#n;\n\
+                 }\n\
+             }\n\
+             var total = 0;\n\
+             for (var i = 0; i < 8; i++) {\n\
+                 var b = new Box(i);\n\
+                 total += b.obj.v + b.fn() + b.tag.length;\n\
+             }\n\
+             return total;\n\
+         })()",
+    );
+    agent.set_gc_stress(false);
+    let result = result.expect("the gc-stress class-fields script");
+    assert!(
+        agent.roots.vm_pool.borrow().len() <= 1,
+        "the nested construct lane must not take a pooled Vm"
+    );
+    assert_eq!(result.as_number(), Some(156.0));
+}

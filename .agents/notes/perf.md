@@ -702,3 +702,36 @@ not recover the targets on its own and was slower on the object rows, so it was
 reverted; the `Result`-match fix is the whole change (`crates/runtime/src/ir/vm.rs`).
 Gates: crux 320, runtime 1257 (one pre-existing parallel static flake passed on
 rerun), jit 440, corpus 83 rows `mismatches=0`, clippy/fmt clean.
+
+## 2026-12-18 — phase 6 slice 4: class-field base constructors nested
+
+Census before: scored rows (box2d/typescript/pdfjs/gbemu) already had
+`ctor_fields`/`ctor_private_methods`/`ctor_decorators`/`ctor_derived` at 0 (their
+remaining construct declines are builtin `ctor_non_ecma`), but a field-constructor
+probe had `pool_take=400,000` (`ctor_fields=400,000`, `pool_ctor_slow=400,000`).
+
+Landed (`crates/runtime/src/ir/vm.rs`, `Vm::run_nested_construct_impl`): base
+class constructors with instance fields / private methods / decorator
+initializers mirror `ordinary_construct`'s slow branch on the caller's Vm —
+`construct_this_object`, `FunctionEnv(new_target = callee)`, context push,
+`bind_this_value`, `initialize_instance_elements` before declaration
+instantiation and before touching the caller Vm, `function_declaration_instantiation`,
+then the body: certified-scope IR with empty `context_names` sets
+`body_context`/`lexical_env = environment` and carves the frame on `vm.stack`
+(`leaf_frame_base = Some(base)`), scope-less IR/AST keeps the env path; full
+scratch/floor/control-state isolation and exact disposal/error/return mapping.
+Derived (`SuperCall`) and builtin constructors stay declined. Retired the
+now-unused `CTOR_FIELDS`/`CTOR_PRIVATE_METHODS`/`CTOR_DECORATORS` constants
+(slots stay in `NAMES`). Four new IR tests: public/private fields + initializer
+user-JS call + anonymous field name + return rules + caller try/for-of; throwing
+initializer cleanup; tail-call body with fields; GC stress.
+
+Measured on the VM (head `/root/slag-regsplit` = `bd665a6e`; month `14995ec9`):
+field-ctor probe 8-rep jit 791.8→740.6 ms (−6.5%), jitless 852.3→777.7 ms (−8.8%);
+`pool_take` 400k→1 (`nested_construct_ok=400,000`). Controls: own_read jitless
+27.3→26.9, opcost --jitless 78.4→75.4, strings/concat_loop 1.05 / 2.38 ms;
+corpus subset 5-rep plus 15-rep rechecks within ±2% except `spread_assign` jit
++3.1% persistent layout-style swing (no lane activity); Octane controls within
+±0.6%. `NestedFloor`-behind-`Vm::cold` shrink tested and reverted (own_read
+jitless 27.0→29.1 ms at 8 reps); `Vm` stays 1088 B. Gates: crux 320, runtime
+1261, jit 440, corpus 83 rows `mismatches=0`, clippy/fmt clean.
