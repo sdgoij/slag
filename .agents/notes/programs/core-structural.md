@@ -282,7 +282,17 @@ phase-1 expectation are revised.
   constructors, constructors with instance fields/private methods/decorators,
   class field initializers, generators/async, cross-realm, debug-attached,
   terminating, `SuperCall`/`Yield`/`Await` bodies, and top-level/eval/module.
-- **Next**: cover base-class constructors with instance fields (and decide
-  whether the 32 B `Vm` growth should move `NestedFloor` behind `Vm::cold`); then
-  consolidate the leaf lanes onto the shared activation model. P3 capture/
-  simple-loop work remains a contained follow-up.
+- **Regression audit 2026-12-18**: head is much faster than the 2026-11-15
+  baseline (corpus subset jit geomean −31.5%, jitless −5.1%; working Octane rows
+  all faster) and neutral-to-better than pre-program `5213fb40` (corpus +0.4%,
+  box2d/pdfjs +23–26%). But `--jitless` `opcost.js` is +15% and corpus jitless
+  `own_read` +21.7%, `spread_assign` +10.3%, `warm_store` +6.3%, globals rows
+  +4.5–5.5%. Bisect pinned two layout/codegen steps: `10d435c0` (async_generator
+  only) and `0c67d209` (`ir.rs` `BuilderLength` + `run_leaf_ops` wrapper);
+  alignment flags (`-align-all-functions=5`, `-align-all-blocks=5`) do not fix
+  it. Recorded in `.agents/notes/perf.md`; future gates compare against a pinned
+  baseline binary, not only the previous commit.
+- **Next**: recover the interpreter/register-loop layout cost (shrink/outline the
+  giant dispatch rather than chasing alignment flags), then cover base-class
+  constructors with instance fields and decide whether `NestedFloor` moves into
+  `Vm::cold`. P3 capture/simple-loop work remains a contained follow-up.

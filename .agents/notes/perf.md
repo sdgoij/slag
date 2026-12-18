@@ -587,3 +587,48 @@ Remaining pooled shapes are now the eval/script/module entries and the declined
 families only: derived constructors, constructors with instance fields/private
 methods/decorators, class field initializers, generators/async, cross-realm,
 debug-attached, terminating, `SuperCall`/`Yield`/`Await` bodies.
+
+## 2026-12-18 — regression audit: month baseline, pre-program baseline, layout sensitivity
+
+Question: did the last 4–6 weeks stack small regressions into a net slowdown?
+Bases on the VM: month = `14995ec9` (2026-11-15, `/root/slag-month`), pre-program =
+`5213fb40` (2026-12-13, `/root/slag-main`), head = `6d7ff515` (`/root/slag-nested3`).
+Interleaved A/B, same machine.
+
+- **Corpus subset (16 rows, jit, 5 reps)**: head vs month geomean `0.685`
+  (**−31.5%**); head vs pre-program `1.004` (+0.4%). Jitless vs month geomean
+  `0.949` (−5.1%), but with real small regressions: `own_read` **+21.7%**,
+  `spread_assign` **+10.3%**, `warm_store` **+6.3%**, `proto_read` +3.6%,
+  `globals/*_read` +4.5–5.5% (jit mode shows +2.6–4.4% on those global rows).
+- **Octane vs month** (3 reps, ms, lower better): richards −33.9%, deltablue
+  −3.4%, regexp −3.7%, splay −37.4%, navier-stokes −91.5%, mandreel −1.0%,
+  gbemu −38.7%, code-load −24.9%. The other 7 rows crash on the old binary (bugs
+  fixed since). Head vs pre-program: box2d +25.8%, pdfjs +22.6%, raytrace +2.8%,
+  deltablue +1.3% (score; ms +0.1%).
+- **`opcost.js --jitless`** (10M int add loop): month ~78 ms, pre-program ~93,
+  head ~90 (**+15%** vs month). Not one of the design's intended costs.
+
+Bisect (`git bisect` with a 3-run median `own_read` jitless probe, 14995ec9..5213fb40):
+
+- First bad: `10d435c0` "reuse one await-resume handler pair per async generator"
+  (touches only `async_generator.rs`). Verified vs parent `847b8959`, 8-rep
+  interleaved: `own_read` 26.4→29.4 ms (+11%), `opcost --jitless` 76.6→83.5 ms
+  (+9%). Pure binary layout.
+- Second segment (10d435c0..5213fb40) first bad: `0c67d209` "use the builder for
+  append loops that read .length" (`ir.rs`, adds `LeafOp::BuilderLength` + the
+  `run_leaf_ops` error wrapper). Verified vs parent `6c68ac9f`: `own_read`
+  26.8→31.5 ms (+18%), `opcost --jitless` 76.2→92.2 ms (+21%). The new op is
+  never executed by these workloads; codegen/layout of the giant register-loop
+  dispatch, not an algorithmic cost.
+- Alignment diagnostic on head: `-C llvm-args=-align-all-functions=5` → `own_read`
+  33.3 / `opcost` 96.5 (no fix); `-C llvm-args=-align-all-blocks=5` → 34.2 /
+  97.3 (worse). No flag fix; the interpreter/register-loop path is sensitive to
+  edits anywhere in the `runtime` crate.
+
+Conclusion: the engine is substantially faster than 4.5 weeks ago and the
+pre-program baseline is neutral-to-better on real rows; but the interpreter /
+register-loop path carries ±10–20% layout sensitivity and several small
+jitless object-path regressions, and recent slices' "within noise" acceptances
+added to that. Gate future slices against a pinned baseline binary (not only
+the previous commit), and do not accept an unexplained regression without a
+mechanism.
