@@ -721,8 +721,10 @@ Traps this lane added:
   `CompiledBody::nested_call_eligible` can admit `Step::Call`/`Construct`/
   `TaggedTemplate`/`ArgsBase`/`ArgsPush`/`ArgsSpread` (previously excluded from
   the interpreter lane while the JIT certified lane already allowed them). Keep
-  the tail-call/`SuperCall`/`Yield`/`Await` exclusions: a nested activation has no
-  parked level and no frame replacement.
+  the `SuperCall`/`Yield`/`Await` exclusions on the plain-call gate
+  (`nested_construct_eligible` is a separate construct gate that admits
+  `SuperCall` only). A nested activation has no parked level; tail-call bodies
+  are admitted via `Vm::nested_floor` rather than exclusion.
 - **The compiled `EnterTry` fast path must write `TryFrame::saved_strict`.**
   It stored the handler, env and depth but left the bool byte as whatever the
   fresh `Vec` held; the nested lanes allocate try-stack buffers more often and
@@ -734,9 +736,9 @@ Traps this lane added:
   fast path writes its offsets by hand.
 - **A nested activation cannot park.** `pause_ok` is cleared for the run, and
   `debug_attached`, terminating, cross-realm, generator/async, class
-  constructor/field-initializer, tail/super-call, and non-certified constructor
-  shapes decline to the pooled funnel. Keep the gate conservative: a wrong answer
-  here shows up as a caller's control state or `args` vector leaking.
+  field-initializer, and builtin-constructor shapes decline to the pooled funnel.
+  Keep the gate conservative: a wrong answer here shows up as a caller's control
+  state or `args` vector leaking.
 - **Env-path constructors mirror `ordinary_construct`'s slow branch, not a
   simplification.** `Vm::run_nested_construct` builds the FunctionEnv with
   `new_target == callee`, binds `this`, runs `function_declaration_instantiation`,
@@ -747,8 +749,24 @@ Traps this lane added:
   declaration instantiation and before the caller Vm is mutated (field
   initializers may call back into JS via the host active-Vm lane); a
   certified-scope body with empty `context_names` then carves its frame on
-  `vm.stack` (`leaf_frame_base = Some(base)`), not `self.frame`. Derived
-  (`SuperCall`) and builtin constructors still decline.
+  `vm.stack` (`leaf_frame_base = Some(base)`), not `self.frame`.
+- **Derived constructors run on the construct lane too** (including
+  default-derived). `analyze_scope` sets `allow_super = false` for class
+  constructors, so any body with `super` syntax is env-path (`scope == None`);
+  the certified branch still sees derived bodies with no super syntax and the
+  default-derived constructors. A derived activation creates no `this`, leaves
+  the FunctionEnv's this uninitialized (frame `this_slot` is
+  `Value::uninitialized()` for TDZ), sets `new_target == callee` and
+  `current_new_target = Some(callee)` (the env branch's `Step::NewTarget` reads
+  it when `body_context` is set — it used to read `None`/undefined).
+  `Step::SuperCall` binds this via `get_this_environment`, writes the frame
+  slot, and initializes instance elements on the super result; default-derived
+  mirrors spec 15.7.14 step 23. Completion: object/function wins,
+  undefined/normal/empty returns the bound this (ReferenceError with the
+  FunctionEnv message when unbound), other primitives TypeError.
+  `nested_construct_eligible` admits `SuperCall` (cached in `construct_gate`),
+  while `nested_call_eligible`/`same_stack_eligible` keep excluding it; builtin
+  constructors still decline.
 - **Bound chains unwrap by prepending inner bound args and keeping the innermost
   bound `this`**; root target/this/args, push the combined args on the Vm stack,
   and fall back unchanged when the innermost target is ineligible.

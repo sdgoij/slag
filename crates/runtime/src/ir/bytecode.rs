@@ -2272,6 +2272,12 @@ pub struct CompiledBody {
     /// consults (all are pure functions of the step list, so they are computed
     /// once instead of scanned per call).
     pub nested_gate: std::cell::Cell<Option<(bool, bool, bool)>>,
+    /// The construct mirror of [`nested_gate`](Self::nested_gate): the same
+    /// tuple computed with [`nested_construct_eligible`](Self::nested_construct_eligible)
+    /// (which admits `Step::SuperCall`, a derived constructor's `super()`).
+    /// Class constructors never reach the plain-call lanes, so the two verdicts
+    /// stay separate caches instead of sharing one.
+    pub construct_gate: std::cell::Cell<Option<(bool, bool, bool)>>,
     /// Cached `same_stack_eligible` verdict: the gate is a pure function of the
     /// step list (`env_constant` and `scope` are fixed at compile time), and it
     /// is consulted on every withdrawn call to this body. Recomputing it means
@@ -2591,6 +2597,18 @@ impl CompiledBody {
                 Step::SuperCall | Step::Yield { .. } | Step::Await { .. }
             )
         })
+    }
+
+    /// The construct counterpart of [`nested_call_eligible`](Self::nested_call_eligible):
+    /// a derived constructor's body runs on the caller's `Vm` too, and its
+    /// `Step::SuperCall` builds `this` through the activation's FunctionEnv on
+    /// that shared Vm. Only the suspend steps stay excluded (a resumable body
+    /// cannot run on the caller's Vm).
+    pub(crate) fn nested_construct_eligible(&self) -> bool {
+        !self
+            .steps
+            .iter()
+            .any(|step| matches!(step, Step::Yield { .. } | Step::Await { .. }))
     }
 
     /// Whether a call to this body can run as a same-stack interpreter frame:

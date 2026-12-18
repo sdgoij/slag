@@ -898,6 +898,20 @@ impl Trace for VmCold {
     }
 }
 
+// Test-only per-thread count of completed nested-construct activations, so a
+// test can prove the construct lane ran rather than the pooled funnel (the
+// pool length alone cannot tell: a derived `super()` legitimately borrows a
+// pooled Vm for the superclass construct).
+#[cfg(test)]
+thread_local! {
+    static TEST_NESTED_CONSTRUCTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn test_nested_construct_count() -> u64 {
+    TEST_NESTED_CONSTRUCTS.with(|cell| cell.get())
+}
+
 #[derive(Debug)]
 pub struct Vm {
     pub ip: usize,
@@ -6741,10 +6755,13 @@ impl Vm {
         run.map(Some)
     }
 
-    /// The shared-Vm nested activation for a certified base constructor: the
-    /// construct mirror of `run_certified_call_nested`, mirroring
-    /// `ordinary_construct`'s certified branch. Non-certified, derived, class
-    /// field, and class constructor shapes decline (`Ok(None)`) and keep the
+    /// The shared-Vm nested activation for a constructor: the construct rival
+    /// of `run_certified_call_nested`, mirroring `ordinary_construct`. Base
+    /// constructors create `this` up front; a derived constructor's `this` is
+    /// produced by its `Step::SuperCall` from the activation's FunctionEnv (or
+    /// by the default-derived branch), so its body runs on this Vm too instead
+    /// of taking a pooled one. Non-certified env/AST and derived bodies keep
+    /// the same lane; undecodable shapes decline (`Ok(None)`) and keep the
     /// pooled funnel.
     fn run_nested_construct(
         &mut self,
@@ -6754,7 +6771,11 @@ impl Vm {
     ) -> Result<Option<Value>, JsError> {
         let result = self.run_nested_construct_impl(agent, callee, args);
         match &result {
-            Ok(Some(_)) => crate::call_census::count(crate::call_census::NESTED_CONSTRUCT_OK),
+            Ok(Some(_)) => {
+                crate::call_census::count(crate::call_census::NESTED_CONSTRUCT_OK);
+                #[cfg(test)]
+                TEST_NESTED_CONSTRUCTS.with(|cell| cell.set(cell.get() + 1));
+            }
             Ok(None) => crate::call_census::count(crate::call_census::NESTED_CONSTRUCT_FAIL),
             Err(_) => {
                 crate::call_census::count(crate::call_census::NESTED_CONSTRUCT_FAIL);
@@ -6806,6 +6827,18 @@ impl Vm {
         callee: &Value,
         args: &[Value],
     ) -> Result<Option<Value>, JsError> {
+        fn uninitialized_this() -> JsError {
+            JsError::new(
+                ErrorKind::ReferenceError,
+                "Cannot access 'this' before initialization".into(),
+            )
+        }
+        fn derived_bad_return() -> JsError {
+            JsError::new(
+                ErrorKind::TypeError,
+                "Derived constructors may only return object or undefined".into(),
+            )
+        }
         let ValueKind::Function(function) = callee.kind() else {
             crate::call_census::count(crate::call_census::CTOR_NO_FUNCTION);
             return Ok(None);
@@ -6826,7 +6859,17 @@ impl Vm {
             crate::call_census::count(crate::call_census::CTOR_REALM_TERM);
             return Ok(None);
         }
-        let (ir, environment, realm, strict, parse_text, has_instance_elements) = {
+        let (
+            ir,
+            environment,
+            realm,
+            strict,
+            parse_text,
+            private_environment,
+            has_instance_elements,
+            derived,
+            default_derived,
+        ) = {
             let Some(data) = agent.ecma_function(&function.id()) else {
                 crate::call_census::count(crate::call_census::CTOR_NO_RECORD);
                 return Ok(None);
@@ -6847,29 +6890,28 @@ impl Vm {
                 crate::call_census::count(crate::call_census::CTOR_FIELD_INIT);
                 return Ok(None);
             }
-            if data.constructor_kind != crate::function::ConstructorKind::Base {
-                crate::call_census::count(crate::call_census::CTOR_DERIVED);
-                return Ok(None);
-            }
             (
                 data.ir.clone(),
                 data.environment,
                 data.realm,
                 data.strict,
                 data.parse_text().cloned(),
+                data.private_environment,
                 !data.fields().is_empty() || !data.private_methods().is_empty(),
+                data.constructor_kind == crate::function::ConstructorKind::Derived,
+                data.default_derived,
             )
         };
         let certified = !has_instance_elements && ir.as_ref().is_some_and(|ir| ir.scope.is_some());
         if certified {
             let ir = ir.as_ref().expect("the certified branch has an IR");
-            let (nested_ok, semantic, has_tail) = ir.nested_gate.get().unwrap_or_else(|| {
+            let (nested_ok, semantic, has_tail) = ir.construct_gate.get().unwrap_or_else(|| {
                 let gate = (
-                    ir.nested_call_eligible(),
+                    ir.nested_construct_eligible(),
                     ir.touches_semantic_control(),
                     ir.has_tail_frame_replacement(),
                 );
-                ir.nested_gate.set(Some(gate));
+                ir.construct_gate.set(Some(gate));
                 gate
             });
             if !nested_ok {
@@ -6881,11 +6923,55 @@ impl Vm {
             // `construct_this_object` and the body must both see 0.
             let saved_field_depth = agent.field_initializer_depth;
             agent.field_initializer_depth = 0;
-            let this = match crate::function::construct_this_object(agent, callee) {
-                Ok(this) => this,
-                Err(error) => {
-                    agent.field_initializer_depth = saved_field_depth;
-                    return Err(error);
+            let function_value = Value::Function(function);
+            if default_derived {
+                // The synthesized derived default constructor has an empty
+                // body: Construct the superclass with the original arguments
+                // and new.target (no iterator protocol), bind `this`, and
+                // initialize the instance elements (spec 15.7.14 step 23).
+                let function_env = crate::env::new_function_environment(
+                    Some(environment),
+                    function_value,
+                    *callee,
+                    false,
+                );
+                agent
+                    .roots
+                    .execution_context_stack
+                    .push(crate::context::ExecutionContext {
+                        function: Some(function_value),
+                        realm,
+                        script_or_module: None,
+                        lexical_environment: function_env,
+                        variable_environment: function_env,
+                        private_environment,
+                        source: parse_text.clone(),
+                        annex_b_hoistable: Default::default(),
+                        arguments_object: Default::default(),
+                        position: None,
+                    });
+                let result = (|| -> Result<Value, JsError> {
+                    let super_ctor = crate::context::get_super_constructor(agent)?;
+                    let this = crate::function::construct(agent, &super_ctor, args, callee)?;
+                    let mut super_roots = crux::heap::RootScope::new();
+                    super_roots.root_value(this);
+                    function_env.bind_this_value(this)?;
+                    crate::function::initialize_instance_elements(agent, &this, &function_value)?;
+                    Ok(this)
+                })();
+                agent.field_initializer_depth = saved_field_depth;
+                agent.roots.execution_context_stack.pop();
+                return result.map(Some);
+            }
+            let this = if derived {
+                Value::Undefined
+            } else {
+                match crate::function::construct_this_object(agent, callee) {
+                    Ok(this) => this,
+                    Err(error) => {
+                        agent.field_initializer_depth = saved_field_depth;
+                        return Err(error);
+                    }
                 }
             };
             let mut this_roots = crux::heap::RootScope::new();
@@ -6899,7 +6985,6 @@ impl Vm {
                     return Err(error);
                 }
             };
-            let function_value = Value::Function(function);
             agent
                 .roots
                 .execution_context_stack
@@ -6932,7 +7017,11 @@ impl Vm {
             self.stack.resize(base + scope.frame_size, Value::Undefined);
             for slot in 0..scope.frame_size {
                 let value = if Some(slot) == scope.this_slot {
-                    this
+                    if derived {
+                        Value::uninitialized()
+                    } else {
+                        this
+                    }
                 } else if slot < scope.arity.min(args.len()) {
                     args[slot]
                 } else if slot < scope.arity {
@@ -6977,9 +7066,22 @@ impl Vm {
                         Ok(completion) => match completion {
                             Completion::Return(value) => match value.kind() {
                                 ValueKind::Object(_) | ValueKind::Function(_) => Ok(value),
+                                _ if derived => {
+                                    if matches!(value.kind(), ValueKind::Undefined) {
+                                        Err(uninitialized_this())
+                                    } else {
+                                        Err(derived_bad_return())
+                                    }
+                                }
                                 _ => Ok(this),
                             },
-                            Completion::Normal(_) | Completion::Empty => Ok(this),
+                            Completion::Normal(_) | Completion::Empty => {
+                                if derived {
+                                    Err(uninitialized_this())
+                                } else {
+                                    Ok(this)
+                                }
+                            }
                             Completion::Throw(value) => Err(crate::flow::uncaught_error(value)),
                             Completion::Break { .. } | Completion::Continue { .. } => {
                                 Err(JsError::new(
@@ -7074,13 +7176,13 @@ impl Vm {
             crate::call_census::count(crate::call_census::CTOR_ENV_AST);
         }
         let (semantic, body_has_tail) = if let Some(ir) = &ir_for_run {
-            let (nested_ok, semantic, has_tail) = ir.nested_gate.get().unwrap_or_else(|| {
+            let (nested_ok, semantic, has_tail) = ir.construct_gate.get().unwrap_or_else(|| {
                 let gate = (
-                    ir.nested_call_eligible(),
+                    ir.nested_construct_eligible(),
                     ir.touches_semantic_control(),
                     ir.has_tail_frame_replacement(),
                 );
-                ir.nested_gate.set(Some(gate));
+                ir.construct_gate.set(Some(gate));
                 gate
             });
             if !nested_ok {
@@ -7093,11 +7195,15 @@ impl Vm {
         };
         let saved_field_depth = agent.field_initializer_depth;
         agent.field_initializer_depth = 0;
-        let this = match crate::function::construct_this_object(agent, callee) {
-            Ok(this) => this,
-            Err(error) => {
-                agent.field_initializer_depth = saved_field_depth;
-                return Err(error);
+        let this = if derived {
+            Value::Undefined
+        } else {
+            match crate::function::construct_this_object(agent, callee) {
+                Ok(this) => this,
+                Err(error) => {
+                    agent.field_initializer_depth = saved_field_depth;
+                    return Err(error);
+                }
             }
         };
         let mut this_roots = crux::heap::RootScope::new();
@@ -7137,8 +7243,26 @@ impl Vm {
                 position: None,
             });
         let result = (|| -> Result<Value, JsError> {
-            function_env.bind_this_value(this)?;
-            crate::function::initialize_instance_elements(agent, &this, &function_value)?;
+            if default_derived {
+                // spec 15.7.14 step 23 (derived branch): Construct the
+                // superclass with the original arguments and the current
+                // newTarget, bind the result as this, and initialize the
+                // instance elements.
+                let super_ctor = crate::context::get_super_constructor(agent)?;
+                let this = crate::function::construct(agent, &super_ctor, args, callee)?;
+                let mut super_roots = crux::heap::RootScope::new();
+                super_roots.root_value(this);
+                function_env.bind_this_value(this)?;
+                crate::function::initialize_instance_elements(agent, &this, &function_value)?;
+                return Ok(this);
+            }
+            if derived {
+                // `this` stays uninitialized: a read before `super()` is a
+                // ReferenceError (the FunctionEnv's uninitialized status).
+            } else {
+                function_env.bind_this_value(this)?;
+                crate::function::initialize_instance_elements(agent, &this, &function_value)?;
+            }
             crate::function::function_declaration_instantiation(
                 agent,
                 &function_value,
@@ -7191,7 +7315,11 @@ impl Vm {
                         self.stack.resize(frame_end, Value::Undefined);
                         for slot in 0..scope.frame_size {
                             let value = if Some(slot) == scope.this_slot {
-                                this
+                                if derived {
+                                    Value::uninitialized()
+                                } else {
+                                    this
+                                }
                             } else if slot < scope.arity.min(args.len()) {
                                 args[slot]
                             } else if slot < scope.arity {
@@ -7224,7 +7352,7 @@ impl Vm {
                     self.env_stack.reset(vm_env);
                     self.body_context = scope.map(|_| environment);
                     self.current_function = Some(function_value);
-                    self.current_new_target = None;
+                    self.current_new_target = Some(*callee);
                     self.strict = strict;
                     self.nested_frame = None;
                     self.leaf_frame_base = scope.map(|_| base);
@@ -7302,9 +7430,22 @@ impl Vm {
             match completed {
                 Completion::Return(value) => match value.kind() {
                     ValueKind::Object(_) | ValueKind::Function(_) => Ok(value),
+                    _ if derived => {
+                        if matches!(value.kind(), ValueKind::Undefined) {
+                            function_env.get_this_binding()
+                        } else {
+                            Err(derived_bad_return())
+                        }
+                    }
                     _ => Ok(this),
                 },
-                Completion::Normal(_) | Completion::Empty => Ok(this),
+                Completion::Normal(_) | Completion::Empty => {
+                    if derived {
+                        function_env.get_this_binding()
+                    } else {
+                        Ok(this)
+                    }
+                }
                 Completion::Throw(value) => Err(crate::flow::uncaught_error(value)),
                 Completion::Break { .. } | Completion::Continue { .. } => Err(JsError::new(
                     ErrorKind::SyntaxError,

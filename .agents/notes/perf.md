@@ -775,3 +775,52 @@ Measured 2026-12-18 on the VM (`/root/slag-nested4` = `da26b1b5` vs
   jitless `construct_churn` +10% in the sub-agent's run (layout swing, no
   regexp activity). Corpus 83 rows `mismatches=0`; regexp tests 52 pass in all
   three seam modes; gates: crux 320, runtime 1261, jit 440, clippy/fmt clean.
+
+  ## 2026-12-18 — phase 6 slice 5: derived constructors (`SuperCall`) nested
+
+  `Vm::run_nested_construct_impl` no longer declines derived constructors
+  (`ConstructorKind::Derived`); the `ctor_derived` census slot (35) is retired and
+  stays 0. Both branches now handle derived bodies: the certified branch
+  (derived bodies without `super` syntax and default-derived constructors) and
+  the env/AST branch (every body with `super()`, because `analyze_scope` sets
+  `allow_super = false` for class constructors).
+
+  - Derived activation creates no `this` up front, leaves the FunctionEnv's this
+    uninitialized (frame `this_slot` = `Value::uninitialized()`, TDZ), builds the
+    FunctionEnv with `new_target == callee`, and sets
+    `current_new_target = Some(*callee)` on the env branch (`Step::NewTarget`
+    reads `current_new_target` when `body_context` is set; previously it read
+    None/undefined there).
+  - `Step::SuperCall` binds `this` through `get_this_environment`, writes the
+    frame this slot if present, and initializes instance elements on the super
+    result.
+  - Default-derived constructors take the spec 15.7.14 step 23 path in both
+    branches (GetSuperConstructor, Construct with the original args and
+    new_target, bind this, initialize instance elements).
+  - Derived completion rules: object/function wins; undefined/normal/empty
+    returns the bound this (ReferenceError when unbound, matching
+    `FunctionEnv::get_this_binding`'s message); other primitives TypeError.
+  - Gates: new `CompiledBody::nested_construct_eligible` admits `Step::SuperCall`
+    (still excludes `Yield`/`Await`) and is cached in a new `construct_gate` cell;
+    `nested_call_eligible`/`same_stack_eligible` keep excluding `SuperCall`. No
+    JIT or compiled-call gate was loosened.
+
+  Measured on the VM (`/root/slag-regexp1` = `98c77d5f` vs `/root/slag-derived1`):
+
+  - derived probe 14 interleaved reps: jit min 522.05→508.29 ms (−2.6%), med
+    572.83→540.33 ms (−5.7%); jitless min 522.04→500.66 ms (−4.1%), med
+    549.68→539.48 ms (−1.9%).
+  - default-derived probe: jit min 251.21→231.54 ms (−7.8%), med 264.51→242.71 ms
+    (−8.2%); jitless min 255.38→240.96 ms (−5.7%), med 274.70→255.69 ms (−6.9%).
+  - census (derived probe): `nested_construct_ok` 0→200000, `ctor_derived` and
+    `pool_ctor_slow` 200000→0, `pool_take` 400001→200001 (the superclass construct
+    still takes a pooled Vm through `pool_ctor_cert`).
+  - controls: `opcost.js` jit/jitless within ±0.5% min; corpus16 jit min −1.9%;
+    corpus16 jitless 6-rep +4.6% flagged, 15-rep recheck +2.0% min / +0.9% med
+    (layout swing, no derived activity). Octane `box2d`/`typescript` census
+    `ctor_derived=0` on both binaries, so scored rows are unaffected.
+  - tests: 8 new IR tests in `crates/runtime/src/ir/tests.rs` (gate split,
+    fields/private methods/initializers, default constructors, this-before-super
+    TDZ recovery, return rules, super throw/try/catch, tail body, GC stress).
+    Gates: crux 320, runtime 1269, jit 440, corpus 83 rows `mismatches=0`,
+    clippy/fmt clean.

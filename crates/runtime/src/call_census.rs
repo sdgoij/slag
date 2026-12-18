@@ -42,10 +42,10 @@ pub(crate) const CTOR_RESUMABLE: usize = 31;
 pub(crate) const CTOR_LEXICAL: usize = 32;
 pub(crate) const CTOR_METHOD: usize = 33;
 pub(crate) const CTOR_FIELD_INIT: usize = 34;
-pub(crate) const CTOR_DERIVED: usize = 35;
-// Slots 36, 37, and 52 are retired (`ctor_fields`, `ctor_private_methods`,
-// `ctor_decorators`); their names stay in `NAMES` so the printed schema keeps
-// its indices.
+// Slot 35 (`ctor_derived`) is retired: derived constructors now run on the
+// nested construct lane. Slots 36, 37, and 52 are retired too (`ctor_fields`,
+// `ctor_private_methods`, `ctor_decorators`); their names stay in `NAMES` so
+// the printed schema keeps its indices.
 pub(crate) const CTOR_ENV_AST: usize = 38;
 pub(crate) const CTOR_ENV_IR: usize = 39;
 pub(crate) const CTOR_INELIGIBLE: usize = 40;

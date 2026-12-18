@@ -1714,3 +1714,397 @@ fn nested_construct_class_fields_survive_gc_stress() {
     );
     assert_eq!(result.as_number(), Some(156.0));
 }
+
+/// A derived constructor's body is an env-path IR (its `super()` bails scope
+/// certification): the construct gate admits `Step::SuperCall`, while the
+/// plain-call gate keeps excluding it.
+#[test]
+fn nested_construct_derived_gate_admits_super_call_but_not_plain_calls() {
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    let sample = agent
+        .run_script("(class D extends Object { constructor(x) { super(x); } })")
+        .expect("the derived class sample");
+    let ValueKind::Function(function) = sample.kind() else {
+        panic!("the script must return a constructor");
+    };
+    let record = agent
+        .ecma_function(&function.id())
+        .expect("the derived constructor record");
+    let ir = record.ir.as_ref().expect("a compiled constructor body");
+    assert!(
+        ir.scope.is_none(),
+        "a super()-calling constructor stays on the env path"
+    );
+    assert!(
+        !ir.nested_call_eligible(),
+        "the plain-call gate must keep excluding SuperCall"
+    );
+    assert!(
+        ir.nested_construct_eligible(),
+        "the construct gate must admit SuperCall"
+    );
+}
+
+/// A derived constructor with explicit `super(...)` runs nested on the
+/// caller's Vm: field initializers (public/private) initialize the super
+/// result in order, body closures capture `this`, and the caller's try/for-of
+/// state survives.
+#[test]
+fn nested_construct_derived_super_fields_and_methods() {
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    let result = agent
+        .run_script(
+            "(function () {\n\
+                 var order = [];\n\
+                 class Base {\n\
+                     constructor(x) { order.push('base:' + x); this.baseX = x; }\n\
+                     describe() { return 'base:' + this.baseX; }\n\
+                 }\n\
+                 class Derived extends Base {\n\
+                     a = 1;\n\
+                     b = this.a + 2;\n\
+                     #secret = 10;\n\
+                     #priv() { return this.#secret + 1; }\n\
+                     fn = function () { return this.a; };\n\
+                     arrow = (m) => m + this.#secret;\n\
+                     constructor(x) {\n\
+                         order.push('pre');\n\
+                         super(x);\n\
+                         order.push('post:' + this.baseX);\n\
+                         this.y = x * 2;\n\
+                         this.closed = () => this.y + this.baseX;\n\
+                     }\n\
+                     readSecret() { return this.#priv(); }\n\
+                 }\n\
+                 var out = [];\n\
+                 try {\n\
+                     for (var i of [2, 3]) {\n\
+                         var d = new Derived(i);\n\
+                         out.push(d.a + ':' + d.b + ':' + d.y + ':' + d.baseX\n\
+                             + ':' + d.closed() + ':' + d.arrow(1) + ':'\n\
+                             + d.readSecret() + ':' + d.fn.name + ':'\n\
+                             + d.describe());\n\
+                         if (i === 3) throw { tag: 'stop' };\n\
+                     }\n\
+                 } catch (e) { out.push('caught:' + e.tag); }\n\
+                 return order.join(',') + '|' + out.join(',');\n\
+             })()",
+        )
+        .expect("the derived-fields construct script");
+    assert!(
+        super::vm::test_nested_construct_count() >= 2,
+        "the derived constructor must run on the nested construct lane"
+    );
+    assert_eq!(
+        result.as_string().map(|s| s.to_string_lossy()),
+        Some(
+            "pre,base:2,post:2,pre,base:3,post:3|1:3:4:2:6:11:11:fn:base:2,1:3:6:3:9:11:11:fn:base:3,caught:stop"
+                .to_string()
+        )
+    );
+}
+
+/// Default derived constructors (synthesized and `super(...args)`) construct
+/// the superclass with the original arguments and newTarget, then initialize
+/// the class's own instance fields.
+#[test]
+fn nested_construct_derived_default_constructors() {
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    let result = agent
+        .run_script(
+            "(function () {\n\
+                 var order = [];\n\
+                 class Base {\n\
+                     constructor(a, b) { order.push('base:' + a + ':' + b); this.a = a; this.b = b; }\n\
+                     sum() { return this.a + this.b; }\n\
+                 }\n\
+                 class Plain extends Base {}\n\
+                 class DefaultFields extends Base {\n\
+                     x = 5;\n\
+                     y = this.x + 1;\n\
+                 }\n\
+                 class ExplicitDefault extends Base {\n\
+                     z = 7;\n\
+                     constructor(...args) { super(...args); }\n\
+                 }\n\
+                 function F(a, b) { order.push('F:' + a + ':' + b); this.a = a; this.b = b; }\n\
+                 class Redirect extends Base {}\n\
+                 Object.setPrototypeOf(Redirect, F);\n\
+                 var p = new Plain(8, 9);\n\
+                 var d = new DefaultFields(2, 3);\n\
+                 var e = new ExplicitDefault(4, 6);\n\
+                 var r = new Redirect(10, 4);\n\
+                 return order.join(',') + '|' + p.sum() + ':' + (p instanceof Plain)\n\
+                     + '|' + d.x + ':' + d.y + ':' + d.sum()\n\
+                     + '|' + e.z + ':' + e.sum() + ':' + (e instanceof Base)\n\
+                     + ':' + (e instanceof ExplicitDefault)\n\
+                     + '|' + r.a + ':' + r.b;\n\
+             })()",
+        )
+        .expect("the default-derived construct script");
+    assert!(
+        super::vm::test_nested_construct_count() >= 4,
+        "derived default constructors must run on the nested construct lane"
+    );
+    assert_eq!(
+        result.as_string().map(|s| s.to_string_lossy()),
+        Some("base:8:9,base:2:3,base:4:6,F:10:4|17:true|5:6:5|7:10:true:true|10:4".to_string())
+    );
+}
+
+/// Reading `this` before `super()` throws a ReferenceError (TDZ), whether the
+/// constructor catches it or it escapes to the caller; the caller's try/for-of
+/// state and subsequent constructions stay intact.
+#[test]
+fn nested_construct_derived_this_before_super_throws_and_recovers() {
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    let result = agent
+        .run_script(
+            "(function () {\n\
+                 class Base { constructor(x) { this.x = x; } }\n\
+                 class Caught extends Base {\n\
+                     constructor(v) {\n\
+                         var result = 'none';\n\
+                         try { this.x; } catch (e) { result = (e instanceof ReferenceError) ? 'ref' : 'other'; }\n\
+                         super(v);\n\
+                         this.done = result;\n\
+                     }\n\
+                 }\n\
+                 class Uncaught extends Base {\n\
+                     constructor(v) { var pre = this.x; super(v); this.v = pre; }\n\
+                 }\n\
+                 var out = [];\n\
+                 try {\n\
+                     var c = new Caught(1);\n\
+                     out.push('ok:' + c.x + ':' + c.done);\n\
+                     for (var i of [2, 3]) {\n\
+                         if (i === 2) {\n\
+                             try { new Uncaught(i); out.push('bad'); }\n\
+                             catch (e) { out.push('uncaught:' + ((e instanceof ReferenceError) ? 'ref' : 'other')); }\n\
+                         } else {\n\
+                             var d = new Caught(i);\n\
+                             out.push('d:' + d.x + ':' + d.done);\n\
+                         }\n\
+                     }\n\
+                     throw { tag: 'caller' };\n\
+                 } catch (e) { out.push('outer:' + e.tag); }\n\
+                 var c2 = new Caught(4);\n\
+                 out.push('after:' + c2.x + ':' + c2.done);\n\
+                 return out.join(',');\n\
+             })()",
+        )
+        .expect("the derived TDZ script");
+    assert!(
+        super::vm::test_nested_construct_count() >= 3,
+        "derived constructors must run on the nested construct lane"
+    );
+    assert_eq!(
+        result.as_string().map(|s| s.to_string_lossy()),
+        Some("ok:1:ref,uncaught:ref,d:3:ref,outer:caller,after:4:ref".to_string())
+    );
+}
+
+/// Derived constructors' completion rules: an object wins, `undefined` and
+/// normal completion return the `super()`-bound `this`, any other primitive is
+/// a TypeError, and a derived constructor that never binds `this` throws a
+/// ReferenceError. The certified (no-super-syntax) and AST arms are covered.
+#[test]
+fn nested_construct_derived_return_rules() {
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    let result = agent
+        .run_script(
+            "(function () {\n\
+                 class Base { constructor(x) { this.x = x; } }\n\
+                 class RetObj extends Base { constructor(x) { super(x); this.y = 1; return { tag: 'obj', x: x }; } }\n\
+                 class RetUndef extends Base { constructor(x) { super(x); this.y = 2; return undefined; } }\n\
+                 class RetPrim extends Base { constructor(x) { super(x); return 5; } }\n\
+                 class RetSuper extends Base { constructor(x) { return super(x); } }\n\
+                 class NoSuperUndef extends Base { constructor() { return undefined; } }\n\
+                 class NoSuperObj extends Base { constructor() { return { tag: 'nso' }; } }\n\
+                 class NoSuperThis extends Base { constructor() { return this; } }\n\
+                 class NoSuperFields extends Base {\n\
+                     f = 1;\n\
+                     constructor() { var self = { v: 5 }; return { tag: 'nsf', get: () => self.v + 1 }; }\n\
+                 }\n\
+                 class NoSuperFieldsUndef extends Base {\n\
+                     f = 1;\n\
+                     constructor() { var self = 1; var g = () => self; return undefined; }\n\
+                 }\n\
+                 var o = new RetObj(1);\n\
+                 var u = new RetUndef(3);\n\
+                 var r = new RetSuper(4);\n\
+                 var prim = 'none';\n\
+                 try { new RetPrim(5); } catch (e) { prim = (e instanceof TypeError) ? 'type' : 'other'; }\n\
+                 var nsu = 'none';\n\
+                 try { new NoSuperUndef(); } catch (e) { nsu = (e instanceof ReferenceError) ? 'ref' : 'other'; }\n\
+                 var nst = 'none';\n\
+                 try { new NoSuperThis(); } catch (e) { nst = (e instanceof ReferenceError) ? 'ref' : 'other'; }\n\
+                 var nsf = new NoSuperFields();\n\
+                 var nsuf = 'none';\n\
+                 try { new NoSuperFieldsUndef(); } catch (e) { nsuf = (e instanceof ReferenceError) ? 'ref' : 'other'; }\n\
+                 var nso = new NoSuperObj().tag;\n\
+                 return [o.tag, o.x, o.y, u.x, u.y, r.x, (r instanceof RetSuper),\n\
+                     prim, nsu, nst, nsf.tag, nsf.get(), nsuf, nso].join(':');\n\
+             })()",
+        )
+        .expect("the derived return-rules script");
+    assert!(
+        super::vm::test_nested_construct_count() >= 5,
+        "derived constructors must run on the nested construct lane"
+    );
+    assert_eq!(
+        result.as_string().map(|s| s.to_string_lossy()),
+        Some("obj:1::3:2:4:true:type:ref:ref:nsf:6:ref:nso".to_string())
+    );
+}
+
+/// A throwing superclass construct aborts the derived constructor before field
+/// initialization, propagates to the caller, and subsequent constructions and
+/// the caller's for-of/try state stay intact; a `super()` inside a
+/// constructor try/catch can be caught and returned from.
+#[test]
+fn nested_construct_derived_super_throw_and_try_catch() {
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    let result = agent
+        .run_script(
+            "(function () {\n\
+                 var order = [];\n\
+                 function mark() { order.push('field'); return 1; }\n\
+                 class Base {\n\
+                     constructor(v) { order.push('base:' + v); if (v === 2) throw { tag: 'super' }; this.v = v; }\n\
+                 }\n\
+                 class Derived extends Base {\n\
+                     f = mark();\n\
+                     constructor(v) { order.push('ctor:' + v); super(v); this.v = v; }\n\
+                 }\n\
+                 class CatchSuper extends Base {\n\
+                     constructor(v) {\n\
+                         try { super(v); } catch (e) { return { caught: e.tag }; }\n\
+                     }\n\
+                 }\n\
+                 var out = [];\n\
+                 for (var i of [1, 2]) {\n\
+                     out.push('pre:' + i);\n\
+                     try {\n\
+                         var d = new Derived(i);\n\
+                         out.push('made:' + d.v + ':' + d.f);\n\
+                     } catch (e) { out.push('caught:' + e.tag); }\n\
+                 }\n\
+                 var ok = new Derived(5);\n\
+                 var cs = new CatchSuper(2);\n\
+                 var cs2 = new CatchSuper(3);\n\
+                 out.push('catchsuper:' + cs.caught + ':' + cs2.v + ':' + (cs2 instanceof CatchSuper));\n\
+                 return order.join(',') + '|' + out.join(',') + '|' + ok.v + ':' + ok.f;\n\
+             })()",
+        )
+        .expect("the derived super-throw script");
+    assert!(
+        super::vm::test_nested_construct_count() >= 4,
+        "derived constructors must run on the nested construct lane"
+    );
+    assert_eq!(
+        result.as_string().map(|s| s.to_string_lossy()),
+        Some(
+            "ctor:1,base:1,field,ctor:2,base:2,ctor:5,base:5,field,base:2,base:3|pre:1,made:1:1,pre:2,caught:super,catchsuper:super:3:true|5:1"
+                .to_string()
+        )
+    );
+}
+
+/// A derived constructor body ending in a tail call installs the nested
+/// preserve-floor and returns the tail-called object through the derived
+/// object-return rule.
+#[test]
+fn nested_construct_derived_with_tail_body() {
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    let sample = agent
+        .run_script(
+            "(class TailDerived extends Object { constructor(x) { super(x); return finish(this.x + 1); } })",
+        )
+        .expect("the derived tail-body class sample");
+    let ValueKind::Function(function) = sample.kind() else {
+        panic!("the script must return a constructor");
+    };
+    {
+        let record = agent
+            .ecma_function(&function.id())
+            .expect("the constructor record");
+        let ir = record.ir.as_ref().expect("a compiled constructor body");
+        assert!(
+            ir.has_tail_frame_replacement(),
+            "the return-position call must lower to a tail-call step"
+        );
+        assert!(
+            ir.nested_construct_eligible(),
+            "the construct gate must admit a tail body"
+        );
+    }
+    let result = agent
+        .run_script(
+            "(function () {\n\
+                 function finish(v) { return { out: v }; }\n\
+                 class Base { constructor(x) { this.x = x; } }\n\
+                 class TailDerived extends Base {\n\
+                     a = 10;\n\
+                     constructor(x) { super(x); this.a = x; return finish(this.a + 1); }\n\
+                 }\n\
+                 var r = new TailDerived(4);\n\
+                 return r.out + '|' + (r instanceof TailDerived);\n\
+             })()",
+        )
+        .expect("the derived tail-body script");
+    assert!(
+        super::vm::test_nested_construct_count() >= 1,
+        "the derived tail constructor must run on the nested construct lane"
+    );
+    assert_eq!(
+        result.as_string().map(|s| s.to_string_lossy()),
+        Some("5|false".to_string())
+    );
+}
+
+/// A derived constructor with class fields, private fields, and closures
+/// survives GC stress on the nested construct lane, with `this` and the
+/// FunctionEnv rooted across field initialization and the body.
+#[test]
+fn nested_construct_derived_survive_gc_stress() {
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    agent.set_gc_stress(true);
+    let result = agent.run_script(
+        "(function () {\n\
+             function make(v) { return { v: v + 1 }; }\n\
+             class Base { constructor(x) { this.x = x; } }\n\
+             class D extends Base {\n\
+                 tag = 'd' + 1;\n\
+                 obj = make(4);\n\
+                 #n = 9;\n\
+                 constructor(x) {\n\
+                     super(x);\n\
+                     this.fn = () => x + this.#n;\n\
+                 }\n\
+                 read() { return this.#n; }\n\
+             }\n\
+             var total = 0;\n\
+             for (var i = 0; i < 8; i++) {\n\
+                 var d = new D(i);\n\
+                 total += d.obj.v + d.fn() + d.tag.length + d.x + d.read();\n\
+             }\n\
+             return total;\n\
+         })()",
+    );
+    agent.set_gc_stress(false);
+    let result = result.expect("the gc-stress derived script");
+    assert!(
+        super::vm::test_nested_construct_count() >= 8,
+        "derived constructors must run on the nested construct lane"
+    );
+    assert_eq!(result.as_number(), Some(256.0));
+}

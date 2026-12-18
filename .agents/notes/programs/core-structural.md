@@ -313,10 +313,24 @@ phase-1 expectation are revised.
   unchanged (`ctor_fields` was already 0 there; builtin `ctor_non_ecma` and
   derived `SuperCall` remain pooled). `NestedFloor`-behind-`Vm::cold` tested and
   reverted (own_read jitless +5%); `Vm` stays 1088 B. Gates green.
-- **Phase 6 status**: pooled-Vm call/construct lanes are closed for every scored
-  row (`pool_take=1` from eval/script entries); remaining declines are derived
-  `SuperCall` constructors, builtin constructors, class-field initializers,
-  generators/async, cross-realm, debug-attached, terminating, and eval/module
-  entries. **Phase 7 (P3) follow-up landed 2026-12-18** (see above). **Next**:
-  the remaining derived-constructor/`SuperCall` lane; keep the pinned-baseline
-  gate.
+- **Phase 6 slice 5 landed 2026-12-18**: derived constructors nested (both the
+  env/AST branch for any body with `super()` — `allow_super = false` keeps
+  class constructors off scope certification — and the certified branch for
+  derived bodies without super syntax plus default-derived constructors):
+  uninitialized `this`/TDZ slot, `FunctionEnv` with `new_target == callee`,
+  `current_new_target` set on the env branch, `SuperCall` binding this and
+  initializing instance elements, spec return rules, new
+  `nested_construct_eligible` + `construct_gate` admitting `SuperCall` while
+  plain-call/same-stack gates keep excluding it. `ctor_derived` slot retired.
+  Derived probe jit −2.6% min / −5.7% med, jitless −4.1% / −1.9%; default
+  derived probe −5.7 to −8.2%; `pool_ctor_slow`/`ctor_derived` 200k→0,
+  `nested_construct_ok` 0→200k; scored rows unaffected (`ctor_derived=0`).
+  Gates green (runtime 1269).
+- **Phase 6 status**: pooled-Vm call and construct lanes are closed for every
+  scored row (`pool_take=1` from eval/script entries) and for the derived
+  constructor shapes (slice 5 above). Remaining declines: builtin constructors,
+  class-field-initializer constructors, generators/async, cross-realm,
+  debug-attached, terminating, and eval/module entries. **Phase 7 (P3) follow-up
+  landed 2026-12-18** (see above). **Next**: builtin constructors,
+  class-field-initializer constructors, generators/async, or
+  cross-realm/debug/terminating/eval entries; keep the pinned-baseline gate.
