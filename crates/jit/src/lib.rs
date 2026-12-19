@@ -13250,7 +13250,7 @@ run(); run(); run(); run(); run(); run(); run(); run(); run();";
         assert_eq!(engine.baseline_attempt_count(), 1);
         assert_eq!(engine.baseline_compiled_count(), 0);
 
-        let loop_body = make_body(
+        let mut loop_body = make_body(
             vec![
                 Step::Push(Value::Number(0.0)),
                 Step::InitLocal { slot: 1 },
@@ -13268,9 +13268,17 @@ run(); run(); run(); run(); run(); run(); run(); run(); run();";
             ],
             2,
         );
+        // A loop with a handler is still outside the baseline subset.
+        loop_body.handlers.push(runtime::ir::Handler {
+            start: 1,
+            try_end: 8,
+            catch: None,
+            finally: None,
+            finally_end: 8,
+        });
         assert!(
             engine.compile(&loop_body, &helpers_all()).is_some(),
-            "the existing tier must lower the backward jump"
+            "the existing tier must lower a handled loop"
         );
         assert_eq!(engine.baseline_attempt_count(), 2);
         assert_eq!(engine.baseline_compiled_count(), 0);
@@ -13745,6 +13753,589 @@ run(); run(); run(); run(); run(); run(); run(); run(); run();";
         assert_eq!(engine.baseline_compiled_count(), 0);
     }
 
+    #[cfg(all(target_arch = "x86_64", any(target_os = "windows", unix)))]
+    #[test]
+    fn baseline_supports_backward_and_self_jumps() {
+        let engine = JitEngine::with_opt(false).expect("isa").with_baseline(true);
+        let loop_body = make_body(
+            vec![
+                Step::Push(Value::Number(0.0)),
+                Step::InitLocal { slot: 1 },
+                Step::LoadLocal { slot: 1 },
+                Step::Push(Value::Number(1.0)),
+                Step::Binary(syntax::ast::BinaryOp::Add),
+                Step::StoreLocal { slot: 1 },
+                Step::LoadLocal { slot: 1 },
+                Step::Push(Value::Number(3.0)),
+                Step::Binary(syntax::ast::BinaryOp::LessThan),
+                Step::JumpIfFalse(11),
+                Step::Jump(2),
+                Step::LoadLocal { slot: 1 },
+                Step::Return,
+            ],
+            2,
+        );
+        let compiled = engine.compile(&loop_body, &helpers_all()).expect("lowers");
+        assert_eq!(engine.baseline_compiled_count(), 1);
+        assert_eq!(compiled.info.stack_usage, loop_body.max_stack);
+        let mut frame = vec![0u64; 2];
+        let (result, pending) = run_with_frame(&compiled, &mut frame);
+        assert!(!pending);
+        assert_eq!(result, Value::Number(3.0).bits());
+
+        // A self-jump compiles (the label fixes up to itself; never run).
+        let self_jump = make_body(vec![Step::Jump(0)], 0);
+        let engine = JitEngine::with_opt(false).expect("isa").with_baseline(true);
+        let compiled = engine.compile(&self_jump, &helpers_all()).expect("lowers");
+        assert_eq!(engine.baseline_compiled_count(), 1);
+        assert_ne!(compiled.info.entry, 0);
+    }
+
+    #[cfg(all(target_arch = "x86_64", any(target_os = "windows", unix)))]
+    #[test]
+    fn baseline_fast_loop_head_and_run_reg_body_direct() {
+        let engine = JitEngine::with_opt(false).expect("isa").with_baseline(true);
+        let body = make_body(
+            vec![
+                Step::Push(Value::Number(0.0)),
+                Step::InitLocal { slot: 0 },
+                Step::Push(Value::Number(0.0)),
+                Step::InitLocal { slot: 1 },
+                Step::FastLoopBind {
+                    var: runtime::ir::FastLoopVar::Slot(0),
+                    num: Some(1),
+                },
+                Step::JumpIfLtImm {
+                    slot: 0,
+                    imm: 5.0,
+                    target: 8,
+                },
+                Step::RunRegBody {
+                    ops: vec![runtime::ir::LeafOp::BinStoreNum {
+                        op: syntax::ast::BinaryOp::Add,
+                        slot: 1,
+                        rhs: runtime::ir::NumRhs::Counter,
+                    }]
+                    .into_boxed_slice(),
+                },
+                Step::FastLoopHead {
+                    var: runtime::ir::FastLoopVar::Counter,
+                    op: syntax::ast::BinaryOp::LessThan,
+                    limit: runtime::ir::RelLimit::Imm(5.0),
+                    inc: syntax::ast::UpdateOp::Increment,
+                    body_start: 6,
+                    after: 8,
+                },
+                Step::FastLoopStore {
+                    var: runtime::ir::FastLoopVar::Slot(0),
+                    num: Some(1),
+                },
+                Step::NormalizeCompletion,
+                Step::LoadLocal { slot: 1 },
+                Step::Return,
+            ],
+            2,
+        );
+        let compiled = engine.compile(&body, &helpers_all()).expect("lowers");
+        assert_eq!(engine.baseline_compiled_count(), 1);
+        assert_eq!(compiled.info.stack_usage, body.max_stack + 4);
+        let mut frame = vec![0u64; 2];
+        let (result, pending) = run_with_frame(&compiled, &mut frame);
+        assert!(!pending);
+        assert_eq!(result, Value::Number(10.0).bits());
+
+        // BinStoreNum with the CounterImm rhs recipe (sum of 2*i).
+        let body = make_body(
+            vec![
+                Step::Push(Value::Number(0.0)),
+                Step::InitLocal { slot: 0 },
+                Step::Push(Value::Number(0.0)),
+                Step::InitLocal { slot: 1 },
+                Step::FastLoopBind {
+                    var: runtime::ir::FastLoopVar::Slot(0),
+                    num: Some(1),
+                },
+                Step::JumpIfLtImm {
+                    slot: 0,
+                    imm: 5.0,
+                    target: 8,
+                },
+                Step::RunRegBody {
+                    ops: vec![runtime::ir::LeafOp::BinStoreNum {
+                        op: syntax::ast::BinaryOp::Add,
+                        slot: 1,
+                        rhs: runtime::ir::NumRhs::CounterImm {
+                            op: syntax::ast::BinaryOp::Mul,
+                            imm: 2.0,
+                        },
+                    }]
+                    .into_boxed_slice(),
+                },
+                Step::FastLoopHead {
+                    var: runtime::ir::FastLoopVar::Counter,
+                    op: syntax::ast::BinaryOp::LessThan,
+                    limit: runtime::ir::RelLimit::Imm(5.0),
+                    inc: syntax::ast::UpdateOp::Increment,
+                    body_start: 6,
+                    after: 8,
+                },
+                Step::FastLoopStore {
+                    var: runtime::ir::FastLoopVar::Slot(0),
+                    num: Some(1),
+                },
+                Step::NormalizeCompletion,
+                Step::LoadLocal { slot: 1 },
+                Step::Return,
+            ],
+            2,
+        );
+        let compiled = engine.compile(&body, &helpers_all()).expect("lowers");
+        assert_eq!(engine.baseline_compiled_count(), 2);
+        let mut frame = vec![0u64; 2];
+        let (result, pending) = run_with_frame(&compiled, &mut frame);
+        assert!(!pending);
+        assert_eq!(result, Value::Number(20.0).bits());
+
+        // BinStoreInt with the plain Counter rhs (the wrapping i32 lane).
+        let body = make_body(
+            vec![
+                Step::Push(Value::Number(0.0)),
+                Step::InitLocal { slot: 0 },
+                Step::Push(Value::Number(0.0)),
+                Step::InitLocal { slot: 1 },
+                Step::FastLoopBind {
+                    var: runtime::ir::FastLoopVar::Slot(0),
+                    num: Some(1),
+                },
+                Step::JumpIfLtImm {
+                    slot: 0,
+                    imm: 5.0,
+                    target: 8,
+                },
+                Step::RunRegBody {
+                    ops: vec![runtime::ir::LeafOp::BinStoreInt {
+                        op: syntax::ast::BinaryOp::Add,
+                        slot: 1,
+                        rhs: runtime::ir::IntRhs::Counter,
+                        mask: -1,
+                    }]
+                    .into_boxed_slice(),
+                },
+                Step::FastLoopHead {
+                    var: runtime::ir::FastLoopVar::Counter,
+                    op: syntax::ast::BinaryOp::LessThan,
+                    limit: runtime::ir::RelLimit::Imm(5.0),
+                    inc: syntax::ast::UpdateOp::Increment,
+                    body_start: 6,
+                    after: 8,
+                },
+                Step::FastLoopStore {
+                    var: runtime::ir::FastLoopVar::Slot(0),
+                    num: Some(1),
+                },
+                Step::NormalizeCompletion,
+                Step::LoadLocal { slot: 1 },
+                Step::Return,
+            ],
+            2,
+        );
+        let compiled = engine.compile(&body, &helpers_all()).expect("lowers");
+        assert_eq!(engine.baseline_compiled_count(), 3);
+        let mut frame = vec![0u64; 2];
+        let (result, pending) = run_with_frame(&compiled, &mut frame);
+        assert!(!pending);
+        assert_eq!(result, Value::Number(10.0).bits());
+    }
+
+    #[cfg(all(target_arch = "x86_64", any(target_os = "windows", unix)))]
+    #[test]
+    fn baseline_counter_loop_and_register_loop_body_direct() {
+        let engine = JitEngine::with_opt(false).expect("isa").with_baseline(true);
+        // `var i = 0; var n = 0; for (; i < 1000; i++) { n += i }` on the
+        // accumulator path (FastLoopBind / FastLoopHead Counter).
+        let counter_loop = make_body(
+            vec![
+                Step::ResetCompletion,
+                Step::Push(Value::Number(0.0)),
+                Step::InitLocal { slot: 0 },
+                Step::Push(Value::Number(0.0)),
+                Step::InitLocal { slot: 1 },
+                Step::FastLoopBind {
+                    var: runtime::ir::FastLoopVar::Slot(0),
+                    num: None,
+                },
+                Step::JumpIfLtImm {
+                    slot: 0,
+                    imm: 1000.0,
+                    target: 12,
+                },
+                Step::LoadLocal { slot: 1 },
+                Step::PushAcc,
+                Step::Binary(syntax::ast::BinaryOp::Add),
+                Step::StoreLocal { slot: 1 },
+                Step::FastLoopHead {
+                    var: runtime::ir::FastLoopVar::Counter,
+                    op: syntax::ast::BinaryOp::LessThan,
+                    limit: runtime::ir::RelLimit::Imm(1000.0),
+                    inc: syntax::ast::UpdateOp::Increment,
+                    body_start: 7,
+                    after: 12,
+                },
+                Step::FastLoopStore {
+                    var: runtime::ir::FastLoopVar::Slot(0),
+                    num: None,
+                },
+                Step::NormalizeCompletion,
+                Step::LoadLocal { slot: 1 },
+                Step::Return,
+            ],
+            2,
+        );
+        let compiled = engine
+            .compile(&counter_loop, &helpers_all())
+            .expect("lowers");
+        assert_eq!(engine.baseline_compiled_count(), 1);
+        assert_eq!(compiled.info.stack_usage, counter_loop.max_stack + 4);
+        let mut frame = vec![0u64; 2];
+        let (result, pending) = run_with_frame(&compiled, &mut frame);
+        assert!(!pending);
+        assert_eq!(result, Value::Number(499_500.0).bits());
+
+        // `n = n + 1` in a register body (LoadReg + BinImmLocal + StoreReg).
+        let reg_loop = make_body(
+            vec![
+                Step::ResetCompletion,
+                Step::Push(Value::Number(0.0)),
+                Step::InitLocal { slot: 0 },
+                Step::FastLoopBind {
+                    var: runtime::ir::FastLoopVar::Slot(0),
+                    num: None,
+                },
+                Step::JumpIfLtImm {
+                    slot: 0,
+                    imm: 10.0,
+                    target: 7,
+                },
+                Step::RunRegBody {
+                    ops: vec![
+                        runtime::ir::LeafOp::LoadReg {
+                            slot: 1,
+                            tdz: false,
+                        },
+                        runtime::ir::LeafOp::BinImmLocal {
+                            op: syntax::ast::BinaryOp::Add,
+                            slot: 1,
+                            tdz: false,
+                            imm: 1.0,
+                        },
+                        runtime::ir::LeafOp::StoreReg {
+                            slot: 1,
+                            tdz: false,
+                        },
+                    ]
+                    .into_boxed_slice(),
+                },
+                Step::FastLoopHead {
+                    var: runtime::ir::FastLoopVar::Counter,
+                    op: syntax::ast::BinaryOp::LessThan,
+                    limit: runtime::ir::RelLimit::Imm(10.0),
+                    inc: syntax::ast::UpdateOp::Increment,
+                    body_start: 5,
+                    after: 7,
+                },
+                Step::FastLoopStore {
+                    var: runtime::ir::FastLoopVar::Slot(0),
+                    num: None,
+                },
+                Step::NormalizeCompletion,
+                Step::LoadLocal { slot: 1 },
+                Step::Return,
+            ],
+            2,
+        );
+        let compiled = engine.compile(&reg_loop, &helpers_all()).expect("lowers");
+        assert_eq!(engine.baseline_compiled_count(), 2);
+        assert_eq!(compiled.info.stack_usage, reg_loop.max_stack + 4);
+        let mut frame = vec![0u64; 2];
+        let (result, pending) = run_with_frame(&compiled, &mut frame);
+        assert!(!pending);
+        assert_eq!(result, Value::Number(10.0).bits());
+    }
+
+    #[cfg(all(target_arch = "x86_64", any(target_os = "windows", unix)))]
+    #[test]
+    fn baseline_loops_break_continue_match_interpreter() {
+        let source = "function sumFor(n) { \
+                        var s = 0; \
+                        for (var i = 0; i < n; i++) { \
+                          if (i === 2) continue; \
+                          if (i > 7) break; \
+                          s += i; \
+                        } \
+                        return s; \
+                      } \
+                      function sumWhile(n) { \
+                        var j = 0, t = 0; \
+                        while (j < n) { \
+                          j++; \
+                          if (j % 2 === 0) continue; \
+                          if (j > 5) break; \
+                          t += j; \
+                        } \
+                        return t; \
+                      } \
+                      function sumDo(n) { \
+                        var k = 0, u = 0; \
+                        do { k++; u += k; } while (k < n); \
+                        return u; \
+                      } \
+                      function nested(n) { \
+                        var total = 0; \
+                        for (var a = 0; a < n; a++) { \
+                          for (var b = 0; b < n; b++) { total += a * b; } \
+                        } \
+                        return total; \
+                      } \
+                      function run(n) { \
+                        return sumFor(n) + ':' + sumWhile(n) + ':' + sumDo(n) + ':' + nested(n); \
+                      } \
+                      var r = run(10); r = run(9); r = run(8); r = run(7); \
+                      r = run(6); r = run(5); r = run(4); r = run(3); \
+                      r = run(10); r = run(9); r = run(8); r = run(7); \
+                      r = run(6); r = run(5); r = run(4); r = run(3); \
+                      r;";
+        let interp = {
+            let mut agent = runtime::Agent::new();
+            agent.initialize_host_defined_realm().expect("realm");
+            agent.run_script(source).expect("interp runs")
+        };
+        let (baseline, _compiled, baseline_count, attempts) =
+            with_baseline_jit_agent_counts(|agent| agent.run_script(source).expect("runs"));
+        assert_eq!(
+            baseline, interp,
+            "baseline loops must match the interpreter"
+        );
+        assert!(attempts >= 1);
+        assert!(
+            baseline_count >= 4,
+            "the loop functions must take the baseline emitter ({baseline_count})"
+        );
+        let (default, default_compiled) =
+            with_jit_agent(|agent| agent.run_script(source).expect("runs"));
+        assert_eq!(default, interp, "default JIT must match the interpreter");
+        assert!(default_compiled >= 1);
+    }
+
+    #[cfg(all(target_arch = "x86_64", any(target_os = "windows", unix)))]
+    #[test]
+    fn baseline_loop_member_leaf_ops_match_interpreter() {
+        let source = "function fill(a, n) { \
+                        for (var i = 0; i < n; i++) { a[i] = i * 2; } \
+                        return 0; \
+                      } \
+                      function read(a, n) { \
+                        var s = 0; \
+                        for (var i = 0; i < n; i++) { s += a[i]; } \
+                        return s; \
+                      } \
+                      var arr = []; \
+                      var r = fill(arr, 10) + ':' + read(arr, 10) + ':' + arr[3]; \
+                      r = fill(arr, 9) + ':' + read(arr, 9) + ':' + arr[3]; \
+                      r = fill(arr, 8) + ':' + read(arr, 8) + ':' + arr[3]; \
+                      r = fill(arr, 7) + ':' + read(arr, 7) + ':' + arr[3]; \
+                      r = fill(arr, 10) + ':' + read(arr, 10) + ':' + arr[3]; \
+                      r = fill(arr, 9) + ':' + read(arr, 9) + ':' + arr[3]; \
+                      r = fill(arr, 8) + ':' + read(arr, 8) + ':' + arr[3]; \
+                      r = fill(arr, 7) + ':' + read(arr, 7) + ':' + arr[3]; \
+                      r = fill(arr, 10) + ':' + read(arr, 10) + ':' + arr[3]; \
+                      r = fill(arr, 9) + ':' + read(arr, 9) + ':' + arr[3]; \
+                      r = fill(arr, 8) + ':' + read(arr, 8) + ':' + arr[3]; \
+                      r = fill(arr, 7) + ':' + read(arr, 7) + ':' + arr[3]; \
+                      r;";
+        let interp = {
+            let mut agent = runtime::Agent::new();
+            agent.initialize_host_defined_realm().expect("realm");
+            agent.run_script(source).expect("interp runs")
+        };
+        let (baseline, _compiled, baseline_count, attempts) =
+            with_baseline_jit_agent_counts(|agent| agent.run_script(source).expect("runs"));
+        assert_eq!(
+            baseline, interp,
+            "baseline member loops must match the interpreter"
+        );
+        assert!(attempts >= 1);
+        assert!(
+            baseline_count >= 2,
+            "fill and read must take the baseline emitter ({baseline_count})"
+        );
+    }
+
+    #[cfg(all(target_arch = "x86_64", any(target_os = "windows", unix)))]
+    #[test]
+    fn baseline_numeric_and_member_loop_leaf_ops_match_interpreter() {
+        let source = "function intLoop(n) { \
+                        var s = 0; \
+                        for (var i = 0; i < n; i++) { s = (s + i) | 0; } \
+                        return s; \
+                      } \
+                      function remLoop(n) { \
+                        var r = 0; \
+                        for (var i = 1; i <= n; i++) { r = (r + i) % 7; } \
+                        return r; \
+                      } \
+                      function objLoop(o, n) { \
+                        var k = 0; \
+                        for (var i = 0; i < n; i++) { o.x += 2; k += 1; } \
+                        return k; \
+                      } \
+                      var o = { x: 1 }; \
+                      var r = 0; \
+                      r = intLoop(10) + remLoop(10) + objLoop(o, 3); \
+                      r = intLoop(9) + remLoop(9) + objLoop(o, 4); \
+                      r = intLoop(8) + remLoop(8) + objLoop(o, 5); \
+                      r = intLoop(7) + remLoop(7) + objLoop(o, 6); \
+                      r = intLoop(10) + remLoop(10) + objLoop(o, 3); \
+                      r = intLoop(9) + remLoop(9) + objLoop(o, 4); \
+                      r = intLoop(8) + remLoop(8) + objLoop(o, 5); \
+                      r = intLoop(7) + remLoop(7) + objLoop(o, 6); \
+                      r = intLoop(10) + remLoop(10) + objLoop(o, 3); \
+                      r = intLoop(9) + remLoop(9) + objLoop(o, 4); \
+                      r = intLoop(8) + remLoop(8) + objLoop(o, 5); \
+                      r = intLoop(7) + remLoop(7) + objLoop(o, 6); \
+                      r = r * 1000 + o.x; \
+                      r;";
+        let interp = {
+            let mut agent = runtime::Agent::new();
+            agent.initialize_host_defined_realm().expect("realm");
+            agent.run_script(source).expect("interp runs")
+        };
+        let (baseline, _compiled, baseline_count, attempts) =
+            with_baseline_jit_agent_counts(|agent| agent.run_script(source).expect("runs"));
+        assert_eq!(
+            baseline, interp,
+            "baseline numeric/member loops must match the interpreter"
+        );
+        assert!(attempts >= 1);
+        assert!(
+            baseline_count >= 3,
+            "intLoop, remLoop and objLoop must take baseline ({baseline_count})"
+        );
+    }
+
+    #[cfg(all(target_arch = "x86_64", any(target_os = "windows", unix)))]
+    #[test]
+    fn baseline_gc_stress_allocating_loop_matches_interpreter() {
+        // Each iteration concatenates a fresh string (a GC box), discarding
+        // the previous one. The short GC-stress run audits per-allocation
+        // rooting; the long normal run crosses ALLOC_BUDGET and forces the
+        // loop's safepoint collections.
+        let make_source = |n: u32| {
+            format!(
+                "function build(n) {{ \
+                    var t = 0; \
+                    for (var i = 0; i < n; i++) {{ t = 'a' + i; }} \
+                    return t; \
+                  }} \
+                  var r = ''; \
+                  r = build(4); r = build(5); r = build(6); r = build(7); \
+                  r = build(4); r = build(5); r = build(6); r = build(7); \
+                  r = build(4); r = build(5); r = build(6); r = build(7); \
+                  r = build(4); r = build(5); r = build(6); r = build(7); \
+                  r = build({n}); \
+                  r;"
+            )
+        };
+        for (n, gc_stress) in [(100u32, true), (10_000u32, false)] {
+            let source = make_source(n);
+            let interp_s = {
+                let mut agent = runtime::Agent::new();
+                agent.initialize_host_defined_realm().expect("realm");
+                let value = agent.run_script(&source).expect("interp runs");
+                value_string(value).unwrap_or_default()
+            };
+            assert_eq!(interp_s, format!("a{}", n - 1));
+            let mut baseline_s = String::new();
+            let (_baseline, _compiled, baseline_count, attempts) =
+                with_baseline_jit_agent_counts(|agent| {
+                    if gc_stress {
+                        agent.set_gc_stress(true);
+                    }
+                    let value = agent.run_script(&source).expect("runs");
+                    if gc_stress {
+                        agent.set_gc_stress(false);
+                    }
+                    baseline_s = value_string(value).unwrap_or_default();
+                    value
+                });
+            assert_eq!(
+                baseline_s, interp_s,
+                "baseline allocating loop must match the interpreter (n={n})"
+            );
+            assert!(attempts >= 1);
+            assert!(
+                baseline_count >= 1,
+                "build must take the baseline emitter ({baseline_count})"
+            );
+        }
+    }
+
+    #[test]
+    fn baseline_declines_loop_with_handler_and_falls_back() {
+        let source = "function guarded(n) { \
+                        var s = 0; \
+                        try { for (var i = 0; i < n; i++) s += i; } \
+                        catch (e) { return -1; } \
+                        return s; \
+                      } \
+                      var r = 0; \
+                      r = guarded(3); r = guarded(4); r = guarded(5); r = guarded(6); \
+                      r = guarded(3); r = guarded(4); r = guarded(5); r = guarded(6); \
+                      r = guarded(3); r = guarded(4); r = guarded(5); r = guarded(6); \
+                      r = guarded(3); r = guarded(4); r = guarded(5); r = guarded(6); \
+                      r;";
+        let interp = {
+            let mut agent = runtime::Agent::new();
+            agent.initialize_host_defined_realm().expect("realm");
+            agent.run_script(source).expect("interp runs")
+        };
+        let (value, compiled, baseline, attempts) =
+            with_baseline_jit_agent_counts(|agent| agent.run_script(source).expect("runs"));
+        assert_eq!(value, interp);
+        assert!(attempts >= 1, "baseline should be attempted");
+        assert_eq!(baseline, 0, "a handler body must stay on the existing tier");
+        assert!(compiled >= 1, "the existing tier must handle the body");
+    }
+
+    #[cfg(all(target_arch = "x86_64", any(target_os = "windows", unix)))]
+    #[test]
+    fn baseline_loop_declines_without_helpers() {
+        let engine = JitEngine::with_opt(false).expect("isa").with_baseline(true);
+        let loop_body = make_body(
+            vec![
+                Step::Push(Value::Number(0.0)),
+                Step::InitLocal { slot: 1 },
+                Step::LoadLocal { slot: 1 },
+                Step::Push(Value::Number(1.0)),
+                Step::Binary(syntax::ast::BinaryOp::Add),
+                Step::StoreLocal { slot: 1 },
+                Step::LoadLocal { slot: 1 },
+                Step::Push(Value::Number(3.0)),
+                Step::Binary(syntax::ast::BinaryOp::LessThan),
+                Step::JumpIfFalse(11),
+                Step::Jump(2),
+                Step::LoadLocal { slot: 1 },
+                Step::Return,
+            ],
+            2,
+        );
+        assert!(
+            engine.compile(&loop_body, &helpers_none()).is_none(),
+            "a loop needs the safepoint/error helpers"
+        );
+        assert_eq!(engine.baseline_attempt_count(), 1);
+        assert_eq!(engine.baseline_compiled_count(), 0);
+    }
+
     #[cfg(not(all(target_arch = "x86_64", any(target_os = "windows", unix))))]
     #[test]
     fn baseline_is_unavailable_on_this_arch() {
@@ -13935,5 +14526,923 @@ baseline_callee_saved_probe:
         };
         assert_eq!(mismatch, 0, "baseline clobbered a callee-saved register");
         assert!(!ctx.pending, "the helper call left a pending error");
+    }
+
+    #[cfg(all(target_arch = "x86_64", any(target_os = "windows", unix)))]
+    fn keep_loop_body(nullish: bool) -> CompiledBody {
+        let mut steps: Vec<Step> = vec![
+            Step::Push(Value::Number(0.0)),
+            Step::InitLocal { slot: 0 },
+            Step::Push(Value::Number(0.0)),
+            Step::InitLocal { slot: 1 },
+        ];
+        let head = steps.len();
+        steps.push(Step::LoadLocal { slot: 0 });
+        steps.push(Step::Push(Value::Number(100.0)));
+        steps.push(Step::Binary(syntax::ast::BinaryOp::LessThan));
+        let exit_patch = steps.len();
+        steps.push(Step::JumpIfFalse(0));
+        steps.push(Step::Push(if nullish {
+            Value::Null
+        } else {
+            Value::Number(1.0)
+        }));
+        steps.push(Step::Dup);
+        let keep_patch = steps.len();
+        steps.push(Step::JumpIfNullishKeep(0));
+        if nullish {
+            steps.push(Step::Pop);
+        } else {
+            steps.push(Step::LoadLocal { slot: 1 });
+            steps.push(Step::Binary(syntax::ast::BinaryOp::Add));
+            steps.push(Step::StoreLocal { slot: 1 });
+        }
+        steps.push(Step::LoadLocal { slot: 0 });
+        steps.push(Step::Push(Value::Number(1.0)));
+        steps.push(Step::Binary(syntax::ast::BinaryOp::Add));
+        steps.push(Step::StoreLocal { slot: 0 });
+        steps.push(Step::Jump(head));
+        let short = steps.len();
+        steps.push(Step::Pop);
+        steps.push(Step::Pop);
+        if nullish {
+            steps.push(Step::LoadLocal { slot: 1 });
+            steps.push(Step::Push(Value::Number(1.0)));
+            steps.push(Step::Binary(syntax::ast::BinaryOp::Add));
+            steps.push(Step::StoreLocal { slot: 1 });
+        }
+        steps.push(Step::LoadLocal { slot: 0 });
+        steps.push(Step::Push(Value::Number(1.0)));
+        steps.push(Step::Binary(syntax::ast::BinaryOp::Add));
+        steps.push(Step::StoreLocal { slot: 0 });
+        steps.push(Step::Jump(head));
+        let exit = steps.len();
+        steps.push(Step::LoadLocal { slot: 1 });
+        steps.push(Step::Return);
+        steps[exit_patch] = Step::JumpIfFalse(exit);
+        steps[keep_patch] = Step::JumpIfNullishKeep(short);
+        make_body(steps, 2)
+    }
+
+    #[cfg(all(target_arch = "x86_64", any(target_os = "windows", unix)))]
+    #[test]
+    fn baseline_optional_keep_steps_do_not_drift_in_loops() {
+        let baseline = JitEngine::with_opt(false).expect("isa").with_baseline(true);
+        for nullish in [false, true] {
+            let body = keep_loop_body(nullish);
+            let compiled = baseline
+                .compile(&body, &helpers_all())
+                .expect("baseline lowers");
+            assert_eq!(
+                run(&compiled, 2),
+                Value::Number(100.0).bits(),
+                "baseline stack drift (nullish={nullish})"
+            );
+        }
+        assert_eq!(baseline.baseline_compiled_count(), 2);
+        let per_step = JitEngine::with_opt(false).expect("isa");
+        for nullish in [false, true] {
+            let body = keep_loop_body(nullish);
+            let compiled = per_step
+                .compile(&body, &helpers_all())
+                .expect("per-step lowers");
+            assert_eq!(
+                run(&compiled, 2),
+                Value::Number(100.0).bits(),
+                "per-step stack drift (nullish={nullish})"
+            );
+        }
+    }
+
+    #[cfg(all(target_arch = "x86_64", any(target_os = "windows", unix)))]
+    #[test]
+    fn optional_chaining_loops_match_interpreter() {
+        let source = "function member(o, n) { \
+                        var s = 0; \
+                        for (var i = 0; i < n; i++) { \
+                          var v = o?.x; \
+                          s += (v === undefined ? 1 : v); \
+                          s += (o?.['y'] ?? 2); \
+                        } \
+                        return s; \
+                      } \
+                      function callm(o, n) { \
+                        var s = 0; \
+                        for (var i = 0; i < n; i++) { s += o?.m() ?? 3; } \
+                        return s; \
+                      } \
+                      var obj = { x: 4, y: 5, m: function () { return 6; } }; \
+                      var r = 0; \
+                      for (var k = 0; k < 20; k++) { \
+                        r += member(obj, 4) + member(null, 4) + member(undefined, 4); \
+                        r += callm(obj, 4) + callm(null, 4) + callm(undefined, 4); \
+                      } \
+                      r;";
+        let interp = {
+            let mut agent = runtime::Agent::new();
+            agent.initialize_host_defined_realm().expect("realm");
+            agent.run_script(source).expect("interp runs")
+        };
+        let (baseline, _compiled, _baseline, attempts) =
+            with_baseline_jit_agent_counts(|agent| agent.run_script(source).expect("runs"));
+        assert_eq!(baseline, interp, "baseline-forced optional chain mismatch");
+        assert!(attempts >= 1, "baseline was never attempted");
+        let (per, _per_compiled) =
+            with_per_step_jit_agent(|agent| agent.run_script(source).expect("runs"));
+        assert_eq!(per, interp, "per-step optional chain mismatch");
+        let (default, _default_compiled) =
+            with_jit_agent(|agent| agent.run_script(source).expect("runs"));
+        assert_eq!(default, interp, "default JIT optional chain mismatch");
+    }
+
+    #[cfg(all(target_arch = "x86_64", any(target_os = "windows", unix)))]
+    #[test]
+    fn baseline_declines_unprobed_leaf_jumps_and_return_acc() {
+        let engine = JitEngine::with_opt(false).expect("isa").with_baseline(true);
+        let forward = make_body(
+            vec![
+                Step::RunRegBody {
+                    ops: vec![
+                        runtime::ir::LeafOp::LoadConst(Value::Number(5.0)),
+                        runtime::ir::LeafOp::JumpIfFalsy(3),
+                        runtime::ir::LeafOp::LoadConst(Value::Number(9.0)),
+                        runtime::ir::LeafOp::StoreReg {
+                            slot: 0,
+                            tdz: false,
+                        },
+                    ]
+                    .into_boxed_slice(),
+                },
+                Step::LoadLocal { slot: 0 },
+                Step::Return,
+            ],
+            1,
+        );
+        let compiled = engine.compile(&forward, &helpers_all()).expect("lowers");
+        assert_eq!(engine.baseline_compiled_count(), 1);
+        assert_eq!(run(&compiled, 1), Value::Number(9.0).bits());
+
+        let cases: Vec<Vec<runtime::ir::LeafOp>> = vec![
+            vec![
+                runtime::ir::LeafOp::LoadConst(Value::Number(1.0)),
+                runtime::ir::LeafOp::Jump(0),
+            ],
+            vec![
+                runtime::ir::LeafOp::LoadConst(Value::Number(1.0)),
+                runtime::ir::LeafOp::LoadConst(Value::Number(2.0)),
+                runtime::ir::LeafOp::Jump(1),
+            ],
+            vec![
+                runtime::ir::LeafOp::LoadConst(Value::Number(1.0)),
+                runtime::ir::LeafOp::JumpIfFalsy(0),
+            ],
+            vec![
+                runtime::ir::LeafOp::LoadConst(Value::Number(1.0)),
+                runtime::ir::LeafOp::ReturnAcc,
+            ],
+        ];
+        for ops in cases {
+            let body = make_body(
+                vec![Step::RunRegBody {
+                    ops: ops.into_boxed_slice(),
+                }],
+                0,
+            );
+            let engine = JitEngine::with_opt(false).expect("isa").with_baseline(true);
+            let _ = engine.compile(&body, &helpers_all());
+            assert_eq!(engine.baseline_attempt_count(), 1);
+            assert_eq!(engine.baseline_compiled_count(), 0);
+        }
+    }
+
+    #[cfg(all(target_arch = "x86_64", any(target_os = "windows", unix)))]
+    #[test]
+    fn baseline_fast_loop_bind_coerces_non_number_num_slot() {
+        let body = make_body(
+            vec![
+                Step::Push(Value::Number(0.0)),
+                Step::InitLocal { slot: 0 },
+                Step::FastLoopBind {
+                    var: runtime::ir::FastLoopVar::Slot(0),
+                    num: Some(1),
+                },
+                Step::JumpIfLtImm {
+                    slot: 0,
+                    imm: 3.0,
+                    target: 6,
+                },
+                Step::RunRegBody {
+                    ops: vec![runtime::ir::LeafOp::BinStoreNum {
+                        op: syntax::ast::BinaryOp::Add,
+                        slot: 1,
+                        rhs: runtime::ir::NumRhs::Counter,
+                    }]
+                    .into_boxed_slice(),
+                },
+                Step::FastLoopHead {
+                    var: runtime::ir::FastLoopVar::Counter,
+                    op: syntax::ast::BinaryOp::LessThan,
+                    limit: runtime::ir::RelLimit::Imm(3.0),
+                    inc: syntax::ast::UpdateOp::Increment,
+                    body_start: 4,
+                    after: 6,
+                },
+                Step::FastLoopStore {
+                    var: runtime::ir::FastLoopVar::Slot(0),
+                    num: Some(1),
+                },
+                Step::LoadLocal { slot: 1 },
+                Step::Return,
+            ],
+            2,
+        );
+        let engine = JitEngine::with_opt(false).expect("isa").with_baseline(true);
+        let compiled = engine.compile(&body, &helpers_all()).expect("lowers");
+        assert_eq!(engine.baseline_compiled_count(), 1);
+        let mut frame = vec![0u64, Value::Boolean(true).bits()];
+        let (result, pending) = run_with_frame(&compiled, &mut frame);
+        assert!(!pending);
+        assert_eq!(result, Value::Number(3.0).bits());
+
+        let per_step = JitEngine::with_opt(false).expect("isa");
+        let compiled = per_step.compile(&body, &helpers_all()).expect("lowers");
+        let mut frame = vec![0u64, Value::Boolean(true).bits()];
+        let (result, pending) = run_with_frame(&compiled, &mut frame);
+        assert!(!pending);
+        assert_eq!(result, Value::Number(3.0).bits());
+    }
+
+    #[cfg(all(target_arch = "x86_64", any(target_os = "windows", unix)))]
+    #[test]
+    fn baseline_declines_invalid_member_slot_operands() {
+        for op in [
+            runtime::ir::LeafOp::StoreMemberComputedSlot {
+                object_slot: 0,
+                key: runtime::ir::RegOperand::Spilled,
+                value: runtime::ir::RegOperand::Acc,
+            },
+            runtime::ir::LeafOp::StoreMemberComputedSlot {
+                object_slot: 0,
+                key: runtime::ir::RegOperand::Acc,
+                value: runtime::ir::RegOperand::Ctx { depth: 1, index: 0 },
+            },
+        ] {
+            let body = make_body(
+                vec![Step::RunRegBody {
+                    ops: vec![op].into_boxed_slice(),
+                }],
+                1,
+            );
+            assert!(
+                crate::baseline::compile(&body, &helpers_all()).is_none(),
+                "baseline must decline the unsupported operand"
+            );
+            let engine = JitEngine::with_opt(false).expect("isa").with_baseline(true);
+            let _ = engine.compile(&body, &helpers_all());
+            assert_eq!(engine.baseline_attempt_count(), 1);
+            assert_eq!(engine.baseline_compiled_count(), 0);
+        }
+    }
+
+    #[cfg(all(target_arch = "x86_64", any(target_os = "windows", unix)))]
+    #[test]
+    fn baseline_safepoint_probe_runs_at_loop_back_edge() {
+        static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        extern "C" fn counting_safepoint(_ctx: *mut c_void) -> u64 {
+            CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Value::Undefined.bits()
+        }
+        CALLS.store(0, std::sync::atomic::Ordering::SeqCst);
+        let mut helpers = helpers_all();
+        helpers.gc_safepoint = Some(counting_safepoint);
+        let engine = JitEngine::with_opt(false).expect("isa").with_baseline(true);
+        let body = make_body(
+            vec![
+                Step::Push(Value::Number(0.0)),
+                Step::InitLocal { slot: 1 },
+                Step::LoadLocal { slot: 1 },
+                Step::Push(Value::Number(1.0)),
+                Step::Binary(syntax::ast::BinaryOp::Add),
+                Step::StoreLocal { slot: 1 },
+                Step::LoadLocal { slot: 1 },
+                Step::Push(Value::Number(100.0)),
+                Step::Binary(syntax::ast::BinaryOp::LessThan),
+                Step::JumpIfFalse(11),
+                Step::Jump(2),
+                Step::LoadLocal { slot: 1 },
+                Step::Return,
+            ],
+            2,
+        );
+        let compiled = engine.compile(&body, &helpers).expect("lowers");
+        assert_eq!(engine.baseline_compiled_count(), 1);
+        assert_eq!(compiled.info.stack_usage, body.max_stack);
+        let mut frame = vec![0u64; 2];
+        let mut stack = vec![0u64; 65];
+        let mut ctx = bare_test_ctx();
+        ctx.gc_ticks = 2;
+        // SAFETY: the frame/stack buffers and context outlive the call.
+        let result = unsafe {
+            compiled.call(
+                frame.as_mut_ptr(),
+                stack.as_mut_ptr(),
+                (&mut ctx as *mut runtime::jit::JitCallContext) as *mut c_void,
+            )
+        };
+        assert!(!ctx.pending);
+        assert_eq!(result, Value::Number(100.0).bits());
+        assert!(
+            CALLS.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+            "the loop safepoint never ran"
+        );
+
+        // A fused loop head carries its own probe (one per iteration).
+        CALLS.store(0, std::sync::atomic::Ordering::SeqCst);
+        let fast_body = make_body(
+            vec![
+                Step::Push(Value::Number(0.0)),
+                Step::InitLocal { slot: 0 },
+                Step::Push(Value::Number(0.0)),
+                Step::InitLocal { slot: 1 },
+                Step::FastLoopBind {
+                    var: runtime::ir::FastLoopVar::Slot(0),
+                    num: None,
+                },
+                Step::JumpIfLtImm {
+                    slot: 0,
+                    imm: 10.0,
+                    target: 11,
+                },
+                Step::LoadLocal { slot: 1 },
+                Step::PushAcc,
+                Step::Binary(syntax::ast::BinaryOp::Add),
+                Step::StoreLocal { slot: 1 },
+                Step::FastLoopHead {
+                    var: runtime::ir::FastLoopVar::Counter,
+                    op: syntax::ast::BinaryOp::LessThan,
+                    limit: runtime::ir::RelLimit::Imm(10.0),
+                    inc: syntax::ast::UpdateOp::Increment,
+                    body_start: 6,
+                    after: 11,
+                },
+                Step::FastLoopStore {
+                    var: runtime::ir::FastLoopVar::Slot(0),
+                    num: None,
+                },
+                Step::LoadLocal { slot: 1 },
+                Step::Return,
+            ],
+            2,
+        );
+        let compiled = engine.compile(&fast_body, &helpers).expect("lowers");
+        assert_eq!(engine.baseline_compiled_count(), 2);
+        assert_eq!(compiled.info.stack_usage, fast_body.max_stack + 4);
+        let mut frame = vec![0u64; 2];
+        let mut stack = vec![0u64; 65];
+        let mut ctx = bare_test_ctx();
+        ctx.gc_ticks = 2;
+        // SAFETY: the frame/stack buffers and context outlive the call.
+        let result = unsafe {
+            compiled.call(
+                frame.as_mut_ptr(),
+                stack.as_mut_ptr(),
+                (&mut ctx as *mut runtime::jit::JitCallContext) as *mut c_void,
+            )
+        };
+        assert!(!ctx.pending);
+        assert_eq!(result, Value::Number(45.0).bits());
+        assert!(
+            CALLS.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+            "the fused loop-head safepoint never ran"
+        );
+    }
+
+    #[cfg(all(target_arch = "x86_64", any(target_os = "windows", unix)))]
+    #[test]
+    fn baseline_run_reg_body_extra_leaf_ops_direct() {
+        let engine = JitEngine::with_opt(false).expect("isa").with_baseline(true);
+        let body = make_body(
+            vec![
+                Step::Push(Value::Number(2.0)),
+                Step::InitLocal { slot: 0 },
+                Step::Push(Value::Number(3.0)),
+                Step::InitLocal { slot: 1 },
+                Step::RunRegBody {
+                    ops: vec![
+                        runtime::ir::LeafOp::LoadReg {
+                            slot: 0,
+                            tdz: false,
+                        },
+                        runtime::ir::LeafOp::PushAcc,
+                        runtime::ir::LeafOp::LoadReg {
+                            slot: 1,
+                            tdz: false,
+                        },
+                        runtime::ir::LeafOp::BinAccPop {
+                            op: syntax::ast::BinaryOp::Add,
+                        },
+                        runtime::ir::LeafOp::StoreReg {
+                            slot: 2,
+                            tdz: false,
+                        },
+                    ]
+                    .into_boxed_slice(),
+                },
+                Step::LoadLocal { slot: 2 },
+                Step::Return,
+            ],
+            3,
+        );
+        let compiled = engine.compile(&body, &helpers_all()).expect("lowers");
+        assert_eq!(engine.baseline_compiled_count(), 1);
+        assert_eq!(compiled.info.stack_usage, body.max_stack + 4);
+        assert_eq!(run(&compiled, 3), Value::Number(5.0).bits());
+
+        let body = make_body(
+            vec![
+                Step::Push(Value::Number(10.0)),
+                Step::InitLocal { slot: 0 },
+                Step::Push(Value::Number(4.0)),
+                Step::InitLocal { slot: 1 },
+                Step::RunRegBody {
+                    ops: vec![runtime::ir::LeafOp::StoreMemberComputedSlot {
+                        object_slot: 0,
+                        key: runtime::ir::RegOperand::PostInc {
+                            slot: 1,
+                            tdz: false,
+                            op: syntax::ast::UpdateOp::Increment,
+                        },
+                        value: runtime::ir::RegOperand::Const(Value::Number(7.0)),
+                    }]
+                    .into_boxed_slice(),
+                },
+                Step::LoadLocal { slot: 1 },
+                Step::Return,
+            ],
+            2,
+        );
+        let compiled = engine.compile(&body, &helpers_all()).expect("lowers");
+        assert_eq!(run(&compiled, 2), Value::Number(5.0).bits());
+
+        let body = make_body(
+            vec![
+                Step::Push(Value::Number(10.0)),
+                Step::InitLocal { slot: 0 },
+                Step::Push(Value::Boolean(true)),
+                Step::InitLocal { slot: 1 },
+                Step::RunRegBody {
+                    ops: vec![runtime::ir::LeafOp::StoreMemberComputedSlot {
+                        object_slot: 0,
+                        key: runtime::ir::RegOperand::PostInc {
+                            slot: 1,
+                            tdz: false,
+                            op: syntax::ast::UpdateOp::Increment,
+                        },
+                        value: runtime::ir::RegOperand::Const(Value::Number(7.0)),
+                    }]
+                    .into_boxed_slice(),
+                },
+                Step::LoadLocal { slot: 1 },
+                Step::Return,
+            ],
+            2,
+        );
+        let compiled = engine.compile(&body, &helpers_all()).expect("lowers");
+        assert_eq!(run(&compiled, 2), Value::Number(7.0).bits());
+
+        let body = make_body(
+            vec![
+                Step::Push(Value::Number(10.0)),
+                Step::InitLocal { slot: 0 },
+                Step::Push(Value::Number(0.0)),
+                Step::InitLocal { slot: 1 },
+                Step::BuilderBind { slot: Some(0) },
+                Step::RunRegBody {
+                    ops: vec![
+                        runtime::ir::LeafOp::LoadConst(Value::Number(10.0)),
+                        runtime::ir::LeafOp::StoreMemberComputed {
+                            key: runtime::ir::RegOperand::Const(Value::Number(0.0)),
+                            value: runtime::ir::RegOperand::Const(Value::Number(5.0)),
+                        },
+                        runtime::ir::LeafOp::LoadConst(Value::Number(10.0)),
+                        runtime::ir::LeafOp::StoreMemberComputedLocal {
+                            object_slot: 0,
+                            key: runtime::ir::RegOperand::Const(Value::Number(0.0)),
+                        },
+                        runtime::ir::LeafOp::StoreMemberComputedSlot {
+                            object_slot: 0,
+                            key: runtime::ir::RegOperand::Reg {
+                                slot: 1,
+                                tdz: false,
+                            },
+                            value: runtime::ir::RegOperand::Const(Value::Number(4.0)),
+                        },
+                        runtime::ir::LeafOp::UpdateMemberComputedLocal {
+                            object_slot: 0,
+                            key: runtime::ir::RegOperand::Const(Value::Number(0.0)),
+                            op: syntax::ast::UpdateOp::Increment,
+                        },
+                        runtime::ir::LeafOp::LoadConst(Value::Number(10.0)),
+                        runtime::ir::LeafOp::CompoundMemberComputedLocal {
+                            object_slot: 0,
+                            key: runtime::ir::RegOperand::Const(Value::Number(0.0)),
+                            op: syntax::ast::AssignOp::AddAssign,
+                            rhs: runtime::ir::RegOperand::Const(Value::Number(2.0)),
+                        },
+                        runtime::ir::LeafOp::LoadConst(Value::Number(9.0)),
+                        runtime::ir::LeafOp::BuilderAppend { slot: 0 },
+                        runtime::ir::LeafOp::BuilderLength { slot: 0 },
+                    ]
+                    .into_boxed_slice(),
+                },
+                Step::BuilderStore { slot: Some(0) },
+                Step::LoadLocal { slot: 0 },
+                Step::Return,
+            ],
+            2,
+        );
+        let compiled = engine.compile(&body, &helpers_all()).expect("lowers");
+        assert_eq!(engine.baseline_compiled_count(), 4);
+        assert_eq!(run(&compiled, 2), Value::Number(10.0).bits());
+    }
+
+    #[cfg(all(target_arch = "x86_64", any(target_os = "windows", unix)))]
+    #[test]
+    fn baseline_script_completion_matches_interpreter() {
+        // A top-level script compiles only when it contains a loop (the
+        // single-consult rule); the dead `while (false) {}` lets each
+        // completion shape take the compiled script path.
+        let cases = [
+            "while (false) {} 1;",
+            "while (false) {} { 1; }",
+            "while (false) {} 1; { 2; }",
+            "while (false) {} { 1; } 3;",
+            "while (false) {} if (false) { 1; }",
+            "while (false) {} if (true) { 4; }",
+            "while (false) {} var s = 0; { s = 1; } s;",
+            "while (false) {} for (var i = 0; i < 3; i++) { i; } i;",
+            "while (false) {} switch (2) { case 1: 5; }",
+        ];
+        let mut attempts_any = 0;
+        for source in cases {
+            let interp = {
+                let mut agent = runtime::Agent::new();
+                agent.initialize_host_defined_realm().expect("realm");
+                agent.run_script(source).expect("interp runs")
+            };
+            let (baseline, _compiled, _baseline_count, attempts) =
+                with_baseline_jit_agent_counts(|agent| {
+                    agent.run_script(source).expect("baseline runs")
+                });
+            assert_eq!(baseline, interp, "script completion mismatch: {source}");
+            attempts_any += attempts;
+        }
+        // A script with declared vars is slotified (so it reaches the JIT)
+        // but has global prologue/epilogue steps the baseline declines; the
+        // no-var shapes use the interpreter's own path. The register-level
+        // completion-step contract is still exercised below.
+        assert!(attempts_any >= 1, "no script reached the baseline attempt");
+        let engine = JitEngine::with_opt(false).expect("isa").with_baseline(true);
+        let body = make_body(
+            vec![
+                Step::ResetCompletion,
+                Step::ListBegin,
+                Step::Push(Value::Number(7.0)),
+                Step::SetCompletion,
+                Step::NormalizeCompletion,
+                Step::ListEnd,
+                Step::NormalizeCompletion,
+                Step::Push(Value::Number(3.0)),
+                Step::Return,
+            ],
+            0,
+        );
+        let compiled = engine.compile(&body, &helpers_all()).expect("lowers");
+        assert_eq!(engine.baseline_compiled_count(), 1);
+        assert_eq!(run(&compiled, 0), Value::Number(3.0).bits());
+    }
+
+    #[cfg(all(target_arch = "x86_64", any(target_os = "windows", unix)))]
+    #[test]
+    fn baseline_builder_and_member_leaf_ops_match_interpreter() {
+        let source = "function append(n) { \
+                        var s = ''; \
+                        for (var i = 0; i < n; i++) { s += 'x'; } \
+                        return s; \
+                      } \
+                      function computedUpdate(o, k, n) { \
+                        for (var i = 0; i < n; i++) { o[k]++; } \
+                        return 0; \
+                      } \
+                      function computedCompound(a, k, v, n) { \
+                        for (var i = 0; i < n; i++) { a[k] += v; } \
+                        return 0; \
+                      } \
+                      function postStore(a, n) { \
+                        var l = 0; \
+                        for (var i = 0; i < n; i++) { a[l++] = i; } \
+                        return l; \
+                      } \
+                      var o = { c: 1 }; \
+                      var a = [0]; \
+                      var r = 0; \
+                      for (var k = 0; k < 12; k++) { \
+                        r += append(5).length + computedUpdate(o, 'c', 3) \
+                           + computedCompound(a, 0, 2, 3) + postStore([], 4); \
+                      } \
+                      r += o.c * 1000 + a[0]; \
+                      r;";
+        let interp = {
+            let mut agent = runtime::Agent::new();
+            agent.initialize_host_defined_realm().expect("realm");
+            agent.run_script(source).expect("interp runs")
+        };
+        let (baseline, _compiled, baseline_count, attempts) =
+            with_baseline_jit_agent_counts(|agent| agent.run_script(source).expect("runs"));
+        assert_eq!(baseline, interp);
+        assert!(attempts >= 1);
+        assert!(
+            baseline_count >= 3,
+            "builder/member loops must take baseline ({baseline_count})"
+        );
+        let (default, _) = with_jit_agent(|agent| agent.run_script(source).expect("runs"));
+        assert_eq!(default, interp);
+    }
+
+    #[cfg(all(target_arch = "x86_64", any(target_os = "windows", unix)))]
+    #[test]
+    fn baseline_gc_stress_run_reg_body_roots_match_interpreter() {
+        let make_source = |n: u32| {
+            format!(
+                "function fill(a, n) {{ \
+                    for (var i = 0; i < n; i++) {{ a[i] = i * 2; }} \
+                    return 0; \
+                  }} \
+                  function append(n) {{ \
+                    var s = ''; \
+                    for (var i = 0; i < n; i++) {{ s += 'y'; }} \
+                    return s; \
+                  }} \
+                  function post(a, n) {{ \
+                    var l = 0; \
+                    for (var i = 0; i < n; i++) {{ a[l++] = i; }} \
+                    return l; \
+                  }} \
+                  var r = 0; \
+                  for (var k = 0; k < 6; k++) {{ \
+                    var a = []; \
+                    fill(a, {n}); \
+                    r += a[{last}] + append({n}).length + post(a, {n}); \
+                  }} \
+                  r;",
+                last = n.saturating_sub(1)
+            )
+        };
+        for (n, gc_stress) in [(12u32, true), (4000u32, false)] {
+            let source = make_source(n);
+            let interp = {
+                let mut agent = runtime::Agent::new();
+                agent.initialize_host_defined_realm().expect("realm");
+                agent.run_script(&source).expect("interp runs")
+            };
+            let (baseline, _compiled, baseline_count, attempts) =
+                with_baseline_jit_agent_counts(|agent| {
+                    if gc_stress {
+                        agent.set_gc_stress(true);
+                    }
+                    let value = agent.run_script(&source).expect("runs");
+                    if gc_stress {
+                        agent.set_gc_stress(false);
+                    }
+                    value
+                });
+            assert_eq!(baseline, interp, "GC-stress loop mismatch (n={n})");
+            assert!(attempts >= 1);
+            assert!(
+                baseline_count >= 3,
+                "fill/append/post must take baseline ({baseline_count})"
+            );
+        }
+    }
+
+    #[cfg(all(target_arch = "x86_64", any(target_os = "windows", unix)))]
+    #[test]
+    fn baseline_int_loop_encoder_paths_match_interpreter() {
+        let source = "function mulLoop(n) { \
+                        var s = 1; \
+                        for (var i = 0; i < n; i++) { s = s * 2; } \
+                        return s; \
+                      } \
+                      function shiftLoop(n) { \
+                        var s = 0; \
+                        for (var i = 0; i < n; i++) { s = (s + (i << 1)) | 0; } \
+                        return s; \
+                      } \
+                      function maskLoop(n) { \
+                        var s = 0; \
+                        for (var i = 0; i < n; i++) { s = (s + (i >> 1)) & 255; } \
+                        return s; \
+                      } \
+                      function ushrLoop(n) { \
+                        var s = 0; \
+                        for (var i = 0; i < n; i++) { s = (s + (i >>> 1)) | 0; } \
+                        return s; \
+                      } \
+                      var r = 0; \
+                      for (var k = 0; k < 12; k++) { \
+                        r += mulLoop(8) + shiftLoop(10) + maskLoop(20) + ushrLoop(10); \
+                      } \
+                      r;";
+        let interp = {
+            let mut agent = runtime::Agent::new();
+            agent.initialize_host_defined_realm().expect("realm");
+            agent.run_script(source).expect("interp runs")
+        };
+        let (baseline, _compiled, baseline_count, attempts) =
+            with_baseline_jit_agent_counts(|agent| agent.run_script(source).expect("runs"));
+        assert_eq!(baseline, interp);
+        assert!(attempts >= 1);
+        assert!(
+            baseline_count >= 3,
+            "int loops must take baseline ({baseline_count})"
+        );
+    }
+
+    #[cfg(all(target_arch = "x86_64", any(target_os = "windows", unix)))]
+    #[test]
+    fn baseline_int_loop_leaf_ops_encoder_paths_direct() {
+        use runtime::ir::{FastLoopVar, IntRhs, LeafOp, RelLimit};
+        use syntax::ast::BinaryOp;
+        let cases = [
+            (BinaryOp::Add, IntRhs::Imm(5), -1, 3.0, 4.0, 23.0),
+            (BinaryOp::Mul, IntRhs::Imm(2), -1, 1.0, 5.0, 32.0),
+            (BinaryOp::Sub, IntRhs::Counter, -1, 10.0, 6.0, -5.0),
+            (
+                BinaryOp::Add,
+                IntRhs::CounterBit {
+                    op: BinaryOp::LeftShift,
+                    imm: 1,
+                },
+                -1,
+                0.0,
+                6.0,
+                30.0,
+            ),
+            (
+                BinaryOp::Add,
+                IntRhs::CounterBit {
+                    op: BinaryOp::RightShift,
+                    imm: 1,
+                },
+                255,
+                0.0,
+                8.0,
+                12.0,
+            ),
+            (
+                BinaryOp::Add,
+                IntRhs::CounterBit {
+                    op: BinaryOp::UnsignedRightShift,
+                    imm: 1,
+                },
+                -1,
+                0.0,
+                8.0,
+                12.0,
+            ),
+            (
+                BinaryOp::Add,
+                IntRhs::CounterBit {
+                    op: BinaryOp::BitXor,
+                    imm: 3,
+                },
+                -1,
+                0.0,
+                4.0,
+                6.0,
+            ),
+            (
+                BinaryOp::Add,
+                IntRhs::CounterBit {
+                    op: BinaryOp::BitAnd,
+                    imm: 1,
+                },
+                255,
+                10.0,
+                5.0,
+                12.0,
+            ),
+            (
+                BinaryOp::Add,
+                IntRhs::CounterBit {
+                    op: BinaryOp::BitOr,
+                    imm: 1,
+                },
+                -1,
+                0.0,
+                4.0,
+                8.0,
+            ),
+        ];
+        let expected = |op: BinaryOp, rhs: IntRhs, mask: i32, seed: f64, n: f64| {
+            let mut value = seed as i32;
+            for i in 0..n as i32 {
+                let right = match rhs {
+                    IntRhs::Imm(imm) => imm,
+                    IntRhs::Counter => i,
+                    IntRhs::CounterBit { op, imm } => match op {
+                        BinaryOp::BitAnd => i & imm,
+                        BinaryOp::BitXor => i ^ imm,
+                        BinaryOp::BitOr => i | imm,
+                        BinaryOp::LeftShift => i.wrapping_shl(imm as u32),
+                        BinaryOp::RightShift => i.wrapping_shr(imm as u32),
+                        BinaryOp::UnsignedRightShift => {
+                            ((i as u32).wrapping_shr(imm as u32)) as i32
+                        }
+                        _ => unreachable!(),
+                    },
+                    _ => unreachable!(),
+                };
+                value = match op {
+                    BinaryOp::Add => value.wrapping_add(right),
+                    BinaryOp::Sub => value.wrapping_sub(right),
+                    BinaryOp::Mul => value.wrapping_mul(right),
+                    _ => unreachable!(),
+                } & mask;
+            }
+            Value::Number(value as f64).bits()
+        };
+        let engine = JitEngine::with_opt(false).expect("isa").with_baseline(true);
+        let per_step = JitEngine::with_opt(false).expect("isa");
+        for (index, (op, rhs, mask, seed, n, want)) in cases.into_iter().enumerate() {
+            let mut steps = vec![
+                Step::Push(Value::Number(0.0)),
+                Step::InitLocal { slot: 0 },
+                Step::Push(Value::Number(seed)),
+                Step::InitLocal { slot: 1 },
+                Step::FastLoopBind {
+                    var: FastLoopVar::Slot(0),
+                    num: Some(1),
+                },
+            ];
+            let jump_idx = steps.len();
+            steps.push(Step::JumpIfLtImm {
+                slot: 0,
+                imm: n,
+                target: 0,
+            });
+            let body_start = steps.len();
+            steps.push(Step::RunRegBody {
+                ops: vec![LeafOp::BinStoreInt {
+                    op,
+                    slot: 1,
+                    rhs,
+                    mask,
+                }]
+                .into_boxed_slice(),
+            });
+            let head_idx = steps.len();
+            steps.push(Step::FastLoopHead {
+                var: FastLoopVar::Counter,
+                op: BinaryOp::LessThan,
+                limit: RelLimit::Imm(n),
+                inc: syntax::ast::UpdateOp::Increment,
+                body_start,
+                after: 0,
+            });
+            let store = steps.len();
+            steps.push(Step::FastLoopStore {
+                var: FastLoopVar::Slot(0),
+                num: Some(1),
+            });
+            steps.push(Step::LoadLocal { slot: 1 });
+            steps.push(Step::Return);
+            steps[jump_idx] = Step::JumpIfLtImm {
+                slot: 0,
+                imm: n,
+                target: store,
+            };
+            if let Step::FastLoopHead { after, .. } = &mut steps[head_idx] {
+                *after = store;
+            }
+            let body = make_body(steps, 2);
+            let want_bits = expected(op, rhs, mask, seed, n);
+            assert_eq!(want_bits, Value::Number(want).bits());
+            let compiled = engine
+                .compile(&body, &helpers_all())
+                .expect("baseline lowers");
+            assert_eq!(engine.baseline_compiled_count(), index + 1);
+            let mut frame = vec![0u64; 2];
+            let (result, pending) = run_with_frame(&compiled, &mut frame);
+            assert!(!pending);
+            assert_eq!(result, want_bits, "baseline mismatched case {index}");
+            let compiled = per_step
+                .compile(&body, &helpers_all())
+                .expect("per-step lowers");
+            let mut frame = vec![0u64; 2];
+            let (result, pending) = run_with_frame(&compiled, &mut frame);
+            assert!(!pending);
+            assert_eq!(result, want_bits, "per-step mismatched case {index}");
+        }
     }
 }

@@ -203,10 +203,74 @@ impl Assembler {
         self.modrm_rr(src.low(), dst.low());
     }
 
+    pub fn lea_r64_mem(&mut self, dst: Reg, base: Reg, disp: i32) {
+        self.rex(true, dst.ext(), false, base.ext());
+        self.code.push(0x8D);
+        self.modrm_mem(dst.low(), base, disp);
+    }
+
     fn alu_rr(&mut self, opcode: u8, dst: Reg, src: Reg) {
         self.rex(true, src.ext(), false, dst.ext());
         self.code.push(opcode);
         self.modrm_rr(src.low(), dst.low());
+    }
+
+    fn alu32_rr(&mut self, opcode: u8, dst: Reg, src: Reg) {
+        self.rex(false, src.ext(), false, dst.ext());
+        self.code.push(opcode);
+        self.modrm_rr(src.low(), dst.low());
+    }
+
+    pub fn add_r32_r32(&mut self, dst: Reg, src: Reg) {
+        self.alu32_rr(0x01, dst, src);
+    }
+
+    pub fn sub_r32_r32(&mut self, dst: Reg, src: Reg) {
+        self.alu32_rr(0x29, dst, src);
+    }
+
+    pub fn imul_r32_r32(&mut self, dst: Reg, src: Reg) {
+        self.rex(false, dst.ext(), false, src.ext());
+        self.code.push(0x0F);
+        self.code.push(0xAF);
+        self.modrm_rr(dst.low(), src.low());
+    }
+
+    fn group1_r32_imm32(&mut self, ext: u8, dst: Reg, imm: i32) {
+        self.rex(false, false, false, dst.ext());
+        self.code.push(0x81);
+        self.modrm_rr(ext, dst.low());
+        self.code.extend_from_slice(&imm.to_le_bytes());
+    }
+
+    pub fn and_r32_imm32(&mut self, dst: Reg, imm: i32) {
+        self.group1_r32_imm32(4, dst, imm);
+    }
+
+    pub fn or_r32_imm32(&mut self, dst: Reg, imm: i32) {
+        self.group1_r32_imm32(1, dst, imm);
+    }
+
+    pub fn xor_r32_imm32(&mut self, dst: Reg, imm: i32) {
+        self.group1_r32_imm32(6, dst, imm);
+    }
+
+    fn shift_r32_cl(&mut self, ext: u8, dst: Reg) {
+        self.rex(false, false, false, dst.ext());
+        self.code.push(0xD3);
+        self.modrm_rr(ext, dst.low());
+    }
+
+    pub fn shl_r32_cl(&mut self, dst: Reg) {
+        self.shift_r32_cl(4, dst);
+    }
+
+    pub fn shr_r32_cl(&mut self, dst: Reg) {
+        self.shift_r32_cl(5, dst);
+    }
+
+    pub fn sar_r32_cl(&mut self, dst: Reg) {
+        self.shift_r32_cl(7, dst);
     }
 
     pub fn and_r64_r64(&mut self, dst: Reg, src: Reg) {
@@ -323,6 +387,22 @@ impl Assembler {
         self.code.push(0x0F);
         self.code.push(0x7E);
         self.code.push(0xC0 | ((xmm & 7) << 3) | gpr.low());
+    }
+
+    pub fn cvtsi2sd_xmm_r32(&mut self, xmm: u8, src: Reg) {
+        self.code.push(0xF2);
+        self.rex(false, xmm >= 8, false, src.ext());
+        self.code.push(0x0F);
+        self.code.push(0x2A);
+        self.code.push(0xC0 | ((xmm & 7) << 3) | src.low());
+    }
+
+    pub fn cvttsd2si_r32_xmm(&mut self, dst: Reg, xmm: u8) {
+        self.code.push(0xF2);
+        self.rex(false, dst.ext(), false, xmm >= 8);
+        self.code.push(0x0F);
+        self.code.push(0x2C);
+        self.code.push(0xC0 | (dst.low() << 3) | (xmm & 7));
     }
 
     fn sse_rr(&mut self, prefix: u8, opcode: u8, dst: u8, src: u8) {

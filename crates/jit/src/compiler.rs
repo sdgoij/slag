@@ -8257,10 +8257,19 @@ impl<'a> Lowerer<'a> {
                 self.cond_jump(falsy, false, block, index + 1);
             }
             Step::JumpIfNullishKeep(target) => {
-                let bits = self.top();
+                // Interpreter pops first and re-pushes only on the nullish
+                // branch; the non-nullish fallthrough sees the value consumed.
+                let bits = self.pop();
                 let nullish = self.emit_nullish(bits);
-                let block = self.ensure_block(*target);
-                self.cond_jump(nullish, true, block, index + 1);
+                let target_block = self.ensure_block(*target);
+                let next_block = self.ensure_block(index + 1);
+                let pushed = self.builder.create_block();
+                let cond = self.builder.ins().icmp_imm_u(IntCC::NotEqual, nullish, 0);
+                self.builder.ins().brif(cond, pushed, &[], next_block, &[]);
+                self.builder.switch_to_block(pushed);
+                self.builder.seal_block(pushed);
+                self.push(bits);
+                self.builder.ins().jump(target_block, &[]);
             }
             Step::JumpIfNotNullishKeep(target) => {
                 let bits = self.top();
@@ -12233,7 +12242,10 @@ impl<'a> Lowerer<'a> {
         };
         let bits = self.load_slot(slot);
         let num = self.value_as_f64(bits);
-        self.builder.def_var(var, num);
+        let is_num = self.is_number(bits);
+        let zero = self.builder.ins().f64const(0.0);
+        let sel = self.builder.ins().select(is_num, num, zero);
+        self.builder.def_var(var, sel);
     }
 
     /// Route B: flush the loop-carried Number register for `slot` back to the
