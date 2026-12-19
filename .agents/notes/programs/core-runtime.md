@@ -640,3 +640,108 @@ jump TDZ checks, per-step optional-chain `JumpIfNullishKeep` stack contract, and
    tier invariants (`jit/reg >= 0.95`, `jit >= jitless` on box2d/gbemu/pdfjs)
    as gates for every experiment; measure on the VM with clean same-binary
    A/B or clean-baseline profiles.
+
+### 2026-12-19 E1/E2 audit results and E3 decision
+
+**E1 — Cranelift codegen/CLIF audit (read-only dumps, local + VM).**
+
+- Tier structure: per-step tier is a stack-machine lowering: one CLIF block
+  per `Step`, every push/pop/top and local is a memory load/store, every
+  step ends with an unconditional jump. Measured 18–64 CLIF insts/step,
+  35–76 machine insts/step; e.g. `arith` per-step 53 blocks/372 machine insts
+  for 20 steps. The opt tier removes the working stack only where typing/
+  mem2reg succeeds; real navier `lin_solve` opt still has 41 FrameLoad +
+  23 FrameStore + 11 ContextLoad + 11 UpdateValue in 145 IR ops -> 705 CLIF
+  blocks/6466 machine insts.
+- Cranelift codegen itself is sound when fed a tight SSA body: an `i++` int
+  lane loop lowers to ~3 instructions / 3.1 cycles per iteration
+  (`arith_inc` opt 11.3 instr/3.1 cyc vs per-step 30.8/13.8; `arith` with
+  `i=i+1` stays f64 + `fcvt_to_sint_sat` at 50 instr/28.8 cyc opt).
+  Micro bodies: opt beats per-step on numeric (196ms vs 243ms), member
+  (572ms vs 1089ms), membercall (578ms vs 741ms), and stencil (436 vs 679ms)
+  — opt is not inherently slow; the corpus losses are about polymorphism/
+  guards/deopts/compile churn and large expansions (E2).
+- Concrete optimizing-pass defects found:
+  1. **Hot-path guard flushes**: `mem2reg::insert_flushes` inserts an
+     unconditional `FrameStore` before every guard instead of in the guard's
+     deopt branch; with unboxing it also emits `Canon` per flush. Stencil-local
+     hot loop shows 10 FrameStore + 10 Canon per inner iteration; disabling
+     typer drops census frame_store 14 -> 4 and canon 32 -> 13; disabling
+     mem2reg lowers stencil dynamic instructions 9.85B -> 9.28B.
+  2. **`UpdateValue`/`ContextLoad` typing gaps**: `UpdateValue` lifts as
+     `Type::Unknown` and is absent from `narrow::is_numeric_inst`;
+     `mem2reg::non_heap_slots` rejects any slot stored from an Unknown value,
+     so every `i++` / slot-counter loop keeps its counter in a frame slot.
+     `ContextLoad` is untyped and `Effects::call`, so captured closure
+     variables (`width/height/rowSize/iterations` in navier `lin_solve`) are
+     reloaded every iteration and block narrowing. Leaf bodies also get zero
+     read guards (`guard_reads && !body.leaf`), leaving closure stencils on
+     checked arithmetic (opt only 10% fewer instr than per-step).
+  3. **`mem2reg::store_reach` fixpoint direction**: initializes
+     `reach_out=false` and ANDs predecessors (least fixpoint) where this is a
+     must-assignment analysis (greatest fixpoint); outer loop counters/
+     accumulators stay `FrameLoad`/`FrameStore` on `twoloop`/stencil while
+     the inner slot promotes.
+  4. **Per-op expansion drives compile time**: Cranelift compile scales with
+     CLIF size (~2.5–3 µs/CLIF inst): stencil-local 3151 insts -> 5.7ms,
+     navier lin_solve 4808 -> 6.8ms, per-step set_bnd 20259 -> 27.6ms.
+     Element/member/guard lowering expands into multi-way inline checks plus
+     cold fallback/deopt blocks (e.g. 9-way typed-array read, per-guard deopt
+     mirror blocks); Cranelift `ctx.compile` is 86–99.8% of compile time.
+  5. **GC roots**: neither lowerer calls `append_user_stack_map_entry`; opt
+     mirrors live heap values into explicit work-region spill slots (15/18/34
+     slots for stencil-local/closure/navier lin_solve; 0 for arith), written
+     unconditionally and never cleared; `SLAG_OPT_ROOTS=0` removes ~3.6% of
+     dynamic instructions on stencil_t. Opt frames/callee-saves are often
+     larger than per-step (624B/17 saves vs 304B/10 on stencil-local).
+  6. Helper calls are always `movabs; call *%rax` + pending-byte check per
+     call (lower priority; helper work dominates).
+
+**E2 — runtime decomposition on main HEAD `796a62e7` (clean VM profile).**
+
+- DSO self shares: navier-stokes 88.5% [JIT] / 9.0% engine; deltablue 26.2%
+  JIT / 66.1% engine; box2d 22.5/68.6; gbemu 20.7/67.2; raytrace 15.3/78.7;
+  pdfjs 4.6/78.1. Only navier is predominantly compiled code.
+- Compile self-time: box2d 33.4% (1507ms/5s), gbemu 30.1% (1404ms/4.3s),
+  deltablue 15.0% (313ms), pdfjs 10.6%, raytrace 5.9%, navier 5.0%.
+- Deltablue is helper-bound: `runtime::jit` self 19.1%, `certified_lane_inline`
+  14.17% self, `certified_call` 18.6% incl, `call_slow` 13.1% incl,
+  `get_member_name` 9.7% incl. Gbemu: `has_own_property_atom` 5.14% self,
+  string lookup/set paths ~2.3%, compile 30%. Box2d: interpreter
+  `run_inner_inner` 4.19%, VM member helpers ~6%, compile 33%. Raytrace:
+  interpreter VM ~30%, `runtime::jit` self 7.3%, crux object/map/string 14.7%,
+  GC 5.8%. Pdfjs: GC/trace 37.2% (`Step::trace` 20.25%, `CompiledBody::trace`
+  5.04%, `Map::trace` 4.90%, `collect_incremental` 1.31%).
+- Call-heavy microbenchmark: JIT 229.8 ns/op vs interpreter 167.0 ns/op
+  (1.38x slower) — call_slow/certified call overhead; numeric loop JIT 2.68x
+  faster; property loop 3.21x faster.
+
+**E3 decision.**
+
+1. **Keep one Cranelift architecture.** Cranelift's own codegen is sound when
+   given tight SSA IR; the defects are upstream in the opt lift/passes/
+   lowering, and the per-step tier feeds it a stack-machine. Do not revive a
+   separate baseline emitter; main stays at the two Cranelift tiers until the
+   opt pipeline is fixed.
+2. **Priority order (bounded tasks):**
+   - **A1**: fix `mem2reg::store_reach` to greatest-fixpoint must-assignment
+     and add promotion tests for outer counters/accumulators.
+   - **A2**: move guard slot flushes out of the hot path into the guard's
+     deopt branch (and avoid `Canon` for flushes); add deopt-reconstruction
+     differential tests.
+   - **A3**: type `UpdateValue`/slot counters (lift/narrow/mem2reg) and
+     `ContextLoad` (type or hoist invariant loads); allow leaf-body guards
+     where sound; extend the int lane beyond `plan_loop_int` (handle
+     `i=i+1`/`(x+y)|0`, avoid software sat conversions).
+   - **A4**: shrink/hoist per-op expansions (typed-array kind/bounds, member
+     map guards, guard deopt blocks) and use Cranelift stack maps/root spills
+     only where needed; this attacks both runtime instruction count and
+     compile cost.
+   - **E4**: after A1-A4, replace the provisional stencil gate with a
+     measured work/cost admission model (compile ms vs dynamic benefit and
+     background compile if needed).
+3. **Parallel tracks outside opt IR (from E2):** call/helper lowering
+   (`call_slow`/`certified_lane_inline`/`lookup_info` on deltablue/gbemu/
+   box2d), member/object fast paths (raytrace/gbemu), and GC trace work
+   (pdfjs immutable `Step`/`CompiledBody`/`Map` tracing, 37%). Each is a
+   separate bounded program; do not fold into the opt pass fixes.

@@ -1406,3 +1406,59 @@ Measured 2026-12-18 on the VM (`/root/slag-nested4` = `da26b1b5` vs
   emitter work unless that audit proves a single Cranelift compiler cannot meet
   the constraints, and then it replaces the per-step tier rather than sitting
   beside it.
+
+  ## 2026-12-19 — revised Phase 4 E1/E2 audits and E3 decision
+
+  E1 (Cranelift codegen/CLIF audit, read-only; dumps via `JIT_DUMP_CLIF` +
+  `JIT_DUMP_IR` on representative bodies):
+  - Per-step tier is a stack machine: one CLIF block per `Step`, memory
+    load/store per operand/local, unconditional jump per step (18-64 CLIF
+    insts/step, 35-76 machine insts/step; `arith` 20 steps -> 53 blocks/372
+    machine insts). Opt removes the working stack only where typing/mem2reg
+    succeeds (real navier `lin_solve` opt still 41 FrameLoad + 23 FrameStore +
+    11 ContextLoad + 11 UpdateValue in 145 IR ops -> 705 blocks/6466 insts).
+  - Cranelift codegen is fine on tight SSA: `i++` int lane loop is ~3
+    instructions / 3.1 cycles per iteration (11.3 instr/3.1 cyc opt vs
+    30.8/13.8 per-step), while `i=i+1` stays f64 + sat conversion at
+    50/28.8 cyc. Micro opt beats per-step on numeric (196 vs 243 ms), member
+    (572 vs 1089), membercall (578 vs 741), stencil (436 vs 679) — opt is not
+    inherently slow on monomorphic bodies.
+  - Concrete opt-pass defects: (1) `mem2reg::insert_flushes` puts an
+    unconditional FrameStore/Canon before every guard on the hot path instead
+    of in the deopt branch (stencil hot loop 10 FrameStore + 10 Canon/inner
+    iter; `SLAG_TYPER=0` census frame_store 14->4, canon 32->13;
+    `SLAG_MEM2REG=0` 9.85B -> 9.28B dynamic instrs); (2) `UpdateValue` lifts
+    Unknown and is absent from `narrow::is_numeric_inst`, blocking mem2reg of
+    every `i++`/slot counter; `ContextLoad` is untyped/call-effect so captured
+    closure vars are reloaded each iteration and leaf bodies get zero guards;
+    (3) `store_reach` computes a least fixpoint where must-assignment needs a
+    greatest fixpoint (outer counters/accumulators stay frame slots);
+    (4) per-op expansion drives Cranelift compile time (~2.5-3 us/CLIF inst;
+    stencil 3151 insts 5.7 ms, set_bnd 20259 insts 27.6 ms); (5) no
+    Cranelift stack maps: opt mirrors live heap values into 15/18/34
+    unconditional work-region root slots (roots-off ~3.6% fewer dynamic
+    instrs on stencil); (6) all helpers are `movabs; call *%rax` + pending
+    check (lower priority).
+
+  E2 (runtime decomposition on main `796a62e7`, clean VM profiles/prof
+  binary):
+  - DSO self: navier [JIT] 88.5% / engine 9.0%; deltablue 26.2/66.1; box2d
+    22.5/68.6; gbemu 20.7/67.2; raytrace 15.3/78.7; pdfjs 4.6/78.1. Compile
+    share: box2d 33.4% (1507 ms), gbemu 30.1% (1404 ms), deltablue 15.0%,
+    pdfjs 10.6%, raytrace 5.9%, navier 5.0%.
+  - Deltablue helper-bound (`runtime::jit` self 19.1%, `certified_lane_inline`
+    14.17% self, `certified_call` 18.6% incl, `call_slow` 13.1% incl,
+    `get_member_name` 9.7% incl); gbemu `has_own_property_atom` 5.14% self;
+    box2d interpreter 4.19% + member helpers ~6% + compile 33%; raytrace
+    interpreter ~30%, crux 14.7%, GC 5.8%; pdfjs GC/trace 37.2%
+    (`Step::trace` 20.25%, `CompiledBody::trace` 5.04%, `Map::trace` 4.90%).
+  - Call-heavy micro: JIT 229.8 ns/op vs interpreter 167.0 (1.38x slower);
+    numeric loop JIT 2.68x faster; property loop 3.21x faster.
+
+  E3 decision: keep one Cranelift architecture (do not revive baseline
+  emitter); fix the optimizing pipeline first, in order A1 `store_reach`
+  greatest-fixpoint, A2 deopt-only guard flushes, A3 `UpdateValue`/
+  `ContextLoad` typing + leaf guards + int lane, A4 shrink/hoist per-op
+  expansions and stack maps, then E4 work/cost admission model. Parallel
+  bounded tracks from E2: call/helper lowering, member/object fast paths, and
+  GC trace of immutable `Step`/`CompiledBody`/`Map` (pdfjs 37%).
