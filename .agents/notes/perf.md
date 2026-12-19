@@ -1372,3 +1372,37 @@ Measured 2026-12-18 on the VM (`/root/slag-nested4` = `da26b1b5` vs
   - raytrace 3-rep +9.0% median (3/3; walls slightly higher, 3 reps).
   - Intermediate build with respec gated off (rejected): box2d +15.2% (5/6),
     gbemu +10.0% (5/5), deltablue -8.9% (0/3).
+
+  ## 2026-12-19 — direction revision: baseline emitter parked; audit Cranelift
+
+  Findings:
+  - T2's `body_opt_beneficial` numeric-stencil gate is benchmark-shaped (tuned
+    to keep navier-stokes' stencil loops in opt and route box2d/gbemu/deltablue
+    out); the box2d gain came mainly from removing opt bodies, not improving
+    the optimizing tier. Respec gating was already reverted after deltablue
+    -11.5% when disabled.
+  - The direct x86-64 baseline emitter (T3a) added a third architecture
+    (interpreter + per-step Cranelift + opt Cranelift + hand emitter). It was
+    parked on `feature/baseline-emitter` (`a567e753` T3a-1 skeleton,
+    `4fc9539e` T3a-2 loops/LeafOps WIP; known safepoint-probe flag bug and
+    missing call/member step coverage). Review of it surfaced duplicate
+    per-step/baseline bugs (postfix `UpdateLocal`, relational-jump TDZ,
+    optional-chain `JumpIfNullishKeep` stack drift).
+  - Compile time is 98-99% Cranelift `ctx.compile`; runtime is ~70-80% engine/
+    helper code with JIT self only ~9-17%. The open question is whether the
+    Cranelift usage/generated code is good, not whether to add a separate
+    baseline compiler.
+  - Main keeps the non-baseline fixes cherry-picked as `403b535d`:
+    `UpdateValueSlowWithOld` postfix `UpdateLocal`, relational-jump TDZ
+    checks, per-step optional-chain stack contract, and `FastLoopBind`
+    non-Number coercion. Gates: jit 457, runtime 1299, crux 351, corpus 83 rows
+    `mismatches=0`, GC-stress sweeps 33/33 + 25/25, fmt/clippy clean.
+
+  Revised direction (in `programs/core-runtime.md`): keep main at the two
+  Cranelift tiers; audit Cranelift CLIF/machine code and helper-call/memory
+  density first (E1/E2), then choose one architecture (fix the single Cranelift
+  compiler or replace both tiers with one deliberate compiler) and replace the
+  stencil gate with a work/cost-based admission model (E3/E4). No new baseline
+  emitter work unless that audit proves a single Cranelift compiler cannot meet
+  the constraints, and then it replaces the per-step tier rather than sitting
+  beside it.

@@ -519,13 +519,15 @@ slot-indexed inline record). Budget: 1-2 weeks.
   calls/literals/context/loop LeafOps with per-body fallback for unsupported
   steps; `SLAG_BASELINE=0` seam. Baseline-first; promote to the optimizing tier
   only on a second-stage work threshold + static stencil benefit. 4b background
-  compile is conditional on 4a missing the compile-share referee.
+  compile is conditional on 4a missing the compile-share referee. (Parked
+  2026-12-19 on `feature/baseline-emitter`; see the direction revision below.)
 - Task order: T0 census diagnostic, T1 gbemu `UpdateMemberComputed`, T2 loop
   shape + opt admission + respec gating, T3a/T3b baseline emitter rings,
   T4 baseline-first promotion cost model, T5 conditional background compile.
   Referees: compile self-time box2d 37.2% / gbemu 22.8% / deltablue 16.0% ->
   <=5% each; `jit/reg >= 0.95` all scored rows; box2d/gbemu/pdfjs jit >=
   jitless; no scored row below `b3a7b5c2`; corpus/test262/gc-stress clean.
+  T3-T5 are paused/superseded by the 2026-12-19 direction revision below.
 
 - **Phase 4 T1 landed 2026-12-18**: `Step::UpdateMemberComputed` per-step
   lowering (inline Number path + slow helper mirroring `cold.rs`, `step_name`
@@ -551,3 +553,90 @@ slot-indexed inline record). Budget: 1-2 weeks.
   1875-1930 -> 1583, gbemu 1449-1481 -> 1438, deltablue 310-323 -> 262,
   navier 98.6 -> 100.5. Next: T3 baseline emitter (compile share still
   Cranelift-dominated; T2 only moved opt bodies to the register tier).
+
+### 2026-12-19 direction revision: park the baseline emitter; audit Cranelift first
+
+**What went wrong in the last two tasks.**
+
+1. **T2's optimizing-tier gate is benchmark-shaped.** The condition on main is
+   `SLAG_OPT && SLAG_TIER_GATE && !force_opt` and `steps <= 320`
+   (`SLAG_OPT_MAX_STEPS`) and `body_opt_beneficial`: `max_depth >= 2`, an
+   innermost loop with no calls/constructs/closures/literal allocations/
+   import/arguments/suspend/destructure steps, and density floors
+   (`numeric = arith + elem >= 4`, `arith >= 2`, `numeric * 5 >= span_len`,
+   `numeric >= member_name`, `numeric + local >= 2 * member_name`). That was
+   fitted to keep navier-stokes' stencil loops in opt and route box2d/gbemu/
+   deltablue bodies to the register tier. The ~15% box2d gain came mostly from
+   *removing* bodies from the optimizing tier, not from making the optimizing
+   tier good. It is a temporary admission correction, not a general cost
+   model, and must be replaced after the audit below.
+2. **Respec must not be gated by the stencil predicate.** Measured on the
+   baseline binary: disabling respec drops deltablue -11.5% median (3/3) while
+   improving box2d +5.6% and gbemu +4.0%; respec-forced body sizes overlap
+   across rows. Splice promotion stays allowed for register-tier callers.
+3. **The baseline emitter was a third architecture.** `feature/baseline-emitter`
+   holds `a567e753` (T3a-1 direct x86-64 skeleton) + `4fc9539e` (T3a-2 loops,
+   safepoints, `FastLoopHead`/`RunRegBody`/LeafOps WIP, known safepoint-probe
+   bug: the `setae` test follows an `xor` that clears flags, so it fires every
+   back edge). Adding interpreter + per-step Cranelift + opt Cranelift + hand
+   x86-64 emitter multiplies maintenance and already surfaced duplicate per-step/
+   baseline bugs (postfix `UpdateLocal`, relational-jump TDZ, optional-chain
+   `JumpIfNullishKeep` stack drift). It compiled ~0 hot Octane bodies without
+   T3b's call/member/literal coverage, and its first useful gate would still be
+   a compile-share target that only moves work off Cranelift rather than
+   answering why the Cranelift compiler is weak.
+4. **Compile share is a symptom; generated-code quality is the root question.**
+   Compile time is 98-99% Cranelift `ctx.compile` (IR/egraph/regalloc/
+   machinst), while the opt front end is <0.5%. At runtime the engine spends
+   ~70-80% in helper/interpreter code (`slag` DSO) and JIT code is only ~9-17%
+   of samples; the per-step tier emits one CLIF block per `Step` with most
+   non-trivial work as helper calls and stack/frame memory traffic, and opt is
+   only demonstrably faster on one stencil shape. We have not established that
+   Cranelift is being used properly (SSA locals, helper-call shape, register
+   allocation, pass quality, machine-code density), nor that it cannot be made
+   fast enough.
+
+**Fixes kept on main.** `403b535d` cherry-picks the non-baseline fixes from the
+parked branch: `UpdateValueSlowWithOld` postfix `UpdateLocal` result, relational
+jump TDZ checks, per-step optional-chain `JumpIfNullishKeep` stack contract, and
+`FastLoopBind` non-Number coercion. `f0d2af37` (T1) and `8c96c04c` (T2) remain;
+`8c96c04c`'s numeric-stencil gate is explicitly provisional.
+
+**What to do instead (revised Phase 4).**
+
+1. **Do not maintain a separate baseline compiler.** Keep main at the two
+   Cranelift tiers for now. The parked branch is reference only; revisit a
+   hand emitter only if the audit proves a single Cranelift compiler cannot
+   meet both compile-cost and runtime constraints, and then it must *replace*
+   the per-step tier, not live beside it.
+2. **E1 — audit the Cranelift implementation (first task).** Dump CLIF and
+   generated machine code for representative bodies: navier stencil (opt),
+   raytrace/deltablue/gbemu member+call loops (per-step), box2d loops, and a
+   small arithmetic body. Measure emitted instructions per Step, helper-call
+   and memory load/store density, SSA/local-promotion quality, regalloc spills,
+   and stack-map/rooting cost. Check whether the opt pipeline actually improves
+   these bodies or only adds guards/expansion; check what the per-step CLIF
+   looks like (one block per step, helper calls, loads/stores) and whether
+   Cranelift idioms are being used at all. Include a same-body comparison of
+   interpreter vs per-step CLIF vs opt CLIF time/op.
+3. **E2 — characterise where runtime goes in compiled code.** Split JIT self
+   time into native arithmetic/control vs helper calls vs frame/stack memory
+   traffic per row; compare against interpreter instruction counts and helper
+   shares. The goal is to explain why compiled rows are 10-265x node rather
+   than assuming compile cost is the only problem.
+4. **E3 — choose one architecture from evidence.** Either (a) fix/complete the
+   single Cranelift compiler (SSA locals, direct calls, proper helper lowering,
+   better opt passes, one tier that wins broadly) with compilation cost handled
+   by a principled policy (work-based admission, deduplicated/persistent code,
+   background compile), or (b) reject Cranelift on measured evidence and build
+   one deliberately simple compiler architecture that replaces both tiers.
+   Produce a written decision with referees before implementing either.
+5. **E4 — replace the stencil gate with a real cost model.** Once E1-E3 show
+   what the compiler can do, set tier admission by measured compile cost per
+   step/body vs dynamic work/benefit (and background compile if needed), not
+   by a hand-tuned inner-loop shape predicate. Until then, treat
+   `body_opt_beneficial` as a temporary guard, not a design.
+6. Keep corpus 83 rows `mismatches=0`, GC-stress sweeps, clippy/fmt, and the
+   tier invariants (`jit/reg >= 0.95`, `jit >= jitless` on box2d/gbemu/pdfjs)
+   as gates for every experiment; measure on the VM with clean same-binary
+   A/B or clean-baseline profiles.

@@ -42,6 +42,11 @@ in arithmetic/element/local ops and free of calls/constructs/closures/literal al
 `FastLoopHead`+`RunRegBody` and did not measure nesting). `force_opt` still pins a register-tier body into the
 optimizing tier once a warm call site proves spliceable (deltablue's splice).
 
+**Provisional (2026-12-19):** the nested numeric-stencil predicate was fitted to the observed rows
+(navier-stokes keeps opt, box2d/gbemu/deltablue go to the register tier). It is a temporary admission
+correction, not a general cost model; it is superseded pending the Phase 4 Cranelift audit and the
+work/cost-based gate in `.agents/notes/programs/core-runtime.md` (2026-12-19 direction revision).
+
 **What counts as a regression (the acceptance rule).** A change is accepted only when, **per corpus row** and
 not on the total: the control is re-measured in the same session, interleaved `A B A B`, min-of-each, never
 against a remembered number (skill, §Protocol); a row under ~5 ms is judged through a **same-binary seam** — an
