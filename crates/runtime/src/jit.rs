@@ -1327,6 +1327,22 @@ pub struct JitSlowPaths {
         name: u64,
         old: u64,
     ) -> u64,
+    /// The computed member update (`o[k]++` / `o[k]--`): `op` is an
+    /// `UpdateOp` discriminant, `prefix` nonzero for the prefix form. The
+    /// receiver's nullish check precedes the old value's `ToNumeric`; the
+    /// key's `ToPropertyKey` follows. Stores `ToNumeric(old) ± 1` through the
+    /// general [[Set]] machinery and returns the prefix's new value or the
+    /// postfix's old numeric value. The compiled `UpdateMemberComputed` step
+    /// calls this only for a non-Number old value; the Number shape is
+    /// computed inline.
+    pub update_member_computed: extern "C" fn(
+        ctx: *mut c_void,
+        op: u64,
+        prefix: u64,
+        object: u64,
+        key: u64,
+        old: u64,
+    ) -> u64,
     /// The general named member assign (`o.x = v` and `o.x += v`): `op` is
     /// an `AssignOp` discriminant, `old` the cached GetValue for a compound
     /// op (ignored for `=`). Returns the stored value (the assignment's
@@ -1901,6 +1917,7 @@ pub static JIT_SLOW_PATHS: JitSlowPaths = JitSlowPaths {
     put_var_reference,
     update_ident,
     update_member_name,
+    update_member_computed,
     assign_member_name,
     assign_member_computed,
     fast_array_element_write,
@@ -5323,6 +5340,54 @@ extern "C" fn update_member_name(
         new.bits()
     } else {
         old_numeric.bits()
+    }
+}
+
+extern "C" fn update_member_computed(
+    raw: *mut c_void,
+    op: u64,
+    prefix: u64,
+    object: u64,
+    key: u64,
+    old: u64,
+) -> u64 {
+    let ctx = unsafe { ctx_of(raw) };
+    let object = Value::from_bits(object);
+    if object.is_undefined() || object.is_null() {
+        return slow_error(
+            ctx,
+            JsError::new(ErrorKind::TypeError, "Cannot set properties of null".into()),
+        );
+    }
+    let key = Value::from_bits(key);
+    let old = Value::from_bits(old);
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_value(object);
+    roots.root_value(key);
+    roots.root_value(old);
+    let op = UPDATE_OPS
+        .get(op as usize)
+        .copied()
+        .unwrap_or(UpdateOp::Increment);
+    let (old_numeric, new) = {
+        let agent = unsafe { &mut *ctx.agent };
+        match crate::ir::update_value(agent, &op, &old) {
+            Ok(result) => result,
+            Err(error) => return slow_error(ctx, error),
+        }
+    };
+    roots.root_value(old_numeric);
+    roots.root_value(new);
+    let agent = unsafe { &mut *ctx.agent };
+    let vm = unsafe { &mut *ctx.vm };
+    let key = match crate::context::to_property_key(agent, &key) {
+        Ok(key) => key,
+        Err(error) => return slow_error(ctx, error),
+    };
+    let reference = crate::ir::member_reference(&object, &PropertyKeyName::Key(key), vm.strict);
+    match crate::context::put_value(agent, &reference, new) {
+        Ok(()) => (if prefix != 0 { new } else { old_numeric }).bits(),
+        Err(error) => slow_error(ctx, error),
     }
 }
 

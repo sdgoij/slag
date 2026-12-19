@@ -86,6 +86,7 @@ pub enum Helper {
     PutVarReference,
     UpdateIdent,
     UpdateMemberName,
+    UpdateMemberComputed,
     AssignMemberName,
     AssignMemberComputed,
     FastArrayElementWrite,
@@ -289,6 +290,7 @@ impl Helper {
             Helper::PutVarReference => "put_var_reference",
             Helper::UpdateIdent => "update_ident",
             Helper::UpdateMemberName => "update_member_name",
+            Helper::UpdateMemberComputed => "update_member_computed",
             Helper::AssignMemberName => "assign_member_name",
             Helper::AssignMemberComputed => "assign_member_computed",
             Helper::FastArrayElementWrite => "fast_array_element_write",
@@ -667,6 +669,19 @@ pub struct JitHelpers {
             prefix: u64,
             object: u64,
             name: u64,
+            old: u64,
+        ) -> u64,
+    >,
+    /// The computed member update (`o[k]++`/`o[k]--`). The per-step
+    /// `UpdateMemberComputed` arm calls this only for a non-Number old value;
+    /// the Number shape is computed inline.
+    pub update_member_computed: Option<
+        extern "C" fn(
+            vm: *mut c_void,
+            op: u64,
+            prefix: u64,
+            object: u64,
+            key: u64,
             old: u64,
         ) -> u64,
     >,
@@ -1089,6 +1104,7 @@ impl JitHelpers {
             put_var_reference: None,
             update_ident: None,
             update_member_name: None,
+            update_member_computed: None,
             assign_member_name: None,
             assign_member_computed: None,
             fast_array_element_write: None,
@@ -1258,6 +1274,7 @@ impl JitHelpers {
             Helper::PutVarReference => self.put_var_reference.map(|f| f as usize as u64),
             Helper::UpdateIdent => self.update_ident.map(|f| f as usize as u64),
             Helper::UpdateMemberName => self.update_member_name.map(|f| f as usize as u64),
+            Helper::UpdateMemberComputed => self.update_member_computed.map(|f| f as usize as u64),
             Helper::AssignMemberName => self.assign_member_name.map(|f| f as usize as u64),
             Helper::AssignMemberComputed => self.assign_member_computed.map(|f| f as usize as u64),
             Helper::FastArrayElementWrite => {
@@ -1602,6 +1619,17 @@ pub extern "C" fn test_update_member_name(
     old: u64,
 ) -> u64 {
     let _ = (object, old);
+    Value::from_bits(old).bits()
+}
+
+pub extern "C" fn test_update_member_computed(
+    _vm: *mut c_void,
+    _op: u64,
+    _prefix: u64,
+    _object: u64,
+    _key: u64,
+    old: u64,
+) -> u64 {
     Value::from_bits(old).bits()
 }
 
@@ -2481,6 +2509,7 @@ mod tests {
             Helper::ResolveVarIdent,
             Helper::PutVarReference,
             Helper::UpdateIdent,
+            Helper::UpdateMemberComputed,
             Helper::AssignMemberName,
             Helper::AssignMemberComputed,
             Helper::FastArrayElementWrite,
@@ -2509,6 +2538,10 @@ mod tests {
         assert_eq!(Helper::ResolveVarIdent.name(), "resolve_var_ident");
         assert_eq!(Helper::PutVarReference.name(), "put_var_reference");
         assert_eq!(Helper::UpdateIdent.name(), "update_ident");
+        assert_eq!(
+            Helper::UpdateMemberComputed.name(),
+            "update_member_computed"
+        );
         assert_eq!(Helper::AssignMemberName.name(), "assign_member_name");
         assert_eq!(
             Helper::AssignMemberComputed.name(),

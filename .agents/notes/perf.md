@@ -1309,3 +1309,33 @@ Measured 2026-12-18 on the VM (`/root/slag-nested4` = `da26b1b5` vs
   ~0.7, `validate_and_apply` 2.11% -> 0). The phase-2 gate (>=20% reduction
   on referees) is met; next is Phase 4 (design findings recorded in
   `programs/core-runtime.md`).
+
+  ## 2026-12-18 — Phase 4 T1: per-step UpdateMemberComputed
+
+  `core-runtime.md` Phase 4 task T1 (jit compiler/helpers/runtime jit):
+  - `Step::UpdateMemberComputed` (`++o[k]`, `o[k]++`, `--o[k]`) had interpreter
+    and opt-lift lowering but no per-step `emit_step` arm or `step_name`,
+    refusing gbemu's 83/195/321-step bodies (`++this.memory[0xFF05]` etc.).
+  - Added the per-step arm: inline Number path (`f64 +- 1` with NaN canon,
+    store through `SetMemberComputed`, prefix/postfix result) and a
+    `Helper::UpdateMemberComputed` slow path for non-Number old values that
+    mirrors `cold.rs`: nullish check first, `update_value`, `to_property_key`,
+    `put_value`/strict `member_reference`, rooted across allocations;
+    `step_name` entry added. Tests cover prefix/postfix/decrement, string old
+    (postfix yields Number), BigInt old with GC stress, object
+    `toString`/`valueOf` ordering and single key conversion, nullish receiver.
+  - Gates: fmt/clippy clean; crux 351, runtime 1284, jit 450; corpus 83 rows
+    `mismatches=0`; GC-stress sweeps 33/33 + 25/25.
+
+  Measured on VM (`/root/slag-args10` = HEAD vs `/root/slag-t1-cand`):
+  - `SLAG_JIT_STATS=1` gbemu: base `compiled=115 refused=3 evicted=10
+    deopted=3` -> cand `compiled=154 refused=0 evicted=13 deopted=3`.
+  - gbemu jit 6-rep: **+29.3% median / +20.5% min, 6/6 pair wins** (wall
+    4.68 s -> 4.17 s); box2d 5-rep -1.2% median (bimodal, 1W/4L); raytrace
+    4-rep +1.8%; deltablue 3-rep control -4.4%.
+  - Profile gbemu jit (`gbemu_jit_t1base.*` -> `t1cand.*`): cycles
+    21.28e9 -> 17.26e9; DSO slag 80.05% -> 70.02%, JIT 9.06% -> 17.84%,
+    libc 4.44% -> 4.54%; compile share rose in share terms (Cranelift
+    20.39% -> 29.77%, regalloc2 11.51% -> 17.03%) because the 3 newly
+    accepted bodies compile and the run is shorter — absolute compile still
+    an open Phase 4 target.

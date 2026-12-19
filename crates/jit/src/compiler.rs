@@ -1006,6 +1006,7 @@ fn step_name(step: &Step) -> &'static str {
         Step::LoadPerIteration { .. }
         | Step::StorePerIteration { .. }
         | Step::UpdatePerIteration { .. } => "Per-iteration",
+        Step::UpdateMemberComputed { .. } => "UpdateMemberComputed",
         _ => "unsupported step",
     }
 }
@@ -10174,6 +10175,64 @@ impl<'a> Lowerer<'a> {
                     self.sig_call_slow,
                     Helper::UpdateMemberName,
                     &[op_imm, prefix_imm, object, name_imm, old],
+                )?;
+                self.builder.def_var(result_var, res);
+                self.builder.ins().jump(merge, &[]);
+                self.builder.seal_block(helper);
+                self.builder.seal_block(merge);
+                self.builder.switch_to_block(merge);
+                let value = self.builder.use_var(result_var);
+                self.push(value);
+                self.fall_through(index);
+            }
+            Step::UpdateMemberComputed { op, prefix } => {
+                // `[object, key, old]` -> the update's result. `GetMemberComputedKeep`
+                // already converted the write copy of the key (and
+                // `to_property_key` is idempotent on a primitive key). A Number
+                // old value is `ToNumeric(old) == old` and `old ± 1` is exact
+                // and side-effect free, so the new value and the result are
+                // computed inline and the store runs through the computed-key
+                // assign path. Any other old value (a BigInt, or a string/object
+                // needing a user-code `valueOf`) takes the helper, which checks
+                // the receiver before the coercion and applies `update_value`,
+                // the key conversion, and the general [[Set]] machinery.
+                let old = self.pop();
+                let key = self.pop();
+                let object = self.pop();
+                let result_var = self.builder.declare_var(types::I64);
+                let calc = self.builder.create_block();
+                let helper = self.builder.create_block();
+                let merge = self.builder.create_block();
+                let is_num = self.is_number(old);
+                self.builder.ins().brif(is_num, calc, &[], helper, &[]);
+                self.builder.switch_to_block(calc);
+                let old_f = self.value_as_f64(old);
+                let one = self.builder.ins().f64const(1.0);
+                let new_f = match op {
+                    UpdateOp::Increment => self.builder.ins().fadd(old_f, one),
+                    UpdateOp::Decrement => self.builder.ins().fsub(old_f, one),
+                };
+                let new_bits = self
+                    .builder
+                    .ins()
+                    .bitcast(types::I64, MemFlagsData::new(), new_f);
+                let new = self.canon(new_bits);
+                let result = if *prefix { new } else { old };
+                self.builder.def_var(result_var, result);
+                let _stored = self.call_slow(
+                    self.sig_set_comp,
+                    Helper::SetMemberComputed,
+                    &[object, key, new],
+                )?;
+                self.builder.ins().jump(merge, &[]);
+                self.builder.seal_block(calc);
+                self.builder.switch_to_block(helper);
+                let op_imm = self.builder.ins().iconst(types::I64, *op as i64);
+                let prefix_imm = self.builder.ins().iconst(types::I64, i64::from(*prefix));
+                let res = self.call_slow(
+                    self.sig_call_slow,
+                    Helper::UpdateMemberComputed,
+                    &[op_imm, prefix_imm, object, key, old],
                 )?;
                 self.builder.def_var(result_var, res);
                 self.builder.ins().jump(merge, &[]);

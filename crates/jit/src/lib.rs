@@ -343,6 +343,16 @@ impl JitCache {
         Ok(cache)
     }
 
+    /// A cache whose engine forces the per-step lowering on — the per-step
+    /// equivalence tests (the default `new` takes the optimizing tier from
+    /// `SLAG_OPT` and the by-shape gate).
+    #[cfg(test)]
+    pub(crate) fn new_without_opt(helpers: JitHelpers) -> Result<Self, String> {
+        let mut cache = Self::new(helpers)?;
+        cache.engine = JitEngine::with_opt(false)?;
+        Ok(cache)
+    }
+
     /// A cache with a custom capacity (test introspection).
     fn with_capacity(helpers: JitHelpers, cap: usize) -> Result<Self, String> {
         // The crate's e2e tests assert compiled call lanes after one call; the
@@ -657,6 +667,7 @@ fn runtime_helpers() -> JitHelpers {
         put_var_reference: Some(rt.put_var_reference),
         update_ident: Some(rt.update_ident),
         update_member_name: Some(rt.update_member_name),
+        update_member_computed: Some(rt.update_member_computed),
         assign_member_name: Some(rt.assign_member_name),
         assign_member_computed: Some(rt.assign_member_computed),
         fast_array_element_write: Some(rt.fast_array_element_write),
@@ -973,6 +984,7 @@ mod tests {
             put_var_reference: Some(helpers::test_put_var_reference),
             update_ident: Some(helpers::test_update_ident),
             update_member_name: Some(helpers::test_update_member_name),
+            update_member_computed: Some(helpers::test_update_member_computed),
             assign_member_name: Some(helpers::test_assign_member_name),
             assign_member_computed: Some(helpers::test_assign_member_computed),
             fast_array_element_write: Some(helpers::test_fast_array_element_write),
@@ -2447,6 +2459,25 @@ mod tests {
         let mut agent = runtime::Agent::new();
         agent.initialize_host_defined_realm().expect("realm");
         let mut cache = JitCache::new(runtime_helpers()).expect("isa");
+        agent.jit_hook = Some(runtime::jit::JitHook {
+            cache: (&mut cache as *mut JitCache) as *mut c_void,
+            lookup: jit_cache_lookup,
+            drop_cache: noop_drop,
+            helpers: &runtime::jit::JIT_SLOW_PATHS,
+        });
+        let value = f(&mut agent);
+        let compiled = cache.compiled_count();
+        agent.jit_hook = None;
+        (value, compiled)
+    }
+
+    /// Like [`with_jit_agent`] but with the optimizing tier disabled, so the
+    /// per-step lowering is exercised end to end.
+    fn with_per_step_jit_agent(f: impl FnOnce(&mut runtime::Agent) -> Value) -> (Value, usize) {
+        extern "C" fn noop_drop(_cache: *mut c_void) {}
+        let mut agent = runtime::Agent::new();
+        agent.initialize_host_defined_realm().expect("realm");
+        let mut cache = JitCache::new_without_opt(runtime_helpers()).expect("isa");
         agent.jit_hook = Some(runtime::jit::JitHook {
             cache: (&mut cache as *mut JitCache) as *mut c_void,
             lookup: jit_cache_lookup,
@@ -12252,6 +12283,126 @@ run(); run(); run(); run(); run(); run(); run(); run(); run();";
         // 0 + 4 + 9 + 3 + 5 = 21.
         assert_eq!(value.as_number(), Some(21.0));
         assert!(compiled >= 1, "{compiled} bodies");
+    }
+
+    #[test]
+    fn installed_jit_update_member_computed_matches_the_interpreter() {
+        // `o[k]++` / `++o[k]` / `o[k]--` in value position keep the per-step
+        // `UpdateMemberComputed` step (the register lowering fuses only a
+        // statement-position update whose result is discarded), and a
+        // single-loop body routes to the per-step tier. A Number old updates
+        // inline through the computed store; a string, BigInt, or object old
+        // (including the user-code `valueOf`) takes the
+        // `update_member_computed` helper. The old/new result split, the
+        // single key conversion, the valueOf/key conversion order, and the
+        // nullish receiver error must all match the interpreter.
+        let source = "var trace = ''; \
+                      function numPost(o, k, n) { var s = 0; for (var i = 0; i < n; i++) { s += o[k]++; } return s; } \
+                      function numPre(o, k, n) { var s = 0; for (var i = 0; i < n; i++) { s += ++o[k]; } return s; } \
+                      function numDec(o, k, n) { var s = 0; for (var i = 0; i < n; i++) { s += o[k]--; } return s; } \
+                      function strPost(o, k, n) { var last = 0; for (var i = 0; i < n; i++) { last = o[k]++; } return last + o[k] * 100; } \
+                      function bigPost(o, k, n) { var last = 0n; for (var i = 0; i < n; i++) { last = o[k]++; } return Number(last) * 100 + Number(o[k]); } \
+                      function keyPost(o, k, n) { var s = 0; for (var i = 0; i < n; i++) { s += ++o[k]; } return s; } \
+                      function objOld(o, k, n) { var s = 0; for (var i = 0; i < n; i++) { s += o[k]++; } return s; } \
+                      function nullish(o, k, n) { var s = 0; for (var i = 0; i < n; i++) { s += o[k]++; } return s; } \
+                      var arr = [10, 20, 30]; \
+                      var a = numPost(arr, 0, 4); \
+                      var b = numPre(arr, 1, 3); \
+                      var c = numDec(arr, 2, 5); \
+                      var so = { p: '5' }; \
+                      var d = strPost(so, 'p', 3); \
+                      var bo = { p: 5n }; \
+                      var e = bigPost(bo, 'p', 4); \
+                      var key = { toString: function () { trace += 'k'; return 'p'; } }; \
+                      var ko = { p: 10 }; \
+                      var f = keyPost(ko, key, 3); \
+                      var oldObj = { valueOf: function () { trace += 'v'; return 2; } }; \
+                      var oo = { p: oldObj }; \
+                      var g = objOld(oo, 'p', 1); \
+                      var caught = 0; \
+                      try { nullish(null, 0, 1); caught = -1; } \
+                      catch (err) { caught = (err instanceof TypeError) ? 7 : 0; } \
+                      var sum = a + b + c + d + e + f + g + caught + trace.length * 100 + (typeof d === 'number' ? 1000 : 0); \
+                      sum;";
+        let interp = {
+            let mut agent = runtime::Agent::new();
+            agent.initialize_host_defined_realm().expect("realm");
+            agent.run_script(source).expect("interp runs")
+        };
+        let (value, compiled) =
+            with_per_step_jit_agent(|agent| agent.run_script(source).expect("jit runs"));
+        assert_eq!(
+            value, interp,
+            "a computed member update must match the interpreter"
+        );
+        assert_eq!(value.as_number(), Some(3313.0));
+        assert!(compiled >= 1, "{compiled} bodies");
+    }
+
+    #[test]
+    fn installed_jit_update_member_computed_calls_the_slow_helper() {
+        // The per-step arm's two branches: a Number old runs the inline
+        // arithmetic and stores through `set_member_computed`, while a string
+        // or BigInt old (the BigInt update allocates the new value) takes the
+        // new `update_member_computed` helper. The wrappers prove both helper
+        // calls happen from compiled code.
+        static UPDATE_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static SET_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        extern "C" fn counting_update(
+            ctx: *mut c_void,
+            op: u64,
+            prefix: u64,
+            object: u64,
+            key: u64,
+            old: u64,
+        ) -> u64 {
+            UPDATE_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            (runtime::jit::JIT_SLOW_PATHS.update_member_computed)(ctx, op, prefix, object, key, old)
+        }
+        extern "C" fn counting_set(ctx: *mut c_void, object: u64, key: u64, value: u64) -> u64 {
+            SET_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            (runtime::jit::JIT_SLOW_PATHS.set_member_computed)(ctx, object, key, value)
+        }
+        let mut helpers = runtime_helpers();
+        helpers.update_member_computed = Some(counting_update);
+        helpers.set_member_computed = Some(counting_set);
+
+        extern "C" fn noop_drop(_cache: *mut c_void) {}
+        let mut agent = runtime::Agent::new();
+        agent.initialize_host_defined_realm().expect("realm");
+        agent.set_gc_stress(true);
+        let mut cache = JitCache::new_without_opt(helpers).expect("isa");
+        agent.jit_hook = Some(runtime::jit::JitHook {
+            cache: (&mut cache as *mut JitCache) as *mut c_void,
+            lookup: jit_cache_lookup,
+            drop_cache: noop_drop,
+            helpers: &runtime::jit::JIT_SLOW_PATHS,
+        });
+        let value = agent
+            .run_script(
+                "function nums(o, k, n) { var s = 0; for (var i = 0; i < n; i++) { s += o[k]++; } return s; }\n\
+                 function strs(o, k, n) { var s = 0; for (var i = 0; i < n; i++) { o[k] = '5'; s += o[k]++; } return s; }\n\
+                 function bigs(o, k, n) { var last = 0n; for (var i = 0; i < n; i++) { last = o[k]++; } return Number(last); }\n\
+                 var a = nums([0], 0, 200);\n\
+                 var b = strs({ p: '0' }, 'p', 50);\n\
+                 var c = bigs({ p: 0n }, 'p', 300);\n\
+                 a + b + c;",
+            )
+            .expect("runs");
+        let compiled = cache.compiled_count();
+        agent.jit_hook = None;
+        assert_eq!(value.as_number(), Some(20449.0));
+        assert!(compiled >= 1, "{compiled} bodies");
+        let updates = UPDATE_CALLS.load(std::sync::atomic::Ordering::Relaxed);
+        let sets = SET_CALLS.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            updates >= 350,
+            "the non-Number branches must call the update_member_computed helper ({updates} calls, compiled={compiled}, sets={sets})"
+        );
+        assert!(
+            sets >= 200,
+            "the Number branch must store through set_member_computed ({sets} calls, compiled={compiled}, updates={updates})"
+        );
     }
 
     #[test]

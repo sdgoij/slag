@@ -526,3 +526,16 @@ slot-indexed inline record). Budget: 1-2 weeks.
   Referees: compile self-time box2d 37.2% / gbemu 22.8% / deltablue 16.0% ->
   <=5% each; `jit/reg >= 0.95` all scored rows; box2d/gbemu/pdfjs jit >=
   jitless; no scored row below `b3a7b5c2`; corpus/test262/gc-stress clean.
+
+- **Phase 4 T1 landed 2026-12-18**: `Step::UpdateMemberComputed` per-step
+  lowering (inline Number path + slow helper mirroring `cold.rs`, `step_name`
+  entry, interpreter-equivalence and GC-stress tests). `SLAG_JIT_STATS=1`
+  gbemu `refused=3 -> 0`, `compiled=115 -> 154`. VM gbemu jit 6-rep +29.3%
+  median / +20.5% min (6/6 pair wins; wall 4.68 s -> 4.17 s); box2d -1.2%
+  bimodal; raytrace +1.8%; deltablue control -4.4%. gbemu profile cycles
+  21.28e9 -> 17.26e9, JIT share 9.06% -> 17.84% (compile share in shares rose
+  because 3 more bodies compile in a shorter run; absolute compile work is
+  the remaining Phase 4 target). Gates: crux 351, runtime 1284, jit 450,
+  corpus 83 rows `mismatches=0`, GC-stress sweeps 33/33 + 25/25, fmt/clippy
+  clean. Next Phase 4 task: T2 loop-shape/opt-admission gate + respec gating,
+  then T3 baseline emitter.
