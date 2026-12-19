@@ -1230,3 +1230,44 @@ Measured 2026-12-18 on the VM (`/root/slag-nested4` = `da26b1b5` vs
   is object+map <=14% (`Map::find` 2.41%, `define_fresh` 1.46%,
   `Map::get_or_create_child` 0.82%, `field_offset` 0.73%, plus the member
   lookup paths).
+
+  ## 2026-12-18 — Phase 2 slice 4: compact descriptors and small-map hints
+
+  `core-runtime.md` phase 2 fourth slice (crux map/object):
+  - `Map` descriptors are now `Descriptor { key, attrs }` (field offset =
+    ordinal; `MapEntry` gone). Small maps (<= 8 descriptors) probe a 32-slot
+    direct-mapped string-atom `small_index` hint before the linear fallback;
+    collisions, duplicates and symbols fall back to the scan; > 8 keep the
+    lazy hash index. `descriptor_index` and `composite` are boxed lazily;
+    `#[repr(C)]` layout keeps `size_of::<Map>()` 288 and `MAP_ID_OFFSET` 216
+    (304-byte GcBox arena class).
+  - `define_fresh` writes the inline field directly; borrowed-key
+    `get_or_create_child_ref` / `map_add_property_cell_at_ref` avoid key
+    clones; `ordinary_property_lookup` uses `attrs_at`, `has_own_property_atom`
+    uses `find_atom`.
+  - A prototype-local canonical empty-map cache was tried and removed before
+    landing: storing the canonical map on `ObjectExt` strongly retained the
+    canonical map and its whole transition tree for the prototype's life,
+    defeating the heap-cell cache's weak-prune semantics.
+  - Gates: fmt/clippy clean; crux 346, runtime 1279, jit 448; corpus 83 rows
+    `mismatches=0`; GC-stress sweeps 33/33 + 25/25.
+
+  Measured on VM with a clean baseline (HEAD `00728e5a`; the earlier
+  `args6`/p2c-p2d numbers were confounded by a stale VM source file):
+  - 3-way split with a runtime member slice: crux-only raytrace jit 5-rep
+    +1.9% median / +2.5% min; jitless 4-rep +0.1% median / -3.3% min;
+    deltablue 5-rep +4.5% median / -3.0% min; box2d 8-rep +1.8% median
+    (bimodal, 3/8 pair wins; an initial 4-rep -7.1% did not reproduce).
+  - Profile (`/root/perf/raytrace_jit_p3base.*` -> `p3cand.*`, crux-only):
+    crux object+map 18.24% -> 16.84% (-1.40 pp), object+map+string 18.78% ->
+    17.67%, object+map+string+libc 22.30% -> 21.41%. Self: define_fresh 1.58%
+    -> 1.28%, get_or_create_child 1.09% -> 0.51% (ref path), ordinary_property_lookup
+    1.14% -> 0.68%, ordinary_get_own_property 0.83% -> 0.58%; field_offset
+    0.71% standalone self -> inlined. `Map::find`'s two reported entries
+    total 2.25% -> 3.65% (attribution of the new hint/fallback path; the
+    bucket totals still fell).
+  - Reverted runtime member-path slice: deferring `RootScope` past
+    `warm_store_put` was a real `--gc-stress` use-after-free (the probe's
+    `property_slot` can allocate `ObjectExt`); after fixing the rooting, the
+    runtime-only A/B was -4.3% raytrace jit, -2.3% jitless, -3.6% deltablue
+    control (walls equal), so it was dropped rather than landed.

@@ -50,14 +50,29 @@ impl MapAttrs {
     }
 }
 
-/// A hidden class descriptor: (property key, field offset, attributes).
-pub type MapEntry = (PropertyKey, usize, MapAttrs);
+/// One stored descriptor: the key and its attributes. The field offset is
+/// always the descriptor's ordinal in the map, so it is not stored here.
+#[derive(Debug, Clone)]
+struct Descriptor {
+    key: PropertyKey,
+    attrs: MapAttrs,
+}
+
+type DescriptorIndex = HashMap<AtomId, usize, BuildHasherDefault<FxHasher>>;
+type CompositeCache = HashMap<Box<[AtomId]>, Handle<Map>, BuildHasherDefault<FxHasher>>;
+
+/// Direct-mapped slots for a small map's string-key lookup. `find_atom`
+/// indexes this table by a multiplicative hash of the atom; an occupied slot
+/// names the first descriptor that hashed there. A collision or duplicate key
+/// falls back to the linear descriptor scan, so the table is only a hint and
+/// never changes which ordinal `find` reports.
+const SMALL_LOOKUP_SLOTS: usize = 32;
 
 /// Maps with at most this many descriptors answer `find`/`field_offset` with
-/// a linear scan instead of allocating and probing a lazy hash index. The
-/// common hot shapes (argument objects, freshly constructed objects) have only
-/// a handful of descriptors, where scanning a few `AtomId`s is cheaper than
-/// building the `HashMap` (and avoids the per-map hash-table allocation).
+/// the inline small-index table plus a linear fallback scan instead of
+/// allocating and probing a lazy hash index. The common hot shapes (argument
+/// objects, freshly constructed objects) have only a handful of descriptors,
+/// where the inline table avoids the per-map hash-table allocation.
 const SMALL_MAP_LINEAR_SCAN_LIMIT: usize = 8;
 
 /// Number of recent transition edges a map remembers inline. A define loop
@@ -81,23 +96,28 @@ const ARGUMENTS_SHAPE_SLOTS: usize = MAPPED_ARGUMENTS_SHAPES + UNMAPPED_ARGUMENT
 ///
 /// Maps are heap-allocated and identity-compared. Two objects with the same
 /// shape share one Map.
+///
+/// `repr(C)` orders the fields so `id` stays at its compiled `MAP_ID_OFFSET`
+/// (216 on 64-bit) and the payload stays 288 bytes (the 304-byte GcBox arena
+/// class).
+#[repr(C)]
 pub struct Map {
-    /// Unique identity for this map.
-    id: u64,
     /// Ordered property descriptors. Field offsets below `INLINE_FIELDS`
     /// index the in-object `in_fields` mirror; offsets at or above it index
     /// the object's property vector (the descriptor ordinal is the vector
     /// slot for every map-carrying object).
-    descriptors: Vec<MapEntry>,
-    /// Lazy string-key lookup index: atom → the ordinal of the first
-    /// descriptor with that key in `descriptors`. Only built on a map with
-    /// more than `SMALL_MAP_LINEAR_SCAN_LIMIT` descriptors (small maps scan
-    /// linearly, avoiding the hash-table allocation); cleared whenever
-    /// descriptors change; forks start empty. Symbol keys are absent here and
-    /// keep the linear descriptor scan.
-    descriptor_index: OnceCell<HashMap<AtomId, usize, BuildHasherDefault<FxHasher>>>,
-    /// Prototype of objects described by this map.
-    prototype: Option<Handle<JsObject>>,
+    descriptors: Vec<Descriptor>,
+    /// Recent transition edges in least-recently-used order (slot 0 is most
+    /// recent), probed before `transitions` for both string and symbol keys.
+    /// A define loop rebuilds one shape sequence per iteration, so each parent
+    /// map is asked for the same child on every iteration; the HashMap probe
+    /// (an FxHash of the whole key plus a control-byte match) is pure overhead
+    /// on that repeat, and a map forks exactly the children its shape
+    /// supports. A hit moves to slot 0; a miss inserts at slot 0 and shifts
+    /// the rest right, so the least-recently-used entry falls off the end. The
+    /// entries keep their child and key handles alive (they are also held by
+    /// `transitions`, and are traced below).
+    transition_cache: [Option<TransitionChild>; TRANSITION_CACHE_CAP],
     /// Transition tree: (property name, attributes) → child map created when
     /// a property with exactly those attributes is added. The attributes are
     /// part of the shape: two defines of the same key with different
@@ -111,31 +131,20 @@ pub struct Map {
     transitions: HashMap<(PropertyKey, MapAttrs), Handle<Map>, BuildHasherDefault<FxHasher>>,
     /// Batch composite transitions (G3): a literal key list → the FINAL child
     /// shape, so a literal resolves with one lookup instead of one per key.
-    /// Keys carry no attributes: the shape is defined by the owning base map
-    /// and the key list. The ordinary canonical empty map caches the
-    /// all-default-attributes fork a `Step::ObjectFast` literal makes
-    /// (`MapAttrs::new(true, true, true)`). Only the vector-free head's key
-    /// list is cached (a literal longer than `INLINE_FIELDS` skips the cache,
-    /// as its tail keys go through the property vector). Bounded so an
-    /// adversarial literal set cannot grow the shared canonical empty map
-    /// without limit. The entries keep the shapes alive (each child reaches
-    /// its parent through `back_pointer`).
-    composite: HashMap<Box<[AtomId]>, Handle<Map>, BuildHasherDefault<FxHasher>>,
+    /// Boxed lazily because most maps never record a composite transition.
+    composite: Option<Box<CompositeCache>>,
+    /// Lazy string-key lookup index: atom → the ordinal of the first
+    /// descriptor with that key in `descriptors`. Only built on a map with
+    /// more than `SMALL_MAP_LINEAR_SCAN_LIMIT` descriptors (small maps use
+    /// `small_index`); cleared whenever descriptors change; forks start empty.
+    /// Symbol keys are absent here and keep the linear descriptor scan.
+    descriptor_index: OnceCell<Box<DescriptorIndex>>,
+    /// Prototype of objects described by this map.
+    prototype: Option<Handle<JsObject>>,
     /// Back-pointer to the parent map in the transition tree.
     back_pointer: Option<Handle<Map>>,
-    /// Generation counter: bumped when this map's shape changes.
-    generation: Cell<u32>,
-    /// Recent transition edges in least-recently-used order (slot 0 is most
-    /// recent), probed before `transitions` for both string and symbol keys.
-    /// A define loop rebuilds one shape sequence per iteration, so each parent
-    /// map is asked for the same child on every iteration; the HashMap probe
-    /// (an FxHash of the whole key plus a control-byte match) is pure overhead
-    /// on that repeat, and a map forks exactly the children its shape
-    /// supports. A hit moves to slot 0; a miss inserts at slot 0 and shifts
-    /// the rest right, so the least-recently-used entry falls off the end. The
-    /// entries keep their child and key handles alive (they are also held by
-    /// `transitions`, and are traced below).
-    transition_cache: [Option<TransitionChild>; TRANSITION_CACHE_CAP],
+    /// Unique identity for this map.
+    id: u64,
     /// Direct-indexed Arguments shapes keyed by `(mapped, count)` and
     /// allocated lazily on the canonical Arguments empty map. The cache is
     /// meaningful only on that map: the key list is fully determined by the
@@ -143,9 +152,17 @@ pub struct Map {
     /// form), so the common creation path is an array load instead of hashing
     /// an atom slice. The entries are traced below and each child reaches this
     /// map through `back_pointer`; a new map is allocated only when the first
-    /// arguments shape is cached. Kept last so the offsets of the other fields
-    /// do not move (the JIT pins `Map::id`).
+    /// arguments shape is cached.
     arguments_shapes: Option<Box<[Option<Handle<Map>>; ARGUMENTS_SHAPE_SLOTS]>>,
+    /// Generation counter: bumped when this map's shape changes.
+    generation: Cell<u32>,
+    /// Direct-mapped hint table for small-map string-key lookups (see
+    /// `SMALL_LOOKUP_SLOTS`). Zero is empty; otherwise the value is
+    /// `ordinal + 1`.
+    small_index: [u8; SMALL_LOOKUP_SLOTS],
+    /// Padding that keeps the payload at 288 bytes (the 304-byte GcBox arena
+    /// class) while preserving the compiled `Map::id` offset.
+    _reserved: [u8; 20],
 }
 
 /// A cached transition edge (see `Map::transition_cache`).
@@ -181,14 +198,16 @@ impl Trace for Map {
         // Descriptor and transition keys are `PropertyKey`s; the Symbol
         // variant holds a GC handle, so the keys are heap edges too.
         for entry in &self.descriptors {
-            entry.0.trace(visit);
+            entry.key.trace(visit);
         }
         for ((key, _attrs), child) in &self.transitions {
             key.trace(visit);
             child.trace(visit);
         }
-        for child in self.composite.values() {
-            child.trace(visit);
+        if let Some(composite) = &self.composite {
+            for child in composite.values() {
+                child.trace(visit);
+            }
         }
         if let Some(cache) = &self.arguments_shapes {
             for child in cache.iter().flatten() {
@@ -222,27 +241,32 @@ impl Map {
             descriptor_index: OnceCell::new(),
             prototype,
             transitions: HashMap::default(),
-            composite: HashMap::default(),
+            composite: None,
             arguments_shapes: None,
             back_pointer,
             generation: Cell::new(0),
             transition_cache: std::array::from_fn(|_| None),
+            small_index: [0; SMALL_LOOKUP_SLOTS],
+            _reserved: [0; 20],
         })
     }
 
     /// The prototype every object on this map inherits (forked children copy
     /// it), so a cached shape can construct its objects without resolving the
     /// intrinsic that produced the prototype again.
+    #[inline]
     pub fn prototype(&self) -> Option<Handle<JsObject>> {
         self.prototype
     }
 
     /// Return the map's unique identity.
+    #[inline]
     pub fn id(&self) -> u64 {
         self.id
     }
 
     /// The number of properties described by this map.
+    #[inline]
     pub fn descriptor_count(&self) -> usize {
         self.descriptors.len()
     }
@@ -250,57 +274,100 @@ impl Map {
     /// The attributes of the descriptor at `ordinal`, without the key clone
     /// `descriptor_at` pays (a caller that already has the key does not need
     /// it back).
+    #[inline]
     pub fn attrs_at(&self, ordinal: usize) -> Option<MapAttrs> {
-        self.descriptors.get(ordinal).map(|(_, _, attrs)| *attrs)
+        self.descriptors
+            .get(ordinal)
+            .map(|descriptor| descriptor.attrs)
     }
 
     /// Whether this map describes a plain, empty object (no properties).
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.descriptors.is_empty()
     }
 
-    fn descriptor_index(&self) -> &HashMap<AtomId, usize, BuildHasherDefault<FxHasher>> {
-        self.descriptor_index.get_or_init(|| {
+    #[inline]
+    fn small_slot(atom: AtomId) -> usize {
+        ((atom.wrapping_mul(0x9E37_79B1) >> 27) as usize) & (SMALL_LOOKUP_SLOTS - 1)
+    }
+
+    #[inline]
+    fn insert_small_descriptor(&mut self, atom: AtomId, ordinal: usize) {
+        if ordinal >= SMALL_MAP_LINEAR_SCAN_LIMIT {
+            return;
+        }
+        let slot = Self::small_slot(atom);
+        // Only the first key to hash into a slot is recorded; a collision or a
+        // duplicate key stays reachable through the linear fallback scan.
+        if self.small_index[slot] == 0 {
+            self.small_index[slot] = (ordinal as u8) + 1;
+        }
+    }
+
+    fn rebuild_small_index(&mut self) {
+        self.small_index = [0; SMALL_LOOKUP_SLOTS];
+        for ordinal in 0..self.descriptors.len().min(SMALL_MAP_LINEAR_SCAN_LIMIT) {
+            let atom = match &self.descriptors[ordinal].key {
+                PropertyKey::String(atom) => *atom,
+                PropertyKey::Symbol(_) => continue,
+            };
+            self.insert_small_descriptor(atom, ordinal);
+        }
+    }
+
+    fn descriptor_index(&self) -> &DescriptorIndex {
+        let index = self.descriptor_index.get_or_init(|| {
             let mut index = HashMap::default();
-            for (ordinal, (key, _, _)) in self.descriptors.iter().enumerate() {
-                if let PropertyKey::String(atom) = key {
+            for (ordinal, descriptor) in self.descriptors.iter().enumerate() {
+                if let PropertyKey::String(atom) = &descriptor.key {
                     index.entry(*atom).or_insert(ordinal);
                 }
             }
-            index
-        })
+            Box::new(index)
+        });
+        index.as_ref()
+    }
+
+    /// Look up a string-key property atom in this map's descriptors.
+    #[inline]
+    pub fn find_atom(&self, atom: AtomId) -> Option<usize> {
+        if self.descriptors.len() <= SMALL_MAP_LINEAR_SCAN_LIMIT {
+            let entry = self.small_index[Self::small_slot(atom)];
+            if entry == 0 {
+                return None;
+            }
+            let ordinal = (entry - 1) as usize;
+            if let Some(descriptor) = self.descriptors.get(ordinal)
+                && let PropertyKey::String(found) = &descriptor.key
+                && *found == atom
+            {
+                return Some(ordinal);
+            }
+            return self.descriptors.iter().position(|descriptor| {
+                matches!(&descriptor.key, PropertyKey::String(found) if *found == atom)
+            });
+        }
+        self.descriptor_index().get(&atom).copied()
     }
 
     /// Look up a property key in this map's descriptors.
+    #[inline]
     pub fn find(&self, key: &PropertyKey) -> Option<usize> {
-        if self.descriptors.len() <= SMALL_MAP_LINEAR_SCAN_LIMIT {
-            return self.descriptors.iter().position(|(k, _, _)| k == key);
-        }
         match key {
-            PropertyKey::String(atom) => self.descriptor_index().get(atom).copied(),
-            PropertyKey::Symbol(_) => self.descriptors.iter().position(|(k, _, _)| k == key),
+            PropertyKey::String(atom) => self.find_atom(*atom),
+            PropertyKey::Symbol(_) => self
+                .descriptors
+                .iter()
+                .position(|descriptor| descriptor.key == *key),
         }
     }
 
     /// Return the field offset for a property key in this map's descriptors,
     /// or `None` if the key is not described by this map.
+    #[inline]
     pub fn field_offset(&self, key: &PropertyKey) -> Option<usize> {
-        if self.descriptors.len() <= SMALL_MAP_LINEAR_SCAN_LIMIT {
-            return self
-                .descriptors
-                .iter()
-                .find_map(|(k, offset, _)| if k == key { Some(*offset) } else { None });
-        }
-        match key {
-            PropertyKey::String(atom) => self
-                .descriptor_index()
-                .get(atom)
-                .and_then(|&ordinal| self.descriptors.get(ordinal).map(|(_, offset, _)| *offset)),
-            PropertyKey::Symbol(_) => self
-                .descriptors
-                .iter()
-                .find_map(|(k, offset, _)| if k == key { Some(*offset) } else { None }),
-        }
+        self.find(key)
     }
 
     /// The descriptor at `index`, in descriptor order (the order keys were
@@ -312,7 +379,7 @@ impl Map {
     pub fn descriptor_at(&self, index: usize) -> Option<(PropertyKey, usize, MapAttrs)> {
         self.descriptors
             .get(index)
-            .map(|(key, offset, attrs)| (key.clone(), *offset, *attrs))
+            .map(|descriptor| (descriptor.key.clone(), index, descriptor.attrs))
     }
 
     /// Add a property descriptor, returning the assigned field offset.
@@ -324,7 +391,14 @@ impl Map {
             crate::heap::write_barrier_handle(self, *symbol);
         }
         self.descriptor_index.take();
-        self.descriptors.push((key, field, attrs));
+        let string_atom = match &key {
+            PropertyKey::String(atom) => Some(*atom),
+            PropertyKey::Symbol(_) => None,
+        };
+        self.descriptors.push(Descriptor { key, attrs });
+        if let Some(atom) = string_atom {
+            self.insert_small_descriptor(atom, field);
+        }
         self.generation.set(self.generation.get().wrapping_add(1));
         field
     }
@@ -348,6 +422,7 @@ impl Map {
         // (`add_descriptor` assigns the next offset, so the parent's
         // descriptor count is the child's field offset for the new key).
         child.descriptors = self.descriptors.clone();
+        child.rebuild_small_index();
         child.add_descriptor(key.clone(), 0, attrs);
         // The transition table stores a young child map (and possibly a young
         // symbol key) in a possibly-old parent: an old->young edge the minor
@@ -363,21 +438,26 @@ impl Map {
     /// Probe the small transition cache for `(key, attrs)`. A hit moves to
     /// slot 0 so a repeated shape walk stays on the first comparison and the
     /// hot edge survives the next eviction.
+    #[inline]
     fn cached_transition(&mut self, key: &PropertyKey, attrs: MapAttrs) -> Option<Handle<Map>> {
-        for index in 0..self.transition_cache.len() {
+        if let Some(entry) = &self.transition_cache[0]
+            && entry.attrs == attrs
+            && &entry.key == key
+        {
+            return Some(entry.child);
+        }
+        for index in 1..self.transition_cache.len() {
             if let Some(entry) = &self.transition_cache[index]
-                && &entry.key == key
                 && entry.attrs == attrs
+                && &entry.key == key
             {
                 let child = entry.child;
-                if index != 0 {
-                    let entry = self.transition_cache[index].take();
-                    for slot in (1..=index).rev() {
-                        let previous = self.transition_cache[slot - 1].take();
-                        self.transition_cache[slot] = previous;
-                    }
-                    self.transition_cache[0] = entry;
+                let entry = self.transition_cache[index].take();
+                for slot in (1..=index).rev() {
+                    let previous = self.transition_cache[slot - 1].take();
+                    self.transition_cache[slot] = previous;
                 }
+                self.transition_cache[0] = entry;
                 return Some(child);
             }
         }
@@ -408,20 +488,37 @@ impl Map {
     /// responsible for appending the key at that vector position (the
     /// L1c transition discipline on `JsObject`). Returns `None` only when
     /// the caller passes a `&mut` to a map that cannot fork.
+    #[inline]
     pub fn get_or_create_child(
         &mut self,
         key: PropertyKey,
         attrs: MapAttrs,
     ) -> Option<Handle<Map>> {
-        // The repeat-transition fast path: a define loop rebuilding one shape
-        // sequence asks each parent for the same child every iteration. It
-        // covers both string and symbol keys.
-        if let Some(child) = self.cached_transition(&key, attrs) {
+        self.get_or_create_child_ref(&key, attrs)
+    }
+
+    /// Borrowing form of [`Self::get_or_create_child`]: the common repeat
+    /// transition needs no owned key clone.
+    #[inline]
+    pub(crate) fn get_or_create_child_ref(
+        &mut self,
+        key: &PropertyKey,
+        attrs: MapAttrs,
+    ) -> Option<Handle<Map>> {
+        if let Some(child) = self.cached_transition(key, attrs) {
             return Some(child);
         }
+        self.get_or_create_child_slow(key, attrs)
+    }
+
+    fn get_or_create_child_slow(
+        &mut self,
+        key: &PropertyKey,
+        attrs: MapAttrs,
+    ) -> Option<Handle<Map>> {
         if let Some(child) = self.transitions.get(&(key.clone(), attrs)) {
             let child = *child;
-            self.cache_transition(key, attrs, child);
+            self.cache_transition(key.clone(), attrs, child);
             return Some(child);
         }
         // The offset must come from the box layout, never a literal.
@@ -431,20 +528,22 @@ impl Map {
         // (`add_descriptor` assigns the next offset, so the parent's
         // descriptor count is the child's field offset for the new key).
         child.descriptors = self.descriptors.clone();
+        child.rebuild_small_index();
         child.add_descriptor(key.clone(), 0, attrs);
         // The transition table stores a young child map (and possibly a young
         // symbol key) in a possibly-old parent: an old->young edge the minor
         // collector must know about.
         crate::heap::write_barrier_handle(self, child);
-        if let PropertyKey::Symbol(symbol) = &key {
+        if let PropertyKey::Symbol(symbol) = key {
             crate::heap::write_barrier_handle(self, *symbol);
         }
         self.transitions.insert((key.clone(), attrs), child);
-        self.cache_transition(key, attrs, child);
+        self.cache_transition(key.clone(), attrs, child);
         Some(child)
     }
 
     /// Get the generation counter (for IC invalidation).
+    #[inline]
     pub fn generation(&self) -> u32 {
         self.generation.get()
     }
@@ -454,7 +553,7 @@ impl Map {
     /// is only for the all-default-attributes fork an ordinary canonical
     /// empty map's composite writer records.
     pub fn composite_child(&self, names: &[AtomId]) -> Option<Handle<Map>> {
-        self.composite.get(names).copied()
+        self.composite.as_deref()?.get(names).copied()
     }
 
     /// Record the batch literal shape for `names` (G3), matching the ordinary
@@ -465,12 +564,20 @@ impl Map {
     /// transition tree).
     pub fn set_composite_child(&mut self, names: &[AtomId], child: Handle<Map>) {
         const COMPOSITE_CAP: usize = 1024;
-        if self.composite.len() < COMPOSITE_CAP {
-            // The cache stores a young shape in a possibly-old map: an old->young
-            // edge the minor collector must know about.
-            crate::heap::write_barrier_handle(self, child);
-            self.composite.insert(names.into(), child);
+        let has_room = self
+            .composite
+            .as_deref()
+            .is_none_or(|composite| composite.len() < COMPOSITE_CAP);
+        if !has_room {
+            return;
         }
+        // The cache stores a young shape in a possibly-old map: an old->young
+        // edge the minor collector must know about.
+        crate::heap::write_barrier_handle(self, child);
+        let composite = self
+            .composite
+            .get_or_insert_with(|| Box::new(HashMap::default()));
+        composite.insert(names.into(), child);
     }
 
     fn arguments_shape_slot(mapped: bool, count: usize) -> Option<usize> {
@@ -986,7 +1093,7 @@ mod tests {
 
     /// The direct-mapped fast path must agree with the authoritative list for
     /// every prototype, including ones that share a slot (more prototypes than
-    /// slots) and a repeat ask after the list has been re-scanned.
+    /// slots), where a direct miss must fall back to the entries list.
     #[test]
     fn canonical_empty_map_direct_path_agrees_with_the_list() {
         let protos: Vec<_> = (0..(super::EMPTY_MAP_DIRECT_SLOTS * 3))
@@ -1013,6 +1120,25 @@ mod tests {
         ids.sort_unstable();
         ids.dedup();
         assert_eq!(ids.len(), first.len() * 2);
+        // Force the direct-slot miss path: the second prototype overwrites
+        // the shared slot, and the first then has to resolve through the
+        // authoritative entries list.
+        let colliding = protos
+            .iter()
+            .enumerate()
+            .find_map(|(index, first)| {
+                let first_slot = EmptyMapCache::slot(empty_map_key(Some(*first), false));
+                protos[index + 1..].iter().find_map(|second| {
+                    (EmptyMapCache::slot(empty_map_key(Some(*second), false)) == first_slot)
+                        .then_some((*first, *second))
+                })
+            })
+            .expect("more prototypes than slots must share a slot");
+        let first_map = canonical_empty_map(Some(colliding.0));
+        let second_map = canonical_empty_map(Some(colliding.1));
+        assert_ne!(first_map.id(), second_map.id());
+        assert_eq!(canonical_empty_map(Some(colliding.0)).id(), first_map.id());
+        assert_eq!(canonical_empty_map(Some(colliding.1)).id(), second_map.id());
     }
 
     #[test]
@@ -1076,7 +1202,7 @@ mod tests {
     }
 
     #[test]
-    fn small_maps_scan_linearly_and_crossing_the_threshold_builds_the_index() {
+    fn small_maps_use_the_hint_table_and_crossing_the_threshold_builds_the_index() {
         let attrs = MapAttrs::new(true, true, true);
         let mut map = Map::new_empty(None);
         for i in 0..SMALL_MAP_LINEAR_SCAN_LIMIT {
@@ -1094,7 +1220,7 @@ mod tests {
         assert_eq!(map.field_offset(&PropertyKey::from_utf8("missing")), None);
         assert!(
             map.descriptor_index.get().is_none(),
-            "a map at the limit scans linearly without allocating the index"
+            "a map at the limit uses the hint table without allocating the index"
         );
 
         let extra = PropertyKey::from_utf8(&format!("p{}", SMALL_MAP_LINEAR_SCAN_LIMIT));
@@ -1122,7 +1248,7 @@ mod tests {
         assert_eq!(map.find(&PropertyKey::from_utf8("x")), Some(0));
         assert!(
             map.descriptor_index.get().is_none(),
-            "small maps stay on the linear scan for string keys too"
+            "small maps keep string lookups on the hint table without the lazy index"
         );
         assert_eq!(map.find(&PropertyKey::Symbol(sym1)), Some(1));
         assert_eq!(map.find(&PropertyKey::Symbol(sym2)), Some(2));
@@ -1592,5 +1718,61 @@ mod tests {
             "the first fill on an old map must barrier the young shape"
         );
         assert!(young.as_any().is_live());
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn map_layout_keeps_the_id_offset_and_payload_size() {
+        // 288 + the 16-byte GcBox header is the 304-byte arena class.
+        assert_eq!(std::mem::size_of::<Map>(), 288);
+        assert_eq!(MAP_ID_OFFSET, 216);
+    }
+
+    #[test]
+    fn small_index_handles_collisions_duplicates_and_forks() {
+        let attrs = MapAttrs::new(true, true, true);
+        let mut groups: HashMap<usize, Vec<AtomId>> = HashMap::new();
+        let mut i = 0u32;
+        while groups.values().all(|atoms| atoms.len() < 4) {
+            let atom = crate::string::intern_utf8(&format!("collide{i}"));
+            groups.entry(Map::small_slot(atom)).or_default().push(atom);
+            i += 1;
+        }
+        let group = groups
+            .into_values()
+            .find(|atoms| atoms.len() >= 4)
+            .expect("a colliding group");
+        let mut map = Map::new_empty(None);
+        for (ordinal, atom) in group.iter().take(4).enumerate() {
+            assert_eq!(
+                map.add_descriptor(PropertyKey::String(*atom), 0, attrs),
+                ordinal
+            );
+        }
+        map.add_descriptor(PropertyKey::String(group[0]), 0, attrs);
+        assert_eq!(map.descriptor_count(), 5);
+        assert_eq!(map.find_atom(group[0]), Some(0));
+        for (ordinal, atom) in group.iter().enumerate().skip(1) {
+            assert_eq!(map.find_atom(*atom), Some(ordinal));
+            assert_eq!(map.field_offset(&PropertyKey::String(*atom)), Some(ordinal));
+        }
+        let missing = crate::string::intern_utf8("not-in-the-map");
+        assert_eq!(map.find_atom(missing), None);
+        let mut child = map
+            .get_or_create_child(
+                PropertyKey::String(crate::string::intern_utf8("child")),
+                attrs,
+            )
+            .expect("forks");
+        assert_eq!(child.find_atom(group[0]), Some(0));
+        assert_eq!(child.find_atom(group[3]), Some(3));
+        let grandchild = child
+            .get_or_create_child(
+                PropertyKey::String(crate::string::intern_utf8("grandchild")),
+                attrs,
+            )
+            .expect("forks");
+        assert_eq!(grandchild.find_atom(group[2]), Some(2));
+        assert_eq!(grandchild.find_atom(missing), None);
     }
 }

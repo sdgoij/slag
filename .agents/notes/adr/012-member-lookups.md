@@ -24,10 +24,12 @@ constant is `INLINE_FIELDS = 8` (`object.rs:242`).
 **Keep the hidden-class representation (map descriptors + inline fields + property vector) as the authoritative
 store, and serve hot member access with direct-mapped read/write cells in front of its linear scans.**
 
-- **Shape.** `Map` (`crux/map.rs:60`) holds `id`, `descriptors: Vec<MapEntry>` (`MapEntry = (PropertyKey,
-  usize, MapAttrs)`, `map.rs:53`), a prototype and a transition tree. Offsets below `INLINE_FIELDS` index
-  `in_fields`; offsets at or above it equal the property-vector slot. A map is immutable after a fork, so a
-  map id pins the descriptor layout.
+- **Shape.** `Map` (`crux/map.rs`) holds `id`, `descriptors: Vec<Descriptor>` (`Descriptor = { key,
+  attrs }`; the field offset is the descriptor ordinal), a prototype and a transition tree. Offsets below
+  `INLINE_FIELDS` index `in_fields`; offsets at or above it equal the property-vector slot. Small maps
+  probe a 32-slot `small_index` hint table before the linear fallback; maps over `SMALL_MAP_LINEAR_SCAN_LIMIT`
+  build a lazily boxed string-atom index. A map is immutable after a fork, so a map id pins the descriptor
+  layout. (Updated 2026-12-18: the old `MapEntry` tuple with its stored offset is gone; see `map.rs`.)
 - **Storage.** `JsObject` holds `map`, `in_fields: [Cell<Value>; INLINE_FIELDS]`, `properties: SmallProps`
   (inline `[MaybeUninit; INLINE_PROPS]` + heap `Vec`, object.rs:216), a lazy `property_index` built at 16+
   entries (object.rs:3148), `props_deferred` (Option-3 vector-free) and `generation`. A vector-free object is
@@ -106,7 +108,7 @@ Negative:
   cell, §4 `property_slot` materializes.
 - `crates/crux/src/object.rs` — `Map`/`Property`/`SmallProps`, `property_slot`, `write_data_property`,
   `write_data_property_slot`, `deferred_field_write*`, `map_store_field`, `ordinary_property_lookup`;
-  `crates/crux/src/map.rs` — `Map`, `MapEntry`, `find`, `field_offset`.
+  `crates/crux/src/map.rs` — `Map`, `Descriptor`, `find`, `find_atom`, `field_offset`.
 - `crates/runtime/src/ir.rs` — `MemberValueCell`, `MemberMapCell`, `MemberChainCell`, `MemberWriteCell`,
   `warm_store_put`, `warm_store_record`; `crates/runtime/src/context.rs` — `put_value`.
 - `crates/jit/src/compiler.rs` — `emit_member_read_chained`, `emit_chain_cell_probe`,

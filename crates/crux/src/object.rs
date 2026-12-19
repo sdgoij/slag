@@ -1966,6 +1966,7 @@ impl JsObject {
     /// at or above `INLINE_FIELDS` are appended to the vector at the
     /// descriptor ordinal (the transition discipline), so the vector entry
     /// exists on every map-carrying object.
+    #[inline]
     pub fn map_get(&self, key: &PropertyKey) -> Option<Value> {
         let offset = self.map.get()?.find(key)?;
         self.map_field(offset)
@@ -1978,6 +1979,7 @@ impl JsObject {
     /// its storage IS the property vector slot at the descriptor ordinal,
     /// which every caller writes directly (a define appends it, an in-place
     /// update rewrites it) — a separate mirror would only be a second copy.
+    #[inline]
     pub fn map_set(&self, key: &PropertyKey, value: Value) -> bool {
         let offset = match self.map.get().and_then(|m| m.find(key)) {
             Some(o) => o,
@@ -1998,6 +2000,7 @@ impl JsObject {
     /// is unset (a boilerplate pre-sized field the body skipped — not an own
     /// property), or the vector slot holds no data property; the caller then
     /// falls through to the property vector / prototype chain.
+    #[inline]
     pub fn map_field(&self, slot: usize) -> Option<Value> {
         if slot < INLINE_FIELDS {
             let field = self.in_fields.get(slot)?;
@@ -2022,7 +2025,7 @@ impl JsObject {
     /// addresses the property vector at the descriptor ordinal, so the key
     /// must be appended at exactly that position (see the define paths).
     pub fn map_add_property_cell(&self, key: PropertyKey, attrs: MapAttrs) -> Option<Handle<Map>> {
-        self.map_add_property_cell_at(key, attrs)
+        self.map_add_property_cell_at_ref(&key, attrs)
             .map(|(child, _)| child)
     }
 
@@ -2037,9 +2040,18 @@ impl JsObject {
         key: PropertyKey,
         attrs: MapAttrs,
     ) -> Option<(Handle<Map>, usize)> {
+        self.map_add_property_cell_at_ref(&key, attrs)
+    }
+
+    #[inline]
+    fn map_add_property_cell_at_ref(
+        &self,
+        key: &PropertyKey,
+        attrs: MapAttrs,
+    ) -> Option<(Handle<Map>, usize)> {
         let mut map = self.map.get()?;
         let ordinal = map.descriptor_count();
-        let child = map.get_or_create_child(key, attrs)?;
+        let child = map.get_or_create_child_ref(key, attrs)?;
         crate::heap::write_barrier_handle(self, child);
         self.map.set(Some(child));
         self.bump_generation();
@@ -3376,6 +3388,7 @@ impl JsObject {
     /// enough properties, a linear scan otherwise. The index is rebuilt on
     /// the first lookup after a structural change (insert/delete); in-place
     /// value updates keep it valid.
+    #[inline]
     fn ordinary_property_lookup(&self, key: &PropertyKey) -> Option<Property> {
         // Option-3 vector-free: the map describes exactly the own properties
         // and the fields hold their values, so a descriptor hit IS the own
@@ -3387,12 +3400,12 @@ impl JsObject {
         // resolution) materialize.
         if self.props_deferred.get() {
             let map = self.map.get()?;
-            let index = map.find(key)?;
-            let (_, offset, attrs) = map.descriptor_at(index)?;
-            if offset >= INLINE_FIELDS {
+            let ordinal = map.find(key)?;
+            let attrs = map.attrs_at(ordinal)?;
+            if ordinal >= INLINE_FIELDS {
                 return None;
             }
-            let value = self.in_fields[offset].get();
+            let value = self.in_fields[ordinal].get();
             if value.is_uninitialized() {
                 return None;
             }
@@ -3416,10 +3429,19 @@ impl JsObject {
                 .get(self.property_index_lookup(&props, key)?)
                 .map(|(_, p)| p.clone());
         }
-        props
-            .iter()
-            .find(|(name, _)| name == key)
-            .map(|(_, p)| p.clone())
+        match key {
+            PropertyKey::String(atom) => {
+                let atom = *atom;
+                props.iter().find_map(|(name, property)| match name {
+                    PropertyKey::String(stored) if *stored == atom => Some(property.clone()),
+                    _ => None,
+                })
+            }
+            PropertyKey::Symbol(_) => props
+                .iter()
+                .find(|(name, _)| name == key)
+                .map(|(_, property)| property.clone()),
+        }
     }
 
     /// The property-vector slot of an own property, via the lazy index (or
@@ -3931,6 +3953,7 @@ impl JsObject {
     /// typed-array `length` fast path uses this to detect an own `length`
     /// shadowing the %TypedArray%.prototype accessor (spec OrdinaryGet, a
     /// define-created own property must win over the slots length).
+    #[inline]
     pub fn has_own_property_atom(&self, name: AtomId) -> bool {
         // Option-3 vector-free: the map describes exactly the own properties,
         // so a descriptor hit IS an own property (the vector scan below
@@ -3941,7 +3964,7 @@ impl JsObject {
             let Some(map) = self.map.get() else {
                 return false;
             };
-            let Some(ord) = map.find(&PropertyKey::String(name)) else {
+            let Some(ord) = map.find_atom(name) else {
                 return false;
             };
             // A descriptor is an own property only once its field is
@@ -3949,11 +3972,10 @@ impl JsObject {
             // a hole (absent), never an own property.
             return self.field_written(ord);
         }
-        let key = PropertyKey::String(name);
         self.properties
             .borrow()
             .iter()
-            .any(|(stored, _)| stored == &key)
+            .any(|(stored, _)| matches!(stored, PropertyKey::String(atom) if *atom == name))
     }
 
     /// Re-validate the cached "chain is clean for index stores" verdict
@@ -4991,18 +5013,12 @@ impl JsObject {
         {
             return false;
         }
-        // Write each value at its descriptor ordinal. The offset check keeps
-        // the in-field write honest for any caller (a fork chain always
-        // assigns offset == ordinal, so this is the identity on the shapes
-        // this method exists for).
+        // Write each value at its descriptor ordinal. Descriptors are always
+        // ordinal-addressed, so the in-field slot matches the descriptor
+        // position on every shape this method accepts.
         for (i, value) in values.iter().enumerate() {
-            match map.descriptor_at(i) {
-                Some((_, offset, _)) if offset == i => {
-                    crate::heap::write_barrier(self, *value);
-                    self.in_fields[i].set(*value);
-                }
-                _ => return false,
-            }
+            crate::heap::write_barrier(self, *value);
+            self.in_fields[i].set(*value);
         }
         crate::heap::write_barrier_handle(self, map);
         self.map.set(Some(map));
@@ -5146,6 +5162,7 @@ impl JsObject {
     /// a hole (absent), never an own property — the distinction the deferred
     /// presence probes enforce now that presize objects can enter the
     /// deferred state.
+    #[inline]
     fn field_written(&self, ord: usize) -> bool {
         ord < INLINE_FIELDS && !self.in_fields[ord].get().is_uninitialized()
     }
@@ -5240,14 +5257,17 @@ impl JsObject {
                 let written = self.field_written(ord);
                 if written || !self.higher_field_written(&map, ord) {
                     self.props_deferred.set(true);
-                    let _ = self.map_set(key, value);
+                    if ord < INLINE_FIELDS {
+                        crate::heap::write_barrier(self, value);
+                        self.in_fields[ord].set(value);
+                    }
                     self.bump_generation();
                     let writable = map.attrs_at(ord).is_some_and(|attrs| attrs.writable());
                     return Some((Some(ord), writable));
                 }
                 self.materialize_properties();
             } else if map.descriptor_count() < INLINE_FIELDS {
-                if let Some((_, ordinal)) = self.map_add_property_cell_at(key.clone(), attrs) {
+                if let Some((_, ordinal)) = self.map_add_property_cell_at_ref(key, attrs) {
                     // The fork placed the new descriptor at the parent's
                     // descriptor count, which is the in-object field the key
                     // occupies — so write it here instead of `map_set`, whose
@@ -8509,9 +8529,8 @@ mod tests {
 
     #[test]
     fn adopt_vector_free_fields_guards() {
-        // Rejects: a non-empty current map, a non-empty vector, a count
-        // that does not match the shape's descriptors, and an offset that is
-        // not the value's ordinal.
+        // Rejects: a non-empty current map, a non-empty vector, and a count
+        // that does not match the shape's descriptors.
         let mut shape = crate::map::canonical_empty_map(None);
         shape = shape
             .get_or_create_child(PropertyKey::from_utf8("a"), MapAttrs::new(true, true, true))

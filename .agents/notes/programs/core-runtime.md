@@ -454,3 +454,19 @@ slot-indexed inline record). Budget: 1-2 weeks.
   object+map+string+libc 24.87% -> 23.05% (referee <= 24% met), object+map
   19.75% -> 18.05% (target <= 14% open; Map::find 2.41%, define_fresh 1.46%
   next).
+- **Phase 2 slice 4 landed 2026-12-18**: compact `Descriptor` (offset =
+  ordinal), 32-slot `small_index` hint + linear fallback, lazily boxed
+  `descriptor_index`/`composite`, direct `define_fresh` fill, borrowed-key
+  transition/cell APIs, `attrs_at`/`find_atom` lookups; Map 288 bytes / id
+  offset 216 unchanged. The prototype-local canonical-map cache was dropped
+  after review (strong transition-tree retention). Gates: crux 346, runtime
+  1279, jit 448, corpus 83 rows `mismatches=0`, GC-stress sweeps 33/33 +
+  25/25, fmt/clippy clean. Clean-baseline VM A/B (`/root/slag-args8-base` vs
+  crux-only `/root/slag-args8-crux2`): raytrace jit +1.9% median / +2.5% min
+  (5 reps), jitless +0.1% median, deltablue control +4.5%, box2d +1.8%
+  median (8 reps, bimodal). Profile p3base -> p3cand: crux object+map 18.24%
+  -> 16.84% (target <= 14% open), object+map+string+libc 22.30% -> 21.41%.
+  A parallel runtime member-path slice (own-cell ordering + warm-store rooting
+  and probe dedup) was rejected: the deferred root was a gc-stress UAF, and
+  the fixed runtime-only binary measured -4.3% raytrace jit / -2.3% jitless /
+  -3.6% deltablue control vs base, so it was reverted.
