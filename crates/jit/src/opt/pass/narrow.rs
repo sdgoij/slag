@@ -117,6 +117,12 @@ fn is_numeric_inst(inst: &Inst, values: &[bool], slot_numeric: &[bool]) -> bool 
         }
         // A wrapping i32 op is an integral Number.
         Op::IntAdd | Op::IntSub | Op::IntMul => true,
+        // `ToNumeric(x) ± 1` of a proven Number is a Number: ToNumeric is the
+        // identity (so no BigInt result) and ±1 of a Number stays a Number.
+        Op::UpdateValue => match inst.args.as_slice() {
+            [a] => arg_numeric(a),
+            _ => false,
+        },
         _ => false,
     }
 }
@@ -523,6 +529,26 @@ fn rewrite(
                 }
                 changed = true;
             }
+            if inst.op == Op::UpdateValue {
+                if matches!(inst.args.as_slice(), [a] if values.get(*a as usize).copied().unwrap_or(false))
+                {
+                    // A proven-Number operand runs no user code and cannot throw,
+                    // and the result is a Number. Keep the int lattice conservative:
+                    // `i + 1` can exceed int32, so never type it `Int`.
+                    if widen && !inst.effects.is_pure() {
+                        inst.effects = Effects::pure();
+                        changed = true;
+                    }
+                    if inst.ty != Type::Number {
+                        inst.ty = Type::Number;
+                        changed = true;
+                    }
+                    if let Some(r) = inst.result {
+                        retype.push((r, Type::Number));
+                    }
+                }
+                continue;
+            }
             if !matches!(
                 inst.op,
                 Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Mod | Op::Pow | Op::Neg | Op::ToNumber
@@ -627,6 +653,7 @@ mod tests {
     use super::*;
     use crate::opt::builder::Builder;
     use crate::opt::ir::{Effects, Term};
+    use crate::opt::verify::verify;
 
     /// `var s = 0; var i = 0; s = s + i * 2;` — both slots always numeric, so
     /// the `Mul` and `Add` narrow.
@@ -858,5 +885,161 @@ mod tests {
         }
         run(&mut func);
         assert!(!op_effects(&func, Op::Mul).expect("mul").is_pure());
+    }
+
+    /// `var x = 0; x++; return x;` — the update's operand is a load of a slot
+    /// stored only numeric.
+    fn update_value_body() -> (Function, ValueId) {
+        let mut func = Function::new();
+        let entry = func.entry();
+        let update;
+        {
+            let mut b = Builder::new(&mut func);
+            let zero = b.emit(
+                entry,
+                Op::Const,
+                &[],
+                Type::Number,
+                Effects::pure(),
+                Imm::Float(0.0),
+            );
+            b.emit_void(
+                entry,
+                Op::FrameStore,
+                &[zero],
+                Effects::write(crate::opt::ir::Heap::Slots),
+                Imm::Slot(0),
+            );
+            let old = b.emit(
+                entry,
+                Op::FrameLoad,
+                &[],
+                Type::Unknown,
+                Effects::read(crate::opt::ir::Heap::Slots),
+                Imm::Slot(0),
+            );
+            update = b.emit(
+                entry,
+                Op::UpdateValue,
+                &[old],
+                Type::Unknown,
+                Op::UpdateValue.default_effects(),
+                Imm::Int(syntax::ast::UpdateOp::Increment as i32),
+            );
+            b.emit_void(
+                entry,
+                Op::FrameStore,
+                &[update],
+                Effects::write(crate::opt::ir::Heap::Slots),
+                Imm::Slot(0),
+            );
+            let result = b.emit(
+                entry,
+                Op::FrameLoad,
+                &[],
+                Type::Unknown,
+                Effects::read(crate::opt::ir::Heap::Slots),
+                Imm::Slot(0),
+            );
+            b.term(entry, Term::Return(Some(result)));
+        }
+        (func, update)
+    }
+
+    #[test]
+    fn update_value_of_a_numeric_slot_is_number_and_pure() {
+        let (mut func, update) = update_value_body();
+        assert!(run(&mut func));
+        let inst = func
+            .block(func.entry())
+            .insts
+            .iter()
+            .find(|i| i.result == Some(update))
+            .expect("the update");
+        assert_eq!(inst.ty, Type::Number);
+        assert!(inst.effects.is_pure());
+        assert_eq!(func.value_type(update), Type::Number);
+        assert_eq!(verify(&func), Ok(()));
+    }
+
+    #[test]
+    fn update_value_of_a_numeric_slot_lets_mem2reg_promote_it() {
+        // Before the update was numeric, the slot's stored value was `Unknown`,
+        // which `pass::non_heap_slots` treats as heap-typed, so promotion refused.
+        let (mut func, update) = update_value_body();
+        assert!(crate::opt::pass::run(
+            &mut func,
+            None,
+            &[],
+            &mut |_: u64| None
+        ));
+        let entry = func.entry();
+        assert!(
+            func.block(entry)
+                .insts
+                .iter()
+                .all(|i| !matches!(i.op, Op::FrameLoad | Op::FrameStore)),
+            "the numeric slot promoted to SSA"
+        );
+        let inst = func
+            .block(entry)
+            .insts
+            .iter()
+            .find(|i| i.result == Some(update))
+            .expect("the update survives");
+        assert_eq!(inst.ty, Type::Number);
+        assert!(inst.effects.is_pure());
+        assert_eq!(verify(&func), Ok(()));
+    }
+
+    #[test]
+    fn update_value_of_a_string_slot_stays_unknown() {
+        let mut func = Function::new();
+        let entry = func.entry();
+        let update;
+        {
+            let mut b = Builder::new(&mut func);
+            let text = b.emit(
+                entry,
+                Op::Const,
+                &[],
+                Type::String,
+                Effects::pure(),
+                Imm::Str("x".into()),
+            );
+            b.emit_void(
+                entry,
+                Op::FrameStore,
+                &[text],
+                Effects::write(crate::opt::ir::Heap::Slots),
+                Imm::Slot(0),
+            );
+            let old = b.emit(
+                entry,
+                Op::FrameLoad,
+                &[],
+                Type::Unknown,
+                Effects::read(crate::opt::ir::Heap::Slots),
+                Imm::Slot(0),
+            );
+            update = b.emit(
+                entry,
+                Op::UpdateValue,
+                &[old],
+                Type::Unknown,
+                Op::UpdateValue.default_effects(),
+                Imm::Int(syntax::ast::UpdateOp::Increment as i32),
+            );
+            b.term(entry, Term::Return(Some(update)));
+        }
+        assert!(!run(&mut func));
+        let inst = func
+            .block(entry)
+            .insts
+            .iter()
+            .find(|i| i.result == Some(update))
+            .expect("the update");
+        assert_eq!(inst.ty, Type::Unknown);
+        assert!(!inst.effects.is_pure());
     }
 }

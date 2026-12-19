@@ -132,15 +132,17 @@ pub fn run(func: &mut Function) -> bool {
         for i in (0..func.block(b).insts.len()).rev() {
             let needs: Vec<(usize, ValueId)> = {
                 let inst = &func.block(b).insts[i];
-                // A deopt-only flush is canonicalized inside the guard's cold
-                // deopt branch, so it never pays a hot-path `Canon`.
+                // A deopt-only flush (and a guard's trailing live operand
+                // stack) is canonicalized inside the guard's cold deopt branch,
+                // so it never pays a hot-path `Canon`. A guard's prefix args
+                // are observed on the hot path and still get one.
                 if inst.op == Op::DeoptStore || accepts_raw(func, inst, &raw) {
                     continue;
                 }
                 inst.args
                     .iter()
                     .enumerate()
-                    .filter(|&(_, &a)| raw[a as usize])
+                    .filter(|&(k, &a)| !guard_live_arg(inst.op, k) && raw[a as usize])
                     .map(|(k, &a)| (k, a))
                     .collect()
             };
@@ -220,6 +222,17 @@ pub fn run(func: &mut Function) -> bool {
         }
     }
     true
+}
+
+/// Whether argument `index` of a guard is part of the trailing live operand
+/// stack, which is only mirrored into the working region in the cold deopt
+/// branch (the lowering canonicalizes it there).
+fn guard_live_arg(op: Op, index: usize) -> bool {
+    match op {
+        Op::Check | Op::GuardType => index >= 1,
+        Op::GuardCallee => index >= 2,
+        _ => false,
+    }
 }
 
 /// Insert one `Canon` per distinct raw value in `needs`, starting at `at`, and
@@ -462,6 +475,90 @@ mod tests {
         assert!(
             func.block(e).insts.iter().all(|inst| inst.op != Op::Canon),
             "no hot-path Canon is inserted for a deopt-only store"
+        );
+    }
+
+    #[test]
+    fn a_guard_live_stack_arg_stays_raw_while_its_prefix_is_canonicalized() {
+        // A guard's live operand stack is mirrored only in the cold deopt
+        // branch (the lowering canonicalizes it there), so unbox must not add
+        // a hot-path `Canon` for it. The guard's hot prefix still needs one.
+        let mut func = Function::new();
+        let e = func.entry();
+        let prefix_raw;
+        let live_raw;
+        {
+            let mut b = Builder::new(&mut func);
+            let one = num(&mut b, e, 1.0);
+            let two = num(&mut b, e, 2.0);
+            let three = num(&mut b, e, 3.0);
+            let four = num(&mut b, e, 4.0);
+            prefix_raw = b.emit(
+                e,
+                Op::Add,
+                &[one, two],
+                Type::Number,
+                Effects::pure(),
+                Imm::None,
+            );
+            live_raw = b.emit(
+                e,
+                Op::Add,
+                &[three, four],
+                Type::Number,
+                Effects::pure(),
+                Imm::None,
+            );
+            let cond = b.emit(
+                e,
+                Op::Const,
+                &[],
+                Type::Bool,
+                Effects::pure(),
+                Imm::Bool(true),
+            );
+            b.emit(
+                e,
+                Op::GuardType,
+                &[prefix_raw, live_raw],
+                Type::Number,
+                Effects::pure(),
+                Imm::Int(0),
+            );
+            b.emit_void(
+                e,
+                Op::Check,
+                &[cond, live_raw],
+                Effects::pure(),
+                Imm::Int(0),
+            );
+            b.term(e, Term::Return(None));
+        }
+        assert!(run(&mut func));
+        assert_eq!(verify(&func), Ok(()));
+        assert_eq!(func.value_type(prefix_raw), Type::Float);
+        assert_eq!(func.value_type(live_raw), Type::Float);
+        let insts = &func.block(e).insts;
+        let guard = insts
+            .iter()
+            .find(|inst| inst.op == Op::GuardType)
+            .expect("the type guard");
+        assert_eq!(guard.args[1], live_raw, "the live stack arg stays raw");
+        let canon = insts
+            .iter()
+            .find(|inst| inst.result == Some(guard.args[0]))
+            .expect("the prefix argument's definition");
+        assert_eq!(canon.op, Op::Canon);
+        assert_eq!(canon.args, vec![prefix_raw]);
+        let check = insts
+            .iter()
+            .find(|inst| inst.op == Op::Check)
+            .expect("the check guard");
+        assert_eq!(check.args[1], live_raw, "the live stack arg stays raw");
+        assert_eq!(
+            insts.iter().filter(|inst| inst.op == Op::Canon).count(),
+            1,
+            "only the hot prefix argument is canonicalized"
         );
     }
 

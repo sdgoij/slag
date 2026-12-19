@@ -2287,6 +2287,29 @@ fn lower_inst(
             let Imm::Int(inc) = inst.imm else {
                 return Err(Unsupported::Step("opt:update-value"));
             };
+            let delta = if inc == UpdateOp::Increment as i32 {
+                1.0
+            } else {
+                -1.0
+            };
+            // `narrow` proves the result a Number iff its operand is numeric;
+            // then ToNumeric is the identity and `±1` is a pure f64 add with no
+            // tag check or helper fallback. Convert the operand according to its
+            // own register class (`Int` is i32, `Float` is f64, otherwise a
+            // `Value` word).
+            if inst.ty == Type::Number {
+                let &id = inst
+                    .args
+                    .first()
+                    .ok_or(Unsupported::Step("opt:update-value"))?;
+                let raw = value_of(values, id)?;
+                let ty = types.get(id as usize).copied().unwrap_or(Type::Unknown);
+                let num = as_f64(builder, raw, ty);
+                let delta = builder.ins().f64const(delta);
+                let new = builder.ins().fadd(num, delta);
+                let bits = builder.ins().bitcast(types::I64, MemFlagsData::new(), new);
+                return Ok(canon_double(builder, bits));
+            }
             let value = arg!(0);
             let result = builder.declare_var(types::I64);
             let fast = builder.create_block();
@@ -2296,11 +2319,6 @@ fn lower_inst(
             builder.ins().brif(is_num, fast, &[], slow, &[]);
             builder.switch_to_block(fast);
             let num = value_as_f64(builder, value);
-            let delta = if inc == UpdateOp::Increment as i32 {
-                1.0
-            } else {
-                -1.0
-            };
             let delta = builder.ins().f64const(delta);
             let new = builder.ins().fadd(num, delta);
             let bits = builder.ins().bitcast(types::I64, MemFlagsData::new(), new);
@@ -7148,6 +7166,22 @@ fn emit_leaf_call(
     Ok(builder.use_var(value))
 }
 
+/// Convert a CLIF value to the canonical i64 `Value` word a frame or working
+/// slot stores: an `Int` (i32) widens to its Number bits, and a raw `Float`
+/// (f64) is bitcast and tag-canonicalized. Anything else is already a word.
+fn value_word(builder: &mut FunctionBuilder, value: ClifValue) -> ClifValue {
+    match builder.func.dfg.value_type(value) {
+        types::I32 => int_to_bits(builder, value),
+        types::F64 => {
+            let bits = builder
+                .ins()
+                .bitcast(types::I64, MemFlagsData::new(), value);
+            canon_double(builder, bits)
+        }
+        _ => value,
+    }
+}
+
 /// Emit the shared tail of a speculation guard: branch on `ok`; on failure
 /// mirror the live operand stack (`live`, bottom to top) into the working
 /// region, point the context and `vm.ip` at the resume step, and return
@@ -7181,16 +7215,7 @@ fn emit_guard(
     OPT_DEOPT_STORES.with(|count| count.set(count.get() + flushes.len()));
     for &(slot, id) in flushes {
         let value = value_of(values, id)?;
-        let word = match builder.func.dfg.value_type(value) {
-            types::F64 => {
-                let bits = builder
-                    .ins()
-                    .bitcast(types::I64, MemFlagsData::new(), value);
-                canon_double(builder, bits)
-            }
-            types::I32 => int_to_bits(builder, value),
-            _ => value,
-        };
+        let word = value_word(builder, value);
         builder.ins().store(
             MemFlagsData::new(),
             word,
@@ -7201,14 +7226,9 @@ fn emit_guard(
     for (i, v) in live.iter().enumerate() {
         let value = value_of(values, *v)?;
         // The mirror is a `Value`-word (`u64`) slot the interpreter resumes
-        // from, so an `Int` live value (an i32 register) must widen back to its
-        // `Value` word — a raw i32 store would write 4 bytes and corrupt the
-        // slot the resume reads.
-        let value = if builder.func.dfg.value_type(value) == types::I32 {
-            int_to_bits(builder, value)
-        } else {
-            value
-        };
+        // from, so an i32 `Int` widens and a raw f64 is canonicalized here —
+        // the unbox pass leaves the guard's live tail raw for this cold path.
+        let value = value_word(builder, value);
         builder.ins().store(
             MemFlagsData::new(),
             value,
@@ -8025,4 +8045,216 @@ fn unary_op(op: Op) -> Option<UnaryOp> {
         Op::Not => UnaryOp::Not,
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::JitEngine;
+    use crate::opt::builder::Builder;
+    use crate::opt::ir::{Effects, Function, Imm, Op, Term, Type};
+    use syntax::ast::UpdateOp;
+
+    fn update_body(input_ty: Type, input_imm: Imm, inc: UpdateOp, result_ty: Type) -> Function {
+        let mut func = Function::new();
+        let entry = func.entry();
+        {
+            let mut b = Builder::new(&mut func);
+            let v = b.emit(entry, Op::Const, &[], input_ty, Effects::pure(), input_imm);
+            let update = b.emit(
+                entry,
+                Op::UpdateValue,
+                &[v],
+                result_ty,
+                if result_ty == Type::Number {
+                    Effects::pure()
+                } else {
+                    Op::UpdateValue.default_effects()
+                },
+                Imm::Int(inc as i32),
+            );
+            b.term(entry, Term::Return(Some(update)));
+        }
+        func
+    }
+
+    fn run_ir(func: &Function) -> u64 {
+        let engine = JitEngine::with_opt(true).expect("native isa");
+        let helpers = JitHelpers::none();
+        let compiled = engine
+            .compile_ir(func, &helpers, 2)
+            .expect("the typed update lowers without helpers");
+        let mut frame = vec![0u64; 1];
+        let mut stack = vec![0u64; 65];
+        // SAFETY: the buffers outlive the call, and the body has no helper or
+        // loop probe, so it never dereferences `vm`.
+        unsafe { compiled.call(frame.as_mut_ptr(), stack.as_mut_ptr(), std::ptr::null_mut()) }
+    }
+
+    #[test]
+    fn typed_update_value_lowers_inline_as_a_canonical_number() {
+        let inc = update_body(
+            Type::Number,
+            Imm::Float(3.0),
+            UpdateOp::Increment,
+            Type::Number,
+        );
+        assert_eq!(run_ir(&inc), JsValue::Number(4.0).bits());
+        let dec = update_body(
+            Type::Number,
+            Imm::Float(0.0),
+            UpdateOp::Decrement,
+            Type::Number,
+        );
+        assert_eq!(run_ir(&dec), JsValue::Number(-1.0).bits());
+    }
+
+    #[test]
+    fn typed_update_value_converts_an_int_operand() {
+        // `narrow` types the update Number when its operand is any numeric; the
+        // operand may still ride in an i32 register (`Type::Int`).
+        let inc = update_body(Type::Int, Imm::Int(3), UpdateOp::Increment, Type::Number);
+        assert_eq!(run_ir(&inc), JsValue::Number(4.0).bits());
+        let dec = update_body(Type::Int, Imm::Int(3), UpdateOp::Decrement, Type::Number);
+        assert_eq!(run_ir(&dec), JsValue::Number(2.0).bits());
+    }
+
+    #[test]
+    fn untyped_update_value_still_takes_the_slow_helper() {
+        let func = update_body(
+            Type::Unknown,
+            Imm::Float(3.0),
+            UpdateOp::Increment,
+            Type::Unknown,
+        );
+        let engine = JitEngine::with_opt(true).expect("native isa");
+        assert!(
+            engine.compile_ir(&func, &JitHelpers::none(), 2).is_none(),
+            "the untyped update still needs `UpdateValueSlow`"
+        );
+    }
+
+    fn bare_ctx() -> runtime::jit::JitCallContext {
+        runtime::jit::JitCallContext {
+            pending: false,
+            error: None,
+            agent: std::ptr::null_mut(),
+            vm: std::ptr::null_mut(),
+            global_object: std::ptr::null_mut(),
+            global_bits: 0,
+            global_value_cells: std::ptr::null_mut(),
+            member_value_cells: std::ptr::null_mut(),
+            computed_read_cells: std::ptr::null_mut(),
+            member_map_cells: std::ptr::null_mut(),
+            member_chain_cells: std::ptr::null_mut(),
+            member_chain_map_cells: std::ptr::null_mut(),
+            globals_unshadowed: false,
+            buf_end: std::ptr::null_mut(),
+            leaf_epoch: 0,
+            leaf_records: std::ptr::null_mut(),
+            member_read_records: std::ptr::null_mut(),
+            member_store_records: std::ptr::null_mut(),
+            leaf_gen: 0,
+            body: std::ptr::null(),
+            tail: false,
+            current_function: 0,
+            self_entry: 0,
+            self_stack_usage: 0,
+            self_inline_ok: false,
+            apply_builtin_bits: 0,
+            call_builtin_bits: 0,
+            intrinsic_bits: runtime::jit::zero_intrinsic_bits_ptr(),
+            string_prototype_bits: 0,
+            dispatch_value: 0,
+            suspension: None,
+            suspend_sp: 0,
+            resume_kind: 0,
+            resume_ip: 0,
+            reg_resume: 0,
+            resume_sp: 0,
+            resume_value: 0,
+            gc_ticks: runtime::jit::JIT_GC_PROBE_INTERVAL,
+            alloc_count: crux::heap::alloc_counter_ptr(),
+            spec_step: u64::MAX,
+        }
+    }
+
+    #[test]
+    fn guard_deopt_mirror_canonicalizes_a_raw_float_live_operand() {
+        // A raw f64 live operand is left uncanonicalized by `unbox`; the
+        // guard's cold deopt mirror must write the canonical `Value` word.
+        // TAG_PREFIX is a NaN bit pattern in the tag region, so the raw Add
+        // result collides and must be rewritten to the canonical NaN.
+        use runtime::jit::DISPATCH_DEOPT;
+
+        let mut func = Function::new();
+        let entry = func.entry();
+        {
+            let mut b = Builder::new(&mut func);
+            let lhs = b.emit(
+                entry,
+                Op::Const,
+                &[],
+                Type::Number,
+                Effects::pure(),
+                Imm::U64(crux::TAG_PREFIX),
+            );
+            let rhs = b.emit(
+                entry,
+                Op::Const,
+                &[],
+                Type::Number,
+                Effects::pure(),
+                Imm::U64(crux::TAG_PREFIX),
+            );
+            let raw = b.emit(
+                entry,
+                Op::Add,
+                &[lhs, rhs],
+                Type::Float,
+                Effects::pure(),
+                Imm::None,
+            );
+            let fail = b.emit(
+                entry,
+                Op::Const,
+                &[],
+                Type::Unknown,
+                Effects::pure(),
+                Imm::Bool(true),
+            );
+            b.emit(
+                entry,
+                Op::GuardType,
+                &[fail, raw],
+                Type::Number,
+                Effects::pure(),
+                Imm::Int(0),
+            );
+            b.term(entry, Term::Return(None));
+        }
+        let engine = JitEngine::with_opt(true).expect("native isa");
+        let compiled = engine
+            .compile_ir(&func, &JitHelpers::none(), 2)
+            .expect("the guard body lowers");
+        let mut frame = vec![0u64; 4];
+        let mut stack = vec![0u64; 65];
+        let mut ctx = bare_ctx();
+        // SAFETY: the buffers and ctx outlive the call; `ctx.vm` is null so the
+        // guard skips the `vm.ip` write.
+        let result = unsafe {
+            compiled.call(
+                frame.as_mut_ptr(),
+                stack.as_mut_ptr(),
+                (&mut ctx as *mut runtime::jit::JitCallContext).cast(),
+            )
+        };
+        assert!(!ctx.pending);
+        assert_eq!(result, DISPATCH_DEOPT);
+        assert_eq!(
+            stack[0],
+            JsValue::Number(f64::NAN).bits(),
+            "the live mirror holds the canonical Number word"
+        );
+    }
 }

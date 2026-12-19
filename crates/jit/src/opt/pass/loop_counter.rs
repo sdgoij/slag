@@ -22,15 +22,19 @@
 
 use std::collections::HashMap;
 
+use syntax::ast::UpdateOp;
+
 use crate::opt::ir::{BlockId, Effects, Function, Imm, Inst, Op, Term, Type, ValueId};
 
-/// A proven increment: where its `Add`/`Sub` and its constant operand live, and
-/// the wrapping op to rewrite it to.
+/// A proven increment: where its `Add`/`Sub` (or `UpdateValue`) lives, and the
+/// wrapping op to rewrite it to.
 struct Increment {
     add: (BlockId, usize),
     op: Op,
-    kv: ValueId,
-    konst: (BlockId, usize),
+    /// The existing constant operand, when the increment was `Add`/`Sub`; an
+    /// `UpdateValue` has no constant operand and gets a synthesized `1`.
+    kv: Option<ValueId>,
+    konst: Option<(BlockId, usize)>,
     delta: i32,
     /// Where the entry constants into the header are defined.
     inits: Vec<(BlockId, usize)>,
@@ -94,32 +98,45 @@ pub fn run(func: &mut Function) -> bool {
     // the increment gets a private clone and the original keeps its type.
     let mut shared: HashMap<ValueId, u32> = HashMap::new();
     for inc in &found {
-        *shared.entry(inc.kv).or_insert(0) += 1;
+        if let Some(kv) = inc.kv {
+            *shared.entry(kv).or_insert(0) += 1;
+        }
     }
     let mut inserts: Vec<(BlockId, usize, ValueId, i32)> = Vec::new();
     for inc in found {
         let (ab, ai) = inc.add;
-        let total = uses.get(&inc.kv).copied().unwrap_or(0);
-        let delta_value = if total == shared[&inc.kv] {
-            let (kb, ki) = inc.konst;
-            let kinst = &mut func.block_mut(kb).insts[ki];
-            kinst.imm = Imm::Int(inc.delta);
-            kinst.ty = Type::Int;
-            if let Some(r) = kinst.result {
-                func.set_value_type(r, Type::Int);
+        let delta_value = match (inc.kv, inc.konst) {
+            (Some(kv), Some((kb, ki))) => {
+                let total = uses.get(&kv).copied().unwrap_or(0);
+                if total == shared[&kv] {
+                    let kinst = &mut func.block_mut(kb).insts[ki];
+                    kinst.imm = Imm::Int(inc.delta);
+                    kinst.ty = Type::Int;
+                    if let Some(r) = kinst.result {
+                        func.set_value_type(r, Type::Int);
+                    }
+                    kv
+                } else {
+                    let private = func.push_value(Type::Int);
+                    inserts.push((ab, ai, private, inc.delta));
+                    private
+                }
             }
-            inc.kv
-        } else {
-            let private = func.push_value(Type::Int);
-            inserts.push((ab, ai, private, inc.delta));
-            private
+            // `UpdateValue` has no constant operand: synthesize the `±1` delta.
+            _ => {
+                let private = func.push_value(Type::Int);
+                inserts.push((ab, ai, private, inc.delta));
+                private
+            }
         };
         let inst = &mut func.block_mut(ab).insts[ai];
         inst.op = inc.op;
+        inst.imm = Imm::None;
         inst.ty = Type::Int;
-        if let Some(arg) = inst.args.get_mut(1) {
-            *arg = delta_value;
-        }
+        // `UpdateValue` arrives with a single operand (`p`); `IntAdd`/`IntSub`
+        // take `[p, delta]`.
+        inst.args.truncate(1);
+        inst.args.push(delta_value);
         if let Some(r) = inst.result {
             func.set_value_type(r, Type::Int);
         }
@@ -223,21 +240,43 @@ fn prove(
         }
         // `Add`/`Sub` are the f64 forms the lift emits; `IntAdd`/`IntSub` are
         // what the register-body lane already emits for a counter its int plan
-        // proved, with the entry constant still a `Number`. Proving either
-        // shape makes the counter int32, so both are accepted.
-        let (op, konst) = match d.op {
-            Op::Add => (Op::IntAdd, d.args.get(1)),
-            Op::Sub => (Op::IntSub, d.args.get(1)),
-            Op::IntAdd => (Op::IntAdd, d.args.get(1)),
-            Op::IntSub => (Op::IntSub, d.args.get(1)),
+        // proved, with the entry constant still a `Number`. `UpdateValue` is the
+        // generic `p++`/`p--` (ToNumeric(p) ± 1) emitted for a slot counter; a
+        // proven bounded `p` is a Number so it is `p ± 1`. Proving any shape
+        // makes the counter int32.
+        let (op, kv, konst, delta) = match d.op {
+            Op::Add | Op::Sub | Op::IntAdd | Op::IntSub => {
+                if d.args.first() != Some(&p) {
+                    return None;
+                }
+                let wrapping = match d.op {
+                    Op::Add | Op::IntAdd => Op::IntAdd,
+                    _ => Op::IntSub,
+                };
+                let &cv = d.args.get(1)?;
+                let &(kb, ki) = def.get(&cv)?;
+                let delta = const_int(&func.block(kb).insts[ki])?;
+                (wrapping, Some(cv), Some((kb, ki)), delta)
+            }
+            Op::UpdateValue => {
+                if d.args.len() != 1 || d.args[0] != p {
+                    return None;
+                }
+                let Imm::Int(imm) = d.imm else {
+                    return None;
+                };
+                let delta = if imm == UpdateOp::Increment as i32 {
+                    1
+                } else if imm == UpdateOp::Decrement as i32 {
+                    -1
+                } else {
+                    return None;
+                };
+                let wrapping = if delta > 0 { Op::IntAdd } else { Op::IntSub };
+                (wrapping, None, None, delta)
+            }
             _ => return None,
         };
-        if d.args.first() != Some(&p) {
-            return None;
-        }
-        let &cv = konst?;
-        let &(kb, ki) = def.get(&cv)?;
-        let delta = const_int(&func.block(kb).insts[ki])?;
         // The bound comes from the guard on *this* edge (an unconditional
         // back-edge has none, so it cannot be bounded).
         let (cond, negate) = guard?;
@@ -248,8 +287,8 @@ fn prove(
         inc = Some(Increment {
             add: (db, di),
             op,
-            kv: cv,
-            konst: (kb, ki),
+            kv,
+            konst,
             delta,
             inits: std::mem::take(&mut inits),
         });
@@ -598,5 +637,111 @@ mod tests {
         // A limit above `2^31` cannot bound the counter into an int32.
         let (mut func, _) = counter_body(3.0e9);
         assert!(!run(&mut func));
+    }
+
+    #[test]
+    fn rewrites_an_update_value_counter() {
+        // A `for`-style loop whose counter step is the generic `p++`
+        // (`Op::UpdateValue`): `p` is bounded, so the increment becomes the
+        // wrapping `IntAdd(p, 1)` and the entry becomes an `Int`.
+        let mut func = Function::new();
+        let e = func.entry();
+        let header;
+        let init;
+        {
+            let mut b = Builder::new(&mut func);
+            init = b.emit(
+                e,
+                Op::Const,
+                &[],
+                Type::Number,
+                Effects::pure(),
+                Imm::Float(0.0),
+            );
+            header = b.block();
+            let exit = b.block();
+            b.term(
+                e,
+                Term::Jump {
+                    target: header,
+                    args: vec![init],
+                },
+            );
+            let p = b.param(header, Type::Number);
+            let inc = b.emit(
+                header,
+                Op::UpdateValue,
+                &[p],
+                Type::Number,
+                Effects::pure(),
+                Imm::Int(UpdateOp::Increment as i32),
+            );
+            let lim = b.emit(
+                header,
+                Op::Const,
+                &[],
+                Type::Number,
+                Effects::pure(),
+                Imm::Float(100.0),
+            );
+            let cond = b.emit(
+                header,
+                Op::Lt,
+                &[inc, lim],
+                Type::Bool,
+                Effects::pure(),
+                Imm::None,
+            );
+            b.term(
+                header,
+                Term::Branch {
+                    cond,
+                    then_block: header,
+                    then_args: vec![inc],
+                    else_block: exit,
+                    else_args: vec![],
+                },
+            );
+            b.term(exit, Term::Return(None));
+        }
+        assert!(run(&mut func));
+        assert_eq!(verify(&func), Ok(()));
+        assert!(
+            func.block(header)
+                .insts
+                .iter()
+                .all(|i| i.op != Op::UpdateValue),
+            "the UpdateValue increment was rewritten"
+        );
+        let p = func.block(header).params[0];
+        let inc = func
+            .block(header)
+            .insts
+            .iter()
+            .find(|i| i.op == Op::IntAdd)
+            .expect("the increment became a wrapping i32 op");
+        assert_eq!(inc.ty, Type::Int);
+        assert_eq!(inc.args.len(), 2);
+        assert_eq!(inc.args[0], p);
+        let one = func
+            .block(header)
+            .insts
+            .iter()
+            .find(|i| i.result == Some(inc.args[1]))
+            .expect("the synthesized delta constant");
+        assert_eq!(one.op, Op::Const);
+        assert_eq!(one.imm, Imm::Int(1));
+        assert_eq!(one.ty, Type::Int);
+        let init_inst = func
+            .block(e)
+            .insts
+            .iter()
+            .find(|i| i.result == Some(init))
+            .expect("the entry constant");
+        assert_eq!(init_inst.imm, Imm::Int(0));
+        assert_eq!(init_inst.ty, Type::Int);
+        assert_eq!(func.value_type(init), Type::Int);
+        crate::opt::pass::normalize_param_types(&mut func);
+        assert_eq!(func.value_type(p), Type::Int);
     }
 }

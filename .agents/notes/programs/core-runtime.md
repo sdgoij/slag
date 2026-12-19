@@ -786,3 +786,27 @@ jump TDZ checks, per-step optional-chain `JumpIfNullishKeep` stack contract, and
   instructions / -1.5% cycles. Score deltas on the non-opt rows are
   noise/layout (instruction counts unchanged). Benefit is the mechanism and
   the A3 prerequisite, not an Octane row win. Next: A3.
+- **A3 landed 2026-12-19 (partial)**: `narrow` types `Op::UpdateValue` as a
+  Number when its operand is numeric (effects `pure`, never `Int`), which lets
+  `mem2reg` promote `x++`/`x--` slots; `opt_lower` lowers a Number-typed
+  `UpdateValue` inline (`f64 ± 1` + canonicalize, no tag branch/helper);
+  `loop_counter` rewrites a bounded `UpdateValue p ± 1` counter to
+  `IntAdd`/`IntSub` with an Int constant/init/param (the `p++` int lane).
+  `unbox`/`emit_guard` move live-stack canonicalization for
+  `Check`/`GuardType`/`GuardCallee` into the guard's cold deopt branch
+  (`F64` bitcast + `canon_double`, `I32` `int_to_bits`), so raw floats in the
+  mirrored stack no longer pay hot-path `Canon`. Gates: crux 354, runtime
+  1301, jit 479, aarch64 check, corpus 83 rows `mismatches=0`, GC-stress
+  sweeps 33/33 + 25/25, fmt/clippy clean. VM vs clean A2 base: navier-stokes
+  score **+5.0% median (4/4 pairs)**, deterministic instructions 156.98B ->
+  150.12B (-4.4%), cycles 37.13B -> 34.16B (-8.0%); box2d/gbemu/deltablue/
+  raytrace deterministic instructions unchanged (-0.17%..+0.002%).
+  - **A3b (ContextLoad Number read guard) rejected**: it promoted the
+    remaining navier closure slots (frame_store 22 -> 0, frame_load 15 -> 0 per
+    iteration) but regressed navier score -11% and cycles +12% (guards 29 ->
+    73, canon 2 -> 15/iter, IPC 4.31 -> 3.95; icache/branch misses flat). The
+    guard-per-read check and promotion-induced canon/move traffic cost more
+    than the frame traffic it removed. Revisit after A4 (shrink guard/deopt
+    expansion) or with a loop-invariant context-read strategy that adds no
+    per-iteration guard. Remaining A3 items: ContextLoad typing/hoisting,
+    leaf-body guards where sound.

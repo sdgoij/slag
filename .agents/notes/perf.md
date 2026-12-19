@@ -1525,3 +1525,35 @@ Measured 2026-12-18 on the VM (`/root/slag-nested4` = `da26b1b5` vs
   member-read guards (`/root/a2probe.js`) measures -1.2% instructions and
   -1.5% cycles. The current stencil opt bodies rarely flush on their hot path,
   so no Octane row win is claimed; A2 removes the blocker for A3.
+
+## 2026-12-19 — Phase 4 A3: UpdateValue typing, p++ int lane, cold guard mirror
+
+- `narrow` proves `Op::UpdateValue` numeric when its operand is numeric (widens
+  to `pure()`, result typed `Number`, never `Int`), so `mem2reg` can promote
+  slots stored from `x++`/`x--`. `opt_lower` lowers a Number-typed
+  `UpdateValue` inline (`f64 ± 1` + canonicalize) with no `is_number` branch
+  or helper, converting the operand by register class (`Int` i32, `Float`
+  raw f64, else Value word). `loop_counter` accepts a bounded `UpdateValue`
+  `p ± 1` counter and rewrites it to `IntAdd`/`IntSub` with an Int constant and
+  Int init/param (the `p++` int lane).
+- Guard live-stack operands are now canonicalized only in the cold deopt
+  branch: `unbox` stops inserting hot-path `Canon` for the trailing live args
+  of `Check`/`GuardType`/`GuardCallee` (prefix args stay canonical), and
+  `opt_lower::emit_guard` maps them to Value words in the deopt block
+  (`F64` bitcast + `canon_double`, `I32` `int_to_bits`).
+- Gates: crux 354, runtime 1301, jit 479, aarch64 check, corpus 83 rows
+  `mismatches=0`, GC-stress sweeps 33/33 + 25/25, fmt/clippy clean.
+- VM A/B (clean A2 `f8f5c583` base -> A3 candidate): navier-stokes score
+  +5.0% median, 4/4 pair wins (base [6573, 6446, 6699, 6752], cand [6984,
+  6919, 7129, 6954]); deterministic (`doDeterministic`) perf-stat navier
+  instructions 156.98B -> 150.12B (-4.4%), cycles 37.13B -> 34.16B (-8.0%).
+  Other rows' deterministic instructions: box2d -0.04%, gbemu -0.09%,
+  deltablue -0.17%, raytrace +0.0015% (unchanged, 1033.27B vs 1033.28B; A3
+  only touches the opt tier).
+- Rejected experiment (A3b): guarding `Step::LoadContextSlot` with the typer's
+  Number read guard in `lift` promoted 8 more slots on navier (per-iter
+  frame_store 22 -> 0, frame_load 15 -> 0) but regressed navier score -11%
+  and cycles +12%: guard count 29 -> 73, census canon 2 -> 15 per iter, IPC
+  4.31 -> 3.95 despite the cold-canon fix (icache/branch misses flat).
+  Reverted; revisit after A4 shrinks guard/deopt cost or with a context-load
+  typing/hoisting approach that does not add a guard check per iteration.

@@ -896,3 +896,28 @@ lowering writes it only in the guard's cold deopt branch:
 A guard can also be pruned after `mem2reg` ran on the callee-splice path
 (`run_for_callee` runs `mem2reg` before `pass::optimize`), which is why the
 prune must drop the stores rather than leave them to attach to a later guard.
+
+## 48. Guard live-stack operands are deopt-only; `UpdateValue` fills the `p++` lane
+
+The trailing args of `Op::Check`, `Op::GuardType` (args `1..`) and
+`Op::GuardCallee` (args `2..`) are the live operand stack, written into the
+working-region mirror only in `emit_guard`'s cold deopt branch and read by the
+resumed interpreter. They must **not** be canonicalized on the hot path:
+`unbox` leaves raw floats there untouched, and `emit_guard` converts them to
+Value words in the deopt block based on the actual CLIF type (`F64` ->
+bitcast + `canon_double`, `I32` -> `int_to_bits`). Only the guard's hot prefix
+(`Check`/`GuardType` args `0`, `GuardCallee` args `0..2`) stays canonical.
+Forgetting this put ~26 `Canon` ops per inner iteration into a promoted stencil
+loop.
+
+`Op::UpdateValue` (the generic `p++`/`p--`) is typed `Number` by `narrow`
+when its operand is proven numeric (pure effects, never `Int` because `i + 1`
+can exceed int32). That lets `mem2reg` promote the slot and lets `opt_lower`
+skip the tag branch/helper (inline `f64 ± 1` + canonicalize). `loop_counter`
+accepts a bounded `UpdateValue` ±1 increment on a header parameter and rewrites
+it to `IntAdd`/`IntSub` with an `Int` constant/init/param, giving `p++` loops
+the i32 lane that `Add` counters already had. Guarding `ContextLoad` with a
+Number read guard promotes even more slots but was a measured regression
+(navier -11%): every context read then pays a guard per iteration and the
+promoted form adds canon/move traffic; do not re-add it without addressing the
+per-iteration guard/deopt cost first.
