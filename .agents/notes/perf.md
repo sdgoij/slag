@@ -1193,3 +1193,40 @@ Measured 2026-12-18 on the VM (`/root/slag-nested4` = `da26b1b5` vs
   fix, passes with it. CI sweeps re-run: built-ins Array 33/33, language
   array 25/25 (`--gc-stress --gc-verify`); crux 339, runtime 1279, jit 448,
   corpus 83 rows `mismatches=0`, fmt/clippy clean.
+
+  ## 2026-12-18 — Phase 2 slice 3: direct arguments shape cache
+
+  `core-runtime.md` phase 2 third slice (crux map/object):
+  - `Map` gains a lazily allocated, direct-indexed arguments shape cache
+    keyed by `(mapped, count)` (13 slots: mapped counts 0..=5, unmapped
+    0..=6, within `INLINE_FIELDS`). The box is allocated only on the
+    arguments canonical empty map, traced in `Map::trace`, and set through
+    `write_barrier_handle`; `size_of::<Map>()` 280 -> 288 bytes, same
+    304-byte GcBox arena class, `Map::id` offset unchanged.
+  - `adopt_arguments_fields` checks the direct slot first (no atom-slice
+    hash); on miss it walks the transition tree and stores the slot. The
+    generic `composite` cache is literal-only again (arguments shapes do not
+    read or write it).
+  - Gates: fmt/clippy clean; crux 344, runtime 1279, jit 448; corpus 83 rows
+    `mismatches=0`; GC-stress sweeps built-ins Array 33/33, language array
+    25/25.
+
+  Measured on VM (`/root/slag-args4b` = clean `dfc7ef54` vs
+  `/root/slag-args6`, interleaved):
+  - raytrace jit: 6-rep +2.6% median / +3.9% min, then 8-rep -1.2% median /
+    -1.8% min with ±13% outlier pairs and near-equal walls (4.20 s vs
+    4.19 s) — the wall result is noise; the profile is the evidence.
+  - raytrace `--jitless`: a first 4-rep -3.8% did not reproduce; 8-rep +0.5%
+    median / +5.2% min, 7/8 pair wins.
+  - box2d 5-rep -2.4% median / -4.7% min (bimodal ~1100/~1300 in both
+    binaries); deltablue control +3.5% median / -4.2% min, equal walls.
+
+  Profile (`raytrace_jit_p2b.*` -> `raytrace_jit_p2c.*`, jit; recorded before
+  the first-miss cleanup, hot path identical): `Map::composite_child` 3.53%
+  self -> absent (inlined into the direct slot path); `adopt_arguments_fields`
+  inclusive 5.70% -> 3.72%, `create_mapped_arguments_object` inclusive
+  12.56% -> 11.16%; crux object+map+string+libc 24.87% -> 23.05% (meets the
+  phase-2 <=24% referee), object+map 19.75% -> 18.05%. Remaining phase-2 gap
+  is object+map <=14% (`Map::find` 2.41%, `define_fresh` 1.46%,
+  `Map::get_or_create_child` 0.82%, `field_offset` 0.73%, plus the member
+  lookup paths).

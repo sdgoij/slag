@@ -439,3 +439,18 @@ slot-indexed inline record). Budget: 1-2 weeks.
   Remaining Phase 2 referees: object+map 19.75% (target <= 14%),
   object+map+string+libc 24.87% (target <= 24%); next target
   `Map::composite_child` self-time 3.53% plus broader property lookup/define.
+- **Phase 2 slice 3 landed 2026-12-18**: lazy direct-indexed arguments shape
+  cache keyed by `(mapped, count)` on the canonical Arguments empty map
+  (`size_of::<Map>()` 280 -> 288 bytes, same 304-byte GcBox class); arguments
+  shapes no longer touch the literal `composite` cache. Gates: crux 344,
+  runtime 1279, jit 448, corpus 83 rows `mismatches=0`, GC-stress sweeps
+  33/33 + 25/25, fmt/clippy clean. VM clean baseline (`/root/slag-args4b` =
+  `dfc7ef54` vs `/root/slag-args6`): raytrace jit medians +2.6% (6 reps) /
+  -1.2% (8 reps, ±13% outlier pairs, walls equal); jitless 8-rep +0.5%
+  median, 7/8 pair wins; box2d -2.4% bimodal noise; deltablue control
+  +3.5%. Profile: Map::composite_child 3.53% self gone,
+  adopt_arguments_fields inclusive 5.70% -> 3.72%,
+  create_mapped_arguments_object inclusive 12.56% -> 11.16%, crux
+  object+map+string+libc 24.87% -> 23.05% (referee <= 24% met), object+map
+  19.75% -> 18.05% (target <= 14% open; Map::find 2.41%, define_fresh 1.46%
+  next).

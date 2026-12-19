@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::handle::Handle;
 use crate::heap::{FxHasher, GcAny, Trace};
-use crate::object::JsObject;
+use crate::object::{INLINE_FIELDS, JsObject};
 use crate::property::PropertyKey;
 use crate::string::AtomId;
 
@@ -66,6 +66,17 @@ const SMALL_MAP_LINEAR_SCAN_LIMIT: usize = 8;
 /// the single-entry cache thrashing across them.
 const TRANSITION_CACHE_CAP: usize = 4;
 
+/// Slots in the direct-indexed Arguments shape cache. The mapped form carries
+/// `count` indices plus `length` and `callee`, so its count ranges over
+/// `0..=INLINE_FIELDS - 2`; the unmapped form carries indices plus `length`,
+/// so its count ranges over `0..=INLINE_FIELDS - 1`. The cache is lazily
+/// allocated on the canonical Arguments empty map only, so its size is
+/// bounded by the inline field area rather than by the number of shapes a
+/// program can create.
+const MAPPED_ARGUMENTS_SHAPES: usize = INLINE_FIELDS - 1;
+const UNMAPPED_ARGUMENTS_SHAPES: usize = INLINE_FIELDS;
+const ARGUMENTS_SHAPE_SLOTS: usize = MAPPED_ARGUMENTS_SHAPES + UNMAPPED_ARGUMENTS_SHAPES;
+
 /// A map (V8 hidden class): the shape of objects that share this map.
 ///
 /// Maps are heap-allocated and identity-compared. Two objects with the same
@@ -98,20 +109,17 @@ pub struct Map {
     /// function/prototype shapes per property append, and the keys are atom
     /// ids / symbol pointers — not attacker-controlled.
     transitions: HashMap<(PropertyKey, MapAttrs), Handle<Map>, BuildHasherDefault<FxHasher>>,
-    /// Batch composite transitions (G3): a key list → the FINAL child shape,
-    /// so a literal or arguments shape resolves with one lookup instead of
-    /// one per key. Keys carry no attributes: the shape is defined by the
-    /// owning base map and the key list. The ordinary canonical empty map
-    /// caches the all-default-attributes fork a `Step::ObjectFast` literal
-    /// makes (`MapAttrs::new(true, true, true)`); the arguments canonical
-    /// empty map caches arguments shapes (indices, `length`, and the mapped
-    /// form's `callee`, with mappedness encoded by the trailing `callee`
-    /// atom). Only the vector-free head's key list is cached (a literal
-    /// longer than `INLINE_FIELDS` skips the cache, as its tail keys go
-    /// through the property vector). Bounded so an adversarial literal set
-    /// cannot grow the shared canonical empty map without limit. The entries
-    /// keep the shapes alive (each child reaches its parent through
-    /// `back_pointer`).
+    /// Batch composite transitions (G3): a literal key list → the FINAL child
+    /// shape, so a literal resolves with one lookup instead of one per key.
+    /// Keys carry no attributes: the shape is defined by the owning base map
+    /// and the key list. The ordinary canonical empty map caches the
+    /// all-default-attributes fork a `Step::ObjectFast` literal makes
+    /// (`MapAttrs::new(true, true, true)`). Only the vector-free head's key
+    /// list is cached (a literal longer than `INLINE_FIELDS` skips the cache,
+    /// as its tail keys go through the property vector). Bounded so an
+    /// adversarial literal set cannot grow the shared canonical empty map
+    /// without limit. The entries keep the shapes alive (each child reaches
+    /// its parent through `back_pointer`).
     composite: HashMap<Box<[AtomId]>, Handle<Map>, BuildHasherDefault<FxHasher>>,
     /// Back-pointer to the parent map in the transition tree.
     back_pointer: Option<Handle<Map>>,
@@ -128,6 +136,16 @@ pub struct Map {
     /// entries keep their child and key handles alive (they are also held by
     /// `transitions`, and are traced below).
     transition_cache: [Option<TransitionChild>; TRANSITION_CACHE_CAP],
+    /// Direct-indexed Arguments shapes keyed by `(mapped, count)` and
+    /// allocated lazily on the canonical Arguments empty map. The cache is
+    /// meaningful only on that map: the key list is fully determined by the
+    /// pair (indices `0..count`, then `length`, then `callee` for the mapped
+    /// form), so the common creation path is an array load instead of hashing
+    /// an atom slice. The entries are traced below and each child reaches this
+    /// map through `back_pointer`; a new map is allocated only when the first
+    /// arguments shape is cached. Kept last so the offsets of the other fields
+    /// do not move (the JIT pins `Map::id`).
+    arguments_shapes: Option<Box<[Option<Handle<Map>>; ARGUMENTS_SHAPE_SLOTS]>>,
 }
 
 /// A cached transition edge (see `Map::transition_cache`).
@@ -172,6 +190,11 @@ impl Trace for Map {
         for child in self.composite.values() {
             child.trace(visit);
         }
+        if let Some(cache) = &self.arguments_shapes {
+            for child in cache.iter().flatten() {
+                child.trace(visit);
+            }
+        }
         for cached in self.transition_cache.iter().flatten() {
             cached.key.trace(visit);
             cached.child.trace(visit);
@@ -200,6 +223,7 @@ impl Map {
             prototype,
             transitions: HashMap::default(),
             composite: HashMap::default(),
+            arguments_shapes: None,
             back_pointer,
             generation: Cell::new(0),
             transition_cache: std::array::from_fn(|_| None),
@@ -425,20 +449,20 @@ impl Map {
         self.generation.get()
     }
 
-    /// The cached batch shape for exactly `names` (G3), if the composite
-    /// transition was recorded. The key carries no attributes: callers must
-    /// use only the fork their base map's composite writer defines (the
-    /// all-default literal fork on the ordinary empty map, the arguments
-    /// shape on the arguments empty map).
+    /// The cached batch literal shape for exactly `names` (G3), if the
+    /// composite transition was recorded. The key carries no attributes: it
+    /// is only for the all-default-attributes fork an ordinary canonical
+    /// empty map's composite writer records.
     pub fn composite_child(&self, names: &[AtomId]) -> Option<Handle<Map>> {
         self.composite.get(names).copied()
     }
 
-    /// Record the batch shape for `names` (G3), matching the base map's
-    /// composite writer contract (see `composite_child`). A no-op once the
-    /// cache is at its cap, so a program with many distinct literal shapes
-    /// cannot grow the shared canonical empty map without limit (the uncached
-    /// shapes still resolve through the transition tree).
+    /// Record the batch literal shape for `names` (G3), matching the ordinary
+    /// canonical empty map's composite writer contract (see
+    /// `composite_child`). A no-op once the cache is at its cap, so a program
+    /// with many distinct literal shapes cannot grow the shared canonical
+    /// empty map without limit (the uncached shapes still resolve through the
+    /// transition tree).
     pub fn set_composite_child(&mut self, names: &[AtomId], child: Handle<Map>) {
         const COMPOSITE_CAP: usize = 1024;
         if self.composite.len() < COMPOSITE_CAP {
@@ -447,6 +471,50 @@ impl Map {
             crate::heap::write_barrier_handle(self, child);
             self.composite.insert(names.into(), child);
         }
+    }
+
+    fn arguments_shape_slot(mapped: bool, count: usize) -> Option<usize> {
+        let slots = if mapped {
+            MAPPED_ARGUMENTS_SHAPES
+        } else {
+            UNMAPPED_ARGUMENTS_SHAPES
+        };
+        if count >= slots {
+            return None;
+        }
+        Some(if mapped {
+            count
+        } else {
+            MAPPED_ARGUMENTS_SHAPES + count
+        })
+    }
+
+    /// The cached Arguments shape for `(mapped, count)` on the canonical
+    /// Arguments empty map, if the direct cache has recorded it. The cache is
+    /// meaningful only on that map and keyed by `(mapped, count)`: the shape
+    /// is fully determined by the pair (indices `0..count`, then `length`,
+    /// then `callee` for the mapped form). Counts whose tail does not fit
+    /// `INLINE_FIELDS` return `None` (the caller keeps its per-property
+    /// fallback).
+    pub(crate) fn arguments_shape(&self, mapped: bool, count: usize) -> Option<Handle<Map>> {
+        let slot = Self::arguments_shape_slot(mapped, count)?;
+        let cache = self.arguments_shapes.as_deref()?;
+        cache.get(slot).copied().flatten()
+    }
+
+    /// Record the canonical Arguments shape for `(mapped, count)` on the
+    /// canonical Arguments empty map (see `arguments_shape`).
+    pub(crate) fn set_arguments_shape(&mut self, mapped: bool, count: usize, child: Handle<Map>) {
+        let Some(slot) = Self::arguments_shape_slot(mapped, count) else {
+            return;
+        };
+        // The cache stores a young shape in a possibly-old map: an old->young
+        // edge the minor collector must know about.
+        crate::heap::write_barrier_handle(self, child);
+        let cache = self
+            .arguments_shapes
+            .get_or_insert_with(|| Box::new([None; ARGUMENTS_SHAPE_SLOTS]));
+        (**cache)[slot] = Some(child);
     }
 }
 
@@ -1408,5 +1476,121 @@ mod tests {
             visited.contains(&symbol.as_any().addr()),
             "cached symbol key handle must be traced"
         );
+    }
+
+    #[test]
+    fn arguments_shape_cache_is_direct_indexed_and_separates_forms_and_counts() {
+        let mut map = Map::new_empty(None);
+        assert!(map.arguments_shape(true, 0).is_none(), "cold cache");
+        assert!(map.arguments_shape(false, 0).is_none(), "cold cache");
+        let mapped = Map::new_empty(None);
+        let unmapped = Map::new_empty(None);
+        let mapped_two = Map::new_empty(None);
+        map.set_arguments_shape(true, 0, mapped);
+        map.set_arguments_shape(false, 0, unmapped);
+        map.set_arguments_shape(true, 2, mapped_two);
+        assert_eq!(
+            map.arguments_shape(true, 0).map(|m| m.id()),
+            Some(mapped.id())
+        );
+        assert_eq!(
+            map.arguments_shape(false, 0).map(|m| m.id()),
+            Some(unmapped.id())
+        );
+        assert_eq!(
+            map.arguments_shape(true, 2).map(|m| m.id()),
+            Some(mapped_two.id())
+        );
+        assert_ne!(
+            map.arguments_shape(true, 0).map(|m| m.id()),
+            map.arguments_shape(false, 0).map(|m| m.id()),
+            "mapped and unmapped slots never alias"
+        );
+        assert!(map.arguments_shape(true, 1).is_none());
+        assert!(map.arguments_shape(false, 2).is_none());
+        assert!(
+            map.arguments_shape(true, INLINE_FIELDS - 1).is_none(),
+            "mapped count leaves only INLINE_FIELDS - 2 index slots"
+        );
+        assert!(
+            map.arguments_shape(false, INLINE_FIELDS).is_none(),
+            "unmapped count leaves INLINE_FIELDS - 1 index slots"
+        );
+        let max_mapped = Map::new_empty(None);
+        let max_unmapped = Map::new_empty(None);
+        map.set_arguments_shape(true, INLINE_FIELDS - 2, max_mapped);
+        map.set_arguments_shape(false, INLINE_FIELDS - 1, max_unmapped);
+        assert_eq!(
+            map.arguments_shape(true, INLINE_FIELDS - 2).map(|m| m.id()),
+            Some(max_mapped.id())
+        );
+        assert_eq!(
+            map.arguments_shape(false, INLINE_FIELDS - 1)
+                .map(|m| m.id()),
+            Some(max_unmapped.id())
+        );
+        let mut fresh = Map::new_empty(None);
+        fresh.set_arguments_shape(true, INLINE_FIELDS - 1, max_mapped);
+        assert!(fresh.arguments_shape(true, INLINE_FIELDS - 1).is_none());
+        assert!(
+            fresh.arguments_shapes.is_none(),
+            "an out-of-range record does not allocate the cache"
+        );
+    }
+
+    #[test]
+    fn trace_and_barrier_keep_cached_arguments_shapes_reachable() {
+        let mut parent = Map::new_empty(None);
+        let child = Map::new_empty(None);
+        parent.set_arguments_shape(true, 3, child);
+        let mut visited = Vec::new();
+        Trace::trace(&*parent, &mut |any| visited.push(any.addr()));
+        assert!(
+            visited.contains(&child.as_any().addr()),
+            "cached arguments shape must be traced"
+        );
+        let roots = [parent.as_any()];
+        let swept = crate::heap::with_heap_mut(|heap| heap.collect(&roots));
+        assert!(
+            !swept.contains(&child.as_any().addr()),
+            "a major collection must keep the cached arguments shape alive"
+        );
+        assert!(
+            !parent.as_any().is_young(),
+            "the rooted parent is promoted to old"
+        );
+
+        let young = Map::new_empty(None);
+        parent.set_arguments_shape(true, 3, young);
+        let swept = crate::heap::with_heap_mut(|heap| heap.collect_minor(&[]));
+        assert!(
+            !swept.contains(&young.as_any().addr()),
+            "the write barrier must keep a young arguments shape alive across a minor"
+        );
+        assert!(young.as_any().is_live());
+    }
+
+    #[test]
+    fn first_arguments_shape_store_on_an_old_map_records_the_barrier() {
+        let mut parent = Map::new_empty(None);
+        let roots = [parent.as_any()];
+        let _ = crate::heap::with_heap_mut(|heap| heap.collect(&roots));
+        assert!(
+            !parent.as_any().is_young(),
+            "the rooted parent is promoted to old"
+        );
+        assert!(
+            parent.arguments_shapes.is_none(),
+            "the old map has no arguments shape cache yet"
+        );
+
+        let young = Map::new_empty(None);
+        parent.set_arguments_shape(false, 1, young);
+        let swept = crate::heap::with_heap_mut(|heap| heap.collect_minor(&[]));
+        assert!(
+            !swept.contains(&young.as_any().addr()),
+            "the first fill on an old map must barrier the young shape"
+        );
+        assert!(young.as_any().is_live());
     }
 }

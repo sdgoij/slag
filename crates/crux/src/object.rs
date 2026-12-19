@@ -5072,11 +5072,11 @@ impl JsObject {
     /// mapped form's data `callee`) in one transition instead of one per key.
     /// The descriptor list itself separates the two forms: only the mapped
     /// shape carries `callee`, because the unmapped `callee` accessor is
-    /// defined after adoption and never enters the map. The shape is cached on
-    /// the Arguments empty map's bounded composite cache, so it stays isolated
-    /// from ordinary shapes and is traced with the base map. Returns false when
-    /// the shape does not fit the inline field area or a guard fails; the
-    /// caller keeps its per-property loop then.
+    /// defined after adoption and never enters the map. The shape is cached in
+    /// the Arguments empty map's direct-indexed `(mapped, count)` cache, so it
+    /// stays isolated from ordinary shapes and is traced with the base map.
+    /// Returns false when the shape does not fit the inline field area or a
+    /// guard fails; the caller keeps its per-property loop then.
     fn adopt_arguments_fields(&self, args: &[Value], callee: Value) -> bool {
         let ObjectKind::Arguments(slots) = &self.kind else {
             return false;
@@ -5100,22 +5100,14 @@ impl JsObject {
         let Some(mut base) = self.map.get() else {
             return false;
         };
-        let mut names = [0; INLINE_FIELDS];
-        for (index, slot) in names.iter_mut().take(count).enumerate() {
-            *slot = crate::string::index_atom(index as u64);
-        }
-        names[count] = length_atom();
-        if mapped {
-            names[count + 1] = callee_atom();
-        }
-        let names = &names[..total];
-        let shape = match base.composite_child(names) {
+        let shape = match base.arguments_shape(mapped, count) {
             Some(shape) => shape,
             None => {
                 let mut shape = base;
                 let index_attrs = MapAttrs::new(true, true, true);
-                for atom in &names[..count] {
-                    match shape.get_or_create_child(PropertyKey::String(*atom), index_attrs) {
+                for index in 0..count {
+                    let atom = crate::string::index_atom(index as u64);
+                    match shape.get_or_create_child(PropertyKey::String(atom), index_attrs) {
                         Some(child) => shape = child,
                         None => return false,
                     }
@@ -5135,7 +5127,7 @@ impl JsObject {
                 if shape.descriptor_count() != total {
                     return false;
                 }
-                base.set_composite_child(names, shape);
+                base.set_arguments_shape(mapped, count, shape);
                 shape
             }
         };
@@ -10661,6 +10653,158 @@ mod tests {
         let ordinary_id = ordinary.map.get().expect("ordinary map").id();
         assert_ne!(ordinary_id, mapped_id);
         assert_ne!(ordinary_id, unmapped_id);
+    }
+
+    #[test]
+    fn arguments_shapes_hit_the_direct_cache_after_the_transition_walk() {
+        let proto = JsObject::ordinary_object_create(None);
+        let base = crate::map::canonical_arguments_empty_map(Some(proto));
+        assert!(
+            base.arguments_shape(false, 0).is_none(),
+            "a fresh prototype's Arguments map starts cold"
+        );
+        let unmapped = |count: usize| {
+            let args: Vec<Value> = (0..count).map(|i| Value::Number(i as f64)).collect();
+            JsObject::unmapped_arguments_object_create(Some(proto), &args, Value::Undefined)
+                .unwrap()
+        };
+        let mapped = |count: usize| {
+            let args: Vec<Value> = (0..count).map(|i| Value::Number(i as f64)).collect();
+            JsObject::mapped_arguments_object_create(
+                Some(proto),
+                Value::Number(9.0),
+                &[],
+                &args,
+                |_| builtin("get", |_, _| Ok(Value::Undefined)),
+                |_| builtin("set", |_, _| Ok(Value::Undefined)),
+            )
+            .unwrap()
+        };
+        for count in [0usize, 1, 2] {
+            let first = unmapped(count);
+            let first_id = first.map.get().expect("unmapped map").id();
+            assert_eq!(
+                base.arguments_shape(false, count).map(|m| m.id()),
+                Some(first_id),
+                "a cold miss walks the transitions and records the direct slot"
+            );
+            let again = unmapped(count);
+            assert_eq!(
+                again.map.get().expect("unmapped map").id(),
+                first_id,
+                "the direct cache reuses the shape"
+            );
+            let mapped_first = mapped(count);
+            let mapped_id = mapped_first.map.get().expect("mapped map").id();
+            assert_eq!(
+                base.arguments_shape(true, count).map(|m| m.id()),
+                Some(mapped_id)
+            );
+            assert_ne!(mapped_id, first_id, "mapped and unmapped never alias");
+            assert_eq!(mapped(count).map.get().expect("mapped map").id(), mapped_id);
+        }
+        let shape = unmapped(2).map.get().expect("unmapped map");
+        assert_eq!(
+            (0..shape.descriptor_count())
+                .map(|i| shape.descriptor_at(i).unwrap().0.display_string())
+                .collect::<Vec<_>>(),
+            ["0", "1", "length"]
+        );
+        assert_eq!(shape.attrs_at(0).unwrap(), MapAttrs::new(true, true, true));
+        assert_eq!(shape.attrs_at(2).unwrap(), MapAttrs::new(true, false, true));
+        let unmapped_names = [
+            crate::string::index_atom(0),
+            crate::string::index_atom(1),
+            crate::string::length_atom(),
+        ];
+        let mapped_names = [
+            crate::string::index_atom(0),
+            crate::string::index_atom(1),
+            crate::string::length_atom(),
+            crate::string::callee_atom(),
+        ];
+        assert!(
+            base.composite_child(&unmapped_names).is_none(),
+            "arguments shapes are not mirrored into the literal composite cache"
+        );
+        assert!(
+            base.composite_child(&mapped_names).is_none(),
+            "mapped arguments shapes are not mirrored into the literal composite cache"
+        );
+
+        let args: Vec<Value> = (0..6).map(|i| Value::Number(i as f64)).collect();
+        let over = JsObject::mapped_arguments_object_create(
+            Some(proto),
+            Value::Number(9.0),
+            &[],
+            &args,
+            |_| builtin("get", |_, _| Ok(Value::Undefined)),
+            |_| builtin("set", |_, _| Ok(Value::Undefined)),
+        )
+        .unwrap();
+        assert_eq!(over.get(&key("5")).unwrap(), Value::Number(5.0));
+        assert!(
+            base.arguments_shape(true, 6).is_none(),
+            "a mapped count past the inline field area has no direct slot"
+        );
+
+        let unmapped_args: Vec<Value> = (0..INLINE_FIELDS)
+            .map(|i| Value::Number(i as f64))
+            .collect();
+        let unmapped_over = JsObject::unmapped_arguments_object_create(
+            Some(proto),
+            &unmapped_args,
+            Value::Undefined,
+        )
+        .unwrap();
+        for (index, value) in unmapped_args.iter().enumerate() {
+            assert_eq!(unmapped_over.get(&key(&index.to_string())).unwrap(), *value);
+        }
+        assert_eq!(
+            unmapped_over.get(&key("length")).unwrap(),
+            Value::Number(INLINE_FIELDS as f64)
+        );
+        assert_eq!(
+            unmapped_over
+                .map
+                .get()
+                .expect("unmapped over-limit map")
+                .descriptor_count(),
+            INLINE_FIELDS + 1
+        );
+        assert!(
+            base.arguments_shape(false, INLINE_FIELDS).is_none(),
+            "an unmapped count at INLINE_FIELDS keeps the per-property fallback"
+        );
+    }
+
+    #[test]
+    fn adopt_fresh_data_properties_still_uses_the_literal_composite_cache() {
+        let names = [
+            crate::string::intern_utf8("a"),
+            crate::string::intern_utf8("b"),
+        ];
+        let values = [Value::Number(1.0), Value::Number(2.0)];
+        let make = || {
+            let object = JsObject::ordinary_object_create(None);
+            assert!(object.adopt_fresh_data_properties(&names, &values));
+            object
+        };
+        let first = make();
+        let first_shape = first.map.get().expect("literal map");
+        let base = crate::map::canonical_empty_map(None);
+        assert_eq!(
+            base.composite_child(&names).map(|m| m.id()),
+            Some(first_shape.id()),
+            "adopting a fresh literal records its composite shape"
+        );
+        let second = make();
+        assert_eq!(
+            second.map.get().expect("literal map").id(),
+            first_shape.id()
+        );
+        assert_eq!(first.get(&key("a")).unwrap(), Value::Number(1.0));
+        assert_eq!(second.get(&key("b")).unwrap(), Value::Number(2.0));
     }
 
     #[test]
