@@ -132,7 +132,9 @@ pub fn run(func: &mut Function) -> bool {
         for i in (0..func.block(b).insts.len()).rev() {
             let needs: Vec<(usize, ValueId)> = {
                 let inst = &func.block(b).insts[i];
-                if accepts_raw(func, inst, &raw) {
+                // A deopt-only flush is canonicalized inside the guard's cold
+                // deopt branch, so it never pays a hot-path `Canon`.
+                if inst.op == Op::DeoptStore || accepts_raw(func, inst, &raw) {
                     continue;
                 }
                 inst.args
@@ -415,6 +417,52 @@ mod tests {
             .expect("the stored value's definition");
         assert_eq!(arg.op, Op::Canon, "a frame slot stores a Value word");
         assert_eq!(arg.ty, Type::Number);
+    }
+
+    #[test]
+    fn a_deopt_only_store_leaves_the_raw_value_uncanonicalized() {
+        // A promoted slot flushed only in a guard's deopt branch is canonicalized
+        // there (opt_lower), so the hot path must not gain a `Canon` for it.
+        let mut func = Function::new();
+        let e = func.entry();
+        {
+            let mut b = Builder::new(&mut func);
+            let one = num(&mut b, e, 1.0);
+            let two = num(&mut b, e, 2.0);
+            let sum = b.emit(
+                e,
+                Op::Add,
+                &[one, two],
+                Type::Number,
+                Effects::pure(),
+                Imm::None,
+            );
+            b.emit_void(
+                e,
+                Op::DeoptStore,
+                &[sum],
+                Effects::write(crate::opt::ir::Heap::Slots),
+                Imm::Slot(0),
+            );
+            b.term(e, Term::Return(None));
+        }
+        assert!(run(&mut func));
+        assert_eq!(verify(&func), Ok(()));
+        assert_eq!(
+            func.value_type(
+                func.block(e)
+                    .insts
+                    .iter()
+                    .find(|inst| inst.op == Op::DeoptStore)
+                    .expect("the deopt store")
+                    .args[0]
+            ),
+            Type::Float
+        );
+        assert!(
+            func.block(e).insts.iter().all(|inst| inst.op != Op::Canon),
+            "no hot-path Canon is inserted for a deopt-only store"
+        );
     }
 
     #[test]

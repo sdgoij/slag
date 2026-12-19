@@ -220,10 +220,13 @@ fn promote_slot(
     true
 }
 
-/// Materialize the slot's promoted value into its frame slot before every
-/// guard, because a guard that fails resumes the interpreter, and the
-/// interpreter reads the frame (`.notes/archive/perf/opt-per-op-overhead.md` §8, Cut B).
-/// Without this a promoted slot is invisible to the resumed code.
+/// Attach the slot's promoted value to every guard as a deopt-only store,
+/// because a guard that fails resumes the interpreter and the interpreter
+/// reads the frame (`.notes/archive/perf/opt-per-op-overhead.md` §8, Cut B).
+/// The lowering emits the store only in the guard's cold deopt branch, so a
+/// normal successful execution pays neither the store nor its raw-float
+/// canonicalization. Without this a promoted slot is invisible to the resumed
+/// code.
 ///
 /// `flushes` holds `(block, instruction index, value)` positions as they were
 /// before `apply` dropped the slot's loads and stores, so `removed` (the
@@ -250,7 +253,7 @@ fn insert_flushes(
             func.block_mut(b).insts.insert(
                 position,
                 Inst {
-                    op: Op::FrameStore,
+                    op: Op::DeoptStore,
                     args: vec![value],
                     result: None,
                     ty: Type::Never,
@@ -1291,6 +1294,225 @@ mod tests {
             func.block(outer_h).params.len(),
             2,
             "the outer counter and accumulator each get a loop-carried phi"
+        );
+    }
+
+    #[test]
+    fn promotes_a_slot_flushed_only_in_a_guard_deopt_store() {
+        // The promoted slot's materialization is attached to the guard as an
+        // `Op::DeoptStore`, not a hot-path `FrameStore`, and multiple slots
+        // flushed at one guard keep their values and order.
+        let mut func = Function::new();
+        let e = func.entry();
+        let seven;
+        let eight;
+        {
+            let mut b = Builder::new(&mut func);
+            seven = b.emit(
+                e,
+                Op::Const,
+                &[],
+                Type::Number,
+                Effects::pure(),
+                Imm::Float(7.0),
+            );
+            eight = b.emit(
+                e,
+                Op::Const,
+                &[],
+                Type::Number,
+                Effects::pure(),
+                Imm::Float(8.0),
+            );
+            store(&mut b, e, 2, seven);
+            store(&mut b, e, 3, eight);
+            let gv = b.emit(
+                e,
+                Op::Const,
+                &[],
+                Type::Unknown,
+                Effects::pure(),
+                Imm::Float(1.0),
+            );
+            b.emit(
+                e,
+                Op::GuardType,
+                &[gv, gv],
+                Type::Number,
+                Effects::pure(),
+                Imm::Int(0),
+            );
+            let a = load(&mut b, e, 2);
+            let bb = load(&mut b, e, 3);
+            let sum = b.emit(
+                e,
+                Op::Add,
+                &[a, bb],
+                Type::Number,
+                Effects::call(),
+                Imm::None,
+            );
+            b.term(e, Term::Return(Some(sum)));
+        }
+        assert!(run(&mut func));
+        assert_eq!(verify(&func), Ok(()));
+        assert!(!has_slot_access(&func, 2));
+        assert!(!has_slot_access(&func, 3));
+        let insts = &func.block(e).insts;
+        let guard = insts
+            .iter()
+            .position(|i| i.op == Op::GuardType)
+            .expect("the guard");
+        let flushes: Vec<_> = insts
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| i.op == Op::DeoptStore)
+            .collect();
+        assert_eq!(flushes.len(), 2, "one deopt store per promoted slot");
+        for (at, flush) in flushes {
+            assert!(at < guard, "the deopt store sits before its guard");
+            match &flush.imm {
+                Imm::Slot(2) => assert_eq!(flush.args, vec![seven]),
+                Imm::Slot(3) => assert_eq!(flush.args, vec![eight]),
+                other => panic!("unexpected flush slot {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_promoted_loop_slot_adds_no_hot_path_flushes_or_canons() {
+        // A numeric loop counter with a guard inside the loop: after the full
+        // pipeline the cycle has no `FrameStore` and no hot-path `Canon`, while
+        // the guard still carries the deopt-only slot materialization.
+        let mut func = Function::new();
+        let e = func.entry();
+        let header;
+        let body;
+        let exit;
+        {
+            let mut b = Builder::new(&mut func);
+            let zero = b.emit(
+                e,
+                Op::Const,
+                &[],
+                Type::Number,
+                Effects::pure(),
+                Imm::Float(0.0),
+            );
+            store(&mut b, e, 2, zero);
+            header = b.block();
+            body = b.block();
+            exit = b.block();
+            b.term(
+                e,
+                Term::Jump {
+                    target: header,
+                    args: vec![],
+                },
+            );
+            let i = load(&mut b, header, 2);
+            let bound = b.emit(
+                header,
+                Op::Const,
+                &[],
+                Type::Number,
+                Effects::pure(),
+                Imm::Float(10.0),
+            );
+            let cond = b.emit(
+                header,
+                Op::Lt,
+                &[i, bound],
+                Type::Bool,
+                Effects::call(),
+                Imm::None,
+            );
+            b.term(
+                header,
+                Term::Branch {
+                    cond,
+                    then_block: body,
+                    then_args: vec![],
+                    else_block: exit,
+                    else_args: vec![],
+                },
+            );
+            let j = load(&mut b, body, 2);
+            let one = b.emit(
+                body,
+                Op::Const,
+                &[],
+                Type::Number,
+                Effects::pure(),
+                Imm::Float(1.0),
+            );
+            let inc = b.emit(
+                body,
+                Op::Add,
+                &[j, one],
+                Type::Number,
+                Effects::call(),
+                Imm::None,
+            );
+            store(&mut b, body, 2, inc);
+            let gv = b.emit(
+                body,
+                Op::Const,
+                &[],
+                Type::Unknown,
+                Effects::pure(),
+                Imm::Float(1.0),
+            );
+            let guarded = b.emit(
+                body,
+                Op::GuardType,
+                &[gv, gv],
+                Type::Number,
+                Effects::pure(),
+                Imm::Int(0),
+            );
+            // A type-sensitive consumer keeps the guard through `guard::run`.
+            let _keep = b.emit(
+                body,
+                Op::Add,
+                &[guarded, guarded],
+                Type::Number,
+                Effects::call(),
+                Imm::None,
+            );
+            b.term(
+                body,
+                Term::Jump {
+                    target: header,
+                    args: vec![],
+                },
+            );
+            let out = load(&mut b, exit, 2);
+            b.term(exit, Term::Return(Some(out)));
+        }
+        assert!(crate::opt::pass::run(
+            &mut func,
+            None,
+            &[],
+            &mut |_: u64| None
+        ));
+        assert_eq!(verify(&func), Ok(()));
+        assert!(!has_slot_access(&func, 2));
+        assert!(
+            (0..func.block_count() as u32).any(|b| {
+                func.block(b)
+                    .insts
+                    .iter()
+                    .any(|i| i.op == Op::DeoptStore && i.imm == Imm::Slot(2))
+            }),
+            "the guard still carries the deopt-only flush"
+        );
+        let census = crate::opt::census::count(&func);
+        assert_eq!(census.looped.frame_stores, 0, "no hot-path frame store");
+        assert_eq!(census.looped.canon, 0, "no hot-path canon");
+        assert_eq!(
+            census.looped.uncovered, 0,
+            "the raw deopt value is not a hot-path boundary"
         );
     }
 

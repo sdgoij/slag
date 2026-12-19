@@ -55,6 +55,14 @@ pub(crate) static OPT_CALLS: std::sync::atomic::AtomicUsize =
 pub(crate) static OPT_INTRINSICS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
+// The number of deopt-only slot flushes the lowering placed in cold branches
+// (test introspection, per-thread so parallel tests do not share it).
+#[cfg(test)]
+thread_local! {
+    pub(crate) static OPT_DEOPT_STORES: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
 /// Lower a lifted straight-line IR function to executable code, or `None` when
 /// the IR uses a shape this increment does not handle (the caller keeps the
 /// per-step path).
@@ -301,14 +309,36 @@ fn lower(
         for (i, p) in block.params.iter().enumerate() {
             values[*p as usize] = Some(params[i]);
         }
+        // `Op::DeoptStore` instructions sit immediately before the guard they
+        // belong to; they are never emitted on the hot path. Instead they are
+        // collected here and materialized in that guard's cold deopt branch.
+        let mut pending_flushes: Vec<(u32, ValueId)> = Vec::new();
         for inst in &block.insts {
-            let result = lower_inst(&mut builder, inst, &abi, helpers, &values, types)?;
+            if inst.op == Op::DeoptStore {
+                let Imm::Slot(slot) = inst.imm else {
+                    return Err(Unsupported::Step("opt:deopt-store"));
+                };
+                let [value] = inst.args.as_slice() else {
+                    return Err(Unsupported::Step("opt:deopt-store"));
+                };
+                pending_flushes.push((slot, *value));
+                continue;
+            }
+            let flushes = if matches!(inst.op, Op::Check | Op::GuardType | Op::GuardCallee) {
+                std::mem::take(&mut pending_flushes)
+            } else {
+                Vec::new()
+            };
+            let result = lower_inst(&mut builder, inst, &abi, helpers, &values, types, &flushes)?;
             if let Some(id) = inst.result {
                 values[id as usize] = Some(result);
                 if let Some(&(_, index)) = spill_slots.iter().find(|(v, _)| *v == id) {
                     spill_store(&mut builder, &abi, spill_base, index, result);
                 }
             }
+        }
+        if !pending_flushes.is_empty() {
+            return Err(Unsupported::Step("opt:deopt-store-unconsumed"));
         }
         match &block.term {
             Some(Term::Return(value)) => {
@@ -625,6 +655,7 @@ fn lower_inst(
     helpers: &JitHelpers,
     values: &[Option<ClifValue>],
     types: &[Type],
+    flushes: &[(u32, ValueId)],
 ) -> Result<ClifValue, Unsupported> {
     // `arg!` yields an operand in its i64 `Value`-word form, converting an
     // `Int` operand (an i32 register) at the boundary — the form every helper
@@ -939,6 +970,7 @@ fn lower_inst(
                 None,
                 None,
                 &inst.args[1..],
+                flushes,
                 values,
             )?;
             builder
@@ -977,6 +1009,7 @@ fn lower_inst(
                 reg_op,
                 counter,
                 &inst.args[1..],
+                flushes,
                 values,
             )?;
             value
@@ -994,7 +1027,17 @@ fn lower_inst(
             let callee = arg!(0);
             let expected = arg!(1);
             let ok = builder.ins().icmp(IntCC::Equal, callee, expected);
-            emit_guard(builder, abi, ok, step, None, None, &inst.args[2..], values)?;
+            emit_guard(
+                builder,
+                abi,
+                ok,
+                step,
+                None,
+                None,
+                &inst.args[2..],
+                flushes,
+                values,
+            )?;
             callee
         }
         // The `for (let ... in/of ...)` per-iteration environment, and the
@@ -7123,12 +7166,38 @@ fn emit_guard(
     reg_op: Option<u32>,
     counter: Option<u32>,
     live: &[ValueId],
+    flushes: &[(u32, ValueId)],
     values: &[Option<ClifValue>],
 ) -> Result<(), Unsupported> {
     let deopt = builder.create_block();
     let cont = builder.create_block();
     builder.ins().brif(ok, cont, &[], deopt, &[]);
     builder.switch_to_block(deopt);
+    // Materialize the promoted frame slots the interpreter will read once it
+    // resumes. This is the only place these stores run: a successful guard
+    // continues in `cont` without touching the frame or canonicalizing a raw
+    // float.
+    #[cfg(test)]
+    OPT_DEOPT_STORES.with(|count| count.set(count.get() + flushes.len()));
+    for &(slot, id) in flushes {
+        let value = value_of(values, id)?;
+        let word = match builder.func.dfg.value_type(value) {
+            types::F64 => {
+                let bits = builder
+                    .ins()
+                    .bitcast(types::I64, MemFlagsData::new(), value);
+                canon_double(builder, bits)
+            }
+            types::I32 => int_to_bits(builder, value),
+            _ => value,
+        };
+        builder.ins().store(
+            MemFlagsData::new(),
+            word,
+            abi.frame,
+            Offset32::new((slot as i32) * 8),
+        );
+    }
     for (i, v) in live.iter().enumerate() {
         let value = value_of(values, *v)?;
         // The mirror is a `Value`-word (`u64`) slot the interpreter resumes

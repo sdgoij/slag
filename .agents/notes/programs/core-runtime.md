@@ -770,3 +770,19 @@ jump TDZ checks, per-step optional-chain `JumpIfNullishKeep` stack contract, and
   bimodal, deltablue -0.9%, raytrace -0.9%). Gates: crux 354, runtime 1301,
   jit 459, aarch64 check, corpus 83 rows `mismatches=0`, GC-stress sweeps
   33/33 + 25/25, fmt/clippy clean. Next: A2 deopt-only guard flushes.
+- **A2 landed 2026-12-19**: `mem2reg`'s guard flushes are now `Op::DeoptStore`
+  (arg value, `Imm::Slot`) lowered only in the guard's cold deopt branch
+  (`F64` bitcast + `canon_double`, `I32` `int_to_bits`), so a successful guard
+  pays neither the store nor the raw-float canonicalization; `unbox` skips
+  `Canon` for `DeoptStore`, `live` excludes it from GC safepoints (no root set
+  or spill), `guard::run` drops a pruned guard's `DeoptStore`s, and a leftover
+  unconsumed `DeoptStore` is refused by lowering. Gates: crux 354, runtime
+  1301, jit 470, aarch64 check, corpus 83 rows `mismatches=0`, GC-stress
+  sweeps 33/33 + 25/25, fmt/clippy clean. VM deterministic (doDeterministic)
+  perf-stat A/B against a clean `4e49121a` base: raytrace/box2d/gbemu/navier
+  dynamic instructions ~identical (-0.02%..-0.001%) — the current opt-tier
+  stencil bodies guard rarely in their hot loops; a guard-heavy opt probe
+  (`a2probe.js`, nested loops with member-read guards) measures -1.2%
+  instructions / -1.5% cycles. Score deltas on the non-opt rows are
+  noise/layout (instruction counts unchanged). Benefit is the mechanism and
+  the A3 prerequisite, not an Octane row win. Next: A3.

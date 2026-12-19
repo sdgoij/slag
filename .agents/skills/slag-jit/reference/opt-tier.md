@@ -868,3 +868,31 @@ the RMW slot is promoted to a register and the element read is guarded with
 it and `s` stays a frame slot. Closing the gap is a new number-slot fixpoint or
 a for-of number plan, not a `GuardType` at the bind. (Not a priority row: 4.3×
 Node and not in the `ab-rows` timing loop.)
+
+## 47. A promoted slot's materialization is deopt-only (`Op::DeoptStore`)
+
+`mem2reg` used to write every promoted slot into its frame slot before each
+guard (`FrameStore` + `Canon`), because a failing guard resumes the
+interpreter, which reads the frame. The hot path paid a store and a
+canonicalization per guard. The flush is now an `Op::DeoptStore` (one arg
+`[value]`, `Imm::Slot(slot)`) placed immediately before its guard, and the
+lowering writes it only in the guard's cold deopt branch:
+
+- `opt_lower::emit_guard` canonicalizes by the **actual CLIF value type**
+  (`F64` -> bitcast I64 + `canon_double`, `I32` -> `int_to_bits`, otherwise
+  the Value word) before the live-operand mirror and counter copy, so a raw
+  float register never leaks into the resumed frame.
+- `unbox` skips `Canon` for a `DeoptStore`, so raw floats stay raw through
+  the guarded operation.
+- `DeoptStore` is deliberately **not** a GC safepoint (`live::is_safepoint`):
+  it emits no helper and allocates nothing, so it must not force spill stores
+  or a root set.
+- Every guard that has flushes must consume them. Lowering returns
+  `Unsupported::Step("opt:deopt-store-unconsumed")` if a block ends with
+  pending flushes; `guard::run` drops the contiguous `DeoptStore` run before a
+  guard it prunes. A new pass that removes or reorders guards must preserve
+  the adjacency or drop the stores too.
+
+A guard can also be pruned after `mem2reg` ran on the callee-splice path
+(`run_for_callee` runs `mem2reg` before `pass::optimize`), which is why the
+prune must drop the stores rather than leave them to attach to a later guard.

@@ -1146,24 +1146,16 @@ mod tests {
         .as_mut_ptr()
     }
 
-    /// Run a compiled body against a fresh frame + stack and return the
-    /// completion value. Canary slots around both buffers catch out-of-bounds
-    /// writes from the compiled code. A real per-call context is passed (the
-    /// compiled code's pending-check reads its `pending` byte at offset 0);
-    /// the test doubles never touch the agent/vm pointers.
-    fn run(compiled: &Compiled, frame_len: usize) -> u64 {
-        const CANARY: u64 = 0xDEAD_BEEF_CAFE_F00D;
-        let mut frame = vec![0u64; frame_len + 1];
-        frame[frame_len] = CANARY;
-        let mut stack = vec![0u64; 65];
-        stack[64] = CANARY;
-        let mut ctx = runtime::jit::JitCallContext {
+    /// A bare per-call context for the test doubles: no agent or VM, and a
+    /// null global so the inline `LoadGlobal` fast path takes its helper. A
+    /// real context is still passed because the compiled code's pending-check
+    /// reads its `pending` byte at offset 0.
+    fn test_ctx() -> runtime::jit::JitCallContext {
+        runtime::jit::JitCallContext {
             pending: false,
             error: None,
             agent: std::ptr::null_mut(),
             vm: std::ptr::null_mut(),
-            // A null global routes the inline `LoadGlobal` fast path to the
-            // helper (the test doubles), so the bare ctx stays safe.
             global_object: std::ptr::null_mut(),
             global_bits: 0,
             global_value_cells: std::ptr::null_mut(),
@@ -1200,8 +1192,21 @@ mod tests {
             gc_ticks: runtime::jit::JIT_GC_PROBE_INTERVAL,
             alloc_count: crux::heap::alloc_counter_ptr(),
             spec_step: u64::MAX,
-        };
-        // Safety: the buffers outlive the call; `vm` is never dereferenced by
+        }
+    }
+
+    /// Call `compiled` over caller-provided frame/stack buffers.
+    ///
+    /// # Safety
+    /// `frame` and `stack` must be large enough for the compiled body's
+    /// accesses, exactly as the production caller guarantees.
+    fn run_buffers(
+        compiled: &Compiled,
+        frame: &mut [u64],
+        stack: &mut [u64],
+    ) -> (u64, runtime::jit::JitCallContext) {
+        let mut ctx = test_ctx();
+        // SAFETY: the buffers outlive the call; `vm` is never dereferenced by
         // the scaffold's test helpers.
         let result = unsafe {
             compiled.call(
@@ -1210,6 +1215,19 @@ mod tests {
                 (&mut ctx as *mut runtime::jit::JitCallContext) as *mut std::os::raw::c_void,
             )
         };
+        (result, ctx)
+    }
+
+    /// Run a compiled body against a fresh frame + stack and return the
+    /// completion value. Canary slots around both buffers catch out-of-bounds
+    /// writes from the compiled code.
+    fn run(compiled: &Compiled, frame_len: usize) -> u64 {
+        const CANARY: u64 = 0xDEAD_BEEF_CAFE_F00D;
+        let mut frame = vec![0u64; frame_len + 1];
+        frame[frame_len] = CANARY;
+        let mut stack = vec![0u64; 65];
+        stack[64] = CANARY;
+        let (result, ctx) = run_buffers(compiled, &mut frame, &mut stack);
         assert!(!ctx.pending, "a test-double helper set the error flag");
         assert_eq!(frame[frame_len], CANARY, "frame overrun");
         assert_eq!(stack[64], CANARY, "stack overrun");
@@ -3501,6 +3519,423 @@ outer();";
         );
         assert!(compiled >= 1, "{compiled} bodies compiled");
         assert!(deopts >= 1, "the read guard must have fired ({deopts})");
+    }
+
+    #[test]
+    fn opt_tier_mid_loop_deopt_resumes_promoted_loop_slots() {
+        let _switch = opt_switch_guard();
+        // The loop's `s` accumulator and `i` counter are mem2reg-promoted; the
+        // body's `a[i].x` read guard resumes the interpreter when an element
+        // changes to a string mid-loop. The guard's cold branch must write both
+        // promoted slots into the frame before resuming.
+        let source = "var G = 1; \
+                      function f(a, n) { \
+                        var s = 0; var i = 0; \
+                        for (; i < n; i = i + 1) { s = s + a[i].x; } \
+                        return s + G; \
+                      } \
+                      var num = [{ x: 1 }, { x: 2 }, { x: 3 }, { x: 4 }]; \
+                      for (var j = 0; j < 40; j++) { f(num, 4); } \
+                      var str = [{ x: 1 }, { x: 2 }, { x: 'A' }, { x: 4 }]; \
+                      var obj = [{ x: 1 }, { x: 2 }, { x: {} }]; \
+                      '' + f(str, 4) + '|' + f(obj, 3);";
+        let interp = {
+            let mut agent = runtime::Agent::new();
+            agent.initialize_host_defined_realm().expect("realm");
+            agent.run_script(source).expect("interp runs")
+        };
+        crate::opt::lift::OPT_TYPER.store(1, Ordering::Relaxed);
+        let stores_before = crate::opt_lower::OPT_DEOPT_STORES.with(|count| count.get());
+        let (value, compiled, deopts) =
+            with_opt_jit_agent_deopts(|agent| agent.run_script(source).expect("runs"));
+        let deopt_stores =
+            crate::opt_lower::OPT_DEOPT_STORES.with(|count| count.get()) - stores_before;
+        crate::opt::lift::OPT_TYPER.store(0, Ordering::Relaxed);
+        assert_eq!(
+            value, interp,
+            "a mid-loop guard deopt must resume with promoted loop slot values"
+        );
+        assert!(compiled >= 1, "{compiled} bodies compiled");
+        assert!(
+            deopts >= 1,
+            "the mid-loop read guard must have fired ({deopts})"
+        );
+        assert!(
+            deopt_stores >= 1,
+            "the promoted loop slots must have produced a DeoptStore ({deopt_stores})"
+        );
+    }
+
+    #[test]
+    fn deopt_store_writes_frame_only_on_guard_failure() {
+        // `DeoptStore` is lowered only into the guard's cold branch: on success
+        // it must not touch the frame slot; on failure it must write the value
+        // (canonicalizing a raw f64 into a Value word) so the interpreter sees
+        // the promoted slot.
+        use crate::opt::builder::Builder;
+        use crate::opt::ir::{Effects, Function, Heap, Imm, Op, Term, Type};
+        use runtime::jit::DISPATCH_DEOPT;
+
+        fn body(value_ty: Type, value_imm: Imm) -> Function {
+            let mut func = Function::new();
+            let entry = func.entry();
+            {
+                let mut b = Builder::new(&mut func);
+                let x = b.emit(entry, Op::Const, &[], value_ty, Effects::pure(), value_imm);
+                let one = b.emit(
+                    entry,
+                    Op::Const,
+                    &[],
+                    Type::Number,
+                    Effects::pure(),
+                    Imm::Float(1.0),
+                );
+                let two = b.emit(
+                    entry,
+                    Op::Const,
+                    &[],
+                    Type::Number,
+                    Effects::pure(),
+                    Imm::Float(2.0),
+                );
+                // The raw f64 representation `pass::unbox` produces.
+                let raw = b.emit(
+                    entry,
+                    Op::Add,
+                    &[one, two],
+                    Type::Float,
+                    Effects::pure(),
+                    Imm::None,
+                );
+                b.emit_void(
+                    entry,
+                    Op::DeoptStore,
+                    &[raw],
+                    Effects::write(Heap::Slots),
+                    Imm::Slot(2),
+                );
+                let _guard = b.emit(
+                    entry,
+                    Op::GuardType,
+                    &[x, x],
+                    Type::Number,
+                    Effects::pure(),
+                    Imm::Int(0),
+                );
+                let loaded = b.emit(
+                    entry,
+                    Op::FrameLoad,
+                    &[],
+                    Type::Number,
+                    Effects::read(Heap::Slots),
+                    Imm::Slot(2),
+                );
+                b.term(entry, Term::Return(Some(loaded)));
+            }
+            func
+        }
+
+        let engine = JitEngine::with_opt(true).expect("native isa");
+        let sentinel = Value::Number(99.0).bits();
+        let mut frame = vec![0u64; 4];
+        frame[2] = sentinel;
+        let mut stack = vec![0u64; 65];
+        // Success: the guard holds, so the deopt store never runs.
+        let ir = body(Type::Unknown, Imm::Float(1.5));
+        let compiled = engine
+            .compile_ir(&ir, &helpers_none(), 2)
+            .expect("the deopt store lowers");
+        let (result, ctx) = run_buffers(&compiled, &mut frame, &mut stack);
+        assert!(!ctx.pending);
+        assert_eq!(result, sentinel, "the hot path skips the deopt store");
+        assert_eq!(frame[2], sentinel, "the frame slot is untouched on success");
+        // Failure: the guard deopts and writes the canonicalized value first.
+        frame[2] = sentinel;
+        let ir = body(Type::Unknown, Imm::Bool(true));
+        let compiled = engine
+            .compile_ir(&ir, &helpers_none(), 2)
+            .expect("the deopt store lowers");
+        let (result, ctx) = run_buffers(&compiled, &mut frame, &mut stack);
+        assert!(!ctx.pending);
+        assert_eq!(result, DISPATCH_DEOPT);
+        assert_eq!(
+            frame[2],
+            Value::Number(3.0).bits(),
+            "the deopt branch writes the canonical Value word"
+        );
+    }
+
+    #[test]
+    fn deopt_store_canonicalizes_int_flushes() {
+        use crate::opt::builder::Builder;
+        use crate::opt::ir::{Effects, Function, Heap, Imm, Op, Term, Type};
+        use runtime::jit::DISPATCH_DEOPT;
+
+        let mut func = Function::new();
+        let entry = func.entry();
+        {
+            let mut b = Builder::new(&mut func);
+            let guard_val = b.emit(
+                entry,
+                Op::Const,
+                &[],
+                Type::Unknown,
+                Effects::pure(),
+                Imm::Bool(true),
+            );
+            let int_value = b.emit(
+                entry,
+                Op::Const,
+                &[],
+                Type::Int,
+                Effects::pure(),
+                Imm::Int(42),
+            );
+            b.emit_void(
+                entry,
+                Op::DeoptStore,
+                &[int_value],
+                Effects::write(Heap::Slots),
+                Imm::Slot(2),
+            );
+            let _guard = b.emit(
+                entry,
+                Op::GuardType,
+                &[guard_val, guard_val],
+                Type::Number,
+                Effects::pure(),
+                Imm::Int(0),
+            );
+            b.term(entry, Term::Return(None));
+        }
+        let engine = JitEngine::with_opt(true).expect("native isa");
+        let compiled = engine
+            .compile_ir(&func, &helpers_none(), 2)
+            .expect("the int deopt store lowers");
+        let mut frame = vec![0u64; 4];
+        let mut stack = vec![0u64; 65];
+        let (result, ctx) = run_buffers(&compiled, &mut frame, &mut stack);
+        assert!(!ctx.pending);
+        assert_eq!(result, DISPATCH_DEOPT);
+        assert_eq!(
+            frame[2],
+            Value::Number(42.0).bits(),
+            "an Int flush widens from its i32 register to the Value word"
+        );
+    }
+
+    #[test]
+    fn deopt_store_canonicalizes_raw_float_bits() {
+        use crate::opt::builder::Builder;
+        use crate::opt::ir::{Effects, Function, Heap, Imm, Op, Term, Type};
+        use runtime::jit::DISPATCH_DEOPT;
+
+        fn raw_add_body(lhs_imm: Imm, rhs_imm: Imm) -> Function {
+            let mut func = Function::new();
+            let entry = func.entry();
+            {
+                let mut b = Builder::new(&mut func);
+                let guard_val = b.emit(
+                    entry,
+                    Op::Const,
+                    &[],
+                    Type::Unknown,
+                    Effects::pure(),
+                    Imm::Bool(true),
+                );
+                let lhs = b.emit(
+                    entry,
+                    Op::Const,
+                    &[],
+                    Type::Number,
+                    Effects::pure(),
+                    lhs_imm,
+                );
+                let rhs = b.emit(
+                    entry,
+                    Op::Const,
+                    &[],
+                    Type::Number,
+                    Effects::pure(),
+                    rhs_imm,
+                );
+                let raw = b.emit(
+                    entry,
+                    Op::Add,
+                    &[lhs, rhs],
+                    Type::Float,
+                    Effects::pure(),
+                    Imm::None,
+                );
+                b.emit_void(
+                    entry,
+                    Op::DeoptStore,
+                    &[raw],
+                    Effects::write(Heap::Slots),
+                    Imm::Slot(2),
+                );
+                let _guard = b.emit(
+                    entry,
+                    Op::GuardType,
+                    &[guard_val, guard_val],
+                    Type::Number,
+                    Effects::pure(),
+                    Imm::Int(0),
+                );
+                b.term(entry, Term::Return(None));
+            }
+            func
+        }
+
+        fn deopt_frame_slot(func: &Function) -> u64 {
+            let engine = JitEngine::with_opt(true).expect("native isa");
+            let compiled = engine
+                .compile_ir(func, &helpers_none(), 2)
+                .expect("the raw float deopt store lowers");
+            let mut frame = vec![0u64; 4];
+            let mut stack = vec![0u64; 65];
+            let (result, ctx) = run_buffers(&compiled, &mut frame, &mut stack);
+            assert!(!ctx.pending);
+            assert_eq!(result, DISPATCH_DEOPT);
+            frame[2]
+        }
+
+        let neg_zero = raw_add_body(Imm::Float(-0.0), Imm::Float(-0.0));
+        assert_eq!(
+            deopt_frame_slot(&neg_zero),
+            Value::Number(-0.0).bits(),
+            "a raw -0.0 keeps its sign through the Value-word bitcast"
+        );
+        let colliding_nan = crux::TAG_PREFIX | 1;
+        let nan = raw_add_body(Imm::U64(colliding_nan), Imm::Float(0.0));
+        assert_eq!(
+            deopt_frame_slot(&nan),
+            Value::Number(f64::NAN).bits(),
+            "a raw NaN whose bits collide with the tag region is canonicalized"
+        );
+    }
+
+    #[test]
+    fn deopt_store_writes_multiple_flushes_in_order() {
+        use crate::opt::builder::Builder;
+        use crate::opt::ir::{Effects, Function, Heap, Imm, Op, Term, Type};
+        use runtime::jit::DISPATCH_DEOPT;
+
+        let mut func = Function::new();
+        let entry = func.entry();
+        {
+            let mut b = Builder::new(&mut func);
+            let guard_val = b.emit(
+                entry,
+                Op::Const,
+                &[],
+                Type::Unknown,
+                Effects::pure(),
+                Imm::Bool(true),
+            );
+            let ten = b.emit(
+                entry,
+                Op::Const,
+                &[],
+                Type::Number,
+                Effects::pure(),
+                Imm::Float(10.0),
+            );
+            let twenty = b.emit(
+                entry,
+                Op::Const,
+                &[],
+                Type::Number,
+                Effects::pure(),
+                Imm::Float(20.0),
+            );
+            let thirty = b.emit(
+                entry,
+                Op::Const,
+                &[],
+                Type::Number,
+                Effects::pure(),
+                Imm::Float(30.0),
+            );
+            b.emit_void(
+                entry,
+                Op::DeoptStore,
+                &[ten],
+                Effects::write(Heap::Slots),
+                Imm::Slot(2),
+            );
+            b.emit_void(
+                entry,
+                Op::DeoptStore,
+                &[twenty],
+                Effects::write(Heap::Slots),
+                Imm::Slot(3),
+            );
+            b.emit_void(
+                entry,
+                Op::DeoptStore,
+                &[thirty],
+                Effects::write(Heap::Slots),
+                Imm::Slot(2),
+            );
+            let _guard = b.emit(
+                entry,
+                Op::GuardType,
+                &[guard_val, guard_val],
+                Type::Number,
+                Effects::pure(),
+                Imm::Int(0),
+            );
+            b.term(entry, Term::Return(None));
+        }
+        let engine = JitEngine::with_opt(true).expect("native isa");
+        let compiled = engine
+            .compile_ir(&func, &helpers_none(), 2)
+            .expect("the flush run lowers");
+        let mut frame = vec![0u64; 4];
+        let mut stack = vec![0u64; 65];
+        let (result, ctx) = run_buffers(&compiled, &mut frame, &mut stack);
+        assert!(!ctx.pending);
+        assert_eq!(result, DISPATCH_DEOPT);
+        assert_eq!(
+            frame[2],
+            Value::Number(30.0).bits(),
+            "later flushes overwrite earlier ones for the same slot"
+        );
+        assert_eq!(frame[3], Value::Number(20.0).bits());
+    }
+
+    #[test]
+    fn deopt_store_without_a_guard_is_refused() {
+        use crate::opt::builder::Builder;
+        use crate::opt::ir::{Effects, Function, Heap, Imm, Op, Term, Type};
+
+        let mut func = Function::new();
+        let entry = func.entry();
+        {
+            let mut b = Builder::new(&mut func);
+            let value = b.emit(
+                entry,
+                Op::Const,
+                &[],
+                Type::Number,
+                Effects::pure(),
+                Imm::Float(1.0),
+            );
+            b.emit_void(
+                entry,
+                Op::DeoptStore,
+                &[value],
+                Effects::write(Heap::Slots),
+                Imm::Slot(2),
+            );
+            b.term(entry, Term::Return(None));
+        }
+        let engine = JitEngine::with_opt(true).expect("native isa");
+        assert!(
+            engine.compile_ir(&func, &helpers_none(), 2).is_none(),
+            "a deopt store that no guard consumes must refuse the body"
+        );
     }
 
     #[test]

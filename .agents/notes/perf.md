@@ -1502,3 +1502,26 @@ Measured 2026-12-18 on the VM (`/root/slag-nested4` = `da26b1b5` vs
     `CompiledBody::trace` 5.04% -> 2.81%, `Map::trace` 4.90% -> 0.53%,
     cycles 22.01e9 -> 13.64e9. Other rows flat/within noise (navier +0.3%,
     gbemu +0.2%, box2d -2.5% bimodal, deltablue -0.9%, raytrace -0.9%).
+
+## 2026-12-19 — Phase 4 A2: deopt-only guard flushes
+
+- `mem2reg::insert_flushes` now emits `Op::DeoptStore` (arg value, `Imm::Slot`)
+  before a guard instead of a hot-path `FrameStore` + `Canon`. `opt_lower`
+  collects pending `DeoptStore`s and writes the frame slots in the guard's
+  cold deopt branch (raw `F64`: bitcast + `canon_double`; `I32`:
+  `int_to_bits`); a successful guard never touches the frame or canonicalizes.
+  `unbox` skips `Canon` for `DeoptStore`, `census` skips it, `live` excludes
+  it from `is_safepoint`, `guard::run` drops the flushes of a pruned guard,
+  and lowering refuses a leftover unconsumed `DeoptStore`.
+- Gates: crux 354, runtime 1301, jit 470, aarch64 check, corpus 83 rows
+  `mismatches=0`, GC-stress sweeps 33/33 + 25/25, fmt/clippy clean.
+- VM A/B (clean `4e49121a` base built in a separate target dir ->
+  `/root/slag-a2-cand`): Octane interleaved scores were mixed/noisy on rows
+  that do not use the opt tier (raytrace -9%, gbemu -5%, deltablue -4%, pdfjs
+  +6%, navier +1.6%/4-4 pairs); deterministic (`doDeterministic=true`)
+  perf-stat instructions showed those rows are bit-for-bit the same work
+  (raytrace 1033.2B both, navier -0.0003%, gbemu -0.02%, box2d -0.02%). The
+  score swings are layout/timing noise. A deterministic optimized probe with
+  member-read guards (`/root/a2probe.js`) measures -1.2% instructions and
+  -1.5% cycles. The current stencil opt bodies rarely flush on their hot path,
+  so no Octane row win is claimed; A2 removes the blocker for A3.

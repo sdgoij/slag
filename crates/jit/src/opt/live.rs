@@ -60,6 +60,7 @@ fn is_safepoint(op: Op) -> bool {
             | Op::MemberCellLoad
             | Op::CompletionReset
             | Op::GuardCallee
+            | Op::DeoptStore
     )
 }
 
@@ -201,4 +202,43 @@ pub fn safepoint_roots(f: &Function) -> Vec<SafepointRoots> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::opt::builder::Builder;
+    use crate::opt::ir::{Effects, Heap, Imm};
+
+    #[test]
+    fn a_deopt_store_is_not_a_safepoint() {
+        // A fresh object used after a `DeoptStore` is live across it, but the
+        // store lowers no helper and never allocates, so it must not produce a
+        // root set (or force hot-path spill stores for the object).
+        let mut func = Function::new();
+        let entry = func.entry();
+        {
+            let mut b = Builder::new(&mut func);
+            let obj = b.emit(
+                entry,
+                Op::NewObject,
+                &[],
+                Type::Unknown,
+                Effects::pure(),
+                Imm::None,
+            );
+            b.emit_void(
+                entry,
+                Op::DeoptStore,
+                &[obj],
+                Effects::write(Heap::Slots),
+                Imm::Slot(0),
+            );
+            b.term(entry, Term::Return(Some(obj)));
+        }
+        assert!(
+            safepoint_roots(&func).is_empty(),
+            "a deopt-only store must not be a GC safepoint"
+        );
+    }
 }

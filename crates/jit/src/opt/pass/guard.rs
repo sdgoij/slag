@@ -118,21 +118,40 @@ pub fn run(func: &mut Function) -> bool {
     let mut subst: Vec<Option<ValueId>> = vec![None; n];
     let mut changed = false;
     for b in 0..func.block_count() as u32 {
-        func.block_mut(b).insts.retain(|inst| {
+        let insts = func.block(b).insts.clone();
+        let mut drop = vec![false; insts.len()];
+        let mut block_changed = false;
+        for (i, inst) in insts.iter().enumerate() {
             if inst.op != Op::GuardType {
-                return true;
+                continue;
             }
-            let Some(r) = inst.result else { return true };
+            let Some(r) = inst.result else { continue };
             if keep[r as usize] {
-                return true;
+                continue;
             }
             let Some(&operand) = inst.args.first() else {
-                return true;
+                continue;
             };
             subst[r as usize] = Some(operand);
             changed = true;
-            false
-        });
+            block_changed = true;
+            drop[i] = true;
+            // A `DeoptStore` immediately before the guard exists only to
+            // serve that guard's deopt branch; drop it with the guard.
+            let mut j = i;
+            while j > 0 && insts[j - 1].op == Op::DeoptStore {
+                j -= 1;
+                drop[j] = true;
+            }
+        }
+        if block_changed {
+            let mut index = 0;
+            func.block_mut(b).insts.retain(|_| {
+                let keep_it = !drop[index];
+                index += 1;
+                keep_it
+            });
+        }
     }
     if !changed {
         return false;
@@ -239,6 +258,85 @@ mod tests {
         let mut func = body(Op::Add, Type::Number);
         assert!(!run(&mut func), "an Add consumes the guard's type");
         assert_eq!(guards(&func), 1);
+    }
+
+    #[test]
+    fn drops_a_pruned_guards_deopt_stores_and_keeps_a_remaining_guards() {
+        let mut func = Function::new();
+        let entry = func.entry();
+        {
+            let mut b = Builder::new(&mut func);
+            let a = b.emit(
+                entry,
+                Op::Const,
+                &[],
+                Type::Number,
+                Effects::pure(),
+                Imm::Float(1.0),
+            );
+            b.emit_void(
+                entry,
+                Op::DeoptStore,
+                &[a],
+                Effects::write(crate::opt::ir::Heap::Slots),
+                Imm::Slot(2),
+            );
+            let _dropped = b.emit(
+                entry,
+                Op::GuardType,
+                &[a, a],
+                Type::Number,
+                Effects::pure(),
+                Imm::Int(0),
+            );
+            let c = b.emit(
+                entry,
+                Op::Const,
+                &[],
+                Type::Number,
+                Effects::pure(),
+                Imm::Float(2.0),
+            );
+            b.emit_void(
+                entry,
+                Op::DeoptStore,
+                &[c],
+                Effects::write(crate::opt::ir::Heap::Slots),
+                Imm::Slot(3),
+            );
+            let kept = b.emit(
+                entry,
+                Op::GuardType,
+                &[c, c],
+                Type::Number,
+                Effects::pure(),
+                Imm::Int(1),
+            );
+            let sum = b.emit(
+                entry,
+                Op::Add,
+                &[kept, kept],
+                Type::Number,
+                Effects::call(),
+                Imm::None,
+            );
+            b.term(entry, Term::Return(Some(sum)));
+        }
+        assert!(run(&mut func));
+        assert_eq!(crate::opt::verify::verify(&func), Ok(()));
+        assert_eq!(guards(&func), 1, "only the consumed guard remains");
+        let stores: Vec<_> = func
+            .block(entry)
+            .insts
+            .iter()
+            .filter(|i| i.op == Op::DeoptStore)
+            .map(|i| i.imm.clone())
+            .collect();
+        assert_eq!(
+            stores,
+            vec![Imm::Slot(3)],
+            "the pruned guard's flush is gone"
+        );
     }
 
     #[test]

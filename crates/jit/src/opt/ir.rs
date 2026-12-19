@@ -485,6 +485,13 @@ pub enum Op {
     /// result is `args[0]`; on failure the body retires and the interpreter
     /// resumes at `imm`'s step.
     GuardCallee,
+    /// A deopt-only frame-slot materialization: `args = [value]` and `imm` is
+    /// the slot. Emitted by `mem2reg` immediately before the guard it belongs
+    /// to; the guard's cold deopt branch writes the slot (canonicalizing a raw
+    /// `Float` to a `Value` word) before returning `DISPATCH_DEOPT`, so a
+    /// normal successful execution never pays the store or its
+    /// canonicalization.
+    DeoptStore,
     /// A callee identity comparison for a spliced call site: `args = [callee,
     /// expected]`, the result a `Bool`. The splice branches on it instead of
     /// deopting, because a deopt at a mid-expression call would resume the
@@ -556,7 +563,7 @@ impl Op {
             | Op::CalleeEq => E::pure(),
             Op::TdzCheck => E::read(Heap::Slots),
             Op::FrameLoad => E::read(Heap::Slots),
-            Op::FrameStore => E::write(Heap::Slots),
+            Op::FrameStore | Op::DeoptStore => E::write(Heap::Slots),
             Op::GlobalLoad => E::read(Heap::Globals),
             Op::GlobalStore => E::write(Heap::Globals),
             Op::IdentLoad => E::read(Heap::Globals),

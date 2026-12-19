@@ -194,6 +194,12 @@ fn tally(
     last_consumer: &[Option<Op>],
     counts: &mut Counts,
 ) {
+    // A deopt-only slot flush lives in the guard's cold branch, not the hot
+    // path this census measures, and its raw-float canonicalization happens
+    // there too.
+    if inst.op == Op::DeoptStore {
+        return;
+    }
     match inst.op {
         Op::FrameLoad => counts.frame_loads += 1,
         Op::FrameStore => counts.frame_stores += 1,
