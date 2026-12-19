@@ -639,6 +639,7 @@ fn runtime_helpers() -> JitHelpers {
         builder_unwind: Some(rt.builder_unwind),
         relational_slow: Some(rt.relational_slow),
         update_value_slow: Some(rt.update_value_slow),
+        update_value_slow_with_old: Some(rt.update_value_slow_with_old),
         to_boolean_slow: Some(rt.to_boolean_slow),
         tdz_error: Some(rt.tdz_error),
         gc_safepoint: Some(rt.gc_safepoint),
@@ -956,6 +957,7 @@ mod tests {
             builder_unwind: Some(helpers::test_builder_unwind),
             relational_slow: Some(helpers::test_relational_slow),
             update_value_slow: Some(helpers::test_update_value_slow),
+            update_value_slow_with_old: Some(helpers::test_update_value_slow_with_old),
             to_boolean_slow: Some(helpers::test_to_boolean_slow),
             tdz_error: Some(helpers::test_tdz_error),
             gc_safepoint: Some(helpers::test_gc_safepoint),
@@ -13092,5 +13094,222 @@ run(); run(); run(); run(); run(); run(); run(); run(); run();";
             crate::opt::ir::Type::Unknown,
             "a frame load is untyped, so it may be a heap reference"
         );
+    }
+
+    fn value_string(value: Value) -> Option<String> {
+        value.as_string().map(|s| s.to_string_lossy())
+    }
+
+    /// A bare per-call context for direct compiled-code tests (the helper
+    /// doubles never dereference the agent/vm pointers).
+    fn bare_test_ctx() -> runtime::jit::JitCallContext {
+        runtime::jit::JitCallContext {
+            pending: false,
+            error: None,
+            agent: std::ptr::null_mut(),
+            vm: std::ptr::null_mut(),
+            global_object: std::ptr::null_mut(),
+            global_bits: 0,
+            global_value_cells: std::ptr::null_mut(),
+            member_value_cells: std::ptr::null_mut(),
+            computed_read_cells: std::ptr::null_mut(),
+            member_map_cells: std::ptr::null_mut(),
+            member_chain_cells: std::ptr::null_mut(),
+            member_chain_map_cells: std::ptr::null_mut(),
+            globals_unshadowed: false,
+            buf_end: std::ptr::null_mut(),
+            leaf_epoch: 0,
+            leaf_records: test_leaf_records(),
+            member_read_records: test_member_read_records(),
+            member_store_records: test_member_store_records(),
+            leaf_gen: 0,
+            body: std::ptr::null(),
+            tail: false,
+            current_function: 0,
+            self_entry: 0,
+            self_stack_usage: 0,
+            self_inline_ok: false,
+            apply_builtin_bits: 0,
+            call_builtin_bits: 0,
+            intrinsic_bits: runtime::jit::zero_intrinsic_bits_ptr(),
+            string_prototype_bits: 0,
+            dispatch_value: 0,
+            suspension: None,
+            suspend_sp: 0,
+            resume_kind: 0,
+            resume_ip: 0,
+            reg_resume: 0,
+            resume_sp: 0,
+            resume_value: 0,
+            gc_ticks: runtime::jit::JIT_GC_PROBE_INTERVAL,
+            alloc_count: crux::heap::alloc_counter_ptr(),
+            spec_step: u64::MAX,
+        }
+    }
+
+    /// A TDZ helper double that reports the error through the pending byte
+    /// (the test bodies check the compiled error path, not the error value).
+    extern "C" fn tdz_sets_pending(ctx: *mut c_void) -> u64 {
+        // SAFETY: the compiled code passes a valid JitCallContext pointer.
+        let ctx = unsafe { &mut *(ctx as *mut runtime::jit::JitCallContext) };
+        ctx.pending = true;
+        Value::Undefined.bits()
+    }
+
+    fn helpers_with_tdz_pending() -> JitHelpers {
+        let mut helpers = helpers_all();
+        helpers.tdz_error = Some(tdz_sets_pending);
+        helpers
+    }
+
+    fn tdz_rel_body() -> CompiledBody {
+        let mut body = make_body(
+            vec![
+                Step::JumpIfLtImm {
+                    slot: 0,
+                    imm: 10.0,
+                    target: 1,
+                },
+                Step::Push(Value::Number(1.0)),
+                Step::Return,
+            ],
+            1,
+        );
+        if let Some(scope) = body.scope.as_mut() {
+            scope.tdz_store[0] = true;
+        }
+        body
+    }
+
+    fn run_with_frame(compiled: &Compiled, frame: &mut [u64]) -> (u64, bool) {
+        let mut stack = vec![0u64; 65];
+        let mut ctx = bare_test_ctx();
+        // SAFETY: `frame` and `stack` are writable and outlive the call; the
+        // context pointer is valid for the call's duration.
+        let result = unsafe {
+            compiled.call(
+                frame.as_mut_ptr(),
+                stack.as_mut_ptr(),
+                (&mut ctx as *mut runtime::jit::JitCallContext) as *mut c_void,
+            )
+        };
+        (result, ctx.pending)
+    }
+
+    #[test]
+    fn per_step_update_local_postfix_matches_interpreter() {
+        let source = "function post(x) { var y = x++; return y; } \
+                      function pre(x) { var y = ++x; return y; } \
+                      var obj = { valueOf: function () { return 41; } }; \
+                      var r = ''; \
+                      r += String(post('5')) + ',' + String(pre('5')) + ';'; \
+                      r += String(post(true)) + ',' + String(pre(true)) + ';'; \
+                      r += String(post(null)) + ',' + String(pre(null)) + ';'; \
+                      r += String(post(undefined)) + ',' + String(pre(undefined)) + ';'; \
+                      r += String(post(obj)) + ',' + String(pre(obj)) + ';'; \
+                      r += String(post(5n)) + ',' + String(pre(5n)) + ';'; \
+                      r;";
+        let expected = "5,6;1,2;0,1;NaN,NaN;41,42;5,6;";
+        let (value, compiled) =
+            with_per_step_jit_agent(|agent| agent.run_script(source).expect("runs"));
+        assert_eq!(value_string(value).as_deref(), Some(expected));
+        assert!(compiled >= 2, "{compiled} bodies compiled");
+    }
+
+    #[test]
+    fn per_step_rel_jump_checks_uninitialized_slot() {
+        let engine = JitEngine::with_opt(false).expect("isa");
+        let body = tdz_rel_body();
+        let compiled = engine
+            .compile(&body, &helpers_with_tdz_pending())
+            .expect("lowers");
+        let mut frame = vec![Value::uninitialized().bits()];
+        let (result, pending) = run_with_frame(&compiled, &mut frame);
+        assert!(pending, "the TDZ error must be reported through pending");
+        assert_eq!(result, Value::Undefined.bits());
+    }
+
+    #[test]
+    fn optional_chaining_loops_match_interpreter() {
+        let source = "function member(o, n) { \
+                        var s = 0; \
+                        for (var i = 0; i < n; i++) { \
+                          var v = o?.x; \
+                          s += (v === undefined ? 1 : v); \
+                          s += (o?.['y'] ?? 2); \
+                        } \
+                        return s; \
+                      } \
+                      function callm(o, n) { \
+                        var s = 0; \
+                        for (var i = 0; i < n; i++) { s += o?.m() ?? 3; } \
+                        return s; \
+                      } \
+                      var obj = { x: 4, y: 5, m: function () { return 6; } }; \
+                      var r = 0; \
+                      for (var k = 0; k < 20; k++) { \
+                        r += member(obj, 4) + member(null, 4) + member(undefined, 4); \
+                        r += callm(obj, 4) + callm(null, 4) + callm(undefined, 4); \
+                      } \
+                      r;";
+        let interp = {
+            let mut agent = runtime::Agent::new();
+            agent.initialize_host_defined_realm().expect("realm");
+            agent.run_script(source).expect("interp runs")
+        };
+        let (per, _per_compiled) =
+            with_per_step_jit_agent(|agent| agent.run_script(source).expect("runs"));
+        assert_eq!(per, interp, "per-step optional chain mismatch");
+        let (default, _default_compiled) =
+            with_jit_agent(|agent| agent.run_script(source).expect("runs"));
+        assert_eq!(default, interp, "default JIT optional chain mismatch");
+    }
+
+    #[test]
+    fn per_step_fast_loop_bind_coerces_non_number_num_slot() {
+        let body = make_body(
+            vec![
+                Step::Push(Value::Number(0.0)),
+                Step::InitLocal { slot: 0 },
+                Step::FastLoopBind {
+                    var: runtime::ir::FastLoopVar::Slot(0),
+                    num: Some(1),
+                },
+                Step::JumpIfLtImm {
+                    slot: 0,
+                    imm: 3.0,
+                    target: 6,
+                },
+                Step::RunRegBody {
+                    ops: vec![runtime::ir::LeafOp::BinStoreNum {
+                        op: syntax::ast::BinaryOp::Add,
+                        slot: 1,
+                        rhs: runtime::ir::NumRhs::Counter,
+                    }]
+                    .into_boxed_slice(),
+                },
+                Step::FastLoopHead {
+                    var: runtime::ir::FastLoopVar::Counter,
+                    op: syntax::ast::BinaryOp::LessThan,
+                    limit: runtime::ir::RelLimit::Imm(3.0),
+                    inc: syntax::ast::UpdateOp::Increment,
+                    body_start: 4,
+                    after: 6,
+                },
+                Step::FastLoopStore {
+                    var: runtime::ir::FastLoopVar::Slot(0),
+                    num: Some(1),
+                },
+                Step::LoadLocal { slot: 1 },
+                Step::Return,
+            ],
+            2,
+        );
+        let per_step = JitEngine::with_opt(false).expect("isa");
+        let compiled = per_step.compile(&body, &helpers_all()).expect("lowers");
+        let mut frame = vec![0u64, Value::Boolean(true).bits()];
+        let (result, pending) = run_with_frame(&compiled, &mut frame);
+        assert!(!pending);
+        assert_eq!(result, Value::Number(3.0).bits());
     }
 }

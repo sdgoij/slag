@@ -1135,6 +1135,7 @@ struct Lowerer<'a> {
     sig_binary: SigRef,
     sig_rel: SigRef,
     sig_update: SigRef,
+    sig_update_with_old: SigRef,
     sig_bool: SigRef,
     sig_tdz: SigRef,
     sig_get_name: SigRef,
@@ -1316,6 +1317,7 @@ impl<'a> Lowerer<'a> {
         let sig_binary = builder.import_signature(helper_sig(&[types::I64; 4], conv));
         let sig_rel = builder.import_signature(helper_sig(&[types::I64; 4], conv));
         let sig_update = builder.import_signature(helper_sig(&[types::I64; 3], conv));
+        let sig_update_with_old = builder.import_signature(helper_sig(&[types::I64; 4], conv));
         let sig_bool = builder.import_signature(helper_sig(&[types::I64; 2], conv));
         let sig_tdz = builder.import_signature(helper_sig(&[types::I64; 1], conv));
         let sig_get_name = builder.import_signature(helper_sig(&[types::I64; 3], conv));
@@ -1484,6 +1486,7 @@ impl<'a> Lowerer<'a> {
             sig_binary,
             sig_rel,
             sig_update,
+            sig_update_with_old,
             sig_bool,
             sig_tdz,
             sig_get_name,
@@ -8205,10 +8208,19 @@ impl<'a> Lowerer<'a> {
                 self.cond_jump(falsy, false, block, index + 1);
             }
             Step::JumpIfNullishKeep(target) => {
-                let bits = self.top();
+                // Interpreter pops first and re-pushes only on the nullish
+                // branch; the non-nullish fallthrough sees the value consumed.
+                let bits = self.pop();
                 let nullish = self.emit_nullish(bits);
-                let block = self.ensure_block(*target);
-                self.cond_jump(nullish, true, block, index + 1);
+                let target_block = self.ensure_block(*target);
+                let next_block = self.ensure_block(index + 1);
+                let pushed = self.builder.create_block();
+                let cond = self.builder.ins().icmp_imm_u(IntCC::NotEqual, nullish, 0);
+                self.builder.ins().brif(cond, pushed, &[], next_block, &[]);
+                self.builder.switch_to_block(pushed);
+                self.builder.seal_block(pushed);
+                self.push(bits);
+                self.builder.ins().jump(target_block, &[]);
             }
             Step::JumpIfNotNullishKeep(target) => {
                 let bits = self.top();
@@ -11098,6 +11110,9 @@ impl<'a> Lowerer<'a> {
         next: usize,
     ) -> Result<(), Unsupported> {
         let bits = self.load_slot(slot);
+        if self.slot_is_lexical(slot) {
+            self.emit_tdz_check(bits)?;
+        }
         let test = self.emit_rel_test(op, bits, imm)?;
         let block = self.ensure_block(target);
         self.cond_jump(test, false, block, next);
@@ -11496,13 +11511,37 @@ impl<'a> Lowerer<'a> {
         let new_fast = self.canon(new_bits);
         let new_var = self.builder.declare_var(types::I64);
         self.builder.def_var(new_var, new_fast);
+        let postfix = push_result && !prefix;
+        let result_var = postfix.then(|| self.builder.declare_var(types::I64));
+        if let Some(result_var) = result_var {
+            // A Number's raw bits are its own ToNumeric value.
+            self.builder.def_var(result_var, old);
+        }
         let merge = self.builder.create_block();
         let slow = self.builder.create_block();
         self.builder.ins().brif(is_num, merge, &[], slow, &[]);
         self.builder.switch_to_block(slow);
         let inc_imm = self.builder.ins().iconst(types::I64, op as i64);
-        let new_slow = self.call_slow(self.sig_update, Helper::UpdateValueSlow, &[inc_imm, old])?;
-        self.builder.def_var(new_var, new_slow);
+        if let Some(result_var) = result_var {
+            // Postfix yields ToNumeric(old); the helper writes it into the
+            // working-region slot this step's push will occupy.
+            let sp = self.builder.use_var(self.sp_var);
+            let new_slow = self.call_slow(
+                self.sig_update_with_old,
+                Helper::UpdateValueSlowWithOld,
+                &[inc_imm, old, sp],
+            )?;
+            self.builder.def_var(new_var, new_slow);
+            let old_numeric =
+                self.builder
+                    .ins()
+                    .load(types::I64, MemFlagsData::new(), sp, Offset32::new(0));
+            self.builder.def_var(result_var, old_numeric);
+        } else {
+            let new_slow =
+                self.call_slow(self.sig_update, Helper::UpdateValueSlow, &[inc_imm, old])?;
+            self.builder.def_var(new_var, new_slow);
+        }
         self.builder.ins().jump(merge, &[]);
         self.builder.seal_block(merge);
         self.builder.switch_to_block(merge);
@@ -11511,8 +11550,9 @@ impl<'a> Lowerer<'a> {
         if push_result {
             if prefix {
                 self.push(new_value);
-            } else {
-                self.push(old);
+            } else if let Some(result_var) = result_var {
+                let old_numeric = self.builder.use_var(result_var);
+                self.push(old_numeric);
             }
         }
         self.fall_through(index);
@@ -12153,7 +12193,10 @@ impl<'a> Lowerer<'a> {
         };
         let bits = self.load_slot(slot);
         let num = self.value_as_f64(bits);
-        self.builder.def_var(var, num);
+        let is_num = self.is_number(bits);
+        let zero = self.builder.ins().f64const(0.0);
+        let sel = self.builder.ins().select(is_num, num, zero);
+        self.builder.def_var(var, sel);
     }
 
     /// Route B: flush the loop-carried Number register for `slot` back to the
