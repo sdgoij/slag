@@ -44,6 +44,52 @@ fn is_length_key(key: &PropertyKey) -> bool {
     matches!(key, PropertyKey::String(id) if *id == length_atom())
 }
 
+/// The arguments-list length cap shared by the fast path and
+/// `create_list_from_array_like`: a finite non-negative integer no larger than
+/// 2^20.
+fn arguments_fast_length(value: Value) -> Option<usize> {
+    let length = value.as_number()?;
+    if !length.is_finite() || length < 0.0 || length.fract() != 0.0 || length > (1 << 20) as f64 {
+        return None;
+    }
+    Some(length as usize)
+}
+
+const ITERATOR_SYMBOL_DESCRIPTION: &[u16] = &[
+    b'S' as u16,
+    b'y' as u16,
+    b'm' as u16,
+    b'b' as u16,
+    b'o' as u16,
+    b'l' as u16,
+    b'.' as u16,
+    b'i' as u16,
+    b't' as u16,
+    b'e' as u16,
+    b'r' as u16,
+    b'a' as u16,
+    b't' as u16,
+    b'o' as u16,
+    b'r' as u16,
+];
+
+/// Whether `key` is the canonical `@@iterator` well-known symbol. The quick
+/// description check skips `well_known` (and its heap lookup/allocation) for
+/// every other symbol; the pointer check then rejects a user symbol with the
+/// same description.
+fn is_well_known_iterator_key(key: &PropertyKey) -> bool {
+    let PropertyKey::Symbol(symbol) = key else {
+        return false;
+    };
+    let Some(description) = &symbol.description else {
+        return false;
+    };
+    if description.as_slice() != ITERATOR_SYMBOL_DESCRIPTION {
+        return false;
+    }
+    symbol.ptr_eq(crate::symbol::well_known("iterator"))
+}
+
 thread_local! {
     /// The realm objects created right now belong to. Realm bootstrap sets it
     /// (a realm's global object and its intrinsics are built before the realm
@@ -732,6 +778,30 @@ pub struct ArgumentsSlots {
     pub mapped: bool,
     pub env: Option<crate::heap::GcAny>,
     pub formals: Vec<crate::string::JsString>,
+}
+
+#[derive(Clone, Copy)]
+enum ArgumentsFastStorage {
+    DeferredFields,
+    MaterializedVector,
+}
+
+/// A validated fast-read plan for a simple arguments object's index values
+/// (see [`JsObject::arguments_fast_read`]).
+#[derive(Clone, Copy)]
+pub struct ArgumentsFastRead {
+    length: usize,
+    storage: ArgumentsFastStorage,
+}
+
+impl ArgumentsFastRead {
+    pub fn len(&self) -> usize {
+        self.length
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.length == 0
+    }
 }
 
 impl ArgumentsSlots {
@@ -3098,6 +3168,241 @@ impl JsObject {
         Ok(obj)
     }
 
+    /// Validate the canonical index storage of an arguments object with no
+    /// parameter map and return its readable index count and the storage those
+    /// values live in. A mapped parameter map, a deleted or redefined index,
+    /// an added or reordered descriptor, a hole, or a non-writable length
+    /// declines so the caller takes the spec [[Get]] path.
+    fn arguments_fast_state(&self) -> Option<(usize, ArgumentsFastStorage)> {
+        let ObjectKind::Arguments(slots) = &self.kind else {
+            return None;
+        };
+        if slots.parameter_map.is_some() {
+            return None;
+        }
+        let map = self.map.get()?;
+        let len_ord = map.find(&length_key())?;
+        let mapped = slots.is_mapped();
+        if self.props_deferred.get() {
+            if !self.properties.is_empty() || map.descriptor_count() > INLINE_FIELDS {
+                return None;
+            }
+            if !map.attrs_at(len_ord).is_some_and(|attrs| attrs.writable()) {
+                return None;
+            }
+            let length_value = self.in_fields.get(len_ord)?.get();
+            if length_value.is_uninitialized() {
+                return None;
+            }
+            let length = arguments_fast_length(length_value)?;
+            if length != len_ord {
+                return None;
+            }
+            for index in 0..len_ord {
+                let (key, _, _attrs) = map.descriptor_at(index)?;
+                if key != PropertyKey::from_index(index as u64) || !self.field_written(index) {
+                    return None;
+                }
+            }
+            let tail_start = len_ord + 1;
+            let tail_len = map.descriptor_count().saturating_sub(tail_start);
+            if mapped {
+                if !(1..=2).contains(&tail_len) {
+                    return None;
+                }
+                let (key, _, _) = map.descriptor_at(tail_start)?;
+                if key != PropertyKey::String(callee_atom()) || !self.field_written(tail_start) {
+                    return None;
+                }
+                if tail_len == 2 {
+                    let (key, _, _) = map.descriptor_at(tail_start + 1)?;
+                    if !is_well_known_iterator_key(&key) || !self.field_written(tail_start + 1) {
+                        return None;
+                    }
+                }
+            } else {
+                if tail_len > 1 {
+                    return None;
+                }
+                if tail_len == 1 {
+                    let (key, _, _) = map.descriptor_at(tail_start)?;
+                    if !is_well_known_iterator_key(&key) || !self.field_written(tail_start) {
+                        return None;
+                    }
+                }
+            }
+            return Some((length, ArgumentsFastStorage::DeferredFields));
+        }
+        // Materialized canonical layouts: the unmapped form keeps its throwing
+        // `callee` accessor and @@iterator vector-only after the map prefix;
+        // the mapped zero-formal form carries its data callee (and @@iterator
+        // once it fits) in both map and vector. Any other shape declines.
+        let map_tail_start = len_ord + 1;
+        let map_tail_len = map.descriptor_count().saturating_sub(map_tail_start);
+        if mapped {
+            if !(1..=2).contains(&map_tail_len) {
+                return None;
+            }
+        } else if map_tail_len != 0 {
+            return None;
+        }
+        let iterator_in_map = mapped && map_tail_len == 2;
+        if mapped {
+            let (key, _, _) = map.descriptor_at(map_tail_start)?;
+            if key != PropertyKey::String(callee_atom()) {
+                return None;
+            }
+            if iterator_in_map {
+                let (key, _, _) = map.descriptor_at(map_tail_start + 1)?;
+                if !is_well_known_iterator_key(&key) {
+                    return None;
+                }
+            }
+        }
+        for index in 0..len_ord {
+            let (key, _, _attrs) = map.descriptor_at(index)?;
+            if key != PropertyKey::from_index(index as u64) {
+                return None;
+            }
+        }
+        if !map.attrs_at(len_ord).is_some_and(|attrs| attrs.writable()) {
+            return None;
+        }
+        let props = self.properties.borrow();
+        let props_len = props.len();
+        if mapped {
+            if props_len != map.descriptor_count() {
+                return None;
+            }
+        } else if props_len != len_ord + 2 && props_len != len_ord + 3 {
+            return None;
+        }
+        for index in 0..len_ord {
+            let (key, property) = props.get(index)?;
+            if *key != PropertyKey::from_index(index as u64) || !property.is_data() {
+                return None;
+            }
+        }
+        let (length_key_stored, length_property) = props.get(len_ord)?;
+        if *length_key_stored != length_key() {
+            return None;
+        }
+        let PropertyKind::Data {
+            value: length_value,
+            writable,
+        } = &length_property.kind
+        else {
+            return None;
+        };
+        if !*writable {
+            return None;
+        }
+        let length = arguments_fast_length(*length_value)?;
+        if length != len_ord {
+            return None;
+        }
+        let (callee_key_stored, callee_property) = props.get(len_ord + 1)?;
+        if *callee_key_stored != PropertyKey::String(callee_atom()) {
+            return None;
+        }
+        if mapped {
+            let PropertyKind::Data { writable, .. } = &callee_property.kind else {
+                return None;
+            };
+            if !*writable || callee_property.enumerable || !callee_property.configurable {
+                return None;
+            }
+            if iterator_in_map {
+                let (iterator_key, iterator_property) = props.get(len_ord + 2)?;
+                if !is_well_known_iterator_key(iterator_key) || iterator_property.enumerable {
+                    return None;
+                }
+                let PropertyKind::Data {
+                    writable: iterator_writable,
+                    ..
+                } = &iterator_property.kind
+                else {
+                    return None;
+                };
+                if !*iterator_writable || !iterator_property.configurable {
+                    return None;
+                }
+            }
+        } else {
+            if !callee_property.is_accessor() {
+                return None;
+            }
+            if props_len == len_ord + 3 {
+                let (iterator_key, iterator_property) = props.get(len_ord + 2)?;
+                if !is_well_known_iterator_key(iterator_key) || iterator_property.enumerable {
+                    return None;
+                }
+                let PropertyKind::Data {
+                    writable: iterator_writable,
+                    ..
+                } = &iterator_property.kind
+                else {
+                    return None;
+                };
+                if !*iterator_writable || !iterator_property.configurable {
+                    return None;
+                }
+            }
+        }
+        Some((length, ArgumentsFastStorage::MaterializedVector))
+    }
+
+    fn arguments_fast_values_into(
+        &self,
+        storage: ArgumentsFastStorage,
+        length: usize,
+        out: &mut Vec<Value>,
+    ) -> bool {
+        match storage {
+            ArgumentsFastStorage::DeferredFields => {
+                for index in 0..length {
+                    let Some(field) = self.in_fields.get(index) else {
+                        return false;
+                    };
+                    let value = field.get();
+                    if value.is_uninitialized() {
+                        return false;
+                    }
+                    out.push(value);
+                }
+                true
+            }
+            ArgumentsFastStorage::MaterializedVector => {
+                let props = self.properties.borrow();
+                for index in 0..length {
+                    let Some((_, property)) = props.get(index) else {
+                        return false;
+                    };
+                    let Some(value) = property.value() else {
+                        return false;
+                    };
+                    out.push(value);
+                }
+                true
+            }
+        }
+    }
+
+    /// Validate the fast-read layout without mutating any output.
+    pub fn arguments_fast_read(&self) -> Option<ArgumentsFastRead> {
+        let (length, storage) = self.arguments_fast_state()?;
+        Some(ArgumentsFastRead { length, storage })
+    }
+
+    /// Append the values captured by a validated [`ArgumentsFastRead`].
+    pub fn arguments_fast_extend_read(
+        &self,
+        read: ArgumentsFastRead,
+        out: &mut Vec<Value>,
+    ) -> bool {
+        self.arguments_fast_values_into(read.storage, read.length, out)
+    }
+
     /// The own indexed values of an arguments object whose indices are plain
     /// data properties (no mapped parameter bindings), for
     /// CreateListFromArrayLike / `Function.prototype.apply` fast paths.
@@ -3109,35 +3414,28 @@ impl JsObject {
     /// returned values need only be rooted by the caller before its next GC
     /// allocation.
     pub fn arguments_fast_list(&self) -> Option<Vec<Value>> {
-        let ObjectKind::Arguments(slots) = &self.kind else {
+        let read = self.arguments_fast_read()?;
+        let mut values = Vec::with_capacity(read.length);
+        if !self.arguments_fast_extend_read(read, &mut values) {
             return None;
-        };
-        if slots.parameter_map.is_some() {
-            return None;
-        }
-        // `.ok()??` maps a lookup error to the spec fallback that then reads
-        // through the ordinary [[Get]] path; these own lookups are infallible
-        // for an arguments object, so the two answers agree.
-        let length_property = self.ordinary_get_own_property(&length_key()).ok()??;
-        let PropertyKind::Data { value, .. } = length_property.kind else {
-            return None;
-        };
-        let length = value.as_number()?;
-        if !length.is_finite() || length < 0.0 || length.fract() != 0.0 || length > (1 << 20) as f64
-        {
-            return None;
-        }
-        let length = length as usize;
-        let mut values = Vec::with_capacity(length);
-        for index in 0..length {
-            let key = PropertyKey::from_index(index as u64);
-            let property = self.ordinary_get_own_property(&key).ok()??;
-            let PropertyKind::Data { value, .. } = property.kind else {
-                return None;
-            };
-            values.push(value);
         }
         Some(values)
+    }
+
+    /// Append the own indexed values of a simple arguments object directly to
+    /// `out`, avoiding the per-call Vec of [`Self::arguments_fast_list`].
+    /// Returns `Some(length)` when the fast state accepted; on `None` `out` is
+    /// left unchanged. No GC allocation occurs here, so the values need only
+    /// be rooted by the caller before its next GC allocation.
+    pub fn arguments_fast_extend(&self, out: &mut Vec<Value>) -> Option<usize> {
+        let base = out.len();
+        let read = self.arguments_fast_read()?;
+        out.reserve(read.length);
+        if !self.arguments_fast_extend_read(read, out) {
+            out.truncate(base);
+            return None;
+        }
+        Some(read.length)
     }
 
     /// spec 7.3.10 IsExtensible.
@@ -5109,13 +5407,12 @@ impl JsObject {
         if total > INLINE_FIELDS {
             return false;
         }
-        if !self.map.get().is_some_and(|map| map.is_empty()) || !self.properties.borrow().is_empty()
-        {
-            return false;
-        }
         let Some(mut base) = self.map.get() else {
             return false;
         };
+        if !base.is_empty() || !self.properties.is_empty() {
+            return false;
+        }
         let shape = match base.arguments_shape(mapped, count) {
             Some(shape) => shape,
             None => {
@@ -5147,13 +5444,22 @@ impl JsObject {
                 shape
             }
         };
-        let mut values = [Value::Undefined; INLINE_FIELDS];
-        values[..count].copy_from_slice(args);
-        values[count] = Value::Number(count as f64);
-        if mapped {
-            values[count + 1] = callee;
+        for (index, value) in args.iter().enumerate() {
+            crate::heap::write_barrier(self, *value);
+            self.in_fields[index].set(*value);
         }
-        self.adopt_fresh_vector_free_fields(shape, &values[..total])
+        let length_value = Value::Number(count as f64);
+        crate::heap::write_barrier(self, length_value);
+        self.in_fields[count].set(length_value);
+        if mapped {
+            crate::heap::write_barrier(self, callee);
+            self.in_fields[count + 1].set(callee);
+        }
+        crate::heap::write_barrier_handle(self, shape);
+        self.map.set(Some(shape));
+        self.props_deferred.set(true);
+        self.bump_named_version();
+        true
     }
 
     /// Whether a map-described key (whose descriptor `ord` `Map::find`
@@ -10600,6 +10906,371 @@ mod tests {
         );
         unmapped.delete(&key("1")).unwrap();
         assert!(unmapped.arguments_fast_list().is_none());
+    }
+
+    #[test]
+    fn arguments_fast_path_reads_deferred_mapped_zero_formal_and_attach_iterator() {
+        let args = JsObject::mapped_arguments_object_create(
+            None,
+            Value::Number(9.0),
+            &[],
+            &[Value::Number(1.0), Value::Number(2.0)],
+            |_| builtin("get", |_, _| Ok(Value::Undefined)),
+            |_| builtin("set", |_, _| Ok(Value::Undefined)),
+        )
+        .unwrap();
+        let ObjectKind::Arguments(slots) = &args.kind else {
+            panic!("an arguments exotic");
+        };
+        assert!(slots.is_mapped());
+        assert!(slots.parameter_map.is_none());
+        assert!(args.props_deferred.get());
+        assert!(args.properties.is_empty());
+        assert_eq!(args.map.get().unwrap().descriptor_count(), 4);
+        assert_eq!(
+            args.arguments_fast_list(),
+            Some(vec![Value::Number(1.0), Value::Number(2.0)])
+        );
+        let mut out = vec![Value::Number(9.0)];
+        assert_eq!(args.arguments_fast_extend(&mut out), Some(2));
+        assert_eq!(
+            out,
+            vec![Value::Number(9.0), Value::Number(1.0), Value::Number(2.0)]
+        );
+        let iterator = PropertyKey::Symbol(crate::symbol::well_known("iterator"));
+        assert!(args.fresh_arguments_data_define(&iterator, Value::Number(5.0), true, false, true));
+        assert!(args.props_deferred.get());
+        assert_eq!(args.map.get().unwrap().descriptor_count(), 5);
+        assert_eq!(
+            args.arguments_fast_list(),
+            Some(vec![Value::Number(1.0), Value::Number(2.0)])
+        );
+    }
+
+    #[test]
+    fn arguments_fast_path_declines_mapped_zero_formal_mutations() {
+        let make = || {
+            JsObject::mapped_arguments_object_create(
+                None,
+                Value::Number(9.0),
+                &[],
+                &[Value::Number(1.0), Value::Number(2.0)],
+                |_| builtin("get", |_, _| Ok(Value::Undefined)),
+                |_| builtin("set", |_, _| Ok(Value::Undefined)),
+            )
+            .unwrap()
+        };
+        let changed = make();
+        assert!(changed.set(&key("0"), Value::Number(7.0), false).unwrap());
+        assert!(!changed.props_deferred.get());
+        assert_eq!(
+            changed.arguments_fast_list(),
+            Some(vec![Value::Number(7.0), Value::Number(2.0)])
+        );
+        assert_eq!(changed.get(&key("0")).unwrap(), Value::Number(7.0));
+
+        let shrunk = make();
+        assert!(
+            shrunk
+                .set(&key("length"), Value::Number(1.0), false)
+                .unwrap()
+        );
+        assert!(shrunk.arguments_fast_list().is_none());
+        assert_eq!(shrunk.get(&key("length")).unwrap(), Value::Number(1.0));
+
+        let added = make();
+        assert!(
+            added
+                .define_property_key(
+                    &PropertyKey::from_utf8("extra"),
+                    &PropertyDescriptor::data(Value::Number(3.0)),
+                )
+                .unwrap()
+        );
+        assert!(added.arguments_fast_list().is_none());
+
+        let fresh_added = make();
+        assert!(fresh_added.fresh_arguments_data_define(
+            &PropertyKey::from_utf8("extra"),
+            Value::Number(3.0),
+            true,
+            true,
+            true,
+        ));
+        assert!(fresh_added.props_deferred.get());
+        assert!(fresh_added.arguments_fast_list().is_none());
+
+        let deleted = make();
+        assert!(deleted.delete(&key("1")).unwrap());
+        assert!(deleted.arguments_fast_list().is_none());
+    }
+
+    #[test]
+    fn arguments_fast_path_mapped_zero_formal_counts_across_inline_fields() {
+        let make = |count: usize| {
+            let args: Vec<Value> = (0..count)
+                .map(|index| Value::Number(index as f64 + 1.0))
+                .collect();
+            JsObject::mapped_arguments_object_create(
+                None,
+                Value::Number(9.0),
+                &[],
+                &args,
+                |_| builtin("get", |_, _| Ok(Value::Undefined)),
+                |_| builtin("set", |_, _| Ok(Value::Undefined)),
+            )
+            .unwrap()
+        };
+        let expected = |count: usize| -> Vec<Value> {
+            (0..count)
+                .map(|index| Value::Number(index as f64 + 1.0))
+                .collect()
+        };
+        let iterator = PropertyKey::Symbol(crate::symbol::well_known("iterator"));
+        for count in 4..=7 {
+            let args = make(count);
+            assert_eq!(args.arguments_fast_list(), Some(expected(count)));
+            assert!(args.fresh_arguments_data_define(
+                &iterator,
+                Value::Number(5.0),
+                true,
+                false,
+                true
+            ));
+            let map_count = args.map.get().unwrap().descriptor_count();
+            match count {
+                4 => {
+                    assert!(args.props_deferred.get());
+                    assert!(args.properties.is_empty());
+                    assert_eq!(map_count, 7);
+                }
+                5 => {
+                    assert!(!args.props_deferred.get());
+                    assert_eq!(map_count, 8);
+                    assert_eq!(args.properties.borrow().len(), 8);
+                }
+                6 => {
+                    assert!(!args.props_deferred.get());
+                    assert_eq!(map_count, 9);
+                    assert_eq!(args.properties.borrow().len(), 9);
+                }
+                7 => {
+                    assert!(!args.props_deferred.get());
+                    assert_eq!(map_count, 10);
+                    assert_eq!(args.properties.borrow().len(), 10);
+                }
+                _ => unreachable!(),
+            }
+            assert_eq!(args.arguments_fast_list(), Some(expected(count)));
+        }
+    }
+
+    #[test]
+    fn arguments_fast_path_declines_noncanonical_mapped_vector_and_symbols() {
+        let make = |count: usize| {
+            let args: Vec<Value> = (0..count)
+                .map(|index| Value::Number(index as f64 + 1.0))
+                .collect();
+            JsObject::mapped_arguments_object_create(
+                None,
+                Value::Number(9.0),
+                &[],
+                &args,
+                |_| builtin("get", |_, _| Ok(Value::Undefined)),
+                |_| builtin("set", |_, _| Ok(Value::Undefined)),
+            )
+            .unwrap()
+        };
+        let iterator = PropertyKey::Symbol(crate::symbol::well_known("iterator"));
+        let materialized = || {
+            let args = make(5);
+            assert!(args.fresh_arguments_data_define(
+                &iterator,
+                Value::Number(5.0),
+                true,
+                false,
+                true
+            ));
+            assert!(!args.props_deferred.get());
+            args
+        };
+        let changed = materialized();
+        assert!(changed.set(&key("0"), Value::Number(7.0), false).unwrap());
+        let mut expected = vec![Value::Number(7.0)];
+        expected.extend((1..5).map(|index| Value::Number(index as f64 + 1.0)));
+        assert_eq!(changed.arguments_fast_list(), Some(expected));
+
+        let accessor = materialized();
+        assert!(
+            accessor
+                .define_property_key(
+                    &PropertyKey::from_js_string(&key("1")),
+                    &PropertyDescriptor::accessor(Some(Value::Undefined), Some(Value::Undefined)),
+                )
+                .unwrap()
+        );
+        assert!(accessor.arguments_fast_list().is_none());
+
+        let non_writable = materialized();
+        assert!(
+            non_writable
+                .define_property_key(
+                    &PropertyKey::from_js_string(&key("length")),
+                    &PropertyDescriptor {
+                        value: None,
+                        writable: Some(false),
+                        get: None,
+                        set: None,
+                        enumerable: None,
+                        configurable: None,
+                    },
+                )
+                .unwrap()
+        );
+        assert!(non_writable.arguments_fast_list().is_none());
+
+        let added = materialized();
+        assert!(
+            added
+                .define_property_key(
+                    &PropertyKey::from_utf8("extra"),
+                    &PropertyDescriptor::data(Value::Number(3.0)),
+                )
+                .unwrap()
+        );
+        assert!(added.arguments_fast_list().is_none());
+
+        let deleted = materialized();
+        assert!(deleted.delete(&key("1")).unwrap());
+        assert!(deleted.arguments_fast_list().is_none());
+
+        let bad_symbol = make(2);
+        let bad = PropertyKey::Symbol(Handle::new(Symbol::new(Some(JsString::from_utf8("extra")))));
+        assert!(bad_symbol.fresh_arguments_data_define(
+            &bad,
+            Value::Number(5.0),
+            true,
+            false,
+            true
+        ));
+        assert!(bad_symbol.props_deferred.get());
+        assert!(bad_symbol.arguments_fast_list().is_none());
+
+        let spoofed_symbol = make(2);
+        let spoof = PropertyKey::Symbol(Handle::new(Symbol::new(Some(JsString::from_utf8(
+            "Symbol.iterator",
+        )))));
+        assert!(spoofed_symbol.fresh_arguments_data_define(
+            &spoof,
+            Value::Number(5.0),
+            true,
+            false,
+            true
+        ));
+        assert!(spoofed_symbol.arguments_fast_list().is_none());
+    }
+
+    #[test]
+    fn arguments_fast_path_reads_canonical_unmapped_vector_and_declines_changes() {
+        let make = || {
+            JsObject::unmapped_arguments_object_create(
+                None,
+                &[Value::Number(1.0), Value::Number(2.0)],
+                Value::Undefined,
+            )
+            .unwrap()
+        };
+        let args = make();
+        assert!(!args.props_deferred.get());
+        assert_eq!(args.map.get().unwrap().descriptor_count(), 3);
+        assert_eq!(args.properties.borrow().len(), 4);
+        assert_eq!(
+            args.arguments_fast_list(),
+            Some(vec![Value::Number(1.0), Value::Number(2.0)])
+        );
+        let iterator = PropertyKey::Symbol(crate::symbol::well_known("iterator"));
+        assert!(args.fresh_arguments_data_define(&iterator, Value::Number(5.0), true, false, true));
+        assert_eq!(args.properties.borrow().len(), 5);
+        assert_eq!(
+            args.arguments_fast_list(),
+            Some(vec![Value::Number(1.0), Value::Number(2.0)])
+        );
+        let mut out = vec![Value::Number(9.0)];
+        assert_eq!(args.arguments_fast_extend(&mut out), Some(2));
+        assert_eq!(
+            out,
+            vec![Value::Number(9.0), Value::Number(1.0), Value::Number(2.0)]
+        );
+
+        let changed = make();
+        assert!(changed.set(&key("0"), Value::Number(7.0), false).unwrap());
+        assert_eq!(
+            changed.arguments_fast_list(),
+            Some(vec![Value::Number(7.0), Value::Number(2.0)])
+        );
+
+        let shrunk = make();
+        assert!(
+            shrunk
+                .set(&key("length"), Value::Number(1.0), false)
+                .unwrap()
+        );
+        assert!(shrunk.arguments_fast_list().is_none());
+        assert_eq!(shrunk.get(&key("length")).unwrap(), Value::Number(1.0));
+
+        let non_writable = make();
+        assert!(
+            non_writable
+                .define_property_key(
+                    &PropertyKey::from_js_string(&key("length")),
+                    &PropertyDescriptor {
+                        value: None,
+                        writable: Some(false),
+                        get: None,
+                        set: None,
+                        enumerable: None,
+                        configurable: None,
+                    },
+                )
+                .unwrap()
+        );
+        assert!(non_writable.arguments_fast_list().is_none());
+
+        let non_number = make();
+        assert!(
+            non_number
+                .set(&key("length"), Value::Boolean(true), false)
+                .unwrap()
+        );
+        assert!(non_number.arguments_fast_list().is_none());
+
+        let accessor = make();
+        assert!(
+            accessor
+                .define_property_key(
+                    &PropertyKey::from_js_string(&key("0")),
+                    &PropertyDescriptor::accessor(Some(Value::Undefined), Some(Value::Undefined)),
+                )
+                .unwrap()
+        );
+        assert!(accessor.arguments_fast_list().is_none());
+
+        let added = make();
+        assert!(
+            added
+                .define_property_key(
+                    &PropertyKey::from_utf8("extra"),
+                    &PropertyDescriptor::data(Value::Number(3.0)),
+                )
+                .unwrap()
+        );
+        assert!(added.arguments_fast_list().is_none());
+
+        let deleted = make();
+        assert!(deleted.delete(&key("1")).unwrap());
+        let mut out = vec![Value::Number(9.0)];
+        assert_eq!(deleted.arguments_fast_extend(&mut out), None);
+        assert_eq!(out, vec![Value::Number(9.0)]);
     }
 
     #[test]

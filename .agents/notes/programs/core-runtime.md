@@ -470,3 +470,59 @@ slot-indexed inline record). Budget: 1-2 weeks.
   and probe dedup) was rejected: the deferred root was a gc-stress UAF, and
   the fixed runtime-only binary measured -4.3% raytrace jit / -2.3% jitless /
   -3.6% deltablue control vs base, so it was reverted.
+- **Phase 2 slice 5 landed 2026-12-18 (Phase 2 closed at gate)**: arguments
+  apply fast path (`arguments_fast_read` validation + direct in_fields/vector
+  reads, `arguments_fast_extend` without per-call Vec, validate-before-truncate
+  stack contract, direct `adopt_arguments_fields` field writes; mapped
+  zero-formal materialized layouts included). Gates: crux 351, runtime 1284,
+  jit 448, corpus 83 rows `mismatches=0`, GC-stress sweeps 33/33 + 25/25,
+  fmt/clippy clean. VM (`/root/slag-args8-crux2` -> `/root/slag-args10`): wall
+  flat within noise (raytrace jit +0.7%, jitless -0.2%, deltablue -0.1%,
+  gbemu 0.0%, box2d +9.4% bimodal noise). Profile p3cand -> p4a:
+  arguments_fast_list 1.19% + adopt_fresh_vector_free_fields 1.12% gone, new
+  arguments_fast_* 1.01%; adopt_arguments_fields inclusive 4.00% -> 2.63%;
+  DSO slag 80.17% -> 79.57%, libc 3.74% -> 3.16%, kernel 2.58% -> 2.10%,
+  JIT 13.39% -> 15.01%; crux object+map+string+libc 21.41% -> 20.74%.
+  Phase 2 referee status: object+map 16.59% (target <=14% open),
+  object+map+string+libc 20.74% (<=24% met); define/get/validate self-time
+  near zero (define_property_key 5.77% -> 0, get_own_property_key 4.34% ->
+  ~0, ordinary_property_lookup 2.85% -> ~0.7, validate_and_apply 2.11% -> 0).
+  Phase 2 gate met; proceeding to Phase 4.
+
+### Phase 4 design findings (drafted 2026-12-18)
+
+- Compile cost is **98-99% Cranelift `ctx.compile`** (IR/egraph/regalloc/
+  machinst): `SLAG_JIT_COMPILE_BREAKDOWN` on HEAD gives box2d clif 3201 ms /
+  assemble 3205 ms, gbemu 1998/2002, deltablue 479/480; the opt IR lift+
+  passes+verify are <0.5% and `ExecutableCode::new` ~4 ms. Tuning the opt
+  front end cannot move the referee; the compile gate must bypass Cranelift.
+- **gbemu refusals**: `Step::UpdateMemberComputed` exists in the interpreter
+  (`cold.rs`) and opt lift, but has no `emit_step` arm or `step_name` entry;
+  the 3 refused bodies (83/195/321 steps) are `++this.memory[0xFF05]` /
+  `++parentObj.memory[0xFF44]` loops routed to the per-step tier. Adding the
+  per-step arm (mirroring `UpdateMemberName`, plus a slow helper if needed)
+  is the minimal T1.
+- **box2d opt-admission loss**: `body_loop_count` (`compile.rs`) counts a
+  `FastLoopHead` plus its `RunRegBody`/back-edge target as multiple headers
+  and does not measure nesting, so the `<= 1` gate misclassifies box2d's
+  sequential/small loops into the optimizing tier (18 opt bodies, 1032 ms of
+  3205 ms codegen). Replace with real loop spans/depth plus an inner-loop
+  numeric-stencil predicate (outer calls allowed like navier `lin_solve`),
+  and gate respec/`force_opt` by the same benefit (note `feedback::inliner_wanted`
+  doc says off-by-default while code defaults on).
+- **4a baseline emitter**: a `crates/jit/src/baseline` direct x86-64 emitter
+  (one analysis pass + one linear emit pass, no CLIF/regalloc), same entry
+  ABI/`Compiled` metadata/working-region stack/helpers/safepoints as the
+  per-step tier; fixed callee-saved bases and frame slots, helper calls direct
+  (values live in traced stack/frame/spill slots, never only in a register
+  across a helper). Ring 1 covers core stack/locals/arithmetic/control/member/
+  calls/literals/context/loop LeafOps with per-body fallback for unsupported
+  steps; `SLAG_BASELINE=0` seam. Baseline-first; promote to the optimizing tier
+  only on a second-stage work threshold + static stencil benefit. 4b background
+  compile is conditional on 4a missing the compile-share referee.
+- Task order: T0 census diagnostic, T1 gbemu `UpdateMemberComputed`, T2 loop
+  shape + opt admission + respec gating, T3a/T3b baseline emitter rings,
+  T4 baseline-first promotion cost model, T5 conditional background compile.
+  Referees: compile self-time box2d 37.2% / gbemu 22.8% / deltablue 16.0% ->
+  <=5% each; `jit/reg >= 0.95` all scored rows; box2d/gbemu/pdfjs jit >=
+  jitless; no scored row below `b3a7b5c2`; corpus/test262/gc-stress clean.

@@ -11878,16 +11878,32 @@ impl Vm {
                 // An arguments object with no mapped parameter bindings has
                 // its indices as own data properties, so the list pushes
                 // straight onto the stack like the dense-array path above
-                // (no index-key boxing and no per-element exotic [[Get]]).
+                // (no index-key boxing, no per-element exotic [[Get]], and no
+                // per-call Vec). Validate the layout before touching the stack:
+                // a decline falls through to the spec list path with the
+                // original argument region intact.
                 if let ValueKind::Object(obj) = arg_array.kind()
-                    && let Some(values) = obj.arguments_fast_list()
+                    && let crux::object::ObjectKind::Arguments(slots) = &obj.kind
+                    && slots.parameter_map.is_none()
+                    && let Some(read) = obj.arguments_fast_read()
                 {
-                    let length = values.len();
-                    self.stack.truncate(arg_start - 2);
+                    let mut roots = crux::heap::RootScope::new();
+                    roots.root_value(arg_array);
+                    let base = arg_start - 2;
+                    self.stack.truncate(base);
                     self.stack.push(args[0]);
                     self.stack.push(callee);
-                    self.stack.extend_from_slice(&values);
-                    return self.do_call_fast(agent, length, false);
+                    if obj.arguments_fast_extend_read(read, &mut self.stack) {
+                        drop(roots);
+                        return self.do_call_fast(agent, read.len(), false);
+                    }
+                    // Defensive restore: no user code runs between validation
+                    // and append, so a decline here is unreachable; still keep
+                    // the fallback's pre-call stack contract exact.
+                    self.stack.truncate(base);
+                    self.stack.push(callee);
+                    self.stack.push(resolved);
+                    self.stack.extend_from_slice(&args[..argc]);
                 }
                 // The list lives in a local the stack scan cannot see only
                 // until the extend below roots the values on the scanned
@@ -15662,6 +15678,149 @@ mod cold_state_tests {
         assert!(
             visited >= 1,
             "the cold pending_throw value must be traced from Vm::trace"
+        );
+    }
+}
+
+#[cfg(test)]
+mod arguments_apply_tests {
+    use super::*;
+
+    fn value(source: &str) -> Value {
+        let mut agent = Agent::new();
+        agent.initialize_host_defined_realm().unwrap();
+        agent
+            .run_script(source)
+            .unwrap_or_else(|e| panic!("{source}: {:?} {e}", e.kind))
+    }
+
+    fn string(text: &str) -> Value {
+        Value::String(Handle::new(crux::string::JsString::from_utf8(text)))
+    }
+
+    #[test]
+    fn apply_arguments_fast_path_matches_spec_for_mapped_and_unmapped() {
+        assert_eq!(
+            value(
+                "var target = function (a, b, c) { return [a, b, c, arguments.length].join('|'); }; \
+                 function wrap() { return target.apply(null, arguments); } \
+                 wrap(1, 2, 3) + ';' + wrap(1, undefined, 3) + ';' + wrap()"
+            ),
+            string("1|2|3|3;1||3|3;|||0")
+        );
+        assert_eq!(
+            value(
+                "'use strict'; var target = function (a, b) { return a + '|' + b; }; \
+                 function wrap() { return target.apply(null, arguments); } \
+                 wrap(4, 5) + ';' + wrap(4)"
+            ),
+            string("4|5;4|undefined")
+        );
+        assert_eq!(
+            value(
+                "var target = function () { return [].slice.call(arguments).join('|'); }; \
+                 function wrap() { delete arguments[1]; return target.apply(null, arguments); } \
+                 wrap(1, 2, 3)"
+            ),
+            string("1||3")
+        );
+        assert_eq!(
+            value(
+                "var target = function () { return [].slice.call(arguments).join('|'); }; \
+                 function wrap() { arguments.length = 1; return target.apply(null, arguments); } \
+                 wrap(1, 2, 3)"
+            ),
+            string("1")
+        );
+        assert_eq!(
+            value(
+                "var target = function (a, b) { return a + '|' + b; }; \
+                 function wrap() { arguments[0] = 9; return target.apply(null, arguments); } \
+                 wrap(1, 2)"
+            ),
+            string("9|2")
+        );
+    }
+
+    #[test]
+    fn apply_arguments_fast_path_survives_gc_stress() {
+        let mut agent = Agent::new();
+        agent.initialize_host_defined_realm().unwrap();
+        agent.set_gc_stress(true);
+        let result = agent
+            .run_script(
+                "var target = function (a, b, c) { return a + ':' + b + ':' + c; }; \
+                 function wrap() { return target.apply(null, arguments); } \
+                 function strictWrap() { 'use strict'; return target.apply(null, arguments); } \
+                 var out = []; \
+                 for (var i = 0; i < 20; i++) { \
+                     out.push(wrap(i, undefined, i + 1)); \
+                     out.push(strictWrap(i, i + 1, undefined)); \
+                 } \
+                 out.join(',')",
+            )
+            .unwrap_or_else(|e| panic!("{:?} {e}", e.kind));
+        let text = match result.kind() {
+            ValueKind::String(s) => s.to_string_lossy(),
+            _ => panic!("expected string"),
+        };
+        let mut expected = Vec::new();
+        for i in 0..20 {
+            expected.push(format!("{i}:undefined:{}", i + 1));
+            expected.push(format!("{i}:{}:undefined", i + 1));
+        }
+        assert_eq!(text, expected.join(","));
+    }
+
+    #[test]
+    fn apply_arguments_fast_path_covers_mapped_zero_formal_counts() {
+        assert_eq!(
+            value(
+                "var target = function () { return [].slice.call(arguments).join('|'); }; \
+                 function wrap() { return target.apply(null, arguments); } \
+                 wrap(1, 2, 3, 4) + ';' + wrap(1, 2, 3, 4, 5) + ';' + \
+                 wrap(1, 2, 3, 4, 5, 6) + ';' + wrap(1, 2, 3, 4, 5, 6, 7)"
+            ),
+            string("1|2|3|4;1|2|3|4|5;1|2|3|4|5|6;1|2|3|4|5|6|7")
+        );
+    }
+
+    #[test]
+    fn apply_arguments_fast_path_declines_mapped_with_formals() {
+        assert_eq!(
+            value(
+                "var target = function (a, b) { return a + '|' + b; }; \
+                 function wrap(a, b) { return target.apply(null, arguments); } \
+                 wrap(3, 4) + ';' + wrap(3)"
+            ),
+            string("3|4;3|undefined")
+        );
+    }
+
+    #[test]
+    fn apply_arguments_fallback_throw_keeps_the_stack_clean() {
+        assert_eq!(
+            value(
+                "var target = function (a, b) { return a + ':' + b; }; \
+                 function wrapIndex() { \
+                     Object.defineProperty(arguments, '1', { \
+                         get: function () { throw 'index'; } \
+                     }); \
+                     var caught = 'none'; \
+                     try { target.apply(null, arguments); } catch (e) { caught = e; } \
+                     return caught + ':' + target.apply(null, [4, 5]); \
+                 } \
+                 function wrapLength() { \
+                     Object.defineProperty(arguments, 'length', { \
+                         get: function () { throw 'length'; } \
+                     }); \
+                     var caught = 'none'; \
+                     try { target.apply(null, arguments); } catch (e) { caught = e; } \
+                     return caught + ':' + target.apply(null, [4, 5]); \
+                 } \
+                 wrapIndex(1, 2) + '|' + wrapLength(1, 2)"
+            ),
+            string("index:4:5|length:4:5")
         );
     }
 }

@@ -1271,3 +1271,41 @@ Measured 2026-12-18 on the VM (`/root/slag-nested4` = `da26b1b5` vs
     `property_slot` can allocate `ObjectExt`); after fixing the rooting, the
     runtime-only A/B was -4.3% raytrace jit, -2.3% jitless, -3.6% deltablue
     control (walls equal), so it was dropped rather than landed.
+
+  ## 2026-12-18 — Phase 2 slice 5: arguments apply fast path
+
+  `core-runtime.md` phase 2 fifth slice (crux object / vm apply):
+  - `arguments_fast_read` validates the canonical fresh layout once and reads
+    index values directly (`in_fields` deferred mapped zero-formal path, or
+    the canonical materialized vector path for mapped zero-formal/unmapped)
+    instead of per-index `ordinary_get_own_property` + `PropertyKey::from_index`.
+    `arguments_fast_extend` appends into a target Vec with rollback, and
+    `do_call_apply` validates before truncating the stack (fallback errors keep
+    the pre-call stack) so the per-call Vec is gone.
+  - `adopt_arguments_fields` writes `in_fields` directly (barriers preserved),
+    dropping the intermediate value array; the canonical vector fast path
+    also accepts mapped zero-formal materialized layouts (counts 5+ / iterator
+    materialization) with a `@@iterator` symbol check.
+  - Gates: fmt/clippy clean; crux 351, runtime 1284, jit 448; corpus 83 rows
+    `mismatches=0`; GC-stress sweeps 33/33 + 25/25.
+
+  Measured on VM (`/root/slag-args8-crux2` = HEAD vs `/root/slag-args10`):
+  - raytrace jit 5-rep +0.7% median (3W/2L, walls ~equal); jitless -0.2%;
+    deltablue control -0.1%; gbemu 0.0%; box2d +9.4% median (bimodal, wall
+    higher — noise). Wall is flat within noise.
+  - Profile (`raytrace_jit_p3cand.*` -> `p4a.*`; recorded before the review
+    fix on the same hot path): `arguments_fast_list` 1.19% self gone,
+    `adopt_fresh_vector_free_fields` 1.12% gone, new
+    `arguments_fast_state/length/values_into/extend` 1.01% total;
+    `adopt_arguments_fields` inclusive 4.00% -> 2.63%,
+    `mapped_arguments_object_create` child inclusive 7.68% -> 6.26%; DSO slag
+    80.17% -> 79.57%, libc 3.74% -> 3.16%, kernel 2.58% -> 2.10%, JIT
+    13.39% -> 15.01%; crux object+map+string+libc 21.41% -> 20.74%.
+
+  Phase 2 referee status: object+map 16.59% (target <=14% open),
+  object+map+string+libc 20.74% (target <=24% met), define/get/validate
+  self-time reduced to near-zero (`define_property_key` 5.77% -> 0,
+  `get_own_property_key` 4.34% -> ~0, `ordinary_property_lookup` 2.85% ->
+  ~0.7, `validate_and_apply` 2.11% -> 0). The phase-2 gate (>=20% reduction
+  on referees) is met; next is Phase 4 (design findings recorded in
+  `programs/core-runtime.md`).
