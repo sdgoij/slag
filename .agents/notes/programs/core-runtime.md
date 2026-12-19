@@ -517,9 +517,11 @@ slot-indexed inline record). Budget: 1-2 weeks.
   (values live in traced stack/frame/spill slots, never only in a register
   across a helper). Ring 1 covers core stack/locals/arithmetic/control/member/
   calls/literals/context/loop LeafOps with per-body fallback for unsupported
-  steps; `SLAG_BASELINE=0` seam. Baseline-first; promote to the optimizing tier
-  only on a second-stage work threshold + static stencil benefit. 4b background
-  compile is conditional on 4a missing the compile-share referee.
+  steps; `SLAG_BASELINE=1` opts into the skeleton while coverage is being built
+  (default off until T3b; a later default-on switch can expose `=0` for
+  same-binary A/B). Baseline-first; promote to the optimizing tier only on a
+  second-stage work threshold + static stencil benefit. 4b background compile
+  is conditional on 4a missing the compile-share referee.
 - Task order: T0 census diagnostic, T1 gbemu `UpdateMemberComputed`, T2 loop
   shape + opt admission + respec gating, T3a/T3b baseline emitter rings,
   T4 baseline-first promotion cost model, T5 conditional background compile.
@@ -551,3 +553,20 @@ slot-indexed inline record). Budget: 1-2 weeks.
   1875-1930 -> 1583, gbemu 1449-1481 -> 1438, deltablue 310-323 -> 262,
   navier 98.6 -> 100.5. Next: T3 baseline emitter (compile share still
   Cranelift-dominated; T2 only moved opt bodies to the register tier).
+- **Phase 4 T3a-1 landed 2026-12-18**: direct baseline emitter skeleton
+  (`crates/jit/src/baseline/{mod.rs,x64.rs}`, hand-written x86-64 encoder,
+  same entry ABI/fixed regs/callee-saved preservation/Win64 shadow space and
+  SysV alignment, helper pending/leaf-epoch conventions, no Cranelift) behind
+  the opt-in `SLAG_BASELINE=1` seam (default off); supported straight-line
+  subset (stack/const/local/arith/forward control/return/acc primitives),
+  per-body fallback for loops/calls/members/handlers/unsupported and
+  non-x86_64. Review fixes: postfix `UpdateLocal` slow path now returns
+  `ToNumeric(old)` via new `UpdateValueSlowWithOld` helper (baseline and
+  per-step), relational-jump TDZ check added to both, `force_opt` bodies skip
+  baseline, aarch64 test gating, GC-stress/coverage tests. Gates: crux 351,
+  runtime 1299, jit 467, corpus 83 rows `mismatches=0` default and
+  `SLAG_BASELINE=1`, GC-stress sweeps 33/33 + 25/25 both modes, aarch64 cargo
+  check clean. VM sanity: `SLAG_BASELINE=1` clean on box2d/gbemu/deltablue/
+  raytrace/navier/pdfjs/richards; no hot baseline bodies evidenced yet
+  (default off, so default behavior unchanged). Next: T3a-2 loops/back-edges +
+  `emit_gc_probe` + `FastLoopHead`/`RunRegBody`, then T3b helper rows.

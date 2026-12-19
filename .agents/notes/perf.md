@@ -1372,3 +1372,35 @@ Measured 2026-12-18 on the VM (`/root/slag-nested4` = `da26b1b5` vs
   - raytrace 3-rep +9.0% median (3/3; walls slightly higher, 3 reps).
   - Intermediate build with respec gated off (rejected): box2d +15.2% (5/6),
     gbemu +10.0% (5/5), deltablue -8.9% (0/3).
+
+  ## 2026-12-18 — Phase 4 T3a-1: baseline emitter skeleton
+
+  `core-runtime.md` Phase 4 task T3a-1 (jit baseline module):
+  - New `crates/jit/src/baseline/{mod.rs,x64.rs}`: hand-written x86-64
+    encoder with label/fixup patching plus analysis/emit passes producing a
+    `Compiled` with the existing entry ABI, fixed `r12=frame r13=stack base
+    r14=ctx r15=sp`, callee-saved preservation, Win64 shadow space / SysV
+    alignment, helper pending-error/leaf-epoch conventions, and no Cranelift
+    IR/regalloc. Non-x86_64 returns None.
+  - Supported straight-line subset behind `SLAG_BASELINE=1` (default off):
+    stack/const (`Push`/`PushConst`/`PushStr`/`Pop`/`Dup`/`Dup2`), locals
+    (`LoadLocal`/`StoreLocal`/`InitLocal`/`FusedStoreLocal`/`Inc`/`Dec`/
+    `UpdateLocal`/`FusedCompoundLocal`), `Binary`/`BinaryImm`/`Unary` (inline
+    Number path + slow helpers), forward jumps (including relational/eq imm
+    with lexical TDZ checks), completion no-ops, accumulator primitives, and
+    `Return`. Loops/back-edges, calls, members, handlers, suspension and
+    unsupported steps decline per body to the existing tiers; `force_opt`
+    respec bodies skip baseline.
+  - Review fixes: postfix `UpdateLocal` slow path now returns
+    `ToNumeric(old)` for non-Number old via new `UpdateValueSlowWithOld`
+    helper (fixed in baseline and per-step tier); relational-jump TDZ check
+    added to baseline+per-step; aarch64 test gating; GC-stress/coverage tests.
+  - Gates: fmt/clippy clean; crux 351, runtime 1299, jit 467; corpus 83 rows
+    `mismatches=0` default and `SLAG_BASELINE=1`; GC-stress sweeps 33/33 +
+    25/25 both modes; `cargo check -p jit --target aarch64-unknown-linux-gnu`
+    clean.
+  - VM sanity: `SLAG_BASELINE=1` ran clean on box2d/gbemu/deltablue/
+    raytrace/navier-stokes/pdfjs/richards. 3-rep same-binary A/B box2d
+    +5.3% / deltablue +3.0% (noisy; stats show no hot baseline bodies yet).
+    Default behavior and measurements are unchanged (seam off by default); no
+    performance claim until T3a-2/T3b coverage.

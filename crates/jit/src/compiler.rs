@@ -107,6 +107,15 @@ pub struct JitEngine {
     /// in production; the opt-tier equivalence tests clear it so every body they
     /// compile exercises the optimizing tier rather than the register tier.
     tier_gate: bool,
+    /// Whether the baseline direct emitter is tried before the optimizing and
+    /// per-step tiers (`SLAG_BASELINE=1`; off by default).
+    baseline: bool,
+    /// Per-engine baseline counters (test introspection, immune to the
+    /// cross-test parallelism of process-global gauges).
+    #[cfg(test)]
+    baseline_attempts: std::cell::Cell<u32>,
+    #[cfg(test)]
+    baseline_compiled: std::cell::Cell<u32>,
 }
 
 impl JitEngine {
@@ -115,16 +124,45 @@ impl JitEngine {
     pub fn new() -> Result<Self, String> {
         // The optimizing tier is on by default; `SLAG_OPT=0` disables it (a body
         // the lift refuses keeps the per-step path either way).
-        Self::with_opt(std::env::var("SLAG_OPT").map(|v| v != "0").unwrap_or(true))
+        let opt = std::env::var("SLAG_OPT").map(|v| v != "0").unwrap_or(true);
+        let baseline = std::env::var("SLAG_BASELINE")
+            .map(|v| v == "1")
+            .unwrap_or(false);
+        Self::with_options(opt, baseline)
     }
 
     /// Build an engine with the optimizing-tier lowering explicitly on or off.
     pub fn with_opt(opt: bool) -> Result<Self, String> {
+        Self::with_options(opt, false)
+    }
+
+    fn with_options(opt: bool, baseline: bool) -> Result<Self, String> {
         Ok(Self {
             isa: build_isa("speed")?,
             opt,
             tier_gate: tier_gate_enabled(),
+            baseline,
+            #[cfg(test)]
+            baseline_attempts: std::cell::Cell::new(0),
+            #[cfg(test)]
+            baseline_compiled: std::cell::Cell::new(0),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_baseline(mut self, baseline: bool) -> Self {
+        self.baseline = baseline;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn baseline_compiled_count(&self) -> usize {
+        self.baseline_compiled.get() as usize
+    }
+
+    #[cfg(test)]
+    pub(crate) fn baseline_attempt_count(&self) -> usize {
+        self.baseline_attempts.get() as usize
     }
 
     /// Whether this body compiles in the register (per-step) tier by shape.
@@ -206,6 +244,17 @@ impl JitEngine {
         helpers: &JitHelpers,
     ) -> (Option<Compiled>, bool) {
         CURRENT_BODY_SITE.store(body.body_site, std::sync::atomic::Ordering::Relaxed);
+        if self.baseline && !body.force_opt.get() {
+            #[cfg(test)]
+            self.baseline_attempts
+                .set(self.baseline_attempts.get().saturating_add(1));
+            if let Some(compiled) = crate::baseline::compile(body, helpers) {
+                #[cfg(test)]
+                self.baseline_compiled
+                    .set(self.baseline_compiled.get().saturating_add(1));
+                return (Some(compiled), false);
+            }
+        }
         // The optimizing tier (I1): a body the lift accepts is lowered from the
         // SSA IR instead of the per-step pass. Gated by `SLAG_OPT`; a body the
         // lift refuses, or that the IR lowerer then declines, falls through to
@@ -1135,6 +1184,7 @@ struct Lowerer<'a> {
     sig_binary: SigRef,
     sig_rel: SigRef,
     sig_update: SigRef,
+    sig_update_with_old: SigRef,
     sig_bool: SigRef,
     sig_tdz: SigRef,
     sig_get_name: SigRef,
@@ -1316,6 +1366,7 @@ impl<'a> Lowerer<'a> {
         let sig_binary = builder.import_signature(helper_sig(&[types::I64; 4], conv));
         let sig_rel = builder.import_signature(helper_sig(&[types::I64; 4], conv));
         let sig_update = builder.import_signature(helper_sig(&[types::I64; 3], conv));
+        let sig_update_with_old = builder.import_signature(helper_sig(&[types::I64; 4], conv));
         let sig_bool = builder.import_signature(helper_sig(&[types::I64; 2], conv));
         let sig_tdz = builder.import_signature(helper_sig(&[types::I64; 1], conv));
         let sig_get_name = builder.import_signature(helper_sig(&[types::I64; 3], conv));
@@ -1484,6 +1535,7 @@ impl<'a> Lowerer<'a> {
             sig_binary,
             sig_rel,
             sig_update,
+            sig_update_with_old,
             sig_bool,
             sig_tdz,
             sig_get_name,
@@ -11098,6 +11150,9 @@ impl<'a> Lowerer<'a> {
         next: usize,
     ) -> Result<(), Unsupported> {
         let bits = self.load_slot(slot);
+        if self.slot_is_lexical(slot) {
+            self.emit_tdz_check(bits)?;
+        }
         let test = self.emit_rel_test(op, bits, imm)?;
         let block = self.ensure_block(target);
         self.cond_jump(test, false, block, next);
@@ -11496,13 +11551,37 @@ impl<'a> Lowerer<'a> {
         let new_fast = self.canon(new_bits);
         let new_var = self.builder.declare_var(types::I64);
         self.builder.def_var(new_var, new_fast);
+        let postfix = push_result && !prefix;
+        let result_var = postfix.then(|| self.builder.declare_var(types::I64));
+        if let Some(result_var) = result_var {
+            // A Number's raw bits are its own ToNumeric value.
+            self.builder.def_var(result_var, old);
+        }
         let merge = self.builder.create_block();
         let slow = self.builder.create_block();
         self.builder.ins().brif(is_num, merge, &[], slow, &[]);
         self.builder.switch_to_block(slow);
         let inc_imm = self.builder.ins().iconst(types::I64, op as i64);
-        let new_slow = self.call_slow(self.sig_update, Helper::UpdateValueSlow, &[inc_imm, old])?;
-        self.builder.def_var(new_var, new_slow);
+        if let Some(result_var) = result_var {
+            // Postfix yields ToNumeric(old); the helper writes it into the
+            // working-region slot this step's push will occupy.
+            let sp = self.builder.use_var(self.sp_var);
+            let new_slow = self.call_slow(
+                self.sig_update_with_old,
+                Helper::UpdateValueSlowWithOld,
+                &[inc_imm, old, sp],
+            )?;
+            self.builder.def_var(new_var, new_slow);
+            let old_numeric =
+                self.builder
+                    .ins()
+                    .load(types::I64, MemFlagsData::new(), sp, Offset32::new(0));
+            self.builder.def_var(result_var, old_numeric);
+        } else {
+            let new_slow =
+                self.call_slow(self.sig_update, Helper::UpdateValueSlow, &[inc_imm, old])?;
+            self.builder.def_var(new_var, new_slow);
+        }
         self.builder.ins().jump(merge, &[]);
         self.builder.seal_block(merge);
         self.builder.switch_to_block(merge);
@@ -11511,8 +11590,9 @@ impl<'a> Lowerer<'a> {
         if push_result {
             if prefix {
                 self.push(new_value);
-            } else {
-                self.push(old);
+            } else if let Some(result_var) = result_var {
+                let old_numeric = self.builder.use_var(result_var);
+                self.push(old_numeric);
             }
         }
         self.fall_through(index);

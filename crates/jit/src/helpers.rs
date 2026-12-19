@@ -33,6 +33,10 @@ pub enum Helper {
     BuilderUnwind,
     RelationalSlow,
     UpdateValueSlow,
+    /// The postfix `UpdateLocal` slow path: like `UpdateValueSlow` but also
+    /// writes `ToNumeric(value)` (the postfix operator's result) into the
+    /// working-region slot it is passed. Returns the new value.
+    UpdateValueSlowWithOld,
     ToBooleanSlow,
     TdzError,
     GcSafepoint,
@@ -263,6 +267,7 @@ impl Helper {
             Helper::BuilderUnwind => "builder_unwind",
             Helper::RelationalSlow => "relational_slow",
             Helper::UpdateValueSlow => "update_value_slow",
+            Helper::UpdateValueSlowWithOld => "update_value_slow_with_old",
             Helper::ToBooleanSlow => "to_boolean_slow",
             Helper::TdzError => "tdz_error",
             Helper::GcSafepoint => "gc_safepoint",
@@ -504,6 +509,12 @@ pub struct JitHelpers {
     /// The general `++`/`--` machinery on a non-Number: `inc` is an
     /// `UpdateOp` discriminant; returns the NEW value.
     pub update_value_slow: Option<extern "C" fn(vm: *mut c_void, inc: u64, value: u64) -> u64>,
+    /// The postfix `UpdateLocal` slow path: like `update_value_slow`, but
+    /// also writes `ToNumeric(value)` (the old numeric value a postfix
+    /// update yields) to `out_old` — the working-region slot the compiled
+    /// code will push. Returns the NEW value.
+    pub update_value_slow_with_old:
+        Option<extern "C" fn(vm: *mut c_void, inc: u64, value: u64, out_old: *mut u64) -> u64>,
     /// Full JS `ToBoolean` for a heap value (empty-string, object, ...):
     /// returns 1 when truthy, else 0.
     pub to_boolean_slow: Option<extern "C" fn(vm: *mut c_void, value: u64) -> u64>,
@@ -1077,6 +1088,7 @@ impl JitHelpers {
             builder_unwind: None,
             relational_slow: None,
             update_value_slow: None,
+            update_value_slow_with_old: None,
             to_boolean_slow: None,
             tdz_error: None,
             gc_safepoint: None,
@@ -1245,6 +1257,9 @@ impl JitHelpers {
             Helper::BuilderUnwind => self.builder_unwind.map(|f| f as usize as u64),
             Helper::RelationalSlow => self.relational_slow.map(|f| f as usize as u64),
             Helper::UpdateValueSlow => self.update_value_slow.map(|f| f as usize as u64),
+            Helper::UpdateValueSlowWithOld => {
+                self.update_value_slow_with_old.map(|f| f as usize as u64)
+            }
             Helper::ToBooleanSlow => self.to_boolean_slow.map(|f| f as usize as u64),
             Helper::TdzError => self.tdz_error.map(|f| f as usize as u64),
             Helper::GcSafepoint => self.gc_safepoint.map(|f| f as usize as u64),
@@ -1467,6 +1482,23 @@ pub extern "C" fn test_relational_slow(_vm: *mut c_void, _op: u64, _a: u64, _b: 
 }
 
 pub extern "C" fn test_update_value_slow(_vm: *mut c_void, _inc: u64, _value: u64) -> u64 {
+    Value::Number(7.0).bits()
+}
+
+/// Writes `6` to `out_old` and returns `7` — proves the postfix
+/// `update_value_slow_with_old` ABI (new value returned, old numeric value
+/// written through the slot pointer).
+#[cfg(test)]
+pub(crate) extern "C" fn test_update_value_slow_with_old(
+    _vm: *mut c_void,
+    _inc: u64,
+    _value: u64,
+    out_old: *mut u64,
+) -> u64 {
+    if !out_old.is_null() {
+        // SAFETY: the compiled caller passes a writable working-region slot.
+        unsafe { *out_old = Value::Number(6.0).bits() };
+    }
     Value::Number(7.0).bits()
 }
 
@@ -2494,6 +2526,7 @@ mod tests {
             Helper::UnarySlow,
             Helper::RelationalSlow,
             Helper::UpdateValueSlow,
+            Helper::UpdateValueSlowWithOld,
             Helper::ToBooleanSlow,
             Helper::TdzError,
             Helper::GetMemberName,
@@ -2526,6 +2559,10 @@ mod tests {
         assert_eq!(Helper::BinarySlow.name(), "binary_slow");
         assert_eq!(Helper::UnarySlow.name(), "unary_slow");
         assert_eq!(Helper::TdzError.name(), "tdz_error");
+        assert_eq!(
+            Helper::UpdateValueSlowWithOld.name(),
+            "update_value_slow_with_old"
+        );
         assert_eq!(Helper::CallSlow.name(), "call_slow");
         assert_eq!(Helper::CallApply.name(), "call_apply");
         assert_eq!(Helper::Construct.name(), "construct");

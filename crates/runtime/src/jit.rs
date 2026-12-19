@@ -1134,6 +1134,11 @@ pub struct JitSlowPaths {
     pub relational_slow: extern "C" fn(ctx: *mut c_void, op: u64, a: u64, b: u64) -> u64,
     /// The general `++`/`--` machinery on a non-Number; returns the new value.
     pub update_value_slow: extern "C" fn(ctx: *mut c_void, inc: u64, value: u64) -> u64,
+    /// The postfix `UpdateLocal` slow path: like `update_value_slow`, but
+    /// also writes `ToNumeric(value)` (the postfix result) to the caller's
+    /// working-region slot `out_old`; returns the new value.
+    pub update_value_slow_with_old:
+        extern "C" fn(ctx: *mut c_void, inc: u64, value: u64, out_old: *mut u64) -> u64,
     /// Full JS `ToBoolean` for a heap value; returns 1 when truthy.
     pub to_boolean_slow: extern "C" fn(ctx: *mut c_void, value: u64) -> u64,
     /// Throws the TDZ ReferenceError (reported through the context).
@@ -1888,6 +1893,7 @@ pub static JIT_SLOW_PATHS: JitSlowPaths = JitSlowPaths {
     builder_unwind,
     relational_slow,
     update_value_slow,
+    update_value_slow_with_old,
     to_boolean_slow,
     tdz_error,
     gc_safepoint,
@@ -2499,6 +2505,31 @@ extern "C" fn update_value_slow(ctx: *mut c_void, inc: u64, value: u64) -> u64 {
         .unwrap_or(UpdateOp::Increment);
     match crate::ir::update_value(agent, &inc, &Value::from_bits(value)) {
         Ok((_, new)) => new.bits(),
+        Err(error) => slow_error(ctx, error),
+    }
+}
+
+extern "C" fn update_value_slow_with_old(
+    ctx: *mut c_void,
+    inc: u64,
+    value: u64,
+    out_old: *mut u64,
+) -> u64 {
+    let ctx = unsafe { ctx_of(ctx) };
+    let agent = unsafe { &mut *ctx.agent };
+    let inc = UPDATE_OPS
+        .get(inc as usize)
+        .copied()
+        .unwrap_or(UpdateOp::Increment);
+    match crate::ir::update_value(agent, &inc, &Value::from_bits(value)) {
+        Ok((old_numeric, new)) => {
+            if !out_old.is_null() {
+                // SAFETY: the compiled caller passes the working-region slot
+                // it will push the postfix result into; it stays traced.
+                unsafe { *out_old = old_numeric.bits() };
+            }
+            new.bits()
+        }
         Err(error) => slow_error(ctx, error),
     }
 }
@@ -9946,6 +9977,7 @@ mod tests {
         assert_ne!(JIT_SLOW_PATHS.concat_strings as usize, 0);
         assert_ne!(JIT_SLOW_PATHS.relational_slow as usize, 0);
         assert_ne!(JIT_SLOW_PATHS.update_value_slow as usize, 0);
+        assert_ne!(JIT_SLOW_PATHS.update_value_slow_with_old as usize, 0);
         assert_ne!(JIT_SLOW_PATHS.to_boolean_slow as usize, 0);
         assert_ne!(JIT_SLOW_PATHS.tdz_error as usize, 0);
         assert_ne!(JIT_SLOW_PATHS.get_member_name as usize, 0);

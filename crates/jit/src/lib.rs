@@ -128,6 +128,7 @@
 //! runtime falls back to the interpreter so the private buffers cannot
 //! exhaust the native stack.
 
+pub(crate) mod baseline;
 pub(crate) mod cells;
 pub mod code_buffer;
 pub mod compiler;
@@ -341,6 +342,28 @@ impl JitCache {
         let mut cache = Self::new(helpers)?;
         cache.engine = JitEngine::with_opt(true)?.without_tier_gate();
         Ok(cache)
+    }
+
+    /// A cache whose engine forces the baseline direct emitter on or off,
+    /// without depending on the ambient `SLAG_BASELINE` value (test-only).
+    #[cfg(test)]
+    pub(crate) fn new_with_baseline(helpers: JitHelpers, on: bool) -> Result<Self, String> {
+        let mut cache = Self::new(helpers)?;
+        cache.engine = cache.engine.with_baseline(on);
+        Ok(cache)
+    }
+
+    /// How many bodies this cache compiled through the baseline emitter.
+    #[cfg(test)]
+    pub(crate) fn baseline_compiled_count(&self) -> usize {
+        self.engine.baseline_compiled_count()
+    }
+
+    /// How many compiles attempted the baseline emitter (whether or not it
+    /// declined the body).
+    #[cfg(test)]
+    pub(crate) fn baseline_attempt_count(&self) -> usize {
+        self.engine.baseline_attempt_count()
     }
 
     /// A cache whose engine forces the per-step lowering on — the per-step
@@ -639,6 +662,7 @@ fn runtime_helpers() -> JitHelpers {
         builder_unwind: Some(rt.builder_unwind),
         relational_slow: Some(rt.relational_slow),
         update_value_slow: Some(rt.update_value_slow),
+        update_value_slow_with_old: Some(rt.update_value_slow_with_old),
         to_boolean_slow: Some(rt.to_boolean_slow),
         tdz_error: Some(rt.tdz_error),
         gc_safepoint: Some(rt.gc_safepoint),
@@ -956,6 +980,7 @@ mod tests {
             builder_unwind: Some(helpers::test_builder_unwind),
             relational_slow: Some(helpers::test_relational_slow),
             update_value_slow: Some(helpers::test_update_value_slow),
+            update_value_slow_with_old: Some(helpers::test_update_value_slow_with_old),
             to_boolean_slow: Some(helpers::test_to_boolean_slow),
             tdz_error: Some(helpers::test_tdz_error),
             gc_safepoint: Some(helpers::test_gc_safepoint),
@@ -1142,6 +1167,53 @@ mod tests {
             [runtime::ir::MemberStoreRecord::empty(); runtime::ir::MEMBER_STORE_RECORDS],
         ))
         .as_mut_ptr()
+    }
+
+    /// A bare per-call context for direct compiled-code tests (the helper
+    /// doubles never dereference the agent/vm pointers).
+    fn bare_test_ctx() -> runtime::jit::JitCallContext {
+        runtime::jit::JitCallContext {
+            pending: false,
+            error: None,
+            agent: std::ptr::null_mut(),
+            vm: std::ptr::null_mut(),
+            global_object: std::ptr::null_mut(),
+            global_bits: 0,
+            global_value_cells: std::ptr::null_mut(),
+            member_value_cells: std::ptr::null_mut(),
+            computed_read_cells: std::ptr::null_mut(),
+            member_map_cells: std::ptr::null_mut(),
+            member_chain_cells: std::ptr::null_mut(),
+            member_chain_map_cells: std::ptr::null_mut(),
+            globals_unshadowed: false,
+            buf_end: std::ptr::null_mut(),
+            leaf_epoch: 0,
+            leaf_records: test_leaf_records(),
+            member_read_records: test_member_read_records(),
+            member_store_records: test_member_store_records(),
+            leaf_gen: 0,
+            body: std::ptr::null(),
+            tail: false,
+            current_function: 0,
+            self_entry: 0,
+            self_stack_usage: 0,
+            self_inline_ok: false,
+            apply_builtin_bits: 0,
+            call_builtin_bits: 0,
+            intrinsic_bits: runtime::jit::zero_intrinsic_bits_ptr(),
+            string_prototype_bits: 0,
+            dispatch_value: 0,
+            suspension: None,
+            suspend_sp: 0,
+            resume_kind: 0,
+            resume_ip: 0,
+            reg_resume: 0,
+            resume_sp: 0,
+            resume_value: 0,
+            gc_ticks: runtime::jit::JIT_GC_PROBE_INTERVAL,
+            alloc_count: crux::heap::alloc_counter_ptr(),
+            spec_step: u64::MAX,
+        }
     }
 
     /// Run a compiled body against a fresh frame + stack and return the
@@ -13092,5 +13164,776 @@ run(); run(); run(); run(); run(); run(); run(); run(); run();";
             crate::opt::ir::Type::Unknown,
             "a frame load is untyped, so it may be a heap reference"
         );
+    }
+
+    /// Like [`with_jit_agent`], but with the baseline emitter forced on and
+    /// its per-cache counts returned (attempts, compiled).
+    fn with_baseline_jit_agent_counts(
+        f: impl FnOnce(&mut runtime::Agent) -> Value,
+    ) -> (Value, usize, usize, usize) {
+        extern "C" fn noop_drop(_cache: *mut c_void) {}
+        let mut agent = runtime::Agent::new();
+        agent.initialize_host_defined_realm().expect("realm");
+        let mut cache = JitCache::new_with_baseline(runtime_helpers(), true).expect("isa");
+        agent.jit_hook = Some(runtime::jit::JitHook {
+            cache: (&mut cache as *mut JitCache) as *mut c_void,
+            lookup: jit_cache_lookup,
+            drop_cache: noop_drop,
+            helpers: &runtime::jit::JIT_SLOW_PATHS,
+        });
+        let value = f(&mut agent);
+        let compiled = cache.compiled_count();
+        let baseline = cache.baseline_compiled_count();
+        let attempts = cache.baseline_attempt_count();
+        agent.jit_hook = None;
+        (value, compiled, baseline, attempts)
+    }
+
+    #[cfg(all(target_arch = "x86_64", any(target_os = "windows", unix)))]
+    #[test]
+    fn baseline_tier_matches_interpreter_and_default_jit() {
+        let source = "function f(a, b) { \
+                        var x = a + b; \
+                        var y = x * 2 - b; \
+                        if (y > 10) { y = y + 1; } else { y = y - 1; } \
+                        return (y + a) / 2; \
+                      } \
+                      var t = 0; \
+                      t += f(1, 2); t += f(2, 3); t += f(3, 4); t += f(4, 5); \
+                      t += f(5, 6); t += f(6, 7); t += f(7, 8); t += f(8, 9); \
+                      t += f(9, 1); t += f(1, 9); t += f(2, 8); t += f(3, 7); \
+                      t += f(4, 6); t += f(5, 5); t += f(6, 4); t += f(7, 3); \
+                      t;";
+        let interp = {
+            let mut agent = runtime::Agent::new();
+            agent.initialize_host_defined_realm().expect("realm");
+            agent.run_script(source).expect("interp runs")
+        };
+        let (baseline_value, compiled, baseline, attempts) =
+            with_baseline_jit_agent_counts(|agent| agent.run_script(source).expect("runs"));
+        let (default_value, default_compiled) =
+            with_jit_agent(|agent| agent.run_script(source).expect("runs"));
+        assert_eq!(
+            baseline_value, interp,
+            "baseline must match the interpreter"
+        );
+        assert_eq!(
+            default_value, interp,
+            "default JIT must match the interpreter"
+        );
+        assert!(attempts >= 1, "baseline was never attempted");
+        assert!(baseline >= 1, "the baseline emitter compiled no bodies");
+        assert!(compiled >= 1, "no bodies compiled through the cache");
+        assert!(default_compiled >= 1, "default JIT compiled no bodies");
+    }
+
+    #[test]
+    fn baseline_declines_unsupported_body_and_falls_back() {
+        let engine = JitEngine::with_opt(false).expect("isa").with_baseline(true);
+        let call_body = make_body(
+            vec![
+                Step::Push(Value::Undefined),
+                Step::Push(Value::Undefined),
+                Step::CallFast {
+                    argc: 0,
+                    direct_eval: false,
+                    span: crux::Span::new(0, 0),
+                },
+                Step::Return,
+            ],
+            0,
+        );
+        assert!(
+            engine.compile(&call_body, &helpers_all()).is_some(),
+            "the existing tier must handle the fallback"
+        );
+        assert_eq!(engine.baseline_attempt_count(), 1);
+        assert_eq!(engine.baseline_compiled_count(), 0);
+
+        let loop_body = make_body(
+            vec![
+                Step::Push(Value::Number(0.0)),
+                Step::InitLocal { slot: 1 },
+                Step::LoadLocal { slot: 1 },
+                Step::Push(Value::Number(1.0)),
+                Step::Binary(syntax::ast::BinaryOp::Add),
+                Step::StoreLocal { slot: 1 },
+                Step::JumpIfLtImm {
+                    slot: 1,
+                    imm: 2.0,
+                    target: 2,
+                },
+                Step::LoadLocal { slot: 1 },
+                Step::Return,
+            ],
+            2,
+        );
+        assert!(
+            engine.compile(&loop_body, &helpers_all()).is_some(),
+            "the existing tier must lower the backward jump"
+        );
+        assert_eq!(engine.baseline_attempt_count(), 2);
+        assert_eq!(engine.baseline_compiled_count(), 0);
+    }
+
+    #[cfg(all(target_arch = "x86_64", any(target_os = "windows", unix)))]
+    #[test]
+    fn baseline_direct_branch_and_update_steps() {
+        let engine = JitEngine::with_opt(false).expect("isa").with_baseline(true);
+        for (start, expected) in [(5.0, 1.0), (15.0, 2.0)] {
+            let body = make_body(
+                vec![
+                    Step::Push(Value::Number(start)),
+                    Step::InitLocal { slot: 0 },
+                    Step::JumpIfLtImm {
+                        slot: 0,
+                        imm: 10.0,
+                        target: 5,
+                    },
+                    Step::Push(Value::Number(1.0)),
+                    Step::Jump(6),
+                    Step::Push(Value::Number(2.0)),
+                    Step::Return,
+                ],
+                1,
+            );
+            let compiled = engine.compile(&body, &helpers_all()).expect("lowers");
+            assert_eq!(run(&compiled, 1), Value::Number(expected).bits());
+        }
+        assert!(engine.baseline_compiled_count() >= 2);
+
+        let body = make_body(
+            vec![
+                Step::Push(Value::Number(5.0)),
+                Step::InitLocal { slot: 0 },
+                Step::UpdateLocal {
+                    slot: 0,
+                    op: syntax::ast::UpdateOp::Increment,
+                    prefix: true,
+                },
+                Step::Pop,
+                Step::Inc { slot: 0 },
+                Step::Dec { slot: 0 },
+                Step::LoadLocal { slot: 0 },
+                Step::Return,
+            ],
+            1,
+        );
+        let compiled = engine.compile(&body, &helpers_all()).expect("lowers");
+        assert_eq!(run(&compiled, 1), Value::Number(6.0).bits());
+    }
+
+    #[cfg(all(target_arch = "x86_64", any(target_os = "windows", unix)))]
+    #[test]
+    fn baseline_slow_binary_and_unary_match_the_interpreter() {
+        let source = "function join(a, b) { return a + b; } \
+                      function neg(s) { return -s; } \
+                      join(join('x', 'y'), neg('5'));";
+        let interp = {
+            let mut agent = runtime::Agent::new();
+            agent.initialize_host_defined_realm().expect("realm");
+            agent.run_script(source).expect("interp runs")
+        };
+        let (value, _compiled, baseline, attempts) =
+            with_baseline_jit_agent_counts(|agent| agent.run_script(source).expect("runs"));
+        assert_eq!(value, interp);
+        assert!(attempts >= 1);
+        assert!(baseline >= 2, "join and neg must take the baseline emitter");
+    }
+
+    #[cfg(all(target_arch = "x86_64", any(target_os = "windows", unix)))]
+    #[test]
+    fn baseline_slow_path_surfaces_a_pending_error() {
+        let source = "function addOne(a) { return a + 1; } \
+                      var out = 0; \
+                      try { addOne(Symbol('x')); } catch (e) { out = 7; } \
+                      out;";
+        let interp = {
+            let mut agent = runtime::Agent::new();
+            agent.initialize_host_defined_realm().expect("realm");
+            agent.run_script(source).expect("interp runs")
+        };
+        let (value, _compiled, baseline, attempts) =
+            with_baseline_jit_agent_counts(|agent| agent.run_script(source).expect("runs"));
+        assert_eq!(value, interp);
+        assert!(attempts >= 1);
+        assert!(baseline >= 1, "addOne must take the baseline emitter");
+    }
+
+    fn value_string(value: Value) -> Option<String> {
+        value.as_string().map(|s| s.to_string_lossy())
+    }
+
+    /// A TDZ helper double that reports the error through the pending byte
+    /// (the test bodies check the compiled error path, not the error value).
+    extern "C" fn tdz_sets_pending(ctx: *mut c_void) -> u64 {
+        // SAFETY: the compiled code passes a valid JitCallContext pointer.
+        let ctx = unsafe { &mut *(ctx as *mut runtime::jit::JitCallContext) };
+        ctx.pending = true;
+        Value::Undefined.bits()
+    }
+
+    fn helpers_with_tdz_pending() -> JitHelpers {
+        let mut helpers = helpers_all();
+        helpers.tdz_error = Some(tdz_sets_pending);
+        helpers
+    }
+
+    fn tdz_rel_body() -> CompiledBody {
+        let mut body = make_body(
+            vec![
+                Step::JumpIfLtImm {
+                    slot: 0,
+                    imm: 10.0,
+                    target: 1,
+                },
+                Step::Push(Value::Number(1.0)),
+                Step::Return,
+            ],
+            1,
+        );
+        if let Some(scope) = body.scope.as_mut() {
+            scope.tdz_store[0] = true;
+        }
+        body
+    }
+
+    fn run_with_frame(compiled: &Compiled, frame: &mut [u64]) -> (u64, bool) {
+        let mut stack = vec![0u64; 65];
+        let mut ctx = bare_test_ctx();
+        // SAFETY: `frame` and `stack` are writable and outlive the call; the
+        // context pointer is valid for the call's duration.
+        let result = unsafe {
+            compiled.call(
+                frame.as_mut_ptr(),
+                stack.as_mut_ptr(),
+                (&mut ctx as *mut runtime::jit::JitCallContext) as *mut c_void,
+            )
+        };
+        (result, ctx.pending)
+    }
+
+    #[cfg(all(target_arch = "x86_64", any(target_os = "windows", unix)))]
+    #[test]
+    fn baseline_update_local_postfix_and_prefix_match_interpreter() {
+        let source = "function post(x) { var y = x++; return y; } \
+                      function pre(x) { var y = ++x; return y; } \
+                      var obj = { valueOf: function () { return 41; } }; \
+                      var r = ''; \
+                      r += String(post('5')) + ',' + String(pre('5')) + ';'; \
+                      r += String(post(true)) + ',' + String(pre(true)) + ';'; \
+                      r += String(post(null)) + ',' + String(pre(null)) + ';'; \
+                      r += String(post(undefined)) + ',' + String(pre(undefined)) + ';'; \
+                      r += String(post(obj)) + ',' + String(pre(obj)) + ';'; \
+                      r += String(post(5n)) + ',' + String(pre(5n)) + ';'; \
+                      r;";
+        let expected = "5,6;1,2;0,1;NaN,NaN;41,42;5,6;";
+        let interp_text = {
+            let mut agent = runtime::Agent::new();
+            agent.initialize_host_defined_realm().expect("realm");
+            value_string(agent.run_script(source).expect("interp runs"))
+        };
+        assert_eq!(interp_text.as_deref(), Some(expected));
+        let (baseline_value, _compiled, baseline, attempts) =
+            with_baseline_jit_agent_counts(|agent| agent.run_script(source).expect("runs"));
+        assert_eq!(value_string(baseline_value).as_deref(), Some(expected));
+        assert!(attempts >= 1, "baseline was never attempted");
+        assert!(
+            baseline >= 2,
+            "post and pre must take the baseline emitter ({baseline})"
+        );
+        let (per_value, per_compiled) =
+            with_per_step_jit_agent(|agent| agent.run_script(source).expect("runs"));
+        assert_eq!(value_string(per_value).as_deref(), Some(expected));
+        assert!(per_compiled >= 2);
+    }
+
+    #[test]
+    fn per_step_update_local_postfix_matches_interpreter() {
+        let source = "function post(x) { var y = x++; return y; } \
+                      function pre(x) { var y = ++x; return y; } \
+                      var obj = { valueOf: function () { return 41; } }; \
+                      var r = ''; \
+                      r += String(post('5')) + ',' + String(pre('5')) + ';'; \
+                      r += String(post(true)) + ',' + String(pre(true)) + ';'; \
+                      r += String(post(null)) + ',' + String(pre(null)) + ';'; \
+                      r += String(post(undefined)) + ',' + String(pre(undefined)) + ';'; \
+                      r += String(post(obj)) + ',' + String(pre(obj)) + ';'; \
+                      r += String(post(5n)) + ',' + String(pre(5n)) + ';'; \
+                      r;";
+        let expected = "5,6;1,2;0,1;NaN,NaN;41,42;5,6;";
+        let (value, compiled) =
+            with_per_step_jit_agent(|agent| agent.run_script(source).expect("runs"));
+        assert_eq!(value_string(value).as_deref(), Some(expected));
+        assert!(compiled >= 2, "{compiled} bodies compiled");
+    }
+
+    #[cfg(all(target_arch = "x86_64", any(target_os = "windows", unix)))]
+    #[test]
+    fn baseline_gc_stress_allocating_helpers_match_interpreter() {
+        let source = "function join(a, b) { return a + b; } \
+                      function coerce(x) { return x + 1; } \
+                      var o = { valueOf: function () { return 41; } }; \
+                      join(join('a', 'b'), coerce(o));";
+        let interp_text = {
+            let mut agent = runtime::Agent::new();
+            agent.initialize_host_defined_realm().expect("realm");
+            value_string(agent.run_script(source).expect("interp runs"))
+        };
+        assert_eq!(interp_text.as_deref(), Some("ab42"));
+        let (value, _compiled, baseline, attempts) = with_baseline_jit_agent_counts(|agent| {
+            agent.set_gc_stress(true);
+            let value = agent.run_script(source).expect("runs");
+            agent.set_gc_stress(false);
+            value
+        });
+        assert_eq!(value_string(value).as_deref(), Some("ab42"));
+        assert!(attempts >= 1);
+        assert!(
+            baseline >= 2,
+            "join and coerce must take the baseline emitter"
+        );
+    }
+
+    #[cfg(all(target_arch = "x86_64", any(target_os = "windows", unix)))]
+    #[test]
+    fn baseline_push_str_and_missing_helper() {
+        let engine = JitEngine::with_opt(false).expect("isa").with_baseline(true);
+        let body = make_body(
+            vec![Step::PushStr(crux::JsString::from_utf8("x")), Step::Return],
+            0,
+        );
+        let compiled = engine
+            .compile(&body, &helpers_all())
+            .expect("PushStr lowers through the helper");
+        assert_eq!(engine.baseline_compiled_count(), 1);
+        assert_eq!(run(&compiled, 0), Value::Number(80.0).bits());
+
+        let missing = JitEngine::with_opt(false).expect("isa").with_baseline(true);
+        let binary_body = make_body(
+            vec![
+                Step::Push(Value::Number(1.0)),
+                Step::Push(Value::Number(2.0)),
+                Step::Binary(syntax::ast::BinaryOp::Add),
+                Step::Return,
+            ],
+            0,
+        );
+        assert!(missing.compile(&binary_body, &helpers_none()).is_none());
+        assert_eq!(missing.baseline_attempt_count(), 1);
+        assert_eq!(missing.baseline_compiled_count(), 0);
+
+        let push_str_missing = JitEngine::with_opt(false).expect("isa").with_baseline(true);
+        assert!(push_str_missing.compile(&body, &helpers_none()).is_none());
+        assert_eq!(push_str_missing.baseline_attempt_count(), 1);
+        assert_eq!(push_str_missing.baseline_compiled_count(), 0);
+
+        let plain = JitEngine::with_opt(false).expect("isa").with_baseline(true);
+        let push_body = make_body(vec![Step::Push(Value::Number(42.0)), Step::Return], 0);
+        let compiled = plain
+            .compile(&push_body, &helpers_none())
+            .expect("a helper-free body compiles");
+        assert_eq!(plain.baseline_compiled_count(), 1);
+        assert_eq!(run(&compiled, 0), Value::Number(42.0).bits());
+    }
+
+    #[cfg(all(target_arch = "x86_64", any(target_os = "windows", unix)))]
+    #[test]
+    fn baseline_direct_stack_branch_and_compound_steps() {
+        let engine = JitEngine::with_opt(false).expect("isa").with_baseline(true);
+        let cases: Vec<(Vec<Step>, usize, f64)> = vec![
+            (
+                vec![
+                    Step::Push(Value::Number(1.0)),
+                    Step::Dup,
+                    Step::Binary(syntax::ast::BinaryOp::Add),
+                    Step::Return,
+                ],
+                0,
+                2.0,
+            ),
+            (
+                vec![
+                    Step::Push(Value::Number(1.0)),
+                    Step::Push(Value::Number(2.0)),
+                    Step::Dup2,
+                    Step::Binary(syntax::ast::BinaryOp::Sub),
+                    Step::Binary(syntax::ast::BinaryOp::Mul),
+                    Step::Binary(syntax::ast::BinaryOp::Add),
+                    Step::Return,
+                ],
+                0,
+                -1.0,
+            ),
+            (
+                vec![
+                    Step::Push(Value::Number(5.0)),
+                    Step::BinaryImm {
+                        op: syntax::ast::BinaryOp::Sub,
+                        imm: 2.0,
+                    },
+                    Step::Return,
+                ],
+                0,
+                3.0,
+            ),
+            (
+                vec![
+                    Step::Push(Value::Number(10.0)),
+                    Step::InitLocal { slot: 0 },
+                    Step::Push(Value::Number(3.0)),
+                    Step::InitLocal { slot: 1 },
+                    Step::FusedCompoundLocal {
+                        slot: 0,
+                        op: syntax::ast::BinaryOp::Add,
+                        rhs: runtime::ir::CompoundRhs::Slot(1),
+                    },
+                    Step::LoadLocal { slot: 0 },
+                    Step::Return,
+                ],
+                2,
+                13.0,
+            ),
+            (
+                vec![
+                    Step::Push(Value::Number(10.0)),
+                    Step::InitLocal { slot: 0 },
+                    Step::FusedCompoundLocal {
+                        slot: 0,
+                        op: syntax::ast::BinaryOp::Mul,
+                        rhs: runtime::ir::CompoundRhs::Imm(2.0),
+                    },
+                    Step::LoadLocal { slot: 0 },
+                    Step::Return,
+                ],
+                1,
+                20.0,
+            ),
+            (vec![Step::PushAcc, Step::Return], 0, 0.0),
+            (vec![Step::IncAcc, Step::PushAcc, Step::Return], 0, 1.0),
+            (
+                vec![
+                    Step::Push(Value::Number(9.0)),
+                    Step::PopAcc,
+                    Step::PushAcc,
+                    Step::Return,
+                ],
+                0,
+                9.0,
+            ),
+        ];
+        for (steps, frame_size, expected) in cases {
+            let body = make_body(steps, frame_size);
+            let compiled = engine.compile(&body, &helpers_all()).expect("lowers");
+            assert_eq!(run(&compiled, frame_size), Value::Number(expected).bits());
+        }
+        let not_body = make_body(
+            vec![
+                Step::Push(Value::Boolean(false)),
+                Step::Unary(syntax::ast::UnaryOp::Not),
+                Step::Return,
+            ],
+            0,
+        );
+        let compiled = engine.compile(&not_body, &helpers_all()).expect("lowers");
+        assert_eq!(run(&compiled, 0), Value::Boolean(true).bits());
+        for (jump_true, start, expected) in [
+            (false, 0.0, 0.0),
+            (false, 1.0, 99.0),
+            (true, 1.0, 1.0),
+            (true, 0.0, 99.0),
+        ] {
+            let jump = if jump_true {
+                Step::JumpIfTrueKeep(3)
+            } else {
+                Step::JumpIfFalseKeep(3)
+            };
+            let body = make_body(
+                vec![
+                    Step::Push(Value::Number(start)),
+                    jump,
+                    Step::Push(Value::Number(99.0)),
+                    Step::Return,
+                ],
+                0,
+            );
+            let compiled = engine.compile(&body, &helpers_all()).expect("lowers");
+            assert_eq!(run(&compiled, 0), Value::Number(expected).bits());
+        }
+        for (not_equal, start, expected) in [
+            (false, 5.0, 1.0),
+            (false, 6.0, 2.0),
+            (true, 5.0, 2.0),
+            (true, 6.0, 1.0),
+        ] {
+            let jump = if not_equal {
+                Step::JumpIfNeqImm {
+                    slot: 0,
+                    imm: 5.0,
+                    target: 5,
+                }
+            } else {
+                Step::JumpIfEqImm {
+                    slot: 0,
+                    imm: 5.0,
+                    target: 5,
+                }
+            };
+            let body = make_body(
+                vec![
+                    Step::Push(Value::Number(start)),
+                    Step::InitLocal { slot: 0 },
+                    jump,
+                    Step::Push(Value::Number(1.0)),
+                    Step::Jump(6),
+                    Step::Push(Value::Number(2.0)),
+                    Step::Return,
+                ],
+                1,
+            );
+            let compiled = engine.compile(&body, &helpers_all()).expect("lowers");
+            assert_eq!(run(&compiled, 1), Value::Number(expected).bits());
+        }
+    }
+
+    #[cfg(all(target_arch = "x86_64", any(target_os = "windows", unix)))]
+    #[test]
+    fn baseline_rel_jump_checks_uninitialized_slot() {
+        let engine = JitEngine::with_opt(false).expect("isa").with_baseline(true);
+        let body = tdz_rel_body();
+        let compiled = engine
+            .compile(&body, &helpers_with_tdz_pending())
+            .expect("lowers");
+        assert_eq!(engine.baseline_compiled_count(), 1);
+        let mut frame = vec![Value::uninitialized().bits()];
+        let (result, pending) = run_with_frame(&compiled, &mut frame);
+        assert!(pending, "the TDZ error must be reported through pending");
+        assert_eq!(result, Value::Undefined.bits());
+    }
+
+    #[test]
+    fn per_step_rel_jump_checks_uninitialized_slot() {
+        let engine = JitEngine::with_opt(false).expect("isa");
+        let body = tdz_rel_body();
+        let compiled = engine
+            .compile(&body, &helpers_with_tdz_pending())
+            .expect("lowers");
+        let mut frame = vec![Value::uninitialized().bits()];
+        let (result, pending) = run_with_frame(&compiled, &mut frame);
+        assert!(pending, "the TDZ error must be reported through pending");
+        assert_eq!(result, Value::Undefined.bits());
+    }
+
+    #[test]
+    fn baseline_skips_force_opt_bodies() {
+        let engine = JitEngine::with_opt(true).expect("isa").with_baseline(true);
+        let body = make_body(
+            vec![
+                Step::Push(Value::Number(1.0)),
+                Step::Push(Value::Number(2.0)),
+                Step::Binary(syntax::ast::BinaryOp::Add),
+                Step::Return,
+            ],
+            0,
+        );
+        body.force_opt.set(true);
+        let compiled = engine
+            .compile(&body, &helpers_all())
+            .expect("the opt/per-step tier handles the body");
+        assert_ne!(compiled.info.entry, 0);
+        assert_eq!(engine.baseline_attempt_count(), 0);
+        assert_eq!(engine.baseline_compiled_count(), 0);
+    }
+
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "windows", unix))))]
+    #[test]
+    fn baseline_is_unavailable_on_this_arch() {
+        let source = "function f(a) { return a + 1; } f(41);";
+        let interp = {
+            let mut agent = runtime::Agent::new();
+            agent.initialize_host_defined_realm().expect("realm");
+            agent.run_script(source).expect("interp runs")
+        };
+        let (value, compiled, baseline, attempts) =
+            with_baseline_jit_agent_counts(|agent| agent.run_script(source).expect("runs"));
+        assert_eq!(value, interp);
+        assert!(attempts >= 1, "baseline should be attempted and decline");
+        assert_eq!(baseline, 0);
+        assert!(compiled >= 1, "the existing tier must handle the body");
+        let engine = JitEngine::with_opt(false).expect("isa").with_baseline(true);
+        let body = make_body(vec![Step::Push(Value::Number(1.0)), Step::Return], 0);
+        assert!(
+            crate::baseline::compile(&body, &helpers_all()).is_none(),
+            "the baseline emitter must decline on this architecture"
+        );
+        assert!(engine.compile(&body, &helpers_all()).is_some());
+        assert_eq!(engine.baseline_attempt_count(), 1);
+        assert_eq!(engine.baseline_compiled_count(), 0);
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "windows"))]
+    core::arch::global_asm!(
+        r#"
+        .text
+        .globl baseline_callee_saved_probe
+baseline_callee_saved_probe:
+        push rbx
+        push rbp
+        push r12
+        push r13
+        push r14
+        push r15
+        sub rsp, 40
+        mov r11, rcx
+        mov rcx, rdx
+        mov rdx, r8
+        mov r8, r9
+        movabs rbx, 0x5555555555555555
+        movabs rbp, 0x6666666666666666
+        movabs r12, 0x1111111111111111
+        movabs r13, 0x2222222222222222
+        movabs r14, 0x3333333333333333
+        movabs r15, 0x4444444444444444
+        call r11
+        movabs rax, 0x5555555555555555
+        cmp rbx, rax
+        jne .Lbaseline_probe_fail
+        movabs rax, 0x6666666666666666
+        cmp rbp, rax
+        jne .Lbaseline_probe_fail
+        movabs rax, 0x1111111111111111
+        cmp r12, rax
+        jne .Lbaseline_probe_fail
+        movabs rax, 0x2222222222222222
+        cmp r13, rax
+        jne .Lbaseline_probe_fail
+        movabs rax, 0x3333333333333333
+        cmp r14, rax
+        jne .Lbaseline_probe_fail
+        movabs rax, 0x4444444444444444
+        cmp r15, rax
+        jne .Lbaseline_probe_fail
+        xor eax, eax
+        jmp .Lbaseline_probe_done
+.Lbaseline_probe_fail:
+        mov eax, 1
+.Lbaseline_probe_done:
+        add rsp, 40
+        pop r15
+        pop r14
+        pop r13
+        pop r12
+        pop rbp
+        pop rbx
+        ret
+        "#
+    );
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    core::arch::global_asm!(
+        r#"
+        .text
+        .globl baseline_callee_saved_probe
+baseline_callee_saved_probe:
+        push rbx
+        push rbp
+        push r12
+        push r13
+        push r14
+        push r15
+        sub rsp, 8
+        mov r11, rdi
+        mov r10, rcx
+        mov rdi, rsi
+        mov rsi, rdx
+        mov rdx, r10
+        movabs rbx, 0x5555555555555555
+        movabs rbp, 0x6666666666666666
+        movabs r12, 0x1111111111111111
+        movabs r13, 0x2222222222222222
+        movabs r14, 0x3333333333333333
+        movabs r15, 0x4444444444444444
+        call r11
+        movabs rax, 0x5555555555555555
+        cmp rbx, rax
+        jne .Lbaseline_probe_fail
+        movabs rax, 0x6666666666666666
+        cmp rbp, rax
+        jne .Lbaseline_probe_fail
+        movabs rax, 0x1111111111111111
+        cmp r12, rax
+        jne .Lbaseline_probe_fail
+        movabs rax, 0x2222222222222222
+        cmp r13, rax
+        jne .Lbaseline_probe_fail
+        movabs rax, 0x3333333333333333
+        cmp r14, rax
+        jne .Lbaseline_probe_fail
+        movabs rax, 0x4444444444444444
+        cmp r15, rax
+        jne .Lbaseline_probe_fail
+        xor eax, eax
+        jmp .Lbaseline_probe_done
+.Lbaseline_probe_fail:
+        mov eax, 1
+.Lbaseline_probe_done:
+        add rsp, 8
+        pop r15
+        pop r14
+        pop r13
+        pop r12
+        pop rbp
+        pop rbx
+        ret
+        "#
+    );
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(target_os = "windows", target_os = "linux")
+    ))]
+    unsafe extern "C" {
+        fn baseline_callee_saved_probe(
+            entry: usize,
+            frame: *mut u64,
+            stack: *mut u64,
+            ctx: *mut c_void,
+        ) -> u64;
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(target_os = "windows", target_os = "linux")
+    ))]
+    #[test]
+    fn baseline_prologue_preserves_callee_saved_registers() {
+        let engine = JitEngine::with_opt(false).expect("isa").with_baseline(true);
+        let body = make_body(
+            vec![
+                Step::Push(Value::Number(1.0)),
+                Step::Unary(syntax::ast::UnaryOp::Minus),
+                Step::Return,
+            ],
+            0,
+        );
+        let compiled = engine.compile(&body, &helpers_all()).expect("lowers");
+        assert_eq!(engine.baseline_compiled_count(), 1);
+        assert_eq!(run(&compiled, 0), Value::Number(-42.0).bits());
+        let mut frame = vec![0u64; 1];
+        let mut stack = vec![0u64; 65];
+        let mut ctx = bare_test_ctx();
+        // SAFETY: the frame/stack buffers and context outlive the probe call;
+        // the probe follows the platform C ABI and restores every register
+        // it uses before returning.
+        let mismatch = unsafe {
+            baseline_callee_saved_probe(
+                compiled.info.entry,
+                frame.as_mut_ptr(),
+                stack.as_mut_ptr(),
+                (&mut ctx as *mut runtime::jit::JitCallContext) as *mut c_void,
+            )
+        };
+        assert_eq!(mismatch, 0, "baseline clobbered a callee-saved register");
+        assert!(!ctx.pending, "the helper call left a pending error");
     }
 }
