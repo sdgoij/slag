@@ -8156,26 +8156,124 @@ pub(crate) fn body_has_loop(steps: &[Step]) -> bool {
     false
 }
 
-/// The number of distinct loop headers in the body: each back-edge target (and
-/// each implicit fused/register loop) counted once. Used by the tier gate to
-/// keep *nested* loops on the optimizing tier, where LICM can hoist the
-/// invariant row bounds and the numeric typer unboxes the accumulator, while a
-/// single-loop body runs faster on the register body's fused `RunRegBody`.
-pub fn body_loop_count(steps: &[Step]) -> usize {
-    let mut headers = std::collections::BTreeSet::new();
+/// One normalized loop interval `[start, end]` (inclusive step indices) and
+/// its nesting depth (1 = outermost).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoopSpan {
+    pub start: usize,
+    pub end: usize,
+    pub depth: usize,
+}
+
+/// The body's loop structure, with the compiler's implicit loop forms
+/// normalized into intervals:
+/// - an explicit back edge (a jump to an earlier step) is the interval from
+///   its target header to the back-edge step, deduplicated by header (the
+///   farthest back edge wins when one header has several);
+/// - a `FastLoopHead` is one interval from its `body_start` to the head step,
+///   not two headers (the head's own `body_start` target is the interval's
+///   start, not a second loop);
+/// - a `RunRegBody` is not an independent loop when it lies inside another
+///   loop interval (it is that loop's fused body); a bare one is a loop;
+/// - a self-tail-call is a loop interval from the body entry (step 0, its
+///   TCO re-entry point) to the tail-call step.
+///
+/// `max_depth` is the containment depth across the normalized intervals.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LoopShape {
+    pub count: usize,
+    pub max_depth: usize,
+    pub spans: Vec<LoopSpan>,
+}
+
+impl LoopShape {
+    fn inner_spans(&self) -> impl Iterator<Item = &LoopSpan> + '_ {
+        self.spans.iter().filter(|span| self.is_innermost(span))
+    }
+
+    /// The innermost spans that themselves sit inside another loop.
+    pub fn nested_inner_spans(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.inner_spans()
+            .filter(|span| span.depth >= 2)
+            .map(|span| (span.start, span.end))
+    }
+
+    fn is_innermost(&self, span: &LoopSpan) -> bool {
+        !self
+            .spans
+            .iter()
+            .any(|other| other.start > span.start && other.end <= span.end)
+    }
+}
+
+/// Normalize the body's loop intervals and measure their real nesting.
+pub fn body_loop_shape(steps: &[Step]) -> LoopShape {
+    let last = steps.len().saturating_sub(1);
+    let mut intervals: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
     for (index, step) in steps.iter().enumerate() {
-        if matches!(step, Step::FastLoopHead { .. } | Step::RunRegBody { .. })
-            || is_self_tail_call(step)
-        {
-            headers.insert(index);
-        }
-        for target in step_targets(step) {
-            if target < index {
-                headers.insert(target);
+        if let Step::FastLoopHead { body_start, .. } = step {
+            let body_start = (*body_start).min(last);
+            let (start, end) = (body_start.min(index), body_start.max(index));
+            let entry = intervals.entry(start).or_insert(end);
+            if end > *entry {
+                *entry = end;
             }
         }
     }
-    headers.len()
+    for (index, step) in steps.iter().enumerate() {
+        if matches!(step, Step::FastLoopHead { .. }) {
+            continue;
+        }
+        for target in step_targets(step) {
+            if target < index {
+                let entry = intervals.entry(target).or_insert(index);
+                if index > *entry {
+                    *entry = index;
+                }
+            }
+        }
+        if is_self_tail_call(step) {
+            let entry = intervals.entry(0).or_insert(index);
+            if index > *entry {
+                *entry = index;
+            }
+        }
+    }
+    let mut raw: Vec<(usize, usize)> = intervals
+        .iter()
+        .map(|(&start, &end)| (start, end))
+        .collect();
+    for (index, step) in steps.iter().enumerate() {
+        if matches!(step, Step::RunRegBody { .. }) {
+            let enclosed = raw
+                .iter()
+                .any(|&(start, end)| start <= index && index <= end);
+            if !enclosed {
+                raw.push((index, index));
+            }
+        }
+    }
+    raw.sort_unstable();
+    raw.dedup();
+    let spans: Vec<LoopSpan> = raw
+        .iter()
+        .map(|&(start, end)| {
+            let containers = raw
+                .iter()
+                .filter(|&&(other_start, other_end)| other_start < start && end <= other_end)
+                .count();
+            LoopSpan {
+                start,
+                end,
+                depth: 1 + containers,
+            }
+        })
+        .collect();
+    LoopShape {
+        count: spans.len(),
+        max_depth: spans.iter().map(|span| span.depth).max().unwrap_or(0),
+        spans,
+    }
 }
 
 /// Whether `step` is a self-tail-call — the callee is statically the running
@@ -8205,22 +8303,392 @@ pub(crate) fn body_has_self_tail_call(steps: &[Step]) -> bool {
 /// body to the per-step tier) and the trial inliner's callee filter, so the two
 /// cannot drift on which step variants count as a call.
 pub fn body_has_call_step(steps: &[Step]) -> bool {
-    steps.iter().any(|step| {
-        matches!(
+    steps.iter().any(step_is_call_or_construct)
+}
+
+fn step_is_call_or_construct(step: &Step) -> bool {
+    matches!(
+        step,
+        Step::Call { .. }
+            | Step::CallFast { .. }
+            | Step::CallIntrinsic { .. }
+            | Step::CallApply { .. }
+            | Step::CallFastGlobal { .. }
+            | Step::CallFastSlot { .. }
+            | Step::CallFastIdent { .. }
+            | Step::CallFastSlotStore { .. }
+            | Step::CallFastGlobalStore { .. }
+            | Step::Construct { .. }
+            | Step::ConstructFast { .. }
+    )
+}
+
+/// Whether a step allocates, calls, suspends or transfers control outside a
+/// straight numeric inner loop: a call/construct (including tail, `super()` and
+/// dynamic import), closure creation, array/object/regexp/template/arguments
+/// allocation, destructuring, an iterator protocol step, or a suspension
+/// (`yield`/`await`/`yield*`).
+fn step_breaks_numeric_stencil(step: &Step) -> bool {
+    step_is_call_or_construct(step)
+        || matches!(
             step,
-            Step::Call { .. }
-                | Step::CallFast { .. }
-                | Step::CallIntrinsic { .. }
-                | Step::CallApply { .. }
-                | Step::CallFastGlobal { .. }
-                | Step::CallFastSlot { .. }
-                | Step::CallFastIdent { .. }
-                | Step::CallFastSlotStore { .. }
-                | Step::CallFastGlobalStore { .. }
-                | Step::Construct { .. }
-                | Step::ConstructFast { .. }
+            Step::TailCallFast { .. }
+                | Step::TailCall { .. }
+                | Step::TailCallFastGlobal { .. }
+                | Step::TailCallFastSlot { .. }
+                | Step::TailCallSelf { .. }
+                | Step::TailCallSelfCheck { .. }
+                | Step::TailCallSelfVector
+                | Step::TailCallSelfCheckVector
+                | Step::SuperCall
+                | Step::TaggedTemplate(_)
+                | Step::TailTaggedTemplate(_)
+                | Step::CreateFunction { .. }
+                | Step::CreateArrow { .. }
+                | Step::FunctionDecl { .. }
+                | Step::FunctionDeclInit { .. }
+                | Step::ClassBegin { .. }
+                | Step::ClassFinish { .. }
+                | Step::ClassHeritage
+                | Step::ClassKeyToPropertyKey
+                | Step::RegExpLiteral { .. }
+                | Step::ArrayBegin
+                | Step::ArrayElement
+                | Step::ArraySpread
+                | Step::ArrayHole
+                | Step::ArrayEnd
+                | Step::ArrayFast { .. }
+                | Step::ObjectBegin
+                | Step::ObjectFast { .. }
+                | Step::ObjectInitName { .. }
+                | Step::ObjectInitComputed { .. }
+                | Step::ObjectKeyToPropertyKey
+                | Step::ObjectMethodName { .. }
+                | Step::ObjectMethodComputed { .. }
+                | Step::ObjectAccessorName { .. }
+                | Step::ObjectAccessorComputed { .. }
+                | Step::ObjectSpread
+                | Step::PushStr(_)
+                | Step::TemplateSub
+                | Step::TemplateJoin { .. }
+                | Step::CreateArguments { .. }
+                | Step::ArgsBase
+                | Step::ArgsPush
+                | Step::ArgsSpread
+                | Step::Destructure { .. }
+                | Step::DestructureBegin
+                | Step::DestructureNext
+                | Step::DestructureUndef { .. }
+                | Step::DestructureRest
+                | Step::DestructureObjCoercible
+                | Step::DestructureObjKey { .. }
+                | Step::DestructureObjKeyComputed
+                | Step::DestructureObjKeyStore
+                | Step::DestructureObjKeyGet
+                | Step::DestructureObjRest { .. }
+                | Step::DestructureClose
+                | Step::DestructureObjEnd
+                | Step::ForInBegin { .. }
+                | Step::ForInNext { .. }
+                | Step::ForInBind { .. }
+                | Step::ForInRestore
+                | Step::ForOfBegin { .. }
+                | Step::ForOfNext { .. }
+                | Step::ForOfNextBindLocal { .. }
+                | Step::ForOfBind { .. }
+                | Step::ForOfBindLocal { .. }
+                | Step::ForOfBindGlobal { .. }
+                | Step::ForOfRestore
+                | Step::ForOfClose
+                | Step::AsyncForOfBegin { .. }
+                | Step::AsyncForOfNext
+                | Step::AsyncForOfTest { .. }
+                | Step::AsyncForOfBind { .. }
+                | Step::AsyncForOfRestore
+                | Step::AsyncForOfClose
+                | Step::Yield { .. }
+                | Step::Await { .. }
+                | Step::YieldStarBegin
+                | Step::YieldStarNext { .. }
+                | Step::YieldStarResume { .. }
+                | Step::AsyncYieldStarBegin
+                | Step::AsyncYieldStarNext { .. }
+                | Step::AsyncYieldStarInspect { .. }
+                | Step::AsyncYieldStarResume { .. }
+                | Step::ImportCall { .. }
         )
-    })
+}
+
+fn is_stencil_arith(op: BinaryOp) -> bool {
+    matches!(
+        op,
+        BinaryOp::Exp
+            | BinaryOp::Mul
+            | BinaryOp::Div
+            | BinaryOp::Rem
+            | BinaryOp::Add
+            | BinaryOp::Sub
+            | BinaryOp::LeftShift
+            | BinaryOp::RightShift
+            | BinaryOp::UnsignedRightShift
+            | BinaryOp::BitAnd
+            | BinaryOp::BitXor
+            | BinaryOp::BitOr
+    )
+}
+
+fn assign_op_is_stencil_arith(op: AssignOp) -> bool {
+    matches!(
+        op,
+        AssignOp::AddAssign
+            | AssignOp::SubAssign
+            | AssignOp::MulAssign
+            | AssignOp::DivAssign
+            | AssignOp::RemAssign
+            | AssignOp::ExpAssign
+            | AssignOp::LeftShiftAssign
+            | AssignOp::RightShiftAssign
+            | AssignOp::UnsignedRightShiftAssign
+            | AssignOp::BitAndAssign
+            | AssignOp::BitXorAssign
+            | AssignOp::BitOrAssign
+    )
+}
+
+#[derive(Default)]
+struct StencilSpanCounts {
+    arith: usize,
+    elem: usize,
+    member_name: usize,
+    local: usize,
+}
+
+/// Count a `RunRegBody`'s leaf ops in the same categories as the step stream.
+/// A leaf call counts as a call (the fused body is still a call inside the
+/// loop); any other heavy leaf op does not exist in the fused op set.
+fn count_leaf_op(op: &LeafOp, counts: &mut StencilSpanCounts) -> bool {
+    match op {
+        LeafOp::CallFastSlot { .. } | LeafOp::CallFast { .. } | LeafOp::CallFastIdent { .. } => {
+            return false;
+        }
+        LeafOp::BinReg { op, .. }
+        | LeafOp::BinContext { op, .. }
+        | LeafOp::BinPerIter { op, .. }
+        | LeafOp::BinImm { op, .. }
+        | LeafOp::BinConst { op, .. }
+        | LeafOp::BinImmLocal { op, .. }
+        | LeafOp::BinCtxReg { op, .. }
+        | LeafOp::BinAccPop { op }
+        | LeafOp::BinLeftReg { op, .. }
+        | LeafOp::BinStoreReg { op, .. }
+        | LeafOp::BinStoreNum { op, .. }
+        | LeafOp::BinStoreInt { op, .. } => {
+            if is_stencil_arith(*op) {
+                counts.arith += 1;
+            }
+        }
+        LeafOp::BinRemConst { .. } => counts.arith += 1,
+        LeafOp::GetMemberComputed { .. }
+        | LeafOp::GetMemberComputedLocal { .. }
+        | LeafOp::StoreMemberComputed { .. }
+        | LeafOp::StoreMemberComputedSlot { .. }
+        | LeafOp::StoreMemberComputedLocal { .. } => counts.elem += 1,
+        LeafOp::CompoundMemberComputedLocal { op, .. } => {
+            counts.elem += 1;
+            if assign_op_is_stencil_arith(*op) {
+                counts.arith += 1;
+            }
+        }
+        LeafOp::UpdateMemberComputedLocal { .. } => {
+            counts.elem += 1;
+            counts.arith += 1;
+        }
+        LeafOp::GetMemberName { .. }
+        | LeafOp::GetMemberNameLocal { .. }
+        | LeafOp::StoreMemberName { .. }
+        | LeafOp::StoreMemberNameLocal { .. } => counts.member_name += 1,
+        LeafOp::CompoundMemberNameLocal { op, .. } => {
+            counts.member_name += 1;
+            if is_stencil_arith(*op) {
+                counts.arith += 1;
+            }
+        }
+        LeafOp::LoadReg { .. }
+        | LeafOp::LoadContext { .. }
+        | LeafOp::LoadPerIter { .. }
+        | LeafOp::LoadCounter
+        | LeafOp::LoadConst(_)
+        | LeafOp::StoreReg { .. }
+        | LeafOp::PushAcc
+        | LeafOp::PushReg { .. } => counts.local += 1,
+        LeafOp::UpdateReg { .. } => {
+            counts.local += 1;
+            counts.arith += 1;
+        }
+        LeafOp::UpdateAcc { .. } => {
+            counts.local += 1;
+            counts.arith += 1;
+        }
+        // The remaining leaf ops are control/builder steps; every call is
+        // rejected above and the fused op set contains no alloc/suspend op.
+        LeafOp::BuilderAppend { .. }
+        | LeafOp::BuilderLength { .. }
+        | LeafOp::ReturnAcc
+        | LeafOp::Jump(_)
+        | LeafOp::JumpIfFalsy(_) => {}
+    }
+    true
+}
+
+fn span_is_numeric_stencil(steps: &[Step], start: usize, end: usize) -> bool {
+    if start > end {
+        return false;
+    }
+    let Some(span) = steps.get(start..=end) else {
+        return false;
+    };
+    let mut counts = StencilSpanCounts::default();
+    for step in span {
+        if step_breaks_numeric_stencil(step) {
+            return false;
+        }
+        match step {
+            Step::RunRegBody { ops } => {
+                for op in ops.iter() {
+                    if !count_leaf_op(op, &mut counts) {
+                        return false;
+                    }
+                }
+            }
+            Step::Binary(op) => {
+                if is_stencil_arith(*op) {
+                    counts.arith += 1;
+                }
+            }
+            Step::BinaryImm { op, .. } => {
+                if is_stencil_arith(*op) {
+                    counts.arith += 1;
+                }
+            }
+            Step::Unary(UnaryOp::Plus | UnaryOp::Minus | UnaryOp::BitNot) => {
+                counts.arith += 1;
+            }
+            Step::GetMemberComputed
+            | Step::GetMemberComputedKeep
+            | Step::GetSuperComputed
+            | Step::GetSuperComputedKeep
+            | Step::DeleteMemberComputed => counts.elem += 1,
+            Step::AssignMemberComputed { op } => {
+                counts.elem += 1;
+                if assign_op_is_stencil_arith(*op) {
+                    counts.arith += 1;
+                }
+            }
+            Step::UpdateMemberComputed { .. } => {
+                counts.elem += 1;
+                counts.arith += 1;
+            }
+            Step::AssignSuperComputed { op } => {
+                counts.elem += 1;
+                if assign_op_is_stencil_arith(*op) {
+                    counts.arith += 1;
+                }
+            }
+            Step::UpdateSuperComputed { .. } => {
+                counts.elem += 1;
+                counts.arith += 1;
+            }
+            Step::GetMemberName { .. }
+            | Step::DeleteMemberName { .. }
+            | Step::GetSuperName { .. }
+            | Step::GetPrivate { .. }
+            | Step::PrivateIn { .. } => counts.member_name += 1,
+            Step::AssignMemberName { op, .. } | Step::AssignSuperName { op, .. } => {
+                counts.member_name += 1;
+                if assign_op_is_stencil_arith(*op) {
+                    counts.arith += 1;
+                }
+            }
+            Step::AssignPrivate { op, .. } => {
+                counts.member_name += 1;
+                if assign_op_is_stencil_arith(*op) {
+                    counts.arith += 1;
+                }
+            }
+            Step::UpdateMemberName { .. }
+            | Step::UpdateSuperName { .. }
+            | Step::UpdatePrivate { .. } => {
+                counts.member_name += 1;
+                counts.arith += 1;
+            }
+            Step::LoadLocal { .. }
+            | Step::StoreLocal { .. }
+            | Step::FusedStoreLocal { .. }
+            | Step::InitLocal { .. }
+            | Step::LoadContextSlot { .. }
+            | Step::StoreContextSlot { .. }
+            | Step::InitContextSlot { .. }
+            | Step::LoadPerIteration { .. }
+            | Step::StorePerIteration { .. }
+            | Step::PushAcc
+            | Step::PopAcc => counts.local += 1,
+            Step::FusedCompoundLocal { op, .. } => {
+                counts.local += 1;
+                if is_stencil_arith(*op) {
+                    counts.arith += 1;
+                }
+            }
+            Step::UpdateLocal { .. }
+            | Step::UpdateContextSlot { .. }
+            | Step::UpdatePerIteration { .. }
+            | Step::Inc { .. }
+            | Step::Dec { .. }
+            | Step::IncAcc
+            | Step::DecAcc => {
+                counts.local += 1;
+                counts.arith += 1;
+            }
+            Step::UpdateIdent { .. } | Step::UpdateGlobal { .. } => counts.arith += 1,
+            Step::IncGlobal { .. } | Step::DecGlobal { .. } => counts.arith += 1,
+            Step::AssignIdent { op, .. } if assign_op_is_stencil_arith(*op) => {
+                counts.arith += 1;
+            }
+            // Every call/construct/alloc/suspend/iterator-protocol step is
+            // rejected by `step_breaks_numeric_stencil` above; the steps that
+            // reach this fallback are control flow, stack moves, completion
+            // bookkeeping, comparisons, literals' pushes and environment/
+            // reference resolution, none of which is a stencil category.
+            _ => {}
+        }
+    }
+    let numeric = counts.arith + counts.elem;
+    let span_len = end.saturating_sub(start) + 1;
+    // A numeric stencil body is a dense inner loop computing with arithmetic
+    // and element reads/writes. Require real arithmetic (not only moves), a
+    // minimum compute/element density per step, and enough numeric/local work
+    // against name-keyed member traffic (box2d's field-heavy loops fail here).
+    numeric >= 4
+        && counts.arith >= 2
+        && numeric * 5 >= span_len
+        && numeric >= counts.member_name
+        && numeric + counts.local >= counts.member_name * 2
+}
+
+/// Whether the body's nested-loop shape is the numeric stencil the optimizing
+/// tier wins on (navier-stokes' grid loops): real loop nesting and at least
+/// one nested innermost loop with dense arithmetic/element work and no calls,
+/// constructs, closure creation or literal allocation inside it. Calls outside
+/// the inner loop are fine (navier `lin_solve` calls `set_bnd` between rows).
+/// This is the pure shape predicate; the JIT's tier gate pairs it with the
+/// compile-size cap and env seams.
+pub fn body_opt_beneficial(steps: &[Step]) -> bool {
+    let shape = body_loop_shape(steps);
+    if shape.max_depth < 2 {
+        return false;
+    }
+    shape
+        .nested_inner_spans()
+        .any(|(start, end)| span_is_numeric_stencil(steps, start, end))
 }
 
 /// Route B: whether `op` is one of the arithmetic shapes the register
@@ -16115,5 +16583,441 @@ fn script_expr_allows(expr: &Expr) -> bool {
         ExprKind::PrivateIn { .. } => false,
         ExprKind::Super => false,
         ExprKind::Yield { .. } | ExprKind::Await(_) => false,
+    }
+}
+
+#[cfg(test)]
+mod loop_shape_tests {
+    use super::*;
+
+    fn stencil_inner() -> Vec<Step> {
+        vec![
+            Step::LoadLocal { slot: 0 },
+            Step::LoadLocal { slot: 1 },
+            Step::GetMemberComputed,
+            Step::LoadLocal { slot: 2 },
+            Step::Binary(BinaryOp::Mul),
+            Step::Binary(BinaryOp::Add),
+            Step::AssignMemberComputed {
+                op: AssignOp::Assign,
+            },
+            Step::UpdateLocal {
+                slot: 1,
+                op: UpdateOp::Increment,
+                prefix: false,
+            },
+        ]
+    }
+
+    fn loop_with(inner: Vec<Step>, header_slot: usize) -> Vec<Step> {
+        let start = 0usize;
+        let mut steps = vec![Step::LoadLocal { slot: header_slot }];
+        steps.extend(inner);
+        steps.push(Step::Jump(start));
+        steps
+    }
+
+    fn nested_loop(inner: Vec<Step>) -> Vec<Step> {
+        let mut steps = vec![Step::LoadLocal { slot: 0 }];
+        let inner_start = steps.len();
+        steps.push(Step::LoadLocal { slot: 1 });
+        steps.extend(inner);
+        steps.push(Step::Jump(inner_start));
+        steps.push(Step::Jump(0));
+        steps
+    }
+
+    #[test]
+    fn a_fused_loop_head_and_its_run_body_are_one_loop() {
+        let steps = vec![
+            Step::RunRegBody { ops: Box::new([]) },
+            Step::FastLoopHead {
+                var: FastLoopVar::Counter,
+                op: BinaryOp::LessThan,
+                limit: RelLimit::Imm(10.0),
+                inc: UpdateOp::Increment,
+                body_start: 0,
+                after: 2,
+            },
+        ];
+        let shape = body_loop_shape(&steps);
+        assert_eq!(shape.count, 1);
+        assert_eq!(shape.max_depth, 1);
+        assert!(!body_opt_beneficial(&steps));
+    }
+
+    #[test]
+    fn sequential_loops_count_two_but_do_not_nest() {
+        let mut steps = loop_with(stencil_inner(), 0);
+        let second_start = steps.len();
+        steps.push(Step::LoadLocal { slot: 0 });
+        steps.extend(stencil_inner());
+        steps.push(Step::Jump(second_start));
+        let shape = body_loop_shape(&steps);
+        assert_eq!(shape.count, 2);
+        assert_eq!(shape.max_depth, 1);
+        assert!(!body_opt_beneficial(&steps));
+    }
+
+    #[test]
+    fn nested_loops_report_depth_and_numeric_stencil_benefit() {
+        let steps = nested_loop(stencil_inner());
+        let shape = body_loop_shape(&steps);
+        assert_eq!(shape.count, 2);
+        assert_eq!(shape.max_depth, 2);
+        assert!(body_opt_beneficial(&steps));
+    }
+
+    #[test]
+    fn a_fused_fast_loop_inside_an_outer_loop_is_nested() {
+        let ops: Box<[LeafOp]> = vec![
+            LeafOp::LoadReg {
+                slot: 1,
+                tdz: false,
+            },
+            LeafOp::LoadReg {
+                slot: 2,
+                tdz: false,
+            },
+            LeafOp::GetMemberComputed {
+                key: RegOperand::Reg {
+                    slot: 2,
+                    tdz: false,
+                },
+            },
+            LeafOp::BinStoreReg {
+                op: BinaryOp::Mul,
+                slot: 1,
+            },
+            LeafOp::BinStoreReg {
+                op: BinaryOp::Add,
+                slot: 1,
+            },
+            LeafOp::StoreMemberComputed {
+                key: RegOperand::Reg {
+                    slot: 2,
+                    tdz: false,
+                },
+                value: RegOperand::Reg {
+                    slot: 1,
+                    tdz: false,
+                },
+            },
+        ]
+        .into_boxed_slice();
+        let steps = vec![
+            Step::LoadLocal { slot: 0 },
+            Step::RunRegBody { ops },
+            Step::FastLoopHead {
+                var: FastLoopVar::Counter,
+                op: BinaryOp::LessThan,
+                limit: RelLimit::Imm(10.0),
+                inc: UpdateOp::Increment,
+                body_start: 1,
+                after: 3,
+            },
+            Step::Jump(0),
+        ];
+        let shape = body_loop_shape(&steps);
+        assert_eq!(shape.count, 2);
+        assert_eq!(shape.max_depth, 2);
+        assert!(body_opt_beneficial(&steps));
+    }
+
+    #[test]
+    fn a_call_outside_the_inner_loop_still_benefits() {
+        let mut steps = vec![Step::LoadLocal { slot: 0 }];
+        let inner_start = steps.len();
+        steps.push(Step::LoadLocal { slot: 1 });
+        steps.extend(stencil_inner());
+        steps.push(Step::Jump(inner_start));
+        steps.push(Step::CallFast {
+            argc: 2,
+            direct_eval: false,
+            span: crux::Span::empty(0),
+        });
+        steps.push(Step::Jump(0));
+        assert!(body_opt_beneficial(&steps));
+    }
+
+    #[test]
+    fn calls_constructs_literals_and_suspensions_inside_the_inner_loop_disqualify() {
+        let blockers = vec![
+            Step::CallFast {
+                argc: 0,
+                direct_eval: false,
+                span: crux::Span::empty(0),
+            },
+            Step::Construct {
+                span: crux::Span::empty(0),
+            },
+            Step::ArrayBegin,
+            Step::ObjectBegin,
+            Step::ImportCall {
+                has_options: false,
+                phase: syntax::ast::ImportPhase::Import,
+            },
+            Step::CreateArguments {
+                slot: 0,
+                mapped: None,
+            },
+            Step::Await {
+                span: crux::Span::empty(0),
+            },
+            Step::Yield { delegate: false },
+            Step::TemplateSub,
+            Step::TemplateJoin {
+                quasis: Vec::new().into_boxed_slice(),
+            },
+            Step::ArgsBase,
+            Step::DestructureRest,
+        ];
+        for blocker in blockers {
+            let mut inner = stencil_inner();
+            inner.push(blocker);
+            let steps = nested_loop(inner);
+            assert!(!body_opt_beneficial(&steps));
+        }
+    }
+
+    #[test]
+    fn member_name_heavy_inner_loops_are_not_stencil_shaped() {
+        let name = crux::intern_utf8("x");
+        let mut inner = stencil_inner();
+        for _ in 0..6 {
+            inner.push(Step::GetMemberName { name });
+        }
+        let steps = nested_loop(inner);
+        assert!(!body_opt_beneficial(&steps));
+    }
+
+    #[test]
+    fn multiple_back_edges_to_one_header_are_one_loop() {
+        let steps = vec![
+            Step::LoadLocal { slot: 0 },
+            Step::LoadLocal { slot: 1 },
+            Step::Jump(0),
+            Step::Jump(0),
+        ];
+        let shape = body_loop_shape(&steps);
+        assert_eq!(shape.count, 1);
+        assert_eq!(shape.max_depth, 1);
+        assert_eq!(
+            shape.spans[0],
+            LoopSpan {
+                start: 0,
+                end: 3,
+                depth: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn for_in_and_for_of_back_edges_are_loops() {
+        let for_of = vec![
+            Step::LoadLocal { slot: 0 },
+            Step::ForOfBegin {
+                top: 0,
+                end: 2,
+                cursor: (0, 1),
+            },
+            Step::ForOfNextBindLocal {
+                slot: 2,
+                done: 2,
+                back: 0,
+                cursor: (0, 1),
+            },
+        ];
+        let shape = body_loop_shape(&for_of);
+        assert_eq!(shape.count, 1);
+        assert_eq!(shape.max_depth, 1);
+        assert_eq!(
+            shape.spans[0],
+            LoopSpan {
+                start: 0,
+                end: 2,
+                depth: 1,
+            }
+        );
+        let for_in = vec![
+            Step::LoadLocal { slot: 0 },
+            Step::ForInBegin { top: 0, end: 2 },
+            Step::ForInNext { done: 2, back: 0 },
+        ];
+        let shape = body_loop_shape(&for_in);
+        assert_eq!(shape.count, 1);
+        assert_eq!(shape.max_depth, 1);
+        assert_eq!(
+            shape.spans[0],
+            LoopSpan {
+                start: 0,
+                end: 2,
+                depth: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn an_orphan_run_reg_body_is_one_loop() {
+        let steps = vec![
+            Step::LoadLocal { slot: 0 },
+            Step::RunRegBody { ops: Box::new([]) },
+        ];
+        let shape = body_loop_shape(&steps);
+        assert_eq!(shape.count, 1);
+        assert_eq!(shape.max_depth, 1);
+        assert_eq!(
+            shape.spans[0],
+            LoopSpan {
+                start: 1,
+                end: 1,
+                depth: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn depth_two_with_a_non_stencil_inner_span_is_not_beneficial() {
+        let steps = nested_loop(vec![
+            Step::LoadLocal { slot: 0 },
+            Step::GetMemberComputed,
+            Step::AssignMemberComputed {
+                op: AssignOp::Assign,
+            },
+        ]);
+        let shape = body_loop_shape(&steps);
+        assert_eq!(shape.count, 2);
+        assert_eq!(shape.max_depth, 2);
+        assert_eq!(shape.inner_spans().count(), 1);
+        assert!(!body_opt_beneficial(&steps));
+    }
+
+    #[test]
+    fn malformed_loop_bounds_do_not_panic() {
+        let steps = vec![
+            Step::LoadLocal { slot: 0 },
+            Step::FastLoopHead {
+                var: FastLoopVar::Counter,
+                op: BinaryOp::LessThan,
+                limit: RelLimit::Imm(10.0),
+                inc: UpdateOp::Increment,
+                body_start: usize::MAX,
+                after: usize::MAX,
+            },
+        ];
+        let shape = body_loop_shape(&steps);
+        assert!(
+            shape
+                .spans
+                .iter()
+                .all(|span| span.start <= span.end && span.end < steps.len())
+        );
+        assert!(!body_opt_beneficial(&steps));
+        assert!(!span_is_numeric_stencil(&steps, 0, usize::MAX));
+        assert!(!span_is_numeric_stencil(&steps, 1, 0));
+    }
+
+    #[test]
+    fn compound_arithmetic_steps_count_toward_stencil_arithmetic() {
+        let inner = vec![
+            Step::GetMemberComputed,
+            Step::AssignMemberComputed {
+                op: AssignOp::AddAssign,
+            },
+            Step::GetMemberComputed,
+            Step::AssignMemberComputed {
+                op: AssignOp::MulAssign,
+            },
+            Step::LoadLocal { slot: 0 },
+            Step::LoadLocal { slot: 1 },
+        ];
+        let steps = nested_loop(inner);
+        assert!(body_opt_beneficial(&steps));
+
+        let inner = vec![
+            Step::GetMemberComputed,
+            Step::FusedCompoundLocal {
+                slot: 0,
+                op: BinaryOp::Add,
+                rhs: CompoundRhs::Imm(1.0),
+            },
+            Step::GetMemberComputed,
+            Step::FusedCompoundLocal {
+                slot: 1,
+                op: BinaryOp::Mul,
+                rhs: CompoundRhs::Imm(2.0),
+            },
+        ];
+        let steps = nested_loop(inner);
+        assert!(body_opt_beneficial(&steps));
+
+        let ops: Box<[LeafOp]> = vec![
+            LeafOp::GetMemberComputed {
+                key: RegOperand::Counter,
+            },
+            LeafOp::CompoundMemberComputedLocal {
+                object_slot: 0,
+                key: RegOperand::Counter,
+                op: AssignOp::AddAssign,
+                rhs: RegOperand::Counter,
+            },
+            LeafOp::GetMemberComputed {
+                key: RegOperand::Counter,
+            },
+            LeafOp::CompoundMemberComputedLocal {
+                object_slot: 1,
+                key: RegOperand::Counter,
+                op: AssignOp::MulAssign,
+                rhs: RegOperand::Counter,
+            },
+            LeafOp::UpdateMemberComputedLocal {
+                object_slot: 0,
+                key: RegOperand::Counter,
+                op: UpdateOp::Increment,
+            },
+        ]
+        .into_boxed_slice();
+        let steps = nested_loop(vec![Step::RunRegBody { ops }]);
+        assert!(body_opt_beneficial(&steps));
+    }
+
+    #[test]
+    fn a_self_tail_call_alone_is_one_loop_from_entry() {
+        let steps = vec![Step::Push(Value::Undefined), Step::TailCallSelf { argc: 1 }];
+        let shape = body_loop_shape(&steps);
+        assert_eq!(shape.count, 1);
+        assert_eq!(shape.max_depth, 1);
+        assert_eq!(
+            shape.spans[0],
+            LoopSpan {
+                start: 0,
+                end: 1,
+                depth: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn a_self_tail_call_with_a_normal_loop_wraps_from_entry() {
+        let steps = vec![
+            Step::LoadLocal { slot: 0 },
+            Step::LoadLocal { slot: 1 },
+            Step::LoadLocal { slot: 2 },
+            Step::Jump(1),
+            Step::TailCallSelf { argc: 0 },
+        ];
+        let shape = body_loop_shape(&steps);
+        assert_eq!(shape.count, 2);
+        assert_eq!(shape.max_depth, 2);
+        assert!(shape.spans.contains(&LoopSpan {
+            start: 0,
+            end: 4,
+            depth: 1,
+        }));
+        assert!(shape.spans.contains(&LoopSpan {
+            start: 1,
+            end: 3,
+            depth: 2,
+        }));
     }
 }

@@ -35,9 +35,12 @@ self-tail-call body whose iterations are unbounded within one call.
 
 **Which tier (the shape router).** `JitEngine::compile_counted` (`crates/jit/src/compiler.rs`) runs the
 optimizing lift only when `self.opt` (`SLAG_OPT`, **on by default** — `JitEngine::new` uses `unwrap_or(true)`)
-**and** `!prefers_register_tier(body)`. `prefer_register_tier` sends a body to the per-step register tier when
-it has at most one loop (`body_loop_count <= 1`) or is larger than `OPT_MAX_STEPS` (320). A nested-loop body
-under the cap keeps the optimizing tier; `force_opt` pins a body there once a warm call site proved spliceable.
+**and** `!prefers_register_tier(body)`. `prefer_register_tier` sends a body to the per-step register tier unless
+its steps pass the nested numeric-stencil predicate (`LoopShape.max_depth >= 2` with an innermost loop dense
+in arithmetic/element/local ops and free of calls/constructs/closures/literal allocations) and it is at most
+`OPT_MAX_STEPS` (320) (updated 2026-12-18; the old `body_loop_count <= 1` double-counted a fused
+`FastLoopHead`+`RunRegBody` and did not measure nesting). `force_opt` still pins a register-tier body into the
+optimizing tier once a warm call site proves spliceable (deltablue's splice).
 
 **What counts as a regression (the acceptance rule).** A change is accepted only when, **per corpus row** and
 not on the total: the control is re-measured in the same session, interleaved `A B A B`, min-of-each, never

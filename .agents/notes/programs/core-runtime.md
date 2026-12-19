@@ -539,3 +539,15 @@ slot-indexed inline record). Budget: 1-2 weeks.
   corpus 83 rows `mismatches=0`, GC-stress sweeps 33/33 + 25/25, fmt/clippy
   clean. Next Phase 4 task: T2 loop-shape/opt-admission gate + respec gating,
   then T3 baseline emitter.
+- **Phase 4 T2 landed 2026-12-18**: `LoopShape` intervals/depth + nested
+  numeric-stencil predicate drives the automatic opt gate; respec splice
+  promotion kept for register-tier callers after measuring that gating it lost
+  deltablue -11.5%. Gates: crux 351, runtime 1299, jit 453, corpus 83 rows
+  `mismatches=0`, GC-stress sweeps 33/33 + 25/25, fmt/clippy clean. VM
+  (`/root/slag-t1-cand` -> `/root/slag-t2b-cand`): box2d +14.8% median / +7.4%
+  min (6/6; opt 21 -> 2, default/reg 1.002), deltablue +7.2% (5/5; opt 13-14
+  -> 5), navier -0.2% (opt 6 -> 4, default/reg 1.334), gbemu +0.3% (min
+  +3.6; opt 20 -> 13), raytrace +9.0% (3/3, 3 reps). Compile ms box2d
+  1875-1930 -> 1583, gbemu 1449-1481 -> 1438, deltablue 310-323 -> 262,
+  navier 98.6 -> 100.5. Next: T3 baseline emitter (compile share still
+  Cranelift-dominated; T2 only moved opt bodies to the register tier).

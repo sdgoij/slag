@@ -451,10 +451,9 @@ pub fn recording(has_jit_hook: bool) -> bool {
 }
 
 /// Whether the optimizing tier's trial-inline splice is enabled
-/// (`SLAG_INLINE`, off by default unless the cut's gate has been cleared). One
-/// cached read shared by the recorder here, the compiler that consumes the map,
-/// and the machine code that records a call site's callee
-/// (`CompiledBody::spec`).
+/// (`SLAG_INLINE`, on by default; `SLAG_INLINE=0` disables it). One cached read
+/// shared by the recorder here, the compiler that consumes the map, and the
+/// machine code that records a call site's callee (`CompiledBody::spec`).
 #[must_use]
 pub fn inliner_wanted() -> bool {
     INLINER_RESOLVE.call_once(|| {

@@ -458,12 +458,11 @@ impl JitCache {
     /// the rebuild must be one the splice can take: a body whose warm site is
     /// refused would pay a whole second compile for a splice at some cold site
     /// (`richards`: re-specializing a body for a site the splice refuses measured
-    /// -3.8%, while disabling only the splice changed nothing). Two cheap tests,
-    /// no codegen: the resolver's own `spliceable` must accept the trigger
-    /// callee, and — for a body whose *shape* routed it to the register tier —
-    /// the rebuild is only worth it if that tier is where the body should stay
-    /// or the splice applies, so the body records [`force_opt`] and the rebuild
-    /// compiles in the optimizing tier.
+    /// -3.8%, while disabling only the splice changed nothing). The splice also
+    /// must be enabled (`would_splice` checks `SLAG_INLINE` and `SLAG_OPT`). A
+    /// register-tier caller whose warm site is spliceable is still rebuilt into
+    /// the optimizing tier: the shape gate only controls automatic first-tier
+    /// admission, while the splice rebuild is a measured win (deltablue).
     fn respec_worth(&self, body: &runtime::ir::CompiledBody) -> bool {
         let step = body.respec_step.get();
         if step == u32::MAX {
@@ -5344,7 +5343,9 @@ outer();";
         extern "C" fn noop_drop(_cache: *mut c_void) {}
         let mut agent = runtime::Agent::new();
         agent.initialize_host_defined_realm().expect("realm");
-        let mut cache = JitCache::new(runtime_helpers()).expect("isa");
+        // The read guard lives in the optimizing tier; force it so the test
+        // does not depend on the by-shape tier gate's admission.
+        let mut cache = JitCache::new_with_opt(runtime_helpers()).expect("isa");
         agent.jit_hook = Some(runtime::jit::JitHook {
             cache: (&mut cache as *mut JitCache) as *mut c_void,
             lookup: jit_cache_lookup,
@@ -5366,6 +5367,108 @@ outer();";
         assert!(
             deopts > 0,
             "the fused body's read guard must have deopted ({deopts})"
+        );
+    }
+
+    #[test]
+    fn default_tier_gate_routes_a_fused_single_loop_body_to_register() {
+        let engine = JitEngine::with_opt(true).expect("native isa");
+        let ops: Box<[runtime::ir::LeafOp]> = vec![
+            runtime::ir::LeafOp::LoadReg {
+                slot: 1,
+                tdz: false,
+            },
+            runtime::ir::LeafOp::BinImmLocal {
+                op: syntax::ast::BinaryOp::Add,
+                slot: 1,
+                tdz: false,
+                imm: 1.0,
+            },
+            runtime::ir::LeafOp::StoreReg {
+                slot: 1,
+                tdz: false,
+            },
+        ]
+        .into_boxed_slice();
+        let body = make_body(
+            vec![
+                Step::ResetCompletion,
+                Step::Push(Value::Number(0.0)),
+                Step::InitLocal { slot: 0 },
+                Step::JumpIfLtImm {
+                    slot: 0,
+                    imm: 10.0,
+                    target: 8,
+                },
+                Step::RunRegBody { ops },
+                Step::FastLoopHead {
+                    var: runtime::ir::FastLoopVar::Counter,
+                    op: syntax::ast::BinaryOp::LessThan,
+                    limit: runtime::ir::RelLimit::Imm(10.0),
+                    inc: syntax::ast::UpdateOp::Increment,
+                    body_start: 4,
+                    after: 8,
+                },
+                Step::FastLoopStore {
+                    var: runtime::ir::FastLoopVar::Slot(0),
+                    num: None,
+                },
+                Step::NormalizeCompletion,
+            ],
+            2,
+        );
+        assert!(
+            engine.prefers_register_tier(&body),
+            "a fused single-loop body stays on the register tier"
+        );
+    }
+
+    #[test]
+    fn spliceable_register_body_is_still_force_promoted_for_respec() {
+        let mut agent = runtime::Agent::new();
+        agent.initialize_host_defined_realm().expect("realm");
+        let callee = agent
+            .run_script("function callee(f, x) { return f(x); } callee;")
+            .expect("runs");
+        let callee_id = callee
+            .as_function()
+            .expect("callee must be a function")
+            .id();
+        assert_ne!(callee_id, 0);
+        let body = make_body(
+            vec![
+                Step::Push(Value::Number(1.0)),
+                Step::CallFast {
+                    argc: 1,
+                    direct_eval: false,
+                    span: crux::Span::empty(0),
+                },
+                Step::Return,
+            ],
+            0,
+        );
+        let mut cells = vec![runtime::feedback::SpecCell::default(); body.steps.len()];
+        cells[1] = runtime::feedback::SpecCell {
+            callee,
+            hits: runtime::feedback::SPEC_REBUILD_HITS,
+            state: runtime::feedback::SpecState::Monomorphic,
+        };
+        *body.spec.borrow_mut() = Some(cells.into_boxed_slice());
+        body.respec_step.set(1);
+        let mut cache = JitCache::new(runtime_helpers()).expect("isa");
+        cache.engine = JitEngine::with_opt(true).expect("isa");
+        assert!(
+            cache.engine.prefers_register_tier(&body),
+            "the body starts on the register tier"
+        );
+        let worth =
+            crux::function::with_agent(&mut agent as *mut runtime::Agent as *mut (), || {
+                cache.respec_worth(&body)
+            });
+        assert!(worth, "a spliceable warm site justifies the respec rebuild");
+        assert!(
+            body.force_opt.get(),
+            "the splice rebuild must force the optimizing tier"
         );
     }
 

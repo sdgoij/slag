@@ -209,8 +209,8 @@ impl JitEngine {
         // The optimizing tier (I1): a body the lift accepts is lowered from the
         // SSA IR instead of the per-step pass. Gated by `SLAG_OPT`; a body the
         // lift refuses, or that the IR lowerer then declines, falls through to
-        // the per-step path unchanged. A body with at most one loop skips the
-        // opt tier by shape (`prefer_register_tier`).
+        // the per-step path unchanged. A body whose shape is not a nested
+        // numeric stencil skips the opt tier by shape (`prefer_register_tier`).
         if self.opt && !self.prefers_register_tier(body) {
             let lift_started = std::time::Instant::now();
             match crate::opt::lift::lift(body) {
@@ -225,14 +225,11 @@ impl JitEngine {
                     let sites_ms = sites_started.elapsed().as_secs_f64() * 1e3;
                     // I5c-2c-ii: the trial-inline splice. The site map comes from
                     // the interpreter's call-site probe (`feedback`), which records
-                    // while this splice is enabled. Off by default: sound, but
-                    // measured neutral-to-1%-slower until a spliced region can
-                    // resolve the *callee's* environment (see
-                    // `.notes/jit-specialization.md`, S3-C). `SLAG_INLINE=0` is
-                    // therefore the default; set it non-`0` to enable the splice.
-                    // The resolver lifts the callee's body through the agent
-                    // window a compile runs inside, caching per id for the
-                    // compile.
+                    // while this splice is enabled. On by default (`SLAG_INLINE=0`
+                    // disables it); sound, and the default path for the warm-site
+                    // splice measurements. The resolver lifts the callee's body
+                    // through the agent window a compile runs inside, caching per
+                    // id for the compile.
                     let inline_enabled = runtime::feedback::inliner_wanted();
                     // `SLAG_INLINE_SITE` restricts the splice to the listed body
                     // sites, so a single caller's contribution can be A/B'd on the
@@ -424,23 +421,23 @@ impl JitEngine {
 ///
 /// The optimizing tier expands each operand tag guard, member guard and call
 /// lane into its own block, which the register body's fused `RunRegBody` beats
-/// on a **single-loop** body: richards, splay, raytrace and crypto all measure
-/// faster with `SLAG_OPT=0` (the register tier for everything). It wins on a
-/// **nested-loop** body (navier-stokes' grid stencils), where LICM hoists the
-/// invariant row bounds and the numeric typer unboxes the accumulator, so a
-/// body with more than one loop keeps the optimizing tier — unless it is larger
-/// than `SLAG_OPT_MAX_STEPS`, where the second compile is not repaid and the
-/// register tier wins anyway.
+/// on ordinary bodies (richards, splay, raytrace, crypto). It pays on a
+/// **nested numeric-stencil loop** (navier-stokes' grid loops), where LICM
+/// hoists invariant bounds and the numeric typer unboxes the accumulator. The
+/// gate routes a body to the optimizing tier only when its steps pass
+/// [`opt_recommended_with_cap`]: real loop nesting (`max_depth >= 2`) around an
+/// innermost loop dense in arithmetic/element/local ops and free of calls,
+/// constructs, closures and literal allocations, within the
+/// `SLAG_OPT_MAX_STEPS` compile budget.
 ///
-/// A body whose warm call site proves spliceable rebuilds into the optimizing
-/// tier regardless (see `CompiledBody::force_opt`), because only that tier can
-/// splice. `SLAG_TIER_GATE=0` disables the gate (lift everything);
+/// `SLAG_TIER_GATE=0` disables the gate (lift everything);
 /// `SLAG_TIER_GATE_LOOPS=0` restores the pre-redesign narrow rule (only a
 /// loop-free call+member body), both for same-binary A/B measurement.
+/// `SLAG_OPT=0` disables the optimizing tier in `compile_counted`.
+/// `body.force_opt` forces the optimizing tier for a spliceable warm call-site
+/// rebuild (see `respec_worth`); the shape gate only controls automatic
+/// first-tier admission.
 pub(crate) fn prefer_register_tier(body: &CompiledBody) -> bool {
-    // A body whose warm site proved spliceable must rebuild into the optimizing
-    // tier, because only that tier can splice; the flag is sticky so this also
-    // holds for a later deopt rebuild.
     if body.force_opt.get() || !tier_gate_enabled() {
         return false;
     }
@@ -448,26 +445,35 @@ pub(crate) fn prefer_register_tier(body: &CompiledBody) -> bool {
         // The pre-redesign gate: only a loop-free call+member body.
         return !body.has_loop && body_has_call(body) && body_has_member_op(body);
     }
-    // A large body pays a second compile cost in the optimizing tier and its
-    // per-op guard blocks buy less than the register tier's fused loop. The
-    // opt tier's measured win is the nested-loop stencil body (navier-stokes,
-    // max 315 steps); the large bodies belong to rows where the register tier
-    // wins (zlib, typescript, gbemu, box2d, mandreel).
-    let cap = opt_max_steps();
-    if cap > 0 && body.steps.len() > cap {
-        return true;
-    }
-    runtime::ir::body_loop_count(&body.steps) <= 1
+    !opt_tier_recommended(&body.steps)
 }
 
-/// Whether the register-tier gate uses the extended shape rule (every body with
-/// at most one loop) rather than the pre-redesign narrow rule (only a loop-free
-/// call+member body). On by default; `SLAG_TIER_GATE_LOOPS=0` restores the
-/// narrow rule as a same-binary A/B seam.
-///
-/// `respec_worth` rebuilds a register-tier body into the optimizing tier when a
-/// warm call site is spliceable, so a body that *needs* the splice (deltablue)
-/// still gets it.
+/// The pure static opt-benefit predicate on a body's steps: a nested
+/// numeric-stencil loop shape. Independent of the size cap and env seams so
+/// the gate and its tests share one definition.
+pub(crate) fn opt_beneficial_steps(steps: &[Step]) -> bool {
+    runtime::ir::body_opt_beneficial(steps)
+}
+
+/// The pure opt-benefit + cost decision for an explicit step cap (`0` disables
+/// the cap): nested numeric-stencil benefit and a step count inside the compile
+/// budget. Used by the automatic tier gate (`prefer_register_tier`); respec
+/// promotion decides independently on a spliceable warm site.
+pub(crate) fn opt_recommended_with_cap(steps: &[Step], cap: usize) -> bool {
+    if cap > 0 && steps.len() > cap {
+        return false;
+    }
+    opt_beneficial_steps(steps)
+}
+
+/// [`opt_recommended_with_cap`] using the `SLAG_OPT_MAX_STEPS` seam.
+pub(crate) fn opt_tier_recommended(steps: &[Step]) -> bool {
+    opt_recommended_with_cap(steps, opt_max_steps())
+}
+
+/// Whether the register-tier gate uses the shape predicate rather than the
+/// pre-redesign narrow rule (only a loop-free call+member body). On by default;
+/// `SLAG_TIER_GATE_LOOPS=0` restores the narrow rule as a same-binary A/B seam.
 fn tier_gate_loops() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("SLAG_TIER_GATE_LOOPS").map_or(true, |v| v != "0"))
@@ -13305,5 +13311,67 @@ mod stack_map_tests {
         let map = &compiled.maps[0];
         assert_eq!(map.entries.len(), 1, "one live reference: {map:?}");
         assert_eq!(map.entries[0].width, 8, "a NaN-boxed Value is 8 bytes");
+    }
+}
+
+#[cfg(test)]
+mod tier_gate_tests {
+    use super::*;
+
+    fn nested_stencil_steps() -> Vec<Step> {
+        let mut steps = vec![Step::LoadLocal { slot: 0 }, Step::LoadLocal { slot: 1 }];
+        steps.extend([
+            Step::LoadLocal { slot: 2 },
+            Step::GetMemberComputed,
+            Step::LoadLocal { slot: 3 },
+            Step::Binary(BinaryOp::Mul),
+            Step::Binary(BinaryOp::Add),
+            Step::AssignMemberComputed {
+                op: AssignOp::Assign,
+            },
+            Step::UpdateLocal {
+                slot: 2,
+                op: UpdateOp::Increment,
+                prefix: false,
+            },
+        ]);
+        steps.push(Step::Jump(1));
+        steps.push(Step::Jump(0));
+        steps
+    }
+
+    #[test]
+    fn the_opt_gate_requires_a_nested_numeric_stencil_and_fits_the_cap() {
+        let stencil = nested_stencil_steps();
+        assert!(opt_beneficial_steps(&stencil));
+        let len = stencil.len();
+        assert!(opt_recommended_with_cap(&stencil, len));
+        assert!(opt_recommended_with_cap(&stencil, 0));
+        assert!(!opt_recommended_with_cap(&stencil, len - 1));
+
+        let sequential = vec![
+            Step::LoadLocal { slot: 0 },
+            Step::Binary(BinaryOp::Add),
+            Step::Binary(BinaryOp::Mul),
+            Step::GetMemberComputed,
+            Step::AssignMemberComputed {
+                op: AssignOp::Assign,
+            },
+            Step::Jump(0),
+        ];
+        assert!(!opt_beneficial_steps(&sequential));
+
+        let fused = vec![
+            Step::RunRegBody { ops: Box::new([]) },
+            Step::FastLoopHead {
+                var: FastLoopVar::Counter,
+                op: BinaryOp::LessThan,
+                limit: RelLimit::Imm(10.0),
+                inc: UpdateOp::Increment,
+                body_start: 0,
+                after: 2,
+            },
+        ];
+        assert!(!opt_beneficial_steps(&fused));
     }
 }

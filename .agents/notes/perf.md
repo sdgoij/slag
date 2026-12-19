@@ -1339,3 +1339,36 @@ Measured 2026-12-18 on the VM (`/root/slag-nested4` = `da26b1b5` vs
     20.39% -> 29.77%, regalloc2 11.51% -> 17.03%) because the 3 newly
     accepted bodies compile and the run is shorter — absolute compile still
     an open Phase 4 target.
+
+  ## 2026-12-18 — Phase 4 T2: loop-shape tier gate
+
+  `core-runtime.md` Phase 4 task T2 (runtime compile / jit compiler+lib):
+  - `body_loop_count` replaced by `LoopShape` intervals/depth: a `FastLoopHead`
+    is one interval (its `RunRegBody`/back-edge target no longer double-counts),
+    back edges dedupe by header, containment gives `max_depth`, self-tail-calls
+    are `(0, index)` intervals. `body_opt_beneficial` requires `max_depth >= 2`
+    and an innermost numeric-stencil span (no calls/constructs/closures/literal
+    allocations/import/arguments/suspend/destructure steps; compound arithmetic
+    counted; span bounds checked).
+  - `prefer_register_tier` uses `opt_tier_recommended` (shape + step cap),
+    keeping `SLAG_OPT`/`SLAG_TIER_GATE`/`SLAG_TIER_GATE_LOOPS` seams.
+  - Respec gating by the stencil predicate was tried and reverted: on the
+    baseline binary, disabling respec measured deltablue -11.5% (3/3) vs box2d
+    +5.6% / gbemu +4.0%; respec-forced body sizes overlap across rows, so no
+    structural threshold separates them. Splice rebuilds remain allowed for
+    register-tier callers; `inliner_wanted` docs now match its default-on code.
+  - Gates: fmt/clippy clean; crux 351, runtime 1299, jit 453; corpus 83 rows
+    `mismatches=0`; GC-stress sweeps 33/33 + 25/25.
+
+  Measured on VM (`/root/slag-t1-cand` = `f0d2af37` vs `/root/slag-t2b-cand`):
+  - box2d jit 6-rep +14.8% median / +7.4% min (6/6); opt bodies 21 -> 2
+    (respec only), compile ms 1875-1930 -> 1583; default/reg 1.002.
+  - deltablue 5-rep +7.2% median / +30.6% min (5/5; baseline had a low
+    outlier); opt 13-14 -> 5; compile ms 310-323 -> 262.
+  - navier-stokes 4-rep -0.2% median (2W/2L; opt 6 -> 4, the four real
+    stencil bodies retained; default/reg 1.334; compile ms 98.6 -> 100.5).
+  - gbemu 5-rep +0.3% median / +3.6% min (2W/3L; opt 20 -> 13, refused=0 from
+    T1, compile ms 1449-1481 -> 1438).
+  - raytrace 3-rep +9.0% median (3/3; walls slightly higher, 3 reps).
+  - Intermediate build with respec gated off (rejected): box2d +15.2% (5/6),
+    gbemu +10.0% (5/5), deltablue -8.9% (0/3).
