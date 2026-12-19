@@ -160,9 +160,15 @@ pub struct Map {
     /// `SMALL_LOOKUP_SLOTS`). Zero is empty; otherwise the value is
     /// `ordinal + 1`.
     small_index: [u8; SMALL_LOOKUP_SLOTS],
+    /// Which key collections hold a `PropertyKey::Symbol` (the only variant
+    /// that is a GC edge; `String` keys are interned atoms with no heap
+    /// edge). Kept in the padding bytes so the payload layout and id offset
+    /// are unchanged; the trace skips an entire key scan when its bit is
+    /// clear, which is the common case for every map in a real program.
+    symbol_keys: u8,
     /// Padding that keeps the payload at 288 bytes (the 304-byte GcBox arena
     /// class) while preserving the compiled `Map::id` offset.
-    _reserved: [u8; 20],
+    _reserved: [u8; 19],
 }
 
 /// A cached transition edge (see `Map::transition_cache`).
@@ -190,18 +196,45 @@ impl PartialEq for Map {
 }
 impl Eq for Map {}
 
+/// Bits of [`Map::symbol_keys`]: which key collections of a map hold a
+/// `PropertyKey::Symbol` edge. String keys are `AtomId`s with no heap edge, so
+/// a map without symbols can skip its descriptor/transition key scans.
+const SYMBOL_DESCRIPTOR_KEY: u8 = 1 << 0;
+const SYMBOL_TRANSITION_KEY: u8 = 1 << 1;
+const SYMBOL_CACHE_KEY: u8 = 1 << 2;
+
+#[cfg(test)]
+thread_local! {
+    /// Number of descriptor-key scans a test thread's `Map::trace` ran
+    /// (regression counter: a string-only map must skip the scan).
+    static MAP_DESCRIPTOR_KEY_SCANS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
 impl Trace for Map {
     fn trace(&self, visit: &mut dyn FnMut(GcAny)) {
         if let Some(proto) = self.prototype {
             proto.trace(visit);
         }
         // Descriptor and transition keys are `PropertyKey`s; the Symbol
-        // variant holds a GC handle, so the keys are heap edges too.
-        for entry in &self.descriptors {
-            entry.key.trace(visit);
+        // variant holds a GC handle, so the keys are heap edges too. The
+        // per-collection flag avoids the key scan (and the per-descriptor
+        // symbol check) when the map has only atom keys.
+        if self.symbol_keys & SYMBOL_DESCRIPTOR_KEY != 0 {
+            #[cfg(test)]
+            MAP_DESCRIPTOR_KEY_SCANS.with(|count| count.set(count.get() + 1));
+            for entry in &self.descriptors {
+                if let PropertyKey::Symbol(symbol) = &entry.key {
+                    symbol.trace(visit);
+                }
+            }
         }
         for ((key, _attrs), child) in &self.transitions {
-            key.trace(visit);
+            if self.symbol_keys & SYMBOL_TRANSITION_KEY != 0
+                && let PropertyKey::Symbol(symbol) = key
+            {
+                symbol.trace(visit);
+            }
             child.trace(visit);
         }
         if let Some(composite) = &self.composite {
@@ -215,7 +248,11 @@ impl Trace for Map {
             }
         }
         for cached in self.transition_cache.iter().flatten() {
-            cached.key.trace(visit);
+            if self.symbol_keys & SYMBOL_CACHE_KEY != 0
+                && let PropertyKey::Symbol(symbol) = &cached.key
+            {
+                symbol.trace(visit);
+            }
             cached.child.trace(visit);
         }
         if let Some(bp) = self.back_pointer {
@@ -247,7 +284,8 @@ impl Map {
             generation: Cell::new(0),
             transition_cache: std::array::from_fn(|_| None),
             small_index: [0; SMALL_LOOKUP_SLOTS],
-            _reserved: [0; 20],
+            symbol_keys: 0,
+            _reserved: [0; 19],
         })
     }
 
@@ -389,6 +427,7 @@ impl Map {
         // be recorded (the map's trace visits its descriptor keys).
         if let PropertyKey::Symbol(symbol) = &key {
             crate::heap::write_barrier_handle(self, *symbol);
+            self.symbol_keys |= SYMBOL_DESCRIPTOR_KEY;
         }
         self.descriptor_index.take();
         let string_atom = match &key {
@@ -423,6 +462,7 @@ impl Map {
         // descriptor count is the child's field offset for the new key).
         child.descriptors = self.descriptors.clone();
         child.rebuild_small_index();
+        child.symbol_keys = self.symbol_keys & SYMBOL_DESCRIPTOR_KEY;
         child.add_descriptor(key.clone(), 0, attrs);
         // The transition table stores a young child map (and possibly a young
         // symbol key) in a possibly-old parent: an old->young edge the minor
@@ -430,6 +470,7 @@ impl Map {
         crate::heap::write_barrier_handle(self, child);
         if let PropertyKey::Symbol(symbol) = &key {
             crate::heap::write_barrier_handle(self, *symbol);
+            self.symbol_keys |= SYMBOL_TRANSITION_KEY;
         }
         self.transitions.insert((key, attrs), child);
         child
@@ -472,6 +513,7 @@ impl Map {
     fn cache_transition(&mut self, key: PropertyKey, attrs: MapAttrs, child: Handle<Map>) {
         if let PropertyKey::Symbol(symbol) = &key {
             crate::heap::write_barrier_handle(self, *symbol);
+            self.symbol_keys |= SYMBOL_CACHE_KEY;
         }
         crate::heap::write_barrier_handle(self, child);
         let entry = TransitionChild { key, attrs, child };
@@ -529,6 +571,7 @@ impl Map {
         // descriptor count is the child's field offset for the new key).
         child.descriptors = self.descriptors.clone();
         child.rebuild_small_index();
+        child.symbol_keys = self.symbol_keys & SYMBOL_DESCRIPTOR_KEY;
         child.add_descriptor(key.clone(), 0, attrs);
         // The transition table stores a young child map (and possibly a young
         // symbol key) in a possibly-old parent: an old->young edge the minor
@@ -536,6 +579,7 @@ impl Map {
         crate::heap::write_barrier_handle(self, child);
         if let PropertyKey::Symbol(symbol) = key {
             crate::heap::write_barrier_handle(self, *symbol);
+            self.symbol_keys |= SYMBOL_TRANSITION_KEY;
         }
         self.transitions.insert((key.clone(), attrs), child);
         self.cache_transition(key.clone(), attrs, child);
@@ -1774,5 +1818,129 @@ mod tests {
             .expect("forks");
         assert_eq!(grandchild.find_atom(group[2]), Some(2));
         assert_eq!(grandchild.find_atom(missing), None);
+    }
+
+    #[test]
+    fn map_trace_skips_descriptor_key_scans_without_symbols_and_visits_symbols() {
+        let attrs = MapAttrs::new(true, true, true);
+        let mut map = Map::new_empty(None);
+        for name in ["a", "b", "c", "d"] {
+            map.add_descriptor(PropertyKey::from_utf8(name), 0, attrs);
+        }
+        assert_eq!(map.symbol_keys & SYMBOL_DESCRIPTOR_KEY, 0);
+        MAP_DESCRIPTOR_KEY_SCANS.with(|count| count.set(0));
+        let mut visited = Vec::new();
+        Trace::trace(&*map, &mut |any| visited.push(any.addr()));
+        assert_eq!(
+            MAP_DESCRIPTOR_KEY_SCANS.with(|count| count.get()),
+            0,
+            "a string-only map skips its descriptor key scan"
+        );
+
+        let symbol = Handle::new(crate::symbol::Symbol::new(None));
+        map.add_descriptor(PropertyKey::Symbol(symbol), 0, attrs);
+        assert_ne!(map.symbol_keys & SYMBOL_DESCRIPTOR_KEY, 0);
+        MAP_DESCRIPTOR_KEY_SCANS.with(|count| count.set(0));
+        let mut visited = Vec::new();
+        Trace::trace(&*map, &mut |any| visited.push(any.addr()));
+        assert_eq!(MAP_DESCRIPTOR_KEY_SCANS.with(|count| count.get()), 1);
+        assert!(
+            visited.contains(&symbol.as_any().addr()),
+            "the symbol descriptor key is a traced edge"
+        );
+
+        // A forked child inherits the descriptor-symbol bit with the cloned
+        // descriptor list and traces the same symbol.
+        let child = map
+            .get_or_create_child(PropertyKey::from_utf8("forked"), attrs)
+            .expect("fork");
+        assert_ne!(child.symbol_keys & SYMBOL_DESCRIPTOR_KEY, 0);
+        let mut child_visited = Vec::new();
+        Trace::trace(&*child, &mut |any| child_visited.push(any.addr()));
+        assert!(child_visited.contains(&symbol.as_any().addr()));
+
+        // Major and incremental collections keep the symbol alive.
+        let roots = [map.as_any()];
+        let swept = crate::heap::with_heap_mut(|heap| heap.collect(&roots));
+        assert!(
+            !swept.contains(&symbol.as_any().addr()),
+            "a major must keep the symbol descriptor key alive"
+        );
+        let mut no_hook = |_dead: &[usize], _retain: &mut dyn FnMut(crate::heap::GcAny)| {};
+        let mut slices = 0;
+        let swept = loop {
+            if let Some(swept) = crate::heap::with_heap_mut(|heap| {
+                heap.collect_incremental(&roots, usize::MAX, false, &mut no_hook)
+            }) {
+                break swept;
+            }
+            slices += 1;
+            assert!(slices < 64, "the incremental sweep loop must make progress");
+        };
+        assert!(
+            !swept.contains(&symbol.as_any().addr()),
+            "an incremental major must keep the symbol descriptor key alive"
+        );
+    }
+
+    #[test]
+    fn transition_only_symbol_keys_are_traced_and_barriered() {
+        let attrs = MapAttrs::new(true, true, true);
+        let mut map = Map::new_empty(None);
+        let roots = [map.as_any()];
+        let _ = crate::heap::with_heap_mut(|heap| heap.collect(&roots));
+        assert!(!map.as_any().is_young(), "the rooted map is old");
+
+        let symbol = Handle::new(crate::symbol::Symbol::new(None));
+        let child = map.add_transition(PropertyKey::Symbol(symbol), 0, attrs);
+        assert_ne!(
+            map.symbol_keys & SYMBOL_TRANSITION_KEY,
+            0,
+            "add_transition records the transition-symbol bit"
+        );
+        assert_eq!(
+            map.symbol_keys & SYMBOL_CACHE_KEY,
+            0,
+            "add_transition does not populate the transition cache"
+        );
+        assert_eq!(map.transition_cache.iter().flatten().count(), 0);
+
+        let mut visited = Vec::new();
+        Trace::trace(&*map, &mut |any| visited.push(any.addr()));
+        assert!(
+            visited.contains(&symbol.as_any().addr()),
+            "the transition-only symbol key is a traced edge"
+        );
+        assert!(
+            visited.contains(&child.as_any().addr()),
+            "the transition child is a traced edge"
+        );
+
+        let swept = crate::heap::with_heap_mut(|heap| heap.collect_minor(&[]));
+        assert!(
+            !swept.contains(&symbol.as_any().addr()),
+            "the transition-key barrier and trace keep the young symbol alive"
+        );
+        assert!(
+            !swept.contains(&child.as_any().addr()),
+            "the transition child survives the minor"
+        );
+    }
+
+    #[test]
+    fn minor_keeps_a_young_symbol_descriptor_on_an_old_map() {
+        let attrs = MapAttrs::new(true, true, true);
+        let mut map = Map::new_empty(None);
+        let roots = [map.as_any()];
+        let _ = crate::heap::with_heap_mut(|heap| heap.collect(&roots));
+        assert!(!map.as_any().is_young(), "the rooted map is old");
+        let symbol = Handle::new(crate::symbol::Symbol::new(None));
+        map.add_descriptor(PropertyKey::Symbol(symbol), 0, attrs);
+        let swept = crate::heap::with_heap_mut(|heap| heap.collect_minor(&[]));
+        assert!(
+            !swept.contains(&symbol.as_any().addr()),
+            "the barrier and descriptor-symbol trace keep the young symbol alive"
+        );
+        assert!(symbol.as_any().is_live());
     }
 }

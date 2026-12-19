@@ -505,8 +505,14 @@ pub struct EcmaFunction {
     pub prototype_pending: bool,
 }
 
-impl Trace for EcmaFunction {
-    fn trace(&self, visit: &mut dyn FnMut(GcAny)) {
+impl EcmaFunction {
+    /// Trace this record's fields, delegating its compiled-body edge to
+    /// `trace_body` so a root walk can deduplicate shared bodies.
+    pub(crate) fn trace_fields(
+        &self,
+        visit: &mut dyn FnMut(GcAny),
+        mut trace_body: impl FnMut(&std::rc::Rc<crate::ir::CompiledBody>, &mut dyn FnMut(GcAny)),
+    ) {
         self.name.trace(visit);
         // The realm box needs no edge here: `Agent::realms` holds every realm
         // the agent ever created and is never popped, so the realm is always a
@@ -546,7 +552,15 @@ impl Trace for EcmaFunction {
         self.declaring_script_or_module.trace(visit);
         // The compiled body embeds literal `Value`s (strings, bigints) in
         // its steps; they are heap edges.
-        self.ir.trace(visit);
+        if let Some(ir) = self.ir.as_ref() {
+            trace_body(ir, visit);
+        }
+    }
+}
+
+impl Trace for EcmaFunction {
+    fn trace(&self, visit: &mut dyn FnMut(GcAny)) {
+        self.trace_fields(visit, |ir, visit| ir.trace(visit));
     }
 }
 
@@ -758,6 +772,20 @@ impl FunctionTable {
     #[cfg(test)]
     pub(crate) fn values(&self) -> impl Iterator<Item = &EcmaFunction> + '_ {
         self.iter().map(|(_, data)| data)
+    }
+
+    /// `FunctionTable::trace`, but each distinct shared `CompiledBody` is
+    /// traced once per root walk (via `seen`).
+    pub(crate) fn trace_with_body_dedup(
+        &self,
+        visit: &mut dyn FnMut(GcAny),
+        seen: &mut crate::ir::TracedBodies,
+    ) {
+        for (_, data) in self.iter() {
+            data.trace_fields(visit, |ir, visit| {
+                crate::ir::trace_body_once(ir, seen, visit);
+            });
+        }
     }
 }
 

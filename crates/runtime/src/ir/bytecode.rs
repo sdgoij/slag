@@ -1444,8 +1444,17 @@ pub enum Step {
     ImportMeta,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Number of `Step::trace` calls on this thread (regression counter for the
+    /// per-body immutable edge cache).
+    static STEP_TRACE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Trace for Step {
     fn trace(&self, visit: &mut dyn FnMut(GcAny)) {
+        #[cfg(test)]
+        STEP_TRACE_COUNT.with(|count| count.set(count.get() + 1));
         match self {
             Step::Push(value) => value.trace(visit),
             Step::RegExpLiteral { pattern, flags } => {
@@ -2768,13 +2777,142 @@ impl CompiledBody {
     }
 }
 
+/// The identity of a `CompiledBody`'s immutable heap-edge set: the allocation
+/// address of its first non-empty immutable vector (`steps`, then `consts`,
+/// then `reg_ops`). A live body's `Vec`/`Box` allocation address is unique
+/// while it lives, survives moving the body value, and is released only after
+/// [`Drop for CompiledBody`] removes the cache entry; an all-empty body has no
+/// edges and shares key `0` harmlessly.
+fn compiled_body_edge_key(body: &CompiledBody) -> usize {
+    if !body.steps.is_empty() {
+        body.steps.as_ptr() as usize
+    } else if !body.consts.is_empty() {
+        body.consts.as_ptr() as usize
+    } else if let Some(ops) = body.reg_ops.as_deref()
+        && !ops.is_empty()
+    {
+        ops.as_ptr() as usize
+    } else {
+        0
+    }
+}
+
+/// Shared per-root-walk set of `CompiledBody` `Rc` identities already
+/// traced. Every closure record from one declaration site and the per-site
+/// body cache name the same `Rc<CompiledBody>`, so tracing the same body's
+/// immutable edge set once per root walk is equivalent (root multiplicity is
+/// not meaningful to marking).
+pub(crate) type TracedBodies =
+    std::collections::HashSet<usize, std::hash::BuildHasherDefault<crux::heap::FxHasher>>;
+
+/// Trace `body` once per `seen` set; a repeated `Rc` is skipped.
+#[inline]
+pub(crate) fn trace_body_once(
+    body: &std::rc::Rc<CompiledBody>,
+    seen: &mut TracedBodies,
+    visit: &mut dyn FnMut(GcAny),
+) {
+    if seen.insert(std::rc::Rc::as_ptr(body) as usize) {
+        body.trace(visit);
+    }
+}
+
+type BodyEdgeMap = std::collections::HashMap<
+    usize,
+    std::rc::Rc<[usize]>,
+    std::hash::BuildHasherDefault<crux::heap::FxHasher>,
+>;
+
+thread_local! {
+    /// Lazily collected heap-edge addresses per immutable compiled body (see
+    /// [`compiled_body_edge_key`]). Thread-local because the GC heap and every
+    /// `CompiledBody` are single-threaded (`Rc`), and the entry is removed on
+    /// the body's drop so a later body reusing the allocation address starts
+    /// fresh.
+    static BODY_EDGE_CACHE: std::cell::RefCell<BodyEdgeMap> =
+        std::cell::RefCell::new(std::collections::HashMap::default());
+}
+
+impl Drop for CompiledBody {
+    fn drop(&mut self) {
+        let key = compiled_body_edge_key(self);
+        let _ = BODY_EDGE_CACHE.try_with(|cache| {
+            if let Ok(mut map) = cache.try_borrow_mut() {
+                map.remove(&key);
+            } else {
+                // The trace path only borrows this cell for a lookup/clone and
+                // drops the guard before emitting edges, so dropping a body
+                // while it is borrowed is impossible; fail loudly in debug
+                // builds if a future path breaks that invariant (the stale
+                // key would otherwise survive).
+                debug_assert!(
+                    false,
+                    "CompiledBody dropped while BODY_EDGE_CACHE is borrowed"
+                );
+            }
+        });
+    }
+}
+
+/// Trace a body's immutable vectors directly (uncached), the exact edge set
+/// [`CompiledBody::trace`]'s cache stores.
+fn trace_compiled_body_immutable(body: &CompiledBody, visit: &mut dyn FnMut(GcAny)) {
+    body.steps.trace(visit);
+    // The per-body constant pool is the only edge that keeps a pooled
+    // literal's box alive: a `Step::PushConst` holds an index, not the value.
+    body.consts.trace(visit);
+    // The whole-body program's constants are the same `Value`s its steps
+    // carry, but trace them where the program actually lives: a run holds no
+    // other edge to the op array.
+    if let Some(ops) = body.reg_ops.as_deref() {
+        for op in ops {
+            trace_leaf_op_heaps(op, visit);
+        }
+    }
+}
+
 impl Trace for CompiledBody {
     fn trace(&self, visit: &mut dyn FnMut(GcAny)) {
-        self.steps.trace(visit);
-        // The per-body constant pool is the only edge that keeps a pooled
-        // literal's box alive: a `Step::PushConst` holds an index, not the
-        // value.
-        self.consts.trace(visit);
+        // `steps`, `consts`, and `reg_ops` are immutable after compilation, so
+        // their heap edges are collected once and then only revisited by
+        // address. This is exactly the set `Step`/`Value`/`LeafOp` tracing
+        // would emit (deduplicated: marking is set semantics).
+        let key = compiled_body_edge_key(self);
+        // `try_with`/`try_borrow`: during TLS teardown the cache is gone, and
+        // a re-entrant borrow must never panic a trace; both fall back to the
+        // direct (uncached) walk.
+        let cached = BODY_EDGE_CACHE.try_with(|cache| {
+            cache
+                .try_borrow()
+                .ok()
+                .and_then(|map| map.get(&key).cloned())
+        });
+        match cached {
+            Ok(Some(edges)) => {
+                for &addr in edges.iter() {
+                    visit(GcAny::from_addr(addr));
+                }
+            }
+            Ok(None) => {
+                let mut collected: Vec<usize> = Vec::new();
+                {
+                    let mut collect = |any: GcAny| collected.push(any.addr());
+                    trace_compiled_body_immutable(self, &mut collect);
+                }
+                collected.sort_unstable();
+                collected.dedup();
+                let edges: std::rc::Rc<[usize]> = collected.into();
+                let _ = BODY_EDGE_CACHE.try_with(|cache| {
+                    if let Ok(mut map) = cache.try_borrow_mut() {
+                        map.insert(key, std::rc::Rc::clone(&edges));
+                    }
+                });
+                for &addr in edges.iter() {
+                    visit(GcAny::from_addr(addr));
+                }
+            }
+            Err(_) => trace_compiled_body_immutable(self, visit),
+        }
         // The capture context's shared names table is allocated on the body's
         // first call and reused by every activation, so the body's cache is the
         // only edge that keeps it alive.
@@ -2782,14 +2920,6 @@ impl Trace for CompiledBody {
             && let Some(shared) = scope.context_names_shared.get()
         {
             shared.trace(visit);
-        }
-        // The whole-body program's constants are the same `Value`s its steps
-        // carry, but trace them where the program actually lives: a run holds
-        // no other edge to the op array.
-        if let Some(ops) = self.reg_ops.as_deref() {
-            for op in ops {
-                trace_leaf_op_heaps(op, visit);
-            }
         }
         // A call site retains its first callee as a `Value` so the callee
         // function (and thus its box) stays alive: compiled `Op::GuardCallee`
@@ -3563,4 +3693,165 @@ pub(crate) fn for_in_cache_put(
         keys,
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod trace_tests {
+    use super::*;
+    use crux::heap::{GcAny, RootSource, Trace, register_root_source, with_heap_mut};
+
+    thread_local! {
+        static ROOTED_TEST_BODY: std::cell::RefCell<Option<*const CompiledBody>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    struct BodyRootSource;
+
+    impl RootSource for BodyRootSource {
+        fn roots(&self, visit: &mut dyn FnMut(GcAny)) {
+            let _ = ROOTED_TEST_BODY.try_with(|slot| {
+                if let Ok(slot) = slot.try_borrow() {
+                    if let Some(body) = *slot {
+                        // SAFETY: the test keeps the `CompiledBody` alive on
+                        // its stack until `BodyRootGuard` clears the slot.
+                        unsafe { (&*body).trace(visit) };
+                    }
+                } else {
+                    crux::heap::note_aborted_trace();
+                }
+            });
+        }
+    }
+
+    static BODY_ROOT_SOURCE: BodyRootSource = BodyRootSource;
+
+    struct BodyRootGuard;
+
+    impl BodyRootGuard {
+        fn install(body: &CompiledBody) -> Self {
+            register_root_source(&BODY_ROOT_SOURCE);
+            ROOTED_TEST_BODY.with(|slot| {
+                *slot.borrow_mut() = Some(body as *const CompiledBody);
+            });
+            Self
+        }
+    }
+
+    impl Drop for BodyRootGuard {
+        fn drop(&mut self) {
+            let _ = ROOTED_TEST_BODY.try_with(|slot| {
+                if let Ok(mut slot) = slot.try_borrow_mut() {
+                    *slot = None;
+                }
+            });
+        }
+    }
+
+    fn direct_immutable_edges(body: &CompiledBody) -> Vec<usize> {
+        let mut edges = Vec::new();
+        let mut collect = |any: GcAny| edges.push(any.addr());
+        body.steps.trace(&mut collect);
+        body.consts.trace(&mut collect);
+        if let Some(ops) = body.reg_ops.as_deref() {
+            for op in ops {
+                trace_leaf_op_heaps(op, &mut collect);
+            }
+        }
+        edges.sort_unstable();
+        edges.dedup();
+        edges
+    }
+
+    fn trace_body(body: &CompiledBody) -> Vec<usize> {
+        let mut visited = Vec::new();
+        Trace::trace(body, &mut |any: GcAny| visited.push(any.addr()));
+        visited.sort_unstable();
+        visited
+    }
+
+    fn fresh_body() -> CompiledBody {
+        let program = parser::parse_script(
+            "var s = 'alpha'; var t = 'beta';\n\
+             function f(x) { var r = s; for (var i = 0; i < x; i++) { r = r + t; } return r; }\n\
+             f(2);",
+        )
+        .expect("parse");
+        compile_statements(&program.body, false, false, false).expect("compile")
+    }
+
+    /// The immutable edge cache is built by scanning steps once, then reused
+    /// without touching `Step::trace`, and emits exactly the edges direct
+    /// tracing does.
+    #[test]
+    fn compiled_body_trace_cache_skips_step_rescans_and_matches_edges() {
+        let body = fresh_body();
+        let expected = direct_immutable_edges(&body);
+        assert!(!expected.is_empty(), "the script has literal heap edges");
+
+        STEP_TRACE_COUNT.with(|count| count.set(0));
+        let first = trace_body(&body);
+        assert_eq!(
+            STEP_TRACE_COUNT.with(|count| count.get()),
+            body.steps.len(),
+            "the first trace builds the cache by scanning every step once"
+        );
+        assert_eq!(first, expected);
+
+        STEP_TRACE_COUNT.with(|count| count.set(0));
+        let second = trace_body(&body);
+        assert_eq!(
+            STEP_TRACE_COUNT.with(|count| count.get()),
+            0,
+            "a cached trace must not rescan the step list"
+        );
+        assert_eq!(second, expected);
+    }
+
+    /// The boxes referenced only from the body's immutable steps/consts stay
+    /// live across minor, incremental major, and full major collections when
+    /// the collector traces the body through the registered root source (the
+    /// cached `CompiledBody::trace` path).
+    #[test]
+    fn compiled_body_edges_survive_minor_incremental_and_major_gc() {
+        let body = fresh_body();
+        let expected = trace_body(&body);
+        assert!(!expected.is_empty());
+        let _rooted = BodyRootGuard::install(&body);
+        // The cache is warm from `trace_body`; every collection below re-traces
+        // the body via the root source and must use the cached edge list.
+        STEP_TRACE_COUNT.with(|count| count.set(0));
+
+        let swept = with_heap_mut(|heap| heap.collect_minor(&[]));
+        for addr in &expected {
+            assert!(!swept.contains(addr), "minor swept body edge {addr:#x}");
+        }
+
+        let mut no_hook = |_dead: &[usize], _retain: &mut dyn FnMut(GcAny)| {};
+        let mut slices = 0;
+        let swept = loop {
+            if let Some(swept) =
+                with_heap_mut(|heap| heap.collect_incremental(&[], usize::MAX, false, &mut no_hook))
+            {
+                break swept;
+            }
+            slices += 1;
+            assert!(slices < 64, "the incremental sweep loop must make progress");
+        };
+        for addr in &expected {
+            assert!(
+                !swept.contains(addr),
+                "incremental major swept body edge {addr:#x}"
+            );
+        }
+
+        let swept = with_heap_mut(|heap| heap.collect(&[]));
+        for addr in &expected {
+            assert!(!swept.contains(addr), "major swept body edge {addr:#x}");
+        }
+        assert_eq!(
+            STEP_TRACE_COUNT.with(|count| count.get()),
+            0,
+            "the collection root walks must use the cached edge list"
+        );
+    }
 }

@@ -1692,9 +1692,16 @@ impl Trace for AgentRoots {
         } else {
             crux::heap::note_aborted_trace();
         }
+        // Every closure record from one declaration site and the per-site
+        // body cache share one `Rc<CompiledBody>`; tracing a shared body once
+        // per root walk emits the same edge set as tracing it per reference
+        // (root multiplicity is irrelevant to marking). Mutable body edges
+        // (`scope`'s lazy names table, feedback, spec) are still emitted on
+        // that call.
+        let mut seen_bodies = crate::ir::TracedBodies::default();
         if let Ok(bodies) = self.compiled_bodies.try_borrow() {
             for entry in bodies.values() {
-                entry.compiled.trace(visit);
+                crate::ir::trace_body_once(&entry.compiled, &mut seen_bodies, visit);
             }
         } else {
             crux::heap::note_aborted_trace();
@@ -1704,7 +1711,7 @@ impl Trace for AgentRoots {
                 // The key's first slot is the source identity, which holds no
                 // edge; the text after it does.
                 key.1.trace(visit);
-                body.trace(visit);
+                crate::ir::trace_body_once(body, &mut seen_bodies, visit);
             }
         } else {
             crux::heap::note_aborted_trace();
@@ -1721,7 +1728,11 @@ impl Trace for AgentRoots {
         self.shadow_realms.trace(visit);
         self.shadow_wrapped.trace(visit);
         self.shadow_handlers.trace(visit);
-        self.ecma_functions.trace(visit);
+        if let Ok(functions) = self.ecma_functions.try_borrow() {
+            functions.trace_with_body_dedup(visit, &mut seen_bodies);
+        } else {
+            crux::heap::note_aborted_trace();
+        }
         self.dataview_data.trace(visit);
         for cell in self.array_element_value_cells.iter() {
             if let Some(cell) = cell.get() {

@@ -462,16 +462,38 @@ fn block_stores(func: &Function, b: BlockId, slot: u32) -> bool {
 
 /// The "assigned on every path" dataflow: `reach_in[b]` is true when every path
 /// from the entry to `b` passed a store of `slot`.
+///
+/// This is a must-assignment analysis, so the solution is the greatest
+/// fixpoint: initialize optimistically (true) and refine downward. A least
+/// fixpoint started from false gets stuck on a cycle that has no store of its
+/// own — a nested loop's header and latch require each other to be true, so
+/// they never rise from false even though the path into the cycle is
+/// store-reached, refusing the outer loop's counter and accumulator.
 fn store_reach(func: &Function, slot: u32, preds: &[Vec<BlockId>]) -> Vec<bool> {
     let n = func.block_count();
     let entry = func.entry() as usize;
+    let reachable = reachable_from_entry(func, n);
     let mut reach_in = vec![true; n];
-    let mut reach_out = vec![false; n];
+    let mut reach_out = vec![true; n];
     reach_in[entry] = false;
+    reach_out[entry] = block_stores(func, entry as BlockId, slot);
+    // An unreachable block is on no path from the entry; keep its `reach_in`
+    // false so a load it holds refuses promotion (the dominator-tree rename
+    // never visits it), while its own store can still reach downstream blocks
+    // conservatively as it did before.
+    for b in 0..n {
+        if !reachable[b] {
+            reach_in[b] = false;
+            reach_out[b] = block_stores(func, b as BlockId, slot);
+        }
+    }
     loop {
         let mut changed = false;
         for b in 0..n {
-            let rin = if b == entry || preds[b].is_empty() {
+            if !reachable[b] {
+                continue;
+            }
+            let rin = if b == entry {
                 false
             } else {
                 preds[b].iter().all(|&p| reach_out[p as usize])
@@ -487,6 +509,28 @@ fn store_reach(func: &Function, slot: u32, preds: &[Vec<BlockId>]) -> Vec<bool> 
             return reach_in;
         }
     }
+}
+
+/// Blocks reachable from the entry by walking terminators.
+fn reachable_from_entry(func: &Function, n: usize) -> Vec<bool> {
+    let entry = func.entry();
+    let mut reachable = vec![false; n];
+    if (entry as usize) >= n {
+        return reachable;
+    }
+    let mut stack = vec![entry];
+    reachable[entry as usize] = true;
+    while let Some(b) = stack.pop() {
+        if let Some(term) = func.block(b).term.as_ref() {
+            for to in term_successors(term) {
+                if (to as usize) < n && !reachable[to as usize] {
+                    reachable[to as usize] = true;
+                    stack.push(to);
+                }
+            }
+        }
+    }
+    reachable
 }
 
 /// Whether every load of `slot` is store-reached, and each store/load has the
@@ -1042,5 +1086,271 @@ mod tests {
             b.term(e, Term::Return(Some(t)));
         }
         assert!(!run(&mut func));
+    }
+
+    #[test]
+    fn promotes_outer_counter_and_accumulator_across_a_nested_loop() {
+        // `i = 0; acc = 0; while (i < 10) { j = 0; while (j < 10) { j = j + 1; }
+        //  acc = acc + 1; i = i + 1; } return acc;`
+        // The inner loop stores neither `i` nor `acc`, so a least-fixpoint
+        // must-analysis stalls on the inner header/latch cycle and refuses the
+        // outer slots; the greatest fixpoint keeps them store-reached.
+        let mut func = Function::new();
+        let e = func.entry();
+        let outer_h;
+        let outer_body;
+        let inner_h;
+        let inner_body;
+        let outer_latch;
+        let outer_exit;
+        {
+            let mut b = Builder::new(&mut func);
+            let zero = b.emit(
+                e,
+                Op::Const,
+                &[],
+                Type::Number,
+                Effects::pure(),
+                Imm::Float(0.0),
+            );
+            store(&mut b, e, 2, zero);
+            store(&mut b, e, 3, zero);
+
+            outer_h = b.block();
+            outer_body = b.block();
+            inner_h = b.block();
+            inner_body = b.block();
+            outer_latch = b.block();
+            outer_exit = b.block();
+            b.term(
+                e,
+                Term::Jump {
+                    target: outer_h,
+                    args: vec![],
+                },
+            );
+
+            // outer header: while (i < 10)
+            let i = load(&mut b, outer_h, 2);
+            let ten = b.emit(
+                outer_h,
+                Op::Const,
+                &[],
+                Type::Number,
+                Effects::pure(),
+                Imm::Float(10.0),
+            );
+            let cond = b.emit(
+                outer_h,
+                Op::Lt,
+                &[i, ten],
+                Type::Bool,
+                Effects::call(),
+                Imm::None,
+            );
+            b.term(
+                outer_h,
+                Term::Branch {
+                    cond,
+                    then_block: outer_body,
+                    then_args: vec![],
+                    else_block: outer_exit,
+                    else_args: vec![],
+                },
+            );
+
+            // outer body: j = 0; enter the inner loop
+            let jzero = b.emit(
+                outer_body,
+                Op::Const,
+                &[],
+                Type::Number,
+                Effects::pure(),
+                Imm::Float(0.0),
+            );
+            store(&mut b, outer_body, 4, jzero);
+            b.term(
+                outer_body,
+                Term::Jump {
+                    target: inner_h,
+                    args: vec![],
+                },
+            );
+
+            // inner header: while (j < 10)
+            let j = load(&mut b, inner_h, 4);
+            let ten2 = b.emit(
+                inner_h,
+                Op::Const,
+                &[],
+                Type::Number,
+                Effects::pure(),
+                Imm::Float(10.0),
+            );
+            let cond2 = b.emit(
+                inner_h,
+                Op::Lt,
+                &[j, ten2],
+                Type::Bool,
+                Effects::call(),
+                Imm::None,
+            );
+            b.term(
+                inner_h,
+                Term::Branch {
+                    cond: cond2,
+                    then_block: inner_body,
+                    then_args: vec![],
+                    else_block: outer_latch,
+                    else_args: vec![],
+                },
+            );
+
+            // inner body: j = j + 1
+            let jj = load(&mut b, inner_body, 4);
+            let one = b.emit(
+                inner_body,
+                Op::Const,
+                &[],
+                Type::Number,
+                Effects::pure(),
+                Imm::Float(1.0),
+            );
+            let jnext = b.emit(
+                inner_body,
+                Op::Add,
+                &[jj, one],
+                Type::Number,
+                Effects::call(),
+                Imm::None,
+            );
+            store(&mut b, inner_body, 4, jnext);
+            b.term(
+                inner_body,
+                Term::Jump {
+                    target: inner_h,
+                    args: vec![],
+                },
+            );
+
+            // outer latch: acc = acc + 1; i = i + 1
+            let acc = load(&mut b, outer_latch, 3);
+            let one2 = b.emit(
+                outer_latch,
+                Op::Const,
+                &[],
+                Type::Number,
+                Effects::pure(),
+                Imm::Float(1.0),
+            );
+            let acc_next = b.emit(
+                outer_latch,
+                Op::Add,
+                &[acc, one2],
+                Type::Number,
+                Effects::call(),
+                Imm::None,
+            );
+            store(&mut b, outer_latch, 3, acc_next);
+            let ii = load(&mut b, outer_latch, 2);
+            let one3 = b.emit(
+                outer_latch,
+                Op::Const,
+                &[],
+                Type::Number,
+                Effects::pure(),
+                Imm::Float(1.0),
+            );
+            let i_next = b.emit(
+                outer_latch,
+                Op::Add,
+                &[ii, one3],
+                Type::Number,
+                Effects::call(),
+                Imm::None,
+            );
+            store(&mut b, outer_latch, 2, i_next);
+            b.term(
+                outer_latch,
+                Term::Jump {
+                    target: outer_h,
+                    args: vec![],
+                },
+            );
+
+            // outer exit
+            let out = load(&mut b, outer_exit, 3);
+            b.term(outer_exit, Term::Return(Some(out)));
+        }
+        assert!(run(&mut func));
+        assert_eq!(verify(&func), Ok(()));
+        assert!(!has_slot_access(&func, 2), "outer counter promotes");
+        assert!(!has_slot_access(&func, 3), "accumulator promotes");
+        assert!(!has_slot_access(&func, 4), "inner counter promotes");
+        assert_eq!(
+            func.block(outer_h).params.len(),
+            2,
+            "the outer counter and accumulator each get a loop-carried phi"
+        );
+    }
+
+    #[test]
+    fn leaves_a_conditionally_stored_slot_unpromoted() {
+        // `var t; if (c) t = 1; return t;` — the else path reaches the load with
+        // no prior store, so the must-assignment analysis must not promote.
+        let mut func = Function::new();
+        let e = func.entry();
+        let join;
+        {
+            let mut b = Builder::new(&mut func);
+            let cond = b.emit(
+                e,
+                Op::Const,
+                &[],
+                Type::Bool,
+                Effects::pure(),
+                Imm::Bool(true),
+            );
+            let then = b.block();
+            let els = b.block();
+            join = b.block();
+            b.term(
+                e,
+                Term::Branch {
+                    cond,
+                    then_block: then,
+                    then_args: vec![],
+                    else_block: els,
+                    else_args: vec![],
+                },
+            );
+            let one = b.emit(
+                then,
+                Op::Const,
+                &[],
+                Type::Number,
+                Effects::pure(),
+                Imm::Float(1.0),
+            );
+            store(&mut b, then, 2, one);
+            b.term(
+                then,
+                Term::Jump {
+                    target: join,
+                    args: vec![],
+                },
+            );
+            b.term(
+                els,
+                Term::Jump {
+                    target: join,
+                    args: vec![],
+                },
+            );
+            let t = load(&mut b, join, 2);
+            b.term(join, Term::Return(Some(t)));
+        }
+        assert!(!run(&mut func));
+        assert!(has_slot_access(&func, 2));
     }
 }

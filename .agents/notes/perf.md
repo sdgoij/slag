@@ -1462,3 +1462,43 @@ Measured 2026-12-18 on the VM (`/root/slag-nested4` = `da26b1b5` vs
   expansions and stack maps, then E4 work/cost admission model. Parallel
   bounded tracks from E2: call/helper lowering, member/object fast paths, and
   GC trace of immutable `Step`/`CompiledBody`/`Map` (pdfjs 37%).
+
+  ## 2026-12-19 — Phase 4 A1: mem2reg store_reach greatest fixpoint
+
+  - `mem2reg::store_reach` is a must-assignment analysis but was computing a
+    least fixpoint (bottom-init AND); switched to the greatest fixpoint
+    (optimistic true, entry false, unreachable-from-entry blocks forced false
+    via DFS). Outer loop counters/accumulators now promote on nested loops;
+    tests cover nested-loop phi promotion and conditional-store refusal.
+  - Gates: crux 354, runtime 1301, jit 459, aarch64 check, corpus 83 rows
+    `mismatches=0`, GC-stress sweeps 33/33 + 25/25, fmt/clippy clean.
+  - Combined VM A/B with the GC-trace slice (`/root/slag-main-audit` ->
+    `/root/slag-a1gc-cand`): non-pdfjs rows flat/within noise (navier +0.3%,
+    gbemu +0.2%, box2d -2.5% bimodal, deltablue -0.9%, raytrace -0.9%). A1's
+    own benefit is expected once A2/A3 remove the guard-flush/typing blockers;
+    no isolated speed claim yet.
+
+  ## 2026-12-19 — GC trace: immutable body edge cache, root dedup, map key flags
+
+  - `CompiledBody::trace` caches the immutable heap-edge list of
+    steps/consts/reg_ops in a thread-local table keyed by the first vector's
+    allocation identity (`Drop` removes the entry; TLS `try_with` falls back to
+    direct tracing); mutable edges (scope/feedback/spec) are traced every time.
+  - `AgentRoots::trace` walks each shared `Rc<CompiledBody>` once per root walk
+    across `compiled_bodies`, `script_bodies`, and `ecma_functions`; standalone
+    `EcmaFunction`/`FunctionTable` tracing stays unchanged.
+  - `Map` records whether symbols exist in descriptors/transitions/transition
+    cache in its padding (`symbol_keys: u8`, `_reserved` 20->19; payload 288
+    and `Map::id` offset 216 unchanged), so `Map::trace` skips key scans when no
+    symbol keys exist; flags are inherited on forks and set at every symbol
+    insertion site.
+  - Gates: crux 354, runtime 1301, jit 459, aarch64 check, corpus 83 rows
+    `mismatches=0`, GC-stress sweeps 33/33 + 25/25, fmt/clippy clean.
+  - VM (`/root/slag-main-audit` -> `/root/slag-a1gc-cand`, combined with A1):
+    pdfjs jit 3-rep **+45.4% median / +36.5% min (3/3; wall 4.80 -> 3.41 s)**, 
+    `--gc-trace` minor avg 1329 -> 894 us / max 11868 -> 2785 us, major avg
+    2968 -> 1330 us / max 12278 -> 2859 us at identical collection counts;
+    profile GC/trace self 37.17% -> 10.36%, `Step::trace` 20.25% -> 0.06%,
+    `CompiledBody::trace` 5.04% -> 2.81%, `Map::trace` 4.90% -> 0.53%,
+    cycles 22.01e9 -> 13.64e9. Other rows flat/within noise (navier +0.3%,
+    gbemu +0.2%, box2d -2.5% bimodal, deltablue -0.9%, raytrace -0.9%).

@@ -745,3 +745,28 @@ jump TDZ checks, per-step optional-chain `JumpIfNullishKeep` stack contract, and
    box2d), member/object fast paths (raytrace/gbemu), and GC trace work
    (pdfjs immutable `Step`/`CompiledBody`/`Map` tracing, 37%). Each is a
    separate bounded program; do not fold into the opt pass fixes.
+
+- **A1 landed 2026-12-19**: `mem2reg::store_reach` switched to a true
+  greatest-fixpoint must-assignment (optimistic true, entry fixed false,
+  unreachable-from-entry blocks forced false via a DFS); tests cover nested
+  outer counter/accumulator promotion and conditional-store soundness.
+  Gates: crux 354, runtime 1301, jit 459, aarch64 check, corpus 83 rows
+  `mismatches=0`, GC-stress sweeps 33/33 + 25/25, fmt/clippy clean. No
+  isolated speed claim yet (combined VM run with GC trace slice was flat on
+  non-pdfjs rows; promotes more opt slots, measured after A2/A3).
+- **GC trace slice landed 2026-12-19**: `CompiledBody` caches its immutable
+  heap-edge list (steps/consts/reg_ops) keyed by first vector allocation with
+  `Drop` cleanup and TLS `try_with` fallback (mutable scope/feedback/spec
+  traced every time); `AgentRoots::trace` dedups shared `Rc<CompiledBody>` per
+  root walk; `Map` tracks symbol-key presence in its padding (size/id offsets
+  unchanged) so `Map::trace` skips key scans when no symbol keys exist.
+  VM combined run (`/root/slag-main-audit` -> `/root/slag-a1gc-cand`): pdfjs
+  +45.4% median / +36.5% min (3/3; wall 4.80 -> 3.41 s); `--gc-trace` minor
+  avg 1329 -> 894 µs / max 11868 -> 2785 µs, major avg 2968 -> 1330 µs /
+  max 12278 -> 2859 µs at identical collection counts; profile GC/trace self
+  37.17% -> 10.36%, `Step::trace` 20.25% -> 0.06%, `CompiledBody::trace`
+  5.04% -> 2.81%, `Map::trace` 4.90% -> 0.53%, cycles 22.01e9 -> 13.64e9.
+  Other rows flat/within noise (navier +0.3%, gbemu +0.2%, box2d -2.5%
+  bimodal, deltablue -0.9%, raytrace -0.9%). Gates: crux 354, runtime 1301,
+  jit 459, aarch64 check, corpus 83 rows `mismatches=0`, GC-stress sweeps
+  33/33 + 25/25, fmt/clippy clean. Next: A2 deopt-only guard flushes.
