@@ -894,6 +894,21 @@ pub struct JitCallContext {
     /// its call-site map. `u64::MAX` = no site (the interpreter funnel does not
     /// write it).
     pub spec_step: u64,
+    /// C4a: the realm snapshot captured once at the top-level activation and
+    /// inherited by every nested certified context. The realm is invariant for
+    /// the duration of a top-level JIT run, so nested calls read these words
+    /// instead of re-resolving `agent.current_realm()` per call. A cross-realm
+    /// nested context recomputes `realm_string_bits` for its own callee realm
+    /// (see `certified_lane_inline`); the other words remain the parent's.
+    pub realm_intrinsic_bits: *const u64,
+    pub realm_apply_bits: u64,
+    pub realm_call_bits: u64,
+    pub realm_string_bits: u64,
+    /// C4a: the diagnostic on-switches resolved once at the top-level
+    /// activation (`SLAG_LANE_STATS` / `SLAG_BODY_STATS`). The lane takes them
+    /// from the inherited context instead of re-reading the atomics per call.
+    pub lane_stats_on: bool,
+    pub body_stats_on: bool,
 }
 
 /// The offset of [`JitCallContext::spec_step`], stored by the compiled
@@ -2688,7 +2703,7 @@ pub fn dump_member_stats() {
 /// run. That is the number to justify (or rule out) the C1 rework before
 /// touching the §21 traps. Inert unless the variable is set; samples one call
 /// in `SAMPLE_INTERVAL` so the `Instant::now` cost does not move the reading.
-mod lane_stats {
+pub(crate) mod lane_stats {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     const SAMPLE_INTERVAL: u64 = 1024;
@@ -2745,12 +2760,11 @@ mod lane_stats {
         }
     }
 
-    /// Read the on-switch once and count the call, deciding whether this one is
-    /// timed. Returns `(on, sample_t0, mark)`; `on` lets the caller avoid
-    /// re-reading the atomic at its own `note_cached` site.
+    /// Count the call and decide whether this one is timed, using the on-switch
+    /// the caller resolved once at the top-level activation. Returns
+    /// `(on, sample_t0, mark)`; when off the timing atomics are untouched.
     #[inline]
-    pub fn begin() -> (bool, Option<u64>, Option<u64>) {
-        let on = on();
+    pub fn begin_with(on: bool) -> (bool, Option<u64>, Option<u64>) {
         if on && tick() {
             let first = now();
             (true, Some(first), Some(first))
@@ -2862,7 +2876,7 @@ pub fn dump_lane_stats() {
 /// slow — a diagnostic run, not a timing one — and inert unless the variable is
 /// set. `body_site` is opaque (a registration id); the frame size and call
 /// count are printed to help identify the body.
-mod body_stats {
+pub(crate) mod body_stats {
     use std::cell::RefCell;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -3801,7 +3815,7 @@ fn certified_lane_inline<const CONSTRUCT: bool>(
     let callee_value = Value::from_bits(callee);
     // C1 measurement: time the frame build (everything above `entry`) on a
     // sampled basis. See `lane_stats`.
-    let (stats_on, sample_t0, mut mark) = lane_stats::begin();
+    let (stats_on, sample_t0, mut mark) = lane_stats::begin_with(ctx.lane_stats_on);
     let agent = unsafe { &mut *ctx.agent };
     if agent.jit_depth >= MAX_JIT_DEPTH || agent.is_terminating() {
         return Ok(None);
@@ -4087,12 +4101,12 @@ fn certified_lane_inline<const CONSTRUCT: bool>(
     let stack_ptr = unsafe { buf_ptr.add(frame_len) } as *mut c_void;
     let (apply_builtin_bits, call_builtin_bits) =
         if cached.map_or(body.has_call_apply, |c| c.has_call_apply != 0) {
-            call_apply_intrinsic_bits(agent)
+            (ctx.realm_apply_bits, ctx.realm_call_bits)
         } else {
             (0, 0)
         };
     let intrinsic_bits = if cached.map_or(body.has_call_intrinsic, |c| c.has_call_intrinsic != 0) {
-        realm_intrinsic_bits_ptr(agent)
+        ctx.realm_intrinsic_bits
     } else {
         ZERO_INTRINSIC_BITS.as_ptr()
     };
@@ -4106,10 +4120,11 @@ fn certified_lane_inline<const CONSTRUCT: bool>(
     // shares the snapshot the caller's context already holds — re-resolving
     // it here is a realm lookup and a cache probe on every nested call. The
     // globals are the realm identity the lane already resolved (the callee's
-    // `realm.global_object` against the parent context's).
+    // `realm.global_object` against the parent context's); a cross-realm
+    // callee recomputes it from the agent's current realm instead.
     let string_prototype_bits =
-        if global.as_ptr() as *mut c_void == ctx.global_object && ctx.string_prototype_bits != 0 {
-            ctx.string_prototype_bits
+        if global.as_ptr() as *mut c_void == ctx.global_object && ctx.realm_string_bits != 0 {
+            ctx.realm_string_bits
         } else {
             string_prototype_bits(agent)
         };
@@ -4170,13 +4185,19 @@ fn certified_lane_inline<const CONSTRUCT: bool>(
         gc_ticks: JIT_GC_PROBE_INTERVAL,
         alloc_count: ctx.alloc_count,
         spec_step: u64::MAX,
+        realm_intrinsic_bits: ctx.realm_intrinsic_bits,
+        realm_apply_bits: ctx.realm_apply_bits,
+        realm_call_bits: ctx.realm_call_bits,
+        realm_string_bits: string_prototype_bits,
+        lane_stats_on: ctx.lane_stats_on,
+        body_stats_on: ctx.body_stats_on,
     };
     agent.jit_depth += 1;
     lane_stats::lap(&mut mark, lane_stats::PH_CTX);
     if let Some(t0) = sample_t0 {
         lane_stats::note_pre(lane_stats::now().wrapping_sub(t0));
     }
-    let body_stats_on = body_stats::on();
+    let body_stats_on = ctx.body_stats_on;
     if body_stats_on {
         body_stats::enter(
             function.body_site(),
@@ -9305,6 +9326,34 @@ pub(crate) fn realm_intrinsic_bits_ptr(agent: &Agent) -> *const u64 {
     realm.intrinsics.intrinsic_bits_ptr()
 }
 
+/// C4a: the realm words a top-level JIT context snapshots once and nested
+/// certified contexts inherit. The realm is invariant for the duration of a
+/// top-level run, so resolving these at every nested call was redundant work.
+#[derive(Clone, Copy)]
+pub(crate) struct RealmSnapshot {
+    pub realm_intrinsic_bits: *const u64,
+    pub realm_apply_bits: u64,
+    pub realm_call_bits: u64,
+    pub realm_string_bits: u64,
+}
+
+impl RealmSnapshot {
+    /// Resolve the running realm's intrinsic bits once. When no realm is
+    /// current this preserves each field's existing fallback: `(0, 0)` apply
+    /// bits, the static zero array for intrinsics, and `0` for the string
+    /// prototype word.
+    #[inline]
+    pub(crate) fn capture(agent: &Agent) -> Self {
+        let (realm_apply_bits, realm_call_bits) = call_apply_intrinsic_bits(agent);
+        Self {
+            realm_intrinsic_bits: realm_intrinsic_bits_ptr(agent),
+            realm_apply_bits,
+            realm_call_bits,
+            realm_string_bits: string_prototype_bits(agent),
+        }
+    }
+}
+
 /// The static zeros pointer a context uses when the body has no
 /// `CallIntrinsic` site (never dereferenced).
 pub fn zero_intrinsic_bits_ptr() -> *const u64 {
@@ -9407,19 +9456,23 @@ pub(crate) fn run_jit_body(
         let current = agent.running_context()?.lexical_environment;
         Vm::global_reads_are_unshadowed(current, &ir.ident_names)
     };
-    // M10: the compiled `CallApply` fast path compares the member-read
-    // result against the realm's intrinsic — snapshot the bits per run (a
-    // body with no apply site skips the realm read entirely).
+    // M10/C4a: snapshot the realm once per top-level run (apply/call/intrinsic
+    // words and %String.prototype%); nested certified contexts inherit these
+    // instead of re-resolving the realm per call. A body with no apply/intrinsic
+    // site still leaves the ctx fields at the identity-check-disabling values.
+    let realm = RealmSnapshot::capture(agent);
     let (apply_builtin_bits, call_builtin_bits) = if ir.has_call_apply {
-        call_apply_intrinsic_bits(agent)
+        (realm.realm_apply_bits, realm.realm_call_bits)
     } else {
         (0, 0)
     };
     let intrinsic_bits = if ir.has_call_intrinsic {
-        realm_intrinsic_bits_ptr(agent)
+        realm.realm_intrinsic_bits
     } else {
         ZERO_INTRINSIC_BITS.as_ptr()
     };
+    let lane_stats_on = lane_stats::on();
+    let body_stats_on = body_stats::on();
     drop(_prep);
     let mut ctx = {
         let _p = if small {
@@ -9455,7 +9508,7 @@ pub(crate) fn run_jit_body(
             apply_builtin_bits,
             call_builtin_bits,
             intrinsic_bits,
-            string_prototype_bits: string_prototype_bits(agent),
+            string_prototype_bits: realm.realm_string_bits,
             dispatch_value: 0,
             suspension: None,
             suspend_sp: 0,
@@ -9468,6 +9521,12 @@ pub(crate) fn run_jit_body(
             gc_ticks: JIT_GC_PROBE_INTERVAL,
             alloc_count: crux::heap::alloc_counter_ptr(),
             spec_step: u64::MAX,
+            realm_intrinsic_bits: realm.realm_intrinsic_bits,
+            realm_apply_bits: realm.realm_apply_bits,
+            realm_call_bits: realm.realm_call_bits,
+            realm_string_bits: realm.realm_string_bits,
+            lane_stats_on,
+            body_stats_on,
         }
     };
     // Register the vm (its trace covers `vm.frame` and `vm.stack`, which
@@ -9767,18 +9826,21 @@ pub(crate) fn run_jit_resume(
         let current = agent.running_context()?.lexical_environment;
         Vm::global_reads_are_unshadowed(current, &ir.ident_names)
     };
-    // M10: see `run_jit_body` — the resumed body's `CallApply` sites compare
-    // against the realm's intrinsic bits.
+    // M10/C4a: see `run_jit_body` — snapshot the realm once for the resumed
+    // run; nested certified contexts inherit the same words.
+    let realm = RealmSnapshot::capture(agent);
     let (apply_builtin_bits, call_builtin_bits) = if ir.has_call_apply {
-        call_apply_intrinsic_bits(agent)
+        (realm.realm_apply_bits, realm.realm_call_bits)
     } else {
         (0, 0)
     };
     let intrinsic_bits = if ir.has_call_intrinsic {
-        realm_intrinsic_bits_ptr(agent)
+        realm.realm_intrinsic_bits
     } else {
         ZERO_INTRINSIC_BITS.as_ptr()
     };
+    let lane_stats_on = lane_stats::on();
+    let body_stats_on = body_stats::on();
     let mut ctx = JitCallContext {
         pending: false,
         error: none_jit_error(),
@@ -9807,7 +9869,7 @@ pub(crate) fn run_jit_resume(
         apply_builtin_bits,
         call_builtin_bits,
         intrinsic_bits,
-        string_prototype_bits: string_prototype_bits(agent),
+        string_prototype_bits: realm.realm_string_bits,
         dispatch_value: 0,
         suspension: None,
         suspend_sp: 0,
@@ -9820,6 +9882,12 @@ pub(crate) fn run_jit_resume(
         gc_ticks: JIT_GC_PROBE_INTERVAL,
         alloc_count: crux::heap::alloc_counter_ptr(),
         spec_step: u64::MAX,
+        realm_intrinsic_bits: realm.realm_intrinsic_bits,
+        realm_apply_bits: realm.realm_apply_bits,
+        realm_call_bits: realm.realm_call_bits,
+        realm_string_bits: realm.realm_string_bits,
+        lane_stats_on,
+        body_stats_on,
     };
     agent.jit_depth += 1;
     let result = crate::ir::with_jit_run(vm, ir, || unsafe {
@@ -9981,6 +10049,32 @@ mod tests {
             "a frame wider than the mask must fall back"
         );
         assert_eq!(info.tdz_mask, 0);
+    }
+
+    #[test]
+    fn realm_snapshot_matches_the_per_site_reads() {
+        let mut agent = Agent::new();
+        // No realm current: every word keeps its existing fallback.
+        let empty = RealmSnapshot::capture(&agent);
+        assert_eq!(empty.realm_intrinsic_bits, ZERO_INTRINSIC_BITS.as_ptr());
+        assert_eq!(empty.realm_apply_bits, 0);
+        assert_eq!(empty.realm_call_bits, 0);
+        assert_eq!(empty.realm_string_bits, 0);
+
+        agent.initialize_host_defined_realm().unwrap();
+        let snapshot = RealmSnapshot::capture(&agent);
+        let (apply_bits, call_bits) = call_apply_intrinsic_bits(&agent);
+        assert_eq!(snapshot.realm_apply_bits, apply_bits);
+        assert_eq!(snapshot.realm_call_bits, call_bits);
+        assert_eq!(
+            snapshot.realm_intrinsic_bits,
+            realm_intrinsic_bits_ptr(&agent)
+        );
+        assert_eq!(snapshot.realm_string_bits, string_prototype_bits(&agent));
+        assert_ne!(
+            snapshot.realm_string_bits, 0,
+            "realm has %String.prototype%"
+        );
     }
 
     #[test]

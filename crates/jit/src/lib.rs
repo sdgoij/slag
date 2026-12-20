@@ -1193,6 +1193,12 @@ mod tests {
             gc_ticks: runtime::jit::JIT_GC_PROBE_INTERVAL,
             alloc_count: crux::heap::alloc_counter_ptr(),
             spec_step: u64::MAX,
+            realm_intrinsic_bits: std::ptr::null(),
+            realm_apply_bits: 0,
+            realm_call_bits: 0,
+            realm_string_bits: 0,
+            lane_stats_on: false,
+            body_stats_on: false,
         }
     }
 
@@ -1312,6 +1318,12 @@ mod tests {
             gc_ticks: runtime::jit::JIT_GC_PROBE_INTERVAL,
             alloc_count: crux::heap::alloc_counter_ptr(),
             spec_step: u64::MAX,
+            realm_intrinsic_bits: std::ptr::null(),
+            realm_apply_bits: 0,
+            realm_call_bits: 0,
+            realm_string_bits: 0,
+            lane_stats_on: false,
+            body_stats_on: false,
         };
         // SAFETY: the buffers and context outlive the call; `body` and `vm`
         // are live for the whole call.
@@ -1755,6 +1767,12 @@ mod tests {
             gc_ticks: runtime::jit::JIT_GC_PROBE_INTERVAL,
             alloc_count: crux::heap::alloc_counter_ptr(),
             spec_step: u64::MAX,
+            realm_intrinsic_bits: std::ptr::null(),
+            realm_apply_bits: 0,
+            realm_call_bits: 0,
+            realm_string_bits: 0,
+            lane_stats_on: false,
+            body_stats_on: false,
         };
         let result = unsafe {
             compiled.call(
@@ -2071,6 +2089,12 @@ mod tests {
             gc_ticks: runtime::jit::JIT_GC_PROBE_INTERVAL,
             alloc_count: crux::heap::alloc_counter_ptr(),
             spec_step: u64::MAX,
+            realm_intrinsic_bits: std::ptr::null(),
+            realm_apply_bits: 0,
+            realm_call_bits: 0,
+            realm_string_bits: 0,
+            lane_stats_on: false,
+            body_stats_on: false,
         };
         let result = unsafe {
             compiled.call(
@@ -2172,6 +2196,12 @@ mod tests {
             gc_ticks: runtime::jit::JIT_GC_PROBE_INTERVAL,
             alloc_count: crux::heap::alloc_counter_ptr(),
             spec_step: u64::MAX,
+            realm_intrinsic_bits: std::ptr::null(),
+            realm_apply_bits: 0,
+            realm_call_bits: 0,
+            realm_string_bits: 0,
+            lane_stats_on: false,
+            body_stats_on: false,
         };
         let result = unsafe {
             compiled.call(
@@ -13580,6 +13610,12 @@ run(); run(); run(); run(); run(); run(); run(); run(); run();";
             gc_ticks: runtime::jit::JIT_GC_PROBE_INTERVAL,
             alloc_count: crux::heap::alloc_counter_ptr(),
             spec_step: u64::MAX,
+            realm_intrinsic_bits: std::ptr::null(),
+            realm_apply_bits: 0,
+            realm_call_bits: 0,
+            realm_string_bits: 0,
+            lane_stats_on: false,
+            body_stats_on: false,
         }
     }
 

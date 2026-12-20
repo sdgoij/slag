@@ -13393,19 +13393,22 @@ impl Vm {
             let current = agent.running_context()?.lexical_environment;
             Vm::global_reads_are_unshadowed(current, &ir.ident_names)
         };
-        // M10: a leaf body can contain a `CallApply` site (the step is not
-        // call-excluded), so the compiled site needs the realm's intrinsic
-        // bits when the leaf has one; a leaf without one skips the read.
+        // M10/C4a: snapshot the realm once for the leaf run (same words and
+        // fallbacks as `run_jit_body`); a leaf without an apply/intrinsic site
+        // keeps the identity-check-disabling values.
+        let realm = crate::jit::RealmSnapshot::capture(agent);
         let (apply_builtin_bits, call_builtin_bits) = if ir.has_call_apply {
-            crate::jit::call_apply_intrinsic_bits(agent)
+            (realm.realm_apply_bits, realm.realm_call_bits)
         } else {
             (0, 0)
         };
         let intrinsic_bits = if ir.has_call_intrinsic {
-            crate::jit::realm_intrinsic_bits_ptr(agent)
+            realm.realm_intrinsic_bits
         } else {
             crate::jit::zero_intrinsic_bits_ptr()
         };
+        let lane_stats_on = crate::jit::lane_stats::on();
+        let body_stats_on = crate::jit::body_stats::on();
         let mut ctx = crate::jit::JitCallContext {
             pending: false,
             error: crate::jit::none_jit_error(),
@@ -13437,7 +13440,7 @@ impl Vm {
             apply_builtin_bits,
             call_builtin_bits,
             intrinsic_bits,
-            string_prototype_bits: crate::jit::string_prototype_bits(agent),
+            string_prototype_bits: realm.realm_string_bits,
             dispatch_value: 0,
             suspension: None,
             suspend_sp: 0,
@@ -13449,6 +13452,12 @@ impl Vm {
             gc_ticks: crate::jit::JIT_GC_PROBE_INTERVAL,
             alloc_count: crux::heap::alloc_counter_ptr(),
             spec_step: u64::MAX,
+            realm_intrinsic_bits: realm.realm_intrinsic_bits,
+            realm_apply_bits: realm.realm_apply_bits,
+            realm_call_bits: realm.realm_call_bits,
+            realm_string_bits: realm.realm_string_bits,
+            lane_stats_on,
+            body_stats_on,
         };
         let frame_ptr = region_ptr as *mut std::os::raw::c_void;
         // SAFETY: the region has `frame_size + stack_usage + slack` slots, so
