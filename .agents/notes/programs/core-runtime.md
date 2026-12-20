@@ -810,3 +810,17 @@ jump TDZ checks, per-step optional-chain `JumpIfNullishKeep` stack contract, and
     expansion) or with a loop-invariant context-read strategy that adds no
     per-iteration guard. Remaining A3 items: ContextLoad typing/hoisting,
     leaf-body guards where sound.
+- **A3b landed 2026-12-19 (revisited)**: `Step::LoadContextSlot` takes the
+  typer's Number read guard when `guard_reads` is on, and `unbox` only keeps a
+  loop-header parameter raw when every hot instruction use is raw-friendly
+  (boundary uses like `UpdateValue`/element keys keep it a canonical Number
+  word; terminator uses do not clear raw). Gates: crux 354, runtime 1301, jit
+  484, aarch64 check, corpus 83 rows `mismatches=0`, GC-stress sweeps 33/33 +
+  25/25, fmt/clippy clean. VM vs A3: navier-stokes score +2.4% median (5 reps,
+  3/5 pair wins), deterministic instructions 150.12B -> 146.08B (-2.7%),
+  cycles 34.20B -> 33.67B (-1.5%); box2d/gbemu/deltablue/raytrace
+  deterministic instructions unchanged. Cumulative vs clean A2: navier
+  instructions 156.98B -> 146.08B (-6.9%). Remaining A3/A4 items: leaf-body
+  guards where sound, ContextLoad hoisting, guard deopt expansion shrinking,
+  root spill reduction (the `SLAG_OPT_ROOTS=0` ~2.3% gap remains; A4a/A4b
+  root-dedup attempts did not capture it).

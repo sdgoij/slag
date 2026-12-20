@@ -917,7 +917,11 @@ skip the tag branch/helper (inline `f64 ± 1` + canonicalize). `loop_counter`
 accepts a bounded `UpdateValue` ±1 increment on a header parameter and rewrites
 it to `IntAdd`/`IntSub` with an `Int` constant/init/param, giving `p++` loops
 the i32 lane that `Add` counters already had. Guarding `ContextLoad` with a
-Number read guard promotes even more slots but was a measured regression
-(navier -11%): every context read then pays a guard per iteration and the
-promoted form adds canon/move traffic; do not re-add it without addressing the
-per-iteration guard/deopt cost first.
+Number read guard promotes even more slots. A first attempt regressed navier
+-11% because `unbox` kept loop-carried parameters as raw f64 and then inserted
+a hot `Canon` at every boundary use (`UpdateValue`, element keys). The refined
+rule keeps a loop-header parameter raw only when every hot instruction use is
+raw-friendly; a parameter with a boundary use stays a canonical `Type::Number`
+word, which arithmetic still accepts as an f64 operand. With that rule the
+guard is a win (navier +2.4% score, deterministic instructions -2.7% on top
+of A3).

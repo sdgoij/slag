@@ -7,12 +7,22 @@
 //! value in an f64 register and canonicalizes only when the value is stored.
 //!
 //! This pass reproduces that for the optimizing tier. A value whose operands
-//! are proven Numbers (`narrow`) — including a loop-carried block parameter —
-//! is retyped [`Type::Float`], the raw f64 word. Only an arithmetic or
-//! ordering op may consume it (the lowering works in f64 directly); every
-//! other use gets an [`Op::Canon`] inserted in front of it, so the tag-region
-//! canonicalization happens where the value leaves the chain rather than on
-//! every iteration.
+//! are proven Numbers (`narrow`) is retyped [`Type::Float`], the raw f64 word.
+//! Only an arithmetic or ordering op may consume it (the lowering works in f64
+//! directly); every other use gets an [`Op::Canon`] inserted in front of it, so
+//! the tag-region canonicalization happens where the value leaves the chain
+//! rather than on every iteration.
+//!
+//! A loop-header block parameter (the target of a back edge) is retyped only
+//! when every hot instruction use of it is raw-friendly — an arithmetic/
+//! ordering op that accepts raw operands. A pure accumulator loop therefore
+//! keeps its raw parameter, while a parameter with hot boundary uses (a
+//! `GuardType` prefix, an element key, a call or `UpdateValue` argument) stays
+//! a canonical [`Type::Number`] word, avoiding a `Canon` on every iteration for
+//! each boundary use. Terminator operands are handled by the existing
+//! canonicalization insertion rather than by this filter. A canonical Number
+//! word is still a valid f64 operand in [`raw_operand`], so the arithmetic it
+//! feeds keeps producing raw results.
 //!
 //! Runs last: no later pass must see a raw float, and the canonicalization
 //! points depend on the final control flow.
@@ -67,6 +77,35 @@ pub fn run(func: &mut Function) -> bool {
         }
     }
 
+    // A loop header is the target of a back edge (an edge to a block at or
+    // before its own index), the same rule `opt_lower` uses for safe points.
+    let mut loop_header = vec![false; n as usize];
+    for b in 0..n {
+        match &func.block(b).term {
+            Some(Term::Jump { target, .. }) => {
+                if *target <= b {
+                    loop_header[*target as usize] = true;
+                }
+            }
+            Some(Term::Branch {
+                then_block,
+                else_block,
+                ..
+            }) => {
+                if *then_block <= b {
+                    loop_header[*then_block as usize] = true;
+                }
+                if *else_block <= b {
+                    loop_header[*else_block as usize] = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // A loop-header parameter whose hot use rejects raw operands is kept
+    // canonical for the whole fixpoint, so raw-dependent decisions see it.
+    let mut rejected = vec![false; func.value_count() as usize];
     let mut changed = true;
     while changed {
         changed = false;
@@ -88,7 +127,7 @@ pub fn run(func: &mut Function) -> bool {
         // itself, or the edge needs a canonicalization inside the loop.
         for b in 0..n {
             for &p in &func.block(b).params {
-                if raw[p as usize] || func.value_type(p) != Type::Number {
+                if raw[p as usize] || rejected[p as usize] || func.value_type(p) != Type::Number {
                     continue;
                 }
                 if incoming[b as usize]
@@ -97,6 +136,23 @@ pub fn run(func: &mut Function) -> bool {
                 {
                     raw[p as usize] = true;
                     changed = true;
+                }
+            }
+        }
+        for b in 0..n {
+            if !loop_header[b as usize] {
+                continue;
+            }
+            for &p in &func.block(b).params {
+                if rejected[p as usize] || func.value_type(p) != Type::Number {
+                    continue;
+                }
+                if param_has_boundary_use(func, p, &raw) {
+                    rejected[p as usize] = true;
+                    if raw[p as usize] {
+                        raw[p as usize] = false;
+                        changed = true;
+                    }
                 }
             }
         }
@@ -222,6 +278,27 @@ pub fn run(func: &mut Function) -> bool {
         }
     }
     true
+}
+
+/// Whether `p` has a hot instruction use that cannot consume a raw f64. Cold
+/// positions — a `DeoptStore` argument or a guard's trailing live-stack tail,
+/// which is only mirrored and canonicalized in the guard's cold deopt branch —
+/// are ignored. Terminator operands are not checked here: the canonicalization
+/// pass handles them at the boundary without forcing a per-iteration `Canon`.
+fn param_has_boundary_use(func: &Function, p: ValueId, raw: &[bool]) -> bool {
+    for b in 0..func.block_count() as u32 {
+        for inst in &func.block(b).insts {
+            if inst.op == Op::DeoptStore || accepts_raw(func, inst, raw) {
+                continue;
+            }
+            for (k, &a) in inst.args.iter().enumerate() {
+                if a == p && !guard_live_arg(inst.op, k) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Whether argument `index` of a guard is part of the trailing live operand
@@ -563,9 +640,11 @@ mod tests {
     }
 
     #[test]
-    fn an_unproven_operand_keeps_the_result_canonical() {
-        // `p` is a raw loop parameter, but `u` is not a proven number, so the
-        // mixed add cannot be a bare f64 op and `p` is canonicalized for it.
+    fn a_loop_parameter_with_a_boundary_use_stays_canonical() {
+        // `p` receives the raw `inc` on the back edge, but it is also used by
+        // the unproven mixed add. Carrying it raw would need a `Canon` on every
+        // iteration for that boundary, so the parameter stays a canonical
+        // Number word while the proven `p + 1` chain still computes raw.
         let mut func = Function::new();
         let e = func.entry();
         let header;
@@ -633,6 +712,12 @@ mod tests {
         }
         assert!(run(&mut func));
         assert_eq!(verify(&func), Ok(()));
+        let p = func.block(header).params[0];
+        assert_eq!(
+            func.value_type(p),
+            Type::Number,
+            "the boundary use keeps the loop parameter canonical"
+        );
         let adds: Vec<_> = func
             .block(header)
             .insts
@@ -642,12 +727,151 @@ mod tests {
         assert_eq!(adds.len(), 2);
         assert_eq!(adds[0].ty, Type::Float, "the proven chain stays raw");
         assert_eq!(adds[1].ty, Type::Number, "the unproven add stays boxed");
+        let inc = adds[0].result.expect("the increment's result");
+        assert!(
+            func.block(header)
+                .insts
+                .iter()
+                .all(|inst| !(inst.op == Op::Canon && inst.args == vec![p])),
+            "the canonical parameter needs no hot Canon"
+        );
         let canon = func
             .block(header)
             .insts
             .iter()
             .find(|inst| inst.op == Op::Canon)
-            .expect("the raw parameter is canonicalized for the mixed add");
-        assert_eq!(canon.args, vec![func.block(header).params[0]]);
+            .expect("the raw increment is canonicalized for the canonical header parameter");
+        assert_eq!(canon.args, vec![inc]);
+    }
+
+    enum BoundaryUse {
+        ElementKey,
+        UpdateValue,
+    }
+
+    /// `entry: jump header(0); header(p): inc = p + 1; <boundary use of p>;
+    /// if (inc < 100) header(inc) else exit(inc); exit(q): return q`.
+    fn loop_with_boundary_use(use_kind: BoundaryUse) -> (Function, BlockId) {
+        let mut func = Function::new();
+        let e = func.entry();
+        let header;
+        let exit;
+        {
+            let mut b = Builder::new(&mut func);
+            let zero = num(&mut b, e, 0.0);
+            header = b.block();
+            exit = b.block();
+            b.term(
+                e,
+                Term::Jump {
+                    target: header,
+                    args: vec![zero],
+                },
+            );
+            let p = b.param(header, Type::Number);
+            let one = num(&mut b, header, 1.0);
+            let inc = b.emit(
+                header,
+                Op::Add,
+                &[p, one],
+                Type::Number,
+                Effects::pure(),
+                Imm::None,
+            );
+            match use_kind {
+                BoundaryUse::ElementKey => {
+                    let container = b.emit(
+                        header,
+                        Op::NewObject,
+                        &[],
+                        Type::Unknown,
+                        Effects::pure(),
+                        Imm::None,
+                    );
+                    b.emit(
+                        header,
+                        Op::ElementLoad,
+                        &[container, p],
+                        Type::Unknown,
+                        Effects::pure(),
+                        Imm::None,
+                    );
+                }
+                BoundaryUse::UpdateValue => {
+                    b.emit(
+                        header,
+                        Op::UpdateValue,
+                        &[p],
+                        Type::Number,
+                        Effects::pure(),
+                        Imm::Int(0),
+                    );
+                }
+            }
+            let lim = num(&mut b, header, 100.0);
+            let cond = b.emit(
+                header,
+                Op::Lt,
+                &[inc, lim],
+                Type::Bool,
+                Effects::pure(),
+                Imm::None,
+            );
+            b.term(
+                header,
+                Term::Branch {
+                    cond,
+                    then_block: header,
+                    then_args: vec![inc],
+                    else_block: exit,
+                    else_args: vec![inc],
+                },
+            );
+            let q = b.param(exit, Type::Number);
+            b.term(exit, Term::Return(Some(q)));
+        }
+        (func, header)
+    }
+
+    #[test]
+    fn a_loop_parameter_with_only_arithmetic_uses_stays_raw_while_a_boundary_use_stays_canonical() {
+        let (mut arithmetic, arithmetic_header, _) = accumulator_loop();
+        assert!(run(&mut arithmetic));
+        assert_eq!(verify(&arithmetic), Ok(()));
+        assert_eq!(
+            arithmetic.value_type(arithmetic.block(arithmetic_header).params[0]),
+            Type::Float,
+            "an arithmetic-only loop header parameter stays raw"
+        );
+
+        for use_kind in [BoundaryUse::ElementKey, BoundaryUse::UpdateValue] {
+            let (mut func, header) = loop_with_boundary_use(use_kind);
+            assert!(run(&mut func));
+            assert_eq!(verify(&func), Ok(()));
+            let p = func.block(header).params[0];
+            assert_eq!(
+                func.value_type(p),
+                Type::Number,
+                "a boundary use pins the loop header parameter canonical"
+            );
+            let inc = func
+                .block(header)
+                .insts
+                .iter()
+                .find(|inst| inst.op == Op::Add)
+                .expect("the increment");
+            assert_eq!(
+                inc.ty,
+                Type::Float,
+                "the proven arithmetic still computes raw"
+            );
+            assert!(
+                func.block(header)
+                    .insts
+                    .iter()
+                    .all(|inst| !(inst.op == Op::Canon && inst.args == vec![p])),
+                "no hot Canon is inserted for the canonical parameter"
+            );
+        }
     }
 }

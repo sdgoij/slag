@@ -1557,3 +1557,31 @@ Measured 2026-12-18 on the VM (`/root/slag-nested4` = `da26b1b5` vs
   4.31 -> 3.95 despite the cold-canon fix (icache/branch misses flat).
   Reverted; revisit after A4 shrinks guard/deopt cost or with a context-load
   typing/hoisting approach that does not add a guard check per iteration.
+
+## 2026-12-19 — A3b revisited: ContextLoad read guard + canonical loop parameters
+
+- The A3b ContextLoad Number read guard (`lift` wrapping `Step::LoadContextSlot`
+  with `guard_read_value` when `guard_reads` is on) was re-tried with a refined
+  `unbox` loop-header parameter policy: a loop-header parameter stays raw
+  (`Type::Float`) only when every hot instruction use is raw-friendly
+  (`accepts_raw`, cold guard/deopt args); a parameter used by a boundary
+  (`UpdateValue`, element key, guard prefix, call) stays a canonical
+  `Type::Number` word, which arithmetic still accepts as a valid f64 operand.
+  Terminator operands do not clear raw (a pure accumulator loop keeps its raw
+  parameter and its back edge pays no Canon).
+- Gates: crux 354, runtime 1301, jit 484, aarch64 check, corpus 83 rows
+  `mismatches=0`, GC-stress sweeps 33/33 + 25/25, fmt/clippy clean.
+- VM A/B (A3 `13055768` build `/root/slag-a3a2-cand` -> `/root/slag-a3c-cand`):
+  navier-stokes score +2.4% median in 5 interleaved reps (base
+  [7018, 7039, 6813, 6845, 7060] med 7018; cand [7250, 6838, 7185, 7250, 6838]
+  med 7185; 3/5 pair wins); deterministic perf-stat instructions 150.12B ->
+  146.08B (-2.7%), cycles 34.20B -> 33.67B (-1.5%). The promoted stencil now
+  has frame_store 22 -> 0 and frame_load 15 -> 0 per inner iteration on site
+  43; canon drops 15 -> 13 per iteration vs the raw-parameter variant (which
+  had 15). box2d/gbemu/deltablue/raytrace deterministic instructions unchanged
+  (within 0.07%).
+- Cumulative vs clean A2 (`f8f5c583`): navier-stokes ~+7.5% median score,
+  deterministic instructions 156.98B -> 146.08B (-6.9%).
+- The earlier blanket ContextLoad-guard rejection (-11% on navier) was caused
+  by raw loop-carried parameters paying a Canon at every boundary use; that is
+  now fixed in `unbox`.

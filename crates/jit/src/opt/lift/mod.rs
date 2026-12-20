@@ -1496,7 +1496,7 @@ fn emit_step(
         // A captured-variable read/write (`LoadContextSlot`/
         // `StoreContextSlot`/`InitContextSlot`): the shared env-walk helpers,
         // exactly the per-step path's slow path.
-        Step::LoadContextSlot { depth, index } => {
+        Step::LoadContextSlot { depth, index: slot } => {
             let v = builder.emit(
                 block,
                 Op::ContextLoad,
@@ -1505,10 +1505,15 @@ fn emit_step(
                 Op::ContextLoad.default_effects(),
                 Imm::Context {
                     depth: *depth as u32,
-                    index: *index as u32,
+                    index: *slot as u32,
                 },
             );
-            stack.push(v);
+            let value = if guard_reads {
+                guard_read_value(builder, block, stack, v, index)
+            } else {
+                v
+            };
+            stack.push(value);
         }
         // The `for (let ... in/of ...)` per-iteration environment: the first
         // iteration pushes fresh bindings, later ones copy the previous env,
@@ -4283,5 +4288,264 @@ mod tests {
         let entry = func.entry();
         assert_eq!(func.block(entry).insts[2].ty, Type::Bool);
         assert_eq!(func.block(entry).insts[4].ty, Type::Int);
+    }
+
+    #[test]
+    fn the_typer_guards_a_context_slot_read_when_enabled() {
+        // Push 7; LoadContextSlot 0; Return — the read is at index 1, so the
+        // guard resumes at index 2 with the post-read stack [7, value].
+        let b = body(
+            vec![
+                Step::Push(Value::Number(7.0)),
+                Step::LoadContextSlot { depth: 0, index: 0 },
+                Step::Return,
+            ],
+            0,
+        );
+        let off = lift_impl(&b, false).expect("lifts");
+        let off_insts = &off.block(off.entry()).insts;
+        assert!(off_insts.iter().any(|i| i.op == Op::ContextLoad));
+        assert!(!off_insts.iter().any(|i| i.op == Op::GuardType));
+
+        let on = lift_impl(&b, true).expect("lifts");
+        let on_insts = &on.block(on.entry()).insts;
+        let context = on_insts
+            .iter()
+            .find(|i| i.op == Op::ContextLoad)
+            .expect("the context load");
+        let guard = on_insts
+            .iter()
+            .find(|i| i.op == Op::GuardType)
+            .expect("the typer guards the context read");
+        assert_eq!(guard.ty, Type::Number);
+        assert_eq!(guard.imm, Imm::Int(2), "resume at the step AFTER the read");
+        let value = context.result.expect("the context load's result");
+        let pushed = on_insts
+            .iter()
+            .find(|i| i.op == Op::Const)
+            .and_then(|i| i.result)
+            .expect("the pushed constant");
+        assert_eq!(guard.args[0], value);
+        assert_eq!(guard.args.len(), 3);
+        assert_eq!(
+            guard.args[1..],
+            [pushed, value],
+            "mirrors the post-read operand stack"
+        );
+        match &on.block(on.entry()).term {
+            Some(Term::Return(Some(v))) => assert_eq!(*v, guard.result.expect("guard result")),
+            other => panic!("unexpected terminator {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_guarded_context_read_feeds_narrowed_arithmetic() {
+        // LoadContextSlot 0; Push 1; Binary(Add); Return.
+        let b = body(
+            vec![
+                Step::LoadContextSlot { depth: 0, index: 0 },
+                Step::Push(Value::Number(1.0)),
+                Step::Binary(BinaryOp::Add),
+                Step::Return,
+            ],
+            0,
+        );
+        let mut unguarded = lift_impl(&b, false).expect("lifts");
+        crate::opt::pass::narrow::run(&mut unguarded);
+        let add = unguarded
+            .block(unguarded.entry())
+            .insts
+            .iter()
+            .find(|i| i.op == Op::Add)
+            .expect("the add");
+        assert_ne!(
+            add.ty,
+            Type::Number,
+            "an unguarded context read leaves the arithmetic unproven"
+        );
+
+        let mut guarded = lift_impl(&b, true).expect("lifts");
+        assert!(
+            guarded
+                .block(guarded.entry())
+                .insts
+                .iter()
+                .any(|i| i.op == Op::GuardType),
+            "the read is guarded"
+        );
+        crate::opt::pass::narrow::run(&mut guarded);
+        let add = guarded
+            .block(guarded.entry())
+            .insts
+            .iter()
+            .find(|i| i.op == Op::Add)
+            .expect("the add");
+        assert_eq!(
+            add.ty,
+            Type::Number,
+            "the guarded read proves the arithmetic numeric"
+        );
+        assert!(
+            add.effects.is_pure(),
+            "the proven arithmetic widens to pure"
+        );
+    }
+
+    fn bare_ctx() -> runtime::jit::JitCallContext {
+        runtime::jit::JitCallContext {
+            pending: false,
+            error: None,
+            agent: std::ptr::null_mut(),
+            vm: std::ptr::null_mut(),
+            global_object: std::ptr::null_mut(),
+            global_bits: 0,
+            global_value_cells: std::ptr::null_mut(),
+            member_value_cells: std::ptr::null_mut(),
+            computed_read_cells: std::ptr::null_mut(),
+            member_map_cells: std::ptr::null_mut(),
+            member_chain_cells: std::ptr::null_mut(),
+            member_chain_map_cells: std::ptr::null_mut(),
+            globals_unshadowed: false,
+            buf_end: std::ptr::null_mut(),
+            leaf_epoch: 0,
+            leaf_records: std::ptr::null_mut(),
+            member_read_records: std::ptr::null_mut(),
+            member_store_records: std::ptr::null_mut(),
+            leaf_gen: 0,
+            body: std::ptr::null(),
+            tail: false,
+            current_function: 0,
+            self_entry: 0,
+            self_stack_usage: 0,
+            self_inline_ok: false,
+            apply_builtin_bits: 0,
+            call_builtin_bits: 0,
+            intrinsic_bits: std::ptr::null(),
+            string_prototype_bits: 0,
+            dispatch_value: 0,
+            suspension: None,
+            suspend_sp: 0,
+            resume_kind: 0,
+            resume_ip: 0,
+            reg_resume: 0,
+            resume_sp: 0,
+            resume_value: 0,
+            gc_ticks: runtime::jit::JIT_GC_PROBE_INTERVAL,
+            alloc_count: crux::heap::alloc_counter_ptr(),
+            spec_step: u64::MAX,
+        }
+    }
+
+    #[test]
+    fn a_guarded_context_read_lowers_to_dispatch_deopt_on_a_boolean() {
+        extern "C" fn number_context(_vm: *mut std::ffi::c_void, _depth: u64, _index: u64) -> u64 {
+            Value::Number(41.0).bits()
+        }
+        extern "C" fn bool_context(_vm: *mut std::ffi::c_void, _depth: u64, _index: u64) -> u64 {
+            Value::Boolean(true).bits()
+        }
+
+        // Depth 1 (a context-chain walk) compiles to the `load_context` helper,
+        // so the test can feed the guarded read a Number or a Boolean.
+        let b = body(
+            vec![
+                Step::LoadContextSlot { depth: 1, index: 0 },
+                Step::Push(Value::Number(1.0)),
+                Step::Binary(BinaryOp::Add),
+                Step::Return,
+            ],
+            0,
+        );
+        let mut ir = lift_impl(&b, true).expect("lifts");
+        crate::opt::pass::narrow::run(&mut ir);
+        assert_eq!(crate::opt::verify::verify(&ir), Ok(()));
+        let engine = crate::JitEngine::with_opt(true).expect("native isa");
+        let mut helpers = crate::JitHelpers::none();
+        helpers.load_context = Some(number_context);
+        let compiled = engine
+            .compile_ir(&ir, &helpers, 4)
+            .expect("the guarded arithmetic lowers");
+        let mut frame = vec![0u64; 1];
+        let mut stack = vec![0u64; 65];
+        let mut ctx = bare_ctx();
+        let result = unsafe {
+            compiled.call(
+                frame.as_mut_ptr(),
+                stack.as_mut_ptr(),
+                (&mut ctx as *mut runtime::jit::JitCallContext) as *mut std::ffi::c_void,
+            )
+        };
+        assert_eq!(result, Value::Number(42.0).bits());
+        assert!(!ctx.pending);
+
+        helpers.load_context = Some(bool_context);
+        let compiled = engine
+            .compile_ir(&ir, &helpers, 4)
+            .expect("the guarded arithmetic still lowers");
+        let mut frame = vec![0u64; 1];
+        let mut stack = vec![0u64; 65];
+        let mut ctx = bare_ctx();
+        let result = unsafe {
+            compiled.call(
+                frame.as_mut_ptr(),
+                stack.as_mut_ptr(),
+                (&mut ctx as *mut runtime::jit::JitCallContext) as *mut std::ffi::c_void,
+            )
+        };
+        assert_eq!(result, runtime::jit::DISPATCH_DEOPT);
+        assert_eq!(
+            stack[0],
+            Value::Boolean(true).bits(),
+            "the cold deopt branch mirrors the post-read stack"
+        );
+        assert_eq!(
+            ctx.suspend_sp,
+            stack.as_ptr() as u64 + 8,
+            "the resume stack has the single post-read value"
+        );
+    }
+
+    #[test]
+    fn a_guarded_context_read_deopt_matches_the_interpreter() {
+        extern "C" fn noop_drop(_cache: *mut std::ffi::c_void) {}
+        // `make(true)` returns a closure whose captured read is guarded; the
+        // call makes the body non-leaf (so the typer guards it), and the
+        // Boolean captured value makes the guard fail. The deopt resumes the
+        // interpreter at the step after the read with the mirrored stack.
+        let source = "function make(x) { \
+                        return function (y) { return x + y(); }; \
+                      } \
+                      function one() { return 1; } \
+                      var f = make(true); \
+                      var t = 0; \
+                      for (var i = 0; i < 1000; i++) { t += f(one); } \
+                      t;";
+        let interp = {
+            let mut agent = runtime::Agent::new();
+            agent.initialize_host_defined_realm().expect("realm");
+            agent.run_script(source).expect("interp runs")
+        };
+        let mut agent = runtime::Agent::new();
+        agent.initialize_host_defined_realm().expect("realm");
+        let mut cache = crate::JitCache::new_with_opt(crate::runtime_helpers()).expect("isa");
+        agent.jit_hook = Some(runtime::jit::JitHook {
+            cache: (&mut cache as *mut crate::JitCache) as *mut std::ffi::c_void,
+            lookup: crate::jit_cache_lookup,
+            drop_cache: noop_drop,
+            helpers: &runtime::jit::JIT_SLOW_PATHS,
+        });
+        let value = agent.run_script(source).expect("jit runs");
+        let compiled = cache.compiled_count();
+        let opt = cache.opt_compiled_count();
+        let deopts = agent.jit_deopts();
+        agent.jit_hook = None;
+        assert_eq!(
+            value, interp,
+            "the guarded context read must match the interpreter"
+        );
+        assert_eq!(value.as_number(), Some(2000.0));
+        assert!(compiled >= 1, "{compiled} bodies compiled");
+        assert!(opt >= 1, "{opt} bodies lowered through the opt tier");
+        assert!(deopts >= 1, "the context-read guard must fire ({deopts})");
     }
 }
