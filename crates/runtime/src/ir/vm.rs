@@ -1215,6 +1215,7 @@ pub struct Vm {
 #[derive(Debug, Clone, Copy)]
 struct NestedFloor {
     stack_floor: u32,
+    frames_len: u32,
     array_index_len: u32,
     var_ref_len: u32,
     class_len: u32,
@@ -1229,6 +1230,7 @@ impl NestedFloor {
         let len_u32 = |len: usize| u32::try_from(len).unwrap_or(u32::MAX);
         Self {
             stack_floor: len_u32(stack_floor),
+            frames_len: len_u32(vm.frames.len()),
             array_index_len: len_u32(vm.array_index_stack.len()),
             var_ref_len: len_u32(vm.var_ref_stack.len()),
             class_len: len_u32(vm.cold().map_or(0, |cold| cold.class_stack.len())),
@@ -1939,13 +1941,11 @@ impl Vm {
         }
         self.ip = 0;
         let floor_stack = floor.stack_floor as usize;
-        while self
-            .frames
-            .last()
-            .is_some_and(|frame| frame.base as usize >= floor_stack)
-        {
-            self.frames.pop();
-        }
+        // Truncate by frame count, not by base: a zero-slot frame (a closure
+        // with no params or locals) has base == the stack top, so a caller
+        // frame created at the same stack position before the floor would be
+        // popped by a `base >= floor_stack` test.
+        self.frames.truncate(floor.frames_len as usize);
         self.stack.truncate(floor_stack);
         self.legacy_frame_offset = 0;
         self.args.truncate(floor.args_len as usize);
@@ -10048,7 +10048,9 @@ impl Vm {
             }
             LeafFrame::Stack { base, argc } => {
                 let frame_base = self.stack.len();
-                debug_assert_eq!(base + argc, frame_base);
+                // A construct's arguments may sit inside a compiled caller's
+                // working region below the carve base, not at the stack top.
+                debug_assert!(base + argc <= frame_base);
                 let frame = self.carve_frame(
                     scope,
                     FrameArgs::Stack { start: base, argc },
@@ -16137,6 +16139,54 @@ mod frame_stack_tests {
         assert_eq!(vm.frames.len(), 0);
         assert_eq!(vm.legacy_frame_offset, 0);
         assert!(vm.stack.is_empty());
+    }
+
+    #[test]
+    fn nested_reset_keeps_zero_width_caller_frames_at_the_floor_base() {
+        let env = new_declarative_environment(None);
+        let mut vm = Vm::new(env, false);
+        vm.stack = vec![number(1.0)];
+        let outer = Frame {
+            base: 0,
+            len: 1,
+            offset: 0,
+            args: FrameArgsLoc::None,
+            new_target: None,
+            derived_this: false,
+            legacy: false,
+        };
+        vm.push_frame(outer);
+        // A zero-slot caller frame sits at the stack top, the same base the
+        // nested floor is captured at. It predates the floor and must survive
+        // the tail-replacement reset.
+        let zero = Frame {
+            base: 1,
+            len: 0,
+            offset: 0,
+            args: FrameArgsLoc::None,
+            new_target: None,
+            derived_this: false,
+            legacy: false,
+        };
+        vm.push_frame(zero);
+        vm.install_nested_floor(1);
+        let floor = vm
+            .nested_floor
+            .expect("the nested floor was just installed");
+        let inner = Frame {
+            base: 1,
+            len: 0,
+            offset: 0,
+            args: FrameArgsLoc::None,
+            new_target: None,
+            derived_this: false,
+            legacy: false,
+        };
+        vm.push_frame(inner);
+        vm.reset_nested(env, false, floor);
+        assert_eq!(vm.frames.len(), 2);
+        assert_eq!(vm.current_frame(), Some(&zero));
+        assert_eq!(vm.stack.len(), 1);
     }
 
     #[test]

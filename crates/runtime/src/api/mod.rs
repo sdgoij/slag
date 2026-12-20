@@ -1038,6 +1038,28 @@ mod tests {
     }
 
     #[test]
+    fn a_strict_tail_call_in_a_getter_keeps_the_callers_locals() {
+        // The arrow's getter call runs as a nested activation whose tail call
+        // replaces its frame through `reset_nested`. The arrow itself is a
+        // zero-slot same-stack frame sitting at the floor's stack base, so the
+        // reset must not pop it by base comparison.
+        let mut isolate = isolate();
+        let context = context(&mut isolate);
+        let result = context
+            .try_eval(
+                "\"use strict\";\n\
+                 const c = { tag: 1 };\n\
+                 function getc() { return c; }\n\
+                 const holder = { get x() { return getc(); } };\n\
+                 const arrow = () => holder.x;\n\
+                 function a4() { const b = 123; arrow(); return b; }\n\
+                 a4();",
+            )
+            .expect("the strict script runs");
+        assert_eq!(result.as_number(), Some(123.0));
+    }
+
+    #[test]
     fn host_function_is_callable_from_js() {
         let mut isolate = isolate();
         let context = context(&mut isolate);
