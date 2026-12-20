@@ -4134,6 +4134,24 @@ impl JsObject {
     }
 
     pub fn property_slot(&self, key: &PropertyKey) -> Option<usize> {
+        // A key absent from a shape-backed object has no vector slot, so do
+        // not convert it: materializing drops the map, which is the key the
+        // chain cache shares across fresh instances of one shape. A prototype
+        // method read on every fresh receiver would otherwise materialize each
+        // instance before `resolve_chain_cell` could record the shared cell.
+        if self.props_deferred.get() {
+            let map = self.map.get()?;
+            let ordinal = map.find_ordinal(key)?;
+            let (_, slot, attrs) = map.descriptor_at(ordinal)?;
+            let present = if attrs.is_accessor() {
+                self.slot_value(slot).is_some() || self.slot_value(slot + 1).is_some()
+            } else {
+                self.field_written(slot)
+            };
+            if !present {
+                return None;
+            }
+        }
         // A slot is a vector position: a shape-backed object converts to
         // dictionary mode first (its own properties exist, so reporting None
         // would read as absent to the chain-cache walkers and slot recorders).
@@ -15479,5 +15497,26 @@ mod tests {
             ids.len(),
             "an id was handed out on two threads: {ids:?}"
         );
+    }
+
+    /// A prototype-method read on a fresh instance asks `property_slot` about
+    /// a key the instance does not own. That lookup must not materialize the
+    /// shape-backed receiver (the conversion drops the map the chain cache
+    /// shares across instances of the shape); a written own key still
+    /// resolves to its dictionary vector slot.
+    #[test]
+    fn property_slot_leaves_shape_backed_objects_unmaterialized_for_absent_keys() {
+        let obj = JsObject::ordinary_object_create(None);
+        assert!(obj.fresh_data_define(&PropertyKey::from_utf8("x"), Value::Number(1.0)));
+        assert!(obj.props_deferred.get());
+        let map_id = obj.map.get().expect("shape-backed map").id();
+        assert_eq!(obj.property_slot(&PropertyKey::from_utf8("missing")), None);
+        assert!(
+            obj.props_deferred.get(),
+            "an absent key must not materialize"
+        );
+        assert_eq!(obj.map.get().expect("map kept").id(), map_id);
+        assert_eq!(obj.property_slot(&PropertyKey::from_utf8("x")), Some(0));
+        assert!(!obj.props_deferred.get());
     }
 }
