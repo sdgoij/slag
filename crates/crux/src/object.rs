@@ -252,20 +252,164 @@ impl Trace for Property {
     }
 }
 
+/// One stored property: its key and descriptor.
+type PropEntry = (PropertyKey, Property);
+
+/// The inline capacity of the property vector: entries beyond this many live
+/// in an arena-allocated [`PropSlots`] box.
+const INLINE_PROPS: usize = 2;
+
+/// An arena-allocated, GC-owned property slot array (Phase 3b). The box holds
+/// the live count and the reserved capacity; the entries themselves sit in the
+/// box's trailing storage (see `Gc::with_tail`), so a spilled property vector
+/// is one arena slot, traced and swept as one box, instead of a per-object
+/// `Vec` allocated and reallocated through libc.
+///
+/// Entries are plain data — interned atoms, `Value` words and `Handle`s, none
+/// owning Rust-heap storage — so there is no per-entry drop; the collector
+/// traces the live prefix `[0, len)`.
+#[repr(C)]
+pub struct PropSlots {
+    len: Cell<u32>,
+    cap: u32,
+    /// Zero-length marker at the entries offset; the storage is the box's
+    /// trailing bytes, never this field.
+    data: [PropEntry; 0],
+}
+
+impl PropSlots {
+    /// Byte offset of the first entry from this header's address. `with_tail`
+    /// places the tail at `align_up(header + size_of::<PropSlots>(), align)`,
+    /// which equals this offset because the header is a word plus the
+    /// zero-length array marker (the same layout `InlineArray` uses).
+    const ENTRIES_OFFSET: usize = std::mem::offset_of!(PropSlots, data);
+
+    /// Allocate an empty slot array with room for `cap` entries, in the GC
+    /// arena with the entries in the same slot.
+    fn new_box(cap: usize) -> Handle<PropSlots> {
+        assert!(
+            std::mem::align_of::<PropEntry>() <= std::mem::align_of::<usize>(),
+            "a property entry must not out-align a word"
+        );
+        assert!(
+            std::mem::offset_of!(PropSlots, data) == std::mem::size_of::<usize>(),
+            "the entries offset must match the tail placement"
+        );
+        let cap = u32::try_from(cap).expect("a property vector capacity must fit in u32");
+        let bytes = (cap as usize).saturating_mul(std::mem::size_of::<PropEntry>());
+        let tail_align = std::mem::align_of::<PropEntry>().max(Self::ENTRIES_OFFSET);
+        // SAFETY: the tail is `cap` entries at `ENTRIES_OFFSET` from the
+        // payload, and `len`/`cap` describe the live prefix; `trace` visits
+        // exactly `[0, len)`.
+        unsafe {
+            Handle::<PropSlots>::with_tail(bytes, tail_align, |payload, _tail| {
+                payload.write(PropSlots {
+                    len: Cell::new(0),
+                    cap,
+                    data: [],
+                });
+            })
+        }
+    }
+
+    #[inline]
+    fn entries_ptr(&self) -> *mut PropEntry {
+        (self as *const Self as *mut u8).wrapping_add(Self::ENTRIES_OFFSET) as *mut PropEntry
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len.get() as usize
+    }
+
+    #[inline]
+    fn capacity(&self) -> usize {
+        self.cap as usize
+    }
+
+    #[inline]
+    fn entries(&self) -> &[PropEntry] {
+        // SAFETY: `[0, len)` entries are initialized in the box's trailing
+        // storage, which the box owns.
+        unsafe { std::slice::from_raw_parts(self.entries_ptr(), self.len.get() as usize) }
+    }
+
+    /// Move `entry` into the next slot; false when the box is full.
+    fn try_push(&self, entry: PropEntry) -> bool {
+        let len = self.len.get() as usize;
+        if len == self.capacity() {
+            return false;
+        }
+        // SAFETY: `len < cap` is inside the trailing storage.
+        unsafe { self.entries_ptr().add(len).write(entry) };
+        self.len.set((len + 1) as u32);
+        true
+    }
+
+    fn clear(&self) {
+        self.len.set(0);
+    }
+
+    fn truncate(&self, len: usize) {
+        if len < self.len.get() as usize {
+            self.len.set(len as u32);
+        }
+    }
+
+    /// Remove and return the entry at `index`, shifting the tail left.
+    fn remove(&self, index: usize) -> PropEntry {
+        let len = self.len.get() as usize;
+        debug_assert!(index < len);
+        // SAFETY: `index < len <= cap`; the trailing entries are initialized
+        // and owned by this box.
+        unsafe {
+            let ptr = self.entries_ptr();
+            let entry = ptr.add(index).read();
+            std::ptr::copy(ptr.add(index + 1), ptr.add(index), len - index - 1);
+            self.len.set((len - 1) as u32);
+            entry
+        }
+    }
+
+    /// Move the entry at `index` out without removing it from the count (the
+    /// caller clears the box immediately after moving the surviving prefix).
+    fn take_entry(&self, index: usize) -> PropEntry {
+        debug_assert!(index < self.len.get() as usize);
+        // SAFETY: `index` is inside the live prefix.
+        unsafe { self.entries_ptr().add(index).read() }
+    }
+}
+
+impl Trace for PropSlots {
+    fn trace(&self, visit: &mut dyn FnMut(GcAny)) {
+        for entry in self.entries() {
+            entry.trace(visit);
+        }
+    }
+
+    const DROP_MAY_RELEASE: bool = false;
+
+    fn drop_releases_heap(&self) -> bool {
+        false
+    }
+}
+
 /// An inline-capacity property vector (GC-5, V8's in-object properties):
 /// the first `INLINE_PROPS` entries live inside the object, so the common
 /// small object (a constructor's fresh `this` with a couple of fields) never
 /// allocates the property buffer. When the inline capacity is exceeded the
-/// inline entries move into a heap `Vec`, so the live entries are always one
-/// contiguous region and `Deref` exposes the slice interface the property
-/// machinery uses (`len`, `iter`, indexing, `first`, `last`, `position`).
+/// inline entries move into an arena-allocated [`PropSlots`] box, so the live
+/// entries are always one contiguous region and `Deref` exposes the slice
+/// interface the property machinery uses (`len`, `iter`, indexing, `first`,
+/// `last`, `position`).
 pub struct SmallProps {
-    inline: [MaybeUninit<(PropertyKey, Property)>; INLINE_PROPS],
+    inline: [MaybeUninit<PropEntry>; INLINE_PROPS],
     len: usize,
-    heap: Vec<(PropertyKey, Property)>,
+    /// The spilled entries when `len > INLINE_PROPS`. Retained (with box
+    /// `len == 0`) after a shrink back into the inline array so the next spill
+    /// reuses the box's capacity, like the old `Vec` retained its buffer.
+    slots: Option<Handle<PropSlots>>,
 }
-
-const INLINE_PROPS: usize = 2;
 
 /// Inline field capacity for fresh objects (Part B, B5.2). The map assigns
 /// property offsets below this into the in-object `in_fields` array; a key
@@ -303,6 +447,10 @@ pub const INLINE_FIELDS: usize = 7;
 pub struct Props {
     inner: RefCell<SmallProps>,
     len: Cell<u32>,
+    /// The owning object's handle (a self-reference, not an edge), linked by
+    /// `JsObject::link_self_handle`: lets a mutation that installs a young
+    /// [`PropSlots`] box take the old-object write barrier at guard drop.
+    owner: Cell<Option<Handle<JsObject>>>,
 }
 
 /// The mutation guard for [`Props`]: derefs to the vector and refreshes the
@@ -310,6 +458,8 @@ pub struct Props {
 pub struct PropsMut<'a> {
     inner: RefMut<'a, SmallProps>,
     len: &'a Cell<u32>,
+    owner: Option<Handle<JsObject>>,
+    slots_before: Option<Handle<PropSlots>>,
 }
 
 impl Clone for Props {
@@ -318,6 +468,7 @@ impl Clone for Props {
         Self {
             inner: RefCell::new(inner),
             len: self.len.clone(),
+            owner: Cell::new(None),
         }
     }
 }
@@ -327,7 +478,14 @@ impl Props {
         Self {
             inner: RefCell::new(SmallProps::new()),
             len: Cell::new(0),
+            owner: Cell::new(None),
         }
+    }
+
+    /// Record the owning object so a spilled-property growth can take its
+    /// write barrier; called once, right after the object's box exists.
+    fn set_owner(&self, owner: Handle<JsObject>) {
+        self.owner.set(Some(owner));
     }
 
     pub fn borrow(&self) -> Ref<'_, SmallProps> {
@@ -339,9 +497,13 @@ impl Props {
     }
 
     pub fn borrow_mut(&self) -> PropsMut<'_> {
+        let inner = self.inner.borrow_mut();
+        let slots_before = inner.slots;
         PropsMut {
-            inner: self.inner.borrow_mut(),
+            inner,
             len: &self.len,
+            owner: self.owner.get(),
+            slots_before,
         }
     }
 
@@ -381,6 +543,24 @@ impl Drop for PropsMut<'_> {
     fn drop(&mut self) {
         self.len
             .set(u32::try_from(self.inner.len()).unwrap_or(u32::MAX));
+        if let Some(slots) = self.inner.slots {
+            // A mutation that installed a new slot box created an old-object
+            // -> young-box edge; remember the object so the next minor traces
+            // it.
+            if let Some(owner) = self.owner {
+                let installed = match self.slots_before {
+                    Some(before) => !Handle::ptr_eq(before, slots),
+                    None => true,
+                };
+                if installed {
+                    crate::heap::write_barrier_owner(owner.as_any(), slots.as_any());
+                }
+            }
+            // The slot box owns the entries now; an old slot box that gained a
+            // young property value must be in the remembered set itself (a
+            // minor tracing the JsObject stops at the old child box).
+            crate::heap::write_barrier_box(&*slots);
+        }
     }
 }
 
@@ -408,80 +588,107 @@ impl SmallProps {
         Self {
             inline: [const { MaybeUninit::uninit() }; INLINE_PROPS],
             len: 0,
-            heap: Vec::new(),
+            slots: None,
         }
     }
 
-    fn slice(&self) -> &[(PropertyKey, Property)] {
+    fn slice(&self) -> &[PropEntry] {
         if self.len <= INLINE_PROPS {
             // SAFETY: entries `[0, len)` are initialized.
             unsafe { std::slice::from_raw_parts(self.inline.as_ptr() as *const _, self.len) }
         } else {
-            &self.heap
+            self.slots
+                .as_ref()
+                .expect("a spilled property vector lives in its slot box")
+                .entries()
         }
     }
 
-    fn slice_mut(&mut self) -> &mut [(PropertyKey, Property)] {
+    fn slice_mut(&mut self) -> &mut [PropEntry] {
         if self.len <= INLINE_PROPS {
             // SAFETY: entries `[0, len)` are initialized and not aliased.
             unsafe { std::slice::from_raw_parts_mut(self.inline.as_mut_ptr() as *mut _, self.len) }
         } else {
-            &mut self.heap
+            let slots = self
+                .slots
+                .as_ref()
+                .expect("a spilled property vector lives in its slot box");
+            // SAFETY: `&mut self` grants unique access and `slots` is the only
+            // handle to the box, so the live entries are not aliased.
+            unsafe { std::slice::from_raw_parts_mut(slots.entries_ptr(), self.len) }
         }
     }
 
-    pub fn push(&mut self, entry: (PropertyKey, Property)) {
+    pub fn push(&mut self, entry: PropEntry) {
         if self.len < INLINE_PROPS {
             self.inline[self.len].write(entry);
             self.len += 1;
-        } else if self.len == INLINE_PROPS {
-            // Spill: move the inline entries to the heap (the inline array
-            // is left empty; the live entries are then contiguous there).
-            // Reuse the heap's retained capacity when a `truncate` kept it
-            // (the chunked fill-reset-fill pattern would otherwise re-pay
-            // the Vec growth on every chunk); otherwise allocate fresh.
-            if self.heap.capacity() > INLINE_PROPS {
-                self.heap.clear();
+            return;
+        }
+        if self.len == INLINE_PROPS {
+            // Spill: move the inline entries into the slot box (the inline
+            // array is left empty; the live entries are then contiguous
+            // there). Reuse a box a previous truncate retained for its
+            // capacity; otherwise allocate one with the old `Vec`'s initial
+            // growth (inline capacity + 1).
+            let slots = match self.slots {
+                Some(slots) if slots.capacity() > INLINE_PROPS => {
+                    slots.clear();
+                    slots
+                }
+                _ => {
+                    let slots = PropSlots::new_box(INLINE_PROPS + 1);
+                    self.slots = Some(slots);
+                    slots
+                }
+            };
+            for i in 0..INLINE_PROPS {
                 // SAFETY: all inline entries are initialized at
                 // `len == INLINE_PROPS`; `assume_init_read` moves each out.
-                for i in 0..INLINE_PROPS {
-                    self.heap.push(unsafe { self.inline[i].assume_init_read() });
-                }
-                self.heap.push(entry);
-            } else {
-                let mut heap = Vec::with_capacity(INLINE_PROPS + 1);
-                // SAFETY: all inline entries are initialized at
-                // `len == INLINE_PROPS`; `assume_init_read` moves each out of
-                // the array.
-                for i in 0..INLINE_PROPS {
-                    heap.push(unsafe { self.inline[i].assume_init_read() });
-                }
-                heap.push(entry);
-                self.heap = heap;
+                let moved = unsafe { self.inline[i].assume_init_read() };
+                let pushed = slots.try_push(moved);
+                debug_assert!(pushed);
             }
+            let pushed = slots.try_push(entry);
+            debug_assert!(pushed);
             self.len += 1;
-        } else {
-            self.heap.push(entry);
-            self.len += 1;
+            return;
         }
+        let mut slots = self
+            .slots
+            .expect("a spilled property vector lives in its slot box");
+        if slots.len() == slots.capacity() {
+            let grown = PropSlots::new_box((slots.capacity() * 2).max(slots.len() + 1));
+            for old in slots.entries() {
+                let pushed = grown.try_push(old.clone());
+                debug_assert!(pushed);
+            }
+            self.slots = Some(grown);
+            slots = grown;
+        }
+        let pushed = slots.try_push(entry);
+        debug_assert!(pushed);
+        self.len += 1;
     }
 
     /// Remove and return the entry at `index`, preserving insertion order
     /// (the shift mirrors `Vec::remove`).
-    pub fn remove(&mut self, index: usize) -> (PropertyKey, Property) {
+    pub fn remove(&mut self, index: usize) -> PropEntry {
         if self.len > INLINE_PROPS {
-            let entry = self.heap.remove(index);
+            let slots = self
+                .slots
+                .expect("a spilled property vector lives in its slot box");
+            let entry = slots.remove(index);
             self.len -= 1;
             // Shrink back into the inline array once the count fits — the
             // slice invariants require the live entries to be in `inline`
             // exactly when `len <= INLINE_PROPS`.
             if self.len == INLINE_PROPS {
                 for i in 0..INLINE_PROPS {
-                    // SAFETY: the remaining entries live in the heap; clone
-                    // them into the inline array, then drop the heap.
-                    self.inline[i].write(self.heap[i].clone());
+                    let moved = slots.take_entry(i);
+                    self.inline[i].write(moved);
                 }
-                self.heap = Vec::new();
+                slots.clear();
             }
             entry
         } else {
@@ -501,29 +708,31 @@ impl SmallProps {
     }
 
     /// Drop the tail beyond `len`, preserving the prefix (mirrors
-    /// `Vec::truncate`). The heap holds every entry once the count spills
+    /// `Vec::truncate`). The slot box holds every entry once the count spills
     /// past the inline capacity (the slice invariants: live entries are in
     /// `inline` exactly when `len <= INLINE_PROPS`), so truncating past the
-    /// inline region trims the heap, and truncating into it moves the
+    /// inline region trims the box, and truncating into it moves the
     /// surviving prefix back into `inline` (like `remove`'s shrink-back).
     pub fn truncate(&mut self, len: usize) {
         if len >= self.len {
             return;
         }
         if self.len > INLINE_PROPS {
+            let slots = self
+                .slots
+                .expect("a spilled property vector lives in its slot box");
             if len <= INLINE_PROPS {
                 for i in 0..len {
-                    // SAFETY: the surviving entries live in the heap; clone
-                    // them into the inline array, then drop the heap.
-                    self.inline[i].write(self.heap[i].clone());
+                    let moved = slots.take_entry(i);
+                    self.inline[i].write(moved);
                 }
-                // Keep the heap's allocation: a truncated-to-inline array is
-                // refilled through `push`'s spill path, which reuses the
-                // retained capacity (the chunked `buildString` fill-reset
-                // pattern would otherwise re-pay the Vec growth per chunk).
-                self.heap.clear();
+                // Keep the box: a truncated-to-inline vector is refilled
+                // through `push`'s spill path, which reuses the retained
+                // capacity (the chunked `buildString` fill-reset pattern
+                // would otherwise re-pay the growth per chunk).
+                slots.clear();
             } else {
-                self.heap.truncate(len);
+                slots.truncate(len);
             }
         } else {
             // The never-spilled case: the truncated tail lives in the inline
@@ -557,12 +766,13 @@ impl Drop for SmallProps {
                 unsafe { self.inline[i].assume_init_drop() };
             }
         }
-        // The heap `Vec` drops itself.
+        // The slot box is a GC child handle (`Copy`); it is swept with the
+        // collector, not here.
     }
 }
 
 impl std::ops::Deref for SmallProps {
-    type Target = [(PropertyKey, Property)];
+    type Target = [PropEntry];
     fn deref(&self) -> &Self::Target {
         self.slice()
     }
@@ -576,17 +786,23 @@ impl std::ops::DerefMut for SmallProps {
 
 impl Trace for SmallProps {
     fn trace(&self, visit: &mut dyn FnMut(GcAny)) {
-        // The tuple trace marks the property value and a symbol key (a
-        // symbol description may be a rope) — same as `Vec<T>`'s trace.
-        for entry in self.iter() {
-            entry.trace(visit);
+        if let Some(slots) = self.slots {
+            // The box is a heap child that must stay marked; its own `Trace`
+            // walks the live entries.
+            slots.trace(visit);
+        }
+        if self.len <= INLINE_PROPS {
+            // SAFETY: entries `[0, len)` are initialized inline.
+            for i in 0..self.len {
+                unsafe { self.inline[i].assume_init_ref() }.trace(visit);
+            }
         }
     }
 
     fn heap_size(&self) -> usize {
-        // The inline array lives in the box; only a spilled vector is
-        // out-of-line.
-        self.heap.capacity() * std::mem::size_of::<(PropertyKey, Property)>()
+        // The slot box is an arena box (accounted by its own header); the
+        // inline array lives in the object's box.
+        0
     }
 }
 
@@ -1821,16 +2037,9 @@ impl Trace for JsObject {
         if !matches!(self.kind, ObjectKind::Ordinary) {
             return true;
         }
-        // Capacity, not length: a spilled vector keeps its buffer after a
-        // truncate, and that buffer must still be freed.
-        if self
-            .properties
-            .try_borrow()
-            .map(|props| props.heap.capacity() != 0)
-            .unwrap_or(true)
-        {
-            return true;
-        }
+        // A spilled property vector is an arena box swept by the collector,
+        // not Rust-heap storage this object's drop must release.
+        //
         // A cold extension owns out-of-line storage of its own (private
         // elements, the lazy property index, host internal fields, and, for a
         // primitive wrapper, the dead-wrapper id the Drop queues). Return true
@@ -1992,6 +2201,7 @@ impl JsObject {
 
     pub(crate) fn link_self_handle(object: &Handle<JsObject>) {
         object.self_handle.set(Some(*object));
+        object.properties.set_owner(*object);
     }
 
     /// The object as a language value, recovering the original handle.
@@ -7952,16 +8162,18 @@ mod tests {
         // Moving the cold fields (private_elements, boxed, internal_fields,
         // and the lazy property index) into a lazily allocated `ObjectExt`
         // box, canonicalizing absent accessor halves to `Value::Undefined`,
-        // and trimming `INLINE_FIELDS` from 8 to 7 shrinks the payload from
-        // 416 to 304 B (arena class 320; 304 + 16-byte GcHeader = 320).
-        // `Function` carries a 16-byte pad: 472 + pad = 488 payload, and
-        // 488 + 16-byte GcHeader = 504 rounded to the 512 B class (8 x 64).
-        // The extension itself is 96 B and only exists on objects that use a
-        // cold field or build the property index.
-        assert_eq!(std::mem::size_of::<JsObject>(), 304);
+        // and trimming `INLINE_FIELDS` from 8 to 7 shrank the payload from
+        // 416 to 304 B. Phase 3b replaced `SmallProps`' `Vec` with a GC slot
+        // box handle and added the owner handle to `Props`, shrinking the
+        // payload to 296 B (arena class 320; 296 + 16-byte GcHeader = 312,
+        // rounded up to 320). `Function` carries a 16-byte pad: 472 + pad =
+        // 488 payload, and 488 + 16-byte GcHeader = 504 rounded to the 512 B
+        // class (8 x 64). The extension itself is 96 B and only exists on
+        // objects that use a cold field or build the property index.
+        assert_eq!(std::mem::size_of::<JsObject>(), 296);
         assert_eq!(std::mem::size_of::<crate::function::Function>(), 488);
         assert_eq!(std::mem::size_of::<ObjectExt>(), 96);
-        assert_eq!(std::mem::size_of::<Props>(), 144);
+        assert_eq!(std::mem::size_of::<Props>(), 136);
         assert_eq!(std::mem::size_of::<Property>(), 32);
         assert_eq!(std::mem::size_of::<(PropertyKey, Property)>(), 48);
         assert_eq!(
@@ -8669,8 +8881,12 @@ mod tests {
                 .expect("define");
         }
         assert!(
-            (*object).drop_releases_heap(),
-            "a spilled property vector owns its buffer"
+            object.properties.borrow().slots.is_some(),
+            "the spilled property vector lives in a slot box"
+        );
+        assert!(
+            !(*object).drop_releases_heap(),
+            "the slot box is an arena box the collector sweeps, not Rust heap"
         );
 
         let private = JsObject::ordinary_object_create(None);

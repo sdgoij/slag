@@ -2284,6 +2284,13 @@ pub fn write_barrier_any<T: Trace>(target: &T, child: GcAny) {
     remember_if_young(barrier_target(target), child, None);
 }
 
+/// [`write_barrier_any`] when the target box is already named by its
+/// type-erased address — a payload that keeps a self-reference to its owning
+/// box for the barrier (a field cannot name the box's concrete `T`).
+pub fn write_barrier_owner(target: GcAny, child: GcAny) {
+    remember_if_young(target, child, None);
+}
+
 /// The box that owns `target`. The caller's rooting discipline guarantees
 /// `target` is a live box payload.
 #[inline]

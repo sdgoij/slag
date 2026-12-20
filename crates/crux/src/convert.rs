@@ -727,6 +727,31 @@ pub fn to_uint8_clamp(number: f64) -> u8 {
 
 /// ToPropertyKey (spec 7.1.14) — object handling joins in Phase 5.
 pub fn to_property_key(value: &Value) -> Result<PropertyKey, JsError> {
+    // Primitives need no ToPrimitive; the common key kinds resolve without the
+    // generic ToString path (see `context::to_property_key`, which adds the
+    // agent's string-box atom cache on top of these).
+    match value.kind() {
+        ValueKind::String(s) => return Ok(PropertyKey::String(intern(s.as_slice()))),
+        ValueKind::Number(number)
+            if number.fract() == 0.0 && (0.0..4294967295.0).contains(&number) =>
+        {
+            return Ok(PropertyKey::String(crate::string::index_atom(
+                number as u64,
+            )));
+        }
+        ValueKind::Symbol(sym) => return Ok(PropertyKey::Symbol(sym)),
+        ValueKind::Undefined => {
+            return Ok(PropertyKey::String(crate::string::intern_utf8("undefined")));
+        }
+        ValueKind::Null => return Ok(PropertyKey::String(crate::string::intern_utf8("null"))),
+        ValueKind::Boolean(true) => {
+            return Ok(PropertyKey::String(crate::string::intern_utf8("true")));
+        }
+        ValueKind::Boolean(false) => {
+            return Ok(PropertyKey::String(crate::string::intern_utf8("false")));
+        }
+        _ => {}
+    }
     let key = to_primitive(value, ToPrimitiveHint::String)?;
     if let ValueKind::Symbol(sym) = key.kind() {
         Ok(PropertyKey::Symbol(sym))

@@ -5681,6 +5681,57 @@ mod tests {
     }
 
     #[test]
+    fn a_minor_keeps_a_young_property_value_of_an_old_spilled_object() {
+        // The property vector beyond the inline slots lives in a GC slot box
+        // (Phase 3b). An old object's old slot box holding a young property
+        // value must be in the remembered set itself: a minor tracing the
+        // JsObject stops at the old child box.
+        let mut agent = Agent::new();
+        agent.initialize_host_defined_realm().unwrap();
+        agent
+            .run_script(
+                "globalThis.o = { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8 };\n\
+                 Object.keys(o);",
+            )
+            .unwrap();
+        // Promote the object and its spilled property slot box.
+        agent.collect_garbage();
+        agent
+            .run_script("var fresh = { tag: 'kept' }; o.young = fresh;")
+            .unwrap();
+        agent.collect_minor_garbage_with(None);
+        assert_eq!(
+            agent
+                .run_script("o.young.tag === 'kept' && o.a === 1 && Object.keys(o).length === 9")
+                .unwrap(),
+            Value::Boolean(true),
+            "the young property value survived the minor"
+        );
+    }
+
+    #[test]
+    fn a_minor_keeps_a_slot_box_installed_on_an_old_object() {
+        // A spill on an old object allocates a young slot box and installs it
+        // in the old box; the install takes the old-object barrier.
+        let mut agent = Agent::new();
+        agent.initialize_host_defined_realm().unwrap();
+        agent
+            .run_script("globalThis.o = {}; o.a = 1; o.b = 2; Object.keys(o);")
+            .unwrap();
+        // Promote the object with its two inline properties.
+        agent.collect_garbage();
+        agent.run_script("o.c = 3; o.d = 4;").unwrap();
+        agent.collect_minor_garbage_with(None);
+        assert_eq!(
+            agent
+                .run_script("o.a === 1 && o.b === 2 && o.c === 3 && o.d === 4")
+                .unwrap(),
+            Value::Boolean(true),
+            "the spilled properties survived the minor"
+        );
+    }
+
+    #[test]
     fn sibling_agent_state_survives_other_agents_gc_stress() {
         // Two agents share the thread-local crux heap, but a collection roots
         // only the collecting agent's tables. Box `a` so the conservative

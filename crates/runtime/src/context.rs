@@ -287,6 +287,45 @@ pub fn to_number(agent: &mut Agent, value: &Value) -> Result<f64, JsError> {
 
 /// ToPropertyKey (spec 7.1.20) with agent dispatch for object receivers.
 pub fn to_property_key(agent: &mut Agent, value: &Value) -> Result<PropertyKey, JsError> {
+    // Primitives need no ToPrimitive and only a narrow ToString, so the common
+    // key kinds skip both: a String key resolves through the agent's string-box
+    // -> atom cell (the same table the compiled computed-read probe reads;
+    // strings are immutable and the interner append-only, so the cell never
+    // goes stale), a canonical Number index uses the memoized index atom
+    // without formatting the number, and the remaining literal keys are
+    // interned directly instead of building a `JsString` first.
+    match value.kind() {
+        ValueKind::String(s) => {
+            let bits = value.bits();
+            if let Some(cell) = agent
+                .roots
+                .computed_read_cells
+                .get(crate::ir::computed_read_cell_index(bits))
+            {
+                let cached = cell.get();
+                if cached.key.bits() == bits {
+                    return Ok(PropertyKey::String(cached.atom));
+                }
+                let atom = crux::intern(s.as_slice());
+                cell.set(crate::ir::ComputedReadCell { key: *value, atom });
+                return Ok(PropertyKey::String(atom));
+            }
+            return Ok(PropertyKey::String(crux::intern(s.as_slice())));
+        }
+        ValueKind::Number(number)
+            if number.fract() == 0.0 && (0.0..4294967295.0).contains(&number) =>
+        {
+            return Ok(PropertyKey::String(crux::string::index_atom(number as u64)));
+        }
+        ValueKind::Symbol(sym) => return Ok(PropertyKey::Symbol(sym)),
+        ValueKind::Undefined => {
+            return Ok(PropertyKey::String(intern_utf8("undefined")));
+        }
+        ValueKind::Null => return Ok(PropertyKey::String(intern_utf8("null"))),
+        ValueKind::Boolean(true) => return Ok(PropertyKey::String(intern_utf8("true"))),
+        ValueKind::Boolean(false) => return Ok(PropertyKey::String(intern_utf8("false"))),
+        _ => {}
+    }
     let key = to_primitive(agent, value, crux::convert::ToPrimitiveHint::String)?;
     match key.kind() {
         ValueKind::Symbol(sym) => Ok(PropertyKey::Symbol(sym)),

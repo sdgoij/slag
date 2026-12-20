@@ -824,3 +824,88 @@ jump TDZ checks, per-step optional-chain `JumpIfNullishKeep` stack contract, and
   guards where sound, ContextLoad hoisting, guard deopt expansion shrinking,
   root spill reduction (the `SLAG_OPT_ROOTS=0` ~2.3% gap remains; A4a/A4b
   root-dedup attempts did not capture it).
+
+### 2026-12-20 Phase 3 kickoff: allocation + string keys
+
+Phase 3 is the next unstarted phase in the plan's order (§4/§5): move
+object/property/string storage off per-object libc malloc/realloc and carry
+property keys as `AtomId` end to end, so no `JsString::from_utf8`/`intern`/
+`lookup` runs per property operation. The phase's own referees: libc(+kernel)
+share halved (raytrace 16.5% -> <=8%, box2d 9.5%, gbemu 12.6% -> half);
+`from_utf8`+`intern`+`lookup` raytrace 5.5% -> <=2%, navier_jitless
+intern/lookup 8.2% -> <=2%; kill if the allocation share does not drop 30%.
+
+Slices:
+
+- **3a — AtomId property keys end to end (this slice).**
+  - `context::to_property_key`: fast paths for the primitive keys that run no
+    user code, before `to_primitive`/`to_string`/`intern`:
+    - String: use the existing agent string-box -> atom cache (the
+      `ComputedReadCell` table in `ir/cells.rs`, indexed by the key Value's
+      bits; strings are immutable and the interner append-only) and on a miss
+      `crux::intern(s.as_slice())` directly — no `to_string` owned `JsString`
+      copy. All computed read/write/RMW paths share this cache through
+      `to_property_key`.
+    - Number: a canonical array index (`0 <= n < 4294967295`, integral;
+      `-0` maps to `index_atom(0)`) resolves with `crux::string::index_atom`
+      without formatting the number or interning it; other numbers fall
+      through to ToString + intern.
+    - Symbol is its own key; Boolean/Undefined/Null use `intern_utf8` of the
+      literal instead of allocating a `JsString` via `to_string`.
+  - `crux::convert::to_property_key`: the same String/Number/Symbol fast
+    paths (no agent cache there).
+  - Rollback: single revert; no data-layout or format change.
+  - Gate (slice, folded into the phase gate): targeted crux/runtime tests,
+    clippy, corpus `mismatches=0`, GC-stress sweeps; profile check of the
+    `intern`/`lookup`/`from_utf8` shares and `from_utf8`-allocation removal.
+
+- **3b — property storage in the GC arena.** Replace `SmallProps.heap:
+  Vec<(PropertyKey, Property)>` with an arena-allocated, GC-owned property
+  slot box (`PropSlots`: payload `len`/`cap` plus trailing entries, allocated
+  through a new variable-size box constructor `Gc::new_with_tail`). Spill
+  from the 2 inline slots allocates a 4-slot box; growth allocates 2x and
+  copies (the old box becomes GC garbage). `SmallProps::trace` visits the
+  slot box and the box's `Trace` walks the live entries; `heap_size` drops to
+  0 for the arena-held slots. Installing a young slot box into a possibly-old
+  `JsObject` takes the old→young write barrier (`Props` keeps its owner box
+  identity, linked at `JsObject::link_self_handle`, or the install goes
+  through a `JsObject`-level borrow guard). `remove`/`truncate` mutate the
+  box in place and move back into the inline slots when `len <= 2`;
+  `SmallProps::clone` copies into a fresh slot box.
+  - Gate: crux/runtime/jit tests, GC-stress sweeps 33/33 + 25/25, corpus
+    `mismatches=0`, profile `malloc`/`realloc` share on the referee rows.
+
+- **3c — string storage in the GC arena.** `JsString::Flat(Arc<[u16]>)` and
+  the rope/cons/sliced flatten caches move to arena-allocated unit boxes
+  (`Gc<Units>`, trailing `[u16]` via `Gc::new_with_tail`), traced by the
+  parent `JsString`; `from_utf8`/`from_utf16` fill the unit box directly
+  (no intermediate `Vec` + `Arc` copy). Every owned `JsString` stored outside
+  a traced box (`LOOKUP_MEMO`, caches, etc.) is audited and either rooted or
+  kept on non-GC storage first.
+  - Gate: corpus `mismatches=0`, GC-stress, string/allocation profile shares.
+
+- **Phase 3a/3b landed 2026-12-20** (working tree, commit
+  `perf(crux): move spilled properties to the GC arena`): `SmallProps`' spilled
+  property vector is now an arena-allocated GC box (`PropSlots`: box payload
+  `len`/`cap` plus trailing entries via `Gc::with_tail`), grown by allocating
+  a 2x box and copying (the old box is GC garbage), with `Trace` visiting the
+  slot box and its live entries; old-object -> young-box installs take the
+  `write_barrier_owner` path at `PropsMut::drop`, and an old slot box that
+  gains a young property value is remembered itself (`write_barrier_box`).
+  `JsObject` payload 304 -> 296 B (same 320 B arena class; `Function` pad
+  16 -> 24 B keeps the 512 B class). `context::to_property_key` and
+  `crux::convert::to_property_key` gained primitive fast paths (String via
+  the agent string-box -> atom cache, canonical Number index via
+  `index_atom`, Symbol/literal keys without `to_string`). Gates: crux 354,
+  runtime 1301 (+2 new old-object/slot-box minor-barrier tests), jit 484,
+  fmt/clippy clean, GC-stress sweeps 33/33 + 25/25, corpus 83 rows
+  `mismatches=0`. Perf A/B on the VM is still pending (the push/build
+  step was interrupted).
+
+**Recorded negative (Phase 4 A4 block layout, deprioritized).** On `e056916e`
+(`/root/slag-a3c-cand`): box2d compiles 100 events / 12,204 steps / 1696.5 ms,
+gbemu 164 / 11,064 / 1515.7 ms; `JIT_DUMP_CLIF=1 JIT_DUMP_SITE=712` is 114,872
+CLIF insts in 25,690 blocks with a `jmp` per step. Synthetic 16-step bodies
+(`SLAG_OPT=0`): arith 439 CLIF insts / 1.6 ms, member read 721, array read 652,
+call 818. Step-boundary jumps are ~3% of the CLIF; the bulk is inlined probe
+expansions. Block layout has no proof of a material win, so it is dropped.
