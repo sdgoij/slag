@@ -2114,6 +2114,41 @@ impl JsObject {
         self.function_self.get().map(Value::Function)
     }
 
+    /// Run `f` over the property vector. A future cold-storage backing can
+    /// answer with an empty vector when no storage has been allocated yet.
+    fn with_property_vector<R>(&self, f: impl FnOnce(&SmallProps) -> R) -> R {
+        let props = self.properties.borrow();
+        f(&props)
+    }
+
+    /// Run `f` over the mutable property vector. The guard drops before `R`
+    /// is returned, so the length mirror and slot-box write barrier run at the
+    /// same point callers previously held the guard. Cold storage allocates
+    /// on first mutation.
+    fn with_property_vector_mut<R>(&self, f: impl FnOnce(&mut SmallProps) -> R) -> R {
+        let mut props = self.properties.borrow_mut();
+        f(&mut props)
+    }
+
+    /// The property-vector entry count without taking a mutable borrow: the
+    /// lock-free length mirror on `Props`, matching `SmallProps::len`.
+    #[inline]
+    fn property_vector_len(&self) -> usize {
+        self.properties.len() as usize
+    }
+
+    /// Whether the property vector is empty (the compiled chain probe's gate).
+    #[inline]
+    fn property_vector_is_empty(&self) -> bool {
+        self.property_vector_len() == 0
+    }
+
+    /// Record the owning handle on the property storage so a mutation that
+    /// installs a young slot box can take the object's write barrier.
+    fn set_properties_owner(&self, owner: Handle<JsObject>) {
+        self.properties.set_owner(owner);
+    }
+
     /// The raw object with ordinary behaviour (no handle back-reference).
     /// Used to embed an object inside `Function`; constructors that hand out
     /// a `Handle` call `link_self_handle` on the way out.
@@ -2211,7 +2246,7 @@ impl JsObject {
 
     pub(crate) fn link_self_handle(object: &Handle<JsObject>) {
         object.self_handle.set(Some(*object));
-        object.properties.set_owner(*object);
+        object.set_properties_owner(*object);
     }
 
     /// The object as a language value, recovering the original handle.
@@ -2420,11 +2455,10 @@ impl JsObject {
         if self.props_deferred.get() {
             return self.slot_value(slot);
         }
-        let props = self.properties.borrow();
-        match props.get(ordinal) {
+        self.with_property_vector(|props| match props.get(ordinal) {
             Some((_, property)) => property.value(),
             None => None,
-        }
+        })
     }
 
     /// Part B, B5.3: transition the object's map for a new property.
@@ -2478,7 +2512,7 @@ impl JsObject {
     /// objects carry no map and never transition.
     fn map_transition_aligned(&self) -> bool {
         match self.map.get() {
-            Some(map) => self.properties.borrow().len() == map.descriptor_count(),
+            Some(map) => self.property_vector_len() == map.descriptor_count(),
             None => false,
         }
     }
@@ -2834,10 +2868,12 @@ impl JsObject {
         // the first vector property, which the generic paths read.
         let mut roots = crate::heap::RootScope::new();
         roots.root_box(array);
-        array.properties.borrow_mut().push((
-            length_key(),
-            Property::data(Value::Number(0.0), true, false, false),
-        ));
+        array.with_property_vector_mut(|props| {
+            props.push((
+                length_key(),
+                Property::data(Value::Number(0.0), true, false, false),
+            ));
+        });
         array
     }
 
@@ -3224,15 +3260,17 @@ impl JsObject {
             ObjectKind::ModuleNamespace(slots) => slots,
             _ => unreachable!(),
         };
-        object.properties.borrow_mut().push((
-            PropertyKey::Symbol(well_known("toStringTag")),
-            Property::data(
-                Value::String(Handle::new(Self::namespace_tag_value(slots))),
-                false,
-                false,
-                false,
-            ),
-        ));
+        object.with_property_vector_mut(|props| {
+            props.push((
+                PropertyKey::Symbol(well_known("toStringTag")),
+                Property::data(
+                    Value::String(Handle::new(Self::namespace_tag_value(slots))),
+                    false,
+                    false,
+                    false,
+                ),
+            ));
+        });
         // The tag string is young while `object` may already have been promoted
         // by one of the per-allocation collections above; the raw vector push
         // bypasses the store barrier, so record the edge explicitly.
@@ -3493,7 +3531,7 @@ impl JsObject {
                 return None;
             }
             let len_ord = map.find_ordinal(&length_key())?;
-            if !self.properties.is_empty() {
+            if !self.property_vector_is_empty() {
                 return None;
             }
             if !map.attrs_at(len_ord).is_some_and(|attrs| attrs.writable()) {
@@ -3543,69 +3581,70 @@ impl JsObject {
         // throwing `callee` accessor after `length`; the mapped zero-formal
         // form carries its data callee; either may have @@iterator appended.
         // The property vector is authoritative, so validate it directly.
-        let props = self.properties.borrow();
-        let props_len = props.len();
-        let mut len_ord = 0usize;
-        while len_ord < props_len {
-            let (key, property) = props.get(len_ord)?;
-            if *key == PropertyKey::from_index(len_ord as u64) && property.is_data() {
-                len_ord += 1;
-            } else {
-                break;
+        self.with_property_vector(|props| {
+            let props_len = props.len();
+            let mut len_ord = 0usize;
+            while len_ord < props_len {
+                let (key, property) = props.get(len_ord)?;
+                if *key == PropertyKey::from_index(len_ord as u64) && property.is_data() {
+                    len_ord += 1;
+                } else {
+                    break;
+                }
             }
-        }
-        if props_len != len_ord + 2 && props_len != len_ord + 3 {
-            return None;
-        }
-        let (length_key_stored, length_property) = props.get(len_ord)?;
-        if *length_key_stored != length_key() {
-            return None;
-        }
-        let PropertyKind::Data {
-            value: length_value,
-            writable,
-        } = &length_property.kind
-        else {
-            return None;
-        };
-        if !*writable {
-            return None;
-        }
-        let length = arguments_fast_length(*length_value)?;
-        if length != len_ord {
-            return None;
-        }
-        let (callee_key_stored, callee_property) = props.get(len_ord + 1)?;
-        if *callee_key_stored != PropertyKey::String(callee_atom()) {
-            return None;
-        }
-        if mapped {
-            let PropertyKind::Data { writable, .. } = &callee_property.kind else {
-                return None;
-            };
-            if !*writable || callee_property.enumerable || !callee_property.configurable {
+            if props_len != len_ord + 2 && props_len != len_ord + 3 {
                 return None;
             }
-        } else if !callee_property.is_accessor() {
-            return None;
-        }
-        if props_len == len_ord + 3 {
-            let (iterator_key, iterator_property) = props.get(len_ord + 2)?;
-            if !is_well_known_iterator_key(iterator_key) || iterator_property.enumerable {
+            let (length_key_stored, length_property) = props.get(len_ord)?;
+            if *length_key_stored != length_key() {
                 return None;
             }
             let PropertyKind::Data {
-                writable: iterator_writable,
-                ..
-            } = &iterator_property.kind
+                value: length_value,
+                writable,
+            } = &length_property.kind
             else {
                 return None;
             };
-            if !*iterator_writable || !iterator_property.configurable {
+            if !*writable {
                 return None;
             }
-        }
-        Some((length, ArgumentsFastStorage::MaterializedVector))
+            let length = arguments_fast_length(*length_value)?;
+            if length != len_ord {
+                return None;
+            }
+            let (callee_key_stored, callee_property) = props.get(len_ord + 1)?;
+            if *callee_key_stored != PropertyKey::String(callee_atom()) {
+                return None;
+            }
+            if mapped {
+                let PropertyKind::Data { writable, .. } = &callee_property.kind else {
+                    return None;
+                };
+                if !*writable || callee_property.enumerable || !callee_property.configurable {
+                    return None;
+                }
+            } else if !callee_property.is_accessor() {
+                return None;
+            }
+            if props_len == len_ord + 3 {
+                let (iterator_key, iterator_property) = props.get(len_ord + 2)?;
+                if !is_well_known_iterator_key(iterator_key) || iterator_property.enumerable {
+                    return None;
+                }
+                let PropertyKind::Data {
+                    writable: iterator_writable,
+                    ..
+                } = &iterator_property.kind
+                else {
+                    return None;
+                };
+                if !*iterator_writable || !iterator_property.configurable {
+                    return None;
+                }
+            }
+            Some((length, ArgumentsFastStorage::MaterializedVector))
+        })
     }
 
     fn arguments_fast_values_into(
@@ -3624,8 +3663,7 @@ impl JsObject {
                 }
                 true
             }
-            ArgumentsFastStorage::MaterializedVector => {
-                let props = self.properties.borrow();
+            ArgumentsFastStorage::MaterializedVector => self.with_property_vector(|props| {
                 for index in 0..length {
                     let Some((_, property)) = props.get(index) else {
                         return false;
@@ -3636,7 +3674,7 @@ impl JsObject {
                     out.push(value);
                 }
                 true
-            }
+            }),
         }
     }
 
@@ -3904,18 +3942,22 @@ impl JsObject {
                         false,
                     )));
                 }
-                let props = self.properties.borrow();
-                return Ok(props.first().map(|(_, p)| p.clone()));
+                return self
+                    .with_property_vector(|props| Ok(props.first().map(|(_, p)| p.clone())));
             }
             if let Some(index) = array_index_of(key) {
                 let length = if slots.dense.get() {
                     slots.length.get()
-                } else if let Some((_, length_prop)) = self.properties.borrow().first()
-                    && let PropertyKind::Data { value, .. } = &length_prop.kind
-                {
-                    value.as_number().unwrap_or(f64::NAN)
                 } else {
-                    f64::NAN
+                    self.with_property_vector(|props| {
+                        if let Some((_, length_prop)) = props.first()
+                            && let PropertyKind::Data { value, .. } = &length_prop.kind
+                        {
+                            value.as_number().unwrap_or(f64::NAN)
+                        } else {
+                            f64::NAN
+                        }
+                    })
                 };
                 if (index as f64) >= length {
                     return Ok(None);
@@ -3974,31 +4016,32 @@ impl JsObject {
             ));
         }
         const INDEX_THRESHOLD: usize = 16;
-        let props = self.properties.borrow();
-        // A fresh object (a constructor's new `this` before its first store)
-        // has no own properties — return without paying the property_index
-        // RefCell borrow (the construct bench's `this.x =` hot path).
-        if props.is_empty() {
-            return None;
-        }
-        if props.len() >= INDEX_THRESHOLD {
-            return props
-                .get(self.property_index_lookup(&props, key)?)
-                .map(|(_, p)| p.clone());
-        }
-        match key {
-            PropertyKey::String(atom) => {
-                let atom = *atom;
-                props.iter().find_map(|(name, property)| match name {
-                    PropertyKey::String(stored) if *stored == atom => Some(property.clone()),
-                    _ => None,
-                })
+        self.with_property_vector(|props| {
+            // A fresh object (a constructor's new `this` before its first store)
+            // has no own properties — return without paying the property_index
+            // RefCell borrow (the construct bench's `this.x =` hot path).
+            if props.is_empty() {
+                return None;
             }
-            PropertyKey::Symbol(_) => props
-                .iter()
-                .find(|(name, _)| name == key)
-                .map(|(_, property)| property.clone()),
-        }
+            if props.len() >= INDEX_THRESHOLD {
+                return props
+                    .get(self.property_index_lookup(props, key)?)
+                    .map(|(_, p)| p.clone());
+            }
+            match key {
+                PropertyKey::String(atom) => {
+                    let atom = *atom;
+                    props.iter().find_map(|(name, property)| match name {
+                        PropertyKey::String(stored) if *stored == atom => Some(property.clone()),
+                        _ => None,
+                    })
+                }
+                PropertyKey::Symbol(_) => props
+                    .iter()
+                    .find(|(name, _)| name == key)
+                    .map(|(_, property)| property.clone()),
+            }
+        })
     }
 
     /// The property-vector slot of an own property, via the lazy index (or
@@ -4025,12 +4068,13 @@ impl JsObject {
         // stale link. Map-keyed cells still invalidate via the dropped map.
         self.materialize_properties_preserving_generation();
         const INDEX_THRESHOLD: usize = 16;
-        let props = self.properties.borrow();
-        if props.len() >= INDEX_THRESHOLD {
-            self.property_index_lookup(&props, key)
-        } else {
-            props.iter().position(|(name, _)| name == key)
-        }
+        self.with_property_vector(|props| {
+            if props.len() >= INDEX_THRESHOLD {
+                self.property_index_lookup(props, key)
+            } else {
+                props.iter().position(|(name, _)| name == key)
+            }
+        })
     }
 
     /// The number of entries in the dictionary property vector: 0 for a
@@ -4042,7 +4086,7 @@ impl JsObject {
         if self.props_deferred.get() {
             0
         } else {
-            self.properties.len() as usize
+            self.property_vector_len()
         }
     }
 
@@ -4054,31 +4098,30 @@ impl JsObject {
         slot: usize,
         f: impl FnOnce(&PropertyKey, &Property) -> R,
     ) -> Option<R> {
-        let props = self.properties.borrow();
-        props.get(slot).map(|(key, property)| f(key, property))
+        self.with_property_vector(|props| props.get(slot).map(|(key, property)| f(key, property)))
     }
 
     /// The live data value and writability of the dictionary-vector entry at
     /// `slot`, when it holds `key` as a data property. Returns `None` for an
     /// out-of-range slot, a different stored key, or an accessor property.
     pub fn data_property_at(&self, slot: usize, key: &PropertyKey) -> Option<(Value, bool)> {
-        let props = self.properties.borrow();
-        let (stored, property) = props.get(slot)?;
-        if stored != key {
-            return None;
-        }
-        match &property.kind {
-            PropertyKind::Data { value, writable } => Some((*value, *writable)),
-            PropertyKind::Accessor { .. } => None,
-        }
+        self.with_property_vector(|props| {
+            let (stored, property) = props.get(slot)?;
+            if stored != key {
+                return None;
+            }
+            match &property.kind {
+                PropertyKind::Data { value, writable } => Some((*value, *writable)),
+                PropertyKind::Accessor { .. } => None,
+            }
+        })
     }
 
     /// Visit the dictionary property vector as a slice without cloning or
     /// allocating. Shape-backed objects expose an empty slice (their own
     /// properties live in the map descriptors, not the vector).
     pub fn with_own_properties<R>(&self, f: impl FnOnce(&[(PropertyKey, Property)]) -> R) -> R {
-        let props = self.properties.borrow();
-        f(&props)
+        self.with_property_vector(|props| f(props))
     }
 
     /// Write `array[index]` — a canonical array index on a plain Array —
@@ -4105,26 +4148,23 @@ impl JsObject {
         }
         // Spilled array: the generic properties path, unchanged.
         let key = PropertyKey::from_index(index);
-        let length = {
-            let props = self.properties.borrow();
-            let Some((_, length_property)) = props.first() else {
-                return Ok(None);
-            };
+        let Some(length) = self.with_property_vector(|props| {
+            let (_, length_property) = props.first()?;
             let PropertyKind::Data {
                 value: length_value,
                 writable: length_writable,
             } = &length_property.kind
             else {
-                return Ok(None);
+                return None;
             };
-            let Some(length) = length_value.as_number() else {
-                return Ok(None);
-            };
+            let length = length_value.as_number()?;
             // A dense append grows the array, so the length must be writable.
             if !length_writable && (index as f64) >= length {
-                return Ok(None);
+                return None;
             }
-            length
+            Some(length)
+        }) else {
+            return Ok(None);
         };
         if (index as f64) < length
             && let Some(slot) = self.property_slot(&key)
@@ -4132,21 +4172,22 @@ impl JsObject {
             // An existing own element: the [[Set]] own-descriptor
             // short-circuit updates a writable data element in place — no
             // chain consult.
-            let mut props = self.properties.borrow_mut();
-            if let Some((stored, property)) = props.get_mut(slot)
-                && *stored == key
-                && let PropertyKind::Data {
-                    writable: true,
-                    value: slot_value,
-                    ..
-                } = &mut property.kind
-            {
-                crate::heap::write_barrier(self, value);
-                *slot_value = value;
-                self.bump_generation();
-                return Ok(Some(()));
-            }
-            return Ok(None);
+            return self.with_property_vector_mut(|props| {
+                if let Some((stored, property)) = props.get_mut(slot)
+                    && *stored == key
+                    && let PropertyKind::Data {
+                        writable: true,
+                        value: slot_value,
+                        ..
+                    } = &mut property.kind
+                {
+                    crate::heap::write_barrier(self, value);
+                    *slot_value = value;
+                    self.bump_generation();
+                    return Ok(Some(()));
+                }
+                Ok(None)
+            });
         }
         if (index as f64) > length {
             return Ok(None);
@@ -4171,27 +4212,28 @@ impl JsObject {
         // RangeError there, so fall back.
         if (index as f64) == length && index <= 0xFFFF_FFFE {
             crate::heap::write_barrier(self, value);
-            let mut props = self.properties.borrow_mut();
-            let position = props.len();
-            props.push((
-                key.clone(),
-                Property {
-                    kind: PropertyKind::Data {
-                        value,
-                        writable: true,
+            return self.with_property_vector_mut(|props| {
+                let position = props.len();
+                props.push((
+                    key.clone(),
+                    Property {
+                        kind: PropertyKind::Data {
+                            value,
+                            writable: true,
+                        },
+                        enumerable: true,
+                        configurable: true,
                     },
-                    enumerable: true,
-                    configurable: true,
-                },
-            ));
-            self.property_index_insert(&key, position);
-            if let Some((_, length_prop)) = props.first_mut()
-                && let PropertyKind::Data { value: slot, .. } = &mut length_prop.kind
-            {
-                *slot = Value::Number((index + 1) as f64);
-            }
-            self.bump_generation();
-            return Ok(Some(()));
+                ));
+                self.property_index_insert(&key, position);
+                if let Some((_, length_prop)) = props.first_mut()
+                    && let PropertyKind::Data { value: slot, .. } = &mut length_prop.kind
+                {
+                    *slot = Value::Number((index + 1) as f64);
+                }
+                self.bump_generation();
+                Ok(Some(()))
+            });
         }
         if self.create_data_property_key(&key, value)? {
             Ok(Some(()))
@@ -4309,13 +4351,14 @@ impl JsObject {
         if slots.dense.get() {
             return;
         }
-        let mut props = self.properties.borrow_mut();
-        if let Some((stored_key, length_prop)) = props.first_mut()
-            && is_length_key(stored_key)
-            && let PropertyKind::Data { value: slot, .. } = &mut length_prop.kind
-        {
-            *slot = Value::Number(length);
-        }
+        self.with_property_vector_mut(|props| {
+            if let Some((stored_key, length_prop)) = props.first_mut()
+                && is_length_key(stored_key)
+                && let PropertyKind::Data { value: slot, .. } = &mut length_prop.kind
+            {
+                *slot = Value::Number(length);
+            }
+        });
     }
 
     /// The current length of a dense Array as a `u64` — the cell, not a
@@ -4437,29 +4480,29 @@ impl JsObject {
         // entry first, then the present buffer elements in ascending index
         // order, then the named entries in insertion order. The buffer stays
         // on the array while the rebuild allocates so its elements stay traced.
-        let mut props = self.properties.borrow_mut();
-        let mut rebuilt = SmallProps::new();
-        rebuilt.push((
-            length_key(),
-            Property::data(Value::Number(length), true, false, false),
-        ));
-        {
-            let elements = slots.elements();
-            for (i, element) in elements.iter().enumerate() {
-                if !element.is_hole() {
-                    crate::heap::write_barrier(self, *element);
-                    rebuilt.push((
-                        PropertyKey::from_index(i as u64),
-                        Property::data(*element, true, true, true),
-                    ));
+        self.with_property_vector_mut(|props| {
+            let mut rebuilt = SmallProps::new();
+            rebuilt.push((
+                length_key(),
+                Property::data(Value::Number(length), true, false, false),
+            ));
+            {
+                let elements = slots.elements();
+                for (i, element) in elements.iter().enumerate() {
+                    if !element.is_hole() {
+                        crate::heap::write_barrier(self, *element);
+                        rebuilt.push((
+                            PropertyKey::from_index(i as u64),
+                            Property::data(*element, true, true, true),
+                        ));
+                    }
                 }
             }
-        }
-        for (name, property) in props.iter() {
-            rebuilt.push((name.clone(), property.clone()));
-        }
-        *props = rebuilt;
-        drop(props);
+            for (name, property) in props.iter() {
+                rebuilt.push((name.clone(), property.clone()));
+            }
+            *props = rebuilt;
+        });
         slots.elements_mut().clear();
         slots.dense.set(false);
         self.array_dense.set(None);
@@ -4545,12 +4588,16 @@ impl JsObject {
         if let ObjectKind::Array(slots) = &self.kind {
             let length = if slots.dense.get() {
                 slots.length.get()
-            } else if let Some((_, length_prop)) = self.properties.borrow().first()
-                && let PropertyKind::Data { value, .. } = &length_prop.kind
-            {
-                value.as_number().unwrap_or(f64::NAN)
             } else {
-                f64::NAN
+                self.with_property_vector(|props| {
+                    if let Some((_, length_prop)) = props.first()
+                        && let PropertyKind::Data { value, .. } = &length_prop.kind
+                    {
+                        value.as_number().unwrap_or(f64::NAN)
+                    } else {
+                        f64::NAN
+                    }
+                })
             };
             if (index as f64) >= length {
                 return false;
@@ -4605,13 +4652,14 @@ impl JsObject {
         // The lock-free mirror is exact for the non-deferred vector, so an
         // empty vector (fresh objects, typed arrays) skips the `RefCell`
         // borrow and scan on the hot presence probes.
-        if self.properties.is_empty() {
+        if self.property_vector_is_empty() {
             return false;
         }
-        self.properties
-            .borrow()
-            .iter()
-            .any(|(stored, _)| matches!(stored, PropertyKey::String(atom) if *atom == name))
+        self.with_property_vector(|props| {
+            props
+                .iter()
+                .any(|(stored, _)| matches!(stored, PropertyKey::String(atom) if *atom == name))
+        })
     }
 
     /// Re-validate the cached "chain is clean for index stores" verdict
@@ -4694,15 +4742,16 @@ impl JsObject {
             return false;
         }
         const SCAN_CAP: usize = 64;
-        let props = self.properties.borrow();
-        if props.len() > SCAN_CAP {
-            return true;
-        }
-        props.iter().any(|(name, _)| {
-            matches!(
-                name,
-                PropertyKey::String(id) if canonical_index(&PropertyKey::String(*id)).is_some()
-            )
+        self.with_property_vector(|props| {
+            if props.len() > SCAN_CAP {
+                return true;
+            }
+            props.iter().any(|(name, _)| {
+                matches!(
+                    name,
+                    PropertyKey::String(id) if canonical_index(&PropertyKey::String(*id)).is_some()
+                )
+            })
         })
     }
 
@@ -4853,33 +4902,37 @@ impl JsObject {
                 self.bump_generation();
                 return Ok(true);
             }
-            let mut props = self.properties.borrow_mut();
-            let position = if props.len() >= 16 {
-                self.property_index_lookup(&props, key)
-            } else {
-                props.iter().position(|(name, _)| name == key)
-            };
-            if let Some(position) = position
-                && let PropertyKind::Data {
-                    value: slot,
-                    writable,
-                } = &mut props[position].1.kind
-                && *writable
-            {
-                crate::heap::write_barrier(self, value);
-                *slot = value;
-                // Dictionary mode has no map, so there is no shape mirror to
-                // update; shape-backed writes took `deferred_field_write`
-                // above. Keep the call as a no-op guard for a map-carrying
-                // vector path.
-                let _ = self.map_set(key, value);
-                // An in-place value update is an own-property change: bump
-                // the generation so the read-side value cache (Cut 35
-                // slice 11) re-validates its cached value.
-                self.bump_generation();
+            let written = self.with_property_vector_mut(|props| {
+                let position = if props.len() >= 16 {
+                    self.property_index_lookup(&*props, key)
+                } else {
+                    props.iter().position(|(name, _)| name == key)
+                };
+                if let Some(position) = position
+                    && let PropertyKind::Data {
+                        value: slot,
+                        writable,
+                    } = &mut props[position].1.kind
+                    && *writable
+                {
+                    crate::heap::write_barrier(self, value);
+                    *slot = value;
+                    // Dictionary mode has no map, so there is no shape mirror to
+                    // update; shape-backed writes took `deferred_field_write`
+                    // above. Keep the call as a no-op guard for a map-carrying
+                    // vector path.
+                    let _ = self.map_set(key, value);
+                    // An in-place value update is an own-property change: bump
+                    // the generation so the read-side value cache (Cut 35
+                    // slice 11) re-validates its cached value.
+                    self.bump_generation();
+                    return true;
+                }
+                false
+            });
+            if written {
                 return Ok(true);
             }
-            drop(props);
         }
         self.set_with_receiver_key(key, value, self.self_value(), throw)
     }
@@ -4911,27 +4964,28 @@ impl JsObject {
         if self.deferred_field_write(key, value) {
             return true;
         }
-        let mut props = self.properties.borrow_mut();
-        let position = if props.len() >= 16 {
-            self.property_index_lookup(&props, key)
-        } else {
-            props.iter().position(|(name, _)| name == key)
-        };
-        if let Some(position) = position
-            && let PropertyKind::Data {
-                value: cell,
-                writable,
-            } = &mut props[position].1.kind
-            && *writable
-        {
-            crate::heap::write_barrier(self, value);
-            *cell = value;
-            // Dictionary mode has no map (shape-backed writes took
-            // `deferred_field_write` above); the vector is authoritative.
-            let _ = self.map_set(key, value);
-            return true;
-        }
-        false
+        self.with_property_vector_mut(|props| {
+            let position = if props.len() >= 16 {
+                self.property_index_lookup(&*props, key)
+            } else {
+                props.iter().position(|(name, _)| name == key)
+            };
+            if let Some(position) = position
+                && let PropertyKind::Data {
+                    value: cell,
+                    writable,
+                } = &mut props[position].1.kind
+                && *writable
+            {
+                crate::heap::write_barrier(self, value);
+                *cell = value;
+                // Dictionary mode has no map (shape-backed writes took
+                // `deferred_field_write` above); the vector is authoritative.
+                let _ = self.map_set(key, value);
+                return true;
+            }
+            false
+        })
     }
 
     /// Replace the value of an existing own **data** property in place,
@@ -4974,22 +5028,23 @@ impl JsObject {
             self.bump_generation();
             return true;
         }
-        let mut props = self.properties.borrow_mut();
-        let Some(position) = props.iter().position(|(name, _)| name == key) else {
-            return false;
-        };
-        let PropertyKind::Data { value: cell, .. } = &mut props[position].1.kind else {
-            return false;
-        };
-        crate::heap::write_barrier(self, value);
-        *cell = value;
-        // Dictionary mode has no map; the vector is authoritative.
-        let _ = self.map_set(key, value);
-        // An own-property value change invalidates the read-side caches that
-        // key on the generation, exactly as the other in-place writers' callers
-        // do.
-        self.bump_generation();
-        true
+        self.with_property_vector_mut(|props| {
+            let Some(position) = props.iter().position(|(name, _)| name == key) else {
+                return false;
+            };
+            let PropertyKind::Data { value: cell, .. } = &mut props[position].1.kind else {
+                return false;
+            };
+            crate::heap::write_barrier(self, value);
+            *cell = value;
+            // Dictionary mode has no map; the vector is authoritative.
+            let _ = self.map_set(key, value);
+            // An own-property value change invalidates the read-side caches that
+            // key on the generation, exactly as the other in-place writers' callers
+            // do.
+            self.bump_generation();
+            true
+        })
     }
 
     /// The cached-slot in-place write behind the interpreter's warm-store
@@ -5037,53 +5092,54 @@ impl JsObject {
         if self.props_deferred.get() {
             return self.deferred_field_write(key, value);
         }
-        let mut props = self.properties.borrow_mut();
-        let Some((stored, property)) = props.get_mut(slot) else {
-            return false;
-        };
-        if stored != key {
-            return false;
-        }
-        let PropertyKind::Data {
-            value: cell,
-            writable,
-        } = &mut property.kind
-        else {
-            return false;
-        };
-        if !*writable {
-            return false;
-        }
-        crate::heap::write_barrier(self, value);
-        *cell = value;
-        // Dictionary mode carries no map, so the vector is authoritative and
-        // `map_set` is a no-op. A marked path writes the in-object field at
-        // the recorded offset directly: the store cell recorded it under its
-        // generation gate, and a map id pins the descriptor layout (maps are
-        // immutable after creation). The id re-check is the backstop for a
-        // stale cell.
-        match pinned_field {
-            // An in-object mirror: write the field after re-checking the
-            // map id (a mismatched or dropped map falls back to the scan).
-            Some((map_id, field)) if field < INLINE_FIELDS => {
-                if self.map.get().is_some_and(|m| m.id() == map_id) {
-                    crate::heap::write_barrier(self, value);
-                    self.in_fields[field].set(value);
-                } else {
+        self.with_property_vector_mut(|props| {
+            let Some((stored, property)) = props.get_mut(slot) else {
+                return false;
+            };
+            if stored != key {
+                return false;
+            }
+            let PropertyKind::Data {
+                value: cell,
+                writable,
+            } = &mut property.kind
+            else {
+                return false;
+            };
+            if !*writable {
+                return false;
+            }
+            crate::heap::write_barrier(self, value);
+            *cell = value;
+            // Dictionary mode carries no map, so the vector is authoritative and
+            // `map_set` is a no-op. A marked path writes the in-object field at
+            // the recorded offset directly: the store cell recorded it under its
+            // generation gate, and a map id pins the descriptor layout (maps are
+            // immutable after creation). The id re-check is the backstop for a
+            // stale cell.
+            match pinned_field {
+                // An in-object mirror: write the field after re-checking the
+                // map id (a mismatched or dropped map falls back to the scan).
+                Some((map_id, field)) if field < INLINE_FIELDS => {
+                    if self.map.get().is_some_and(|m| m.id() == map_id) {
+                        crate::heap::write_barrier(self, value);
+                        self.in_fields[field].set(value);
+                    } else {
+                        let _ = self.map_set(key, value);
+                    }
+                }
+                // A key the map describes at or above `INLINE_FIELDS`: its
+                // storage IS the vector slot written above (the descriptor
+                // ordinal equals the slot), so there is no separate mirror.
+                Some(_) => {}
+                // Dictionary mode / a key the map does not describe: the scan
+                // finds nothing (the vector write above is the only store).
+                None => {
                     let _ = self.map_set(key, value);
                 }
             }
-            // A key the map describes at or above `INLINE_FIELDS`: its
-            // storage IS the vector slot written above (the descriptor
-            // ordinal equals the slot), so there is no separate mirror.
-            Some(_) => {}
-            // Dictionary mode / a key the map does not describe: the scan
-            // finds nothing (the vector write above is the only store).
-            None => {
-                let _ = self.map_set(key, value);
-            }
-        }
-        true
+            true
+        })
     }
 
     /// Write `value` into the dictionary-vector data slot at `slot` when it
@@ -5100,26 +5156,27 @@ impl JsObject {
         slot: usize,
         value: Value,
     ) -> bool {
-        let mut props = self.properties.borrow_mut();
-        let Some((stored, property)) = props.get_mut(slot) else {
-            return false;
-        };
-        if stored != key {
-            return false;
-        }
-        let PropertyKind::Data {
-            value: cell,
-            writable,
-        } = &mut property.kind
-        else {
-            return false;
-        };
-        if !*writable {
-            return false;
-        }
-        crate::heap::write_barrier(self, value);
-        *cell = value;
-        true
+        self.with_property_vector_mut(|props| {
+            let Some((stored, property)) = props.get_mut(slot) else {
+                return false;
+            };
+            if stored != key {
+                return false;
+            }
+            let PropertyKind::Data {
+                value: cell,
+                writable,
+            } = &mut property.kind
+            else {
+                return false;
+            };
+            if !*writable {
+                return false;
+            }
+            crate::heap::write_barrier(self, value);
+            *cell = value;
+            true
+        })
     }
 
     /// The (map id, descriptor offset) the object's map assigned `key`, when
@@ -5314,11 +5371,10 @@ impl JsObject {
             barrier_key(self, &key);
             rebuilt.push((key, property));
         }
-        {
-            let mut props = self.properties.borrow_mut();
+        self.with_property_vector_mut(|props| {
             debug_assert!(props.is_empty());
             *props = rebuilt;
-        }
+        });
         self.slot_values.set(None);
         self.map.set(None);
         for field in &self.in_fields {
@@ -5559,7 +5615,7 @@ impl JsObject {
             return None;
         }
         let map = self.map.get()?;
-        if !self.properties.borrow().is_empty() {
+        if !self.property_vector_is_empty() {
             return None;
         }
         let current = match self.ordinary_get_own_property(key) {
@@ -5936,7 +5992,7 @@ impl JsObject {
         let Some(current) = self.map.get() else {
             return false;
         };
-        if !current.is_empty() || !self.properties.borrow().is_empty() {
+        if !current.is_empty() || !self.property_vector_is_empty() {
             return false;
         }
         // Write each value at its descriptor ordinal. Descriptors are always
@@ -5962,7 +6018,7 @@ impl JsObject {
         matches!(self.kind, ObjectKind::Ordinary)
             && self.extensible.get()
             && self.map.get().is_some_and(|map| map.is_empty())
-            && self.properties.borrow().is_empty()
+            && self.property_vector_is_empty()
     }
 
     /// Adopt a whole key list on a fresh ordinary receiver, exactly like a
@@ -6038,7 +6094,7 @@ impl JsObject {
         let Some(mut base) = self.map.get() else {
             return false;
         };
-        if !base.is_empty() || !self.properties.is_empty() {
+        if !base.is_empty() || !self.property_vector_is_empty() {
             return false;
         }
         let shape = match base.arguments_shape(mapped, count) {
@@ -6124,7 +6180,7 @@ impl JsObject {
     /// store can serve even the first body-store fill inline (the JIT's
     /// machine fill gate requires the deferred state).
     pub fn enter_vector_free(&self) {
-        if self.map.get().is_none() || !self.properties.borrow().is_empty() {
+        if self.map.get().is_none() || !self.property_vector_is_empty() {
             return;
         }
         self.props_deferred.set(true);
@@ -6182,7 +6238,7 @@ impl JsObject {
         // dictionary mode first and appends through the standard path below
         // (its storage is the vector).
         if let Some(map) = self.map.get()
-            && (self.props_deferred.get() || self.properties.borrow().is_empty())
+            && (self.props_deferred.get() || self.property_vector_is_empty())
         {
             if let Some(ordinal) = map.find_ordinal(key) {
                 let (_, slot, descriptor_attrs) = map.descriptor_at(ordinal)?;
@@ -6256,15 +6312,16 @@ impl JsObject {
                 }
             }
         };
-        let mut props = self.properties.borrow_mut();
-        let position = props.len();
-        crate::heap::write_barrier(self, value);
-        barrier_key(self, key);
-        props.push((
-            key.clone(),
-            Property::data(value, writable, enumerable, configurable),
-        ));
-        drop(props);
+        let position = self.with_property_vector_mut(|props| {
+            let position = props.len();
+            crate::heap::write_barrier(self, value);
+            barrier_key(self, key);
+            props.push((
+                key.clone(),
+                Property::data(value, writable, enumerable, configurable),
+            ));
+            position
+        });
         // The lazy index's incremental maintenance (an append shifts
         // nothing, so the new key maps to its pushed position). Only touch
         // the extension when the index already exists — for fresh objects the
@@ -6419,8 +6476,7 @@ impl JsObject {
                 // delete path converts to dictionary mode first for the same
                 // reason.
                 self.materialize_properties();
-                let result = {
-                    let mut props = self.properties.borrow_mut();
+                let result = self.with_property_vector_mut(|props| {
                     if let Some(index) = props.iter().position(|(name, _)| name == key) {
                         if props[index].1.configurable {
                             props.remove(index);
@@ -6435,7 +6491,7 @@ impl JsObject {
                     } else {
                         true
                     }
-                };
+                });
                 if result
                     && mapped
                     && let Some(map) = slots.parameter_map.as_ref()
@@ -6483,21 +6539,22 @@ impl JsObject {
         // properties exist as map descriptors, so deleting from the empty
         // vector would no-op and leave the map describing a deleted key).
         self.materialize_properties();
-        let mut props = self.properties.borrow_mut();
-        if let Some(index) = props.iter().position(|(name, _)| name == key) {
-            if props[index].1.configurable {
-                props.remove(index);
-                self.clear_property_index();
-                self.drop_map_if_mapped(key);
-                self.bump_generation();
-                self.bump_named_version();
-                Ok(true)
+        self.with_property_vector_mut(|props| {
+            if let Some(index) = props.iter().position(|(name, _)| name == key) {
+                if props[index].1.configurable {
+                    props.remove(index);
+                    self.clear_property_index();
+                    self.drop_map_if_mapped(key);
+                    self.bump_generation();
+                    self.bump_named_version();
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
             } else {
-                Ok(false)
+                Ok(true)
             }
-        } else {
-            Ok(true)
-        }
+        })
     }
 
     /// [[OwnPropertyKeys]] (spec 10.1.12.1): array indices ascending, then
@@ -6560,17 +6617,18 @@ impl JsObject {
                 }
             }
         } else {
-            let props = self.properties.borrow();
-            for (key, property) in props.iter() {
-                if !matches!(key, PropertyKey::String(_)) {
-                    continue;
+            self.with_property_vector(|props| {
+                for (key, property) in props.iter() {
+                    if !matches!(key, PropertyKey::String(_)) {
+                        continue;
+                    }
+                    let enumerable = property.enumerable;
+                    match array_index_of(key) {
+                        Some(index) => indices.push((index, key.clone(), enumerable)),
+                        None => strings.push((key.clone(), enumerable)),
+                    }
                 }
-                let enumerable = property.enumerable;
-                match array_index_of(key) {
-                    Some(index) => indices.push((index, key.clone(), enumerable)),
-                    None => strings.push((key.clone(), enumerable)),
-                }
-            }
+            });
         }
         indices.sort_by_key(|(index, _, _)| *index);
         let mut keys = Vec::with_capacity(indices.len() + strings.len());
@@ -6630,17 +6688,18 @@ fn ordinary_own_property_keys(obj: &JsObject) -> Vec<PropertyKey> {
             }
         }
     } else {
-        let props = obj.properties.borrow();
-        for (key, _) in props.iter() {
-            if let Some(index) = array_index_of(key) {
-                indices.push((index, key.clone()));
-            } else {
-                match key {
-                    PropertyKey::String(_) => strings.push(key.clone()),
-                    PropertyKey::Symbol(_) => symbols.push(key.clone()),
+        obj.with_property_vector(|props| {
+            for (key, _) in props.iter() {
+                if let Some(index) = array_index_of(key) {
+                    indices.push((index, key.clone()));
+                } else {
+                    match key {
+                        PropertyKey::String(_) => strings.push(key.clone()),
+                        PropertyKey::Symbol(_) => symbols.push(key.clone()),
+                    }
                 }
             }
-        }
+        });
     }
     indices.sort_by_key(|(index, _)| *index);
     let mut keys = Vec::with_capacity(indices.len() + strings.len() + symbols.len());
@@ -6675,18 +6734,19 @@ fn array_own_property_keys(array: &JsObject) -> Vec<PropertyKey> {
     }
     drop(elements);
     keys.push(length_key());
-    let props = array.properties.borrow();
-    let mut strings = Vec::new();
-    let mut symbols = Vec::new();
-    for (name, _) in props.iter() {
-        match name {
-            PropertyKey::String(_) if !is_length_key(name) => strings.push(name.clone()),
-            PropertyKey::String(_) => {}
-            PropertyKey::Symbol(_) => symbols.push(name.clone()),
+    array.with_property_vector(|props| {
+        let mut strings = Vec::new();
+        let mut symbols = Vec::new();
+        for (name, _) in props.iter() {
+            match name {
+                PropertyKey::String(_) if !is_length_key(name) => strings.push(name.clone()),
+                PropertyKey::String(_) => {}
+                PropertyKey::Symbol(_) => symbols.push(name.clone()),
+            }
         }
-    }
-    keys.extend(strings);
-    keys.extend(symbols);
+        keys.extend(strings);
+        keys.extend(symbols);
+    });
     keys
 }
 
@@ -6697,26 +6757,27 @@ fn string_own_property_keys(string: &JsString, obj: &JsObject) -> Vec<PropertyKe
     for i in 0..string.len() {
         keys.push(PropertyKey::from_index(i as u64));
     }
-    let props = obj.properties.borrow();
-    let mut late_indices: Vec<(u64, PropertyKey)> = Vec::new();
-    let mut strings = Vec::new();
-    let mut symbols = Vec::new();
-    for (key, _) in props.iter() {
-        if let Some(index) = array_index_of(key) {
-            if index >= string.len() as u64 {
-                late_indices.push((index, key.clone()));
-            }
-        } else {
-            match key {
-                PropertyKey::String(_) => strings.push(key.clone()),
-                PropertyKey::Symbol(_) => symbols.push(key.clone()),
+    obj.with_property_vector(|props| {
+        let mut late_indices: Vec<(u64, PropertyKey)> = Vec::new();
+        let mut strings = Vec::new();
+        let mut symbols = Vec::new();
+        for (key, _) in props.iter() {
+            if let Some(index) = array_index_of(key) {
+                if index >= string.len() as u64 {
+                    late_indices.push((index, key.clone()));
+                }
+            } else {
+                match key {
+                    PropertyKey::String(_) => strings.push(key.clone()),
+                    PropertyKey::Symbol(_) => symbols.push(key.clone()),
+                }
             }
         }
-    }
-    late_indices.sort_by_key(|(index, _)| *index);
-    keys.extend(late_indices.into_iter().map(|(_, key)| key));
-    keys.extend(strings);
-    keys.extend(symbols);
+        late_indices.sort_by_key(|(index, _)| *index);
+        keys.extend(late_indices.into_iter().map(|(_, key)| key));
+        keys.extend(strings);
+        keys.extend(symbols);
+    });
     keys
 }
 
@@ -6907,10 +6968,11 @@ fn validate_and_apply(
         };
         barrier_property(obj, &property);
         barrier_key(obj, key);
-        let mut props = obj.properties.borrow_mut();
-        let position = props.len();
-        props.push((key.clone(), property.clone()));
-        drop(props);
+        let position = obj.with_property_vector_mut(|props| {
+            let position = props.len();
+            props.push((key.clone(), property.clone()));
+            position
+        });
         if matches!(key, PropertyKey::String(_)) {
             obj.bump_named_version();
         }
@@ -6933,17 +6995,22 @@ fn validate_and_apply(
     let Some(obj) = obj else {
         return Ok(true);
     };
-    let mut props = obj.properties.borrow_mut();
-    let position = if props.len() >= 16 {
-        obj.property_index_lookup(&props, key)
-    } else {
-        props.iter().position(|(name, _)| name == key)
-    };
-    if let Some(position) = position {
-        let applied = next;
-        barrier_property(obj, &applied);
-        props[position].1 = applied.clone();
-        drop(props);
+    let applied = next;
+    let updated = obj.with_property_vector_mut(|props| {
+        let position = if props.len() >= 16 {
+            obj.property_index_lookup(&*props, key)
+        } else {
+            props.iter().position(|(name, _)| name == key)
+        };
+        if let Some(position) = position {
+            barrier_property(obj, &applied);
+            props[position].1 = applied.clone();
+            true
+        } else {
+            false
+        }
+    });
+    if updated {
         // A redefined string-keyed property on an Array is still a named
         // own-property change the compiled chain probes must observe.
         if matches!(obj.kind, ObjectKind::Array(_)) && matches!(key, PropertyKey::String(_)) {
@@ -7290,7 +7357,7 @@ fn array_define_own_property(
             && desc.enumerable.is_some()
             && desc.configurable.is_some()
             && !desc.is_accessor_descriptor()
-            && match array.properties.borrow().last() {
+            && array.with_property_vector(|props| match props.last() {
                 Some((last_key, last_prop)) => {
                     (length == 0.0 && array_index_of(last_key).is_none())
                         || (length > 0.0
@@ -7298,35 +7365,36 @@ fn array_define_own_property(
                             && last_prop.is_data())
                 }
                 None => false,
-            }
+            })
             && let Some(value) = desc.value
         {
-            let mut props = array.properties.borrow_mut();
-            let position = props.len();
-            props.push((
-                key.clone(),
-                Property {
-                    kind: PropertyKind::Data {
-                        value,
-                        writable: desc.writable.unwrap_or(true),
+            return array.with_property_vector_mut(|props| {
+                let position = props.len();
+                props.push((
+                    key.clone(),
+                    Property {
+                        kind: PropertyKind::Data {
+                            value,
+                            writable: desc.writable.unwrap_or(true),
+                        },
+                        enumerable: desc.enumerable.unwrap_or(true),
+                        configurable: desc.configurable.unwrap_or(true),
                     },
-                    enumerable: desc.enumerable.unwrap_or(true),
-                    configurable: desc.configurable.unwrap_or(true),
-                },
-            ));
-            // Maintain the lazy index incrementally (an append shifts
-            // nothing) instead of invalidating: the next member lookup on a
-            // growing array would rebuild it from scratch, making sequential
-            // fills O(n^2).
-            array.property_index_insert(key, position);
-            // `length` is always the first entry; update it in place.
-            if let Some((_, length_prop)) = props.first_mut()
-                && let PropertyKind::Data { value: slot, .. } = &mut length_prop.kind
-            {
-                *slot = Value::Number(index as f64 + 1.0);
-            }
-            array.bump_generation();
-            return Ok(true);
+                ));
+                // Maintain the lazy index incrementally (an append shifts
+                // nothing) instead of invalidating: the next member lookup on a
+                // growing array would rebuild it from scratch, making sequential
+                // fills O(n^2).
+                array.property_index_insert(key, position);
+                // `length` is always the first entry; update it in place.
+                if let Some((_, length_prop)) = props.first_mut()
+                    && let PropertyKind::Data { value: slot, .. } = &mut length_prop.kind
+                {
+                    *slot = Value::Number(index as f64 + 1.0);
+                }
+                array.bump_generation();
+                Ok(true)
+            });
         }
         if !array.ordinary_define_own_property(key, desc)? {
             return Ok(false);
@@ -7467,22 +7535,27 @@ fn array_set_length(array: &JsObject, desc: &PropertyDescriptor) -> Result<bool,
         && (0..old_length as u64).all(|i| keys[i as usize] == PropertyKey::from_index(i))
         && keys.last().is_some_and(is_length_key);
     if dense {
-        let mut props = array.properties.borrow_mut();
-        if props
-            .first()
-            .is_some_and(|(stored, _)| is_length_key(stored))
-            && props
-                .iter()
-                .skip(1)
-                .all(|(_, p)| p.configurable && matches!(p.kind, PropertyKind::Data { .. }))
-        {
-            props.truncate(new_length as usize + 1);
-            if let Some((_, length_prop)) = props.first_mut()
-                && let PropertyKind::Data { value: slot, .. } = &mut length_prop.kind
+        let truncated = array.with_property_vector_mut(|props| {
+            if props
+                .first()
+                .is_some_and(|(stored, _)| is_length_key(stored))
+                && props
+                    .iter()
+                    .skip(1)
+                    .all(|(_, p)| p.configurable && matches!(p.kind, PropertyKind::Data { .. }))
             {
-                *slot = Value::Number(new_length as f64);
+                props.truncate(new_length as usize + 1);
+                if let Some((_, length_prop)) = props.first_mut()
+                    && let PropertyKind::Data { value: slot, .. } = &mut length_prop.kind
+                {
+                    *slot = Value::Number(new_length as f64);
+                }
+                true
+            } else {
+                false
             }
-            drop(props);
+        });
+        if truncated {
             array.clear_property_index();
             array.bump_generation();
             if !new_writable {
@@ -7499,9 +7572,8 @@ fn array_set_length(array: &JsObject, desc: &PropertyDescriptor) -> Result<bool,
             return Ok(true);
         }
         // The dense shape check passed but not all elements are configurable
-        // data — fall through to the per-element deletes; the borrow must be
-        // released first (each delete re-enters the property store).
-        drop(props);
+        // data — fall through to the per-element deletes; the borrow was
+        // released before this point (each delete re-enters the property store).
     }
     to_delete.sort_unstable_by(|a, b| b.cmp(a));
     for index in to_delete {
@@ -7871,17 +7943,18 @@ fn typed_array_delete(
     }
     // OrdinaryDelete over the stored properties (not the dispatching
     // [[Delete]], which would re-enter the TypedArray branch).
-    let mut props = obj.properties.borrow_mut();
-    if let Some(position) = props.iter().position(|(name, _)| name == key) {
-        if props[position].1.configurable {
-            props.remove(position);
-            obj.clear_property_index();
-            obj.bump_named_version();
-            return Ok(true);
+    obj.with_property_vector_mut(|props| {
+        if let Some(position) = props.iter().position(|(name, _)| name == key) {
+            if props[position].1.configurable {
+                props.remove(position);
+                obj.clear_property_index();
+                obj.bump_named_version();
+                return Ok(true);
+            }
+            return Ok(false);
         }
-        return Ok(false);
-    }
-    Ok(true)
+        Ok(true)
+    })
 }
 
 /// TypedArray [[OwnPropertyKeys]] (spec 10.4.5.11): element indices first,
@@ -7893,15 +7966,17 @@ fn typed_array_own_property_keys(slots: &TypedArraySlots, obj: &JsObject) -> Vec
     }
     let mut string_keys = Vec::new();
     let mut symbol_keys = Vec::new();
-    for (stored_key, _) in obj.properties.borrow().iter() {
-        match stored_key {
-            PropertyKey::Symbol(_) => symbol_keys.push(stored_key.clone()),
-            PropertyKey::String(_) if array_index_of(stored_key).is_none() => {
-                string_keys.push(stored_key.clone())
+    obj.with_property_vector(|props| {
+        for (stored_key, _) in props.iter() {
+            match stored_key {
+                PropertyKey::Symbol(_) => symbol_keys.push(stored_key.clone()),
+                PropertyKey::String(_) if array_index_of(stored_key).is_none() => {
+                    string_keys.push(stored_key.clone())
+                }
+                _ => {}
             }
-            _ => {}
         }
-    }
+    });
     keys.extend(string_keys);
     keys.extend(symbol_keys);
     keys
@@ -15013,6 +15088,36 @@ mod tests {
             obj.data_property_at(slot, &ro),
             Some((Value::Number(1.0), false))
         );
+    }
+
+    #[test]
+    fn property_vector_helpers_agree_with_the_field() {
+        let object = JsObject::ordinary_object_create(None);
+        assert_eq!(object.property_vector_len(), 0);
+        assert!(object.property_vector_is_empty());
+        assert_eq!(object.with_property_vector(|props| props.len()), 0);
+        for i in 0..INLINE_PROPS + 2 {
+            assert!(object.fresh_data_define(
+                &PropertyKey::from_utf8(&format!("k{i}")),
+                Value::Number(i as f64)
+            ));
+        }
+        object.materialize_properties();
+        let len = INLINE_PROPS + 2;
+        assert_eq!(object.properties.borrow().len(), len);
+        assert_eq!(object.property_vector_len(), len);
+        assert!(!object.property_vector_is_empty());
+        assert_eq!(object.with_property_vector(|props| props.len()), len);
+        let seen: Vec<PropertyKey> =
+            object.with_property_vector(|props| props.iter().map(|(key, _)| key.clone()).collect());
+        assert_eq!(seen.first(), Some(&PropertyKey::from_utf8("k0")));
+        object.with_property_vector_mut(|props| {
+            assert_eq!(props.len(), len);
+            props.truncate(1);
+        });
+        assert_eq!(object.property_vector_len(), 1);
+        assert_eq!(object.properties.len() as usize, 1);
+        assert_eq!(object.properties.borrow().len(), 1);
     }
 
     /// A heap can be entered from any thread, and the per-object tables are
