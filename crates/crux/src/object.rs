@@ -1108,8 +1108,8 @@ impl Trace for TypedArraySlots {
 /// is set, elements `0..length-1` live in the `elements` buffer — the
 /// index IS the position, so a store is a Vec write with no key atom,
 /// `Property` struct, or lazy index-map entry — and `length` lives in the
-/// lock-free cell, mirrored in `properties[0]` so the generic paths stay
-/// coherent. The buffer is lazy: it holds `0..elements.len()` and is
+/// lock-free cell; while dense `properties` holds only named (non-index)
+/// properties — `length` is synthesized from the cell. The buffer is lazy: it holds `0..elements.len()` and is
 /// extended with `hole` markers on demand, so `new Array(1e9)` sets the
 /// cell without allocating. Any operation the buffer cannot represent
 /// exactly (a non-w/e/c element descriptor, non-writable length,
@@ -2720,6 +2720,8 @@ impl JsObject {
 
     /// ArrayCreate (spec 10.4.2.2): a fresh Array with `length` set via
     /// OrdinaryDefineOwnProperty (writable, non-enumerable, non-configurable).
+    /// While dense the length lives only in `ArraySlots.length`; the property
+    /// vector starts empty and holds named entries only.
     pub fn array_create(
         prototype: Option<Handle<JsObject>>,
         length: f64,
@@ -2803,16 +2805,6 @@ impl JsObject {
             }
         });
         Self::link_self_handle(&array);
-        // The array is live from here; root it across the `length` mirror push
-        // (which may intern a key).
-        roots.root_box(array);
-        // The dense `length` mirror: `properties[0]` holds the canonical
-        // length entry so the generic paths (which read the first entry as
-        // length) stay coherent while the cell is authoritative.
-        array.properties.borrow_mut().push((
-            length_key(),
-            Property::data(Value::Number(length), true, false, false),
-        ));
         Ok(array)
     }
 
@@ -2838,6 +2830,14 @@ impl JsObject {
         *slots.host.borrow_mut() = Some(ops);
         slots.dense.set(false);
         array.array_dense.set(None);
+        // A non-dense (generic) Array keeps the canonical `length` entry as
+        // the first vector property, which the generic paths read.
+        let mut roots = crate::heap::RootScope::new();
+        roots.root_box(array);
+        array.properties.borrow_mut().push((
+            length_key(),
+            Property::data(Value::Number(0.0), true, false, false),
+        ));
         array
     }
 
@@ -4262,12 +4262,12 @@ impl JsObject {
         // The common exactly-at-the-end append writes through the compiled
         // append's cursor (`elem_ptr`/`elem_len`/`elem_cap`) instead of taking
         // the `elements_mut` guard — a borrow plus `sync`/`refresh` round trip
-        // through the `RefCell` for one element. The length cell stays
-        // authoritative and the `properties[0]` mirror stays stale exactly as
-        // the compiled append leaves it: every mirror reader consults the cell
-        // while dense (`ordinary_get_own_property`, `has_own_index_property`,
-        // `array_own_property_keys`, `array_length_dense`) and `spill_dense_array`
-        // materializes the true length from the cell.
+        // through the `RefCell` for one element. The length cell is the only
+        // dense length store: every reader consults the cell while dense
+        // (`ordinary_get_own_property`, `has_own_index_property`,
+        // `array_own_property_keys`, `array_length_dense`) and
+        // `spill_dense_array` materializes the true length into the vector
+        // when leaving dense mode.
         let len = slots.elem_len.get();
         if index as usize == len && len < slots.elem_cap.get() {
             crate::heap::write_barrier_element(&**slots, value, index);
@@ -4297,17 +4297,21 @@ impl JsObject {
         Ok(Some(()))
     }
 
-    /// Keep `properties[0]` (the `length` mirror) in sync while dense. The
-    /// dense append paths (the interpreter's `array_element_write_dense` and
-    /// the compiled inline append) update the `length` cell but NOT the
-    /// mirror, so every reader that could observe the mirror either consults
-    /// the cell (`ordinary_get_own_property`, `has_own_index_property`,
-    /// `array_own_property_keys`, `member_cell_get`) or re-syncs from it on
-    /// the way out (`spill_dense_array`). The remaining dense length changes
-    /// (`dense_index_define`/`array_define_own_property`, `array_set_length`)
-    /// still funnel through this.
+    /// Keep the non-dense `length` entry (always `properties[0]` after a
+    /// spill, and for every generic Array) in sync with a length change. A
+    /// dense Array has no `length` entry in its property vector — the
+    /// `ArraySlots.length` cell is its only length store — so this is a
+    /// no-op while dense and must never touch the first named property.
     fn write_length_mirror(&self, length: f64) {
-        if let Some((_, length_prop)) = self.properties.borrow_mut().first_mut()
+        let ObjectKind::Array(slots) = &self.kind else {
+            return;
+        };
+        if slots.dense.get() {
+            return;
+        }
+        let mut props = self.properties.borrow_mut();
+        if let Some((stored_key, length_prop)) = props.first_mut()
+            && is_length_key(stored_key)
             && let PropertyKind::Data { value: slot, .. } = &mut length_prop.kind
         {
             *slot = Value::Number(length);
@@ -4341,7 +4345,7 @@ impl JsObject {
 
     /// The dense `Array.prototype.pop` fast path: a dense Array whose last
     /// slot holds an own data element pops by truncation — read the element,
-    /// truncate the buffer, and sync the length cell + mirror (the spec's
+    /// truncate the buffer, and sync the length cell (the spec's
     /// [[Delete]] + Set(length) collapse to one truncate for an own dense
     /// element; an empty dense Array's Set(length, 0) is a no-op, so
     /// `undefined` returns directly). Returns `Ok(None)` when the receiver
@@ -4427,38 +4431,38 @@ impl JsObject {
                 slots.length.get()
             );
         }
-        let elements = std::mem::take(&mut *slots.elements_mut());
-        slots.dense.set(false);
-        self.array_dense.set(None);
+        let length = slots.length.get();
+        // While dense, `properties` holds only named (non-index) entries — no
+        // `length` entry. Build the spilled vector with the canonical length
+        // entry first, then the present buffer elements in ascending index
+        // order, then the named entries in insertion order. The buffer stays
+        // on the array while the rebuild allocates so its elements stay traced.
         let mut props = self.properties.borrow_mut();
-        // props holds `length` + string/symbol props; rebuild with the
-        // elements inserted in ascending index order after `length`.
         let mut rebuilt = SmallProps::new();
-        let mut rest = props.iter();
-        if let Some((name, property)) = rest.next() {
-            // The compiled dense append leaves the `properties[0]` length
-            // mirror stale (the `length` cell is authoritative while dense),
-            // so materialize the true length here rather than copying the
-            // mirror.
-            let mut length_property = property.clone();
-            if let PropertyKind::Data { value, .. } = &mut length_property.kind {
-                *value = Value::Number(slots.length.get());
-            }
-            rebuilt.push((name.clone(), length_property));
-        }
-        for (i, element) in elements.iter().enumerate() {
-            if !element.is_hole() {
-                crate::heap::write_barrier(self, *element);
-                rebuilt.push((
-                    PropertyKey::from_index(i as u64),
-                    Property::data(*element, true, true, true),
-                ));
+        rebuilt.push((
+            length_key(),
+            Property::data(Value::Number(length), true, false, false),
+        ));
+        {
+            let elements = slots.elements();
+            for (i, element) in elements.iter().enumerate() {
+                if !element.is_hole() {
+                    crate::heap::write_barrier(self, *element);
+                    rebuilt.push((
+                        PropertyKey::from_index(i as u64),
+                        Property::data(*element, true, true, true),
+                    ));
+                }
             }
         }
-        for (name, property) in rest {
+        for (name, property) in props.iter() {
             rebuilt.push((name.clone(), property.clone()));
         }
         *props = rebuilt;
+        drop(props);
+        slots.elements_mut().clear();
+        slots.dense.set(false);
+        self.array_dense.set(None);
         self.clear_property_index();
         self.bump_generation();
     }
@@ -4573,6 +4577,14 @@ impl JsObject {
     /// define-created own property must win over the slots length).
     #[inline]
     pub fn has_own_property_atom(&self, name: AtomId) -> bool {
+        // A dense Array synthesizes `length` from its slots cell; the vector
+        // holds named properties only, so the scan below would miss it.
+        if let ObjectKind::Array(slots) = &self.kind
+            && slots.dense.get()
+            && name == length_atom()
+        {
+            return true;
+        }
         // Shape-backed: the map describes exactly the own properties, so a
         // descriptor hit IS an own property (the vector scan below would
         // wrongly report none on the empty vector). Serve presence from the
@@ -5741,8 +5753,8 @@ impl JsObject {
     }
 
     /// Append `value` at `index` on a *fresh, unreachable* dense array that is
-    /// still being filled, deferring the length mirror and the generation bump
-    /// to [`JsObject::publish_dense_length`].
+    /// still being filled, deferring the generation bump to
+    /// [`JsObject::publish_dense_length`].
     ///
     /// The mirror (`properties[0]`) and the generation are per-element costs in
     /// [`dense_index_define`] because it must serve a live object. A builder
@@ -5776,8 +5788,7 @@ impl JsObject {
     }
 
     /// Publish a fresh dense array filled with [`JsObject::dense_append_fresh`]:
-    /// sync the length mirror and bump the generation, which the appends
-    /// deliberately deferred.
+    /// bump the generation, which the appends deliberately deferred.
     pub fn publish_dense_length(&self) {
         if let ObjectKind::Array(slots) = &self.kind {
             self.write_length_mirror(slots.length.get());
@@ -6448,14 +6459,20 @@ impl JsObject {
     fn array_delete(&self, key: &PropertyKey) -> Result<bool, JsError> {
         if let ObjectKind::Array(slots) = &self.kind
             && slots.dense.get()
-            && let Some(index) = array_index_of(key)
         {
-            let mut elements = slots.elements_mut();
-            if let Some(slot) = elements.get_mut(index as usize) {
-                *slot = Value::hole();
-                self.bump_generation();
+            // A dense array has no `length` entry in its vector, so the
+            // generic removal would miss the non-configurable length property.
+            if is_length_key(key) {
+                return Ok(false);
             }
-            return Ok(true);
+            if let Some(index) = array_index_of(key) {
+                let mut elements = slots.elements_mut();
+                if let Some(slot) = elements.get_mut(index as usize) {
+                    *slot = Value::hole();
+                    self.bump_generation();
+                }
+                return Ok(true);
+            }
         }
         self.ordinary_delete_key(key)
     }
@@ -6646,8 +6663,9 @@ fn array_own_property_keys(array: &JsObject) -> Vec<PropertyKey> {
         return ordinary_own_property_keys(array);
     }
     // Dense: present buffer elements first (indices ascending, holes
-    // absent), then `length` + string props, then symbols — the ordinary
-    // [[OwnPropertyKeys]] order.
+    // absent), then `length` (synthesized from the cell — it precedes every
+    // later named string), then named string props in insertion order, then
+    // symbols — the ordinary [[OwnPropertyKeys]] order.
     let mut keys = Vec::new();
     let elements = slots.elements();
     for (i, element) in elements.iter().enumerate() {
@@ -6656,12 +6674,14 @@ fn array_own_property_keys(array: &JsObject) -> Vec<PropertyKey> {
         }
     }
     drop(elements);
+    keys.push(length_key());
     let props = array.properties.borrow();
     let mut strings = Vec::new();
     let mut symbols = Vec::new();
     for (name, _) in props.iter() {
         match name {
-            PropertyKey::String(_) => strings.push(name.clone()),
+            PropertyKey::String(_) if !is_length_key(name) => strings.push(name.clone()),
+            PropertyKey::String(_) => {}
             PropertyKey::Symbol(_) => symbols.push(name.clone()),
         }
     }
@@ -6924,6 +6944,11 @@ fn validate_and_apply(
         barrier_property(obj, &applied);
         props[position].1 = applied.clone();
         drop(props);
+        // A redefined string-keyed property on an Array is still a named
+        // own-property change the compiled chain probes must observe.
+        if matches!(obj.kind, ObjectKind::Array(_)) && matches!(key, PropertyKey::String(_)) {
+            obj.bump_named_version();
+        }
         // Part B, B5.3: a shape-backed object was converted to dictionary
         // mode before the apply; any map still present on an ordinary object
         // is dropped so the dictionary vector stays authoritative.
@@ -7433,15 +7458,23 @@ fn array_set_length(array: &JsObject, desc: &PropertyDescriptor) -> Result<bool,
     // (`PropertyKey::from_index`), not by re-parsing each key's string
     // through the interner (`array_index_of`'s `lookup` — ~4x slower and
     // lock-bound on the 10k-key resets).
-    let dense = keys.len() == old_length as usize + 1
+    let spilled = !matches!(
+        &array.kind,
+        ObjectKind::Array(slots) if slots.dense.get()
+    );
+    let dense = spilled
+        && keys.len() == old_length as usize + 1
         && (0..old_length as u64).all(|i| keys[i as usize] == PropertyKey::from_index(i))
         && keys.last().is_some_and(is_length_key);
     if dense {
         let mut props = array.properties.borrow_mut();
         if props
-            .iter()
-            .skip(1)
-            .all(|(_, p)| p.configurable && matches!(p.kind, PropertyKind::Data { .. }))
+            .first()
+            .is_some_and(|(stored, _)| is_length_key(stored))
+            && props
+                .iter()
+                .skip(1)
+                .all(|(_, p)| p.configurable && matches!(p.kind, PropertyKind::Data { .. }))
         {
             props.truncate(new_length as usize + 1);
             if let Some((_, length_prop)) = props.first_mut()
@@ -12039,6 +12072,319 @@ mod tests {
         // Spec 10.4.2.6: only the stored array-index keys appear; the hole
         // at "0" is not an own property key (ES5-era behavior appended it).
         assert_eq!(names, ["1", "length"]);
+    }
+
+    #[test]
+    fn dense_array_length_is_synthesized_without_a_property_entry() {
+        let array = JsObject::array_create(None, 0.0).unwrap();
+        assert!(
+            array.properties.borrow().is_empty(),
+            "a dense array must not store a length property entry"
+        );
+        let length_desc = array.get_own_property(&key("length")).unwrap().unwrap();
+        assert_eq!(length_desc.value(), Some(Value::Number(0.0)));
+        assert_eq!(length_desc.writable(), Some(true));
+        assert!(!length_desc.enumerable);
+        assert!(!length_desc.configurable);
+        let names: Vec<String> = array
+            .own_property_keys()
+            .unwrap()
+            .iter()
+            .map(|k| k.display_string())
+            .collect();
+        assert_eq!(names, ["length"]);
+
+        for i in 0..4u64 {
+            array
+                .array_element_write(i, Value::Number(i as f64))
+                .unwrap();
+        }
+        assert!(array.properties.borrow().is_empty());
+        assert_eq!(array.get(&key("length")).unwrap(), Value::Number(4.0));
+        assert!(!array.delete(&key("length")).unwrap());
+        assert_eq!(array.array_reverse_dense(), Some(()));
+        assert_eq!(array.get(&key("0")).unwrap(), Value::Number(3.0));
+        assert_eq!(array.array_pop_dense().unwrap(), Some(Value::Number(0.0)));
+        assert_eq!(array.get(&key("length")).unwrap(), Value::Number(3.0));
+        array.delete(&key("1")).unwrap();
+        assert!(!array.has_own_property(&key("1")).unwrap());
+        assert!(
+            array
+                .set(&key("length"), Value::Number(6.0), false)
+                .unwrap()
+        );
+        assert_eq!(array.get(&key("length")).unwrap(), Value::Number(6.0));
+        assert!(array.has_own_property(&key("0")).unwrap());
+        assert!(
+            array
+                .set(&key("length"), Value::Number(1.0), false)
+                .unwrap()
+        );
+        assert_eq!(array.get(&key("length")).unwrap(), Value::Number(1.0));
+        assert!(!array.has_own_property(&key("2")).unwrap());
+        assert_eq!(array.get(&key("0")).unwrap(), Value::Number(3.0));
+        assert!(array.properties.borrow().is_empty());
+    }
+
+    #[test]
+    fn dense_named_properties_order_and_spill_layout() {
+        let sym1 = PropertyKey::Symbol(Handle::new(Symbol::new(Some(key("s1")))));
+        let sym2 = PropertyKey::Symbol(Handle::new(Symbol::new(Some(key("s2")))));
+        let array = JsObject::array_create(None, 0.0).unwrap();
+        for i in 0..5u64 {
+            array
+                .array_element_write(i, Value::Number((i * 10) as f64))
+                .unwrap();
+        }
+        array.delete(&key("1")).unwrap();
+        array
+            .create_data_property(&key("z"), Value::Number(1.0))
+            .unwrap();
+        array
+            .create_data_property(&key("a"), Value::Number(2.0))
+            .unwrap();
+        array
+            .create_data_property_key(&sym1, Value::Number(3.0))
+            .unwrap();
+        array
+            .create_data_property_key(&sym2, Value::Number(4.0))
+            .unwrap();
+        {
+            let props = array.properties.borrow();
+            let names: Vec<String> = props.iter().map(|(k, _)| k.display_string()).collect();
+            assert_eq!(
+                names,
+                ["z", "a", "Symbol(s1)", "Symbol(s2)"],
+                "a dense array stores only its named properties"
+            );
+        }
+
+        assert!(
+            array
+                .set(&key("length"), Value::Number(7.0), false)
+                .unwrap()
+        );
+        assert_eq!(array.get(&key("length")).unwrap(), Value::Number(7.0));
+        let names: Vec<String> = array
+            .own_property_keys()
+            .unwrap()
+            .iter()
+            .map(|k| k.display_string())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "0",
+                "2",
+                "3",
+                "4",
+                "length",
+                "z",
+                "a",
+                "Symbol(s1)",
+                "Symbol(s2)"
+            ]
+        );
+
+        assert!(
+            array
+                .set(&key("length"), Value::Number(3.0), false)
+                .unwrap()
+        );
+        assert_eq!(array.get(&key("length")).unwrap(), Value::Number(3.0));
+        let names: Vec<String> = array
+            .own_property_keys()
+            .unwrap()
+            .iter()
+            .map(|k| k.display_string())
+            .collect();
+        assert_eq!(
+            names,
+            ["0", "2", "length", "z", "a", "Symbol(s1)", "Symbol(s2)"]
+        );
+
+        let desc = descriptor(
+            Some(Value::Number(99.0)),
+            Some(false),
+            Some(true),
+            Some(true),
+        );
+        assert!(array.define_property(&key("0"), &desc).unwrap());
+        let ObjectKind::Array(slots) = &array.kind else {
+            panic!("the array lost its Array kind");
+        };
+        assert!(!slots.dense.get(), "the non-canonical define spills");
+        let props = array.properties.borrow();
+        let names: Vec<String> = props.iter().map(|(k, _)| k.display_string()).collect();
+        assert_eq!(
+            names,
+            ["length", "0", "2", "z", "a", "Symbol(s1)", "Symbol(s2)"]
+        );
+        assert!(is_length_key(&props[0].0));
+        let length_prop = &props[0].1;
+        assert_eq!(length_prop.value(), Some(Value::Number(3.0)));
+        assert_eq!(length_prop.writable(), Some(true));
+        assert!(!length_prop.enumerable);
+        assert!(!length_prop.configurable);
+        let element0 = &props[1].1;
+        assert_eq!(element0.value(), Some(Value::Number(99.0)));
+        assert_eq!(element0.writable(), Some(false));
+        assert!(element0.enumerable);
+        assert!(element0.configurable);
+        let element2 = &props[2].1;
+        assert_eq!(element2.value(), Some(Value::Number(20.0)));
+        assert_eq!(element2.writable(), Some(true));
+        assert!(element2.enumerable);
+        assert!(element2.configurable);
+        assert_eq!(props[3].1.value(), Some(Value::Number(1.0)));
+        assert_eq!(props[4].1.value(), Some(Value::Number(2.0)));
+        assert_eq!(props[5].0, sym1);
+        assert_eq!(props[5].1.value(), Some(Value::Number(3.0)));
+        assert_eq!(props[6].0, sym2);
+        assert_eq!(props[6].1.value(), Some(Value::Number(4.0)));
+    }
+
+    #[test]
+    fn dense_length_writes_do_not_clobber_the_first_named_property() {
+        let array = JsObject::array_create(None, 0.0).unwrap();
+        array
+            .create_data_property(&key("first"), Value::Number(42.0))
+            .unwrap();
+        assert_eq!(array.properties.borrow().len(), 1);
+        assert!(
+            array
+                .create_data_property_index(2, Value::Number(2.0))
+                .unwrap()
+        );
+        assert_eq!(array.get(&key("length")).unwrap(), Value::Number(3.0));
+        assert_eq!(array.get(&key("first")).unwrap(), Value::Number(42.0));
+        assert_eq!(array.array_pop_dense().unwrap(), Some(Value::Number(2.0)));
+        assert_eq!(array.get(&key("length")).unwrap(), Value::Number(2.0));
+        assert!(
+            array
+                .set(&key("length"), Value::Number(8.0), false)
+                .unwrap()
+        );
+        assert_eq!(array.get(&key("length")).unwrap(), Value::Number(8.0));
+        assert_eq!(array.get(&key("first")).unwrap(), Value::Number(42.0));
+        assert!(
+            array
+                .set(&key("length"), Value::Number(1.0), false)
+                .unwrap()
+        );
+        assert_eq!(array.get(&key("length")).unwrap(), Value::Number(1.0));
+        assert_eq!(array.get(&key("first")).unwrap(), Value::Number(42.0));
+        let props = array.properties.borrow();
+        assert_eq!(props.len(), 1);
+        assert_eq!(props[0].0.display_string(), "first");
+        assert_eq!(props[0].1.value(), Some(Value::Number(42.0)));
+    }
+
+    #[derive(Debug)]
+    struct NoopHostArrayOps;
+
+    impl HostArrayOps for NoopHostArrayOps {}
+
+    #[test]
+    fn host_array_keeps_the_canonical_length_entry_in_generic_form() {
+        let array = JsObject::host_array_create(None, std::rc::Rc::new(NoopHostArrayOps));
+        assert_eq!(array.array_length_dense(), None);
+        {
+            let props = array.properties.borrow();
+            assert_eq!(props.len(), 1);
+            assert!(is_length_key(&props[0].0));
+            let length_prop = &props[0].1;
+            assert_eq!(length_prop.value(), Some(Value::Number(0.0)));
+            assert_eq!(length_prop.writable(), Some(true));
+            assert!(!length_prop.enumerable);
+            assert!(!length_prop.configurable);
+        }
+        assert!(
+            array
+                .set(&key("length"), Value::Number(2.0), false)
+                .unwrap()
+        );
+        assert!(array.set(&key("0"), Value::Number(5.0), false).unwrap());
+        assert_eq!(array.get(&key("0")).unwrap(), Value::Number(5.0));
+        assert_eq!(array.get(&key("length")).unwrap(), Value::Number(2.0));
+        let props = array.properties.borrow();
+        assert!(is_length_key(&props[0].0));
+        assert_eq!(props[0].1.value(), Some(Value::Number(2.0)));
+    }
+
+    #[test]
+    fn dense_bulk_paths_leave_clean_dense_state_and_spill_canonically() {
+        let extended = JsObject::array_create(None, 0.0).unwrap();
+        extended
+            .array_extend_dense(&[Value::Number(1.0), Value::Number(2.0), Value::Number(3.0)])
+            .unwrap();
+        assert!(extended.properties.borrow().is_empty());
+        assert_eq!(extended.get(&key("length")).unwrap(), Value::Number(3.0));
+        assert_eq!(extended.get(&key("2")).unwrap(), Value::Number(3.0));
+        let ObjectKind::Array(slots) = &extended.kind else {
+            panic!("the array lost its Array kind");
+        };
+        assert!(slots.dense.get());
+        assert!(
+            extended
+                .define_property(&key("length"), &descriptor(None, Some(false), None, None),)
+                .unwrap()
+        );
+        let ObjectKind::Array(slots) = &extended.kind else {
+            panic!("the array lost its Array kind");
+        };
+        assert!(!slots.dense.get());
+        {
+            let props = extended.properties.borrow();
+            let names: Vec<String> = props.iter().map(|(k, _)| k.display_string()).collect();
+            assert_eq!(names, ["length", "0", "1", "2"]);
+            let length_prop = &props[0].1;
+            assert_eq!(length_prop.value(), Some(Value::Number(3.0)));
+            assert_eq!(length_prop.writable(), Some(false));
+            assert!(!length_prop.enumerable);
+            assert!(!length_prop.configurable);
+            assert_eq!(props[3].1.value(), Some(Value::Number(3.0)));
+        }
+
+        let source = JsObject::array_create(None, 0.0).unwrap();
+        source.array_element_write(0, Value::Number(9.0)).unwrap();
+        source.array_element_write(1, Value::Number(8.0)).unwrap();
+        let copied = JsObject::array_create(None, 2.0).unwrap();
+        copied.array_copy_dense_from(&source, 0, 2).unwrap();
+        assert!(copied.properties.borrow().is_empty());
+        assert_eq!(copied.get(&key("0")).unwrap(), Value::Number(9.0));
+        assert_eq!(copied.get(&key("1")).unwrap(), Value::Number(8.0));
+        assert_eq!(copied.get(&key("length")).unwrap(), Value::Number(2.0));
+        let ObjectKind::Array(slots) = &copied.kind else {
+            panic!("the array lost its Array kind");
+        };
+        assert!(slots.dense.get());
+        assert!(
+            copied
+                .define_property(
+                    &key("0"),
+                    &descriptor(
+                        Some(Value::Number(9.0)),
+                        Some(false),
+                        Some(true),
+                        Some(true)
+                    ),
+                )
+                .unwrap()
+        );
+        let ObjectKind::Array(slots) = &copied.kind else {
+            panic!("the array lost its Array kind");
+        };
+        assert!(!slots.dense.get());
+        {
+            let props = copied.properties.borrow();
+            let names: Vec<String> = props.iter().map(|(k, _)| k.display_string()).collect();
+            assert_eq!(names, ["length", "0", "1"]);
+            assert!(is_length_key(&props[0].0));
+            assert_eq!(props[0].1.value(), Some(Value::Number(2.0)));
+            assert_eq!(props[1].1.writable(), Some(false));
+            assert_eq!(props[2].1.value(), Some(Value::Number(8.0)));
+        }
     }
 
     #[test]
