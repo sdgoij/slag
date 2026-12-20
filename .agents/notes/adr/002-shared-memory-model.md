@@ -76,7 +76,6 @@ Negative:
 
 ## References
 
-- `.notes/memory-model.md` — chapter 28 mapped onto the thread-per-agent design.
 - `crates/crux/src/typed_array.rs` — `SharedBuffer` and the `atomic_*` ops.
 - `crates/runtime/src/builtins/atomics.rs` — the waiter registry and the
   `wait`/`notify` loop.

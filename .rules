@@ -1,7 +1,0 @@
-# Project rules
-
-The working agreement for this repository is [`AGENTS.md`](AGENTS.md). Read it
-before changing code.
-
-This file exists only because some tools look for `.rules`. It carries no rules
-of its own, so it cannot drift from `AGENTS.md`; add or change a rule there.

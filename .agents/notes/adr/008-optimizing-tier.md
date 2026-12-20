@@ -9,11 +9,11 @@
 Production JS engines optimize via speculate → guard → deopt, and deopt is expensive
 because their optimized frame differs from baseline: V8's translation opcodes, SM's
 `Recover_*` snapshots, and JSC's exit materialization all *reconstruct* eliminated
-state (`optimizing-tier-plan.md` §2). Slag's compiled body addresses the same
+state. Slag's compiled body addresses the same
 `vm.stack`, so the compiled frame *is* the interpreter frame. The `Step` stream is
 shared by both tiers, and an invalidation substrate already exists in the
 member/global/leaf cells and their generation words, so a body can be compiled under
-premises the engine already validates and retired when one dies (§2, §3.1, §5); the
+premises the engine already validates and retired when one dies; the
 constraint is to never let the frames diverge. The *feedback-directed* half is still
 partial: the retire/recompile mechanism is landed and default-on, but the member-read
 store is a count probe and the call-splice is off by default.
@@ -77,31 +77,25 @@ Positive:
 Negative:
 
 - Retire-and-recompile can thrash a hot polymorphic site, the plan's central risk;
-  the `ICState` budget and the stage-O count probe exist because of it (§7).
+  the `ICState` budget and the stage-O count probe exist because of it.
 - The two halves are asymmetric: the retire/rebuild path is landed, but the
   member-read records are a probe and the splice is off by default (`SLAG_INLINE=0`).
 - A body reached only from compiled code rebuilds while a frame is in flight; the
   `retired: Vec<Rc<Compiled>>` liveness valve makes that safe. The by-shape gate is
-  a measurement fork: `OPT_MAX_STEPS` = 320 is an accepted corpus result. Note vs
-  code: the release cap is now 4096 (`JIT_MAX_COMPILE_STEPS`), not the skill's 1024.
+  a measurement fork: `OPT_MAX_STEPS` = 320 is an accepted corpus result. The
+  release cap is now 4096 (`JIT_MAX_COMPILE_STEPS`).
 
 ## Alternatives considered
 
 | Alternative | Why not |
 |-------------|---------|
-| A deopt ladder with frame reconstruction | It exists because the optimized frame diverges; Slag's does not, so the snapshot machinery is unearned (`optimizing-tier-plan.md` §2, §3.5) |
+| A deopt ladder with frame reconstruction | It exists because the optimized frame diverges; Slag's does not, so the snapshot machinery is unearned |
 | Patch the deopted body in place | Patching is a deopt ladder; whole-body recompile is affordable in the one-body-at-a-time model |
 | Keep the per-step register tier for every body | The opt tier wins on nested-loop stencils; the shape gate keeps the register tier where it wins |
-| Whole-program passes / engine-global type inference | SM deleted type inference and recompiles less; the plan adds no whole-program pass (`optimizing-tier-plan.md` §3.7) |
+| Whole-program passes / engine-global type inference | SM deleted type inference and recompiles less; the plan adds no whole-program pass |
 
 ## References
 
-- `../../../.notes/archive/perf/optimizing-tier-plan.md` — §2 specialize-then-retire,
-  §3.1–§3.5, §5, §6 stage O, §7 traps; `../../../.notes/jit-specialization.md` —
-  S3-C (splice), S3-D (re-specialization), S8; `../../../.notes/register-tier-plan.md`
-  — the per-step tier the gate chooses between.
-- `../../../.agents/skills/slag-jit/SKILL.md` and `reference/opt-tier.md` — §22 the
-  speculation guard, §37 the read guard, §40 work-based tier-up, §41 rooting.
 - Code: `crates/runtime/src/jit.rs` (`lookup_info`, the `DISPATCH_DEOPT` resume in
   `run_jit_body`, `JIT_WORK_THRESHOLD`, `JIT_MAX_COMPILE_STEPS`); `crates/jit/src/`
   (`JitCache::lookup`, `retired`, `compile_counted`, `prefer_register_tier`,

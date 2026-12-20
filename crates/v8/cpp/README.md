@@ -4,7 +4,7 @@ This is the C++ face of the `v8` crate. The Rust crate is the `v8` API bridge a
 Rust host (Deno) compiles against; this directory is the source-and-binary
 substrate a C++ host (Chromium) includes and links.
 
-It is Route A's first milestones (`.notes/chromium-facade.md` §11):
+It is Route A's first milestones:
 V8's own `hello-world.cc` and `shell.cc` compile and run unchanged (A0), the
 handles use the indirect-slot shape (A1), and a gin-shaped harness exercises the
 template/context/script surface. Actual `gin` is a Chromium component and is not
@@ -22,8 +22,7 @@ crates/v8/cpp/tests/       the gin-shaped harness
 
 The headers are **not** a copy of V8's `include/`. They carry the subset the
 samples and the harness use, with the same names and shapes. Copying V8's
-headers and replacing `v8-internal.h` is the next step
-(`.notes/chromium-facade.md` §4).
+headers and replacing `v8-internal.h` is the next step.
 
 ## Build
 
@@ -75,13 +74,12 @@ script->Run(context) /* or */ context->Resume();     // stops again: kStep
 
 These are `v8::Context` extensions, not `v8.h` API: V8 exposes the same
 machinery through the inspector protocol, which is A5's cost. The shapes below
-are what the engine guarantees today (`.notes/chromium-facade.md` §14.4).
+are what the engine guarantees today.
 
 - **The points cost nothing until a session is attached.** The engine emits a
 debug point per statement and per loop back edge only while one is, and
 recompiles its bytecode on both transitions, so a normal run carries none. The
-measured price is 0 on the compiled tier and +1.11% interpreted when attached
-(`.notes/archive/perf/perf.md`).
+measured price is 0 on the compiled tier and +1.11% interpreted when attached.
 - **A stop is an outcome, never an error.** `finally` blocks and `catch`
 handlers do not run, which is why `Script::Run` answers empty with nothing
 pending rather than throwing.
@@ -206,8 +204,7 @@ walks a stale member.
 `unwrapObject` (Blink's DOM, Network, EventBreakpoints and Log agents call
 them), `searchInTextByLines`, `supportedDomains`, `deepSerialize`,
 `V8StackTrace` and the console and async-task callbacks all need
-`protocol::*` types generated from `js_protocol.pdl`; `.notes/chromium-facade.md`
-§14.3 records each with its cost.
+`protocol::*` types generated from `js_protocol.pdl`.
 
 
 ## A1: the indirect handle
@@ -766,8 +763,7 @@ The realm compared against is the engine's current one, which follows
 `v8::Context::Scope` as well as the script that is running, so a host-side access
 from C++ between scripts is checked against the context it was made in. The
 engine side is `slag_value_realm` / `slag_value_same_realm` and
-`slag_context_realm`, and every object records the realm it was created in (see
-`.notes/chromium-facade.md` section 14.2).
+`slag_context_realm`, and every object records the realm it was created in.
 
 What is still missing from the A4 section: `Object::GetCreationContext` answers
 the entered context rather than the object's recorded realm, and a signature's

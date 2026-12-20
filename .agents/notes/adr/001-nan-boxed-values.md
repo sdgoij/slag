@@ -72,7 +72,3 @@ Negative:
 
 - `crates/crux/src/value.rs` — the layout, the frozen constants, the accessors.
 - [ADR 004](004-arena-heap.md) — the arena `Gc<T>` that replaced `Rc<T>`.
-- `../../../.notes/archive/perf/perf.md` §"NaN-boxed `Value` milestone (done)" —
-  the migration record and the benchmark gate.
-- `../../../.notes/archive/perf/perf.md` §"NaN-boxed values" — the design as it
-  was proposed.

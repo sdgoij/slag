@@ -18,8 +18,8 @@ Two constraints force the storage choice. The build must work with no submodule
 checked out (`README.md:75-79`), and CI's lint job checks out none for exactly
 that reason (`.github/workflows/ci.yml`). And a UCD table pulled from a crate at
 runtime can diverge from the Unicode version the pinned corpus asserts;
-`PLAN.md` §4.10 confines Unicode-data dependencies to `crates/unicode` but does
-not make an external crate's data agree with the fixtures.
+Unicode-data dependencies are confined to `crates/unicode`, but that does not
+make an external crate's data agree with the fixtures.
 
 Separate mechanism, not part of this decision: `crates/regexp/build.rs:12-34`
 builds case-folding tables at compile time from `unicode::simple_case_fold`,
@@ -88,7 +88,7 @@ Negative:
 | Alternative | Why not |
 |-------------|---------|
 | Build script regenerates at compile time | Every build would need `test262` checked out, breaking the submodule-free build and CI lint job (`README.md:75-79`) |
-| Fetch UCD tables from a crate at runtime | The crate's Unicode version can diverge from the pinned corpus (`unicode_tables.rs:8-13`; `PLAN.md` §4.10) |
+| Fetch UCD tables from a crate at runtime | The crate's Unicode version can diverge from the pinned corpus |
 | `include!` the fixture `.js` at compile time | Still needs the submodule at build time, and the fixtures are JS, not Rust data |
 | Hand-maintain the ranges | Drifts by construction; the sets are too large (e.g. `Any`) |
 | Also generate in `build.rs` | That is the rejected compile-time mechanism; the checked-in bytes would be redundant |
@@ -96,7 +96,6 @@ Negative:
 ## References
 
 - `README.md:55-64`, `:75-79`, `:292-294`, crate table — the generated tables and command.
-- `PLAN.md` §4.10 — `unicode` is the only crate allowed Unicode-data dependencies.
 - `AGENTS.md` "Spec fidelity" — the generated-and-checked-in invariant.
 - `crates/unicode/src/derived_regexp_tables.rs` — the tables.
 - `crates/unicode/src/lib.rs:11-13`, `:212`, `:260-305`, `:311-346`, `:366-368`.

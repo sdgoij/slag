@@ -14,8 +14,7 @@ compiled append is a single store. The forcing constraint is that the buffer may
 never be a second implementation: a non-w/e/c descriptor, a non-writable
 `length`, freeze/seal, or a generic index access must spill the elements into
 `properties` and clear `dense` (`ArraySlots` doc). The redesign note records the
-measured budget that made the compiled fast path worth its gates
-(`dense-store-redesign.md` §"Measured budget").
+measured budget that made the compiled fast path worth its gates.
 
 ## Decision
 
@@ -63,12 +62,12 @@ Positive:
 
 - An element store is a buffer write and a read is a bounds + not-hole check;
   a served read needs no chain check, since every dense element is a writable
-  data property and shadows the prototype chain (`slag-dense-arrays` §8).
+  data property and shadows the prototype chain.
 - A one-word element (ADR 001) makes the append a single store, and the
   `is_prototype` + `PROTOTYPE_EPOCH` registry replaced the two-link chain
-  revalidation with one load + compare (15.5 → ~13.4 ms, §Stage 1).
+  revalidation with one load + compare.
 - The inline pop took `arrays/push_pop` 2.55 → 1.70 ms (−33%), driving
-  `ArrayPop` helper calls 1,439,232 → 0 (`slag-dense-arrays` §5c).
+  `ArrayPop` helper calls 1,439,232 → 0.
 
 Negative:
 
@@ -81,8 +80,7 @@ Negative:
 - A hole that reaches `kind()` panics on the reserved tag, so filtering order
   is load-bearing.
 - The gate is ~45 instructions and ~8 branches against V8's ~5 and one map
-  branch, so store parity needs the out-of-scope V8-shaped redesign
-  (`slag-dense-arrays` §5b).
+  branch, so store parity needs the out-of-scope V8-shaped redesign.
 
 ## Alternatives considered
 
@@ -90,16 +88,12 @@ Negative:
 |-------------|---------|
 | Keep elements in the property map | Every store pays a key atom + `Property` + index-map entry; the buffer makes the index the position (`ArraySlots` doc) |
 | Run the fast path as its own implementation | Divergence risk; spilling into the same generic machinery keeps one semantics (`ArraySlots` doc) |
-| Re-sync the mirror on every append | The mirror address is not offset-addressable, so the compiled store cannot write it; readers consult the cell instead (`slag-dense-arrays` §3) |
-| V8-shaped Smi integers, f64-free length, elements kinds | A `Value`-representation change touching every consumer, scoped separately (`dense-store-redesign.md` §"What parity would actually require") |
-| The elements-kind byte (note Stage 2) | Probed and shelved: forcing the two guards true moved `buildString shape` only 13.43 → 13.23 ms (~1.5% ceiling) for duplicated per-object state (`dense-store-redesign.md` §Stage 2) |
+| Re-sync the mirror on every append | The mirror address is not offset-addressable, so the compiled store cannot write it; readers consult the cell instead |
+| V8-shaped Smi integers, f64-free length, elements kinds | A `Value`-representation change touching every consumer, scoped separately |
+| The elements-kind byte (note Stage 2) | Probed and shelved: forcing the two guards true moved `buildString shape` only 13.43 → 13.23 ms (~1.5% ceiling) for duplicated per-object state |
 
 ## References
 
-- `../../../.notes/archive/perf/dense-store-redesign.md` — the Stage 1 prototype
-  registry + elements protector, the measured budget, Stages 2-4 scoped.
-- `../../../.agents/skills/slag-dense-arrays/SKILL.md` — the traps: cursor
-  tracing, mirror staleness, the branchy gate, the inline pop and read.
 - `crates/crux/src/object.rs` — `ArraySlots`, the cursor, `sync`/`refresh`,
   `Trace`, `array_element_write_dense`, `spill_dense_array`, the mirror.
 - `crates/crux/src/value.rs` — `HOLE_BITS`, `TAG_HOLE`, `Value::hole`/`is_hole`.

@@ -8,8 +8,8 @@
 The engine ships as a redistributable binary and a published workspace and must
 compile to `wasm32` (`deny.toml`; `README.md`). A default dependency costs every
 embedder and target, and a copyleft or unvetted transitive in a patch release
-would change what can be released. `PLAN.md` §4.10 allows a short, sanctioned
-core-correctness set in the base (`num-bigint`, `num-traits`, `ryu`, `half` for
+would change what can be released. The base allows a short, sanctioned
+core-correctness set (`num-bigint`, `num-traits`, `ryu`, `half` for
 numbers; the `unicode-*` set for text), keeps `unicode` the only crate that may
 pull Unicode data crates, and says "all deps are optional except the core
 correctness ones." The README states the rule as its **Portable** highlight:
@@ -23,7 +23,7 @@ audited set of leaf crates; every heavier or portability-relevant dependency is
 an opt-in cargo feature a host requests or a separate workspace member built on
 request, and `deny.toml` checks the resulting graph.**
 
-Base (always on): `crux` takes the §4.10 numeric leaves (`num-bigint 0.4`,
+Base (always on): `crux` takes the numeric leaves (`num-bigint 0.4`,
 `num-traits 0.2`, `ryu 1`, `half 2`) plus `libc 0.2`; `unicode` takes
 `unicode-id`, `unicode-normalization 0.1.25`, `unicode-properties`,
 `unicode-script`; `byteblock` has none (`crates/{crux,unicode,byteblock}/Cargo.toml`).
@@ -83,8 +83,6 @@ Negative:
   `hashbrown 0.16.1` skip; `raylib-sys` forces the `shlex 1.3.0` skip.
 - The `jsc`, `v8`, and `quickjs` members sit outside `default-members`, so a
   plain `cargo build` never compiles them and they can rot between builds.
-- The README's "standard library" shorthand understates the base; `PLAN.md`
-  §4.10 defines the sanctioned set, and `libc` sits outside it as a platform shim.
 
 ## Alternatives considered
 
@@ -98,13 +96,9 @@ Negative:
 
 ## References
 
-- `PLAN.md` §4.10 — the sanctioned core crates and "all deps optional except
-  the core correctness ones".
 - `deny.toml` — licences, advisories, sources, duplicate-version policy.
 - `README.md` — the "Portable" highlight; `Cargo.toml` — `default-members`
   excluding `jsc`, `v8`, `quickjs`.
 - `crates/{jit,runtime,slag,cli}/Cargo.toml` — feature tables gating the
   exceptions; `crates/{jsc,v8,quickjs}/Cargo.toml` — on-request members.
-- `../../../.notes/quickjs-facade.md`, `../../../.notes/embedding.md` — facade
-  arguments (`embedding.md` §9 is cited by `crates/v8/Cargo.toml`).
 - ADR 014 — the native-only Cranelift path and the `wasm32` `compile_error!`.

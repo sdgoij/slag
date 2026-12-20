@@ -7,13 +7,12 @@
 
 The base engine runs one agent; ES2026's memory model becomes observable only
 when workers share a `SharedArrayBuffer`, which the opt-in `workers` feature
-implements as one `Agent` per OS thread (`crates/runtime/src/workers.rs:1-7`;
-`../../../.notes/memory-model.md`). Confinement is compiler-enforced: `Agent`
+implements as one `Agent` per OS thread (`crates/runtime/src/workers.rs:1-7`).
+Confinement is compiler-enforced: `Agent`
 (`crates/runtime/src/agent.rs:2043`) owns `Rc<AgentRoots>`, so it is
 `!Send`/`!Sync`, and `Gc` is `!Send`/`!Sync` — "a heap is agent-local"
 (`crates/crux/src/heap.rs:486-488`); the heap is thread-local (`:1382`).
-Audit #10 records the process-global interner and #9 the per-call global scan
-(`../../../.notes/design-audit.md` #9-#10).
+Audit #10 records the process-global interner and #9 the per-call global scan.
 
 ## Decision
 
@@ -55,7 +54,7 @@ proposed fix, not an accepted design.**
   (`ir.rs:24908-24949`), and the comment says it "reloads every declared one
   after it" (`ir.rs:23198-23211`; handlers `cold.rs:2761`/`:2789`). Audit #9
   is **partly** answered — `script_sync_point` skips a global-blind callee
-  (`ir.rs:24892-24906`; skill §10) and a loop's flush is narrowed
+   and a loop's flush is narrowed
   (`begin_loop_sync`, `:24974`) — but `emit_script_global_reload` still uses
   every declared slot (`script_slot_pairs`, `:24954-24965`), so the
   may-observe summary does not narrow the reload set.
@@ -91,13 +90,10 @@ Negative:
 | A per-agent `Interner` | The recorded fix, not landed; needs `intern`/`lookup` to reach the agent and the `OnceLock<AtomId>` specials made per-agent |
 | A thread-local `Interner` | Matches the thread-local heap; also not landed |
 | Serialize all agents on one thread | Forgoes chapter 28 and the landed workers design |
-| Certify every callee to remove the reload | `certified_functions` declines any body that can observe globals (skill §10) |
+| Certify every callee to remove the reload | `certified_functions` declines any body that can observe globals |
 
 ## References
 
-- `../../../.notes/design-audit.md` — #9, #10.
-- `../../../.notes/memory-model.md` — §1-§2, §7.
-- `../../../.agents/skills/slag-bytecode-vm/SKILL.md` — §10.
 - `crates/crux/src/string.rs` — `Interner`, `INTERNER`, `intern`, `lookup`,
   the memos and atom specials.
 - `crates/crux/src/heap.rs` — thread-local `CURRENT`, `Gc`'s `!Send`/`!Sync`;

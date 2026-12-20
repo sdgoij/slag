@@ -100,11 +100,5 @@ Negative:
 
 ## References
 
-- `../../../.notes/gc-redesign.md` — `## Why the present design cannot be tuned
-  into a good one`, `## Target`, `## Root model`, `## Migration`, `## Invariants
-  and guards`, `## Do not`, and `## Status (stages A-D landed)` (the "Stage B
-  lands" and "Stage B completes" entries).
 - `crates/crux/src/heap.rs` — `RootScope`, `pinned_roots`, `trace_root_scopes`,
   `root_throw_value`/`root_keep_alive`, `set_precise_roots`, `verify_barrier`.
-- `.agents/skills/slag-gc-rooting/SKILL.md` — the local-buffer rooting trap and
-  the `--gc-stress` diagnosis.

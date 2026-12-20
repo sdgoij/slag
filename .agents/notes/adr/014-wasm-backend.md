@@ -7,19 +7,19 @@
 ## Context
 
 The engine was built **interpreter-first**, because a spec-faithful core is what
-every later optimisation must agree with (`wasm-plan.md` §2). It follows the
-spec chapters — `binary.rs` is ch. 5, `valid.rs` ch. 3, `exec.rs` ch. 4 (§3) —
+every later optimisation must agree with. It follows the
+spec chapters — `binary.rs` is ch. 5, `valid.rs` ch. 3, `exec.rs` ch. 4 —
 and is from scratch: its only dependency is the workspace leaf `byteblock`.
 
 The interpreter is a flat operand-stack machine (`Instr` in `instr.rs`, the
 `Engine::step` loop in `exec.rs`), not host recursion: frames are heap
 structures, calls push a frame, tail calls replace the top one, and depth is
-bounded by `DEFAULT_DEPTH_LIMIT` (4096) so `assert_exhaustion` holds
-(`wasm-analysis.md` §2). It is correct but slow — §4 measures ~60–100× native per
+bounded by `DEFAULT_DEPTH_LIMIT` (4096) so `assert_exhaustion` holds.
+It is correct but slow — measured ~60–100× native per
 interpretation layer — so Cut 11 is a **performance path, not a conformance
 cut**: the interpreter stays the oracle and the compiler “must not change
-observable behavior” (`wasm-plan.md` §5). Note vs code: the plan pins cranelift
-0.134.3 while the crate pins `0.137.1`, and the first-reach threshold did not
+observable behavior”. The planned cranelift pin was 0.134.3
+while the crate pins `0.137.1`, and the first-reach threshold did not
 land — `ensure_compiled` compiles every body execution reaches.
 
 ## Decision
@@ -31,7 +31,7 @@ native targets only.**
 
 - **Decoder.** `binary::decode` turns bytes into `Module`; structural failures
   are `Malformed`, only unimplemented features `Unsupported` — the split the
-  runner's `assert_*` verdicts rest on (`binary.rs:22-33`; skill, Trap 1).
+  runner's `assert_*` verdicts rest on.
 - **Validator.** `valid::validate` type-checks with the spec's operational
   algorithm — operand and control stacks (`valid.rs:1-11`) — reporting `Invalid`
   versus `Unsupported`, distinct from “cannot judge” (`valid.rs:28-37`).
@@ -55,23 +55,23 @@ native targets only.**
   (`crates/{wasm,runtime}/Cargo.toml`). On wasm32 the combination is a
   `compile_error!` naming cranelift's `region` (no wasm32 backend), so a wasm
   embed always runs the interpreter (`lib.rs:5-8`); `Store::set_compile(false)`
-  is the per-store way back (skill, Trap 4).
+  is the per-store way back.
 
 ## Consequences
 
 Positive:
 
 - The compiled path reproduces the corpus totals — 64,594 core checks / 0 fail
-  and 1,001 JS-API tests / 0 fail (`wasm-analysis.md` §3) — and the coverage gate
-  compiles 8,264/8,264 definitions with 0 equiv divergences (`wasm-plan.md` §9).
+  and 1,001 JS-API tests / 0 fail — and the coverage gate
+  compiles 8,264/8,264 definitions with 0 equiv divergences.
 - Lazy compilation removes the eager cost: `fixtures/many-bodies.wast` (1,001
   bodies, two reached) falls 0.25 s → 0.054 s, level with the interpreter's
-  0.053 s (`wasm-analysis.md` §5).
+  0.053 s.
 - The envelope is large: call-free leaf ~80×, call-per-iteration ~14×, memory
-  store+load ~37×, GC aggregate ~8.9× (skill `slag-wasm`, Trap 4), with register
+  store+load ~37×, GC aggregate ~8.9×, with register
   SIMD the narrowest margin at ~4.8×. Fallback is structural, not an allowlist:
   eligibility derives from predicates the compiler already computes, so a body
-  can only decline, never miscompile (`wasm-analysis.md` §5).
+  can only decline, never miscompile.
 
 Negative:
 
@@ -79,31 +79,25 @@ Negative:
   reproduces canonical-quiet-NaN and signed-zero `fmin`/`fmax` (`compile.rs:18-22`).
 - The caller-owned scratch caps params+results, shapes, and `array.new_fixed` at
   `SCRATCH_SLOTS` = 256 u64 words; oversized bodies stay interpreted
-  (plan §8-6; `compile.rs:150-154`).
-- A body whose callee graph can reach a token'd host import can never compile
-  (plan §8-7), and compiled entries are never invalidated (`wasm-analysis.md` §5).
+  (`compile.rs:150-154`).
+- A body whose callee graph can reach a token'd host import can never compile,
+  and compiled entries are never invalidated.
 - Direct compiled-to-compiled calls add an unaccounted native frame, so only a
-  call-free callee may be reached that way (`wasm-analysis.md` §5; skill, Trap 4).
+  call-free callee may be reached that way.
 
 ## Alternatives considered
 
 | Alternative | Why not |
 |-------------|---------|
-| Reuse `crates/jit` for wasm | It is bound to the JS `Step` VM; the wasm compiler lives in `crates/wasm` behind its own `compile` feature (`wasm-plan.md`, Cut 11 waves) |
-| Interpreter only, no native tier | Correct but ~60–100× native per layer, while the probes measure 8.9×–80× wins (`wasm-analysis.md` §4–§5) |
-| Compile the whole module at instantiate | 0.25 s of compile on a 1,001-body module whose two reached bodies do not need it (`wasm-analysis.md` §5) |
+| Reuse `crates/jit` for wasm | It is bound to the JS `Step` VM; the wasm compiler lives in `crates/wasm` behind its own `compile` feature |
+| Interpreter only, no native tier | Correct but ~60–100× native per layer, while the probes measure 8.9×–80× wins |
+| Compile the whole module at instantiate | 0.25 s of compile on a 1,001-body module whose two reached bodies do not need it |
 | Enable the compiled path on wasm32 | `region` has no wasm32 backend; the crate rejects it with a `compile_error!` (`lib.rs:5-8`) |
-| Allow direct calls to call-bearing callees | Adds native frames without depth accounting; the corpus caught it as a stack overflow (`wasm-analysis.md` §5) |
-| A work/hit compile threshold (Cut 69 analogue) | Proposed but not landed; lazy first-reach is current policy (`wasm-plan.md`, Cut 11) |
+| Allow direct calls to call-bearing callees | Adds native frames without depth accounting; the corpus caught it as a stack overflow |
+| A work/hit compile threshold (Cut 69 analogue) | Proposed but not landed; lazy first-reach is current policy |
 
 ## References
 
-- `../../../.notes/wasm-plan.md` — §2 scope, §3 architecture, §5 Cut 11 and its
-  waves, §8 decisions 6–7, §9 Definition of done.
-- `../../../.notes/wasm-analysis.md` — §1–§3 state and conformance, §4
-  interpreter costs, §5 the Cranelift backend.
-- `../../../.agents/skills/slag-wasm/SKILL.md` — Trap 1 (malformed vs
-  unsupported), Trap 4 (native-only path, lazy compile, per-body fallback).
 - `crates/wasm/src/{binary,valid,exec,compile}.rs` — `decode`/`Error`,
   `validate`/`Error`, `Store`/`Instance`/`ensure_compiled`/`wasm_call_helper`,
   `compile_body`/`CompiledFunc`/`run_compiled`; `crates/runtime/Cargo.toml` —

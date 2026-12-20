@@ -7,8 +7,8 @@
 
 The `Rc`-based ownership model leaked every cycle: long-running processes grew
 without bound, `WeakRef.deref()` never returned `undefined`, and WeakMap/WeakSet
-entries were never collected. The preflight in `gc-plan.md` §"4. Preflight
-decisions" (D1) weighed existing crates against a custom collector and chose "a
+entries were never collected. The preflight weighed existing crates against a
+custom collector and chose "a
 custom arena (`Vec<Slot>` + free list) and a mark-sweep collector", because the
 engine needs ephemeron-aware weak tables, a `--gc-stress` mode, and precise
 tracing of the VM value stacks — none of which a general crate provides — while
@@ -17,8 +17,8 @@ the project's self-contained ethos rules out a large dependency.
 Two constraints shaped the arena. A value is one NaN-boxed `u64` (ADR 001), so
 the box must sit at a 16-byte-aligned address recoverable from the payload; and
 the collector must be **non-moving**, because `Handle<T>` is a raw box pointer
-(`gc-redesign.md` §"Status (stages A-D landed)"; §"Target" item 5 defers a
-moving young generation until indirect handles exist — "Do not start here").
+(moving young generations were deferred until indirect handles exist — "Do not
+start here").
 
 ## Decision
 
@@ -62,13 +62,12 @@ Positive:
 
 - Cycle leaks close. The leak harness reports `cycle` oscillating ~9–13 MB at
   200k iterations (previously +690 MB linear) and `chain` ~9–13 MB (previously
-  +2.4 GB) (`gc-plan.md` §"GC-1" Status).
+  +2.4 GB).
 - In a steady-state loop an allocation is a free-list pop rather than
   first-touch of fresh pages, so the class pop, not the payload byte count, is
-  the cost (`slag-object-layout` §1).
+  the cost.
 - Large-box churn recycles its chunk instead of bumping a new one per box; a
-  16-iteration 900 KB churn stays within one extra 2 MiB of committed arena
-  (`gc-redesign.md` §"Stage D lands").
+  16-iteration 900 KB churn stays within one extra 2 MiB of committed arena.
 - Stable addresses keep raw-pointer generation and the JIT's `offset_of!` field
   reads sound; no handle indirection is paid.
 
@@ -77,7 +76,7 @@ Negative:
 - Shrinking a field is speed-neutral unless it removes real hot-path writes.
   Boxing `property_index` cut the payload 408 → 368 B and the arena box
   432 → 384 B (~11%) with `{a:i}`, a 24-property literal, `[]` and
-  `new Array(3)` all within noise (`slag-object-layout` §2).
+  `new Array(3)` all within noise.
 - Every box pays 16 header bytes, and every allocation pays 16-byte rounding;
   the header's `size` must be the class, or the arena walk and the free list
   disagree.
@@ -89,20 +88,13 @@ Negative:
 
 | Alternative | Why not |
 |-------------|---------|
-| An existing crate (`gc`, `broom`) | Lacks ephemeron-aware weak tables, `--gc-stress`, and precise VM-stack tracing; the self-contained ethos rules out a large dependency (`gc-plan.md` D1) |
+| An existing crate (`gc`, `broom`) | Lacks ephemeron-aware weak tables, `--gc-stress`, and precise VM-stack tracing; the self-contained ethos rules out a large dependency |
 | `Box::new` per object | A malloc/free per allocation; `Gc::new` replaced it with a bump + size-classed free-list reuse (`crates/crux/src/heap.rs`, `Gc::new` doc) |
 | A single flat size class per object | A large-box churn would bump a new chunk per box instead of recycling; Stage D added geometric classes and per-object release |
 | A moving/compacting collector | `Handle<T>` is a raw box pointer, so a move would dangle every handle; deferred behind indirect handles |
 
 ## References
 
-- `../../../.notes/gc-plan.md` — D1 (arena + mark-sweep), GC-1 (heap module,
-  slice 3 wiring), the leak-harness numbers. Its banner records that the
-  mark-sweep is now generational; the arena substrate decision is unchanged.
-- `../../../.notes/gc-redesign.md` — Stage D (class ladder + large-object reuse),
-  the non-moving target, and the sliced sweep.
-- `../../../.agents/skills/slag-object-layout/SKILL.md` — the 16-byte
-  granularity, `INLINE_FIELDS` 16 → 8, and the size-neutrality measurement.
 - `crates/crux/src/heap.rs` — `Heap`, `ArenaChunk`, `GcHeader`, `ARENA_GRANULARITY`,
   `class_size`, `free_index`, `FREE_CLASSES`, `alloc`, `collect`, `sweep_marked`.
 - `crates/crux/src/object.rs` — `JsObject`, `INLINE_FIELDS`, the size guard test.

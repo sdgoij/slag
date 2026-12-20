@@ -11,13 +11,11 @@ copied payload, so two flat policies were rejected by measurement.
 A rope must flatten **once per box**, but `JsString::clone` of a rope is a
 struct copy with a *fresh* cache, so the owned copy `to_string` handed each
 builtin re-flattened per call: ~4x on per-unit reads (256-unit `charCodeAt`
-~416 → ~105 ms) (`../../../.notes/archive/perf/perf.md` §"The rope
-flatten-cache defect").
+~416 → ~105 ms).
 
 A window must not retain its parent's buffer: caching it for a non-`Flat`
 parent made Octane `typescript` hold ~30 GB of duplicated buffers (~50 GB
-RSS) — ~12 000 windows of ~2.4 MB each over one such rope
-(`../../../.notes/string-slice-memory.md` §"Finding").
+RSS) — ~12 000 windows of ~2.4 MB each over one such rope.
 
 ## Decision
 
@@ -61,15 +59,12 @@ A `Sliced`'s `as_slice` copies only its window:
 - `Trace::heap_size` agrees (0 for a `Flat` parent, else the cache length), so
   `heap_bytes` never charges the parent per window; `Trace::trace` visits it.
 
-The `slag-strings` skill is stale: it says `OnceLock` and a depth-folded chain,
-but the code uses `std::cell::OnceCell` and has no `depth` field.
-
 ## Consequences
 
 Positive:
 
 - A window over a large rope costs the window: typescript peak RSS ~50 GB →
-  ~1.8 GB, score ~1 975–2 032 → ~2 852 (`../../../.notes/string-slice-memory.md` §"Result").
+  ~1.8 GB, score ~1 975–2 032 → ~2 852.
 - `Small` makes literals and tiny results one allocation, and short `s += 'x'`
   loops stay leaf for their first 128 units, so a short build never ropes.
 - `len`, and equality of lengths, never materialize a parent
@@ -91,19 +86,13 @@ Negative:
 
 | Alternative | Why not |
 |-------------|---------|
-| Share the cache across clones (`Rc<OnceLock<Arc<[u16]>>>`) | Tried and reverted: the extra allocation per node cost ~2x on append loops (`concat_loop` jitless 8.4 → 16.1 ms) (`../../../.notes/archive/perf/perf.md` §"Failed experiments") |
-| `Sliced` caches its whole parent | N windows over one rope cost N × parent size — the ~30 GB typescript blowup (`../../../.notes/string-slice-memory.md` §"Root cause") |
+| Share the cache across clones (`Rc<OnceLock<Arc<[u16]>>>`) | Tried and reverted: the extra allocation per node cost ~2x on append loops (`concat_loop` jitless 8.4 → 16.1 ms) |
+| `Sliced` caches its whole parent | N windows over one rope cost N × parent size — the ~30 GB typescript blowup |
 | Copy every window eagerly | `slice(...).length` and identity comparisons would copy unread content; views > 16 units serve `len` in O(1) |
 | Always copy on concat | Every `+=` copies the accumulator; the node is one allocation with shared children, and `Small`/`Flat` cover the short cases |
 
 ## References
 
-- `../../../.notes/string-slice-memory.md` — the parent-copy finding, the fix,
-  and the typescript RSS/wall/score table.
-- `../../../.notes/archive/perf/perf.md` — §"The rope flatten-cache defect"
-  (`owned_of`) and §"Failed experiments" (the reverted shared cache).
-- `../../../.agents/skills/slag-strings/SKILL.md` — the flatten-cache trap and
-  the `Sliced` window rule (cache type and `depth` claim stale).
 - `crates/crux/src/string.rs` — `JsString`, `CONCAT_FLAT_THRESHOLD`, `SMALL_STRING_CAP`,
   `concat`, `slice_view`, `as_slice`, `owned_of`, `rope_cache`.
 - `crates/crux/src/convert.rs`, `crates/runtime/src/builtins/string.rs` — the

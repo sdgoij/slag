@@ -1,8 +1,7 @@
 # Architecture Decision Records
 
-Short records of decisions that are expensive to reverse. The full reasoning
-lives in the cited note (often in the archived `../../../.notes/`); each ADR here
-captures the decision, its context, and what it costs.
+Short records of decisions that are expensive to reverse. Each ADR captures the
+decision, its context, and what it costs.
 
 ## Conventions
 
@@ -11,8 +10,8 @@ captures the decision, its context, and what it costs.
   new ADR that supersedes it and update the old one's status.
 - Status is one of `Proposed`, `Accepted`, `Rejected`, or
   `Superseded by NNN`.
-- Cite the archived note and the code paths the decision controls, so a reader
-  can check that the code still matches the decision.
+- Cite the code paths the decision controls, so a reader can check that the
+  code still matches the decision.
 
 ## Template
 
@@ -25,7 +24,7 @@ captures the decision, its context, and what it costs.
 ## Context
 
 The forces at play: the measurement, the constraint, or the gap that forced a
-choice. Link the archived note.
+choice.
 
 ## Decision
 
@@ -39,11 +38,10 @@ Positive and negative. The cost that was accepted, and what it rules out.
 
 | Alternative | Why not |
 |-------------|---------|
-| ...         | ...     |
+|... |... |
 
 ## References
 
-- `../../../.notes/<note>.md` — the original argument and measurements.
 - `crates/<crate>/src/<file>.rs` — where the decision is implemented.
 ```
 
@@ -52,7 +50,7 @@ Positive and negative. The cost that was accepted, and what it rules out.
 | ADR | Decision | Status |
 |-----|----------|--------|
 | [001](001-nan-boxed-values.md) | A JavaScript value is one NaN-boxed machine word | Accepted (the `Rc` handle was later replaced by `Gc<T>` in 004) |
-| [002](002-shared-memory-model.md) | SharedArrayBuffer is an Rc block for one agent and SeqCst atomics for many | Accepted |
+| [002] | SharedArrayBuffer is an Rc block for one agent and SeqCst atomics for many | Accepted |
 | [003](003-precise-roots.md) | Every live GC value is reachable from a precise root; the conservative scan is gone | Accepted |
 | [004](004-arena-heap.md) | GC boxes live at rounded size classes in a free-list arena | Accepted |
 | [005](005-nursery-collection.md) | The young generation is collected in place behind a per-box generation bit | Accepted |
@@ -70,7 +68,7 @@ Positive and negative. The cost that was accepted, and what it rules out.
 | [017](017-portability.md) | The engine is std plus audited leaf crates; heavier dependencies are opt-in, gated by `deny.toml` | Accepted |
 | [018](018-unicode-tables.md) | The RegExp property tables are generated from `test262` and checked in, not built at compile time | Accepted |
 
-The initial extraction from the archived `../../../.notes/` is complete. A new
+A new
 decision that is expensive to reverse takes the next number; a decision that
 changes an accepted one is superseded by a new record, never edited in place.
 

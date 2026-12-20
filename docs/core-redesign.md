@@ -1,0 +1,279 @@
+# Proposal: replace the shared execution core
+
+Status: proposed, nothing implemented (2026-12-20).
+Date: 2026-12-20.
+Audience: Slag maintainers.
+Related: ADRs in `.agents/notes/adr/` (001 value, 003 roots, 004 arena heap, 005
+nursery, 006 weakness, 007 bytecode, 008 optimizing tier, 009 dense arrays, 010
+strings, 012 member lookups, 013 interner, 016 tier/perf gate); `README.md`;
+`ENVIRONMENT.md`.
+
+## Summary
+
+Replace the object/property storage, the call frame and environment
+representation, and the shared instruction stream with a small, fast,
+tier-agnostic core. The parser/AST, NaN-boxed `Value`, GC, builtin surface, wasm
+engine, C facades and conformance harnesses stay. The existing interpreter,
+register/certified lane and Cranelift JIT stay as the correctness oracle during
+the migration and are deleted once the new core reaches parity and the gates
+hold.
+
+## The problem
+
+The engine's tiers are thin wrappers over a slow shared runtime:
+
+- On the object-heavy Octane rows, compiled code is only 9-25% of samples;
+  70-80% is shared Rust helpers (object/map/string operations, calls,
+  allocation, GC). Deltablue spends ~43% of its execution in the call-lane
+  `frame_build` path and ~19% in `runtime::jit`; box2d and gbemu spend ~30-33%
+  of their run compiling.
+- `JsObject` is a 296-byte payload with a separate 136-byte `Props` cell
+  system; each spilled property is a 48-byte `(PropertyKey, Property)` entry
+  that repeats information the shape already owns. `Function` is a 488-byte
+  payload. Calls allocate a 1440-byte `Vm` per non-leaf invocation and pass
+  through lane-specific frame builders and record lookups.
+- `Step` is a 184-byte, 236-variant enum. The per-step tier lowers one CLIF
+  block per step with stack loads/stores and helper calls; the optimizing tier
+  expands guards and probes into large CLIF graphs that Cranelift's
+  regalloc/egraph/isa passes spend most of compile time on. Pure interpreters
+  beat the full JIT on gbemu and box2d, and the optimizing tier is flat or
+  worse on most rows.
+- Changes at the edges (a pass, a threshold, a helper cache) move single
+  digits. The shared core remains the bottleneck for every tier.
+
+The crux is not one slow function: every tier inherits the same heavyweight
+object model, call convention and fat step IR.
+
+## What the engine already has
+
+- An 8-byte NaN-boxed `Value` (ADR 001).
+- An arena GC with generations, precise roots, weak tables and write barriers
+  (ADRs 003-006); `Gc::with_tail`, variable-size boxes and size classes in
+  `crates/crux/src/heap.rs`.
+- Dense arrays behind `ArraySlots` with cursor/mirror validation (ADR 009);
+  five-form strings flattened once (ADR 010); shape/map transition caches;
+  member/global read cells; a mapped-arguments fast path.
+- A complete parser/AST and semantic layer, the `Step` compiler and interpreter,
+  the certified/register lanes, the Cranelift JIT/opt pipeline, test262 and
+  corpus harnesses, and GC-stress gates.
+- Builtins mostly reach object state through `JsObject` methods rather than
+  the raw layout, so a compatibility facade can keep them working during the
+  port.
+
+## Proposed core
+
+### 1. Shape-owned property descriptors, value-only object slots
+
+`Shape` is an immutable shared descriptor table keyed by `AtomId`, with a
+transition cache and a dictionary mode for deletes and exotic attributes.
+Descriptors carry attributes and a slot index; they never carry the value.
+
+```rust
+// crates/crux/src/shape.rs (sketch)
+pub struct Shape {
+    proto: Option<Handle<Map>>,
+    descriptors: Box<[Descriptor]>, // key atom, attributes, slot ordinal
+    flags: ShapeFlags,              // dictionary, extensible, special kinds
+    // transition edges keyed by (property key) -> child Shape
+}
+
+pub struct JsObject {
+    shape: Handle<Shape>,
+    prototype: Option<Handle<JsObject>>,
+    elements: Elements,             // existing ArraySlots/dense path
+    slots: SlotStorage,             // small inline Value array + GC backing ValueArray
+    flags: ObjectFlags,
+}
+```
+
+- Objects store only property *values*, `shape`, `prototype`, `elements`, and
+  flags. Keys and attributes come from the shape.
+- Defining a fresh property walks a shape transition; a warm site finds the
+  child shape in the transition cache and writes the slot directly.
+- Dictionary mode holds its own key/attribute table for deletes and unusual
+  descriptors; ordinary objects never touch it.
+- The existing object API (`get`/`set`/`define`/`delete`/`has`/own keys) is the
+  compatibility surface for builtins until call sites are ported.
+- GC tracing walks the shape, prototype, elements and slot values; an old
+  object receiving a young `ValueArray` takes the existing write barrier.
+
+### 2. Flat frames and GC environments
+
+```rust
+// crates/runtime/src/frame.rs (sketch)
+pub struct Frame {
+    callee: Value,
+    this: Value,
+    arg_count: u32,
+    base: u32,                      // index into the register stack
+    code: CodeId,
+    env: Option<Handle<Env>>,
+}
+
+pub struct Env {
+    parent: Option<Handle<Env>>,
+    slots: Handle<ValueArray>,      // GC-owned values
+}
+```
+
+- A call is a frame over a reusable register/`Value` stack. Locals, operands
+  and arguments are direct slots; there is no per-call `Vm` work area, lane
+  `JitCallContext`, frame builder, or per-call record lookup on the fast path.
+- `arguments`, mapped arguments, `apply`, `construct` and direct `eval` operate
+  on the same frame. Async and generator suspension boxes the same frame layout
+  on the GC heap.
+- Closures capture an `Env` handle; no environment chain copy per call.
+
+### 3. One compact bytecode
+
+- Fixed-width instruction stream with a per-body constant/operand pool and
+  side tables; registers index the frame's `Value` slots.
+- A small primary opcode set plus operand tags and side-table variants; no
+  236-variant fat `Step` enum.
+- The new interpreter is the oracle and is written against the new object and
+  frame cores only.
+
+### 4. One Cranelift tier
+
+- One Cranelift lowering of the new bytecode: registers become SSA values,
+  calls use the flat frame convention, helpers are reserved for cold or runtime
+  operations.
+- Compile admission is based on work/lifetime cost, not a shape predicate.
+- The per-step, certified-lane and optimizing tiers are retired once the new
+  tier matches or beats them; `--jitless` is the interpreter.
+
+## Crate boundaries
+
+- `crux`: new `shape`, `ValueArray`/slot storage, rewritten object/property
+  operations, GC tracing/barriers; existing `Value`, heap and dense-array code
+  retained.
+- `runtime`: frame/register stack, `Env`, new bytecode compiler and interpreter,
+  builtin compatibility adapters; existing semantic helpers and builtins ported
+  behind the object API.
+- `jit`: new bytecode lowering; old `Step` lowering/opt passes/lanes removed at
+  the end.
+- Unchanged in this proposal: `syntax`, `lexer`, `parser`, `regexp`, `wasm`,
+  `ffi`, `jsc`, `v8`, `quickjs`, `cli` surface.
+- `test262`, corpus and wasm harnesses remain the conformance gates.
+
+## Migration
+
+The current engine is the correctness oracle. Each milestone leaves the tree
+working and tested; no milestone lands a `todo!()` or a stub path.
+
+- The new object and call cores are introduced behind the existing object/call
+  APIs and the current bytecode can keep running against them.
+- The new interpreter is brought up alongside the old VM only for the duration
+  of the bytecode migration, with differential tests comparing results; once the
+  default switch happens and parity holds, the old `Step` VM and lanes are
+  deleted.
+- No second JIT architecture survives the final milestone.
+
+## Milestones
+
+Each milestone lands working; a milestone is not a placeholder.
+
+| # | Deliverable | Decides | Status |
+|---|---|---|---|
+| M1 | Shape-owned descriptors + value-slot objects in `crux`, ports of property ops, GC trace/barriers and JIT cells | Whether the object/member core is small and fast without semantic drift | pending |
+| M2 | Flat `Frame`/`Env` call core and port of calls, construct, apply, arguments, closures, eval, async/generator frames | Whether the call/call-lane cost disappears from deltablue/gbemu | pending |
+| M3 | Compact fixed-width bytecode, compiler and new interpreter | Whether the fat `Step` stream can be replaced without losing language coverage | pending |
+| M4 | Cranelift tier over the new bytecode with work/lifetime admission | Whether one compiler tier can replace the current JIT/lanes and its compile cost | pending |
+| M5 | Delete old object storage, `Step` VM, lanes, opt pipeline and obsolete flags | Whether the core is one architecture | pending |
+| M6 | String unit storage in the arena and owned-string cache/rooting audit | Whether the remaining string allocation/storage cost is moved off libc | pending |
+
+M1-M2 are the core of the program; M3-M4 rebuild the tier on top of it; M6 is
+independent storage work that may start after M1 if the object core is sound.
+
+## Gates and measurements
+
+Correctness gates apply at every milestone:
+- targeted crate tests and the workspace suite;
+- corpus differential `mismatches=0` across the active tiers and node;
+- test262 sweeps (15 s deadline), GC-stress sweeps, clippy/fmt.
+
+Performance is judged by mechanism, not by one benchmark row:
+- profile self/inclusive shares for object/member/call/compile helpers before
+  and after each milestone;
+- deterministic `perf stat` instructions/cycles on corpus rows with the same
+  binary profile and verified distinct hashes;
+- after M4: compile self-time target <=5% on box2d/gbemu, `jit >= jitless` on
+  box2d/gbemu/pdfjs, and no row below its pre-program baseline at a phase
+  boundary;
+- no shape-fitted admission predicate and no single-run wall reading as a gate.
+
+## Tests to add
+
+- Shape transitions, descriptor lookup, inline/backing slots, dictionary mode,
+  property get/set/define/delete/own-keys, and GC-stress barriers for
+  `ValueArray`/slot storage.
+- Frame/env/call semantics: mapped arguments, `apply`, `construct`, closures,
+  `eval`/`with`, classes/private/super, generators and async suspension.
+- Bytecode differential: old VM vs new interpreter over test262/corpus
+  subsets, opcode-level tests, error and stack-trace parity.
+- JIT equivalence: compiled vs interpreter on the corpus; guard/deopt
+  reconstruction tests.
+- GC-stress and weak-table tests for every new GC-traced child box.
+
+## Alternatives considered
+
+| Alternative | Why not |
+|---|---|
+| Keep the current core and add more ICs/caches/passes | The fixed costs are in storage and call frames shared by every tier; prior edge work moved single digits |
+| Add a second simple baseline emitter beside Cranelift | A third architecture to maintain; rejected by the earlier audit direction; one new-compiler path must replace the lanes |
+| Rewrite parser, GC, wasm and builtins too | Enormous scope; semantics, GC and grammar layers are not the bottleneck; keep them |
+| Change `Value` representation first (Smi/boxed numbers) | 8-byte NaN boxing is adequate; property storage and frames dominate first |
+| Drop the JIT altogether | Interpreter-only would remove compile cost but leave the slow object/call core and lose numeric-loop wins; the plan rebuilds the tier instead |
+| Use an external engine | The project is from-scratch and spec-faithful; not an option |
+| Re-tune tier admission/gate knobs | Benchmark-shaped and leaves the shared core untouched |
+
+## Open questions
+
+1. Inline slot count and backing array shape: fixed inline slots + `ValueArray`
+   box, or variable-size object boxes with trailing slots?
+2. Dictionary mode: a dictionary `Shape` or an object-owned entry map; where
+   accessors and exotic attributes live.
+3. Bytecode form: register/accumulator mix or pure register; the exact primary
+   opcode set and operand/side-table encoding.
+4. Resumable frames: when to box async/generator frames, and whether suspended
+   frames share the register stack or copy.
+5. String storage (M6): whether flat units move to `Gc<Units>` boxes in M1's
+   layout change or stay on `Arc<[u16]>` until the cache/rooting audit is done.
+6. How much of the existing optimizing-pass work is reusable on the new
+   bytecode versus re-derived for the new frame/object model.
+7. GC changes: whether shapes/value arrays need a dedicated large-object path
+   or fit the current class ladder.
+
+## Decisions to ratify (ADR input)
+
+1. Shape owns property keys, attributes and slot ordinals; objects store only
+   property values, shape, prototype, elements and flags.
+2. Calls use a flat register/`Value` frame and GC value-array environments;
+   no lane-specific frame builder, per-call `Vm`, or per-call record lookup on
+   the fast path.
+3. One compact fixed-width bytecode is the shared IR; the fat `Step` stream is
+   removed after M3/M5.
+4. One Cranelift tier compiles the new bytecode and replaces the current
+   per-step/certified/opt tiers; compile admission is work/lifetime based.
+5. The old core is the differential oracle only until parity, then deleted; no
+   parallel long-lived architecture remains.
+6. Correctness gates apply to every milestone; performance decisions use
+   mechanism measurements and corpus rows, not a single wall reading or a
+   shape-fitted Octane gate.
+
+## Costs and risks
+
+- Multi-week program; M1-M2 are the bulk of the core work, M3-M4 the compiler
+  and interpreter work.
+- Main risks: builtin coupling to object internals, GC rooting/barriers for new
+  value arrays, resumable async/generator frames, semantic coverage of the new
+  bytecode, and measurement noise. Mitigations are the compatibility API, the
+  old engine as differential oracle, GC-stress gates from M1, and mechanism
+  metrics instead of one benchmark row.
+- Rollback: each milestone is a green tree; if a milestone fails its
+  mechanism gate, the migration stops at the last green milestone rather than
+  carrying a permanent second architecture.
+
+## Implementation status
+
+Nothing implemented; proposal under review (2026-12-20).

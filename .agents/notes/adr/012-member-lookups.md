@@ -9,11 +9,11 @@ The object model is V8-shaped: a `JsObject` carries a hidden-class `map`, `INLIN
 property vector (`crates/crux/src/object.rs`). But the shape resolves a key by scan — `Map::find` is
 `descriptors.iter().position(|(k, _, _)| k == key)` and `field_offset` a second scan
 (`crates/crux/src/map.rs:211`, `:215`) — so cold reads are O(n) and building a shape is O(n²) compares. Value
-and map cells were bolted onto this linear core rather than indexing the shape (`design-audit.md` #3).
+and map cells were bolted onto this linear core rather than indexing the shape.
 
 Keys are already interned atoms — `PropertyKey::String(AtomId)` (`crates/crux/src/property.rs:16`) — and
-`member_reference` builds one from the `Name` atom without re-interning (`slag-property-writes` §2), so audit
-#2's round trip is largely gone. And `perf-call-member.md` #M1 measured richards: prototype reads are 93.84%
+`member_reference` builds one from the `Name` atom without re-interning, so audit
+#2's round trip is largely gone. And #M1 measured richards: prototype reads are 93.84%
 of member-read misses, yet the chain-cell guard fix that cut helper calls 71% moved nothing (+1.4%/+1.6%
 noise, reverted). The member lane is not the lever; the call lane is. The audit is a snapshot at `1624b5d6`;
 where note and code disagree the code wins — it says 16 inline fields in a 416-byte `JsObject` (#5), but the
@@ -59,18 +59,18 @@ store, and serve hot member access with direct-mapped read/write cells in front 
   `emit_deferred_field_store`, then `SetMemberSlot` or `SetMemberName` (`crates/jit/src/compiler.rs`).
 - **Not part of this decision.** A per-shape `atom → slot` index (audit #3's fix) has *not* landed: `Map::find`
   is still linear. Typed member reads were probed and rejected as scoped — the recorder is blind to compiled hot
-  reads and >2/3 of fully interpreted reads are non-Number (`member-type-feedback.md`).
+  reads and >2/3 of fully interpreted reads are non-Number.
 
 ## Consequences
 
 Positive:
 
 - A warm read is one value-cell load validated by `(id, generation)`, and a warm store skips `put_value`'s
-  namespace/receiver probes, accessor walk and descriptor machinery (skill §2).
+  namespace/receiver probes, accessor walk and descriptor machinery.
 - The shape cell is shared by every map instance, and the L2 write cell survives a store loop whose working
   set exceeds `MEMBER_WRITE_CELLS` (`warm_store_map_put`, `ir.rs:8050`).
 - No-bump + refresh keeps value caches exact without invalidating every `(id, generation)`-keyed entry on a
-  value write (skill §1).
+  value write.
 
 Negative:
 
@@ -81,10 +81,9 @@ Negative:
   a lazy thresholded name→slot index now serves `DeclarativeEnv`/`EnvNames` (2026-12-17).
 - Three representations of one property set (map descriptors, inline fields, vector) with a documented
   invariant; `property_slot` materializes a deferred object, and the pinned-field map-id re-check must stay as
-  the backstop (skill §4, §1).
+  the backstop.
 - The member lane is measured as not-a-lever for richards; the chain-cell fix was neutral and reverted, so
-  further IC work here is capped and the remaining large win is the call lane (`perf-call-member.md` §M1
-  follow-up).
+  further IC work here is capped and the remaining large win is the call lane.
 
 ## Alternatives considered
 
@@ -92,20 +91,12 @@ Negative:
 |-------------|---------|
 | Per-shape `atom → slot` descriptor index (audit #3) | String-key lookup half landed lazily (2026-12-17): O(1) string lookups, symbol linear fallback; the descriptor-vector clone on fork keeps shape build O(n²) |
 | Make `AtomId` the key end to end (audit #2) | Landed in the identifier/member fallbacks (P2a, 2026-12-17): `get_member_name`, global/super paths, and `resolve_binding_atom` keep the atom; `from_js_string` remains on `&JsString` host entry points and env binding tables |
-| Record `named_version` / warm a vector receiver's chain cell | Implemented and measured: cut `GetMemberName` calls 71%, richards unchanged at +1.4%/+1.6% noise — reverted (`perf-call-member.md` §M1 follow-up) |
-| Typed (unboxed) member reads with a value-tag guard | Rejected as scoped: no generation bump on a type change, the recorder sees only interpreted reads, >2/3 of that ceiling is non-Number (`member-type-feedback.md`) |
+| Record `named_version` / warm a vector receiver's chain cell | Implemented and measured: cut `GetMemberName` calls 71%, richards unchanged at +1.4%/+1.6% noise — reverted |
+| Typed (unboxed) member reads with a value-tag guard | Rejected as scoped: no generation bump on a type change, the recorder sees only interpreted reads, >2/3 of that ceiling is non-Number |
 | A hidden-class-chain IC with no linear fallback | Out of scope: the audit prices it as a shape index (audit #3), and the measured member lane bounds the payoff |
 
 ## References
 
-- `../../../.notes/design-audit.md` — #2 (atom/string round trip), #3 (linear shape scans and the proposed
-  descriptor index), #5 (object header).
-- `../../../.notes/perf-call-member.md` — the member lane, M1 census (`read_proto` 93.84%), the reverted
-  chain-cell fix.
-- `../../../.notes/member-type-feedback.md` — the typed-read recorder and its "not worth building as scoped"
-  verdict.
-- `../../../.agents/skills/slag-property-writes/SKILL.md` — §1 the two store disciplines, §2 the L1a store
-  cell, §4 `property_slot` materializes.
 - `crates/crux/src/object.rs` — `Map`/`Property`/`SmallProps`, `property_slot`, `write_data_property`,
   `write_data_property_slot`, `deferred_field_write*`, `map_store_field`, `ordinary_property_lookup`;
   `crates/crux/src/map.rs` — `Map`, `Descriptor`, `find`, `find_atom`, `field_offset`.

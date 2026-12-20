@@ -20,8 +20,7 @@ embedding API, and drop-in JavaScriptCore C-API bindings.
   submodule's `spec.html`; abstract operations keep the spec's names,
   ordering, and edge cases so conformance bugs are easy to diff.
 - **Conformant** — 51,998 passing fixtures, **0 failures / 0 crashes /
-  0 hangs** across 51,998 `test262` fixtures (runnable-only; see
-  `.notes/conformance.md`). Proper tail calls: 34/34 `tco-*`. Workspace
+  0 hangs** across 51,998 `test262` fixtures (runnable-only). Proper tail calls: 34/34 `tco-*`. Workspace
   tests: 5,633 pass / 0 fail.
 - **Complete modern feature surface** — modules (source-text module
   machinery, top-level await, dynamic import), async/await, generators,
@@ -50,10 +49,9 @@ embedding API, and drop-in JavaScriptCore C-API bindings.
   fast loops. Compiled with the `jit` feature (on by default in the CLI;
   the embed crate opts in with `--features slag/jit`) and active for every
   run unless `--jitless` disables it; `--jit-bench` times JIT vs
-  interpreter. Design and status: `.notes/archive/perf/jit-report.md`; the
-  plan of record: `.notes/register-tier-plan.md`.
+  interpreter.
 - **Portable** — the executing engine sits on the Rust standard library
-  plus a small audited set of leaf crates (`PLAN.md` §4.10): `num-bigint`,
+  plus a small audited set of leaf crates: `num-bigint`,
   `num-traits`, `ryu`, `half` for numbers, the `unicode-*` crates in
   `crates/unicode` for text, and `libc` as a platform shim. Heavier
   dependencies are opt-in exceptions: the experimental JIT (`crates/jit`)
@@ -326,7 +324,7 @@ dense-elements and typed-array work, and the Temporal `since`/`until`
 day-difference loop all landed, and the last one — `intl402`'s quadratic walk
 over every pair of the 444 supported time zones — went from 18.7s to 4.4s when
 the intrinsics probe stopped encoding a UTF-16 string per name lookup (see
-Performance). The full methodology and triage live in `.notes/conformance.md`.
+Performance).
 
 ## WebAssembly
 
@@ -401,9 +399,6 @@ default, so plain `run` forces the interpreter to keep the oracle reachable);
 `wasmtest equiv` runs each suite through both and reports the first command
 whose outcomes diverge.
 
-The implementation plan, cut history, and status live in
-`.notes/wasm-plan.md`.
-
 ## Performance
 
 Two harnesses measure the engine, and both are reproducible from the repo:
@@ -422,9 +417,7 @@ The release profile is part of the measurement, not an aside: `[profile.release]
 pins `codegen-units = 1` + `lto = "thin"`, because at cargo's default 16 codegen
 units the same source built two ways is laid out differently and differs by up
 to ~13% on the interpreter's own paths — a spread larger than any source change
-these tables record. The standing detail, the benchmark gates, and the deferred
-work live in `.notes/perf.md`; the record before it — the dated journal and the
-per-arc notes — is archived at `.notes/archive/perf/`.
+these tables record.
 
 ### The JIT against the interpreter
 
@@ -455,7 +448,6 @@ that contains a call is not a leaf, and a crux-native builtin is not a JS leaf �
 so both engines run the general call path there and the ratio is set by that
 machinery, not by code generation. `typed-array read` is the one row this suite
 gained over `v0.1.0-preview.2`; the rest of the set is unchanged.
-`.notes/archive/perf/perf.md` has the per-shape probe and what each row moved.
 
 Most of the suite lifts into the optimizing tier now — 13 of the 16 bodies on
 this build; the three that keep the per-step body are blocked on `CallApply` or
@@ -464,7 +456,7 @@ registers: `bare loop` is 0.590 ms against the per-step lane's 0.70 ms. In
 `arithmetic` the counter is an int32 (the loop-counter pass proved it) and its
 float uses convert, which was measured ~18% behind a per-step loop-carried f64
 counter (whose back edge is a 4-cycle `vaddsd`) when the tier became the
-default; `.notes/archive/perf/perf.md` has the measurement.
+default.
 
 One row needs a caveat: `wide leaf call`'s interpreter column is the suite's
 noisiest (±20% run to run), and it is the single row the pinned release profile
@@ -530,14 +522,13 @@ not the bare global record (a nested helper's global read cost 130.2 ms per 1M
 reads — 50x). A declarative cell is load-only, and both stay valid because the
 global environment bumps the global object's generation on every declarative
 mutation, and because an in-place member write to a global refreshes the cell
-(the in-place store deliberately does not bump). See
-`.notes/archive/perf/frame-cost-profile.md` §4b.
+(the in-place store deliberately does not bump).
 
 The `builtins` family is the noisiest row here and its ratio is now set by the
 two async workloads: `promise_churn` and `async_churn` queue 2000
 promises/awaits per `bench()` and the runner never drains the job queue between
 timed calls, so what they time is the pending-await state table — whose cost is
-quadratic in the queue depth (`.notes/archive/perf/perf.md`) — against a sub-millisecond V8
+quadratic in the queue depth — against a sub-millisecond V8
 baseline. `async_churn` alone reads 69-132x across the three runs, which is why
 that family's mean lands anywhere between 18.1 and 27.0.
 
@@ -554,8 +545,7 @@ outright (0.6 ns/iteration). Register work does not reach that: the
 materialization census and the per-iteration lifts measured at parity
 (1.00-1.02x against `SLAG_OPT=0`), so the phase plan starts at function-object
 creation itself — the allocation, not another lift, with inlining and escape
-analysis behind it. `.notes/register-tier-plan.md` has the ordering and the
-ablation behind each number.
+analysis behind it.
 
 ### Against the previous release (`v0.1.0-preview.2`)
 
@@ -679,19 +669,12 @@ time (`crates/runtime/src/builtins/array.rs` is the model) and need nothing.
 
 ## Documentation
 
-- `AGENTS.md` — the working agreement: gates, workflow, and invariants
-- `ENVIRONMENT.md` — every environment variable (engine tuning, JIT diagnostics, tooling) and the CLI-flag knobs
-- `PLAN.md` — the implementation plan, per-phase spec coverage, and status
-- `.agents/notes/adr/` — architecture decision records (the live decisions)
-- `.agents/notes/` — design notes and the live performance journal
-- `.notes/` — **archived** (frozen journals, plans, and measurements; see `.notes/README.md`). The historical detail is still there, including:
-  - `.notes/conformance.md` — conformance methodology, results, and triage
-  - `.notes/gc-plan.md` — the GC milestone plan (arena heap + mark-sweep, cut-by-cut)
-  - `.notes/barrier-uaf.md` — open: a write-barrier miss / suspected use-after-free in the promise/arguments path under `--gc-stress`
-  - `.notes/intl-plan.md` — the ECMA-402 (Intl) implementation plan and cut status
-  - `.notes/perf.md` — the performance journal up to 2026-12-12
-  - `.notes/register-tier-plan.md` — the plan of record for closing the gap to V8 (function-object creation, then inlining and the typed value)
-  - `.notes/archive/perf/` — the closed performance history (its `README.md` indexes the log and the per-arc notes)
+- `README.md` — this file: the engine and its user-facing surface
+- `AGENTS.md` — the working agreement: workflow, gates, invariants, and test
+  rules
+- `ENVIRONMENT.md` — environment variables, tuning, and diagnostic switches
+- `docs/core-redesign.md` — proposal for the shared execution core
+- `.agents/notes/adr/` — architecture decision records (accepted design)
 
 ## License
 

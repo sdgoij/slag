@@ -10,12 +10,12 @@
 keys alive, yet the value of an entry should live exactly as long as the key
 does — a liveness condition the collector could not express with an ordinary
 strong or absent edge. The first engine gave weak tables their own storage shape
-(`Vec<MapEntry>`/`Vec<SetEntry>`) with a linear `find_index` scan, and the skill
-records the price: 25.9 s to build and 12.4 s to walk a 100 000-entry map. The
-host-object work later needed the same machinery for weak persistent handles and
-deferred finalizers, and its constraint — a weak handle must never report (and
-never resurrect) a target the collector reclaimed — had to hold here too
-(`../../../.notes/host-object-gc.md` §4.2, §4.3).
+(`Vec<MapEntry>`/`Vec<SetEntry>`) with a linear `find_index` scan, and earlier
+measurements recorded the price: 25.9 s to build and 12.4 s to walk a
+100 000-entry map. The host-object work later needed the same machinery for weak
+persistent handles and deferred finalizers, and its constraint — a weak handle
+must never report (and never resurrect) a target the collector reclaimed — had
+to hold here too.
 
 ## Decision
 
@@ -45,7 +45,7 @@ A weak collection stores exactly what the strong collection stores; the roots'
   `sweep_weak_handles(&swept)` runs once from each sweep (`collect_minor_inner`
   and `collect_from_work`) so a host handle learns its target was reclaimed,
   and `FinalizationRegistry` cleanups ride the deferred `pending_cleanup_jobs`
-  queue, never the sweep (`.notes/host-object-gc.md` §4.2).
+  queue, never the sweep.
 - `AgentRoots::compact_weak_tables` (the `CompactHook`) runs between mark and
   sweep, while dead boxes are still readable, and `Vec::retain`s each
   collection's `entries` to the live keys. Because `retain` renumbers later
@@ -76,8 +76,8 @@ Negative:
   collection holding a dangling key it can match a live object that reused the
   slot.
 - The minor needs a scan-free precise pass (the `resolve_precise_ephemerons`
-  counterpart) or a stack word can keep a target alive across every minor; the
-  skill records this as a bug fixed 2026-11-30.
+  counterpart) or a stack word can keep a target alive across every minor; this
+  was fixed on 2026-11-30.
 - A test that asserts a key died must make it truly unreachable — a top-level
   `var` is a global property and stays rooted.
 
@@ -87,15 +87,11 @@ Negative:
 |-------------|---------|
 | A distinct weak-entry storage shape with a linear scan | Every lookup is O(n); 25.9 s to build / 12.4 s to walk 100 000 entries |
 | A pass-per-level ephemeron fixpoint | O(edges × depth); a 100 000-deep `WeakMap` chain took minutes |
-| A second heap with a cross-heap mark (cppgc-shaped) | Slag's host objects already live in the JS arena, so a second collector buys nothing and costs one (`.notes/host-object-gc.md` §3) |
-| Hosts pin and release in their own `Drop`, no GC participation | Cycles between host and JS values leak forever (§3 option C) |
+| A second heap with a cross-heap mark (cppgc-shaped) | Slag's host objects already live in the JS arena, so a second collector buys nothing and costs one |
+| Hosts pin and release in their own `Drop`, no GC participation | Cycles between host and JS values leak forever |
 
 ## References
 
-- `../../../.notes/host-object-gc.md` — §4.2 (deferred finalizers), §4.3 (weak
-  persistent handles), §3 (options), §7 (traps).
-- `.agents/skills/slag-weak-tables/SKILL.md` — storage, ephemerons, compaction,
-  the `has_weak_structures` gate, and the lookup rule.
 - `crates/crux/src/heap.rs` — `EPHEMERONS`, `note_ephemeron`,
   `resolve_ephemerons`, `resolve_precise_ephemerons`, `sweep_weak_handles`.
 - `crates/runtime/src/agent.rs` — `weak_map_data`, `weak_set_data`,
