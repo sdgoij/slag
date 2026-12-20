@@ -3105,11 +3105,18 @@ impl Vm {
         if !crate::feedback::recording(agent.jit_hook.is_some()) {
             return;
         }
-        let (identity, id, value, certified, steps) = Self::callee_call_info(agent, callee);
         // A handler runs after the loop's `self.ip += 1`, so the executing step
         // is `self.ip - 1`; the feedback store is keyed by step index (the same
         // index the lift puts in `Op::Call`'s `Imm::Int`).
-        body.record_call(self.ip - 1, identity, id, value, certified, steps);
+        let ip = self.ip - 1;
+        // A site that is already monomorphically specialized on this callee
+        // only records a repeat; skip the callee-body lookup for that steady
+        // state.
+        if body.record_repeat_call(ip, callee) {
+            return;
+        }
+        let (identity, id, value, certified, steps) = Self::callee_call_info(agent, callee);
+        body.record_call(ip, identity, id, value, certified, steps);
     }
 
     /// The callee's call identity for the I5a/I5c-2a probes:
@@ -3124,18 +3131,20 @@ impl Vm {
             return (0, 0, Value::Undefined, false, 0);
         };
         let id = function.id();
-        // The body `Rc` is cloned out of the record: the guard cannot outlive
-        // the statement, and the probe only needs the pointer and the counts.
-        match agent.ecma_function(&id).and_then(|data| data.ir.clone()) {
-            Some(ir) => (
-                std::rc::Rc::as_ptr(&ir) as u64,
+        // The probe only needs the body's pointer and counts; borrow the body
+        // rather than cloning the `Rc` out on every call.
+        if let Some(data) = agent.ecma_function(&id)
+            && let Some(ir) = data.ir.as_deref()
+        {
+            return (
+                ir as *const CompiledBody as u64,
                 id,
                 *callee,
                 ir.scope.is_some(),
                 ir.steps.len() as u32,
-            ),
-            None => (callee.bits(), 0, *callee, false, 0),
+            );
         }
+        (callee.bits(), 0, *callee, false, 0)
     }
 
     /// Part B, B5.2: map-based read fast path. Check the object's map for

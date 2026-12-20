@@ -2308,6 +2308,10 @@ pub struct CompiledBody {
     /// function of the step list — 20% of a non-leaf call's cost measured
     /// (`scratch/iso/c4`, 2026-11-13).
     pub certified_gate: std::cell::Cell<Option<bool>>,
+    /// Cached `self_call_eligible` verdict. Like `certified_gate`, the gate is a
+    /// step scan over the immutable body; the self-call lane asked it on every
+    /// call.
+    pub self_gate: std::cell::Cell<Option<bool>>,
     /// Stage O: the per-site feedback store (`.notes/archive/perf/optimizing-tier-plan.md`),
     /// keyed by step index. Allocated lazily and only when the probe
     /// The per-body feedback store (`SLAG_FEEDBACK`). Allocated on the first
@@ -2379,6 +2383,15 @@ impl CompiledBody {
     ///
     /// Everything else falls back to `call_slow`'s interpreter path.
     pub(crate) fn self_call_eligible(&self) -> bool {
+        if let Some(verdict) = self.self_gate.get() {
+            return verdict;
+        }
+        let verdict = self.compute_self_call_eligible();
+        self.self_gate.set(Some(verdict));
+        verdict
+    }
+
+    fn compute_self_call_eligible(&self) -> bool {
         let Some(scope) = self.scope.as_ref() else {
             return false;
         };
@@ -2774,6 +2787,29 @@ impl CompiledBody {
         };
         let observed = site.observe(identity, function_id, callee);
         crate::feedback::record_call(observed, site.distinct_callees(), certified, steps);
+    }
+
+    /// Fast path for a call site already monomorphically specialized on this
+    /// exact function: the observation can only be a repeat, which bumps the
+    /// site's hit count and leaves every other field (the recorded body
+    /// identity, distinct-callee count, `first_callee` root) unchanged; the
+    /// per-call statistics atomics are diagnostic-only, so they are skipped
+    /// unless `SLAG_FEEDBACK` is on. Returns false when the full observation
+    /// (with its callee-body lookup) is needed.
+    pub(crate) fn record_repeat_call(&self, ip: usize, callee: &Value) -> bool {
+        if crate::feedback::enabled() {
+            return false;
+        }
+        let Some(function) = callee.as_function() else {
+            return false;
+        };
+        let Ok(mut slot) = self.feedback.try_borrow_mut() else {
+            return false;
+        };
+        let Some(store) = slot.as_mut() else {
+            return false;
+        };
+        store.repeat_call(ip, function.id(), *callee)
     }
 }
 

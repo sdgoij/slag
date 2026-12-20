@@ -4480,6 +4480,12 @@ impl JsObject {
             // a hole (absent), never an own property.
             return self.field_written(ord);
         }
+        // The lock-free mirror is exact for the non-deferred vector, so an
+        // empty vector (fresh objects, typed arrays) skips the `RefCell`
+        // borrow and scan on the hot presence probes.
+        if self.properties.is_empty() {
+            return false;
+        }
         self.properties
             .borrow()
             .iter()

@@ -824,6 +824,7 @@ jump TDZ checks, per-step optional-chain `JumpIfNullishKeep` stack contract, and
   guards where sound, ContextLoad hoisting, guard deopt expansion shrinking,
   root spill reduction (the `SLAG_OPT_ROOTS=0` ~2.3% gap remains; A4a/A4b
   root-dedup attempts did not capture it).
+<<<<<<< HEAD
 
 ### 2026-12-20 Phase 3 kickoff: allocation + string keys
 
@@ -902,6 +903,8 @@ Slices:
   `mismatches=0`. Perf A/B on the VM is still pending (the push/build
   step was interrupted).
 
+- **Call-path and member-probe fast paths landed 2026-12-20**: `CompiledBody::self_call_eligible` caches its verdict in `self_gate` (the per-call step scan `has_lane_step_hazard`, 2.58% self gbemu); `record_call_site` takes a monomorphic repeat-callee fast path (`CallSite::repeat_on` / `Feedback::repeat_call`, no body lookup or diagnostic atomics unless `SLAG_FEEDBACK`) and `callee_call_info` borrows the compiled body instead of cloning its `Rc` (3.76% self gbemu, 1.16% deltablue); `JsObject::has_own_property_atom` exits on the lock-free empty-property mirror before the `RefCell` borrow (5.14% self gbemu). Two new `feedback` tests cover the repeat fast path. `cargo check -p runtime --tests` clean; targeted tests run before the new tests: feedback 17, ir 86, certified 10, crux object 120, jit 484.
+
 **Recorded negative (Phase 4 A4 block layout, deprioritized).** On `e056916e`
 (`/root/slag-a3c-cand`): box2d compiles 100 events / 12,204 steps / 1696.5 ms,
 gbemu 164 / 11,064 / 1515.7 ms; `JIT_DUMP_CLIF=1 JIT_DUMP_SITE=712` is 114,872
@@ -909,3 +912,12 @@ CLIF insts in 25,690 blocks with a `jmp` per step. Synthetic 16-step bodies
 (`SLAG_OPT=0`): arith 439 CLIF insts / 1.6 ms, member read 721, array read 652,
 call 818. Step-boundary jumps are ~3% of the CLIF; the bulk is inlined probe
 expansions. Block layout has no proof of a material win, so it is dropped.
+=======
+- **A4 partial (gate shrink) 2026-12-19**: `index_gate::canonical_index` now
+  uses one unsigned compare on the converted i64 for the `[0, 2^32-1)` range
+  check after the exact f64 round trip (5 CLIF ops vs 9 per element access,
+  shared by both tiers' eight element sites). Targeted jit tests pass (484);
+  no new VM run per measurement budget. Prior A4 root-spill attempts (pure
+  safepoints, frame-anchored dedup, and both combined on top of A3b) measured
+  no instruction delta and were reverted.
+>>>>>>> d98090a7018641fe5f0d648dd8ae9e5f99b6d3c2

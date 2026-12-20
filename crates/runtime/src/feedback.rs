@@ -309,6 +309,28 @@ impl CallSite {
         self.len as usize
     }
 
+    /// Fast-path repeat observation for an already-monomorphic site: true when
+    /// `callee` is the very function already recorded at this site, after
+    /// bumping the hit count. A different callee (or a site that is empty,
+    /// polymorphic, generic, or recorded a function without a body) returns
+    /// false so the caller runs the full observation.
+    ///
+    /// The recorded `first_callee` is traced by [`Trace`], so the box whose bits
+    /// are compared cannot have been recycled; `function_id` matching the first
+    /// callee's id makes the identity exact.
+    pub fn repeat_on(&mut self, function_id: u64, callee: Value) -> bool {
+        if self.len != 1
+            || self.generic
+            || self.first_id == 0
+            || self.first_id != function_id
+            || self.first_callee.bits() != callee.bits()
+        {
+            return false;
+        }
+        self.hits = self.hits.saturating_add(1);
+        true
+    }
+
     /// The calls this site has served.
     #[must_use]
     pub fn hits(&self) -> u64 {
@@ -416,6 +438,16 @@ impl Feedback {
             }
             SiteRecord::Call(site) => Some(site),
             _ => None,
+        }
+    }
+
+    /// Fast-path repeat observation at step `ip`: true when the step already
+    /// holds a monomorphic call record matching `callee`, after bumping its hit
+    /// count. Never allocates or creates a record.
+    pub fn repeat_call(&mut self, ip: usize, function_id: u64, callee: Value) -> bool {
+        match self.sites.get_mut(ip) {
+            Some(SiteRecord::Call(site)) => site.repeat_on(function_id, callee),
+            _ => false,
         }
     }
 
@@ -1148,6 +1180,48 @@ mod tests {
         );
         assert_eq!(site.distinct_callees(), 0);
         assert_eq!(site.hits(), 1);
+    }
+
+    #[test]
+    fn a_monomorphic_site_recognizes_a_repeat_callee() {
+        let mut site = CallSite::default();
+        let callee = Value::Number(3.0);
+        assert_eq!(site.observe(0x1000, 7, callee), CallObserved::First);
+        assert!(site.repeat_on(7, callee));
+        assert_eq!(site.hits(), 2);
+        assert!(
+            !site.repeat_on(8, callee),
+            "a different id is not the recorded callee"
+        );
+        assert!(
+            !site.repeat_on(7, Value::Number(4.0)),
+            "a different callee is not a repeat"
+        );
+        assert_eq!(
+            site.hits(),
+            2,
+            "a refused fast path leaves the record untouched"
+        );
+
+        let mut empty = CallSite::default();
+        assert!(
+            !empty.repeat_on(7, callee),
+            "an empty site needs the full observation"
+        );
+    }
+
+    #[test]
+    fn repeat_call_never_creates_a_record() {
+        let mut store = Feedback::new(3);
+        let callee = Value::Number(3.0);
+        assert!(!store.repeat_call(1, 7, callee));
+        assert!(matches!(store.site(1), Some(SiteRecord::Empty)));
+        assert!(
+            store
+                .call_site(1)
+                .is_some_and(|site| site.observe(0x1000, 7, callee) == CallObserved::First)
+        );
+        assert!(store.repeat_call(1, 7, callee));
     }
 
     #[test]
