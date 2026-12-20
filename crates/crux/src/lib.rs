@@ -26,6 +26,7 @@ pub mod string;
 pub mod symbol;
 pub mod typed_array;
 pub mod value;
+pub mod value_slots;
 
 pub use bigint::BigInt;
 pub use error::{ErrorKind, JsError};
