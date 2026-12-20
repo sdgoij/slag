@@ -1703,17 +1703,18 @@ pub struct JsObject {
     /// Own properties in insertion order (the [[OwnPropertyKeys]] string
     /// order for ordinary objects).
     pub properties: Props,
-    /// The Option-3 vector-free state: when set, `properties` is EMPTY and
-    /// NOT authoritative — every own property is a map descriptor (with the
-    /// descriptor's own attrs, ordinal < `INLINE_FIELDS`) whose value is
-    /// live in `in_fields[ordinal]`. A fresh define then skips the
-    /// authoritative vector push (the measured ~44ns/key define cost) and
-    /// hot reads are served by `map_field`; `materialize_properties`
-    /// rebuilds the vector from the descriptors and clears the bit the
-    /// first time a structural consumer needs it. A constructor-presize
-    /// object enters the state on its first body-store fill (the map already
-    /// describes the presized fields as unwritten holes), so a hole can
-    /// never be mistaken for an own property — presence stays field-checked
+    /// The shape-backed (vector-free) state: when set, `properties` is EMPTY
+    /// and NOT authoritative — every own property is a map descriptor (with
+    /// the descriptor's own attrs) whose value is live in `in_fields[ordinal]`
+    /// below `INLINE_FIELDS`, or in the `slot_values` box at or above it. A
+    /// fresh define then skips the authoritative vector push (the measured
+    /// ~44ns/key define cost) and hot reads are served by `map_field`;
+    /// `materialize_properties` rebuilds the vector from the descriptors and
+    /// converts the object to dictionary mode (dropping the map) the first
+    /// time a structural consumer needs it. A constructor-presize object
+    /// enters the state on its first body-store fill (the map already
+    /// describes the presized fields as unwritten holes), so a hole can never
+    /// be mistaken for an own property — presence stays field-checked
     /// (`field_written`/`map_field` return `None` on an unwritten field).
     /// `pub` so the JIT's inline vector-free store gate reads it in place
     /// (`offset_of!`).
@@ -2247,14 +2248,12 @@ impl JsObject {
 
     /// Part B, B5.2: map-based read fast path. Check the object's map for
     /// a descriptor of `key`, then read the value at the assigned offset:
-    /// `in_fields` below `INLINE_FIELDS`, the property vector at the offset
-    /// at or above it. Returns `None` when the key is not described by the
-    /// map or the field was never written (a boilerplate pre-sized in-object
-    /// field the body skipped is not an own property yet) — the caller
-    /// falls through to SmallProps/prototype chain. Keys the map describes
-    /// at or above `INLINE_FIELDS` are appended to the vector at the
-    /// descriptor ordinal (the transition discipline), so the vector entry
-    /// exists on every map-carrying object.
+    /// `in_fields` below `INLINE_FIELDS`, `slot_values` at or above it while
+    /// shape-backed. Returns `None` when the object is dictionary mode (no
+    /// map), the key is not described by the map, or the field was never
+    /// written (a boilerplate pre-sized in-object field the body skipped is
+    /// not an own property yet) — the caller falls through to
+    /// SmallProps/prototype chain.
     #[inline]
     pub fn map_get(&self, key: &PropertyKey) -> Option<Value> {
         let map = self.map.get()?;
@@ -2267,14 +2266,13 @@ impl JsObject {
     }
 
     /// Part B, B5.2: map-based write fast path. Check the object's map for
-    /// a descriptor of `key`, then mirror the value into `in_fields` at the
-    /// assigned offset. Returns `false` when the key is not in the map or is
-    /// an accessor descriptor (a data write must never clobber a getter/setter
-    /// slot). A key the map describes at or above `INLINE_FIELDS` mirrors
-    /// nothing: its storage IS the property vector slot at the descriptor
-    /// ordinal, which every caller writes directly (a define appends it, an
-    /// in-place update rewrites it) — a separate mirror would only be a
-    /// second copy.
+    /// a descriptor of `key`, then write the value into its storage slot:
+    /// `in_fields` below `INLINE_FIELDS`, `slot_values` at or above it while
+    /// shape-backed. Returns `false` when the object is dictionary mode (no
+    /// map), the key is not in the map, or is an accessor descriptor (a data
+    /// write must never clobber a getter/setter slot). A map-described key at
+    /// or above `INLINE_FIELDS` on a non-deferred object has no shape slot
+    /// storage and is declined.
     #[inline]
     pub fn map_set(&self, key: &PropertyKey, value: Value) -> bool {
         let map = match self.map.get() {
@@ -2293,10 +2291,13 @@ impl JsObject {
         if offset < INLINE_FIELDS {
             crate::heap::write_barrier(self, value);
             self.in_fields[offset].set(value);
+            true
         } else if self.props_deferred.get() {
             self.set_slot_value(offset, value);
+            true
+        } else {
+            false
         }
-        true
     }
 
     /// Whether a map descriptor is an own property on a shape-backed object:
@@ -2389,25 +2390,14 @@ impl JsObject {
     /// Part B, B5.3: read the value at a map-assigned storage slot directly
     /// (the runtime's map cache pins `(map_id, name) → slot`, so the read skips
     /// the descriptor scan). Below `INLINE_FIELDS` the inline field is read;
-    /// at or above it the GC value-slot box in the deferred state, or the
-    /// property vector entry at the descriptor ORDINAL in the materialized
-    /// state. `None` when the slot is out of range, belongs to an accessor
-    /// descriptor, is unwritten, or the vector slot holds no data property.
+    /// at or above it the GC value-slot box while shape-backed, or the
+    /// property vector entry at the descriptor ORDINAL on a map-carrying
+    /// non-deferred object. `None` when the object is dictionary mode (no
+    /// map), the slot is out of range, belongs to an accessor descriptor, is
+    /// unwritten, or the vector slot holds no data property.
     #[inline]
     pub fn map_field(&self, slot: usize) -> Option<Value> {
-        let Some(map) = self.map.get() else {
-            if slot < INLINE_FIELDS {
-                return self.slot_value(slot);
-            }
-            if self.props_deferred.get() {
-                return self.slot_value(slot);
-            }
-            let props = self.properties.borrow();
-            return match props.get(slot) {
-                Some((_, property)) => property.value(),
-                None => None,
-            };
-        };
+        let map = self.map.get()?;
         // Data-only maps keep slot == descriptor ordinal, so skip the lookup.
         let ordinal = if map.slot_count() == map.descriptor_count() {
             if slot >= map.descriptor_count() {
@@ -2484,10 +2474,8 @@ impl JsObject {
     /// adds the key at descriptor ordinal `map.descriptor_count()`, which is
     /// only a sound storage address when the key will land at that vector
     /// position — i.e. the property vector currently holds exactly the map's
-    /// described prefix (its length equals the descriptor count). When it
-    /// does not (a non-transitionable define or a skipped boilerplate field
-    /// interleaved earlier), the key stays vector-only: the map keeps
-    /// describing only keys whose ordinal equals their vector slot.
+    /// described prefix (its length equals the descriptor count). Dictionary
+    /// objects carry no map and never transition.
     fn map_transition_aligned(&self) -> bool {
         match self.map.get() {
             Some(map) => self.properties.borrow().len() == map.descriptor_count(),
@@ -2495,77 +2483,26 @@ impl JsObject {
         }
     }
 
-    /// Part B, B5.3: keep the map-based shape in sync after a define
-    /// (`validate_and_apply`). The map read path serves `in_fields` at the
-    /// descriptor offset, so the field must mirror the stored property's
-    /// value and the map must still describe the same shape: a value update
-    /// on a mapped key rewrites the field; a data→accessor conversion drops
-    /// the object to dictionary mode (the map's data descriptor is stale); a
-    /// fresh w/e/c data property transitions the shape. Only Ordinary
-    /// objects have a map read path in the runtime, so the exotic kinds skip
-    /// the bookkeeping.
-    fn sync_map_after_define(&self, key: &PropertyKey, property: &Property) {
+    /// A property added or updated by the full define path (`validate_and_apply`)
+    /// landed in the authoritative `properties` vector. A shape-backed object
+    /// was converted to dictionary mode by `materialize_properties` before the
+    /// apply, and a fresh ordinary object's canonical empty map is the only
+    /// remaining map an ordinary object can carry here: drop it so the object
+    /// is never map + vector at once. Only Ordinary objects carry a map shape
+    /// in the runtime's read path, so exotic kinds skip this.
+    fn sync_map_after_define(&self, _key: &PropertyKey, _property: &Property) {
         if !matches!(self.kind, ObjectKind::Ordinary) {
             return;
         }
-        let Some(map) = self.map.get() else {
-            return;
-        };
-        if !property.is_data() {
+        if self.map.get().is_some() {
             self.map.set(None);
-            return;
         }
-        let value = property.value().unwrap_or(Value::Undefined);
-        let Some(ordinal) = map.find_ordinal(key) else {
-            // A fresh property the map does not yet describe: transition it
-            // when the attributes allow and the append was aligned. The
-            // fresh property was pushed at the end of the vector; a
-            // transition adds it at descriptor ordinal
-            // `descriptor_count()`, which is only a sound storage address
-            // when the key now sits at exactly that position (a misaligned
-            // append — a vector-only interleave or a skipped boilerplate
-            // field made the vector longer than the described prefix —
-            // leaves the key vector-only).
-            if property.writable() == Some(true)
-                && property.enumerable
-                && property.configurable
-                && self
-                    .properties
-                    .borrow()
-                    .get(map.descriptor_count())
-                    .is_some_and(|(name, _)| name == key)
-                && self
-                    .map_add_property_cell(key.clone(), MapAttrs::new(true, true, true))
-                    .is_some()
-            {
-                let _ = self.map_set(key, value);
-            }
-            return;
-        };
-        // A mapped key whose attributes a defineProperty just changed (attr
-        // drift — writable/enumerable/configurable or a data→accessor
-        // conversion) must not stay described by the SHARED map: its
-        // descriptor attrs would be a lie for this object. Drop the object
-        // to dictionary mode so a live map's descriptor attrs always equal
-        // the object's own attrs (the invariant the field-authoritative
-        // storage end-state needs). A value update with UNCHANGED attrs
-        // still mirrors into the field.
-        let attrs_match = map.descriptor_at(ordinal).is_some_and(|(_, _, attrs)| {
-            !attrs.is_accessor()
-                && property.writable() == Some(attrs.writable())
-                && property.enumerable == attrs.enumerable()
-                && property.configurable == attrs.configurable()
-        });
-        if !attrs_match {
-            self.map.set(None);
-            return;
-        }
-        let _ = self.map_set(key, value);
     }
 
-    /// Part B, B5.3: a deleted own property's inline field is stale; drop
-    /// the object to dictionary mode when the map described the key (the
-    /// map's shape no longer matches the property vector).
+    /// Drop the map when the map described the deleted key. Materialization
+    /// already converted a shape-backed object to dictionary mode; this is the
+    /// backstop for a delete of a key on an object still carrying a map (a
+    /// shared map's shape must not outlive the deleted own property).
     fn drop_map_if_mapped(&self, key: &PropertyKey) {
         if self
             .map
@@ -3546,16 +3483,16 @@ impl JsObject {
         if slots.parameter_map.is_some() {
             return None;
         }
-        let map = self.map.get()?;
-        // The canonical Arguments layouts this fast path pins are all data
-        // descriptors, where slot == ordinal. Any accessor descriptor shifts
-        // the slots past its ordinal; decline and let the exact path run.
-        if map.slot_count() != map.descriptor_count() {
-            return None;
-        }
-        let len_ord = map.find_ordinal(&length_key())?;
         let mapped = slots.is_mapped();
         if self.props_deferred.get() {
+            let map = self.map.get()?;
+            // The canonical Arguments layouts this fast path pins are all data
+            // descriptors, where slot == ordinal. Any accessor descriptor shifts
+            // the slots past its ordinal; decline and let the exact path run.
+            if map.slot_count() != map.descriptor_count() {
+                return None;
+            }
+            let len_ord = map.find_ordinal(&length_key())?;
             if !self.properties.is_empty() {
                 return None;
             }
@@ -3602,55 +3539,23 @@ impl JsObject {
             }
             return Some((length, ArgumentsFastStorage::DeferredFields));
         }
-        // Materialized canonical layouts: the unmapped form keeps its throwing
-        // `callee` accessor and @@iterator vector-only after the map prefix;
-        // the mapped zero-formal form carries its data callee (and @@iterator
-        // once it fits) in both map and vector. Any other shape declines.
-        let map_tail_start = len_ord + 1;
-        let map_tail_len = map.descriptor_count().saturating_sub(map_tail_start);
-        if mapped {
-            if !(1..=2).contains(&map_tail_len) {
-                return None;
-            }
-        } else if map_tail_len != 0 {
-            return None;
-        }
-        let iterator_in_map = mapped && map_tail_len == 2;
-        if mapped {
-            let (key, _, _) = map.descriptor_at(map_tail_start)?;
-            if key != PropertyKey::String(callee_atom()) {
-                return None;
-            }
-            if iterator_in_map {
-                let (key, _, _) = map.descriptor_at(map_tail_start + 1)?;
-                if !is_well_known_iterator_key(&key) {
-                    return None;
-                }
-            }
-        }
-        for index in 0..len_ord {
-            let (key, _, _attrs) = map.descriptor_at(index)?;
-            if key != PropertyKey::from_index(index as u64) {
-                return None;
-            }
-        }
-        if !map.attrs_at(len_ord).is_some_and(|attrs| attrs.writable()) {
-            return None;
-        }
+        // Dictionary-mode canonical layouts: the unmapped form keeps its
+        // throwing `callee` accessor after `length`; the mapped zero-formal
+        // form carries its data callee; either may have @@iterator appended.
+        // The property vector is authoritative, so validate it directly.
         let props = self.properties.borrow();
         let props_len = props.len();
-        if mapped {
-            if props_len != map.descriptor_count() {
-                return None;
+        let mut len_ord = 0usize;
+        while len_ord < props_len {
+            let (key, property) = props.get(len_ord)?;
+            if *key == PropertyKey::from_index(len_ord as u64) && property.is_data() {
+                len_ord += 1;
+            } else {
+                break;
             }
-        } else if props_len != len_ord + 2 && props_len != len_ord + 3 {
-            return None;
         }
-        for index in 0..len_ord {
-            let (key, property) = props.get(index)?;
-            if *key != PropertyKey::from_index(index as u64) || !property.is_data() {
-                return None;
-            }
+        if props_len != len_ord + 2 && props_len != len_ord + 3 {
+            return None;
         }
         let (length_key_stored, length_property) = props.get(len_ord)?;
         if *length_key_stored != length_key() {
@@ -3681,41 +3586,23 @@ impl JsObject {
             if !*writable || callee_property.enumerable || !callee_property.configurable {
                 return None;
             }
-            if iterator_in_map {
-                let (iterator_key, iterator_property) = props.get(len_ord + 2)?;
-                if !is_well_known_iterator_key(iterator_key) || iterator_property.enumerable {
-                    return None;
-                }
-                let PropertyKind::Data {
-                    writable: iterator_writable,
-                    ..
-                } = &iterator_property.kind
-                else {
-                    return None;
-                };
-                if !*iterator_writable || !iterator_property.configurable {
-                    return None;
-                }
-            }
-        } else {
-            if !callee_property.is_accessor() {
+        } else if !callee_property.is_accessor() {
+            return None;
+        }
+        if props_len == len_ord + 3 {
+            let (iterator_key, iterator_property) = props.get(len_ord + 2)?;
+            if !is_well_known_iterator_key(iterator_key) || iterator_property.enumerable {
                 return None;
             }
-            if props_len == len_ord + 3 {
-                let (iterator_key, iterator_property) = props.get(len_ord + 2)?;
-                if !is_well_known_iterator_key(iterator_key) || iterator_property.enumerable {
-                    return None;
-                }
-                let PropertyKind::Data {
-                    writable: iterator_writable,
-                    ..
-                } = &iterator_property.kind
-                else {
-                    return None;
-                };
-                if !*iterator_writable || !iterator_property.configurable {
-                    return None;
-                }
+            let PropertyKind::Data {
+                writable: iterator_writable,
+                ..
+            } = &iterator_property.kind
+            else {
+                return None;
+            };
+            if !*iterator_writable || !iterator_property.configurable {
+                return None;
             }
         }
         Some((length, ArgumentsFastStorage::MaterializedVector))
@@ -4053,14 +3940,14 @@ impl JsObject {
     /// value updates keep it valid.
     #[inline]
     fn ordinary_property_lookup(&self, key: &PropertyKey) -> Option<Property> {
-        // Option-3 vector-free: the map describes exactly the own properties
-        // and the fields hold their values, so a descriptor hit IS the own
-        // property. Serve it synthetically instead of materializing — the
-        // point of the deferred state is that presence/read consumers (a
+        // Shape-backed: the map describes exactly the own properties and the
+        // slots hold their values, so a descriptor hit IS the own property.
+        // Serve it synthetically instead of converting to dictionary mode —
+        // the point of the state is that presence/read consumers (a
         // literal's duplicate-key probe, a [[GetOwnProperty]] on a hot
         // constructed object) never pay to rebuild the vector. Only genuine
-        // structural consumers (delete, redefinition, slot resolution)
-        // materialize; enumeration reads the descriptors directly.
+        // structural consumers (delete, redefinition, slot resolution) convert
+        // to dictionary mode; enumeration reads the descriptors directly.
         if self.props_deferred.get() {
             let map = self.map.get()?;
             let ordinal = map.find_ordinal(key)?;
@@ -4120,10 +4007,14 @@ impl JsObject {
     /// against the stored key afterwards (the index tracks structural
     /// changes, but value updates keep it valid).
     pub fn property_slot(&self, key: &PropertyKey) -> Option<usize> {
-        // A slot is a vector position: a vector-free object must materialize
-        // first (its own properties exist, so reporting None would read as
-        // absent to the chain-cache walkers and slot recorders).
-        self.materialize_properties();
+        // A slot is a vector position: a shape-backed object converts to
+        // dictionary mode first (its own properties exist, so reporting None
+        // would read as absent to the chain-cache walkers and slot recorders).
+        // The conversion preserves the object's own keys/values/attrs, so it
+        // keeps the generation: a chain-cell resolver snapshots a link's
+        // generation before resolving its slot and would otherwise record a
+        // stale link. Map-keyed cells still invalidate via the dropped map.
+        self.materialize_properties_preserving_generation();
         const INDEX_THRESHOLD: usize = 16;
         let props = self.properties.borrow();
         if props.len() >= INDEX_THRESHOLD {
@@ -4625,11 +4516,11 @@ impl JsObject {
     /// define-created own property must win over the slots length).
     #[inline]
     pub fn has_own_property_atom(&self, name: AtomId) -> bool {
-        // Option-3 vector-free: the map describes exactly the own properties,
-        // so a descriptor hit IS an own property (the vector scan below
-        // would wrongly report none on the empty vector). Serve presence from
-        // the map instead of materializing — the typed-array and chain
-        // callers probe presence on hot read paths.
+        // Shape-backed: the map describes exactly the own properties, so a
+        // descriptor hit IS an own property (the vector scan below would
+        // wrongly report none on the empty vector). Serve presence from the
+        // map instead of converting to dictionary mode — the typed-array and
+        // chain callers probe presence on hot read paths.
         if self.props_deferred.get() {
             let Some(map) = self.map.get() else {
                 return false;
@@ -4712,8 +4603,8 @@ impl JsObject {
         {
             return slots.elements().iter().any(|value| !value.is_hole());
         }
-        // Option-3 vector-free: the vector is empty while deferred, but the
-        // map describes every own key — an index-keyed descriptor is an
+        // Shape-backed: the vector is empty while deferred, but the map
+        // describes every own key — an index-keyed descriptor is an
         // index-keyed own property (a chain-clean verdict must not treat it
         // as absent just because the scan has nothing to scan).
         if self.props_deferred.get() {
@@ -4908,10 +4799,10 @@ impl JsObject {
             {
                 crate::heap::write_barrier(self, value);
                 *slot = value;
-                // Part B, B5.3: mirror the in-place value update into the
-                // inline field when the key is mapped — the map-based read
-                // path serves from there, so a stale field would win over
-                // the property vector.
+                // Dictionary mode has no map, so there is no shape mirror to
+                // update; shape-backed writes took `deferred_field_write`
+                // above. Keep the call as a no-op guard for a map-carrying
+                // vector path.
                 let _ = self.map_set(key, value);
                 // An in-place value update is an own-property change: bump
                 // the generation so the read-side value cache (Cut 35
@@ -4966,9 +4857,8 @@ impl JsObject {
         {
             crate::heap::write_barrier(self, value);
             *cell = value;
-            // Mirror the in-place value update into the inline field when
-            // the key is mapped (Part B, B5.3) — the map read path serves
-            // from there, so a stale field would win over the vector.
+            // Dictionary mode has no map (shape-backed writes took
+            // `deferred_field_write` above); the vector is authoritative.
             let _ = self.map_set(key, value);
             return true;
         }
@@ -5002,8 +4892,7 @@ impl JsObject {
         };
         crate::heap::write_barrier(self, value);
         *cell = value;
-        // The map read path serves a mapped key from its inline field, so a
-        // stale field would win over the vector.
+        // Dictionary mode has no map; the vector is authoritative.
         let _ = self.map_set(key, value);
         // An own-property value change invalidates the read-side caches that
         // key on the generation, exactly as the other in-place writers' callers
@@ -5014,7 +4903,8 @@ impl JsObject {
 
     /// The cached-slot in-place write behind the interpreter's warm-store
     /// fast path (L1a): write `value` into the own writable data property
-    /// `key` at property-vector `slot` and mirror the inline field. The
+    /// `key` at property-vector `slot` (or, on a shape-backed receiver, its
+    /// map-described field). The
     /// L1c record discipline: an in-place VALUE write does NOT bump the
     /// generation — an own writable data property shadows the whole chain
     /// (spec 7.3.3 step 3 consults the chain only when the own property is
@@ -5075,13 +4965,12 @@ impl JsObject {
         }
         crate::heap::write_barrier(self, value);
         *cell = value;
-        // Mirror the in-place value update into the inline field when the
-        // key is mapped (Part B, B5.3) — the map read path serves from
-        // there, so a stale field would win over the property vector. The
-        // pinned path writes the field at the recorded offset directly: the
-        // store cell recorded it under its generation gate, and a map id
-        // pins the descriptor layout (maps are immutable after creation).
-        // The id re-check is the backstop for a stale cell.
+        // Dictionary mode carries no map, so the vector is authoritative and
+        // `map_set` is a no-op. A marked path writes the in-object field at
+        // the recorded offset directly: the store cell recorded it under its
+        // generation gate, and a map id pins the descriptor layout (maps are
+        // immutable after creation). The id re-check is the backstop for a
+        // stale cell.
         match pinned_field {
             // An in-object mirror: write the field after re-checking the
             // map id (a mismatched or dropped map falls back to the scan).
@@ -5214,77 +5103,104 @@ impl JsObject {
         true
     }
 
-    /// Rebuild `properties` from the map descriptors and clear the
-    /// `props_deferred` bit (Option-3 vector-free exit). While the bit is
-    /// set the vector is empty and NOT authoritative: every own property is
-    /// a map descriptor (with the descriptor's own attrs at an ordinal <
-    /// `INLINE_FIELDS`) whose value is live in `in_fields[ordinal]`.
-    /// Materializing reproduces
-    /// exactly the vector the defines would have pushed — the written
-    /// descriptors in order (the map forked down its transition chain in
-    /// define order; a constructor-presize descriptor the body never wrote
-    /// is a hole and contributes nothing) with the field values — so every
-    /// structural consumer that reads the vector (delete, redefinition, slot
-    /// resolution) sees the same object a never-deferred build would have.
-    /// Enumeration reads the descriptors directly and does not materialize. The map is unchanged (it
-    /// keeps describing the same shape, now aligned with the vector), so the
-    /// read-side map cells stay valid; the value change nothing, so no
-    /// generation bump is needed. No-op when the bit is clear.
+    /// Convert a shape-backed object to dictionary mode: rebuild `properties`
+    /// from the map descriptors and value slots, then clear the deferred
+    /// state, drop the map, and invalidate the lazy property index. While
+    /// `props_deferred` is set the vector is empty and NOT authoritative: every
+    /// own property is a map descriptor whose value lives in
+    /// `in_fields[ordinal]` below `INLINE_FIELDS` or in `slot_values` at or
+    /// above it. Materializing reproduces exactly the vector the defines would
+    /// have pushed — the written descriptors in order (the map forked down its
+    /// transition chain in define order; a constructor-presize descriptor the
+    /// body never wrote is a hole and contributes nothing) with the slot values
+    /// — so every structural consumer that reads the vector (delete,
+    /// redefinition, slot resolution) sees the same object a never-deferred
+    /// build would have. Enumeration reads the descriptors directly and does
+    /// not materialize. The result is dictionary-backed: no map, no deferred
+    /// bit, no value-slot box, and the vector authoritative. A generation bump
+    /// invalidates read/write cells keyed on the object's old shape, and the
+    /// installed values and symbol keys take write barriers because the
+    /// object may already be old. No-op when the bit is clear.
     fn materialize_properties(&self) {
+        self.materialize_properties_inner(true);
+    }
+
+    /// [`Self::materialize_properties`] without the generation bump, for
+    /// [`Self::property_slot`]: the conversion preserves the own-property
+    /// shape, and its caller resolves a slot after snapshotting the object's
+    /// generation. Map-keyed cells still invalidate through the dropped map.
+    fn materialize_properties_preserving_generation(&self) {
+        self.materialize_properties_inner(false);
+    }
+
+    fn materialize_properties_inner(&self, bump_generation: bool) {
         if !self.props_deferred.get() {
             return;
         }
+        let mut roots = crate::heap::RootScope::new();
+        roots.root_box(self.rooted_self_handle());
         self.props_deferred.set(false);
         let Some(map) = self.map.get() else {
             // A map-less deferred object cannot rebuild its vector; nothing
             // left to serve (the bit is cleared so the empty vector is
             // authoritative).
+            self.slot_values.set(None);
+            self.clear_property_index();
+            if bump_generation {
+                self.bump_generation();
+            }
             return;
         };
-        let mut props = self.properties.borrow_mut();
-        debug_assert!(props.is_empty());
         let mut rebuilt = SmallProps::new();
         for i in 0..map.descriptor_count() {
             let Some((key, slot, attrs)) = map.descriptor_at(i) else {
                 break;
             };
-            if attrs.is_accessor() {
+            let property = if attrs.is_accessor() {
                 let get = self.slot_value(slot);
                 let set = self.slot_value(slot + 1);
                 if get.is_none() && set.is_none() {
                     continue;
                 }
-                rebuilt.push((
-                    key,
-                    Property::accessor(
-                        Some(get.unwrap_or(Value::Undefined)),
-                        Some(set.unwrap_or(Value::Undefined)),
-                        attrs.enumerable(),
-                        attrs.configurable(),
-                    ),
-                ));
-                continue;
-            }
-            let Some(value) = self.slot_value(slot) else {
-                // A presize hole the body never wrote: not an own property,
-                // so the rebuild skips it (a fully-written deferred object
-                // has no holes — every descriptor was created by a define
-                // that also wrote the slot).
-                continue;
-            };
-            rebuilt.push((
-                key,
+                Property::accessor(
+                    Some(get.unwrap_or(Value::Undefined)),
+                    Some(set.unwrap_or(Value::Undefined)),
+                    attrs.enumerable(),
+                    attrs.configurable(),
+                )
+            } else {
+                let Some(value) = self.slot_value(slot) else {
+                    // A presize hole the body never wrote: not an own property,
+                    // so the rebuild skips it (a fully-written deferred object
+                    // has no holes — every descriptor was created by a define
+                    // that also wrote the slot).
+                    continue;
+                };
                 Property::data(
                     value,
                     attrs.writable(),
                     attrs.enumerable(),
                     attrs.configurable(),
-                ),
-            ));
+                )
+            };
+            barrier_property(self, &property);
+            barrier_key(self, &key);
+            rebuilt.push((key, property));
         }
-        *props = rebuilt;
+        {
+            let mut props = self.properties.borrow_mut();
+            debug_assert!(props.is_empty());
+            *props = rebuilt;
+        }
         self.slot_values.set(None);
+        self.map.set(None);
+        for field in &self.in_fields {
+            field.set(Value::uninitialized());
+        }
         self.clear_property_index();
+        if bump_generation {
+            self.bump_generation();
+        }
     }
 
     /// Whether `receiver` is this object, which is the phase a host hook is
@@ -5439,8 +5355,8 @@ impl JsObject {
 
     /// Try to apply an accessor define on a shape-backed (vector-free or
     /// fresh vector-empty) ordinary object without materializing the property
-    /// vector. Returns `None` when the define must take the legacy
-    /// materialize + `validate_and_apply` path (an attribute change, a
+    /// vector. Returns `None` when the define must take the dictionary
+    /// conversion + `validate_and_apply` path (an attribute change, a
     /// data/accessor conversion, an alien kind, or a non-shape-backed
     /// object). Returns `Some(result)` when the accessor was added to the map
     /// or an existing accessor's getter/setter pair was updated in place.
@@ -5566,8 +5482,9 @@ impl JsObject {
         }
         // A redefinition is a structural consumer of the vector
         // (ValidateAndApplyPropertyDescriptor positions and mutates its
-        // entry): rebuild it first so the apply branch finds the current
-        // property and the append branch lands at the aligned end.
+        // entry): convert a shape-backed object to dictionary mode first so
+        // the apply branch finds the current property in the authoritative
+        // vector and the append branch lands at its end.
         self.materialize_properties();
         let current = self.ordinary_get_own_property(key)?;
         validate_and_apply(Some(self), key, self.extensible.get(), desc, current)
@@ -5837,10 +5754,14 @@ impl JsObject {
         if map.descriptor_count() != values.len() || values.len() > INLINE_FIELDS {
             return false;
         }
-        // Fresh-only guard: the current map (the canonical empty map a new
-        // ordinary object starts on) is empty and the vector is empty.
-        if self.map.get().is_some_and(|map| !map.is_empty()) || !self.properties.borrow().is_empty()
-        {
+        // Fresh-only guard: the current map must still be the canonical
+        // empty map a new ordinary object starts on (a dictionary object has
+        // no map and must never re-enter the shape-backed state), and the
+        // vector must be empty.
+        let Some(current) = self.map.get() else {
+            return false;
+        };
+        if !current.is_empty() || !self.properties.borrow().is_empty() {
             return false;
         }
         // Write each value at its descriptor ordinal. Descriptors are always
@@ -6028,28 +5949,30 @@ impl JsObject {
     /// store can serve even the first body-store fill inline (the JIT's
     /// machine fill gate requires the deferred state).
     pub fn enter_vector_free(&self) {
-        debug_assert!(self.map.get().is_some());
-        debug_assert!(self.properties.borrow().is_empty());
+        if self.map.get().is_none() || !self.properties.borrow().is_empty() {
+            return;
+        }
         self.props_deferred.set(true);
     }
 
-    /// The shared Option-3 vector-free fresh define (both the all-true
+    /// The shared shape-backed fresh define (both the all-true
     /// CreateDataProperty form and the explicit-attrs boilerplate form): an
-    /// ordinary object whose vector is empty and whose map describes only
-    /// field-addressed keys (< `INLINE_FIELDS`) keeps its map + `in_fields`
-    /// as the ONLY store while its own properties are map-described — each
-    /// define transitions (or fills) a descriptor and writes the field with
-    /// NO authoritative-vector push. The map carries the explicit attrs, so
-    /// the vector-free state represents non-default attribute sets too (the
-    /// function boilerplate — `length`/`name`/`caller`/`arguments`, exactly
-    /// four keys now that `prototype` is lazy — stays vector-free and
-    /// never spills the property vector). Entry: the first define on a fresh
-    /// ordinary object (empty map + empty vector — no pre-described hole can
-    /// be fabricated). While deferred: a described key (a duplicate define)
-    /// writes the field only; a fresh key transitions while
-    /// `descriptor_count() < INLINE_FIELDS`; a fresh key at a full map
-    /// materializes first and appends through the standard path below (its
-    /// storage is the vector).
+    /// ordinary object whose vector is empty and whose map describes its keys
+    /// keeps its map + storage slots as the ONLY store while its own
+    /// properties are map-described — each define transitions (or fills) a
+    /// descriptor and writes the slot with NO authoritative-vector push. The
+    /// map carries the explicit attrs, so the shape-backed state represents
+    /// non-default attribute sets too (the function boilerplate —
+    /// `length`/`name`/`caller`/`arguments`, exactly four keys now that
+    /// `prototype` is lazy — stays shape-backed and never spills the property
+    /// vector). Entry: the first define on a fresh ordinary object (empty map
+    /// and empty vector, so no pre-described hole can be fabricated) or a
+    /// constructor-presize map. A dictionary object (no map, non-empty vector)
+    /// never re-enters the state. While shape-backed: a described key (a
+    /// duplicate define) writes the slot only; a fresh key transitions and
+    /// writes its slot; a hole fill out of order or a map that cannot fork
+    /// converts to dictionary mode first and appends through the standard
+    /// path below (its storage is the vector).
     ///
     /// Returns `None` when the define is refused, else the descriptor ordinal
     /// the key occupies and whether that descriptor is writable. The ordinal
@@ -6079,9 +6002,10 @@ impl JsObject {
         // constructor-boilerplate presize map (a non-empty map pre-
         // describing in-object holes, B5.4). While deferred a fill of a
         // described key or a fresh transition below `INLINE_FIELDS` writes
-        // the field with NO authoritative-vector push; a fresh key on a full
-        // map materializes first and appends through the standard path
-        // below (its storage is the vector).
+        // the field with NO authoritative-vector push; a hole fill that
+        // would reorder creation or a map that cannot fork converts to
+        // dictionary mode first and appends through the standard path below
+        // (its storage is the vector).
         if let Some(map) = self.map.get()
             && (self.props_deferred.get() || self.properties.borrow().is_empty())
         {
@@ -6095,11 +6019,11 @@ impl JsObject {
                 }
                 // A map-described key. On the presize entry path the
                 // descriptor may still be an unwritten hole — filling it is
-                // a fresh define, not a duplicate update. Vector-free
-                // exactness: the deferred rebuild emits written descriptors
-                // in ordinal order, which equals creation order only while
-                // writes ascend the descriptor ordinals, so a hole fill that
-                // lands BELOW an already-written descriptor materializes
+                // a fresh define, not a duplicate update. Rebuild exactness:
+                // materializing emits written descriptors in ordinal order,
+                // which equals creation order only while writes ascend the
+                // descriptor ordinals, so a hole fill that lands BELOW an
+                // already-written descriptor converts to dictionary mode
                 // first (the rebuild preserves creation order so far) and
                 // appends through the standard path in execution order.
                 let written = self.field_written(slot);
@@ -6123,18 +6047,15 @@ impl JsObject {
                 self.materialize_properties();
             }
         }
-        // Part B, B5.3/B5.4: transition the map for the fresh data
-        // property and write the value into the field it assigned, so the
-        // map-based read path serves it without a property-vector borrow. A
-        // A key the object's map ALREADY describes (a constructor-boilerplate
-        // pre-sized object) writes the field in place — the shape is fixed,
-        // so there is no transition. A fresh key transitions only when the
-        // append is aligned (the vector holds exactly the map's described
-        // prefix), so the new descriptor's ordinal equals the key's vector
-        // position; a misaligned append (a non-transitionable define or a
-        // skipped boilerplate field earlier) leaves the key vector-only — the
-        // map keeps describing only keys whose ordinal equals their vector
-        // slot.
+        // Part B, B5.3/B5.4: dictionary-mode appends (map None) fall through
+        // to the authoritative vector below. If a map survived to this path
+        // (a non-dictionary object on an aligned prefix), transition it for
+        // the fresh data property and write the field it assigned; a key the
+        // map already describes writes its field in place. A fresh key
+        // transitions only when the append is aligned (the vector holds
+        // exactly the map's described prefix), so the new descriptor's ordinal
+        // equals the key's vector position; a misaligned append leaves the key
+        // vector-only.
         let mapped = self.map.get().and_then(|m| {
             let ordinal = m.find_ordinal(key)?;
             let (_, slot, attrs) = m.descriptor_at(ordinal)?;
@@ -6317,10 +6238,11 @@ impl JsObject {
                     .map(|map| map.has_own_property_key(key))
                     .transpose()?
                     .unwrap_or(false);
-                // A fresh mapped arguments object lives in the vector-free
-                // state (`properties` empty, values in `in_fields`); deleting
+                // A fresh mapped arguments object lives in the shape-backed
+                // state (`properties` empty, values in the slots); deleting
                 // from the empty vector would silently no-op. The ordinary
-                // delete path materializes first for the same reason.
+                // delete path converts to dictionary mode first for the same
+                // reason.
                 self.materialize_properties();
                 let result = {
                     let mut props = self.properties.borrow_mut();
@@ -6376,9 +6298,9 @@ impl JsObject {
 
     /// The generic own-property removal every exotic [[Delete]] method ends in.
     fn ordinary_delete_key(&self, key: &PropertyKey) -> Result<bool, JsError> {
-        // A vector-free object materializes first (its own properties exist as
-        // map descriptors, so deleting from the empty vector would no-op and
-        // leave the map describing a deleted key).
+        // A shape-backed object converts to dictionary mode first (its own
+        // properties exist as map descriptors, so deleting from the empty
+        // vector would no-op and leave the map describing a deleted key).
         self.materialize_properties();
         let mut props = self.properties.borrow_mut();
         if let Some(index) = props.iter().position(|(name, _)| name == key) {
@@ -6816,9 +6738,9 @@ fn validate_and_apply(
         barrier_property(obj, &applied);
         props[position].1 = applied.clone();
         drop(props);
-        // Part B, B5.3: a value update on a mapped key must mirror into the
-        // inline field; a data→accessor conversion drops the object to
-        // dictionary mode (see `sync_map_after_define`).
+        // Part B, B5.3: a shape-backed object was converted to dictionary
+        // mode before the apply; any map still present on an ordinary object
+        // is dropped so the dictionary vector stays authoritative.
         obj.sync_map_after_define(key, &applied);
     }
     Ok(true)
@@ -9026,7 +8948,8 @@ mod tests {
             Some(Value::Number(1.0))
         );
         // A configurable property is re-definable through the full machinery,
-        // which mirrors the new value into the inline field.
+        // which converts the shape-backed object to dictionary mode and
+        // applies the new value to the authoritative vector.
         obj.define_property(
             &key("length"),
             &descriptor(
@@ -9037,11 +8960,17 @@ mod tests {
             ),
         )
         .unwrap();
-        assert_eq!(
-            obj.map_get(&PropertyKey::from_utf8("length")),
-            Some(Value::Number(3.0))
-        );
+        assert!(obj.map.get().is_none());
+        assert!(!obj.props_deferred.get());
+        assert!(obj.slot_values.get().is_none());
+        assert_eq!(obj.map_get(&PropertyKey::from_utf8("length")), None);
         assert_eq!(obj.get(&key("length")).unwrap(), Value::Number(3.0));
+        let prop = obj.get_own_property(&key("length")).unwrap().unwrap();
+        assert_eq!(prop.value(), Some(Value::Number(3.0)));
+        assert_eq!(prop.writable(), Some(false));
+        assert!(!prop.enumerable);
+        assert!(prop.configurable);
+        assert_eq!(obj.properties.borrow().len(), 1);
     }
 
     #[test]
@@ -9062,21 +8991,27 @@ mod tests {
     }
 
     #[test]
-    fn define_value_update_mirrors_into_inline_field() {
+    fn define_value_update_converts_shape_backed_to_dictionary() {
         let obj = JsObject::ordinary_object_create(None);
         assert!(obj.fresh_data_define(&PropertyKey::from_utf8("x"), Value::Number(1.0)));
-        // A defineProperty value update on a mapped key (the full
-        // ValidateAndApplyPropertyDescriptor path) must mirror into the
-        // field.
+        assert!(obj.props_deferred.get());
+        // A defineProperty value update on a mapped key takes the full
+        // ValidateAndApplyPropertyDescriptor path, which converts the
+        // shape-backed object to dictionary mode first.
         obj.define_property(
             &key("x"),
             &descriptor(Some(Value::Number(3.0)), None, None, None),
         )
         .unwrap();
-        assert_eq!(
-            obj.map_get(&PropertyKey::from_utf8("x")),
-            Some(Value::Number(3.0))
-        );
+        assert!(obj.map.get().is_none());
+        assert!(!obj.props_deferred.get());
+        assert!(obj.slot_values.get().is_none());
+        assert_eq!(obj.map_get(&PropertyKey::from_utf8("x")), None);
+        assert_eq!(obj.properties.borrow().len(), 1);
+        let prop = obj.get_own_property(&key("x")).unwrap().unwrap();
+        assert_eq!(prop.value(), Some(Value::Number(3.0)));
+        assert_eq!(prop.writable(), Some(true));
+        assert!(prop.enumerable && prop.configurable);
         assert_eq!(obj.get(&key("x")).unwrap(), Value::Number(3.0));
     }
 
@@ -9085,13 +9020,17 @@ mod tests {
         let obj = JsObject::ordinary_object_create(None);
         assert!(obj.fresh_data_define(&PropertyKey::from_utf8("x"), Value::Number(1.0)));
         assert!(obj.delete(&key("x")).unwrap());
-        // The map no longer describes x (the stale inline field must not
-        // win): the map read falls through and the property is gone.
+        // Conversion to dictionary mode dropped the map; the stale inline
+        // field was cleared and the property is gone.
+        assert!(obj.map.get().is_none());
+        assert!(!obj.props_deferred.get());
+        assert!(obj.slot_values.get().is_none());
         assert_eq!(obj.map_get(&PropertyKey::from_utf8("x")), None);
         assert_eq!(obj.get(&key("x")).unwrap(), Value::Undefined);
+        assert_eq!(obj.properties.borrow().len(), 0);
     }
 
-    // ---- Option-3 vector-free defines ----
+    // ---- shape-backed defines ----
 
     #[test]
     fn vector_free_defines_keep_the_vector_empty_while_serving_props() {
@@ -9216,6 +9155,30 @@ mod tests {
             obj.map_get(&PropertyKey::from_utf8("length")),
             Some(Value::Number(1.0))
         );
+        // Conversion to dictionary mode preserves the explicit attrs in the
+        // authoritative vector and drops the shape.
+        obj.materialize_properties();
+        assert!(obj.map.get().is_none());
+        assert!(!obj.props_deferred.get());
+        assert!(obj.slot_values.get().is_none());
+        assert_eq!(
+            obj.own_property_keys().unwrap(),
+            vec![
+                PropertyKey::from_utf8("length"),
+                PropertyKey::from_utf8("name"),
+            ]
+        );
+        for (name, writable, enumerable, configurable) in
+            [("length", false, false, true), ("name", false, false, true)]
+        {
+            let prop = obj
+                .get_own_property(&key(name))
+                .unwrap()
+                .expect("own property");
+            assert_eq!(prop.writable(), Some(writable), "{name} writable");
+            assert_eq!(prop.enumerable, enumerable, "{name} enumerable");
+            assert_eq!(prop.configurable, configurable, "{name} configurable");
+        }
     }
 
     #[test]
@@ -9533,11 +9496,30 @@ mod tests {
         assert_eq!(keys[1], PropertyKey::from_utf8("a"));
         assert_eq!(keys[2], PropertyKey::from_utf8("b"));
         assert_eq!(keys[3], symbol_key);
+        let generation = obj.generation();
         obj.materialize_properties();
+        assert_ne!(obj.generation(), generation, "conversion bumps generation");
         assert!(!obj.props_deferred.get());
+        assert!(obj.map.get().is_none(), "conversion drops the map");
+        assert!(obj.slot_values.get().is_none());
         assert_eq!(obj.properties.borrow().len(), 4);
-        // The rebuilt vector aligns with the map: every key's vector slot is
-        // its descriptor ordinal, and reads (vector + field mirror) agree.
+        // The rebuilt dictionary vector preserves descriptor order: every
+        // key's vector slot is its descriptor ordinal, and reads agree.
+        let entries: Vec<PropertyKey> = obj
+            .properties
+            .borrow()
+            .iter()
+            .map(|(stored, _)| stored.clone())
+            .collect();
+        assert_eq!(
+            entries,
+            vec![
+                PropertyKey::from_utf8("5"),
+                PropertyKey::from_utf8("a"),
+                symbol_key.clone(),
+                PropertyKey::from_utf8("b"),
+            ]
+        );
         let symbol_slot = obj.property_slot(&symbol_key).unwrap();
         assert_eq!(symbol_slot, 2, "symbol vector slot");
         assert_eq!(obj.property_slot(&PropertyKey::from_utf8("b")), Some(3));
@@ -9547,9 +9529,11 @@ mod tests {
             Value::Number(1.0)
         );
         assert_eq!(
-            obj.map_get(&PropertyKey::from_utf8("b")),
-            Some(Value::Number(2.0))
+            obj.get_key(&PropertyKey::from_utf8("b")).unwrap(),
+            Value::Number(2.0)
         );
+        assert_eq!(obj.map_get(&PropertyKey::from_utf8("b")), None);
+        assert_eq!(obj.map_field(0), None);
         // The materialized entries carry default attributes.
         let desc = obj
             .get_own_property_key(&PropertyKey::from_utf8("a"))
@@ -9605,6 +9589,293 @@ mod tests {
         assert_eq!(obj2.get(&key("a")).unwrap(), Value::Number(2.0));
         assert!(obj2.set(&key("a"), Value::Number(3.0), false).unwrap());
         assert_eq!(obj2.get(&key("a")).unwrap(), Value::Number(3.0));
+    }
+
+    #[test]
+    fn materialize_converts_mixed_shape_to_dictionary_and_keeps_behaving() {
+        // A shape-backed object with inline data, accessor descriptors,
+        // presize holes, non-default attributes, and spilled value slots:
+        // materialization converts it to dictionary mode, preserves every
+        // written key/value/attribute/order, skips the holes, and leaves the
+        // authoritative vector serving every later operation.
+        let hole0 = PropertyKey::from_utf8("hole0");
+        let a = PropertyKey::from_utf8("a");
+        let acc = PropertyKey::from_utf8("acc");
+        let hole_acc = PropertyKey::from_utf8("hole_acc");
+        let flag = PropertyKey::from_utf8("flag");
+        let mut map = canonical_empty_map(None);
+        map = map
+            .get_or_create_child(hole0.clone(), MapAttrs::new(true, true, true))
+            .unwrap();
+        map = map
+            .get_or_create_child(a.clone(), MapAttrs::new(true, true, true))
+            .unwrap();
+        map = map
+            .get_or_create_child(acc.clone(), MapAttrs::accessor(true, false))
+            .unwrap();
+        map = map
+            .get_or_create_child(hole_acc.clone(), MapAttrs::accessor(false, true))
+            .unwrap();
+        map = map
+            .get_or_create_child(flag.clone(), MapAttrs::new(false, true, false))
+            .unwrap();
+        for i in 0..3 {
+            let key = PropertyKey::from_utf8(&format!("k{i}"));
+            map = map
+                .get_or_create_child(key, MapAttrs::new(true, true, true))
+                .unwrap();
+        }
+        let obj = JsObject::ordinary_object_create_with_map(None, map);
+        obj.enter_vector_free();
+        let slot = |key: &PropertyKey| {
+            let map = obj.map.get().unwrap();
+            let ordinal = map.find_ordinal(key).unwrap();
+            map.descriptor_at(ordinal).unwrap().1
+        };
+        assert_eq!(slot(&hole0), 0);
+        assert_eq!(slot(&a), 1);
+        assert_eq!(slot(&acc), 2);
+        assert_eq!(slot(&hole_acc), 4);
+        assert_eq!(slot(&flag), 6);
+        let getter = builtin("get acc", |_, _| Ok(Value::Number(42.0)));
+        let setter = builtin("set acc", |_, _| Ok(Value::Undefined));
+        obj.set_slot_value(slot(&a), Value::Number(1.0));
+        obj.set_slot_value(slot(&acc), getter);
+        obj.set_slot_value(slot(&acc) + 1, setter);
+        obj.set_slot_value(slot(&flag), Value::Boolean(true));
+        for i in 0..3 {
+            let key = PropertyKey::from_utf8(&format!("k{i}"));
+            let s = slot(&key);
+            assert_eq!(s, INLINE_FIELDS + i, "spilled slot for k{i}");
+            obj.set_slot_value(s, Value::Number((10 * (i + 1)) as f64));
+        }
+        assert!(obj.props_deferred.get());
+        assert!(obj.properties.borrow().is_empty());
+        assert!(obj.slot_values.get().is_some());
+        assert!(!obj.has_own_property_key(&hole0).unwrap());
+        assert!(!obj.has_own_property_key(&hole_acc).unwrap());
+        assert!(obj.has_own_property_key(&a).unwrap());
+
+        obj.materialize_properties();
+        assert!(obj.map.get().is_none());
+        assert!(!obj.props_deferred.get());
+        assert!(obj.slot_values.get().is_none());
+        assert!(
+            obj.in_fields
+                .iter()
+                .all(|field| field.get().is_uninitialized())
+        );
+        let expected_keys = vec![
+            a.clone(),
+            acc.clone(),
+            flag.clone(),
+            PropertyKey::from_utf8("k0"),
+            PropertyKey::from_utf8("k1"),
+            PropertyKey::from_utf8("k2"),
+        ];
+        {
+            let props = obj.properties.borrow();
+            assert_eq!(props.len(), expected_keys.len());
+            let keys: Vec<PropertyKey> = props.iter().map(|(stored, _)| stored.clone()).collect();
+            assert_eq!(keys, expected_keys);
+        }
+        assert_eq!(obj.get_key(&a).unwrap(), Value::Number(1.0));
+        let a_desc = obj.get_own_property_key(&a).unwrap().unwrap();
+        assert_eq!(a_desc.value(), Some(Value::Number(1.0)));
+        assert_eq!(a_desc.writable(), Some(true));
+        assert!(a_desc.enumerable && a_desc.configurable);
+        let acc_desc = obj.get_own_property_key(&acc).unwrap().unwrap();
+        assert!(acc_desc.is_accessor());
+        assert_eq!(acc_desc.getter(), Some(getter));
+        assert_eq!(acc_desc.setter(), Some(setter));
+        assert!(acc_desc.enumerable && !acc_desc.configurable);
+        assert_eq!(obj.get_key(&acc).unwrap(), Value::Number(42.0));
+        let flag_desc = obj.get_own_property_key(&flag).unwrap().unwrap();
+        assert_eq!(flag_desc.value(), Some(Value::Boolean(true)));
+        assert_eq!(flag_desc.writable(), Some(false));
+        assert!(flag_desc.enumerable && !flag_desc.configurable);
+        for i in 0..3 {
+            let key = PropertyKey::from_utf8(&format!("k{i}"));
+            let desc = obj.get_own_property_key(&key).unwrap().unwrap();
+            assert_eq!(desc.value(), Some(Value::Number((10 * (i + 1)) as f64)));
+            assert_eq!(desc.writable(), Some(true));
+            assert!(desc.enumerable && desc.configurable);
+        }
+        assert!(obj.get_own_property_key(&hole0).unwrap().is_none());
+        assert!(obj.get_own_property_key(&hole_acc).unwrap().is_none());
+
+        // Reads, writes, defines, deletes, and enumeration all serve the
+        // dictionary vector; new properties append at its end and no map is
+        // re-attached.
+        assert!(obj.set_key(&a, Value::Number(7.0), false).unwrap());
+        assert_eq!(obj.get_key(&a).unwrap(), Value::Number(7.0));
+        let k1 = PropertyKey::from_utf8("k1");
+        assert!(obj.set_key(&k1, Value::Number(21.0), false).unwrap());
+        assert_eq!(obj.get_key(&k1).unwrap(), Value::Number(21.0));
+        assert!(obj.set_key(&acc, Value::Number(5.0), false).unwrap());
+        let new_key = PropertyKey::from_utf8("new");
+        assert!(obj.fresh_data_define(&new_key, Value::Number(99.0)));
+        assert!(obj.map.get().is_none());
+        assert_eq!(obj.properties.borrow().len(), 7);
+        assert_eq!(obj.properties.borrow().last().unwrap().0, new_key);
+        assert_eq!(obj.get_key(&new_key).unwrap(), Value::Number(99.0));
+        obj.define_property(
+            &key("a"),
+            &descriptor(Some(Value::Number(8.0)), Some(false), None, None),
+        )
+        .unwrap();
+        assert!(obj.map.get().is_none());
+        assert!(!obj.props_deferred.get());
+        let a_desc = obj.get_own_property_key(&a).unwrap().unwrap();
+        assert_eq!(a_desc.value(), Some(Value::Number(8.0)));
+        assert_eq!(a_desc.writable(), Some(false));
+        assert!(a_desc.enumerable && a_desc.configurable);
+        let k0 = PropertyKey::from_utf8("k0");
+        assert!(obj.delete(&key("k0")).unwrap());
+        assert!(obj.map.get().is_none());
+        assert!(!obj.props_deferred.get());
+        assert!(obj.get_own_property_key(&k0).unwrap().is_none());
+        assert_eq!(obj.get_key(&k0).unwrap(), Value::Undefined);
+        assert_eq!(
+            obj.own_property_keys().unwrap(),
+            vec![a, acc, flag, k1, PropertyKey::from_utf8("k2"), new_key]
+        );
+    }
+
+    #[test]
+    fn materialize_old_shape_object_barriers_young_values_and_symbol_key() {
+        let mut roots = crate::heap::RootScope::new();
+        let object = JsObject::ordinary_object_create(None);
+        roots.root_box(object);
+        for i in 0..=INLINE_FIELDS {
+            let key = PropertyKey::from_utf8(&format!("k{i}"));
+            assert!(object.fresh_data_define(&key, Value::Number(i as f64)));
+        }
+        assert!(object.props_deferred.get());
+        assert!(object.slot_values.get().is_some());
+        // Promote the object, its map, and the value-slot box.
+        crate::heap::with_heap_mut(|heap| {
+            heap.collect(&[]);
+        });
+        let inline_key = PropertyKey::from_utf8("k0");
+        let slot_key = PropertyKey::from_utf8(&format!("k{INLINE_FIELDS}"));
+        let symbol = Handle::new(Symbol::new(Some(JsString::from_utf8("young symbol key"))));
+        let symbol_key = PropertyKey::Symbol(symbol);
+        {
+            let mut local = crate::heap::RootScope::new();
+            let inline_value = Value::String(Handle::new(JsString::from_utf8("young inline")));
+            local.root_value(inline_value);
+            let slot_value = Value::String(Handle::new(JsString::from_utf8("young slot")));
+            local.root_value(slot_value);
+            local.root_box(symbol);
+            assert!(object.set_key(&inline_key, inline_value, false).unwrap());
+            assert!(object.set_key(&slot_key, slot_value, false).unwrap());
+            assert!(object.fresh_data_define(&symbol_key, Value::Number(77.0)));
+        }
+        assert!(object.props_deferred.get());
+        assert!(object.slot_values.get().is_some());
+        assert!(
+            object
+                .map
+                .get()
+                .unwrap()
+                .find_ordinal(&symbol_key)
+                .is_some()
+        );
+        object.materialize_properties();
+        assert!(object.map.get().is_none());
+        assert!(!object.props_deferred.get());
+        assert!(object.slot_values.get().is_none());
+        assert!(crate::heap::remembered_count() >= 1);
+        crate::heap::with_heap_mut(|heap| {
+            heap.collect_minor(&[]);
+        });
+        // The young values and symbol key moved out of the shape into the
+        // dictionary vector without external roots; the barriers kept them
+        // alive across the minor.
+        let stored = object.get_key(&inline_key).unwrap();
+        assert_eq!(
+            stored.as_string().unwrap().as_slice().to_vec(),
+            JsString::from_utf8("young inline").as_slice().to_vec()
+        );
+        let stored = object.get_key(&slot_key).unwrap();
+        assert_eq!(
+            stored.as_string().unwrap().as_slice().to_vec(),
+            JsString::from_utf8("young slot").as_slice().to_vec()
+        );
+        let stored = object.get_own_property_key(&symbol_key).unwrap().unwrap();
+        assert_eq!(stored.value(), Some(Value::Number(77.0)));
+        assert!(object.has_own_property_key(&symbol_key).unwrap());
+        assert_eq!(object.properties.borrow().len(), INLINE_FIELDS + 2);
+    }
+
+    #[test]
+    fn define_delete_and_attr_changes_convert_shape_backed_to_dictionary() {
+        // A value-only define on an existing shape-backed key converts to
+        // dictionary mode and updates the vector.
+        let define = JsObject::ordinary_object_create(None);
+        let x = PropertyKey::from_utf8("x");
+        assert!(define.fresh_data_define(&x, Value::Number(1.0)));
+        assert!(define.props_deferred.get());
+        define
+            .define_property(
+                &key("x"),
+                &descriptor(Some(Value::Number(3.0)), None, None, None),
+            )
+            .unwrap();
+        assert!(define.map.get().is_none());
+        assert!(!define.props_deferred.get());
+        assert!(define.slot_values.get().is_none());
+        assert_eq!(define.get_key(&x).unwrap(), Value::Number(3.0));
+        assert_eq!(define.properties.borrow().len(), 1);
+        // A delete of a spilled shape-backed key converts to dictionary mode
+        // and leaves the remaining keys in order.
+        let delete = JsObject::ordinary_object_create(None);
+        for i in 0..=INLINE_FIELDS {
+            let key = PropertyKey::from_utf8(&format!("k{i}"));
+            assert!(delete.fresh_data_define(&key, Value::Number(i as f64)));
+        }
+        assert!(delete.slot_values.get().is_some());
+        let victim = PropertyKey::from_utf8("k0");
+        let last = PropertyKey::from_utf8(&format!("k{INLINE_FIELDS}"));
+        assert!(delete.delete_key(&victim).unwrap());
+        assert!(delete.map.get().is_none());
+        assert!(!delete.props_deferred.get());
+        assert!(delete.slot_values.get().is_none());
+        assert_eq!(delete.get_key(&victim).unwrap(), Value::Undefined);
+        assert_eq!(
+            delete.get_key(&last).unwrap(),
+            Value::Number(INLINE_FIELDS as f64)
+        );
+        assert_eq!(delete.properties.borrow().len(), INLINE_FIELDS);
+        // An attribute change converts and sticks; a sibling keeps its shape.
+        let attrs = JsObject::ordinary_object_create(None);
+        let y = PropertyKey::from_utf8("y");
+        assert!(attrs.fresh_data_define(&x, Value::Number(1.0)));
+        assert!(attrs.fresh_data_define(&y, Value::Number(2.0)));
+        attrs
+            .define_property(
+                &key("x"),
+                &descriptor(
+                    Some(Value::Number(1.0)),
+                    Some(false),
+                    Some(false),
+                    Some(true),
+                ),
+            )
+            .unwrap();
+        assert!(attrs.map.get().is_none());
+        assert!(!attrs.props_deferred.get());
+        assert!(attrs.slot_values.get().is_none());
+        let desc = attrs.get_own_property_key(&x).unwrap().unwrap();
+        assert_eq!(desc.writable(), Some(false));
+        assert!(!desc.enumerable);
+        assert!(desc.configurable);
+        assert!(!attrs.set_key(&x, Value::Number(9.0), false).unwrap());
+        assert_eq!(attrs.get_key(&x).unwrap(), Value::Number(1.0));
+        assert_eq!(attrs.get_key(&y).unwrap(), Value::Number(2.0));
+        assert!(attrs.set_key(&y, Value::Number(9.0), false).unwrap());
+        assert_eq!(attrs.get_key(&y).unwrap(), Value::Number(9.0));
     }
 
     #[test]
@@ -9842,12 +10113,15 @@ mod tests {
         assert_eq!(obj.map_get(&ro), Some(Value::Number(2.0)));
         // An undescribed key declines.
         assert!(!obj.deferred_field_write(&PropertyKey::from_utf8("other"), Value::Number(1.0)));
-        // A non-deferred (materialized) object declines: the vector-scan
+        // A dictionary (materialized) object declines: the vector-scan
         // paths serve it.
         obj.materialize_properties();
         assert!(!obj.props_deferred.get());
+        assert!(obj.map.get().is_none());
+        assert!(obj.slot_values.get().is_none());
         assert!(!obj.deferred_field_write(&w, Value::Number(8.0)));
-        assert_eq!(obj.map_get(&w), Some(Value::Number(7.0)));
+        assert_eq!(obj.map_get(&w), None);
+        assert_eq!(obj.get_key(&w).unwrap(), Value::Number(7.0));
     }
 
     #[test]
@@ -10132,35 +10406,48 @@ mod tests {
         let map_id_a = obj_a.map.get().map(|m| m.id()).unwrap();
         let map_id_b = obj_b.map.get().map(|m| m.id()).unwrap();
         assert_eq!(map_id_a, map_id_b);
+        let late = PropertyKey::from_utf8(&format!("k{}", INLINE_FIELDS + 1));
+        let (late_map_id, late_field) = obj_a.map_store_field(&late).unwrap();
         for (i, name) in names.iter().enumerate() {
             let prop_key = PropertyKey::from_utf8(name);
             let (map_id, field) = obj_a.map_store_field(&prop_key).expect("mapped key");
             assert_eq!(map_id, map_id_a);
             assert_eq!(field, i, "{name} descriptor offset");
             assert_eq!(
-                obj_a.property_slot(&prop_key),
-                Some(i),
-                "{name} vector slot"
-            );
-            assert_eq!(
                 obj_a.map_get(&prop_key),
                 Some(Value::Number(i as f64)),
                 "{name} map read"
             );
+            assert_eq!(
+                obj_b.map_get(&prop_key),
+                Some(Value::Number(i as f64)),
+                "{name} sibling map read"
+            );
         }
-        // Warm writes to a past-capacity key through the pinned record land
-        // on the right vector slot and read back on both objects.
-        let late = PropertyKey::from_utf8(&format!("k{}", INLINE_FIELDS + 1));
-        let (map_id, field) = obj_a.map_store_field(&late).unwrap();
+        // Converting obj_a to dictionary mode preserves the vector order at
+        // the descriptor offsets and drops the map; the sibling keeps its
+        // shape-backed storage.
+        for (i, name) in names.iter().enumerate() {
+            let prop_key = PropertyKey::from_utf8(name);
+            assert_eq!(obj_a.property_slot(&prop_key), Some(i));
+        }
+        assert!(obj_a.map.get().is_none());
+        assert!(!obj_a.props_deferred.get());
+        assert!(obj_a.slot_values.get().is_none());
+        assert!(obj_b.map.get().is_some());
+        assert!(obj_b.props_deferred.get());
+        // A stale pinned write on the dictionary object lands in the
+        // authoritative vector slot; the sibling on the same shape is
+        // untouched.
         let slot = obj_a.property_slot(&late).unwrap();
+        assert_eq!(slot, INLINE_FIELDS + 1);
         assert!(obj_a.write_data_property_slot(
             &late,
             slot,
             Value::Number(100.0),
-            Some((map_id, field))
+            Some((late_map_id, late_field))
         ));
         assert_eq!(obj_a.get_key(&late).unwrap(), Value::Number(100.0));
-        // The sibling object on the same shape is untouched.
         assert_eq!(
             obj_b.get_key(&late).unwrap(),
             Value::Number((INLINE_FIELDS + 1) as f64)
@@ -10172,33 +10459,48 @@ mod tests {
     }
 
     #[test]
-    fn misaligned_append_stays_vector_only() {
-        // A non-transitionable define before a default define breaks the
-        // append alignment: the default key must NOT transition (its ordinal
-        // would not equal its vector slot), so the map keeps describing only
-        // keys whose ordinal equals their slot.
+    fn define_property_converts_then_fresh_defines_append_vector_only() {
+        // A full define on a shape-backed object converts it to dictionary
+        // mode; subsequent fresh defines append to the authoritative vector
+        // and never re-attach a map.
         let obj = JsObject::ordinary_object_create(None);
         assert!(obj.fresh_data_define(&PropertyKey::from_utf8("a"), Value::Number(1.0)));
-        // Non-default attributes never enter the map: b is vector-only at
-        // slot 1 while the map describes only a at ordinal 0.
+        assert!(obj.props_deferred.get());
         obj.define_property(
             &key("b"),
             &descriptor(Some(Value::Number(2.0)), Some(false), None, None),
         )
         .unwrap();
+        assert!(obj.map.get().is_none());
+        assert!(!obj.props_deferred.get());
+        assert!(obj.slot_values.get().is_none());
         assert_eq!(obj.map_store_field(&PropertyKey::from_utf8("b")), None);
-        // A default define now appends at slot 2, but the map's descriptor
-        // count is 1 — not aligned, so c stays vector-only too.
+        // A default define appends to the dictionary vector.
         assert!(obj.fresh_data_define(&PropertyKey::from_utf8("c"), Value::Number(3.0)));
+        assert!(obj.map.get().is_none());
+        assert!(!obj.props_deferred.get());
         assert_eq!(obj.map_store_field(&PropertyKey::from_utf8("c")), None);
-        let map = obj.map.get().unwrap();
-        assert_eq!(map.descriptor_count(), 1);
-        // All three properties are served correctly (mapped a through the
-        // in-object mirror, b/c through the vector).
+        let entries: Vec<PropertyKey> = obj
+            .properties
+            .borrow()
+            .iter()
+            .map(|(stored, _)| stored.clone())
+            .collect();
+        assert_eq!(
+            entries,
+            vec![
+                PropertyKey::from_utf8("a"),
+                PropertyKey::from_utf8("b"),
+                PropertyKey::from_utf8("c"),
+            ]
+        );
         assert_eq!(obj.get(&key("a")).unwrap(), Value::Number(1.0));
         assert_eq!(obj.get(&key("b")).unwrap(), Value::Number(2.0));
         assert_eq!(obj.get(&key("c")).unwrap(), Value::Number(3.0));
-        // Warm in-place writes still land on all three.
+        let b = obj.get_own_property(&key("b")).unwrap().unwrap();
+        assert_eq!(b.writable(), Some(false));
+        assert!(!b.enumerable && !b.configurable);
+        // In-place writes still land on all three.
         assert!(
             obj.set_key(&PropertyKey::from_utf8("c"), Value::Number(30.0), false)
                 .unwrap()
@@ -10207,25 +10509,38 @@ mod tests {
     }
 
     #[test]
-    fn pinned_field_write_updates_field_and_vector() {
+    fn pinned_field_write_updates_shape_or_dictionary_storage() {
         let obj = JsObject::ordinary_object_create(None);
         for name in ["a", "b", "c", "d"] {
             assert!(obj.fresh_data_define(&PropertyKey::from_utf8(name), Value::Number(0.0)));
         }
         let key = PropertyKey::from_utf8("d");
         let (map_id, field) = obj.map_store_field(&key).unwrap();
+        // Shape-backed: the warm-store path takes the deferred field arm,
+        // writing the field without materializing the vector.
+        assert!(obj.write_data_property_slot(&key, 0, Value::Number(5.0), Some((map_id, field))));
+        assert!(obj.props_deferred.get());
+        assert!(obj.properties.borrow().is_empty());
+        assert_eq!(obj.map_get(&key), Some(Value::Number(5.0)));
+        assert_eq!(obj.get_key(&key).unwrap(), Value::Number(5.0));
+        assert_eq!(obj.map_store_field(&key), Some((map_id, field)));
+        // Resolving a vector slot converts to dictionary mode; the pinned
+        // write then lands in the authoritative vector (the stale map id
+        // falls back to the no-op map_set after the vector write).
         let slot = obj.property_slot(&key).unwrap();
-        // The warm-store fast path writes the vector slot and mirrors the
-        // field at the pinned offset in one step.
+        assert_eq!(slot, 3);
+        assert!(obj.map.get().is_none());
+        assert!(!obj.props_deferred.get());
+        assert!(obj.slot_values.get().is_none());
         assert!(obj.write_data_property_slot(
             &key,
             slot,
             Value::Number(9.0),
             Some((map_id, field))
         ));
-        assert_eq!(obj.map_get(&key), Some(Value::Number(9.0)));
         assert_eq!(obj.get_key(&key).unwrap(), Value::Number(9.0));
-        assert_eq!(obj.map_store_field(&key), Some((map_id, field)));
+        assert_eq!(obj.map_get(&key), None);
+        assert_eq!(obj.map_store_field(&key), None);
     }
 
     #[test]
@@ -10263,6 +10578,7 @@ mod tests {
         // A wrong slot (what a stale cell after a delete would hold) is
         // rejected by the stored-key re-check: no write, no field change.
         let wrong_slot = obj.property_slot(&PropertyKey::from_utf8("b")).unwrap();
+        assert!(obj.map.get().is_none());
         assert!(!obj.write_data_property_slot(
             &prop_key,
             wrong_slot,
@@ -10270,37 +10586,42 @@ mod tests {
             Some((map_id, field))
         ));
         assert_eq!(obj.get_key(&prop_key).unwrap(), Value::Number(1.0));
-        assert_eq!(obj.map_get(&prop_key), Some(Value::Number(1.0)));
+        assert_eq!(obj.map_get(&prop_key), None);
     }
 
     #[test]
-    fn define_add_transitions_when_attributes_allow() {
+    fn full_define_path_is_dictionary_and_keeps_attributes() {
         let obj = JsObject::ordinary_object_create(None);
-        // A full w/e/c data descriptor through the define path transitions
-        // the map like a fresh store.
+        // A full w/e/c data descriptor through the define path lands in the
+        // authoritative vector; the fresh canonical empty map is dropped so
+        // the object is dictionary-mode, never map + vector.
         obj.define_property(
             &key("x"),
             &descriptor(Some(Value::Number(1.0)), Some(true), Some(true), Some(true)),
         )
         .unwrap();
-        assert_eq!(
-            obj.map_get(&PropertyKey::from_utf8("x")),
-            Some(Value::Number(1.0))
-        );
-        // A default-attribute define (all false) stays in dictionary mode.
+        assert!(obj.map.get().is_none());
+        assert!(!obj.props_deferred.get());
+        assert_eq!(obj.map_get(&PropertyKey::from_utf8("x")), None);
+        assert_eq!(obj.get(&key("x")).unwrap(), Value::Number(1.0));
+        let x = obj.get_own_property(&key("x")).unwrap().unwrap();
+        assert_eq!(x.value(), Some(Value::Number(1.0)));
+        assert_eq!(x.writable(), Some(true));
+        assert!(x.enumerable && x.configurable);
+        // A default-attribute define (all false) also stays dictionary-mode.
         obj.define_property(
             &key("y"),
             &descriptor(Some(Value::Number(2.0)), None, None, None),
         )
         .unwrap();
+        assert!(obj.map.get().is_none());
         assert_eq!(obj.map_get(&PropertyKey::from_utf8("y")), None);
         assert_eq!(obj.get(&key("y")).unwrap(), Value::Number(2.0));
-        // The mapped x survives the dictionary-mode y: the shapes diverged
-        // cleanly.
-        assert_eq!(
-            obj.map_get(&PropertyKey::from_utf8("x")),
-            Some(Value::Number(1.0))
-        );
+        let y = obj.get_own_property(&key("y")).unwrap().unwrap();
+        assert_eq!(y.writable(), Some(false));
+        assert!(!y.enumerable && !y.configurable);
+        // Both entries survive in insertion order with their own attrs.
+        assert_eq!(obj.properties.borrow().len(), 2);
         assert_eq!(obj.get(&key("x")).unwrap(), Value::Number(1.0));
     }
 
@@ -10328,11 +10649,10 @@ mod tests {
     }
 
     #[test]
-    fn attr_drift_on_a_mapped_key_drops_to_dictionary() {
-        // A defineProperty that changes a mapped key's attributes makes the
-        // SHARED map's descriptor a lie for this object: the object drops to
-        // dictionary mode while a same-shape sibling keeps the map. A value
-        // update with unchanged attrs keeps the map.
+    fn define_property_on_a_mapped_key_converts_to_dictionary() {
+        // A defineProperty on a shape-backed key converts the object to
+        // dictionary mode while a same-shape sibling keeps the map. Both
+        // value-only updates and attribute changes convert.
         let a = JsObject::ordinary_object_create(None);
         let b = JsObject::ordinary_object_create(None);
         for obj in [&a, &b] {
@@ -10341,16 +10661,20 @@ mod tests {
         }
         let shared = a.map.get().unwrap().id();
         assert_eq!(b.map.get().unwrap().id(), shared);
-        // A value-only redefine (no attribute fields) keeps the attrs and
-        // the map.
+        // A value-only redefine converts to dictionary mode and applies.
         a.define_property(
             &key("x"),
             &descriptor(Some(Value::Number(3.0)), None, None, None),
         )
         .unwrap();
-        assert_eq!(a.map.get().unwrap().id(), shared);
-        // writable:false drifts the attrs away from the descriptor's
-        // (true, true, true): dictionary mode, and the new attrs stick.
+        assert!(a.map.get().is_none());
+        assert!(!a.props_deferred.get());
+        assert!(a.slot_values.get().is_none());
+        assert_eq!(a.get(&key("x")).unwrap(), Value::Number(3.0));
+        let x = a.get_own_property(&key("x")).unwrap().unwrap();
+        assert_eq!(x.writable(), Some(true));
+        assert!(x.enumerable && x.configurable);
+        // writable:false drifts the attrs in dictionary mode and sticks.
         a.define_property(
             &key("x"),
             &descriptor(
@@ -10363,9 +10687,12 @@ mod tests {
         .unwrap();
         assert!(a.map.get().is_none());
         assert_eq!(a.get(&key("x")).unwrap(), Value::Number(3.0));
+        let x = a.get_own_property(&key("x")).unwrap().unwrap();
+        assert_eq!(x.writable(), Some(false));
         // The sibling still shares the original map with its shape-pinned
         // reads.
         assert_eq!(b.map.get().unwrap().id(), shared);
+        assert!(b.props_deferred.get());
         assert_eq!(
             b.map_get(&PropertyKey::from_utf8("x")),
             Some(Value::Number(1.0))
@@ -12065,7 +12392,8 @@ mod tests {
         };
         let args = make();
         assert!(!args.props_deferred.get());
-        assert_eq!(args.map.get().unwrap().descriptor_count(), 3);
+        assert!(args.map.get().is_none());
+        assert!(args.slot_values.get().is_none());
         assert_eq!(args.properties.borrow().len(), 4);
         assert_eq!(
             args.arguments_fast_list(),
@@ -12211,12 +12539,27 @@ mod tests {
             JsObject::unmapped_arguments_object_create(None, &args, Value::Undefined).unwrap();
         let unmapped_b =
             JsObject::unmapped_arguments_object_create(None, &args, Value::Undefined).unwrap();
-        let unmapped_id = unmapped_a.map.get().expect("unmapped map").id();
-        assert_eq!(
-            unmapped_b.map.get().expect("unmapped map").id(),
-            unmapped_id
-        );
-        assert_ne!(mapped_id, unmapped_id, "mapped and unmapped shapes differ");
+        // The unmapped form's throwing callee accessor converts it to
+        // dictionary mode; both siblings carry the same authoritative layout.
+        assert!(unmapped_a.map.get().is_none());
+        assert!(unmapped_b.map.get().is_none());
+        assert!(!unmapped_a.props_deferred.get());
+        assert!(!unmapped_b.props_deferred.get());
+        for name in ["0", "1", "length", "callee"] {
+            let prop_key = PropertyKey::from_utf8(name);
+            let a = unmapped_a
+                .get_own_property_key(&prop_key)
+                .unwrap()
+                .expect("unmapped own");
+            let b = unmapped_b
+                .get_own_property_key(&prop_key)
+                .unwrap()
+                .expect("unmapped own");
+            assert_eq!(a.value(), b.value(), "{name} value");
+            assert_eq!(a.writable(), b.writable(), "{name} writable");
+            assert_eq!(a.enumerable, b.enumerable, "{name} enumerable");
+            assert_eq!(a.configurable, b.configurable, "{name} configurable");
+        }
         let ordinary = JsObject::ordinary_object_create(None);
         for name in ["0", "1", "length", "callee"] {
             ordinary
@@ -12225,7 +12568,6 @@ mod tests {
         }
         let ordinary_id = ordinary.map.get().expect("ordinary map").id();
         assert_ne!(ordinary_id, mapped_id);
-        assert_ne!(ordinary_id, unmapped_id);
     }
 
     #[test]
@@ -12255,28 +12597,33 @@ mod tests {
         };
         for count in [0usize, 1, 2] {
             let first = unmapped(count);
-            let first_id = first.map.get().expect("unmapped map").id();
+            // The unmapped arguments object is converted to dictionary mode by
+            // its callee accessor define; the construction still resolved and
+            // cached the canonical shape in the base map.
+            assert!(first.map.get().is_none());
+            assert!(!first.props_deferred.get());
+            assert_eq!(first.properties.borrow().len(), count + 2);
+            let shape = base
+                .arguments_shape(false, count)
+                .expect("a cold miss walks the transitions and records the direct slot");
+            let again = unmapped(count);
+            assert!(again.map.get().is_none());
             assert_eq!(
                 base.arguments_shape(false, count).map(|m| m.id()),
-                Some(first_id),
-                "a cold miss walks the transitions and records the direct slot"
-            );
-            let again = unmapped(count);
-            assert_eq!(
-                again.map.get().expect("unmapped map").id(),
-                first_id,
+                Some(shape.id()),
                 "the direct cache reuses the shape"
             );
+            assert_eq!(again.properties.borrow().len(), count + 2);
             let mapped_first = mapped(count);
             let mapped_id = mapped_first.map.get().expect("mapped map").id();
             assert_eq!(
                 base.arguments_shape(true, count).map(|m| m.id()),
                 Some(mapped_id)
             );
-            assert_ne!(mapped_id, first_id, "mapped and unmapped never alias");
+            assert_ne!(mapped_id, shape.id(), "mapped and unmapped never alias");
             assert_eq!(mapped(count).map.get().expect("mapped map").id(), mapped_id);
         }
-        let shape = unmapped(2).map.get().expect("unmapped map");
+        let shape = base.arguments_shape(false, 2).expect("unmapped shape");
         assert_eq!(
             (0..shape.descriptor_count())
                 .map(|i| shape.descriptor_at(i).unwrap().0.display_string())
@@ -12337,14 +12684,11 @@ mod tests {
             unmapped_over.get(&key("length")).unwrap(),
             Value::Number(INLINE_FIELDS as f64)
         );
-        assert_eq!(
-            unmapped_over
-                .map
-                .get()
-                .expect("unmapped over-limit map")
-                .descriptor_count(),
-            INLINE_FIELDS + 1
-        );
+        assert!(unmapped_over.map.get().is_none());
+        assert!(!unmapped_over.props_deferred.get());
+        assert!(unmapped_over.slot_values.get().is_none());
+        assert_eq!(unmapped_over.properties.borrow().len(), INLINE_FIELDS + 2);
+        assert_eq!(unmapped_over.arguments_fast_list().unwrap(), unmapped_args);
         assert!(
             base.arguments_shape(false, INLINE_FIELDS).is_none(),
             "an unmapped count at INLINE_FIELDS keeps the per-property fallback"
