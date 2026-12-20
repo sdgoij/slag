@@ -32,17 +32,16 @@ pub(crate) const MAX_ARRAY_INDEX: f64 = 4294967295.0;
 /// expands each into a multi-branch software sequence. Measured on
 /// `scratch/probe/elem_num.js`, the unsigned pair put both sequences in the
 /// element read's address chain (~1.5x the row's time). The accepted set is
-/// unchanged: the `>= 0` bound rejects what `ToUint64Sat` would have
-/// saturated to 0, and both forms reject a value whose round trip differs.
+/// unchanged: after the exact round trip, `idx` is the exact integer value of
+/// `num`, so the range test `[0, 2^32-1)` is one unsigned compare on `idx` (a
+/// negative index reads as a huge unsigned value and is rejected).
 pub(crate) fn canonical_index(builder: &mut FunctionBuilder, num: Value) -> (Value, Value) {
     let idx = builder.ins().fcvt_to_sint_sat(types::I64, num);
     let back = builder.ins().fcvt_from_sint(types::F64, idx);
     let integral = builder.ins().fcmp(FloatCC::Equal, back, num);
-    let zero = builder.ins().f64const(0.0);
-    let non_negative = builder.ins().fcmp(FloatCC::GreaterThanOrEqual, num, zero);
-    let max = builder.ins().f64const(MAX_ARRAY_INDEX);
-    let below_max = builder.ins().fcmp(FloatCC::LessThan, num, max);
-    let in_range = builder.ins().band(non_negative, below_max);
+    let in_range = builder
+        .ins()
+        .icmp_imm_u(IntCC::UnsignedLessThan, idx, MAX_ARRAY_INDEX as i64);
     let ok = builder.ins().band(integral, in_range);
     (idx, ok)
 }

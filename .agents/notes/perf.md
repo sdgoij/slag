@@ -1585,3 +1585,16 @@ Measured 2026-12-18 on the VM (`/root/slag-nested4` = `da26b1b5` vs
 - The earlier blanket ContextLoad-guard rejection (-11% on navier) was caused
   by raw loop-carried parameters paying a Canon at every boundary use; that is
   now fixed in `unbox`.
+
+## 2026-12-19 — A4: shrink the canonical-index element gate
+
+- `index_gate::canonical_index` emitted nine CLIF ops per dense/typed element
+  access (`fcvt_to_sint_sat`, `fcvt_from_sint`, integral `fcmp`, two `f64const`
+  bounds, two `fcmp`s, two `band`s). After the exact round trip, `idx` is the
+  integer value of `num`, so `[0, 2^32-1)` is one unsigned compare on `idx`
+  (a negative index reads as a huge unsigned value; saturating conversions
+  reject NaN/Inf/out-of-range via the round trip). Five ops now; used by both
+  the register tier and the opt tier at eight element sites.
+- No new VM run: the instruction reduction is structural, and the measurement
+  budget is already spent on this slice. Targeted pass: fmt, clippy `jit`,
+  `cargo test -p jit --lib` 484 passed.

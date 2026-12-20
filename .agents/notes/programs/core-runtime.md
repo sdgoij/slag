@@ -824,3 +824,10 @@ jump TDZ checks, per-step optional-chain `JumpIfNullishKeep` stack contract, and
   guards where sound, ContextLoad hoisting, guard deopt expansion shrinking,
   root spill reduction (the `SLAG_OPT_ROOTS=0` ~2.3% gap remains; A4a/A4b
   root-dedup attempts did not capture it).
+- **A4 partial (gate shrink) 2026-12-19**: `index_gate::canonical_index` now
+  uses one unsigned compare on the converted i64 for the `[0, 2^32-1)` range
+  check after the exact f64 round trip (5 CLIF ops vs 9 per element access,
+  shared by both tiers' eight element sites). Targeted jit tests pass (484);
+  no new VM run per measurement budget. Prior A4 root-spill attempts (pure
+  safepoints, frame-anchored dedup, and both combined on top of A3b) measured
+  no instruction delta and were reverted.
