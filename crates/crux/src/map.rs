@@ -1,18 +1,24 @@
 //! Map (hidden class / shape descriptor).
 //!
 //! Part B: map-based object model. A Map describes the shape of an object —
-//! its property descriptors (name, field offset, attributes), prototype, and
+//! its property descriptors (name, storage slot, attributes), prototype, and
 //! the transition tree to child maps created by adding new properties.
 //!
 //! Two objects with the same shape share one Map. Maps are immutable shapes;
 //! mutations fork to a child map via the transition tree.
 //!
-//! A descriptor's field offset addresses the object's per-map storage:
-//! offsets below `INLINE_FIELDS` index the in-object `in_fields` mirror;
-//! offsets at or above it index the object's property vector at the same
-//! position (a map describes every default-attributes key, so for any object
-//! carrying the map those keys occupy the vector prefix in descriptor order —
-//! see `JsObject`'s transition discipline).
+//! Descriptors own their storage slot offsets. A data descriptor consumes one
+//! slot (its value); an accessor descriptor consumes two slots, the getter
+//! followed by the setter. Slots are assigned sequentially as descriptors are
+//! added, so on a data-only map a descriptor's slot equals its ordinal, and
+//! every existing data-only shape keeps the ordinal layout.
+//!
+//! A descriptor's slot addresses the object's per-map storage: slots below
+//! `INLINE_FIELDS` index the in-object `in_fields` mirror; slots at or above
+//! it index the object's property vector at the same position (a map describes
+//! every default-attributes key, so for any object carrying the map those keys
+//! occupy the vector prefix in descriptor order — see `JsObject`'s transition
+//! discipline).
 
 use std::cell::{Cell, OnceCell};
 use std::collections::HashMap;
@@ -25,36 +31,69 @@ use crate::object::{INLINE_FIELDS, JsObject};
 use crate::property::PropertyKey;
 use crate::string::AtomId;
 
-/// A map descriptor: the name, field offset, and property attributes.
+/// A map descriptor's property attributes and kind.
 ///
 /// Attributes are stored as a bitmask: bit 0 = writable, bit 1 = enumerable,
-/// bit 2 = configurable (matching PropertyDescriptor semantics).
+/// bit 2 = configurable (matching PropertyDescriptor semantics), bit 3 =
+/// accessor. An accessor descriptor's storage is a getter/setter pair rather
+/// than a data value: `MapAttrs::accessor` sets the flag, and an accessor is
+/// never writable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct MapAttrs(u8);
 
 impl MapAttrs {
+    const WRITABLE: u8 = 1 << 0;
+    const ENUMERABLE: u8 = 1 << 1;
+    const CONFIGURABLE: u8 = 1 << 2;
+    const ACCESSOR: u8 = 1 << 3;
+
     pub const fn new(writable: bool, enumerable: bool, configurable: bool) -> Self {
-        Self((writable as u8) | ((enumerable as u8) << 1) | ((configurable as u8) << 2))
+        Self(
+            ((writable as u8) * Self::WRITABLE)
+                | ((enumerable as u8) * Self::ENUMERABLE)
+                | ((configurable as u8) * Self::CONFIGURABLE),
+        )
+    }
+
+    /// Attributes of an accessor property (`{ get, set }`). Accessors are
+    /// never writable; `writable()` stays false for them.
+    pub const fn accessor(enumerable: bool, configurable: bool) -> Self {
+        Self(
+            Self::ACCESSOR
+                | ((enumerable as u8) * Self::ENUMERABLE)
+                | ((configurable as u8) * Self::CONFIGURABLE),
+        )
     }
 
     pub fn writable(self) -> bool {
-        self.0 & 1 != 0
+        self.0 & Self::WRITABLE != 0 && !self.is_accessor()
     }
 
     pub fn enumerable(self) -> bool {
-        self.0 & 2 != 0
+        self.0 & Self::ENUMERABLE != 0
     }
 
     pub fn configurable(self) -> bool {
-        self.0 & 4 != 0
+        self.0 & Self::CONFIGURABLE != 0
+    }
+
+    /// Whether this descriptor is an accessor (`get`/`set`) rather than a data
+    /// property. An accessor consumes two storage slots (getter, then setter).
+    pub fn is_accessor(self) -> bool {
+        self.0 & Self::ACCESSOR != 0
     }
 }
 
-/// One stored descriptor: the key and its attributes. The field offset is
-/// always the descriptor's ordinal in the map, so it is not stored here.
+/// One stored descriptor: the key, its storage slot, and its attributes.
+///
+/// `slot` is assigned when the descriptor is added: the map's running slot
+/// count, which advances by 1 for a data descriptor and by 2 for an accessor
+/// descriptor (getter slot then setter slot). On a data-only map `slot` equals
+/// the descriptor's ordinal.
 #[derive(Debug, Clone)]
 struct Descriptor {
     key: PropertyKey,
+    slot: u32,
     attrs: MapAttrs,
 }
 
@@ -97,15 +136,22 @@ const ARGUMENTS_SHAPE_SLOTS: usize = MAPPED_ARGUMENTS_SHAPES + UNMAPPED_ARGUMENT
 /// Maps are heap-allocated and identity-compared. Two objects with the same
 /// shape share one Map.
 ///
+/// Descriptors own their storage slots. Data descriptors consume one slot
+/// each; accessor descriptors consume two (getter then setter). Slots start at
+/// 0 and are assigned sequentially, so on a data-only map a descriptor's slot
+/// is its ordinal. `slot_count` is the map's total slot usage, and each
+/// descriptor's `slot` is the offset of its first slot.
+///
 /// `repr(C)` orders the fields so `id` stays at its compiled `MAP_ID_OFFSET`
 /// (216 on 64-bit) and the payload stays 288 bytes (the 304-byte GcBox arena
 /// class).
 #[repr(C)]
 pub struct Map {
-    /// Ordered property descriptors. Field offsets below `INLINE_FIELDS`
-    /// index the in-object `in_fields` mirror; offsets at or above it index
-    /// the object's property vector (the descriptor ordinal is the vector
-    /// slot for every map-carrying object).
+    /// Ordered property descriptors. Each descriptor carries the storage slot
+    /// it owns; a slot below `INLINE_FIELDS` indexes the in-object `in_fields`
+    /// mirror, and a slot at or above it indexes the object's property vector.
+    /// A data descriptor owns one slot (`slot`), an accessor descriptor owns
+    /// two (`slot` for the getter, `slot + 1` for the setter).
     descriptors: Vec<Descriptor>,
     /// Recent transition edges in least-recently-used order (slot 0 is most
     /// recent), probed before `transitions` for both string and symbol keys.
@@ -166,9 +212,14 @@ pub struct Map {
     /// are unchanged; the trace skips an entire key scan when its bit is
     /// clear, which is the common case for every map in a real program.
     symbol_keys: u8,
+    /// Total storage slots this map's descriptors consume: one per data
+    /// descriptor, two per accessor descriptor. The next `add_descriptor`
+    /// assigns its slot from this count. Also kept in the former padding bytes
+    /// so the payload stays 288 bytes and `id` keeps its offset.
+    slot_count: u32,
     /// Padding that keeps the payload at 288 bytes (the 304-byte GcBox arena
     /// class) while preserving the compiled `Map::id` offset.
-    _reserved: [u8; 19],
+    _reserved: [u8; 12],
 }
 
 /// A cached transition edge (see `Map::transition_cache`).
@@ -285,7 +336,8 @@ impl Map {
             transition_cache: std::array::from_fn(|_| None),
             small_index: [0; SMALL_LOOKUP_SLOTS],
             symbol_keys: 0,
-            _reserved: [0; 19],
+            slot_count: 0,
+            _reserved: [0; 12],
         })
     }
 
@@ -309,9 +361,28 @@ impl Map {
         self.descriptors.len()
     }
 
+    /// The number of storage slots this map's descriptors consume: one per
+    /// data descriptor, two per accessor descriptor (getter then setter).
+    #[inline]
+    pub fn slot_count(&self) -> usize {
+        self.slot_count as usize
+    }
+
+    /// The number of slots the descriptor at `ordinal` consumes: 1 for a data
+    /// descriptor, 2 for an accessor descriptor. `None` past the end.
+    #[inline]
+    pub fn slot_count_for(&self, ordinal: usize) -> Option<usize> {
+        self.descriptors.get(ordinal).map(
+            |descriptor| {
+                if descriptor.attrs.is_accessor() { 2 } else { 1 }
+            },
+        )
+    }
+
     /// The attributes of the descriptor at `ordinal`, without the key clone
     /// `descriptor_at` pays (a caller that already has the key does not need
-    /// it back).
+    /// it back). `is_accessor()` on the result tells whether the descriptor
+    /// owns two slots (getter, setter) instead of one data slot.
     #[inline]
     pub fn attrs_at(&self, ordinal: usize) -> Option<MapAttrs> {
         self.descriptors
@@ -367,7 +438,10 @@ impl Map {
         index.as_ref()
     }
 
-    /// Look up a string-key property atom in this map's descriptors.
+    /// Look up a string-key property atom in this map's descriptors and return
+    /// the descriptor's storage slot (the field offset). The small-index hint
+    /// and the lazy index store descriptor ordinals, which are translated to
+    /// the owning descriptor's `slot` on the way out.
     #[inline]
     pub fn find_atom(&self, atom: AtomId) -> Option<usize> {
         if self.descriptors.len() <= SMALL_MAP_LINEAR_SCAN_LIMIT {
@@ -380,49 +454,68 @@ impl Map {
                 && let PropertyKey::String(found) = &descriptor.key
                 && *found == atom
             {
-                return Some(ordinal);
+                return Some(descriptor.slot as usize);
             }
-            return self.descriptors.iter().position(|descriptor| {
-                matches!(&descriptor.key, PropertyKey::String(found) if *found == atom)
-            });
+            return self
+                .descriptors
+                .iter()
+                .find_map(|descriptor| match &descriptor.key {
+                    PropertyKey::String(found) if *found == atom => Some(descriptor.slot as usize),
+                    _ => None,
+                });
         }
-        self.descriptor_index().get(&atom).copied()
+        let ordinal = *self.descriptor_index().get(&atom)?;
+        Some(self.descriptors[ordinal].slot as usize)
     }
 
-    /// Look up a property key in this map's descriptors.
+    /// Look up a property key in this map's descriptors and return its storage
+    /// slot (field offset).
     #[inline]
     pub fn find(&self, key: &PropertyKey) -> Option<usize> {
         match key {
             PropertyKey::String(atom) => self.find_atom(*atom),
-            PropertyKey::Symbol(_) => self
-                .descriptors
-                .iter()
-                .position(|descriptor| descriptor.key == *key),
+            PropertyKey::Symbol(_) => self.descriptors.iter().find_map(|descriptor| {
+                (descriptor.key == *key).then_some(descriptor.slot as usize)
+            }),
         }
     }
 
-    /// Return the field offset for a property key in this map's descriptors,
-    /// or `None` if the key is not described by this map.
+    /// Return the field offset (storage slot) for a property key in this map's
+    /// descriptors, or `None` if the key is not described by this map. For a
+    /// data-only map this is the descriptor ordinal; an accessor descriptor
+    /// shifts every following descriptor's slot by one extra slot.
     #[inline]
     pub fn field_offset(&self, key: &PropertyKey) -> Option<usize> {
         self.find(key)
     }
 
     /// The descriptor at `index`, in descriptor order (the order keys were
-    /// added as the map forked down its transition chain): the key, its
-    /// field offset, and its attributes. `None` past the end. The Option-3
-    /// vector-free materialize rebuilds an object's property vector from
-    /// these (a map describes every key its object stores while the object's
-    /// vector is deferred, in exactly the vector order the defines produced).
+    /// added as the map forked down its transition chain): the key, its first
+    /// storage slot, and its attributes. `None` past the end. The middle value
+    /// is the descriptor's assigned slot, not its ordinal: for a data-only map
+    /// the two coincide, while an accessor descriptor owns two slots (getter
+    /// at `slot`, setter at `slot + 1`) so later descriptors sit at
+    /// `slot == ordinal + 1`. The Option-3 vector-free materialize rebuilds an
+    /// object's property vector from these (a map describes every key its
+    /// object stores while the object's vector is deferred, in exactly the
+    /// vector order the defines produced).
     pub fn descriptor_at(&self, index: usize) -> Option<(PropertyKey, usize, MapAttrs)> {
-        self.descriptors
-            .get(index)
-            .map(|descriptor| (descriptor.key.clone(), index, descriptor.attrs))
+        self.descriptors.get(index).map(|descriptor| {
+            (
+                descriptor.key.clone(),
+                descriptor.slot as usize,
+                descriptor.attrs,
+            )
+        })
     }
 
-    /// Add a property descriptor, returning the assigned field offset.
+    /// Add a property descriptor, returning the assigned first storage slot.
+    /// The slot is the map's current slot count; a data descriptor advances
+    /// the slot count by 1, an accessor descriptor by 2 (getter then setter).
     pub fn add_descriptor(&mut self, key: PropertyKey, _offset: usize, attrs: MapAttrs) -> usize {
-        let field = self.descriptors.len();
+        let ordinal = self.descriptors.len();
+        let slot = self.slot_count;
+        let slots = if attrs.is_accessor() { 2 } else { 1 };
         // A symbol key is a heap edge: a young symbol added to an old map must
         // be recorded (the map's trace visits its descriptor keys).
         if let PropertyKey::Symbol(symbol) = &key {
@@ -434,12 +527,13 @@ impl Map {
             PropertyKey::String(atom) => Some(*atom),
             PropertyKey::Symbol(_) => None,
         };
-        self.descriptors.push(Descriptor { key, attrs });
+        self.descriptors.push(Descriptor { key, slot, attrs });
+        self.slot_count += slots;
         if let Some(atom) = string_atom {
-            self.insert_small_descriptor(atom, field);
+            self.insert_small_descriptor(atom, ordinal);
         }
         self.generation.set(self.generation.get().wrapping_add(1));
-        field
+        slot as usize
     }
 
     /// Fork this map with a new property: create a child map with the
@@ -457,10 +551,11 @@ impl Map {
         // The offset must come from the box layout, never a literal.
         let back = unsafe { Handle::<Map>::from_payload(self) };
         let mut child = Map::new(self.prototype, Some(back));
-        // The child describes the parent's whole shape plus the new key
-        // (`add_descriptor` assigns the next offset, so the parent's
-        // descriptor count is the child's field offset for the new key).
+        // The child describes the parent's whole shape plus the new key; it
+        // inherits the parent's descriptors (with their assigned slots) and
+        // slot count, so `add_descriptor` assigns the next slot.
         child.descriptors = self.descriptors.clone();
+        child.slot_count = self.slot_count;
         child.rebuild_small_index();
         child.symbol_keys = self.symbol_keys & SYMBOL_DESCRIPTOR_KEY;
         child.add_descriptor(key.clone(), 0, attrs);
@@ -526,10 +621,10 @@ impl Map {
 
     /// Get or create a child map for a new property key. A map describes
     /// every key its objects append (there is no descriptor cap): the new
-    /// key's offset is the parent's descriptor count, and the caller is
-    /// responsible for appending the key at that vector position (the
-    /// L1c transition discipline on `JsObject`). Returns `None` only when
-    /// the caller passes a `&mut` to a map that cannot fork.
+    /// key's slot is the parent's slot count, and the caller is responsible
+    /// for appending the key's value(s) at that vector position (the L1c
+    /// transition discipline on `JsObject`). Returns `None` only when the
+    /// caller passes a `&mut` to a map that cannot fork.
     #[inline]
     pub fn get_or_create_child(
         &mut self,
@@ -566,10 +661,11 @@ impl Map {
         // The offset must come from the box layout, never a literal.
         let back = unsafe { Handle::<Map>::from_payload(self) };
         let mut child = Map::new(self.prototype, Some(back));
-        // The child describes the parent's whole shape plus the new key
-        // (`add_descriptor` assigns the next offset, so the parent's
-        // descriptor count is the child's field offset for the new key).
+        // The child describes the parent's whole shape plus the new key; it
+        // inherits the parent's descriptors (with their assigned slots) and
+        // slot count, so `add_descriptor` assigns the next slot.
         child.descriptors = self.descriptors.clone();
+        child.slot_count = self.slot_count;
         child.rebuild_small_index();
         child.symbol_keys = self.symbol_keys & SYMBOL_DESCRIPTOR_KEY;
         child.add_descriptor(key.clone(), 0, attrs);
@@ -889,11 +985,157 @@ mod tests {
         assert!(a.writable());
         assert!(!a.enumerable());
         assert!(!a.configurable());
+        assert!(!a.is_accessor());
 
         let b = MapAttrs::new(false, true, false);
         assert!(!b.writable());
         assert!(b.enumerable());
         assert!(!b.configurable());
+        assert!(!b.is_accessor());
+
+        let c = MapAttrs::new(true, true, true);
+        assert!(c.writable());
+        assert!(c.enumerable());
+        assert!(c.configurable());
+        assert!(!c.is_accessor());
+
+        let accessor = MapAttrs::accessor(true, true);
+        assert!(accessor.is_accessor());
+        assert!(!accessor.writable());
+        assert!(accessor.enumerable());
+        assert!(accessor.configurable());
+        assert_ne!(accessor, MapAttrs::new(false, true, true));
+
+        let silent = MapAttrs::accessor(false, false);
+        assert!(!silent.writable());
+        assert!(!silent.enumerable());
+        assert!(!silent.configurable());
+        assert!(silent.is_accessor());
+    }
+
+    #[test]
+    fn accessor_descriptors_consume_two_slots() {
+        let data = MapAttrs::new(true, true, true);
+        let accessor = MapAttrs::accessor(true, true);
+        let mut map = Map::new_empty(None);
+        let get = PropertyKey::from_utf8("g");
+        let value = PropertyKey::from_utf8("v");
+
+        assert_eq!(map.add_descriptor(get.clone(), 0, accessor), 0);
+        assert_eq!(map.slot_count(), 2);
+        assert_eq!(map.slot_count_for(0), Some(2));
+        assert_eq!(map.descriptor_count(), 1);
+
+        assert_eq!(map.add_descriptor(value.clone(), 0, data), 2);
+        assert_eq!(map.slot_count(), 3);
+        assert_eq!(map.slot_count_for(1), Some(1));
+        assert_eq!(map.descriptor_count(), 2);
+        assert_eq!(map.slot_count_for(2), None);
+
+        assert_eq!(map.descriptor_at(0), Some((get.clone(), 0, accessor)));
+        assert_eq!(map.descriptor_at(1), Some((value.clone(), 2, data)));
+        assert_eq!(map.descriptor_at(2), None);
+        assert_eq!(map.field_offset(&get), Some(0));
+        assert_eq!(map.field_offset(&value), Some(2));
+        assert_eq!(map.find(&value), Some(2));
+        assert_eq!(map.attrs_at(0), Some(accessor));
+        assert!(map.attrs_at(0).unwrap().is_accessor());
+        assert!(!map.attrs_at(1).unwrap().is_accessor());
+    }
+
+    #[test]
+    fn accessor_and_data_transitions_fork_and_reuse_by_attrs() {
+        let data = MapAttrs::new(false, true, true);
+        let accessor = MapAttrs::accessor(true, true);
+        let mut parent = Map::new_empty(None);
+        let x = PropertyKey::from_utf8("x");
+        let y = PropertyKey::from_utf8("y");
+
+        let mut data_child = parent.get_or_create_child(x.clone(), data).unwrap();
+        let mut accessor_child = parent.get_or_create_child(x.clone(), accessor).unwrap();
+        assert_ne!(data_child.id(), accessor_child.id());
+        assert_eq!(parent.transitions.len(), 2);
+        assert!(!data_child.attrs_at(0).unwrap().is_accessor());
+        assert!(accessor_child.attrs_at(0).unwrap().is_accessor());
+        assert_eq!(data_child.slot_count(), 1);
+        assert_eq!(accessor_child.slot_count(), 2);
+
+        // The same accessor (key, attrs) pair reuses the child and its layout.
+        let again = parent.get_or_create_child(x.clone(), accessor).unwrap();
+        assert_eq!(accessor_child.id(), again.id());
+        assert_eq!(again.slot_count(), 2);
+
+        // A cloned/continued child preserves the parent's slots: the new data
+        // key lands after the accessor's two slots.
+        let grown = accessor_child.get_or_create_child(y.clone(), data).unwrap();
+        assert_eq!(grown.descriptor_count(), 2);
+        assert_eq!(grown.slot_count(), 3);
+        assert_eq!(grown.descriptor_at(0), Some((x.clone(), 0, accessor)));
+        assert_eq!(grown.descriptor_at(1), Some((y.clone(), 2, data)));
+        assert_eq!(grown.field_offset(&x), Some(0));
+        assert_eq!(grown.field_offset(&y), Some(2));
+        let grown_again = accessor_child.get_or_create_child(y.clone(), data).unwrap();
+        assert_eq!(grown.id(), grown_again.id());
+        assert_eq!(
+            grown_again.descriptor_at(1),
+            Some((PropertyKey::from_utf8("y"), 2, data))
+        );
+
+        // A data-only fork from the same parent keeps ordinal layout.
+        let data_grown = data_child
+            .get_or_create_child(PropertyKey::from_utf8("y"), data)
+            .unwrap();
+        assert_eq!(data_grown.slot_count(), 2);
+        assert_eq!(data_grown.field_offset(&y), Some(1));
+    }
+
+    #[test]
+    fn small_hint_and_index_lookup_return_slots_with_accessor_shift() {
+        let data = MapAttrs::new(true, true, true);
+        let accessor = MapAttrs::accessor(true, true);
+
+        // Within the small-map hint threshold: the accessor takes slots 0 and
+        // 1, so the following string key's descriptor ordinal 1 owns slot 2.
+        let mut small = Map::new_empty(None);
+        small.add_descriptor(PropertyKey::from_utf8("acc"), 0, accessor);
+        let shifted = PropertyKey::from_utf8("shifted");
+        small.add_descriptor(shifted.clone(), 0, data);
+        assert!(small.descriptor_index.get().is_none());
+        assert_eq!(
+            small.find_atom(crate::string::intern_utf8("shifted")),
+            Some(2)
+        );
+        assert_eq!(small.find(&shifted), Some(2));
+        assert_eq!(small.field_offset(&shifted), Some(2));
+        assert_eq!(small.find_atom(crate::string::intern_utf8("acc")), Some(0));
+        assert_eq!(small.find_atom(crate::string::intern_utf8("missing")), None);
+
+        // Past the threshold: the lazy index stores ordinals and returns the
+        // descriptor's slot.
+        let mut large = Map::new_empty(None);
+        large.add_descriptor(PropertyKey::from_utf8("acc"), 0, accessor);
+        for i in 0..SMALL_MAP_LINEAR_SCAN_LIMIT {
+            large.add_descriptor(PropertyKey::from_utf8(&format!("p{i}")), 0, data);
+        }
+        assert!(large.descriptor_index.get().is_none());
+        let target = PropertyKey::from_utf8("target");
+        let target_slot = SMALL_MAP_LINEAR_SCAN_LIMIT + 2;
+        assert_eq!(large.add_descriptor(target.clone(), 0, data), target_slot);
+        assert_eq!(large.descriptor_count(), SMALL_MAP_LINEAR_SCAN_LIMIT + 2);
+        assert_eq!(large.slot_count(), target_slot + 1);
+        assert_eq!(
+            large.find_atom(crate::string::intern_utf8("target")),
+            Some(target_slot)
+        );
+        assert!(large.descriptor_index.get().is_some());
+        assert_eq!(large.find(&target), Some(target_slot));
+        assert_eq!(large.field_offset(&target), Some(target_slot));
+        assert_eq!(
+            large.find_atom(crate::string::intern_utf8("p0")),
+            Some(2),
+            "the data keys after the accessor are shifted by one slot"
+        );
+        assert_eq!(large.find_atom(crate::string::intern_utf8("acc")), Some(0));
     }
 
     #[test]
