@@ -5144,9 +5144,11 @@ fn ordinary_construct(
             if let Some(scope) = &ir.scope {
                 vm.setup_frame(scope, args);
                 // Cut 3 continuation (unmapped arguments slice): the body's
-                // `Step::CreateArguments` needs the call's full argument list.
+                // `Step::CreateArguments` needs the call's full argument list;
+                // record it on the value stack (traced) for this legacy
+                // activation.
                 if scope.arguments_slot.is_some() {
-                    vm.call_args = args.to_vec();
+                    vm.set_legacy_call_args(args);
                 }
                 // Cut 3 continuation (this slots): the constructed `this`
                 // lands in the body's `this` slot.
@@ -5368,9 +5370,10 @@ fn ordinary_construct(
                     vm.setup_frame(scope, args);
                     // Cut 3 continuation (unmapped arguments slice): the
                     // body's `Step::CreateArguments` needs the call's full
-                    // argument list.
+                    // argument list; record it on the value stack (traced)
+                    // for this legacy activation.
                     if scope.arguments_slot.is_some() {
-                        vm.call_args = args.to_vec();
+                        vm.set_legacy_call_args(args);
                     }
                     // Cut 3 continuation (this slots): the constructed
                     // `this` lands in the body's `this` slot. A derived

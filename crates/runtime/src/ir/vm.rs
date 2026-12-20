@@ -1,6 +1,6 @@
 use super::*;
 
-use crate::frame::Frame;
+use crate::frame::{Frame, FrameArgsLoc};
 
 /// Frame slots for small layouts live in a fixed inline array so a fast call
 /// allocates nothing (the bench's simple-param functions are <= 16 slots);
@@ -141,6 +141,55 @@ impl FrameArgs<'_> {
         match self {
             FrameArgs::Slice(args) => args.len(),
             FrameArgs::Stack { argc, .. } => argc,
+        }
+    }
+}
+
+/// Where the construct core reads its arguments from: an external slice (the
+/// JIT's fused helper, a vector detached from `Vm::args`) or an existing range
+/// on `Vm::stack` (the interpreter's stack-backed fast lanes).
+#[derive(Clone, Copy)]
+enum ConstructArgs<'a> {
+    Slice(&'a [Value]),
+    Stack { start: usize, argc: usize },
+}
+
+impl<'a> ConstructArgs<'a> {
+    #[inline]
+    fn len(self) -> usize {
+        match self {
+            ConstructArgs::Slice(args) => args.len(),
+            ConstructArgs::Stack { argc, .. } => argc,
+        }
+    }
+
+    #[inline]
+    fn frame_args(self) -> FrameArgs<'a> {
+        match self {
+            ConstructArgs::Slice(args) => FrameArgs::Slice(args),
+            ConstructArgs::Stack { start, argc } => FrameArgs::Stack { start, argc },
+        }
+    }
+
+    #[inline]
+    fn slice<'v>(self, vm: &'v Vm) -> &'v [Value]
+    where
+        'a: 'v,
+    {
+        match self {
+            ConstructArgs::Slice(args) => args,
+            ConstructArgs::Stack { start, argc } => &vm.stack[start..start + argc],
+        }
+    }
+
+    #[inline]
+    fn get<'v>(self, vm: &'v Vm, index: usize) -> Option<Value>
+    where
+        'a: 'v,
+    {
+        match self {
+            ConstructArgs::Slice(args) => args.get(index).copied(),
+            ConstructArgs::Stack { start, argc } => (index < argc).then(|| vm.stack[start + index]),
         }
     }
 }
@@ -736,10 +785,6 @@ struct InlineCallFrame {
     current_function: Option<Value>,
     current_new_target: Option<Value>,
     strict: bool,
-    /// The caller's `call_args`, saved only when it was non-empty: only a
-    /// body with an `arguments` slot ever fills it, so the common frame
-    /// otherwise paid a `Vec` move (and a drop of the callee's) per call.
-    call_args: Option<Vec<Value>>,
     /// The callee frame this activation pushed onto `Vm::frames`; popped when
     /// the activation returns to its caller.
     frame: Frame,
@@ -763,9 +808,6 @@ impl Trace for InlineCallFrame {
         self.body_context.trace(visit);
         self.current_function.trace(visit);
         self.current_new_target.trace(visit);
-        if let Some(call_args) = &self.call_args {
-            call_args.trace(visit);
-        }
     }
 }
 
@@ -1135,11 +1177,13 @@ pub struct Vm {
     /// The argument-vector boundary of each in-progress call (nested calls
     /// push in order); the call step pops it and takes the appended slice.
     pub(crate) args_base_stack: Vec<usize>,
-    /// The call's arguments for the active body (Cut 3 continuation,
-    /// unmapped arguments slice): set by the certified call when the body
-    /// has an `arguments` slot, read by `Step::CreateArguments`. Distinct
-    /// from `args` — the in-flight argument-construction stack.
-    pub(crate) call_args: Vec<Value>,
+    /// Where the active legacy (non-stack-carved) activation's arguments
+    /// live. Stack-carved frames record their own location in
+    /// [`Frame::args`]; this field only serves pooled and legacy activations
+    /// (`setup_certified_frame`, `ordinary_construct`, tail replacement),
+    /// whose arguments are copied to the bottom of `vm.stack` and read through
+    /// the same stack-range helper as a carved frame.
+    legacy_args: FrameArgsLoc,
     /// Same-stack interpreter call frames: the callers of bodies the driver is
     /// currently running in one `run_inner_impl` loop (see
     /// [`InlineCallFrame`]). Empty whenever no such call is open.
@@ -1229,7 +1273,6 @@ impl Trace for Vm {
             value.trace(visit);
         }
         self.var_ref_stack.trace(visit);
-        self.call_args.trace(visit);
         self.pending_call.trace(visit);
         self.current_function.trace(visit);
         self.current_new_target.trace(visit);
@@ -1415,7 +1458,7 @@ impl Vm {
             var_ref_stack: Vec::new(),
             array_index_stack: Vec::new(),
             args_base_stack: Vec::new(),
-            call_args: Vec::new(),
+            legacy_args: FrameArgsLoc::None,
             pending_call: None,
             reg_resume: None,
             pause_ok: false,
@@ -1800,7 +1843,7 @@ impl Vm {
         self.var_ref_stack.clear();
         self.array_index_stack.clear();
         self.args_base_stack.clear();
-        self.call_args.clear();
+        self.legacy_args = FrameArgsLoc::None;
         self.pending_call = None;
         self.reg_resume = None;
         self.pause_ok = false;
@@ -1902,7 +1945,7 @@ impl Vm {
         self.array_index_stack
             .truncate(floor.array_index_len as usize);
         self.args_base_stack.truncate(floor.args_base_len as usize);
-        self.call_args.clear();
+        self.legacy_args = FrameArgsLoc::None;
         self.pending_call = None;
         self.reg_resume = None;
         self.pause_ok = false;
@@ -1924,7 +1967,12 @@ impl Vm {
         this_value: Option<Value>,
     ) -> Result<(), JsError> {
         let base = floor.stack_floor as usize;
-        base.checked_add(scope.frame_size)
+        let arg_slots = if scope.arguments_slot.is_some() {
+            args.len()
+        } else {
+            0
+        };
+        base.checked_add(scope.frame_size.saturating_add(arg_slots))
             .filter(|end| *end <= self.stack_cap)
             .ok_or_else(|| {
                 JsError::new(
@@ -1949,10 +1997,10 @@ impl Vm {
     /// Drop the state a *successful* leaf run can leave behind.
     ///
     /// The leaf machinery restores every persistent field it touches — the
-    /// value stack to the call site, `leaf_frame_base`/`offset`, the env
-    /// fields, and on the step/JIT paths `ip`, `strict`, `completion`,
-    /// `chain_short`, `loop_counter`, the array-index stack and `call_args` —
-    /// so what remains is the register lane's accumulator and counters, the
+    /// value stack to the call site, the frame offset, the env fields, and on
+    /// the step/JIT paths `ip`, `strict`, `completion`, `chain_short`,
+    /// `loop_counter`, the array-index stack and the frame's recorded argument
+    /// range — so what remains is the register lane's accumulator and counters, the
     /// frame base, the global cached for the compiled fast path, and the
     /// short-lived stacks. A handful of stores instead of `reset`'s ~45 field
     /// stores and ~25 clears. The pool relies on two things: a pooled Vm must
@@ -1963,7 +2011,7 @@ impl Vm {
         self.legacy_frame_offset = 0;
         self.stack.clear();
         self.array_index_stack.clear();
-        self.call_args.clear();
+        self.legacy_args = FrameArgsLoc::None;
         self.pending_call = None;
         self.reg_resume = None;
         self.pause_ok = false;
@@ -2075,6 +2123,94 @@ impl Vm {
     #[inline]
     pub(crate) fn frame_base(&self) -> Option<usize> {
         self.current_frame().map(|frame| frame.base as usize)
+    }
+
+    /// The argument block of the active activation: the top stack-carved
+    /// frame's recorded range, else the legacy activation's recorded range.
+    /// Stack ranges are clamped defensively so a stale range never indexes
+    /// past a truncated or tail-replaced stack.
+    #[inline]
+    pub(crate) fn current_call_args(&self) -> &[Value] {
+        match self.current_args_location() {
+            FrameArgsLoc::None => &[],
+            FrameArgsLoc::Stack { base, count } => {
+                let start = base as usize;
+                let end = start.saturating_add(count as usize);
+                if start <= end && end <= self.stack.len() {
+                    &self.stack[start..end]
+                } else {
+                    debug_assert!(
+                        false,
+                        "frame argument range {start}..{end} outside stack of length {}",
+                        self.stack.len()
+                    );
+                    &[]
+                }
+            }
+        }
+    }
+
+    /// The recorded argument range of the active activation, if any.
+    #[inline]
+    pub(crate) fn current_args_location(&self) -> FrameArgsLoc {
+        match self.current_frame() {
+            Some(frame) => frame.args,
+            None => self.legacy_args,
+        }
+    }
+
+    /// Validate that a raw argument pointer addresses `argc` contiguous values
+    /// inside the live `vm.stack` allocation, returning the stack index range.
+    /// A compiled caller's working region is a `vm.stack` segment, so the
+    /// JIT lanes convert their `args` pointer through this helper instead of
+    /// copying; `None` means the pointer names a native/host buffer and the
+    /// caller must place a copy on the stack itself.
+    #[inline]
+    pub(crate) fn stack_args_range(
+        &self,
+        ptr: *const Value,
+        argc: usize,
+    ) -> Option<(usize, usize)> {
+        let len = self.stack.len();
+        if argc == 0 {
+            return Some((len, 0));
+        }
+        let stride = std::mem::size_of::<Value>();
+        let base = self.stack.as_ptr() as usize;
+        let end = base.checked_add(len.checked_mul(stride)?)?;
+        let addr = ptr as usize;
+        if addr < base || addr > end {
+            return None;
+        }
+        let offset = addr - base;
+        if !offset.is_multiple_of(stride) {
+            return None;
+        }
+        let index = offset / stride;
+        index
+            .checked_add(argc)
+            .filter(|end_index| *end_index <= len)
+            .map(|end_index| (index, end_index - index))
+    }
+
+    /// Place a legacy (non-stack-carved) activation's original arguments on the
+    /// value stack and record the range. Used by pooled/legacy setup paths so
+    /// `Step::CreateArguments` reads the same stack-resident block as carved
+    /// frames; the copy is traced with `vm.stack` for the activation's life.
+    pub(crate) fn set_legacy_call_args(&mut self, args: &[Value]) {
+        let base = self.stack.len();
+        self.stack.extend_from_slice(args);
+        self.legacy_args = FrameArgsLoc::Stack {
+            base: frame_index(base),
+            count: frame_index(args.len()),
+        };
+    }
+
+    /// Clear a legacy activation's recorded arguments (no-op for stack-carved
+    /// frames, which carry their own location).
+    #[inline]
+    pub(crate) fn clear_legacy_call_args(&mut self) {
+        self.legacy_args = FrameArgsLoc::None;
     }
 
     /// The slot count of the innermost frame, falling back to the legacy
@@ -2189,7 +2325,7 @@ impl Vm {
             self.setup_frame(scope, args);
         }
         if scope.arguments_slot.is_some() {
-            self.call_args = args.to_vec();
+            self.set_legacy_call_args(args);
         }
         if let (Some(slot), Some(this_value)) = (scope.this_slot, this_value) {
             self.frame_set(slot, this_value);
@@ -2197,7 +2333,7 @@ impl Vm {
     }
 
     /// The active frame slot: an installed stack frame addressed through
-    /// `Frame { base, len, offset }`, else the legacy local-slot buffer with
+    /// `Frame { base, len, offset, args }`, else the legacy local-slot buffer with
     /// `legacy_frame_offset`. A `CallerSlots` register leaf sets the offset so
     /// its slots alias the caller's frame segment directly.
     #[inline(always)]
@@ -2233,8 +2369,26 @@ impl Vm {
         this_value: Option<Value>,
         derived: bool,
     ) -> Frame {
+        let argc = args.argc();
+        // Resolve the argument block before pushing frame slots. A stack-backed
+        // source records its existing range; a slice source is copied onto the
+        // stack only when the body observes `arguments` (otherwise there is no
+        // reader and the frame records no arguments). Either way the frame
+        // carries a stack index range, never a raw pointer or GC edge.
+        let (slice_source, args_start, record_args) = match args {
+            FrameArgs::Stack { start, .. } => (None, start, true),
+            FrameArgs::Slice(slice) => {
+                if scope.arguments_slot.is_some() {
+                    let start = self.stack.len();
+                    self.stack.extend_from_slice(slice);
+                    (None, start, true)
+                } else {
+                    (Some(slice), 0, false)
+                }
+            }
+        };
         let base = self.stack.len();
-        let provided = scope.arity.min(args.argc());
+        let provided = scope.arity.min(argc);
         for slot in 0..scope.frame_size {
             let value = if Some(slot) == scope.this_slot {
                 if derived {
@@ -2243,9 +2397,9 @@ impl Vm {
                     this_value.unwrap_or(Value::Undefined)
                 }
             } else if slot < provided {
-                match args {
-                    FrameArgs::Slice(args) => args[slot],
-                    FrameArgs::Stack { start, .. } => self.stack[start + slot],
+                match slice_source {
+                    Some(args) => args[slot],
+                    None => self.stack[args_start + slot],
                 }
             } else if slot < scope.arity {
                 Value::Undefined
@@ -2260,6 +2414,14 @@ impl Vm {
             base: frame_index(base),
             len: frame_index(scope.frame_size),
             offset: 0,
+            args: if record_args {
+                FrameArgsLoc::Stack {
+                    base: frame_index(args_start),
+                    count: frame_index(argc),
+                }
+            } else {
+                FrameArgsLoc::None
+            },
         };
         self.frames.push(frame);
         frame
@@ -5621,8 +5783,6 @@ impl Vm {
             Some(this_value),
             false,
         );
-        let caller_call_args =
-            (!self.call_args.is_empty()).then(|| std::mem::take(&mut self.call_args));
         self.inline_calls.push(InlineCallFrame {
             scratch,
             lexical_env: self.lexical_env,
@@ -5630,7 +5790,6 @@ impl Vm {
             current_function: self.current_function,
             current_new_target: self.current_new_target,
             strict: self.strict,
-            call_args: caller_call_args,
             frame,
             field_initializer_depth: agent.field_initializer_depth,
             arg_start,
@@ -5638,9 +5797,6 @@ impl Vm {
             caller,
             in_loop_self: false,
         });
-        if scope.arguments_slot.is_some() {
-            self.call_args = self.stack[arg_start..arg_start + argc].to_vec();
-        }
         if !self_call {
             self.lexical_env = body_env;
             self.env_stack.reset(body_env);
@@ -5671,7 +5827,6 @@ impl Vm {
             current_function,
             current_new_target,
             strict,
-            call_args,
             frame,
             field_initializer_depth,
             arg_start,
@@ -5697,12 +5852,6 @@ impl Vm {
         self.current_function = current_function;
         self.current_new_target = current_new_target;
         self.strict = strict;
-        match call_args {
-            Some(call_args) => self.call_args = call_args,
-            // The caller had none: drop whatever the callee's `arguments` slot
-            // left behind (the `Vec` is kept for reuse).
-            None => self.call_args.clear(),
-        }
         debug_assert_eq!(self.pop_frame(), Some(frame));
         agent.field_initializer_depth = field_initializer_depth;
         if !control_saved {
@@ -6251,10 +6400,6 @@ impl Vm {
             Some(this_value),
             false,
         );
-        let saved_call_args = std::mem::take(&mut self.call_args);
-        if scope.arguments_slot.is_some() {
-            self.call_args = self.stack[arg_start..arg_start + argc].to_vec();
-        }
         let saved_env_fields = (
             self.lexical_env,
             self.body_context,
@@ -6263,6 +6408,10 @@ impl Vm {
             self.strict,
             agent.field_initializer_depth,
         );
+        // A tail replacement inside the nested activation resets the legacy
+        // argument record; preserve an outer legacy activation's range across
+        // the call.
+        let saved_legacy_args = self.legacy_args;
         // The nested activation shares this Vm, so it cannot park: its caller's
         // `ip` and env live in this function's native locals, and a resume would
         // have nothing to restore them from (`run_inner`'s driver is not
@@ -6303,8 +6452,8 @@ impl Vm {
         self.strict = strict;
         agent.field_initializer_depth = field_depth;
         self.pause_ok = saved_pause_ok;
-        self.call_args = saved_call_args;
         self.pop_frame();
+        self.legacy_args = saved_legacy_args;
         if control_free {
             if callee_semantic_control {
                 self.clear_control_state();
@@ -6635,18 +6784,6 @@ impl Vm {
                 arguments_object: Default::default(),
                 position: None,
             });
-        // Copy the arguments out of `self.stack` so the mutable Vm work below
-        // does not overlap the borrow; the originals stay on the value stack
-        // (rooted) for the duration.
-        let mut args_buf = [Value::Undefined; 3];
-        let args_owned: Vec<Value>;
-        let args: &[Value] = if argc <= args_buf.len() {
-            args_buf[..argc].copy_from_slice(&self.stack[arg_start..arg_start + argc]);
-            &args_buf[..argc]
-        } else {
-            args_owned = self.stack[arg_start..arg_start + argc].to_vec();
-            &args_owned[..]
-        };
         let saved_field_depth = agent.field_initializer_depth;
         agent.field_initializer_depth = 0;
         let setup = (|| -> Result<(), JsError> {
@@ -6672,7 +6809,7 @@ impl Vm {
                 &body,
                 this_mode,
                 strict,
-                args,
+                &self.stack[arg_start..arg_start + argc],
                 &function_env,
             )
         })();
@@ -6709,7 +6846,8 @@ impl Vm {
                             self.strict,
                             self.pause_ok,
                         );
-                        let saved_call_args = std::mem::take(&mut self.call_args);
+                        let saved_legacy_args = self.legacy_args;
+                        self.legacy_args = FrameArgsLoc::None;
                         // An env-path body has no stack frame of its own; hide
                         // any outer activation's frame so frame access falls
                         // back to the legacy local-slot buffer for the run.
@@ -6753,7 +6891,7 @@ impl Vm {
                         self.current_new_target = current_new_target;
                         self.strict = saved_strict;
                         self.pause_ok = saved_pause_ok;
-                        self.call_args = saved_call_args;
+                        self.legacy_args = saved_legacy_args;
                         self.frames = hidden_frames;
                         self.legacy_frame_offset = saved_legacy_offset;
                         if control_free {
@@ -6796,7 +6934,7 @@ impl Vm {
         &mut self,
         agent: &mut Agent,
         callee: &Value,
-        args: &[Value],
+        args: ConstructArgs<'_>,
     ) -> Result<Option<Value>, JsError> {
         let result = self.run_nested_construct_impl(agent, callee, args);
         match &result {
@@ -6854,7 +6992,7 @@ impl Vm {
         &mut self,
         agent: &mut Agent,
         callee: &Value,
-        args: &[Value],
+        args: ConstructArgs<'_>,
     ) -> Result<Option<Value>, JsError> {
         fn uninitialized_this() -> JsError {
             JsError::new(
@@ -6981,7 +7119,8 @@ impl Vm {
                     });
                 let result = (|| -> Result<Value, JsError> {
                     let super_ctor = crate::context::get_super_constructor(agent)?;
-                    let this = crate::function::construct(agent, &super_ctor, args, callee)?;
+                    let this =
+                        crate::function::construct(agent, &super_ctor, args.slice(self), callee)?;
                     let mut super_roots = crux::heap::RootScope::new();
                     super_roots.root_value(this);
                     function_env.bind_this_value(this)?;
@@ -7006,7 +7145,7 @@ impl Vm {
             let mut this_roots = crux::heap::RootScope::new();
             this_roots.root_value(this);
             let scope = ir.scope.as_ref().expect("a certified body has a scope");
-            let body_env = match scope.new_body_context(&environment, args) {
+            let body_env = match scope.new_body_context(&environment, args.slice(self)) {
                 Ok(Some(context)) => context,
                 Ok(None) => environment,
                 Err(error) => {
@@ -7043,11 +7182,8 @@ impl Vm {
             } else {
                 None
             };
-            self.carve_frame(scope, FrameArgs::Slice(args), Some(this), derived);
-            let saved_call_args = std::mem::take(&mut self.call_args);
-            if scope.arguments_slot.is_some() {
-                self.call_args = args.to_vec();
-            }
+            self.carve_frame(scope, args.frame_args(), Some(this), derived);
+            let saved_legacy_args = self.legacy_args;
             let saved = (
                 self.lexical_env,
                 self.body_context,
@@ -7142,8 +7278,8 @@ impl Vm {
             self.strict = saved_strict;
             self.pause_ok = saved_pause_ok;
             agent.field_initializer_depth = saved_field_depth;
-            self.call_args = saved_call_args;
             self.pop_frame();
+            self.legacy_args = saved_legacy_args;
             if control_free {
                 if semantic {
                     self.clear_control_state();
@@ -7252,7 +7388,8 @@ impl Vm {
                 // newTarget, bind the result as this, and initialize the
                 // instance elements.
                 let super_ctor = crate::context::get_super_constructor(agent)?;
-                let this = crate::function::construct(agent, &super_ctor, args, callee)?;
+                let this =
+                    crate::function::construct(agent, &super_ctor, args.slice(self), callee)?;
                 let mut super_roots = crux::heap::RootScope::new();
                 super_roots.root_value(this);
                 function_env.bind_this_value(this)?;
@@ -7273,7 +7410,7 @@ impl Vm {
                 &body,
                 this_mode,
                 strict,
-                args,
+                args.slice(self),
                 &function_env,
             )?;
             let completed = match &ir_for_run {
@@ -7313,12 +7450,7 @@ impl Vm {
                     };
                     let (carved_frame, hidden_frames) = match scope {
                         Some(scope) => (
-                            Some(self.carve_frame(
-                                scope,
-                                FrameArgs::Slice(args),
-                                Some(this),
-                                derived,
-                            )),
+                            Some(self.carve_frame(scope, args.frame_args(), Some(this), derived)),
                             None,
                         ),
                         None => {
@@ -7336,9 +7468,9 @@ impl Vm {
                         self.strict,
                         self.pause_ok,
                     );
-                    let saved_call_args = std::mem::take(&mut self.call_args);
-                    if scope.is_some_and(|scope| scope.arguments_slot.is_some()) {
-                        self.call_args = args.to_vec();
+                    let saved_legacy_args = self.legacy_args;
+                    if scope.is_none() {
+                        self.legacy_args = FrameArgsLoc::None;
                     }
                     self.pause_ok = false;
                     self.lexical_env = vm_env;
@@ -7365,15 +7497,16 @@ impl Vm {
                     self.current_new_target = current_new_target;
                     self.strict = saved_strict;
                     self.pause_ok = saved_pause_ok;
-                    self.call_args = saved_call_args;
+                    self.legacy_args = saved_legacy_args;
                     match carved_frame {
-                        Some(frame) => {
+                        Some(_) => {
                             let popped = self.pop_frame();
                             // A tail-call replacement inside the body may have
-                            // replaced the activation's frame at the same base
-                            // and with a different slot count.
+                            // replaced the activation's frame (at the preserve
+                            // floor, possibly shifted by copied arguments) with
+                            // a different slot count.
                             debug_assert!(
-                                popped.is_some_and(|popped| popped.base == frame.base),
+                                popped.is_some(),
                                 "the activation frame was not on top at exit"
                             );
                         }
@@ -9571,17 +9704,22 @@ impl Vm {
         // instantiation, a rest binding's `array_from_values`) allocates —
         // suppress `--gc-stress` collections for the window so the copy
         // cannot be swept out from under the callee.
-        let args = self.args.split_off(base);
-        let argc = args.len();
+        let argc = self.args.len() - base;
         // Rebuild the fast-form layout and route through the shared core
         // (mirroring the JIT's `call_vector` helper): a certified-leaf
         // callee runs inline on this Vm — no execution-context push, no
         // fresh-Vm round trip. `do_call_fast` handles direct eval, the
         // callable check, and the general call, replacing the call site
-        // with the result.
+        // with the result. `self.args` and `self.stack` are both traced by
+        // the Vm, and the values are pushed before the vector truncates, so
+        // no unrooted window and no per-call `Vec` allocation exist.
         self.stack.push(this);
         self.stack.push(callee);
-        self.stack.extend(args);
+        for index in base..self.args.len() {
+            let value = self.args[index];
+            self.stack.push(value);
+        }
+        self.args.truncate(base);
         self.do_call_fast(agent, argc, direct_eval)?;
         Ok(())
     }
@@ -9630,7 +9768,7 @@ impl Vm {
         environment: Option<EnvRef>,
         strict: bool,
         this_value: Value,
-        args: &[Value],
+        args: FrameArgs<'_>,
     ) -> Result<Completion, JsError> {
         let scope = ir.scope.as_ref().expect("a leaf is certified");
         self.pin_value_stack();
@@ -9640,14 +9778,11 @@ impl Vm {
         // state — its ops only address the accumulator, the frame segment,
         // and the env fields).
         if let Some(ops) = ir.leaf_ops.as_deref() {
-            return self.run_leaf_regs(
-                agent,
-                ops,
-                ir,
-                environment,
-                this_value,
-                LeafFrame::Pushed(args),
-            );
+            let frame = match args {
+                FrameArgs::Slice(slice) => LeafFrame::Pushed(slice),
+                FrameArgs::Stack { start, argc } => LeafFrame::Stack { base: start, argc },
+            };
+            return self.run_leaf_regs(agent, ops, ir, environment, this_value, frame);
         }
         crate::call_census::count(crate::call_census::STEP_LEAF);
         // Cut 34: the leaf's frame is a flat segment on the value stack, so
@@ -9657,7 +9792,7 @@ impl Vm {
         // `leaf_frame_base`; the leaf's own stack use grows above them and
         // the post-run truncate unwinds everything.
         let frame_base = self.stack.len();
-        let frame = self.carve_frame(scope, FrameArgs::Slice(args), Some(this_value), false);
+        let frame = self.carve_frame(scope, args, Some(this_value), false);
         let caller_ip = self.ip;
         let caller_completion = std::mem::replace(&mut self.completion, Value::Undefined);
         let caller_completion_is_empty = self.completion_is_empty;
@@ -9685,10 +9820,14 @@ impl Vm {
         // only when both `body_context` and `lexical_env` need it — the
         // unconditional clone cost every leaf call two `Rc` atomics (Cut 29).
         let (caller_body_context, caller_lexical_env) = if let Some(environment) = environment {
-            let body_env = match scope.new_body_context(&environment, args)? {
-                Some(context) => context,
-                None => environment,
+            let body_env = match args {
+                FrameArgs::Slice(slice) => scope.new_body_context(&environment, slice)?,
+                FrameArgs::Stack { start, argc } => {
+                    let slice = &self.stack[start..start + argc];
+                    scope.new_body_context(&environment, slice)?
+                }
             };
+            let body_env = body_env.unwrap_or(environment);
             if ir.leaf_needs_env {
                 (
                     Some(self.body_context.replace(body_env)),
@@ -9710,15 +9849,6 @@ impl Vm {
         // stack CAN grow (`ArrayBegin` is leaf-eligible — a leaf may build
         // an array literal), so its length is preserved.
         let array_index_stack_len = self.array_index_stack.len();
-        // The body's `Step::CreateArguments` reads the call's argument slice
-        // (strict unmapped only — the sloppy mapped form disqualifies a
-        // leaf); a body without an `arguments` slot leaves the caller's
-        // slice untouched.
-        let caller_call_args = if scope.arguments_slot.is_some() {
-            Some(std::mem::replace(&mut self.call_args, args.to_vec()))
-        } else {
-            None
-        };
         self.ip = 0;
         // `run_inner_inner`, not `run_inner`: a leaf error must propagate
         // raw to the caller's `run_inner`, which applies the caller's
@@ -9759,9 +9889,6 @@ impl Vm {
         }
         self.chain_short = caller_chain_short;
         self.array_index_stack.truncate(array_index_stack_len);
-        if let Some(call_args) = caller_call_args {
-            self.call_args = call_args;
-        }
         match outcome {
             Ok(VmOutcome::Completed(completion)) => Ok(completion),
             Ok(VmOutcome::Suspended(_)) => Err(JsError::new(
@@ -9816,26 +9943,40 @@ impl Vm {
         // frame match may set it (`CallerSlots` with a legacy caller writes
         // the base into the field).
         let caller_legacy_offset = self.legacy_frame_offset;
-        let (frame_base, args, aliased, pushed_frame) = match frame {
-            LeafFrame::Alias(base) => {
+        let (frame_base, aliased, pushed_frame) = match frame {
+            LeafFrame::Alias { base, argc } => {
                 let frame = Frame {
                     base: frame_index(base),
                     len: frame_index(scope.frame_size),
                     offset: 0,
+                    args: FrameArgsLoc::Stack {
+                        base: frame_index(base),
+                        count: frame_index(argc),
+                    },
                 };
                 self.push_frame(frame);
-                (base, &[][..], true, Some(frame))
+                (base, true, Some(frame))
             }
-            LeafFrame::CallerSlots { base } => {
+            LeafFrame::CallerSlots { base, argc } => {
                 // Cut 35 slice 23: the frame IS the caller's frame at
                 // `base..` — keep the caller's frame segment active and
                 // offset into it; nothing is pushed on the value stack, so
                 // nothing is unwound there on exit.
                 let frame = if let Some(caller) = self.current_frame() {
+                    let args_base = caller.base as usize + base;
+                    let args = if args_base + argc <= self.stack.len() {
+                        FrameArgsLoc::Stack {
+                            base: frame_index(args_base),
+                            count: frame_index(argc),
+                        }
+                    } else {
+                        FrameArgsLoc::None
+                    };
                     let frame = Frame {
                         base: caller.base,
                         len: caller.len,
                         offset: frame_index(base),
+                        args,
                     };
                     self.push_frame(frame);
                     Some(frame)
@@ -9843,13 +9984,24 @@ impl Vm {
                     self.legacy_frame_offset = base;
                     None
                 };
-                (0, &[][..], true, frame)
+                (0, true, frame)
+            }
+            LeafFrame::Stack { base, argc } => {
+                let frame_base = self.stack.len();
+                debug_assert_eq!(base + argc, frame_base);
+                let frame = self.carve_frame(
+                    scope,
+                    FrameArgs::Stack { start: base, argc },
+                    Some(this_value),
+                    false,
+                );
+                (frame_base, false, Some(frame))
             }
             LeafFrame::Pushed(args) => {
-                let base = self.stack.len();
+                let frame_base = self.stack.len();
                 let frame =
                     self.carve_frame(scope, FrameArgs::Slice(args), Some(this_value), false);
-                (base, args, false, Some(frame))
+                (frame_base, false, Some(frame))
             }
         };
         // Cut 35 slice 25: no accumulator save/restore — `acc` is read only
@@ -9862,12 +10014,19 @@ impl Vm {
         // `body_context`. A register body with neither never touches either
         // field, so both swaps are skipped. (A leaf's own capture context is
         // always empty — leaves create no closures — so `new_body_context`
-        // returns `None` and `args` is unused for the env setup.)
+        // returns `None` and the args are unused for the env setup.)
         let (caller_body_context, caller_lexical_env) = if let Some(environment) = environment {
-            let body_env = match scope.new_body_context(&environment, args)? {
-                Some(context) => context,
-                None => environment,
+            let body_env = match frame {
+                LeafFrame::Stack { base, argc } => {
+                    let slice = &self.stack[base..base + argc];
+                    scope.new_body_context(&environment, slice)?
+                }
+                LeafFrame::Pushed(args) => scope.new_body_context(&environment, args)?,
+                LeafFrame::Alias { .. } | LeafFrame::CallerSlots { .. } => {
+                    scope.new_body_context(&environment, &[])?
+                }
             };
+            let body_env = body_env.unwrap_or(environment);
             if ir.leaf_needs_env {
                 (
                     Some(self.body_context.replace(body_env)),
@@ -10966,7 +11125,7 @@ impl Vm {
         environment: Option<EnvRef>,
         strict: bool,
         new_target: &Value,
-        args: &[Value],
+        args: ConstructArgs<'_>,
         shared: Option<(*mut std::os::raw::c_void, usize)>,
     ) -> Result<Value, JsError> {
         let this = crate::function::construct_this_object(agent, new_target)?;
@@ -10990,23 +11149,41 @@ impl Vm {
             };
         }
         // The JIT path: the machine code reads its arguments off the value
-        // stack (its frame is a private buffer), so the construct args are
+        // stack (its frame is a private buffer), so a slice source is
         // materialized first — the same layout the leaf-inline run uses —
-        // and the base-constructor result rule applies to the returned
-        // value (an object/function return wins, else `this`).
+        // while a stack source is already in place; the base-constructor
+        // result rule applies to the returned value (an object/function
+        // return wins, else `this`).
         if agent.jit_hook.is_some() {
-            let pre_call = self.stack.len();
-            self.stack.extend_from_slice(args);
-            if self.run_jit_leaf(agent, args.len(), this, ir, strict, 0, environment)? {
-                let value = self.pop();
+            let jit_value = match args {
+                ConstructArgs::Slice(slice) => {
+                    let pre_call = self.stack.len();
+                    self.stack.extend_from_slice(slice);
+                    if self.run_jit_leaf(agent, slice.len(), this, ir, strict, 0, environment)? {
+                        Some(self.pop())
+                    } else {
+                        self.stack.truncate(pre_call);
+                        None
+                    }
+                }
+                ConstructArgs::Stack { start, argc } => {
+                    debug_assert_eq!(start + argc, self.stack.len());
+                    if self.run_jit_leaf(agent, argc, this, ir, strict, 0, environment)? {
+                        Some(self.pop())
+                    } else {
+                        None
+                    }
+                }
+            };
+            if let Some(value) = jit_value {
                 return match value.kind() {
                     ValueKind::Object(_) | ValueKind::Function(_) => Ok(value),
                     _ => Ok(this),
                 };
             }
-            self.stack.truncate(pre_call);
         }
-        let completion = self.run_leaf_body(agent, ir, environment, strict, this, args)?;
+        let completion =
+            self.run_leaf_body(agent, ir, environment, strict, this, args.frame_args())?;
         // spec 10.2.1 [[Construct]] steps 15-21 (base): an object return
         // wins; anything else falls back to `this`.
         match completion {
@@ -11043,7 +11220,7 @@ impl Vm {
         strict: bool,
         this: Value,
         ir: &std::rc::Rc<CompiledBody>,
-        args: &[Value],
+        args: ConstructArgs<'_>,
         ctx_ptr: *mut std::os::raw::c_void,
         sp: usize,
     ) -> Result<Option<Value>, JsError> {
@@ -11095,7 +11272,7 @@ impl Vm {
             *cell = if Some(slot) == scope.this_slot {
                 this_value
             } else if slot < scope.arity {
-                args.get(slot).copied().unwrap_or(Value::Undefined)
+                args.get(self, slot).unwrap_or(Value::Undefined)
             } else if scope.tdz_store.get(slot).copied().unwrap_or(false) {
                 Value::uninitialized()
             } else {
@@ -11161,14 +11338,28 @@ impl Vm {
                 "Construct without an argument boundary".into(),
             )
         })?;
-        // The interpreter keeps its arguments on the VM vector; detach them
-        // before the construct body runs (it may push onto the VM stacks). The
-        // small stack buffer covers the common arity without a Vec allocation;
-        // a longer argument list keeps `split_off`'s Vec. GC-2: the copy is
-        // unrooted while the construct machinery (env records, the capture
-        // context, a rest binding's `array_from_values`) allocates, so
-        // `--gc-stress` is suppressed for the window in the general path below.
         let argc = self.args.len() - base;
+        if self.stack.len().saturating_add(argc) <= self.stack_cap {
+            // Move the argument vector onto the value stack (both are traced;
+            // the pushes precede the truncate) so the construct core reads a
+            // stack range instead of copying into a buffer.
+            let start = self.stack.len();
+            for index in base..self.args.len() {
+                let value = self.args[index];
+                self.stack.push(value);
+            }
+            self.args.truncate(base);
+            let result = self.step_construct_from_source(
+                agent,
+                callee,
+                ConstructArgs::Stack { start, argc },
+                shared,
+            );
+            self.stack.truncate(start);
+            return result;
+        }
+        // A stack that cannot hold the argument region falls back to the
+        // owned copy (no stack growth under a pinned JIT buffer).
         let mut args_buf = [Value::Undefined; 3];
         let args: std::borrow::Cow<'_, [Value]> = if argc <= args_buf.len() {
             args_buf[..argc].copy_from_slice(&self.args[base..]);
@@ -11181,12 +11372,11 @@ impl Vm {
     }
 
     /// The construct core over an argument slice: the interpreter's
-    /// `Step::Construct` (its vector detached by `step_construct_impl`) and the
-    /// JIT's fused `construct_args` helper. Every lane below may allocate
-    /// before the arguments are stored (the leaf lane's `this` allocation, the
-    /// certified lane's frame setup, the general lane's env records), and the
-    /// `args` slice is a Rust buffer the collector cannot see, so root the
-    /// callee and the arguments for the whole core.
+    /// `Step::Construct` fallback and the JIT's fused `construct_args` helper.
+    /// Every lane below may allocate before the arguments are stored (the leaf
+    /// lane's `this` allocation, the certified lane's frame setup, the general
+    /// lane's env records), and a slice `args` is a Rust buffer the collector
+    /// cannot see, so root the callee and the arguments for the whole core.
     pub(crate) fn step_construct_from_args(
         &mut self,
         agent: &mut Agent,
@@ -11194,9 +11384,24 @@ impl Vm {
         args: &[Value],
         shared: Option<(*mut std::os::raw::c_void, usize)>,
     ) -> Result<Value, JsError> {
+        self.step_construct_from_source(agent, callee, ConstructArgs::Slice(args), shared)
+    }
+
+    /// The shared construct core over either an external slice or an existing
+    /// `Vm::stack` argument range.
+    fn step_construct_from_source(
+        &mut self,
+        agent: &mut Agent,
+        callee: Value,
+        args: ConstructArgs<'_>,
+        shared: Option<(*mut std::os::raw::c_void, usize)>,
+    ) -> Result<Value, JsError> {
         let mut construct_roots = crux::heap::RootScope::new();
         construct_roots.root(&callee);
-        construct_roots.root_slice(args);
+        if let ConstructArgs::Slice(slice) = args {
+            construct_roots.root_slice(slice);
+        }
+        let args_len = args.len();
         if self.can_inline_leaf()
             && let ValueKind::Function(function) = callee.kind()
             && matches!(function.kind, crux::function::FunctionKind::EcmaScript)
@@ -11227,36 +11432,62 @@ impl Vm {
             // nested frame on the CALLER's Vm — no `function::construct`
             // pooled-Vm take/reset, `ExecutionContext` push, or
             // `run_compiled_body` per construct (the construct mirror of the
-            // call lane). The arguments are rooted on `vm.stack` for the
-            // window (a local slice is invisible to the collector), then
-            // dropped once the lane has filled its frame.
-            let push_at = self.stack.len();
+            // call lane). Stack-resident arguments are already traced/rooted;
+            // an external slice is copied onto `vm.stack` for the window and
+            // truncated after the lane.
+            let mut args_start = 0usize;
+            let mut pushed_at = None;
             let mut lane = Ok(None);
-            if push_at + args.len() <= self.stack_cap {
-                self.stack.extend_from_slice(args);
-                // SAFETY: the args were just pushed at `push_at`, and the
-                // caller's region reserved the stack to `stack_cap` so the
-                // lane's `resize` cannot reallocate under this pointer.
-                let args_ptr = unsafe { self.stack.as_ptr().add(push_at) } as *const u64;
+            let can_lane = match args {
+                ConstructArgs::Stack { start, argc } => {
+                    args_start = start;
+                    argc == args_len && start.saturating_add(argc) <= self.stack.len()
+                }
+                ConstructArgs::Slice(slice) => {
+                    let push_at = self.stack.len();
+                    if push_at.saturating_add(slice.len()) <= self.stack_cap {
+                        self.stack.extend_from_slice(slice);
+                        args_start = push_at;
+                        pushed_at = Some(push_at);
+                        true
+                    } else {
+                        false
+                    }
+                }
+            };
+            if can_lane {
+                // SAFETY: the argument slots are live on `vm.stack` at
+                // `args_start`, and the caller's region reserved the stack to
+                // `stack_cap` so the lane's `resize` cannot reallocate under
+                // this pointer.
+                let args_ptr = unsafe { self.stack.as_ptr().add(args_start) } as *const u64;
                 let ctx = unsafe { &mut *(ctx_ptr as *mut crate::jit::JitCallContext) };
-                lane =
-                    crate::jit::certified_construct_lane(ctx, callee.bits(), args_ptr, args.len());
+                lane = crate::jit::certified_construct_lane(ctx, callee.bits(), args_ptr, args_len);
             }
             return match lane {
                 Ok(Some(bits)) => {
-                    self.stack.truncate(push_at);
+                    if let Some(push_at) = pushed_at {
+                        self.stack.truncate(push_at);
+                    }
                     Ok(Value::from_bits(bits))
                 }
                 Ok(None) => {
-                    self.stack.truncate(push_at);
+                    if let Some(push_at) = pushed_at {
+                        self.stack.truncate(push_at);
+                    }
                     match self.run_nested_construct(agent, &callee, args) {
                         Ok(Some(value)) => Ok(value),
-                        Ok(None) => crate::function::construct(agent, &callee, args, &callee),
+                        Ok(None) => {
+                            let slice = args.slice(self);
+                            crate::function::construct(agent, &callee, slice, &callee)
+                        }
                         Err(error) => Err(error),
                     }
                 }
                 Err(error) => {
-                    self.stack.truncate(push_at);
+                    if let Some(push_at) = pushed_at {
+                        self.stack.truncate(push_at);
+                    }
                     Err(error)
                 }
             };
@@ -11279,7 +11510,10 @@ impl Vm {
             // happens only for the intrinsic the chain matches by identity),
             // and the single-realm guard preserves the cross-realm owning-
             // realm push.
-            return ctor(agent, &callee, args, &callee);
+            return match args {
+                ConstructArgs::Slice(slice) => ctor(agent, &callee, slice, &callee),
+                ConstructArgs::Stack { .. } => ctor(agent, &callee, args.slice(self), &callee),
+            };
         }
         match self.run_nested_construct(agent, &callee, args) {
             Ok(Some(value)) => return Ok(value),
@@ -11292,7 +11526,11 @@ impl Vm {
         if resumable {
             agent.set_pause_ticket(true);
         }
-        let result = crate::function::construct(agent, &callee, args, &callee);
+        let slice = match args {
+            ConstructArgs::Slice(slice) => slice,
+            ConstructArgs::Stack { start, argc } => &self.stack[start..start + argc],
+        };
+        let result = crate::function::construct(agent, &callee, slice, &callee);
         if resumable {
             agent.clear_pause_ticket();
         }
@@ -11301,10 +11539,9 @@ impl Vm {
 
     /// The plain-argument construct path (`ConstructFast`): the callee and
     /// `argc` arguments are on the value stack as `[..., callee, arg1..argN]`.
-    /// The arguments are copied into a stack buffer (the construct core may
-    /// push onto or reallocate `self.stack`, so a slice into it would dangle;
-    /// the buffer avoids the vector form's `split_off` allocation) and the
-    /// shared construct core replaces the whole region with the result.
+    /// The stack argument range is passed straight to the shared construct
+    /// core (no `[Value; 64]`/Vec copy); the callee/args region is replaced
+    /// with the result.
     pub(crate) fn do_construct_fast(
         &mut self,
         agent: &mut Agent,
@@ -11315,17 +11552,7 @@ impl Vm {
         let n = self.stack.len();
         let callee_index = n - argc - 1;
         let callee = self.stack[callee_index];
-        let mut args_buf: std::mem::MaybeUninit<[Value; FAST_CALL_MAX_ARGS]> =
-            std::mem::MaybeUninit::uninit();
-        let args: std::borrow::Cow<'_, [Value]> = if argc <= FAST_CALL_MAX_ARGS {
-            std::borrow::Cow::Borrowed(Self::copy_args_to_uninit(
-                &mut args_buf,
-                &self.stack[callee_index + 1..n],
-            ))
-        } else {
-            std::borrow::Cow::Owned(self.stack[callee_index + 1..n].to_vec())
-        };
-        self.stack.truncate(callee_index);
+        let arg_start = callee_index + 1;
         // A `new` whose body runs on a `Vm` of its own can be parked and
         // resumed, so this step declares it parkable, the same way the vector
         // `Step::Construct` does.
@@ -11333,10 +11560,19 @@ impl Vm {
         if resumable {
             agent.set_pause_ticket(true);
         }
-        let result = self.step_construct_from_args(agent, callee, &args, None);
+        let result = self.step_construct_from_source(
+            agent,
+            callee,
+            ConstructArgs::Stack {
+                start: arg_start,
+                argc,
+            },
+            None,
+        );
         if resumable {
             agent.clear_pause_ticket();
         }
+        self.stack.truncate(callee_index);
         match result {
             Ok(result) => {
                 self.stack.push(result);
@@ -11772,30 +12008,42 @@ impl Vm {
                 format!("{what} must be called on a function"),
             ));
         }
-        // The argument region is copied out before the region is rebuilt (a
-        // truncate would otherwise alias the borrow); `FAST_CALL_MAX_ARGS`
-        // caps the fast form, so the small buffer always fits.
-        let mut args = [Value::Undefined; FAST_CALL_MAX_ARGS];
-        args[..argc].copy_from_slice(&self.stack[arg_start..n]);
+        let base = arg_start - 2;
+        let this_arg = if argc >= 1 {
+            self.stack[arg_start]
+        } else {
+            Value::Undefined
+        };
         match kind {
             ApplyKind::Call => {
-                // `f.call(thisArg, a, b, ...)`: `this` is args[0], the
+                // `f.call(thisArg, a, b, ...)`: `this` is thisArg, the
                 // direct call's arguments are the rest (spec 20.2.3.4
-                // steps 5-6).
-                let rest = if argc > 1 { &args[1..argc] } else { &args[..0] };
-                self.stack.truncate(arg_start - 2);
-                self.stack.push(args[0]);
-                self.stack.push(callee);
-                self.stack.extend_from_slice(rest);
-                self.do_call_fast(agent, argc.saturating_sub(1), false)
+                // steps 5-6). The region is rewritten in place:
+                // `[f, apply, thisArg, a1..]` -> `[thisArg, f, a1..]`.
+                if argc == 0 {
+                    self.stack[base] = Value::Undefined;
+                    self.stack[base + 1] = callee;
+                    return self.do_call_fast(agent, 0, false);
+                }
+                self.stack[base] = this_arg;
+                self.stack[base + 1] = callee;
+                if argc > 1 {
+                    self.stack.copy_within(base + 3..n, base + 2);
+                }
+                self.stack.truncate(n - 1);
+                self.do_call_fast(agent, argc - 1, false)
             }
             ApplyKind::Apply => {
-                let arg_array = if argc >= 2 { args[1] } else { Value::Undefined };
+                let arg_array = if argc >= 2 {
+                    self.stack[arg_start + 1]
+                } else {
+                    Value::Undefined
+                };
                 if matches!(arg_array.kind(), ValueKind::Undefined | ValueKind::Null) {
                     // spec 20.2.3.2 step 2: a nullish argArray calls with
                     // no arguments.
-                    self.stack.truncate(arg_start - 2);
-                    self.stack.push(args[0]);
+                    self.stack.truncate(base);
+                    self.stack.push(this_arg);
                     self.stack.push(callee);
                     return self.do_call_fast(agent, 0, false);
                 }
@@ -11820,8 +12068,8 @@ impl Vm {
                             && elements[..length].iter().all(|value| !value.is_hole())
                     };
                     if fit {
-                        self.stack.truncate(arg_start - 2);
-                        self.stack.push(args[0]);
+                        self.stack.truncate(base);
+                        self.stack.push(this_arg);
                         self.stack.push(callee);
                         {
                             let elements = slots.elements();
@@ -11846,30 +12094,32 @@ impl Vm {
                 {
                     let mut roots = crux::heap::RootScope::new();
                     roots.root_value(arg_array);
-                    let base = arg_start - 2;
                     self.stack.truncate(base);
-                    self.stack.push(args[0]);
+                    self.stack.push(this_arg);
                     self.stack.push(callee);
                     if obj.arguments_fast_extend_read(read, &mut self.stack) {
                         drop(roots);
                         return self.do_call_fast(agent, read.len(), false);
                     }
-                    // Defensive restore: no user code runs between validation
-                    // and append, so a decline here is unreachable; still keep
-                    // the fallback's pre-call stack contract exact.
-                    self.stack.truncate(base);
-                    self.stack.push(callee);
-                    self.stack.push(resolved);
-                    self.stack.extend_from_slice(&args[..argc]);
+                    // Defensive: no user code runs between validation and
+                    // append, so a decline here is unreachable; continue with
+                    // the spec list path from the already-rebuilt call site.
+                    let arg_list =
+                        crate::builtins::function::create_list_from_array_like(agent, &arg_array)?;
+                    self.stack.extend_from_slice(&arg_list);
+                    drop(roots);
+                    return self.do_call_fast(agent, arg_list.len(), false);
                 }
                 // The list lives in a local the stack scan cannot see only
                 // until the extend below roots the values on the scanned
                 // stack; `create_list_from_array_like` suppresses stress for
-                // the build itself (mirroring the apply builtin).
+                // the build itself (mirroring the apply builtin). Keep the
+                // original call region (which roots `arg_array`) intact until
+                // the list is built.
                 let arg_list =
                     crate::builtins::function::create_list_from_array_like(agent, &arg_array)?;
-                self.stack.truncate(arg_start - 2);
-                self.stack.push(args[0]);
+                self.stack.truncate(base);
+                self.stack.push(this_arg);
                 self.stack.push(callee);
                 self.stack.extend_from_slice(&arg_list);
                 self.do_call_fast(agent, arg_list.len(), false)
@@ -11924,12 +12174,15 @@ impl Vm {
                 "TailCall without an argument boundary".into(),
             )
         })?;
-        let args = self.args.split_off(base);
-        let argc = args.len();
+        let argc = self.args.len() - base;
         let keep = self.stack.len();
         self.stack.push(this);
         self.stack.push(callee);
-        self.stack.extend(args);
+        for index in base..self.args.len() {
+            let value = self.args[index];
+            self.stack.push(value);
+        }
+        self.args.truncate(base);
         let n = self.stack.len();
         match self.tail_call_shared(agent, this, callee, argc, n - argc, keep, direct_eval, body)? {
             TailOutcome::Returned(outcome) => Ok(outcome),
@@ -12228,11 +12481,13 @@ impl Vm {
             self.current_function = Some(Value::Function(*function));
             if let Some(floor) = nested_floor {
                 self.carve_nested_frame(floor, scope, args, this_value)?;
-            } else if scope.frame_size > 0 {
-                self.setup_frame(scope, args);
-            }
-            if scope.arguments_slot.is_some() {
-                self.call_args = args.to_vec();
+            } else {
+                if scope.frame_size > 0 {
+                    self.setup_frame(scope, args);
+                }
+                if scope.arguments_slot.is_some() {
+                    self.set_legacy_call_args(args);
+                }
             }
             if nested_floor.is_none()
                 && let (Some(slot), Some(tv)) = (scope.this_slot, this_value)
@@ -12399,8 +12654,13 @@ impl Vm {
         self.body_context = Some(env);
         if let Some(floor) = nested_floor {
             self.carve_nested_frame(floor, scope, args, None)?;
-        } else if scope.frame_size > 0 {
-            self.setup_frame(scope, args);
+        } else {
+            if scope.frame_size > 0 {
+                self.setup_frame(scope, args);
+            }
+            if scope.arguments_slot.is_some() {
+                self.set_legacy_call_args(args);
+            }
         }
         self.ip = 0;
         Ok(())
@@ -12833,30 +13093,19 @@ impl Vm {
         } else {
             self.stack.len() - argc
         };
-        // Cut 50: the leaf-inline argument copy. The fast `CallFast` form
-        // caps at `FAST_CALL_MAX_ARGS`, and the JIT's vector-form `call_vector`
-        // routes any count through `do_call_fast` too — so a count beyond the
-        // small stack buffer falls back to a function-scoped Vec (mirrors the
-        // construct path's Cow, minus the borrow-lifetime dance: the leaf run
-        // below borrows the chosen buffer, so both must outlive it). Only the
-        // copied prefix is ever read, so the buffer stays uninitialized (see
-        // `copy_args_to_uninit`).
-        let mut args_buf: std::mem::MaybeUninit<[Value; FAST_CALL_MAX_ARGS]> =
-            std::mem::MaybeUninit::uninit();
-        let args_owned: Vec<Value>;
         let completion = if let Some(ops) = ir.leaf_ops.as_deref() {
             // Cut 35 slice 23: at a fused call-store site, a register leaf
             // whose params are exactly the frame, all present, and never
             // assigned reads them straight from the caller's frame slots
             // (`LeafFrame::CallerSlots` — no push, no aliased stack
             // region; the fused step already TDZ-checked the slots).
-            // Everything else materializes the args and runs the normal
-            // frame path (Alias or Pushed) below.
+            // Everything else runs on the stack-resident argument region
+            // (aliased or carved), with no argument-buffer copy.
             let frame = if let Some(base) = caller_arg_base
                 && scope.args_alias
                 && argc == scope.frame_size
             {
-                LeafFrame::CallerSlots { base }
+                LeafFrame::CallerSlots { base, argc }
             } else {
                 if let Some(base) = caller_arg_base {
                     for i in 0..argc {
@@ -12869,27 +13118,24 @@ impl Vm {
                 // every frame slot is a present parameter (no `this` slot,
                 // no var/TDZ slots): `f(x)`, `f(x, y)` with all args
                 // supplied — no argument copy, no frame push. Otherwise
-                // push the frame from the copied arguments.
+                // carve the frame from the stack region directly.
                 let arg_base = (scope.this_slot.is_none()
                     && scope.frame_size == scope.arity
                     && argc >= scope.frame_size)
                     .then_some(arg_start);
                 if let Some(base) = arg_base {
-                    LeafFrame::Alias(base)
+                    LeafFrame::Alias { base, argc }
                 } else {
-                    let args: &[Value] = if argc <= FAST_CALL_MAX_ARGS {
-                        Self::copy_args_to_uninit(&mut args_buf, &self.stack[arg_start..n])
-                    } else {
-                        args_owned = self.stack[arg_start..n].to_vec();
-                        &args_owned[..]
-                    };
-                    LeafFrame::Pushed(args)
+                    LeafFrame::Stack {
+                        base: arg_start,
+                        argc,
+                    }
                 }
             };
             self.run_leaf_regs(agent, ops, &ir, environment, this_value, frame)?
         } else {
             // Step-path leaf: materialize the fused site's args (if any),
-            // then the step body on the copied arguments.
+            // then carve the frame straight from the stack argument region.
             if let Some(base) = caller_arg_base {
                 for i in 0..argc {
                     self.stack.push(*self.frame_get(base + i));
@@ -12897,45 +13143,22 @@ impl Vm {
             }
             let n = self.stack.len();
             let arg_start = n - argc;
-            let args: &[Value] = if argc <= FAST_CALL_MAX_ARGS {
-                Self::copy_args_to_uninit(&mut args_buf, &self.stack[arg_start..n])
-            } else {
-                args_owned = self.stack[arg_start..n].to_vec();
-                &args_owned[..]
-            };
-            self.run_leaf_body(agent, &ir, environment, strict, this_value, args)?
+            self.run_leaf_body(
+                agent,
+                &ir,
+                environment,
+                strict,
+                this_value,
+                FrameArgs::Stack {
+                    start: arg_start,
+                    argc,
+                },
+            )?
         };
         let result = Self::leaf_completion_result(completion)?;
         self.stack.truncate(pre_call - below);
         self.stack.push(result);
         Ok(())
-    }
-
-    /// The leaf-inline argument buffer: copy `src` into the head of `buf` and
-    /// return it. Only that prefix is ever read (`setup_frame` and
-    /// `run_leaf_regs` address arguments through `get`), so the rest of `buf`
-    /// stays uninitialized: zeroing all `FAST_CALL_MAX_ARGS` (64) entries
-    /// wrote 512 bytes per inlined call, which cost more than the callee's
-    /// whole body on the small-callee rows.
-    ///
-    /// An uninitialized word in the buffer is sound because the collector's
-    /// conservative stack scan only ever *adds* roots: a word is a candidate
-    /// only when it equals a live box's address exactly, so a stale word can
-    /// retain a live object, never free one or walk a bogus header.
-    #[inline]
-    fn copy_args_to_uninit<'a>(
-        buf: &'a mut std::mem::MaybeUninit<[Value; FAST_CALL_MAX_ARGS]>,
-        src: &[Value],
-    ) -> &'a [Value] {
-        debug_assert!(src.len() <= FAST_CALL_MAX_ARGS);
-        // SAFETY: the copy stays inside the `[Value; FAST_CALL_MAX_ARGS]`
-        // buffer (asserted above) and the returned slice covers exactly the
-        // bytes it wrote.
-        unsafe {
-            let ptr = buf.as_mut_ptr().cast::<Value>();
-            std::ptr::copy_nonoverlapping(src.as_ptr(), ptr, src.len());
-            std::slice::from_raw_parts(ptr, src.len())
-        }
     }
 
     /// Run an already-resolved leaf entry at a call site whose `[this, callee,
@@ -13284,14 +13507,6 @@ impl Vm {
             self.strict = strict;
             let caller_chain_short = self.chain_short;
             self.chain_short = false;
-            let caller_call_args = if scope.arguments_slot.is_some() {
-                Some(std::mem::replace(
-                    &mut self.call_args,
-                    self.stack[pre_call..pre_call + argc].to_vec(),
-                ))
-            } else {
-                None
-            };
             self.ip = resume_ip;
             let outcome = self.run_inner_inner(agent, ir);
             self.ip = caller_ip;
@@ -13300,9 +13515,6 @@ impl Vm {
             self.loop_counter = caller_loop_counter;
             self.strict = caller_strict;
             self.chain_short = caller_chain_short;
-            if let Some(saved) = caller_call_args {
-                self.call_args = saved;
-            }
             debug_assert_eq!(self.pop_frame(), Some(frame));
             self.stack.truncate(pre_call - below);
             self.array_index_stack.truncate(array_index_stack_len);
@@ -15599,6 +15811,7 @@ mod frame_stack_tests {
             base: 0,
             len: 4,
             offset: 0,
+            args: FrameArgsLoc::None,
         };
         vm.push_frame(outer);
         assert_eq!(vm.current_frame(), Some(outer));
@@ -15610,6 +15823,7 @@ mod frame_stack_tests {
             base: 0,
             len: 4,
             offset: 2,
+            args: FrameArgsLoc::None,
         };
         vm.push_frame(overlay);
         assert_eq!(vm.current_frame(), Some(overlay));
@@ -15644,6 +15858,7 @@ mod frame_stack_tests {
             base: 0,
             len: 4,
             offset: 0,
+            args: FrameArgsLoc::None,
         });
         let stack_values = vm.frame_values();
         assert_eq!(stack_values.len(), 4);
@@ -15657,6 +15872,7 @@ mod frame_stack_tests {
             base: 0,
             len: 4,
             offset: 1,
+            args: FrameArgsLoc::None,
         });
         assert_eq!(vm.frame_get(0).bits(), vm.stack[1].bits());
         assert_eq!(vm.frame_values().len(), 3);
@@ -15683,6 +15899,7 @@ mod frame_stack_tests {
                 base: 0,
                 len: 4,
                 offset: 0,
+                args: FrameArgsLoc::None,
             }
         );
         assert_eq!(vm.stack.len(), 4);
@@ -15721,6 +15938,7 @@ mod frame_stack_tests {
             base: 0,
             len: 2,
             offset: 0,
+            args: FrameArgsLoc::None,
         };
         vm.push_frame(outer);
         vm.install_nested_floor(2);
@@ -15731,6 +15949,7 @@ mod frame_stack_tests {
             base: 2,
             len: 2,
             offset: 0,
+            args: FrameArgsLoc::None,
         };
         vm.push_frame(inner);
         vm.reset_nested(env, false, floor);
@@ -15744,6 +15963,126 @@ mod frame_stack_tests {
         assert_eq!(vm.frames.len(), 0);
         assert_eq!(vm.legacy_frame_offset, 0);
         assert!(vm.stack.is_empty());
+    }
+
+    #[test]
+    fn frame_argument_range_agrees_with_stack_after_arguments_and_nested_calls() {
+        let env = new_declarative_environment(None);
+        let mut vm = Vm::new(env, false);
+        let mut scope = scope_info(2, 2, None, vec![false, false]);
+        scope.arguments_slot = Some(0);
+
+        // A stack-backed argument range records (not copies) the caller slots.
+        vm.stack.extend_from_slice(&[number(1.0), number(2.0)]);
+        let outer = vm.carve_frame(&scope, FrameArgs::Stack { start: 0, argc: 2 }, None, false);
+        assert_eq!(outer.base, 2);
+        assert_eq!(outer.args, FrameArgsLoc::Stack { base: 0, count: 2 });
+        assert_eq!(vm.current_call_args(), &[number(1.0), number(2.0)]);
+        assert_eq!(vm.current_args_location().range(), Some((0, 2)));
+
+        // The values used to build an arguments object come from the same
+        // range the frame records.
+        let mut agent = Agent::new();
+        agent.initialize_host_defined_realm().unwrap();
+        let args_object =
+            crate::function::create_unmapped_arguments_object(&mut agent, vm.current_call_args())
+                .unwrap();
+        let object = crate::context::as_object(&args_object).expect("arguments is an object");
+        assert_eq!(
+            object.get(&crux::string::JsString::from_utf8("0")).unwrap(),
+            number(1.0)
+        );
+        assert_eq!(
+            object.get(&crux::string::JsString::from_utf8("1")).unwrap(),
+            number(2.0)
+        );
+
+        // A nested slice-argument frame (which copies its original arguments
+        // for an arguments-observing body) overlays the outer range; popping
+        // it restores the outer range exactly.
+        let inner = vm.carve_frame(
+            &scope,
+            FrameArgs::Slice(&[number(3.0), number(4.0)]),
+            None,
+            false,
+        );
+        assert_eq!(inner.args, FrameArgsLoc::Stack { base: 4, count: 2 });
+        assert_eq!(vm.current_call_args(), &[number(3.0), number(4.0)]);
+        assert_eq!(vm.pop_frame(), Some(inner));
+        assert_eq!(vm.current_args_location(), outer.args);
+        assert_eq!(vm.current_call_args(), &[number(1.0), number(2.0)]);
+
+        // A tail replacement (nested reset) pops the activation frame and
+        // truncates its stack segment; the outer frame's argument range stays
+        // inside the truncated stack and still reads its values.
+        vm.install_nested_floor(4);
+        let floor = vm.nested_floor.expect("nested floor installed");
+        let _tail = vm.carve_frame(
+            &scope,
+            FrameArgs::Slice(&[number(5.0), number(6.0)]),
+            None,
+            false,
+        );
+        vm.reset_nested(env, false, floor);
+        assert_eq!(vm.current_frame(), Some(outer));
+        assert_eq!(vm.stack.len(), 4);
+        assert_eq!(vm.current_args_location(), outer.args);
+        assert_eq!(vm.current_call_args(), &[number(1.0), number(2.0)]);
+
+        // `reset` drops the frames, stack and recorded arguments.
+        vm.reset(env, false);
+        assert_eq!(vm.current_args_location(), FrameArgsLoc::None);
+        assert!(vm.current_call_args().is_empty());
+    }
+
+    #[test]
+    fn legacy_stack_arguments_shadow_under_carved_frames_and_clear_on_reset() {
+        let env = new_declarative_environment(None);
+        let mut vm = Vm::new(env, false);
+        vm.set_legacy_call_args(&[number(7.0), number(8.0)]);
+        assert_eq!(
+            vm.current_args_location(),
+            FrameArgsLoc::Stack { base: 0, count: 2 }
+        );
+        assert_eq!(vm.current_call_args(), &[number(7.0), number(8.0)]);
+
+        let mut scope = scope_info(1, 1, None, vec![false]);
+        scope.arguments_slot = Some(0);
+        let mut stack_start = vm.stack.len();
+        vm.stack.extend_from_slice(&[number(9.0)]);
+        let frame = vm.carve_frame(
+            &scope,
+            FrameArgs::Stack {
+                start: stack_start,
+                argc: 1,
+            },
+            None,
+            false,
+        );
+        assert_eq!(vm.current_call_args(), &[number(9.0)]);
+        assert_eq!(vm.pop_frame(), Some(frame));
+        // The legacy activation's range is visible again after the frame pop.
+        assert_eq!(vm.current_call_args(), &[number(7.0), number(8.0)]);
+
+        stack_start = vm.stack.len();
+        let _ = stack_start;
+        vm.clear_legacy_call_args();
+        assert_eq!(vm.current_args_location(), FrameArgsLoc::None);
+        assert!(vm.current_call_args().is_empty());
+    }
+
+    #[test]
+    fn stack_args_range_validates_live_stack_pointers() {
+        let mut vm = Vm::new(new_declarative_environment(None), false);
+        vm.stack
+            .extend_from_slice(&[number(1.0), number(2.0), number(3.0)]);
+        let base = vm.stack.as_ptr();
+        assert_eq!(unsafe { vm.stack_args_range(base.add(1), 2) }, Some((1, 2)));
+        // A pointer naming a native local is not a stack range.
+        let local = [number(4.0), number(5.0)];
+        assert_eq!(vm.stack_args_range(local.as_ptr(), 2), None);
+        // A range past the live end is refused.
+        assert_eq!(unsafe { vm.stack_args_range(base.add(2), 2) }, None);
     }
 }
 
@@ -15966,5 +16305,139 @@ mod arguments_apply_tests {
             ),
             string("index:4:5|length:4:5")
         );
+    }
+
+    #[test]
+    fn arguments_object_preserves_mapped_unmapped_extra_missing_and_iterator_forms() {
+        assert_eq!(
+            value(
+                "var mapped = function (a, b) { arguments[0] = 9; \
+                     return [a, b, arguments.length, arguments[2]].join('|'); }; \
+                 var back = function (a) { a = 7; return arguments[0]; }; \
+                 var strict = function (a) { 'use strict'; arguments[0] = 9; \
+                     return a + ':' + arguments[0]; }; \
+                 var defaults = function (a = 1) { arguments[0] = 8; \
+                     return a + ':' + arguments[0]; }; \
+                 var sparse = function (a, b) { \
+                     return [arguments.length, a, b, arguments[0], arguments[1], arguments[2]].join('|'); }; \
+                 var iter = function () { var s = 0; for (var v of arguments) s = s * 10 + v; \
+                     return s + ':' + arguments.length; }; \
+                 var callee = function () { return arguments.callee === callee; }; \
+                 var strictCallee = false; \
+                 try { (function () { 'use strict'; return arguments.callee; })(); } \
+                 catch (e) { strictCallee = e instanceof TypeError; } \
+                 [mapped(1, 2, 3), back(1), strict(5), defaults(5), sparse(1), iter(1, 2, 3), \
+                  callee(), strictCallee].join(';')"
+            ),
+            string("9|2|3|3;7;5:9;5:8;1|1||1||;123:3;true;true")
+        );
+    }
+
+    #[test]
+    fn arguments_survive_gc_stress_across_nested_recursive_constructor_and_tail_calls() {
+        let mut agent = Agent::new();
+        agent.initialize_host_defined_realm().unwrap();
+        agent.set_gc_stress(true);
+        let result = agent
+            .run_script(
+                "function mk(v) { return { v: v }; } \
+                 function mapped(a, b) { \
+                     var args = arguments; \
+                     var junk = []; \
+                     for (var i = 0; i < 12; i++) junk.push(mk('j' + i)); \
+                     args[0] = mk(9); \
+                     return a.v + ':' + b.v + ':' + args.length + ':' + args[2].v; \
+                 } \
+                 function strictArgs(a) { \
+                     'use strict'; \
+                     var args = arguments; \
+                     var junk = []; \
+                     for (var i = 0; i < 12; i++) junk.push(mk('s' + i)); \
+                     args[0] = mk(7); \
+                     return a.v + ':' + args[0].v + ':' + args.length; \
+                 } \
+                 function nested(a) { \
+                     function inner(x) { return x.v + ':' + arguments.length; } \
+                     return inner(a) + ':' + arguments[0].v; \
+                 } \
+                 function Ctor(a) { \
+                     this.a = a; \
+                     this.n = arguments.length; \
+                     var junk = []; \
+                     for (var i = 0; i < 12; i++) junk.push(mk('c' + i)); \
+                     this.snap = function () { return this.a.v + ':' + this.n + ':' + arguments.length; }.bind(this); \
+                 } \
+                 function tail(n, acc) { \
+                     'use strict'; \
+                     if (n === 0) return acc + ':' + arguments.length + ':' + arguments[2]; \
+                     return tail(n - 1, acc + 1, 't'); \
+                 } \
+                 function recur(a, n) { \
+                     if (n === 0) return a + ':' + arguments.length; \
+                     return recur(a, n - 1); \
+                 } \
+                 [mapped(mk(1), mk(2), mk(3)), strictArgs(mk(4)), nested(mk(5)), \
+                  new Ctor(mk(6), mk(7)).snap(1), tail(3, 0), recur('r', 3)].join(';')",
+            )
+            .unwrap_or_else(|e| panic!("{:?} {e}", e.kind));
+        let text = match result.kind() {
+            ValueKind::String(s) => s.to_string_lossy(),
+            _ => panic!("expected string"),
+        };
+        assert_eq!(text, "9:2:3:3;4:7:1;5:1:5;6:2:1;3:3:t;r:2");
+    }
+
+    #[test]
+    fn arguments_forwarding_through_apply_spread_bound_and_proxy() {
+        assert_eq!(
+            value(
+                "var target = function (a, b) { \
+                     return [(this && this.v), a, b, arguments.length].join('|'); }; \
+                 var proxy = new Proxy(target, { \
+                     apply: function (t, th, args) { return Reflect.apply(t, th, args); } \
+                 }); \
+                 var bound = target.bind({ v: 6 }, 1); \
+                 var boundWide = target.bind({ v: 9 }, 1, 2); \
+                 [target.apply({ v: 4 }, [1, 2]), \
+                  target.call({ v: 5 }, 6, 7), \
+                  bound(2), \
+                  boundWide(3, 4), \
+                  proxy.apply({ v: 7 }, [1, 2]), \
+                  target.bind({ v: 8 })(...[3, 4])].join(';')"
+            ),
+            string("4|1|2|2;5|6|7|2;6|1|2|2;9|1|2|4;7|1|2|2;8|3|4|2")
+        );
+    }
+
+    #[test]
+    fn arguments_stay_correct_across_generator_and_async_suspension() {
+        assert_eq!(
+            value(
+                "function* gen(a) { var b = yield arguments.length; \
+                     return a + ':' + b + ':' + arguments[0]; } \
+                 var it = gen(1, 2); \
+                 it.next().value + ';' + it.next('z').value"
+            ),
+            string("2;1:z:1")
+        );
+        let mut agent = Agent::new();
+        agent.initialize_host_defined_realm().unwrap();
+        agent.set_gc_stress(true);
+        agent
+            .run_script(
+                "var out = ''; \
+                 async function af(a) { \
+                     var args = arguments; \
+                     var junk = []; \
+                     for (var i = 0; i < 8; i++) junk.push({ i: i }); \
+                     await 0; \
+                     out = a + ':' + args.length + ':' + args[0] + ':' + arguments[1]; \
+                 } \
+                 af('x', 2)",
+            )
+            .unwrap();
+        agent.run_jobs().unwrap();
+        let out = agent.run_script("out").unwrap();
+        assert_eq!(out, string("x:2:x:2"));
     }
 }

@@ -3250,9 +3250,11 @@ impl Vm {
             }
             Step::CreateArguments { slot, mapped } => {
                 // Cut 3 continuation: the strict body's unmapped
-                // arguments object, built from the call's arguments; a
-                // sloppy simple-param body gets the mapped object
-                // aliasing its formals through the capture context.
+                // arguments object, built from the activation's
+                // frame-resident argument range; a sloppy simple-param body
+                // gets the mapped object aliasing its formals through the
+                // capture context.
+                let args = self.current_call_args();
                 let value = match mapped {
                     Some(formals) => {
                         let func = agent
@@ -3264,14 +3266,12 @@ impl Vm {
                         crate::function::create_mapped_arguments_object(
                             agent,
                             func,
-                            &self.call_args,
+                            args,
                             &formals,
                             self.lexical_env,
                         )?
                     }
-                    None => {
-                        crate::function::create_unmapped_arguments_object(agent, &self.call_args)?
-                    }
+                    None => crate::function::create_unmapped_arguments_object(agent, args)?,
                 };
                 *self.frame_get_mut(*slot) = value;
                 // The legacy `Function.prototype.arguments` accessor serves

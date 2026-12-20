@@ -3579,19 +3579,34 @@ fn self_call_inline(ctx: &mut JitCallContext, args: *mut u64, argc: u64) -> Opti
     // cache for this same body.
     let entry = entry_from_word(ctx.self_entry);
     let argc = argc as usize;
+    let args_ptr = args as *const Value;
+    let stack_args = unsafe {
+        let vm = &*ctx.vm;
+        if argc == 0 {
+            Some((vm.stack.len(), 0))
+        } else {
+            vm.stack_args_range(args_ptr, argc)
+        }
+    };
     // SAFETY: the JIT passes a pointer into its own live stack buffer with
     // `argc` slots (the machine code is suspended for this synchronous call).
-    let args = unsafe { std::slice::from_raw_parts(args as *const Value, argc) };
+    let args = unsafe { std::slice::from_raw_parts(args_ptr, argc) };
     let frame_len = scope.frame_size;
     let buf_len = frame_len + ctx.self_stack_usage as usize + JIT_STACK_SLACK + JIT_INLINE_HEADROOM;
+    let copy_args = stack_args.is_none() && argc > 0;
+    let arg_slots = if copy_args { argc } else { 0 };
     // C0c: the nested frame/working region is a `vm.stack` segment above the
     // caller's own region (which reserved the stack to `stack_cap`, so the
     // `resize` below cannot reallocate under either run's baked pointers). A
     // nest that would exceed the cap falls back to the funnel instead.
     let (buf_base, frame, saved_scratch) = unsafe {
         let vm = &mut *ctx.vm;
-        let base = vm.stack.len();
-        if base + buf_len > vm.stack_cap {
+        let original_base = vm.stack.len();
+        if original_base
+            .saturating_add(arg_slots)
+            .saturating_add(buf_len)
+            > vm.stack_cap
+        {
             return None;
         }
         // The per-activation scratch registers must not leak either way: a
@@ -3601,6 +3616,17 @@ fn self_call_inline(ctx: &mut JitCallContext, args: *mut u64, argc: u64) -> Opti
         // records the stack top (this segment's base) so `restore_scratch`
         // unwinds the segment along with the other cursors.
         let scratch = vm.save_scratch();
+        let base = if copy_args {
+            let slot = vm.stack.len();
+            let ptr = vm.stack.as_mut_ptr().add(slot);
+            for (index, value) in args.iter().enumerate() {
+                ptr.add(index).write(*value);
+            }
+            vm.stack.set_len(slot + argc);
+            slot + argc
+        } else {
+            original_base
+        };
         let target = base + buf_len;
         let cap = vm.stack_cap.max(target);
         if vm.stack.capacity() < cap {
@@ -3624,10 +3650,24 @@ fn self_call_inline(ctx: &mut JitCallContext, args: *mut u64, argc: u64) -> Opti
             slots.add(slot).write(Value::Undefined);
         }
         vm.stack.set_len(target);
+        let args_loc = if let Some((start, count)) = stack_args {
+            crate::frame::FrameArgsLoc::Stack {
+                base: start as u32,
+                count: count as u32,
+            }
+        } else if copy_args {
+            crate::frame::FrameArgsLoc::Stack {
+                base: original_base as u32,
+                count: argc as u32,
+            }
+        } else {
+            crate::frame::FrameArgsLoc::None
+        };
         let frame = Frame {
             base: base as u32,
             len: frame_len as u32,
             offset: 0,
+            args: args_loc,
         };
         vm.push_frame(frame);
         (base, frame, scratch)
@@ -3848,9 +3888,22 @@ fn certified_lane_inline<const CONSTRUCT: bool>(
     };
     lane_stats::lap(&mut mark, lane_stats::PH_LOOKUP);
     let argc = argc as usize;
+    let args_ptr = args as *const Value;
+    // Locate the argument block before the frame is carved: the compiled
+    // caller's operand area is a `vm.stack` segment, so the common pointer is
+    // already a live stack range (traced with the Vm). A pointer outside the
+    // stack is copied into the new frame segment below its slots.
+    let stack_args = unsafe {
+        let vm = &*ctx.vm;
+        if argc == 0 {
+            Some((vm.stack.len(), 0))
+        } else {
+            vm.stack_args_range(args_ptr, argc)
+        }
+    };
     // SAFETY: the JIT passes a pointer into its own live stack buffer with
     // `argc` slots (the machine code is suspended for this synchronous call).
-    let args = unsafe { std::slice::from_raw_parts(args as *const Value, argc) };
+    let args = unsafe { std::slice::from_raw_parts(args_ptr, argc) };
     let buf_len = frame_len + stack_usage + JIT_STACK_SLACK + JIT_INLINE_HEADROOM;
     // OrdinaryCallBindThis (spec 10.2.1.1) into the callee's `this` slot — the
     // same bind `setup_certified_frame` is handed by `ordinary_call`: strict
@@ -3909,6 +3962,8 @@ fn certified_lane_inline<const CONSTRUCT: bool>(
     // `handlers` cannot touch those stacks (the gate), so the common call keeps
     // the one-length fast path.
     let callee_control = !body.handlers.is_empty();
+    let copy_args = stack_args.is_none() && argc > 0;
+    let arg_slots = if copy_args { argc } else { 0 };
     let (scratch, saved, control_free, buf_base) = unsafe {
         let vm = &mut *ctx.vm;
         let base = vm.stack.len();
@@ -3916,7 +3971,7 @@ fn certified_lane_inline<const CONSTRUCT: bool>(
         // region, which reserved the stack to `stack_cap` so the `resize`
         // below cannot reallocate under either run's baked pointers. A nest
         // that would exceed the cap falls back to the funnel.
-        if base + buf_len > vm.stack_cap {
+        if base.saturating_add(arg_slots).saturating_add(buf_len) > vm.stack_cap {
             return Ok(None);
         }
         let control_free = if callee_control {
@@ -3948,6 +4003,21 @@ fn certified_lane_inline<const CONSTRUCT: bool>(
     lane_stats::lap(&mut mark, lane_stats::PH_SCRATCH);
     let frame = unsafe {
         let vm = &mut *ctx.vm;
+        let original_base = buf_base;
+        let buf_base = if copy_args {
+            // The incoming pointer was outside `vm.stack` (a host or native
+            // buffer): reserve the original arguments at the caller's stack
+            // top so the frame records a live, traced stack range.
+            let slot = vm.stack.len();
+            let ptr = vm.stack.as_mut_ptr().add(slot);
+            for (index, value) in args.iter().enumerate() {
+                ptr.add(index).write(*value);
+            }
+            vm.stack.set_len(slot + argc);
+            slot + argc
+        } else {
+            original_base
+        };
         // The caller's compiled activation pinned `vm.stack` to `stack_cap`
         // (`run_jit_body`/`run_jit_leaf`/`run_inner`), so extending the stack
         // to `buf_base + buf_len` cannot reallocate the backing buffer under
@@ -3988,15 +4058,29 @@ fn certified_lane_inline<const CONSTRUCT: bool>(
             slots.add(slot).write(Value::Undefined);
         }
         vm.stack.set_len(target);
+        let args_loc = if let Some((start, count)) = stack_args {
+            crate::frame::FrameArgsLoc::Stack {
+                base: start as u32,
+                count: count as u32,
+            }
+        } else if copy_args {
+            crate::frame::FrameArgsLoc::Stack {
+                base: original_base as u32,
+                count: argc as u32,
+            }
+        } else {
+            crate::frame::FrameArgsLoc::None
+        };
         let frame = Frame {
             base: buf_base as u32,
             len: frame_len as u32,
             offset: 0,
+            args: args_loc,
         };
         vm.push_frame(frame);
         frame
     };
-    let buf_ptr = unsafe { (&mut *ctx.vm).stack.as_mut_ptr().add(buf_base) };
+    let buf_ptr = unsafe { (&mut *ctx.vm).stack.as_mut_ptr().add(frame.base as usize) };
     lane_stats::lap(&mut mark, lane_stats::PH_RESIZE);
     lane_stats::lap(&mut mark, lane_stats::PH_FILL);
     let frame_ptr = buf_ptr as *mut c_void;
@@ -4013,18 +4097,9 @@ fn certified_lane_inline<const CONSTRUCT: bool>(
         ZERO_INTRINSIC_BITS.as_ptr()
     };
     // The frame-reading Rust helpers (`builder_bind`/`builder_store`,
-    // `create_function_decl`) resolve `frame_get` through the pushed frame.
-    // An unmapped-`arguments` body reads the call's argument slice through
-    // `Vm::call_args`, so set that too (mirroring `run_leaf_body`); the mapped
-    // (sloppy) form is refused by the gate.
-    let saved_call_args = unsafe {
-        let vm = &mut *ctx.vm;
-        if scope.arguments_slot.is_some() {
-            Some(std::mem::replace(&mut vm.call_args, args.to_vec()))
-        } else {
-            None
-        }
-    };
+    // `create_function_decl`) resolve `frame_get` through the pushed frame;
+    // `Step::CreateArguments` reads the activation's frame-recorded argument
+    // range (set above) through `Vm::current_call_args`.
     let global_bits = Value::Object(global).bits();
     // The realm's %String.prototype% word is a per-run snapshot the compiled
     // string member read keys its cell by. A callee in the CALLER's realm
@@ -4129,9 +4204,6 @@ fn certified_lane_inline<const CONSTRUCT: bool>(
     unsafe {
         let vm = &mut *ctx.vm;
         debug_assert_eq!(vm.pop_frame(), Some(frame));
-        if let Some(call_args) = saved_call_args {
-            vm.call_args = call_args;
-        }
         (
             vm.lexical_env,
             vm.body_context,
@@ -6079,11 +6151,14 @@ extern "C" fn call_vector(ctx: *mut c_void, this: u64, callee: u64, direct_eval:
             );
         }
     };
-    let args = vm.args.split_off(base);
-    let argc = args.len();
+    let argc = vm.args.len() - base;
     vm.stack.push(Value::from_bits(this));
     vm.stack.push(Value::from_bits(callee));
-    vm.stack.extend(args);
+    for index in base..vm.args.len() {
+        let value = vm.args[index];
+        vm.stack.push(value);
+    }
+    vm.args.truncate(base);
     // The vector form now routes through the SAME fast-form core as a
     // `CallFast` site: `do_call_fast`'s `fast_call_core` handles the
     // certified-leaf inline run (JIT `run_jit_leaf` or the interpreter's
@@ -7982,6 +8057,7 @@ extern "C" fn create_arguments(ctx: *mut c_void, step: u64) -> u64 {
             ),
         );
     };
+    let args = vm.current_call_args();
     let value = match mapped {
         Some(formals) => {
             let func = match agent.running_context() {
@@ -7992,7 +8068,7 @@ extern "C" fn create_arguments(ctx: *mut c_void, step: u64) -> u64 {
             match crate::function::create_mapped_arguments_object(
                 agent,
                 func,
-                &vm.call_args,
+                args,
                 &formals,
                 vm.lexical_env,
             ) {
@@ -8000,7 +8076,7 @@ extern "C" fn create_arguments(ctx: *mut c_void, step: u64) -> u64 {
                 Err(error) => return slow_error(ctx, error),
             }
         }
-        None => match crate::function::create_unmapped_arguments_object(agent, &vm.call_args) {
+        None => match crate::function::create_unmapped_arguments_object(agent, args) {
             Ok(value) => value,
             Err(error) => return slow_error(ctx, error),
         },
@@ -9425,11 +9501,13 @@ pub(crate) fn run_jit_body(
         // A nested activation's tail replacement re-carved the callee's frame
         // on `vm.stack` at the activation's preserve-floor (so a stack frame is
         // installed) and `reset_nested` already dropped the old frame and
-        // working region; truncating to `work_base` (the OLD frame top) would
-        // cut a wider new frame. A top-level or env-path replacement leaves the
-        // frame stack empty and the reset already emptied or truncated the
-        // stack, so the old truncate is a no-op there.
-        if vm.current_frame().is_none() {
+        // working region; trimming to `work_base` (the OLD stack top) would cut
+        // a wider new frame. A top-level replacement leaves the reset's legacy
+        // argument prefix (or an empty stack) in place, so only trim an
+        // argument-free legacy frame region.
+        if vm.current_frame().is_none()
+            && vm.current_args_location() == crate::frame::FrameArgsLoc::None
+        {
             vm.stack.truncate(work_base);
         }
         return Ok(JitRunOutcome::TailReplaced);
@@ -9448,6 +9526,7 @@ pub(crate) fn run_jit_body(
         let depth = (ctx.suspend_sp as usize).saturating_sub(base) / std::mem::size_of::<Value>();
         vm.stack.copy_within(work_base..work_base + depth, 0);
         vm.stack.truncate(depth);
+        vm.clear_legacy_call_args();
         return Ok(JitRunOutcome::Suspended(suspension));
     }
     if result == DISPATCH_DEOPT {
@@ -9757,7 +9836,11 @@ pub(crate) fn run_jit_resume(
         return Err(ctx.error.take().expect("a pending JIT error is present"));
     }
     if ctx.tail {
-        vm.stack.truncate(work_base);
+        if vm.current_frame().is_none()
+            && vm.current_args_location() == crate::frame::FrameArgsLoc::None
+        {
+            vm.stack.truncate(work_base);
+        }
         return Ok(JitRunOutcome::TailReplaced);
     }
     if result == DISPATCH_SUSPEND {
@@ -9771,6 +9854,7 @@ pub(crate) fn run_jit_resume(
         let depth = (ctx.suspend_sp as usize).saturating_sub(base) / std::mem::size_of::<Value>();
         vm.stack.copy_within(work_base..work_base + depth, 0);
         vm.stack.truncate(depth);
+        vm.clear_legacy_call_args();
         return Ok(JitRunOutcome::Suspended(suspension));
     }
     vm.stack.truncate(work_base);

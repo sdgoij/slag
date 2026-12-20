@@ -2408,7 +2408,8 @@ impl CompiledBody {
     /// The certified-callee lane's gate. It is the self gate **minus** the
     /// `this` and `arguments` requirements — the lane binds
     /// `OrdinaryCallBindThis` into the frame's `this` slot (a method, or a plain
-    /// function that reads `this`, is runnable) and sets `Vm::call_args` for an
+    /// function that reads `this`, is runnable) and sets the frame's argument
+    /// range for an
     /// unmapped-`arguments` body — and **plus** the steps that read the
     /// *running context's* `this` binding or home object, which a lane run does
     /// not install: every `super` step and `ThisValue` (whose reader,
@@ -2435,8 +2436,8 @@ impl CompiledBody {
             return false;
         }
         // `arguments`: only the unmapped (strict) object, which reads just
-        // `Vm::call_args` — the lane sets that for the run (see
-        // `certified_call_inline`). The mapped (sloppy) form aliases the
+        // the activation's frame-recorded argument range — the lane sets that
+        // for the run (see `certified_lane_inline`). The mapped (sloppy) form aliases the
         // parameter bindings through per-name accessors over the callee's
         // *capture context*, which the lane does not build (and whose names
         // would make `context_names` non-empty anyway).
@@ -2482,7 +2483,7 @@ impl CompiledBody {
     /// forms the lane cannot install. `CreateArguments` is deliberately
     /// absent: the self gate refuses it via `arguments_slot`, and the
     /// certified-callee gate admits only the unmapped (strict) form, whose
-    /// object reads `Vm::call_args`, which the lane sets.
+    /// object reads the frame's recorded argument range, which the lane sets.
     ///
     /// The certified-callee lane isolates the caller's control state and its
     /// argument vector, so it uses the narrower

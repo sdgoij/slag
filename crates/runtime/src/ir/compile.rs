@@ -9582,11 +9582,11 @@ pub(crate) fn steps_are_leaf(steps: &[Step]) -> bool {
                 | Step::ClassKeyToPropertyKey
                 | Step::ClassFinish { .. }
                 | Step::RegExpLiteral { .. }
-                // `CreateArguments` (Cut 60): the unmapped form's
-                // `vm.call_args` is only filled by `setup_certified_frame` on
-                // the non-leaf path, and the mapped form reads the running
-                // context's `function` (the caller's, when inlined). Both stay
-                // out of leaves.
+                // `CreateArguments` (Cut 60): the unmapped form reads the
+                // activation's frame-recorded argument range, which the leaf
+                // lanes do not populate for an arguments-observing body, and
+                // the mapped form reads the running context's `function` (the
+                // caller's, when inlined). Both stay out of leaves.
                 | Step::CreateArguments { .. }
         ) && !string_literal_step_reads_body(step)
             // An ACTIVE builder loop must not be leaf-inlined (its
@@ -9693,15 +9693,19 @@ pub enum RegOperand {
 #[derive(Clone, Copy)]
 pub(crate) enum LeafFrame<'a> {
     /// Overlay the frame on the caller's argument region at `stack[base..]`
-    /// (every frame slot is a present parameter — no copy, no push).
-    Alias(usize),
+    /// (every frame slot is a present parameter — no copy, no push). `argc`
+    /// is the call's original argument count for the frame's argument range.
+    Alias { base: usize, argc: usize },
     /// Cut 35 slice 23: the frame IS the caller's frame at `base..` — the
     /// caller's `leaf_frame_base` stays active and `leaf_frame_offset`
     /// addresses its slots directly (a read-only-param register leaf: no
     /// copy, no push, nothing to unwind).
-    CallerSlots { base: usize },
-    /// Build the frame at the stack top from `args` (missing arguments stay
-    /// `undefined`, spec 10.2.11).
+    CallerSlots { base: usize, argc: usize },
+    /// Build the frame at the stack top from an argument region already on
+    /// `vm.stack[base..base + argc]` (missing arguments stay `undefined`, spec
+    /// 10.2.11).
+    Stack { base: usize, argc: usize },
+    /// Build the frame at the stack top from an external `args` slice.
     Pushed(&'a [Value]),
 }
 
