@@ -5525,15 +5525,23 @@ fn store_pinned_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("SLAG_STORE_PINNED").map_or(true, |v| v != "0"))
 }
 
-/// The O(1) vector-only write behind `set_member_slot`: the compiled shape
+/// The O(1) pinned-slot write behind `set_member_slot`: the compiled shape
 /// probe validated the shared `(map id, name)` read cell, whose `slot` is the
-/// descriptor offset. A key at or above `INLINE_FIELDS` lives in the property
-/// vector at exactly that offset, so the store indexes it directly instead of
-/// the two scans `write_data_property` runs (the vector lookup and the
-/// `map_set` mirror's descriptor scan, a no-op for a vector-only key). The
-/// slot/key and writability checks inside `write_data_property_slot` are the
-/// backstop for a stale cell, a hole, or a shifted vector.
-fn store_pinned_vector_slot(
+/// descriptor offset (a map id pins the descriptor layout).
+///
+/// A vector-free (deferred) receiver stores both its inline fields (below
+/// `INLINE_FIELDS`) and its slot-value fields (at or above it) through
+/// `deferred_field_write_at`, which re-validates the map, descriptor
+/// writability, and that this instance's field is written (a constructor-
+/// presize hole is absent, so the store is a define). A non-deferred
+/// receiver's key at or above `INLINE_FIELDS` lives in the property vector at
+/// exactly that offset, so `write_data_property_slot` indexes it directly
+/// instead of the two scans `write_data_property` runs (the vector lookup and
+/// the `map_set` mirror's descriptor scan, a no-op for a vector-only key); its
+/// slot/key and writability checks are the backstop for a stale cell, a hole,
+/// or a shifted vector. An inline non-deferred receiver (or a declined
+/// deferred field) falls through to the caller's full store path.
+fn store_pinned_slot(
     agent: &mut crate::agent::Agent,
     obj: &crux::object::JsObject,
     name: crux::AtomId,
@@ -5548,7 +5556,13 @@ fn store_pinned_vector_slot(
     };
     let index = ((map.id() as usize) ^ (name as usize)) & (MEMBER_CELLS - 1);
     let cell = agent.member_map_cells[index];
-    if cell.map_id != map.id() || cell.name != name || cell.slot < crux::object::INLINE_FIELDS {
+    if cell.map_id != map.id() || cell.name != name {
+        return false;
+    }
+    if obj.deferred_field_write_at(cell.slot, value) {
+        return true;
+    }
+    if obj.props_deferred.get() || cell.slot < crux::object::INLINE_FIELDS {
         return false;
     }
     obj.write_data_property_slot(key, cell.slot, value, Some((map.id(), cell.slot)))
@@ -5575,7 +5589,7 @@ extern "C" fn set_member_slot(ctx: *mut c_void, object: u64, name: u64, value: u
     // [[Set]] — which mirrors the cell on the paths that bump the
     // generation, keeping the fast path warm next time.
     if let Some(obj) = object.as_object() {
-        let wrote = store_pinned_vector_slot(agent, &obj, name, &key, value)
+        let wrote = store_pinned_slot(agent, &obj, name, &key, value)
             || obj.write_data_property(&key, value);
         if wrote {
             agent.roots.member_value_cells
@@ -10903,6 +10917,160 @@ mod tests {
             "re-earning the work threshold recompiles it"
         );
         assert_eq!(fake_evict_lookup_calls(), consulted + 1);
+    }
+
+    fn warm_map_cell(
+        agent: &mut Agent,
+        obj: &Handle<crux::object::JsObject>,
+        key: &crux::PropertyKey,
+    ) {
+        let map = obj.map.get().expect("the object keeps its map");
+        let name = match key {
+            crux::PropertyKey::String(atom) => *atom,
+            _ => panic!("test keys are string atoms"),
+        };
+        let ordinal = map.find_ordinal(key).expect("the map describes the key");
+        let (_, slot, attrs) = map.descriptor_at(ordinal).expect("the descriptor");
+        let index = ((map.id() as usize) ^ (name as usize)) & (MEMBER_CELLS - 1);
+        agent.member_map_cells[index] = crate::ir::MemberMapCell {
+            map_id: map.id(),
+            name,
+            slot,
+            clean: 0,
+            proto_id: 0,
+            proto_gen: 0,
+            writable: u32::from(attrs.writable()),
+            count: map.descriptor_count() as u32,
+        };
+    }
+
+    #[test]
+    fn pinned_store_serves_deferred_inline_and_slot_value_fields() {
+        let mut agent = Agent::new();
+        let mut roots = crux::heap::RootScope::new();
+        let obj = crux::object::JsObject::ordinary_object_create(None);
+        roots.root_box(obj);
+        let keys = ["a", "b", "c", "d", "e", "f", "g", "h"];
+        let mut props = Vec::new();
+        for key in keys {
+            let property = crux::PropertyKey::from_utf8(key);
+            assert!(obj.fresh_data_define(&property, Value::Number(0.0)));
+            props.push(property);
+        }
+        assert!(obj.props_deferred.get(), "the receiver stays vector-free");
+        let map = obj.map.get().expect("the object keeps its map");
+        let overflow_ordinal = map.find_ordinal(&props[7]).expect("h is described");
+        assert_eq!(
+            map.descriptor_at(overflow_ordinal).map(|(_, slot, _)| slot),
+            Some(crux::object::INLINE_FIELDS),
+            "h occupies the first slot-value slot"
+        );
+
+        // Inline field (slot 0).
+        let inline = &props[0];
+        let inline_name = match inline {
+            crux::PropertyKey::String(atom) => *atom,
+            _ => panic!("string key"),
+        };
+        warm_map_cell(&mut agent, &obj, inline);
+        let generation = obj.generation();
+        assert!(store_pinned_slot(
+            &mut agent,
+            &obj,
+            inline_name,
+            inline,
+            Value::Number(1.0)
+        ));
+        assert_eq!(obj.map_get(inline), Some(Value::Number(1.0)));
+        assert_eq!(obj.generation(), generation, "no bump on a value write");
+        assert!(obj.props_deferred.get(), "inline store kept deferred");
+        assert!(obj.map.get().is_some(), "inline store kept the map");
+
+        // Slot-value field (slot 7, at/above INLINE_FIELDS).
+        let overflow = &props[7];
+        let overflow_name = match overflow {
+            crux::PropertyKey::String(atom) => *atom,
+            _ => panic!("string key"),
+        };
+        warm_map_cell(&mut agent, &obj, overflow);
+        assert!(store_pinned_slot(
+            &mut agent,
+            &obj,
+            overflow_name,
+            overflow,
+            Value::Number(2.0)
+        ));
+        assert_eq!(obj.map_get(overflow), Some(Value::Number(2.0)));
+        assert!(obj.props_deferred.get(), "slot-value store kept deferred");
+        assert!(obj.map.get().is_some(), "slot-value store kept the map");
+
+        // A constructor-presize hole declines and writes nothing.
+        let map = crux::map::Map::new_empty(None);
+        let mut map = map;
+        let x = crux::PropertyKey::from_utf8("x");
+        let y = crux::PropertyKey::from_utf8("y");
+        let m1 = map
+            .get_or_create_child(x.clone(), crux::map::MapAttrs::new(true, true, true))
+            .unwrap();
+        let mut m1 = m1;
+        let m2 = m1
+            .get_or_create_child(y.clone(), crux::map::MapAttrs::new(true, true, true))
+            .unwrap();
+        let hole_obj = crux::object::JsObject::ordinary_object_create_with_map(None, m2);
+        roots.root_box(hole_obj);
+        assert!(hole_obj.fresh_data_define(&y, Value::Number(9.0)));
+        assert!(hole_obj.props_deferred.get());
+        warm_map_cell(&mut agent, &hole_obj, &x);
+        let x_name = match &x {
+            crux::PropertyKey::String(atom) => *atom,
+            _ => panic!("string key"),
+        };
+        assert!(
+            !store_pinned_slot(&mut agent, &hole_obj, x_name, &x, Value::Number(7.0)),
+            "a hole is absent, so the store is a define"
+        );
+        assert_eq!(hole_obj.map_get(&x), None);
+        assert_eq!(hole_obj.get_key(&x).unwrap(), Value::Undefined);
+        assert!(
+            hole_obj.props_deferred.get(),
+            "declined store kept deferred"
+        );
+
+        // A non-writable descriptor declines even when the shape cell claims
+        // writable (the map attrs are the backstop).
+        let ro_obj = crux::object::JsObject::ordinary_object_create(None);
+        roots.root_box(ro_obj);
+        let ro = crux::PropertyKey::from_utf8("ro");
+        assert!(ro_obj.fresh_data_define_attrs(&ro, Value::Number(5.0), false, true, true));
+        assert!(ro_obj.props_deferred.get());
+        let ro_name = match &ro {
+            crux::PropertyKey::String(atom) => *atom,
+            _ => panic!("string key"),
+        };
+        let map = ro_obj.map.get().expect("ro map");
+        let index = ((map.id() as usize) ^ (ro_name as usize)) & (MEMBER_CELLS - 1);
+        agent.member_map_cells[index] = crate::ir::MemberMapCell {
+            map_id: map.id(),
+            name: ro_name,
+            slot: 0,
+            clean: 0,
+            proto_id: 0,
+            proto_gen: 0,
+            writable: 1,
+            count: map.descriptor_count() as u32,
+        };
+        assert!(!store_pinned_slot(
+            &mut agent,
+            &ro_obj,
+            ro_name,
+            &ro,
+            Value::Number(6.0)
+        ));
+        assert_eq!(ro_obj.map_get(&ro), Some(Value::Number(5.0)));
+        assert!(
+            ro_obj.props_deferred.get(),
+            "non-writable store kept deferred"
+        );
     }
 
     #[test]
