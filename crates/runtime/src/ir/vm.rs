@@ -618,10 +618,11 @@ impl Drop for ActiveRunGuard {
 /// The caller's per-activation `Vm` state a nested certified JIT run on the
 /// shared `Vm` must neither observe nor clobber (see [`Vm::save_scratch`]): the
 /// scratch registers (saved and reset to a fresh activation's values), the
-/// caller's activation environment fields and `pause_ok`/`legacy_args`, the
-/// caller's `globals_unshadowed` verdict, and the shared value/array-index/
-/// `var`-reference/class cursors (saved, and truncated back on restore so a
-/// nested run's error path cannot leak an entry into the caller).
+/// caller's activation environment fields, `pause_ok`/`legacy_args`, and
+/// class-field-initializer depth, the caller's `globals_unshadowed` verdict, and
+/// the shared value/array-index/`var`-reference/class cursors (saved, and
+/// truncated back on restore so a nested run's error path cannot leak an entry
+/// into the caller).
 ///
 /// The string builder is NOT in here: it is 72 bytes and active across a call
 /// only for a `s += f(...)` append loop, so saving it by value put it in every
@@ -648,6 +649,10 @@ pub(crate) struct VmScratch {
     strict: bool,
     pause_ok: bool,
     legacy_args: FrameArgsLoc,
+    /// The caller's `Agent::field_initializer_depth` at save (set by
+    /// [`Vm::save_activation`]). A plain scalar with no GC edge, so `Trace`
+    /// does not visit it.
+    field_initializer_depth: usize,
     /// The caller's `globals_unshadowed` verdict. A nested run on this Vm
     /// recomputes the field for its own body; without restoring it, every
     /// later `LoadIdent`/`StoreIdent` in the caller would use the callee's
@@ -797,7 +802,6 @@ struct InlineCallFrame {
     /// The callee frame this activation pushed onto `Vm::frames`; popped when
     /// the activation returns to its caller.
     frame: Frame,
-    field_initializer_depth: usize,
     arg_start: usize,
     below: usize,
     /// The caller's body when it was a tail-call replacement; `None` means the
@@ -1504,6 +1508,7 @@ impl Vm {
             strict: self.strict,
             pause_ok: self.pause_ok,
             legacy_args: self.legacy_args,
+            field_initializer_depth: 0,
             globals_unshadowed: self.globals_unshadowed,
             stack_len: self.stack.len(),
             array_index_len: self.array_index_stack.len(),
@@ -1537,6 +1542,21 @@ impl Vm {
         if control_saved {
             self.save_control_state();
         }
+        scratch
+    }
+
+    /// Save the caller's activation state for a nested run: [`Self::save_scratch`]
+    /// (or [`Self::save_scratch_full`] when `full`) plus the caller's
+    /// class-field-initializer depth, which the nested run resets to 0.
+    #[inline]
+    pub(crate) fn save_activation(&mut self, agent: &mut Agent, full: bool) -> VmScratch {
+        let mut scratch = if full {
+            self.save_scratch_full()
+        } else {
+            self.save_scratch()
+        };
+        scratch.field_initializer_depth = agent.field_initializer_depth;
+        agent.field_initializer_depth = 0;
         scratch
     }
 
@@ -1760,6 +1780,14 @@ impl Vm {
         } else if scratch.env_swapped || self.env_stack.len() != scratch.env_len {
             self.env_stack.reset(self.lexical_env);
         }
+    }
+
+    /// Restore the caller's activation state saved by [`Self::save_activation`]:
+    /// the class-field-initializer depth and [`Self::restore_scratch`].
+    #[inline]
+    pub(crate) fn restore_activation(&mut self, agent: &mut Agent, scratch: VmScratch) {
+        agent.field_initializer_depth = scratch.field_initializer_depth;
+        self.restore_scratch(scratch);
     }
 
     /// Pop the caller's saved control state and put it back on the live stacks
@@ -5898,13 +5926,10 @@ impl Vm {
         // plus a clear on exit; the callee is gated to leave nothing on the
         // semantically scanned stacks.
         let control_free = self.is_control_free();
-        let scratch = if control_free {
-            let mut scratch = self.save_scratch();
+        let mut scratch = self.save_activation(agent, !control_free);
+        if control_free {
             scratch.mark_env_swapped();
-            scratch
-        } else {
-            self.save_scratch_full()
-        };
+        }
         // Carve the callee's frame above the call site — the leaf/nested lane's
         // layout, so the callee's frame slots are a flat `vm.stack` segment.
         let frame = self.carve_frame(
@@ -5919,7 +5944,6 @@ impl Vm {
         self.inline_calls.push(InlineCallFrame {
             scratch,
             frame,
-            field_initializer_depth: agent.field_initializer_depth,
             arg_start,
             below,
             caller,
@@ -5933,7 +5957,6 @@ impl Vm {
             self.strict = strict;
             self.globals_unshadowed = Self::global_reads_are_unshadowed(body_env, &ir.ident_names);
         }
-        agent.field_initializer_depth = 0;
         Ok(Some(ir))
     }
 
@@ -5950,7 +5973,6 @@ impl Vm {
         let InlineCallFrame {
             scratch,
             frame,
-            field_initializer_depth,
             arg_start,
             below,
             caller,
@@ -5969,14 +5991,13 @@ impl Vm {
         let control_saved = scratch.control_saved;
         let popped = self.pop_frame();
         debug_assert_eq!(popped, Some(frame));
-        agent.field_initializer_depth = field_initializer_depth;
         if !control_saved {
             // The caller held no control state at entry, so clearing whatever
             // the callee left (a `list_stack` entry from a `return` that
             // skipped its block's `ListEnd`) restores it exactly.
             self.clear_control_state();
         }
-        self.restore_scratch(scratch);
+        self.restore_activation(agent, scratch);
         agent.roots.execution_context_stack.pop();
         if result.is_none() {
             // An abrupt callee exit abandons the caller's register program:
@@ -6491,13 +6512,10 @@ impl Vm {
         // `ListEnd`); one with `try`/for-of/destructure can leave the
         // semantically scanned stacks, which the full clear drops. (The verdict
         // is `callee_semantic_control`, cached on the body above.)
-        let scratch = if control_free {
-            let mut scratch = self.save_scratch();
+        let mut scratch = self.save_activation(agent, !control_free);
+        if control_free {
             scratch.mark_env_swapped();
-            scratch
-        } else {
-            self.save_scratch_full()
-        };
+        }
         let saved_floor = if has_tail {
             Some(self.install_nested_floor(base))
         } else {
@@ -6516,7 +6534,6 @@ impl Vm {
             Some(this_value),
             false,
         );
-        let saved_field_depth = agent.field_initializer_depth;
         // The nested activation shares this Vm, so it cannot park: its caller's
         // `ip` and env live in this function's native locals, and a resume would
         // have nothing to restore them from (`run_inner`'s driver is not
@@ -6529,7 +6546,6 @@ impl Vm {
         self.body_context = Some(body_env);
         self.current_function = Some(Value::Function(function));
         self.strict = strict;
-        agent.field_initializer_depth = 0;
         // The frame is already carved, so the certified frame setup is skipped
         // (`frame_prepared`); run through the shared core so the JIT/interpreter
         // choice, TCO loop and env disposal match `ordinary_call` exactly.
@@ -6546,7 +6562,6 @@ impl Vm {
         if let Some(previous) = saved_floor {
             self.nested_floor = previous;
         }
-        agent.field_initializer_depth = saved_field_depth;
         self.pop_frame();
         if control_free {
             if callee_semantic_control {
@@ -6555,7 +6570,7 @@ impl Vm {
                 self.list_stack.clear();
             }
         }
-        self.restore_scratch(scratch);
+        self.restore_activation(agent, scratch);
         // A kind-only engine error escapes with the callee's realm context
         // still current; build it while it is (mirrors `ordinary_call`). A
         // stop's marker is not an engine error and must not be translated.
@@ -6878,8 +6893,8 @@ impl Vm {
                 arguments_object: Default::default(),
                 position: None,
             });
-        let saved_field_depth = agent.field_initializer_depth;
-        agent.field_initializer_depth = 0;
+        let control_free = self.is_control_free();
+        let mut scratch = self.save_activation(agent, !control_free);
         let setup = (|| -> Result<(), JsError> {
             if this_mode != crate::function::ThisMode::Lexical {
                 let bound_this = if this_mode == crate::function::ThisMode::Sloppy {
@@ -6919,14 +6934,9 @@ impl Vm {
                     .map(|context| context.lexical_environment);
                 match body_env {
                     Ok(body_env) => {
-                        let control_free = self.is_control_free();
-                        let scratch = if control_free {
-                            let mut scratch = self.save_scratch();
+                        if control_free {
                             scratch.mark_env_swapped();
-                            scratch
-                        } else {
-                            self.save_scratch_full()
-                        };
+                        }
                         let saved_floor = if body_has_tail {
                             Some(self.install_nested_floor(self.stack.len()))
                         } else {
@@ -6966,15 +6976,20 @@ impl Vm {
                         if control_free {
                             self.clear_control_state();
                         }
-                        self.restore_scratch(scratch);
+                        self.restore_activation(agent, scratch);
                         outcome
                     }
-                    Err(error) => Err(error),
+                    Err(error) => {
+                        self.restore_activation(agent, scratch);
+                        Err(error)
+                    }
                 }
             }
-            Err(error) => Err(error),
+            Err(error) => {
+                self.restore_activation(agent, scratch);
+                Err(error)
+            }
         };
-        agent.field_initializer_depth = saved_field_depth;
         // A kind-only engine error escapes with the callee's realm context still
         // current; build it while it is (mirrors `ordinary_call`). A stop's
         // marker is not an engine error and must not be translated.
@@ -7151,8 +7166,8 @@ impl Vm {
             // construct_inner resets the class-field-initializer depth for a
             // normal callee before the constructor runs; the prototype read in
             // `construct_this_object` and the body must both see 0.
-            let saved_field_depth = agent.field_initializer_depth;
-            agent.field_initializer_depth = 0;
+            let control_free = self.is_control_free();
+            let mut scratch = self.save_activation(agent, !control_free);
             let function_value = Value::Function(function);
             if default_derived {
                 // The synthesized derived default constructor has an empty
@@ -7190,7 +7205,7 @@ impl Vm {
                     crate::function::initialize_instance_elements(agent, &this, &function_value)?;
                     Ok(this)
                 })();
-                agent.field_initializer_depth = saved_field_depth;
+                self.restore_activation(agent, scratch);
                 agent.roots.execution_context_stack.pop();
                 return result.map(Some);
             }
@@ -7200,7 +7215,7 @@ impl Vm {
                 match crate::function::construct_this_object(agent, callee) {
                     Ok(this) => this,
                     Err(error) => {
-                        agent.field_initializer_depth = saved_field_depth;
+                        self.restore_activation(agent, scratch);
                         return Err(error);
                     }
                 }
@@ -7212,7 +7227,7 @@ impl Vm {
                 Ok(Some(context)) => context,
                 Ok(None) => environment,
                 Err(error) => {
-                    agent.field_initializer_depth = saved_field_depth;
+                    self.restore_activation(agent, scratch);
                     return Err(error);
                 }
             };
@@ -7232,14 +7247,9 @@ impl Vm {
                     position: None,
                 });
             let base = self.stack.len();
-            let control_free = self.is_control_free();
-            let scratch = if control_free {
-                let mut scratch = self.save_scratch();
+            if control_free {
                 scratch.mark_env_swapped();
-                scratch
-            } else {
-                self.save_scratch_full()
-            };
+            }
             let saved_floor = if has_tail {
                 Some(self.install_nested_floor(base))
             } else {
@@ -7322,7 +7332,6 @@ impl Vm {
             if let Some(previous) = saved_floor {
                 self.nested_floor = previous;
             }
-            agent.field_initializer_depth = saved_field_depth;
             self.pop_frame();
             if control_free {
                 if semantic {
@@ -7331,7 +7340,7 @@ impl Vm {
                     self.list_stack.clear();
                 }
             }
-            self.restore_scratch(scratch);
+            self.restore_activation(agent, scratch);
             agent.roots.execution_context_stack.pop();
             return outcome.map(Some);
         }
@@ -7376,15 +7385,17 @@ impl Vm {
         } else {
             (false, false)
         };
-        let saved_field_depth = agent.field_initializer_depth;
-        agent.field_initializer_depth = 0;
+        let control_free = self.is_control_free();
+        let mut activation = Some(self.save_activation(agent, !control_free));
         let this = if derived {
             Value::Undefined
         } else {
             match crate::function::construct_this_object(agent, callee) {
                 Ok(this) => this,
                 Err(error) => {
-                    agent.field_initializer_depth = saved_field_depth;
+                    if let Some(scratch) = activation.take() {
+                        self.restore_activation(agent, scratch);
+                    }
                     return Err(error);
                 }
             }
@@ -7479,14 +7490,12 @@ impl Vm {
                                 )
                             })?;
                     }
-                    let control_free = self.is_control_free();
-                    let scratch = if control_free {
-                        let mut scratch = self.save_scratch();
-                        scratch.mark_env_swapped();
-                        scratch
-                    } else {
-                        self.save_scratch_full()
-                    };
+                    if control_free {
+                        activation
+                            .as_mut()
+                            .expect("the activation is saved until the body runs")
+                            .mark_env_swapped();
+                    }
                     let saved_floor = if body_has_tail {
                         Some(self.install_nested_floor(base))
                     } else {
@@ -7548,7 +7557,12 @@ impl Vm {
                             self.list_stack.clear();
                         }
                     }
-                    self.restore_scratch(scratch);
+                    self.restore_activation(
+                        agent,
+                        activation
+                            .take()
+                            .expect("the activation is saved until the body runs"),
+                    );
                     match outcome {
                         Ok(VmOutcome::Completed(completion)) => {
                             crate::eval::dispose_env_resources(agent, &body_env, Ok(completion))?
@@ -7615,7 +7629,9 @@ impl Vm {
                 )),
             }
         })();
-        agent.field_initializer_depth = saved_field_depth;
+        if let Some(scratch) = activation.take() {
+            self.restore_activation(agent, scratch);
+        }
         agent.roots.execution_context_stack.pop();
         result.map(Some)
     }
