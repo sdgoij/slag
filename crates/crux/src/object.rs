@@ -1748,6 +1748,10 @@ pub struct JsObject {
     /// payload inside the 320-byte arena class (see the guard test at the end
     /// of this file).
     realm: Cell<u32>,
+    /// Deferred property values for descriptor ordinals at or above
+    /// `INLINE_FIELDS`: the map owns keys/attributes, this box owns only the
+    /// values (indexed by `ordinal - INLINE_FIELDS`).
+    slot_values: Cell<Option<Handle<crate::value_slots::ValueSlots>>>,
 }
 
 /// The byte offset of the mirrored own-property length inside the object, for
@@ -2003,6 +2007,9 @@ impl Trace for JsObject {
             }
         }
         self.properties.trace(visit);
+        if let Some(slots) = self.slot_values.get() {
+            slots.trace(visit);
+        }
         // The strong function back-reference keeps the function alive while
         // its object part is reachable; `self_handle` is a self-cycle
         // (redundant to mark). The cold extension box carries the private
@@ -2134,6 +2141,7 @@ impl JsObject {
             is_prototype: Cell::new(false),
             properties: Props::new(),
             props_deferred: Cell::new(false),
+            slot_values: Cell::new(None),
             ext: Cell::new(None),
             self_handle: Cell::new(None),
             function_self: Cell::new(None),
@@ -2190,6 +2198,7 @@ impl JsObject {
                 std::ptr::addr_of_mut!((*this).props_deferred),
                 Cell::new(false),
             );
+            std::ptr::write(std::ptr::addr_of_mut!((*this).slot_values), Cell::new(None));
             std::ptr::write(std::ptr::addr_of_mut!((*this).ext), Cell::new(None));
             std::ptr::write(std::ptr::addr_of_mut!((*this).self_handle), Cell::new(None));
             std::ptr::write(
@@ -2268,28 +2277,96 @@ impl JsObject {
         if offset < INLINE_FIELDS {
             crate::heap::write_barrier(self, value);
             self.in_fields[offset].set(value);
+        } else if self.props_deferred.get() {
+            self.set_slot_value(offset, value);
         }
         true
+    }
+
+    /// The deferred value at descriptor `ordinal`, or `None` for an unwritten
+    /// hole or a descriptor outside the deferred storage.
+    #[inline]
+    fn slot_value(&self, ordinal: usize) -> Option<Value> {
+        if ordinal < INLINE_FIELDS {
+            let value = self.in_fields.get(ordinal)?.get();
+            return if value.is_uninitialized() {
+                None
+            } else {
+                Some(value)
+            };
+        }
+        let index = ordinal - INLINE_FIELDS;
+        let value = self.slot_values.get()?.get(index)?;
+        if value.is_uninitialized() {
+            None
+        } else {
+            Some(value)
+        }
+    }
+
+    /// Ensure the deferred value array covers `needed` ordinals at and above
+    /// `INLINE_FIELDS`, growing by a fresh GC box when the current one is
+    /// full. Holes are represented by `Value::uninitialized()`.
+    fn ensure_slot_capacity(&self, needed: usize) -> Handle<crate::value_slots::ValueSlots> {
+        if let Some(slots) = self.slot_values.get()
+            && slots.capacity() >= needed
+        {
+            while slots.len() < needed {
+                assert!(slots.try_push(Value::uninitialized()));
+            }
+            return slots;
+        }
+        let old = self.slot_values.get();
+        let old_len = old.map_or(0, |slots| slots.len());
+        let cap = needed
+            .max(old.map_or(0, |slots| slots.capacity()) * 2)
+            .max(4);
+        let mut roots = crate::heap::RootScope::new();
+        roots.root_box(self.rooted_self_handle());
+        let slots = crate::value_slots::ValueSlots::new_box(cap);
+        roots.root_box(slots);
+        if let Some(old) = old {
+            for i in 0..old_len {
+                let value = old.get(i).unwrap_or(Value::uninitialized());
+                assert!(slots.try_push(value));
+            }
+        }
+        while slots.len() < needed {
+            assert!(slots.try_push(Value::uninitialized()));
+        }
+        crate::heap::write_barrier_handle(self, slots);
+        self.slot_values.set(Some(slots));
+        slots
+    }
+
+    /// Write a deferred descriptor's value. Ordinals below `INLINE_FIELDS`
+    /// live in `in_fields`; the rest live in the GC value-slot box.
+    fn set_slot_value(&self, ordinal: usize, value: Value) {
+        if ordinal < INLINE_FIELDS {
+            crate::heap::write_barrier(self, value);
+            self.in_fields[ordinal].set(value);
+            return;
+        }
+        let index = ordinal - INLINE_FIELDS;
+        let slots = self.ensure_slot_capacity(index + 1);
+        crate::heap::write_barrier(self, value);
+        slots.set(index, value);
     }
 
     /// Part B, B5.3: read the value at a map-assigned offset directly (the
     /// runtime's map cache pins `(map_id, name) → offset`, so the read skips
     /// the descriptor scan). Below `INLINE_FIELDS` the inline field is read;
     /// at or above it the property vector entry at the offset (the mapped
-    /// key's slot). `None` when the offset is out of range, the inline field
-    /// is unset (a boilerplate pre-sized field the body skipped — not an own
-    /// property), or the vector slot holds no data property; the caller then
-    /// falls through to the property vector / prototype chain.
+    /// key's slot) in the non-deferred state, or the GC value-slot box in
+    /// the deferred state. `None` when the offset is out of range, the slot
+    /// is unwritten, or the vector slot holds no data property.
     #[inline]
     pub fn map_field(&self, slot: usize) -> Option<Value> {
         if slot < INLINE_FIELDS {
-            let field = self.in_fields.get(slot)?;
-            let value = field.get();
-            return if value.is_uninitialized() {
-                None
-            } else {
-                Some(value)
-            };
+            return self.slot_value(slot);
+        }
+        if self.props_deferred.get() {
+            return self.slot_value(slot);
         }
         let props = self.properties.borrow();
         match props.get(slot) {
@@ -2598,6 +2675,7 @@ impl JsObject {
             is_prototype: Cell::new(false),
             properties: Props::new(),
             props_deferred: Cell::new(false),
+            slot_values: Cell::new(None),
             ext: Cell::new(None),
             self_handle: Cell::new(None),
             function_self: Cell::new(None),
@@ -2624,6 +2702,7 @@ impl JsObject {
             is_prototype: Cell::new(false),
             properties: Props::new(),
             props_deferred: Cell::new(false),
+            slot_values: Cell::new(None),
             ext: Cell::new(None),
             self_handle: Cell::new(None),
             function_self: Cell::new(None),
@@ -2707,6 +2786,7 @@ impl JsObject {
                     std::ptr::addr_of_mut!((*this).props_deferred),
                     Cell::new(false),
                 );
+                std::ptr::write(std::ptr::addr_of_mut!((*this).slot_values), Cell::new(None));
                 std::ptr::write(std::ptr::addr_of_mut!((*this).ext), Cell::new(None));
                 std::ptr::write(std::ptr::addr_of_mut!((*this).self_handle), Cell::new(None));
                 std::ptr::write(
@@ -2923,6 +3003,7 @@ impl JsObject {
             is_prototype: Cell::new(false),
             properties: Props::new(),
             props_deferred: Cell::new(false),
+            slot_values: Cell::new(None),
             ext: Cell::new(None),
             self_handle: Cell::new(None),
             function_self: Cell::new(None),
@@ -2966,6 +3047,7 @@ impl JsObject {
             is_prototype: Cell::new(false),
             properties: Props::new(),
             props_deferred: Cell::new(false),
+            slot_values: Cell::new(None),
             ext: Cell::new(None),
             self_handle: Cell::new(None),
             function_self: Cell::new(None),
@@ -3002,6 +3084,7 @@ impl JsObject {
             is_prototype: Cell::new(false),
             properties: Props::new(),
             props_deferred: Cell::new(false),
+            slot_values: Cell::new(None),
             ext: Cell::new(None),
             self_handle: Cell::new(None),
             function_self: Cell::new(None),
@@ -3119,6 +3202,7 @@ impl JsObject {
             is_prototype: Cell::new(false),
             properties: Props::new(),
             props_deferred: Cell::new(false),
+            slot_values: Cell::new(None),
             ext: Cell::new(None),
             self_handle: Cell::new(None),
             function_self: Cell::new(None),
@@ -3218,6 +3302,7 @@ impl JsObject {
             is_prototype: Cell::new(false),
             properties: Props::new(),
             props_deferred: Cell::new(false),
+            slot_values: Cell::new(None),
             ext: Cell::new(None),
             self_handle: Cell::new(None),
             function_self: Cell::new(None),
@@ -3332,6 +3417,7 @@ impl JsObject {
             is_prototype: Cell::new(false),
             properties: Props::new(),
             props_deferred: Cell::new(false),
+            slot_values: Cell::new(None),
             ext: Cell::new(None),
             self_handle: Cell::new(None),
             function_self: Cell::new(None),
@@ -3910,13 +3996,7 @@ impl JsObject {
             let map = self.map.get()?;
             let ordinal = map.find(key)?;
             let attrs = map.attrs_at(ordinal)?;
-            if ordinal >= INLINE_FIELDS {
-                return None;
-            }
-            let value = self.in_fields[ordinal].get();
-            if value.is_uninitialized() {
-                return None;
-            }
+            let value = self.slot_value(ordinal)?;
             return Some(Property::data(
                 value,
                 attrs.writable(),
@@ -5064,17 +5144,13 @@ impl JsObject {
             let Some((key, offset, attrs)) = map.descriptor_at(i) else {
                 break;
             };
-            if offset >= INLINE_FIELDS {
-                break;
-            }
-            let value = self.in_fields[offset].get();
-            if value.is_uninitialized() {
+            let Some(value) = self.slot_value(offset) else {
                 // A presize hole the body never wrote: not an own property,
                 // so the rebuild skips it (a fully-written deferred object
                 // has no holes — every descriptor was created by a define
-                // that also wrote the field).
+                // that also wrote the slot).
                 continue;
-            }
+            };
             rebuilt.push((
                 key,
                 Property::data(
@@ -5086,6 +5162,7 @@ impl JsObject {
             ));
         }
         *props = rebuilt;
+        self.slot_values.set(None);
         self.clear_property_index();
     }
 
@@ -5686,7 +5763,7 @@ impl JsObject {
     /// deferred state.
     #[inline]
     fn field_written(&self, ord: usize) -> bool {
-        ord < INLINE_FIELDS && !self.in_fields[ord].get().is_uninitialized()
+        self.slot_value(ord).is_some()
     }
 
     /// Whether any descriptor above `ord` (in ordinal order) holds a written
@@ -5779,34 +5856,29 @@ impl JsObject {
                 let written = self.field_written(ord);
                 if written || !self.higher_field_written(&map, ord) {
                     self.props_deferred.set(true);
-                    if ord < INLINE_FIELDS {
-                        crate::heap::write_barrier(self, value);
-                        self.in_fields[ord].set(value);
-                    }
+                    self.set_slot_value(ord, value);
                     self.bump_generation();
                     let writable = map.attrs_at(ord).is_some_and(|attrs| attrs.writable());
                     return Some((Some(ord), writable));
                 }
                 self.materialize_properties();
-            } else if map.descriptor_count() < INLINE_FIELDS {
+            } else if !matches!(self.kind, ObjectKind::Arguments(_))
+                || map.descriptor_count() < INLINE_FIELDS
+            {
                 if let Some((_, ordinal)) = self.map_add_property_cell_at_ref(key, attrs) {
                     // The fork placed the new descriptor at the parent's
-                    // descriptor count, which is the in-object field the key
-                    // occupies — so write it here instead of `map_set`, whose
-                    // descriptor scan would redo the lookup the fork just did.
+                    // descriptor count; write the value into the slot it assigned.
                     // `map_add_property_cell_at` already bumped the generation.
-                    crate::heap::write_barrier(self, value);
-                    self.in_fields[ordinal].set(value);
+                    self.set_slot_value(ordinal, value);
                     self.props_deferred.set(true);
                     return Some((Some(ordinal), writable));
                 }
                 // The map could not fork (a shared-handle mutation limit):
                 // fall through to the standard append with the flag clear.
+                self.materialize_properties();
             } else {
-                // Deferred/presize with a full map and a fresh key: the next
-                // descriptor would address the vector at ordinal
-                // `INLINE_FIELDS`, which the vector-free state has never
-                // pushed — materialize and append normally below.
+                // Arguments objects keep the vector spill at the inline cap
+                // until their fast-state consumers read slot values.
                 self.materialize_properties();
             }
         }
@@ -7868,6 +7940,7 @@ mod tests {
                 )
                 .unwrap();
         }
+        indexed.materialize_properties();
         assert_eq!(indexed.get(&key("k7")).unwrap().as_number(), Some(7.0));
         assert!(indexed.property_index_built());
         assert!(
@@ -7948,6 +8021,7 @@ mod tests {
                 )
                 .unwrap();
         }
+        object.materialize_properties();
         object.get(&key("v19")).unwrap();
         assert!(object.property_index_built());
         let ext_heap_after = Trace::heap_size(&*object.ext.get().unwrap());
@@ -8023,6 +8097,7 @@ mod tests {
                     )
                     .unwrap();
             }
+            object.materialize_properties();
             assert_eq!(object.get(&key("k19")).unwrap().as_number(), Some(19.0));
             assert_eq!(object.internal_field(0), 0xabcd);
             assert!(object.is_api_wrapper());
@@ -8176,7 +8251,7 @@ mod tests {
         // 488 payload, and 488 + 16-byte GcHeader = 504 rounded to the 512 B
         // class (8 x 64). The extension itself is 96 B and only exists on
         // objects that use a cold field or build the property index.
-        assert_eq!(std::mem::size_of::<JsObject>(), 296);
+        assert_eq!(std::mem::size_of::<JsObject>(), 304);
         assert_eq!(std::mem::size_of::<crate::function::Function>(), 488);
         assert_eq!(std::mem::size_of::<ObjectExt>(), 96);
         assert_eq!(std::mem::size_of::<Props>(), 136);
@@ -8423,6 +8498,7 @@ mod tests {
             )
             .unwrap();
         }
+        obj.materialize_properties();
         for i in 0..24 {
             let value = obj
                 .get_key(&PropertyKey::from_utf8(&format!("k{i}")))
@@ -8886,6 +8962,7 @@ mod tests {
                 )
                 .expect("define");
         }
+        object.materialize_properties();
         assert!(
             object.properties.borrow().slots.is_some(),
             "the spilled property vector lives in a slot box"
@@ -8920,6 +8997,7 @@ mod tests {
                 )
                 .expect("define");
         }
+        indexed.materialize_properties();
         // Building the lazy key index allocates the extension box, which owns
         // the index table; the extension presence makes the object drop.
         indexed.get(&key("v19")).expect("lookup");
@@ -9177,12 +9255,7 @@ mod tests {
     }
 
     #[test]
-    fn fifth_fresh_key_materializes_and_appends_at_the_vector_address() {
-        // The deferred state is bounded to ordinals below INLINE_FIELDS: a
-        // fifth fresh key would address the property vector at ordinal 4,
-        // which an empty vector has never pushed, so the define materializes
-        // first and appends through the standard path (the map then
-        // describes 5 keys, the 5th at offset == slot 4).
+    fn fifth_fresh_key_uses_slot_values_while_deferred() {
         let obj = JsObject::ordinary_object_create(None);
         for i in 0..INLINE_FIELDS {
             assert!(obj.fresh_data_define(
@@ -9194,19 +9267,22 @@ mod tests {
         assert!(obj.properties.borrow().is_empty());
         let fifth = PropertyKey::from_utf8(&format!("k{INLINE_FIELDS}"));
         assert!(obj.fresh_data_define(&fifth, Value::Number(INLINE_FIELDS as f64)));
-        assert!(
-            !obj.props_deferred.get(),
-            "the overflow define materializes"
+        assert!(obj.props_deferred.get(), "the fifth key stays in the shape");
+        assert!(obj.properties.borrow().is_empty());
+        assert!(obj.has_own_property_key(&fifth).unwrap());
+        assert_eq!(
+            obj.map_get(&fifth),
+            Some(Value::Number(INLINE_FIELDS as f64))
         );
-        assert_eq!(obj.properties.borrow().len(), INLINE_FIELDS + 1);
-        let (_, field) = obj.map_store_field(&fifth).unwrap();
-        assert_eq!(field, INLINE_FIELDS);
-        assert_eq!(obj.property_slot(&fifth), Some(INLINE_FIELDS));
+        let slots = obj.slot_values.get().expect("value-slot box");
+        assert_eq!(slots.get(0), Some(Value::Number(INLINE_FIELDS as f64)));
         for i in 0..=INLINE_FIELDS {
             let prop_key = PropertyKey::from_utf8(&format!("k{i}"));
             assert_eq!(obj.get_key(&prop_key).unwrap(), Value::Number(i as f64));
             assert_eq!(obj.map_get(&prop_key), Some(Value::Number(i as f64)));
         }
+        let keys = obj.own_property_keys().unwrap();
+        assert_eq!(keys.len(), INLINE_FIELDS + 1);
     }
 
     #[test]
@@ -9346,7 +9422,12 @@ mod tests {
         // materializes the written prefix and appends vector-only.
         let overflow = format!("k{INLINE_FIELDS}");
         assert!(obj.fresh_data_define(&PropertyKey::from_utf8(&overflow), Value::Number(99.0)));
-        assert!(!obj.props_deferred.get());
+        assert!(obj.props_deferred.get());
+        assert!(obj.properties.borrow().is_empty());
+        assert_eq!(
+            obj.slot_values.get().and_then(|slots| slots.get(0)),
+            Some(Value::Number(99.0))
+        );
         let mut expected = Vec::new();
         expected.push(PropertyKey::from_utf8("k0"));
         for i in 2..INLINE_FIELDS {

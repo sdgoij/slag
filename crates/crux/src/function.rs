@@ -290,7 +290,7 @@ pub struct Function {
     /// = 488 B payload + 16 B header = 504 B, rounded to 512 (8 x 64). An
     /// unpadded payload lands in class 496 and regressed `promise_churn` and
     /// closure corpus rows.
-    _pad: [u8; 24],
+    _pad: [u8; 16],
 }
 
 // The object handle built from a function box reads the payload as a
@@ -554,7 +554,7 @@ impl Function {
                     Cell::new(false),
                 );
                 std::ptr::write(std::ptr::addr_of_mut!((*ptr).body_site), Cell::new(0));
-                std::ptr::write(std::ptr::addr_of_mut!((*ptr)._pad), [0; 24]);
+                std::ptr::write(std::ptr::addr_of_mut!((*ptr)._pad), [0; 16]);
             }
         });
         Self::link_self_handle(&function);
