@@ -1054,11 +1054,13 @@ pub(crate) fn create_list_from_array_like(
                 return Ok(values);
             }
         }
-        let props = obj.properties.borrow();
-        if (length as usize) <= props.len() {
+        let scanned = obj.with_own_properties(|props| -> Option<Vec<Value>> {
+            if (length as usize) > props.len() {
+                return None;
+            }
             let mut values: Vec<Option<Value>> = vec![None; length as usize];
             let mut dense = true;
-            for (key, prop) in props.iter() {
+            for (key, prop) in props {
                 let Some(index) = crux::object::array_index_of(key) else {
                     continue;
                 };
@@ -1076,8 +1078,13 @@ pub(crate) fn create_list_from_array_like(
                 }
             }
             if dense && values.iter().all(Option::is_some) {
-                return Ok(values.into_iter().map(Option::unwrap).collect());
+                Some(values.into_iter().map(Option::unwrap).collect())
+            } else {
+                None
             }
+        });
+        if let Some(values) = scanned {
+            return Ok(values);
         }
     }
     // The collected elements sit in a local Vec while the next indexed `Get`

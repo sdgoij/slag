@@ -3501,7 +3501,7 @@ pub(crate) fn described_shape_map(obj: &Handle<crux::object::JsObject>) -> Optio
         return None;
     }
     let map = obj.map.get()?;
-    if !obj.props_deferred.get() && obj.properties.borrow().len() != map.descriptor_count() {
+    if !obj.props_deferred.get() && obj.own_property_count() != map.descriptor_count() {
         return None;
     }
     Some(map.id())

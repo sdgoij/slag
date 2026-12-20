@@ -161,14 +161,15 @@ fn an_indexed_global_resolve_records_data_and_clears_an_accessor() {
         };
         context.realm.global_object
     };
-    let props = global.properties.borrow();
-    let (key, property) = props.get(slot).expect("the recorded slot");
-    assert_eq!(*key, PropertyKey::String(data));
-    assert!(matches!(
-        property.kind,
-        crux::object::PropertyKind::Data { .. }
-    ));
-    drop(props);
+    global
+        .with_property_at(slot, |key, property| {
+            assert_eq!(*key, PropertyKey::String(data));
+            assert!(matches!(
+                property.kind,
+                crux::object::PropertyKind::Data { .. }
+            ));
+        })
+        .expect("the recorded slot");
 
     let accessor = crux::intern_utf8("g_acc");
     Vm::resolve_global_cell(&mut agent, accessor);

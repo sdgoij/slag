@@ -4033,6 +4033,54 @@ impl JsObject {
         }
     }
 
+    /// The number of entries in the dictionary property vector: 0 for a
+    /// shape-backed object (its vector is empty and the map descriptors are
+    /// authoritative). Callers that need a shape-backed object's descriptor
+    /// count read the map directly.
+    #[inline]
+    pub fn own_property_count(&self) -> usize {
+        if self.props_deferred.get() {
+            0
+        } else {
+            self.properties.len() as usize
+        }
+    }
+
+    /// Read the dictionary-vector entry at `slot` without cloning its
+    /// `Property`. Returns `None` when `slot` is out of range. Shape-backed
+    /// objects have an empty vector, so every slot is out of range.
+    pub fn with_property_at<R>(
+        &self,
+        slot: usize,
+        f: impl FnOnce(&PropertyKey, &Property) -> R,
+    ) -> Option<R> {
+        let props = self.properties.borrow();
+        props.get(slot).map(|(key, property)| f(key, property))
+    }
+
+    /// The live data value and writability of the dictionary-vector entry at
+    /// `slot`, when it holds `key` as a data property. Returns `None` for an
+    /// out-of-range slot, a different stored key, or an accessor property.
+    pub fn data_property_at(&self, slot: usize, key: &PropertyKey) -> Option<(Value, bool)> {
+        let props = self.properties.borrow();
+        let (stored, property) = props.get(slot)?;
+        if stored != key {
+            return None;
+        }
+        match &property.kind {
+            PropertyKind::Data { value, writable } => Some((*value, *writable)),
+            PropertyKind::Accessor { .. } => None,
+        }
+    }
+
+    /// Visit the dictionary property vector as a slice without cloning or
+    /// allocating. Shape-backed objects expose an empty slice (their own
+    /// properties live in the map descriptors, not the vector).
+    pub fn with_own_properties<R>(&self, f: impl FnOnce(&[(PropertyKey, Property)]) -> R) -> R {
+        let props = self.properties.borrow();
+        f(&props)
+    }
+
     /// Write `array[index]` — a canonical array index on a plain Array —
     /// without the full `[[Set]]` machinery. An existing own writable data
     /// element updates in place (the `[[Set]]` own-descriptor short-circuit
@@ -5023,6 +5071,42 @@ impl JsObject {
                 let _ = self.map_set(key, value);
             }
         }
+        true
+    }
+
+    /// Write `value` into the dictionary-vector data slot at `slot` when it
+    /// currently holds `key` as a writable data property. Applies the write
+    /// barrier and leaves the generation unchanged (the no-bump in-place value
+    /// update discipline). Unlike [`Self::write_data_property_slot`], this is
+    /// restricted to the dictionary vector and works for any object kind whose
+    /// vector is authoritative (the global object may be host-backed), with no
+    /// map-field mirror. Returns false without writing when the slot is out of
+    /// range, holds another key, or is an accessor/non-writable data property.
+    pub fn write_dictionary_data_property_slot(
+        &self,
+        key: &PropertyKey,
+        slot: usize,
+        value: Value,
+    ) -> bool {
+        let mut props = self.properties.borrow_mut();
+        let Some((stored, property)) = props.get_mut(slot) else {
+            return false;
+        };
+        if stored != key {
+            return false;
+        }
+        let PropertyKind::Data {
+            value: cell,
+            writable,
+        } = &mut property.kind
+        else {
+            return false;
+        };
+        if !*writable {
+            return false;
+        }
+        crate::heap::write_barrier(self, value);
+        *cell = value;
         true
     }
 
@@ -14505,6 +14589,84 @@ mod tests {
             )
         );
         assert_eq!(object.map_get(&last), Some(stored));
+    }
+
+    #[test]
+    fn property_views_report_shape_and_dictionary_storage() {
+        let obj = JsObject::ordinary_object_create(None);
+        let x = PropertyKey::from_utf8("x");
+        let y = PropertyKey::from_utf8("y");
+        assert_eq!(obj.own_property_count(), 0);
+        assert!(obj.with_property_at(0, |_, _| ()).is_none());
+        assert!(obj.with_own_properties(|props| props.is_empty()));
+        assert!(obj.data_property_at(0, &x).is_none());
+        assert!(obj.fresh_data_define(&x, Value::Number(1.0)));
+        assert!(obj.props_deferred.get());
+        assert_eq!(obj.own_property_count(), 0);
+        assert!(obj.data_property_at(0, &x).is_none());
+        obj.ensure_dictionary_storage();
+        assert_eq!(obj.own_property_count(), 1);
+        assert_eq!(
+            obj.data_property_at(0, &x),
+            Some((Value::Number(1.0), true))
+        );
+        assert_eq!(obj.data_property_at(0, &y), None);
+        assert_eq!(obj.data_property_at(1, &x), None);
+        assert_eq!(
+            obj.with_property_at(0, |key, property| {
+                *key == x && matches!(property.kind, PropertyKind::Data { .. })
+            }),
+            Some(true)
+        );
+        assert_eq!(
+            obj.with_own_properties(|props| {
+                props
+                    .iter()
+                    .map(|(key, _)| key.display_string())
+                    .collect::<Vec<_>>()
+            }),
+            vec!["x".to_string()]
+        );
+    }
+
+    #[test]
+    fn write_dictionary_data_property_slot_is_an_in_place_no_bump_write() {
+        let obj = JsObject::ordinary_object_create(None);
+        let x = PropertyKey::from_utf8("x");
+        assert!(obj.fresh_data_define(&x, Value::Number(1.0)));
+        assert!(!obj.write_dictionary_data_property_slot(&x, 0, Value::Number(2.0)));
+        obj.ensure_dictionary_storage();
+        let generation = obj.generation();
+        assert!(obj.write_dictionary_data_property_slot(&x, 0, Value::Number(7.0)));
+        assert_eq!(obj.generation(), generation);
+        assert_eq!(
+            obj.data_property_at(0, &x),
+            Some((Value::Number(7.0), true))
+        );
+        assert!(!obj.write_dictionary_data_property_slot(
+            &PropertyKey::from_utf8("y"),
+            0,
+            Value::Number(9.0)
+        ));
+        assert!(!obj.write_dictionary_data_property_slot(&x, 1, Value::Number(9.0)));
+
+        let ro = PropertyKey::from_utf8("ro");
+        obj.define_property(
+            &key("ro"),
+            &descriptor(
+                Some(Value::Number(1.0)),
+                Some(false),
+                Some(true),
+                Some(true),
+            ),
+        )
+        .unwrap();
+        let slot = obj.property_slot(&ro).unwrap();
+        assert!(!obj.write_dictionary_data_property_slot(&ro, slot, Value::Number(2.0)));
+        assert_eq!(
+            obj.data_property_at(slot, &ro),
+            Some((Value::Number(1.0), false))
+        );
     }
 
     /// A heap can be entered from any thread, and the per-object tables are

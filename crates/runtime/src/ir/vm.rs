@@ -2411,22 +2411,14 @@ impl Vm {
         // Convert once so the vector scan and slot caches see the property.
         global.ensure_dictionary_storage();
         const INDEX_CROSSOVER: usize = 64;
-        let use_index = Self::global_index_enabled() && {
-            let props = global.properties.borrow();
-            props.len() > INDEX_CROSSOVER
-        };
+        let use_index =
+            Self::global_index_enabled() && global.own_property_count() > INDEX_CROSSOVER;
         let slot = if use_index {
             global.property_slot(&key)
         } else {
-            let props = global.properties.borrow();
-            props.iter().position(|(stored, _)| *stored == key)
+            global.with_own_properties(|props| props.iter().position(|(stored, _)| *stored == key))
         };
-        let props = global.properties.borrow();
-        let slot = slot.filter(|&slot| {
-            props.get(slot).is_some_and(|(stored, property)| {
-                *stored == key && matches!(property.kind, crux::object::PropertyKind::Data { .. })
-            })
-        });
+        let slot = slot.filter(|&slot| global.data_property_at(slot, &key).is_some());
         agent.global_cells[index] = slot.map(|slot| (name, slot));
     }
 
@@ -2647,12 +2639,8 @@ impl Vm {
             && cached_name == name
         {
             let global = self.global_object(agent)?;
-            let props = global.properties.borrow();
-            if let Some((key, property)) = props.get(slot)
-                && *key == PropertyKey::String(name)
-                && let crux::object::PropertyKind::Data { value, .. } = &property.kind
-            {
-                let value = *value;
+            let key = PropertyKey::String(name);
+            if let Some(value) = global.data_property_at(slot, &key).map(|(value, _)| value) {
                 Self::record_global_cell(agent, name, value, &global, Some(slot));
                 return Ok(value);
             }
@@ -2703,22 +2691,12 @@ impl Vm {
             && cached_name == name
         {
             let global = self.global_object(agent)?;
-            let mut props = global.properties.borrow_mut();
-            if let Some((key, property)) = props.get_mut(slot)
-                && *key == PropertyKey::String(name)
-                && let crux::object::PropertyKind::Data {
-                    writable: true,
-                    value: cell,
-                } = &mut property.kind
-            {
-                crux::heap::write_barrier(&*global, value);
-                *cell = value;
+            if global.write_dictionary_data_property_slot(&PropertyKey::String(name), slot, value) {
                 // Mirror the JIT's global-value cell (Cut 36): a plain
                 // cached write does not bump the generation, so without the
                 // mirror the cell would keep serving the pre-store value to
                 // the compiled `LoadGlobal` fast path.
                 Self::record_global_cell(agent, name, value, &global, Some(slot));
-                drop(props);
                 // ...and the read-side member cell, so a `globalThis.name`
                 // read after this store is not served the old value.
                 Self::refresh_member_value_cell(
@@ -2820,17 +2798,11 @@ impl Vm {
             return Ok(false);
         }
         let slot = cell.slot as usize;
-        let mut props = global.properties.borrow_mut();
-        if let Some((key, property)) = props.get_mut(slot)
-            && *key == crux::property::PropertyKey::String(name)
-            && let crux::object::PropertyKind::Data {
-                writable: true,
-                value: cell_value,
-            } = &mut property.kind
-        {
-            crux::heap::write_barrier(&*global, value);
-            *cell_value = value;
-            drop(props);
+        if global.write_dictionary_data_property_slot(
+            &crux::property::PropertyKey::String(name),
+            slot,
+            value,
+        ) {
             Self::record_global_cell(agent, name, value, &global, Some(slot));
             // The rewrite is in place (the generation stays put), so the
             // read-side member cell must be refreshed or a later
@@ -2911,15 +2883,12 @@ impl Vm {
             && cached_name == name
         {
             let global = self.global_object(agent)?;
-            let mut props = global.properties.borrow_mut();
-            if let Some((key, property)) = props.get_mut(slot)
-                && *key == PropertyKey::String(name)
-                && let crux::object::PropertyKind::Data {
-                    writable: true,
-                    value: cell,
-                } = &mut property.kind
-            {
-                let old = *cell;
+            let key = PropertyKey::String(name);
+            // Read the old value and release the borrow before `to_numeric`:
+            // its `ToPrimitive` can run user code (the old code held a
+            // mutable borrow across that call). The write below re-validates
+            // the key/data/writable state through the slot API.
+            if let Some((old, true)) = global.data_property_at(slot, &key) {
                 // A Number counter avoids the `to_numeric` call entirely
                 // (its result for a Number is the value itself, so the
                 // postfix result is `old` unchanged).
@@ -2954,9 +2923,13 @@ impl Vm {
                     };
                     (new, old_numeric)
                 };
-                crux::heap::write_barrier(&*global, new);
-                *cell = new;
-                Self::record_global_cell(agent, name, new, &global, Some(slot));
+                if global.write_dictionary_data_property_slot(&key, slot, new) {
+                    Self::record_global_cell(agent, name, new, &global, Some(slot));
+                    return Ok(if prefix { new } else { result });
+                }
+                // A valueOf that mutated the global during `to_numeric`
+                // invalidated the fast slot; finish through PutValue.
+                self.store_global_value(agent, name, new)?;
                 return Ok(if prefix { new } else { result });
             }
         }
@@ -3303,24 +3276,16 @@ impl Vm {
                 slot
             }
         };
-        let props = object.properties.borrow();
-        let (key, property) = props.get(slot)?;
-        if *key != PropertyKey::String(name) {
-            return None;
-        }
-        match &property.kind {
-            crux::object::PropertyKind::Data { value, .. } => {
-                let value = *value;
-                agent.roots.member_value_cells[index].set(MemberValueCell {
-                    id: object.id(),
-                    name,
-                    generation: object.generation(),
-                    value,
-                });
-                Some(value)
-            }
-            _ => None,
-        }
+        let value = object
+            .data_property_at(slot, &PropertyKey::String(name))
+            .map(|(value, _)| value)?;
+        agent.roots.member_value_cells[index].set(MemberValueCell {
+            id: object.id(),
+            name,
+            generation: object.generation(),
+            value,
+        });
+        Some(value)
     }
 
     /// The direct-mapped cache index for (object id, name) chain reads.
@@ -3492,19 +3457,12 @@ impl Vm {
             return Some(vcell.value);
         }
         let key = PropertyKey::String(name);
-        let props = found_link.properties.borrow();
-        let (stored, property) = props.get(slot)?;
-        if *stored != key {
-            return None;
-        }
-        let value = match &property.kind {
-            crux::object::PropertyKind::Data { value, .. } => *value,
-            // The found property converted to an accessor: the structural
-            // change bumped the link's generation, so the walk above would
-            // have missed; this is the exact fallback for a missed bump.
-            _ => return None,
-        };
-        drop(props);
+        // The found property converted to an accessor: the structural change
+        // bumped the link's generation, so the walk above would have missed;
+        // this is the exact fallback for a missed bump.
+        let value = found_link
+            .data_property_at(slot, &key)
+            .map(|(value, _)| value)?;
         // Re-warm the derived value cell: a collection clears it
         // (`Agent::clear_derived_caches`), and without this the compiled
         // chain probe would miss on every iteration for the rest of the run
@@ -3544,7 +3502,7 @@ impl Vm {
             return false;
         }
         const MAX_OWN_FOR_SCAN: usize = 32;
-        if object.properties.borrow().len() > MAX_OWN_FOR_SCAN {
+        if object.own_property_count() > MAX_OWN_FOR_SCAN {
             return false;
         }
         !object.has_own_property_atom(name)
@@ -3593,17 +3551,19 @@ impl Vm {
             links[count] = (current.id(), current.generation());
             count += 1;
             if let Some(slot) = current.property_slot(&key) {
-                let props = current.properties.borrow();
-                match props
-                    .get(slot)
-                    .map(|(stored, property)| (stored, &property.kind))
-                {
+                let resolved = current.with_property_at(slot, |stored, property| {
+                    if *stored != key {
+                        return Err(());
+                    }
+                    match &property.kind {
+                        crux::object::PropertyKind::Data { value, .. } => Ok(*value),
+                        _ => Err(()),
+                    }
+                });
+                match resolved {
                     // The property found on this link: a data prop caches,
                     // an accessor does not (the read runs the getter).
-                    Some((stored, crux::object::PropertyKind::Data { value, .. }))
-                        if *stored == key =>
-                    {
-                        let value = *value;
+                    Some(Ok(value)) => {
                         let index = Self::member_chain_index(object.id(), name);
                         agent.member_chain_cells[index] = MemberChainCell {
                             id: object.id(),
@@ -3661,7 +3621,7 @@ impl Vm {
                         });
                         return;
                     }
-                    Some(_) => return,
+                    Some(Err(())) => return,
                     None => {}
                 }
             }
@@ -3930,32 +3890,28 @@ impl Vm {
             return;
         };
         let key = PropertyKey::String(name);
-        if let Some(slot) = object.property_slot(&key) {
-            let props = object.properties.borrow();
-            if let Some((stored, property)) = props.get(slot)
-                && *stored == key
-                && let crux::object::PropertyKind::Data { value, .. } = &property.kind
+        if let Some(slot) = object.property_slot(&key)
+            && let Some((value, _)) = object.data_property_at(slot, &key)
+        {
+            let index = Self::member_cell_index(object.id(), name);
+            agent.member_cells[index] = Some((object.id(), name, slot));
+            agent.roots.member_value_cells[index].set(MemberValueCell {
+                id: object.id(),
+                name,
+                generation: object.generation(),
+                value,
+            });
+            // Cut 23: cache the slot for the prototype too — fresh
+            // instances of the same shape hit the proto-keyed fallback
+            // in `member_cell_get` (validated per access).
+            if let Ok(Some(proto)) = object.get_prototype_of()
+                && matches!(
+                    proto.kind,
+                    crux::object::ObjectKind::Ordinary | crux::object::ObjectKind::Array(_)
+                )
             {
-                let index = Self::member_cell_index(object.id(), name);
-                agent.member_cells[index] = Some((object.id(), name, slot));
-                agent.roots.member_value_cells[index].set(MemberValueCell {
-                    id: object.id(),
-                    name,
-                    generation: object.generation(),
-                    value: *value,
-                });
-                // Cut 23: cache the slot for the prototype too — fresh
-                // instances of the same shape hit the proto-keyed fallback
-                // in `member_cell_get` (validated per access).
-                if let Ok(Some(proto)) = object.get_prototype_of()
-                    && matches!(
-                        proto.kind,
-                        crux::object::ObjectKind::Ordinary | crux::object::ObjectKind::Array(_)
-                    )
-                {
-                    let proto_index = Self::member_cell_index(proto.id(), name);
-                    agent.member_proto_cells[proto_index] = Some((proto.id(), name, slot));
-                }
+                let proto_index = Self::member_cell_index(proto.id(), name);
+                agent.member_proto_cells[proto_index] = Some((proto.id(), name, slot));
             }
         }
     }
@@ -4040,7 +3996,7 @@ impl Vm {
         // (id, name) store cell could name, and the map-field fallback has no
         // descriptor to serve — the caller's fresh-define path owns this case.
         // A fresh object is exactly this state, and it is the common store.
-        if !object.props_deferred.get() && object.properties.borrow().is_empty() {
+        if !object.props_deferred.get() && object.own_property_count() == 0 {
             return false;
         }
         // A vector-free receiver keeps its own properties in map fields, so the
@@ -4249,7 +4205,7 @@ impl Vm {
         // record); a hole (an absent property — the store is a fresh define
         // the fast fresh-define path handles) or a non-writable descriptor
         // falls through to the full [[Set]].
-        if object.properties.borrow().is_empty() {
+        if object.own_property_count() == 0 {
             let key = PropertyKey::String(name);
             if let Some(field) = object.deferred_field_write_field(&key, value) {
                 // Warm the compiled store's map-keyed shape cell too: a hit
@@ -4303,18 +4259,9 @@ impl Vm {
         let Some(slot) = object.property_slot(&key) else {
             return false;
         };
-        let writable_data = {
-            let props = object.properties.borrow();
-            match props.get(slot) {
-                Some((stored, property)) if *stored == key => {
-                    matches!(
-                        &property.kind,
-                        crux::object::PropertyKind::Data { writable: true, .. }
-                    )
-                }
-                _ => false,
-            }
-        };
+        let writable_data = object
+            .data_property_at(slot, &key)
+            .is_some_and(|(_, writable)| writable);
         if !writable_data {
             return false;
         }
@@ -4381,20 +4328,10 @@ impl Vm {
             let Some(slot) = object.property_slot(&key) else {
                 return;
             };
-            let props = object.properties.borrow();
-            let Some((stored, property)) = props.get(slot) else {
+            let Some((value, true)) = object.data_property_at(slot, &key) else {
                 return;
             };
-            if *stored != key {
-                return;
-            }
-            let crux::object::PropertyKind::Data { value, writable } = &property.kind else {
-                return;
-            };
-            if !*writable {
-                return;
-            }
-            (slot, *value)
+            (slot, value)
         };
         // Pin the map field when the object's map describes the key: the
         // next warm write mirrors the in-object field at the pinned offset
@@ -4517,26 +4454,16 @@ impl Vm {
         if cached_id != object.id() || cached_index != index {
             return None;
         }
-        let props = object.properties.borrow();
-        let (key, property) = props.get(slot)?;
-        if *key != PropertyKey::String(atom) {
-            return None;
-        }
-        match &property.kind {
-            crux::object::PropertyKind::Data { value, .. } => {
-                let value = *value;
-                agent.roots.array_element_value_cells[cache_index].set(Some(
-                    ArrayElementValueCell {
-                        id: object.id(),
-                        index,
-                        generation: object.generation(),
-                        value,
-                    },
-                ));
-                Some(value)
-            }
-            _ => None,
-        }
+        let value = object
+            .data_property_at(slot, &PropertyKey::String(atom))
+            .map(|(value, _)| value)?;
+        agent.roots.array_element_value_cells[cache_index].set(Some(ArrayElementValueCell {
+            id: object.id(),
+            index,
+            generation: object.generation(),
+            value,
+        }));
+        Some(value)
     }
 
     /// Resolve and cache the slot of `object`'s own data element at `index`.
@@ -4577,23 +4504,18 @@ impl Vm {
         let PropertyKey::String(atom) = atom else {
             return;
         };
-        if let Some(slot) = object.property_slot(&PropertyKey::String(atom)) {
-            let props = object.properties.borrow();
-            if let Some((stored, property)) = props.get(slot)
-                && *stored == PropertyKey::String(atom)
-                && let crux::object::PropertyKind::Data { value, .. } = &property.kind
-            {
-                let cache_index = Self::array_element_index(object.id(), index);
-                agent.array_element_cells[cache_index] = Some((object.id(), index, atom, slot));
-                agent.roots.array_element_value_cells[cache_index].set(Some(
-                    ArrayElementValueCell {
-                        id: object.id(),
-                        index,
-                        generation: object.generation(),
-                        value: *value,
-                    },
-                ));
-            }
+        let key = PropertyKey::String(atom);
+        if let Some(slot) = object.property_slot(&key)
+            && let Some((value, _)) = object.data_property_at(slot, &key)
+        {
+            let cache_index = Self::array_element_index(object.id(), index);
+            agent.array_element_cells[cache_index] = Some((object.id(), index, atom, slot));
+            agent.roots.array_element_value_cells[cache_index].set(Some(ArrayElementValueCell {
+                id: object.id(),
+                index,
+                generation: object.generation(),
+                value,
+            }));
         }
     }
 
@@ -4634,15 +4556,20 @@ impl Vm {
             });
             return Ok(length);
         }
-        let props = obj.properties.borrow();
-        if let Some((_, property)) = props.first()
-            && let crux::object::PropertyKind::Data { value, .. } = &property.kind
-        {
-            let number = crate::context::to_number(agent, value)?;
+        let generation = obj.generation();
+        let first_value = obj.with_own_properties(|props| match props.first() {
+            Some((_, property)) => match &property.kind {
+                crux::object::PropertyKind::Data { value, .. } => Some(*value),
+                _ => None,
+            },
+            None => None,
+        });
+        if let Some(value) = first_value {
+            let number = crate::context::to_number(agent, &value)?;
             let length = crux::convert::to_length(number);
             agent.array_length_cells[cache_index] = Some(ArrayLengthCell {
                 id: obj.id(),
-                generation: obj.generation(),
+                generation,
                 length,
             });
             return Ok(length);
@@ -4673,10 +4600,8 @@ impl Vm {
             && cached_name == name
         {
             let global = self.global_object(agent)?;
-            let props = global.properties.borrow();
-            if let Some((key, property)) = props.get(slot)
-                && *key == PropertyKey::String(name)
-                && let crux::object::PropertyKind::Data { value, .. } = &property.kind
+            let key = PropertyKey::String(name);
+            if let Some((value, _)) = global.data_property_at(slot, &key)
                 && let Some(num) = value.as_number()
             {
                 // JS relational semantics for two numbers: NaN comparisons
@@ -8951,15 +8876,7 @@ impl Vm {
         // for the prototype's own non-virtual keys) and record the cell.
         let key = PropertyKey::String(name);
         let slot = proto.property_slot(&key)?;
-        let props = proto.properties.borrow();
-        let (stored, property) = props.get(slot)?;
-        if *stored != key {
-            return None;
-        }
-        let crux::object::PropertyKind::Data { value, .. } = &property.kind else {
-            return None;
-        };
-        let value = *value;
+        let value = proto.data_property_at(slot, &key).map(|(value, _)| value)?;
         agent.roots.member_value_cells[index].set(MemberValueCell {
             id: proto.id(),
             name,

@@ -5126,26 +5126,16 @@ extern "C" fn set_global_slot(ctx: *mut c_void, name: u64, slot: u64, value: u64
     // is a writable data property of `name`. Defense in depth: any shape
     // mismatch falls back to the full machinery (which also mirrors the
     // cell, keeping the load fast path warm).
-    let hit = {
-        let mut props = global.properties.borrow_mut();
-        if let Some((key, property)) = props.get_mut(slot as usize)
-            && *key == crux::property::PropertyKey::String(name as crux::AtomId)
-            && let crux::object::PropertyKind::Data {
-                writable: true,
-                value: cell,
-            } = &mut property.kind
-        {
-            // The stored value can be younger than the global object itself,
-            // which the first minor promotes — an old->young edge the
-            // remembered set must learn about, exactly as the interpreter's
-            // `try_global_cell_store` and `JsObject::write_data_property` do.
-            crux::heap::write_barrier(global, value);
-            *cell = value;
-            true
-        } else {
-            false
-        }
-    };
+    // The stored value can be younger than the global object itself, which
+    // the first minor promotes — an old->young edge the remembered set must
+    // learn about, exactly as the interpreter's `try_global_cell_store` and
+    // `JsObject::write_data_property` do. The slot write applies the barrier
+    // and leaves the generation unchanged.
+    let hit = global.write_dictionary_data_property_slot(
+        &crux::property::PropertyKey::String(name as crux::AtomId),
+        slot as usize,
+        value,
+    );
     if hit {
         // The write is in place (the generation stays put): refresh the
         // read-side member cell so a later `globalThis.name` read is not

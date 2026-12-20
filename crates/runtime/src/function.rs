@@ -4907,19 +4907,9 @@ pub(crate) fn construct_this_object(
                 *new_target,
             )?;
             let key = crux::PropertyKey::String(name);
-            let own_data = match object.property_slot(&key) {
-                Some(slot) => {
-                    let props = object.properties.borrow();
-                    match props.get(slot) {
-                        Some((stored, property)) => {
-                            *stored == key
-                                && matches!(property.kind, crux::object::PropertyKind::Data { .. })
-                        }
-                        None => false,
-                    }
-                }
-                None => false,
-            };
+            let own_data = object
+                .property_slot(&key)
+                .is_some_and(|slot| object.data_property_at(slot, &key).is_some());
             if own_data {
                 agent.roots.member_value_cells[index].set(crate::ir::MemberValueCell {
                     id,
