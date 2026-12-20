@@ -2406,6 +2406,10 @@ impl Vm {
         // Re-validating the stored key and the data kind keeps the accessor
         // rule (an accessor or inherited binding must stay on the resolve
         // path).
+        // The global's cell fast paths index the dictionary vector directly,
+        // and a global property defined on a fresh object is shape-backed.
+        // Convert once so the vector scan and slot caches see the property.
+        global.ensure_dictionary_storage();
         const INDEX_CROSSOVER: usize = 64;
         let use_index = Self::global_index_enabled() && {
             let props = global.properties.borrow();

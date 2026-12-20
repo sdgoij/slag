@@ -4006,6 +4006,15 @@ impl JsObject {
     /// `None` when absent. Callers that cache a slot must re-validate it
     /// against the stored key afterwards (the index tracks structural
     /// changes, but value updates keep it valid).
+    /// Ensure the object's own properties live in the dictionary vector,
+    /// converting a shape-backed object if needed. The conversion keeps the
+    /// generation so callers that snapshot a generation before caching a
+    /// vector slot (the runtime's member and global cells) stay valid across
+    /// it; map-keyed cells still invalidate through the dropped map.
+    pub fn ensure_dictionary_storage(&self) {
+        self.materialize_properties_preserving_generation();
+    }
+
     pub fn property_slot(&self, key: &PropertyKey) -> Option<usize> {
         // A slot is a vector position: a shape-backed object converts to
         // dictionary mode first (its own properties exist, so reporting None
@@ -4883,6 +4892,28 @@ impl JsObject {
         if !matches!(self.kind, ObjectKind::Ordinary) {
             return false;
         }
+        if self.props_deferred.get() {
+            let Some(map) = self.map.get() else {
+                return false;
+            };
+            let Some(ordinal) = map.find_ordinal(key) else {
+                return false;
+            };
+            let Some((_, slot, attrs)) = map.descriptor_at(ordinal) else {
+                return false;
+            };
+            // Only a present data descriptor is an own data property; an
+            // accessor or unwritten presize hole declines.
+            if attrs.is_accessor() || self.slot_value(slot).is_none() {
+                return false;
+            }
+            let mut roots = crate::heap::RootScope::new();
+            roots.root_box(self.rooted_self_handle());
+            roots.root_value(value);
+            self.set_slot_value(slot, value);
+            self.bump_generation();
+            return true;
+        }
         let mut props = self.properties.borrow_mut();
         let Some(position) = props.iter().position(|(name, _)| name == key) else {
             return false;
@@ -5355,11 +5386,8 @@ impl JsObject {
 
     /// Try to apply an accessor define on a shape-backed (vector-free or
     /// fresh vector-empty) ordinary object without materializing the property
-    /// vector. Returns `None` when the define must take the dictionary
-    /// conversion + `validate_and_apply` path (an attribute change, a
-    /// data/accessor conversion, an alien kind, or a non-shape-backed
-    /// object). Returns `Some(result)` when the accessor was added to the map
-    /// or an existing accessor's getter/setter pair was updated in place.
+    /// vector. Delegates to [`Self::try_define_shape_backed`] so descriptor
+    /// validation has one implementation.
     fn try_define_accessor_shape_backed(
         &self,
         key: &PropertyKey,
@@ -5373,92 +5401,141 @@ impl JsObject {
         if desc.is_data_descriptor() || !desc.is_accessor_descriptor() {
             return None;
         }
-        let map = self.map.get()?;
-        if !self.props_deferred.get() && !self.properties.borrow().is_empty() {
+        self.try_define_shape_backed(key, desc)
+    }
+
+    /// Whether a defined own property can be represented by a map descriptor
+    /// with `attrs`: the kind must match and the descriptor attributes must
+    /// match exactly (a data descriptor also carries writability).
+    fn property_fits_map_descriptor(property: &Property, attrs: MapAttrs) -> bool {
+        match &property.kind {
+            PropertyKind::Data { writable, .. } => {
+                !attrs.is_accessor()
+                    && *writable == attrs.writable()
+                    && property.enumerable == attrs.enumerable()
+                    && property.configurable == attrs.configurable()
+            }
+            PropertyKind::Accessor { .. } => {
+                attrs.is_accessor()
+                    && property.enumerable == attrs.enumerable()
+                    && property.configurable == attrs.configurable()
+            }
+        }
+    }
+
+    /// The map attributes for a stored property.
+    fn property_map_attrs(property: &Property) -> MapAttrs {
+        match &property.kind {
+            PropertyKind::Data { writable, .. } => {
+                MapAttrs::new(*writable, property.enumerable, property.configurable)
+            }
+            PropertyKind::Accessor { .. } => {
+                MapAttrs::accessor(property.enumerable, property.configurable)
+            }
+        }
+    }
+
+    /// Write a shape-backed property's data value or accessor pair into the
+    /// map-assigned slots. The caller roots the values across any allocation.
+    fn write_shape_property_slots(&self, slot: usize, property: &Property) {
+        match &property.kind {
+            PropertyKind::Data { value, .. } => self.set_slot_value(slot, *value),
+            PropertyKind::Accessor { get, set } => {
+                self.set_slot_value(slot, *get);
+                self.set_slot_value(slot + 1, *set);
+            }
+        }
+    }
+
+    /// The shape-backed descriptor-define fast path: keeps a shape-backed (or
+    /// fresh vector-empty) ordinary object on its map whenever the completed
+    /// property can be represented by the current or a transitioned map
+    /// descriptor. Returns `None` when the define must convert to dictionary
+    /// mode (an attribute or kind change that the map cannot express, an
+    /// unaligned hole fill, or a map that cannot fork) so the caller falls
+    /// through to `materialize_properties` + `validate_and_apply`.
+    fn try_define_shape_backed(
+        &self,
+        key: &PropertyKey,
+        desc: &PropertyDescriptor,
+    ) -> Option<Result<bool, JsError>> {
+        if !matches!(self.kind, ObjectKind::Ordinary) {
             return None;
         }
-        if let Some(ordinal) = map.find_ordinal(key) {
-            let (_, slot, attrs) = map.descriptor_at(ordinal)?;
-            // Only an accessor descriptor that is actually present (its getter
-            // slot written) can be updated in place; a data descriptor or a
-            // hole falls back so the conversion is applied to the vector.
-            if !attrs.is_accessor() {
-                return None;
-            }
-            let current_get = self.slot_value(slot)?;
-            let current_set = self.slot_value(slot + 1).unwrap_or(Value::Undefined);
-            let current_enumerable = attrs.enumerable();
-            let current_configurable = attrs.configurable();
-            // spec 10.1.6.4 step 4: invariants against a non-configurable
-            // current accessor.
-            if !current_configurable {
-                if desc.configurable == Some(true) {
-                    return Some(Ok(false));
-                }
-                if let Some(enumerable) = desc.enumerable
-                    && enumerable != current_enumerable
-                {
-                    return Some(Ok(false));
-                }
-                if let Some(get) = &desc.get
-                    && !same_value(get, &current_get)
-                {
-                    return Some(Ok(false));
-                }
-                if let Some(set) = &desc.set
-                    && !same_value(set, &current_set)
-                {
-                    return Some(Ok(false));
-                }
-            }
-            // An enumerable/configurable change re-shapes the descriptor; the
-            // legacy path applies it and drops the map (sync_map_after_define).
-            if desc
-                .enumerable
-                .is_some_and(|enumerable| enumerable != current_enumerable)
-                || desc
-                    .configurable
-                    .is_some_and(|configurable| configurable != current_configurable)
-            {
-                return None;
-            }
-            let mut roots = crate::heap::RootScope::new();
-            if let Some(get) = desc.get {
-                roots.root_value(get);
-            }
-            if let Some(set) = desc.set {
-                roots.root_value(set);
-            }
-            if let Some(get) = desc.get {
-                self.set_slot_value(slot, get);
-            }
-            if let Some(set) = desc.set {
-                self.set_slot_value(slot + 1, set);
-            }
-            return Some(Ok(true));
+        let map = self.map.get()?;
+        if !self.properties.borrow().is_empty() {
+            return None;
         }
-        // A new accessor property: require extensibility, complete the
-        // descriptor with the spec defaults, and fork the shape with an
-        // accessor descriptor (which consumes two slots: getter then setter).
+        let current = match self.ordinary_get_own_property(key) {
+            Ok(current) => current,
+            Err(error) => return Some(Err(error)),
+        };
+        if let Some(current) = current {
+            return match decide_existing_property(desc, &current) {
+                ExistingPropertyDecision::Reject => Some(Ok(false)),
+                // An empty descriptor is a no-op and must not convert.
+                ExistingPropertyDecision::Unchanged => Some(Ok(true)),
+                ExistingPropertyDecision::Apply(next) => {
+                    let ordinal = map.find_ordinal(key)?;
+                    let (_, slot, attrs) = map.descriptor_at(ordinal)?;
+                    if !Self::property_fits_map_descriptor(&next, attrs) {
+                        return None;
+                    }
+                    let mut roots = crate::heap::RootScope::new();
+                    roots.root_box(self.rooted_self_handle());
+                    roots.root(&next);
+                    roots.root(key);
+                    self.props_deferred.set(true);
+                    self.write_shape_property_slots(slot, &next);
+                    // The descriptor-define path's structural convention: a
+                    // direct host-ABI caller expects the generation to move.
+                    self.bump_generation();
+                    Some(Ok(true))
+                }
+            };
+        }
+        // A new property requires an extensible object; reject without
+        // converting or mutating.
         if !self.extensible.get() {
             return Some(Ok(false));
         }
         let mut complete = desc.clone();
         complete.complete();
-        let get = complete.get.unwrap_or(Value::Undefined);
-        let set = complete.set.unwrap_or(Value::Undefined);
-        let enumerable = complete.enumerable.unwrap_or(false);
-        let configurable = complete.configurable.unwrap_or(false);
-        let attrs = MapAttrs::accessor(enumerable, configurable);
-        // The map transition allocates; the getter/setter values are Rust
-        // locals across it.
+        let property = Property::from_descriptor(&complete)?;
+        // A map descriptor for an absent own property is a presize hole: fill
+        // it in place when its attrs match and no later field is written (so
+        // creation order stays ordinal order); otherwise convert.
+        if let Some(ordinal) = map.find_ordinal(key) {
+            let (_, slot, attrs) = map.descriptor_at(ordinal)?;
+            if !Self::property_fits_map_descriptor(&property, attrs)
+                || self.higher_field_written(&map, ordinal)
+            {
+                return None;
+            }
+            let mut roots = crate::heap::RootScope::new();
+            roots.root_box(self.rooted_self_handle());
+            roots.root(&property);
+            roots.root(key);
+            self.props_deferred.set(true);
+            self.write_shape_property_slots(slot, &property);
+            barrier_key(self, key);
+            self.bump_generation();
+            if matches!(key, PropertyKey::String(_)) {
+                self.bump_named_version();
+            }
+            return Some(Ok(true));
+        }
+        let attrs = Self::property_map_attrs(&property);
+        // The map transition and value-slot growth allocate; root the object,
+        // key, and property values across them.
         let mut roots = crate::heap::RootScope::new();
-        roots.root_value(get);
-        roots.root_value(set);
+        roots.root_box(self.rooted_self_handle());
+        roots.root(&property);
+        roots.root(key);
         let (_, slot) = self.map_add_property_cell_at_ref(key, attrs)?;
+        barrier_key(self, key);
         self.props_deferred.set(true);
-        self.set_slot_value(slot, get);
-        self.set_slot_value(slot + 1, set);
+        self.write_shape_property_slots(slot, &property);
         if matches!(key, PropertyKey::String(_)) {
             self.bump_named_version();
         }
@@ -5474,17 +5551,20 @@ impl JsObject {
         key: &PropertyKey,
         desc: &PropertyDescriptor,
     ) -> Result<bool, JsError> {
-        // Shape-backed accessors are served by the map's two-slot descriptors
-        // without rebuilding the vector; everything else falls through to the
-        // vector path below.
+        // Shape-backed descriptors are served by the map's descriptors and
+        // slots without rebuilding the vector; everything else falls through
+        // to the vector path below.
         if let Some(result) = self.try_define_accessor_shape_backed(key, desc) {
             return result;
         }
-        // A redefinition is a structural consumer of the vector
-        // (ValidateAndApplyPropertyDescriptor positions and mutates its
-        // entry): convert a shape-backed object to dictionary mode first so
-        // the apply branch finds the current property in the authoritative
-        // vector and the append branch lands at its end.
+        if let Some(result) = self.try_define_shape_backed(key, desc) {
+            return result;
+        }
+        // A redefinition that changes attributes or kind is a structural
+        // consumer of the vector (ValidateAndApplyPropertyDescriptor positions
+        // and mutates its entry): convert a shape-backed object to dictionary
+        // mode first so the apply branch finds the current property in the
+        // authoritative vector and the append branch lands at its end.
         self.materialize_properties();
         let current = self.ordinary_get_own_property(key)?;
         validate_and_apply(Some(self), key, self.extensible.get(), desc, current)
@@ -6609,6 +6689,98 @@ pub(crate) fn barrier_key(target: &JsObject, key: &PropertyKey) {
     }
 }
 
+/// The pure ValidateAndApplyPropertyDescriptor decision for an EXISTING own
+/// property (spec 10.1.6.4 steps 3-5): the invariant checks and the resulting
+/// stored property, computed without touching storage so both the dictionary
+/// vector path and the shape-backed define path share one implementation.
+enum ExistingPropertyDecision {
+    Reject,
+    Unchanged,
+    Apply(Property),
+}
+
+fn decide_existing_property(
+    desc: &PropertyDescriptor,
+    current: &Property,
+) -> ExistingPropertyDecision {
+    // spec step 3: an empty descriptor leaves the property untouched.
+    if desc.is_empty() {
+        return ExistingPropertyDecision::Unchanged;
+    }
+    // spec step 4: invariant checks against a non-configurable current.
+    if !current.configurable {
+        if desc.configurable == Some(true) {
+            return ExistingPropertyDecision::Reject;
+        }
+        if let Some(enumerable) = desc.enumerable
+            && enumerable != current.enumerable
+        {
+            return ExistingPropertyDecision::Reject;
+        }
+        if !desc.is_generic_descriptor() && desc.is_accessor_descriptor() != current.is_accessor() {
+            return ExistingPropertyDecision::Reject;
+        }
+        if current.is_accessor() {
+            if let Some(get) = &desc.get
+                && !same_value(get, &current.getter().unwrap_or(Value::Undefined))
+            {
+                return ExistingPropertyDecision::Reject;
+            }
+            if let Some(set) = &desc.set
+                && !same_value(set, &current.setter().unwrap_or(Value::Undefined))
+            {
+                return ExistingPropertyDecision::Reject;
+            }
+        } else if current.writable() == Some(false) {
+            if desc.writable == Some(true) {
+                return ExistingPropertyDecision::Reject;
+            }
+            // A non-configurable, non-writable data property must keep its
+            // value: the check applies whether Desc states `writable: false`
+            // or omits it (spec 10.1.6.4 step 4.d).
+            if let Some(value) = &desc.value
+                && !same_value(value, &current.value().unwrap_or(Value::Undefined))
+            {
+                return ExistingPropertyDecision::Reject;
+            }
+        }
+    }
+    // spec step 5: apply — converting between data and accessor when the
+    // descriptor changes kind.
+    let mut next = current.clone();
+    if next.is_data() && desc.is_accessor_descriptor() {
+        next = Property::accessor(desc.get, desc.set, next.enumerable, next.configurable);
+    } else if next.is_accessor() && desc.is_data_descriptor() {
+        next = Property::data(
+            desc.value.unwrap_or(Value::Undefined),
+            desc.writable.unwrap_or(false),
+            next.enumerable,
+            next.configurable,
+        );
+    }
+    if let (Some(value), PropertyKind::Data { value: slot, .. }) = (&desc.value, &mut next.kind) {
+        *slot = *value;
+    }
+    if let (Some(writable), PropertyKind::Data { writable: slot, .. }) =
+        (desc.writable, &mut next.kind)
+    {
+        *slot = writable;
+    }
+    if let Some(enumerable) = desc.enumerable {
+        next.enumerable = enumerable;
+    }
+    if let Some(configurable) = desc.configurable {
+        next.configurable = configurable;
+    }
+    if let (Some(get), PropertyKind::Accessor { get: slot, .. }) = (&desc.get, &mut next.kind) {
+        *slot = *get;
+    }
+    if let (Some(set), PropertyKind::Accessor { set: slot, .. }) = (&desc.set, &mut next.kind) {
+        *slot = *set;
+    }
+    ExistingPropertyDecision::Apply(next)
+}
+
 fn validate_and_apply(
     obj: Option<&JsObject>,
     key: &PropertyKey,
@@ -6649,84 +6821,14 @@ fn validate_and_apply(
         obj.property_index_insert(key, position);
         return Ok(true);
     };
-    // spec step 3: an empty descriptor leaves the property untouched.
-    if desc.is_empty() {
-        return Ok(true);
-    }
-    // spec step 4: invariant checks against a non-configurable current.
-    if !current.configurable {
-        if desc.configurable == Some(true) {
-            return Ok(false);
-        }
-        if let Some(enumerable) = desc.enumerable
-            && enumerable != current.enumerable
-        {
-            return Ok(false);
-        }
-        if !desc.is_generic_descriptor() && desc.is_accessor_descriptor() != current.is_accessor() {
-            return Ok(false);
-        }
-        if current.is_accessor() {
-            if let Some(get) = &desc.get
-                && !same_value(get, &current.getter().unwrap_or(Value::Undefined))
-            {
-                return Ok(false);
-            }
-            if let Some(set) = &desc.set
-                && !same_value(set, &current.setter().unwrap_or(Value::Undefined))
-            {
-                return Ok(false);
-            }
-        } else if current.writable() == Some(false) {
-            if desc.writable == Some(true) {
-                return Ok(false);
-            }
-            // A non-configurable, non-writable data property must keep its
-            // value: the check applies whether Desc states `writable: false`
-            // or omits it (spec 10.1.6.4 step 4.d).
-            if let Some(value) = &desc.value
-                && !same_value(value, &current.value().unwrap_or(Value::Undefined))
-            {
-                return Ok(false);
-            }
-        }
-    }
+    let next = match decide_existing_property(desc, &current) {
+        ExistingPropertyDecision::Reject => return Ok(false),
+        ExistingPropertyDecision::Unchanged => return Ok(true),
+        ExistingPropertyDecision::Apply(next) => next,
+    };
     let Some(obj) = obj else {
         return Ok(true);
     };
-    // spec step 5: apply — converting between data and accessor when the
-    // descriptor changes kind.
-    let mut next = current;
-    if next.is_data() && desc.is_accessor_descriptor() {
-        next = Property::accessor(desc.get, desc.set, next.enumerable, next.configurable);
-    } else if next.is_accessor() && desc.is_data_descriptor() {
-        next = Property::data(
-            desc.value.unwrap_or(Value::Undefined),
-            desc.writable.unwrap_or(false),
-            next.enumerable,
-            next.configurable,
-        );
-    }
-    if let (Some(value), PropertyKind::Data { value: slot, .. }) = (&desc.value, &mut next.kind) {
-        *slot = *value;
-    }
-    if let (Some(writable), PropertyKind::Data { writable: slot, .. }) =
-        (desc.writable, &mut next.kind)
-    {
-        *slot = writable;
-    }
-    if let Some(enumerable) = desc.enumerable {
-        next.enumerable = enumerable;
-    }
-    if let Some(configurable) = desc.configurable {
-        next.configurable = configurable;
-    }
-    if let (Some(get), PropertyKind::Accessor { get: slot, .. }) = (&desc.get, &mut next.kind) {
-        *slot = *get;
-    }
-    if let (Some(set), PropertyKind::Accessor { set: slot, .. }) = (&desc.set, &mut next.kind) {
-        *slot = *set;
-    }
     let mut props = obj.properties.borrow_mut();
     let position = if props.len() >= 16 {
         obj.property_index_lookup(&props, key)
@@ -8947,9 +9049,9 @@ mod tests {
             obj.map_get(&PropertyKey::from_utf8("length")),
             Some(Value::Number(1.0))
         );
-        // A configurable property is re-definable through the full machinery,
-        // which converts the shape-backed object to dictionary mode and
-        // applies the new value to the authoritative vector.
+        // A configurable property re-definable with the same attributes stays
+        // shape-backed and updates its slot in place.
+        let map_id = obj.map.get().unwrap().id();
         obj.define_property(
             &key("length"),
             &descriptor(
@@ -8960,17 +9062,21 @@ mod tests {
             ),
         )
         .unwrap();
-        assert!(obj.map.get().is_none());
-        assert!(!obj.props_deferred.get());
+        assert!(obj.map.get().is_some());
+        assert_eq!(obj.map.get().unwrap().id(), map_id);
+        assert!(obj.props_deferred.get());
         assert!(obj.slot_values.get().is_none());
-        assert_eq!(obj.map_get(&PropertyKey::from_utf8("length")), None);
+        assert!(obj.properties.borrow().is_empty());
+        assert_eq!(
+            obj.map_get(&PropertyKey::from_utf8("length")),
+            Some(Value::Number(3.0))
+        );
         assert_eq!(obj.get(&key("length")).unwrap(), Value::Number(3.0));
         let prop = obj.get_own_property(&key("length")).unwrap().unwrap();
         assert_eq!(prop.value(), Some(Value::Number(3.0)));
         assert_eq!(prop.writable(), Some(false));
         assert!(!prop.enumerable);
         assert!(prop.configurable);
-        assert_eq!(obj.properties.borrow().len(), 1);
     }
 
     #[test]
@@ -8991,23 +9097,26 @@ mod tests {
     }
 
     #[test]
-    fn define_value_update_converts_shape_backed_to_dictionary() {
+    fn define_value_update_stays_shape_backed() {
         let obj = JsObject::ordinary_object_create(None);
         assert!(obj.fresh_data_define(&PropertyKey::from_utf8("x"), Value::Number(1.0)));
         assert!(obj.props_deferred.get());
-        // A defineProperty value update on a mapped key takes the full
-        // ValidateAndApplyPropertyDescriptor path, which converts the
-        // shape-backed object to dictionary mode first.
+        let map_id = obj.map.get().unwrap().id();
+        // A defineProperty value update on a mapped key with the same
+        // attributes applies in place to the shape slot.
         obj.define_property(
             &key("x"),
             &descriptor(Some(Value::Number(3.0)), None, None, None),
         )
         .unwrap();
-        assert!(obj.map.get().is_none());
-        assert!(!obj.props_deferred.get());
+        assert_eq!(obj.map.get().unwrap().id(), map_id);
+        assert!(obj.props_deferred.get());
         assert!(obj.slot_values.get().is_none());
-        assert_eq!(obj.map_get(&PropertyKey::from_utf8("x")), None);
-        assert_eq!(obj.properties.borrow().len(), 1);
+        assert!(obj.properties.borrow().is_empty());
+        assert_eq!(
+            obj.map_get(&PropertyKey::from_utf8("x")),
+            Some(Value::Number(3.0))
+        );
         let prop = obj.get_own_property(&key("x")).unwrap().unwrap();
         assert_eq!(prop.value(), Some(Value::Number(3.0)));
         assert_eq!(prop.writable(), Some(true));
@@ -9811,8 +9920,9 @@ mod tests {
 
     #[test]
     fn define_delete_and_attr_changes_convert_shape_backed_to_dictionary() {
-        // A value-only define on an existing shape-backed key converts to
-        // dictionary mode and updates the vector.
+        // A same-attribute value define on an existing shape-backed key stays
+        // shape-backed and updates the slot; a delete or attribute change
+        // converts to dictionary mode.
         let define = JsObject::ordinary_object_create(None);
         let x = PropertyKey::from_utf8("x");
         assert!(define.fresh_data_define(&x, Value::Number(1.0)));
@@ -9821,6 +9931,18 @@ mod tests {
             .define_property(
                 &key("x"),
                 &descriptor(Some(Value::Number(3.0)), None, None, None),
+            )
+            .unwrap();
+        assert!(define.map.get().is_some());
+        assert!(define.props_deferred.get());
+        assert!(define.properties.borrow().is_empty());
+        assert_eq!(define.map_get(&x), Some(Value::Number(3.0)));
+        assert_eq!(define.get_key(&x).unwrap(), Value::Number(3.0));
+        // A writable change is not representable on the map: convert.
+        define
+            .define_property(
+                &key("x"),
+                &descriptor(Some(Value::Number(3.0)), Some(false), None, None),
             )
             .unwrap();
         assert!(define.map.get().is_none());
@@ -10460,21 +10582,23 @@ mod tests {
 
     #[test]
     fn define_property_converts_then_fresh_defines_append_vector_only() {
-        // A full define on a shape-backed object converts it to dictionary
-        // mode; subsequent fresh defines append to the authoritative vector
-        // and never re-attach a map.
+        // An attribute-changing define on a shape-backed object converts it to
+        // dictionary mode; subsequent fresh defines append to the authoritative
+        // vector and never re-attach a map.
         let obj = JsObject::ordinary_object_create(None);
         assert!(obj.fresh_data_define(&PropertyKey::from_utf8("a"), Value::Number(1.0)));
         assert!(obj.props_deferred.get());
+        // Attribute change on an existing key forces the dictionary
+        // conversion (a fresh key with non-default attrs would stay mapped).
         obj.define_property(
-            &key("b"),
-            &descriptor(Some(Value::Number(2.0)), Some(false), None, None),
+            &key("a"),
+            &descriptor(Some(Value::Number(1.0)), Some(false), None, None),
         )
         .unwrap();
         assert!(obj.map.get().is_none());
         assert!(!obj.props_deferred.get());
         assert!(obj.slot_values.get().is_none());
-        assert_eq!(obj.map_store_field(&PropertyKey::from_utf8("b")), None);
+        assert_eq!(obj.map_store_field(&PropertyKey::from_utf8("a")), None);
         // A default define appends to the dictionary vector.
         assert!(obj.fresh_data_define(&PropertyKey::from_utf8("c"), Value::Number(3.0)));
         assert!(obj.map.get().is_none());
@@ -10488,19 +10612,14 @@ mod tests {
             .collect();
         assert_eq!(
             entries,
-            vec![
-                PropertyKey::from_utf8("a"),
-                PropertyKey::from_utf8("b"),
-                PropertyKey::from_utf8("c"),
-            ]
+            vec![PropertyKey::from_utf8("a"), PropertyKey::from_utf8("c")]
         );
         assert_eq!(obj.get(&key("a")).unwrap(), Value::Number(1.0));
-        assert_eq!(obj.get(&key("b")).unwrap(), Value::Number(2.0));
         assert_eq!(obj.get(&key("c")).unwrap(), Value::Number(3.0));
-        let b = obj.get_own_property(&key("b")).unwrap().unwrap();
-        assert_eq!(b.writable(), Some(false));
-        assert!(!b.enumerable && !b.configurable);
-        // In-place writes still land on all three.
+        let a = obj.get_own_property(&key("a")).unwrap().unwrap();
+        assert_eq!(a.writable(), Some(false));
+        assert!(a.enumerable && a.configurable);
+        // In-place writes still land on both.
         assert!(
             obj.set_key(&PropertyKey::from_utf8("c"), Value::Number(30.0), false)
                 .unwrap()
@@ -10590,39 +10709,48 @@ mod tests {
     }
 
     #[test]
-    fn full_define_path_is_dictionary_and_keeps_attributes() {
+    fn full_define_path_keeps_explicit_attributes_shape_backed() {
         let obj = JsObject::ordinary_object_create(None);
-        // A full w/e/c data descriptor through the define path lands in the
-        // authoritative vector; the fresh canonical empty map is dropped so
-        // the object is dictionary-mode, never map + vector.
+        // A full w/e/c data descriptor through the define path transitions
+        // the map and writes the slot, staying shape-backed.
         obj.define_property(
             &key("x"),
             &descriptor(Some(Value::Number(1.0)), Some(true), Some(true), Some(true)),
         )
         .unwrap();
-        assert!(obj.map.get().is_none());
-        assert!(!obj.props_deferred.get());
-        assert_eq!(obj.map_get(&PropertyKey::from_utf8("x")), None);
+        assert!(obj.map.get().is_some());
+        assert!(obj.props_deferred.get());
+        assert!(obj.properties.borrow().is_empty());
+        let x_key = PropertyKey::from_utf8("x");
+        let map = obj.map.get().unwrap();
+        assert_eq!(map.attrs_at(0), Some(MapAttrs::new(true, true, true)));
+        assert_eq!(obj.map_get(&x_key), Some(Value::Number(1.0)));
         assert_eq!(obj.get(&key("x")).unwrap(), Value::Number(1.0));
         let x = obj.get_own_property(&key("x")).unwrap().unwrap();
         assert_eq!(x.value(), Some(Value::Number(1.0)));
         assert_eq!(x.writable(), Some(true));
         assert!(x.enumerable && x.configurable);
-        // A default-attribute define (all false) also stays dictionary-mode.
+        // A default-attribute define (all false) also stays shape-backed on a
+        // forked map describing its own attributes.
         obj.define_property(
             &key("y"),
             &descriptor(Some(Value::Number(2.0)), None, None, None),
         )
         .unwrap();
-        assert!(obj.map.get().is_none());
-        assert_eq!(obj.map_get(&PropertyKey::from_utf8("y")), None);
+        assert!(obj.map.get().is_some());
+        assert!(obj.props_deferred.get());
+        assert!(obj.properties.borrow().is_empty());
+        let y_key = PropertyKey::from_utf8("y");
+        assert_eq!(obj.map_get(&y_key), Some(Value::Number(2.0)));
         assert_eq!(obj.get(&key("y")).unwrap(), Value::Number(2.0));
         let y = obj.get_own_property(&key("y")).unwrap().unwrap();
         assert_eq!(y.writable(), Some(false));
         assert!(!y.enumerable && !y.configurable);
-        // Both entries survive in insertion order with their own attrs.
-        assert_eq!(obj.properties.borrow().len(), 2);
-        assert_eq!(obj.get(&key("x")).unwrap(), Value::Number(1.0));
+        let map = obj.map.get().unwrap();
+        assert_eq!(
+            map.descriptor_at(1),
+            Some((y_key, 1, MapAttrs::new(false, false, false)))
+        );
     }
 
     #[test]
@@ -10650,9 +10778,9 @@ mod tests {
 
     #[test]
     fn define_property_on_a_mapped_key_converts_to_dictionary() {
-        // A defineProperty on a shape-backed key converts the object to
-        // dictionary mode while a same-shape sibling keeps the map. Both
-        // value-only updates and attribute changes convert.
+        // A same-attribute value redefine on a shape-backed key stays mapped;
+        // an attribute change converts the object to dictionary mode while a
+        // same-shape sibling keeps the map.
         let a = JsObject::ordinary_object_create(None);
         let b = JsObject::ordinary_object_create(None);
         for obj in [&a, &b] {
@@ -10661,20 +10789,21 @@ mod tests {
         }
         let shared = a.map.get().unwrap().id();
         assert_eq!(b.map.get().unwrap().id(), shared);
-        // A value-only redefine converts to dictionary mode and applies.
+        // A value-only redefine stays shape-backed and updates the slot.
         a.define_property(
             &key("x"),
             &descriptor(Some(Value::Number(3.0)), None, None, None),
         )
         .unwrap();
-        assert!(a.map.get().is_none());
-        assert!(!a.props_deferred.get());
+        assert_eq!(a.map.get().unwrap().id(), shared);
+        assert!(a.props_deferred.get());
         assert!(a.slot_values.get().is_none());
+        assert!(a.properties.borrow().is_empty());
         assert_eq!(a.get(&key("x")).unwrap(), Value::Number(3.0));
         let x = a.get_own_property(&key("x")).unwrap().unwrap();
         assert_eq!(x.writable(), Some(true));
         assert!(x.enumerable && x.configurable);
-        // writable:false drifts the attrs in dictionary mode and sticks.
+        // writable:false drifts the attrs, converting to dictionary mode.
         a.define_property(
             &key("x"),
             &descriptor(
@@ -10686,6 +10815,8 @@ mod tests {
         )
         .unwrap();
         assert!(a.map.get().is_none());
+        assert!(!a.props_deferred.get());
+        assert!(a.slot_values.get().is_none());
         assert_eq!(a.get(&key("x")).unwrap(), Value::Number(3.0));
         let x = a.get_own_property(&key("x")).unwrap().unwrap();
         assert_eq!(x.writable(), Some(false));
@@ -13673,6 +13804,707 @@ mod tests {
                 Value::Number(i as f64)
             );
         }
+    }
+
+    #[test]
+    fn define_property_new_data_property_stays_shape_backed_and_updates_in_place() {
+        let obj = JsObject::ordinary_object_create(None);
+        let x = PropertyKey::from_utf8("x");
+        assert!(
+            obj.define_property_key(
+                &x,
+                &descriptor(
+                    Some(Value::Number(1.0)),
+                    Some(true),
+                    Some(false),
+                    Some(true)
+                ),
+            )
+            .unwrap()
+        );
+        assert!(
+            obj.map.get().is_some(),
+            "the new data property stays mapped"
+        );
+        assert!(obj.props_deferred.get());
+        assert!(obj.properties.borrow().is_empty());
+        let map_id = obj.map.get().unwrap().id();
+        let map = obj.map.get().unwrap();
+        assert_eq!(
+            map.descriptor_at(0),
+            Some((x.clone(), 0, MapAttrs::new(true, false, true)))
+        );
+        let own = obj.get_own_property_key(&x).unwrap().unwrap();
+        assert_eq!(own.value(), Some(Value::Number(1.0)));
+        assert_eq!(own.writable(), Some(true));
+        assert!(!own.enumerable);
+        assert!(own.configurable);
+        assert_eq!(obj.get_key(&x).unwrap(), Value::Number(1.0));
+        assert!(obj.set_key(&x, Value::Number(2.0), false).unwrap());
+        assert_eq!(obj.map_get(&x), Some(Value::Number(2.0)));
+        assert_eq!(obj.get_key(&x).unwrap(), Value::Number(2.0));
+        // A repeated defineProperty value update keeps the map and slot.
+        assert!(
+            obj.define_property_key(&x, &descriptor(Some(Value::Number(3.0)), None, None, None),)
+                .unwrap()
+        );
+        assert_eq!(obj.map.get().unwrap().id(), map_id);
+        assert!(obj.props_deferred.get());
+        assert!(obj.properties.borrow().is_empty());
+        assert_eq!(obj.map_get(&x), Some(Value::Number(3.0)));
+        assert_eq!(obj.get_key(&x).unwrap(), Value::Number(3.0));
+        let own = obj.get_own_property_key(&x).unwrap().unwrap();
+        assert_eq!(own.value(), Some(Value::Number(3.0)));
+        assert_eq!(own.writable(), Some(true));
+        assert!(!own.enumerable);
+        assert!(own.configurable);
+        assert_eq!(obj.own_property_keys().unwrap(), vec![x.clone()]);
+        assert_eq!(obj.own_string_props().unwrap(), vec![(x, false)]);
+    }
+
+    #[test]
+    fn define_property_accessor_stays_shape_backed_and_updates_in_place() {
+        let obj = JsObject::ordinary_object_create(None);
+        let x = PropertyKey::from_utf8("x");
+        let getter1 = builtin("get x1", |_, _| Ok(Value::Number(1.0)));
+        let getter2 = builtin("get x2", |_, _| Ok(Value::Number(2.0)));
+        let setter = builtin("set x", |_, _| Ok(Value::Undefined));
+        let accessor = |get: Option<Value>,
+                        set: Option<Value>,
+                        enumerable: Option<bool>,
+                        configurable: Option<bool>| PropertyDescriptor {
+            value: None,
+            writable: None,
+            get,
+            set,
+            enumerable,
+            configurable,
+        };
+        assert!(
+            obj.define_property_key(&x, &accessor(Some(getter1), None, Some(true), Some(true)))
+                .unwrap()
+        );
+        assert!(obj.map.get().is_some());
+        assert!(obj.props_deferred.get());
+        assert!(obj.properties.borrow().is_empty());
+        let map_id = obj.map.get().unwrap().id();
+        let map = obj.map.get().unwrap();
+        assert_eq!(
+            map.descriptor_at(0),
+            Some((x.clone(), 0, MapAttrs::accessor(true, true)))
+        );
+        assert_eq!(obj.slot_value(0), Some(getter1));
+        assert_eq!(obj.slot_value(1), Some(Value::Undefined));
+        let own = obj.get_own_property_key(&x).unwrap().unwrap();
+        assert!(own.is_accessor());
+        assert_eq!(own.getter(), Some(getter1));
+        assert_eq!(own.setter(), None);
+        assert_eq!(obj.get_key(&x).unwrap(), Value::Number(1.0));
+        // Adding a setter keeps the accessor shape and slots.
+        assert!(
+            obj.define_property_key(&x, &accessor(None, Some(setter), None, None))
+                .unwrap()
+        );
+        assert_eq!(obj.map.get().unwrap().id(), map_id);
+        assert!(obj.props_deferred.get());
+        assert!(obj.properties.borrow().is_empty());
+        assert_eq!(obj.slot_value(0), Some(getter1));
+        assert_eq!(obj.slot_value(1), Some(setter));
+        let own = obj.get_own_property_key(&x).unwrap().unwrap();
+        assert_eq!(own.getter(), Some(getter1));
+        assert_eq!(own.setter(), Some(setter));
+        assert!(obj.set_key(&x, Value::Number(9.0), false).unwrap());
+        // Updating the getter in place keeps the same map and updates the read.
+        assert!(
+            obj.define_property_key(&x, &accessor(Some(getter2), None, None, None))
+                .unwrap()
+        );
+        assert_eq!(obj.map.get().unwrap().id(), map_id);
+        assert_eq!(obj.slot_value(0), Some(getter2));
+        assert_eq!(obj.slot_value(1), Some(setter));
+        let own = obj.get_own_property_key(&x).unwrap().unwrap();
+        assert_eq!(own.getter(), Some(getter2));
+        assert_eq!(own.setter(), Some(setter));
+        assert_eq!(obj.get_key(&x).unwrap(), Value::Number(2.0));
+    }
+
+    #[test]
+    fn define_property_spills_value_slots_while_staying_shape_backed() {
+        let obj = JsObject::ordinary_object_create(None);
+        let count = INLINE_FIELDS + 3;
+        for i in 0..count {
+            let k = PropertyKey::from_utf8(&format!("k{i}"));
+            assert!(
+                obj.define_property_key(
+                    &k,
+                    &descriptor(
+                        Some(Value::Number(i as f64)),
+                        Some(true),
+                        Some(true),
+                        Some(true)
+                    ),
+                )
+                .unwrap()
+            );
+        }
+        assert!(obj.map.get().is_some());
+        assert!(obj.props_deferred.get());
+        assert!(obj.properties.borrow().is_empty());
+        let map = obj.map.get().unwrap();
+        assert_eq!(map.descriptor_count(), count);
+        let slots = obj.slot_values.get().expect("spilled value slots");
+        for i in 0..count {
+            let k = PropertyKey::from_utf8(&format!("k{i}"));
+            assert_eq!(obj.map_get(&k), Some(Value::Number(i as f64)), "map k{i}");
+            assert_eq!(
+                obj.get_key(&k).unwrap(),
+                Value::Number(i as f64),
+                "get k{i}"
+            );
+            let own = obj.get_own_property_key(&k).unwrap().unwrap();
+            assert_eq!(own.value(), Some(Value::Number(i as f64)));
+            if i >= INLINE_FIELDS {
+                assert_eq!(slots.get(i - INLINE_FIELDS), Some(Value::Number(i as f64)));
+            }
+        }
+        let spill_key = PropertyKey::from_utf8(&format!("k{INLINE_FIELDS}"));
+        let map_id = obj.map.get().unwrap().id();
+        assert!(
+            obj.define_property_key(
+                &spill_key,
+                &descriptor(Some(Value::Number(99.0)), None, None, None),
+            )
+            .unwrap()
+        );
+        assert_eq!(obj.map.get().unwrap().id(), map_id);
+        assert!(obj.props_deferred.get());
+        assert!(obj.properties.borrow().is_empty());
+        assert_eq!(obj.map_get(&spill_key), Some(Value::Number(99.0)));
+        assert_eq!(obj.get_key(&spill_key).unwrap(), Value::Number(99.0));
+        let slots = obj.slot_values.get().unwrap();
+        assert_eq!(slots.get(0), Some(Value::Number(99.0)));
+        assert!(
+            obj.set_key(&spill_key, Value::Number(100.0), false)
+                .unwrap()
+        );
+        assert_eq!(obj.get_key(&spill_key).unwrap(), Value::Number(100.0));
+    }
+
+    #[test]
+    fn attribute_changes_convert_shape_backed_define_to_dictionary() {
+        let x = PropertyKey::from_utf8("x");
+        let define_default = || {
+            let obj = JsObject::ordinary_object_create(None);
+            assert!(
+                obj.define_property_key(
+                    &x,
+                    &descriptor(Some(Value::Number(1.0)), Some(true), Some(true), Some(true))
+                )
+                .unwrap()
+            );
+            assert!(obj.props_deferred.get());
+            obj
+        };
+        // Enumerable flip.
+        let obj = define_default();
+        assert!(
+            obj.define_property_key(&x, &descriptor(None, None, Some(false), None))
+                .unwrap()
+        );
+        assert!(obj.map.get().is_none());
+        assert!(!obj.props_deferred.get());
+        let own = obj.get_own_property_key(&x).unwrap().unwrap();
+        assert_eq!(own.value(), Some(Value::Number(1.0)));
+        assert!(!own.enumerable && own.configurable);
+        // writable true -> false.
+        let obj = define_default();
+        assert!(
+            obj.define_property_key(
+                &x,
+                &descriptor(Some(Value::Number(2.0)), Some(false), None, None)
+            )
+            .unwrap()
+        );
+        assert!(obj.map.get().is_none());
+        assert!(!obj.props_deferred.get());
+        let own = obj.get_own_property_key(&x).unwrap().unwrap();
+        assert_eq!(own.value(), Some(Value::Number(2.0)));
+        assert_eq!(own.writable(), Some(false));
+        assert!(own.enumerable && own.configurable);
+        assert!(!obj.set_key(&x, Value::Number(9.0), false).unwrap());
+        // Configurable flip.
+        let obj = define_default();
+        assert!(
+            obj.define_property_key(
+                &x,
+                &descriptor(Some(Value::Number(3.0)), None, None, Some(false))
+            )
+            .unwrap()
+        );
+        assert!(obj.map.get().is_none());
+        assert!(!obj.props_deferred.get());
+        let own = obj.get_own_property_key(&x).unwrap().unwrap();
+        assert_eq!(own.value(), Some(Value::Number(3.0)));
+        assert!(!own.configurable && own.enumerable);
+        // Data -> accessor conversion.
+        let obj = define_default();
+        let getter = builtin("get conv", |_, _| Ok(Value::Number(5.0)));
+        assert!(
+            obj.define_property_key(
+                &x,
+                &PropertyDescriptor {
+                    value: None,
+                    writable: None,
+                    get: Some(getter),
+                    set: None,
+                    enumerable: None,
+                    configurable: None,
+                },
+            )
+            .unwrap()
+        );
+        assert!(obj.map.get().is_none());
+        assert!(!obj.props_deferred.get());
+        let own = obj.get_own_property_key(&x).unwrap().unwrap();
+        assert!(own.is_accessor());
+        assert_eq!(own.getter(), Some(getter));
+        assert!(own.enumerable && own.configurable);
+        assert_eq!(obj.get_key(&x).unwrap(), Value::Number(5.0));
+        // Accessor -> data conversion.
+        let obj = JsObject::ordinary_object_create(None);
+        assert!(
+            obj.define_property_key(&x, &PropertyDescriptor::accessor(Some(getter), None))
+                .unwrap()
+        );
+        assert!(obj.map.get().is_some());
+        assert!(
+            obj.define_property_key(
+                &x,
+                &descriptor(Some(Value::Number(9.0)), Some(true), None, None)
+            )
+            .unwrap()
+        );
+        assert!(obj.map.get().is_none());
+        assert!(!obj.props_deferred.get());
+        let own = obj.get_own_property_key(&x).unwrap().unwrap();
+        assert!(own.is_data());
+        assert_eq!(own.value(), Some(Value::Number(9.0)));
+        assert_eq!(own.writable(), Some(true));
+        assert!(own.enumerable && own.configurable);
+        assert_eq!(obj.get_key(&x).unwrap(), Value::Number(9.0));
+    }
+
+    #[test]
+    fn non_configurable_shape_backed_define_invariants_do_not_convert() {
+        let obj = JsObject::ordinary_object_create(None);
+        let x = PropertyKey::from_utf8("x");
+        assert!(
+            obj.define_property_key(
+                &x,
+                &descriptor(
+                    Some(Value::Number(1.0)),
+                    Some(false),
+                    Some(false),
+                    Some(false)
+                )
+            )
+            .unwrap()
+        );
+        assert!(obj.props_deferred.get());
+        let map_id = obj.map.get().unwrap().id();
+        // Same-value define is accepted in place.
+        assert!(
+            obj.define_property_key(&x, &descriptor(Some(Value::Number(1.0)), None, None, None))
+                .unwrap()
+        );
+        // Invalid changes are rejected without converting or mutating.
+        assert!(
+            !obj.define_property_key(
+                &x,
+                &descriptor(Some(Value::Number(1.0)), None, None, Some(true))
+            )
+            .unwrap()
+        );
+        assert!(
+            !obj.define_property_key(
+                &x,
+                &descriptor(Some(Value::Number(1.0)), None, Some(true), None)
+            )
+            .unwrap()
+        );
+        assert!(
+            !obj.define_property_key(&x, &descriptor(Some(Value::Number(2.0)), None, None, None))
+                .unwrap()
+        );
+        assert!(
+            !obj.define_property_key(&x, &descriptor(None, Some(true), None, None))
+                .unwrap()
+        );
+        assert_eq!(obj.map.get().unwrap().id(), map_id);
+        assert!(obj.props_deferred.get());
+        assert!(obj.properties.borrow().is_empty());
+        assert_eq!(obj.map_get(&x), Some(Value::Number(1.0)));
+        let own = obj.get_own_property_key(&x).unwrap().unwrap();
+        assert_eq!(own.value(), Some(Value::Number(1.0)));
+        assert_eq!(own.writable(), Some(false));
+        assert!(!own.enumerable && !own.configurable);
+
+        // Non-configurable accessor invariants.
+        let getter = builtin("get fixed", |_, _| Ok(Value::Number(6.0)));
+        let setter = builtin("set fixed", |_, _| Ok(Value::Undefined));
+        let other = builtin("other fixed", |_, _| Ok(Value::Number(7.0)));
+        let acc_obj = JsObject::ordinary_object_create(None);
+        let a = PropertyKey::from_utf8("a");
+        assert!(
+            acc_obj
+                .define_property_key(
+                    &a,
+                    &PropertyDescriptor {
+                        value: None,
+                        writable: None,
+                        get: Some(getter),
+                        set: Some(setter),
+                        enumerable: Some(false),
+                        configurable: Some(false),
+                    },
+                )
+                .unwrap()
+        );
+        assert!(acc_obj.props_deferred.get());
+        let acc_map = acc_obj.map.get().unwrap().id();
+        // Same getter and setter accepted in place.
+        assert!(
+            acc_obj
+                .define_property_key(
+                    &a,
+                    &PropertyDescriptor {
+                        value: None,
+                        writable: None,
+                        get: Some(getter),
+                        set: Some(setter),
+                        enumerable: None,
+                        configurable: None,
+                    },
+                )
+                .unwrap()
+        );
+        // Invalid changes rejected without converting or mutating.
+        assert!(
+            !acc_obj
+                .define_property_key(
+                    &a,
+                    &PropertyDescriptor {
+                        value: None,
+                        writable: None,
+                        get: None,
+                        set: None,
+                        enumerable: None,
+                        configurable: Some(true),
+                    },
+                )
+                .unwrap()
+        );
+        assert!(
+            !acc_obj
+                .define_property_key(
+                    &a,
+                    &PropertyDescriptor {
+                        value: None,
+                        writable: None,
+                        get: None,
+                        set: None,
+                        enumerable: Some(true),
+                        configurable: None,
+                    },
+                )
+                .unwrap()
+        );
+        assert!(
+            !acc_obj
+                .define_property_key(
+                    &a,
+                    &PropertyDescriptor {
+                        value: None,
+                        writable: None,
+                        get: Some(other),
+                        set: None,
+                        enumerable: None,
+                        configurable: None,
+                    },
+                )
+                .unwrap()
+        );
+        assert!(
+            !acc_obj
+                .define_property_key(
+                    &a,
+                    &PropertyDescriptor {
+                        value: None,
+                        writable: None,
+                        get: None,
+                        set: Some(other),
+                        enumerable: None,
+                        configurable: None,
+                    },
+                )
+                .unwrap()
+        );
+        assert!(
+            !acc_obj
+                .define_property_key(&a, &PropertyDescriptor::data(Value::Number(1.0)))
+                .unwrap()
+        );
+        assert_eq!(acc_obj.map.get().unwrap().id(), acc_map);
+        assert!(acc_obj.props_deferred.get());
+        assert!(acc_obj.properties.borrow().is_empty());
+        let own = acc_obj.get_own_property_key(&a).unwrap().unwrap();
+        assert!(own.is_accessor());
+        assert_eq!(own.getter(), Some(getter));
+        assert_eq!(own.setter(), Some(setter));
+        assert!(!own.enumerable && !own.configurable);
+
+        // Spilled non-configurable property: a rejected define leaves the
+        // ValueSlots box and shape untouched.
+        let spilled = JsObject::ordinary_object_create(None);
+        for i in 0..=INLINE_FIELDS {
+            let k = PropertyKey::from_utf8(&format!("k{i}"));
+            let attrs = if i == INLINE_FIELDS {
+                descriptor(
+                    Some(Value::Number(i as f64)),
+                    Some(false),
+                    Some(false),
+                    Some(false),
+                )
+            } else {
+                PropertyDescriptor::data(Value::Number(i as f64))
+            };
+            assert!(spilled.define_property_key(&k, &attrs).unwrap());
+        }
+        assert!(spilled.slot_values.get().is_some());
+        let last = PropertyKey::from_utf8(&format!("k{INLINE_FIELDS}"));
+        let spill_map = spilled.map.get().unwrap().id();
+        assert!(
+            !spilled
+                .define_property_key(
+                    &last,
+                    &descriptor(Some(Value::Number(77.0)), None, None, None)
+                )
+                .unwrap()
+        );
+        assert_eq!(spilled.map.get().unwrap().id(), spill_map);
+        assert!(spilled.props_deferred.get());
+        assert!(spilled.properties.borrow().is_empty());
+        assert_eq!(
+            spilled.slot_values.get().unwrap().get(0),
+            Some(Value::Number(INLINE_FIELDS as f64))
+        );
+        assert_eq!(
+            spilled.get_key(&last).unwrap(),
+            Value::Number(INLINE_FIELDS as f64)
+        );
+    }
+
+    #[test]
+    fn empty_descriptor_on_shape_backed_property_is_a_noop() {
+        let obj = JsObject::ordinary_object_create(None);
+        let x = PropertyKey::from_utf8("x");
+        assert!(
+            obj.define_property_key(&x, &PropertyDescriptor::data(Value::Number(1.0)))
+                .unwrap()
+        );
+        assert!(obj.props_deferred.get());
+        let map_id = obj.map.get().unwrap().id();
+        let generation = obj.generation();
+        let empty = PropertyDescriptor {
+            value: None,
+            writable: None,
+            get: None,
+            set: None,
+            enumerable: None,
+            configurable: None,
+        };
+        assert!(obj.ordinary_define_own_property(&x, &empty).unwrap());
+        assert_eq!(obj.generation(), generation, "an empty define does no work");
+        assert_eq!(obj.map.get().unwrap().id(), map_id);
+        assert!(obj.props_deferred.get());
+        assert!(obj.properties.borrow().is_empty());
+        assert_eq!(obj.map_get(&x), Some(Value::Number(1.0)));
+        assert_eq!(obj.get_key(&x).unwrap(), Value::Number(1.0));
+    }
+
+    #[test]
+    fn non_extensible_define_rejects_new_key_without_mutation() {
+        let obj = JsObject::ordinary_object_create(None);
+        assert!(obj.prevent_extensions().unwrap());
+        let map_id = obj.map.get().unwrap().id();
+        let generation = obj.generation();
+        let x = PropertyKey::from_utf8("x");
+        assert!(
+            !obj.ordinary_define_own_property(&x, &PropertyDescriptor::data(Value::Number(1.0)))
+                .unwrap()
+        );
+        assert_eq!(obj.generation(), generation);
+        assert_eq!(obj.map.get().unwrap().id(), map_id);
+        assert!(!obj.props_deferred.get());
+        assert!(obj.properties.borrow().is_empty());
+        assert!(!obj.has_own_property_key(&x).unwrap());
+        assert_eq!(obj.map.get().unwrap().find_ordinal(&x), None);
+        assert!(
+            obj.in_fields
+                .iter()
+                .all(|field| field.get().is_uninitialized())
+        );
+        // The public define path also rejects without converting.
+        assert!(
+            !obj.define_property_key(&x, &PropertyDescriptor::data(Value::Number(2.0)))
+                .unwrap()
+        );
+        assert_eq!(obj.map.get().unwrap().id(), map_id);
+        assert!(!obj.props_deferred.get());
+        assert!(obj.properties.borrow().is_empty());
+        assert!(!obj.has_own_property_key(&x).unwrap());
+    }
+
+    #[test]
+    fn old_shape_backed_define_new_key_survives_a_minor() {
+        let mut roots = crate::heap::RootScope::new();
+        let object = JsObject::ordinary_object_create(None);
+        roots.root_box(object);
+        for i in 0..INLINE_FIELDS {
+            let k = PropertyKey::from_utf8(&format!("k{i}"));
+            assert!(
+                object
+                    .define_property_key(&k, &PropertyDescriptor::data(Value::Number(i as f64)))
+                    .unwrap()
+            );
+        }
+        assert!(object.props_deferred.get());
+        assert!(object.properties.borrow().is_empty());
+        crate::heap::with_heap_mut(|heap| {
+            heap.collect(&[]);
+        });
+        let symbol_key;
+        {
+            let mut local = crate::heap::RootScope::new();
+            let young_symbol_value =
+                Value::String(Handle::new(JsString::from_utf8("young symbol define")));
+            local.root_value(young_symbol_value);
+            let young_string_value =
+                Value::String(Handle::new(JsString::from_utf8("young string define")));
+            local.root_value(young_string_value);
+            let symbol = Handle::new(Symbol::new(Some(JsString::from_utf8("young define key"))));
+            local.root_box(symbol);
+            symbol_key = PropertyKey::Symbol(symbol);
+            assert!(
+                object
+                    .define_property_key(&symbol_key, &PropertyDescriptor::data(young_symbol_value))
+                    .unwrap()
+            );
+            let string_key = PropertyKey::from_utf8("young-string");
+            assert!(
+                object
+                    .define_property_key(&string_key, &PropertyDescriptor::data(young_string_value))
+                    .unwrap()
+            );
+        }
+        assert!(object.props_deferred.get());
+        assert!(object.properties.borrow().is_empty());
+        assert!(object.slot_values.get().is_some());
+        assert!(
+            object
+                .map
+                .get()
+                .unwrap()
+                .find_ordinal(&symbol_key)
+                .is_some()
+        );
+        assert!(crate::heap::remembered_count() >= 1);
+        crate::heap::with_heap_mut(|heap| {
+            heap.collect_minor(&[]);
+        });
+        let stored = object.get_key(&symbol_key).unwrap();
+        assert_eq!(
+            stored.as_string().unwrap().as_slice().to_vec(),
+            JsString::from_utf8("young symbol define")
+                .as_slice()
+                .to_vec()
+        );
+        let stored = object
+            .get_key(&PropertyKey::from_utf8("young-string"))
+            .unwrap();
+        assert_eq!(
+            stored.as_string().unwrap().as_slice().to_vec(),
+            JsString::from_utf8("young string define")
+                .as_slice()
+                .to_vec()
+        );
+        assert!(object.has_own_property_key(&symbol_key).unwrap());
+    }
+
+    #[test]
+    fn old_shape_backed_define_existing_key_value_survives_a_minor() {
+        let mut roots = crate::heap::RootScope::new();
+        let object = JsObject::ordinary_object_create(None);
+        roots.root_box(object);
+        let count = INLINE_FIELDS + 1;
+        for i in 0..count {
+            let k = PropertyKey::from_utf8(&format!("k{i}"));
+            assert!(
+                object
+                    .define_property_key(&k, &PropertyDescriptor::data(Value::Number(i as f64)))
+                    .unwrap()
+            );
+        }
+        assert!(object.props_deferred.get());
+        assert!(object.slot_values.get().is_some());
+        crate::heap::with_heap_mut(|heap| {
+            heap.collect(&[]);
+        });
+        let last = PropertyKey::from_utf8(&format!("k{INLINE_FIELDS}"));
+        let map_id = object.map.get().unwrap().id();
+        {
+            let mut local = crate::heap::RootScope::new();
+            let young_value =
+                Value::String(Handle::new(JsString::from_utf8("young existing update")));
+            local.root_value(young_value);
+            assert!(
+                object
+                    .define_property_key(&last, &descriptor(Some(young_value), None, None, None))
+                    .unwrap()
+            );
+        }
+        assert_eq!(object.map.get().unwrap().id(), map_id);
+        assert!(object.props_deferred.get());
+        assert!(object.properties.borrow().is_empty());
+        assert!(crate::heap::remembered_count() >= 1);
+        crate::heap::with_heap_mut(|heap| {
+            heap.collect_minor(&[]);
+        });
+        let stored = object.get_key(&last).unwrap();
+        assert_eq!(
+            stored.as_string().unwrap().as_slice().to_vec(),
+            JsString::from_utf8("young existing update")
+                .as_slice()
+                .to_vec()
+        );
+        for i in 0..INLINE_FIELDS {
+            let k = PropertyKey::from_utf8(&format!("k{i}"));
+            assert_eq!(object.get_key(&k).unwrap(), Value::Number(i as f64));
+        }
+        assert_eq!(
+            object
+                .slot_values
+                .get()
+                .unwrap()
+                .get(0)
+                .and_then(|v| v.as_string().map(|s| s.as_slice().to_vec())),
+            Some(
+                JsString::from_utf8("young existing update")
+                    .as_slice()
+                    .to_vec()
+            )
+        );
+        assert_eq!(object.map_get(&last), Some(stored));
     }
 
     /// A heap can be entered from any thread, and the per-object tables are
