@@ -3195,7 +3195,7 @@ impl Vm {
         // compiled vector-free update gate inlines a written writable field
         // and declines a non-writable one to the exact helper.
         let writable = map
-            .find(&key)
+            .find_ordinal(&key)
             .and_then(|ord| map.descriptor_at(ord))
             .is_some_and(|(_, _, attrs)| attrs.writable());
         let (proto_id, proto_gen) = Self::member_map_proto(object);

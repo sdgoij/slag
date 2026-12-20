@@ -2257,23 +2257,39 @@ impl JsObject {
     /// exists on every map-carrying object.
     #[inline]
     pub fn map_get(&self, key: &PropertyKey) -> Option<Value> {
-        let offset = self.map.get()?.find(key)?;
-        self.map_field(offset)
+        let map = self.map.get()?;
+        let ordinal = map.find_ordinal(key)?;
+        let (_, slot, attrs) = map.descriptor_at(ordinal)?;
+        if attrs.is_accessor() {
+            return None;
+        }
+        self.map_field(slot)
     }
 
     /// Part B, B5.2: map-based write fast path. Check the object's map for
     /// a descriptor of `key`, then mirror the value into `in_fields` at the
-    /// assigned offset. Returns `false` when the key is not in the map. A
-    /// key the map describes at or above `INLINE_FIELDS` mirrors nothing:
-    /// its storage IS the property vector slot at the descriptor ordinal,
-    /// which every caller writes directly (a define appends it, an in-place
-    /// update rewrites it) — a separate mirror would only be a second copy.
+    /// assigned offset. Returns `false` when the key is not in the map or is
+    /// an accessor descriptor (a data write must never clobber a getter/setter
+    /// slot). A key the map describes at or above `INLINE_FIELDS` mirrors
+    /// nothing: its storage IS the property vector slot at the descriptor
+    /// ordinal, which every caller writes directly (a define appends it, an
+    /// in-place update rewrites it) — a separate mirror would only be a
+    /// second copy.
     #[inline]
     pub fn map_set(&self, key: &PropertyKey, value: Value) -> bool {
-        let offset = match self.map.get().and_then(|m| m.find(key)) {
-            Some(o) => o,
+        let map = match self.map.get() {
+            Some(map) => map,
             None => return false,
         };
+        let Some(ordinal) = map.find_ordinal(key) else {
+            return false;
+        };
+        let Some((_, offset, attrs)) = map.descriptor_at(ordinal) else {
+            return false;
+        };
+        if attrs.is_accessor() {
+            return false;
+        }
         if offset < INLINE_FIELDS {
             crate::heap::write_barrier(self, value);
             self.in_fields[offset].set(value);
@@ -2283,19 +2299,19 @@ impl JsObject {
         true
     }
 
-    /// The deferred value at descriptor `ordinal`, or `None` for an unwritten
-    /// hole or a descriptor outside the deferred storage.
+    /// The deferred value at storage slot `slot`, or `None` for an unwritten
+    /// hole or a slot outside the deferred storage.
     #[inline]
-    fn slot_value(&self, ordinal: usize) -> Option<Value> {
-        if ordinal < INLINE_FIELDS {
-            let value = self.in_fields.get(ordinal)?.get();
+    fn slot_value(&self, slot: usize) -> Option<Value> {
+        if slot < INLINE_FIELDS {
+            let value = self.in_fields.get(slot)?.get();
             return if value.is_uninitialized() {
                 None
             } else {
                 Some(value)
             };
         }
-        let index = ordinal - INLINE_FIELDS;
+        let index = slot - INLINE_FIELDS;
         let value = self.slot_values.get()?.get(index)?;
         if value.is_uninitialized() {
             None
@@ -2339,15 +2355,15 @@ impl JsObject {
         slots
     }
 
-    /// Write a deferred descriptor's value. Ordinals below `INLINE_FIELDS`
+    /// Write a deferred descriptor's value. Slots below `INLINE_FIELDS`
     /// live in `in_fields`; the rest live in the GC value-slot box.
-    fn set_slot_value(&self, ordinal: usize, value: Value) {
-        if ordinal < INLINE_FIELDS {
+    fn set_slot_value(&self, slot: usize, value: Value) {
+        if slot < INLINE_FIELDS {
             crate::heap::write_barrier(self, value);
-            self.in_fields[ordinal].set(value);
+            self.in_fields[slot].set(value);
             return;
         }
-        let index = ordinal - INLINE_FIELDS;
+        let index = slot - INLINE_FIELDS;
         let slots = self.ensure_slot_capacity(index + 1);
         crate::heap::write_barrier(self, value);
         slots.set(index, value);
@@ -2356,15 +2372,44 @@ impl JsObject {
         crate::heap::write_barrier_box(&*slots);
     }
 
-    /// Part B, B5.3: read the value at a map-assigned offset directly (the
-    /// runtime's map cache pins `(map_id, name) → offset`, so the read skips
+    /// Part B, B5.3: read the value at a map-assigned storage slot directly
+    /// (the runtime's map cache pins `(map_id, name) → slot`, so the read skips
     /// the descriptor scan). Below `INLINE_FIELDS` the inline field is read;
-    /// at or above it the property vector entry at the offset (the mapped
-    /// key's slot) in the non-deferred state, or the GC value-slot box in
-    /// the deferred state. `None` when the offset is out of range, the slot
-    /// is unwritten, or the vector slot holds no data property.
+    /// at or above it the GC value-slot box in the deferred state, or the
+    /// property vector entry at the descriptor ORDINAL in the materialized
+    /// state. `None` when the slot is out of range, belongs to an accessor
+    /// descriptor, is unwritten, or the vector slot holds no data property.
     #[inline]
     pub fn map_field(&self, slot: usize) -> Option<Value> {
+        let Some(map) = self.map.get() else {
+            if slot < INLINE_FIELDS {
+                return self.slot_value(slot);
+            }
+            if self.props_deferred.get() {
+                return self.slot_value(slot);
+            }
+            let props = self.properties.borrow();
+            return match props.get(slot) {
+                Some((_, property)) => property.value(),
+                None => None,
+            };
+        };
+        // Data-only maps keep slot == descriptor ordinal, so skip the lookup.
+        let ordinal = if map.slot_count() == map.descriptor_count() {
+            if slot >= map.descriptor_count() {
+                return None;
+            }
+            slot
+        } else {
+            let ordinal = map.ordinal_for_slot(slot)?;
+            if map
+                .attrs_at(ordinal)
+                .is_some_and(|attrs| attrs.is_accessor())
+            {
+                return None;
+            }
+            ordinal
+        };
         if slot < INLINE_FIELDS {
             return self.slot_value(slot);
         }
@@ -2372,7 +2417,7 @@ impl JsObject {
             return self.slot_value(slot);
         }
         let props = self.properties.borrow();
-        match props.get(slot) {
+        match props.get(ordinal) {
             Some((_, property)) => property.value(),
             None => None,
         }
@@ -2410,12 +2455,15 @@ impl JsObject {
         attrs: MapAttrs,
     ) -> Option<(Handle<Map>, usize)> {
         let mut map = self.map.get()?;
-        let ordinal = map.descriptor_count();
+        // The new descriptor takes the parent's slot count as its storage
+        // offset (accessor descriptors shift every later slot past the
+        // descriptor ordinal).
+        let slot = map.slot_count();
         let child = map.get_or_create_child_ref(key, attrs)?;
         crate::heap::write_barrier_handle(self, child);
         self.map.set(Some(child));
         self.bump_generation();
-        Some((child, ordinal))
+        Some((child, slot))
     }
 
     /// Whether a fresh key may transition this object's map: a transition
@@ -2454,7 +2502,7 @@ impl JsObject {
             return;
         }
         let value = property.value().unwrap_or(Value::Undefined);
-        let Some(ordinal) = map.find(key) else {
+        let Some(ordinal) = map.find_ordinal(key) else {
             // A fresh property the map does not yet describe: transition it
             // when the attributes allow and the append was aligned. The
             // fresh property was pushed at the end of the vector; a
@@ -2489,7 +2537,8 @@ impl JsObject {
         // storage end-state needs). A value update with UNCHANGED attrs
         // still mirrors into the field.
         let attrs_match = map.descriptor_at(ordinal).is_some_and(|(_, _, attrs)| {
-            property.writable() == Some(attrs.writable())
+            !attrs.is_accessor()
+                && property.writable() == Some(attrs.writable())
                 && property.enumerable == attrs.enumerable()
                 && property.configurable == attrs.configurable()
         });
@@ -2504,7 +2553,11 @@ impl JsObject {
     /// the object to dictionary mode when the map described the key (the
     /// map's shape no longer matches the property vector).
     fn drop_map_if_mapped(&self, key: &PropertyKey) {
-        if self.map.get().is_some_and(|m| m.find(key).is_some()) {
+        if self
+            .map
+            .get()
+            .is_some_and(|m| m.find_ordinal(key).is_some())
+        {
             self.map.set(None);
         }
     }
@@ -3480,7 +3533,13 @@ impl JsObject {
             return None;
         }
         let map = self.map.get()?;
-        let len_ord = map.find(&length_key())?;
+        // The canonical Arguments layouts this fast path pins are all data
+        // descriptors, where slot == ordinal. Any accessor descriptor shifts
+        // the slots past its ordinal; decline and let the exact path run.
+        if map.slot_count() != map.descriptor_count() {
+            return None;
+        }
+        let len_ord = map.find_ordinal(&length_key())?;
         let mapped = slots.is_mapped();
         if self.props_deferred.get() {
             if !self.properties.is_empty() {
@@ -3990,9 +4049,22 @@ impl JsObject {
         // resolution) materialize.
         if self.props_deferred.get() {
             let map = self.map.get()?;
-            let ordinal = map.find(key)?;
-            let attrs = map.attrs_at(ordinal)?;
-            let value = self.slot_value(ordinal)?;
+            let ordinal = map.find_ordinal(key)?;
+            let (_, slot, attrs) = map.descriptor_at(ordinal)?;
+            if attrs.is_accessor() {
+                let get = self.slot_value(slot);
+                let set = self.slot_value(slot + 1);
+                if get.is_none() && set.is_none() {
+                    return None;
+                }
+                return Some(Property::accessor(
+                    Some(get.unwrap_or(Value::Undefined)),
+                    Some(set.unwrap_or(Value::Undefined)),
+                    attrs.enumerable(),
+                    attrs.configurable(),
+                ));
+            }
+            let value = self.slot_value(slot)?;
             return Some(Property::data(
                 value,
                 attrs.writable(),
@@ -5031,7 +5103,11 @@ impl JsObject {
     /// cell so a warm write skips the descriptor scan.
     pub fn map_store_field(&self, key: &PropertyKey) -> Option<(u64, usize)> {
         let map = self.map.get()?;
-        let offset = map.find(key)?;
+        let ordinal = map.find_ordinal(key)?;
+        let (_, offset, attrs) = map.descriptor_at(ordinal)?;
+        if attrs.is_accessor() {
+            return None;
+        }
         Some((map.id(), offset))
     }
 
@@ -5054,9 +5130,9 @@ impl JsObject {
             return None;
         }
         let map = self.map.get()?;
-        let ord = map.find(key)?;
-        let (_, offset, attrs) = map.descriptor_at(ord)?;
-        if offset >= INLINE_FIELDS || !attrs.writable() {
+        let ordinal = map.find_ordinal(key)?;
+        let (_, offset, attrs) = map.descriptor_at(ordinal)?;
+        if attrs.is_accessor() || offset >= INLINE_FIELDS || !attrs.writable() {
             return None;
         }
         let value = self.in_fields[offset].get();
@@ -5077,9 +5153,9 @@ impl JsObject {
             return None;
         }
         let map = self.map.get()?;
-        let ord = map.find(key)?;
-        let (_, offset, attrs) = map.descriptor_at(ord)?;
-        if !attrs.writable() || self.slot_value(offset).is_none() {
+        let ordinal = map.find_ordinal(key)?;
+        let (_, offset, attrs) = map.descriptor_at(ordinal)?;
+        if attrs.is_accessor() || !attrs.writable() || self.slot_value(offset).is_none() {
             return None;
         }
         if offset < INLINE_FIELDS {
@@ -5100,7 +5176,19 @@ impl JsObject {
     /// instance's field is written: a hole is an absent property, so the store
     /// is a define and must take the full [[Set]].
     pub fn deferred_field_write_at(&self, field: usize, value: Value) -> bool {
-        if !self.props_deferred.get() || self.slot_value(field).is_none() {
+        if !self.props_deferred.get() {
+            return false;
+        }
+        let Some(map) = self.map.get() else {
+            return false;
+        };
+        let Some(ordinal) = map.ordinal_for_slot(field) else {
+            return false;
+        };
+        let Some(attrs) = map.attrs_at(ordinal) else {
+            return false;
+        };
+        if attrs.is_accessor() || !attrs.writable() || self.slot_value(field).is_none() {
             return false;
         }
         if field < INLINE_FIELDS {
@@ -5143,10 +5231,27 @@ impl JsObject {
         debug_assert!(props.is_empty());
         let mut rebuilt = SmallProps::new();
         for i in 0..map.descriptor_count() {
-            let Some((key, offset, attrs)) = map.descriptor_at(i) else {
+            let Some((key, slot, attrs)) = map.descriptor_at(i) else {
                 break;
             };
-            let Some(value) = self.slot_value(offset) else {
+            if attrs.is_accessor() {
+                let get = self.slot_value(slot);
+                let set = self.slot_value(slot + 1);
+                if get.is_none() && set.is_none() {
+                    continue;
+                }
+                rebuilt.push((
+                    key,
+                    Property::accessor(
+                        Some(get.unwrap_or(Value::Undefined)),
+                        Some(set.unwrap_or(Value::Undefined)),
+                        attrs.enumerable(),
+                        attrs.configurable(),
+                    ),
+                ));
+                continue;
+            }
+            let Some(value) = self.slot_value(slot) else {
                 // A presize hole the body never wrote: not an own property,
                 // so the rebuild skips it (a fully-written deferred object
                 // has no holes — every descriptor was created by a define
@@ -5318,6 +5423,118 @@ impl JsObject {
         self.ordinary_define_own_property(key, desc)
     }
 
+    /// Try to apply an accessor define on a shape-backed (vector-free or
+    /// fresh vector-empty) ordinary object without materializing the property
+    /// vector. Returns `None` when the define must take the legacy
+    /// materialize + `validate_and_apply` path (an attribute change, a
+    /// data/accessor conversion, an alien kind, or a non-shape-backed
+    /// object). Returns `Some(result)` when the accessor was added to the map
+    /// or an existing accessor's getter/setter pair was updated in place.
+    fn try_define_accessor_shape_backed(
+        &self,
+        key: &PropertyKey,
+        desc: &PropertyDescriptor,
+    ) -> Option<Result<bool, JsError>> {
+        if !matches!(self.kind, ObjectKind::Ordinary) {
+            return None;
+        }
+        // Only a pure accessor descriptor is handled here: a generic or data
+        // descriptor keeps the exhaustive validate-and-apply decision table.
+        if desc.is_data_descriptor() || !desc.is_accessor_descriptor() {
+            return None;
+        }
+        let map = self.map.get()?;
+        if !self.props_deferred.get() && !self.properties.borrow().is_empty() {
+            return None;
+        }
+        if let Some(ordinal) = map.find_ordinal(key) {
+            let (_, slot, attrs) = map.descriptor_at(ordinal)?;
+            // Only an accessor descriptor that is actually present (its getter
+            // slot written) can be updated in place; a data descriptor or a
+            // hole falls back so the conversion is applied to the vector.
+            if !attrs.is_accessor() {
+                return None;
+            }
+            let current_get = self.slot_value(slot)?;
+            let current_set = self.slot_value(slot + 1).unwrap_or(Value::Undefined);
+            let current_enumerable = attrs.enumerable();
+            let current_configurable = attrs.configurable();
+            // spec 10.1.6.4 step 4: invariants against a non-configurable
+            // current accessor.
+            if !current_configurable {
+                if desc.configurable == Some(true) {
+                    return Some(Ok(false));
+                }
+                if let Some(enumerable) = desc.enumerable
+                    && enumerable != current_enumerable
+                {
+                    return Some(Ok(false));
+                }
+                if let Some(get) = &desc.get
+                    && !same_value(get, &current_get)
+                {
+                    return Some(Ok(false));
+                }
+                if let Some(set) = &desc.set
+                    && !same_value(set, &current_set)
+                {
+                    return Some(Ok(false));
+                }
+            }
+            // An enumerable/configurable change re-shapes the descriptor; the
+            // legacy path applies it and drops the map (sync_map_after_define).
+            if desc
+                .enumerable
+                .is_some_and(|enumerable| enumerable != current_enumerable)
+                || desc
+                    .configurable
+                    .is_some_and(|configurable| configurable != current_configurable)
+            {
+                return None;
+            }
+            let mut roots = crate::heap::RootScope::new();
+            if let Some(get) = desc.get {
+                roots.root_value(get);
+            }
+            if let Some(set) = desc.set {
+                roots.root_value(set);
+            }
+            if let Some(get) = desc.get {
+                self.set_slot_value(slot, get);
+            }
+            if let Some(set) = desc.set {
+                self.set_slot_value(slot + 1, set);
+            }
+            return Some(Ok(true));
+        }
+        // A new accessor property: require extensibility, complete the
+        // descriptor with the spec defaults, and fork the shape with an
+        // accessor descriptor (which consumes two slots: getter then setter).
+        if !self.extensible.get() {
+            return Some(Ok(false));
+        }
+        let mut complete = desc.clone();
+        complete.complete();
+        let get = complete.get.unwrap_or(Value::Undefined);
+        let set = complete.set.unwrap_or(Value::Undefined);
+        let enumerable = complete.enumerable.unwrap_or(false);
+        let configurable = complete.configurable.unwrap_or(false);
+        let attrs = MapAttrs::accessor(enumerable, configurable);
+        // The map transition allocates; the getter/setter values are Rust
+        // locals across it.
+        let mut roots = crate::heap::RootScope::new();
+        roots.root_value(get);
+        roots.root_value(set);
+        let (_, slot) = self.map_add_property_cell_at_ref(key, attrs)?;
+        self.props_deferred.set(true);
+        self.set_slot_value(slot, get);
+        self.set_slot_value(slot + 1, set);
+        if matches!(key, PropertyKey::String(_)) {
+            self.bump_named_version();
+        }
+        Some(Ok(true))
+    }
+
     /// ValidateAndApplyPropertyDescriptor with the object's [[Extensible]]
     /// (spec 10.1.6.4): the full decision table including data↔accessor
     /// conversions. No class dispatch; a host class that defers to the ordinary
@@ -5327,6 +5544,12 @@ impl JsObject {
         key: &PropertyKey,
         desc: &PropertyDescriptor,
     ) -> Result<bool, JsError> {
+        // Shape-backed accessors are served by the map's two-slot descriptors
+        // without rebuilding the vector; everything else falls through to the
+        // vector path below.
+        if let Some(result) = self.try_define_accessor_shape_backed(key, desc) {
+            return result;
+        }
         // A redefinition is a structural consumer of the vector
         // (ValidateAndApplyPropertyDescriptor positions and mutates its
         // entry): rebuild it first so the apply branch finds the current
@@ -5757,24 +5980,27 @@ impl JsObject {
         true
     }
 
-    /// Whether a map-described key (whose descriptor `ord` `Map::find`
-    /// returned) is an own property in the vector-free state: its field must
-    /// be written. A constructor-presize descriptor the body never wrote is
-    /// a hole (absent), never an own property — the distinction the deferred
-    /// presence probes enforce now that presize objects can enter the
-    /// deferred state.
+    /// Whether a map-described key (whose descriptor storage slot
+    /// `slot` was resolved through the map) is an own property in the
+    /// vector-free state: its field must be written. A constructor-presize
+    /// descriptor the body never wrote is a hole (absent), never an own
+    /// property — the distinction the deferred presence probes enforce now
+    /// that presize objects can enter the deferred state.
     #[inline]
-    fn field_written(&self, ord: usize) -> bool {
-        self.slot_value(ord).is_some()
+    fn field_written(&self, slot: usize) -> bool {
+        self.slot_value(slot).is_some()
     }
 
-    /// Whether any descriptor above `ord` (in ordinal order) holds a written
-    /// field. The deferred rebuild emits written descriptors in ordinal
-    /// order, which equals creation order only while writes ascend the
+    /// Whether any descriptor above `ordinal` (in ordinal order) holds a
+    /// written field. The deferred rebuild emits written descriptors in
+    /// ordinal order, which equals creation order only while writes ascend the
     /// ordinals, so a hole fill below an already-written descriptor must
     /// leave the vector-free state first (see `define_fresh`).
-    fn higher_field_written(&self, map: &Handle<Map>, ord: usize) -> bool {
-        (ord + 1..map.descriptor_count()).any(|higher| self.field_written(higher))
+    fn higher_field_written(&self, map: &Handle<Map>, ordinal: usize) -> bool {
+        (ordinal + 1..map.descriptor_count()).any(|higher| {
+            map.descriptor_at(higher)
+                .is_some_and(|(_, slot, _)| self.field_written(slot))
+        })
     }
 
     /// Enter the vector-free state on a freshly created receiver whose map
@@ -5845,7 +6071,14 @@ impl JsObject {
         if let Some(map) = self.map.get()
             && (self.props_deferred.get() || self.properties.borrow().is_empty())
         {
-            if let Some(ord) = map.find(key) {
+            if let Some(ordinal) = map.find_ordinal(key) {
+                let (_, slot, descriptor_attrs) = map.descriptor_at(ordinal)?;
+                // A fresh data define never replaces an accessor descriptor in
+                // place: fall back to the full define path, which handles the
+                // data/accessor conversion (and its non-configurable checks).
+                if descriptor_attrs.is_accessor() {
+                    return None;
+                }
                 // A map-described key. On the presize entry path the
                 // descriptor may still be an unwritten hole — filling it is
                 // a fresh define, not a duplicate update. Vector-free
@@ -5855,22 +6088,21 @@ impl JsObject {
                 // lands BELOW an already-written descriptor materializes
                 // first (the rebuild preserves creation order so far) and
                 // appends through the standard path in execution order.
-                let written = self.field_written(ord);
-                if written || !self.higher_field_written(&map, ord) {
+                let written = self.field_written(slot);
+                if written || !self.higher_field_written(&map, ordinal) {
                     self.props_deferred.set(true);
-                    self.set_slot_value(ord, value);
+                    self.set_slot_value(slot, value);
                     self.bump_generation();
-                    let writable = map.attrs_at(ord).is_some_and(|attrs| attrs.writable());
-                    return Some((Some(ord), writable));
+                    return Some((Some(slot), descriptor_attrs.writable()));
                 }
                 self.materialize_properties();
-            } else if let Some((_, ordinal)) = self.map_add_property_cell_at_ref(key, attrs) {
-                // The fork placed the new descriptor at the parent's
-                // descriptor count; write the value into the slot it assigned.
-                // `map_add_property_cell_at` already bumped the generation.
-                self.set_slot_value(ordinal, value);
+            } else if let Some((_, slot)) = self.map_add_property_cell_at_ref(key, attrs) {
+                // The fork assigned the new descriptor its parent slot count;
+                // write the value into that slot. `map_add_property_cell_at`
+                // already bumped the generation.
+                self.set_slot_value(slot, value);
                 self.props_deferred.set(true);
-                return Some((Some(ordinal), writable));
+                return Some((Some(slot), writable));
             } else {
                 // The map could not fork (a shared-handle mutation limit):
                 // fall through to the standard append with the flag clear.
@@ -5889,18 +6121,26 @@ impl JsObject {
         // skipped boilerplate field earlier) leaves the key vector-only — the
         // map keeps describing only keys whose ordinal equals their vector
         // slot.
-        let field = match self.map.get().and_then(|m| m.find(key)) {
-            Some(ord) => {
+        let mapped = self.map.get().and_then(|m| {
+            let ordinal = m.find_ordinal(key)?;
+            let (_, slot, attrs) = m.descriptor_at(ordinal)?;
+            Some((slot, attrs))
+        });
+        if mapped.is_some_and(|(_, attrs)| attrs.is_accessor()) {
+            return None;
+        }
+        let field = match mapped {
+            Some((slot, _)) => {
                 let _ = self.map_set(key, value);
-                Some(ord)
+                Some(slot)
             }
             None => {
-                let ordinal = self.map.get().map(|m| m.descriptor_count());
+                let slot = self.map.get().map(|m| m.slot_count());
                 if self.map_transition_aligned()
                     && self.map_add_property_cell(key.clone(), attrs).is_some()
                 {
                     let _ = self.map_set(key, value);
-                    ordinal
+                    slot
                 } else {
                     None
                 }
@@ -8311,7 +8551,14 @@ mod tests {
 
         // The realm is a field, not a shape lookup: an object that drops to
         // dictionary mode (`drop_map`) keeps it, which is what an embedder
-        // wrapper does as soon as a define changes its attributes.
+        // wrapper does as soon as a define converts a data property to an
+        // accessor.
+        object
+            .define_property(
+                &JsString::from_utf8("x"),
+                &PropertyDescriptor::data(Value::Number(0.0)),
+            )
+            .unwrap();
         object
             .define_property(
                 &JsString::from_utf8("x"),
@@ -9935,9 +10182,11 @@ mod tests {
     #[test]
     fn dictionary_object_keeps_working_after_shape_divergence() {
         let obj = JsObject::ordinary_object_create(None);
-        // x transitions the map; y drops it to dictionary mode via an
-        // accessor define. Everything stays consistent afterwards.
+        // x and y transition the map (data properties); converting y to an
+        // accessor drops it to dictionary mode. Everything stays consistent
+        // afterwards.
         assert!(obj.fresh_data_define(&PropertyKey::from_utf8("x"), Value::Number(1.0)));
+        assert!(obj.fresh_data_define(&PropertyKey::from_utf8("y"), Value::Number(2.0)));
         let getter = builtin("get", |_, _| Ok(Value::Number(9.0)));
         obj.define_property(
             &key("y"),
@@ -12139,6 +12388,649 @@ mod tests {
             array_index_of(&PropertyKey::Symbol(Handle::new(Symbol::new(None)))),
             None
         );
+    }
+
+    #[test]
+    fn shape_backed_accessor_defines_and_reads_without_materializing() {
+        let accessor = |get: Option<Value>,
+                        set: Option<Value>,
+                        enumerable: Option<bool>,
+                        configurable: Option<bool>| PropertyDescriptor {
+            value: None,
+            writable: None,
+            get,
+            set,
+            enumerable,
+            configurable,
+        };
+        let obj = JsObject::ordinary_object_create(None);
+        obj.create_data_property(&key("_v"), Value::Number(1.0))
+            .unwrap();
+        assert!(obj.props_deferred.get());
+        let getter = builtin("get x", |this, _| match this.kind() {
+            ValueKind::Object(receiver) => receiver.get_key(&PropertyKey::from_utf8("_v")),
+            _ => Ok(Value::Undefined),
+        });
+        let setter = builtin("set x", |this, args| {
+            let value = args.first().copied().unwrap_or(Value::Undefined);
+            if let ValueKind::Object(receiver) = this.kind() {
+                receiver.set_key(&PropertyKey::from_utf8("_v"), value, true)?;
+            }
+            Ok(Value::Undefined)
+        });
+        let x = PropertyKey::from_utf8("x");
+        assert!(
+            obj.define_property_key(
+                &x,
+                &accessor(Some(getter), Some(setter), Some(true), Some(true))
+            )
+            .unwrap()
+        );
+        // The accessor lives in the shape (getter slot 1, setter slot 2 after
+        // the data slot 0); the vector stays empty.
+        assert!(obj.props_deferred.get());
+        assert!(obj.properties.borrow().is_empty());
+        let map = obj.map.get().expect("shape retained");
+        assert_eq!(map.find_ordinal(&x), Some(1));
+        assert_eq!(map.find(&x), Some(1));
+        assert!(map.attrs_at(1).unwrap().is_accessor());
+        assert_eq!(map.slot_count(), 3);
+        assert_eq!(obj.get_key(&x).unwrap(), Value::Number(1.0));
+        assert_eq!(obj.get(&key("x")).unwrap(), Value::Number(1.0));
+        assert!(obj.set_key(&x, Value::Number(9.0), false).unwrap());
+        assert_eq!(
+            obj.get_key(&PropertyKey::from_utf8("_v")).unwrap(),
+            Value::Number(9.0)
+        );
+        assert_eq!(obj.get_key(&x).unwrap(), Value::Number(9.0));
+        assert!(obj.has_own_property_key(&x).unwrap());
+        assert!(obj.has_property_key(&x).unwrap());
+        assert!(obj.has_own_property_atom(crate::string::intern_utf8("x")));
+        let own = obj.get_own_property_key(&x).unwrap().unwrap();
+        assert!(own.is_accessor());
+        assert_eq!(own.getter(), Some(getter));
+        assert_eq!(own.setter(), Some(setter));
+        assert!(own.enumerable);
+        assert!(own.configurable);
+        let desc = own.to_descriptor();
+        assert_eq!(desc.get, Some(getter));
+        assert_eq!(desc.set, Some(setter));
+        assert_eq!(desc.enumerable, Some(true));
+        assert_eq!(desc.configurable, Some(true));
+        assert_eq!(desc.value, None);
+        assert_eq!(desc.writable, None);
+
+        // Getter-only / setter-only shapes also default their omitted
+        // attributes to false per CompletePropertyDescriptor.
+        let get_only = JsObject::ordinary_object_create(None);
+        let g = builtin("get only", |_, _| Ok(Value::Number(5.0)));
+        let gk = PropertyKey::from_utf8("g");
+        assert!(
+            get_only
+                .define_property_key(&gk, &accessor(Some(g), None, None, None))
+                .unwrap()
+        );
+        assert!(get_only.props_deferred.get());
+        let own = get_only.get_own_property_key(&gk).unwrap().unwrap();
+        assert!(own.is_accessor());
+        assert_eq!(own.getter(), Some(g));
+        assert_eq!(own.setter(), None);
+        assert!(!own.enumerable);
+        assert!(!own.configurable);
+        let map = get_only.map.get().unwrap();
+        assert_eq!(map.attrs_at(0), Some(MapAttrs::accessor(false, false)));
+        assert_eq!(get_only.get_key(&gk).unwrap(), Value::Number(5.0));
+        assert!(!get_only.set_key(&gk, Value::Number(1.0), false).unwrap());
+        assert!(get_only.has_own_property_key(&gk).unwrap());
+
+        let set_only = JsObject::ordinary_object_create(None);
+        let received = builtin("set only", |this, args| {
+            let value = args.first().copied().unwrap_or(Value::Undefined);
+            if let ValueKind::Object(receiver) = this.kind() {
+                receiver.set_key(&PropertyKey::from_utf8("_s"), value, true)?;
+            }
+            Ok(Value::Undefined)
+        });
+        let sk = PropertyKey::from_utf8("s");
+        assert!(
+            set_only
+                .define_property_key(&sk, &accessor(None, Some(received), Some(true), Some(true)))
+                .unwrap()
+        );
+        assert!(set_only.props_deferred.get());
+        let own = set_only.get_own_property_key(&sk).unwrap().unwrap();
+        assert!(own.is_accessor());
+        assert_eq!(own.getter(), None);
+        assert_eq!(own.setter(), Some(received));
+        assert_eq!(set_only.get_key(&sk).unwrap(), Value::Undefined);
+        assert!(set_only.set_key(&sk, Value::Number(4.0), false).unwrap());
+        assert_eq!(
+            set_only.get_key(&PropertyKey::from_utf8("_s")).unwrap(),
+            Value::Number(4.0)
+        );
+        // A setter-only property still owns the key even with no getter.
+        assert!(set_only.has_own_property_key(&sk).unwrap());
+
+        // Prototype-chain accessors: the inherited getter/setter see the
+        // receiver, and the prototype's accessor stays shape-backed.
+        let proto = JsObject::ordinary_object_create(None);
+        let pget = builtin("get p", |this, _| match this.kind() {
+            ValueKind::Object(receiver) => receiver.get_key(&PropertyKey::from_utf8("_data")),
+            _ => Ok(Value::Undefined),
+        });
+        let pk = PropertyKey::from_utf8("p");
+        assert!(
+            proto
+                .define_property_key(&pk, &accessor(Some(pget), None, Some(true), Some(true)))
+                .unwrap()
+        );
+        assert!(proto.props_deferred.get());
+        let child = JsObject::ordinary_object_create(Some(proto));
+        child
+            .create_data_property(&key("_data"), Value::Number(42.0))
+            .unwrap();
+        assert_eq!(child.get(&key("p")).unwrap(), Value::Number(42.0));
+    }
+
+    #[test]
+    fn shape_backed_accessor_slot_shift_spills_and_materializes_correctly() {
+        let obj = JsObject::ordinary_object_create(None);
+        let getter = builtin("get acc", |_, _| Ok(Value::Number(77.0)));
+        let acc = PropertyKey::from_utf8("acc");
+        assert!(
+            obj.define_property_key(&acc, &PropertyDescriptor::accessor(Some(getter), None))
+                .unwrap()
+        );
+        assert!(obj.props_deferred.get());
+        // The accessor takes slots 0 and 1, shifting every following data key
+        // by one slot. Eight data properties cross the INLINE_FIELDS
+        // boundary and spill into the ValueSlots box.
+        for i in 0..8 {
+            let name = format!("k{i}");
+            assert!(obj.fresh_data_define(
+                &PropertyKey::from_utf8(&name),
+                Value::Number((100 + i) as f64)
+            ));
+        }
+        assert!(obj.props_deferred.get());
+        assert!(obj.properties.borrow().is_empty());
+        assert!(obj.slot_values.get().is_some());
+        let map = obj.map.get().unwrap();
+        assert_eq!(map.descriptor_count(), 9);
+        assert_eq!(map.slot_count(), 10);
+        assert_eq!(
+            map.descriptor_at(0),
+            Some((acc.clone(), 0, MapAttrs::accessor(true, true)))
+        );
+        assert_eq!(map.find(&PropertyKey::from_utf8("k0")), Some(2));
+        assert_eq!(map.find(&PropertyKey::from_utf8("k7")), Some(9));
+        assert_eq!(obj.get_key(&acc).unwrap(), Value::Number(77.0));
+        for i in 0..8 {
+            let name = format!("k{i}");
+            let k = PropertyKey::from_utf8(&name);
+            assert_eq!(obj.get_key(&k).unwrap(), Value::Number((100 + i) as f64));
+            assert_eq!(obj.map_get(&k), Some(Value::Number((100 + i) as f64)));
+        }
+        assert_eq!(obj.map_get(&acc), None);
+        // A data write on a shifted spilled slot still updates the box.
+        let k5 = PropertyKey::from_utf8("k5");
+        assert!(obj.set_key(&k5, Value::Number(555.0), false).unwrap());
+        assert_eq!(obj.map_get(&k5), Some(Value::Number(555.0)));
+        assert!(obj.props_deferred.get());
+        // Enumeration is a structural consumer: it materializes accessor and
+        // data entries, and every value must read back through the vector.
+        let names: Vec<String> = obj
+            .own_property_keys()
+            .unwrap()
+            .iter()
+            .map(|k| k.display_string())
+            .collect();
+        let mut expected = vec!["acc".to_string()];
+        expected.extend((0..8).map(|i| format!("k{i}")));
+        assert_eq!(names, expected);
+        assert!(!obj.props_deferred.get());
+        assert_eq!(obj.get_key(&acc).unwrap(), Value::Number(77.0));
+        let stored = obj.get_own_property_key(&acc).unwrap().unwrap();
+        assert!(stored.is_accessor());
+        assert_eq!(stored.getter(), Some(getter));
+        for i in 0..8 {
+            let name = format!("k{i}");
+            let k = PropertyKey::from_utf8(&name);
+            let expected = if i == 5 {
+                Value::Number(555.0)
+            } else {
+                Value::Number((100 + i) as f64)
+            };
+            assert_eq!(obj.get_key(&k).unwrap(), expected, "{name}");
+            assert_eq!(obj.map_get(&k), Some(expected), "map read {name}");
+        }
+        assert_eq!(obj.map_get(&acc), None);
+        // Slot-addressed reads resolve through the descriptor ordinal after
+        // materialization (slot 2 is k0's slot, ordinal 1 in the vector).
+        assert_eq!(obj.map_field(2), Some(Value::Number(100.0)));
+        assert_eq!(obj.map_field(9), Some(Value::Number(107.0)));
+        assert_eq!(obj.map_field(0), None);
+        assert_eq!(obj.map_field(1), None);
+        assert_eq!(obj.map_get(&acc), None);
+    }
+
+    #[test]
+    fn shape_backed_accessor_enumeration_and_delete() {
+        let obj = JsObject::ordinary_object_create(None);
+        let get_e = builtin("get e", |_, _| Ok(Value::Number(1.0)));
+        let get_n = builtin("get n", |_, _| Ok(Value::Number(2.0)));
+        let e = PropertyKey::from_utf8("e");
+        let n = PropertyKey::from_utf8("n");
+        assert!(
+            obj.define_property_key(
+                &e,
+                &PropertyDescriptor {
+                    value: None,
+                    writable: None,
+                    get: Some(get_e),
+                    set: None,
+                    enumerable: Some(true),
+                    configurable: Some(true),
+                }
+            )
+            .unwrap()
+        );
+        assert!(
+            obj.define_property_key(
+                &n,
+                &PropertyDescriptor {
+                    value: None,
+                    writable: None,
+                    get: Some(get_n),
+                    set: None,
+                    enumerable: Some(false),
+                    configurable: Some(true),
+                }
+            )
+            .unwrap()
+        );
+        assert!(obj.props_deferred.get());
+        let own_e = obj.get_own_property_key(&e).unwrap().unwrap();
+        assert!(own_e.is_accessor());
+        assert_eq!(own_e.getter(), Some(get_e));
+        assert!(own_e.enumerable && own_e.configurable);
+        let own_n = obj.get_own_property_key(&n).unwrap().unwrap();
+        assert!(!own_n.enumerable && own_n.configurable);
+        // for-in / Object.keys consume own_string_props: enumerable accessor
+        // included, non-enumerable excluded.
+        let keys = obj.own_string_props().unwrap();
+        assert_eq!(keys.len(), 2);
+        assert_eq!(keys[0], (e.clone(), true));
+        assert_eq!(keys[1], (n.clone(), false));
+        assert!(!obj.props_deferred.get());
+        assert_eq!(obj.get_key(&e).unwrap(), Value::Number(1.0));
+        assert_eq!(obj.get_key(&n).unwrap(), Value::Number(2.0));
+        let own_e = obj.get_own_property_key(&e).unwrap().unwrap();
+        assert!(own_e.is_accessor());
+        assert_eq!(own_e.getter(), Some(get_e));
+
+        // Deleting a configurable accessor removes it (and drops the map);
+        // deleting a non-configurable one is refused.
+        assert!(obj.delete_key(&n).unwrap());
+        assert!(obj.map.get().is_none(), "delete drops the mapped shape");
+        assert!(obj.get_own_property_key(&n).unwrap().is_none());
+
+        let fixed = JsObject::ordinary_object_create(None);
+        let f = PropertyKey::from_utf8("f");
+        let fixed_getp = builtin("get f", |_, _| Ok(Value::Number(3.0)));
+        assert!(
+            fixed
+                .define_property_key(
+                    &f,
+                    &PropertyDescriptor {
+                        value: None,
+                        writable: None,
+                        get: Some(fixed_getp),
+                        set: None,
+                        enumerable: Some(false),
+                        configurable: Some(false),
+                    }
+                )
+                .unwrap()
+        );
+        assert!(fixed.props_deferred.get());
+        assert!(!fixed.delete_key(&f).unwrap());
+        assert!(fixed.has_own_property_key(&f).unwrap());
+        assert_eq!(fixed.get_key(&f).unwrap(), Value::Number(3.0));
+
+        let removable = JsObject::ordinary_object_create(None);
+        let r = PropertyKey::from_utf8("r");
+        assert!(
+            removable
+                .define_property_key(&r, &PropertyDescriptor::accessor(Some(get_e), None))
+                .unwrap()
+        );
+        assert!(removable.props_deferred.get());
+        assert!(removable.delete_key(&r).unwrap());
+        assert!(!removable.has_own_property_key(&r).unwrap());
+        assert!(removable.map.get().is_none());
+    }
+
+    #[test]
+    fn data_accessor_data_conversion_drops_the_map_and_behaves() {
+        let obj = JsObject::ordinary_object_create(None);
+        let x = PropertyKey::from_utf8("x");
+        assert!(obj.fresh_data_define(&x, Value::Number(1.0)));
+        let map_id = obj.map.get().unwrap().id();
+        let getter = builtin("get conv", |_, _| Ok(Value::Number(2.0)));
+        assert!(
+            obj.define_property_key(&x, &PropertyDescriptor::accessor(Some(getter), None))
+                .unwrap()
+        );
+        assert!(obj.map.get().is_none(), "data to accessor drops the map");
+        assert_ne!(map_id, 0);
+        assert!(obj.get_own_property_key(&x).unwrap().unwrap().is_accessor());
+        assert_eq!(obj.get_key(&x).unwrap(), Value::Number(2.0));
+        assert_eq!(obj.map_get(&x), None);
+        // Converting back to a data property keeps dictionary mode and the
+        // accessor's enumerable/configurable attributes.
+        assert!(
+            obj.define_property_key(
+                &x,
+                &PropertyDescriptor {
+                    value: Some(Value::Number(3.0)),
+                    writable: Some(true),
+                    get: None,
+                    set: None,
+                    enumerable: None,
+                    configurable: None,
+                }
+            )
+            .unwrap()
+        );
+        assert!(obj.map.get().is_none());
+        let own = obj.get_own_property_key(&x).unwrap().unwrap();
+        assert!(own.is_data());
+        assert_eq!(own.value(), Some(Value::Number(3.0)));
+        assert_eq!(own.writable(), Some(true));
+        assert_eq!(obj.get_key(&x).unwrap(), Value::Number(3.0));
+        // Fresh defines after divergence stay dictionary-only and work.
+        let y = PropertyKey::from_utf8("y");
+        assert!(obj.fresh_data_define(&y, Value::Number(4.0)));
+        assert!(obj.map.get().is_none());
+        assert_eq!(obj.get_key(&y).unwrap(), Value::Number(4.0));
+    }
+
+    #[test]
+    fn non_configurable_accessor_enforces_spec_invariants() {
+        let obj = JsObject::ordinary_object_create(None);
+        let getter = builtin("get fixed", |_, _| Ok(Value::Number(6.0)));
+        let setter = builtin("set fixed", |_, _| Ok(Value::Undefined));
+        let x = PropertyKey::from_utf8("x");
+        assert!(
+            obj.define_property_key(
+                &x,
+                &PropertyDescriptor {
+                    value: None,
+                    writable: None,
+                    get: Some(getter),
+                    set: Some(setter),
+                    enumerable: Some(false),
+                    configurable: Some(false),
+                }
+            )
+            .unwrap()
+        );
+        assert!(obj.props_deferred.get());
+        // Same getter and setter with no attribute change is accepted in place.
+        assert!(
+            obj.define_property_key(
+                &x,
+                &PropertyDescriptor {
+                    value: None,
+                    writable: None,
+                    get: Some(getter),
+                    set: Some(setter),
+                    enumerable: None,
+                    configurable: None,
+                }
+            )
+            .unwrap()
+        );
+        assert!(obj.props_deferred.get());
+        assert_eq!(obj.get_key(&x).unwrap(), Value::Number(6.0));
+        assert!(obj.set_key(&x, Value::Number(1.0), false).unwrap());
+        let other = builtin("other get", |_, _| Ok(Value::Number(7.0)));
+        // Different getter is rejected.
+        assert!(
+            !obj.define_property_key(
+                &x,
+                &PropertyDescriptor {
+                    value: None,
+                    writable: None,
+                    get: Some(other),
+                    set: None,
+                    enumerable: None,
+                    configurable: None,
+                }
+            )
+            .unwrap()
+        );
+        // Attribute changes are rejected.
+        assert!(
+            !obj.define_property_key(
+                &x,
+                &PropertyDescriptor {
+                    value: None,
+                    writable: None,
+                    get: Some(getter),
+                    set: None,
+                    enumerable: Some(true),
+                    configurable: None,
+                }
+            )
+            .unwrap()
+        );
+        assert!(
+            !obj.define_property_key(
+                &x,
+                &PropertyDescriptor {
+                    value: None,
+                    writable: None,
+                    get: Some(getter),
+                    set: None,
+                    enumerable: None,
+                    configurable: Some(true),
+                }
+            )
+            .unwrap()
+        );
+        // A data descriptor conversion is rejected.
+        assert!(
+            !obj.define_property_key(&x, &PropertyDescriptor::data(Value::Number(1.0)))
+                .unwrap()
+        );
+        // The accessor survives every rejected define.
+        let own = obj.get_own_property_key(&x).unwrap().unwrap();
+        assert!(own.is_accessor());
+        assert_eq!(own.getter(), Some(getter));
+        assert_eq!(own.setter(), Some(setter));
+        assert!(!own.enumerable && !own.configurable);
+        assert_eq!(obj.get_key(&x).unwrap(), Value::Number(6.0));
+        assert!(obj.set_key(&x, Value::Number(1.0), false).unwrap());
+    }
+
+    #[test]
+    fn deferred_accessor_is_not_served_by_data_fast_paths() {
+        let obj = JsObject::ordinary_object_create(None);
+        let d = PropertyKey::from_utf8("d");
+        assert!(obj.fresh_data_define(&d, Value::Number(1.0)));
+        let getter = builtin("get a", |_, _| Ok(Value::Number(2.0)));
+        let a = PropertyKey::from_utf8("a");
+        assert!(
+            obj.define_property_key(&a, &PropertyDescriptor::accessor(Some(getter), None))
+                .unwrap()
+        );
+        assert!(obj.props_deferred.get());
+        let map = obj.map.get().unwrap();
+        assert_eq!(map.find(&d), Some(0));
+        assert_eq!(map.find(&a), Some(1));
+        assert!(map.attrs_at(1).unwrap().is_accessor());
+        // Data key fast paths still work.
+        assert_eq!(obj.deferred_field_value(&d), Some((0, Value::Number(1.0))));
+        assert_eq!(
+            obj.deferred_field_write_field(&d, Value::Number(3.0)),
+            Some(0)
+        );
+        assert!(obj.deferred_field_write_at(0, Value::Number(4.0)));
+        assert_eq!(obj.map_get(&d), Some(Value::Number(4.0)));
+        assert!(obj.map_set(&d, Value::Number(5.0)));
+        assert_eq!(obj.map_get(&d), Some(Value::Number(5.0)));
+        // Accessor slots (getter = 1, setter = 2) are never data fields.
+        assert_eq!(obj.deferred_field_value(&a), None);
+        assert_eq!(obj.deferred_field_write_field(&a, Value::Number(9.0)), None);
+        assert!(!obj.deferred_field_write(&a, Value::Number(9.0)));
+        assert!(!obj.deferred_field_write_at(1, Value::Number(9.0)));
+        assert!(!obj.deferred_field_write_at(2, Value::Number(9.0)));
+        assert_eq!(obj.map_get(&a), None);
+        assert!(!obj.map_set(&a, Value::Number(9.0)));
+        assert_eq!(obj.map_store_field(&a), None);
+        assert_eq!(obj.map_field(1), None);
+        assert_eq!(obj.map_field(2), None);
+        assert_eq!(obj.get_key(&a).unwrap(), Value::Number(2.0));
+        assert_eq!(obj.get_key(&d).unwrap(), Value::Number(5.0));
+        // The shape stays intact after the rejected data writes.
+        assert!(obj.props_deferred.get());
+        assert_eq!(obj.map_field(0), Some(Value::Number(5.0)));
+        assert_eq!(obj.get_key(&a).unwrap(), Value::Number(2.0));
+    }
+
+    #[test]
+    fn shape_backed_accessor_values_survive_a_minor_without_roots() {
+        let mut roots = crate::heap::RootScope::new();
+        // Inline slots: accessor at slots 0/1 of an old object.
+        let inline_obj = JsObject::ordinary_object_create(None);
+        roots.root_box(inline_obj);
+        let inline_key = PropertyKey::from_utf8("inline");
+        {
+            let mut local = crate::heap::RootScope::new();
+            let get = builtin("inline get", |_, _| Ok(Value::Number(11.0)));
+            local.root_value(get);
+            let set = builtin("inline set", |_, _| Ok(Value::Undefined));
+            local.root_value(set);
+            assert!(
+                inline_obj
+                    .define_property_key(
+                        &inline_key,
+                        &PropertyDescriptor::accessor(Some(get), Some(set))
+                    )
+                    .unwrap()
+            );
+        }
+        // Spilled slots: seven data keys occupy slots 0..6, then an accessor
+        // pair at slots 7 and 8 (indices 0 and 1 of the ValueSlots box).
+        let spilled_obj = JsObject::ordinary_object_create(None);
+        roots.root_box(spilled_obj);
+        for i in 0..INLINE_FIELDS {
+            let name = format!("s{i}");
+            assert!(
+                spilled_obj
+                    .fresh_data_define(&PropertyKey::from_utf8(&name), Value::Number(i as f64))
+            );
+        }
+        let spilled_key = PropertyKey::from_utf8("spilled");
+        {
+            let mut local = crate::heap::RootScope::new();
+            let get = builtin("spilled get", |_, _| Ok(Value::Number(22.0)));
+            local.root_value(get);
+            let set = builtin("spilled set", |_, _| Ok(Value::Undefined));
+            local.root_value(set);
+            assert!(
+                spilled_obj
+                    .define_property_key(
+                        &spilled_key,
+                        &PropertyDescriptor::accessor(Some(get), Some(set))
+                    )
+                    .unwrap()
+            );
+        }
+        assert!(spilled_obj.slot_values.get().is_some());
+        crate::heap::with_heap_mut(|heap| {
+            heap.collect(&[]);
+        });
+        // Store fresh young getter/setter functions into the now-old objects
+        // (existing accessor slots), then drop the local roots and minor.
+        {
+            let mut local = crate::heap::RootScope::new();
+            let get = builtin("young inline get", |_, _| Ok(Value::Number(33.0)));
+            local.root_value(get);
+            let set = builtin("young inline set", |_, _| Ok(Value::Undefined));
+            local.root_value(set);
+            assert!(
+                inline_obj
+                    .define_property_key(
+                        &inline_key,
+                        &PropertyDescriptor {
+                            value: None,
+                            writable: None,
+                            get: Some(get),
+                            set: Some(set),
+                            enumerable: Some(true),
+                            configurable: Some(true),
+                        }
+                    )
+                    .unwrap()
+            );
+        }
+        {
+            let mut local = crate::heap::RootScope::new();
+            let get = builtin("young spilled get", |_, _| Ok(Value::Number(44.0)));
+            local.root_value(get);
+            let set = builtin("young spilled set", |_, _| Ok(Value::Undefined));
+            local.root_value(set);
+            assert!(
+                spilled_obj
+                    .define_property_key(
+                        &spilled_key,
+                        &PropertyDescriptor {
+                            value: None,
+                            writable: None,
+                            get: Some(get),
+                            set: Some(set),
+                            enumerable: Some(true),
+                            configurable: Some(true),
+                        }
+                    )
+                    .unwrap()
+            );
+        }
+        assert!(inline_obj.props_deferred.get());
+        assert!(spilled_obj.props_deferred.get());
+        assert!(crate::heap::remembered_count() >= 1);
+        crate::heap::with_heap_mut(|heap| {
+            heap.collect_minor(&[]);
+        });
+        assert_eq!(
+            inline_obj.get_key(&inline_key).unwrap(),
+            Value::Number(33.0)
+        );
+        assert!(
+            inline_obj
+                .set_key(&inline_key, Value::Number(1.0), false)
+                .unwrap()
+        );
+        assert_eq!(
+            spilled_obj.get_key(&spilled_key).unwrap(),
+            Value::Number(44.0)
+        );
+        assert!(
+            spilled_obj
+                .set_key(&spilled_key, Value::Number(2.0), false)
+                .unwrap()
+        );
+        // Neighbor data fields survived the minor too.
+        for i in 0..INLINE_FIELDS {
+            let name = format!("s{i}");
+            assert_eq!(
+                spilled_obj.get_key(&PropertyKey::from_utf8(&name)).unwrap(),
+                Value::Number(i as f64)
+            );
+        }
     }
 
     /// A heap can be entered from any thread, and the per-object tables are

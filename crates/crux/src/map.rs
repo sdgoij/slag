@@ -438,12 +438,12 @@ impl Map {
         index.as_ref()
     }
 
-    /// Look up a string-key property atom in this map's descriptors and return
-    /// the descriptor's storage slot (the field offset). The small-index hint
-    /// and the lazy index store descriptor ordinals, which are translated to
-    /// the owning descriptor's `slot` on the way out.
+    /// Look up a string-key property atom's descriptor ORDINAL. The small-index
+    /// hint and the lazy index store ordinals directly; the fallback scan
+    /// returns the position. Callers that need the storage slot translate
+    /// through `descriptors[ordinal].slot` (see [`Self::find_atom`]).
     #[inline]
-    pub fn find_atom(&self, atom: AtomId) -> Option<usize> {
+    fn find_ordinal_atom(&self, atom: AtomId) -> Option<usize> {
         if self.descriptors.len() <= SMALL_MAP_LINEAR_SCAN_LIMIT {
             let entry = self.small_index[Self::small_slot(atom)];
             if entry == 0 {
@@ -454,17 +454,22 @@ impl Map {
                 && let PropertyKey::String(found) = &descriptor.key
                 && *found == atom
             {
-                return Some(descriptor.slot as usize);
+                return Some(ordinal);
             }
-            return self
-                .descriptors
-                .iter()
-                .find_map(|descriptor| match &descriptor.key {
-                    PropertyKey::String(found) if *found == atom => Some(descriptor.slot as usize),
-                    _ => None,
-                });
+            return self.descriptors.iter().position(|descriptor| {
+                matches!(&descriptor.key, PropertyKey::String(found) if *found == atom)
+            });
         }
-        let ordinal = *self.descriptor_index().get(&atom)?;
+        self.descriptor_index().get(&atom).copied()
+    }
+
+    /// Look up a string-key property atom in this map's descriptors and return
+    /// the descriptor's storage slot (the field offset). The small-index hint
+    /// and the lazy index store descriptor ordinals, which are translated to
+    /// the owning descriptor's `slot` on the way out.
+    #[inline]
+    pub fn find_atom(&self, atom: AtomId) -> Option<usize> {
+        let ordinal = self.find_ordinal_atom(atom)?;
         Some(self.descriptors[ordinal].slot as usize)
     }
 
@@ -472,12 +477,44 @@ impl Map {
     /// slot (field offset).
     #[inline]
     pub fn find(&self, key: &PropertyKey) -> Option<usize> {
+        let ordinal = self.find_ordinal(key)?;
+        Some(self.descriptors[ordinal].slot as usize)
+    }
+
+    /// Look up a property key in this map's descriptors and return the
+    /// descriptor's ORDINAL (its position in creation order, which is also the
+    /// index `descriptor_at`/`attrs_at` take). Accessor descriptors consume
+    /// two storage slots, so a descriptor's ordinal and its slot diverge after
+    /// the first accessor; callers that fetch attributes must use the ordinal
+    /// and callers that index storage must use `find`/`field_offset`.
+    #[inline]
+    pub fn find_ordinal(&self, key: &PropertyKey) -> Option<usize> {
         match key {
-            PropertyKey::String(atom) => self.find_atom(*atom),
-            PropertyKey::Symbol(_) => self.descriptors.iter().find_map(|descriptor| {
-                (descriptor.key == *key).then_some(descriptor.slot as usize)
-            }),
+            PropertyKey::String(atom) => self.find_ordinal_atom(*atom),
+            PropertyKey::Symbol(_) => self
+                .descriptors
+                .iter()
+                .position(|descriptor| descriptor.key == *key),
         }
+    }
+
+    /// The descriptor ordinal that owns storage `slot`: a data descriptor's
+    /// single slot, or either slot of an accessor pair (getter at `slot`,
+    /// setter at `slot + 1`). Returns `None` when `slot` is past the map's
+    /// slot usage.
+    pub fn ordinal_for_slot(&self, slot: usize) -> Option<usize> {
+        if slot >= self.slot_count as usize {
+            return None;
+        }
+        // Descriptor slots are assigned sequentially, so they are strictly
+        // increasing and the owning descriptor is the last whose slot <= slot.
+        let index = self
+            .descriptors
+            .partition_point(|descriptor| descriptor.slot as usize <= slot);
+        let ordinal = index.checked_sub(1)?;
+        let descriptor = &self.descriptors[ordinal];
+        let span = if descriptor.attrs.is_accessor() { 2 } else { 1 };
+        (slot < descriptor.slot as usize + span).then_some(ordinal)
     }
 
     /// Return the field offset (storage slot) for a property key in this map's
@@ -1136,6 +1173,61 @@ mod tests {
             "the data keys after the accessor are shifted by one slot"
         );
         assert_eq!(large.find_atom(crate::string::intern_utf8("acc")), Some(0));
+    }
+
+    #[test]
+    fn find_ordinal_reports_descriptor_positions_with_accessor_shift() {
+        let data = MapAttrs::new(true, true, true);
+        let accessor = MapAttrs::accessor(true, true);
+        let acc = PropertyKey::from_utf8("acc");
+        let shifted = PropertyKey::from_utf8("shifted");
+        let tail = PropertyKey::from_utf8("tail");
+
+        // Small-map hint table: ordinals are 0, 1, 2 while slots are 0, 2, 3.
+        let mut small = Map::new_empty(None);
+        small.add_descriptor(acc.clone(), 0, accessor);
+        small.add_descriptor(shifted.clone(), 0, data);
+        small.add_descriptor(tail.clone(), 0, data);
+        assert_eq!(small.find_ordinal(&acc), Some(0));
+        assert_eq!(small.find_ordinal(&shifted), Some(1));
+        assert_eq!(small.find_ordinal(&tail), Some(2));
+        assert_eq!(small.find_ordinal(&PropertyKey::from_utf8("missing")), None);
+        assert_eq!(small.find(&acc), Some(0));
+        assert_eq!(small.find(&shifted), Some(2));
+        assert_eq!(small.find(&tail), Some(3));
+        assert_eq!(small.ordinal_for_slot(0), Some(0));
+        assert_eq!(small.ordinal_for_slot(1), Some(0));
+        assert_eq!(small.ordinal_for_slot(2), Some(1));
+        assert_eq!(small.ordinal_for_slot(3), Some(2));
+        assert_eq!(small.ordinal_for_slot(4), None);
+
+        // Past the linear-scan threshold the lazy index also reports ordinals.
+        let mut large = Map::new_empty(None);
+        large.add_descriptor(acc.clone(), 0, accessor);
+        for i in 0..SMALL_MAP_LINEAR_SCAN_LIMIT {
+            large.add_descriptor(PropertyKey::from_utf8(&format!("p{i}")), 0, data);
+        }
+        assert_eq!(large.find_ordinal(&acc), Some(0));
+        assert_eq!(large.find_ordinal(&shifted), None);
+        let p0 = PropertyKey::from_utf8("p0");
+        assert_eq!(large.find_ordinal(&p0), Some(1));
+        assert_eq!(large.find(&p0), Some(2));
+        let last = PropertyKey::from_utf8(&format!("p{}", SMALL_MAP_LINEAR_SCAN_LIMIT - 1));
+        assert_eq!(large.find_ordinal(&last), Some(SMALL_MAP_LINEAR_SCAN_LIMIT));
+        assert_eq!(large.find(&last), Some(SMALL_MAP_LINEAR_SCAN_LIMIT + 1));
+        assert_eq!(
+            large.ordinal_for_slot(SMALL_MAP_LINEAR_SCAN_LIMIT + 1),
+            Some(SMALL_MAP_LINEAR_SCAN_LIMIT)
+        );
+
+        // Symbol keys scan linearly and report the descriptor position.
+        let symbol = PropertyKey::Symbol(Handle::new(crate::symbol::Symbol::new(None)));
+        let mut sym_map = Map::new_empty(None);
+        sym_map.add_descriptor(acc.clone(), 0, accessor);
+        sym_map.add_descriptor(symbol.clone(), 0, data);
+        assert_eq!(sym_map.find_ordinal(&symbol), Some(1));
+        assert_eq!(sym_map.find(&symbol), Some(2));
+        assert_eq!(sym_map.ordinal_for_slot(2), Some(1));
     }
 
     #[test]
