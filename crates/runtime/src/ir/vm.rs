@@ -533,6 +533,7 @@ pub(crate) fn is_running_activation(function: &Value) -> bool {
             // SAFETY: as in `trace_active_vms` — an entry is live and
             // immobile for the duration of its run.
             unsafe { &*run.vm }
+                .activation
                 .current_function
                 .as_ref()
                 .is_some_and(|current| crux::ops::same_value(current, function))
@@ -630,35 +631,15 @@ impl Drop for ActiveRunGuard {
 /// and `builder_saved` records that it did.
 #[derive(Debug)]
 pub(crate) struct VmScratch {
-    ip: usize,
-    acc: Value,
-    loop_counter: f64,
-    loop_num: f64,
-    completion: Value,
-    completion_is_empty: bool,
-    switch_disc: Value,
-    switch_disc_set: bool,
-    chain_short: bool,
-    /// The caller's activation environment fields (and the per-activation
-    /// `pause_ok`/`legacy_args` records). A nested run overwrites them with the
-    /// callee's activation; restore puts the caller's back before resetting
-    /// `env_stack` (which addresses `lexical_env`).
-    lexical_env: EnvRef,
-    body_context: Option<EnvRef>,
-    current_function: Option<Value>,
-    strict: bool,
-    pause_ok: bool,
-    legacy_args: FrameArgsLoc,
+    /// The caller's per-activation state (the registers, completion,
+    /// activation environment fields, and `pause_ok`/`legacy_args` records).
+    /// Save captures it; restore puts it back before resetting `env_stack`
+    /// (which addresses `lexical_env`).
+    activation: Activation,
     /// The caller's `Agent::field_initializer_depth` at save (set by
     /// [`Vm::save_activation`]). A plain scalar with no GC edge, so `Trace`
     /// does not visit it.
     field_initializer_depth: usize,
-    /// The caller's `globals_unshadowed` verdict. A nested run on this Vm
-    /// recomputes the field for its own body; without restoring it, every
-    /// later `LoadIdent`/`StoreIdent` in the caller would use the callee's
-    /// verdict (and a `StoreIdent` that skipped its pre-resolve would find an
-    /// empty reference stack).
-    globals_unshadowed: bool,
     stack_len: usize,
     array_index_len: usize,
     var_ref_len: usize,
@@ -683,10 +664,6 @@ pub(crate) struct VmScratch {
     /// Whether the caller's active string builder was moved onto
     /// `Vm::saved_builders` for the nested run.
     builder_saved: bool,
-    /// The caller's suspended register-program resume point (see
-    /// `Vm::reg_resume`). A nested run must not observe it — a stale op index
-    /// would resume the callee's program at the caller's position.
-    reg_resume: Option<u32>,
 }
 
 impl VmScratch {
@@ -778,12 +755,7 @@ impl Trace for SavedControl {
 
 impl Trace for VmScratch {
     fn trace(&self, visit: &mut dyn FnMut(GcAny)) {
-        self.acc.trace(visit);
-        self.completion.trace(visit);
-        self.switch_disc.trace(visit);
-        self.lexical_env.trace(visit);
-        self.body_context.trace(visit);
-        self.current_function.trace(visit);
+        self.activation.trace(visit);
     }
 }
 
@@ -999,9 +971,118 @@ pub(super) fn test_nested_construct_count() -> u64 {
     TEST_NESTED_CONSTRUCTS.with(|cell| cell.get())
 }
 
+/// The current activation's per-call state: its registers, completion,
+/// environment bindings, and run flags. Nested lanes still save and restore it
+/// through [`VmScratch`].
+#[derive(Debug)]
+pub(crate) struct Activation {
+    pub(crate) ip: usize,
+    /// The register executor's accumulator: the implicit result register of
+    /// the leaf ops and the register-loop bodies (`RunRegBody` clobbers it
+    /// freely — it is NOT the loop counter since Cut 35 slice 21). Callers
+    /// that need a value across a register run save it.
+    pub(crate) acc: Value,
+    /// The fused canonical loop's counter (Cut 17; dedicated field, Cut 35
+    /// slice 21; raw `f64` since Cut 35 slice 22): the loop head and the
+    /// body's redirected reads/writes touch only this field, so the counter
+    /// never round-trips the frame/global — or the accumulator — per
+    /// iteration. Only the `FastLoop*`/`PushAcc`/`PopAcc`/`IncAcc`/`DecAcc`
+    /// steps and the `LoadCounter` op read or write it; every other step
+    /// uses the value stack or the accumulator, so the counter survives
+    /// arbitrary body code between head dispatches without a save/restore.
+    /// The raw f64 is sound because the acc-path compile gates admit only
+    /// Number values — the loop init (`for_init_counter_number`) and the
+    /// body's statement-position `counter = expr` (`expr_is_number`) must
+    /// be provably Number — so the head's test and increment are plain
+    /// float ops, never the Value round-trip.
+    ///
+    /// `pub(crate)` because the JIT exposes its offset (`VM_LOOP_COUNTER_OFFSET`)
+    /// and a compiled guard's deopt path restores it.
+    pub(crate) loop_counter: f64,
+    /// Route B: the loop-carried Number slot (see `LeafOp::BinStoreNum`): a
+    /// single f64 scratch, seeded by `Step::FastLoopBind` and written back by
+    /// `Step::FastLoopStore`. Raw f64 is sound for the same reason
+    /// `loop_counter` is — the compile-time plan admits only proven-Number
+    /// slots with proven-Number RMWs.
+    pub(crate) loop_num: f64,
+    pub(crate) completion: Value,
+    /// Whether the statement-completion register holds an empty completion
+    /// (spec 6.2.2.3): no value-producing statement has run since the last
+    /// reset. Only the top-level script path observes it.
+    pub(crate) completion_is_empty: bool,
+    /// The pending `switch` discriminant (spec 13.12.11 case-block
+    /// evaluation), as a raw `Value` so the compiled `SwitchTest` can read it
+    /// with one load; `switch_disc_set` is the presence bit the interpreter and
+    /// the helper check (`switch (undefined)` has a real `undefined`
+    /// discriminant, so the value cannot carry a sentinel).
+    pub(crate) switch_disc: Value,
+    /// Whether [`Activation::switch_disc`] holds a pending `switch`'s discriminant (the
+    /// compiled `SwitchDisc` sets it in machine code).
+    pub(crate) switch_disc_set: bool,
+    /// An upstream `?.` short-circuited: the rest of the chain (keys, args,
+    /// further links) must not evaluate, and the chain is `undefined` (spec
+    /// 13.4.3). Cleared when the outermost chain node finishes.
+    pub(crate) chain_short: bool,
+    pub(crate) lexical_env: EnvRef,
+    /// The certified body's capture context (Cut 3 continuation): the env
+    /// holding the body's captured bindings, fixed for the run. The
+    /// per-iteration loop machinery copies fresh head bindings from it.
+    pub(crate) body_context: Option<EnvRef>,
+    /// Cut 47: the closure whose body is running on this Vm, when it is an
+    /// ordinary ECMAScript function entered through `run_compiled_body`
+    /// (set at entry, and by `tail_prepare_ordinary` on a frame
+    /// replacement). The JIT's `TailCallSelfCheck` machine code compares the
+    /// resolved callee against this value to recognize a global-name
+    /// self-tail-call at runtime (the name could have been reassigned).
+    pub(crate) current_function: Option<Value>,
+    pub(crate) strict: bool,
+    /// Whether this activation may stop at a debug point. Only the starters
+    /// that can park and resume the activation set it (a script run, and a
+    /// call the pause ticket named); everything else leaves it false, so a
+    /// debug point there defers rather than unwinding state no one can
+    /// restore (`.notes/chromium-facade.md` section 14.4).
+    pub(crate) pause_ok: bool,
+    /// Where the active legacy (non-stack-carved) activation's arguments
+    /// live. Stack-carved frames record their own location in
+    /// [`Frame::args`]; this field only serves pooled and legacy activations
+    /// (`setup_certified_frame`, `ordinary_construct`, tail replacement),
+    /// whose arguments are copied to the bottom of `vm.stack` and read through
+    /// the same stack-range helper as a carved frame.
+    pub(crate) legacy_args: FrameArgsLoc,
+    /// Cut 36 mirror: whether the running context's env chain is exactly the
+    /// global env (no intermediate envs), computed at run entry and valid
+    /// only while the body adds no envs mid-run (`CompiledBody::env_constant`
+    /// gates the `LoadIdent` fast path on it). Mirrors the JIT's
+    /// `JitCallContext::globals_unshadowed`.
+    /// Whether every name this body reads through the env chain resolves at
+    /// the global environment record for the whole run (`LoadIdent`'s cell
+    /// probe and the LICM guard gate on it). Computed once at run entry by
+    /// [`Vm::global_reads_are_unshadowed`]. Mirrors the JIT's
+    /// `JitCallContext::globals_unshadowed`.
+    pub(crate) globals_unshadowed: bool,
+    /// Where a register program resumes after a call op withdrew an
+    /// activation: the op index to re-enter at, recorded when the run
+    /// suspends and consumed by the next entry. It rides a `VmScratch` like
+    /// the other per-activation registers, so a nested run on this Vm (the
+    /// certified-callee lane) neither observes nor clobbers the caller's
+    /// record, and the same-stack frame's pop restores it.
+    pub(crate) reg_resume: Option<u32>,
+}
+
+impl Trace for Activation {
+    fn trace(&self, visit: &mut dyn FnMut(GcAny)) {
+        self.acc.trace(visit);
+        self.completion.trace(visit);
+        self.switch_disc.trace(visit);
+        self.lexical_env.trace(visit);
+        self.body_context.trace(visit);
+        self.current_function.trace(visit);
+    }
+}
+
 #[derive(Debug)]
 pub struct Vm {
-    pub ip: usize,
+    pub(crate) activation: Activation,
     pub stack: Vec<Value>,
     /// The activation-granularity value-stack cap (see [`MAX_VALUE_STACK`]): an
     /// activation whose `max_stack` would push `stack` past this throws a
@@ -1023,12 +1104,7 @@ pub struct Vm {
     /// whose caller is a legacy frame). Zero for every other activation.
     legacy_frame_offset: usize,
     pub args: Vec<Value>,
-    pub lexical_env: EnvRef,
     pub(crate) env_stack: EnvStack,
-    /// The certified body's capture context (Cut 3 continuation): the env
-    /// holding the body's captured bindings, fixed for the run. The
-    /// per-iteration loop machinery copies fresh head bindings from it.
-    pub(crate) body_context: Option<EnvRef>,
     /// The capture-context slot run a compiled `LoadContextSlot` at depth 0
     /// reads (keyed by `body_context.unwrap_or(lexical_env)`), and the
     /// per-iteration run (`LoadPerIteration`, keyed by `lexical_env`). Both are
@@ -1041,7 +1117,6 @@ pub struct Vm {
     /// its own steps run — nested calls push their own contexts). Avoids the
     /// per-access context-stack walk and handle clone.
     pub(crate) global: Option<Handle<crux::object::JsObject>>,
-    pub completion: Value,
     pub try_stack: Vec<TryFrame>,
     /// Pending control transfers awaiting their finally (a stack: nested
     /// finallys push their own pending instead of overwriting an outer one).
@@ -1074,48 +1149,11 @@ pub struct Vm {
     pub for_of_boundaries: Vec<(usize, usize)>,
     pub async_for_of_boundaries: Vec<(usize, usize)>,
     pub destructure_stack: Vec<crate::expr::IteratorRecord>,
-    /// The pending `switch` discriminant (spec 13.12.11 case-block
-    /// evaluation), as a raw `Value` so the compiled `SwitchTest` can read it
-    /// with one load; `switch_disc_set` is the presence bit the interpreter and
-    /// the helper check (`switch (undefined)` has a real `undefined`
-    /// discriminant, so the value cannot carry a sentinel).
-    pub switch_disc: Value,
-    /// Whether [`Vm::switch_disc`] holds a pending `switch`'s discriminant (the
-    /// compiled `SwitchDisc` sets it in machine code).
-    pub switch_disc_set: bool,
-    /// An upstream `?.` short-circuited: the rest of the chain (keys, args,
-    /// further links) must not evaluate, and the chain is `undefined` (spec
-    /// 13.4.3). Cleared when the outermost chain node finishes.
-    pub chain_short: bool,
-    /// Cut 36 mirror: whether the running context's env chain is exactly the
-    /// global env (no intermediate envs), computed at run entry and valid
-    /// only while the body adds no envs mid-run (`CompiledBody::env_constant`
-    /// gates the `LoadIdent` fast path on it). Mirrors the JIT's
-    /// `JitCallContext::globals_unshadowed`.
-    /// Whether every name this body reads through the env chain resolves at
-    /// the global environment record for the whole run (`LoadIdent`'s cell
-    /// probe and the LICM guard gate on it). Computed once at run entry by
-    /// [`Vm::global_reads_are_unshadowed`]. Mirrors the JIT's
-    /// `JitCallContext::globals_unshadowed`.
-    pub(crate) globals_unshadowed: bool,
     /// A call step's activation withdrawn by `fast_call_core`'s general path
     /// (see [`PendingCall`]): `run_inner_impl` performs it with the dispatch
     /// frame popped. `None` whenever a step is dispatching, and always `None`
     /// on a Vm that is idle or between bodies.
     pending_call: Option<PendingCall>,
-    /// Where a register program resumes after a call op withdrew an
-    /// activation: the op index to re-enter at, recorded when the run
-    /// suspends and consumed by the next entry. It rides a `VmScratch` like
-    /// the other per-activation registers, so a nested run on this Vm (the
-    /// certified-callee lane) neither observes nor clobbers the caller's
-    /// record, and the same-stack frame's pop restores it.
-    reg_resume: Option<u32>,
-    /// Whether this activation may stop at a debug point. Only the starters
-    /// that can park and resume the activation set it (a script run, and a
-    /// call the pause ticket named); everything else leaves it false, so a
-    /// debug point there defers rather than unwinding state no one can
-    /// restore (`.notes/chromium-facade.md` section 14.4).
-    pub(crate) pause_ok: bool,
     /// Cut 45: the next body of a JIT tail-call chain — a compiled body's
     /// `tail_call` helper replaced the frame (via `tail_prepare_ordinary`)
     /// and stashed the callee's body here; `run_compiled_body` loops on it
@@ -1123,46 +1161,6 @@ pub struct Vm {
     /// The Rc is also in `ecma_functions` (the callee is registered), so its
     /// literal `Value`s are already rooted and this field needs no tracing.
     pub(crate) tail_replaced: Option<std::rc::Rc<crate::ir::CompiledBody>>,
-    /// Cut 47: the closure whose body is running on this Vm, when it is an
-    /// ordinary ECMAScript function entered through `run_compiled_body`
-    /// (set at entry, and by `tail_prepare_ordinary` on a frame
-    /// replacement). The JIT's `TailCallSelfCheck` machine code compares the
-    /// resolved callee against this value to recognize a global-name
-    /// self-tail-call at runtime (the name could have been reassigned).
-    pub(crate) current_function: Option<Value>,
-    pub strict: bool,
-    /// Whether the statement-completion register holds an empty completion
-    /// (spec 6.2.2.3): no value-producing statement has run since the last
-    /// reset. Only the top-level script path observes it.
-    pub completion_is_empty: bool,
-    /// The register executor's accumulator: the implicit result register of
-    /// the leaf ops and the register-loop bodies (`RunRegBody` clobbers it
-    /// freely — it is NOT the loop counter since Cut 35 slice 21). Callers
-    /// that need a value across a register run save it.
-    acc: Value,
-    /// The fused canonical loop's counter (Cut 17; dedicated field, Cut 35
-    /// slice 21; raw `f64` since Cut 35 slice 22): the loop head and the
-    /// body's redirected reads/writes touch only this field, so the counter
-    /// never round-trips the frame/global — or the accumulator — per
-    /// iteration. Only the `FastLoop*`/`PushAcc`/`PopAcc`/`IncAcc`/`DecAcc`
-    /// steps and the `LoadCounter` op read or write it; every other step
-    /// uses the value stack or the accumulator, so the counter survives
-    /// arbitrary body code between head dispatches without a save/restore.
-    /// The raw f64 is sound because the acc-path compile gates admit only
-    /// Number values — the loop init (`for_init_counter_number`) and the
-    /// body's statement-position `counter = expr` (`expr_is_number`) must
-    /// be provably Number — so the head's test and increment are plain
-    /// float ops, never the Value round-trip.
-    ///
-    /// `pub(crate)` because the JIT exposes its offset (`VM_LOOP_COUNTER_OFFSET`)
-    /// and a compiled guard's deopt path restores it.
-    pub(crate) loop_counter: f64,
-    /// Route B: the loop-carried Number slot (see `LeafOp::BinStoreNum`): a
-    /// single f64 scratch, seeded by `Step::FastLoopBind` and written back by
-    /// `Step::FastLoopStore`. Raw f64 is sound for the same reason
-    /// `loop_counter` is — the compile-time plan admits only proven-Number
-    /// slots with proven-Number RMWs.
-    loop_num: f64,
     /// The active string builder for a planned `s += e` append loop (see
     /// [`Builder`]). `owner == usize::MAX` outside such a loop.
     pub(crate) builder: Builder,
@@ -1181,13 +1179,6 @@ pub struct Vm {
     /// The argument-vector boundary of each in-progress call (nested calls
     /// push in order); the call step pops it and takes the appended slice.
     pub(crate) args_base_stack: Vec<usize>,
-    /// Where the active legacy (non-stack-carved) activation's arguments
-    /// live. Stack-carved frames record their own location in
-    /// [`Frame::args`]; this field only serves pooled and legacy activations
-    /// (`setup_certified_frame`, `ordinary_construct`, tail replacement),
-    /// whose arguments are copied to the bottom of `vm.stack` and read through
-    /// the same stack-range helper as a carved frame.
-    legacy_args: FrameArgsLoc,
     /// Same-stack interpreter call frames: the callers of bodies the driver is
     /// currently running in one `run_inner_impl` loop (see
     /// [`InlineCallFrame`]). Empty whenever no such call is open.
@@ -1247,13 +1238,11 @@ impl Trace for Vm {
         self.stack.trace(visit);
         self.frame.trace(visit);
         self.args.trace(visit);
-        self.lexical_env.trace(visit);
+        self.activation.trace(visit);
         self.env_stack.trace(visit);
-        self.body_context.trace(visit);
         self.ctx_run.trace(visit);
         self.lex_run.trace(visit);
         self.global.trace(visit);
-        self.completion.trace(visit);
         self.try_stack.trace(visit);
         self.pending.trace(visit);
         self.thrown.trace(visit);
@@ -1270,8 +1259,6 @@ impl Trace for Vm {
         self.for_of_stack.trace(visit);
         self.async_for_of_stack.trace(visit);
         self.destructure_stack.trace(visit);
-        self.switch_disc.trace(visit);
-        self.acc.trace(visit);
         for (value, _) in &self.completion_stack {
             value.trace(visit);
         }
@@ -1280,7 +1267,6 @@ impl Trace for Vm {
         }
         self.var_ref_stack.trace(visit);
         self.pending_call.trace(visit);
-        self.current_function.trace(visit);
         self.frames.trace(visit);
         self.inline_calls.trace(visit);
         if let Some(cold) = &self.cold {
@@ -1422,21 +1408,35 @@ impl Vm {
 
     pub fn new(lexical_env: EnvRef, strict: bool) -> Self {
         Self {
-            ip: 0,
+            activation: Activation {
+                ip: 0,
+                acc: Value::Undefined,
+                loop_counter: 0.0,
+                loop_num: 0.0,
+                completion: Value::Undefined,
+                completion_is_empty: true,
+                switch_disc: Value::Undefined,
+                switch_disc_set: false,
+                chain_short: false,
+                lexical_env,
+                body_context: None,
+                current_function: None,
+                strict,
+                pause_ok: false,
+                legacy_args: FrameArgsLoc::None,
+                globals_unshadowed: false,
+                reg_resume: None,
+            },
             stack: Vec::new(),
             stack_cap: MAX_VALUE_STACK,
             frame: SlotFrame::Inline(std::array::from_fn(|_| Value::Undefined)),
             frames: Vec::new(),
             legacy_frame_offset: 0,
             args: Vec::new(),
-            lexical_env,
             env_stack: EnvStack::with_base(lexical_env),
-            body_context: None,
             ctx_run: SlotRun::EMPTY,
             lex_run: SlotRun::EMPTY,
             global: None,
-            globals_unshadowed: false,
-            completion: Value::Undefined,
             try_stack: Vec::new(),
             pending: Vec::new(),
             thrown: None,
@@ -1450,26 +1450,14 @@ impl Vm {
             for_of_boundaries: Vec::new(),
             async_for_of_boundaries: Vec::new(),
             destructure_stack: Vec::new(),
-            switch_disc: Value::Undefined,
-            switch_disc_set: false,
-            chain_short: false,
-            strict,
-            completion_is_empty: true,
-            acc: Value::Undefined,
-            loop_counter: 0.0,
-            loop_num: 0.0,
             builder: Builder::inactive(),
             completion_stack: Vec::new(),
             list_stack: Vec::new(),
             var_ref_stack: Vec::new(),
             array_index_stack: Vec::new(),
             args_base_stack: Vec::new(),
-            legacy_args: FrameArgsLoc::None,
             pending_call: None,
-            reg_resume: None,
-            pause_ok: false,
             tail_replaced: None,
-            current_function: None,
             inline_calls: Vec::new(),
             reg_self_pcs: Vec::new(),
             cold: None,
@@ -1494,24 +1482,28 @@ impl Vm {
             let builder = std::mem::replace(&mut self.builder, Builder::inactive());
             self.ensure_cold().saved_builders.push(builder);
         }
+        let activation = Activation {
+            ip: self.activation.ip,
+            acc: self.activation.acc,
+            loop_counter: self.activation.loop_counter,
+            loop_num: self.activation.loop_num,
+            completion: self.activation.completion,
+            completion_is_empty: self.activation.completion_is_empty,
+            switch_disc: self.activation.switch_disc,
+            switch_disc_set: self.activation.switch_disc_set,
+            chain_short: self.activation.chain_short,
+            lexical_env: self.activation.lexical_env,
+            body_context: self.activation.body_context,
+            current_function: self.activation.current_function,
+            strict: self.activation.strict,
+            pause_ok: self.activation.pause_ok,
+            legacy_args: self.activation.legacy_args,
+            globals_unshadowed: self.activation.globals_unshadowed,
+            reg_resume: self.activation.reg_resume.take(),
+        };
         let scratch = VmScratch {
-            ip: self.ip,
-            acc: self.acc,
-            loop_counter: self.loop_counter,
-            loop_num: self.loop_num,
-            completion: self.completion,
-            completion_is_empty: self.completion_is_empty,
-            switch_disc: self.switch_disc,
-            switch_disc_set: self.switch_disc_set,
-            chain_short: self.chain_short,
-            lexical_env: self.lexical_env,
-            body_context: self.body_context,
-            current_function: self.current_function,
-            strict: self.strict,
-            pause_ok: self.pause_ok,
-            legacy_args: self.legacy_args,
+            activation,
             field_initializer_depth: 0,
-            globals_unshadowed: self.globals_unshadowed,
             stack_len: self.stack.len(),
             array_index_len: self.array_index_stack.len(),
             var_ref_len: self.var_ref_stack.len(),
@@ -1522,17 +1514,16 @@ impl Vm {
             env_len: self.env_stack.len(),
             env_swapped: false,
             builder_saved,
-            reg_resume: self.reg_resume.take(),
         };
-        self.ip = 0;
-        self.acc = Value::Undefined;
-        self.loop_counter = 0.0;
-        self.loop_num = 0.0;
-        self.completion = Value::Undefined;
-        self.completion_is_empty = true;
-        self.switch_disc = Value::Undefined;
-        self.switch_disc_set = false;
-        self.chain_short = false;
+        self.activation.ip = 0;
+        self.activation.acc = Value::Undefined;
+        self.activation.loop_counter = 0.0;
+        self.activation.loop_num = 0.0;
+        self.activation.completion = Value::Undefined;
+        self.activation.completion_is_empty = true;
+        self.activation.switch_disc = Value::Undefined;
+        self.activation.switch_disc_set = false;
+        self.activation.chain_short = false;
         // C1c: only the caller's `env_stack` can be lost — a lane callee is a
         // compiled body whose list/completion wrappers are no-ops and whose
         // gate excludes every other control-stack producer (see
@@ -1686,7 +1677,7 @@ impl Vm {
             pending_catch_disposal: None,
             env_stack: std::mem::replace(
                 &mut self.env_stack,
-                EnvStack::with_base(self.lexical_env),
+                EnvStack::with_base(self.activation.lexical_env),
             ),
         };
         let mut cold = match self.cold.take() {
@@ -1728,10 +1719,10 @@ impl Vm {
     /// Restore the scratch registers [`Vm::save_scratch`] saved.
     #[inline]
     pub(crate) fn restore_scratch(&mut self, scratch: VmScratch) {
-        self.ip = scratch.ip;
-        self.acc = scratch.acc;
-        self.loop_counter = scratch.loop_counter;
-        self.loop_num = scratch.loop_num;
+        self.activation.ip = scratch.activation.ip;
+        self.activation.acc = scratch.activation.acc;
+        self.activation.loop_counter = scratch.activation.loop_counter;
+        self.activation.loop_num = scratch.activation.loop_num;
         if scratch.builder_saved {
             self.builder = self
                 .cold_mut()
@@ -1741,21 +1732,21 @@ impl Vm {
             // The caller had no builder; drop whatever the nested run left.
             self.builder = Builder::inactive();
         }
-        self.completion = scratch.completion;
-        self.completion_is_empty = scratch.completion_is_empty;
-        self.switch_disc = scratch.switch_disc;
-        self.switch_disc_set = scratch.switch_disc_set;
-        self.chain_short = scratch.chain_short;
-        self.globals_unshadowed = scratch.globals_unshadowed;
-        self.reg_resume = scratch.reg_resume;
+        self.activation.completion = scratch.activation.completion;
+        self.activation.completion_is_empty = scratch.activation.completion_is_empty;
+        self.activation.switch_disc = scratch.activation.switch_disc;
+        self.activation.switch_disc_set = scratch.activation.switch_disc_set;
+        self.activation.chain_short = scratch.activation.chain_short;
+        self.activation.globals_unshadowed = scratch.activation.globals_unshadowed;
+        self.activation.reg_resume = scratch.activation.reg_resume;
         // The env fields go back before the `env_stack` reset below, which
         // addresses the restored `lexical_env`.
-        self.lexical_env = scratch.lexical_env;
-        self.body_context = scratch.body_context;
-        self.current_function = scratch.current_function;
-        self.strict = scratch.strict;
-        self.pause_ok = scratch.pause_ok;
-        self.legacy_args = scratch.legacy_args;
+        self.activation.lexical_env = scratch.activation.lexical_env;
+        self.activation.body_context = scratch.activation.body_context;
+        self.activation.current_function = scratch.activation.current_function;
+        self.activation.strict = scratch.activation.strict;
+        self.activation.pause_ok = scratch.activation.pause_ok;
+        self.activation.legacy_args = scratch.activation.legacy_args;
         // A nested run's pushes above these cursors are dropped (the lane
         // returns its result through the entry's return value, not the shared
         // stack), so an error path inside it cannot leave a stale entry for
@@ -1780,7 +1771,7 @@ impl Vm {
         if scratch.control_saved {
             self.restore_control_state();
         } else if scratch.env_swapped || self.env_stack.len() != scratch.env_len {
-            self.env_stack.reset(self.lexical_env);
+            self.env_stack.reset(self.activation.lexical_env);
         }
     }
 
@@ -1845,21 +1836,21 @@ impl Vm {
         // One drop instead of clearing every cold vector: a pooled Vm starts
         // with no cold state at all.
         self.cold = None;
-        self.ip = 0;
+        self.activation.ip = 0;
         self.frames.clear();
         self.legacy_frame_offset = 0;
         self.stack.clear();
         self.args.clear();
-        self.lexical_env = lexical_env;
+        self.activation.lexical_env = lexical_env;
         self.env_stack.reset(lexical_env);
-        self.body_context = None;
+        self.activation.body_context = None;
         // A pooled Vm outlives the agent that used it, so the slot-run keys
         // must not survive a reset (the handles would name another heap).
         self.ctx_run = SlotRun::EMPTY;
         self.lex_run = SlotRun::EMPTY;
         self.global = None;
-        self.globals_unshadowed = false;
-        self.completion = Value::Undefined;
+        self.activation.globals_unshadowed = false;
+        self.activation.completion = Value::Undefined;
         self.try_stack.clear();
         self.pending.clear();
         self.thrown = None;
@@ -1873,24 +1864,24 @@ impl Vm {
         self.for_of_boundaries.clear();
         self.async_for_of_boundaries.clear();
         self.destructure_stack.clear();
-        self.switch_disc = Value::Undefined;
-        self.switch_disc_set = false;
-        self.chain_short = false;
-        self.strict = strict;
-        self.completion_is_empty = true;
-        self.acc = Value::Undefined;
-        self.loop_counter = 0.0;
+        self.activation.switch_disc = Value::Undefined;
+        self.activation.switch_disc_set = false;
+        self.activation.chain_short = false;
+        self.activation.strict = strict;
+        self.activation.completion_is_empty = true;
+        self.activation.acc = Value::Undefined;
+        self.activation.loop_counter = 0.0;
         self.builder = Builder::inactive();
         self.completion_stack.clear();
         self.list_stack.clear();
         self.var_ref_stack.clear();
         self.array_index_stack.clear();
         self.args_base_stack.clear();
-        self.legacy_args = FrameArgsLoc::None;
+        self.activation.legacy_args = FrameArgsLoc::None;
         self.pending_call = None;
-        self.reg_resume = None;
-        self.pause_ok = false;
-        self.current_function = None;
+        self.activation.reg_resume = None;
+        self.activation.pause_ok = false;
+        self.activation.current_function = None;
         self.inline_calls.clear();
         self.reg_self_pcs.clear();
     }
@@ -1939,7 +1930,7 @@ impl Vm {
                 self.cold = None;
             }
         }
-        self.ip = 0;
+        self.activation.ip = 0;
         let floor_stack = floor.stack_floor as usize;
         // Truncate by frame count, not by base: a zero-slot frame (a closure
         // with no params or locals) has base == the stack top, so a caller
@@ -1949,14 +1940,14 @@ impl Vm {
         self.stack.truncate(floor_stack);
         self.legacy_frame_offset = 0;
         self.args.truncate(floor.args_len as usize);
-        self.lexical_env = lexical_env;
+        self.activation.lexical_env = lexical_env;
         self.env_stack.reset(lexical_env);
-        self.body_context = None;
+        self.activation.body_context = None;
         self.ctx_run = SlotRun::EMPTY;
         self.lex_run = SlotRun::EMPTY;
         self.global = None;
-        self.globals_unshadowed = false;
-        self.completion = Value::Undefined;
+        self.activation.globals_unshadowed = false;
+        self.activation.completion = Value::Undefined;
         self.try_stack.clear();
         self.pending.clear();
         self.thrown = None;
@@ -1970,14 +1961,14 @@ impl Vm {
         self.for_of_boundaries.clear();
         self.async_for_of_boundaries.clear();
         self.destructure_stack.clear();
-        self.switch_disc = Value::Undefined;
-        self.switch_disc_set = false;
-        self.chain_short = false;
-        self.strict = strict;
-        self.completion_is_empty = true;
-        self.acc = Value::Undefined;
-        self.loop_counter = 0.0;
-        self.loop_num = 0.0;
+        self.activation.switch_disc = Value::Undefined;
+        self.activation.switch_disc_set = false;
+        self.activation.chain_short = false;
+        self.activation.strict = strict;
+        self.activation.completion_is_empty = true;
+        self.activation.acc = Value::Undefined;
+        self.activation.loop_counter = 0.0;
+        self.activation.loop_num = 0.0;
         self.builder = Builder::inactive();
         self.completion_stack.clear();
         self.list_stack.clear();
@@ -1985,11 +1976,11 @@ impl Vm {
         self.array_index_stack
             .truncate(floor.array_index_len as usize);
         self.args_base_stack.truncate(floor.args_base_len as usize);
-        self.legacy_args = FrameArgsLoc::None;
+        self.activation.legacy_args = FrameArgsLoc::None;
         self.pending_call = None;
-        self.reg_resume = None;
-        self.pause_ok = false;
-        self.current_function = None;
+        self.activation.reg_resume = None;
+        self.activation.pause_ok = false;
+        self.activation.current_function = None;
         self.inline_calls.truncate(floor.inline_calls_len as usize);
         self.reg_self_pcs.truncate(floor.reg_self_pcs_len as usize);
     }
@@ -2028,8 +2019,8 @@ impl Vm {
     /// out only Vms that `reset` already cleared (`return_vm` resets before
     /// pooling), so this is the whole per-take setup.
     pub fn rebind(&mut self, lexical_env: EnvRef, strict: bool) {
-        self.lexical_env = lexical_env;
-        self.strict = strict;
+        self.activation.lexical_env = lexical_env;
+        self.activation.strict = strict;
         self.env_stack.reset(lexical_env);
     }
 
@@ -2050,26 +2041,26 @@ impl Vm {
         self.legacy_frame_offset = 0;
         self.stack.clear();
         self.array_index_stack.clear();
-        self.legacy_args = FrameArgsLoc::None;
+        self.activation.legacy_args = FrameArgsLoc::None;
         self.pending_call = None;
-        self.reg_resume = None;
-        self.pause_ok = false;
+        self.activation.reg_resume = None;
+        self.activation.pause_ok = false;
         // A leaf is gated not to touch cold state; clear it defensively in
         // case an error path left one behind.
         self.cold = None;
         self.global = None;
-        self.globals_unshadowed = false;
-        self.chain_short = false;
-        self.acc = Value::Undefined;
-        self.loop_counter = 0.0;
-        self.loop_num = 0.0;
+        self.activation.globals_unshadowed = false;
+        self.activation.chain_short = false;
+        self.activation.acc = Value::Undefined;
+        self.activation.loop_counter = 0.0;
+        self.activation.loop_num = 0.0;
     }
 
     /// Reset in place for pooling when no running context is available to
     /// supply an env: keep the Vm's own env and reset everything else.
     pub fn reset_for_pool(&mut self) {
-        let env = self.lexical_env;
-        let strict = self.strict;
+        let env = self.activation.lexical_env;
+        let strict = self.activation.strict;
         self.reset(env, strict);
     }
 
@@ -2213,7 +2204,7 @@ impl Vm {
     pub(crate) fn current_args_location(&self) -> FrameArgsLoc {
         match self.current_frame() {
             Some(frame) if !frame.legacy => frame.args,
-            _ => self.legacy_args,
+            _ => self.activation.legacy_args,
         }
     }
 
@@ -2258,7 +2249,7 @@ impl Vm {
     pub(crate) fn set_legacy_call_args(&mut self, args: &[Value]) {
         let base = self.stack.len();
         self.stack.extend_from_slice(args);
-        self.legacy_args = FrameArgsLoc::Stack {
+        self.activation.legacy_args = FrameArgsLoc::Stack {
             base: frame_index(base),
             count: frame_index(args.len()),
         };
@@ -2268,7 +2259,7 @@ impl Vm {
     /// frames, which carry their own location).
     #[inline]
     pub(crate) fn clear_legacy_call_args(&mut self) {
-        self.legacy_args = FrameArgsLoc::None;
+        self.activation.legacy_args = FrameArgsLoc::None;
     }
 
     /// The slot count of the innermost frame, falling back to the legacy
@@ -2626,7 +2617,7 @@ impl Vm {
             None => false,
         };
         if equal == jump_when_equal {
-            self.ip = target;
+            self.activation.ip = target;
         }
         Ok(())
     }
@@ -2661,14 +2652,14 @@ impl Vm {
                 _ => unreachable!("JumpIfRelImm with a non-relational op"),
             };
             if !pass {
-                self.ip = target;
+                self.activation.ip = target;
             }
             return Ok(());
         }
         let right = Value::Number(imm);
         let value = crate::expr::apply_binary(agent, op, &left, &right)?;
         if !crux::convert::to_boolean(&value) {
-            self.ip = target;
+            self.activation.ip = target;
         }
         Ok(())
     }
@@ -2719,13 +2710,13 @@ impl Vm {
                 _ => unreachable!("JumpIfRelLimit with a non-relational op"),
             };
             if !pass {
-                self.ip = target;
+                self.activation.ip = target;
             }
             return Ok(());
         }
         let value = crate::expr::apply_binary(agent, op, &left, &right)?;
         if !crux::convert::to_boolean(&value) {
-            self.ip = target;
+            self.activation.ip = target;
         }
         Ok(())
     }
@@ -2779,7 +2770,7 @@ impl Vm {
         Ok(crate::context::Reference {
             base: crate::context::ReferenceBase::Value(global_value),
             name: PropertyKey::String(name),
-            strict: self.strict,
+            strict: self.activation.strict,
             this_value: Some(global_value),
             private_name: None,
         })
@@ -3084,7 +3075,9 @@ impl Vm {
             // not on the object at all. The old fallback read the object only,
             // so the optimizing tier's env-independent `GlobalLoad` returned
             // `undefined` for a spliced `IdentLoad` of a lexical global.
-            Some(env) => crate::context::resolve_binding_from_atom(env, name, self.strict)?,
+            Some(env) => {
+                crate::context::resolve_binding_from_atom(env, name, self.activation.strict)?
+            }
             None => self.global_reference(agent, name)?,
         };
         let value = crate::context::get_value(agent, &reference)?;
@@ -3183,7 +3176,8 @@ impl Vm {
             // both of which may allocate; see `store_global_value`.
             let mut roots = crux::heap::RootScope::new();
             roots.root_value(value);
-            let reference = crate::context::resolve_binding_atom(agent, name, self.strict)?;
+            let reference =
+                crate::context::resolve_binding_atom(agent, name, self.activation.strict)?;
             crate::context::put_value(agent, &reference, value)?;
             reference
         };
@@ -3275,7 +3269,8 @@ impl Vm {
         // through `declarative` would name an interior address, so the
         // remembered set would never learn about an old global env gaining a
         // young value (a rope from `consoleInput = consoleInput + ...`).
-        let Some(stored) = env.set_value_at(index, &name_string, value, self.strict)? else {
+        let Some(stored) = env.set_value_at(index, &name_string, value, self.activation.strict)?
+        else {
             return Ok(false);
         };
         Self::record_declarative_cell(agent, name, stored, &global, index);
@@ -3287,7 +3282,7 @@ impl Vm {
     /// gate already established that the chain reaches it without a binding
     /// for the stored name.
     fn global_env_record(&self) -> Option<EnvRef> {
-        let mut env = self.lexical_env;
+        let mut env = self.activation.lexical_env;
         loop {
             if matches!(&*env, crate::env::EnvRecord::Global(_)) {
                 return Some(env);
@@ -3516,7 +3511,7 @@ impl Vm {
         // A handler runs after the loop's `self.ip += 1`, so the executing step
         // is `self.ip - 1`; the feedback store is keyed by step index (the same
         // index the lift puts in `Op::Call`'s `Imm::Int`).
-        let ip = self.ip - 1;
+        let ip = self.activation.ip - 1;
         // A site that is already monomorphically specialized on this callee
         // only records a repeat; skip the callee-body lookup for that steady
         // state.
@@ -5045,7 +5040,7 @@ impl Vm {
                     _ => unreachable!("JumpIfRelGlobalImm with a non-relational op"),
                 };
                 if !pass {
-                    self.ip = target;
+                    self.activation.ip = target;
                 }
                 return Ok(());
             }
@@ -5054,7 +5049,7 @@ impl Vm {
         let right = Value::Number(imm);
         let value = crate::expr::apply_binary(agent, op, &left, &right)?;
         if !crux::convert::to_boolean(&value) {
-            self.ip = target;
+            self.activation.ip = target;
         }
         Ok(())
     }
@@ -5083,10 +5078,10 @@ impl Vm {
             && let RelLimit::Imm(imm) = limit
         {
             return Ok(match op {
-                BinaryOp::LessThan => self.loop_counter < imm,
-                BinaryOp::LessEqual => self.loop_counter <= imm,
-                BinaryOp::GreaterThan => self.loop_counter > imm,
-                BinaryOp::GreaterEqual => self.loop_counter >= imm,
+                BinaryOp::LessThan => self.activation.loop_counter < imm,
+                BinaryOp::LessEqual => self.activation.loop_counter <= imm,
+                BinaryOp::GreaterThan => self.activation.loop_counter > imm,
+                BinaryOp::GreaterEqual => self.activation.loop_counter >= imm,
                 _ => unreachable!("FastLoop with a non-relational op"),
             });
         }
@@ -5102,7 +5097,7 @@ impl Vm {
                 value
             }
             FastLoopVar::Global(name) => self.load_global_value(agent, name)?,
-            FastLoopVar::Counter => Value::Number(self.loop_counter),
+            FastLoopVar::Counter => Value::Number(self.activation.loop_counter),
         };
         let right = match limit {
             RelLimit::Imm(imm) => Value::Number(imm),
@@ -5181,7 +5176,7 @@ impl Vm {
                 } else {
                     -1.0
                 };
-                self.loop_counter += delta;
+                self.activation.loop_counter += delta;
             }
         }
         Ok(())
@@ -5206,11 +5201,11 @@ impl Vm {
             value.is_number(),
             "the acc-path loop init is gated to a Number"
         );
-        self.loop_counter = value.as_number().unwrap_or(0.0);
+        self.activation.loop_counter = value.as_number().unwrap_or(0.0);
         if let Some(slot) = num {
             let value = *self.frame_get(slot);
             debug_assert!(value.is_number(), "the num-slot plan proves a Number");
-            self.loop_num = value.as_number().unwrap_or(0.0);
+            self.activation.loop_num = value.as_number().unwrap_or(0.0);
         }
         Ok(())
     }
@@ -5224,9 +5219,9 @@ impl Vm {
         num: Option<usize>,
     ) -> Result<(), JsError> {
         if let Some(slot) = num {
-            *self.frame_get_mut(slot) = Value::Number(self.loop_num);
+            *self.frame_get_mut(slot) = Value::Number(self.activation.loop_num);
         }
-        let value = Value::Number(self.loop_counter);
+        let value = Value::Number(self.activation.loop_counter);
         match var {
             FastLoopVar::Slot(slot) => *self.frame_get_mut(slot) = value,
             FastLoopVar::Global(name) => self.store_global_value(agent, name, value)?,
@@ -5283,9 +5278,9 @@ impl Vm {
     /// is enabled but the accumulator is not a string, materialize what was
     /// built so far and continue generically.
     fn builder_append(&mut self, agent: &mut Agent, slot: usize) -> Result<(), JsError> {
-        let right = self.acc;
+        let right = self.activation.acc;
         if !self.builder_try_append(slot, &right) {
-            self.acc = self.builder_generic_add(agent, slot, &right)?;
+            self.activation.acc = self.builder_generic_add(agent, slot, &right)?;
         }
         Ok(())
     }
@@ -5417,7 +5412,7 @@ impl Vm {
             self.env_stack.push(env);
         }
         self.env_stack.truncate(depth);
-        self.lexical_env = env;
+        self.activation.lexical_env = env;
     }
 
     /// Run until suspension or completion. `resume` delivers the value of the
@@ -5740,7 +5735,7 @@ impl Vm {
         // Computed at run entry: only an `env_constant` body skips the
         // per-step context sync, so the flag stays valid for the whole run
         // there (the `LoadIdent` fast path gates on `body.env_constant`).
-        self.globals_unshadowed = agent
+        self.activation.globals_unshadowed = agent
             .running_context()
             .map(|context| {
                 Self::global_reads_are_unshadowed(context.lexical_environment, &body.ident_names)
@@ -5838,6 +5833,7 @@ impl Vm {
         // Skip the same-stack cache probe and its entry clone.
         let (ir, old_env, realm, strict, parse_text) = if let Some(running) = caller.as_ref()
             && self
+                .activation
                 .current_function
                 .is_some_and(|current| current.bits() == callee.bits())
             && running.env_constant
@@ -5853,9 +5849,9 @@ impl Vm {
             };
             (
                 running.clone(),
-                self.lexical_env,
+                self.activation.lexical_env,
                 context.realm,
-                self.strict,
+                self.activation.strict,
                 context.source.clone(),
             )
         } else {
@@ -5902,12 +5898,13 @@ impl Vm {
         // per activation on an error trace (see
         // `a_same_stack_recursion_reports_every_level`).
         let self_call = self
+            .activation
             .current_function
             .is_some_and(|current| current.bits() == callee.bits())
             && ir.env_constant
             && scope.context_names.is_empty()
-            && Handle::ptr_eq(self.lexical_env, old_env)
-            && self.strict == strict
+            && Handle::ptr_eq(self.activation.lexical_env, old_env)
+            && self.activation.strict == strict
             && agent.field_initializer_depth == 0;
         let body_env = if self_call {
             old_env
@@ -5960,12 +5957,13 @@ impl Vm {
             in_loop_self: false,
         });
         if !self_call {
-            self.lexical_env = body_env;
+            self.activation.lexical_env = body_env;
             self.env_stack.reset(body_env);
-            self.body_context = Some(body_env);
-            self.current_function = Some(callee);
-            self.strict = strict;
-            self.globals_unshadowed = Self::global_reads_are_unshadowed(body_env, &ir.ident_names);
+            self.activation.body_context = Some(body_env);
+            self.activation.current_function = Some(callee);
+            self.activation.strict = strict;
+            self.activation.globals_unshadowed =
+                Self::global_reads_are_unshadowed(body_env, &ir.ident_names);
         }
         Ok(Some(ir))
     }
@@ -6014,7 +6012,7 @@ impl Vm {
             // the error routes against a step (a handler target or the
             // caller's own error path), so the restored resume op would only
             // be misread by an unrelated run.
-            self.reg_resume = None;
+            self.activation.reg_resume = None;
         }
         if let Some(value) = result {
             self.stack.truncate(arg_start - below);
@@ -6029,7 +6027,7 @@ impl Vm {
     /// instead of starting the program at 0 — the shape a call withdrawal
     /// already leaves behind.
     pub(crate) fn set_reg_resume(&mut self, op: u32) {
-        self.reg_resume = Some(op);
+        self.activation.reg_resume = Some(op);
     }
 
     /// Run one segment of the current body and hand its outcome to the driver:
@@ -6046,17 +6044,17 @@ impl Vm {
         let Some(ops) = body.reg_ops.as_deref() else {
             return self.run_inner_inner(agent, body);
         };
-        let start = self.reg_resume.take();
+        let start = self.activation.reg_resume.take();
         if start.is_some() {
             // The driver landed the withdrawn call's result on the stack,
             // where the call op leaves it in `acc`. The depth is therefore the
             // program's entry depth (nothing but the call site can be above
             // it: the ops keep live operands in the shadow, not the stack).
-            self.acc = self.pop();
+            self.activation.acc = self.pop();
         }
         let stack_len = self.stack.len();
         match self.run_leaf_ops::<true, true>(agent, ops, start.unwrap_or(0) as usize, caller) {
-            Ok(_completion) if self.reg_resume.is_some() => Ok(VmOutcome::Call),
+            Ok(_completion) if self.activation.reg_resume.is_some() => Ok(VmOutcome::Call),
             Ok(completion) => {
                 self.stack.truncate(stack_len);
                 Ok(VmOutcome::Completed(completion))
@@ -6107,7 +6105,7 @@ impl Vm {
                     // The error unwinds the caller's segment (a handler resumes
                     // at a step, not inside a register program), so a
                     // suspended run's resume point is dead.
-                    self.reg_resume = None;
+                    self.activation.reg_resume = None;
                     match self.route_step_error(agent, body, error) {
                         Ok(Some(outcome)) => return Ok(outcome),
                         Ok(None) => continue,
@@ -6288,9 +6286,9 @@ impl Vm {
         // loop continues (mirrors the `throw`-statement path, which only closes
         // when the throw escapes).
         let covered = self.try_stack.iter().any(|frame| {
-            body.handlers
-                .get(frame.handler)
-                .is_some_and(|handler| self.ip >= handler.start && self.ip < handler.try_end)
+            body.handlers.get(frame.handler).is_some_and(|handler| {
+                self.activation.ip >= handler.start && self.activation.ip < handler.try_end
+            })
         });
         if !covered && !self.for_of_stepping {
             self.close_for_of_throw(agent);
@@ -6550,12 +6548,12 @@ impl Vm {
         // re-entered for the caller). Clearing the flag makes every debug point
         // inside the callee defer, which is the honest answer until the nested
         // lane grows a parked level of its own.
-        self.pause_ok = false;
-        self.lexical_env = body_env;
+        self.activation.pause_ok = false;
+        self.activation.lexical_env = body_env;
         self.env_stack.reset(body_env);
-        self.body_context = Some(body_env);
-        self.current_function = Some(Value::Function(function));
-        self.strict = strict;
+        self.activation.body_context = Some(body_env);
+        self.activation.current_function = Some(Value::Function(function));
+        self.activation.strict = strict;
         // The frame is already carved, so the certified frame setup is skipped
         // (`frame_prepared`); run through the shared core so the JIT/interpreter
         // choice, TCO loop and env disposal match `ordinary_call` exactly.
@@ -6952,19 +6950,19 @@ impl Vm {
                         } else {
                             None
                         };
-                        self.legacy_args = FrameArgsLoc::None;
+                        self.activation.legacy_args = FrameArgsLoc::None;
                         // An env-path body has no stack frame of its own; hide
                         // any outer activation's frame so frame access falls
                         // back to the legacy local-slot buffer for the run.
                         let hidden_frames = std::mem::take(&mut self.frames);
                         let saved_legacy_offset = self.legacy_frame_offset;
                         self.legacy_frame_offset = 0;
-                        self.pause_ok = false;
-                        self.lexical_env = body_env;
+                        self.activation.pause_ok = false;
+                        self.activation.lexical_env = body_env;
                         self.env_stack.reset(body_env);
-                        self.body_context = None;
-                        self.current_function = Some(function_value);
-                        self.strict = strict;
+                        self.activation.body_context = None;
+                        self.activation.current_function = Some(function_value);
+                        self.activation.strict = strict;
                         let outcome = match &ir {
                             Some(ir) => crate::function::run_compiled_body_on(
                                 agent,
@@ -7272,12 +7270,12 @@ impl Vm {
                 derived,
                 Some(*callee),
             );
-            self.pause_ok = false;
-            self.lexical_env = body_env;
+            self.activation.pause_ok = false;
+            self.activation.lexical_env = body_env;
             self.env_stack.reset(body_env);
-            self.body_context = Some(body_env);
-            self.current_function = Some(function_value);
-            self.strict = strict;
+            self.activation.body_context = Some(body_env);
+            self.activation.current_function = Some(function_value);
+            self.activation.strict = strict;
             let outcome = match self.start(agent, ir) {
                 Ok(VmOutcome::Completed(completion)) => {
                     let result =
@@ -7530,14 +7528,14 @@ impl Vm {
                         }
                     };
                     if scope.is_none() {
-                        self.legacy_args = FrameArgsLoc::None;
+                        self.activation.legacy_args = FrameArgsLoc::None;
                     }
-                    self.pause_ok = false;
-                    self.lexical_env = vm_env;
+                    self.activation.pause_ok = false;
+                    self.activation.lexical_env = vm_env;
                     self.env_stack.reset(vm_env);
-                    self.body_context = scope.map(|_| environment);
-                    self.current_function = Some(function_value);
-                    self.strict = strict;
+                    self.activation.body_context = scope.map(|_| environment);
+                    self.activation.current_function = Some(function_value);
+                    self.activation.strict = strict;
                     let outcome = self.start(agent, ir);
                     if let Some(previous) = saved_floor {
                         self.nested_floor = previous;
@@ -7683,7 +7681,7 @@ impl Vm {
                 // is the whole of that declaration, and only a session's
                 // parkable activation ever sets one (`.pause_ok` is false in
                 // every other run, including the nested lane's).
-                let resumable = self.pause_ok && agent.pause_resumable_callee(&callee);
+                let resumable = self.activation.pause_ok && agent.pause_resumable_callee(&callee);
                 if resumable {
                     agent.set_pause_ticket(true);
                 }
@@ -7808,15 +7806,15 @@ impl Vm {
         env_constant: bool,
     ) -> Result<Value, JsError> {
         if env_constant
-            && self.globals_unshadowed
+            && self.activation.globals_unshadowed
             && let Some(value) = self.try_global_cell_read(agent, name)
         {
             return Ok(value);
         }
-        let reference = crate::context::resolve_binding_atom(agent, name, self.strict)?;
+        let reference = crate::context::resolve_binding_atom(agent, name, self.activation.strict)?;
         let value = crate::context::get_value(agent, &reference)?;
         if env_constant
-            && self.globals_unshadowed
+            && self.activation.globals_unshadowed
             && let crate::context::ReferenceBase::Environment(env) = &reference.base
             && let EnvRecord::Global(global_env) = &**env
         {
@@ -7860,20 +7858,22 @@ impl Vm {
         };
         loop {
             let steps = &body.steps;
-            let step = match steps.get(self.ip) {
+            let step = match steps.get(self.activation.ip) {
                 Some(step) => step,
                 None => {
                     // Fell off the end: the body completes with the
                     // statement-list completion — empty when the last
                     // statement produced no value.
-                    return Ok(VmOutcome::Completed(if self.completion_is_empty {
-                        Completion::Empty
-                    } else {
-                        Completion::Normal(self.completion)
-                    }));
+                    return Ok(VmOutcome::Completed(
+                        if self.activation.completion_is_empty {
+                            Completion::Empty
+                        } else {
+                            Completion::Normal(self.activation.completion)
+                        },
+                    ));
                 }
             };
-            self.ip += 1;
+            self.activation.ip += 1;
             crate::step_stats::count_step(step);
             // Steps that read the running context (resolve_binding, member
             // helpers, closure creation) see the VM's lexical environment
@@ -7884,9 +7884,9 @@ impl Vm {
             // the whole sync is skipped for it.
             if !body.env_constant
                 && let Ok(mut context) = agent.running_context_mut()
-                && !Handle::ptr_eq(context.lexical_environment, self.lexical_env)
+                && !Handle::ptr_eq(context.lexical_environment, self.activation.lexical_env)
             {
-                context.lexical_environment = self.lexical_env
+                context.lexical_environment = self.activation.lexical_env
             }
             match step {
                 Step::LoadIdent { name } => {
@@ -7912,8 +7912,8 @@ impl Vm {
                         ));
                     }
                     *self.frame_get_mut(*slot) = value;
-                    self.completion = value;
-                    self.completion_is_empty = false;
+                    self.activation.completion = value;
+                    self.activation.completion_is_empty = false;
                 }
                 Step::InitLocal { slot } => {
                     let value = self.pop();
@@ -8027,9 +8027,12 @@ impl Vm {
                 }
                 Step::GetMemberName { name } => {
                     let object = self.pop();
-                    body.record_member_read(self.ip - 1, Self::member_read_map(&object));
+                    body.record_member_read(self.activation.ip - 1, Self::member_read_map(&object));
                     let value = self.get_member_name(agent, object, *name)?;
-                    body.record_member_read_type(self.ip - 1, value.as_number().is_some());
+                    body.record_member_read_type(
+                        self.activation.ip - 1,
+                        value.as_number().is_some(),
+                    );
                     self.stack.push(value);
                 }
                 Step::AssignMemberName { name, op } => {
@@ -8109,9 +8112,9 @@ impl Vm {
                 Step::EnterTry { handler } => {
                     self.try_stack.push(TryFrame {
                         handler: *handler,
-                        saved_env: self.lexical_env,
+                        saved_env: self.activation.lexical_env,
                         env_depth: self.env_stack.len(),
-                        saved_strict: self.strict,
+                        saved_strict: self.activation.strict,
                     });
                 }
                 Step::Exit { after } => {
@@ -8137,10 +8140,10 @@ impl Vm {
                             let key = state.keys[state.index].1;
                             state.index += 1;
                             self.stack.push(key);
-                            self.ip = *back;
+                            self.activation.ip = *back;
                         } else {
                             self.for_in_stack.pop();
-                            self.ip = *done;
+                            self.activation.ip = *done;
                         }
                     } else {
                         let mut pushed = false;
@@ -8158,10 +8161,10 @@ impl Vm {
                         if pushed {
                             // Cut 35 slice 18: continue at the do-while body
                             // start (no back-jump per iteration).
-                            self.ip = *back;
+                            self.activation.ip = *back;
                         } else {
                             self.for_in_stack.pop();
-                            self.ip = *done;
+                            self.activation.ip = *done;
                         }
                     }
                 }
@@ -8176,55 +8179,57 @@ impl Vm {
                 }
                 Step::SwitchDisc => {
                     let disc = self.pop();
-                    self.switch_disc = disc;
-                    self.switch_disc_set = true;
+                    self.activation.switch_disc = disc;
+                    self.activation.switch_disc_set = true;
                 }
                 Step::SwitchTest { case } => {
                     let test = self.pop();
-                    if !self.switch_disc_set {
+                    if !self.activation.switch_disc_set {
                         return Err(JsError::new(
                             ErrorKind::SyntaxError,
                             "SwitchTest without a discriminant".into(),
                         ));
                     }
-                    if crux::ops::is_strictly_equal(&self.switch_disc, &test) {
-                        self.ip = *case;
+                    if crux::ops::is_strictly_equal(&self.activation.switch_disc, &test) {
+                        self.activation.ip = *case;
                     }
                 }
                 Step::SetCompletion => {
                     let value = self.pop();
-                    self.completion = value;
-                    self.completion_is_empty = false;
+                    self.activation.completion = value;
+                    self.activation.completion_is_empty = false;
                 }
                 Step::ResetCompletion => {
-                    self.completion = Value::Undefined;
-                    self.completion_is_empty = true;
+                    self.activation.completion = Value::Undefined;
+                    self.activation.completion_is_empty = true;
                 }
                 Step::NormalizeCompletion => {
-                    if self.completion_is_empty {
-                        self.completion = Value::Undefined;
-                        self.completion_is_empty = false;
+                    if self.activation.completion_is_empty {
+                        self.activation.completion = Value::Undefined;
+                        self.activation.completion_is_empty = false;
                     }
                 }
                 Step::ListBegin => {
-                    self.list_stack
-                        .push((self.completion, self.completion_is_empty));
-                    self.completion = Value::Undefined;
-                    self.completion_is_empty = true;
+                    self.list_stack.push((
+                        self.activation.completion,
+                        self.activation.completion_is_empty,
+                    ));
+                    self.activation.completion = Value::Undefined;
+                    self.activation.completion_is_empty = true;
                 }
                 Step::ListEnd => {
                     if let Some((value, empty)) = self.list_stack.pop()
-                        && self.completion_is_empty
+                        && self.activation.completion_is_empty
                     {
-                        self.completion = value;
-                        self.completion_is_empty = empty;
+                        self.activation.completion = value;
+                        self.activation.completion_is_empty = empty;
                     }
                 }
                 Step::Jump(target) => {
                     // GC-5 safe point: a backward jump is a loop back-edge —
                     // pace the collection trigger on the allocation budget
                     // (a live-count read is too expensive per iteration).
-                    if *target < self.ip {
+                    if *target < self.activation.ip {
                         if agent.is_terminating() {
                             return Err(crate::agent::termination_error());
                         }
@@ -8235,15 +8240,15 @@ impl Vm {
                             self.note_loop_work(body, work_limit, work_step);
                         }
                     }
-                    self.ip = *target
+                    self.activation.ip = *target
                 }
                 Step::JumpIfFalse(target) => {
                     let value = self.pop();
                     if !truthy(&value) {
-                        if *target < self.ip && track_work {
+                        if *target < self.activation.ip && track_work {
                             self.note_loop_work(body, work_limit, work_step);
                         }
-                        self.ip = *target;
+                        self.activation.ip = *target;
                     }
                 }
                 Step::FastLoopHead {
@@ -8272,9 +8277,9 @@ impl Vm {
                     // inline in the main loop.
                     self.fast_loop_inc(agent, *var, *inc)?;
                     if !self.fast_loop_test(agent, *var, *op, *limit)? {
-                        self.ip = *after;
+                        self.activation.ip = *after;
                     } else {
-                        self.ip = *body_start;
+                        self.activation.ip = *body_start;
                     }
                 }
                 Step::RunRegBody { ops } => {
@@ -8296,11 +8301,11 @@ impl Vm {
                     // driver lane a call STEP takes (rather than the nested
                     // activation `complete_call` would run); the recorded op
                     // resumes the run when the frame pops.
-                    let start = self.reg_resume.take();
+                    let start = self.activation.reg_resume.take();
                     if start.is_some() {
                         // The driver landed the call's result on the stack,
                         // where the call op would have left it in `acc`.
-                        self.acc = self.pop();
+                        self.activation.acc = self.pop();
                     }
                     let stack_len = self.stack.len();
                     match self.run_leaf_ops::<true, false>(
@@ -8309,11 +8314,11 @@ impl Vm {
                         start.unwrap_or(0) as usize,
                         None,
                     ) {
-                        Ok(_) if self.reg_resume.is_some() => {
+                        Ok(_) if self.activation.reg_resume.is_some() => {
                             // Re-enter this step on resume: the same-stack
                             // frame's scratch restores the ip, and the record
                             // resumes the ops at its op.
-                            self.ip -= 1;
+                            self.activation.ip -= 1;
                             return Ok(VmOutcome::Call);
                         }
                         Ok(_) => self.stack.truncate(stack_len),
@@ -8328,7 +8333,7 @@ impl Vm {
                     // dedicated `loop_counter` field, not the accumulator;
                     // slice 22 made the field an f64, so the stack value is
                     // a Number wrap.
-                    self.stack.push(Value::Number(self.loop_counter));
+                    self.stack.push(Value::Number(self.activation.loop_counter));
                 }
                 Step::LoadContextSlot { depth, index } => {
                     // Cut 3 continuation: the certified body's capture
@@ -8352,7 +8357,7 @@ impl Vm {
                     let value = self.pop();
                     if truthy(&value) {
                         self.stack.push(value);
-                        self.ip = *target;
+                        self.activation.ip = *target;
                     } else {
                         self.stack.push(value);
                     }
@@ -8671,7 +8676,7 @@ impl Vm {
                 return Ok(match pending.resume {
                     DisposalResume::ApplyCompletion => match completion {
                         Completion::Normal(value) => {
-                            self.completion = value;
+                            self.activation.completion = value;
                             None
                         }
                         Completion::Empty => None,
@@ -8808,7 +8813,7 @@ impl Vm {
         op: AssignOp,
         set_name: bool,
     ) -> Result<(), JsError> {
-        let reference = crate::context::resolve_binding_atom(agent, name, self.strict)?;
+        let reference = crate::context::resolve_binding_atom(agent, name, self.activation.strict)?;
         match op {
             AssignOp::Assign => {
                 let value = self.pop();
@@ -9514,7 +9519,7 @@ impl Vm {
                     self.stack.push(value);
                     return Ok(());
                 }
-                let reference = member_reference(&object, &key, self.strict);
+                let reference = member_reference(&object, &key, self.activation.strict);
                 crate::context::put_value(agent, &reference, value)?;
                 self.stack.push(value);
             }
@@ -9525,7 +9530,7 @@ impl Vm {
                     self.stack.push(value);
                     return Ok(());
                 }
-                let reference = member_reference(&object, &key, self.strict);
+                let reference = member_reference(&object, &key, self.activation.strict);
                 crate::context::put_value(agent, &reference, value)?;
                 self.stack.push(value);
             }
@@ -9547,7 +9552,7 @@ impl Vm {
                     self.stack.push(new);
                     return Ok(());
                 }
-                let reference = member_reference(&object, &key, self.strict);
+                let reference = member_reference(&object, &key, self.activation.strict);
                 crate::context::put_value(agent, &reference, new)?;
                 self.stack.push(new);
             }
@@ -9592,7 +9597,7 @@ impl Vm {
                 let mut roots = crux::heap::RootScope::new();
                 roots.root_value(value);
                 roots.root_value(this);
-                let reference = super_reference(&base, &key, self.strict, &this);
+                let reference = super_reference(&base, &key, self.activation.strict, &this);
                 crate::context::put_value(agent, &reference, value)?;
                 Ok(value)
             }
@@ -9611,7 +9616,7 @@ impl Vm {
                 roots.root_value(this);
                 let new = crate::expr::apply_compound(agent, op, &old, &value)?;
                 roots.root_value(new);
-                let reference = super_reference(&base, &key, self.strict, &this);
+                let reference = super_reference(&base, &key, self.activation.strict, &this);
                 crate::context::put_value(agent, &reference, new)?;
                 Ok(new)
             }
@@ -9639,7 +9644,7 @@ impl Vm {
         value: Value,
     ) -> Result<(), JsError> {
         let this = self.vm_this_binding(agent)?;
-        let reference = super_reference(&base, &key, self.strict, &this);
+        let reference = super_reference(&base, &key, self.activation.strict, &this);
         crate::context::put_value(agent, &reference, value)
     }
 
@@ -9648,7 +9653,7 @@ impl Vm {
     /// creates no Function env), the Function env's binding otherwise. The
     /// super steps share it.
     pub(crate) fn vm_this_binding(&self, agent: &Agent) -> Result<Value, JsError> {
-        if self.body_context.is_some() {
+        if self.activation.body_context.is_some() {
             self.certified_this(agent)
         } else {
             resolve_this_binding(agent)
@@ -9658,7 +9663,7 @@ impl Vm {
     /// The super base for the current run (Cut 61): the home object's
     /// prototype for a certified body, the env walk otherwise.
     pub(crate) fn vm_super_base(&self, agent: &Agent) -> Result<Value, JsError> {
-        if self.body_context.is_some() {
+        if self.activation.body_context.is_some() {
             self.certified_super_base(agent)
         } else {
             get_super_base(agent)
@@ -9671,10 +9676,14 @@ impl Vm {
     /// allocates it when `super` or `this` is observed); a method body's this
     /// is always initialized (derived constructors never certify).
     pub(crate) fn certified_this(&self, agent: &Agent) -> Result<Value, JsError> {
-        let Some(function_id) = self.current_function.map(|value| match value.kind() {
-            ValueKind::Function(f) => f.id(),
-            _ => 0,
-        }) else {
+        let Some(function_id) = self
+            .activation
+            .current_function
+            .map(|value| match value.kind() {
+                ValueKind::Function(f) => f.id(),
+                _ => 0,
+            })
+        else {
             return Err(JsError::new(
                 ErrorKind::ReferenceError,
                 "No this binding".into(),
@@ -9698,10 +9707,14 @@ impl Vm {
     /// Function env). The `has_super_binding` check becomes "the function
     /// has a home object".
     pub(crate) fn certified_super_base(&self, agent: &Agent) -> Result<Value, JsError> {
-        let Some(function_id) = self.current_function.map(|value| match value.kind() {
-            ValueKind::Function(f) => f.id(),
-            _ => 0,
-        }) else {
+        let Some(function_id) = self
+            .activation
+            .current_function
+            .map(|value| match value.kind() {
+                ValueKind::Function(f) => f.id(),
+                _ => 0,
+            })
+        else {
             return Err(JsError::new(
                 ErrorKind::ReferenceError,
                 "super is only valid inside methods".into(),
@@ -9844,10 +9857,11 @@ impl Vm {
         // the post-run truncate unwinds everything.
         let frame_base = self.stack.len();
         let frame = self.carve_frame(scope, args, Some(this_value), false);
-        let caller_ip = self.ip;
-        let caller_completion = std::mem::replace(&mut self.completion, Value::Undefined);
-        let caller_completion_is_empty = self.completion_is_empty;
-        self.completion_is_empty = true;
+        let caller_ip = self.activation.ip;
+        let caller_completion =
+            std::mem::replace(&mut self.activation.completion, Value::Undefined);
+        let caller_completion_is_empty = self.activation.completion_is_empty;
+        self.activation.completion_is_empty = true;
         // Cut 35 slice 25: no accumulator save/restore — `acc` is read only
         // by the register executor, and every leaf-inline call site sits in
         // a step-path body where the caller's `acc` is dead (the step path
@@ -9859,10 +9873,10 @@ impl Vm {
         // it back to the leaf's own binding, and the restore below brings
         // the caller's counter back). Since slice 22 the field is a raw
         // f64, so the save/restore is a plain copy.
-        let caller_loop_counter = self.loop_counter;
-        self.loop_counter = 0.0;
-        let caller_strict = self.strict;
-        self.strict = strict;
+        let caller_loop_counter = self.activation.loop_counter;
+        self.activation.loop_counter = 0.0;
+        let caller_strict = self.activation.strict;
+        self.activation.strict = strict;
         // Cut 28/30: a leaf that reads captured per-iteration heads
         // (`LoadPerIteration` etc.) resolves them against its own env; a
         // leaf with context-slot steps resolves them against its own
@@ -9881,18 +9895,21 @@ impl Vm {
             let body_env = body_env.unwrap_or(environment);
             if ir.leaf_needs_env {
                 (
-                    Some(self.body_context.replace(body_env)),
-                    Some(std::mem::replace(&mut self.lexical_env, body_env)),
+                    Some(self.activation.body_context.replace(body_env)),
+                    Some(std::mem::replace(
+                        &mut self.activation.lexical_env,
+                        body_env,
+                    )),
                 )
             } else {
-                (Some(self.body_context.replace(body_env)), None)
+                (Some(self.activation.body_context.replace(body_env)), None)
             }
         } else {
             debug_assert!(!ir.leaf_uses_env);
             (None, None)
         };
-        let caller_chain_short = self.chain_short;
-        self.chain_short = false;
+        let caller_chain_short = self.activation.chain_short;
+        self.activation.chain_short = false;
         // The value stack is unwound to `frame_base` after the run. The
         // list/completion/var-ref stacks need no save/restore: a leaf's
         // steps never touch them (the statement-list, finally, and
@@ -9900,7 +9917,7 @@ impl Vm {
         // stack CAN grow (`ArrayBegin` is leaf-eligible — a leaf may build
         // an array literal), so its length is preserved.
         let array_index_stack_len = self.array_index_stack.len();
-        self.ip = 0;
+        self.activation.ip = 0;
         // `run_inner_inner`, not `run_inner`: a leaf error must propagate
         // raw to the caller's `run_inner`, which applies the caller's
         // handler coverage, iterator close, and disposal with the caller's
@@ -9919,27 +9936,27 @@ impl Vm {
                 break;
             };
             if let Err(error) = self.complete_call(agent, pending) {
-                self.reg_resume = None;
+                self.activation.reg_resume = None;
                 outcome = Err(error);
                 break;
             }
             outcome = self.run_inner_inner(agent, ir);
         }
-        self.ip = caller_ip;
+        self.activation.ip = caller_ip;
         let popped = self.pop_frame();
         debug_assert_eq!(popped, Some(frame));
         self.stack.truncate(frame_base);
-        self.completion = caller_completion;
-        self.completion_is_empty = caller_completion_is_empty;
-        self.loop_counter = caller_loop_counter;
-        self.strict = caller_strict;
+        self.activation.completion = caller_completion;
+        self.activation.completion_is_empty = caller_completion_is_empty;
+        self.activation.loop_counter = caller_loop_counter;
+        self.activation.strict = caller_strict;
         if let Some(saved_env) = caller_body_context {
-            self.body_context = saved_env;
+            self.activation.body_context = saved_env;
         }
         if let Some(saved_env) = caller_lexical_env {
-            self.lexical_env = saved_env;
+            self.activation.lexical_env = saved_env;
         }
-        self.chain_short = caller_chain_short;
+        self.activation.chain_short = caller_chain_short;
         self.array_index_stack.truncate(array_index_stack_len);
         match outcome {
             Ok(VmOutcome::Completed(completion)) => Ok(completion),
@@ -10091,11 +10108,14 @@ impl Vm {
             let body_env = body_env.unwrap_or(environment);
             if ir.leaf_needs_env {
                 (
-                    Some(self.body_context.replace(body_env)),
-                    Some(std::mem::replace(&mut self.lexical_env, body_env)),
+                    Some(self.activation.body_context.replace(body_env)),
+                    Some(std::mem::replace(
+                        &mut self.activation.lexical_env,
+                        body_env,
+                    )),
                 )
             } else {
-                (Some(self.body_context.replace(body_env)), None)
+                (Some(self.activation.body_context.replace(body_env)), None)
             }
         } else {
             debug_assert!(!ir.leaf_uses_env);
@@ -10113,10 +10133,10 @@ impl Vm {
             self.stack.truncate(frame_base);
         }
         if let Some(saved_env) = caller_body_context {
-            self.body_context = saved_env;
+            self.activation.body_context = saved_env;
         }
         if let Some(saved_env) = caller_lexical_env {
-            self.lexical_env = saved_env;
+            self.activation.lexical_env = saved_env;
         }
         outcome
     }
@@ -10167,8 +10187,8 @@ impl Vm {
     #[inline(always)]
     fn suspend_register_run(&mut self, pc: usize) {
         debug_assert!(u32::try_from(pc).is_ok());
-        debug_assert!(self.reg_resume.is_none());
-        self.reg_resume = Some(pc as u32);
+        debug_assert!(self.activation.reg_resume.is_none());
+        self.activation.reg_resume = Some(pc as u32);
     }
 
     /// The register dispatch loop, entered at `start`. The frame segment starts
@@ -10241,7 +10261,7 @@ impl Vm {
                             "Cannot access a binding before initialization".into(),
                         ));
                     }
-                    self.acc = value;
+                    self.activation.acc = value;
                 }
                 LeafOp::LoadContext { depth, index } => {
                     // `context_chain_env(0)` mirror: skip the
@@ -10271,12 +10291,12 @@ impl Vm {
                     } else {
                         self.leaf_outer_slot(*depth as usize, index)?
                     };
-                    self.acc = value;
+                    self.activation.acc = value;
                 }
                 LeafOp::LoadPerIter { index } => {
                     // Depth 0: the leaf's own `lexical_env` (the inline run
                     // swapped it to the leaf's per-iteration env).
-                    let value = context_env(&self.lexical_env)
+                    let value = context_env(&self.activation.lexical_env)
                         .slot_value(*index)
                         .ok_or_else(|| {
                             JsError::new(
@@ -10284,7 +10304,7 @@ impl Vm {
                                 "Cannot access a binding before initialization".into(),
                             )
                         })?;
-                    self.acc = value;
+                    self.activation.acc = value;
                 }
                 LeafOp::LoadCounter => {
                     // Cut 35 slice 16/21: the accumulator-loop counter now
@@ -10292,9 +10312,9 @@ impl Vm {
                     // directly (no entry push/pop since slice 21); the field
                     // is an f64 since slice 22, so the accumulator takes the
                     // Number wrap.
-                    self.acc = Value::Number(self.loop_counter);
+                    self.activation.acc = Value::Number(self.activation.loop_counter);
                 }
-                LeafOp::LoadConst(value) => self.acc = *value,
+                LeafOp::LoadConst(value) => self.activation.acc = *value,
                 LeafOp::BinReg { op, slot, tdz } => {
                     if *tdz && self.frame_get(*slot).is_uninitialized() {
                         return Err(JsError::new(
@@ -10303,7 +10323,8 @@ impl Vm {
                         ));
                     }
                     let right = *self.frame_get(*slot);
-                    self.acc = Self::binary_inline(agent, *op, &self.acc, &right)?;
+                    self.activation.acc =
+                        Self::binary_inline(agent, *op, &self.activation.acc, &right)?;
                 }
                 LeafOp::BinContext { op, depth, index } => {
                     // The `context_chain_env(0)` transparent-env walk (see
@@ -10328,10 +10349,11 @@ impl Vm {
                     } else {
                         self.leaf_outer_slot(*depth as usize, index)?
                     };
-                    self.acc = Self::binary_inline(agent, *op, &self.acc, &right)?;
+                    self.activation.acc =
+                        Self::binary_inline(agent, *op, &self.activation.acc, &right)?;
                 }
                 LeafOp::BinPerIter { op, index } => {
-                    let right = context_env(&self.lexical_env)
+                    let right = context_env(&self.activation.lexical_env)
                         .slot_value(*index)
                         .ok_or_else(|| {
                             JsError::new(
@@ -10339,7 +10361,8 @@ impl Vm {
                                 "Cannot access a binding before initialization".into(),
                             )
                         })?;
-                    self.acc = Self::binary_inline(agent, *op, &self.acc, &right)?;
+                    self.activation.acc =
+                        Self::binary_inline(agent, *op, &self.activation.acc, &right)?;
                 }
                 LeafOp::BinImm { op, imm } => {
                     // One `as_number` tag check feeds the shared immediate
@@ -10347,15 +10370,19 @@ impl Vm {
                     // was dead — `Value::Number` is always a double and nothing
                     // ever produces an smi (`value.rs`) — so it only added a
                     // tag check and a call before the real path.
-                    self.acc = match self
+                    self.activation.acc = match self
+                        .activation
                         .acc
                         .as_number()
                         .and_then(|num| imm_binary_inline(*op, num, *imm))
                     {
                         Some(value) => value,
-                        None => {
-                            crate::expr::apply_binary(agent, *op, &self.acc, &Value::Number(*imm))?
-                        }
+                        None => crate::expr::apply_binary(
+                            agent,
+                            *op,
+                            &self.activation.acc,
+                            &Value::Number(*imm),
+                        )?,
                     };
                 }
                 LeafOp::BinConst { op, value } => {
@@ -10363,7 +10390,8 @@ impl Vm {
                     // a const Number right operand inlines the same shape, and
                     // a const String right operand takes the string-string
                     // concat inline (Cut 35 slice 29).
-                    self.acc = Self::binary_inline(agent, *op, &self.acc, value)?;
+                    self.activation.acc =
+                        Self::binary_inline(agent, *op, &self.activation.acc, value)?;
                 }
                 LeafOp::BinImmLocal { op, slot, tdz, imm } => {
                     // The fused `LoadReg` + `BinImm` (Cut 35 slice 14): the
@@ -10376,7 +10404,7 @@ impl Vm {
                         ));
                     }
                     let left = *self.frame_get(*slot);
-                    self.acc = reg_bin_imm(agent, *op, &left, *imm)?;
+                    self.activation.acc = reg_bin_imm(agent, *op, &left, *imm)?;
                 }
                 LeafOp::BinCtxReg {
                     op,
@@ -10417,7 +10445,7 @@ impl Vm {
                         ));
                     }
                     let right = *self.frame_get(*slot);
-                    self.acc = Self::binary_inline(agent, *op, &left, &right)?;
+                    self.activation.acc = Self::binary_inline(agent, *op, &left, &right)?;
                 }
                 LeafOp::StoreReg { slot, tdz } => {
                     if *tdz && self.frame_get(*slot).is_uninitialized() {
@@ -10426,7 +10454,7 @@ impl Vm {
                             "Cannot access a binding before initialization".into(),
                         ));
                     }
-                    *self.frame_get_mut(*slot) = self.acc;
+                    *self.frame_get_mut(*slot) = self.activation.acc;
                 }
                 LeafOp::UpdateReg { slot, tdz, op } => {
                     // A statement-position local update (`l++;` as a
@@ -10462,7 +10490,7 @@ impl Vm {
                     // directly (a warm write skips `assign_member`'s call +
                     // op match), then `assign_member` for the fallbacks
                     // (whose pushed result the frame truncate discards).
-                    let object = self.acc;
+                    let object = self.activation.acc;
                     if is_nullish(&object) {
                         return Err(nullish_error("Cannot set properties of null"));
                     }
@@ -10488,7 +10516,7 @@ impl Vm {
                     if is_nullish(&object) {
                         return Err(nullish_error("Cannot set properties of null"));
                     }
-                    let value = self.acc;
+                    let value = self.activation.acc;
                     if !Self::warm_store_put(agent, &object, *name, value) {
                         self.assign_member(
                             agent,
@@ -10518,8 +10546,8 @@ impl Vm {
                         None => self.get_member_name(agent, object, *name)?,
                     };
                     let rhs = self.leaf_operand_value(agent, rhs)?;
-                    self.acc = Self::binary_inline(agent, *op, &old, &rhs)?;
-                    let value = self.acc;
+                    self.activation.acc = Self::binary_inline(agent, *op, &old, &rhs)?;
+                    let value = self.activation.acc;
                     if !Self::warm_store_put(agent, &object, *name, value) {
                         self.assign_member(
                             agent,
@@ -10536,7 +10564,7 @@ impl Vm {
                     // from the operands (neither may be `Acc` — the object
                     // load would have clobbered it). Shares the fast-array
                     // and property-key machinery with the step path.
-                    let object = self.acc;
+                    let object = self.activation.acc;
                     let key = self.leaf_operand_value(agent, key)?;
                     let value = self.leaf_operand_value(agent, value)?;
                     self.assign_computed_plain(agent, object, key, value)?;
@@ -10564,7 +10592,7 @@ impl Vm {
                     // truncate.
                     let object = *self.frame_get(*object_slot);
                     let key = self.leaf_operand_value(agent, key)?;
-                    self.assign_computed_plain(agent, object, key, self.acc)?;
+                    self.assign_computed_plain(agent, object, key, self.activation.acc)?;
                 }
                 LeafOp::CompoundMemberComputedLocal {
                     object_slot,
@@ -10592,14 +10620,14 @@ impl Vm {
                     self.update_member_computed(agent, object, key, *op)?;
                 }
                 LeafOp::GetMemberName { name } => {
-                    let object = self.acc;
+                    let object = self.activation.acc;
                     // The same inline warm probe as `GetMemberNameLocal`:
                     // a cell-kind object in the accumulator (a captured or
                     // computed receiver) serves the warm read without the
                     // `get_member_name` out-of-line call; only a miss (or a
                     // non-cell receiver — nullish, a proxy, a typed array)
                     // falls back to it.
-                    self.acc = match Self::cell_object(&object) {
+                    self.activation.acc = match Self::cell_object(&object) {
                         Some(cell) => match Self::member_cell_warm_probe(agent, &cell, *name) {
                             Some(value) => value,
                             None => self.get_member_name(agent, object, *name)?,
@@ -10608,9 +10636,9 @@ impl Vm {
                     };
                 }
                 LeafOp::GetMemberComputed { key } => {
-                    let object = self.acc;
+                    let object = self.activation.acc;
                     let key = self.leaf_operand_value(agent, key)?;
-                    self.acc = self.get_member_computed(agent, object, key)?;
+                    self.activation.acc = self.get_member_computed(agent, object, key)?;
                 }
                 LeafOp::GetMemberNameLocal {
                     object_slot,
@@ -10630,7 +10658,7 @@ impl Vm {
                             "Cannot access a binding before initialization".into(),
                         ));
                     }
-                    self.acc = match Self::cell_object(object) {
+                    self.activation.acc = match Self::cell_object(object) {
                         Some(cell) => match Self::member_cell_warm_probe(agent, &cell, *name) {
                             Some(value) => value,
                             None => self.get_member_name(agent, *object, *name)?,
@@ -10651,9 +10679,9 @@ impl Vm {
                         ));
                     }
                     let key = self.leaf_operand_value(agent, key)?;
-                    self.acc = self.get_member_computed(agent, object, key)?;
+                    self.activation.acc = self.get_member_computed(agent, object, key)?;
                 }
-                LeafOp::PushAcc => self.stack.push(self.acc),
+                LeafOp::PushAcc => self.stack.push(self.activation.acc),
                 LeafOp::PushReg { slot, tdz } => {
                     let value = *self.frame_get(*slot);
                     if *tdz && value.is_uninitialized() {
@@ -10681,7 +10709,7 @@ impl Vm {
                         // ops have no call op.
                         self.complete_call(agent, pending)?;
                     }
-                    self.acc = self.pop();
+                    self.activation.acc = self.pop();
                 }
                 LeafOp::CallFast {
                     argc,
@@ -10714,7 +10742,7 @@ impl Vm {
                         // ops have no call op.
                         self.complete_call(agent, pending)?;
                     }
-                    self.acc = self.pop();
+                    self.activation.acc = self.pop();
                 }
                 LeafOp::CallFastIdent {
                     name,
@@ -10753,32 +10781,34 @@ impl Vm {
                         // ops have no call op.
                         self.complete_call(agent, pending)?;
                     }
-                    self.acc = self.pop();
+                    self.activation.acc = self.pop();
                 }
                 LeafOp::BinAccPop { op } => {
                     let left = self.pop();
-                    self.acc = Self::binary_inline(agent, *op, &left, &self.acc)?;
+                    self.activation.acc =
+                        Self::binary_inline(agent, *op, &left, &self.activation.acc)?;
                 }
                 LeafOp::UpdateAcc { op } => {
                     // The statement-position member update: ToNumeric, then
                     // ±1 (update_value). A number in the accumulator takes
                     // the inline f64 path; anything else (a numeric string,
                     // a BigInt) runs the general updater.
-                    if let Some(num) = self.acc.as_number() {
+                    if let Some(num) = self.activation.acc.as_number() {
                         let delta = if matches!(op, syntax::ast::UpdateOp::Increment) {
                             1.0
                         } else {
                             -1.0
                         };
-                        self.acc = Value::Number(num + delta);
+                        self.activation.acc = Value::Number(num + delta);
                     } else {
-                        let (_, new) = update_value(agent, op, &self.acc)?;
-                        self.acc = new;
+                        let (_, new) = update_value(agent, op, &self.activation.acc)?;
+                        self.activation.acc = new;
                     }
                 }
                 LeafOp::BinLeftReg { op, slot } => {
                     let left = *self.frame_get(*slot);
-                    self.acc = Self::binary_inline(agent, *op, &left, &self.acc)?;
+                    self.activation.acc =
+                        Self::binary_inline(agent, *op, &left, &self.activation.acc)?;
                 }
                 LeafOp::BinStoreReg { op, slot } => {
                     // The fused tail of a slot-left binary stored back into
@@ -10787,15 +10817,15 @@ impl Vm {
                     // combine with the accumulator, write the result back —
                     // the `[BinLeftReg, StoreReg]` pair in one dispatch.
                     let left = *self.frame_get(*slot);
-                    let result = Self::binary_inline(agent, *op, &left, &self.acc)?;
-                    self.acc = result;
+                    let result = Self::binary_inline(agent, *op, &left, &self.activation.acc)?;
+                    self.activation.acc = result;
                     *self.frame_get_mut(*slot) = result;
                 }
                 LeafOp::BuilderAppend { slot } => {
                     self.builder_append(agent, *slot)?;
                 }
                 LeafOp::BuilderLength { slot } => {
-                    self.acc = self.builder_length(agent, *slot)?;
+                    self.activation.acc = self.builder_length(agent, *slot)?;
                 }
                 LeafOp::BinStoreNum { op, rhs, .. } => {
                     // Route B: the loop-carried Number slot lives in
@@ -10806,23 +10836,31 @@ impl Vm {
                     // the general `Acc` form takes the shared `binary_inline`.
                     match rhs {
                         NumRhs::Acc => {
-                            let left = Value::Number(self.loop_num);
-                            let result = Self::binary_inline(agent, *op, &left, &self.acc)?;
-                            self.acc = result;
-                            self.loop_num = result.as_number().unwrap_or(self.loop_num);
+                            let left = Value::Number(self.activation.loop_num);
+                            let result =
+                                Self::binary_inline(agent, *op, &left, &self.activation.acc)?;
+                            self.activation.acc = result;
+                            self.activation.loop_num =
+                                result.as_number().unwrap_or(self.activation.loop_num);
                         }
                         NumRhs::Imm(imm) => {
-                            self.loop_num = num_arith(*op, self.loop_num, *imm);
-                            self.acc = Value::Number(self.loop_num);
+                            self.activation.loop_num =
+                                num_arith(*op, self.activation.loop_num, *imm);
+                            self.activation.acc = Value::Number(self.activation.loop_num);
                         }
                         NumRhs::Counter => {
-                            self.loop_num = num_arith(*op, self.loop_num, self.loop_counter);
-                            self.acc = Value::Number(self.loop_num);
+                            self.activation.loop_num = num_arith(
+                                *op,
+                                self.activation.loop_num,
+                                self.activation.loop_counter,
+                            );
+                            self.activation.acc = Value::Number(self.activation.loop_num);
                         }
                         NumRhs::CounterImm { op: inner, imm } => {
-                            let right = num_arith(*inner, self.loop_counter, *imm);
-                            self.loop_num = num_arith(*op, self.loop_num, right);
-                            self.acc = Value::Number(self.loop_num);
+                            let right = num_arith(*inner, self.activation.loop_counter, *imm);
+                            self.activation.loop_num =
+                                num_arith(*op, self.activation.loop_num, right);
+                            self.activation.acc = Value::Number(self.activation.loop_num);
                         }
                         NumRhs::CounterImm2 {
                             op1,
@@ -10830,10 +10868,11 @@ impl Vm {
                             op2,
                             imm2,
                         } => {
-                            let mid = num_arith(*op1, self.loop_counter, *imm1);
+                            let mid = num_arith(*op1, self.activation.loop_counter, *imm1);
                             let right = num_arith(*op2, mid, *imm2);
-                            self.loop_num = num_arith(*op, self.loop_num, right);
-                            self.acc = Value::Number(self.loop_num);
+                            self.activation.loop_num =
+                                num_arith(*op, self.activation.loop_num, right);
+                            self.activation.acc = Value::Number(self.activation.loop_num);
                         }
                         NumRhs::Slot(slot) => {
                             // The plan proved this loop-invariant slot holds a
@@ -10841,8 +10880,9 @@ impl Vm {
                             // compiler bug, so surface it as NaN, not 0.
                             let value = *self.frame_get(*slot);
                             let right = value.as_number().unwrap_or(f64::NAN);
-                            self.loop_num = num_arith(*op, self.loop_num, right);
-                            self.acc = Value::Number(self.loop_num);
+                            self.activation.loop_num =
+                                num_arith(*op, self.activation.loop_num, right);
+                            self.activation.acc = Value::Number(self.activation.loop_num);
                         }
                     }
                 }
@@ -10852,37 +10892,52 @@ impl Vm {
                     // spec's `ToInt32`, with the trailing truncation the mask AND);
                     // the unproven `CounterChecked` computes the spec's f64 op then
                     // `ToInt32`, staying exact for a counter outside int32.
-                    let left = self.loop_num as i32;
+                    let left = self.activation.loop_num as i32;
                     let res = match rhs {
                         IntRhs::Imm(i) => wrap_int(*op, left, *i) & *mask,
-                        IntRhs::Counter => wrap_int(*op, left, self.loop_counter as i32) & *mask,
+                        IntRhs::Counter => {
+                            wrap_int(*op, left, self.activation.loop_counter as i32) & *mask
+                        }
                         IntRhs::CounterBit { op: bit, imm } => {
-                            let right =
-                                bitwise_i32(*bit, crux::convert::to_int32(self.loop_counter), *imm);
+                            let right = bitwise_i32(
+                                *bit,
+                                crux::convert::to_int32(self.activation.loop_counter),
+                                *imm,
+                            );
                             wrap_int(*op, left, right) & *mask
                         }
                         IntRhs::Acc => {
-                            wrap_int(*op, left, self.acc.as_number().unwrap_or(0.0) as i32) & *mask
+                            wrap_int(
+                                *op,
+                                left,
+                                self.activation.acc.as_number().unwrap_or(0.0) as i32,
+                            ) & *mask
                         }
                         IntRhs::CounterChecked => {
                             let combined = match op {
-                                BinaryOp::Add => self.loop_num + self.loop_counter,
-                                BinaryOp::Sub => self.loop_num - self.loop_counter,
-                                BinaryOp::Mul => self.loop_num * self.loop_counter,
+                                BinaryOp::Add => {
+                                    self.activation.loop_num + self.activation.loop_counter
+                                }
+                                BinaryOp::Sub => {
+                                    self.activation.loop_num - self.activation.loop_counter
+                                }
+                                BinaryOp::Mul => {
+                                    self.activation.loop_num * self.activation.loop_counter
+                                }
                                 _ => unreachable!("plan_loop_int admits only is_int_wrap ops"),
                             };
                             crux::convert::to_int32(combined) & *mask
                         }
                     };
-                    self.loop_num = res as f64;
-                    self.acc = Value::Number(self.loop_num);
+                    self.activation.loop_num = res as f64;
+                    self.activation.acc = Value::Number(self.activation.loop_num);
                 }
                 LeafOp::BinRemConst { divisor } => {
                     // The plan proved the accumulator integral and the divisor a
                     // nonzero i32, so the f64 `%` (fmod, the dividend's sign) is
                     // exact — and Rust's `f64 %` is that `fmod`.
-                    let lhs = self.acc.as_number().unwrap_or(f64::NAN);
-                    self.acc = Value::Number(lhs % f64::from(*divisor));
+                    let lhs = self.activation.acc.as_number().unwrap_or(f64::NAN);
+                    self.activation.acc = Value::Number(lhs % f64::from(*divisor));
                 }
                 LeafOp::ReturnAcc => {
                     if WHOLE_BODY && self.reg_self_pcs.len() > pc_base {
@@ -10890,12 +10945,12 @@ impl Vm {
                         // and continue the caller's op program where it stopped.
                         let resume =
                             self.reg_self_pcs.last().copied().expect("checked above") as usize;
-                        self.pop_inline_call(agent, Some(self.acc));
-                        self.acc = self.pop();
+                        self.pop_inline_call(agent, Some(self.activation.acc));
+                        self.activation.acc = self.pop();
                         pc = resume;
                         continue;
                     }
-                    return Ok(Completion::Return(self.acc));
+                    return Ok(Completion::Return(self.activation.acc));
                 }
                 LeafOp::Jump(target) => pc = *target,
                 LeafOp::JumpIfFalsy(target) => {
@@ -10903,7 +10958,7 @@ impl Vm {
                     // Boolean, and the cross-crate call for it is the one
                     // outlined call this branch does not need (the step path's
                     // `JumpIfFalse` already uses the same fast path).
-                    if !truthy(&self.acc) {
+                    if !truthy(&self.activation.acc) {
                         pc = *target;
                     }
                 }
@@ -11030,7 +11085,7 @@ impl Vm {
         operand: &RegOperand,
     ) -> Result<Value, JsError> {
         match operand {
-            RegOperand::Acc => Ok(self.acc),
+            RegOperand::Acc => Ok(self.activation.acc),
             RegOperand::Reg { slot, tdz } => {
                 let value = *self.frame_get(*slot);
                 if *tdz && value.is_uninitialized() {
@@ -11044,7 +11099,7 @@ impl Vm {
             // the operand reads it directly, mirroring `LeafOp::LoadCounter`
             // and the JIT's `counter_bits`). The read-count guard keeps the
             // shadow stack at most two `Counter` entries.
-            RegOperand::Counter => Ok(Value::Number(self.loop_counter)),
+            RegOperand::Counter => Ok(Value::Number(self.activation.loop_counter)),
             RegOperand::PostInc { slot, tdz, op } => {
                 // A post-increment key: read the slot, write the update back,
                 // yield the OLD value — exactly what the `UpdateLocal` step
@@ -11113,7 +11168,7 @@ impl Vm {
                         )
                     })
             }
-            RegOperand::PerIter { index } => context_env(&self.lexical_env)
+            RegOperand::PerIter { index } => context_env(&self.activation.lexical_env)
                 .slot_value(*index)
                 .ok_or_else(|| {
                     JsError::new(
@@ -11630,7 +11685,7 @@ impl Vm {
         }
         // A `new` of an ordinary function runs its body on a `Vm` of its own, so
         // the construct can be parked and resumed (see `LevelKind::Construct`).
-        let resumable = self.pause_ok && agent.pause_resumable_callee(&callee);
+        let resumable = self.activation.pause_ok && agent.pause_resumable_callee(&callee);
         if resumable {
             agent.set_pause_ticket(true);
         }
@@ -11664,7 +11719,7 @@ impl Vm {
         // A `new` whose body runs on a `Vm` of its own can be parked and
         // resumed, so this step declares it parkable, the same way the vector
         // `Step::Construct` does.
-        let resumable = self.pause_ok && agent.pause_resumable_callee(&callee);
+        let resumable = self.activation.pause_ok && agent.pause_resumable_callee(&callee);
         if resumable {
             agent.set_pause_ticket(true);
         }
@@ -12395,7 +12450,7 @@ impl Vm {
                 ));
             }
             let source = crux::convert::to_string(&source)?;
-            let result = crate::script::perform_eval(agent, &source, self.strict, true)?;
+            let result = crate::script::perform_eval(agent, &source, self.activation.strict, true)?;
             self.stack.truncate(keep);
             return Ok(TailOutcome::Returned(
                 self.return_completion(agent, body, result)?,
@@ -12409,7 +12464,7 @@ impl Vm {
         }
         self.env_stack.truncate(1);
         if let Some(base) = self.env_stack.get(0) {
-            self.lexical_env = *base
+            self.activation.lexical_env = *base
         }
         // A certified leaf runs in place on this Vm (it never grew the
         // stack); its result completes this body's return.
@@ -12585,8 +12640,8 @@ impl Vm {
             // touching the outer caller's `vm.frame`.
             let nested_floor = self.nested_floor;
             self.reset_for_tail_call(body_env, strict);
-            self.body_context = Some(body_env);
-            self.current_function = Some(Value::Function(*function));
+            self.activation.body_context = Some(body_env);
+            self.activation.current_function = Some(Value::Function(*function));
             if let Some(floor) = nested_floor {
                 self.carve_nested_frame(floor, scope, args, this_value)?;
             } else {
@@ -12602,7 +12657,7 @@ impl Vm {
             {
                 self.frame_set(slot, tv);
             }
-            self.ip = 0;
+            self.activation.ip = 0;
             return Ok(Some(ir));
         }
         // Slow path (uncertified): a function environment + declaration
@@ -12693,7 +12748,7 @@ impl Vm {
         let body_env = agent.running_context()?.lexical_environment;
         let nested_floor = self.nested_floor;
         self.reset_for_tail_call(body_env, strict);
-        self.current_function = Some(Value::Function(*function));
+        self.activation.current_function = Some(Value::Function(*function));
         // An uncertified activation runs on the legacy `SlotFrame` buffer. In
         // a nested activation the suspended outer frames are still in
         // `frames`; install a marker at the preserve-floor so frame access
@@ -12702,7 +12757,7 @@ impl Vm {
         if let Some(floor) = nested_floor {
             self.push_legacy_frame(floor.stack_floor as usize);
         }
-        self.ip = 0;
+        self.activation.ip = 0;
         Ok(Some(ir))
     }
 
@@ -12768,7 +12823,7 @@ impl Vm {
         roots.root_slice(args);
         let nested_floor = self.nested_floor;
         self.reset_for_tail_call(env, body.strict);
-        self.body_context = Some(env);
+        self.activation.body_context = Some(env);
         if let Some(floor) = nested_floor {
             self.carve_nested_frame(floor, scope, args, None)?;
         } else {
@@ -12779,7 +12834,7 @@ impl Vm {
                 self.set_legacy_call_args(args);
             }
         }
-        self.ip = 0;
+        self.activation.ip = 0;
         Ok(())
     }
 
@@ -12973,6 +13028,7 @@ impl Vm {
             return Ok(false);
         };
         if self
+            .activation
             .current_function
             .is_none_or(|running| running.bits() != callee.bits())
         {
@@ -13045,7 +13101,7 @@ impl Vm {
         env_constant: bool,
         caller: Option<&std::rc::Rc<CompiledBody>>,
     ) -> Result<bool, JsError> {
-        if !env_constant || !self.globals_unshadowed {
+        if !env_constant || !self.activation.globals_unshadowed {
             return Ok(false);
         }
         let Some(callee) = self.try_global_cell_read(agent, name) else {
@@ -13079,7 +13135,7 @@ impl Vm {
         env_constant: bool,
     ) -> Result<(), JsError> {
         let callee = if env_constant
-            && self.globals_unshadowed
+            && self.activation.globals_unshadowed
             && let Some(value) = self.try_global_cell_read(agent, name)
         {
             // The warm cell is the whole read; skip the `load_ident_value`
@@ -13094,6 +13150,7 @@ impl Vm {
         // directly. The driver's same-stack lane resolves the frame from the
         // running body, so nothing here needs the record.
         if self
+            .activation
             .current_function
             .is_some_and(|running| running.bits() == callee.bits())
         {
@@ -13477,7 +13534,7 @@ impl Vm {
         };
         // Saved for a deopt resume: the machine code writes `vm.ip` on a
         // `DISPATCH_DEOPT`, so the caller's position must be restored after.
-        let caller_ip = self.ip;
+        let caller_ip = self.activation.ip;
         // Cut 28/30 mirror: a leaf that reads captured bindings resolves
         // them against its own per-call capture context (`body_context`)
         // built from the closure's environment — clone it and swap both
@@ -13497,11 +13554,14 @@ impl Vm {
             };
             if ir.leaf_needs_env {
                 (
-                    Some(self.body_context.replace(body_env)),
-                    Some(std::mem::replace(&mut self.lexical_env, body_env)),
+                    Some(self.activation.body_context.replace(body_env)),
+                    Some(std::mem::replace(
+                        &mut self.activation.lexical_env,
+                        body_env,
+                    )),
                 )
             } else {
-                (Some(self.body_context.replace(body_env)), None)
+                (Some(self.activation.body_context.replace(body_env)), None)
             }
         } else {
             debug_assert!(!ir.leaf_uses_env);
@@ -13634,7 +13694,7 @@ impl Vm {
         if result == crate::jit::DISPATCH_DEOPT {
             crate::jit::JIT_DEOPT_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             agent.note_jit_deopt();
-            let resume_ip = self.ip;
+            let resume_ip = self.activation.ip;
             // A leaf deopt is a distinct event from the general path's: it
             // neither clears the body's fast pointer nor bumps
             // `deopt_retries`, so the body keeps deopting on the same code and
@@ -13651,32 +13711,33 @@ impl Vm {
             self.stack.truncate(frame_base + off);
             // The interpreter leaf-run state the compiled path never set (it
             // touches none of these), mirroring `run_leaf_body`.
-            let caller_completion = std::mem::replace(&mut self.completion, Value::Undefined);
-            let caller_completion_is_empty = self.completion_is_empty;
-            self.completion_is_empty = true;
-            let caller_loop_counter = self.loop_counter;
-            self.loop_counter = 0.0;
-            let caller_strict = self.strict;
-            self.strict = strict;
-            let caller_chain_short = self.chain_short;
-            self.chain_short = false;
-            self.ip = resume_ip;
+            let caller_completion =
+                std::mem::replace(&mut self.activation.completion, Value::Undefined);
+            let caller_completion_is_empty = self.activation.completion_is_empty;
+            self.activation.completion_is_empty = true;
+            let caller_loop_counter = self.activation.loop_counter;
+            self.activation.loop_counter = 0.0;
+            let caller_strict = self.activation.strict;
+            self.activation.strict = strict;
+            let caller_chain_short = self.activation.chain_short;
+            self.activation.chain_short = false;
+            self.activation.ip = resume_ip;
             let outcome = self.run_inner_inner(agent, ir);
-            self.ip = caller_ip;
-            self.completion = caller_completion;
-            self.completion_is_empty = caller_completion_is_empty;
-            self.loop_counter = caller_loop_counter;
-            self.strict = caller_strict;
-            self.chain_short = caller_chain_short;
+            self.activation.ip = caller_ip;
+            self.activation.completion = caller_completion;
+            self.activation.completion_is_empty = caller_completion_is_empty;
+            self.activation.loop_counter = caller_loop_counter;
+            self.activation.strict = caller_strict;
+            self.activation.chain_short = caller_chain_short;
             let popped = self.pop_frame();
             debug_assert_eq!(popped, Some(frame));
             self.stack.truncate(pre_call - below);
             self.array_index_stack.truncate(array_index_stack_len);
             if let Some(saved_env) = caller_body_context {
-                self.body_context = saved_env;
+                self.activation.body_context = saved_env;
             }
             if let Some(saved_env) = caller_lexical_env {
-                self.lexical_env = saved_env;
+                self.activation.lexical_env = saved_env;
             }
             let completion = match outcome {
                 Ok(crate::ir::VmOutcome::Completed(completion)) => completion,
@@ -13703,10 +13764,10 @@ impl Vm {
         self.stack.truncate(pre_call - below);
         self.array_index_stack.truncate(array_index_stack_len);
         if let Some(saved_env) = caller_body_context {
-            self.body_context = saved_env;
+            self.activation.body_context = saved_env;
         }
         if let Some(saved_env) = caller_lexical_env {
-            self.lexical_env = saved_env;
+            self.activation.lexical_env = saved_env;
         }
         if ctx.pending {
             return Err(ctx.error.take().expect("a pending JIT error is present"));
@@ -13943,7 +14004,8 @@ impl Vm {
                 return Ok(());
             }
             let source = crux::convert::to_string(&source)?;
-            let result = crate::script::perform_eval(agent, &source, self.strict, direct_eval)?;
+            let result =
+                crate::script::perform_eval(agent, &source, self.activation.strict, direct_eval)?;
             self.stack.truncate(arg_start - below);
             self.stack.push(result);
             return Ok(());
@@ -13989,9 +14051,9 @@ impl Vm {
                     ForOfNextTarget::Stack => self.stack.push(value),
                     ForOfNextTarget::Slot(slot) => *self.frame_get_mut(slot) = value,
                 }
-                self.ip = back;
+                self.activation.ip = back;
             }
-            ForOfAdvance::Done => self.ip = done,
+            ForOfAdvance::Done => self.activation.ip = done,
         }
         Ok(())
     }
@@ -14086,9 +14148,15 @@ impl Vm {
                 // is an assignment pattern, not a reference (spec 14.7.6 step
                 // 6.b).
                 if matches!(&expr.kind, ExprKind::Array(_) | ExprKind::Object(_)) {
-                    crate::binding::destructuring_assignment(agent, expr, value, self.strict)?;
+                    crate::binding::destructuring_assignment(
+                        agent,
+                        expr,
+                        value,
+                        self.activation.strict,
+                    )?;
                 } else {
-                    let reference = crate::expr::eval_reference(agent, expr, self.strict)?;
+                    let reference =
+                        crate::expr::eval_reference(agent, expr, self.activation.strict)?;
                     crate::context::put_value(agent, &reference, value)?;
                 }
             }
@@ -14099,10 +14167,10 @@ impl Vm {
                         pattern,
                         value,
                         None,
-                        self.strict,
+                        self.activation.strict,
                     )?;
                 } else {
-                    let outer = self.lexical_env;
+                    let outer = self.activation.lexical_env;
                     let env = new_declarative_environment(Some(outer));
                     roots.root_box(env);
                     let mut names = Vec::new();
@@ -14134,7 +14202,7 @@ impl Vm {
                     // per-iteration environment (a default like `b = a` sees
                     // the already-bound sibling `a`). Sync the context now so
                     // the mid-step destructure sees the new environment.
-                    self.lexical_env = env;
+                    self.activation.lexical_env = env;
                     self.env_stack.push(env);
                     if let Ok(mut context) = agent.running_context_mut() {
                         context.lexical_environment = env;
@@ -14144,13 +14212,13 @@ impl Vm {
                         pattern,
                         value,
                         Some(&env),
-                        self.strict,
+                        self.activation.strict,
                     )?;
                     // The per-iteration environment joins the environment
                     // stack (the compiler counts it as one scope), so every
                     // loop exit — fall-through, continue, break, labeled
                     // break — unwinds it with the same machinery.
-                    self.lexical_env = env;
+                    self.activation.lexical_env = env;
                 }
             }
         }
@@ -14178,7 +14246,7 @@ impl Vm {
                 crate::function::call(agent, &resource.method, resource.value, &[])?;
             }
         }
-        self.lexical_env = env.outer().unwrap_or(env);
+        self.activation.lexical_env = env.outer().unwrap_or(env);
         Ok(())
     }
 
@@ -14187,7 +14255,7 @@ impl Vm {
     /// of enclosing per-iteration envs, so the walk stays inside the env
     /// chain of declarative per-iteration envs (each fresh per iteration).
     pub(crate) fn per_iteration_env(&self, depth: usize) -> Result<EnvRef, JsError> {
-        let mut env = self.lexical_env;
+        let mut env = self.activation.lexical_env;
         for _ in 0..depth {
             env = env.outer().ok_or_else(|| {
                 JsError::new(
@@ -14226,7 +14294,7 @@ impl Vm {
     /// As [`Vm::cache_context_run`] for a depth-0 `LoadPerIteration`, keyed by
     /// the live `lexical_env` (the per-iteration env itself).
     pub(crate) fn cache_per_iteration_run(&mut self, resolved: &EnvRef) {
-        let key = self.lexical_env;
+        let key = self.activation.lexical_env;
         let run = match &**resolved {
             EnvRecord::Declarative(declarative) => declarative.shared_run(),
             _ => None,
@@ -14250,7 +14318,9 @@ impl Vm {
     /// directly — inside a per-iteration loop the lexical env is the loop's
     /// fresh per-iteration env, which holds only the head names.
     fn body_context_env(&self) -> EnvRef {
-        self.body_context.unwrap_or(self.lexical_env)
+        self.activation
+            .body_context
+            .unwrap_or(self.activation.lexical_env)
     }
 
     /// The capture context at static context-chain `depth` (Cut 3
@@ -14304,7 +14374,7 @@ impl Vm {
             .env_stack
             .get(depth.saturating_sub(1))
             .cloned()
-            .unwrap_or(self.lexical_env);
+            .unwrap_or(self.activation.lexical_env);
         self.pending.push(match ctl {
             Ctl::Normal { after } => PendingControl::Normal {
                 after: *after,
@@ -14338,7 +14408,7 @@ impl Vm {
             },
         });
         self.restore_env(frame.saved_env, frame.env_depth);
-        self.ip = finally;
+        self.activation.ip = finally;
     }
 
     /// The control-transfer machinery: route through pending finallys, then
@@ -14414,15 +14484,15 @@ impl Vm {
                     }
                     return Ok(match ctl {
                         Ctl::Normal { after } => {
-                            self.ip = after;
+                            self.activation.ip = after;
                             CtlResult::Continue
                         }
                         Ctl::Break { target } => {
-                            self.ip = target;
+                            self.activation.ip = target;
                             CtlResult::Continue
                         }
                         Ctl::Continue { target } => {
-                            self.ip = target;
+                            self.activation.ip = target;
                             CtlResult::Continue
                         }
                         Ctl::Return { value } => {
@@ -14451,7 +14521,7 @@ impl Vm {
             // try region's own `Exit` step runs with ip == try_end + 1; that
             // frame must still be found so its finally runs on the normal
             // path (GeneratorPrototype/throw/try-finally*).
-            if self.ip < handler.start || self.ip > covered_end + 1 {
+            if self.activation.ip < handler.start || self.activation.ip > covered_end + 1 {
                 continue;
             }
             let leaves = match ctl {
@@ -14494,10 +14564,10 @@ impl Vm {
                     // catch. The `+1` mirrors find_finally_frame: the Exit
                     // step's ip is covered_end + 1.
                     let covered_end = handler.catch.map(|c| c.end).unwrap_or(handler.try_end);
-                    if self.ip < handler.start || self.ip > covered_end + 1 {
+                    if self.activation.ip < handler.start || self.activation.ip > covered_end + 1 {
                         continue;
                     }
-                    let in_try = self.ip < handler.try_end;
+                    let in_try = self.activation.ip < handler.try_end;
                     found = Some((
                         i,
                         if in_try && handler.catch.is_some() {
@@ -14553,19 +14623,19 @@ impl Vm {
                     // thrown value) before restoring the saved environment.
                     self.ensure_cold().pending_catch_disposal = Some((saved_env, env_depth));
                     self.thrown = Some(value);
-                    self.strict = saved_strict;
+                    self.activation.strict = saved_strict;
                     let catch_start = body
                         .handlers
                         .get(handler_index)
                         .and_then(|h| h.catch)
                         .map(|c| c.start)
-                        .unwrap_or(self.ip);
+                        .unwrap_or(self.activation.ip);
                     // A throw whose catch resumes outside a for-of loop exits
                     // it: close the iterator (spec 14.7.5.6 — the throw
                     // propagates through IteratorClose before the catch runs).
                     self.close_for_of_upto(agent, catch_start)?;
                     self.close_for_in_upto(catch_start);
-                    self.ip = catch_start;
+                    self.activation.ip = catch_start;
                     return Ok(CtlResult::Continue);
                 }
                 Some((index, ThrowAction::Finally)) => {
@@ -14583,13 +14653,13 @@ impl Vm {
                         handler,
                     });
                     self.restore_env(frame.saved_env, frame.env_depth);
-                    self.strict = frame.saved_strict;
+                    self.activation.strict = frame.saved_strict;
                     let finally = body
                         .handlers
                         .get(frame.handler)
                         .and_then(|h| h.finally)
-                        .unwrap_or(self.ip);
-                    self.ip = finally;
+                        .unwrap_or(self.activation.ip);
+                    self.activation.ip = finally;
                     return Ok(CtlResult::Continue);
                 }
                 Some((index, ThrowAction::Pop)) => {

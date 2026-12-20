@@ -1936,11 +1936,9 @@ fn execute_module_body(
             // The module body's `using` resources are disposed at completion
             // in reverse registration order, like an async body (spec 9.4.3
             // + 16.2.2.5): drain and dispose before settling the capability.
-            let resources = state
-                .borrow()
-                .vm
-                .as_ref()
-                .map_or_else(Vec::new, |vm| vm.lexical_env.drain_disposable_resources());
+            let resources = state.borrow().vm.as_ref().map_or_else(Vec::new, |vm| {
+                vm.activation.lexical_env.drain_disposable_resources()
+            });
             if resources.is_empty() {
                 finish_module_evaluation(agent, module, &state, completion)?;
             } else {
@@ -2012,11 +2010,9 @@ fn execute_module_body(
             // `flow::uncaught_error`, which already carries the value the body
             // threw, so the rejection reason keeps that identity.
             let completion = Completion::Throw(crate::promise::error_value(agent, &error));
-            let resources = state
-                .borrow()
-                .vm
-                .as_ref()
-                .map_or_else(Vec::new, |vm| vm.lexical_env.drain_disposable_resources());
+            let resources = state.borrow().vm.as_ref().map_or_else(Vec::new, |vm| {
+                vm.activation.lexical_env.drain_disposable_resources()
+            });
             if resources.is_empty() {
                 finish_module_evaluation(agent, module, &state, completion)?;
             } else {

@@ -36,7 +36,7 @@ use crate::context::ReferenceBase;
 use crate::env::EnvRecord;
 use crate::frame::Frame;
 use crate::ir::{
-    Builder, CompiledBody, EnvStack, INTRINSIC_COUNT, MEMBER_CELLS, MemberValueCell,
+    Activation, Builder, CompiledBody, EnvStack, INTRINSIC_COUNT, MEMBER_CELLS, MemberValueCell,
     PropertyKeyName, ScopeInfo, Vm,
 };
 use crux::error::{ErrorKind, JsError};
@@ -513,8 +513,10 @@ pub const JIT_APPLY_MAX_ARGS: usize = 64;
 /// completion steps write the register directly (a certified script's
 /// fall-off-end completion reads it, and the jit crate cannot name the
 /// `pub(crate)` `Vm` to `offset_of!` its fields).
-pub const VM_COMPLETION_OFFSET: usize = std::mem::offset_of!(Vm, completion);
-pub const VM_COMPLETION_IS_EMPTY_OFFSET: usize = std::mem::offset_of!(Vm, completion_is_empty);
+pub const VM_COMPLETION_OFFSET: usize =
+    std::mem::offset_of!(Vm, activation) + std::mem::offset_of!(Activation, completion);
+pub const VM_COMPLETION_IS_EMPTY_OFFSET: usize =
+    std::mem::offset_of!(Vm, activation) + std::mem::offset_of!(Activation, completion_is_empty);
 
 /// The string-builder field offsets the compiled 1-unit append fast
 /// path reads/writes directly (the jit crate cannot name the `pub(crate)`
@@ -554,9 +556,12 @@ pub const VM_TRY_STACK_LEN_OFFSET: usize = std::mem::offset_of!(Vm, try_stack) +
 /// records at entry and the `ip` an exit leaves behind.
 pub const VM_TRY_STACK_PTR_OFFSET: usize = std::mem::offset_of!(Vm, try_stack) + VEC_PTR_OFFSET;
 pub const VM_TRY_STACK_CAP_OFFSET: usize = std::mem::offset_of!(Vm, try_stack) + VEC_CAP_OFFSET;
-pub const VM_LEXICAL_ENV_OFFSET: usize = std::mem::offset_of!(Vm, lexical_env);
-pub const VM_STRICT_OFFSET: usize = std::mem::offset_of!(Vm, strict);
-pub const VM_BODY_CONTEXT_OFFSET: usize = std::mem::offset_of!(Vm, body_context);
+pub const VM_LEXICAL_ENV_OFFSET: usize =
+    std::mem::offset_of!(Vm, activation) + std::mem::offset_of!(Activation, lexical_env);
+pub const VM_STRICT_OFFSET: usize =
+    std::mem::offset_of!(Vm, activation) + std::mem::offset_of!(Activation, strict);
+pub const VM_BODY_CONTEXT_OFFSET: usize =
+    std::mem::offset_of!(Vm, activation) + std::mem::offset_of!(Activation, body_context);
 /// The two compiled context-read caches (see `ir::SlotRun`).
 pub const VM_CTX_RUN_OFFSET: usize = std::mem::offset_of!(Vm, ctx_run);
 pub const VM_LEX_RUN_OFFSET: usize = std::mem::offset_of!(Vm, lex_run);
@@ -623,17 +628,21 @@ pub fn env_layout_is_inline_readable() -> bool {
         tag == ENV_DECLARATIVE_TAG && env_declarative_payload_offset() >= 1
     })
 }
-pub const VM_IP_OFFSET: usize = std::mem::offset_of!(Vm, ip);
+pub const VM_IP_OFFSET: usize =
+    std::mem::offset_of!(Vm, activation) + std::mem::offset_of!(Activation, ip);
 /// The fused loop's counter (`Vm::loop_counter`, a raw `f64`). A compiled
 /// counter loop keeps it in a register and never writes the field, so a guard
 /// that deopts mid-loop must restore it — the interpreter's
 /// `fast_loop_inc`/`fast_loop_test` read the field, not a frame slot.
-pub const VM_LOOP_COUNTER_OFFSET: usize = std::mem::offset_of!(Vm, loop_counter);
+pub const VM_LOOP_COUNTER_OFFSET: usize =
+    std::mem::offset_of!(Vm, activation) + std::mem::offset_of!(Activation, loop_counter);
 /// G19: the pending `switch` discriminant (a raw `Value` `u64`) and its
 /// presence flag — the compiled `SwitchDisc`/`SwitchTest` read and write them
 /// in machine code.
-pub const VM_SWITCH_DISC_OFFSET: usize = std::mem::offset_of!(Vm, switch_disc);
-pub const VM_SWITCH_DISC_SET_OFFSET: usize = std::mem::offset_of!(Vm, switch_disc_set);
+pub const VM_SWITCH_DISC_OFFSET: usize =
+    std::mem::offset_of!(Vm, activation) + std::mem::offset_of!(Activation, switch_disc);
+pub const VM_SWITCH_DISC_SET_OFFSET: usize =
+    std::mem::offset_of!(Vm, activation) + std::mem::offset_of!(Activation, switch_disc_set);
 pub const VM_PENDING_LEN_OFFSET: usize = std::mem::offset_of!(Vm, pending) + VEC_LEN_OFFSET;
 /// The value stack's and the array-index stack's length fields: a leaf call run
 /// from machine code restores both to their pre-call lengths (anything a helper
@@ -4003,11 +4012,11 @@ fn certified_lane_inline<const CONSTRUCT: bool>(
             vm.save_scratch_full()
         };
         scratch.mark_env_swapped();
-        vm.lexical_env = environment;
+        vm.activation.lexical_env = environment;
         vm.env_stack.reset(environment);
-        vm.body_context = Some(environment);
-        vm.current_function = Some(callee_value);
-        vm.strict = strict;
+        vm.activation.body_context = Some(environment);
+        vm.activation.current_function = Some(callee_value);
+        vm.activation.strict = strict;
         (scratch, control_free, base)
     };
     lane_stats::lap(&mut mark, lane_stats::PH_SCRATCH);
@@ -5100,9 +5109,12 @@ extern "C" fn leaf_call_env(
         // them (the room check the in-frame lane also relies on).
         unsafe { args.add(argc) }
     };
-    let saved_body_context = vm.body_context.replace(environment);
+    let saved_body_context = vm.activation.body_context.replace(environment);
     let saved_lexical_env = if info.needs_env != 0 {
-        Some(std::mem::replace(&mut vm.lexical_env, environment))
+        Some(std::mem::replace(
+            &mut vm.activation.lexical_env,
+            environment,
+        ))
     } else {
         None
     };
@@ -5128,9 +5140,9 @@ extern "C" fn leaf_call_env(
     vm.array_index_stack.truncate(array_index_stack_len);
     // Put the caller's environment back EXACTLY as it was: a caller with no
     // capture context of its own (`None`) must not be left holding the leaf's.
-    vm.body_context = saved_body_context;
+    vm.activation.body_context = saved_body_context;
     if let Some(saved_env) = saved_lexical_env {
-        vm.lexical_env = saved_env;
+        vm.activation.lexical_env = saved_env;
     }
     result
 }
@@ -5204,11 +5216,14 @@ extern "C" fn load_ident(ctx: *mut c_void, name: u64) -> u64 {
     let vm = unsafe { &mut *ctx.vm };
     let name_atom = name as crux::AtomId;
     let name_string = crux::lookup(name_atom);
-    let reference =
-        match crate::context::resolve_binding_from_atom(vm.lexical_env, name_atom, vm.strict) {
-            Ok(reference) => reference,
-            Err(error) => return slow_error(ctx, error),
-        };
+    let reference = match crate::context::resolve_binding_from_atom(
+        vm.activation.lexical_env,
+        name_atom,
+        vm.activation.strict,
+    ) {
+        Ok(reference) => reference,
+        Err(error) => return slow_error(ctx, error),
+    };
     let value = match crate::context::get_value(agent, &reference) {
         Ok(value) => value,
         Err(error) => return slow_error(ctx, error),
@@ -5281,9 +5296,9 @@ extern "C" fn typeof_ident(ctx: *mut c_void, name: u64) -> u64 {
     let agent = unsafe { &mut *ctx.agent };
     let vm = unsafe { &mut *ctx.vm };
     let reference = match crate::context::resolve_binding_from_atom(
-        vm.lexical_env,
+        vm.activation.lexical_env,
         name as crux::AtomId,
-        vm.strict,
+        vm.activation.strict,
     ) {
         Ok(reference) => reference,
         Err(error) => return slow_error(ctx, error),
@@ -5301,8 +5316,11 @@ extern "C" fn typeof_ident(ctx: *mut c_void, name: u64) -> u64 {
 extern "C" fn resolve_var_ident(ctx: *mut c_void, name: u64) -> u64 {
     let ctx = unsafe { ctx_of(ctx) };
     let vm = unsafe { &mut *ctx.vm };
-    match crate::context::resolve_binding_from_atom(vm.lexical_env, name as crux::AtomId, vm.strict)
-    {
+    match crate::context::resolve_binding_from_atom(
+        vm.activation.lexical_env,
+        name as crux::AtomId,
+        vm.activation.strict,
+    ) {
         Ok(reference) => {
             vm.var_ref_stack.push(reference);
             0
@@ -5349,9 +5367,9 @@ extern "C" fn update_ident(ctx: *mut c_void, name: u64, op: u64, prefix: u64, ol
         Err(error) => return slow_error(ctx, error),
     };
     let reference = match crate::context::resolve_binding_from_atom(
-        vm.lexical_env,
+        vm.activation.lexical_env,
         name as crux::AtomId,
-        vm.strict,
+        vm.activation.strict,
     ) {
         Ok(reference) => reference,
         Err(error) => return slow_error(ctx, error),
@@ -5444,7 +5462,8 @@ extern "C" fn update_member_computed(
         Ok(key) => key,
         Err(error) => return slow_error(ctx, error),
     };
-    let reference = crate::ir::member_reference(&object, &PropertyKeyName::Key(key), vm.strict);
+    let reference =
+        crate::ir::member_reference(&object, &PropertyKeyName::Key(key), vm.activation.strict);
     match crate::context::put_value(agent, &reference, new) {
         Ok(()) => (if prefix != 0 { new } else { old_numeric }).bits(),
         Err(error) => slow_error(ctx, error),
@@ -5817,7 +5836,7 @@ extern "C" fn create_function(ctx: *mut c_void, step: u64) -> u64 {
     // a JIT run: the interpreter's per-step context-env sync (skipped by
     // the JIT) keeps the agent context current, so reading the context
     // here would capture a STALE env after a block/catch pushed one.
-    let env = vm.lexical_env;
+    let env = vm.activation.lexical_env;
     match crate::function::instantiate_function_expression(
         agent,
         function,
@@ -5851,7 +5870,7 @@ extern "C" fn create_arrow(ctx: *mut c_void, step: u64) -> u64 {
     else {
         unreachable!("create_arrow on a non-CreateArrow step");
     };
-    let env = vm.lexical_env;
+    let env = vm.activation.lexical_env;
     match crate::function::instantiate_arrow(
         agent,
         *is_async,
@@ -5885,12 +5904,12 @@ extern "C" fn create_function_decl(ctx: *mut c_void, step: u64) -> u64 {
     else {
         unreachable!("create_function_decl on a non-FunctionDeclInit step");
     };
-    let env = vm.lexical_env;
+    let env = vm.activation.lexical_env;
     let value = match crate::function::instantiate_function(
         agent,
         function,
         env,
-        vm.strict,
+        vm.activation.strict,
         outer_chain.clone(),
         per_iteration_chain.clone(),
         false,
@@ -5923,7 +5942,7 @@ extern "C" fn new_target(ctx: *mut c_void) -> u64 {
     // Cut 62: the certified path's `new.target` is the per-run Vm field
     // (the frame-slot model has no FunctionEnv); the env path reads the
     // running this-environment's binding.
-    let value = if vm.body_context.is_some() {
+    let value = if vm.activation.body_context.is_some() {
         vm.active_new_target()
     } else {
         match crate::context::get_new_target(agent) {
@@ -6022,7 +6041,7 @@ extern "C" fn tail_call(
             Ok(source) => source,
             Err(error) => return slow_error(ctx, error),
         };
-        return match crate::script::perform_eval(agent, &source, vm.strict, true) {
+        return match crate::script::perform_eval(agent, &source, vm.activation.strict, true) {
             Ok(result) => result.bits(),
             Err(error) => slow_error(ctx, error),
         };
@@ -6303,7 +6322,7 @@ extern "C" fn tail_call_vector(ctx: *mut c_void, this: u64, callee: u64, direct_
             Ok(source) => source,
             Err(error) => return slow_error(ctx, error),
         };
-        return match crate::script::perform_eval(agent, &source, vm.strict, true) {
+        return match crate::script::perform_eval(agent, &source, vm.activation.strict, true) {
             Ok(result) => result.bits(),
             Err(error) => slow_error(ctx, error),
         };
@@ -6707,7 +6726,7 @@ extern "C" fn object_method_name(ctx: *mut c_void, object: u64, step: u64) -> u6
     let strict = unsafe { &*ctx.body }.strict;
     match crate::ir::object_method(
         agent,
-        vm.lexical_env,
+        vm.activation.lexical_env,
         &object,
         crux::property::PropertyKey::String(*name),
         function,
@@ -6732,7 +6751,14 @@ extern "C" fn object_method_computed(ctx: *mut c_void, object: u64, key: u64, st
         Ok(key) => key,
         Err(error) => return slow_error(ctx, error),
     };
-    match crate::ir::object_method(agent, vm.lexical_env, &object, key, function, strict) {
+    match crate::ir::object_method(
+        agent,
+        vm.activation.lexical_env,
+        &object,
+        key,
+        function,
+        strict,
+    ) {
         Ok(()) => object.bits(),
         Err(error) => slow_error(ctx, error),
     }
@@ -6756,7 +6782,7 @@ extern "C" fn object_accessor_name(ctx: *mut c_void, object: u64, step: u64) -> 
     let strict = unsafe { &*ctx.body }.strict;
     match crate::ir::object_accessor(
         agent,
-        vm.lexical_env,
+        vm.activation.lexical_env,
         &object,
         crux::property::PropertyKey::String(*name),
         *get,
@@ -6792,7 +6818,7 @@ extern "C" fn object_accessor_computed(ctx: *mut c_void, object: u64, key: u64, 
     };
     match crate::ir::object_accessor(
         agent,
-        vm.lexical_env,
+        vm.activation.lexical_env,
         &object,
         key,
         *get,
@@ -6950,7 +6976,7 @@ fn dispatch_result(
     result: Result<crate::ir::CtlResult, JsError>,
 ) -> u64 {
     match result {
-        Ok(crate::ir::CtlResult::Continue) => vm.ip as u64,
+        Ok(crate::ir::CtlResult::Continue) => vm.activation.ip as u64,
         Ok(crate::ir::CtlResult::Done(crate::ir::VmOutcome::Completed(
             crate::flow::Completion::Return(value),
         ))) => {
@@ -6979,8 +7005,9 @@ extern "C" fn enter_block(ctx: *mut c_void, step: u64) -> u64 {
     let Some(crate::ir::Step::EnterBlock { decls }) = step_at(ctx, step) else {
         unreachable!("enter_block on a non-EnterBlock step");
     };
-    let env = crate::env::new_declarative_environment(Some(vm.lexical_env));
-    if let Err(error) = crate::eval::block_declaration_instantiation(agent, decls, &env, vm.strict)
+    let env = crate::env::new_declarative_environment(Some(vm.activation.lexical_env));
+    if let Err(error) =
+        crate::eval::block_declaration_instantiation(agent, decls, &env, vm.activation.strict)
     {
         return slow_error(ctx, error);
     }
@@ -6992,7 +7019,7 @@ extern "C" fn enter_block(ctx: *mut c_void, step: u64) -> u64 {
     {
         declarative.mark_context_transparent();
     }
-    vm.lexical_env = env;
+    vm.activation.lexical_env = env;
     vm.env_stack.push(env);
     Value::Undefined.bits()
 }
@@ -7012,7 +7039,7 @@ extern "C" fn leave_block(ctx: *mut c_void) -> u64 {
         popped.drain_disposable_resources().is_empty(),
         "a certified JIT body cannot contain using declarations"
     );
-    vm.lexical_env = popped.outer().unwrap_or(popped);
+    vm.activation.lexical_env = popped.outer().unwrap_or(popped);
     Value::Undefined.bits()
 }
 
@@ -7021,9 +7048,9 @@ extern "C" fn enter_try(ctx: *mut c_void, handler: u64) -> u64 {
     let vm = unsafe { &mut *ctx.vm };
     vm.try_stack.push(crate::ir::TryFrame {
         handler: handler as usize,
-        saved_env: vm.lexical_env,
+        saved_env: vm.activation.lexical_env,
         env_depth: vm.env_stack.len(),
-        saved_strict: vm.strict,
+        saved_strict: vm.activation.strict,
     });
     Value::Undefined.bits()
 }
@@ -7033,7 +7060,7 @@ extern "C" fn exit_try(ctx: *mut c_void, ip: u64, after: u64, handler: u64) -> u
     let agent = unsafe { &mut *ctx.agent };
     let vm = unsafe { &mut *ctx.vm };
     let body = unsafe { &*ctx.body };
-    vm.ip = ip as usize;
+    vm.activation.ip = ip as usize;
     // The common `try`/`finally` exit: this handler's frame is the only one on
     // the stack, so the transfer leaves exactly it and the finally runs next —
     // `control_transfer` would scan the stack, find the same frame and take the
@@ -7068,7 +7095,7 @@ extern "C" fn return_control(ctx: *mut c_void, ip: u64, value: u64) -> u64 {
     let agent = unsafe { &mut *ctx.agent };
     let vm = unsafe { &mut *ctx.vm };
     let body = unsafe { &*ctx.body };
-    vm.ip = ip as usize;
+    vm.activation.ip = ip as usize;
     let result = vm.control_transfer(
         agent,
         body,
@@ -7084,7 +7111,7 @@ extern "C" fn break_control(ctx: *mut c_void, ip: u64, target: u64) -> u64 {
     let agent = unsafe { &mut *ctx.agent };
     let vm = unsafe { &mut *ctx.vm };
     let body = unsafe { &*ctx.body };
-    vm.ip = ip as usize;
+    vm.activation.ip = ip as usize;
     let result = vm.control_transfer(
         agent,
         body,
@@ -7100,7 +7127,7 @@ extern "C" fn continue_control(ctx: *mut c_void, ip: u64, target: u64) -> u64 {
     let agent = unsafe { &mut *ctx.agent };
     let vm = unsafe { &mut *ctx.vm };
     let body = unsafe { &*ctx.body };
-    vm.ip = ip as usize;
+    vm.activation.ip = ip as usize;
     let result = vm.control_transfer(
         agent,
         body,
@@ -7116,7 +7143,7 @@ extern "C" fn throw_control(ctx: *mut c_void, ip: u64, value: u64) -> u64 {
     let agent = unsafe { &mut *ctx.agent };
     let vm = unsafe { &mut *ctx.vm };
     let body = unsafe { &*ctx.body };
-    vm.ip = ip as usize;
+    vm.activation.ip = ip as usize;
     let result = vm.throw_machinery(agent, body, Value::from_bits(value));
     dispatch_result(ctx, vm, result)
 }
@@ -7126,7 +7153,7 @@ extern "C" fn finally_end(ctx: *mut c_void, ip: u64) -> u64 {
     let agent = unsafe { &mut *ctx.agent };
     let vm = unsafe { &mut *ctx.vm };
     let body = unsafe { &*ctx.body };
-    vm.ip = ip as usize;
+    vm.activation.ip = ip as usize;
     // Mirrors the interpreter's `FinallyEnd` handler: pop the pending
     // control, restore to its recorded environment, then re-apply it
     // (a pending throw routes through `throw_machinery` so a covering catch
@@ -7149,7 +7176,7 @@ extern "C" fn finally_end(ctx: *mut c_void, ip: u64) -> u64 {
         } = pending
     {
         vm.restore_env(env, depth);
-        vm.ip = after;
+        vm.activation.ip = after;
         return after as u64;
     }
     match pending {
@@ -7259,7 +7286,7 @@ extern "C" fn catch_bind(ctx: *mut c_void, step: u64) -> u64 {
     // binding, and declaration instantiation all allocate before it is stored.
     let mut thrown_roots = crux::heap::RootScope::new();
     thrown_roots.root_value(thrown);
-    let old_env = vm.lexical_env;
+    let old_env = vm.activation.lexical_env;
     let env = crate::env::new_declarative_environment(Some(old_env));
     // A certified body's closures resolve captures through the static
     // context chain (see the interpreter's `CatchBind` arm): its catch envs
@@ -7299,7 +7326,7 @@ extern "C" fn catch_bind(ctx: *mut c_void, step: u64) -> u64 {
                 param,
                 thrown,
                 Some(&param_env),
-                vm.strict,
+                vm.activation.strict,
             ) {
                 return slow_error(ctx, error);
             }
@@ -7314,11 +7341,11 @@ extern "C" fn catch_bind(ctx: *mut c_void, step: u64) -> u64 {
         declarative.mark_context_transparent();
     }
     if let Err(error) =
-        crate::eval::block_declaration_instantiation(agent, decls, &body_env, vm.strict)
+        crate::eval::block_declaration_instantiation(agent, decls, &body_env, vm.activation.strict)
     {
         return slow_error(ctx, error);
     }
-    vm.lexical_env = body_env;
+    vm.activation.lexical_env = body_env;
     vm.env_stack.push(body_env);
     // A certified body's catch parameter is a flat frame slot (the scope
     // scan allocates it): write the thrown value so the slot reads in the
@@ -7360,7 +7387,7 @@ extern "C" fn dispatch_error(ctx: *mut c_void, ip: u64) -> u64 {
         Ok(value) => value,
         Err(_) => crate::ir::error_message_value(&error),
     };
-    vm.ip = ip as usize;
+    vm.activation.ip = ip as usize;
     let result = vm.throw_machinery(agent, body, value);
     dispatch_result(ctx, vm, result)
 }
@@ -7370,8 +7397,8 @@ extern "C" fn dispatch_error(ctx: *mut c_void, ip: u64) -> u64 {
 extern "C" fn switch_disc(ctx: *mut c_void, value: u64) -> u64 {
     let ctx = unsafe { ctx_of(ctx) };
     let vm = unsafe { &mut *ctx.vm };
-    vm.switch_disc = Value::from_bits(value);
-    vm.switch_disc_set = true;
+    vm.activation.switch_disc = Value::from_bits(value);
+    vm.activation.switch_disc_set = true;
     Value::Undefined.bits()
 }
 
@@ -7379,7 +7406,7 @@ extern "C" fn switch_test(ctx: *mut c_void, case: u64, test: u64) -> u64 {
     let ctx = unsafe { ctx_of(ctx) };
     let vm = unsafe { &mut *ctx.vm };
     let test = Value::from_bits(test);
-    if !vm.switch_disc_set {
+    if !vm.activation.switch_disc_set {
         return slow_error(
             ctx,
             JsError::new(
@@ -7388,8 +7415,8 @@ extern "C" fn switch_test(ctx: *mut c_void, case: u64, test: u64) -> u64 {
             ),
         );
     };
-    if crux::ops::is_strictly_equal(&vm.switch_disc, &test) {
-        vm.ip = case as usize;
+    if crux::ops::is_strictly_equal(&vm.activation.switch_disc, &test) {
+        vm.activation.ip = case as usize;
         1
     } else {
         0
@@ -7650,7 +7677,7 @@ extern "C" fn yield_suspend(ctx: *mut c_void, sp: u64, value: u64, delegate: u64
         delegate: delegate != 0,
     });
     ctx.suspend_sp = sp;
-    vm.ip = ip as usize;
+    vm.activation.ip = ip as usize;
     DISPATCH_SUSPEND
 }
 
@@ -7661,7 +7688,7 @@ extern "C" fn await_suspend(ctx: *mut c_void, sp: u64, value: u64, ip: u64) -> u
     let vm = unsafe { &mut *ctx.vm };
     ctx.suspension = Some(crate::ir::Suspension::Await(Value::from_bits(value)));
     ctx.suspend_sp = sp;
-    vm.ip = ip as usize;
+    vm.activation.ip = ip as usize;
     DISPATCH_SUSPEND
 }
 
@@ -8067,7 +8094,7 @@ extern "C" fn create_arguments(ctx: *mut c_void, step: u64) -> u64 {
                 func,
                 args,
                 &formals,
-                vm.lexical_env,
+                vm.activation.lexical_env,
             ) {
                 Ok(value) => value,
                 Err(error) => return slow_error(ctx, error),
@@ -8671,7 +8698,7 @@ extern "C" fn resolve_super_ref_name(ctx: *mut c_void, name: u64) -> u64 {
             vm.var_ref_stack.push(crate::context::Reference {
                 base: crate::context::ReferenceBase::Value(base),
                 name: crux::property::PropertyKey::String(name as crux::AtomId),
-                strict: vm.strict,
+                strict: vm.activation.strict,
                 this_value: Some(this),
                 private_name: None,
             });
@@ -8695,7 +8722,7 @@ extern "C" fn resolve_super_ref_computed(ctx: *mut c_void, base: u64, key: u64) 
                 vm.var_ref_stack.push(crate::context::Reference {
                     base: crate::context::ReferenceBase::Value(base),
                     name: key,
-                    strict: vm.strict,
+                    strict: vm.activation.strict,
                     this_value: Some(this),
                     private_name: None,
                 });
@@ -8735,12 +8762,15 @@ extern "C" fn enter_per_iteration(ctx: *mut c_void, step: u64) -> u64 {
     // copied from the capture context's head slots, pushed on the env stack
     // so the loop's exit/break `LeaveBlock` pops it (later iterations
     // re-use `PerIteration`, whose copies come from the previous env).
-    let source = vm.body_context.unwrap_or(vm.lexical_env);
-    let env = match per_iteration_env(names, vm.lexical_env, source) {
+    let source = vm
+        .activation
+        .body_context
+        .unwrap_or(vm.activation.lexical_env);
+    let env = match per_iteration_env(names, vm.activation.lexical_env, source) {
         Ok(env) => env,
         Err(error) => return slow_error(ctx, error),
     };
-    vm.lexical_env = env;
+    vm.activation.lexical_env = env;
     vm.env_stack.push(env);
     Value::Undefined.bits()
 }
@@ -8754,7 +8784,7 @@ extern "C" fn per_iteration(ctx: *mut c_void, step: u64) -> u64 {
     // The per-iteration environment replaces the lexical environment
     // without joining the stack; the loop's exit restores the loop env
     // directly (spec 14.7.5.6 — the copies come from the previous env).
-    let last = vm.lexical_env;
+    let last = vm.activation.lexical_env;
     let outer = match last.outer() {
         Some(outer) => outer,
         None => {
@@ -8771,7 +8801,7 @@ extern "C" fn per_iteration(ctx: *mut c_void, step: u64) -> u64 {
         Ok(env) => env,
         Err(error) => return slow_error(ctx, error),
     };
-    vm.lexical_env = env;
+    vm.activation.lexical_env = env;
     Value::Undefined.bits()
 }
 
@@ -9498,7 +9528,11 @@ pub(crate) fn run_jit_body(
             leaf_gen: agent.leaf_gen,
             body: std::rc::Rc::as_ptr(ir),
             tail: false,
-            current_function: vm.current_function.map(|value| value.bits()).unwrap_or(0),
+            current_function: vm
+                .activation
+                .current_function
+                .map(|value| value.bits())
+                .unwrap_or(0),
             self_entry: if self_call_ok { info.entry as u64 } else { 0 },
             self_stack_usage: info.stack_usage as u64,
             self_inline_ok: self_call_ok && !info.deopts,
@@ -9627,7 +9661,7 @@ pub(crate) fn run_jit_body(
         if JIT_DEOPT_TRACE.load(std::sync::atomic::Ordering::Relaxed) {
             eprintln!(
                 "jit-deopt step={} depth={} caller_depth={} {}",
-                vm.ip,
+                vm.activation.ip,
                 depth,
                 agent.jit_depth,
                 deopt_body_id(ir)
@@ -9708,6 +9742,7 @@ pub(crate) fn run_jit_resume_loop(
     resume: crate::ir::Resume,
 ) -> Result<crate::ir::VmOutcome, JsError> {
     let suspended_at_delegate = vm
+        .activation
         .ip
         .checked_sub(1)
         .and_then(|ip| ir.steps.get(ip))
@@ -9859,7 +9894,11 @@ pub(crate) fn run_jit_resume(
         leaf_gen: agent.leaf_gen,
         body: std::rc::Rc::as_ptr(ir),
         tail: false,
-        current_function: vm.current_function.map(|value| value.bits()).unwrap_or(0),
+        current_function: vm
+            .activation
+            .current_function
+            .map(|value| value.bits())
+            .unwrap_or(0),
         self_entry: 0,
         self_stack_usage: 0,
         self_inline_ok: false,
@@ -9872,7 +9911,7 @@ pub(crate) fn run_jit_resume(
         suspend_sp: 0,
         global_bits: Value::Object(global).bits(),
         resume_kind: kind,
-        resume_ip: vm.ip,
+        resume_ip: vm.activation.ip,
         reg_resume: 0,
         resume_sp: (work_ptr as usize + sp_offset * std::mem::size_of::<Value>()) as u64,
         resume_value: resume_value.bits(),

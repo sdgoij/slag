@@ -5799,9 +5799,9 @@ mod tests {
         assert!(
             {
                 let level = run.levels.first().expect("the stop parked an activation");
-                level.vm.ip > 0
+                level.vm.activation.ip > 0
                     && matches!(
-                        level.body.steps[level.vm.ip - 1],
+                        level.body.steps[level.vm.activation.ip - 1],
                         crate::ir::Step::DebugCheck { .. }
                     )
             },

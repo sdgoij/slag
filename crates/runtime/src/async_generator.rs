@@ -1055,6 +1055,7 @@ fn resume_body(
             .take()
             .ok_or_else(|| JsError::new(ErrorKind::TypeError, "no suspended VM".into()))?;
         let suspended_at_delegate = vm
+            .activation
             .ip
             .checked_sub(1)
             .and_then(|ip| state.body.as_ref().and_then(|body| body.steps.get(ip)))

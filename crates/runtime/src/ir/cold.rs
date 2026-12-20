@@ -91,7 +91,7 @@ impl Vm {
                 if is_done {
                     self.async_for_of_stack.pop();
                     self.async_for_of_boundaries.pop();
-                    self.ip = *done;
+                    self.activation.ip = *done;
                 } else {
                     let value = iterator_result_value(agent, &result)?;
                     // The element value is already unwrapped upstream —
@@ -325,7 +325,7 @@ impl Vm {
                 // A `new` whose body will run on a `Vm` of its own can be
                 // parked and resumed, so this step declares it parkable, the
                 // same way `complete_call` declares a call.
-                let resumable = self.pause_ok && agent.pause_resumable_callee(&callee);
+                let resumable = self.activation.pause_ok && agent.pause_resumable_callee(&callee);
                 if resumable {
                     agent.set_pause_ticket(true);
                 }
@@ -514,7 +514,7 @@ impl Vm {
                 self.var_ref_stack.push(crate::context::Reference {
                     base: crate::context::ReferenceBase::Value(object),
                     name: PropertyKey::from_utf8(""),
-                    strict: self.strict,
+                    strict: self.activation.strict,
                     this_value: None,
                     private_name: Some(name_id),
                 });
@@ -525,7 +525,7 @@ impl Vm {
                 self.var_ref_stack.push(crate::context::Reference {
                     base: crate::context::ReferenceBase::Value(base),
                     name: PropertyKey::String(*name),
-                    strict: self.strict,
+                    strict: self.activation.strict,
                     this_value: Some(this),
                     private_name: None,
                 });
@@ -538,7 +538,7 @@ impl Vm {
                 self.var_ref_stack.push(crate::context::Reference {
                     base: crate::context::ReferenceBase::Value(base),
                     name: key,
-                    strict: self.strict,
+                    strict: self.activation.strict,
                     this_value: Some(this),
                     private_name: None,
                 });
@@ -614,7 +614,7 @@ impl Vm {
                 // The constructor pushed by `PushSuperCtor` before the args.
                 let super_ctor = self.pop();
                 roots.root_value(super_ctor);
-                let certified = self.body_context.is_some();
+                let certified = self.activation.body_context.is_some();
                 let new_target = if certified {
                     self.active_new_target()
                 } else {
@@ -651,7 +651,7 @@ impl Vm {
                 // activate them, so the heritage and computed names run
                 // with the class name in TDZ and `super`/private names
                 // visible (spec 15.7.14 steps 2-11).
-                let outer_env = self.lexical_env;
+                let outer_env = self.activation.lexical_env;
                 let class_env = new_declarative_environment(Some(outer_env));
                 // The class scope is installed on the running context and the
                 // class stack only below; binding creation, the private
@@ -687,14 +687,14 @@ impl Vm {
                     context.lexical_environment = class_env;
                     context.private_environment = Some(class_private_env);
                 }
-                self.lexical_env = class_env;
+                self.activation.lexical_env = class_env;
                 // A class definition is strict mode code (spec 15.2.1): the
                 // heritage and computed-name expressions must evaluate with
                 // `strict` on, even from a sloppy script. `ClassFinish` puts
                 // the enclosing strictness back (and the try machinery does so
                 // when one of those expressions throws).
-                let saved_strict = self.strict;
-                self.strict = true;
+                let saved_strict = self.activation.strict;
+                self.activation.strict = true;
                 self.ensure_cold().class_stack.push(ClassEvalState {
                     class_env,
                     class_private_env,
@@ -747,8 +747,8 @@ impl Vm {
                             "ClassFinish without a pending class".into(),
                         )
                     })?;
-                self.lexical_env = state.outer_env;
-                self.strict = state.saved_strict;
+                self.activation.lexical_env = state.outer_env;
+                self.activation.strict = state.saved_strict;
                 if let Ok(mut context) = agent.running_context_mut() {
                     context.lexical_environment = state.outer_env;
                     context.private_environment = state.outer_private_env;
@@ -785,7 +785,13 @@ impl Vm {
         match step {
             Step::Destructure { pattern } => {
                 let value = self.pop();
-                crate::binding::binding_initialization(agent, pattern, value, None, self.strict)?;
+                crate::binding::binding_initialization(
+                    agent,
+                    pattern,
+                    value,
+                    None,
+                    self.activation.strict,
+                )?;
                 self.stack.push(value);
             }
             Step::DestructureBegin => {
@@ -837,7 +843,7 @@ impl Vm {
             Step::DestructureUndef { use_default } => {
                 let value = self.pop();
                 if matches!(value.kind(), ValueKind::Undefined) {
-                    self.ip = *use_default;
+                    self.activation.ip = *use_default;
                 } else {
                     self.stack.push(value);
                 }
@@ -1121,7 +1127,7 @@ impl Vm {
                         cold.yield_star_stack.pop();
                     }
                     self.stack.push(value);
-                    self.ip = *done;
+                    self.activation.ip = *done;
                 } else {
                     // Spec 15.5.5: GeneratorYield(innerResult) yields the
                     // inner iterator result object itself, so the outer
@@ -1143,7 +1149,7 @@ impl Vm {
                         {
                             state.received = received;
                         }
-                        self.ip = *loop_top;
+                        self.activation.ip = *loop_top;
                     }
                     Some(ResumeAbrupt::Throw(value)) => {
                         let Some(state) = self.cold().and_then(|cold| cold.yield_star_stack.last())
@@ -1225,10 +1231,10 @@ impl Vm {
                                     cold.yield_star_stack.pop();
                                 }
                                 self.stack.push(value);
-                                self.ip = *done;
+                                self.activation.ip = *done;
                             } else {
                                 self.stack.push(inner);
-                                self.ip = *yield_at;
+                                self.activation.ip = *yield_at;
                             }
                         } else {
                             // No throw method: IteratorClose with a normal
@@ -1348,7 +1354,7 @@ impl Vm {
                                 }
                             } else {
                                 self.stack.push(inner);
-                                self.ip = *yield_at;
+                                self.activation.ip = *yield_at;
                             }
                         } else {
                             // No return method: the delegation completes
@@ -1443,7 +1449,7 @@ impl Vm {
                         // The loop's done case: the yield* expression
                         // completes with the value and the body continues.
                         self.stack.push(value);
-                        self.ip = *done;
+                        self.activation.ip = *done;
                     }
                 } else {
                     let value = match iterator_result_value(agent, &result) {
@@ -1471,7 +1477,7 @@ impl Vm {
                             state.received = received;
                             state.resumed_return = false;
                         }
-                        self.ip = *loop_top;
+                        self.activation.ip = *loop_top;
                     }
                     Some(ResumeAbrupt::Throw(value)) => {
                         let (iterator,) = {
@@ -1504,7 +1510,7 @@ impl Vm {
                                 iterator.iterator,
                                 &[value],
                             )?;
-                            self.ip = *inspect;
+                            self.activation.ip = *inspect;
                             return Ok(StepControl::Outcome(VmOutcome::Suspended(
                                 Suspension::Await(inner),
                             )));
@@ -1555,7 +1561,7 @@ impl Vm {
                                 iterator.iterator,
                                 &[value],
                             )?;
-                            self.ip = *inspect;
+                            self.activation.ip = *inspect;
                             return Ok(StepControl::Outcome(VmOutcome::Suspended(
                                 Suspension::Await(inner),
                             )));
@@ -1902,11 +1908,11 @@ impl Vm {
                 let object = self.pop();
                 object_method(
                     agent,
-                    self.lexical_env,
+                    self.activation.lexical_env,
                     &object,
                     PropertyKey::String(*name),
                     function,
-                    self.strict,
+                    self.activation.strict,
                 )?;
                 self.stack.push(object);
             }
@@ -1917,7 +1923,14 @@ impl Vm {
                 roots.root_value(object);
                 roots.root_value(key);
                 let key = crate::context::to_property_key(agent, &key)?;
-                object_method(agent, self.lexical_env, &object, key, function, self.strict)?;
+                object_method(
+                    agent,
+                    self.activation.lexical_env,
+                    &object,
+                    key,
+                    function,
+                    self.activation.strict,
+                )?;
                 self.stack.push(object);
             }
             Step::ObjectAccessorName {
@@ -1930,13 +1943,13 @@ impl Vm {
                 let object = self.pop();
                 object_accessor(
                     agent,
-                    self.lexical_env,
+                    self.activation.lexical_env,
                     &object,
                     PropertyKey::String(*name),
                     *get,
                     param.as_ref(),
                     body,
-                    self.strict,
+                    self.activation.strict,
                     *span,
                 )?;
                 self.stack.push(object);
@@ -1955,13 +1968,13 @@ impl Vm {
                 let key = crate::context::to_property_key(agent, &key)?;
                 object_accessor(
                     agent,
-                    self.lexical_env,
+                    self.activation.lexical_env,
                     &object,
                     key,
                     *get,
                     param.as_ref(),
                     body,
-                    self.strict,
+                    self.activation.strict,
                     *span,
                 )?;
                 self.stack.push(object);
@@ -1999,7 +2012,7 @@ impl Vm {
                         crux::object::typed_array_effective_length(slots) as f64,
                     ));
                 } else {
-                    self.ip = *target;
+                    self.activation.ip = *target;
                 }
             }
             // The dispatcher's or-pattern admits only this family's
@@ -2032,7 +2045,7 @@ impl Vm {
                 // module body defers, because resuming those would need
                 // state nobody kept. A run parked for a frame evaluation is
                 // not paused again.
-                if self.pause_ok && !agent.has_paused_run() {
+                if self.activation.pause_ok && !agent.has_paused_run() {
                     // A breakpoint outranks a step: a session that is
                     // stepping still stops where it asked to. The point is
                     // matched against the body's source identity, so a
@@ -2071,8 +2084,8 @@ impl Vm {
             Step::FusedStoreGlobal { name } => {
                 let value = self.pop();
                 self.store_global_value(agent, *name, value)?;
-                self.completion = value;
-                self.completion_is_empty = false;
+                self.activation.completion = value;
+                self.activation.completion_is_empty = false;
             }
             Step::LoadGlobal { name } => {
                 let value = self.load_global_value(agent, *name)?;
@@ -2086,9 +2099,9 @@ impl Vm {
                 // The certified store's target: resolve it before the RHS
                 // only when the chain is not clean (a `with`/outer
                 // binding), preserving the reference-before-RHS rule.
-                if !(body.env_constant && self.globals_unshadowed) {
+                if !(body.env_constant && self.activation.globals_unshadowed) {
                     let reference =
-                        crate::context::resolve_binding_atom(agent, *name, self.strict)?;
+                        crate::context::resolve_binding_atom(agent, *name, self.activation.strict)?;
                     self.var_ref_stack.push(reference);
                 }
             }
@@ -2099,7 +2112,7 @@ impl Vm {
                 // for a declarative cell). The value stays as the
                 // expression result.
                 let value = self.pop();
-                if body.env_constant && self.globals_unshadowed {
+                if body.env_constant && self.activation.globals_unshadowed {
                     self.store_ident_value(agent, *name, value, true)?;
                 } else if let Some(reference) = self.var_ref_stack.pop() {
                     crate::context::put_value(agent, &reference, value)?;
@@ -2195,7 +2208,7 @@ impl Vm {
                 // recorded value (the frame-slot model creates no FunctionEnv
                 // to carry it); the env path reads the running this-environment's
                 // binding.
-                let value = if self.body_context.is_some() {
+                let value = if self.activation.body_context.is_some() {
                     self.active_new_target()
                 } else {
                     get_new_target(agent)?
@@ -2282,7 +2295,8 @@ impl Vm {
                 }
             }
             Step::ResolveVarIdent { name } => {
-                let reference = crate::context::resolve_binding_atom(agent, *name, self.strict)?;
+                let reference =
+                    crate::context::resolve_binding_atom(agent, *name, self.activation.strict)?;
                 self.var_ref_stack.push(reference);
             }
             Step::ResolveMemberRefComputed => {
@@ -2296,7 +2310,8 @@ impl Vm {
                     return Err(nullish_error("Cannot convert undefined or null to object"));
                 }
                 let key = crate::context::to_property_key(agent, &key)?;
-                let reference = member_reference(&object, &PropertyKeyName::Key(key), self.strict);
+                let reference =
+                    member_reference(&object, &PropertyKeyName::Key(key), self.activation.strict);
                 self.var_ref_stack.push(reference);
             }
             Step::PutVarReference => {
@@ -2370,31 +2385,34 @@ impl Vm {
                     crate::eval::DisposalKind::Sync
                 };
                 let resource = crate::eval::create_disposable_resource(agent, &value, kind)?;
-                self.lexical_env.add_disposable_resource(resource);
+                self.activation
+                    .lexical_env
+                    .add_disposable_resource(resource);
                 crate::binding::binding_initialization(
                     agent,
                     pattern,
                     value,
-                    Some(&self.lexical_env),
-                    self.strict,
+                    Some(&self.activation.lexical_env),
+                    self.activation.strict,
                 )?;
                 self.stack.push(value);
             }
             Step::SetChainShort => {
-                self.chain_short = true;
+                self.activation.chain_short = true;
             }
             Step::ClearChainShort => {
-                self.chain_short = false;
+                self.activation.chain_short = false;
             }
             Step::JumpIfChainShort(target) => {
-                if self.chain_short {
-                    self.ip = *target;
+                if self.activation.chain_short {
+                    self.activation.ip = *target;
                 }
             }
             Step::UpdateIdent { name, op, prefix } => {
                 let old = self.pop();
                 let (old_numeric, new) = update_value(agent, op, &old)?;
-                let reference = crate::context::resolve_binding_atom(agent, *name, self.strict)?;
+                let reference =
+                    crate::context::resolve_binding_atom(agent, *name, self.activation.strict)?;
                 crate::context::put_value(agent, &reference, new)?;
                 self.stack.push(if *prefix { new } else { old_numeric });
             }
@@ -2409,13 +2427,14 @@ impl Vm {
                 let key = crate::context::to_property_key(agent, &key)?;
                 crate::context::put_value(
                     agent,
-                    &member_reference(&object, &PropertyKeyName::Key(key), self.strict),
+                    &member_reference(&object, &PropertyKeyName::Key(key), self.activation.strict),
                     new,
                 )?;
                 self.stack.push(if *prefix { new } else { old_numeric });
             }
             Step::DeleteIdent { name } => {
-                let reference = crate::context::resolve_binding_atom(agent, *name, self.strict)?;
+                let reference =
+                    crate::context::resolve_binding_atom(agent, *name, self.activation.strict)?;
                 let deleted = crate::context::delete_property_or_throw(agent, &reference)?;
                 self.stack.push(Value::Boolean(deleted));
             }
@@ -2429,7 +2448,7 @@ impl Vm {
                 let reference = crate::context::Reference {
                     base: crate::context::ReferenceBase::Value(object),
                     name: key,
-                    strict: self.strict,
+                    strict: self.activation.strict,
                     this_value: None,
                     private_name: None,
                 };
@@ -2443,7 +2462,8 @@ impl Vm {
             Step::TypeofIdent { name } => {
                 // spec 13.5.3.2 step 1: an unresolvable reference is
                 // "undefined", not a ReferenceError.
-                let reference = crate::context::resolve_binding_atom(agent, *name, self.strict)?;
+                let reference =
+                    crate::context::resolve_binding_atom(agent, *name, self.activation.strict)?;
                 let value = match &reference.base {
                     crate::context::ReferenceBase::Unresolvable => Value::Undefined,
                     _ => crate::context::get_value(agent, &reference)?,
@@ -2479,8 +2499,10 @@ impl Vm {
                 }
             }
             Step::SaveCompletion { handler } => {
-                self.completion_stack
-                    .push((self.completion, self.completion_is_empty));
+                self.completion_stack.push((
+                    self.activation.completion,
+                    self.activation.completion_is_empty,
+                ));
                 // The finally's own evaluation may override the pending it is
                 // draining (a `return`/`throw` inside it pops the record); if
                 // that transfer is then contained by a loop that lives inside
@@ -2506,8 +2528,8 @@ impl Vm {
             }
             Step::RestoreCompletion { handler } => {
                 if let Some((value, empty)) = self.completion_stack.pop() {
-                    self.completion = value;
-                    self.completion_is_empty = empty;
+                    self.activation.completion = value;
+                    self.activation.completion_is_empty = empty;
                 }
                 let removed = self.cold_mut().and_then(|cold| {
                     cold.pending_saves
@@ -2539,67 +2561,67 @@ impl Vm {
                     CompoundRhs::Imm(imm) => Value::Number(*imm),
                     CompoundRhs::Slot(rhs_slot) => *self.frame_get(*rhs_slot),
                     CompoundRhs::Global(name) => self.load_global_value(agent, *name)?,
-                    CompoundRhs::Counter => Value::Number(self.loop_counter),
+                    CompoundRhs::Counter => Value::Number(self.activation.loop_counter),
                 };
                 let value = Self::binary_inline(agent, *op, &left, &right)?;
                 *self.frame_get_mut(*slot) = value;
             }
             Step::JumpIfLtImm { slot, imm, target } => {
-                if *target < self.ip && track_work {
+                if *target < self.activation.ip && track_work {
                     self.note_loop_work(body, work_limit, work_step);
                 }
                 self.jump_if_rel_imm(agent, BinaryOp::LessThan, *slot, *imm, *target)?
             }
             Step::JumpIfEqImm { slot, imm, target } => {
-                if *target < self.ip && track_work {
+                if *target < self.activation.ip && track_work {
                     self.note_loop_work(body, work_limit, work_step);
                 }
                 self.jump_if_strict_eq_imm(*slot, *imm, false, *target)?
             }
             Step::JumpIfNeqImm { slot, imm, target } => {
-                if *target < self.ip && track_work {
+                if *target < self.activation.ip && track_work {
                     self.note_loop_work(body, work_limit, work_step);
                 }
                 self.jump_if_strict_eq_imm(*slot, *imm, true, *target)?
             }
             Step::JumpIfLeImm { slot, imm, target } => {
-                if *target < self.ip && track_work {
+                if *target < self.activation.ip && track_work {
                     self.note_loop_work(body, work_limit, work_step);
                 }
                 self.jump_if_rel_imm(agent, BinaryOp::LessEqual, *slot, *imm, *target)?
             }
             Step::JumpIfGtImm { slot, imm, target } => {
-                if *target < self.ip && track_work {
+                if *target < self.activation.ip && track_work {
                     self.note_loop_work(body, work_limit, work_step);
                 }
                 self.jump_if_rel_imm(agent, BinaryOp::GreaterThan, *slot, *imm, *target)?
             }
             Step::JumpIfGeImm { slot, imm, target } => {
-                if *target < self.ip && track_work {
+                if *target < self.activation.ip && track_work {
                     self.note_loop_work(body, work_limit, work_step);
                 }
                 self.jump_if_rel_imm(agent, BinaryOp::GreaterEqual, *slot, *imm, *target)?
             }
             Step::JumpIfLtGlobalImm { name, imm, target } => {
-                if *target < self.ip && track_work {
+                if *target < self.activation.ip && track_work {
                     self.note_loop_work(body, work_limit, work_step);
                 }
                 self.jump_if_rel_global(agent, BinaryOp::LessThan, *name, *imm, *target)?
             }
             Step::JumpIfLeGlobalImm { name, imm, target } => {
-                if *target < self.ip && track_work {
+                if *target < self.activation.ip && track_work {
                     self.note_loop_work(body, work_limit, work_step);
                 }
                 self.jump_if_rel_global(agent, BinaryOp::LessEqual, *name, *imm, *target)?
             }
             Step::JumpIfGtGlobalImm { name, imm, target } => {
-                if *target < self.ip && track_work {
+                if *target < self.activation.ip && track_work {
                     self.note_loop_work(body, work_limit, work_step);
                 }
                 self.jump_if_rel_global(agent, BinaryOp::GreaterThan, *name, *imm, *target)?
             }
             Step::JumpIfGeGlobalImm { name, imm, target } => {
-                if *target < self.ip && track_work {
+                if *target < self.activation.ip && track_work {
                     self.note_loop_work(body, work_limit, work_step);
                 }
                 self.jump_if_rel_global(agent, BinaryOp::GreaterEqual, *name, *imm, *target)?
@@ -2610,7 +2632,7 @@ impl Vm {
                 limit,
                 target,
             } => {
-                if *target < self.ip && track_work {
+                if *target < self.activation.ip && track_work {
                     self.note_loop_work(body, work_limit, work_step);
                 }
                 self.jump_if_rel_limit(agent, *op, *slot, *limit, *target)?
@@ -2673,7 +2695,7 @@ impl Vm {
                     }
                 }
                 if !ok {
-                    self.ip = *target;
+                    self.activation.ip = *target;
                 }
             }
             Step::HoistGlobalGuard { reads, env, target } => {
@@ -2681,7 +2703,7 @@ impl Vm {
                 // with a non-object value is loop-invariant. An `Env` read
                 // also needs the body's globals to be unshadowed, exactly
                 // the `LoadIdent` fast-path gate.
-                let mut ok = !(*env) || self.globals_unshadowed;
+                let mut ok = !(*env) || self.activation.globals_unshadowed;
                 if ok {
                     for (name, hoist_slot) in reads {
                         match self.try_global_cell_read(agent, *name) {
@@ -2696,7 +2718,7 @@ impl Vm {
                     }
                 }
                 if !ok {
-                    self.ip = *target;
+                    self.activation.ip = *target;
                 }
             }
             Step::BuilderBind { slot } => {
@@ -2718,16 +2740,16 @@ impl Vm {
                     value.is_number(),
                     "the acc-path counter store is gated to a Number"
                 );
-                self.loop_counter = value.as_number().unwrap_or(0.0);
+                self.activation.loop_counter = value.as_number().unwrap_or(0.0);
             }
             Step::IncAcc => {
                 // The field is a raw f64 holding a Number (the acc-path
                 // gates admit only Number inits/stores) — plain float
                 // arithmetic, no Value round-trip.
-                self.loop_counter += 1.0;
+                self.activation.loop_counter += 1.0;
             }
             Step::DecAcc => {
-                self.loop_counter -= 1.0;
+                self.activation.loop_counter -= 1.0;
             }
             Step::StoreContextSlot { depth, index } => {
                 let value = self.pop();
@@ -2785,20 +2807,20 @@ impl Vm {
             Step::JumpIfTrue(target) => {
                 let value = self.pop();
                 if truthy(&value) {
-                    if *target < self.ip && track_work {
+                    if *target < self.activation.ip && track_work {
                         self.note_loop_work(body, work_limit, work_step);
                     }
-                    self.ip = *target;
+                    self.activation.ip = *target;
                 }
             }
             Step::JumpIfFalseKeep(target) => {
                 let value = self.pop();
                 if !truthy(&value) {
                     self.stack.push(value);
-                    if *target < self.ip && track_work {
+                    if *target < self.activation.ip && track_work {
                         self.note_loop_work(body, work_limit, work_step);
                     }
-                    self.ip = *target;
+                    self.activation.ip = *target;
                 } else {
                     // The left operand is not the result: leave it for the
                     // following Pop to discard (it was already popped).
@@ -2809,20 +2831,20 @@ impl Vm {
                 let value = self.pop();
                 if is_nullish(&value) {
                     self.stack.push(value);
-                    if *target < self.ip && track_work {
+                    if *target < self.activation.ip && track_work {
                         self.note_loop_work(body, work_limit, work_step);
                     }
-                    self.ip = *target;
+                    self.activation.ip = *target;
                 }
             }
             Step::JumpIfNotNullishKeep(target) => {
                 let value = self.pop();
                 if !is_nullish(&value) {
                     self.stack.push(value);
-                    if *target < self.ip && track_work {
+                    if *target < self.activation.ip && track_work {
                         self.note_loop_work(body, work_limit, work_step);
                     }
-                    self.ip = *target;
+                    self.activation.ip = *target;
                 } else {
                     self.stack.push(value);
                 }
@@ -2886,7 +2908,7 @@ impl Vm {
                     // are all unobservable — skip them. A strict body keeps
                     // the store: a strict-mode assignment to a non-writable
                     // global throws whatever the value is.
-                    if !self.strict
+                    if !self.activation.strict
                         && let Some(current) = self.try_global_var_cell_read(agent, name)
                         && current.bits() == value.bits()
                     {
@@ -2915,15 +2937,19 @@ impl Vm {
                 let StmtKind::FunctionDecl(function) = &stmt.kind else {
                     unreachable!("FunctionDecl step carries a function declaration");
                 };
-                if function.statement_position && !self.strict {
+                if function.statement_position && !self.activation.strict {
                     crate::eval::eval_statement_position_function(
                         agent,
                         function,
                         stmt,
-                        self.strict,
+                        self.activation.strict,
                     )?;
                 } else {
-                    crate::eval::eval_function_declaration(agent, function, self.strict)?;
+                    crate::eval::eval_function_declaration(
+                        agent,
+                        function,
+                        self.activation.strict,
+                    )?;
                 }
             }
             Step::FunctionDeclInit {
@@ -2946,7 +2972,7 @@ impl Vm {
                     agent,
                     function,
                     env,
-                    self.strict,
+                    self.activation.strict,
                     outer_chain.clone(),
                     per_iteration_chain.clone(),
                     false,
@@ -2970,15 +2996,18 @@ impl Vm {
                     agent,
                     pattern,
                     value,
-                    Some(&self.lexical_env),
-                    self.strict,
+                    Some(&self.activation.lexical_env),
+                    self.activation.strict,
                 )?;
                 self.stack.push(value);
             }
             Step::ResolveMemberRefName { name } => {
                 let object = self.pop();
-                let reference =
-                    member_reference(&object, &PropertyKeyName::Name(*name), self.strict);
+                let reference = member_reference(
+                    &object,
+                    &PropertyKeyName::Name(*name),
+                    self.activation.strict,
+                );
                 self.var_ref_stack.push(reference);
             }
             Step::SetFunctionName { name } => {
@@ -3012,7 +3041,11 @@ impl Vm {
                 let (old_numeric, new) = update_value(agent, op, &old)?;
                 crate::context::put_value(
                     agent,
-                    &member_reference(&object, &PropertyKeyName::Name(*name), self.strict),
+                    &member_reference(
+                        &object,
+                        &PropertyKeyName::Name(*name),
+                        self.activation.strict,
+                    ),
                     new,
                 )?;
                 self.stack.push(if *prefix { new } else { old_numeric });
@@ -3025,7 +3058,7 @@ impl Vm {
                 let reference = crate::context::Reference {
                     base: crate::context::ReferenceBase::Value(object),
                     name: PropertyKey::String(*name),
-                    strict: self.strict,
+                    strict: self.activation.strict,
                     this_value: None,
                     private_name: None,
                 };
@@ -3033,9 +3066,9 @@ impl Vm {
                 self.stack.push(Value::Boolean(deleted));
             }
             Step::EnterBlock { decls } => {
-                let old_env = self.lexical_env;
+                let old_env = self.activation.lexical_env;
                 let env = new_declarative_environment(Some(old_env));
-                block_declaration_instantiation(agent, decls, &env, self.strict)?;
+                block_declaration_instantiation(agent, decls, &env, self.activation.strict)?;
                 // A certified body's closures resolve captured bindings
                 // through the static context chain, not these envs (the
                 // flat slot/context layout is authoritative), so the
@@ -3049,7 +3082,7 @@ impl Vm {
                 {
                     declarative.mark_context_transparent();
                 }
-                self.lexical_env = env;
+                self.activation.lexical_env = env;
                 self.env_stack.push(env);
             }
             Step::LeaveBlock => {
@@ -3065,9 +3098,9 @@ impl Vm {
                 // Restore to the popped environment's outer, which may
                 // differ from the stack's previous entry (per-iteration
                 // environments live outside the stack).
-                self.lexical_env = popped.outer().unwrap_or(popped);
+                self.activation.lexical_env = popped.outer().unwrap_or(popped);
                 if !resources.is_empty() {
-                    let completion = Completion::Normal(self.completion);
+                    let completion = Completion::Normal(self.activation.completion);
                     if let Some(outcome) = self.start_scope_disposal(
                         agent,
                         body,
@@ -3080,12 +3113,12 @@ impl Vm {
                 }
             }
             Step::EnterIterTdzEnv { names } => {
-                let old_env = self.lexical_env;
+                let old_env = self.activation.lexical_env;
                 let env = new_declarative_environment(Some(old_env));
                 for name in names {
                     env.create_mutable_binding(name, false)?;
                 }
-                self.lexical_env = env;
+                self.activation.lexical_env = env;
                 self.env_stack.push(env);
             }
             Step::LeaveIterTdzEnv => {
@@ -3095,7 +3128,7 @@ impl Vm {
                         "LeaveIterTdzEnv without an environment".into(),
                     )
                 })?;
-                self.lexical_env = popped.outer().unwrap_or(popped);
+                self.activation.lexical_env = popped.outer().unwrap_or(popped);
             }
             Step::EnterWith => {
                 let object = self.pop();
@@ -3107,13 +3140,16 @@ impl Vm {
                         "Cannot use 'with' on a non-object value".into(),
                     )
                 })?;
-                let with_env =
-                    crate::env::new_object_environment(obj, true, Some(self.lexical_env));
-                self.lexical_env = with_env;
+                let with_env = crate::env::new_object_environment(
+                    obj,
+                    true,
+                    Some(self.activation.lexical_env),
+                );
+                self.activation.lexical_env = with_env;
                 self.env_stack.push(with_env);
             }
             Step::PerIteration { names } => {
-                let last = self.lexical_env;
+                let last = self.activation.lexical_env;
                 let outer = last.outer().ok_or_else(|| {
                     JsError::new(
                         ErrorKind::ReferenceError,
@@ -3127,7 +3163,7 @@ impl Vm {
                 if let EnvRecord::Declarative(declarative) = &*env {
                     declarative.mark_context_transparent();
                 }
-                self.lexical_env = env;
+                self.activation.lexical_env = env;
             }
             Step::EnterPerIteration { names } => {
                 // Cut 3 continuation (per-iteration loop heads): the
@@ -3137,16 +3173,19 @@ impl Vm {
                 // `LeaveBlock` pops it and restores the capture context.
                 // Later iterations re-use `PerIteration` above (the
                 // copies then come from the previous per-iteration env).
-                let source = self.body_context.unwrap_or(self.lexical_env);
+                let source = self
+                    .activation
+                    .body_context
+                    .unwrap_or(self.activation.lexical_env);
                 let env = crate::env::new_per_iteration_environment(
-                    Some(self.lexical_env),
+                    Some(self.activation.lexical_env),
                     &source,
                     names,
                 )?;
                 if let EnvRecord::Declarative(declarative) = &*env {
                     declarative.mark_context_transparent();
                 }
-                self.lexical_env = env;
+                self.activation.lexical_env = env;
                 self.env_stack.push(env);
             }
             Step::LoadPerIteration { depth, index } => {
@@ -3182,7 +3221,7 @@ impl Vm {
                 self.stack.push(if *prefix { new } else { old_numeric });
             }
             Step::EnterLoopEnv { kind, decls } => {
-                let old_env = self.lexical_env;
+                let old_env = self.activation.lexical_env;
                 let env = new_declarative_environment(Some(old_env));
                 // The head initializers (evaluated through the tree-walker)
                 // run with the loop env active: a closure they create
@@ -3190,7 +3229,7 @@ impl Vm {
                 // (spec 14.7.4.2 — the loop env is the running
                 // execution context's environment while the declarations
                 // initialize).
-                self.lexical_env = env;
+                self.activation.lexical_env = env;
                 self.env_stack.push(env);
                 if let Ok(mut context) = agent.running_context_mut() {
                     context.lexical_environment = env;
@@ -3211,7 +3250,9 @@ impl Vm {
                             }
                         }
                         let value = match &decl.init {
-                            Some(init) => crate::expr::eval_expr(agent, init, self.strict)?,
+                            Some(init) => {
+                                crate::expr::eval_expr(agent, init, self.activation.strict)?
+                            }
                             None => Value::Undefined,
                         };
                         // A `using` head registers the disposable resource
@@ -3235,7 +3276,7 @@ impl Vm {
                             &decl.pattern,
                             value,
                             Some(&env),
-                            self.strict,
+                            self.activation.strict,
                         )?;
                     }
                     Ok(())
@@ -3281,7 +3322,7 @@ impl Vm {
                             func,
                             args,
                             &formals,
-                            self.lexical_env,
+                            self.activation.lexical_env,
                         )?
                     }
                     None => crate::function::create_unmapped_arguments_object(agent, args)?,
@@ -3291,7 +3332,7 @@ impl Vm {
                 // this activation's object from its execution context. A leaf
                 // run pushes no context of its own — skip the record when the
                 // running context still names a caller.
-                let owns_context = self.current_function.is_some_and(|current| {
+                let owns_context = self.activation.current_function.is_some_and(|current| {
                     agent
                         .running_context()
                         .ok()
@@ -3360,7 +3401,7 @@ impl Vm {
                             // advanced past this step, so re-enter the
                             // CatchBind step on resume to bind the
                             // parameter with the folded value.
-                            self.ip -= 1;
+                            self.activation.ip -= 1;
                             return Ok(StepControl::Outcome(outcome));
                         }
                     } else {
@@ -3372,7 +3413,7 @@ impl Vm {
                 // completion; that value is a Rust local across the catch-env
                 // creation and parameter binding below, so root it too.
                 thrown_roots.root_value(thrown);
-                let old_env = self.lexical_env;
+                let old_env = self.activation.lexical_env;
                 let env = new_declarative_environment(Some(old_env));
                 // The catch parameter binds in its own environment, so a
                 // default initializer's closure captures the parameter
@@ -3420,7 +3461,7 @@ impl Vm {
                             param,
                             thrown,
                             Some(&param_env),
-                            self.strict,
+                            self.activation.strict,
                         )?;
                         self.env_stack.push(param_env);
                         new_declarative_environment(Some(param_env))
@@ -3432,8 +3473,8 @@ impl Vm {
                 {
                     declarative.mark_context_transparent();
                 }
-                block_declaration_instantiation(agent, decls, &body_env, self.strict)?;
-                self.lexical_env = body_env;
+                block_declaration_instantiation(agent, decls, &body_env, self.activation.strict)?;
+                self.activation.lexical_env = body_env;
                 self.env_stack.push(body_env);
                 // A certified body's catch parameter lives in a flat frame
                 // slot (the scope scan allocates it; a captured or

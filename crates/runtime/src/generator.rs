@@ -633,7 +633,7 @@ fn start_body(
     })?;
     agent.roots.execution_context_stack.push(context);
     let mut vm = Vm::new(body_env, data.strict);
-    vm.current_function = Some(Value::Function(function_handle));
+    vm.activation.current_function = Some(Value::Function(function_handle));
     state.body = Some(body.clone());
     state.vm = Some(vm);
     let outcome = {
@@ -653,8 +653,8 @@ fn start_body(
                 Some(capture) => capture,
                 None => data.environment,
             };
-            vm.body_context = Some(capture);
-            vm.lexical_env = capture;
+            vm.activation.body_context = Some(capture);
+            vm.activation.lexical_env = capture;
             if let Some(context) = state.context.as_mut() {
                 context.lexical_environment = capture;
             }
@@ -711,6 +711,7 @@ fn resume_body(
             // compiled resume re-derives it), so it is not computed on the
             // machine-code path.
             let suspended_at_delegate = vm
+                .activation
                 .ip
                 .checked_sub(1)
                 .and_then(|ip| body.steps.get(ip))
@@ -803,7 +804,7 @@ fn finish_resume(
                 // spec 27.4.2.1 step 4.j: the generator body's `using` resources
                 // are disposed when the body completes (implicit or explicit
                 // return), even on an abrupt completion.
-                let env = state.vm.as_ref().map(|vm| vm.lexical_env);
+                let env = state.vm.as_ref().map(|vm| vm.activation.lexical_env);
                 state.vm = None;
                 state.context = None;
                 state.body_env = None;

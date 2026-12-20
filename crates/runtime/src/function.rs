@@ -4417,7 +4417,7 @@ fn run_compiled_body(
     };
     // The declaring call step said this activation can be parked and resumed
     // (see `Agent::pause_resumable_call`); nothing else can be.
-    vm.pause_ok = agent.take_pause_ticket().unwrap_or(false);
+    vm.activation.pause_ok = agent.take_pause_ticket().unwrap_or(false);
     let result = {
         let _p = phases::call_enter(phases::CALL_BODY);
         run_compiled_body_on(
@@ -4480,7 +4480,7 @@ pub(crate) fn run_compiled_body_on(
     // `TailCallSelfCheck` compares the resolved callee against it to
     // recognize a global-name self-tail-call. Updated by
     // `tail_prepare_ordinary` when a tail call replaces the frame.
-    vm.current_function = Some(function_value);
+    vm.activation.current_function = Some(function_value);
     // Cut 45: the running body — reassigned when a compiled body's tail call
     // replaces the frame (the loop below re-enters with the new body).
     let mut ir = ir.clone();
@@ -4488,7 +4488,7 @@ pub(crate) fn run_compiled_body_on(
     // capture context is fixed for the run — the per-iteration loop
     // machinery copies fresh head bindings from it.
     if ir.scope.is_some() {
-        vm.body_context = Some(body_env);
+        vm.activation.body_context = Some(body_env);
     }
     // A certified body with no bindings (frame_size 0) never reads the
     // frame — `Vm::new` already left the inline buffer in place — so the
@@ -5131,12 +5131,12 @@ fn ordinary_construct(
             let mut vm = agent.take_vm(body_env, strict);
             // Only a `new` the declaring step could resume declares the body
             // parkable (`Agent::pause_resumable_callee`); nothing else can be.
-            vm.pause_ok = agent.take_pause_ticket().unwrap_or(false);
+            vm.activation.pause_ok = agent.take_pause_ticket().unwrap_or(false);
             // Closures created inside the body record the running context's
             // lexical env (the capture context pushed above), so a depth-0
             // static context-chain read lands on the right context.
-            vm.body_context = Some(body_env);
-            vm.lexical_env = body_env;
+            vm.activation.body_context = Some(body_env);
+            vm.activation.lexical_env = body_env;
             // Carve the activation's frame in one pass: the constructed
             // `this` lands in its slot, the arguments become the recorded
             // stack range (only copied when the body observes `arguments`),
@@ -5337,14 +5337,14 @@ fn ordinary_construct(
                 let mut vm = agent.take_vm(body_env, data.strict);
                 // Only a `new` the declaring step could resume declares the body
                 // parkable (`Agent::pause_resumable_callee`).
-                vm.pause_ok = agent.take_pause_ticket().unwrap_or(false);
+                vm.activation.pause_ok = agent.take_pause_ticket().unwrap_or(false);
                 // Cut 3 continuation (nested context chains): a certified
                 // body's static context-chain reads resolve against its
                 // captured environment (its own capture context when it has
                 // one, the enclosing body's context otherwise) — the running
                 // env at construct can be an unrelated caller.
                 if ir.scope.is_some() {
-                    vm.body_context = Some(data.environment);
+                    vm.activation.body_context = Some(data.environment);
                     // Closures created inside the certified body record the
                     // running context's lexical environment; the empty
                     // lexical env `function_declaration_instantiation`
@@ -5355,7 +5355,7 @@ fn ordinary_construct(
                     // (closures reading them bail the scan), so the
                     // function's captured environment is the right base for
                     // both the VM walk and the execution context.
-                    vm.lexical_env = data.environment;
+                    vm.activation.lexical_env = data.environment;
                     agent.running_context_mut()?.lexical_environment = data.environment;
                 }
                 // Carve the frame in one pass (this slot, params, TDZ,

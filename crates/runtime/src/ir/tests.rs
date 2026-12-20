@@ -187,12 +187,12 @@ fn a_nested_run_restores_the_callers_globals_unshadowed() {
     // would otherwise take the pop path at `StoreIdent` and fail with
     // "StoreIdent without a resolution".
     let mut vm = Vm::new(crate::env::new_declarative_environment(None), false);
-    vm.globals_unshadowed = true;
+    vm.activation.globals_unshadowed = true;
     let scratch = vm.save_scratch();
-    vm.globals_unshadowed = false;
+    vm.activation.globals_unshadowed = false;
     vm.restore_scratch(scratch);
     assert!(
-        vm.globals_unshadowed,
+        vm.activation.globals_unshadowed,
         "restore_scratch must return the caller's globals_unshadowed verdict"
     );
 }

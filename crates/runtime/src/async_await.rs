@@ -310,12 +310,12 @@ pub fn call_async_function(
             // Cut 61: the certified super machinery resolves the home object
             // and this slot through `current_function` — set it for the whole
             // run (a certified async method can use `super`).
-            vm.current_function = Some(function_value);
+            vm.activation.current_function = Some(function_value);
             let outcome = if body.scope.is_some() {
                 // A certified body: fill the frame (params from the call's
                 // args, the this slot) and the capture context, then run the
                 // compiled machine code (looping on tail replacements).
-                vm.body_context = Some(run_env);
+                vm.activation.body_context = Some(run_env);
                 if let Some(scope) = &body.scope {
                     vm.setup_certified_frame(scope, args, bound_this);
                 }
@@ -673,7 +673,7 @@ fn settle_async_completion(
         roots.root_value(state.reject);
         roots.root(&state.context);
         if let Some(vm) = state.vm.as_ref() {
-            roots.root_box(vm.lexical_env);
+            roots.root_box(vm.activation.lexical_env);
         }
     }
     // The completion (a `throw`'s value, or a `return`'s) is a Rust local across
@@ -689,10 +689,9 @@ fn settle_async_completion(
     release_resume_handlers(agent, state);
     let resources = {
         let state = state.borrow();
-        state
-            .vm
-            .as_ref()
-            .map_or_else(Vec::new, |vm| vm.lexical_env.drain_disposable_resources())
+        state.vm.as_ref().map_or_else(Vec::new, |vm| {
+            vm.activation.lexical_env.drain_disposable_resources()
+        })
     };
     let result = if resources.is_empty() {
         settle_async(agent, state, completion).map(|_| ())

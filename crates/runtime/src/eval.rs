@@ -87,7 +87,7 @@ pub fn eval_program(
     // Only a starter that can park and resume this activation declares it
     // parkable (`script_evaluation`'s ticket); a direct eval's body takes no
     // ticket and therefore defers every stop inside it.
-    vm.pause_ok = agent.take_pause_ticket().unwrap_or(false);
+    vm.activation.pause_ok = agent.take_pause_ticket().unwrap_or(false);
     // Cut 16: a slotified script's declared vars live in the frame — the
     // prologue already loaded them from the global object, so no argument
     // copies are needed.
@@ -145,7 +145,7 @@ fn finish_script_run(
     context: crate::context::ExecutionContext,
     outcome: Result<crate::ir::VmOutcome, JsError>,
 ) -> Result<Value, JsError> {
-    let env = vm.lexical_env;
+    let env = vm.activation.lexical_env;
     let completion = match outcome {
         Ok(crate::ir::VmOutcome::Completed(completion)) => {
             // Cut 65: a compiled script falls off the end with the machine
@@ -159,10 +159,10 @@ fn finish_script_run(
             // The interpreter fallback (`vm.start`) never produces a `Return`.
             match completion {
                 crate::flow::Completion::Return(_) => {
-                    if vm.completion_is_empty {
+                    if vm.activation.completion_is_empty {
                         crate::flow::Completion::Empty
                     } else {
-                        crate::flow::Completion::Normal(vm.completion)
+                        crate::flow::Completion::Normal(vm.activation.completion)
                     }
                 }
                 other => other,
@@ -274,7 +274,7 @@ pub fn resume_paused(agent: &mut Agent) -> Result<Value, JsError> {
             kind,
         } = level;
         // Every parked activation was parkable when it stopped, so it still is.
-        vm.pause_ok = true;
+        vm.activation.pause_ok = true;
         agent.set_level_depth(depth);
         match delivery.take() {
             None => {}
@@ -482,7 +482,7 @@ pub fn evaluate_paused_at(agent: &mut Agent, level: usize, source: &str) -> Resu
             level.context.clone(),
             level.body.scope.clone(),
             level.vm.frame_values(),
-            level.vm.strict,
+            level.vm.activation.strict,
         )
     };
     let Some(scope) = scope else {
