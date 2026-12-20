@@ -9097,6 +9097,27 @@ fn note_body_use(body: &CompiledBody) {
 /// so a session cannot filter afterwards; it has to prevent compilation. This is
 /// the same reason V8 disables optimization under the debugger, and the rule
 /// that makes the rest of the stepping protocol honest.
+/// `SLAG_JIT_STATS`, read once: the tier-up consult path runs on every
+/// interpreted call to a not-yet-compiled body, and ENVIRONMENT.md promises
+/// each switch is read once at startup. 3 = deferred/compile lines, 2 = compile
+/// lines only, anything else off (the original `level == "2" || level == "3"`
+/// checks).
+fn jit_stats_level() -> u8 {
+    static LEVEL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *LEVEL.get_or_init(|| match std::env::var("SLAG_JIT_STATS").as_deref() {
+        Ok("2") => 2,
+        Ok("3") => 3,
+        _ => 0,
+    })
+}
+
+/// `JIT_DUMP_CLIF`, read once (the refusal paths are on the per-body consult
+/// path; see `jit_stats_level`).
+fn jit_dump_clif() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("JIT_DUMP_CLIF").is_ok())
+}
+
 pub(crate) fn lookup_info_for(
     agent: &crate::agent::Agent,
     hook: crate::jit::JitHook,
@@ -9104,7 +9125,7 @@ pub(crate) fn lookup_info_for(
     in_flight: bool,
 ) -> *const JitCompiledInfo {
     if agent.debug_attached.get() {
-        if std::env::var("JIT_DUMP_CLIF").is_ok() {
+        if jit_dump_clif() {
             eprintln!("jit skip: debugger attached");
         }
         return std::ptr::null();
@@ -9141,7 +9162,7 @@ pub(crate) fn lookup_info(
             // Observable through the same switch the emitter's refusals use
             // (`JIT_DUMP_CLIF`), so a census distinguishes "too large to
             // compile" from "a step the emitter cannot lower".
-            if std::env::var("JIT_DUMP_CLIF").is_ok() {
+            if jit_dump_clif() {
                 eprintln!("jit skip: body too large ({} steps)", ir.steps.len());
             }
             record_refused();
@@ -9178,7 +9199,7 @@ pub(crate) fn lookup_info(
             && !(ir.is_script && ir.has_loop)
             && ir.jit_work.get() < work_threshold_for(ir.steps.len())
         {
-            if std::env::var("SLAG_JIT_STATS").is_ok_and(|level| level == "3") {
+            if jit_stats_level() == 3 {
                 use std::sync::atomic::{AtomicUsize, Ordering};
                 static SEEN: AtomicUsize = AtomicUsize::new(0);
                 if SEEN.fetch_add(1, Ordering::Relaxed) < 512 {
@@ -9199,7 +9220,7 @@ pub(crate) fn lookup_info(
         }
         // SAFETY: `hook.cache` is the installed cache and `ir` is alive for
         // the call.
-        if std::env::var("SLAG_JIT_STATS").is_ok_and(|level| level == "2" || level == "3") {
+        if matches!(jit_stats_level(), 2 | 3) {
             eprintln!(
                 "jit-compile site={} label={} steps={} work={} calls={} loop={} script={}",
                 ir.body_site,
