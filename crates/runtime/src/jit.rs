@@ -6372,13 +6372,12 @@ extern "C" fn tail_call_self_vector(ctx: *mut c_void) -> u64 {
     // `leaf_frame_base`, so the rebind targets that segment instead of the
     // outer caller's `vm.frame`.
     let frame_len = scope.frame_size;
-    let frame = match vm.current_frame() {
-        Some(current) => {
-            let base = current.base as usize;
-            base.checked_add(frame_len)
-                .filter(|end| *end <= vm.stack.len())
-                .and_then(|end| vm.stack.get_mut(base..end))
-        }
+    let current_base = vm.current_frame().map(|current| current.base as usize);
+    let frame = match current_base {
+        Some(base) => base
+            .checked_add(frame_len)
+            .filter(|end| *end <= vm.stack.len())
+            .and_then(|end| vm.stack.get_mut(base..end)),
         None => match &mut vm.frame {
             crate::ir::SlotFrame::Inline(buf) => buf.get_mut(..frame_len),
             crate::ir::SlotFrame::Heap(vec) => vec.get_mut(..frame_len),

@@ -2171,8 +2171,8 @@ impl Vm {
 
     /// The innermost stack-carved frame, if one is installed.
     #[inline]
-    pub(crate) fn current_frame(&self) -> Option<Frame> {
-        self.frames.last().copied()
+    pub(crate) fn current_frame(&self) -> Option<&Frame> {
+        self.frames.last()
     }
 
     /// The base index of the innermost stack-carved frame in [`Vm::stack`].
@@ -2325,10 +2325,16 @@ impl Vm {
     /// local. Both frames belong to the same scope, so the lengths agree; the
     /// shorter of the two bounds a mismatch rather than panicking.
     pub(crate) fn set_frame_values(&mut self, values: &[Value]) {
-        if let Some(frame) = self.current_frame().filter(|frame| !frame.legacy) {
-            let base = frame.base as usize;
-            let offset = frame.offset as usize;
-            let len = (frame.len as usize).min(self.stack.len().saturating_sub(base));
+        let frame = match self.current_frame() {
+            Some(frame) if !frame.legacy => Some((
+                frame.base as usize,
+                frame.offset as usize,
+                frame.len as usize,
+            )),
+            _ => None,
+        };
+        if let Some((base, offset, frame_len)) = frame {
+            let len = frame_len.min(self.stack.len().saturating_sub(base));
             let start = (base + offset).min(base + len);
             let count = (base + len - start).min(values.len());
             self.stack[start..start + count].copy_from_slice(&values[..count]);
@@ -2406,11 +2412,15 @@ impl Vm {
 
     #[inline(always)]
     pub(crate) fn frame_get_mut(&mut self, slot: usize) -> &mut Value {
-        if let Some(frame) = self.current_frame().filter(|frame| !frame.legacy) {
-            let index = frame.base as usize + frame.offset as usize + slot;
-            &mut self.stack[index]
-        } else {
-            SlotFrame::get_mut(&mut self.frame, slot + self.legacy_frame_offset)
+        let index = match self.current_frame() {
+            Some(frame) if !frame.legacy => {
+                Some(frame.base as usize + frame.offset as usize + slot)
+            }
+            _ => None,
+        };
+        match index {
+            Some(index) => &mut self.stack[index],
+            None => SlotFrame::get_mut(&mut self.frame, slot + self.legacy_frame_offset),
         }
     }
 
@@ -10008,7 +10018,9 @@ impl Vm {
                 // offset into it; nothing is pushed on the value stack, so
                 // nothing is unwound there on exit.
                 let frame = if let Some(caller) = self.current_frame() {
-                    let args_base = caller.base as usize + base;
+                    let caller_base = caller.base;
+                    let caller_len = caller.len;
+                    let args_base = caller_base as usize + base;
                     let args = if args_base + argc <= self.stack.len() {
                         FrameArgsLoc::Stack {
                             base: frame_index(args_base),
@@ -10018,8 +10030,8 @@ impl Vm {
                         FrameArgsLoc::None
                     };
                     let frame = Frame {
-                        base: caller.base,
-                        len: caller.len,
+                        base: caller_base,
+                        len: caller_len,
                         offset: frame_index(base),
                         args,
                         new_target: None,
@@ -15958,7 +15970,7 @@ mod frame_stack_tests {
             legacy: false,
         };
         vm.push_frame(outer);
-        assert_eq!(vm.current_frame(), Some(outer));
+        assert_eq!(vm.current_frame(), Some(&outer));
         assert_eq!(vm.frame_base(), Some(0));
         assert_eq!(vm.frame_len(), 4);
         vm.frame_set(1, number(9.0));
@@ -15973,11 +15985,11 @@ mod frame_stack_tests {
             legacy: false,
         };
         vm.push_frame(overlay);
-        assert_eq!(vm.current_frame(), Some(overlay));
+        assert_eq!(vm.current_frame(), Some(&overlay));
         assert_eq!(vm.frame_get(0).bits(), vm.stack[2].bits());
         assert_eq!(vm.frame_get(1).bits(), vm.stack[3].bits());
         assert_eq!(vm.pop_frame(), Some(overlay));
-        assert_eq!(vm.current_frame(), Some(outer));
+        assert_eq!(vm.current_frame(), Some(&outer));
         assert_eq!(vm.frame_get(0).bits(), number(1.0).bits());
         assert_eq!(vm.pop_frame(), Some(outer));
         assert_eq!(vm.current_frame(), None);
@@ -16063,7 +16075,7 @@ mod frame_stack_tests {
         assert_eq!(vm.stack[1].bits(), Value::Undefined.bits());
         assert!(vm.stack[2].is_uninitialized());
         assert_eq!(vm.stack[3].bits(), number(9.0).bits());
-        assert_eq!(vm.current_frame(), Some(frame));
+        assert_eq!(vm.current_frame(), Some(&frame));
 
         let derived = vm.carve_frame(
             &scope_info(2, 0, Some(1), vec![false, false]),
@@ -16115,7 +16127,7 @@ mod frame_stack_tests {
         };
         vm.push_frame(inner);
         vm.reset_nested(env, false, floor);
-        assert_eq!(vm.current_frame(), Some(outer));
+        assert_eq!(vm.current_frame(), Some(&outer));
         assert_eq!(vm.stack.len(), 2);
         assert_eq!(vm.frame_get(0).bits(), number(1.0).bits());
 
@@ -16186,7 +16198,7 @@ mod frame_stack_tests {
             false,
         );
         vm.reset_nested(env, false, floor);
-        assert_eq!(vm.current_frame(), Some(outer));
+        assert_eq!(vm.current_frame(), Some(&outer));
         assert_eq!(vm.stack.len(), 4);
         assert_eq!(vm.current_args_location(), outer.args);
         assert_eq!(vm.current_call_args(), &[number(1.0), number(2.0)]);
