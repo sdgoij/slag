@@ -1,6 +1,6 @@
 # Proposal: replace the shared execution core
 
-Status: proposed, nothing implemented (2026-12-20).
+Status: accepted; M1 landed (2026-12-20), M2 next.
 Date: 2026-12-20.
 Audience: Slag maintainers.
 Related: ADRs in `.agents/notes/adr/` (001 value, 003 roots, 004 arena heap, 005
@@ -175,7 +175,7 @@ Each milestone lands working; a milestone is not a placeholder.
 
 | # | Deliverable | Decides | Status |
 |---|---|---|---|
-| M1 | Shape-owned descriptors + value-slot objects in `crux`, ports of property ops, GC trace/barriers and JIT cells | Whether the object/member core is small and fast without semantic drift | pending |
+| M1 | Shape-owned descriptors + value-slot objects in `crux`, ports of property ops, GC trace/barriers and JIT cells | Whether the object/member core is small and fast without semantic drift | done (2026-12-20) |
 | M2 | Flat `Frame`/`Env` call core and port of calls, construct, apply, arguments, closures, eval, async/generator frames | Whether the call/call-lane cost disappears from deltablue/gbemu | pending |
 | M3 | Compact fixed-width bytecode, compiler and new interpreter | Whether the fat `Step` stream can be replaced without losing language coverage | pending |
 | M4 | Cranelift tier over the new bytecode with work/lifetime admission | Whether one compiler tier can replace the current JIT/lanes and its compile cost | pending |
@@ -276,4 +276,8 @@ Performance is judged by mechanism, not by one benchmark row:
 
 ## Implementation status
 
-Nothing implemented; proposal under review (2026-12-20).
+M1 landed (2026-12-20). Shape-owned descriptors and value-only slots are the ordinary-object store: maps carry data and accessor descriptors (accessor slots are getter/setter pairs), `JsObject` carries inline slots below `INLINE_FIELDS` plus a GC value-slot box above it, accessors and descriptor defines stay on the shape when representable, enumeration reads descriptors directly, and materializing a shape converts the object to dictionary mode (map dropped). The dictionary property vector is lazy cold storage (`Box<Props>`), so shape-backed objects and clean dense arrays allocate no property vector; `JsObject` shrank from 304 to 192 bytes and `Function` from 488 to 368. Dense array `length` is synthesized from `ArraySlots.length` instead of a stored entry.
+
+Correctness gates at M1: `cargo test --locked --workspace --lib` green; crux 397, runtime 1305, jit 484 lib tests; `cargo clippy --locked -p crux -p runtime -p jit --all-targets -- -D warnings` clean; test262 sweeps 23,726 language / 23,821 built-ins / 1,086 annexB / 3,365 intl402 all 0 fail (15 s deadline); gc-stress samples 33/33 and 25/25; corpus differential 83 workloads, 0 mismatches across jit/register/jitless/node modes.
+
+M2 (flat frames and GC environments) is next. Mechanism profiling of the object/member paths is deferred to the M1+M2 boundary because call-frame work sits in the same hot paths.
