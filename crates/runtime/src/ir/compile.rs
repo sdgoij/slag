@@ -13762,8 +13762,8 @@ impl FastScopeScan {
             }
             ExprKind::MetaProperty { meta, property } => {
                 // Cut 62: `new.target` certifies in non-arrow bodies — the
-                // certified `NewTarget` step reads the per-run
-                // `current_new_target` (the frame-slot model has no
+                // certified `NewTarget` step reads the active frame's
+                // recorded `new_target` (the frame-slot model has no
                 // FunctionEnv). An arrow's `new.target` is lexical (the
                 // enclosing function's — like `this`), so it bails here;
                 // `import.meta` (modules — never certified anyway) stays on

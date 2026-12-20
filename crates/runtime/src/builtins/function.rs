@@ -554,17 +554,27 @@ fn apply(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsErr
             }
         };
     }
-    let arg_list = create_list_from_array_like(agent, &arg_array)?;
-    // The list is a Rust local across the callee's allocation.
-    let mut roots = crux::heap::RootScope::new();
-    roots.root_slice(&arg_list);
-    match try_fast_call(agent, &func, this_arg, &arg_list) {
-        Some(result) => result,
-        None => {
-            crate::call_census::mark_call_origin(crate::call_census::ORIGIN_APPLY);
-            crate::function::call(agent, &func, this_arg, &arg_list)
+    // Reuse the agent's argument-list buffer instead of allocating a fresh
+    // `Vec` per apply. The vector is moved out while the call runs, so a
+    // nested apply (or any allocation the callee triggers) never aliases it;
+    // it is cleared before returning to the pool slot.
+    let mut arg_list = std::mem::take(&mut *agent.roots.apply_args_scratch.borrow_mut());
+    let result = (|| -> Result<Value, JsError> {
+        create_list_from_array_like_into(agent, &arg_array, &mut arg_list)?;
+        // The list is a Rust local across the callee's allocation.
+        let mut roots = crux::heap::RootScope::new();
+        roots.root_slice(&arg_list);
+        match try_fast_call(agent, &func, this_arg, &arg_list) {
+            Some(result) => result,
+            None => {
+                crate::call_census::mark_call_origin(crate::call_census::ORIGIN_APPLY);
+                crate::function::call(agent, &func, this_arg, &arg_list)
+            }
         }
-    }
+    })();
+    arg_list.clear();
+    *agent.roots.apply_args_scratch.borrow_mut() = arg_list;
+    result
 }
 
 /// Function.prototype.call (spec 20.2.3.4).
@@ -1002,6 +1012,21 @@ pub(crate) fn create_list_from_array_like(
     agent: &mut Agent,
     value: &Value,
 ) -> Result<Vec<Value>, JsError> {
+    let mut list = Vec::new();
+    create_list_from_array_like_into(agent, value, &mut list)?;
+    Ok(list)
+}
+
+/// CreateListFromArrayLike writing into a caller-provided vector (`out` is
+/// cleared first). The dense-Array, fast-arguments and spec [[Get]] paths
+/// append straight into `out`, so `Function.prototype.apply` can reuse one
+/// buffer across calls instead of allocating a fresh list every time.
+pub(crate) fn create_list_from_array_like_into(
+    agent: &mut Agent,
+    value: &Value,
+    out: &mut Vec<Value>,
+) -> Result<(), JsError> {
+    out.clear();
     if !matches!(value.kind(), ValueKind::Object(_) | ValueKind::Function(_)) {
         return Err(JsError::new(
             ErrorKind::TypeError,
@@ -1013,9 +1038,13 @@ pub(crate) fn create_list_from_array_like(
     // properties, so read them directly instead of boxing an index string and
     // walking the exotic [[Get]] hooks per element.
     if let ValueKind::Object(obj) = value.kind()
-        && let Some(values) = obj.arguments_fast_list()
+        && let Some(read) = obj.arguments_fast_read()
     {
-        return Ok(values);
+        out.reserve(read.len());
+        if obj.arguments_fast_extend_read(read, out) {
+            return Ok(());
+        }
+        out.clear();
     }
     let length = get_property_key(agent, value, &PropertyKey::from_utf8("length"), *value)?;
     let length = to_length(to_number(&length)?);
@@ -1043,16 +1072,17 @@ pub(crate) fn create_list_from_array_like(
             && slots.dense.get()
         {
             let elements = slots.elements();
-            let mut values = Vec::with_capacity(length as usize);
+            out.reserve(length as usize);
             for index in 0..length {
                 match elements.get(index as usize) {
-                    Some(item) if !item.is_hole() => values.push(*item),
+                    Some(item) if !item.is_hole() => out.push(*item),
                     _ => break,
                 }
             }
-            if values.len() == length as usize {
-                return Ok(values);
+            if out.len() == length as usize {
+                return Ok(());
             }
+            out.clear();
         }
         let scanned = obj.with_own_properties(|props| -> Option<Vec<Value>> {
             if (length as usize) > props.len() {
@@ -1084,14 +1114,15 @@ pub(crate) fn create_list_from_array_like(
             }
         });
         if let Some(values) = scanned {
-            return Ok(values);
+            out.extend_from_slice(&values);
+            return Ok(());
         }
     }
-    // The collected elements sit in a local Vec while the next indexed `Get`
+    // The collected elements sit in a Rust Vec while the next indexed `Get`
     // allocates (a TypedArray element read boxes a fresh value; `to_string`
     // boxes a key); root each as it is collected.
     let mut roots = crux::heap::RootScope::new();
-    let mut list = Vec::new();
+    out.reserve(length as usize);
     for index in 0..length {
         let item = get_property_key(
             agent,
@@ -1100,9 +1131,9 @@ pub(crate) fn create_list_from_array_like(
             *value,
         )?;
         roots.root_value(item);
-        list.push(item);
+        out.push(item);
     }
-    Ok(list)
+    Ok(())
 }
 
 #[cfg(test)]

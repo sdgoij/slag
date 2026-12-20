@@ -5137,24 +5137,16 @@ fn ordinary_construct(
             // static context-chain read lands on the right context.
             vm.body_context = Some(body_env);
             vm.lexical_env = body_env;
-            // Cut 62: the certified construct's `new.target` — the body's
-            // `Step::NewTarget` reads this field (the frame-slot model has
-            // no FunctionEnv to carry it).
-            vm.current_new_target = Some(*new_target);
-            if let Some(scope) = &ir.scope {
-                vm.setup_frame(scope, args);
-                // Cut 3 continuation (unmapped arguments slice): the body's
-                // `Step::CreateArguments` needs the call's full argument list;
-                // record it on the value stack (traced) for this legacy
-                // activation.
-                if scope.arguments_slot.is_some() {
-                    vm.set_legacy_call_args(args);
-                }
-                // Cut 3 continuation (this slots): the constructed `this`
-                // lands in the body's `this` slot.
-                if let Some(slot) = scope.this_slot {
-                    vm.frame_set(slot, this);
-                }
+            // Carve the activation's frame in one pass: the constructed
+            // `this` lands in its slot, the arguments become the recorded
+            // stack range (only copied when the body observes `arguments`),
+            // and `new.target` travels on the frame rather than a Vm field.
+            if let Some(scope) = &ir.scope
+                && let Err(error) =
+                    vm.carve_constructor_frame(scope, args, Some(this), false, *new_target)
+            {
+                agent.return_vm(vm);
+                return Err(error);
             }
             let completion = match vm.start(agent, &ir) {
                 Ok(VmOutcome::Completed(completion)) => completion,
@@ -5366,32 +5358,16 @@ fn ordinary_construct(
                     vm.lexical_env = data.environment;
                     agent.running_context_mut()?.lexical_environment = data.environment;
                 }
-                if let Some(scope) = &ir.scope {
-                    vm.setup_frame(scope, args);
-                    // Cut 3 continuation (unmapped arguments slice): the
-                    // body's `Step::CreateArguments` needs the call's full
-                    // argument list; record it on the value stack (traced)
-                    // for this legacy activation.
-                    if scope.arguments_slot.is_some() {
-                        vm.set_legacy_call_args(args);
-                    }
-                    // Cut 3 continuation (this slots): the constructed
-                    // `this` lands in the body's `this` slot. A derived
-                    // constructor's `this` is uninitialized until `super()`
-                    // (spec 10.2.1.1 [[ThisBindingStatus]]), so the slot
-                    // carries the TDZ marker until `Step::SuperCall` binds
-                    // it — a read before that throws instead of seeing
-                    // `undefined`.
-                    if let Some(slot) = scope.this_slot {
-                        vm.frame_set(
-                            slot,
-                            if derived {
-                                Value::uninitialized()
-                            } else {
-                                this
-                            },
-                        );
-                    }
+                // Carve the frame in one pass (this slot, params, TDZ,
+                // arguments range) and record `new.target` on the frame. A
+                // derived constructor's `this` slot carries the TDZ marker
+                // until `Step::SuperCall` binds it.
+                if let Some(scope) = &ir.scope
+                    && let Err(error) =
+                        vm.carve_constructor_frame(scope, args, Some(this), derived, *new_target)
+                {
+                    agent.return_vm(vm);
+                    return Err(error);
                 }
                 let completion = match vm.start(agent, ir) {
                     Ok(VmOutcome::Completed(completion)) => completion,

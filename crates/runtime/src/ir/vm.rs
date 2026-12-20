@@ -783,7 +783,6 @@ struct InlineCallFrame {
     lexical_env: EnvRef,
     body_context: Option<EnvRef>,
     current_function: Option<Value>,
-    current_new_target: Option<Value>,
     strict: bool,
     /// The callee frame this activation pushed onto `Vm::frames`; popped when
     /// the activation returns to its caller.
@@ -807,7 +806,6 @@ impl Trace for InlineCallFrame {
         self.lexical_env.trace(visit);
         self.body_context.trace(visit);
         self.current_function.trace(visit);
-        self.current_new_target.trace(visit);
     }
 }
 
@@ -1121,11 +1119,6 @@ pub struct Vm {
     /// resolved callee against this value to recognize a global-name
     /// self-tail-call at runtime (the name could have been reassigned).
     pub(crate) current_function: Option<Value>,
-    /// Cut 62: the `new.target` of the current certified run (the frame-slot
-    /// model creates no FunctionEnv to carry it). Set by the certified
-    /// construct path; `None` (a normal call or a fresh Vm) reads as
-    /// `undefined`.
-    pub(crate) current_new_target: Option<Value>,
     pub strict: bool,
     /// Whether the statement-completion register holds an empty completion
     /// (spec 6.2.2.3): no value-producing statement has run since the last
@@ -1275,7 +1268,7 @@ impl Trace for Vm {
         self.var_ref_stack.trace(visit);
         self.pending_call.trace(visit);
         self.current_function.trace(visit);
-        self.current_new_target.trace(visit);
+        self.frames.trace(visit);
         self.inline_calls.trace(visit);
         if let Some(cold) = &self.cold {
             cold.trace(visit);
@@ -1464,7 +1457,6 @@ impl Vm {
             pause_ok: false,
             tail_replaced: None,
             current_function: None,
-            current_new_target: None,
             inline_calls: Vec::new(),
             reg_self_pcs: Vec::new(),
             cold: None,
@@ -1848,7 +1840,6 @@ impl Vm {
         self.reg_resume = None;
         self.pause_ok = false;
         self.current_function = None;
-        self.current_new_target = None;
         self.inline_calls.clear();
         self.reg_self_pcs.clear();
     }
@@ -1950,7 +1941,6 @@ impl Vm {
         self.reg_resume = None;
         self.pause_ok = false;
         self.current_function = None;
-        self.current_new_target = None;
         self.inline_calls.truncate(floor.inline_calls_len as usize);
         self.reg_self_pcs.truncate(floor.reg_self_pcs_len as usize);
     }
@@ -2333,7 +2323,7 @@ impl Vm {
     }
 
     /// The active frame slot: an installed stack frame addressed through
-    /// `Frame { base, len, offset, args }`, else the legacy local-slot buffer with
+    /// `Frame` (`base`/`len`/`offset`), else the legacy local-slot buffer with
     /// `legacy_frame_offset`. A `CallerSlots` register leaf sets the offset so
     /// its slots alias the caller's frame segment directly.
     #[inline(always)]
@@ -2368,6 +2358,20 @@ impl Vm {
         args: FrameArgs<'_>,
         this_value: Option<Value>,
         derived: bool,
+    ) -> Frame {
+        self.carve_frame_activation(scope, args, this_value, derived, None)
+    }
+
+    /// Carve a frame and record the activation's `new.target` (a construct
+    /// frame) and derived-`this` binding state alongside its slot segment.
+    #[inline]
+    fn carve_frame_activation(
+        &mut self,
+        scope: &ScopeInfo,
+        args: FrameArgs<'_>,
+        this_value: Option<Value>,
+        derived: bool,
+        new_target: Option<Value>,
     ) -> Frame {
         let argc = args.argc();
         // Resolve the argument block before pushing frame slots. A stack-backed
@@ -2422,9 +2426,97 @@ impl Vm {
             } else {
                 FrameArgsLoc::None
             },
+            new_target,
+            derived_this: derived,
         };
         self.frames.push(frame);
         frame
+    }
+
+    /// Carve a constructor activation's frame from an external argument slice
+    /// (the pooled `ordinary_construct` paths). The frame slots and the
+    /// recorded argument range are filled in one pass; the constructed `this`
+    /// lands in the body's `this` slot and `new.target` travels on the frame
+    /// (no Vm field save/restore).
+    pub(crate) fn carve_constructor_frame(
+        &mut self,
+        scope: &ScopeInfo,
+        args: &[Value],
+        this_value: Option<Value>,
+        derived: bool,
+        new_target: Value,
+    ) -> Result<Frame, JsError> {
+        let arg_slots = if scope.arguments_slot.is_some() {
+            args.len()
+        } else {
+            0
+        };
+        let need = scope.frame_size.saturating_add(arg_slots);
+        if self
+            .stack
+            .len()
+            .checked_add(need)
+            .is_none_or(|end| end > self.stack_cap)
+        {
+            return Err(JsError::new(
+                ErrorKind::RangeError,
+                "Maximum call stack size exceeded".into(),
+            ));
+        }
+        Ok(self.carve_frame_activation(
+            scope,
+            FrameArgs::Slice(args),
+            this_value,
+            derived,
+            Some(new_target),
+        ))
+    }
+
+    /// The active activation's `new.target`: the innermost stack frame's
+    /// recorded value, or `undefined` when no frame is installed (or the frame
+    /// is an ordinary call). The legacy `FunctionEnv` path reads the binding
+    /// from its environment instead, never from here.
+    #[inline]
+    pub(crate) fn active_new_target(&self) -> Value {
+        match self.current_frame() {
+            Some(frame) => frame.new_target.unwrap_or(Value::Undefined),
+            None => Value::Undefined,
+        }
+    }
+
+    /// Mark a derived constructor frame's `this` binding initialized after
+    /// `super()` binds its receiver.
+    #[inline]
+    pub(crate) fn mark_derived_this_bound(&mut self) {
+        if let Some(frame) = self.frames.last_mut() {
+            frame.derived_this = false;
+        }
+    }
+
+    /// Read a derived constructor frame's bound `this`, failing with the
+    /// ReferenceError a still-uninitialized derived binding throws.
+    pub(crate) fn initialized_derived_this(
+        &self,
+        this_slot: Option<usize>,
+    ) -> Result<Value, JsError> {
+        let uninitialized = || {
+            JsError::new(
+                ErrorKind::ReferenceError,
+                "Cannot access 'this' before initialization".into(),
+            )
+        };
+        let Some(slot) = this_slot else {
+            return Err(uninitialized());
+        };
+        if self.current_frame().is_some_and(|frame| frame.derived_this) {
+            return Err(uninitialized());
+        }
+        let value = *self.frame_get(slot);
+        if value.is_uninitialized() {
+            Err(uninitialized())
+        } else {
+            Ok(value)
+        }
     }
 
     /// The fused strict-equality branch (`JumpIfEqImm`/`JumpIfNeqImm`): read
@@ -5788,7 +5880,6 @@ impl Vm {
             lexical_env: self.lexical_env,
             body_context: self.body_context,
             current_function: self.current_function,
-            current_new_target: self.current_new_target,
             strict: self.strict,
             frame,
             field_initializer_depth: agent.field_initializer_depth,
@@ -5805,7 +5896,6 @@ impl Vm {
             self.strict = strict;
             self.globals_unshadowed = Self::global_reads_are_unshadowed(body_env, &ir.ident_names);
         }
-        self.current_new_target = None;
         agent.field_initializer_depth = 0;
         Ok(Some(ir))
     }
@@ -5825,7 +5915,6 @@ impl Vm {
             lexical_env,
             body_context,
             current_function,
-            current_new_target,
             strict,
             frame,
             field_initializer_depth,
@@ -5850,7 +5939,6 @@ impl Vm {
         self.lexical_env = lexical_env;
         self.body_context = body_context;
         self.current_function = current_function;
-        self.current_new_target = current_new_target;
         self.strict = strict;
         debug_assert_eq!(self.pop_frame(), Some(frame));
         agent.field_initializer_depth = field_initializer_depth;
@@ -6404,7 +6492,6 @@ impl Vm {
             self.lexical_env,
             self.body_context,
             self.current_function,
-            self.current_new_target,
             self.strict,
             agent.field_initializer_depth,
         );
@@ -6424,7 +6511,6 @@ impl Vm {
         self.env_stack.reset(body_env);
         self.body_context = Some(body_env);
         self.current_function = Some(Value::Function(function));
-        self.current_new_target = None;
         self.strict = strict;
         agent.field_initializer_depth = 0;
         // The frame is already carved, so the certified frame setup is skipped
@@ -6443,12 +6529,10 @@ impl Vm {
         if let Some(previous) = saved_floor {
             self.nested_floor = previous;
         }
-        let (lexical_env, body_context, current_function, current_new_target, strict, field_depth) =
-            saved_env_fields;
+        let (lexical_env, body_context, current_function, strict, field_depth) = saved_env_fields;
         self.lexical_env = lexical_env;
         self.body_context = body_context;
         self.current_function = current_function;
-        self.current_new_target = current_new_target;
         self.strict = strict;
         agent.field_initializer_depth = field_depth;
         self.pause_ok = saved_pause_ok;
@@ -6842,7 +6926,6 @@ impl Vm {
                             self.lexical_env,
                             self.body_context,
                             self.current_function,
-                            self.current_new_target,
                             self.strict,
                             self.pause_ok,
                         );
@@ -6859,7 +6942,6 @@ impl Vm {
                         self.env_stack.reset(body_env);
                         self.body_context = None;
                         self.current_function = Some(function_value);
-                        self.current_new_target = None;
                         self.strict = strict;
                         let outcome = match &ir {
                             Some(ir) => crate::function::run_compiled_body_on(
@@ -6881,14 +6963,12 @@ impl Vm {
                             lexical_env,
                             body_context,
                             current_function,
-                            current_new_target,
                             saved_strict,
                             saved_pause_ok,
                         ) = saved;
                         self.lexical_env = lexical_env;
                         self.body_context = body_context;
                         self.current_function = current_function;
-                        self.current_new_target = current_new_target;
                         self.strict = saved_strict;
                         self.pause_ok = saved_pause_ok;
                         self.legacy_args = saved_legacy_args;
@@ -6994,12 +7074,6 @@ impl Vm {
         callee: &Value,
         args: ConstructArgs<'_>,
     ) -> Result<Option<Value>, JsError> {
-        fn uninitialized_this() -> JsError {
-            JsError::new(
-                ErrorKind::ReferenceError,
-                "Cannot access 'this' before initialization".into(),
-            )
-        }
         fn derived_bad_return() -> JsError {
             JsError::new(
                 ErrorKind::TypeError,
@@ -7182,13 +7256,18 @@ impl Vm {
             } else {
                 None
             };
-            self.carve_frame(scope, args.frame_args(), Some(this), derived);
+            self.carve_frame_activation(
+                scope,
+                args.frame_args(),
+                Some(this),
+                derived,
+                Some(*callee),
+            );
             let saved_legacy_args = self.legacy_args;
             let saved = (
                 self.lexical_env,
                 self.body_context,
                 self.current_function,
-                self.current_new_target,
                 self.strict,
                 self.pause_ok,
             );
@@ -7197,7 +7276,6 @@ impl Vm {
             self.env_stack.reset(body_env);
             self.body_context = Some(body_env);
             self.current_function = Some(function_value);
-            self.current_new_target = Some(*callee);
             self.strict = strict;
             let outcome = match self.start(agent, ir) {
                 Ok(VmOutcome::Completed(completion)) => {
@@ -7209,7 +7287,7 @@ impl Vm {
                                 ValueKind::Object(_) | ValueKind::Function(_) => Ok(value),
                                 _ if derived => {
                                     if matches!(value.kind(), ValueKind::Undefined) {
-                                        Err(uninitialized_this())
+                                        self.initialized_derived_this(scope.this_slot)
                                     } else {
                                         Err(derived_bad_return())
                                     }
@@ -7218,7 +7296,7 @@ impl Vm {
                             },
                             Completion::Normal(_) | Completion::Empty => {
                                 if derived {
-                                    Err(uninitialized_this())
+                                    self.initialized_derived_this(scope.this_slot)
                                 } else {
                                     Ok(this)
                                 }
@@ -7263,18 +7341,10 @@ impl Vm {
             if let Some(previous) = saved_floor {
                 self.nested_floor = previous;
             }
-            let (
-                lexical_env,
-                body_context,
-                current_function,
-                current_new_target,
-                saved_strict,
-                saved_pause_ok,
-            ) = saved;
+            let (lexical_env, body_context, current_function, saved_strict, saved_pause_ok) = saved;
             self.lexical_env = lexical_env;
             self.body_context = body_context;
             self.current_function = current_function;
-            self.current_new_target = current_new_target;
             self.strict = saved_strict;
             self.pause_ok = saved_pause_ok;
             agent.field_initializer_depth = saved_field_depth;
@@ -7450,7 +7520,13 @@ impl Vm {
                     };
                     let (carved_frame, hidden_frames) = match scope {
                         Some(scope) => (
-                            Some(self.carve_frame(scope, args.frame_args(), Some(this), derived)),
+                            Some(self.carve_frame_activation(
+                                scope,
+                                args.frame_args(),
+                                Some(this),
+                                derived,
+                                Some(*callee),
+                            )),
                             None,
                         ),
                         None => {
@@ -7464,7 +7540,6 @@ impl Vm {
                         self.lexical_env,
                         self.body_context,
                         self.current_function,
-                        self.current_new_target,
                         self.strict,
                         self.pause_ok,
                     );
@@ -7477,24 +7552,16 @@ impl Vm {
                     self.env_stack.reset(vm_env);
                     self.body_context = scope.map(|_| environment);
                     self.current_function = Some(function_value);
-                    self.current_new_target = Some(*callee);
                     self.strict = strict;
                     let outcome = self.start(agent, ir);
                     if let Some(previous) = saved_floor {
                         self.nested_floor = previous;
                     }
-                    let (
-                        lexical_env,
-                        body_context,
-                        current_function,
-                        current_new_target,
-                        saved_strict,
-                        saved_pause_ok,
-                    ) = saved;
+                    let (lexical_env, body_context, current_function, saved_strict, saved_pause_ok) =
+                        saved;
                     self.lexical_env = lexical_env;
                     self.body_context = body_context;
                     self.current_function = current_function;
-                    self.current_new_target = current_new_target;
                     self.strict = saved_strict;
                     self.pause_ok = saved_pause_ok;
                     self.legacy_args = saved_legacy_args;
@@ -9953,6 +10020,8 @@ impl Vm {
                         base: frame_index(base),
                         count: frame_index(argc),
                     },
+                    new_target: None,
+                    derived_this: false,
                 };
                 self.push_frame(frame);
                 (base, true, Some(frame))
@@ -9977,6 +10046,8 @@ impl Vm {
                         len: caller.len,
                         offset: frame_index(base),
                         args,
+                        new_target: None,
+                        derived_this: false,
                     };
                     self.push_frame(frame);
                     Some(frame)
@@ -11155,27 +11226,38 @@ impl Vm {
         // result rule applies to the returned value (an object/function
         // return wins, else `this`).
         if agent.jit_hook.is_some() {
-            let jit_value = match args {
-                ConstructArgs::Slice(slice) => {
-                    let pre_call = self.stack.len();
-                    self.stack.extend_from_slice(slice);
-                    if self.run_jit_leaf(agent, slice.len(), this, ir, strict, 0, environment)? {
-                        Some(self.pop())
-                    } else {
-                        self.stack.truncate(pre_call);
-                        None
-                    }
-                }
+            let ran = match args {
+                ConstructArgs::Slice(slice) => self.run_jit_leaf_from(
+                    agent,
+                    this,
+                    ir,
+                    strict,
+                    0,
+                    environment,
+                    FrameArgs::Slice(slice),
+                    self.stack.len(),
+                )?,
                 ConstructArgs::Stack { start, argc } => {
-                    debug_assert_eq!(start + argc, self.stack.len());
-                    if self.run_jit_leaf(agent, argc, this, ir, strict, 0, environment)? {
-                        Some(self.pop())
-                    } else {
-                        None
-                    }
+                    let top = self.stack.len();
+                    // A call site's arguments at the stack top are replaced by
+                    // the result; arguments inside a compiled caller's working
+                    // region (not at the top) stay in place and the result is
+                    // pushed above them for `run_leaf_construct` to pop.
+                    let pre_call = if start + argc == top { start } else { top };
+                    self.run_jit_leaf_from(
+                        agent,
+                        this,
+                        ir,
+                        strict,
+                        0,
+                        environment,
+                        FrameArgs::Stack { start, argc },
+                        pre_call,
+                    )?
                 }
             };
-            if let Some(value) = jit_value {
+            if ran {
+                let value = self.pop();
                 return match value.kind() {
                     ValueKind::Object(_) | ValueKind::Function(_) => Ok(value),
                     _ => Ok(this),
@@ -11267,9 +11349,13 @@ impl Vm {
         let this_value = self.bind_this_value(agent, scope, strict, this)?;
         let stack_len = self.stack.len();
         let frame_ptr = sp as *mut Value;
-        let frame = unsafe { std::slice::from_raw_parts_mut(frame_ptr, scope.frame_size) };
-        for (slot, cell) in frame.iter_mut().enumerate() {
-            *cell = if Some(slot) == scope.this_slot {
+        // Write each slot once through the raw pointer while reading the
+        // stack-backed argument source by index. With the source one slot
+        // above a carve base inside the same working region, each write lags
+        // the read it follows (the base is below the argument source), so the
+        // in-place frame never clobbers an unread argument.
+        for slot in 0..scope.frame_size {
+            let value = if Some(slot) == scope.this_slot {
                 this_value
             } else if slot < scope.arity {
                 args.get(self, slot).unwrap_or(Value::Undefined)
@@ -11278,6 +11364,9 @@ impl Vm {
             } else {
                 Value::Undefined
             };
+            // SAFETY: `frame_ptr` points at the `frame_size + stack_usage +
+            // slack` segment checked above in the caller's buffer.
+            unsafe { frame_ptr.add(slot).write(value) };
         }
         let entry: crate::jit::JitEntry = unsafe { std::mem::transmute(info.entry) };
         let stack_ptr =
@@ -11358,16 +11447,10 @@ impl Vm {
             self.stack.truncate(start);
             return result;
         }
-        // A stack that cannot hold the argument region falls back to the
-        // owned copy (no stack growth under a pinned JIT buffer).
-        let mut args_buf = [Value::Undefined; 3];
-        let args: std::borrow::Cow<'_, [Value]> = if argc <= args_buf.len() {
-            args_buf[..argc].copy_from_slice(&self.args[base..]);
-            self.args.truncate(base);
-            std::borrow::Cow::Borrowed(&args_buf[..argc])
-        } else {
-            std::borrow::Cow::Owned(self.args.split_off(base))
-        };
+        // A stack that cannot hold the argument region falls back to an
+        // owned copy (the arguments are not contiguous in `vm.stack`, and a
+        // pinned JIT buffer must not grow the value stack).
+        let args = self.args.split_off(base);
         self.step_construct_from_args(agent, callee, &args, shared)
     }
 
@@ -11384,7 +11467,40 @@ impl Vm {
         args: &[Value],
         shared: Option<(*mut std::os::raw::c_void, usize)>,
     ) -> Result<Value, JsError> {
-        self.step_construct_from_source(agent, callee, ConstructArgs::Slice(args), shared)
+        self.step_construct_from_raw_args(agent, callee, args.as_ptr(), args.len(), shared)
+    }
+
+    /// The construct core from a raw pointer + count (the JIT's
+    /// `construct_args` helper). A pointer that addresses a live range of this
+    /// Vm's value stack is consumed as a stack range with no slice aliasing the
+    /// mutable stack; an external buffer is borrowed as a slice and rooted by
+    /// the shared core. Only external slices that are not contiguous in
+    /// `vm.stack` take the copy fallbacks.
+    pub(crate) fn step_construct_from_raw_args(
+        &mut self,
+        agent: &mut Agent,
+        callee: Value,
+        args: *const Value,
+        argc: usize,
+        shared: Option<(*mut std::os::raw::c_void, usize)>,
+    ) -> Result<Value, JsError> {
+        if let Some((start, count)) = self.stack_args_range(args, argc) {
+            return self.step_construct_from_source(
+                agent,
+                callee,
+                ConstructArgs::Stack { start, argc: count },
+                shared,
+            );
+        }
+        // SAFETY: the caller guarantees `args` points at `argc` valid values
+        // for the duration of this synchronous call (an external/native
+        // buffer, not the Vm's own stack).
+        let slice: &[Value] = if argc == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(args, argc) }
+        };
+        self.step_construct_from_source(agent, callee, ConstructArgs::Slice(slice), shared)
     }
 
     /// The shared construct core over either an external slice or an existing
@@ -13277,6 +13393,38 @@ impl Vm {
         below: usize,
         environment: Option<EnvRef>,
     ) -> Result<bool, JsError> {
+        let pre_call = self.stack.len() - argc;
+        self.run_jit_leaf_from(
+            agent,
+            this_value,
+            ir,
+            strict,
+            below,
+            environment,
+            FrameArgs::Stack {
+                start: pre_call,
+                argc,
+            },
+            pre_call,
+        )
+    }
+
+    /// The leaf JIT run over an explicit argument source: the frame is carved
+    /// above the stack top from `args` (a stack range or an external slice),
+    /// and on completion the region above `pre_call - below` is replaced by
+    /// the returned value.
+    #[allow(clippy::too_many_arguments)]
+    fn run_jit_leaf_from(
+        &mut self,
+        agent: &mut Agent,
+        this_value: Value,
+        ir: &std::rc::Rc<CompiledBody>,
+        strict: bool,
+        below: usize,
+        environment: Option<EnvRef>,
+        args: FrameArgs<'_>,
+        pre_call: usize,
+    ) -> Result<bool, JsError> {
         let Some(hook) = agent.jit_hook else {
             return Ok(false);
         };
@@ -13326,7 +13474,6 @@ impl Vm {
         } else {
             self.bind_this_value(agent, scope, strict, this_value)?
         };
-        let pre_call = self.stack.len() - argc;
         // Saved for a deopt resume: the machine code writes `vm.ip` on a
         // `DISPATCH_DEOPT`, so the caller's position must be restored after.
         let caller_ip = self.ip;
@@ -13337,9 +13484,13 @@ impl Vm {
         // leaf with neither context nor per-iteration reads never touches an
         // env, so both swaps are skipped.
         let (caller_body_context, caller_lexical_env) = if let Some(environment) = environment {
-            let body_env = match scope
-                .new_body_context(&environment, &self.stack[pre_call..pre_call + argc])?
-            {
+            let body_env = match scope.new_body_context(
+                &environment,
+                match args {
+                    FrameArgs::Slice(slice) => slice,
+                    FrameArgs::Stack { start, argc } => &self.stack[start..start + argc],
+                },
+            )? {
                 Some(context) => context,
                 None => environment,
             };
@@ -13364,15 +13515,7 @@ impl Vm {
         // segment (the baked pointers must stay valid).
         let buf_len = scope.frame_size + info.stack_usage + crate::jit::JIT_STACK_SLACK;
         let frame_base = self.stack.len();
-        let frame = self.carve_frame(
-            scope,
-            FrameArgs::Stack {
-                start: pre_call,
-                argc,
-            },
-            Some(this_value),
-            false,
-        );
+        let frame = self.carve_frame(scope, args, Some(this_value), false);
         self.stack.resize(frame_base + buf_len, Value::Undefined);
         self.stack
             .reserve(self.stack_cap.saturating_sub(self.stack.len()));
@@ -15781,7 +15924,7 @@ mod frame_stack_tests {
         Value::Number(value)
     }
 
-    fn scope_info(
+    pub(super) fn scope_info(
         frame_size: usize,
         arity: usize,
         this_slot: Option<usize>,
@@ -15821,6 +15964,8 @@ mod frame_stack_tests {
             len: 4,
             offset: 0,
             args: FrameArgsLoc::None,
+            new_target: None,
+            derived_this: false,
         };
         vm.push_frame(outer);
         assert_eq!(vm.current_frame(), Some(outer));
@@ -15833,6 +15978,8 @@ mod frame_stack_tests {
             len: 4,
             offset: 2,
             args: FrameArgsLoc::None,
+            new_target: None,
+            derived_this: false,
         };
         vm.push_frame(overlay);
         assert_eq!(vm.current_frame(), Some(overlay));
@@ -15868,6 +16015,8 @@ mod frame_stack_tests {
             len: 4,
             offset: 0,
             args: FrameArgsLoc::None,
+            new_target: None,
+            derived_this: false,
         });
         let stack_values = vm.frame_values();
         assert_eq!(stack_values.len(), 4);
@@ -15882,6 +16031,8 @@ mod frame_stack_tests {
             len: 4,
             offset: 1,
             args: FrameArgsLoc::None,
+            new_target: None,
+            derived_this: false,
         });
         assert_eq!(vm.frame_get(0).bits(), vm.stack[1].bits());
         assert_eq!(vm.frame_values().len(), 3);
@@ -15909,6 +16060,8 @@ mod frame_stack_tests {
                 len: 4,
                 offset: 0,
                 args: FrameArgsLoc::None,
+                new_target: None,
+                derived_this: false,
             }
         );
         assert_eq!(vm.stack.len(), 4);
@@ -15948,6 +16101,8 @@ mod frame_stack_tests {
             len: 2,
             offset: 0,
             args: FrameArgsLoc::None,
+            new_target: None,
+            derived_this: false,
         };
         vm.push_frame(outer);
         vm.install_nested_floor(2);
@@ -15959,6 +16114,8 @@ mod frame_stack_tests {
             len: 2,
             offset: 0,
             args: FrameArgsLoc::None,
+            new_target: None,
+            derived_this: false,
         };
         vm.push_frame(inner);
         vm.reset_nested(env, false, floor);
@@ -16448,5 +16605,247 @@ mod arguments_apply_tests {
         agent.run_jobs().unwrap();
         let out = agent.run_script("out").unwrap();
         assert_eq!(out, string("x:2:x:2"));
+    }
+
+    #[test]
+    fn construct_base_derived_new_target_private_fields_and_return_rules() {
+        assert_eq!(
+            value(
+                "function Base(a, b) { \
+                     this.a = a; this.b = b; \
+                     this.ntName = new.target.name; \
+                     this.ntOk = new.target === Base || new.target === Derived || new.target === Sub; \
+                 } \
+                 class Derived extends Base { \
+                     #secret = 7; \
+                     field = this.#secret + 1; \
+                     constructor(x, y) { \
+                         super(x, y); \
+                         this.sum = this.a + this.b; \
+                         this.fromSuper = this.a; \
+                     } \
+                     secret() { return this.#secret + ':' + this.field; } \
+                 } \
+                 class Sub extends Derived { \
+                     constructor(x, y) { super(x, y); this.sub = true; } \
+                 } \
+                 function RetObj() { this.x = 1; return { y: 2 }; } \
+                 function RetPrim() { this.x = 3; return 42; } \
+                 function RetUndef() { this.x = 4; return undefined; } \
+                 var d = new Derived(2, 5); \
+                 var s = new Sub(3, 4); \
+                 var o = new RetObj(); \
+                 var p = new RetPrim(); \
+                 var u = new RetUndef(); \
+                 [d.a, d.sum, d.fromSuper, d.ntName, d.secret(), \
+                  s.sum, s.sub, s.ntName, o.y, p.x, u.x].join('|')"
+            ),
+            string("2|7|2|Derived|7:8|7|true|Sub|2|3|4")
+        );
+    }
+
+    #[test]
+    fn construct_large_arity_and_spill_in_a_loop() {
+        let n = 80usize;
+        let args = (1..=n).map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+        let sum = n * (n + 1) / 2;
+        let params = (0..20)
+            .map(|i| format!("p{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let param_sum = (0..20)
+            .map(|i| format!("p{i}"))
+            .collect::<Vec<_>>()
+            .join("+");
+        let many_args = (1..=20)
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let source = format!(
+            "function Big() {{ \
+                 this.count = arguments.length; var s = 0; \
+                 for (var i = 0; i < arguments.length; i++) s += arguments[i]; \
+                 this.sum = s; \
+             }} \
+             function Many({params}) {{ this.sum = {param_sum}; }} \
+             var spread = new Big(...[{args}]); \
+             var plain = new Big({args}); \
+             var m = new Many({many_args}); \
+             var last = 0; \
+             for (var k = 0; k < 6; k++) {{ \
+                 var c = new Big({args}); \
+                 var sm = new Many({many_args}); \
+                 last = c.sum + c.count + sm.sum; \
+             }} \
+             [spread.sum, spread.count, plain.sum, plain.count, m.sum, last].join('|')"
+        );
+        assert_eq!(
+            value(&source),
+            string(&format!("{sum}|{n}|{sum}|{n}|210|{}", sum + n + 210))
+        );
+    }
+
+    #[test]
+    fn apply_call_dense_arguments_mapped_holes_getters_proxies_bound_and_spread() {
+        assert_eq!(
+            value(
+                "var t = function(a, b) { \
+                     'use strict'; \
+                     return [this === null ? 'n' : this.v, a, b, arguments.length].join('|'); \
+                 }; \
+                 var applyFn = Function.prototype.apply; \
+                 var callFn = Function.prototype.call; \
+                 var mapped = function(a, b) { \
+                     arguments[0] = 20; \
+                     return t.apply({ v: 6 }, arguments); \
+                 }; \
+                 var unmapped = function() { \
+                     'use strict'; \
+                     arguments[1] = 30; \
+                     return t.apply({ v: 5 }, arguments); \
+                 }; \
+                 var getterArr = [1]; \
+                 Object.defineProperty(getterArr, '1', { \
+                     get: function() { return 8; }, enumerable: true \
+                 }); \
+                 getterArr.length = 2; \
+                 var proxArr = new Proxy([1, 2], { \
+                     get: function(target, p) { \
+                         if (p === '1') return 9; \
+                         return target[p]; \
+                     } \
+                 }); \
+                 var bound = t.bind({ v: 10 }, 1); \
+                 [t.apply({ v: 1 }, [2, 3]), \
+                  t.call({ v: 2 }, 4, 5), \
+                  applyFn.call(t, { v: 3 }, [6, 7]), \
+                  callFn.call(t, { v: 4 }, 8, 9), \
+                  unmapped(10, 11), \
+                  mapped(12, 13), \
+                  t.apply({ v: 7 }, [, 2]), \
+                  t.apply({ v: 8 }, getterArr), \
+                  t.apply({ v: 9 }, proxArr), \
+                  bound.apply({ v: 99 }, [2]), \
+                  bound.call({ v: 99 }, 3), \
+                  t.apply({ v: 11 }, [1, ...[2, 3]]), \
+                  t.apply({ v: 12 }, { 0: 1, 1: 2, length: 2 })].join(';')"
+            ),
+            string(
+                "1|2|3|2;2|4|5|2;3|6|7|2;4|8|9|2;5|10|30|2;6|20|13|2;\
+                 7||2|2;8|1|8|2;9|1|9|2;10|1|2|2;10|1|3|2;11|1|2|3;12|1|2|2"
+            )
+        );
+    }
+
+    #[test]
+    fn construct_and_apply_frame_carving_survive_gc_stress() {
+        let mut agent = Agent::new();
+        agent.initialize_host_defined_realm().unwrap();
+        agent.set_gc_stress(true);
+        let result = agent
+            .run_script(
+                "function make(v) { return { v: v }; } \
+                 function Ctor(a, flag) { \
+                     this.a = make(a); this.flag = flag; \
+                     this.nt = new.target === Ctor; \
+                     this.snap = function(x) { return this.a.v + ':' + x; }; \
+                     var junk = []; \
+                     for (var i = 0; i < 12; i++) junk.push(make(i)); \
+                     this.j = junk.length; this.args = arguments.length; \
+                 } \
+                 class Base { \
+                     constructor(x, y) { \
+                         this.x = make(x); this.y = y; \
+                         this.n = arguments.length; \
+                     } \
+                 } \
+                 class Derived extends Base { \
+                     #p = 3; \
+                     field = this.#p + 4; \
+                     constructor(x) { \
+                         super(x, make(x + 1)); \
+                         this.d = make(this.#p + this.field); \
+                     } \
+                 } \
+                 function t(a, b) { \
+                     return this.n + ':' + a.v + ':' + b.v + ':' + arguments.length; \
+                 } \
+                 var applyFn = Function.prototype.apply; \
+                 var out = []; \
+                 for (var i = 0; i < 8; i++) { \
+                     var c = new Ctor(i + 1, true); \
+                     var b = new Derived(i + 2); \
+                     var arr = [make(i + 3), make(i + 4)]; \
+                     var r1 = t.apply({ n: i }, arr); \
+                     var via = applyFn.call(t, { n: i + 1 }, arr); \
+                     var wrap = function() { return t.apply({ n: i + 2 }, arguments); }; \
+                     var r2 = wrap(make(i + 5), make(i + 6)); \
+                     var fresh = new (function() { \
+                         return function Fresh(a) { \
+                             this.a = make(a); \
+                             var junk = []; \
+                             for (var k = 0; k < 12; k++) junk.push(make(k)); \
+                             this.nt = new.target.name; \
+                             this.tag = i; \
+                         }; \
+                     }())(i + 7); \
+                     out.push([c.a.v, c.flag, c.nt, c.j, c.args, \
+                               b.x.v, b.y.v, b.n, b.d.v, r1, via, r2, \
+                               fresh.a.v, fresh.nt === 'Fresh', fresh.tag].join(',')); \
+                 } \
+                 out.join(';')",
+            )
+            .unwrap_or_else(|e| panic!("{:?} {e}", e.kind));
+        let text = match result.kind() {
+            ValueKind::String(s) => s.to_string_lossy(),
+            _ => panic!("expected string"),
+        };
+        let mut expected = Vec::new();
+        for i in 0..8 {
+            expected.push(format!(
+                "{},{},true,12,2,{},{},2,10,{}:{}:{}:2,{}:{}:{}:2,{}:{}:{}:2,{},true,{}",
+                i + 1,
+                true,
+                i + 2,
+                i + 3,
+                i,
+                i + 3,
+                i + 4,
+                i + 1,
+                i + 3,
+                i + 4,
+                i + 2,
+                i + 5,
+                i + 6,
+                i + 7,
+                i
+            ));
+        }
+        assert_eq!(text, expected.join(";"));
+    }
+
+    #[test]
+    fn frame_records_and_traces_new_target_and_derived_this_state() {
+        let env = new_declarative_environment(None);
+        let mut vm = Vm::new(env, false);
+        let scope = super::frame_stack_tests::scope_info(2, 0, Some(1), vec![false, false]);
+        let target = Value::String(Handle::new(crux::string::JsString::from_utf8("ctor")));
+        let frame =
+            vm.carve_frame_activation(&scope, FrameArgs::Slice(&[]), None, true, Some(target));
+        assert_eq!(frame.new_target, Some(target));
+        assert!(frame.derived_this);
+        assert_eq!(frame.arg_count(), 0);
+        assert!(vm.stack[1].is_uninitialized());
+        let mut visited = 0usize;
+        crux::heap::Trace::trace(&frame, &mut |_| visited += 1);
+        assert!(visited >= 1, "the frame's new_target must be traced");
+        let mut vm_visited = 0usize;
+        crux::heap::Trace::trace(&vm, &mut |_| vm_visited += 1);
+        assert!(
+            vm_visited >= 1,
+            "Vm::trace must walk the frame stack's new_target"
+        );
+        vm.mark_derived_this_bound();
+        assert!(!vm.current_frame().expect("frame active").derived_this);
     }
 }

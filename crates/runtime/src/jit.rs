@@ -3682,6 +3682,8 @@ fn self_call_inline(ctx: &mut JitCallContext, args: *mut u64, argc: u64) -> Opti
             len: frame_len as u32,
             offset: 0,
             args: args_loc,
+            new_target: None,
+            derived_this: false,
         };
         vm.push_frame(frame);
         (base, frame, scratch)
@@ -4003,14 +4005,12 @@ fn certified_lane_inline<const CONSTRUCT: bool>(
             vm.lexical_env,
             vm.body_context,
             vm.current_function,
-            vm.current_new_target,
             vm.strict,
         );
         vm.lexical_env = environment;
         vm.env_stack.reset(environment);
         vm.body_context = Some(environment);
         vm.current_function = Some(callee_value);
-        vm.current_new_target = CONSTRUCT.then_some(callee_value);
         vm.strict = strict;
         (scratch, saved, control_free, base)
     };
@@ -4090,6 +4090,8 @@ fn certified_lane_inline<const CONSTRUCT: bool>(
             len: frame_len as u32,
             offset: 0,
             args: args_loc,
+            new_target: CONSTRUCT.then_some(callee_value),
+            derived_this: false,
         };
         vm.push_frame(frame);
         frame
@@ -4229,7 +4231,6 @@ fn certified_lane_inline<const CONSTRUCT: bool>(
             vm.lexical_env,
             vm.body_context,
             vm.current_function,
-            vm.current_new_target,
             vm.strict,
         ) = saved;
         if control_free && callee_control {
@@ -5931,7 +5932,7 @@ extern "C" fn new_target(ctx: *mut c_void) -> u64 {
     // (the frame-slot model has no FunctionEnv); the env path reads the
     // running this-environment's binding.
     let value = if vm.body_context.is_some() {
-        vm.current_new_target.unwrap_or(Value::Undefined)
+        vm.active_new_target()
     } else {
         match crate::context::get_new_target(agent) {
             Ok(value) => value,
@@ -6250,37 +6251,21 @@ extern "C" fn construct_args(
     let ctx = unsafe { ctx_of(ctx_raw) };
     let agent = unsafe { &mut *ctx.agent };
     let vm = unsafe { &mut *ctx.vm };
-    // SAFETY: the compiled caller writes `argc` NaN-boxed values into its
-    // working region before the call; that region is on the native stack, so
-    // the collector's conservative scan roots them for the whole construct.
-    let args = unsafe { std::slice::from_raw_parts(args as *const Value, argc as usize) };
-    let sp = sp as usize;
-    let args_end = args.as_ptr() as usize + argc as usize * std::mem::size_of::<Value>();
-    // The leaf-construct lane carves the constructor frame at `sp`. In the
-    // per-step tier that base is the result slot, which overlaps the argument
-    // slots, so copy the arguments out first: the frame fill must neither
-    // alias nor clobber the values it reads. The optimizing tier's `sp` sits
-    // at the end of the argument run, so its slice is read in place.
-    let mut args_buf: std::mem::MaybeUninit<[Value; crate::ir::FAST_CALL_MAX_ARGS]> =
-        std::mem::MaybeUninit::uninit();
-    let args_owned: Vec<Value>;
-    let args: &[Value] = if sp < args_end && !args.is_empty() {
-        if args.len() <= crate::ir::FAST_CALL_MAX_ARGS {
-            // SAFETY: the copy stays inside the `[Value; FAST_CALL_MAX_ARGS]`
-            // buffer and the returned slice covers exactly what was written.
-            unsafe {
-                let ptr = args_buf.as_mut_ptr().cast::<Value>();
-                std::ptr::copy_nonoverlapping(args.as_ptr(), ptr, args.len());
-                std::slice::from_raw_parts(ptr, args.len())
-            }
-        } else {
-            args_owned = args.to_vec();
-            &args_owned[..]
-        }
-    } else {
-        args
-    };
-    match vm.step_construct_from_args(agent, Value::from_bits(callee), args, Some((ctx_raw, sp))) {
+    // The compiled caller writes `argc` NaN-boxed values into its working
+    // region before the call. That region is a range of `vm.stack` (a
+    // per-step carve base may sit at its bottom and overlap the arguments):
+    // the shared construct core detects the stack range from the pointer and
+    // consumes it in place (reading by index while the frame is written, each
+    // write lagging its read), so no `[Value; FAST_CALL_MAX_ARGS]`/Vec copy is
+    // made. A pointer outside `vm.stack` stays an external slice and is rooted
+    // by the core.
+    match vm.step_construct_from_raw_args(
+        agent,
+        Value::from_bits(callee),
+        args as *const Value,
+        argc as usize,
+        Some((ctx_raw, sp as usize)),
+    ) {
         Ok(value) => value.bits(),
         Err(error) => slow_error(ctx, error),
     }

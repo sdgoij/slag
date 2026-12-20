@@ -664,6 +664,12 @@ pub(crate) struct AgentRoots {
     /// [[KeptAlive]]: objects/symbols kept alive until the end of the current
     /// Job (WeakRef, Phase 13).
     pub(crate) kept_alive: RefCell<Vec<Value>>,
+    /// Reusable argument-list buffer for `Function.prototype.apply` (and its
+    /// `CreateListFromArrayLike` list build). `apply` takes the vector out
+    /// while it builds and calls, and clears it before returning it, so the
+    /// stored buffer holds no GC edges; a nested apply simply sees an empty
+    /// slot and uses a fresh vector.
+    pub(crate) apply_args_scratch: RefCell<Vec<Value>>,
     /// Per-element handlers created by the Promise combinators (all/
     /// allSettled/any), keyed by function identity.
     pub(crate) promise_compound:
@@ -1470,6 +1476,7 @@ impl AgentRoots {
             timeout_jobs: RefCell::new(VecDeque::new()),
             microtask_queues: RefCell::new(Vec::new()),
             kept_alive: RefCell::new(Vec::new()),
+            apply_args_scratch: RefCell::new(Vec::new()),
             promise_compound: RefCell::new(IdMap::default()),
             promise_finally: RefCell::new(IdMap::default()),
             async_resume: RefCell::new(IdMap::default()),
@@ -1679,6 +1686,7 @@ impl Trace for AgentRoots {
             crux::heap::note_aborted_trace();
         }
         self.kept_alive.trace(visit);
+        self.apply_args_scratch.trace(visit);
         self.promise_compound.trace(visit);
         self.promise_finally.trace(visit);
         self.async_resume.trace(visit);

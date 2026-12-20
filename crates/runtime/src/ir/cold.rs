@@ -614,16 +614,29 @@ impl Vm {
                 // The constructor pushed by `PushSuperCtor` before the args.
                 let super_ctor = self.pop();
                 roots.root_value(super_ctor);
-                let new_target = get_new_target(agent)?;
+                let certified = self.body_context.is_some();
+                let new_target = if certified {
+                    self.active_new_target()
+                } else {
+                    get_new_target(agent)?
+                };
                 roots.root_value(new_target);
                 let result = crate::function::construct(agent, &super_ctor, &args, &new_target)?;
-                let this_env = get_this_environment(agent)?;
-                this_env.bind_this_value(result)?;
-                // A certified derived constructor reads `this` from its frame
-                // slot, which holds the TDZ marker until super() binds it.
-                if let Some(slot) = body.scope.as_ref().and_then(|scope| scope.this_slot) {
-                    *self.frame_get_mut(slot) = result;
+                // The env path binds the FunctionEnv (until C6); a certified
+                // derived frame binds its `this` slot and clears the derived
+                // uninitialized state. The slot holds the TDZ marker until here.
+                if certified {
+                    if let Some(slot) = body.scope.as_ref().and_then(|scope| scope.this_slot) {
+                        *self.frame_get_mut(slot) = result;
+                    }
+                } else {
+                    let this_env = get_this_environment(agent)?;
+                    this_env.bind_this_value(result)?;
+                    if let Some(slot) = body.scope.as_ref().and_then(|scope| scope.this_slot) {
+                        *self.frame_get_mut(slot) = result;
+                    }
                 }
+                self.mark_derived_this_bound();
                 let function_value = agent.running_context()?.function;
                 if let Some(function_value) = function_value {
                     crate::function::initialize_instance_elements(agent, &result, &function_value)?;
@@ -2178,12 +2191,12 @@ impl Vm {
                 self.stack.push(value);
             }
             Step::NewTarget => {
-                // Cut 62: the certified path's `new.target` is the
-                // per-run `current_new_target` (the frame-slot model
-                // creates no FunctionEnv to carry it); the env path
-                // reads the running this-environment's binding.
+                // The certified path's `new.target` is the active frame's
+                // recorded value (the frame-slot model creates no FunctionEnv
+                // to carry it); the env path reads the running this-environment's
+                // binding.
                 let value = if self.body_context.is_some() {
-                    self.current_new_target.unwrap_or(Value::Undefined)
+                    self.active_new_target()
                 } else {
                     get_new_target(agent)?
                 };
