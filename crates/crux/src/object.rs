@@ -1701,9 +1701,19 @@ pub struct JsObject {
     /// pattern the cache exists for.
     pub store_chain_clean: Cell<u64>,
     /// Own properties in insertion order (the [[OwnPropertyKeys]] string
-    /// order for ordinary objects).
-    pub properties: Props,
-    /// The shape-backed (vector-free) state: when set, `properties` is EMPTY
+    /// order for ordinary objects), in lazily allocated cold storage. A fresh
+    /// or shape-backed object carries only `None`; the box is allocated on the
+    /// first dictionary mutation. `Box` is Rust heap (not a GC box), so it
+    /// needs no trace edge, but `Trace` must still visit the `Props` inside it
+    /// and `drop_releases_heap` must release it.
+    dictionary: RefCell<Option<Box<Props>>>,
+    /// Lock-free mirror of the dictionary vector length (also `props_len`
+    /// inside `Props`), beside the cold box; refreshed after every helper
+    /// mutation. `pub` so the compiled chain probes can read it by offset
+    /// (`PROPS_LEN_OFFSET`).
+    pub props_len: Cell<u32>,
+    /// The shape-backed (vector-free) state: when set, the dictionary vector
+    /// is EMPTY
     /// and NOT authoritative — every own property is a map descriptor (with
     /// the descriptor's own attrs) whose value is live in `in_fields[ordinal]`
     /// below `INLINE_FIELDS`, or in the `slot_values` box at or above it. A
@@ -1746,7 +1756,7 @@ pub struct JsObject {
     /// object that drops to dictionary mode loses its map (`drop_map`), and
     /// that is precisely what an access-checked host object does: every define
     /// on a template instance changes its attributes. The `u32` keeps the
-    /// payload inside the 320-byte arena class (see the guard test at the end
+    /// payload inside the 208-byte arena class (see the guard test at the end
     /// of this file).
     realm: Cell<u32>,
     /// Deferred property values for descriptor ordinals at or above
@@ -1755,12 +1765,12 @@ pub struct JsObject {
     slot_values: Cell<Option<Handle<crate::value_slots::ValueSlots>>>,
 }
 
-/// The byte offset of the mirrored own-property length inside the object, for
-/// the compiled chain probe's "the receiver can own no `name`" gate
-/// (`[`Props::len`] == 0`). `pub` because the `props` field's payload is a
-/// `RefCell`.
-pub const PROPS_LEN_OFFSET: usize =
-    std::mem::offset_of!(JsObject, properties) + std::mem::offset_of!(Props, len);
+/// The byte offset of the mirrored own-property length inside the object,
+/// for the compiled chain probe's "the receiver can own no `name`" gate
+/// (`props_len == 0`). The mirror sits directly on `JsObject` beside the
+/// lazily allocated dictionary storage, whose `Props` length is refreshed
+/// after every mutation.
+pub const PROPS_LEN_OFFSET: usize = std::mem::offset_of!(JsObject, props_len);
 
 impl JsObject {
     /// The handle naming the box this object lives in, for rooting `self`
@@ -1992,9 +2002,9 @@ impl Trace for JsObject {
         // directly (always readable, no mid-mutation abort). The mutable
         // collections stay RefCells: `RefCell<T>`'s trace skips a cell that
         // is mutably borrowed mid-collection (per-allocation `--gc-stress`)
-        // and aborts the sweep instead of panicking. Tracing the whole
-        // `properties` cell also marks symbol keys (a symbol description
-        // may be a rope).
+        // and aborts the sweep instead of panicking. Tracing the cold
+        // dictionary box also marks symbol keys (a symbol description may be a
+        // rope).
         if let Some(proto) = self.prototype.get() {
             proto.trace(visit);
         }
@@ -2007,7 +2017,16 @@ impl Trace for JsObject {
                 value.trace(visit);
             }
         }
-        self.properties.trace(visit);
+        match self.dictionary.try_borrow() {
+            Ok(dictionary) => {
+                if let Some(props) = dictionary.as_ref() {
+                    props.trace(visit);
+                }
+            }
+            // A mutable borrow mid-collection cannot read the dictionary; abort
+            // the sweep (retain everything) like the inner `RefCell` did.
+            Err(_) => crate::heap::note_aborted_trace(),
+        }
         if let Some(slots) = self.slot_values.get() {
             slots.trace(visit);
         }
@@ -2025,8 +2044,9 @@ impl Trace for JsObject {
     fn heap_size(&self) -> usize {
         // Only the out-of-line storage this box itself owns. The extension
         // box is a separate GC box and `Heap::payload_bytes` walks every live
-        // box, so adding its `heap_size` here would double-count it.
-        self.properties.heap_size()
+        // box, so adding its `heap_size` here would double-count it. The cold
+        // property storage is a Rust-heap `Box`, so it is counted here.
+        self.cold_properties_heap_size()
     }
 
     fn request_finalize(&self) {
@@ -2050,9 +2070,17 @@ impl Trace for JsObject {
         //
         // A cold extension owns out-of-line storage of its own (private
         // elements, the lazy property index, host internal fields, and, for a
-        // primitive wrapper, the dead-wrapper id the Drop queues). Return true
-        // so `drop_in_place::<JsObject>` runs whenever one is present.
-        self.ext.get().is_some()
+        // primitive wrapper, the dead-wrapper id the Drop queues), and the
+        // cold property dictionary is a Rust-heap `Box` whose drop must free
+        // it. Return true so `drop_in_place::<JsObject>` runs whenever either
+        // is present.
+        if self.ext.get().is_some() {
+            return true;
+        }
+        match self.dictionary.try_borrow() {
+            Ok(dictionary) => dictionary.is_some(),
+            Err(_) => true,
+        }
     }
 }
 
@@ -2114,39 +2142,70 @@ impl JsObject {
         self.function_self.get().map(Value::Function)
     }
 
-    /// Run `f` over the property vector. A future cold-storage backing can
-    /// answer with an empty vector when no storage has been allocated yet.
+    /// Run `f` over the property vector. A fresh or shape-backed object has no
+    /// cold storage, so `f` sees an empty stack `SmallProps` (no allocation,
+    /// no borrow).
     fn with_property_vector<R>(&self, f: impl FnOnce(&SmallProps) -> R) -> R {
-        let props = self.properties.borrow();
-        f(&props)
+        let dictionary = self.dictionary.borrow();
+        match dictionary.as_deref() {
+            Some(props) => {
+                let props = props.borrow();
+                f(&props)
+            }
+            None => {
+                let empty = SmallProps::new();
+                f(&empty)
+            }
+        }
     }
 
-    /// Run `f` over the mutable property vector. The guard drops before `R`
-    /// is returned, so the length mirror and slot-box write barrier run at the
-    /// same point callers previously held the guard. Cold storage allocates
-    /// on first mutation.
+    /// Run `f` over the mutable property vector, allocating the cold `Props`
+    /// box on first mutation and installing the owner handle so the slot-box
+    /// write barrier can fire. The guard drops before `R` is returned (so the
+    /// inner `PropsMut` refreshes `Props::len` and barriers the slots box), and
+    /// the `JsObject` mirror `props_len` is refreshed from the resulting length.
     fn with_property_vector_mut<R>(&self, f: impl FnOnce(&mut SmallProps) -> R) -> R {
-        let mut props = self.properties.borrow_mut();
-        f(&mut props)
+        {
+            let mut dictionary = self.dictionary.borrow_mut();
+            if dictionary.is_none() {
+                let props = Box::new(Props::new());
+                props.set_owner(self.rooted_self_handle());
+                *dictionary = Some(props);
+            }
+            let props = dictionary
+                .as_ref()
+                .expect("cold property storage was just allocated");
+            let result = {
+                let mut guard = props.borrow_mut();
+                f(&mut guard)
+            };
+            self.props_len.set(props.len());
+            result
+        }
     }
 
     /// The property-vector entry count without taking a mutable borrow: the
-    /// lock-free length mirror on `Props`, matching `SmallProps::len`.
+    /// lock-free length mirror on the object, matching `SmallProps::len`.
     #[inline]
     fn property_vector_len(&self) -> usize {
-        self.properties.len() as usize
+        self.props_len.get() as usize
     }
 
     /// Whether the property vector is empty (the compiled chain probe's gate).
     #[inline]
     fn property_vector_is_empty(&self) -> bool {
-        self.property_vector_len() == 0
+        self.props_len.get() == 0
     }
 
-    /// Record the owning handle on the property storage so a mutation that
-    /// installs a young slot box can take the object's write barrier.
-    fn set_properties_owner(&self, owner: Handle<JsObject>) {
-        self.properties.set_owner(owner);
+    /// Heap bytes owned by the cold property storage (the Rust-heap `Props`
+    /// box plus anything its `Trace::heap_size` reports).
+    fn cold_properties_heap_size(&self) -> usize {
+        match self.dictionary.try_borrow() {
+            Ok(dictionary) => dictionary
+                .as_ref()
+                .map_or(0, |props| std::mem::size_of::<Props>() + props.heap_size()),
+            Err(_) => 0,
+        }
     }
 
     /// The raw object with ordinary behaviour (no handle back-reference).
@@ -2175,7 +2234,8 @@ impl JsObject {
             named_version: Cell::new(0),
             store_chain_clean: Cell::new(0),
             is_prototype: Cell::new(false),
-            properties: Props::new(),
+            dictionary: RefCell::new(None),
+            props_len: Cell::new(0),
             props_deferred: Cell::new(false),
             slot_values: Cell::new(None),
             ext: Cell::new(None),
@@ -2229,7 +2289,11 @@ impl JsObject {
                 std::ptr::addr_of_mut!((*this).store_chain_clean),
                 Cell::new(0),
             );
-            std::ptr::write(std::ptr::addr_of_mut!((*this).properties), Props::new());
+            std::ptr::write(
+                std::ptr::addr_of_mut!((*this).dictionary),
+                RefCell::new(None),
+            );
+            std::ptr::write(std::ptr::addr_of_mut!((*this).props_len), Cell::new(0));
             std::ptr::write(
                 std::ptr::addr_of_mut!((*this).props_deferred),
                 Cell::new(false),
@@ -2246,7 +2310,6 @@ impl JsObject {
 
     pub(crate) fn link_self_handle(object: &Handle<JsObject>) {
         object.self_handle.set(Some(*object));
-        object.set_properties_owner(*object);
     }
 
     /// The object as a language value, recovering the original handle.
@@ -2714,7 +2777,8 @@ impl JsObject {
             named_version: Cell::new(0),
             store_chain_clean: Cell::new(0),
             is_prototype: Cell::new(false),
-            properties: Props::new(),
+            dictionary: RefCell::new(None),
+            props_len: Cell::new(0),
             props_deferred: Cell::new(false),
             slot_values: Cell::new(None),
             ext: Cell::new(None),
@@ -2741,7 +2805,8 @@ impl JsObject {
             named_version: Cell::new(0),
             store_chain_clean: Cell::new(0),
             is_prototype: Cell::new(false),
-            properties: Props::new(),
+            dictionary: RefCell::new(None),
+            props_len: Cell::new(0),
             props_deferred: Cell::new(false),
             slot_values: Cell::new(None),
             ext: Cell::new(None),
@@ -2824,7 +2889,11 @@ impl JsObject {
                     std::ptr::addr_of_mut!((*this).store_chain_clean),
                     Cell::new(0),
                 );
-                std::ptr::write(std::ptr::addr_of_mut!((*this).properties), Props::new());
+                std::ptr::write(
+                    std::ptr::addr_of_mut!((*this).dictionary),
+                    RefCell::new(None),
+                );
+                std::ptr::write(std::ptr::addr_of_mut!((*this).props_len), Cell::new(0));
                 std::ptr::write(
                     std::ptr::addr_of_mut!((*this).props_deferred),
                     Cell::new(false),
@@ -3044,7 +3113,8 @@ impl JsObject {
             named_version: Cell::new(0),
             store_chain_clean: Cell::new(0),
             is_prototype: Cell::new(false),
-            properties: Props::new(),
+            dictionary: RefCell::new(None),
+            props_len: Cell::new(0),
             props_deferred: Cell::new(false),
             slot_values: Cell::new(None),
             ext: Cell::new(None),
@@ -3088,7 +3158,8 @@ impl JsObject {
             named_version: Cell::new(0),
             store_chain_clean: Cell::new(0),
             is_prototype: Cell::new(false),
-            properties: Props::new(),
+            dictionary: RefCell::new(None),
+            props_len: Cell::new(0),
             props_deferred: Cell::new(false),
             slot_values: Cell::new(None),
             ext: Cell::new(None),
@@ -3125,7 +3196,8 @@ impl JsObject {
             named_version: Cell::new(0),
             store_chain_clean: Cell::new(0),
             is_prototype: Cell::new(false),
-            properties: Props::new(),
+            dictionary: RefCell::new(None),
+            props_len: Cell::new(0),
             props_deferred: Cell::new(false),
             slot_values: Cell::new(None),
             ext: Cell::new(None),
@@ -3243,7 +3315,8 @@ impl JsObject {
             named_version: Cell::new(0),
             store_chain_clean: Cell::new(0),
             is_prototype: Cell::new(false),
-            properties: Props::new(),
+            dictionary: RefCell::new(None),
+            props_len: Cell::new(0),
             props_deferred: Cell::new(false),
             slot_values: Cell::new(None),
             ext: Cell::new(None),
@@ -3345,7 +3418,8 @@ impl JsObject {
             named_version: Cell::new(0),
             store_chain_clean: Cell::new(0),
             is_prototype: Cell::new(false),
-            properties: Props::new(),
+            dictionary: RefCell::new(None),
+            props_len: Cell::new(0),
             props_deferred: Cell::new(false),
             slot_values: Cell::new(None),
             ext: Cell::new(None),
@@ -3460,7 +3534,8 @@ impl JsObject {
             named_version: Cell::new(0),
             store_chain_clean: Cell::new(0),
             is_prototype: Cell::new(false),
-            properties: Props::new(),
+            dictionary: RefCell::new(None),
+            props_len: Cell::new(0),
             props_deferred: Cell::new(false),
             slot_values: Cell::new(None),
             ext: Cell::new(None),
@@ -4348,7 +4423,7 @@ impl JsObject {
         let ObjectKind::Array(slots) = &self.kind else {
             return;
         };
-        if slots.dense.get() {
+        if slots.dense.get() || self.property_vector_is_empty() {
             return;
         }
         self.with_property_vector_mut(|props| {
@@ -4902,34 +4977,38 @@ impl JsObject {
                 self.bump_generation();
                 return Ok(true);
             }
-            let written = self.with_property_vector_mut(|props| {
-                let position = if props.len() >= 16 {
-                    self.property_index_lookup(&*props, key)
-                } else {
-                    props.iter().position(|(name, _)| name == key)
-                };
-                if let Some(position) = position
-                    && let PropertyKind::Data {
-                        value: slot,
-                        writable,
-                    } = &mut props[position].1.kind
-                    && *writable
-                {
-                    crate::heap::write_barrier(self, value);
-                    *slot = value;
-                    // Dictionary mode has no map, so there is no shape mirror to
-                    // update; shape-backed writes took `deferred_field_write`
-                    // above. Keep the call as a no-op guard for a map-carrying
-                    // vector path.
-                    let _ = self.map_set(key, value);
-                    // An in-place value update is an own-property change: bump
-                    // the generation so the read-side value cache (Cut 35
-                    // slice 11) re-validates its cached value.
-                    self.bump_generation();
-                    return true;
-                }
+            let written = if self.property_vector_is_empty() {
                 false
-            });
+            } else {
+                self.with_property_vector_mut(|props| {
+                    let position = if props.len() >= 16 {
+                        self.property_index_lookup(&*props, key)
+                    } else {
+                        props.iter().position(|(name, _)| name == key)
+                    };
+                    if let Some(position) = position
+                        && let PropertyKind::Data {
+                            value: slot,
+                            writable,
+                        } = &mut props[position].1.kind
+                        && *writable
+                    {
+                        crate::heap::write_barrier(self, value);
+                        *slot = value;
+                        // Dictionary mode has no map, so there is no shape mirror to
+                        // update; shape-backed writes took `deferred_field_write`
+                        // above. Keep the call as a no-op guard for a map-carrying
+                        // vector path.
+                        let _ = self.map_set(key, value);
+                        // An in-place value update is an own-property change: bump
+                        // the generation so the read-side value cache (Cut 35
+                        // slice 11) re-validates its cached value.
+                        self.bump_generation();
+                        return true;
+                    }
+                    false
+                })
+            };
             if written {
                 return Ok(true);
             }
@@ -4963,6 +5042,9 @@ impl JsObject {
         // for the gate.
         if self.deferred_field_write(key, value) {
             return true;
+        }
+        if self.property_vector_is_empty() {
+            return false;
         }
         self.with_property_vector_mut(|props| {
             let position = if props.len() >= 16 {
@@ -5028,6 +5110,9 @@ impl JsObject {
             self.bump_generation();
             return true;
         }
+        if self.property_vector_is_empty() {
+            return false;
+        }
         self.with_property_vector_mut(|props| {
             let Some(position) = props.iter().position(|(name, _)| name == key) else {
                 return false;
@@ -5091,6 +5176,9 @@ impl JsObject {
         // defeat the compiled deferred field store.
         if self.props_deferred.get() {
             return self.deferred_field_write(key, value);
+        }
+        if self.property_vector_is_empty() {
+            return false;
         }
         self.with_property_vector_mut(|props| {
             let Some((stored, property)) = props.get_mut(slot) else {
@@ -5156,6 +5244,9 @@ impl JsObject {
         slot: usize,
         value: Value,
     ) -> bool {
+        if self.property_vector_is_empty() {
+            return false;
+        }
         self.with_property_vector_mut(|props| {
             let Some((stored, property)) = props.get_mut(slot) else {
                 return false;
@@ -6476,22 +6567,26 @@ impl JsObject {
                 // delete path converts to dictionary mode first for the same
                 // reason.
                 self.materialize_properties();
-                let result = self.with_property_vector_mut(|props| {
-                    if let Some(index) = props.iter().position(|(name, _)| name == key) {
-                        if props[index].1.configurable {
-                            props.remove(index);
-                            self.clear_property_index();
-                            self.drop_map_if_mapped(key);
-                            self.bump_generation();
-                            self.bump_named_version();
-                            true
+                let result = if self.property_vector_is_empty() {
+                    true
+                } else {
+                    self.with_property_vector_mut(|props| {
+                        if let Some(index) = props.iter().position(|(name, _)| name == key) {
+                            if props[index].1.configurable {
+                                props.remove(index);
+                                self.clear_property_index();
+                                self.drop_map_if_mapped(key);
+                                self.bump_generation();
+                                self.bump_named_version();
+                                true
+                            } else {
+                                false
+                            }
                         } else {
-                            false
+                            true
                         }
-                    } else {
-                        true
-                    }
-                });
+                    })
+                };
                 if result
                     && mapped
                     && let Some(map) = slots.parameter_map.as_ref()
@@ -6539,6 +6634,9 @@ impl JsObject {
         // properties exist as map descriptors, so deleting from the empty
         // vector would no-op and leave the map describing a deleted key).
         self.materialize_properties();
+        if self.property_vector_is_empty() {
+            return Ok(true);
+        }
         self.with_property_vector_mut(|props| {
             if let Some(index) = props.iter().position(|(name, _)| name == key) {
                 if props[index].1.configurable {
@@ -6996,20 +7094,24 @@ fn validate_and_apply(
         return Ok(true);
     };
     let applied = next;
-    let updated = obj.with_property_vector_mut(|props| {
-        let position = if props.len() >= 16 {
-            obj.property_index_lookup(&*props, key)
-        } else {
-            props.iter().position(|(name, _)| name == key)
-        };
-        if let Some(position) = position {
-            barrier_property(obj, &applied);
-            props[position].1 = applied.clone();
-            true
-        } else {
-            false
-        }
-    });
+    let updated = if obj.property_vector_is_empty() {
+        false
+    } else {
+        obj.with_property_vector_mut(|props| {
+            let position = if props.len() >= 16 {
+                obj.property_index_lookup(&*props, key)
+            } else {
+                props.iter().position(|(name, _)| name == key)
+            };
+            if let Some(position) = position {
+                barrier_property(obj, &applied);
+                props[position].1 = applied.clone();
+                true
+            } else {
+                false
+            }
+        })
+    };
     if updated {
         // A redefined string-keyed property on an Array is still a named
         // own-property change the compiled chain probes must observe.
@@ -7943,6 +8045,9 @@ fn typed_array_delete(
     }
     // OrdinaryDelete over the stored properties (not the dispatching
     // [[Delete]], which would re-enter the TypedArray branch).
+    if obj.property_vector_is_empty() {
+        return Ok(true);
+    }
     obj.with_property_vector_mut(|props| {
         if let Some(position) = props.iter().position(|(name, _)| name == key) {
             if props[position].1.configurable {
@@ -8254,7 +8359,7 @@ mod tests {
         assert_eq!(object.internal_field(7), 0, "out of range reads null");
 
         // The fields are the host's, not the language's: no own properties.
-        assert_eq!(object.properties.borrow().len(), 0);
+        assert_eq!(object.property_vector_len(), 0);
 
         // A second set would drop the pointers the host already stored.
         object.set_internal_fields(4, false);
@@ -8508,7 +8613,7 @@ mod tests {
         );
         assert_eq!(
             Trace::heap_size(&*object),
-            object.properties.heap_size(),
+            object.cold_properties_heap_size(),
             "JsObject::heap_size does not add the extension"
         );
         let after = crate::heap::with_heap(|heap| heap.payload_bytes());
@@ -8548,7 +8653,10 @@ mod tests {
             ext_heap + index_bytes,
             "index storage is reported by the extension"
         );
-        assert_eq!(Trace::heap_size(&*object), object.properties.heap_size());
+        assert_eq!(
+            Trace::heap_size(&*object),
+            object.cold_properties_heap_size()
+        );
         let after_index = crate::heap::with_heap(|heap| heap.payload_bytes());
         assert_eq!(
             after_index - before_index,
@@ -8627,6 +8735,30 @@ mod tests {
                 other => panic!("expected a private field, got {other:?}"),
             }
             assert!(object.property_index_built());
+            // Dictionary mode under per-allocation stress: the cold `Props` box
+            // and its spilled slot box stay traced across the collections the
+            // defines trigger.
+            let stress_symbol = PropertyKey::Symbol(Handle::new(Symbol::new(Some(
+                JsString::from_utf8("stress key"),
+            ))));
+            let stress_value = Value::String(Handle::new(JsString::from_utf8("stress value")));
+            assert!(
+                object
+                    .define_property_key(&stress_symbol, &PropertyDescriptor::data(stress_value))
+                    .unwrap()
+            );
+            assert!(object.delete(&key("k0")).unwrap());
+            assert_property_vector_mirror(&object);
+            assert_eq!(
+                object
+                    .get_key(&stress_symbol)
+                    .unwrap()
+                    .as_string()
+                    .unwrap()
+                    .as_slice()
+                    .to_vec(),
+                JsString::from_utf8("stress value").as_slice().to_vec()
+            );
         }
         // Barrier path: promote the object/extension, then store a young
         // private-element value and verify a minor keeps it.
@@ -8702,7 +8834,7 @@ mod tests {
         // structural mutation — including the spill (`INLINE_PROPS` exceeded) and
         // a materialize that rebuilds the vector.
         let object = JsObject::ordinary_object_create(None);
-        assert_eq!(object.properties.len(), 0);
+        assert_eq!(object.property_vector_len(), 0);
         for i in 0..5u32 {
             let key = JsString::from_utf8(&format!("k{i}"));
             assert!(
@@ -8721,8 +8853,8 @@ mod tests {
                     .expect("defines")
             );
             assert_eq!(
-                object.properties.len() as usize,
-                object.properties.borrow().len(),
+                object.property_vector_len(),
+                object.with_property_vector(|props| props.len()),
                 "mirror after {i} defines"
             );
         }
@@ -8733,8 +8865,8 @@ mod tests {
                 .expect("deletes")
         );
         assert_eq!(
-            object.properties.len() as usize,
-            object.properties.borrow().len(),
+            object.property_vector_len(),
+            object.with_property_vector(|props| props.len()),
             "mirror after a delete"
         );
     }
@@ -8794,21 +8926,22 @@ mod tests {
         // and trimming `INLINE_FIELDS` from 8 to 7 shrank the payload from
         // 416 to 304 B. Phase 3b replaced `SmallProps`' `Vec` with a GC slot
         // box handle and added the owner handle to `Props`, shrinking the
-        // payload to 296 B (arena class 320; 296 + 16-byte GcHeader = 312,
-        // rounded up to 320). `Function` carries a 16-byte pad: 472 + pad =
-        // 488 payload, and 488 + 16-byte GcHeader = 504 rounded to the 512 B
-        // class (8 x 64). The extension itself is 96 B and only exists on
+        // payload to 296 B (arena class 320). Moving the 136 B `Props`
+        // dictionary off the `JsObject` payload into a lazily allocated
+        // `RefCell<Option<Box<Props>>>` plus a `Cell<u32>` length mirror
+        // shrank the payload to 192 B (192 + 16-byte GcHeader = 208 B, arena
+        // class 208). `Props` itself stays 136 B on the Rust heap and exists
+        // only once the object enters dictionary mode. `Function` carries an
+        // 8-byte pad: 360 + pad = 368 payload, and 368 + 16-byte GcHeader =
+        // 384 B (6 x 64). The extension itself is 96 B and only exists on
         // objects that use a cold field or build the property index.
-        assert_eq!(std::mem::size_of::<JsObject>(), 304);
-        assert_eq!(std::mem::size_of::<crate::function::Function>(), 488);
+        assert_eq!(std::mem::size_of::<JsObject>(), 192);
+        assert_eq!(std::mem::size_of::<crate::function::Function>(), 368);
         assert_eq!(std::mem::size_of::<ObjectExt>(), 96);
         assert_eq!(std::mem::size_of::<Props>(), 136);
         assert_eq!(std::mem::size_of::<Property>(), 32);
         assert_eq!(std::mem::size_of::<(PropertyKey, Property)>(), 48);
-        assert_eq!(
-            PROPS_LEN_OFFSET,
-            std::mem::offset_of!(JsObject, properties) + std::mem::offset_of!(Props, len)
-        );
+        assert_eq!(PROPS_LEN_OFFSET, std::mem::offset_of!(JsObject, props_len));
     }
 
     #[test]
@@ -9258,7 +9391,7 @@ mod tests {
         assert_eq!(obj.map.get().unwrap().id(), map_id);
         assert!(obj.props_deferred.get());
         assert!(obj.slot_values.get().is_none());
-        assert!(obj.properties.borrow().is_empty());
+        assert!(obj.property_vector_is_empty());
         assert_eq!(
             obj.map_get(&PropertyKey::from_utf8("length")),
             Some(Value::Number(3.0))
@@ -9304,7 +9437,7 @@ mod tests {
         assert_eq!(obj.map.get().unwrap().id(), map_id);
         assert!(obj.props_deferred.get());
         assert!(obj.slot_values.get().is_none());
-        assert!(obj.properties.borrow().is_empty());
+        assert!(obj.property_vector_is_empty());
         assert_eq!(
             obj.map_get(&PropertyKey::from_utf8("x")),
             Some(Value::Number(3.0))
@@ -9328,7 +9461,7 @@ mod tests {
         assert!(obj.slot_values.get().is_none());
         assert_eq!(obj.map_get(&PropertyKey::from_utf8("x")), None);
         assert_eq!(obj.get(&key("x")).unwrap(), Value::Undefined);
-        assert_eq!(obj.properties.borrow().len(), 0);
+        assert_eq!(obj.property_vector_len(), 0);
     }
 
     // ---- shape-backed defines ----
@@ -9349,7 +9482,7 @@ mod tests {
         assert!(obj.fresh_data_define(&PropertyKey::from_utf8("c"), Value::Number(3.0)));
         assert!(obj.props_deferred.get());
         assert!(
-            obj.properties.borrow().is_empty(),
+            obj.property_vector_is_empty(),
             "no vector push while deferred"
         );
         let map = obj.map.get().unwrap();
@@ -9410,7 +9543,7 @@ mod tests {
             true,
         ));
         assert!(obj.props_deferred.get(), "the attrs define enters");
-        assert!(obj.properties.borrow().is_empty());
+        assert!(obj.property_vector_is_empty());
         assert!(obj.fresh_data_define_attrs(
             &PropertyKey::from_utf8("name"),
             Value::String(Handle::new(JsString::from_utf8("f"))),
@@ -9443,7 +9576,7 @@ mod tests {
             ]
         );
         assert!(obj.props_deferred.get());
-        assert!(obj.properties.borrow().is_empty());
+        assert!(obj.property_vector_is_empty());
         let length = obj
             .get_own_property_key(&PropertyKey::from_utf8("length"))
             .unwrap()
@@ -9534,8 +9667,8 @@ mod tests {
         assert_eq!(proto_keys, vec![PropertyKey::from_utf8("constructor")]);
         assert!(literal.props_deferred.get());
         assert!(proto.props_deferred.get());
-        assert!(literal.properties.borrow().is_empty());
-        assert!(proto.properties.borrow().is_empty());
+        assert!(literal.property_vector_is_empty());
+        assert!(proto.property_vector_is_empty());
         let enumed = proto
             .get_own_property_key(&PropertyKey::from_utf8("constructor"))
             .unwrap()
@@ -9559,7 +9692,11 @@ mod tests {
             .expect("define");
         assert!(
             !(*object).drop_releases_heap(),
-            "inline properties live in the object, not on the Rust heap"
+            "shape-backed properties live in the map/in_fields, not on the Rust heap"
+        );
+        assert!(
+            object.dictionary.borrow().is_none(),
+            "a shape-backed object carries no cold dictionary box"
         );
 
         for i in 0..INLINE_FIELDS + 1 {
@@ -9572,12 +9709,12 @@ mod tests {
         }
         object.materialize_properties();
         assert!(
-            object.properties.borrow().slots.is_some(),
+            object.with_property_vector(|props| props.slots.is_some()),
             "the spilled property vector lives in a slot box"
         );
         assert!(
-            !(*object).drop_releases_heap(),
-            "the slot box is an arena box the collector sweeps, not Rust heap"
+            (*object).drop_releases_heap(),
+            "the cold dictionary Box lives on the Rust heap and must be dropped"
         );
 
         let private = JsObject::ordinary_object_create(None);
@@ -9667,7 +9804,7 @@ mod tests {
             )
         );
         assert!(batched.props_deferred.get());
-        assert!(batched.properties.borrow().is_empty());
+        assert!(batched.property_vector_is_empty());
 
         let sequential = JsObject::ordinary_object_create(None);
         for (key, value, writable, enumerable, configurable) in [
@@ -9724,8 +9861,8 @@ mod tests {
         );
         assert!(batched.props_deferred.get());
         assert!(sequential.props_deferred.get());
-        assert!(batched.properties.borrow().is_empty());
-        assert!(sequential.properties.borrow().is_empty());
+        assert!(batched.property_vector_is_empty());
+        assert!(sequential.property_vector_is_empty());
         // A later fresh define behaves identically on both (the batched
         // object shares the sequential defines' shape).
         for object in [&batched, &sequential] {
@@ -9789,7 +9926,7 @@ mod tests {
         let keys = obj.own_property_keys().unwrap();
         assert!(obj.props_deferred.get(), "enumeration stays shape-backed");
         assert!(
-            obj.properties.borrow().is_empty(),
+            obj.property_vector_is_empty(),
             "enumeration does not materialize"
         );
         assert_eq!(keys.len(), 4);
@@ -9803,15 +9940,11 @@ mod tests {
         assert!(!obj.props_deferred.get());
         assert!(obj.map.get().is_none(), "conversion drops the map");
         assert!(obj.slot_values.get().is_none());
-        assert_eq!(obj.properties.borrow().len(), 4);
+        assert_eq!(obj.property_vector_len(), 4);
         // The rebuilt dictionary vector preserves descriptor order: every
         // key's vector slot is its descriptor ordinal, and reads agree.
         let entries: Vec<PropertyKey> = obj
-            .properties
-            .borrow()
-            .iter()
-            .map(|(stored, _)| stored.clone())
-            .collect();
+            .with_property_vector(|props| props.iter().map(|(stored, _)| stored.clone()).collect());
         assert_eq!(
             entries,
             vec![
@@ -9951,7 +10084,7 @@ mod tests {
             obj.set_slot_value(s, Value::Number((10 * (i + 1)) as f64));
         }
         assert!(obj.props_deferred.get());
-        assert!(obj.properties.borrow().is_empty());
+        assert!(obj.property_vector_is_empty());
         assert!(obj.slot_values.get().is_some());
         assert!(!obj.has_own_property_key(&hole0).unwrap());
         assert!(!obj.has_own_property_key(&hole_acc).unwrap());
@@ -9974,12 +10107,11 @@ mod tests {
             PropertyKey::from_utf8("k1"),
             PropertyKey::from_utf8("k2"),
         ];
-        {
-            let props = obj.properties.borrow();
+        obj.with_property_vector(|props| {
             assert_eq!(props.len(), expected_keys.len());
             let keys: Vec<PropertyKey> = props.iter().map(|(stored, _)| stored.clone()).collect();
             assert_eq!(keys, expected_keys);
-        }
+        });
         assert_eq!(obj.get_key(&a).unwrap(), Value::Number(1.0));
         let a_desc = obj.get_own_property_key(&a).unwrap().unwrap();
         assert_eq!(a_desc.value(), Some(Value::Number(1.0)));
@@ -10017,8 +10149,11 @@ mod tests {
         let new_key = PropertyKey::from_utf8("new");
         assert!(obj.fresh_data_define(&new_key, Value::Number(99.0)));
         assert!(obj.map.get().is_none());
-        assert_eq!(obj.properties.borrow().len(), 7);
-        assert_eq!(obj.properties.borrow().last().unwrap().0, new_key);
+        assert_eq!(obj.property_vector_len(), 7);
+        assert_eq!(
+            obj.with_property_vector(|props| props.last().map(|(stored, _)| stored.clone())),
+            Some(new_key.clone())
+        );
         assert_eq!(obj.get_key(&new_key).unwrap(), Value::Number(99.0));
         obj.define_property(
             &key("a"),
@@ -10107,7 +10242,7 @@ mod tests {
         let stored = object.get_own_property_key(&symbol_key).unwrap().unwrap();
         assert_eq!(stored.value(), Some(Value::Number(77.0)));
         assert!(object.has_own_property_key(&symbol_key).unwrap());
-        assert_eq!(object.properties.borrow().len(), INLINE_FIELDS + 2);
+        assert_eq!(object.property_vector_len(), INLINE_FIELDS + 2);
     }
 
     #[test]
@@ -10127,7 +10262,7 @@ mod tests {
             .unwrap();
         assert!(define.map.get().is_some());
         assert!(define.props_deferred.get());
-        assert!(define.properties.borrow().is_empty());
+        assert!(define.property_vector_is_empty());
         assert_eq!(define.map_get(&x), Some(Value::Number(3.0)));
         assert_eq!(define.get_key(&x).unwrap(), Value::Number(3.0));
         // A writable change is not representable on the map: convert.
@@ -10141,7 +10276,7 @@ mod tests {
         assert!(!define.props_deferred.get());
         assert!(define.slot_values.get().is_none());
         assert_eq!(define.get_key(&x).unwrap(), Value::Number(3.0));
-        assert_eq!(define.properties.borrow().len(), 1);
+        assert_eq!(define.property_vector_len(), 1);
         // A delete of a spilled shape-backed key converts to dictionary mode
         // and leaves the remaining keys in order.
         let delete = JsObject::ordinary_object_create(None);
@@ -10161,7 +10296,7 @@ mod tests {
             delete.get_key(&last).unwrap(),
             Value::Number(INLINE_FIELDS as f64)
         );
-        assert_eq!(delete.properties.borrow().len(), INLINE_FIELDS);
+        assert_eq!(delete.property_vector_len(), INLINE_FIELDS);
         // An attribute change converts and sticks; a sibling keeps its shape.
         let attrs = JsObject::ordinary_object_create(None);
         let y = PropertyKey::from_utf8("y");
@@ -10202,11 +10337,11 @@ mod tests {
             ));
         }
         assert!(obj.props_deferred.get());
-        assert!(obj.properties.borrow().is_empty());
+        assert!(obj.property_vector_is_empty());
         let fifth = PropertyKey::from_utf8(&format!("k{INLINE_FIELDS}"));
         assert!(obj.fresh_data_define(&fifth, Value::Number(INLINE_FIELDS as f64)));
         assert!(obj.props_deferred.get(), "the fifth key stays in the shape");
-        assert!(obj.properties.borrow().is_empty());
+        assert!(obj.property_vector_is_empty());
         assert!(obj.has_own_property_key(&fifth).unwrap());
         assert_eq!(
             obj.map_get(&fifth),
@@ -10242,13 +10377,13 @@ mod tests {
             .unwrap();
         let obj = JsObject::ordinary_object_create_with_map(None, m2);
         assert!(!obj.props_deferred.get());
-        assert!(obj.properties.borrow().is_empty());
+        assert!(obj.property_vector_is_empty());
         // Defining the pre-described key a enters the deferred state: the
         // fill writes the field, the vector stays empty, and the unwritten
         // pre-described b is still NOT an own property (a hole).
         assert!(obj.fresh_data_define(&PropertyKey::from_utf8("a"), Value::Number(1.0)));
         assert!(obj.props_deferred.get());
-        assert_eq!(obj.properties.borrow().len(), 0);
+        assert_eq!(obj.property_vector_len(), 0);
         assert!(
             obj.has_own_property_key(&PropertyKey::from_utf8("a"))
                 .unwrap()
@@ -10261,7 +10396,7 @@ mod tests {
         // Filling b stays deferred (ascending descriptor order).
         assert!(obj.fresh_data_define(&PropertyKey::from_utf8("b"), Value::Number(2.0)));
         assert!(obj.props_deferred.get());
-        assert_eq!(obj.properties.borrow().len(), 0);
+        assert_eq!(obj.property_vector_len(), 0);
         assert!(
             obj.has_own_property_key(&PropertyKey::from_utf8("b"))
                 .unwrap()
@@ -10274,7 +10409,7 @@ mod tests {
             vec![PropertyKey::from_utf8("a"), PropertyKey::from_utf8("b")]
         );
         assert!(obj.props_deferred.get());
-        assert!(obj.properties.borrow().is_empty());
+        assert!(obj.property_vector_is_empty());
     }
 
     #[test]
@@ -10313,7 +10448,7 @@ mod tests {
             vec![PropertyKey::from_utf8("y")]
         );
         assert!(obj.props_deferred.get());
-        assert!(obj.properties.borrow().is_empty());
+        assert!(obj.property_vector_is_empty());
         // Filling the earlier hole now (descending: y is already written)
         // materializes first and appends in execution order.
         assert!(obj.fresh_data_define(&PropertyKey::from_utf8("x"), Value::Number(1.0)));
@@ -10349,7 +10484,7 @@ mod tests {
             assert!(obj.fresh_data_define(&PropertyKey::from_utf8(&name), Value::Number(i as f64)));
         }
         assert!(obj.props_deferred.get());
-        assert_eq!(obj.properties.borrow().len(), 0);
+        assert_eq!(obj.property_vector_len(), 0);
         assert!(
             obj.has_own_property_key(&PropertyKey::from_utf8("k2"))
                 .unwrap()
@@ -10363,7 +10498,7 @@ mod tests {
         let overflow = format!("k{INLINE_FIELDS}");
         assert!(obj.fresh_data_define(&PropertyKey::from_utf8(&overflow), Value::Number(99.0)));
         assert!(obj.props_deferred.get());
-        assert!(obj.properties.borrow().is_empty());
+        assert!(obj.property_vector_is_empty());
         assert_eq!(
             obj.slot_values.get().and_then(|slots| slots.get(0)),
             Some(Value::Number(99.0))
@@ -10420,7 +10555,7 @@ mod tests {
         assert!(obj.deferred_field_write(&w, Value::Number(7.0)));
         assert_eq!(obj.map_get(&w), Some(Value::Number(7.0)));
         assert!(obj.props_deferred.get());
-        assert_eq!(obj.properties.borrow().len(), 0);
+        assert_eq!(obj.property_vector_len(), 0);
         assert_eq!(obj.generation(), generation, "no bump on a value write");
         // A non-writable described field declines.
         assert!(!obj.deferred_field_write(&ro, Value::Number(9.0)));
@@ -10450,7 +10585,7 @@ mod tests {
         assert!(obj.fresh_data_define(&PropertyKey::from_utf8("a"), Value::Number(3.0)));
         assert!(obj.fresh_data_define(&sym2, Value::Number(4.0)));
         assert!(obj.props_deferred.get());
-        assert!(obj.properties.borrow().is_empty());
+        assert!(obj.property_vector_is_empty());
         assert_eq!(
             obj.own_property_keys().unwrap(),
             vec![
@@ -10463,7 +10598,7 @@ mod tests {
             ]
         );
         assert!(obj.props_deferred.get());
-        assert!(obj.properties.borrow().is_empty());
+        assert!(obj.property_vector_is_empty());
     }
 
     #[test]
@@ -10500,7 +10635,7 @@ mod tests {
         let sym = PropertyKey::Symbol(well_known("toPrimitive"));
         assert!(obj.fresh_data_define_attrs(&sym, Value::Number(5.0), true, true, true));
         assert!(obj.props_deferred.get());
-        assert!(obj.properties.borrow().is_empty());
+        assert!(obj.property_vector_is_empty());
         assert_eq!(
             obj.own_string_props().unwrap(),
             vec![
@@ -10511,7 +10646,7 @@ mod tests {
             ]
         );
         assert!(obj.props_deferred.get());
-        assert!(obj.properties.borrow().is_empty());
+        assert!(obj.property_vector_is_empty());
     }
 
     #[test]
@@ -10528,12 +10663,12 @@ mod tests {
         let obj = JsObject::ordinary_object_create_with_map(None, map);
         obj.enter_vector_free();
         assert!(obj.props_deferred.get());
-        assert!(obj.properties.borrow().is_empty());
+        assert!(obj.property_vector_is_empty());
         // All three presize slots are holes: absent and not enumerated.
         assert!(obj.own_property_keys().unwrap().is_empty());
         assert!(obj.own_string_props().unwrap().is_empty());
         assert!(obj.props_deferred.get());
-        assert!(obj.properties.borrow().is_empty());
+        assert!(obj.property_vector_is_empty());
         // Write the middle key: only it is present in the enumeration.
         assert!(obj.fresh_data_define(&PropertyKey::from_utf8("b"), Value::Number(2.0)));
         assert_eq!(
@@ -10545,7 +10680,7 @@ mod tests {
             vec![(PropertyKey::from_utf8("b"), true)]
         );
         assert!(obj.props_deferred.get());
-        assert!(obj.properties.borrow().is_empty());
+        assert!(obj.property_vector_is_empty());
     }
 
     #[test]
@@ -10585,7 +10720,7 @@ mod tests {
             .unwrap()
         );
         assert!(obj.props_deferred.get());
-        assert!(obj.properties.borrow().is_empty());
+        assert!(obj.property_vector_is_empty());
         assert_eq!(
             obj.own_property_keys().unwrap(),
             vec![PropertyKey::from_utf8("d"), e.clone(), s.clone()]
@@ -10599,7 +10734,7 @@ mod tests {
             ]
         );
         assert!(obj.props_deferred.get());
-        assert!(obj.properties.borrow().is_empty());
+        assert!(obj.property_vector_is_empty());
         let own_e = obj.get_own_property_key(&e).unwrap().unwrap();
         assert!(own_e.is_accessor());
         assert_eq!(own_e.getter(), Some(getter));
@@ -10620,7 +10755,7 @@ mod tests {
             assert!(obj.fresh_data_define(&PropertyKey::from_utf8(&name), Value::Number(i as f64)));
         }
         assert!(obj.props_deferred.get());
-        assert!(obj.properties.borrow().is_empty());
+        assert!(obj.property_vector_is_empty());
         assert!(obj.slot_values.get().is_some(), "spilled slots");
         let expected: Vec<PropertyKey> = (0..count)
             .map(|i| PropertyKey::from_utf8(&format!("k{i}")))
@@ -10631,7 +10766,7 @@ mod tests {
             .collect();
         assert_eq!(obj.own_string_props().unwrap(), expected_props);
         assert!(obj.props_deferred.get());
-        assert!(obj.properties.borrow().is_empty());
+        assert!(obj.property_vector_is_empty());
         // Every spilled key remains readable from the shape.
         for i in 0..count {
             let key = PropertyKey::from_utf8(&format!("k{i}"));
@@ -10649,7 +10784,7 @@ mod tests {
         assert!(obj.fresh_data_define(&b, Value::Number(2.0)));
         assert_eq!(obj.own_property_keys().unwrap(), vec![a.clone(), b.clone()]);
         assert!(obj.props_deferred.get());
-        assert!(obj.properties.borrow().is_empty());
+        assert!(obj.property_vector_is_empty());
         assert!(obj.map_set(&a, Value::Number(11.0)));
         assert_eq!(obj.map_get(&a), Some(Value::Number(11.0)));
         assert_eq!(obj.get_key(&a).unwrap(), Value::Number(11.0));
@@ -10657,7 +10792,7 @@ mod tests {
         assert_eq!(obj.map_get(&b), Some(Value::Number(22.0)));
         assert_eq!(obj.get_key(&b).unwrap(), Value::Number(22.0));
         assert!(obj.props_deferred.get());
-        assert!(obj.properties.borrow().is_empty());
+        assert!(obj.property_vector_is_empty());
     }
 
     #[test]
@@ -10797,11 +10932,7 @@ mod tests {
         assert!(!obj.props_deferred.get());
         assert_eq!(obj.map_store_field(&PropertyKey::from_utf8("c")), None);
         let entries: Vec<PropertyKey> = obj
-            .properties
-            .borrow()
-            .iter()
-            .map(|(stored, _)| stored.clone())
-            .collect();
+            .with_property_vector(|props| props.iter().map(|(stored, _)| stored.clone()).collect());
         assert_eq!(
             entries,
             vec![PropertyKey::from_utf8("a"), PropertyKey::from_utf8("c")]
@@ -10831,7 +10962,7 @@ mod tests {
         // writing the field without materializing the vector.
         assert!(obj.write_data_property_slot(&key, 0, Value::Number(5.0), Some((map_id, field))));
         assert!(obj.props_deferred.get());
-        assert!(obj.properties.borrow().is_empty());
+        assert!(obj.property_vector_is_empty());
         assert_eq!(obj.map_get(&key), Some(Value::Number(5.0)));
         assert_eq!(obj.get_key(&key).unwrap(), Value::Number(5.0));
         assert_eq!(obj.map_store_field(&key), Some((map_id, field)));
@@ -10912,7 +11043,7 @@ mod tests {
         .unwrap();
         assert!(obj.map.get().is_some());
         assert!(obj.props_deferred.get());
-        assert!(obj.properties.borrow().is_empty());
+        assert!(obj.property_vector_is_empty());
         let x_key = PropertyKey::from_utf8("x");
         let map = obj.map.get().unwrap();
         assert_eq!(map.attrs_at(0), Some(MapAttrs::new(true, true, true)));
@@ -10931,7 +11062,7 @@ mod tests {
         .unwrap();
         assert!(obj.map.get().is_some());
         assert!(obj.props_deferred.get());
-        assert!(obj.properties.borrow().is_empty());
+        assert!(obj.property_vector_is_empty());
         let y_key = PropertyKey::from_utf8("y");
         assert_eq!(obj.map_get(&y_key), Some(Value::Number(2.0)));
         assert_eq!(obj.get(&key("y")).unwrap(), Value::Number(2.0));
@@ -10990,7 +11121,7 @@ mod tests {
         assert_eq!(a.map.get().unwrap().id(), shared);
         assert!(a.props_deferred.get());
         assert!(a.slot_values.get().is_none());
-        assert!(a.properties.borrow().is_empty());
+        assert!(a.property_vector_is_empty());
         assert_eq!(a.get(&key("x")).unwrap(), Value::Number(3.0));
         let x = a.get_own_property(&key("x")).unwrap().unwrap();
         assert_eq!(x.writable(), Some(true));
@@ -12153,7 +12284,7 @@ mod tests {
     fn dense_array_length_is_synthesized_without_a_property_entry() {
         let array = JsObject::array_create(None, 0.0).unwrap();
         assert!(
-            array.properties.borrow().is_empty(),
+            array.property_vector_is_empty(),
             "a dense array must not store a length property entry"
         );
         let length_desc = array.get_own_property(&key("length")).unwrap().unwrap();
@@ -12174,7 +12305,7 @@ mod tests {
                 .array_element_write(i, Value::Number(i as f64))
                 .unwrap();
         }
-        assert!(array.properties.borrow().is_empty());
+        assert!(array.property_vector_is_empty());
         assert_eq!(array.get(&key("length")).unwrap(), Value::Number(4.0));
         assert!(!array.delete(&key("length")).unwrap());
         assert_eq!(array.array_reverse_dense(), Some(()));
@@ -12198,7 +12329,7 @@ mod tests {
         assert_eq!(array.get(&key("length")).unwrap(), Value::Number(1.0));
         assert!(!array.has_own_property(&key("2")).unwrap());
         assert_eq!(array.get(&key("0")).unwrap(), Value::Number(3.0));
-        assert!(array.properties.borrow().is_empty());
+        assert!(array.property_vector_is_empty());
     }
 
     #[test]
@@ -12224,15 +12355,14 @@ mod tests {
         array
             .create_data_property_key(&sym2, Value::Number(4.0))
             .unwrap();
-        {
-            let props = array.properties.borrow();
+        array.with_property_vector(|props| {
             let names: Vec<String> = props.iter().map(|(k, _)| k.display_string()).collect();
             assert_eq!(
                 names,
                 ["z", "a", "Symbol(s1)", "Symbol(s2)"],
                 "a dense array stores only its named properties"
             );
-        }
+        });
 
         assert!(
             array
@@ -12289,34 +12419,35 @@ mod tests {
             panic!("the array lost its Array kind");
         };
         assert!(!slots.dense.get(), "the non-canonical define spills");
-        let props = array.properties.borrow();
-        let names: Vec<String> = props.iter().map(|(k, _)| k.display_string()).collect();
-        assert_eq!(
-            names,
-            ["length", "0", "2", "z", "a", "Symbol(s1)", "Symbol(s2)"]
-        );
-        assert!(is_length_key(&props[0].0));
-        let length_prop = &props[0].1;
-        assert_eq!(length_prop.value(), Some(Value::Number(3.0)));
-        assert_eq!(length_prop.writable(), Some(true));
-        assert!(!length_prop.enumerable);
-        assert!(!length_prop.configurable);
-        let element0 = &props[1].1;
-        assert_eq!(element0.value(), Some(Value::Number(99.0)));
-        assert_eq!(element0.writable(), Some(false));
-        assert!(element0.enumerable);
-        assert!(element0.configurable);
-        let element2 = &props[2].1;
-        assert_eq!(element2.value(), Some(Value::Number(20.0)));
-        assert_eq!(element2.writable(), Some(true));
-        assert!(element2.enumerable);
-        assert!(element2.configurable);
-        assert_eq!(props[3].1.value(), Some(Value::Number(1.0)));
-        assert_eq!(props[4].1.value(), Some(Value::Number(2.0)));
-        assert_eq!(props[5].0, sym1);
-        assert_eq!(props[5].1.value(), Some(Value::Number(3.0)));
-        assert_eq!(props[6].0, sym2);
-        assert_eq!(props[6].1.value(), Some(Value::Number(4.0)));
+        array.with_property_vector(|props| {
+            let names: Vec<String> = props.iter().map(|(k, _)| k.display_string()).collect();
+            assert_eq!(
+                names,
+                ["length", "0", "2", "z", "a", "Symbol(s1)", "Symbol(s2)"]
+            );
+            assert!(is_length_key(&props[0].0));
+            let length_prop = &props[0].1;
+            assert_eq!(length_prop.value(), Some(Value::Number(3.0)));
+            assert_eq!(length_prop.writable(), Some(true));
+            assert!(!length_prop.enumerable);
+            assert!(!length_prop.configurable);
+            let element0 = &props[1].1;
+            assert_eq!(element0.value(), Some(Value::Number(99.0)));
+            assert_eq!(element0.writable(), Some(false));
+            assert!(element0.enumerable);
+            assert!(element0.configurable);
+            let element2 = &props[2].1;
+            assert_eq!(element2.value(), Some(Value::Number(20.0)));
+            assert_eq!(element2.writable(), Some(true));
+            assert!(element2.enumerable);
+            assert!(element2.configurable);
+            assert_eq!(props[3].1.value(), Some(Value::Number(1.0)));
+            assert_eq!(props[4].1.value(), Some(Value::Number(2.0)));
+            assert_eq!(props[5].0, sym1);
+            assert_eq!(props[5].1.value(), Some(Value::Number(3.0)));
+            assert_eq!(props[6].0, sym2);
+            assert_eq!(props[6].1.value(), Some(Value::Number(4.0)));
+        });
     }
 
     #[test]
@@ -12325,7 +12456,7 @@ mod tests {
         array
             .create_data_property(&key("first"), Value::Number(42.0))
             .unwrap();
-        assert_eq!(array.properties.borrow().len(), 1);
+        assert_eq!(array.property_vector_len(), 1);
         assert!(
             array
                 .create_data_property_index(2, Value::Number(2.0))
@@ -12349,10 +12480,11 @@ mod tests {
         );
         assert_eq!(array.get(&key("length")).unwrap(), Value::Number(1.0));
         assert_eq!(array.get(&key("first")).unwrap(), Value::Number(42.0));
-        let props = array.properties.borrow();
-        assert_eq!(props.len(), 1);
-        assert_eq!(props[0].0.display_string(), "first");
-        assert_eq!(props[0].1.value(), Some(Value::Number(42.0)));
+        array.with_property_vector(|props| {
+            assert_eq!(props.len(), 1);
+            assert_eq!(props[0].0.display_string(), "first");
+            assert_eq!(props[0].1.value(), Some(Value::Number(42.0)));
+        });
     }
 
     #[derive(Debug)]
@@ -12364,8 +12496,7 @@ mod tests {
     fn host_array_keeps_the_canonical_length_entry_in_generic_form() {
         let array = JsObject::host_array_create(None, std::rc::Rc::new(NoopHostArrayOps));
         assert_eq!(array.array_length_dense(), None);
-        {
-            let props = array.properties.borrow();
+        array.with_property_vector(|props| {
             assert_eq!(props.len(), 1);
             assert!(is_length_key(&props[0].0));
             let length_prop = &props[0].1;
@@ -12373,7 +12504,7 @@ mod tests {
             assert_eq!(length_prop.writable(), Some(true));
             assert!(!length_prop.enumerable);
             assert!(!length_prop.configurable);
-        }
+        });
         assert!(
             array
                 .set(&key("length"), Value::Number(2.0), false)
@@ -12382,9 +12513,10 @@ mod tests {
         assert!(array.set(&key("0"), Value::Number(5.0), false).unwrap());
         assert_eq!(array.get(&key("0")).unwrap(), Value::Number(5.0));
         assert_eq!(array.get(&key("length")).unwrap(), Value::Number(2.0));
-        let props = array.properties.borrow();
-        assert!(is_length_key(&props[0].0));
-        assert_eq!(props[0].1.value(), Some(Value::Number(2.0)));
+        array.with_property_vector(|props| {
+            assert!(is_length_key(&props[0].0));
+            assert_eq!(props[0].1.value(), Some(Value::Number(2.0)));
+        });
     }
 
     #[test]
@@ -12393,7 +12525,7 @@ mod tests {
         extended
             .array_extend_dense(&[Value::Number(1.0), Value::Number(2.0), Value::Number(3.0)])
             .unwrap();
-        assert!(extended.properties.borrow().is_empty());
+        assert!(extended.property_vector_is_empty());
         assert_eq!(extended.get(&key("length")).unwrap(), Value::Number(3.0));
         assert_eq!(extended.get(&key("2")).unwrap(), Value::Number(3.0));
         let ObjectKind::Array(slots) = &extended.kind else {
@@ -12409,8 +12541,7 @@ mod tests {
             panic!("the array lost its Array kind");
         };
         assert!(!slots.dense.get());
-        {
-            let props = extended.properties.borrow();
+        extended.with_property_vector(|props| {
             let names: Vec<String> = props.iter().map(|(k, _)| k.display_string()).collect();
             assert_eq!(names, ["length", "0", "1", "2"]);
             let length_prop = &props[0].1;
@@ -12419,14 +12550,14 @@ mod tests {
             assert!(!length_prop.enumerable);
             assert!(!length_prop.configurable);
             assert_eq!(props[3].1.value(), Some(Value::Number(3.0)));
-        }
+        });
 
         let source = JsObject::array_create(None, 0.0).unwrap();
         source.array_element_write(0, Value::Number(9.0)).unwrap();
         source.array_element_write(1, Value::Number(8.0)).unwrap();
         let copied = JsObject::array_create(None, 2.0).unwrap();
         copied.array_copy_dense_from(&source, 0, 2).unwrap();
-        assert!(copied.properties.borrow().is_empty());
+        assert!(copied.property_vector_is_empty());
         assert_eq!(copied.get(&key("0")).unwrap(), Value::Number(9.0));
         assert_eq!(copied.get(&key("1")).unwrap(), Value::Number(8.0));
         assert_eq!(copied.get(&key("length")).unwrap(), Value::Number(2.0));
@@ -12451,15 +12582,14 @@ mod tests {
             panic!("the array lost its Array kind");
         };
         assert!(!slots.dense.get());
-        {
-            let props = copied.properties.borrow();
+        copied.with_property_vector(|props| {
             let names: Vec<String> = props.iter().map(|(k, _)| k.display_string()).collect();
             assert_eq!(names, ["length", "0", "1"]);
             assert!(is_length_key(&props[0].0));
             assert_eq!(props[0].1.value(), Some(Value::Number(2.0)));
             assert_eq!(props[1].1.writable(), Some(false));
             assert_eq!(props[2].1.value(), Some(Value::Number(8.0)));
-        }
+        });
     }
 
     #[test]
@@ -12770,7 +12900,7 @@ mod tests {
         assert!(slots.is_mapped());
         assert!(slots.parameter_map.is_none());
         assert!(args.props_deferred.get());
-        assert!(args.properties.is_empty());
+        assert!(args.property_vector_is_empty());
         assert_eq!(args.map.get().unwrap().descriptor_count(), 4);
         assert_eq!(
             args.arguments_fast_list(),
@@ -12886,22 +13016,22 @@ mod tests {
             match count {
                 4 => {
                     assert!(args.props_deferred.get());
-                    assert!(args.properties.is_empty());
+                    assert!(args.property_vector_is_empty());
                     assert_eq!(map_count, 7);
                 }
                 5 => {
                     assert!(args.props_deferred.get());
-                    assert!(args.properties.is_empty());
+                    assert!(args.property_vector_is_empty());
                     assert_eq!(map_count, 8);
                 }
                 6 => {
                     assert!(args.props_deferred.get());
-                    assert!(args.properties.is_empty());
+                    assert!(args.property_vector_is_empty());
                     assert_eq!(map_count, 9);
                 }
                 7 => {
                     assert!(args.props_deferred.get());
-                    assert!(args.properties.is_empty());
+                    assert!(args.property_vector_is_empty());
                     assert_eq!(map_count, 10);
                 }
                 _ => unreachable!(),
@@ -12937,7 +13067,7 @@ mod tests {
                 true
             ));
             assert!(args.props_deferred.get());
-            assert!(args.properties.is_empty());
+            assert!(args.property_vector_is_empty());
             args
         };
         let changed = materialized();
@@ -13030,14 +13160,14 @@ mod tests {
         assert!(!args.props_deferred.get());
         assert!(args.map.get().is_none());
         assert!(args.slot_values.get().is_none());
-        assert_eq!(args.properties.borrow().len(), 4);
+        assert_eq!(args.property_vector_len(), 4);
         assert_eq!(
             args.arguments_fast_list(),
             Some(vec![Value::Number(1.0), Value::Number(2.0)])
         );
         let iterator = PropertyKey::Symbol(crate::symbol::well_known("iterator"));
         assert!(args.fresh_arguments_data_define(&iterator, Value::Number(5.0), true, false, true));
-        assert_eq!(args.properties.borrow().len(), 5);
+        assert_eq!(args.property_vector_len(), 5);
         assert_eq!(
             args.arguments_fast_list(),
             Some(vec![Value::Number(1.0), Value::Number(2.0)])
@@ -13238,7 +13368,7 @@ mod tests {
             // cached the canonical shape in the base map.
             assert!(first.map.get().is_none());
             assert!(!first.props_deferred.get());
-            assert_eq!(first.properties.borrow().len(), count + 2);
+            assert_eq!(first.property_vector_len(), count + 2);
             let shape = base
                 .arguments_shape(false, count)
                 .expect("a cold miss walks the transitions and records the direct slot");
@@ -13249,7 +13379,7 @@ mod tests {
                 Some(shape.id()),
                 "the direct cache reuses the shape"
             );
-            assert_eq!(again.properties.borrow().len(), count + 2);
+            assert_eq!(again.property_vector_len(), count + 2);
             let mapped_first = mapped(count);
             let mapped_id = mapped_first.map.get().expect("mapped map").id();
             assert_eq!(
@@ -13323,7 +13453,7 @@ mod tests {
         assert!(unmapped_over.map.get().is_none());
         assert!(!unmapped_over.props_deferred.get());
         assert!(unmapped_over.slot_values.get().is_none());
-        assert_eq!(unmapped_over.properties.borrow().len(), INLINE_FIELDS + 2);
+        assert_eq!(unmapped_over.property_vector_len(), INLINE_FIELDS + 2);
         assert_eq!(unmapped_over.arguments_fast_list().unwrap(), unmapped_args);
         assert!(
             base.arguments_shape(false, INLINE_FIELDS).is_none(),
@@ -13705,7 +13835,7 @@ mod tests {
         // The accessor lives in the shape (getter slot 1, setter slot 2 after
         // the data slot 0); the vector stays empty.
         assert!(obj.props_deferred.get());
-        assert!(obj.properties.borrow().is_empty());
+        assert!(obj.property_vector_is_empty());
         let map = obj.map.get().expect("shape retained");
         assert_eq!(map.find_ordinal(&x), Some(1));
         assert_eq!(map.find(&x), Some(1));
@@ -13829,7 +13959,7 @@ mod tests {
             ));
         }
         assert!(obj.props_deferred.get());
-        assert!(obj.properties.borrow().is_empty());
+        assert!(obj.property_vector_is_empty());
         assert!(obj.slot_values.get().is_some());
         let map = obj.map.get().unwrap();
         assert_eq!(map.descriptor_count(), 9);
@@ -13865,7 +13995,7 @@ mod tests {
         expected.extend((0..8).map(|i| format!("k{i}")));
         assert_eq!(names, expected);
         assert!(obj.props_deferred.get());
-        assert!(obj.properties.borrow().is_empty());
+        assert!(obj.property_vector_is_empty());
         assert_eq!(obj.get_key(&acc).unwrap(), Value::Number(77.0));
         let stored = obj.get_own_property_key(&acc).unwrap().unwrap();
         assert!(stored.is_accessor());
@@ -13940,7 +14070,7 @@ mod tests {
         assert_eq!(keys[0], (e.clone(), true));
         assert_eq!(keys[1], (n.clone(), false));
         assert!(obj.props_deferred.get());
-        assert!(obj.properties.borrow().is_empty());
+        assert!(obj.property_vector_is_empty());
         assert_eq!(obj.get_key(&e).unwrap(), Value::Number(1.0));
         assert_eq!(obj.get_key(&n).unwrap(), Value::Number(2.0));
         let own_e = obj.get_own_property_key(&e).unwrap().unwrap();
@@ -14332,7 +14462,7 @@ mod tests {
             "the new data property stays mapped"
         );
         assert!(obj.props_deferred.get());
-        assert!(obj.properties.borrow().is_empty());
+        assert!(obj.property_vector_is_empty());
         let map_id = obj.map.get().unwrap().id();
         let map = obj.map.get().unwrap();
         assert_eq!(
@@ -14355,7 +14485,7 @@ mod tests {
         );
         assert_eq!(obj.map.get().unwrap().id(), map_id);
         assert!(obj.props_deferred.get());
-        assert!(obj.properties.borrow().is_empty());
+        assert!(obj.property_vector_is_empty());
         assert_eq!(obj.map_get(&x), Some(Value::Number(3.0)));
         assert_eq!(obj.get_key(&x).unwrap(), Value::Number(3.0));
         let own = obj.get_own_property_key(&x).unwrap().unwrap();
@@ -14391,7 +14521,7 @@ mod tests {
         );
         assert!(obj.map.get().is_some());
         assert!(obj.props_deferred.get());
-        assert!(obj.properties.borrow().is_empty());
+        assert!(obj.property_vector_is_empty());
         let map_id = obj.map.get().unwrap().id();
         let map = obj.map.get().unwrap();
         assert_eq!(
@@ -14412,7 +14542,7 @@ mod tests {
         );
         assert_eq!(obj.map.get().unwrap().id(), map_id);
         assert!(obj.props_deferred.get());
-        assert!(obj.properties.borrow().is_empty());
+        assert!(obj.property_vector_is_empty());
         assert_eq!(obj.slot_value(0), Some(getter1));
         assert_eq!(obj.slot_value(1), Some(setter));
         let own = obj.get_own_property_key(&x).unwrap().unwrap();
@@ -14454,7 +14584,7 @@ mod tests {
         }
         assert!(obj.map.get().is_some());
         assert!(obj.props_deferred.get());
-        assert!(obj.properties.borrow().is_empty());
+        assert!(obj.property_vector_is_empty());
         let map = obj.map.get().unwrap();
         assert_eq!(map.descriptor_count(), count);
         let slots = obj.slot_values.get().expect("spilled value slots");
@@ -14483,7 +14613,7 @@ mod tests {
         );
         assert_eq!(obj.map.get().unwrap().id(), map_id);
         assert!(obj.props_deferred.get());
-        assert!(obj.properties.borrow().is_empty());
+        assert!(obj.property_vector_is_empty());
         assert_eq!(obj.map_get(&spill_key), Some(Value::Number(99.0)));
         assert_eq!(obj.get_key(&spill_key).unwrap(), Value::Number(99.0));
         let slots = obj.slot_values.get().unwrap();
@@ -14647,7 +14777,7 @@ mod tests {
         );
         assert_eq!(obj.map.get().unwrap().id(), map_id);
         assert!(obj.props_deferred.get());
-        assert!(obj.properties.borrow().is_empty());
+        assert!(obj.property_vector_is_empty());
         assert_eq!(obj.map_get(&x), Some(Value::Number(1.0)));
         let own = obj.get_own_property_key(&x).unwrap().unwrap();
         assert_eq!(own.value(), Some(Value::Number(1.0)));
@@ -14761,7 +14891,7 @@ mod tests {
         );
         assert_eq!(acc_obj.map.get().unwrap().id(), acc_map);
         assert!(acc_obj.props_deferred.get());
-        assert!(acc_obj.properties.borrow().is_empty());
+        assert!(acc_obj.property_vector_is_empty());
         let own = acc_obj.get_own_property_key(&a).unwrap().unwrap();
         assert!(own.is_accessor());
         assert_eq!(own.getter(), Some(getter));
@@ -14798,7 +14928,7 @@ mod tests {
         );
         assert_eq!(spilled.map.get().unwrap().id(), spill_map);
         assert!(spilled.props_deferred.get());
-        assert!(spilled.properties.borrow().is_empty());
+        assert!(spilled.property_vector_is_empty());
         assert_eq!(
             spilled.slot_values.get().unwrap().get(0),
             Some(Value::Number(INLINE_FIELDS as f64))
@@ -14832,7 +14962,7 @@ mod tests {
         assert_eq!(obj.generation(), generation, "an empty define does no work");
         assert_eq!(obj.map.get().unwrap().id(), map_id);
         assert!(obj.props_deferred.get());
-        assert!(obj.properties.borrow().is_empty());
+        assert!(obj.property_vector_is_empty());
         assert_eq!(obj.map_get(&x), Some(Value::Number(1.0)));
         assert_eq!(obj.get_key(&x).unwrap(), Value::Number(1.0));
     }
@@ -14851,7 +14981,7 @@ mod tests {
         assert_eq!(obj.generation(), generation);
         assert_eq!(obj.map.get().unwrap().id(), map_id);
         assert!(!obj.props_deferred.get());
-        assert!(obj.properties.borrow().is_empty());
+        assert!(obj.property_vector_is_empty());
         assert!(!obj.has_own_property_key(&x).unwrap());
         assert_eq!(obj.map.get().unwrap().find_ordinal(&x), None);
         assert!(
@@ -14866,7 +14996,7 @@ mod tests {
         );
         assert_eq!(obj.map.get().unwrap().id(), map_id);
         assert!(!obj.props_deferred.get());
-        assert!(obj.properties.borrow().is_empty());
+        assert!(obj.property_vector_is_empty());
         assert!(!obj.has_own_property_key(&x).unwrap());
     }
 
@@ -14884,7 +15014,7 @@ mod tests {
             );
         }
         assert!(object.props_deferred.get());
-        assert!(object.properties.borrow().is_empty());
+        assert!(object.property_vector_is_empty());
         crate::heap::with_heap_mut(|heap| {
             heap.collect(&[]);
         });
@@ -14913,7 +15043,7 @@ mod tests {
             );
         }
         assert!(object.props_deferred.get());
-        assert!(object.properties.borrow().is_empty());
+        assert!(object.property_vector_is_empty());
         assert!(object.slot_values.get().is_some());
         assert!(
             object
@@ -14980,7 +15110,7 @@ mod tests {
         }
         assert_eq!(object.map.get().unwrap().id(), map_id);
         assert!(object.props_deferred.get());
-        assert!(object.properties.borrow().is_empty());
+        assert!(object.property_vector_is_empty());
         assert!(crate::heap::remembered_count() >= 1);
         crate::heap::with_heap_mut(|heap| {
             heap.collect_minor(&[]);
@@ -15104,10 +15234,9 @@ mod tests {
         }
         object.materialize_properties();
         let len = INLINE_PROPS + 2;
-        assert_eq!(object.properties.borrow().len(), len);
         assert_eq!(object.property_vector_len(), len);
-        assert!(!object.property_vector_is_empty());
         assert_eq!(object.with_property_vector(|props| props.len()), len);
+        assert!(!object.property_vector_is_empty());
         let seen: Vec<PropertyKey> =
             object.with_property_vector(|props| props.iter().map(|(key, _)| key.clone()).collect());
         assert_eq!(seen.first(), Some(&PropertyKey::from_utf8("k0")));
@@ -15116,8 +15245,220 @@ mod tests {
             props.truncate(1);
         });
         assert_eq!(object.property_vector_len(), 1);
-        assert_eq!(object.properties.len() as usize, 1);
-        assert_eq!(object.properties.borrow().len(), 1);
+        assert_eq!(object.with_property_vector(|props| props.len()), 1);
+        assert_eq!(
+            object.dictionary.borrow().as_ref().map(|props| props.len()),
+            Some(1)
+        );
+    }
+
+    fn assert_property_vector_mirror(object: &JsObject) {
+        let vector_len = object.with_property_vector(|props| props.len());
+        assert_eq!(object.property_vector_len(), vector_len);
+        if let Some(props) = object.dictionary.borrow().as_ref() {
+            assert_eq!(props.len() as usize, vector_len);
+        }
+    }
+
+    #[test]
+    fn fresh_object_and_dense_array_carry_no_dictionary_allocation() {
+        let object = JsObject::ordinary_object_create(None);
+        let x_key = PropertyKey::from_utf8("x");
+        assert!(object.dictionary.borrow().is_none());
+        assert_eq!(object.property_vector_len(), 0);
+        assert!(object.property_vector_is_empty());
+        assert_eq!(object.with_property_vector(|props| props.len()), 0);
+        assert!(object.with_property_vector(|props| props.is_empty()));
+        assert_eq!(object.own_property_count(), 0);
+        assert!(object.with_property_at(0, |_, _| ()).is_none());
+        assert!(object.with_own_properties(|props| props.is_empty()));
+        assert!(object.data_property_at(0, &x_key).is_none());
+        assert_eq!(object.get_key(&x_key).unwrap(), Value::Undefined);
+        assert!(object.own_property_keys().unwrap().is_empty());
+        assert!(
+            object.dictionary.borrow().is_none(),
+            "reads must not allocate dictionary storage"
+        );
+        assert!(!(*object).drop_releases_heap());
+        assert_eq!(Trace::heap_size(&*object), 0);
+
+        let array = JsObject::array_create(None, 0.0).unwrap();
+        assert!(array.dictionary.borrow().is_none());
+        assert_eq!(array.property_vector_len(), 0);
+        assert!(array.property_vector_is_empty());
+        assert!(array.with_property_vector(|props| props.is_empty()));
+        assert_eq!(array.own_property_count(), 0);
+        assert!(array.with_own_properties(|props| props.is_empty()));
+        assert_eq!(array.get(&key("length")).unwrap(), Value::Number(0.0));
+        assert!(array.dictionary.borrow().is_none());
+        array.array_element_write(0, Value::Number(1.0)).unwrap();
+        array.array_element_write(1, Value::Number(2.0)).unwrap();
+        array
+            .set(&key("length"), Value::Number(5.0), false)
+            .unwrap();
+        assert!(array.delete(&key("0")).unwrap());
+        assert_eq!(array.get(&key("length")).unwrap(), Value::Number(5.0));
+        assert!(
+            array.dictionary.borrow().is_none(),
+            "dense element and length writes must not allocate dictionary storage"
+        );
+        assert_eq!(array.property_vector_len(), 0);
+    }
+
+    #[test]
+    fn first_dictionary_mutation_allocates_cold_storage() {
+        let object = JsObject::ordinary_object_create(None);
+        let x = PropertyKey::from_utf8("x");
+        let y = PropertyKey::from_utf8("y");
+        assert!(object.fresh_data_define(&x, Value::Number(1.0)));
+        assert!(object.fresh_data_define(&y, Value::Number(2.0)));
+        assert!(object.props_deferred.get());
+        assert!(object.dictionary.borrow().is_none());
+        assert_eq!(object.property_vector_len(), 0);
+        assert!(object.with_property_vector(|props| props.is_empty()));
+        // Vector-free writes and reads stay allocation-free.
+        assert!(object.set_key(&x, Value::Number(3.0), false).unwrap());
+        assert_eq!(object.get_key(&x).unwrap(), Value::Number(3.0));
+        assert!(object.dictionary.borrow().is_none());
+
+        // An attribute change converts the shape-backed object to dictionary
+        // mode through the existing materialize path, allocating the cold box.
+        object
+            .define_property(
+                &key("x"),
+                &descriptor(Some(Value::Number(3.0)), Some(false), None, None),
+            )
+            .unwrap();
+        assert!(!object.props_deferred.get());
+        assert!(object.map.get().is_none());
+        assert!(object.dictionary.borrow().is_some());
+        assert_eq!(object.property_vector_len(), 2);
+        assert_eq!(object.with_property_vector(|props| props.len()), 2);
+        assert!(object.with_property_vector(|props| props.slots.is_none()));
+        assert!(!object.property_vector_is_empty());
+        assert!((*object).drop_releases_heap());
+        assert_property_vector_mirror(&object);
+    }
+
+    #[test]
+    fn old_dictionary_storage_traces_young_values_and_symbol_keys() {
+        let mut roots = crate::heap::RootScope::new();
+        let object = JsObject::ordinary_object_create(None);
+        roots.root_box(object);
+        assert!(object.fresh_data_define(&PropertyKey::from_utf8("base"), Value::Number(1.0)));
+        object.materialize_properties();
+        assert!(object.dictionary.borrow().is_some());
+        assert_eq!(object.property_vector_len(), 1);
+        // Promote the object and its dictionary storage to old.
+        crate::heap::with_heap_mut(|heap| {
+            heap.collect(&[]);
+        });
+        let symbol = Handle::new(Symbol::new(Some(JsString::from_utf8("dict symbol key"))));
+        let symbol_key = PropertyKey::Symbol(symbol);
+        let string_key = PropertyKey::from_utf8("young-string");
+        {
+            let mut local = crate::heap::RootScope::new();
+            let young_symbol_value =
+                Value::String(Handle::new(JsString::from_utf8("young symbol value")));
+            local.root_value(young_symbol_value);
+            let young_string_value =
+                Value::String(Handle::new(JsString::from_utf8("young string value")));
+            local.root_value(young_string_value);
+            local.root_box(symbol);
+            assert!(
+                object
+                    .define_property_key(&symbol_key, &PropertyDescriptor::data(young_symbol_value))
+                    .unwrap()
+            );
+            assert!(
+                object
+                    .define_property_key(&string_key, &PropertyDescriptor::data(young_string_value))
+                    .unwrap()
+            );
+        }
+        // Three entries exceed INLINE_PROPS: the dictionary spills to PropSlots
+        // while in old-object dictionary mode.
+        assert!(object.with_property_vector(|props| props.slots.is_some()));
+        assert_eq!(object.property_vector_len(), 3);
+        assert_property_vector_mirror(&object);
+        assert!(
+            crate::heap::remembered_count() >= 1,
+            "young dictionary entries take the old-object write barrier"
+        );
+        crate::heap::with_heap_mut(|heap| {
+            heap.collect_minor(&[]);
+        });
+        let stored = object.get_key(&symbol_key).unwrap();
+        assert_eq!(
+            stored.as_string().unwrap().as_slice().to_vec(),
+            JsString::from_utf8("young symbol value")
+                .as_slice()
+                .to_vec()
+        );
+        let stored = object.get_key(&string_key).unwrap();
+        assert_eq!(
+            stored.as_string().unwrap().as_slice().to_vec(),
+            JsString::from_utf8("young string value")
+                .as_slice()
+                .to_vec()
+        );
+        assert!(object.has_own_property_key(&symbol_key).unwrap());
+        assert_eq!(
+            object.get_key(&PropertyKey::from_utf8("base")).unwrap(),
+            Value::Number(1.0)
+        );
+        assert_property_vector_mirror(&object);
+    }
+
+    #[test]
+    fn dictionary_length_mirror_tracks_every_mutation() {
+        let object = JsObject::ordinary_object_create(None);
+        assert_property_vector_mirror(&object);
+        assert!(object.fresh_data_define(&PropertyKey::from_utf8("k0"), Value::Number(0.0)));
+        object.materialize_properties();
+        assert_property_vector_mirror(&object);
+        for i in 1..5 {
+            let k = PropertyKey::from_utf8(&format!("k{i}"));
+            assert!(
+                object
+                    .define_property_key(&k, &PropertyDescriptor::data(Value::Number(i as f64)))
+                    .unwrap()
+            );
+            assert_property_vector_mirror(&object);
+            assert_eq!(object.property_vector_len(), i + 1);
+        }
+        assert!(
+            object.with_property_vector(|props| props.slots.is_some()),
+            "five entries spill past INLINE_PROPS"
+        );
+        // Delete removes an entry and refreshes both mirrors.
+        assert!(object.delete_key(&PropertyKey::from_utf8("k1")).unwrap());
+        assert_property_vector_mirror(&object);
+        assert_eq!(object.property_vector_len(), 4);
+        // Truncation shrinks the live prefix while retaining the slot box.
+        object.with_property_vector_mut(|props| {
+            props.truncate(2);
+        });
+        assert_property_vector_mirror(&object);
+        assert_eq!(object.property_vector_len(), 2);
+        assert!(object.with_property_vector(|props| props.slots.is_some()));
+        // Pushing past the inline capacity spills again and stays in sync.
+        object.with_property_vector_mut(|props| {
+            for i in 0..4 {
+                props.push((
+                    PropertyKey::from_utf8(&format!("t{i}")),
+                    Property::data(Value::Number(i as f64), true, true, true),
+                ));
+            }
+        });
+        assert_property_vector_mirror(&object);
+        assert_eq!(object.property_vector_len(), 6);
+        // Direct removal shifts the tail and still refreshes the mirror.
+        object.with_property_vector_mut(|props| {
+            props.remove(0);
+        });
+        assert_property_vector_mirror(&object);
+        assert_eq!(object.property_vector_len(), 5);
     }
 
     /// A heap can be entered from any thread, and the per-object tables are

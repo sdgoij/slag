@@ -285,12 +285,10 @@ pub struct Function {
     /// site carries the same id, which lets a call-site record serve a fresh
     /// closure of a known site (`slag-jit`'s `call-lanes.md` §26).
     pub body_site: Cell<u64>,
-    /// Keeps the box in the 64-byte-aligned 512 B class: the fields total
-    /// 464 B (8 B smaller after Phase 3b shrank `JsObject`) + this 24 B pad
-    /// = 488 B payload + 16 B header = 504 B, rounded to 512 (8 x 64). An
-    /// unpadded payload lands in class 496 and regressed `promise_churn` and
-    /// closure corpus rows.
-    _pad: [u8; 16],
+    /// Keeps the box in the 64-byte-aligned 384 B class: with the lazy
+    /// dictionary storage shrinking `JsObject` to 192 B the fields total
+    /// 360 B + this 8 B pad = 368 B payload + 16 B header = 384 B (6 x 64).
+    _pad: [u8; 8],
 }
 
 // The object handle built from a function box reads the payload as a
@@ -554,7 +552,7 @@ impl Function {
                     Cell::new(false),
                 );
                 std::ptr::write(std::ptr::addr_of_mut!((*ptr).body_site), Cell::new(0));
-                std::ptr::write(std::ptr::addr_of_mut!((*ptr)._pad), [0; 16]);
+                std::ptr::write(std::ptr::addr_of_mut!((*ptr)._pad), [0; 8]);
             }
         });
         Self::link_self_handle(&function);
