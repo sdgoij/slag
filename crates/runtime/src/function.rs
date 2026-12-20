@@ -5151,7 +5151,7 @@ fn ordinary_construct(
                 // Cut 3 continuation (this slots): the constructed `this`
                 // lands in the body's `this` slot.
                 if let Some(slot) = scope.this_slot {
-                    *vm.frame.get_mut(slot) = this;
+                    vm.frame_set(slot, this);
                 }
             }
             let completion = match vm.start(agent, &ir) {
@@ -5380,11 +5380,14 @@ fn ordinary_construct(
                     // it — a read before that throws instead of seeing
                     // `undefined`.
                     if let Some(slot) = scope.this_slot {
-                        *vm.frame.get_mut(slot) = if derived {
-                            Value::uninitialized()
-                        } else {
-                            this
-                        };
+                        vm.frame_set(
+                            slot,
+                            if derived {
+                                Value::uninitialized()
+                            } else {
+                                this
+                            },
+                        );
                     }
                 }
                 let completion = match vm.start(agent, ir) {

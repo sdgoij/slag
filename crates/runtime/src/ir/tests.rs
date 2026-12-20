@@ -236,7 +236,7 @@ fn setup_frame_reuses_the_heap_buffer_and_resets_every_slot() {
         &frame_scope(40, 2, tdz),
         &[Value::Number(1.0), Value::Number(2.0)],
     );
-    let Frame::Heap(slots) = &vm.frame else {
+    let SlotFrame::Heap(slots) = &vm.frame else {
         panic!("a 40-slot frame is a heap frame");
     };
     assert!(slots.capacity() >= 40);
@@ -250,7 +250,7 @@ fn setup_frame_reuses_the_heap_buffer_and_resets_every_slot() {
     );
     // Poison the buffer: the next setup must overwrite every slot it
     // exposes rather than inherit these values.
-    let Frame::Heap(slots) = &mut vm.frame else {
+    let SlotFrame::Heap(slots) = &mut vm.frame else {
         panic!("a 40-slot frame is a heap frame");
     };
     let capacity = slots.capacity();
@@ -261,7 +261,7 @@ fn setup_frame_reuses_the_heap_buffer_and_resets_every_slot() {
     // A shorter layout over the same buffer: the capacity is kept, every
     // exposed slot is reset, and nothing past the new length is reachable.
     vm.setup_frame(&frame_scope(20, 1, vec![false; 20]), &[Value::Number(7.0)]);
-    let Frame::Heap(slots) = &vm.frame else {
+    let SlotFrame::Heap(slots) = &vm.frame else {
         panic!("the heap frame is reused, not reallocated");
     };
     assert_eq!(slots.capacity(), capacity, "the buffer is retained");

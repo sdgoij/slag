@@ -34,6 +34,7 @@ use syntax::ast::{AssignOp, BinaryOp, UnaryOp, UpdateOp};
 use crate::agent::Agent;
 use crate::context::ReferenceBase;
 use crate::env::EnvRecord;
+use crate::frame::Frame;
 use crate::ir::{
     Builder, CompiledBody, EnvStack, INTRINSIC_COUNT, MEMBER_CELLS, MemberValueCell,
     PropertyKeyName, ScopeInfo, Vm,
@@ -3587,7 +3588,7 @@ fn self_call_inline(ctx: &mut JitCallContext, args: *mut u64, argc: u64) -> Opti
     // caller's own region (which reserved the stack to `stack_cap`, so the
     // `resize` below cannot reallocate under either run's baked pointers). A
     // nest that would exceed the cap falls back to the funnel instead.
-    let (buf_base, saved_scratch) = unsafe {
+    let (buf_base, frame, saved_scratch) = unsafe {
         let vm = &mut *ctx.vm;
         let base = vm.stack.len();
         if base + buf_len > vm.stack_cap {
@@ -3600,29 +3601,38 @@ fn self_call_inline(ctx: &mut JitCallContext, args: *mut u64, argc: u64) -> Opti
         // records the stack top (this segment's base) so `restore_scratch`
         // unwinds the segment along with the other cursors.
         let scratch = vm.save_scratch();
-        vm.stack.resize(base + buf_len, Value::Undefined);
-        vm.stack
-            .reserve(vm.stack_cap.saturating_sub(vm.stack.len()));
-        (base, scratch)
+        let target = base + buf_len;
+        let cap = vm.stack_cap.max(target);
+        if vm.stack.capacity() < cap {
+            vm.stack.reserve(cap.saturating_sub(vm.stack.len()));
+        }
+        // Write the frame slots once through the raw pointer, then fill only
+        // the working region with `Undefined` and publish the length: the
+        // stack resize never touches the frame slots.
+        let slots = vm.stack.as_mut_ptr().add(base);
+        for slot in 0..frame_len {
+            let value = if slot < scope.arity {
+                args.get(slot).copied().unwrap_or(Value::Undefined)
+            } else if scope.tdz_store.get(slot).copied().unwrap_or(false) {
+                Value::uninitialized()
+            } else {
+                Value::Undefined
+            };
+            slots.add(slot).write(value);
+        }
+        for slot in frame_len..buf_len {
+            slots.add(slot).write(Value::Undefined);
+        }
+        vm.stack.set_len(target);
+        let frame = Frame {
+            base: base as u32,
+            len: frame_len as u32,
+            offset: 0,
+        };
+        vm.push_frame(frame);
+        (base, frame, scratch)
     };
     let buf_ptr = unsafe { (&mut *ctx.vm).stack.as_mut_ptr().add(buf_base) };
-    // The frame fill mirrors `run_leaf_body`: the params from the call's
-    // arguments (missing stay undefined), the TDZ slots uninitialized, the
-    // vars undefined. `self_call_eligible` guarantees no `this`/`arguments`
-    // slot and no per-call capture context, so the nested run shares the
-    // caller's environment unchanged.
-    for slot in 0..frame_len {
-        let value = if slot < scope.arity {
-            args.get(slot).copied().unwrap_or(Value::Undefined)
-        } else if scope.tdz_store.get(slot).copied().unwrap_or(false) {
-            Value::uninitialized()
-        } else {
-            Value::Undefined
-        };
-        // SAFETY: `buf_ptr` points at a `frame_len + stack_usage + slack`
-        // segment on `vm.stack`.
-        unsafe { *buf_ptr.add(slot) = value };
-    }
     let frame_ptr = buf_ptr as *mut c_void;
     let stack_ptr = unsafe { buf_ptr.add(frame_len) } as *mut c_void;
     // The nested run shares the caller's ctx, so two caller-owned cursors must
@@ -3632,14 +3642,6 @@ fn self_call_inline(ctx: &mut JitCallContext, args: *mut u64, argc: u64) -> Opti
     // caller). Both are restored on return.
     let saved_end = ctx.buf_end;
     ctx.buf_end = unsafe { buf_ptr.add(buf_len) } as *mut c_void;
-    // The nested frame is what the frame-reading Rust helpers must address
-    // (`frame_get`); install it for the run and restore the previous value
-    // after, so a nested self-call stacks correctly. See
-    // `certified_call_inline`.
-    let saved_nested = unsafe {
-        let vm = &mut *ctx.vm;
-        vm.install_nested_frame(buf_ptr)
-    };
     agent.jit_depth += 1;
     // SAFETY: `ctx` is the live per-call context the enclosing compiled body
     // passed to this helper; the entry expects exactly that ABI.
@@ -3653,20 +3655,11 @@ fn self_call_inline(ctx: &mut JitCallContext, args: *mut u64, argc: u64) -> Opti
     agent.jit_depth -= 1;
     unsafe {
         let vm = &mut *ctx.vm;
-        vm.restore_nested_frame(saved_nested);
+        debug_assert_eq!(vm.pop_frame(), Some(frame));
         vm.restore_scratch(saved_scratch);
     }
     ctx.buf_end = saved_end;
     Some(result)
-}
-
-/// Whether the lane frame fill writes only the slots that differ from the
-/// `Undefined` the stack resize already wrote (`SLAG_LANE_SPARSE_FILL=0`
-/// restores the fill-every-slot loop).
-#[inline]
-fn lane_sparse_fill() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("SLAG_LANE_SPARSE_FILL").map_or(true, |v| v != "0"))
 }
 
 /// Decode `callee` once for the lanes: a non-function or non-ECMAScript callee
@@ -3953,7 +3946,7 @@ fn certified_lane_inline<const CONSTRUCT: bool>(
         (scratch, saved, control_free, base)
     };
     lane_stats::lap(&mut mark, lane_stats::PH_SCRATCH);
-    unsafe {
+    let frame = unsafe {
         let vm = &mut *ctx.vm;
         // The caller's compiled activation pinned `vm.stack` to `stack_cap`
         // (`run_jit_body`/`run_jit_leaf`/`run_inner`), so extending the stack
@@ -3969,61 +3962,14 @@ fn certified_lane_inline<const CONSTRUCT: bool>(
         if vm.stack.capacity() < target {
             vm.stack.reserve(target - vm.stack.len());
         }
-        // Write through a raw pointer instead of a `&mut [Value]` over the
-        // uninitialized tail: `Value`'s validity invariant is then never
-        // asserted on bytes that hold no value yet.
+        // Write each frame slot once and the working region with `Undefined`:
+        // `Value`'s validity invariant is never asserted on bytes that hold no
+        // value yet, and the frame slots are never rewritten by a second pass.
         let slots = vm.stack.as_mut_ptr().add(buf_base);
-        for slot in 0..buf_len {
-            slots.add(slot).write(Value::Undefined);
-        }
-        vm.stack.set_len(target);
-    }
-    let buf_ptr = unsafe { (&mut *ctx.vm).stack.as_mut_ptr().add(buf_base) };
-    lane_stats::lap(&mut mark, lane_stats::PH_RESIZE);
-    // The frame fill mirrors `setup_certified_frame` for a gated body: params
-    // from the call's arguments (missing stay undefined), TDZ slots
-    // uninitialized, `var`s undefined, and the bound `this`. `self_call_eligible`
-    // guarantees no per-call capture context.
-    // The `resize` above filled the whole segment with `Undefined`, so only
-    // the slots whose value differs need a store: the provided arguments, the
-    // TDZ slots (`uninitialized`), and `this`. Re-writing every slot restored
-    // the `Undefined`s for nothing.
-    if lane_sparse_fill() {
-        let provided = arity.min(argc).min(frame_len);
-        for (slot, arg) in args.iter().take(provided).enumerate() {
-            // SAFETY: `buf_ptr` points at a `frame_len + stack_usage + slack`
-            // segment on `vm.stack`, and `slot < provided <= frame_len`.
-            unsafe { *buf_ptr.add(slot) = *arg };
-        }
-        match cached {
-            // `fill_ok` guarantees the mask covers the whole frame, and a
-            // parameter is never TDZ (`slot < arity` wins in the full fill),
-            // so only the mask bits above the parameters matter.
-            Some(cached) => {
-                let param_mask = if arity >= u64::BITS as usize {
-                    u64::MAX
-                } else {
-                    (1u64 << arity) - 1
-                };
-                let mut mask = cached.tdz_mask & !param_mask;
-                while mask != 0 {
-                    let slot = mask.trailing_zeros() as usize;
-                    // SAFETY: the mask is built from slots `< frame_size`.
-                    unsafe { *buf_ptr.add(slot) = Value::uninitialized() };
-                    mask &= mask - 1;
-                }
-            }
-            None => {
-                for slot in arity..frame_len {
-                    if scope.tdz_store.get(slot).copied().unwrap_or(false) {
-                        unsafe { *buf_ptr.add(slot) = Value::uninitialized() };
-                    }
-                }
-            }
-        }
-    } else {
         for slot in 0..frame_len {
-            let value = if slot < arity {
+            let value = if Some(slot) == this_slot {
+                this_value.unwrap_or(Value::Undefined)
+            } else if slot < arity.min(argc) {
                 args.get(slot).copied().unwrap_or(Value::Undefined)
             } else if match cached {
                 Some(cached) => cached.tdz_mask >> slot & 1 == 1,
@@ -4033,14 +3979,25 @@ fn certified_lane_inline<const CONSTRUCT: bool>(
             } else {
                 Value::Undefined
             };
-            // SAFETY: `buf_ptr` points at a `frame_len + stack_usage + slack`
-            // segment on `vm.stack`.
-            unsafe { *buf_ptr.add(slot) = value };
+            // SAFETY: `slots` points at a `frame_len + stack_usage + slack`
+            // segment on `vm.stack` whose backing allocation is pinned.
+            slots.add(slot).write(value);
         }
-    }
-    if let (Some(slot), Some(value)) = (this_slot, this_value) {
-        unsafe { *buf_ptr.add(slot) = value };
-    }
+        for slot in frame_len..buf_len {
+            // SAFETY: see above; this is the working region.
+            slots.add(slot).write(Value::Undefined);
+        }
+        vm.stack.set_len(target);
+        let frame = Frame {
+            base: buf_base as u32,
+            len: frame_len as u32,
+            offset: 0,
+        };
+        vm.push_frame(frame);
+        frame
+    };
+    let buf_ptr = unsafe { (&mut *ctx.vm).stack.as_mut_ptr().add(buf_base) };
+    lane_stats::lap(&mut mark, lane_stats::PH_RESIZE);
     lane_stats::lap(&mut mark, lane_stats::PH_FILL);
     let frame_ptr = buf_ptr as *mut c_void;
     let stack_ptr = unsafe { buf_ptr.add(frame_len) } as *mut c_void;
@@ -4056,21 +4013,17 @@ fn certified_lane_inline<const CONSTRUCT: bool>(
         ZERO_INTRINSIC_BITS.as_ptr()
     };
     // The frame-reading Rust helpers (`builder_bind`/`builder_store`,
-    // `create_function_decl`) resolve `frame_get` through `nested_frame`, so
-    // install the callee's segment for the run — saving the previous value, so
-    // a nested lane run stacks correctly. An unmapped-`arguments` body reads
-    // the call's argument slice through `Vm::call_args`, so set that too
-    // (mirroring `run_leaf_body`); the mapped (sloppy) form is refused by the
-    // gate.
-    let (saved_nested, saved_call_args) = unsafe {
+    // `create_function_decl`) resolve `frame_get` through the pushed frame.
+    // An unmapped-`arguments` body reads the call's argument slice through
+    // `Vm::call_args`, so set that too (mirroring `run_leaf_body`); the mapped
+    // (sloppy) form is refused by the gate.
+    let saved_call_args = unsafe {
         let vm = &mut *ctx.vm;
-        let saved = vm.install_nested_frame(buf_ptr);
-        let call_args = if scope.arguments_slot.is_some() {
+        if scope.arguments_slot.is_some() {
             Some(std::mem::replace(&mut vm.call_args, args.to_vec()))
         } else {
             None
-        };
-        (saved, call_args)
+        }
     };
     let global_bits = Value::Object(global).bits();
     // The realm's %String.prototype% word is a per-run snapshot the compiled
@@ -4175,7 +4128,7 @@ fn certified_lane_inline<const CONSTRUCT: bool>(
     }
     unsafe {
         let vm = &mut *ctx.vm;
-        vm.restore_nested_frame(saved_nested);
+        debug_assert_eq!(vm.pop_frame(), Some(frame));
         if let Some(call_args) = saved_call_args {
             vm.call_args = call_args;
         }
@@ -6346,14 +6299,16 @@ extern "C" fn tail_call_self_vector(ctx: *mut c_void) -> u64 {
     // `leaf_frame_base`, so the rebind targets that segment instead of the
     // outer caller's `vm.frame`.
     let frame_len = scope.frame_size;
-    let frame = match vm.leaf_frame_base {
-        Some(base) => base
-            .checked_add(frame_len)
-            .filter(|end| *end <= vm.stack.len())
-            .and_then(|end| vm.stack.get_mut(base..end)),
+    let frame = match vm.current_frame() {
+        Some(current) => {
+            let base = current.base as usize;
+            base.checked_add(frame_len)
+                .filter(|end| *end <= vm.stack.len())
+                .and_then(|end| vm.stack.get_mut(base..end))
+        }
         None => match &mut vm.frame {
-            crate::ir::Frame::Inline(buf) => buf.get_mut(..frame_len),
-            crate::ir::Frame::Heap(vec) => vec.get_mut(..frame_len),
+            crate::ir::SlotFrame::Inline(buf) => buf.get_mut(..frame_len),
+            crate::ir::SlotFrame::Heap(vec) => vec.get_mut(..frame_len),
         },
     };
     let Some(frame) = frame else {
@@ -9335,10 +9290,6 @@ pub(crate) fn run_jit_body(
     // pointer. The frame pointer is derived AFTER the working-region reserve:
     // the reserve may reallocate `vm.stack`, so a pointer taken before it could
     // dangle.
-    debug_assert!(
-        vm.nested_frame.is_none(),
-        "run_jit_body addresses `vm.frame`/`leaf_frame_base` directly, so a nested_frame pointer would disagree with the frame the entry is handed"
-    );
     let work_len = info.stack_usage + JIT_STACK_SLACK + JIT_INLINE_HEADROOM;
     // `SLAG_CALL_PHASES_SMALL` times the run of bodies at or below this many
     // steps only: a process-wide average mixes a harness's tiny loop with the
@@ -9360,16 +9311,10 @@ pub(crate) fn run_jit_body(
     vm.stack.resize(work_base + work_len, Value::Undefined);
     vm.stack
         .reserve(vm.stack_cap.saturating_sub(vm.stack.len()));
-    // SAFETY: `leaf_frame_base` (when set) indexes a live `vm.stack` segment the
-    // nested call carved below `work_base`; the reserve above pinned the
-    // backing allocation for the run.
-    let frame_ptr: *mut c_void = match vm.leaf_frame_base {
-        Some(base) => unsafe { vm.stack.as_mut_ptr().add(base) as *mut c_void },
-        None => match &mut vm.frame {
-            crate::ir::Frame::Inline(buf) => buf.as_mut_ptr() as *mut c_void,
-            crate::ir::Frame::Heap(vec) => vec.as_mut_ptr() as *mut c_void,
-        },
-    };
+    // SAFETY: a current frame indexes a live `vm.stack` segment the nested call
+    // carved below `work_base` (the reserve above pinned the backing
+    // allocation); otherwise the legacy local-slot buffer is live on the Vm.
+    let frame_ptr = vm.frame_ptr() as *mut c_void;
     let work_ptr = unsafe { vm.stack.as_mut_ptr().add(work_base) } as *mut c_void;
     // The live global for the compiled `LoadGlobal` fast path (resolved and
     // cached on this Vm; the machine code re-reads its id/generation in
@@ -9478,13 +9423,13 @@ pub(crate) fn run_jit_body(
     }
     if ctx.tail {
         // A nested activation's tail replacement re-carved the callee's frame
-        // on `vm.stack` at the activation's preserve-floor (`leaf_frame_base`
-        // is `Some`) and `reset_nested` already dropped the old frame and
+        // on `vm.stack` at the activation's preserve-floor (so a stack frame is
+        // installed) and `reset_nested` already dropped the old frame and
         // working region; truncating to `work_base` (the OLD frame top) would
-        // cut a wider new frame. A top-level or env-path replacement leaves
-        // `leaf_frame_base` clear and the reset already emptied or truncated
-        // the stack, so the old truncate is a no-op there.
-        if vm.leaf_frame_base.is_none() {
+        // cut a wider new frame. A top-level or env-path replacement leaves the
+        // frame stack empty and the reset already emptied or truncated the
+        // stack, so the old truncate is a no-op there.
+        if vm.current_frame().is_none() {
             vm.stack.truncate(work_base);
         }
         return Ok(JitRunOutcome::TailReplaced);
@@ -9703,10 +9648,7 @@ pub(crate) fn run_jit_resume(
     vm.stack
         .reserve(vm.stack_cap.saturating_sub(vm.stack.len()));
     let work_ptr = unsafe { vm.stack.as_mut_ptr().add(work_base) } as *mut c_void;
-    let (frame_ptr, _frame_len): (*mut Value, usize) = match &mut vm.frame {
-        crate::ir::Frame::Inline(buf) => (buf.as_mut_ptr(), buf.len()),
-        crate::ir::Frame::Heap(vec) => (vec.as_mut_ptr(), vec.len()),
-    };
+    let frame_ptr: *mut Value = vm.frame_ptr();
     // An abrupt resume of a `yield*` delegation is delivered to the resume
     // step (spec 15.5.5): the value pushes and `resume_abrupt` carries the
     // kind (mirroring `vm.run`). A plain `yield`/`await` routes the abrupt

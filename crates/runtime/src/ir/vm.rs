@@ -1,5 +1,7 @@
 use super::*;
 
+use crate::frame::Frame;
+
 /// Frame slots for small layouts live in a fixed inline array so a fast call
 /// allocates nothing (the bench's simple-param functions are <= 16 slots);
 /// larger layouts fall back to the heap. The array is the enum's largest
@@ -69,50 +71,84 @@ pub(crate) enum LeafCacheSite {
 }
 
 /// The fast-path frame storage: an inline buffer for small layouts, a `Vec`
-/// otherwise.
+/// otherwise. Used by pooled, script, suspended, and top-level activations;
+/// stack-carved activations use [`crate::frame::Frame`] instead.
 #[derive(Clone, Debug)]
-pub(crate) enum Frame {
+pub(crate) enum SlotFrame {
     Inline([Value; INLINE_FRAME]),
     Heap(Vec<Value>),
 }
 
-impl Trace for Frame {
+impl Trace for SlotFrame {
     fn trace(&self, visit: &mut dyn FnMut(GcAny)) {
         match self {
-            Frame::Inline(buf) => {
+            SlotFrame::Inline(buf) => {
                 for value in buf {
                     value.trace(visit);
                 }
             }
-            Frame::Heap(vec) => vec.trace(visit),
+            SlotFrame::Heap(vec) => vec.trace(visit),
         }
     }
 }
 
-impl Frame {
+impl SlotFrame {
     #[inline]
     fn get(&self, slot: usize) -> &Value {
         match self {
-            Frame::Inline(buf) => &buf[slot],
-            Frame::Heap(vec) => &vec[slot],
+            SlotFrame::Inline(buf) => &buf[slot],
+            SlotFrame::Heap(vec) => &vec[slot],
         }
     }
 
     #[inline]
     pub(crate) fn get_mut(&mut self, slot: usize) -> &mut Value {
         match self {
-            Frame::Inline(buf) => &mut buf[slot],
-            Frame::Heap(vec) => &mut vec[slot],
+            SlotFrame::Inline(buf) => &mut buf[slot],
+            SlotFrame::Heap(vec) => &mut vec[slot],
         }
     }
 
     #[inline]
     pub(crate) fn len(&self) -> usize {
         match self {
-            Frame::Inline(buf) => buf.len(),
-            Frame::Heap(vec) => vec.len(),
+            SlotFrame::Inline(buf) => buf.len(),
+            SlotFrame::Heap(vec) => vec.len(),
         }
     }
+
+    #[inline]
+    pub(crate) fn as_mut_ptr(&mut self) -> *mut Value {
+        match self {
+            SlotFrame::Inline(buf) => buf.as_mut_ptr(),
+            SlotFrame::Heap(vec) => vec.as_mut_ptr(),
+        }
+    }
+}
+
+/// Where a stack frame carve reads its arguments from. `Stack` names a range
+/// of already-live slots below the carve base (read by index as each frame
+/// slot is written, so no borrow is held across the push).
+#[derive(Clone, Copy)]
+enum FrameArgs<'a> {
+    Slice(&'a [Value]),
+    Stack { start: usize, argc: usize },
+}
+
+impl FrameArgs<'_> {
+    #[inline]
+    fn argc(self) -> usize {
+        match self {
+            FrameArgs::Slice(args) => args.len(),
+            FrameArgs::Stack { argc, .. } => argc,
+        }
+    }
+}
+
+#[inline]
+fn frame_index(index: usize) -> u32 {
+    debug_assert!(index <= u32::MAX as usize, "frame index exceeds u32");
+    index as u32
 }
 
 /// Apply the TDZ markers and the call arguments over a frame whose slots are
@@ -149,16 +185,16 @@ fn fill_frame_slots(slots: &mut [Value], tdz_store: &[bool], arity: usize, args:
 /// The no-TDZ case is the common one (params and `var`s), so it is a bulk
 /// fill and a slice copy; the per-slot TDZ check only runs when the scope has
 /// at least one `let`/`const` slot.
-fn leaf_frame(scope: &ScopeInfo, args: &[Value]) -> Frame {
+fn leaf_frame(scope: &ScopeInfo, args: &[Value]) -> SlotFrame {
     let arity = scope.arity.min(args.len());
     if scope.frame_size <= INLINE_FRAME {
         let mut buf = [Value::Undefined; INLINE_FRAME];
         fill_frame_slots(&mut buf, &scope.tdz_store, arity, args);
-        Frame::Inline(buf)
+        SlotFrame::Inline(buf)
     } else {
         let mut slots = vec![Value::Undefined; scope.frame_size];
         fill_frame_slots(&mut slots, &scope.tdz_store, arity, args);
-        Frame::Heap(slots)
+        SlotFrame::Heap(slots)
     }
 }
 
@@ -704,9 +740,9 @@ struct InlineCallFrame {
     /// body with an `arguments` slot ever fills it, so the common frame
     /// otherwise paid a `Vec` move (and a drop of the callee's) per call.
     call_args: Option<Vec<Value>>,
-    nested_frame: Option<*mut Value>,
-    leaf_frame_base: Option<usize>,
-    leaf_frame_offset: usize,
+    /// The callee frame this activation pushed onto `Vm::frames`; popped when
+    /// the activation returns to its caller.
+    frame: Frame,
     field_initializer_depth: usize,
     arg_start: usize,
     below: usize,
@@ -921,33 +957,20 @@ pub struct Vm {
     /// `RangeError` before its first slot. A field rather than a bare constant
     /// so a test can lower it.
     pub(crate) stack_cap: usize,
-    /// The fast-path frame (Cut 3): named-binding slots for the active body,
-    /// sized by `ScopeInfo::frame_size`. Empty on the environment path.
-    pub(crate) frame: Frame,
-    /// Cut 34: while a leaf runs inline on this Vm, its frame is a flat
-    /// segment on the value stack starting at this index — the caller's
-    /// `frame` stays in place (no 256-byte swap per call). `None` outside a
-    /// leaf run.
-    pub(crate) leaf_frame_base: Option<usize>,
-    /// The active nested-run frame (the self-call and certified-callee lanes'
-    /// segment on `vm.stack`): when `Some`, `frame_get`/`frame_get_mut`
-    /// resolve frame slots from it instead of [`Vm::frame`], so the
-    /// frame-reading Rust helpers (`builder_bind`, `builder_store`,
-    /// `create_function_decl`) address the nested activation's frame — the
-    /// same frame its compiled entry addresses through the `frame` pointer it
-    /// was handed. The pointer is into the lane's `vm.stack` segment, which
-    /// outlives the run; the lane saves and restores the previous value, so
-    /// nested lane runs stack correctly. `None` outside a nested run, so a
-    /// top-level run always uses `frame`.
-    pub(crate) nested_frame: Option<*mut Value>,
-    /// Cut 35 slice 23: an offset applied to `frame_get`/`frame_set` while
-    /// a `LeafFrame::CallerSlots` register leaf runs — its frame IS the
-    /// caller's frame at `base..` (the caller's `leaf_frame_base` stays
-    /// active, and the offset addresses its slots directly). Zero for every
-    /// other frame source, so the extra add is a predictable no-op. A
-    /// `CallerSlots` leaf contains no call steps, so the offset is never
-    /// active across a nested call.
-    leaf_frame_offset: usize,
+    /// The legacy fast-path frame (Cut 3): named-binding slots for the active
+    /// body on pooled, script, suspended, and top-level activations. Empty on
+    /// the environment path.
+    pub(crate) frame: SlotFrame,
+    /// The stack-carved frame stack: each entry indexes the active frame's
+    /// slots on [`Vm::stack`]. When non-empty, the top frames `frame_get`/
+    /// `frame_get_mut` (the caller's frame is preserved below a nested lane's
+    /// frame, so pop restores it exactly). Empty means frame access resolves
+    /// against the legacy [`Vm::frame`] buffer.
+    pub(crate) frames: Vec<Frame>,
+    /// Temporary offset for the legacy [`Vm::frame`] buffer while no
+    /// stack-carved frame is installed (the `CallerSlots` offset of a leaf
+    /// whose caller is a legacy frame). Zero for every other activation.
+    legacy_frame_offset: usize,
     pub args: Vec<Value>,
     pub lexical_env: EnvRef,
     pub(crate) env_stack: EnvStack,
@@ -1353,10 +1376,9 @@ impl Vm {
             ip: 0,
             stack: Vec::new(),
             stack_cap: MAX_VALUE_STACK,
-            frame: Frame::Inline(std::array::from_fn(|_| Value::Undefined)),
-            leaf_frame_base: None,
-            leaf_frame_offset: 0,
-            nested_frame: None,
+            frame: SlotFrame::Inline(std::array::from_fn(|_| Value::Undefined)),
+            frames: Vec::new(),
+            legacy_frame_offset: 0,
             args: Vec::new(),
             lexical_env,
             env_stack: EnvStack::with_base(lexical_env),
@@ -1484,29 +1506,6 @@ impl Vm {
             scratch.control_saved = true;
         }
         scratch
-    }
-
-    /// C3: install a nested lane's frame pointer for the run, taking
-    /// `leaf_frame_base` off so [`frame_get`](Self::frame_get)/
-    /// [`frame_get_mut`](Self::frame_get_mut) route to it — a lane can run
-    /// inside a C3 frame carve, whose `leaf_frame_base` would otherwise outrank
-    /// `nested_frame`. Returns the saved pair for [`restore_nested_frame`].
-    #[inline]
-    pub(crate) fn install_nested_frame(
-        &mut self,
-        frame: *mut Value,
-    ) -> (Option<*mut Value>, Option<usize>) {
-        let saved = (self.nested_frame, self.leaf_frame_base);
-        self.nested_frame = Some(frame);
-        self.leaf_frame_base = None;
-        saved
-    }
-
-    /// Put back what [`install_nested_frame`](Self::install_nested_frame) took.
-    #[inline]
-    pub(crate) fn restore_nested_frame(&mut self, saved: (Option<*mut Value>, Option<usize>)) {
-        self.nested_frame = saved.0;
-        self.leaf_frame_base = saved.1;
     }
 
     /// C3a: whether the caller holds NO per-activation control state — the
@@ -1761,10 +1760,9 @@ impl Vm {
         // with no cold state at all.
         self.cold = None;
         self.ip = 0;
+        self.frames.clear();
+        self.legacy_frame_offset = 0;
         self.stack.clear();
-        self.leaf_frame_base = None;
-        self.leaf_frame_offset = 0;
-        self.nested_frame = None;
         self.args.clear();
         self.lexical_env = lexical_env;
         self.env_stack.reset(lexical_env);
@@ -1857,10 +1855,16 @@ impl Vm {
             }
         }
         self.ip = 0;
-        self.stack.truncate(floor.stack_floor as usize);
-        self.leaf_frame_base = None;
-        self.leaf_frame_offset = 0;
-        self.nested_frame = None;
+        let floor_stack = floor.stack_floor as usize;
+        while self
+            .frames
+            .last()
+            .is_some_and(|frame| frame.base as usize >= floor_stack)
+        {
+            self.frames.pop();
+        }
+        self.stack.truncate(floor_stack);
+        self.legacy_frame_offset = 0;
         self.args.truncate(floor.args_len as usize);
         self.lexical_env = lexical_env;
         self.env_stack.reset(lexical_env);
@@ -1920,8 +1924,7 @@ impl Vm {
         this_value: Option<Value>,
     ) -> Result<(), JsError> {
         let base = floor.stack_floor as usize;
-        let end = base
-            .checked_add(scope.frame_size)
+        base.checked_add(scope.frame_size)
             .filter(|end| *end <= self.stack_cap)
             .ok_or_else(|| {
                 JsError::new(
@@ -1930,24 +1933,7 @@ impl Vm {
                 )
             })?;
         self.stack.truncate(base);
-        self.stack.resize(end, Value::Undefined);
-        for slot in 0..scope.frame_size {
-            let value = if Some(slot) == scope.this_slot {
-                this_value.unwrap_or(Value::Undefined)
-            } else if slot < scope.arity.min(args.len()) {
-                args[slot]
-            } else if slot < scope.arity {
-                Value::Undefined
-            } else if scope.tdz_store.get(slot).copied().unwrap_or(false) {
-                Value::uninitialized()
-            } else {
-                Value::Undefined
-            };
-            self.stack[base + slot] = value;
-        }
-        self.leaf_frame_base = Some(base);
-        self.leaf_frame_offset = 0;
-        self.nested_frame = None;
+        self.carve_frame(scope, FrameArgs::Slice(args), this_value, false);
         Ok(())
     }
 
@@ -1973,6 +1959,8 @@ impl Vm {
     /// not trace a finished run's values (hence `acc`), and `take_vm` expects
     /// everything else to already be at `reset`'s values.
     pub(crate) fn clean_after_leaf(&mut self) {
+        self.frames.clear();
+        self.legacy_frame_offset = 0;
         self.stack.clear();
         self.array_index_stack.clear();
         self.call_args.clear();
@@ -1982,8 +1970,6 @@ impl Vm {
         // A leaf is gated not to touch cold state; clear it defensively in
         // case an error path left one behind.
         self.cold = None;
-        self.leaf_frame_base = None;
-        self.leaf_frame_offset = 0;
         self.global = None;
         self.globals_unshadowed = false;
         self.chain_short = false;
@@ -2005,8 +1991,8 @@ impl Vm {
     /// frame slot must die when the script/function that held it returns).
     pub(crate) fn clear_frame(&mut self) {
         match &mut self.frame {
-            Frame::Inline(buf) => buf.fill(Value::Undefined),
-            Frame::Heap(vec) => vec.clear(),
+            SlotFrame::Inline(buf) => buf.fill(Value::Undefined),
+            SlotFrame::Heap(vec) => vec.clear(),
         }
     }
 
@@ -2033,7 +2019,7 @@ impl Vm {
         // reallocates. A spare `Vec` in its own `Vm` field would make the reuse
         // unconditional; that is a separate change.
         if scope.frame_size > INLINE_FRAME
-            && let Frame::Heap(slots) = &mut self.frame
+            && let SlotFrame::Heap(slots) = &mut self.frame
             && slots.capacity() >= scope.frame_size
         {
             // `resize` writes `Undefined` into a grown tail. A shrunk or reused
@@ -2066,14 +2052,78 @@ impl Vm {
         }
     }
 
+    /// Push a stack-carved frame onto the active frame stack.
+    #[inline]
+    pub(crate) fn push_frame(&mut self, frame: Frame) {
+        self.frames.push(frame);
+    }
+
+    /// Pop the innermost stack-carved frame. Returns the frame so callers can
+    /// check LIFO balance (`debug_assert_eq!`) on the restore path.
+    #[inline]
+    pub(crate) fn pop_frame(&mut self) -> Option<Frame> {
+        self.frames.pop()
+    }
+
+    /// The innermost stack-carved frame, if one is installed.
+    #[inline]
+    pub(crate) fn current_frame(&self) -> Option<Frame> {
+        self.frames.last().copied()
+    }
+
+    /// The base index of the innermost stack-carved frame in [`Vm::stack`].
+    #[inline]
+    pub(crate) fn frame_base(&self) -> Option<usize> {
+        self.current_frame().map(|frame| frame.base as usize)
+    }
+
+    /// The slot count of the innermost frame, falling back to the legacy
+    /// local-slot buffer's length.
+    #[inline]
+    pub(crate) fn frame_len(&self) -> usize {
+        match self.current_frame() {
+            Some(frame) => frame.len as usize,
+            None => self.frame.len(),
+        }
+    }
+
+    /// The address of the active frame's first slot: the stack segment when a
+    /// stack frame is installed, else the legacy local-slot buffer. The caller
+    /// must keep the backing storage live (and pinned where the JIT requires
+    /// it) for as long as the pointer is used.
+    #[inline]
+    pub(crate) fn frame_ptr(&mut self) -> *mut Value {
+        match self.frame_base() {
+            // SAFETY: `base` indexes a live frame segment whose allocation is
+            // pinned/kept live by the caller for the run's duration.
+            Some(base) => unsafe { self.stack.as_mut_ptr().add(base) },
+            None => self.frame.as_mut_ptr(),
+        }
+    }
+
+    /// Write a value into a frame slot, resolving through the active frame
+    /// stack or the legacy buffer exactly like [`frame_get_mut`](Self::frame_get_mut).
+    #[inline]
+    pub(crate) fn frame_set(&mut self, slot: usize, value: Value) {
+        *self.frame_get_mut(slot) = value;
+    }
+
     /// The frame's slots, copied out for a debugger evaluation
     /// (`Debugger.evaluateOnCallFrame`). A certified body keeps its locals here
     /// rather than in an environment, so this is the only way an evaluation can
     /// see them.
     pub(crate) fn frame_values(&self) -> Vec<Value> {
-        (0..self.frame.len())
-            .map(|slot| *self.frame.get(slot))
-            .collect()
+        if let Some(frame) = self.current_frame() {
+            let base = frame.base as usize;
+            let offset = frame.offset as usize;
+            let len = (frame.len as usize).min(self.stack.len().saturating_sub(base));
+            let start = (base + offset).min(base + len);
+            self.stack[start..base + len].to_vec()
+        } else {
+            let len = self.frame_len();
+            let offset = self.legacy_frame_offset.min(len);
+            (offset..len).map(|slot| *self.frame.get(slot)).collect()
+        }
     }
 
     /// Write a debugger evaluation's slots back into the frame it ran against,
@@ -2081,8 +2131,19 @@ impl Vm {
     /// local. Both frames belong to the same scope, so the lengths agree; the
     /// shorter of the two bounds a mismatch rather than panicking.
     pub(crate) fn set_frame_values(&mut self, values: &[Value]) {
-        for (slot, value) in values.iter().take(self.frame.len()).enumerate() {
-            *self.frame.get_mut(slot) = *value;
+        if let Some(frame) = self.current_frame() {
+            let base = frame.base as usize;
+            let offset = frame.offset as usize;
+            let len = (frame.len as usize).min(self.stack.len().saturating_sub(base));
+            let start = (base + offset).min(base + len);
+            let count = (base + len - start).min(values.len());
+            self.stack[start..start + count].copy_from_slice(&values[..count]);
+        } else {
+            let len = self.frame_len();
+            let offset = self.legacy_frame_offset.min(len);
+            for (slot, value) in values.iter().take(len - offset).enumerate() {
+                *self.frame.get_mut(offset + slot) = *value;
+            }
         }
     }
 
@@ -2131,40 +2192,77 @@ impl Vm {
             self.call_args = args.to_vec();
         }
         if let (Some(slot), Some(this_value)) = (scope.this_slot, this_value) {
-            *self.frame.get_mut(slot) = this_value;
+            self.frame_set(slot, this_value);
         }
     }
 
-    /// Cut 34: the active frame slot — the leaf's flat stack segment when a
-    /// leaf runs inline (`leaf_frame_base`), else the caller's `frame`. The
-    /// branch is fully predictable on both paths (the base is `None` for
-    /// every non-leaf body).
+    /// The active frame slot: an installed stack frame addressed through
+    /// `Frame { base, len, offset }`, else the legacy local-slot buffer with
+    /// `legacy_frame_offset`. A `CallerSlots` register leaf sets the offset so
+    /// its slots alias the caller's frame segment directly.
     #[inline(always)]
     pub(crate) fn frame_get(&self, slot: usize) -> &Value {
-        let slot = slot + self.leaf_frame_offset;
-        match self.leaf_frame_base {
-            Some(base) => &self.stack[base + slot],
-            None => match self.nested_frame {
-                // SAFETY: set only by a lane run, for that run's duration, to
-                // a `vm.stack` segment the run holds alive; the compiled code
-                // that could alias it is suspended while a helper runs.
-                Some(frame) => unsafe { &*frame.add(slot) },
-                None => Frame::get(&self.frame, slot),
-            },
+        if let Some(frame) = self.current_frame() {
+            let index = frame.base as usize + frame.offset as usize + slot;
+            &self.stack[index]
+        } else {
+            SlotFrame::get(&self.frame, slot + self.legacy_frame_offset)
         }
     }
 
     #[inline(always)]
     pub(crate) fn frame_get_mut(&mut self, slot: usize) -> &mut Value {
-        let slot = slot + self.leaf_frame_offset;
-        match self.leaf_frame_base {
-            Some(base) => &mut self.stack[base + slot],
-            None => match self.nested_frame {
-                // SAFETY: see `frame_get`.
-                Some(frame) => unsafe { &mut *frame.add(slot) },
-                None => Frame::get_mut(&mut self.frame, slot),
-            },
+        if let Some(frame) = self.current_frame() {
+            let index = frame.base as usize + frame.offset as usize + slot;
+            &mut self.stack[index]
+        } else {
+            SlotFrame::get_mut(&mut self.frame, slot + self.legacy_frame_offset)
         }
+    }
+
+    /// Carve a frame's slots onto the top of `self.stack` in one pass — each
+    /// slot (this, arguments per arity, TDZ markers, `undefined` fills) is
+    /// written exactly once — then push the `Frame` describing the segment.
+    /// The caller has already checked the value-stack bound and, where it
+    /// truncates to a floor, done so at the carve base.
+    #[inline]
+    fn carve_frame(
+        &mut self,
+        scope: &ScopeInfo,
+        args: FrameArgs<'_>,
+        this_value: Option<Value>,
+        derived: bool,
+    ) -> Frame {
+        let base = self.stack.len();
+        let provided = scope.arity.min(args.argc());
+        for slot in 0..scope.frame_size {
+            let value = if Some(slot) == scope.this_slot {
+                if derived {
+                    Value::uninitialized()
+                } else {
+                    this_value.unwrap_or(Value::Undefined)
+                }
+            } else if slot < provided {
+                match args {
+                    FrameArgs::Slice(args) => args[slot],
+                    FrameArgs::Stack { start, .. } => self.stack[start + slot],
+                }
+            } else if slot < scope.arity {
+                Value::Undefined
+            } else if scope.tdz_store.get(slot).copied().unwrap_or(false) {
+                Value::uninitialized()
+            } else {
+                Value::Undefined
+            };
+            self.stack.push(value);
+        }
+        let frame = Frame {
+            base: frame_index(base),
+            len: frame_index(scope.frame_size),
+            offset: 0,
+        };
+        self.frames.push(frame);
+        frame
     }
 
     /// The fused strict-equality branch (`JumpIfEqImm`/`JumpIfNeqImm`): read
@@ -5501,7 +5599,6 @@ impl Vm {
                 arguments_object: Default::default(),
                 position: None,
             });
-        let base = self.stack.len();
         // A control-free caller (the common case) needs only the shallow save
         // plus a clear on exit; the callee is gated to leave nothing on the
         // semantically scanned stacks.
@@ -5515,22 +5612,15 @@ impl Vm {
         };
         // Carve the callee's frame above the call site — the leaf/nested lane's
         // layout, so the callee's frame slots are a flat `vm.stack` segment.
-        // Every slot is written, so the frame is pushed rather than resized
-        // over an `undefined` fill.
-        for slot in 0..scope.frame_size {
-            let value = if Some(slot) == scope.this_slot {
-                this_value
-            } else if slot < scope.arity.min(argc) {
-                self.stack[arg_start + slot]
-            } else if slot < scope.arity {
-                Value::Undefined
-            } else if scope.tdz_store.get(slot).copied().unwrap_or(false) {
-                Value::uninitialized()
-            } else {
-                Value::Undefined
-            };
-            self.stack.push(value);
-        }
+        let frame = self.carve_frame(
+            scope,
+            FrameArgs::Stack {
+                start: arg_start,
+                argc,
+            },
+            Some(this_value),
+            false,
+        );
         let caller_call_args =
             (!self.call_args.is_empty()).then(|| std::mem::take(&mut self.call_args));
         self.inline_calls.push(InlineCallFrame {
@@ -5541,18 +5631,13 @@ impl Vm {
             current_new_target: self.current_new_target,
             strict: self.strict,
             call_args: caller_call_args,
-            nested_frame: self.nested_frame,
-            leaf_frame_base: self.leaf_frame_base,
-            leaf_frame_offset: self.leaf_frame_offset,
+            frame,
             field_initializer_depth: agent.field_initializer_depth,
             arg_start,
             below,
             caller,
             in_loop_self: false,
         });
-        self.leaf_frame_base = Some(base);
-        self.leaf_frame_offset = 0;
-        self.nested_frame = None;
         if scope.arguments_slot.is_some() {
             self.call_args = self.stack[arg_start..arg_start + argc].to_vec();
         }
@@ -5587,9 +5672,7 @@ impl Vm {
             current_new_target,
             strict,
             call_args,
-            nested_frame,
-            leaf_frame_base,
-            leaf_frame_offset,
+            frame,
             field_initializer_depth,
             arg_start,
             below,
@@ -5620,9 +5703,7 @@ impl Vm {
             // left behind (the `Vec` is kept for reuse).
             None => self.call_args.clear(),
         }
-        self.nested_frame = nested_frame;
-        self.leaf_frame_base = leaf_frame_base;
-        self.leaf_frame_offset = leaf_frame_offset;
+        debug_assert_eq!(self.pop_frame(), Some(frame));
         agent.field_initializer_depth = field_initializer_depth;
         if !control_saved {
             // The caller held no control state at entry, so clearing whatever
@@ -6157,35 +6238,19 @@ impl Vm {
         } else {
             None
         };
-        // Fill the frame in place above the call site: `this`, params (missing
+        // Carve the frame in place above the call site: `this`, params (missing
         // stay `undefined`), `var`s `undefined`, `let`/`const` in the TDZ —
         // `leaf_frame`'s layout. Reading args by index (not a held slice) keeps
-        // the borrow checker happy across the resize; the args live below
-        // `base` and are preserved by it.
-        self.stack.resize(base + scope.frame_size, Value::Undefined);
-        for slot in 0..scope.frame_size {
-            let value = if Some(slot) == scope.this_slot {
-                this_value
-            } else if slot < scope.arity.min(argc) {
-                self.stack[arg_start + slot]
-            } else if slot < scope.arity {
-                Value::Undefined
-            } else if scope.tdz_store.get(slot).copied().unwrap_or(false) {
-                Value::uninitialized()
-            } else {
-                Value::Undefined
-            };
-            self.stack[base + slot] = value;
-        }
-        let saved_leaf_base = self.leaf_frame_base;
-        let saved_leaf_offset = self.leaf_frame_offset;
-        self.leaf_frame_base = Some(base);
-        self.leaf_frame_offset = 0;
-        // `nested_frame` is cleared because a JIT lane's callee (`call_slow` ->
-        // here) may have one installed, and `call_args` because the caller's
-        // `arguments` object may still need it.
-        let saved_nested = self.nested_frame;
-        self.nested_frame = None;
+        // values valid across the push.
+        self.carve_frame(
+            scope,
+            FrameArgs::Stack {
+                start: arg_start,
+                argc,
+            },
+            Some(this_value),
+            false,
+        );
         let saved_call_args = std::mem::take(&mut self.call_args);
         if scope.arguments_slot.is_some() {
             self.call_args = self.stack[arg_start..arg_start + argc].to_vec();
@@ -6239,9 +6304,7 @@ impl Vm {
         agent.field_initializer_depth = field_depth;
         self.pause_ok = saved_pause_ok;
         self.call_args = saved_call_args;
-        self.nested_frame = saved_nested;
-        self.leaf_frame_base = saved_leaf_base;
-        self.leaf_frame_offset = saved_leaf_offset;
+        self.pop_frame();
         if control_free {
             if callee_semantic_control {
                 self.clear_control_state();
@@ -6647,9 +6710,12 @@ impl Vm {
                             self.pause_ok,
                         );
                         let saved_call_args = std::mem::take(&mut self.call_args);
-                        let saved_nested = self.nested_frame;
-                        let saved_leaf_base = self.leaf_frame_base;
-                        let saved_leaf_offset = self.leaf_frame_offset;
+                        // An env-path body has no stack frame of its own; hide
+                        // any outer activation's frame so frame access falls
+                        // back to the legacy local-slot buffer for the run.
+                        let hidden_frames = std::mem::take(&mut self.frames);
+                        let saved_legacy_offset = self.legacy_frame_offset;
+                        self.legacy_frame_offset = 0;
                         self.pause_ok = false;
                         self.lexical_env = body_env;
                         self.env_stack.reset(body_env);
@@ -6657,9 +6723,6 @@ impl Vm {
                         self.current_function = Some(function_value);
                         self.current_new_target = None;
                         self.strict = strict;
-                        self.nested_frame = None;
-                        self.leaf_frame_base = None;
-                        self.leaf_frame_offset = 0;
                         let outcome = match &ir {
                             Some(ir) => crate::function::run_compiled_body_on(
                                 agent,
@@ -6691,9 +6754,8 @@ impl Vm {
                         self.strict = saved_strict;
                         self.pause_ok = saved_pause_ok;
                         self.call_args = saved_call_args;
-                        self.nested_frame = saved_nested;
-                        self.leaf_frame_base = saved_leaf_base;
-                        self.leaf_frame_offset = saved_leaf_offset;
+                        self.frames = hidden_frames;
+                        self.legacy_frame_offset = saved_legacy_offset;
                         if control_free {
                             self.clear_control_state();
                         }
@@ -6981,31 +7043,7 @@ impl Vm {
             } else {
                 None
             };
-            self.stack.resize(base + scope.frame_size, Value::Undefined);
-            for slot in 0..scope.frame_size {
-                let value = if Some(slot) == scope.this_slot {
-                    if derived {
-                        Value::uninitialized()
-                    } else {
-                        this
-                    }
-                } else if slot < scope.arity.min(args.len()) {
-                    args[slot]
-                } else if slot < scope.arity {
-                    Value::Undefined
-                } else if scope.tdz_store.get(slot).copied().unwrap_or(false) {
-                    Value::uninitialized()
-                } else {
-                    Value::Undefined
-                };
-                self.stack[base + slot] = value;
-            }
-            let saved_leaf_base = self.leaf_frame_base;
-            let saved_leaf_offset = self.leaf_frame_offset;
-            self.leaf_frame_base = Some(base);
-            self.leaf_frame_offset = 0;
-            let saved_nested = self.nested_frame;
-            self.nested_frame = None;
+            self.carve_frame(scope, FrameArgs::Slice(args), Some(this), derived);
             let saved_call_args = std::mem::take(&mut self.call_args);
             if scope.arguments_slot.is_some() {
                 self.call_args = args.to_vec();
@@ -7105,9 +7143,7 @@ impl Vm {
             self.pause_ok = saved_pause_ok;
             agent.field_initializer_depth = saved_field_depth;
             self.call_args = saved_call_args;
-            self.nested_frame = saved_nested;
-            self.leaf_frame_base = saved_leaf_base;
-            self.leaf_frame_offset = saved_leaf_offset;
+            self.pop_frame();
             if control_free {
                 if semantic {
                     self.clear_control_state();
@@ -7252,19 +7288,16 @@ impl Vm {
                         None => body_env,
                     };
                     let base = self.stack.len();
-                    let frame_end = match scope {
-                        Some(scope) => Some(
-                            base.checked_add(scope.frame_size)
-                                .filter(|end| *end <= self.stack_cap)
-                                .ok_or_else(|| {
-                                    JsError::new(
-                                        ErrorKind::RangeError,
-                                        "Maximum call stack size exceeded".into(),
-                                    )
-                                })?,
-                        ),
-                        None => None,
-                    };
+                    if let Some(scope) = scope {
+                        base.checked_add(scope.frame_size)
+                            .filter(|end| *end <= self.stack_cap)
+                            .ok_or_else(|| {
+                                JsError::new(
+                                    ErrorKind::RangeError,
+                                    "Maximum call stack size exceeded".into(),
+                                )
+                            })?;
+                    }
                     let control_free = self.is_control_free();
                     let scratch = if control_free {
                         let mut scratch = self.save_scratch();
@@ -7278,27 +7311,23 @@ impl Vm {
                     } else {
                         None
                     };
-                    if let (Some(scope), Some(frame_end)) = (scope, frame_end) {
-                        self.stack.resize(frame_end, Value::Undefined);
-                        for slot in 0..scope.frame_size {
-                            let value = if Some(slot) == scope.this_slot {
-                                if derived {
-                                    Value::uninitialized()
-                                } else {
-                                    this
-                                }
-                            } else if slot < scope.arity.min(args.len()) {
-                                args[slot]
-                            } else if slot < scope.arity {
-                                Value::Undefined
-                            } else if scope.tdz_store.get(slot).copied().unwrap_or(false) {
-                                Value::uninitialized()
-                            } else {
-                                Value::Undefined
-                            };
-                            self.stack[base + slot] = value;
+                    let (carved_frame, hidden_frames) = match scope {
+                        Some(scope) => (
+                            Some(self.carve_frame(
+                                scope,
+                                FrameArgs::Slice(args),
+                                Some(this),
+                                derived,
+                            )),
+                            None,
+                        ),
+                        None => {
+                            let hidden = std::mem::take(&mut self.frames);
+                            let offset = self.legacy_frame_offset;
+                            self.legacy_frame_offset = 0;
+                            (None, Some((hidden, offset)))
                         }
-                    }
+                    };
                     let saved = (
                         self.lexical_env,
                         self.body_context,
@@ -7311,9 +7340,6 @@ impl Vm {
                     if scope.is_some_and(|scope| scope.arguments_slot.is_some()) {
                         self.call_args = args.to_vec();
                     }
-                    let saved_nested = self.nested_frame;
-                    let saved_leaf_base = self.leaf_frame_base;
-                    let saved_leaf_offset = self.leaf_frame_offset;
                     self.pause_ok = false;
                     self.lexical_env = vm_env;
                     self.env_stack.reset(vm_env);
@@ -7321,9 +7347,6 @@ impl Vm {
                     self.current_function = Some(function_value);
                     self.current_new_target = Some(*callee);
                     self.strict = strict;
-                    self.nested_frame = None;
-                    self.leaf_frame_base = scope.map(|_| base);
-                    self.leaf_frame_offset = 0;
                     let outcome = self.start(agent, ir);
                     if let Some(previous) = saved_floor {
                         self.nested_floor = previous;
@@ -7343,9 +7366,23 @@ impl Vm {
                     self.strict = saved_strict;
                     self.pause_ok = saved_pause_ok;
                     self.call_args = saved_call_args;
-                    self.nested_frame = saved_nested;
-                    self.leaf_frame_base = saved_leaf_base;
-                    self.leaf_frame_offset = saved_leaf_offset;
+                    match carved_frame {
+                        Some(frame) => {
+                            let popped = self.pop_frame();
+                            // A tail-call replacement inside the body may have
+                            // replaced the activation's frame at the same base
+                            // and with a different slot count.
+                            debug_assert!(
+                                popped.is_some_and(|popped| popped.base == frame.base),
+                                "the activation frame was not on top at exit"
+                            );
+                        }
+                        None => {
+                            let (hidden, offset) = hidden_frames.expect("a hidden frame stack");
+                            self.frames = hidden;
+                            self.legacy_frame_offset = offset;
+                        }
+                    }
                     if control_free {
                         if semantic {
                             self.clear_control_state();
@@ -9620,23 +9657,8 @@ impl Vm {
         // `leaf_frame_base`; the leaf's own stack use grows above them and
         // the post-run truncate unwinds everything.
         let frame_base = self.stack.len();
-        let frame_size = scope.frame_size;
-        for slot in 0..frame_size {
-            let value = if Some(slot) == scope.this_slot {
-                this_value
-            } else if slot < scope.arity {
-                // Missing arguments stay `undefined` (spec 10.2.11).
-                args.get(slot).cloned().unwrap_or(Value::Undefined)
-            } else if scope.tdz_store.get(slot).copied().unwrap_or(false) {
-                Value::uninitialized()
-            } else {
-                Value::Undefined
-            };
-            self.stack.push(value);
-        }
+        let frame = self.carve_frame(scope, FrameArgs::Slice(args), Some(this_value), false);
         let caller_ip = self.ip;
-        let caller_leaf_frame_base = self.leaf_frame_base;
-        self.leaf_frame_base = Some(frame_base);
         let caller_completion = std::mem::replace(&mut self.completion, Value::Undefined);
         let caller_completion_is_empty = self.completion_is_empty;
         self.completion_is_empty = true;
@@ -9723,7 +9745,7 @@ impl Vm {
             outcome = self.run_inner_inner(agent, ir);
         }
         self.ip = caller_ip;
-        self.leaf_frame_base = caller_leaf_frame_base;
+        debug_assert_eq!(self.pop_frame(), Some(frame));
         self.stack.truncate(frame_base);
         self.completion = caller_completion;
         self.completion_is_empty = caller_completion_is_empty;
@@ -9790,43 +9812,46 @@ impl Vm {
     ) -> Result<Completion, JsError> {
         let scope = ir.scope.as_ref().expect("a register body is certified");
         crate::call_census::count(crate::call_census::REG_LEAF);
-        // Cut 35 slice 23: capture the caller's offset BEFORE the frame
-        // match may set it (`CallerSlots` writes the base into the field).
-        let caller_leaf_frame_offset = self.leaf_frame_offset;
-        let (frame_base, args, aliased) = match frame {
-            LeafFrame::Alias(base) => (base, &[][..], true),
+        // Cut 35 slice 23: capture the caller's legacy offset BEFORE the
+        // frame match may set it (`CallerSlots` with a legacy caller writes
+        // the base into the field).
+        let caller_legacy_offset = self.legacy_frame_offset;
+        let (frame_base, args, aliased, pushed_frame) = match frame {
+            LeafFrame::Alias(base) => {
+                let frame = Frame {
+                    base: frame_index(base),
+                    len: frame_index(scope.frame_size),
+                    offset: 0,
+                };
+                self.push_frame(frame);
+                (base, &[][..], true, Some(frame))
+            }
             LeafFrame::CallerSlots { base } => {
                 // Cut 35 slice 23: the frame IS the caller's frame at
-                // `base..` — keep the caller's `leaf_frame_base` active and
-                // offset into it; nothing is pushed, so nothing is unwound
-                // on exit.
-                self.leaf_frame_offset = base;
-                (0, &[][..], true)
-            }
-            LeafFrame::Pushed(args) => (self.stack.len(), args, false),
-        };
-        if !aliased {
-            for slot in 0..scope.frame_size {
-                let value = if Some(slot) == scope.this_slot {
-                    this_value
-                } else if slot < scope.arity {
-                    // Missing arguments stay `undefined` (spec 10.2.11).
-                    args.get(slot).cloned().unwrap_or(Value::Undefined)
-                } else if scope.tdz_store.get(slot).copied().unwrap_or(false) {
-                    Value::uninitialized()
+                // `base..` — keep the caller's frame segment active and
+                // offset into it; nothing is pushed on the value stack, so
+                // nothing is unwound there on exit.
+                let frame = if let Some(caller) = self.current_frame() {
+                    let frame = Frame {
+                        base: caller.base,
+                        len: caller.len,
+                        offset: frame_index(base),
+                    };
+                    self.push_frame(frame);
+                    Some(frame)
                 } else {
-                    Value::Undefined
+                    self.legacy_frame_offset = base;
+                    None
                 };
-                self.stack.push(value);
+                (0, &[][..], true, frame)
             }
-        }
-        let caller_leaf_frame_base = self.leaf_frame_base;
-        // Cut 35 slice 23: `CallerSlots` keeps the caller's base (the
-        // offset addresses its slots); the other variants overlay a stack
-        // segment of their own.
-        if !matches!(frame, LeafFrame::CallerSlots { .. }) {
-            self.leaf_frame_base = Some(frame_base);
-        }
+            LeafFrame::Pushed(args) => {
+                let base = self.stack.len();
+                let frame =
+                    self.carve_frame(scope, FrameArgs::Slice(args), Some(this_value), false);
+                (base, args, false, Some(frame))
+            }
+        };
         // Cut 35 slice 25: no accumulator save/restore — `acc` is read only
         // by the register executor, and every leaf-inline call site sits in
         // a step-path body where the caller's `acc` is dead (the step path
@@ -9856,8 +9881,10 @@ impl Vm {
             (None, None)
         };
         let outcome = self.run_leaf_ops::<false, false>(agent, ops, 0, None);
-        self.leaf_frame_base = caller_leaf_frame_base;
-        self.leaf_frame_offset = caller_leaf_frame_offset;
+        if let Some(frame) = pushed_frame {
+            debug_assert_eq!(self.pop_frame(), Some(frame));
+        }
+        self.legacy_frame_offset = caller_legacy_offset;
         // An aliased frame lives in the caller's argument region, which the
         // caller truncates; only a pushed frame is unwound here.
         if !aliased {
@@ -12210,7 +12237,7 @@ impl Vm {
             if nested_floor.is_none()
                 && let (Some(slot), Some(tv)) = (scope.this_slot, this_value)
             {
-                *self.frame.get_mut(slot) = tv;
+                self.frame_set(slot, tv);
             }
             self.ip = 0;
             return Ok(Some(ir));
@@ -13114,24 +13141,18 @@ impl Vm {
         // segment (the baked pointers must stay valid).
         let buf_len = scope.frame_size + info.stack_usage + crate::jit::JIT_STACK_SLACK;
         let frame_base = self.stack.len();
+        let frame = self.carve_frame(
+            scope,
+            FrameArgs::Stack {
+                start: pre_call,
+                argc,
+            },
+            Some(this_value),
+            false,
+        );
         self.stack.resize(frame_base + buf_len, Value::Undefined);
         self.stack
             .reserve(self.stack_cap.saturating_sub(self.stack.len()));
-        for slot in 0..scope.frame_size {
-            let value = if Some(slot) == scope.this_slot {
-                this_value
-            } else if slot < scope.arity.min(argc) {
-                self.stack[pre_call + slot]
-            } else if slot < scope.arity {
-                // Missing arguments stay `undefined` (spec 10.2.11).
-                Value::Undefined
-            } else if scope.tdz_store.get(slot).copied().unwrap_or(false) {
-                Value::uninitialized()
-            } else {
-                Value::Undefined
-            };
-            self.stack[frame_base + slot] = value;
-        }
         // The region pointer is baked into the machine code and the ctx and
         // must stay valid for the whole run; the `reserve` above pins the
         // backing allocation for pushes up to `stack_cap`.
@@ -13216,12 +13237,8 @@ impl Vm {
         // mid-literal must not leak the entry into the caller's next
         // literal — mirror `run_leaf_body`'s length save/truncate.
         let array_index_stack_len = self.array_index_stack.len();
-        // `leaf_frame_base` addresses the frame half of the region for the
-        // run, so a helper's `frame_get`/`frame_get_mut` reads the leaf's own
-        // frame (it outranks `nested_frame`/`frame`). Restore the caller's
-        // base once the machine code returns.
-        let caller_leaf_frame_base = self.leaf_frame_base;
-        self.leaf_frame_base = Some(frame_base);
+        // The pushed frame addresses the frame half of the region for the run,
+        // so a helper's `frame_get`/`frame_get_mut` reads the leaf's own frame.
         agent.jit_depth += 1;
         let result = unsafe {
             (entry)(
@@ -13286,7 +13303,7 @@ impl Vm {
             if let Some(saved) = caller_call_args {
                 self.call_args = saved;
             }
-            self.leaf_frame_base = caller_leaf_frame_base;
+            debug_assert_eq!(self.pop_frame(), Some(frame));
             self.stack.truncate(pre_call - below);
             self.array_index_stack.truncate(array_index_stack_len);
             if let Some(saved_env) = caller_body_context {
@@ -13310,7 +13327,7 @@ impl Vm {
             crate::call_census::count(crate::call_census::JIT_LEAF);
             return Ok(true);
         }
-        self.leaf_frame_base = caller_leaf_frame_base;
+        debug_assert_eq!(self.pop_frame(), Some(frame));
         // Unwind the argument region and the frame/working area (the region is
         // a `vm.stack` segment now), then surface a pending error or land the
         // result — `run_inline_leaf`'s tail. The compiled body stops executing
@@ -15536,6 +15553,201 @@ fn for_binding_contains_suspension(binding: &ForBinding) -> bool {
 }
 
 #[cfg(test)]
+mod frame_stack_tests {
+    use super::*;
+
+    fn number(value: f64) -> Value {
+        Value::Number(value)
+    }
+
+    fn scope_info(
+        frame_size: usize,
+        arity: usize,
+        this_slot: Option<usize>,
+        tdz_store: Vec<bool>,
+    ) -> ScopeInfo {
+        ScopeInfo {
+            frame_size,
+            arity,
+            slots: Default::default(),
+            tdz_store,
+            shadow_slots: Default::default(),
+            shadowed_catch_params: Default::default(),
+            context_names: Vec::new(),
+            context_tdz: Vec::new(),
+            context_const: Vec::new(),
+            context_param: Vec::new(),
+            context_slots: Default::default(),
+            context_names_shared: std::cell::Cell::new(None),
+            arguments_slot: None,
+            arguments_formals: None,
+            this_slot,
+            captured_this: None,
+            args_alias: false,
+            annex_b: Vec::new(),
+            statement_fns: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn push_pop_restores_caller_and_applies_caller_slots_offset() {
+        let env = new_declarative_environment(None);
+        let mut vm = Vm::new(env, false);
+        assert_eq!(vm.current_frame(), None);
+        vm.stack = vec![number(1.0), number(2.0), number(3.0), number(4.0)];
+        let outer = Frame {
+            base: 0,
+            len: 4,
+            offset: 0,
+        };
+        vm.push_frame(outer);
+        assert_eq!(vm.current_frame(), Some(outer));
+        assert_eq!(vm.frame_base(), Some(0));
+        assert_eq!(vm.frame_len(), 4);
+        vm.frame_set(1, number(9.0));
+        assert_eq!(vm.frame_get(1).bits(), number(9.0).bits());
+        let overlay = Frame {
+            base: 0,
+            len: 4,
+            offset: 2,
+        };
+        vm.push_frame(overlay);
+        assert_eq!(vm.current_frame(), Some(overlay));
+        assert_eq!(vm.frame_get(0).bits(), vm.stack[2].bits());
+        assert_eq!(vm.frame_get(1).bits(), vm.stack[3].bits());
+        assert_eq!(vm.pop_frame(), Some(overlay));
+        assert_eq!(vm.current_frame(), Some(outer));
+        assert_eq!(vm.frame_get(0).bits(), number(1.0).bits());
+        assert_eq!(vm.pop_frame(), Some(outer));
+        assert_eq!(vm.current_frame(), None);
+    }
+
+    #[test]
+    fn frame_reads_and_writes_cover_stack_and_legacy_frames() {
+        let env = new_declarative_environment(None);
+        let mut vm = Vm::new(env, false);
+        let scope = scope_info(4, 2, Some(3), vec![false, false, true, false]);
+        vm.setup_frame(&scope, &[number(5.0), number(6.0)]);
+        vm.frame_set(3, number(7.0));
+        assert_eq!(vm.frame_get(0).bits(), number(5.0).bits());
+        assert!(vm.frame_get(2).is_uninitialized());
+        assert_eq!(vm.frame_get(3).bits(), number(7.0).bits());
+        let legacy_values = vm.frame_values();
+        assert_eq!(legacy_values[0].bits(), number(5.0).bits());
+        assert!(legacy_values[2].is_uninitialized());
+        assert_eq!(legacy_values[3].bits(), number(7.0).bits());
+        vm.set_frame_values(&[number(8.0), number(9.0), number(10.0), number(11.0)]);
+        assert_eq!(vm.frame_get(1).bits(), number(9.0).bits());
+
+        vm.stack = vec![number(10.0), number(11.0), number(12.0), number(13.0)];
+        vm.push_frame(Frame {
+            base: 0,
+            len: 4,
+            offset: 0,
+        });
+        let stack_values = vm.frame_values();
+        assert_eq!(stack_values.len(), 4);
+        assert_eq!(stack_values[2].bits(), number(12.0).bits());
+        vm.set_frame_values(&[number(20.0), number(21.0), number(22.0), number(23.0)]);
+        assert_eq!(vm.stack[1].bits(), number(21.0).bits());
+        assert_eq!(vm.stack[3].bits(), number(23.0).bits());
+        vm.pop_frame();
+
+        vm.push_frame(Frame {
+            base: 0,
+            len: 4,
+            offset: 1,
+        });
+        assert_eq!(vm.frame_get(0).bits(), vm.stack[1].bits());
+        assert_eq!(vm.frame_values().len(), 3);
+        vm.set_frame_values(&[number(30.0), number(31.0), number(32.0)]);
+        assert_eq!(vm.stack[0].bits(), number(20.0).bits());
+        assert_eq!(vm.stack[1].bits(), number(30.0).bits());
+        assert_eq!(vm.stack[3].bits(), number(32.0).bits());
+    }
+
+    #[test]
+    fn single_pass_carve_matches_this_args_tdz_and_undefined_layout() {
+        let env = new_declarative_environment(None);
+        let mut vm = Vm::new(env, false);
+        let scope = scope_info(4, 2, Some(3), vec![false, false, true, false]);
+        let frame = vm.carve_frame(
+            &scope,
+            FrameArgs::Slice(&[number(1.0)]),
+            Some(number(9.0)),
+            false,
+        );
+        assert_eq!(
+            frame,
+            Frame {
+                base: 0,
+                len: 4,
+                offset: 0,
+            }
+        );
+        assert_eq!(vm.stack.len(), 4);
+        assert_eq!(vm.stack[0].bits(), number(1.0).bits());
+        assert_eq!(vm.stack[1].bits(), Value::Undefined.bits());
+        assert!(vm.stack[2].is_uninitialized());
+        assert_eq!(vm.stack[3].bits(), number(9.0).bits());
+        assert_eq!(vm.current_frame(), Some(frame));
+
+        let derived = vm.carve_frame(
+            &scope_info(2, 0, Some(1), vec![false, false]),
+            FrameArgs::Slice(&[]),
+            Some(number(1.0)),
+            true,
+        );
+        assert_eq!(derived.base, 4);
+        assert!(vm.stack[derived.base as usize + 1].is_uninitialized());
+
+        vm.pop_frame();
+        vm.stack.truncate(4);
+        vm.pop_frame();
+        vm.stack.clear();
+        let reused = vm.carve_frame(&scope, FrameArgs::Slice(&[]), None, false);
+        assert_eq!(reused.base, 0);
+        assert_eq!(vm.stack.len(), 4);
+        assert_eq!(vm.stack[0].bits(), Value::Undefined.bits());
+        assert!(vm.stack[2].is_uninitialized());
+    }
+
+    #[test]
+    fn reset_and_nested_reset_drop_frames_with_their_stack_regions() {
+        let env = new_declarative_environment(None);
+        let mut vm = Vm::new(env, false);
+        vm.stack = vec![number(1.0), number(2.0), number(3.0), number(4.0)];
+        let outer = Frame {
+            base: 0,
+            len: 2,
+            offset: 0,
+        };
+        vm.push_frame(outer);
+        vm.install_nested_floor(2);
+        let floor = vm
+            .nested_floor
+            .expect("the nested floor was just installed");
+        let inner = Frame {
+            base: 2,
+            len: 2,
+            offset: 0,
+        };
+        vm.push_frame(inner);
+        vm.reset_nested(env, false, floor);
+        assert_eq!(vm.current_frame(), Some(outer));
+        assert_eq!(vm.stack.len(), 2);
+        assert_eq!(vm.frame_get(0).bits(), number(1.0).bits());
+
+        vm.legacy_frame_offset = 1;
+        vm.reset(env, false);
+        assert_eq!(vm.current_frame(), None);
+        assert_eq!(vm.frames.len(), 0);
+        assert_eq!(vm.legacy_frame_offset, 0);
+        assert!(vm.stack.is_empty());
+    }
+}
+
+#[cfg(test)]
 mod cold_state_tests {
     use super::*;
 
@@ -15548,9 +15760,11 @@ mod cold_state_tests {
         let size = std::mem::size_of::<Vm>();
         // 1440 bytes before the cold split; 1056 after it; 1088 with the
         // 32-byte `NestedFloor` that tail-call frame replacement inside a
-        // nested activation preserves the caller's state by.
+        // nested activation preserves the caller's state by; 1080 after
+        // replacing the three frame-addressing fields with the indexed
+        // `Frame` stack (`Vec<Frame>`) and a legacy offset.
         assert!(
-            size <= 1088,
+            size <= 1080,
             "Vm grew to {size} bytes; cold activation state belongs behind \
              Vm::cold so reset drops it with one store"
         );

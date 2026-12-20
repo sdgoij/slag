@@ -26,6 +26,7 @@ pub mod eval;
 pub mod expr;
 pub mod feedback;
 pub mod flow;
+pub mod frame;
 pub mod function;
 pub mod generator;
 pub mod host;
