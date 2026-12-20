@@ -83,7 +83,7 @@ pub struct AsyncGeneratorState {
     pub flag: AsyncGeneratorFlag,
     pub queue: VecDeque<AsyncGeneratorRequest>,
     pub current: Option<AsyncGeneratorRequest>,
-    pub vm: Option<Vm>,
+    pub vm: Option<Box<Vm>>,
     pub body: Option<Rc<CompiledBody>>,
     pub context: Option<ExecutionContext>,
     pub function: Value,
@@ -129,7 +129,9 @@ impl Trace for AsyncGeneratorState {
         }
         self.queue.trace(visit);
         self.current.trace(visit);
-        self.vm.trace(visit);
+        if let Some(vm) = &self.vm {
+            vm.trace(visit);
+        }
         self.context.trace(visit);
         self.function.trace(visit);
         self.realm.trace(visit);
@@ -1028,7 +1030,7 @@ fn start_body(agent: &mut Agent, object_id: u64) -> Result<VmOutcome, JsError> {
         .cloned()
         .ok_or_else(|| JsError::new(ErrorKind::TypeError, "not an async generator".into()))?;
     let mut state = state.borrow_mut();
-    state.vm = Some(vm);
+    state.vm = Some(Box::new(vm));
     state.body = Some(body);
     Ok(outcome)
 }

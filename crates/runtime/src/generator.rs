@@ -45,7 +45,7 @@ pub struct GeneratorState {
     /// collection's swept-address list is compared against this to drop the
     /// state once the object is gone (see `Agent::reap_dead_generators`).
     pub object_addr: usize,
-    pub vm: Option<Vm>,
+    pub vm: Option<Box<Vm>>,
     pub body: Option<Rc<CompiledBody>>,
     pub context: Option<ExecutionContext>,
     pub function: Value,
@@ -61,7 +61,9 @@ pub struct GeneratorState {
 
 impl Trace for GeneratorState {
     fn trace(&self, visit: &mut dyn FnMut(GcAny)) {
-        self.vm.trace(visit);
+        if let Some(vm) = &self.vm {
+            vm.trace(visit);
+        }
         self.context.trace(visit);
         self.function.trace(visit);
         self.realm.trace(visit);
@@ -408,7 +410,7 @@ pub fn call_generator(
     let vm = if certified_body {
         let mut vm = Vm::new(body_env, strict);
         vm.set_legacy_call_args(args);
-        Some(vm)
+        Some(Box::new(vm))
     } else {
         None
     };
@@ -642,7 +644,7 @@ fn start_body(
     agent.roots.execution_context_stack.push(context);
     let mut vm = match state.vm.take() {
         Some(vm) => vm,
-        None => Vm::new(body_env, data.strict),
+        None => Box::new(Vm::new(body_env, data.strict)),
     };
     vm.activation.current_function = Some(Value::Function(function_handle));
     state.body = Some(body.clone());
