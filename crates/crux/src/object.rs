@@ -2351,6 +2351,9 @@ impl JsObject {
         let slots = self.ensure_slot_capacity(index + 1);
         crate::heap::write_barrier(self, value);
         slots.set(index, value);
+        // The value-slot box is the old child a minor must trace when it is
+        // not young itself (the same discipline as `PropsMut::drop`).
+        crate::heap::write_barrier_box(&*slots);
     }
 
     /// Part B, B5.3: read the value at a map-assigned offset directly (the
@@ -4800,6 +4803,10 @@ impl JsObject {
         if matches!(self.kind, ObjectKind::Ordinary | ObjectKind::Array(_))
             && !(matches!(self.kind, ObjectKind::Array(_)) && is_length_key(key))
         {
+            if self.deferred_field_write(key, value) {
+                self.bump_generation();
+                return Ok(true);
+            }
             let mut props = self.properties.borrow_mut();
             let position = if props.len() >= 16 {
                 self.property_index_lookup(&props, key)
@@ -5072,14 +5079,15 @@ impl JsObject {
         let map = self.map.get()?;
         let ord = map.find(key)?;
         let (_, offset, attrs) = map.descriptor_at(ord)?;
-        if offset >= INLINE_FIELDS
-            || !attrs.writable()
-            || self.in_fields[offset].get().is_uninitialized()
-        {
+        if !attrs.writable() || self.slot_value(offset).is_none() {
             return None;
         }
-        crate::heap::write_barrier(self, value);
-        self.in_fields[offset].set(value);
+        if offset < INLINE_FIELDS {
+            crate::heap::write_barrier(self, value);
+            self.in_fields[offset].set(value);
+        } else {
+            self.set_slot_value(offset, value);
+        }
         Some(offset)
     }
 
@@ -5092,14 +5100,15 @@ impl JsObject {
     /// instance's field is written: a hole is an absent property, so the store
     /// is a define and must take the full [[Set]].
     pub fn deferred_field_write_at(&self, field: usize, value: Value) -> bool {
-        if !self.props_deferred.get()
-            || field >= INLINE_FIELDS
-            || self.in_fields[field].get().is_uninitialized()
-        {
+        if !self.props_deferred.get() || self.slot_value(field).is_none() {
             return false;
         }
-        crate::heap::write_barrier(self, value);
-        self.in_fields[field].set(value);
+        if field < INLINE_FIELDS {
+            crate::heap::write_barrier(self, value);
+            self.in_fields[field].set(value);
+        } else {
+            self.set_slot_value(field, value);
+        }
         true
     }
 
@@ -8131,6 +8140,45 @@ mod tests {
             }
             other => panic!("expected a surviving private field, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn deferred_value_slots_keep_young_values_alive_without_a_root() {
+        let mut roots = crate::heap::RootScope::new();
+        let object = JsObject::ordinary_object_create(None);
+        roots.root_box(object);
+        for i in 0..=INLINE_FIELDS {
+            let key = PropertyKey::from_utf8(&format!("k{i}"));
+            assert!(object.fresh_data_define(&key, Value::Number(i as f64)));
+        }
+        assert!(object.props_deferred.get());
+        assert!(object.slot_values.get().is_some());
+        crate::heap::with_heap_mut(|heap| {
+            heap.collect(&[]);
+        });
+        let key = PropertyKey::from_utf8(&format!("k{INLINE_FIELDS}"));
+        let young = {
+            let mut local = crate::heap::RootScope::new();
+            let value = Value::String(Handle::new(JsString::from_utf8("young slot")));
+            local.root_value(value);
+            assert!(object.set_key(&key, value, false).unwrap());
+            value
+        };
+        assert!(object.props_deferred.get());
+        assert!(object.slot_values.get().is_some());
+        assert!(
+            crate::heap::remembered_count() >= 1,
+            "writing a young value into an old value-slot box takes the barrier"
+        );
+        crate::heap::with_heap_mut(|heap| {
+            heap.collect_minor(&[]);
+        });
+        let stored = object.get_key(&key).unwrap();
+        assert_eq!(
+            stored.as_string().unwrap().as_slice().to_vec(),
+            JsString::from_utf8("young slot").as_slice().to_vec()
+        );
+        let _ = young;
     }
 
     #[test]
