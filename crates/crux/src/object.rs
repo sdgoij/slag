@@ -2299,6 +2299,20 @@ impl JsObject {
         true
     }
 
+    /// Whether a map descriptor is an own property on a shape-backed object:
+    /// a data descriptor is present once its slot is written (an unwritten
+    /// constructor-presize slot is a hole), and an accessor descriptor is
+    /// present once either half is written (creation writes both, with
+    /// `undefined` for a missing half).
+    #[inline]
+    fn deferred_descriptor_present(&self, slot: usize, attrs: MapAttrs) -> bool {
+        if attrs.is_accessor() {
+            self.slot_value(slot).is_some() || self.slot_value(slot + 1).is_some()
+        } else {
+            self.slot_value(slot).is_some()
+        }
+    }
+
     /// The deferred value at storage slot `slot`, or `None` for an unwritten
     /// hole or a slot outside the deferred storage.
     #[inline]
@@ -4045,8 +4059,8 @@ impl JsObject {
         // point of the deferred state is that presence/read consumers (a
         // literal's duplicate-key probe, a [[GetOwnProperty]] on a hot
         // constructed object) never pay to rebuild the vector. Only genuine
-        // structural consumers (enumeration, delete, redefinition, slot
-        // resolution) materialize.
+        // structural consumers (delete, redefinition, slot resolution)
+        // materialize; enumeration reads the descriptors directly.
         if self.props_deferred.get() {
             let map = self.map.get()?;
             let ordinal = map.find_ordinal(key)?;
@@ -5210,9 +5224,9 @@ impl JsObject {
     /// descriptors in order (the map forked down its transition chain in
     /// define order; a constructor-presize descriptor the body never wrote
     /// is a hole and contributes nothing) with the field values — so every
-    /// structural consumer that reads the vector
-    /// (enumeration, delete, redefinition, slot resolution) sees the same
-    /// object a never-deferred build would have. The map is unchanged (it
+    /// structural consumer that reads the vector (delete, redefinition, slot
+    /// resolution) sees the same object a never-deferred build would have.
+    /// Enumeration reads the descriptors directly and does not materialize. The map is unchanged (it
     /// keeps describing the same shape, now aligned with the vector), so the
     /// read-side map cells stay valid; the value change nothing, so no
     /// generation bump is needed. No-op when the bit is clear.
@@ -6417,20 +6431,42 @@ impl JsObject {
         if !matches!(self.kind, ObjectKind::Ordinary) {
             return None;
         }
-        // Enumeration is a structural consumer of the whole vector: rebuild a
-        // vector-free object's entries from the map first.
-        self.materialize_properties();
-        let props = self.properties.borrow();
         let mut indices: Vec<(u64, PropertyKey, bool)> = Vec::new();
         let mut strings: Vec<(PropertyKey, bool)> = Vec::new();
-        for (key, property) in props.iter() {
-            if !matches!(key, PropertyKey::String(_)) {
-                continue;
+        if self.props_deferred.get() {
+            // Shape-backed: the map descriptors plus written slots are the
+            // own-property store, so enumerate them directly without
+            // rebuilding (or clearing) the property vector.
+            let Some(map) = self.map.get() else {
+                return Some(Vec::new());
+            };
+            for ordinal in 0..map.descriptor_count() {
+                let Some((key, slot, attrs)) = map.descriptor_at(ordinal) else {
+                    break;
+                };
+                if !self.deferred_descriptor_present(slot, attrs) {
+                    continue;
+                }
+                if !matches!(key, PropertyKey::String(_)) {
+                    continue;
+                }
+                let enumerable = attrs.enumerable();
+                match array_index_of(&key) {
+                    Some(index) => indices.push((index, key, enumerable)),
+                    None => strings.push((key, enumerable)),
+                }
             }
-            let enumerable = property.enumerable;
-            match array_index_of(key) {
-                Some(index) => indices.push((index, key.clone(), enumerable)),
-                None => strings.push((key.clone(), enumerable)),
+        } else {
+            let props = self.properties.borrow();
+            for (key, property) in props.iter() {
+                if !matches!(key, PropertyKey::String(_)) {
+                    continue;
+                }
+                let enumerable = property.enumerable;
+                match array_index_of(key) {
+                    Some(index) => indices.push((index, key.clone(), enumerable)),
+                    None => strings.push((key.clone(), enumerable)),
+                }
             }
         }
         indices.sort_by_key(|(index, _, _)| *index);
@@ -6463,26 +6499,48 @@ impl JsObject {
 
 /// OrdinaryOwnPropertyKeys (spec 10.1.12.1) over the stored properties.
 fn ordinary_own_property_keys(obj: &JsObject) -> Vec<PropertyKey> {
-    // Enumeration is a structural consumer of the whole vector: rebuild a
-    // vector-free object's entries from the map first (its own properties
-    // exist only as descriptors + fields).
-    obj.materialize_properties();
-    let props = obj.properties.borrow();
     let mut indices: Vec<(u64, PropertyKey)> = Vec::new();
     let mut strings = Vec::new();
     let mut symbols = Vec::new();
-    for (key, _) in props.iter() {
-        if let Some(index) = array_index_of(key) {
-            indices.push((index, key.clone()));
-        } else {
-            match key {
-                PropertyKey::String(_) => strings.push(key.clone()),
-                PropertyKey::Symbol(_) => symbols.push(key.clone()),
+    if obj.props_deferred.get() {
+        // Shape-backed: the map descriptors plus written slots are the
+        // own-property store, so enumerate them directly without rebuilding
+        // (or clearing) the property vector. Holes (unwritten constructor-
+        // presize descriptors) are absent and skipped.
+        let Some(map) = obj.map.get() else {
+            return Vec::new();
+        };
+        for ordinal in 0..map.descriptor_count() {
+            let Some((key, slot, attrs)) = map.descriptor_at(ordinal) else {
+                break;
+            };
+            if !obj.deferred_descriptor_present(slot, attrs) {
+                continue;
+            }
+            if let Some(index) = array_index_of(&key) {
+                indices.push((index, key));
+            } else {
+                match key {
+                    PropertyKey::String(_) => strings.push(key),
+                    PropertyKey::Symbol(_) => symbols.push(key),
+                }
+            }
+        }
+    } else {
+        let props = obj.properties.borrow();
+        for (key, _) in props.iter() {
+            if let Some(index) = array_index_of(key) {
+                indices.push((index, key.clone()));
+            } else {
+                match key {
+                    PropertyKey::String(_) => strings.push(key.clone()),
+                    PropertyKey::Symbol(_) => symbols.push(key.clone()),
+                }
             }
         }
     }
     indices.sort_by_key(|(index, _)| *index);
-    let mut keys = Vec::with_capacity(props.len());
+    let mut keys = Vec::with_capacity(indices.len() + strings.len() + symbols.len());
     keys.extend(indices.into_iter().map(|(_, key)| key));
     keys.extend(strings);
     keys.extend(symbols);
@@ -9136,7 +9194,7 @@ mod tests {
                 .unwrap()
         );
         assert!(obj.props_deferred.get());
-        // Enumeration materializes with the explicit attrs intact.
+        // Enumeration stays shape-backed with the explicit attrs intact.
         assert_eq!(
             obj.own_property_keys().unwrap(),
             vec![
@@ -9144,7 +9202,8 @@ mod tests {
                 PropertyKey::from_utf8("name"),
             ]
         );
-        assert!(!obj.props_deferred.get());
+        assert!(obj.props_deferred.get());
+        assert!(obj.properties.borrow().is_empty());
         let length = obj
             .get_own_property_key(&PropertyKey::from_utf8("length"))
             .unwrap()
@@ -9200,19 +9259,23 @@ mod tests {
         assert!(!proto_desc.enumerable);
         assert_eq!(proto_desc.writable(), Some(true));
         assert!(proto_desc.configurable);
-        // Materializing (enumeration) rebuilds with the same attrs: the
-        // literal's keys include constructor, the prototype's enumeration
-        // does not surface it as enumerable.
+        // Enumeration reads the same attrs from the shape without
+        // materializing: the literal's keys include constructor, and the
+        // prototype's descriptor still reports it non-enumerable.
         assert_eq!(
             literal.own_property_keys().unwrap(),
             vec![PropertyKey::from_utf8("constructor")]
         );
         let proto_keys = proto.own_property_keys().unwrap();
         assert_eq!(proto_keys, vec![PropertyKey::from_utf8("constructor")]);
+        assert!(literal.props_deferred.get());
+        assert!(proto.props_deferred.get());
+        assert!(literal.properties.borrow().is_empty());
+        assert!(proto.properties.borrow().is_empty());
         let enumed = proto
             .get_own_property_key(&PropertyKey::from_utf8("constructor"))
             .unwrap()
-            .expect("post-materialize own constructor");
+            .expect("post-enumeration own constructor");
         assert!(!enumed.enumerable);
     }
 
@@ -9390,15 +9453,17 @@ mod tests {
             assert_eq!(a.enumerable, b.enumerable, "{key} enumerable");
             assert_eq!(a.configurable, b.configurable, "{key} configurable");
         }
-        // Identical materialized vectors (enumeration order + attrs).
+        // Identical enumeration order and attrs, still shape-backed.
         assert_eq!(
             batched.own_property_keys().unwrap(),
             sequential.own_property_keys().unwrap()
         );
-        assert!(!batched.props_deferred.get());
-        assert!(!sequential.props_deferred.get());
+        assert!(batched.props_deferred.get());
+        assert!(sequential.props_deferred.get());
+        assert!(batched.properties.borrow().is_empty());
+        assert!(sequential.properties.borrow().is_empty());
         // A later fresh define behaves identically on both (the batched
-        // object's materialized vector is the same shape the defines built).
+        // object shares the sequential defines' shape).
         for object in [&batched, &sequential] {
             assert!(object.fresh_data_define(&PropertyKey::from_utf8("extra"), Value::Number(1.0)));
         }
@@ -9432,7 +9497,7 @@ mod tests {
         // A non-empty vector (materialized then adoption attempted).
         let materialized = JsObject::ordinary_object_create(None);
         assert!(materialized.fresh_data_define(&PropertyKey::from_utf8("y"), Value::Number(2.0)));
-        let _ = materialized.own_property_keys().unwrap();
+        materialized.materialize_properties();
         assert!(!materialized.adopt_vector_free_fields(shape, &[Value::Number(3.0)]));
         // A fresh object with a matching shape adopts.
         let fresh = JsObject::ordinary_object_create(None);
@@ -9446,10 +9511,10 @@ mod tests {
 
     #[test]
     fn materialize_rebuilds_the_exact_vector() {
-        // Enumeration (the first structural consumer to touch a hot literal)
-        // materializes the vector from the map descriptors in order: strings
-        // then symbols in define order (indices first via the ordinary key
-        // sort), with the field values and default attributes.
+        // Enumeration reads the map descriptors in order without
+        // materializing: strings then symbols in define order (indices first
+        // via the ordinary key sort). Explicit materialization still rebuilds
+        // the vector with the field values and default attributes.
         let symbol_key = PropertyKey::Symbol(well_known("toPrimitive"));
         let obj = JsObject::ordinary_object_create(None);
         assert!(obj.fresh_data_define(&PropertyKey::from_utf8("5"), Value::Number(50.0)));
@@ -9458,12 +9523,19 @@ mod tests {
         assert!(obj.fresh_data_define(&PropertyKey::from_utf8("b"), Value::Number(2.0)));
         assert!(obj.props_deferred.get());
         let keys = obj.own_property_keys().unwrap();
-        assert!(!obj.props_deferred.get(), "enumeration materializes");
+        assert!(obj.props_deferred.get(), "enumeration stays shape-backed");
+        assert!(
+            obj.properties.borrow().is_empty(),
+            "enumeration does not materialize"
+        );
         assert_eq!(keys.len(), 4);
         assert_eq!(keys[0], PropertyKey::from_utf8("5"));
         assert_eq!(keys[1], PropertyKey::from_utf8("a"));
         assert_eq!(keys[2], PropertyKey::from_utf8("b"));
         assert_eq!(keys[3], symbol_key);
+        obj.materialize_properties();
+        assert!(!obj.props_deferred.get());
+        assert_eq!(obj.properties.borrow().len(), 4);
         // The rebuilt vector aligns with the map: every key's vector slot is
         // its descriptor ordinal, and reads (vector + field mirror) agree.
         let symbol_slot = obj.property_slot(&symbol_key).unwrap();
@@ -9609,14 +9681,15 @@ mod tests {
             obj.has_own_property_key(&PropertyKey::from_utf8("b"))
                 .unwrap()
         );
-        // Enumeration materializes the written descriptors in ordinal order
-        // (== creation order for in-order fills) and skips nothing here.
+        // Enumeration reads the written descriptors in ordinal order
+        // (== creation order for in-order fills), skips nothing here, and
+        // stays shape-backed.
         assert_eq!(
             obj.own_property_keys().unwrap(),
             vec![PropertyKey::from_utf8("a"), PropertyKey::from_utf8("b")]
         );
-        assert!(!obj.props_deferred.get());
-        assert_eq!(obj.properties.borrow().len(), 2);
+        assert!(obj.props_deferred.get());
+        assert!(obj.properties.borrow().is_empty());
     }
 
     #[test]
@@ -9654,7 +9727,8 @@ mod tests {
             obj.own_property_keys().unwrap(),
             vec![PropertyKey::from_utf8("y")]
         );
-        assert_eq!(obj.properties.borrow().len(), 1);
+        assert!(obj.props_deferred.get());
+        assert!(obj.properties.borrow().is_empty());
         // Filling the earlier hole now (descending: y is already written)
         // materializes first and appends in execution order.
         assert!(obj.fresh_data_define(&PropertyKey::from_utf8("x"), Value::Number(1.0)));
@@ -9770,10 +9844,232 @@ mod tests {
         assert!(!obj.deferred_field_write(&PropertyKey::from_utf8("other"), Value::Number(1.0)));
         // A non-deferred (materialized) object declines: the vector-scan
         // paths serve it.
-        let _ = obj.own_property_keys().unwrap();
+        obj.materialize_properties();
         assert!(!obj.props_deferred.get());
         assert!(!obj.deferred_field_write(&w, Value::Number(8.0)));
         assert_eq!(obj.map_get(&w), Some(Value::Number(7.0)));
+    }
+
+    #[test]
+    fn shape_backed_own_property_keys_order_without_materializing() {
+        let sym1 = PropertyKey::Symbol(well_known("toStringTag"));
+        let sym2 = PropertyKey::Symbol(well_known("toPrimitive"));
+        let obj = JsObject::ordinary_object_create(None);
+        assert!(obj.fresh_data_define(&PropertyKey::from_utf8("10"), Value::Number(10.0)));
+        assert!(obj.fresh_data_define(&PropertyKey::from_utf8("b"), Value::Number(1.0)));
+        assert!(obj.fresh_data_define(&sym1, Value::Number(2.0)));
+        assert!(obj.fresh_data_define(&PropertyKey::from_utf8("2"), Value::Number(2.0)));
+        assert!(obj.fresh_data_define(&PropertyKey::from_utf8("a"), Value::Number(3.0)));
+        assert!(obj.fresh_data_define(&sym2, Value::Number(4.0)));
+        assert!(obj.props_deferred.get());
+        assert!(obj.properties.borrow().is_empty());
+        assert_eq!(
+            obj.own_property_keys().unwrap(),
+            vec![
+                PropertyKey::from_utf8("2"),
+                PropertyKey::from_utf8("10"),
+                PropertyKey::from_utf8("b"),
+                PropertyKey::from_utf8("a"),
+                sym1.clone(),
+                sym2.clone(),
+            ]
+        );
+        assert!(obj.props_deferred.get());
+        assert!(obj.properties.borrow().is_empty());
+    }
+
+    #[test]
+    fn shape_backed_own_string_props_preserves_enumerability_without_materializing() {
+        let obj = JsObject::ordinary_object_create(None);
+        assert!(obj.fresh_data_define_attrs(
+            &PropertyKey::from_utf8("b"),
+            Value::Number(1.0),
+            true,
+            false,
+            true,
+        ));
+        assert!(obj.fresh_data_define_attrs(
+            &PropertyKey::from_utf8("10"),
+            Value::Number(2.0),
+            true,
+            true,
+            true,
+        ));
+        assert!(obj.fresh_data_define_attrs(
+            &PropertyKey::from_utf8("a"),
+            Value::Number(3.0),
+            true,
+            true,
+            true,
+        ));
+        assert!(obj.fresh_data_define_attrs(
+            &PropertyKey::from_utf8("2"),
+            Value::Number(4.0),
+            true,
+            false,
+            true,
+        ));
+        let sym = PropertyKey::Symbol(well_known("toPrimitive"));
+        assert!(obj.fresh_data_define_attrs(&sym, Value::Number(5.0), true, true, true));
+        assert!(obj.props_deferred.get());
+        assert!(obj.properties.borrow().is_empty());
+        assert_eq!(
+            obj.own_string_props().unwrap(),
+            vec![
+                (PropertyKey::from_utf8("2"), false),
+                (PropertyKey::from_utf8("10"), true),
+                (PropertyKey::from_utf8("b"), false),
+                (PropertyKey::from_utf8("a"), true),
+            ]
+        );
+        assert!(obj.props_deferred.get());
+        assert!(obj.properties.borrow().is_empty());
+    }
+
+    #[test]
+    fn shape_backed_enumeration_skips_presize_holes_without_materializing() {
+        let mut map = canonical_empty_map(None);
+        for name in ["a", "b", "c"] {
+            map = map
+                .get_or_create_child(
+                    PropertyKey::from_utf8(name),
+                    MapAttrs::new(true, true, true),
+                )
+                .unwrap();
+        }
+        let obj = JsObject::ordinary_object_create_with_map(None, map);
+        obj.enter_vector_free();
+        assert!(obj.props_deferred.get());
+        assert!(obj.properties.borrow().is_empty());
+        // All three presize slots are holes: absent and not enumerated.
+        assert!(obj.own_property_keys().unwrap().is_empty());
+        assert!(obj.own_string_props().unwrap().is_empty());
+        assert!(obj.props_deferred.get());
+        assert!(obj.properties.borrow().is_empty());
+        // Write the middle key: only it is present in the enumeration.
+        assert!(obj.fresh_data_define(&PropertyKey::from_utf8("b"), Value::Number(2.0)));
+        assert_eq!(
+            obj.own_property_keys().unwrap(),
+            vec![PropertyKey::from_utf8("b")]
+        );
+        assert_eq!(
+            obj.own_string_props().unwrap(),
+            vec![(PropertyKey::from_utf8("b"), true)]
+        );
+        assert!(obj.props_deferred.get());
+        assert!(obj.properties.borrow().is_empty());
+    }
+
+    #[test]
+    fn shape_backed_accessor_enumeration_reads_shape_without_materializing() {
+        let obj = JsObject::ordinary_object_create(None);
+        let getter = builtin("get e", |_, _| Ok(Value::Number(1.0)));
+        let setter = builtin("set s", |_, _| Ok(Value::Undefined));
+        let e = PropertyKey::from_utf8("e");
+        let s = PropertyKey::from_utf8("s");
+        assert!(obj.fresh_data_define(&PropertyKey::from_utf8("d"), Value::Number(2.0)));
+        assert!(
+            obj.define_property_key(
+                &e,
+                &PropertyDescriptor {
+                    value: None,
+                    writable: None,
+                    get: Some(getter),
+                    set: None,
+                    enumerable: Some(true),
+                    configurable: Some(true),
+                }
+            )
+            .unwrap()
+        );
+        assert!(
+            obj.define_property_key(
+                &s,
+                &PropertyDescriptor {
+                    value: None,
+                    writable: None,
+                    get: None,
+                    set: Some(setter),
+                    enumerable: Some(false),
+                    configurable: Some(true),
+                }
+            )
+            .unwrap()
+        );
+        assert!(obj.props_deferred.get());
+        assert!(obj.properties.borrow().is_empty());
+        assert_eq!(
+            obj.own_property_keys().unwrap(),
+            vec![PropertyKey::from_utf8("d"), e.clone(), s.clone()]
+        );
+        assert_eq!(
+            obj.own_string_props().unwrap(),
+            vec![
+                (PropertyKey::from_utf8("d"), true),
+                (e.clone(), true),
+                (s.clone(), false),
+            ]
+        );
+        assert!(obj.props_deferred.get());
+        assert!(obj.properties.borrow().is_empty());
+        let own_e = obj.get_own_property_key(&e).unwrap().unwrap();
+        assert!(own_e.is_accessor());
+        assert_eq!(own_e.getter(), Some(getter));
+        assert_eq!(own_e.setter(), None);
+        let own_s = obj.get_own_property_key(&s).unwrap().unwrap();
+        assert!(own_s.is_accessor());
+        assert_eq!(own_s.getter(), None);
+        assert_eq!(own_s.setter(), Some(setter));
+        assert!(!own_s.enumerable);
+    }
+
+    #[test]
+    fn shape_backed_enumeration_spans_value_slots_without_materializing() {
+        let obj = JsObject::ordinary_object_create(None);
+        let count = INLINE_FIELDS + 3;
+        for i in 0..count {
+            let name = format!("k{i}");
+            assert!(obj.fresh_data_define(&PropertyKey::from_utf8(&name), Value::Number(i as f64)));
+        }
+        assert!(obj.props_deferred.get());
+        assert!(obj.properties.borrow().is_empty());
+        assert!(obj.slot_values.get().is_some(), "spilled slots");
+        let expected: Vec<PropertyKey> = (0..count)
+            .map(|i| PropertyKey::from_utf8(&format!("k{i}")))
+            .collect();
+        assert_eq!(obj.own_property_keys().unwrap(), expected);
+        let expected_props: Vec<(PropertyKey, bool)> = (0..count)
+            .map(|i| (PropertyKey::from_utf8(&format!("k{i}")), true))
+            .collect();
+        assert_eq!(obj.own_string_props().unwrap(), expected_props);
+        assert!(obj.props_deferred.get());
+        assert!(obj.properties.borrow().is_empty());
+        // Every spilled key remains readable from the shape.
+        for i in 0..count {
+            let key = PropertyKey::from_utf8(&format!("k{i}"));
+            assert_eq!(obj.get_key(&key).unwrap(), Value::Number(i as f64));
+        }
+        assert!(obj.props_deferred.get());
+    }
+
+    #[test]
+    fn shape_backed_enumeration_keeps_fields_writable() {
+        let obj = JsObject::ordinary_object_create(None);
+        let a = PropertyKey::from_utf8("a");
+        let b = PropertyKey::from_utf8("b");
+        assert!(obj.fresh_data_define(&a, Value::Number(1.0)));
+        assert!(obj.fresh_data_define(&b, Value::Number(2.0)));
+        assert_eq!(obj.own_property_keys().unwrap(), vec![a.clone(), b.clone()]);
+        assert!(obj.props_deferred.get());
+        assert!(obj.properties.borrow().is_empty());
+        assert!(obj.map_set(&a, Value::Number(11.0)));
+        assert_eq!(obj.map_get(&a), Some(Value::Number(11.0)));
+        assert_eq!(obj.get_key(&a).unwrap(), Value::Number(11.0));
+        assert!(obj.set_key(&b, Value::Number(22.0), false).unwrap());
+        assert_eq!(obj.map_get(&b), Some(Value::Number(22.0)));
+        assert_eq!(obj.get_key(&b).unwrap(), Value::Number(22.0));
+        assert!(obj.props_deferred.get());
+        assert!(obj.properties.borrow().is_empty());
     }
 
     #[test]
@@ -12533,7 +12829,7 @@ mod tests {
     }
 
     #[test]
-    fn shape_backed_accessor_slot_shift_spills_and_materializes_correctly() {
+    fn shape_backed_accessor_slot_shift_spills_and_enumerates_correctly() {
         let obj = JsObject::ordinary_object_create(None);
         let getter = builtin("get acc", |_, _| Ok(Value::Number(77.0)));
         let acc = PropertyKey::from_utf8("acc");
@@ -12577,8 +12873,8 @@ mod tests {
         assert!(obj.set_key(&k5, Value::Number(555.0), false).unwrap());
         assert_eq!(obj.map_get(&k5), Some(Value::Number(555.0)));
         assert!(obj.props_deferred.get());
-        // Enumeration is a structural consumer: it materializes accessor and
-        // data entries, and every value must read back through the vector.
+        // Enumeration reads accessor and data entries from the shape without
+        // materializing; every value still reads back from the shape.
         let names: Vec<String> = obj
             .own_property_keys()
             .unwrap()
@@ -12588,7 +12884,8 @@ mod tests {
         let mut expected = vec!["acc".to_string()];
         expected.extend((0..8).map(|i| format!("k{i}")));
         assert_eq!(names, expected);
-        assert!(!obj.props_deferred.get());
+        assert!(obj.props_deferred.get());
+        assert!(obj.properties.borrow().is_empty());
         assert_eq!(obj.get_key(&acc).unwrap(), Value::Number(77.0));
         let stored = obj.get_own_property_key(&acc).unwrap().unwrap();
         assert!(stored.is_accessor());
@@ -12605,8 +12902,8 @@ mod tests {
             assert_eq!(obj.map_get(&k), Some(expected), "map read {name}");
         }
         assert_eq!(obj.map_get(&acc), None);
-        // Slot-addressed reads resolve through the descriptor ordinal after
-        // materialization (slot 2 is k0's slot, ordinal 1 in the vector).
+        // Slot-addressed reads resolve through the descriptor ordinal in the
+        // shape-backed state (slot 2 is k0's slot, ordinal 1).
         assert_eq!(obj.map_field(2), Some(Value::Number(100.0)));
         assert_eq!(obj.map_field(9), Some(Value::Number(107.0)));
         assert_eq!(obj.map_field(0), None);
@@ -12662,7 +12959,8 @@ mod tests {
         assert_eq!(keys.len(), 2);
         assert_eq!(keys[0], (e.clone(), true));
         assert_eq!(keys[1], (n.clone(), false));
-        assert!(!obj.props_deferred.get());
+        assert!(obj.props_deferred.get());
+        assert!(obj.properties.borrow().is_empty());
         assert_eq!(obj.get_key(&e).unwrap(), Value::Number(1.0));
         assert_eq!(obj.get_key(&n).unwrap(), Value::Number(2.0));
         let own_e = obj.get_own_property_key(&e).unwrap().unwrap();
