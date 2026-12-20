@@ -3982,7 +3982,7 @@ fn certified_lane_inline<const CONSTRUCT: bool>(
     let callee_control = !body.handlers.is_empty();
     let copy_args = stack_args.is_none() && argc > 0;
     let arg_slots = if copy_args { argc } else { 0 };
-    let (scratch, saved, control_free, buf_base) = unsafe {
+    let (scratch, control_free, buf_base) = unsafe {
         let vm = &mut *ctx.vm;
         let base = vm.stack.len();
         // C0c: the region is a `vm.stack` segment above the caller's own
@@ -4003,18 +4003,12 @@ fn certified_lane_inline<const CONSTRUCT: bool>(
             vm.save_scratch_full()
         };
         scratch.mark_env_swapped();
-        let saved = (
-            vm.lexical_env,
-            vm.body_context,
-            vm.current_function,
-            vm.strict,
-        );
         vm.lexical_env = environment;
         vm.env_stack.reset(environment);
         vm.body_context = Some(environment);
         vm.current_function = Some(callee_value);
         vm.strict = strict;
-        (scratch, saved, control_free, base)
+        (scratch, control_free, base)
     };
     lane_stats::lap(&mut mark, lane_stats::PH_SCRATCH);
     let frame = unsafe {
@@ -4231,12 +4225,6 @@ fn certified_lane_inline<const CONSTRUCT: bool>(
         let vm = &mut *ctx.vm;
         let popped = vm.pop_frame();
         debug_assert_eq!(popped, Some(frame));
-        (
-            vm.lexical_env,
-            vm.body_context,
-            vm.current_function,
-            vm.strict,
-        ) = saved;
         if control_free && callee_control {
             vm.clear_control_state();
         }

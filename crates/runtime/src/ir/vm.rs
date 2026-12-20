@@ -618,6 +618,7 @@ impl Drop for ActiveRunGuard {
 /// The caller's per-activation `Vm` state a nested certified JIT run on the
 /// shared `Vm` must neither observe nor clobber (see [`Vm::save_scratch`]): the
 /// scratch registers (saved and reset to a fresh activation's values), the
+/// caller's activation environment fields and `pause_ok`/`legacy_args`, the
 /// caller's `globals_unshadowed` verdict, and the shared value/array-index/
 /// `var`-reference/class cursors (saved, and truncated back on restore so a
 /// nested run's error path cannot leak an entry into the caller).
@@ -637,6 +638,16 @@ pub(crate) struct VmScratch {
     switch_disc: Value,
     switch_disc_set: bool,
     chain_short: bool,
+    /// The caller's activation environment fields (and the per-activation
+    /// `pause_ok`/`legacy_args` records). A nested run overwrites them with the
+    /// callee's activation; restore puts the caller's back before resetting
+    /// `env_stack` (which addresses `lexical_env`).
+    lexical_env: EnvRef,
+    body_context: Option<EnvRef>,
+    current_function: Option<Value>,
+    strict: bool,
+    pause_ok: bool,
+    legacy_args: FrameArgsLoc,
     /// The caller's `globals_unshadowed` verdict. A nested run on this Vm
     /// recomputes the field for its own body; without restoring it, every
     /// later `LoadIdent`/`StoreIdent` in the caller would use the callee's
@@ -765,6 +776,9 @@ impl Trace for VmScratch {
         self.acc.trace(visit);
         self.completion.trace(visit);
         self.switch_disc.trace(visit);
+        self.lexical_env.trace(visit);
+        self.body_context.trace(visit);
+        self.current_function.trace(visit);
     }
 }
 
@@ -772,18 +786,14 @@ impl Trace for VmScratch {
 /// callee that the driver runs in the SAME `run_inner_impl` loop instead of a
 /// nested `run_inner` activation (and thus a Rust recursion).
 ///
-/// It stores what [`Vm::save_scratch`] plus the activation's env fields and
-/// frame cursors hold. It lives on the `Vm` (`Vm::inline_calls`) rather than in
+/// It stores what [`Vm::save_scratch`] holds plus the frame cursors. It lives
+/// on the `Vm` (`Vm::inline_calls`) rather than in
 /// the driver's Rust frame because `acc`/`completion`/`lexical_env` can hold
 /// live GC values and a collection may run during the callee; a `Vec` on the
 /// Rust heap is invisible to the conservative stack scan.
 #[derive(Debug)]
 struct InlineCallFrame {
     scratch: VmScratch,
-    lexical_env: EnvRef,
-    body_context: Option<EnvRef>,
-    current_function: Option<Value>,
-    strict: bool,
     /// The callee frame this activation pushed onto `Vm::frames`; popped when
     /// the activation returns to its caller.
     frame: Frame,
@@ -803,9 +813,6 @@ struct InlineCallFrame {
 impl Trace for InlineCallFrame {
     fn trace(&self, visit: &mut dyn FnMut(GcAny)) {
         self.scratch.trace(visit);
-        self.lexical_env.trace(visit);
-        self.body_context.trace(visit);
-        self.current_function.trace(visit);
     }
 }
 
@@ -1491,6 +1498,12 @@ impl Vm {
             switch_disc: self.switch_disc,
             switch_disc_set: self.switch_disc_set,
             chain_short: self.chain_short,
+            lexical_env: self.lexical_env,
+            body_context: self.body_context,
+            current_function: self.current_function,
+            strict: self.strict,
+            pause_ok: self.pause_ok,
+            legacy_args: self.legacy_args,
             globals_unshadowed: self.globals_unshadowed,
             stack_len: self.stack.len(),
             array_index_len: self.array_index_stack.len(),
@@ -1713,6 +1726,14 @@ impl Vm {
         self.chain_short = scratch.chain_short;
         self.globals_unshadowed = scratch.globals_unshadowed;
         self.reg_resume = scratch.reg_resume;
+        // The env fields go back before the `env_stack` reset below, which
+        // addresses the restored `lexical_env`.
+        self.lexical_env = scratch.lexical_env;
+        self.body_context = scratch.body_context;
+        self.current_function = scratch.current_function;
+        self.strict = scratch.strict;
+        self.pause_ok = scratch.pause_ok;
+        self.legacy_args = scratch.legacy_args;
         // A nested run's pushes above these cursors are dropped (the lane
         // returns its result through the entry's return value, not the shared
         // stack), so an error path inside it cannot leave a stale entry for
@@ -5897,10 +5918,6 @@ impl Vm {
         );
         self.inline_calls.push(InlineCallFrame {
             scratch,
-            lexical_env: self.lexical_env,
-            body_context: self.body_context,
-            current_function: self.current_function,
-            strict: self.strict,
             frame,
             field_initializer_depth: agent.field_initializer_depth,
             arg_start,
@@ -5932,10 +5949,6 @@ impl Vm {
     ) -> Option<std::rc::Rc<CompiledBody>> {
         let InlineCallFrame {
             scratch,
-            lexical_env,
-            body_context,
-            current_function,
-            strict,
             frame,
             field_initializer_depth,
             arg_start,
@@ -5954,12 +5967,6 @@ impl Vm {
             self.reg_self_pcs.pop();
         }
         let control_saved = scratch.control_saved;
-        // The env fields go back first: `restore_scratch`'s `env_stack` reset
-        // addresses the caller's `lexical_env`.
-        self.lexical_env = lexical_env;
-        self.body_context = body_context;
-        self.current_function = current_function;
-        self.strict = strict;
         let popped = self.pop_frame();
         debug_assert_eq!(popped, Some(frame));
         agent.field_initializer_depth = field_initializer_depth;
@@ -6509,24 +6516,13 @@ impl Vm {
             Some(this_value),
             false,
         );
-        let saved_env_fields = (
-            self.lexical_env,
-            self.body_context,
-            self.current_function,
-            self.strict,
-            agent.field_initializer_depth,
-        );
-        // A tail replacement inside the nested activation resets the legacy
-        // argument record; preserve an outer legacy activation's range across
-        // the call.
-        let saved_legacy_args = self.legacy_args;
+        let saved_field_depth = agent.field_initializer_depth;
         // The nested activation shares this Vm, so it cannot park: its caller's
         // `ip` and env live in this function's native locals, and a resume would
         // have nothing to restore them from (`run_inner`'s driver is not
         // re-entered for the caller). Clearing the flag makes every debug point
         // inside the callee defer, which is the honest answer until the nested
         // lane grows a parked level of its own.
-        let saved_pause_ok = self.pause_ok;
         self.pause_ok = false;
         self.lexical_env = body_env;
         self.env_stack.reset(body_env);
@@ -6550,15 +6546,8 @@ impl Vm {
         if let Some(previous) = saved_floor {
             self.nested_floor = previous;
         }
-        let (lexical_env, body_context, current_function, strict, field_depth) = saved_env_fields;
-        self.lexical_env = lexical_env;
-        self.body_context = body_context;
-        self.current_function = current_function;
-        self.strict = strict;
-        agent.field_initializer_depth = field_depth;
-        self.pause_ok = saved_pause_ok;
+        agent.field_initializer_depth = saved_field_depth;
         self.pop_frame();
-        self.legacy_args = saved_legacy_args;
         if control_free {
             if callee_semantic_control {
                 self.clear_control_state();
@@ -6943,14 +6932,6 @@ impl Vm {
                         } else {
                             None
                         };
-                        let saved = (
-                            self.lexical_env,
-                            self.body_context,
-                            self.current_function,
-                            self.strict,
-                            self.pause_ok,
-                        );
-                        let saved_legacy_args = self.legacy_args;
                         self.legacy_args = FrameArgsLoc::None;
                         // An env-path body has no stack frame of its own; hide
                         // any outer activation's frame so frame access falls
@@ -6980,19 +6961,6 @@ impl Vm {
                         if let Some(previous) = saved_floor {
                             self.nested_floor = previous;
                         }
-                        let (
-                            lexical_env,
-                            body_context,
-                            current_function,
-                            saved_strict,
-                            saved_pause_ok,
-                        ) = saved;
-                        self.lexical_env = lexical_env;
-                        self.body_context = body_context;
-                        self.current_function = current_function;
-                        self.strict = saved_strict;
-                        self.pause_ok = saved_pause_ok;
-                        self.legacy_args = saved_legacy_args;
                         self.frames = hidden_frames;
                         self.legacy_frame_offset = saved_legacy_offset;
                         if control_free {
@@ -7284,14 +7252,6 @@ impl Vm {
                 derived,
                 Some(*callee),
             );
-            let saved_legacy_args = self.legacy_args;
-            let saved = (
-                self.lexical_env,
-                self.body_context,
-                self.current_function,
-                self.strict,
-                self.pause_ok,
-            );
             self.pause_ok = false;
             self.lexical_env = body_env;
             self.env_stack.reset(body_env);
@@ -7362,15 +7322,8 @@ impl Vm {
             if let Some(previous) = saved_floor {
                 self.nested_floor = previous;
             }
-            let (lexical_env, body_context, current_function, saved_strict, saved_pause_ok) = saved;
-            self.lexical_env = lexical_env;
-            self.body_context = body_context;
-            self.current_function = current_function;
-            self.strict = saved_strict;
-            self.pause_ok = saved_pause_ok;
             agent.field_initializer_depth = saved_field_depth;
             self.pop_frame();
-            self.legacy_args = saved_legacy_args;
             if control_free {
                 if semantic {
                     self.clear_control_state();
@@ -7557,14 +7510,6 @@ impl Vm {
                             (None, Some((hidden, offset)))
                         }
                     };
-                    let saved = (
-                        self.lexical_env,
-                        self.body_context,
-                        self.current_function,
-                        self.strict,
-                        self.pause_ok,
-                    );
-                    let saved_legacy_args = self.legacy_args;
                     if scope.is_none() {
                         self.legacy_args = FrameArgsLoc::None;
                     }
@@ -7578,14 +7523,6 @@ impl Vm {
                     if let Some(previous) = saved_floor {
                         self.nested_floor = previous;
                     }
-                    let (lexical_env, body_context, current_function, saved_strict, saved_pause_ok) =
-                        saved;
-                    self.lexical_env = lexical_env;
-                    self.body_context = body_context;
-                    self.current_function = current_function;
-                    self.strict = saved_strict;
-                    self.pause_ok = saved_pause_ok;
-                    self.legacy_args = saved_legacy_args;
                     match carved_frame {
                         Some(_) => {
                             let popped = self.pop_frame();
