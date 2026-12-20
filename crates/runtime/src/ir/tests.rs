@@ -2281,3 +2281,29 @@ fn construct_fast_survives_gc_stress() {
     let result = result.expect("the gc-stress construct script");
     assert_eq!(result.as_number(), Some(112.0));
 }
+
+/// A strict arrow whose `return o.f()` is a tail call replaces the running
+/// body inside the nested activation's preserve floor. A callee that reads a
+/// private field is uncertified, so it has no frame segment of its own; the
+/// replacement must decline rather than run the callee on the legacy frame,
+/// which would expose the outer caller's frame as its own and let the lane's
+/// exit pop remove the caller's frame.
+#[test]
+fn uncertified_tail_callee_keeps_the_outer_caller_frame_intact() {
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    let result = agent
+        .run_script(
+            "'use strict';\n\
+             class C { #x = 7; f() { return this.#x; } }\n\
+             const o = new C();\n\
+             function check(a, b, c) {\n\
+                 var x = 1, y = 2;\n\
+                 try { var r = c(); } catch (e) {}\n\
+                 return a === TypeError && b === 'bee' && x === 1 && y === 2 && r === 7;\n\
+             }\n\
+             check(TypeError, 'bee', () => { return o.f(); });",
+        )
+        .expect("the uncertified tail-call script");
+    assert_eq!(result.as_boolean(), Some(true));
+}

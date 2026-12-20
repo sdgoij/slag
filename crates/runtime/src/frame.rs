@@ -69,6 +69,13 @@ pub struct Frame {
     /// binds it). False for base constructors, ordinary calls, and after
     /// `super()` has bound the receiver.
     pub derived_this: bool,
+    /// True for an uncertified (environment-path) activation installed by a
+    /// tail-call frame replacement inside a nested activation: its slots live
+    /// in the Vm's legacy `SlotFrame` buffer, not in `vm.stack`. The marker
+    /// keeps the frame stack balanced (the outer activation's pop removes this
+    /// entry) while `frame_get` falls back to the legacy buffer instead of
+    /// aliasing the suspended outer frame's stack segment.
+    pub legacy: bool,
 }
 
 impl Frame {
@@ -100,6 +107,7 @@ mod tests {
             args: FrameArgsLoc::Stack { base: 1, count: 2 },
             new_target: None,
             derived_this: false,
+            legacy: false,
         };
         let copied = frame;
         assert_eq!(copied, frame);

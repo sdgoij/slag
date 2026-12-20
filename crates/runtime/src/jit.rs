@@ -3684,6 +3684,7 @@ fn self_call_inline(ctx: &mut JitCallContext, args: *mut u64, argc: u64) -> Opti
             args: args_loc,
             new_target: None,
             derived_this: false,
+            legacy: false,
         };
         vm.push_frame(frame);
         (base, frame, scratch)
@@ -3711,7 +3712,8 @@ fn self_call_inline(ctx: &mut JitCallContext, args: *mut u64, argc: u64) -> Opti
     agent.jit_depth -= 1;
     unsafe {
         let vm = &mut *ctx.vm;
-        debug_assert_eq!(vm.pop_frame(), Some(frame));
+        let popped = vm.pop_frame();
+        debug_assert_eq!(popped, Some(frame));
         vm.restore_scratch(saved_scratch);
     }
     ctx.buf_end = saved_end;
@@ -4092,6 +4094,7 @@ fn certified_lane_inline<const CONSTRUCT: bool>(
             args: args_loc,
             new_target: CONSTRUCT.then_some(callee_value),
             derived_this: false,
+            legacy: false,
         };
         vm.push_frame(frame);
         frame
@@ -4226,7 +4229,8 @@ fn certified_lane_inline<const CONSTRUCT: bool>(
     }
     unsafe {
         let vm = &mut *ctx.vm;
-        debug_assert_eq!(vm.pop_frame(), Some(frame));
+        let popped = vm.pop_frame();
+        debug_assert_eq!(popped, Some(frame));
         (
             vm.lexical_env,
             vm.body_context,
@@ -9549,7 +9553,7 @@ pub(crate) fn run_jit_body(
         // a wider new frame. A top-level replacement leaves the reset's legacy
         // argument prefix (or an empty stack) in place, so only trim an
         // argument-free legacy frame region.
-        if vm.current_frame().is_none()
+        if vm.current_frame().is_none_or(|frame| frame.legacy)
             && vm.current_args_location() == crate::frame::FrameArgsLoc::None
         {
             vm.stack.truncate(work_base);
@@ -9889,7 +9893,7 @@ pub(crate) fn run_jit_resume(
         return Err(ctx.error.take().expect("a pending JIT error is present"));
     }
     if ctx.tail {
-        if vm.current_frame().is_none()
+        if vm.current_frame().is_none_or(|frame| frame.legacy)
             && vm.current_args_location() == crate::frame::FrameArgsLoc::None
         {
             vm.stack.truncate(work_base);

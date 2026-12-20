@@ -2090,6 +2090,23 @@ impl Vm {
         }
     }
 
+    /// Push a legacy-slot marker frame for an uncertified (environment-path)
+    /// activation installed by a tail-call frame replacement inside a nested
+    /// activation. The marker sits at the activation's preserve-floor so the
+    /// lane's exit pop removes it (not the suspended caller's frame) and
+    /// `reset_nested` drops it on the next tail replacement.
+    fn push_legacy_frame(&mut self, base: usize) {
+        self.frames.push(Frame {
+            base: frame_index(base),
+            len: 0,
+            offset: 0,
+            args: FrameArgsLoc::None,
+            new_target: None,
+            derived_this: false,
+            legacy: true,
+        });
+    }
+
     /// Push a stack-carved frame onto the active frame stack.
     #[inline]
     pub(crate) fn push_frame(&mut self, frame: Frame) {
@@ -2112,7 +2129,9 @@ impl Vm {
     /// The base index of the innermost stack-carved frame in [`Vm::stack`].
     #[inline]
     pub(crate) fn frame_base(&self) -> Option<usize> {
-        self.current_frame().map(|frame| frame.base as usize)
+        self.current_frame()
+            .filter(|frame| !frame.legacy)
+            .map(|frame| frame.base as usize)
     }
 
     /// The argument block of the active activation: the top stack-carved
@@ -2144,8 +2163,8 @@ impl Vm {
     #[inline]
     pub(crate) fn current_args_location(&self) -> FrameArgsLoc {
         match self.current_frame() {
-            Some(frame) => frame.args,
-            None => self.legacy_args,
+            Some(frame) if !frame.legacy => frame.args,
+            _ => self.legacy_args,
         }
     }
 
@@ -2208,8 +2227,8 @@ impl Vm {
     #[inline]
     pub(crate) fn frame_len(&self) -> usize {
         match self.current_frame() {
-            Some(frame) => frame.len as usize,
-            None => self.frame.len(),
+            Some(frame) if !frame.legacy => frame.len as usize,
+            _ => self.frame.len(),
         }
     }
 
@@ -2239,7 +2258,7 @@ impl Vm {
     /// rather than in an environment, so this is the only way an evaluation can
     /// see them.
     pub(crate) fn frame_values(&self) -> Vec<Value> {
-        if let Some(frame) = self.current_frame() {
+        if let Some(frame) = self.current_frame().filter(|frame| !frame.legacy) {
             let base = frame.base as usize;
             let offset = frame.offset as usize;
             let len = (frame.len as usize).min(self.stack.len().saturating_sub(base));
@@ -2257,7 +2276,7 @@ impl Vm {
     /// local. Both frames belong to the same scope, so the lengths agree; the
     /// shorter of the two bounds a mismatch rather than panicking.
     pub(crate) fn set_frame_values(&mut self, values: &[Value]) {
-        if let Some(frame) = self.current_frame() {
+        if let Some(frame) = self.current_frame().filter(|frame| !frame.legacy) {
             let base = frame.base as usize;
             let offset = frame.offset as usize;
             let len = (frame.len as usize).min(self.stack.len().saturating_sub(base));
@@ -2328,7 +2347,7 @@ impl Vm {
     /// its slots alias the caller's frame segment directly.
     #[inline(always)]
     pub(crate) fn frame_get(&self, slot: usize) -> &Value {
-        if let Some(frame) = self.current_frame() {
+        if let Some(frame) = self.current_frame().filter(|frame| !frame.legacy) {
             let index = frame.base as usize + frame.offset as usize + slot;
             &self.stack[index]
         } else {
@@ -2338,7 +2357,7 @@ impl Vm {
 
     #[inline(always)]
     pub(crate) fn frame_get_mut(&mut self, slot: usize) -> &mut Value {
-        if let Some(frame) = self.current_frame() {
+        if let Some(frame) = self.current_frame().filter(|frame| !frame.legacy) {
             let index = frame.base as usize + frame.offset as usize + slot;
             &mut self.stack[index]
         } else {
@@ -2428,6 +2447,7 @@ impl Vm {
             },
             new_target,
             derived_this: derived,
+            legacy: false,
         };
         self.frames.push(frame);
         frame
@@ -5940,7 +5960,8 @@ impl Vm {
         self.body_context = body_context;
         self.current_function = current_function;
         self.strict = strict;
-        debug_assert_eq!(self.pop_frame(), Some(frame));
+        let popped = self.pop_frame();
+        debug_assert_eq!(popped, Some(frame));
         agent.field_initializer_depth = field_initializer_depth;
         if !control_saved {
             // The caller held no control state at entry, so clearing whatever
@@ -9942,7 +9963,8 @@ impl Vm {
             outcome = self.run_inner_inner(agent, ir);
         }
         self.ip = caller_ip;
-        debug_assert_eq!(self.pop_frame(), Some(frame));
+        let popped = self.pop_frame();
+        debug_assert_eq!(popped, Some(frame));
         self.stack.truncate(frame_base);
         self.completion = caller_completion;
         self.completion_is_empty = caller_completion_is_empty;
@@ -10022,6 +10044,7 @@ impl Vm {
                     },
                     new_target: None,
                     derived_this: false,
+                    legacy: false,
                 };
                 self.push_frame(frame);
                 (base, true, Some(frame))
@@ -10048,6 +10071,7 @@ impl Vm {
                         args,
                         new_target: None,
                         derived_this: false,
+                        legacy: false,
                     };
                     self.push_frame(frame);
                     Some(frame)
@@ -10112,7 +10136,8 @@ impl Vm {
         };
         let outcome = self.run_leaf_ops::<false, false>(agent, ops, 0, None);
         if let Some(frame) = pushed_frame {
-            debug_assert_eq!(self.pop_frame(), Some(frame));
+            let popped = self.pop_frame();
+            debug_assert_eq!(popped, Some(frame));
         }
         self.legacy_frame_offset = caller_legacy_offset;
         // An aliased frame lives in the caller's argument region, which the
@@ -12699,8 +12724,17 @@ impl Vm {
         // env itself — mirror `run_compiled_body`, which resets the pooled
         // Vm with the context's lexical env after instantiation.
         let body_env = agent.running_context()?.lexical_environment;
+        let nested_floor = self.nested_floor;
         self.reset_for_tail_call(body_env, strict);
         self.current_function = Some(Value::Function(*function));
+        // An uncertified activation runs on the legacy `SlotFrame` buffer. In
+        // a nested activation the suspended outer frames are still in
+        // `frames`; install a marker at the preserve-floor so frame access
+        // falls back to the legacy buffer and the lane's exit pop removes the
+        // marker instead of the caller's frame.
+        if let Some(floor) = nested_floor {
+            self.push_legacy_frame(floor.stack_floor as usize);
+        }
         self.ip = 0;
         Ok(Some(ir))
     }
@@ -13667,7 +13701,8 @@ impl Vm {
             self.loop_counter = caller_loop_counter;
             self.strict = caller_strict;
             self.chain_short = caller_chain_short;
-            debug_assert_eq!(self.pop_frame(), Some(frame));
+            let popped = self.pop_frame();
+            debug_assert_eq!(popped, Some(frame));
             self.stack.truncate(pre_call - below);
             self.array_index_stack.truncate(array_index_stack_len);
             if let Some(saved_env) = caller_body_context {
@@ -13691,7 +13726,8 @@ impl Vm {
             crate::call_census::count(crate::call_census::JIT_LEAF);
             return Ok(true);
         }
-        debug_assert_eq!(self.pop_frame(), Some(frame));
+        let popped = self.pop_frame();
+        debug_assert_eq!(popped, Some(frame));
         // Unwind the argument region and the frame/working area (the region is
         // a `vm.stack` segment now), then surface a pending error or land the
         // result — `run_inline_leaf`'s tail. The compiled body stops executing
@@ -15966,6 +16002,7 @@ mod frame_stack_tests {
             args: FrameArgsLoc::None,
             new_target: None,
             derived_this: false,
+            legacy: false,
         };
         vm.push_frame(outer);
         assert_eq!(vm.current_frame(), Some(outer));
@@ -15980,6 +16017,7 @@ mod frame_stack_tests {
             args: FrameArgsLoc::None,
             new_target: None,
             derived_this: false,
+            legacy: false,
         };
         vm.push_frame(overlay);
         assert_eq!(vm.current_frame(), Some(overlay));
@@ -16017,6 +16055,7 @@ mod frame_stack_tests {
             args: FrameArgsLoc::None,
             new_target: None,
             derived_this: false,
+            legacy: false,
         });
         let stack_values = vm.frame_values();
         assert_eq!(stack_values.len(), 4);
@@ -16033,6 +16072,7 @@ mod frame_stack_tests {
             args: FrameArgsLoc::None,
             new_target: None,
             derived_this: false,
+            legacy: false,
         });
         assert_eq!(vm.frame_get(0).bits(), vm.stack[1].bits());
         assert_eq!(vm.frame_values().len(), 3);
@@ -16062,6 +16102,7 @@ mod frame_stack_tests {
                 args: FrameArgsLoc::None,
                 new_target: None,
                 derived_this: false,
+                legacy: false,
             }
         );
         assert_eq!(vm.stack.len(), 4);
@@ -16103,6 +16144,7 @@ mod frame_stack_tests {
             args: FrameArgsLoc::None,
             new_target: None,
             derived_this: false,
+            legacy: false,
         };
         vm.push_frame(outer);
         vm.install_nested_floor(2);
@@ -16116,6 +16158,7 @@ mod frame_stack_tests {
             args: FrameArgsLoc::None,
             new_target: None,
             derived_this: false,
+            legacy: false,
         };
         vm.push_frame(inner);
         vm.reset_nested(env, false, floor);
