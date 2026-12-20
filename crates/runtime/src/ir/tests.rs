@@ -225,8 +225,18 @@ fn save_scratch_swaps_activations_and_restores_the_caller_state() {
     let caller_acc = vm.activation.acc.bits();
     let caller_completion = vm.activation.completion.bits();
     let caller_switch_disc = vm.activation.switch_disc.bits();
+    let caller_activation = &*vm.activation as *const _ as usize;
 
     let scratch = vm.save_scratch();
+    assert_eq!(
+        vm.saved_activations.len(),
+        1,
+        "save moves the caller's box onto the traced Vm stack"
+    );
+    assert_eq!(
+        &*vm.saved_activations[0] as *const _ as usize, caller_activation,
+        "the saved box is the caller's exact activation"
+    );
 
     // The fresh activation inherits the env/identity fields...
     assert_eq!(vm.activation.lexical_env.as_ptr(), caller_env.as_ptr());
@@ -269,6 +279,14 @@ fn save_scratch_swaps_activations_and_restores_the_caller_state() {
     vm.activation.lexical_env = initial_env;
     vm.restore_scratch(scratch);
 
+    assert!(
+        vm.saved_activations.is_empty(),
+        "restore pops the saved box"
+    );
+    assert_eq!(
+        &*vm.activation as *const _ as usize, caller_activation,
+        "restore swaps the caller's exact box back"
+    );
     assert_eq!(vm.activation.ip, 17);
     assert_eq!(vm.activation.acc.bits(), caller_acc);
     assert_eq!(vm.activation.loop_counter, 3.5);
@@ -292,21 +310,116 @@ fn save_scratch_swaps_activations_and_restores_the_caller_state() {
         crate::frame::FrameArgsLoc::Stack { base: 3, count: 2 }
     );
 
-    // A nested save/restore preserves the middle activation's registers too.
+    // A nested save/restore preserves the middle activation's registers too,
+    // and the saved boxes stay in LIFO order on the Vm.
     vm.activation.acc = Value::Number(21.0);
     vm.activation.reg_resume = Some(4);
     let outer_scratch = vm.save_scratch();
+    assert_eq!(vm.saved_activations.len(), 1);
+    let middle_activation = &*vm.activation as *const _ as usize;
     vm.activation.acc = Value::Number(22.0);
     vm.activation.reg_resume = Some(5);
     let inner_scratch = vm.save_scratch();
+    assert_eq!(vm.saved_activations.len(), 2);
     vm.activation.acc = Value::Number(23.0);
     vm.activation.reg_resume = Some(6);
     vm.restore_scratch(inner_scratch);
+    assert_eq!(vm.saved_activations.len(), 1);
+    assert_eq!(&*vm.activation as *const _ as usize, middle_activation);
     assert_eq!(vm.activation.acc.bits(), Value::Number(22.0).bits());
     assert_eq!(vm.activation.reg_resume, Some(5));
     vm.restore_scratch(outer_scratch);
+    assert!(vm.saved_activations.is_empty());
     assert_eq!(vm.activation.acc.bits(), Value::Number(21.0).bits());
     assert_eq!(vm.activation.reg_resume, Some(4));
+}
+
+/// A value reachable only through a saved activation must survive a
+/// collection. The saved box is owned by the traced `Vm`
+/// (`saved_activations`), not by the caller's Rust-local `VmScratch`: with
+/// precise roots, a `VmScratch` copy of the box would leave its values
+/// unreachable from every root while a nested run allocates.
+#[test]
+fn a_saved_activation_roots_its_values_across_a_collection() {
+    use crux::heap::{
+        GcAny, RootSource, Trace, register_root_source, weak_clear, weak_get, weak_new,
+    };
+
+    thread_local! {
+        static ROOTED_VM: std::cell::RefCell<Option<*const Vm>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    struct VmRootSource;
+
+    impl RootSource for VmRootSource {
+        fn roots(&self, visit: &mut dyn FnMut(GcAny)) {
+            let _ = ROOTED_VM.try_with(|slot| {
+                if let Ok(slot) = slot.try_borrow() {
+                    if let Some(vm) = *slot {
+                        // SAFETY: the test keeps the `Vm` alive on its stack
+                        // until `VmRootGuard` clears the slot.
+                        unsafe { (&*vm).trace(visit) };
+                    }
+                } else {
+                    crux::heap::note_aborted_trace();
+                }
+            });
+        }
+    }
+
+    static VM_ROOT_SOURCE: VmRootSource = VmRootSource;
+
+    struct VmRootGuard;
+
+    impl VmRootGuard {
+        fn install(vm: &Vm) -> Self {
+            register_root_source(&VM_ROOT_SOURCE);
+            ROOTED_VM.with(|slot| {
+                *slot.borrow_mut() = Some(vm as *const Vm);
+            });
+            Self
+        }
+    }
+
+    impl Drop for VmRootGuard {
+        fn drop(&mut self) {
+            let _ = ROOTED_VM.try_with(|slot| {
+                if let Ok(mut slot) = slot.try_borrow_mut() {
+                    *slot = None;
+                }
+            });
+        }
+    }
+
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+
+    let mut vm = Vm::new(crate::env::new_declarative_environment(None), false);
+    let _guard = VmRootGuard::install(&vm);
+
+    let value = Value::String(Handle::new(JsString::from_utf8("saved activation value")));
+    let weak = weak_new(value);
+    vm.activation.acc = value;
+
+    let scratch = vm.save_scratch();
+    assert_eq!(vm.saved_activations.len(), 1);
+    assert_eq!(
+        vm.activation.acc.bits(),
+        Value::Undefined.bits(),
+        "the fresh activation no longer holds the value"
+    );
+
+    agent.collect_garbage();
+
+    assert!(
+        weak_get(weak).is_some(),
+        "a collection must keep a value reachable through the saved activation"
+    );
+    weak_clear(weak);
+
+    vm.restore_scratch(scratch);
+    assert_eq!(vm.activation.acc.bits(), value.bits());
 }
 
 /// A `ScopeInfo` with only the frame-layout fields a `setup_frame` test
@@ -1243,9 +1356,11 @@ fn restore_scratch_unwinds_the_args_watermark() {
     vm.args.push(Value::Number(1.0));
     vm.args_base_stack.push(0);
     let scratch = vm.save_scratch();
+    assert_eq!(vm.saved_activations.len(), 1);
     vm.args.push(Value::Number(2.0));
     vm.args_base_stack.push(1);
     vm.restore_scratch(scratch);
+    assert!(vm.saved_activations.is_empty());
     assert_eq!(vm.args.len(), 1, "the caller's built args survive");
     assert_eq!(
         vm.args_base_stack.len(),
