@@ -141,26 +141,43 @@ pub fn call_async_function(
         })?;
     let function_value = function.self_value();
     // A certified body's bindings are frame slots (see `ordinary_call`'s Cut 3
-    // path): its certification excludes `this`/`arguments`/`new.target`/eval/
-    // import/private names/Annex B, and `setup_certified_frame` fills the
-    // params and `this` slot, so declaration instantiation — which builds the
-    // function env's bindings — is pure cost here. Measured ~3.9k cycles of a
-    // 10.4k no-await async call.
+    // path): the scope analysis allocates slots for `this`, `arguments`,
+    // `new.target`, `super`, and Annex B hoists, and `setup_certified_frame`
+    // fills the params, `this` slot, and arguments inputs, so building a
+    // FunctionEnv and running declaration instantiation is pure cost here.
+    // Certification rejects the constructs that would read the function env
+    // or the context's extra fields (direct `eval`, `with`, private names,
+    // `import`, class bodies); the body's environment is the closure
+    // [[Environment]] or its capture context. Measured ~3.9k cycles of a 10.4k
+    // no-await async call.
     let certified = data.ir.as_ref().is_some_and(|ir| ir.scope.is_some());
     let old_env = data.environment;
-    let function_env = crate::env::new_function_environment(
-        Some(old_env),
-        function_value,
-        Value::Undefined,
-        data.this_mode == crate::function::ThisMode::Lexical,
-    );
+    let function_env = if certified {
+        None
+    } else {
+        Some(crate::env::new_function_environment(
+            Some(old_env),
+            function_value,
+            Value::Undefined,
+            data.this_mode == crate::function::ThisMode::Lexical,
+        ))
+    };
+    let context_env = function_env.unwrap_or(old_env);
     let context = ExecutionContext {
         function: Some(function_value),
         realm: data.realm,
-        script_or_module: data.declaring_script_or_module.clone(),
-        lexical_environment: function_env,
-        variable_environment: function_env,
-        private_environment: data.private_environment,
+        script_or_module: if certified {
+            None
+        } else {
+            data.declaring_script_or_module.clone()
+        },
+        lexical_environment: context_env,
+        variable_environment: context_env,
+        private_environment: if certified {
+            None
+        } else {
+            data.private_environment
+        },
         // The callee's own text, not the caller's: this body's spans are
         // offsets into the text it was parsed from, so a closure created
         // inside it resolves against that text (the caller's stands in only
@@ -201,173 +218,202 @@ pub fn call_async_function(
     call_roots.root(&capability);
     call_roots.root(&context);
     call_roots.root_value(function_value);
-    call_roots.root_box(function_env);
+    if let Some(function_env) = function_env {
+        call_roots.root_box(function_env);
+    }
+    // The state created by `run` holds the pooled Vm; if the run returns an
+    // error (an uncaught throw in the first segment, or a failed attach/settle)
+    // its handlers and Vm must be released rather than dropped with the Rc.
+    let mut live_state: Option<Rc<RefCell<AsyncFunctionState>>> = None;
     (|| -> Result<Value, JsError> {
         // Any failure — parameter binding (defaults may eval), the VM's
         // initial run, or a settle/attach hook — rejects the promise: an
         // async function never throws synchronously (spec 27.7.4.1).
-        let run = || -> Result<Value, JsError> {
-            // Cut 58: capture the OrdinaryCallBindThis result — a certified
-            // body's frame fills its `this` slot from it.
-            let bound_this = if data.this_mode != crate::function::ThisMode::Lexical {
-                // OrdinaryCallBindThis (spec 10.2.1): sloppy functions coerce
-                // undefined/null to the global object and box primitives.
-                let this = if data.this_mode == crate::function::ThisMode::Sloppy {
-                    match this.kind() {
-                        ValueKind::Undefined | ValueKind::Null => {
-                            let global = agent.running_context()?.realm.global_object;
-                            Value::Object(global)
+        let run =
+            |live_state: &mut Option<Rc<RefCell<AsyncFunctionState>>>| -> Result<Value, JsError> {
+                let certified_this_slot = data
+                    .ir
+                    .as_ref()
+                    .and_then(|ir| ir.scope.as_ref())
+                    .is_some_and(|scope| scope.this_slot.is_some());
+                // Cut 58: capture the OrdinaryCallBindThis result — a certified
+                // body's frame fills its `this` slot from it. Only a body whose
+                // scope observes `this` pays the coercion/boxing.
+                let bound_this = if data.this_mode != crate::function::ThisMode::Lexical
+                    && (!certified || certified_this_slot)
+                {
+                    // OrdinaryCallBindThis (spec 10.2.1): sloppy functions coerce
+                    // undefined/null to the global object and box primitives.
+                    let this = if data.this_mode == crate::function::ThisMode::Sloppy {
+                        match this.kind() {
+                            ValueKind::Undefined | ValueKind::Null => {
+                                let global = agent.running_context()?.realm.global_object;
+                                Value::Object(global)
+                            }
+                            ValueKind::Object(_) | ValueKind::Function(_) => this,
+                            _ => crate::context::to_object(agent, &this)?,
                         }
-                        ValueKind::Object(_) | ValueKind::Function(_) => this,
-                        _ => crate::context::to_object(agent, &this)?,
+                    } else {
+                        this
+                    };
+                    if let Some(function_env) = function_env {
+                        function_env.bind_this_value(this)?;
+                    }
+                    Some(this)
+                } else {
+                    None
+                };
+                if !certified {
+                    let function_env = function_env.ok_or_else(|| {
+                        JsError::new(ErrorKind::TypeError, "missing function environment".into())
+                    })?;
+                    crate::function::function_declaration_instantiation(
+                        agent,
+                        &function_value,
+                        &data.params,
+                        &data.body,
+                        data.this_mode,
+                        data.strict,
+                        args,
+                        &function_env,
+                    )?;
+                }
+                // The VM drives the body's lexical environment (the one
+                // function_declaration_instantiation installed on the running
+                // context), not the outer function env, so body-level let/const
+                // bindings are reachable.
+                let body_env = agent.running_context()?.lexical_environment;
+                let body = data.ir.clone().ok_or_else(|| {
+                    JsError::new(ErrorKind::TypeError, "async body was not compiled".into())
+                })?;
+                // Cut 58: a certified body runs against the closure's
+                // [[Environment]] (mirroring `ordinary_call`): the capture
+                // context when the body captures bindings, else the closure
+                // environment itself — a nested closure's `LoadContextSlot` at
+                // outer-chain depth 0 resolves through it. The env path keeps
+                // the instantiated body env (`function_declaration_instantiation`
+                // installed it on the running context).
+                let run_env = if let Some(scope) = &body.scope {
+                    match scope.new_body_context(&old_env, args)? {
+                        Some(capture) => capture,
+                        None => old_env,
                     }
                 } else {
-                    this
+                    body_env
                 };
-                function_env.bind_this_value(this)?;
-                Some(this)
-            } else {
-                None
-            };
-            if !certified {
-                crate::function::function_declaration_instantiation(
-                    agent,
-                    &function_value,
-                    &data.params,
-                    &data.body,
-                    data.this_mode,
-                    data.strict,
-                    args,
-                    &function_env,
-                )?;
-            }
-            // The VM drives the body's lexical environment (the one
-            // function_declaration_instantiation installed on the running
-            // context), not the outer function env, so body-level let/const
-            // bindings are reachable.
-            let body_env = agent.running_context()?.lexical_environment;
-            let body = data.ir.clone().ok_or_else(|| {
-                JsError::new(ErrorKind::TypeError, "async body was not compiled".into())
-            })?;
-            // Cut 58: a certified body runs against the closure's
-            // [[Environment]] (mirroring `ordinary_call`): the capture
-            // context when the body captures bindings, else the closure
-            // environment itself — a nested closure's `LoadContextSlot` at
-            // outer-chain depth 0 resolves through it. The env path keeps
-            // the instantiated body env (`function_declaration_instantiation`
-            // installed it on the running context).
-            let run_env = if let Some(scope) = &body.scope {
-                match scope.new_body_context(&old_env, args)? {
-                    Some(capture) => capture,
-                    None => old_env,
+                if body.scope.is_some() {
+                    let mut context = agent.running_context_mut()?;
+                    context.lexical_environment = run_env;
+                    context.variable_environment = run_env;
                 }
-            } else {
-                body_env
-            };
-            if body.scope.is_some() {
-                agent.running_context_mut()?.lexical_environment = run_env;
-            }
-            // The state's promise/resolve/reject and context are rooted by
-            // `call_roots`, and the compiled body's literals by the function
-            // registry's `ir` edge; the window is also suppressed for the
-            // first run until `attach_await` registers the state.
-            let state = Rc::new(RefCell::new(AsyncFunctionState {
-                // The value stack comes from the agent's pool: the first JIT
-                // entry reserves it to the VM's cap (512 KB), and an async
-                // call used to build a fresh `Vm` and drop it, so every call
-                // paid an allocation and a free of that reservation (490 ns
-                // measured). A pooled Vm keeps the capacity between calls.
-                vm: Some({
-                    crate::call_census::count(crate::call_census::POOL_ASYNC);
-                    agent.take_vm(run_env, data.strict)
-                }),
-                body,
-                context,
-                promise: capability.promise,
-                resolve: capability.resolve,
-                reject: capability.reject,
-                module: None,
-                resume_ok: None,
-                resume_err: None,
-            }));
-            // Until `attach_await` (or settlement) registers the state in a
-            // traced table, this Rust `Rc` is the only reference to the Vm's
-            // block-scope environments, so root the whole state for the run.
-            call_roots.root(&state);
-            if state.borrow().body.scope.is_some() {
-                // The saved context is re-pushed on resume — its lexical
-                // environment must be the capture context too.
-                state.borrow_mut().context.lexical_environment = run_env;
-            }
-            let mut state_ref = state.borrow_mut();
-            let body = state_ref.body.clone();
-            let Some(vm) = state_ref.vm.as_mut() else {
-                return Err(JsError::new(
-                    ErrorKind::TypeError,
-                    "async body has no VM".into(),
-                ));
-            };
-            // Cut 61: the certified super machinery resolves the home object
-            // and this slot through `current_function` — set it for the whole
-            // run (a certified async method can use `super`).
-            vm.activation.current_function = Some(function_value);
-            let outcome = if body.scope.is_some() {
-                // A certified body: fill the frame (params from the call's
-                // args, the this slot) and the capture context, then run the
-                // compiled machine code (looping on tail replacements).
-                vm.activation.body_context = Some(run_env);
-                if let Some(scope) = &body.scope {
-                    vm.setup_certified_frame(scope, args, bound_this);
+                // The state's promise/resolve/reject and context are rooted by
+                // `call_roots`, and the compiled body's literals by the function
+                // registry's `ir` edge; the window is also suppressed for the
+                // first run until `attach_await` registers the state.
+                let state = Rc::new(RefCell::new(AsyncFunctionState {
+                    // The value stack comes from the agent's pool: the first JIT
+                    // entry reserves it to the VM's cap (512 KB), and an async
+                    // call used to build a fresh `Vm` and drop it, so every call
+                    // paid an allocation and a free of that reservation (490 ns
+                    // measured). A pooled Vm keeps the capacity between calls.
+                    vm: Some({
+                        crate::call_census::count(crate::call_census::POOL_ASYNC);
+                        agent.take_vm(run_env, data.strict)
+                    }),
+                    body,
+                    context,
+                    promise: capability.promise,
+                    resolve: capability.resolve,
+                    reject: capability.reject,
+                    module: None,
+                    resume_ok: None,
+                    resume_err: None,
+                }));
+                // Until `attach_await` (or settlement) registers the state in a
+                // traced table, this Rust `Rc` is the only reference to the Vm's
+                // block-scope environments, so root the whole state for the run.
+                call_roots.root(&state);
+                *live_state = Some(state.clone());
+                if state.borrow().body.scope.is_some() {
+                    // The saved context is re-pushed on resume — its lexical and
+                    // variable environments must be the capture context too.
+                    let mut state = state.borrow_mut();
+                    state.context.lexical_environment = run_env;
+                    state.context.variable_environment = run_env;
                 }
-                let mut body_rc = body.clone();
-                let result = crate::jit::run_jit_body_loop(agent, vm, &mut body_rc);
-                state_ref.body = body_rc;
-                result?
-            } else {
-                vm.start(agent, &body)?
-            };
-            drop(state_ref);
-            match outcome {
-                VmOutcome::Completed(completion) => {
-                    agent.roots.execution_context_stack.pop();
-                    settle_async_completion(agent, &state, completion)?;
-                }
-                VmOutcome::Suspended(Suspension::Await(value)) => {
-                    save_await_site(agent, &state);
-                    agent.roots.execution_context_stack.pop();
-                    attach_await(agent, &state, value)?;
-                }
-                // `run_inner`'s driver consumes tail calls internally; an
-                // escaped one is an internal invariant violation.
-                VmOutcome::TailCall(_) => {
+                let mut state_ref = state.borrow_mut();
+                let body = state_ref.body.clone();
+                let Some(vm) = state_ref.vm.as_mut() else {
                     return Err(JsError::new(
                         ErrorKind::TypeError,
-                        "tail call escaped the async driver".into(),
+                        "async body has no VM".into(),
                     ));
+                };
+                // Cut 61: the certified super machinery resolves the home object
+                // and this slot through `current_function` — set it for the whole
+                // run (a certified async method can use `super`).
+                vm.activation.current_function = Some(function_value);
+                let outcome = if body.scope.is_some() {
+                    // A certified body: fill the frame (params from the call's
+                    // args, the this slot) and the capture context, then run the
+                    // compiled machine code (looping on tail replacements).
+                    vm.activation.body_context = Some(run_env);
+                    if let Some(scope) = &body.scope {
+                        vm.setup_certified_frame(scope, args, bound_this);
+                    }
+                    let mut body_rc = body.clone();
+                    let result = crate::jit::run_jit_body_loop(agent, vm, &mut body_rc);
+                    state_ref.body = body_rc;
+                    result?
+                } else {
+                    vm.start(agent, &body)?
+                };
+                drop(state_ref);
+                match outcome {
+                    VmOutcome::Completed(completion) => {
+                        agent.roots.execution_context_stack.pop();
+                        settle_async_completion(agent, &state, completion)?;
+                    }
+                    VmOutcome::Suspended(Suspension::Await(value)) => {
+                        save_await_site(agent, &state);
+                        agent.roots.execution_context_stack.pop();
+                        attach_await(agent, &state, value)?;
+                    }
+                    // `run_inner`'s driver consumes tail calls internally; an
+                    // escaped one is an internal invariant violation.
+                    VmOutcome::TailCall(_) => {
+                        return Err(JsError::new(
+                            ErrorKind::TypeError,
+                            "tail call escaped the async driver".into(),
+                        ));
+                    }
+                    // `run_inner`'s driver performs a withdrawn call before the
+                    // body can complete; an escaped one is an internal invariant
+                    // violation.
+                    VmOutcome::Call => {
+                        return Err(JsError::new(
+                            ErrorKind::TypeError,
+                            "withdrawn call escaped the async driver".into(),
+                        ));
+                    }
+                    VmOutcome::Suspended(_) => {
+                        return Err(JsError::new(
+                            ErrorKind::TypeError,
+                            "async function suspended on a non-await point".into(),
+                        ));
+                    }
+                    VmOutcome::Paused(_) => return Err(crate::ir::pause_without_run()),
                 }
-                // `run_inner`'s driver performs a withdrawn call before the
-                // body can complete; an escaped one is an internal invariant
-                // violation.
-                VmOutcome::Call => {
-                    return Err(JsError::new(
-                        ErrorKind::TypeError,
-                        "withdrawn call escaped the async driver".into(),
-                    ));
-                }
-                VmOutcome::Suspended(_) => {
-                    return Err(JsError::new(
-                        ErrorKind::TypeError,
-                        "async function suspended on a non-await point".into(),
-                    ));
-                }
-                VmOutcome::Paused(_) => return Err(crate::ir::pause_without_run()),
-            }
-            Ok(capability.promise)
-        };
-        match run() {
+                Ok(capability.promise)
+            };
+        match run(&mut live_state) {
             Ok(value) => Ok(value),
             Err(error) => {
                 agent.roots.execution_context_stack.pop();
+                if let Some(state) = &live_state {
+                    release_resume_handlers(agent, state);
+                    release_state_vm(agent, state);
+                }
                 let rejection = crate::promise::error_value(agent, &error);
                 // The reason is a bare Value across the reject dispatch, which
                 // allocates; a precise-root collection would sweep it before
@@ -614,8 +660,10 @@ fn resume_state(
             };
             let rejection = crate::promise::error_value(agent, &error);
             crate::promise::reject_capability(agent, &capability, rejection)?;
-            // The body can never resume again: drop the state's GC edge and
-            // hand its VM back rather than leaving both until the state drops.
+            // The body can never resume again: drop the reused resume-handler
+            // entries and the hook-free await edge, and hand its VM back rather
+            // than leaving the state (and its Vm) reachable from the tables.
+            release_resume_handlers(agent, &state);
             release_state_vm(agent, &state);
             return Ok(promise);
         }
@@ -1138,6 +1186,109 @@ mod tests {
                 "promise still pending".into(),
             )),
         }
+    }
+
+    fn table_stats(source: &str) -> (usize, usize, usize) {
+        let mut agent = Agent::new();
+        agent.initialize_host_defined_realm().unwrap();
+        agent.run_script(source).unwrap();
+        agent.run_jobs().unwrap();
+        (
+            agent.roots.vm_pool.borrow().len(),
+            agent.roots.async_resume.borrow().len(),
+            agent.roots.await_states.borrow().len(),
+        )
+    }
+
+    #[test]
+    fn async_certified_this_sloppy_and_strict() {
+        assert_eq!(
+            settle("'use strict'; async function f() { return this; } f.call(7)").unwrap(),
+            number(7.0)
+        );
+        assert_eq!(
+            settle("async function f() { return this instanceof Number && this.valueOf() === 7; } f.call(7)")
+                .unwrap(),
+            Value::Boolean(true)
+        );
+    }
+
+    #[test]
+    fn async_certified_closure_captures_body_bindings() {
+        assert_eq!(
+            settle(
+                "async function f(a) { let y = 2; await Promise.resolve(0); return function () { return a + y; }; } \
+                 f(3).then(function (inner) { return inner(); })"
+            )
+            .unwrap(),
+            number(5.0)
+        );
+    }
+
+    #[test]
+    fn async_certified_params_arguments_and_new_target() {
+        assert_eq!(
+            settle("async function f(a, b) { await 0; return a + b + arguments[0]; } f(2, 3)")
+                .unwrap(),
+            number(7.0)
+        );
+        assert_eq!(
+            settle("async function f() { return new.target; } f()").unwrap(),
+            Value::Undefined
+        );
+    }
+
+    #[test]
+    fn async_rejections_release_resume_handlers_and_vms() {
+        let (baseline_pool, baseline_resume, baseline_await) = table_stats("1");
+        assert_eq!((baseline_resume, baseline_await), (0, 0));
+        // A throw in the first (synchronous) segment takes the error path in
+        // `call_async_function` after the state and its Vm were created.
+        let (pool, resume, await_states) = table_stats(
+            "for (var i = 0; i < 32; i++) { async function f() { throw 'x'; } f().catch(function () {}); }",
+        );
+        assert_eq!(
+            resume, 0,
+            "a throwing async call leaked async_resume entries"
+        );
+        assert_eq!(await_states, 0);
+        assert_eq!(
+            pool,
+            baseline_pool + 1,
+            "a throwing async call did not return its Vm"
+        );
+        // A throw after an await that built the cached handler pair takes the
+        // `resume_state` error path; the loop keeps at most two Vms alive.
+        let (pool, resume, await_states) = table_stats(concat!(
+            "(async function () {",
+            "  for (var i = 0; i < 32; i++) {",
+            "    async function f() { await Promise.resolve(1); throw 'x'; }",
+            "    await f().catch(function () {});",
+            "  }",
+            "})()"
+        ));
+        assert_eq!(
+            resume, 0,
+            "a throwing resumed async call leaked async_resume entries"
+        );
+        assert_eq!(await_states, 0);
+        assert_eq!(
+            pool,
+            baseline_pool + 2,
+            "a throwing resumed async call did not return its Vm"
+        );
+        // Awaiting to completion keeps the same balance and bounded pool.
+        let (pool, resume, await_states) = table_stats(concat!(
+            "(async function () {",
+            "  for (var i = 0; i < 32; i++) {",
+            "    async function f() { await Promise.resolve(1); return 1; }",
+            "    await f();",
+            "  }",
+            "})()"
+        ));
+        assert_eq!(resume, 0);
+        assert_eq!(await_states, 0);
+        assert_eq!(pool, baseline_pool + 2);
     }
 
     #[test]

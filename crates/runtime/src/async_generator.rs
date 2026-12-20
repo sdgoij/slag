@@ -497,7 +497,7 @@ fn state(agent: &Agent, object_id: u64) -> Result<AsyncGeneratorFlag, JsError> {
     Ok(state.borrow().flag)
 }
 
-fn set_flag(agent: &Agent, object_id: u64, flag: AsyncGeneratorFlag) -> Result<(), JsError> {
+fn set_flag(agent: &mut Agent, object_id: u64, flag: AsyncGeneratorFlag) -> Result<(), JsError> {
     let state = agent
         .roots
         .async_generators
@@ -505,16 +505,16 @@ fn set_flag(agent: &Agent, object_id: u64, flag: AsyncGeneratorFlag) -> Result<(
         .get(&object_id)
         .cloned()
         .ok_or_else(|| JsError::new(ErrorKind::TypeError, "not an async generator".into()))?;
-    let released = {
+    let (vm, released) = {
         let mut state = state.borrow_mut();
         state.flag = flag;
         if flag == AsyncGeneratorFlag::Completed {
             // The body will never run again (both Completed paths only settle
-            // already-queued requests), so release the suspended VM and its
-            // body environment now instead of pinning them until a major sweep
-            // reaps the state, and drop the reused handler pair (its table
-            // entries go with it; a later `return()` re-creates them).
-            state.vm = None;
+            // already-queued requests), so hand the suspended VM back to the
+            // agent's pool, release its body environment, and drop the reused
+            // handler pair (its table entries go with it; a later `return()`
+            // re-creates them).
+            let vm = state.vm.take();
             state.body_env = None;
             let taken = [state.resume_ok.take(), state.resume_err.take()];
             let mut ids = [0u64; 2];
@@ -525,11 +525,14 @@ fn set_flag(agent: &Agent, object_id: u64, flag: AsyncGeneratorFlag) -> Result<(
                     ids[slot] = function.id();
                 }
             }
-            ids
+            (vm, ids)
         } else {
-            [0, 0]
+            (None, [0, 0])
         }
     };
+    if let Some(vm) = vm {
+        agent.return_vm(vm);
+    }
     if released != [0, 0] {
         let mut table = agent.roots.async_generator_awaits.borrow_mut();
         for id in released {
@@ -1020,8 +1023,17 @@ fn start_body(agent: &mut Agent, object_id: u64) -> Result<VmOutcome, JsError> {
         )
     })?;
     agent.roots.execution_context_stack.push(context);
-    let mut vm = Vm::new(body_env, data.strict);
-    let outcome = vm.start(agent, &body)?;
+    let mut vm = agent.take_vm(body_env, data.strict);
+    let outcome = match vm.start(agent, &body) {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            // The context stays pushed for `drive`'s error arm (which pops it
+            // and completes the generator); the VM can never resume, so hand
+            // it back now instead of dropping its reservation.
+            agent.return_vm(vm);
+            return Err(error);
+        }
+    };
     let state = agent
         .roots
         .async_generators
@@ -1030,7 +1042,7 @@ fn start_body(agent: &mut Agent, object_id: u64) -> Result<VmOutcome, JsError> {
         .cloned()
         .ok_or_else(|| JsError::new(ErrorKind::TypeError, "not an async generator".into()))?;
     let mut state = state.borrow_mut();
-    state.vm = Some(Box::new(vm));
+    state.vm = Some(vm);
     state.body = Some(body);
     Ok(outcome)
 }
@@ -1442,6 +1454,63 @@ mod tests {
 
     fn str(value: &str) -> Value {
         Value::String(Handle::new(JsString::from_utf8(value)))
+    }
+
+    /// `(pool length, await-handler entries, whether any state still holds a Vm)`
+    /// after running and draining `source`.
+    fn pool_stats(source: &str) -> (usize, usize, bool) {
+        let mut agent = Agent::new();
+        agent.initialize_host_defined_realm().unwrap();
+        agent.run_script(source).unwrap();
+        agent.run_jobs().unwrap();
+        let pool = agent.roots.vm_pool.borrow().len();
+        let awaits = agent.roots.async_generator_awaits.borrow().len();
+        let held = agent
+            .roots
+            .async_generators
+            .borrow()
+            .values()
+            .any(|state| state.borrow().vm.is_some());
+        (pool, awaits, held)
+    }
+
+    #[test]
+    fn async_generator_vms_return_to_the_pool_on_completion() {
+        let baseline = pool_stats("1").0;
+        let complete = pool_stats(concat!(
+            "(async function () {",
+            "  for (var i = 0; i < 16; i++) {",
+            "    async function* g() { yield 1; }",
+            "    const it = g();",
+            "    await it.next();",
+            "    await it.next();",
+            "  }",
+            "})()"
+        ));
+        assert_eq!(
+            complete.0,
+            baseline + 2,
+            "a completed async generator did not return its Vm"
+        );
+        assert_eq!(complete.1, 0, "async generator await handlers leaked");
+        assert!(!complete.2, "a completed generator still holds a Vm");
+        let abrupt = pool_stats(concat!(
+            "(async function () {",
+            "  for (var i = 0; i < 16; i++) {",
+            "    async function* g() { yield 1; yield 2; }",
+            "    const it = g();",
+            "    await it.next();",
+            "    await it.return(9);",
+            "  }",
+            "})()"
+        ));
+        assert_eq!(
+            abrupt.0,
+            baseline + 2,
+            "an abruptly returned async generator did not return its Vm"
+        );
+        assert_eq!(abrupt.1, 0, "async generator await handlers leaked");
+        assert!(!abrupt.2, "a returned generator still holds a Vm");
     }
 
     #[test]

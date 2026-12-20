@@ -284,105 +284,149 @@ pub fn call_generator(
     };
     let certified_body = ir.as_ref().is_some_and(|ir| ir.scope.is_some());
     let function_value = function.self_value();
-    let function_env = crate::env::new_function_environment(
-        Some(environment),
-        function_value,
-        Value::Undefined,
-        this_mode == ThisMode::Lexical,
-    );
-    let context = ExecutionContext {
-        function: Some(function_value),
-        realm,
-        script_or_module: None,
-        lexical_environment: function_env,
-        variable_environment: function_env,
-        private_environment,
-        // The callee's own text, not the caller's: this body's spans are
-        // offsets into the text it was parsed from, so a closure created
-        // inside it resolves against that text (the caller's stands in only
-        // when the body has none).
-        source: parse_text.or_else(|| {
-            agent
-                .running_context()
-                .ok()
-                .and_then(|context| context.source.clone())
-        }),
-        annex_b_hoistable: Default::default(),
-        arguments_object: Default::default(),
-        position: None,
-    };
-    agent.roots.execution_context_stack.push(context);
-    // Cut 58: capture the OrdinaryCallBindThis result — a certified body's
-    // frame fills its `this` slot from it at the first `next()`.
-    let bound_this = if this_mode != ThisMode::Lexical {
-        // OrdinaryCallBindThis (spec 10.2.1): sloppy functions coerce
-        // undefined/null to the global object and box primitives.
-        let this = if this_mode == ThisMode::Sloppy {
-            match this.kind() {
-                ValueKind::Undefined | ValueKind::Null => {
-                    let global = agent.running_context()?.realm.global_object;
-                    Value::Object(global)
-                }
-                ValueKind::Object(_) | ValueKind::Function(_) => this,
-                _ => crate::context::to_object(agent, &this)?,
-            }
-        } else {
-            this
-        };
-        Some(this)
-    } else {
-        None
-    };
-    let instantiate = (|| -> Result<(), JsError> {
-        if let Some(this) = bound_this {
-            function_env.bind_this_value(this)?;
-        }
-        crate::function::function_declaration_instantiation(
-            agent,
-            &function_value,
-            &params,
-            &body,
-            this_mode,
-            strict,
-            args,
-            &function_env,
-        )?;
-        Ok(())
-    })();
-    if let Err(error) = instantiate {
-        agent.roots.execution_context_stack.pop();
-        return Err(error);
-    }
-    // The VM drives the body's lexical environment (the one
-    // function_declaration_instantiation installed on the running context),
-    // so body-level let/const bindings are reachable.
-    let mut instantiated_context = agent
-        .roots
-        .execution_context_stack
-        .last()
-        .map(|context| context.clone())
-        .ok_or_else(|| JsError::new(ErrorKind::TypeError, "no context to capture".into()))?;
-    let body_env = instantiated_context.lexical_environment;
-    agent.roots.execution_context_stack.pop();
-    // The popped context leaves the execution stack, so nothing else roots the
-    // instantiated environment until `GeneratorState` is inserted below.
-    call_roots.root(&instantiated_context);
-    // A certified body runs against the closure's [[Environment]] (mirroring
-    // `call_async_function`): its capture context when the body captures
-    // bindings, else the closure environment itself. Build it here while the
-    // call's arguments are at hand, and keep the saved context on it so
-    // closures the body creates capture the right [[Environment]].
-    let runtime_env = if let Some(scope) = ir.as_ref().and_then(|ir| ir.scope.as_ref()) {
+    // A certified body fills its frame slots from the call arguments at the
+    // first `next()` (`setup_certified_frame_from_stack`); the scope analysis
+    // admits only simple identifier parameters (no defaults/rest), and its
+    // layout covers `this`/`arguments`/`new.target`/`super` and Annex B
+    // hoists, so the FunctionEnv and declaration instantiation cannot affect
+    // it. The body runs against the capture context (or the closure
+    // [[Environment]] itself), built here while the arguments are at hand.
+    let (instantiated_context, runtime_env, bound_this) = if let Some(scope) =
+        ir.as_ref().and_then(|ir| ir.scope.as_ref())
+    {
         let capture = match scope.new_body_context(&environment, args)? {
             Some(capture) => capture,
             None => environment,
         };
-        call_roots.root(&capture);
-        instantiated_context.lexical_environment = capture;
-        instantiated_context.variable_environment = capture;
-        capture
+        call_roots.root_box(capture);
+        // Cut 58: capture the OrdinaryCallBindThis result only when the
+        // body observes `this` — its frame fills the this slot from this
+        // value at the first `next()`.
+        let bound_this = if scope.this_slot.is_some() && this_mode != ThisMode::Lexical {
+            // OrdinaryCallBindThis (spec 10.2.1): sloppy functions coerce
+            // undefined/null to the global object and box primitives.
+            let this = if this_mode == ThisMode::Sloppy {
+                match this.kind() {
+                    ValueKind::Undefined | ValueKind::Null => Value::Object(realm.global_object),
+                    ValueKind::Object(_) | ValueKind::Function(_) => this,
+                    _ => crate::context::to_object(agent, &this)?,
+                }
+            } else {
+                this
+            };
+            Some(this)
+        } else {
+            None
+        };
+        let context = ExecutionContext {
+            function: Some(function_value),
+            realm,
+            script_or_module: None,
+            lexical_environment: capture,
+            variable_environment: capture,
+            private_environment: None,
+            // The callee's own text, not the caller's: this body's spans
+            // are offsets into the text it was parsed from, so a closure
+            // created inside it resolves against that text (the caller's
+            // stands in only when the body has none).
+            source: parse_text.or_else(|| {
+                agent
+                    .running_context()
+                    .ok()
+                    .and_then(|context| context.source.clone())
+            }),
+            annex_b_hoistable: Default::default(),
+            arguments_object: Default::default(),
+            position: None,
+        };
+        call_roots.root(&context);
+        (context, capture, bound_this)
     } else {
-        body_env
+        let function_env = crate::env::new_function_environment(
+            Some(environment),
+            function_value,
+            Value::Undefined,
+            this_mode == ThisMode::Lexical,
+        );
+        let context = ExecutionContext {
+            function: Some(function_value),
+            realm,
+            script_or_module: None,
+            lexical_environment: function_env,
+            variable_environment: function_env,
+            private_environment,
+            // The callee's own text, not the caller's: this body's spans
+            // are offsets into the text it was parsed from, so a closure
+            // created inside it resolves against that text (the caller's
+            // stands in only when the body has none).
+            source: parse_text.or_else(|| {
+                agent
+                    .running_context()
+                    .ok()
+                    .and_then(|context| context.source.clone())
+            }),
+            annex_b_hoistable: Default::default(),
+            arguments_object: Default::default(),
+            position: None,
+        };
+        agent.roots.execution_context_stack.push(context);
+        // Cut 58: capture the OrdinaryCallBindThis result — the env path
+        // binds it into the function environment the body reads.
+        let bound_this = if this_mode != ThisMode::Lexical {
+            // OrdinaryCallBindThis (spec 10.2.1): sloppy functions coerce
+            // undefined/null to the global object and box primitives.
+            let this = if this_mode == ThisMode::Sloppy {
+                match this.kind() {
+                    ValueKind::Undefined | ValueKind::Null => {
+                        let global = agent.running_context()?.realm.global_object;
+                        Value::Object(global)
+                    }
+                    ValueKind::Object(_) | ValueKind::Function(_) => this,
+                    _ => crate::context::to_object(agent, &this)?,
+                }
+            } else {
+                this
+            };
+            Some(this)
+        } else {
+            None
+        };
+        let instantiate = (|| -> Result<(), JsError> {
+            if let Some(this) = bound_this {
+                function_env.bind_this_value(this)?;
+            }
+            crate::function::function_declaration_instantiation(
+                agent,
+                &function_value,
+                &params,
+                &body,
+                this_mode,
+                strict,
+                args,
+                &function_env,
+            )?;
+            Ok(())
+        })();
+        if let Err(error) = instantiate {
+            agent.roots.execution_context_stack.pop();
+            return Err(error);
+        }
+        // The VM drives the body's lexical environment (the one
+        // function_declaration_instantiation installed on the running
+        // context), so body-level let/const bindings are reachable.
+        let instantiated_context = agent
+            .roots
+            .execution_context_stack
+            .last()
+            .map(|context| context.clone())
+            .ok_or_else(|| JsError::new(ErrorKind::TypeError, "no context to capture".into()))?;
+        let body_env = instantiated_context.lexical_environment;
+        agent.roots.execution_context_stack.pop();
+        // The popped context leaves the execution stack, so nothing else
+        // roots the instantiated environment until `GeneratorState` is
+        // inserted below.
+        call_roots.root(&instantiated_context);
+        (instantiated_context, body_env, bound_this)
     };
 
     let proto_value = crate::context::get_property(
@@ -426,9 +470,9 @@ pub fn call_generator(
     // instead of an owned Vec. The env path bound its parameters at call time
     // and defers Vm creation.
     let vm = if certified_body {
-        let mut vm = Vm::new(runtime_env, strict);
+        let mut vm = agent.take_vm(runtime_env, strict);
         vm.set_legacy_call_args(args);
-        Some(Box::new(vm))
+        Some(vm)
     } else {
         None
     };
@@ -599,10 +643,10 @@ fn generator_resume_abrupt(
             };
             state.flag = GeneratorFlag::Completed;
             // The body will never resume: release the environment, the
-            // context and the suspended VM's argument block.
+            // context and hand the suspended VM back to the pool.
             state.context = None;
             state.body_env = None;
-            state.vm = None;
+            release_state_vm(agent, &mut state);
             match completion {
                 Resume::Return(value) => iterator_result(agent, value, true),
                 Resume::Throw(value) => Err(JsError::new(
@@ -662,7 +706,7 @@ fn start_body(
     agent.roots.execution_context_stack.push(context);
     let mut vm = match state.vm.take() {
         Some(vm) => vm,
-        None => Box::new(Vm::new(body_env, data.strict)),
+        None => agent.take_vm(body_env, data.strict),
     };
     vm.activation.current_function = Some(Value::Function(function_handle));
     state.body = Some(body.clone());
@@ -776,7 +820,7 @@ fn finish_resume(
             // done-result instead of "already running".
             agent.roots.execution_context_stack.pop();
             state.flag = GeneratorFlag::Completed;
-            state.vm = None;
+            release_state_vm(agent, state);
             state.context = None;
             state.body_env = None;
             Err(error)
@@ -818,6 +862,9 @@ fn finish_resume(
             VmOutcome::Suspended(Suspension::Await(_)) => {
                 agent.roots.execution_context_stack.pop();
                 state.flag = GeneratorFlag::Completed;
+                state.context = None;
+                state.body_env = None;
+                release_state_vm(agent, state);
                 Err(JsError::new(
                     ErrorKind::TypeError,
                     "generator body awaited without being async".into(),
@@ -826,6 +873,9 @@ fn finish_resume(
             VmOutcome::Suspended(Suspension::AwaitReturn(_)) => {
                 agent.roots.execution_context_stack.pop();
                 state.flag = GeneratorFlag::Completed;
+                state.context = None;
+                state.body_env = None;
+                release_state_vm(agent, state);
                 Err(JsError::new(
                     ErrorKind::TypeError,
                     "generator body awaited without being async".into(),
@@ -838,7 +888,7 @@ fn finish_resume(
                 // are disposed when the body completes (implicit or explicit
                 // return), even on an abrupt completion.
                 let env = state.vm.as_ref().map(|vm| vm.activation.lexical_env);
-                state.vm = None;
+                release_state_vm(agent, state);
                 state.context = None;
                 state.body_env = None;
                 let completion = match env {
@@ -865,6 +915,14 @@ fn finish_resume(
                 }
             }
         },
+    }
+}
+
+/// Return the state's suspended Vm to the agent's pool once the body can no
+/// longer run; `None` is the terminal shape.
+fn release_state_vm(agent: &mut Agent, state: &mut GeneratorState) {
+    if let Some(vm) = state.vm.take() {
+        agent.return_vm(vm);
     }
 }
 
@@ -1322,6 +1380,111 @@ mod tests {
 
     fn str_value(text: &str) -> Value {
         Value::String(Handle::new(JsString::from_utf8(text)))
+    }
+
+    fn pool_len_after(source: &str) -> usize {
+        let mut agent = Agent::new();
+        agent.initialize_host_defined_realm().unwrap();
+        agent.run_script(source).unwrap();
+        agent.run_jobs().unwrap();
+        agent.roots.vm_pool.borrow().len()
+    }
+
+    #[test]
+    fn generator_certified_params_this_and_closure() {
+        let value = run(
+            "function* g(a, b) { let y = 10; yield [this.v, a + b + y, function () { return a + b + y; }]; } \
+             var it = g.call({ v: 7 }, 1, 2); \
+             var r = it.next().value; \
+             r[0] + ',' + r[1] + ',' + r[2]() + ',' + it.next().done",
+        )
+        .unwrap();
+        assert_eq!(value, str_value("7,13,13,true"));
+    }
+
+    #[test]
+    fn generator_uncertified_parameters_throw_synchronously() {
+        let value = run(
+            "function* g(a = (function () { throw new Error('x'); })()) { yield a; } \
+             var defaultThrew = false; \
+             try { g(); } catch (e) { defaultThrew = e instanceof Error; } \
+             function* d({ x }) { yield x; } \
+             var destructureThrew = false; \
+             try { d(null); } catch (e) { destructureThrew = e instanceof TypeError; } \
+             defaultThrew + ',' + destructureThrew",
+        )
+        .unwrap();
+        assert_eq!(value, str_value("true,true"));
+    }
+
+    #[test]
+    fn generator_certified_this_sloppy_and_strict() {
+        let value = run(
+            "var sloppy = (function () { function* g() { yield this; } return g.call(7).next().value; })(); \
+             var boxed = sloppy instanceof Number && sloppy.valueOf() === 7; \
+             var undef = (function () { function* g() { yield this; } var top = this; return g.call(undefined).next().value === g.call(top).next().value; })(); \
+             var strict = (function () { 'use strict'; function* g() { yield this; } return g.call(7).next().value === 7; })(); \
+             boxed + ',' + undef + ',' + strict",
+        )
+        .unwrap();
+        assert_eq!(value, str_value("true,true,true"));
+    }
+
+    #[test]
+    fn generator_arguments_mapped_and_unmapped() {
+        let value = run(
+            "function* sloppy(a) { yield arguments[0]; a = 5; yield arguments[0]; } \
+             var s = sloppy(1); var s0 = s.next().value; var s1 = s.next().value; \
+             function* strict(a) { 'use strict'; yield arguments[0]; a = 5; yield arguments[0]; } \
+             var t = strict(1); var t0 = t.next().value; var t1 = t.next().value; \
+             s0 + ',' + s1 + ',' + t0 + ',' + t1",
+        )
+        .unwrap();
+        assert_eq!(value, str_value("1,5,1,1"));
+    }
+
+    #[test]
+    fn generator_vms_return_to_the_pool_on_completion_and_abrupt_return() {
+        let baseline = pool_len_after("1");
+        let completed = pool_len_after(
+            "for (var i = 0; i < 64; i++) { function* g(a) { yield a; } var it = g(i); it.next(); it.next(); }",
+        );
+        assert_eq!(
+            completed,
+            baseline + 1,
+            "a completed generator's Vm was not pooled"
+        );
+        let abrupt = pool_len_after(
+            "for (var i = 0; i < 64; i++) { function* g(a) { yield a; } var it = g(i); it.return(7); }",
+        );
+        assert_eq!(
+            abrupt,
+            baseline + 1,
+            "an abruptly finished generator's Vm was not pooled"
+        );
+        let env_path = pool_len_after(
+            "for (var i = 0; i < 64; i++) { function* g(a = 1) { yield a; } var it = g(i); it.next(); it.next(); }",
+        );
+        assert_eq!(
+            env_path,
+            baseline + 1,
+            "an env-path completed generator's Vm was not pooled"
+        );
+        let env_abrupt = pool_len_after(
+            "for (var i = 0; i < 64; i++) { function* g(a = 1) { yield a; } var it = g(i); it.return(7); }",
+        );
+        assert_eq!(
+            env_abrupt, baseline,
+            "a never-started env-path generator must not take a Vm"
+        );
+        let thrown = pool_len_after(
+            "for (var i = 0; i < 64; i++) { function* g() { yield 1; throw 'x'; } var it = g(); it.next(); try { it.next(); } catch (e) {} }",
+        );
+        assert_eq!(
+            thrown,
+            baseline + 1,
+            "a thrown generator's Vm was not pooled"
+        );
     }
 
     #[test]
