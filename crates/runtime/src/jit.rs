@@ -509,14 +509,13 @@ pub fn callee_body_site(callee: u64) -> u64 {
 pub const JIT_APPLY_MAX_ARGS: usize = 64;
 
 /// Cut 65: the field offsets of the interpreter's completion register
-/// (`Vm::completion` / `Vm::completion_is_empty`) — the compiled script-path
-/// completion steps write the register directly (a certified script's
-/// fall-off-end completion reads it, and the jit crate cannot name the
-/// `pub(crate)` `Vm` to `offset_of!` its fields).
-pub const VM_COMPLETION_OFFSET: usize =
-    std::mem::offset_of!(Vm, activation) + std::mem::offset_of!(Activation, completion);
-pub const VM_COMPLETION_IS_EMPTY_OFFSET: usize =
-    std::mem::offset_of!(Vm, activation) + std::mem::offset_of!(Activation, completion_is_empty);
+/// (`Activation::completion` / `Activation::completion_is_empty`) — the
+/// compiled script-path completion steps write the register directly (a
+/// certified script's fall-off-end completion reads it, and the jit crate
+/// cannot name the `pub(crate)` `Activation` to `offset_of!` its fields).
+pub const ACT_COMPLETION_OFFSET: usize = std::mem::offset_of!(Activation, completion);
+pub const ACT_COMPLETION_IS_EMPTY_OFFSET: usize =
+    std::mem::offset_of!(Activation, completion_is_empty);
 
 /// The string-builder field offsets the compiled 1-unit append fast
 /// path reads/writes directly (the jit crate cannot name the `pub(crate)`
@@ -556,12 +555,9 @@ pub const VM_TRY_STACK_LEN_OFFSET: usize = std::mem::offset_of!(Vm, try_stack) +
 /// records at entry and the `ip` an exit leaves behind.
 pub const VM_TRY_STACK_PTR_OFFSET: usize = std::mem::offset_of!(Vm, try_stack) + VEC_PTR_OFFSET;
 pub const VM_TRY_STACK_CAP_OFFSET: usize = std::mem::offset_of!(Vm, try_stack) + VEC_CAP_OFFSET;
-pub const VM_LEXICAL_ENV_OFFSET: usize =
-    std::mem::offset_of!(Vm, activation) + std::mem::offset_of!(Activation, lexical_env);
-pub const VM_STRICT_OFFSET: usize =
-    std::mem::offset_of!(Vm, activation) + std::mem::offset_of!(Activation, strict);
-pub const VM_BODY_CONTEXT_OFFSET: usize =
-    std::mem::offset_of!(Vm, activation) + std::mem::offset_of!(Activation, body_context);
+pub const ACT_LEXICAL_ENV_OFFSET: usize = std::mem::offset_of!(Activation, lexical_env);
+pub const ACT_STRICT_OFFSET: usize = std::mem::offset_of!(Activation, strict);
+pub const ACT_BODY_CONTEXT_OFFSET: usize = std::mem::offset_of!(Activation, body_context);
 /// The two compiled context-read caches (see `ir::SlotRun`).
 pub const VM_CTX_RUN_OFFSET: usize = std::mem::offset_of!(Vm, ctx_run);
 pub const VM_LEX_RUN_OFFSET: usize = std::mem::offset_of!(Vm, lex_run);
@@ -628,21 +624,17 @@ pub fn env_layout_is_inline_readable() -> bool {
         tag == ENV_DECLARATIVE_TAG && env_declarative_payload_offset() >= 1
     })
 }
-pub const VM_IP_OFFSET: usize =
-    std::mem::offset_of!(Vm, activation) + std::mem::offset_of!(Activation, ip);
-/// The fused loop's counter (`Vm::loop_counter`, a raw `f64`). A compiled
-/// counter loop keeps it in a register and never writes the field, so a guard
-/// that deopts mid-loop must restore it — the interpreter's
+pub const ACT_IP_OFFSET: usize = std::mem::offset_of!(Activation, ip);
+/// The fused loop's counter (`Activation::loop_counter`, a raw `f64`). A
+/// compiled counter loop keeps it in a register and never writes the field, so
+/// a guard that deopts mid-loop must restore it — the interpreter's
 /// `fast_loop_inc`/`fast_loop_test` read the field, not a frame slot.
-pub const VM_LOOP_COUNTER_OFFSET: usize =
-    std::mem::offset_of!(Vm, activation) + std::mem::offset_of!(Activation, loop_counter);
+pub const ACT_LOOP_COUNTER_OFFSET: usize = std::mem::offset_of!(Activation, loop_counter);
 /// G19: the pending `switch` discriminant (a raw `Value` `u64`) and its
 /// presence flag — the compiled `SwitchDisc`/`SwitchTest` read and write them
 /// in machine code.
-pub const VM_SWITCH_DISC_OFFSET: usize =
-    std::mem::offset_of!(Vm, activation) + std::mem::offset_of!(Activation, switch_disc);
-pub const VM_SWITCH_DISC_SET_OFFSET: usize =
-    std::mem::offset_of!(Vm, activation) + std::mem::offset_of!(Activation, switch_disc_set);
+pub const ACT_SWITCH_DISC_OFFSET: usize = std::mem::offset_of!(Activation, switch_disc);
+pub const ACT_SWITCH_DISC_SET_OFFSET: usize = std::mem::offset_of!(Activation, switch_disc_set);
 pub const VM_PENDING_LEN_OFFSET: usize = std::mem::offset_of!(Vm, pending) + VEC_LEN_OFFSET;
 /// The value stack's and the array-index stack's length fields: a leaf call run
 /// from machine code restores both to their pre-call lengths (anything a helper
@@ -701,6 +693,13 @@ pub struct JitCallContext {
     pub agent: *mut Agent,
     /// The running Vm (member helpers need its member machinery).
     pub vm: *mut Vm,
+    /// Points at the live `Activation` register block (a stable heap-box address
+    /// while that activation is active). The compiled code reads and writes the
+    /// activation fields (`ip`, completion, switch discriminant, env/strict)
+    /// through this pointer instead of fixed `Vm` offsets. `self_call_inline`
+    /// updates it around a nested self-call (the nested activation is a fresh
+    /// box); null in the scaffold's bare test contexts.
+    pub activation: *mut c_void,
     /// The current realm's global object (`Vm::global` resolved once per
     /// call): the compiled `LoadGlobal`/`StoreGlobal` fast paths read its
     /// live `id`/`generation` in place to validate the global-value cells —
@@ -3639,6 +3638,7 @@ fn self_call_inline(ctx: &mut JitCallContext, args: *mut u64, argc: u64) -> Opti
         // records the stack top (this segment's base) so `restore_scratch`
         // unwinds the segment along with the other cursors.
         let scratch = vm.save_scratch();
+        ctx.activation = vm.activation_ptr();
         let base = if copy_args {
             let slot = vm.stack.len();
             let ptr = vm.stack.as_mut_ptr().add(slot);
@@ -3724,6 +3724,7 @@ fn self_call_inline(ctx: &mut JitCallContext, args: *mut u64, argc: u64) -> Opti
         let popped = vm.pop_frame();
         debug_assert_eq!(popped, Some(frame));
         vm.restore_scratch(saved_scratch);
+        ctx.activation = vm.activation_ptr();
     }
     ctx.buf_end = saved_end;
     Some(result)
@@ -4019,6 +4020,7 @@ fn certified_lane_inline<const CONSTRUCT: bool>(
         vm.activation.strict = strict;
         (scratch, control_free, base)
     };
+    let activation = unsafe { (&mut *ctx.vm).activation_ptr() };
     lane_stats::lap(&mut mark, lane_stats::PH_SCRATCH);
     let frame = unsafe {
         let vm = &mut *ctx.vm;
@@ -4157,6 +4159,7 @@ fn certified_lane_inline<const CONSTRUCT: bool>(
         error,
         agent: ctx.agent,
         vm: ctx.vm,
+        activation,
         global_object: global.as_ptr() as *mut c_void,
         global_value_cells: ctx.global_value_cells,
         member_value_cells: ctx.member_value_cells,
@@ -9501,6 +9504,7 @@ pub(crate) fn run_jit_body(
     let lane_stats_on = lane_stats::on();
     let body_stats_on = body_stats::on();
     drop(_prep);
+    let activation = vm.activation_ptr();
     let mut ctx = {
         let _p = if small {
             crate::function::phases::call_enter(crate::function::phases::BODY_CTX)
@@ -9512,6 +9516,7 @@ pub(crate) fn run_jit_body(
             error: none_jit_error(),
             agent: agent as *mut Agent,
             vm: vm as *mut Vm,
+            activation,
             global_object: global.as_ptr() as *mut c_void,
             global_value_cells: agent.roots.global_value_cell_base(),
             member_value_cells: agent.roots.member_value_cell_base(),
@@ -9873,11 +9878,13 @@ pub(crate) fn run_jit_resume(
     };
     let lane_stats_on = lane_stats::on();
     let body_stats_on = body_stats::on();
+    let activation = vm.activation_ptr();
     let mut ctx = JitCallContext {
         pending: false,
         error: none_jit_error(),
         agent: agent as *mut Agent,
         vm: vm as *mut Vm,
+        activation,
         global_object: global.as_ptr() as *mut c_void,
         global_value_cells: agent.roots.global_value_cell_base(),
         member_value_cells: agent.roots.member_value_cell_base(),

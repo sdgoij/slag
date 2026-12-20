@@ -43,18 +43,18 @@ use runtime::ir::{
     RelLimit, ScopeInfo, Step, TryFrame, is_compound_assign,
 };
 use runtime::jit::{
+    ACT_BODY_CONTEXT_OFFSET, ACT_COMPLETION_IS_EMPTY_OFFSET, ACT_COMPLETION_OFFSET, ACT_IP_OFFSET,
+    ACT_LEXICAL_ENV_OFFSET, ACT_STRICT_OFFSET, ACT_SWITCH_DISC_OFFSET, ACT_SWITCH_DISC_SET_OFFSET,
     AGENT_REALM_COUNT_OFFSET, BUILDER_BUF_OFFSET, BUILDER_CAP_OFFSET, BUILDER_ENABLED_OFFSET,
     BUILDER_LEN_OFFSET, BUILDER_OWNER_OFFSET, BUILDER_RHS_BITS_OFFSET, BUILDER_RHS_OK_OFFSET,
     BUILDER_RHS_UNIT_OFFSET, CertifiedInlineInfo, DISPATCH_DEOPT, ENV_DECL_RUN_LEN_OFFSET,
     ENV_DECL_SLOTS_OFFSET, ENV_DECLARATIVE_TAG, ENV_TAG_OFFSET, GlobalValueCell, HELPER_COUNT,
     JIT_DEOPT_PROBE, JIT_GC_PROBE_INTERVAL, JIT_HELPER_COUNTS, JitCallContext,
     LEAF_CALL_RECORD_SHIFT, LeafCallRecord, LeafInlineInfo, TYPED_ARRAY_LENGTH_SENTINEL,
-    VM_ARRAY_INDEX_STACK_LEN_OFFSET, VM_ASYNC_FOR_OF_STACK_LEN_OFFSET, VM_BODY_CONTEXT_OFFSET,
-    VM_BUILDER_OFFSET, VM_COMPLETION_IS_EMPTY_OFFSET, VM_COMPLETION_OFFSET, VM_CTX_RUN_OFFSET,
-    VM_DESTRUCTURE_STACK_LEN_OFFSET, VM_ENV_STACK_LEN_OFFSET, VM_FOR_IN_STACK_LEN_OFFSET,
-    VM_FOR_OF_BOUNDARIES_LEN_OFFSET, VM_FOR_OF_STACK_LEN_OFFSET, VM_IP_OFFSET, VM_LEX_RUN_OFFSET,
-    VM_LEXICAL_ENV_OFFSET, VM_PENDING_LEN_OFFSET, VM_STACK_LEN_OFFSET, VM_STRICT_OFFSET,
-    VM_SWITCH_DISC_OFFSET, VM_SWITCH_DISC_SET_OFFSET, VM_TRY_STACK_CAP_OFFSET,
+    VM_ARRAY_INDEX_STACK_LEN_OFFSET, VM_ASYNC_FOR_OF_STACK_LEN_OFFSET, VM_BUILDER_OFFSET,
+    VM_CTX_RUN_OFFSET, VM_DESTRUCTURE_STACK_LEN_OFFSET, VM_ENV_STACK_LEN_OFFSET,
+    VM_FOR_IN_STACK_LEN_OFFSET, VM_FOR_OF_BOUNDARIES_LEN_OFFSET, VM_FOR_OF_STACK_LEN_OFFSET,
+    VM_LEX_RUN_OFFSET, VM_PENDING_LEN_OFFSET, VM_STACK_LEN_OFFSET, VM_TRY_STACK_CAP_OFFSET,
     VM_TRY_STACK_LEN_OFFSET, VM_TRY_STACK_PTR_OFFSET,
 };
 use syntax::ast::{AssignOp, BinaryOp, UnaryOp, UpdateOp};
@@ -5826,8 +5826,39 @@ impl<'a> Lowerer<'a> {
         )
     }
 
-    /// Write the interpreter's completion register (`Vm::completion` plus
-    /// `completion_is_empty`) from machine code — the script path's
+    /// Load the active `Activation` pointer (the ctx's `activation` field).
+    fn activation_ptr(&mut self) -> ClifValue {
+        let ctx = self.vm();
+        self.builder.ins().load(
+            types::I64,
+            MemFlagsData::new(),
+            ctx,
+            Offset32::new(std::mem::offset_of!(JitCallContext, activation) as i32),
+        )
+    }
+
+    /// An `Activation` field load, from an activation pointer.
+    fn load_act(&mut self, act: ClifValue, offset: usize) -> ClifValue {
+        self.builder.ins().load(
+            types::I64,
+            MemFlagsData::new(),
+            act,
+            Offset32::new(offset as i32),
+        )
+    }
+
+    /// An `Activation` field store, from an activation pointer.
+    fn store_act(&mut self, act: ClifValue, offset: usize, value: ClifValue) {
+        self.builder.ins().store(
+            MemFlagsData::new(),
+            value,
+            act,
+            Offset32::new(offset as i32),
+        );
+    }
+
+    /// Write the interpreter's completion register (`Activation::completion`
+    /// plus `completion_is_empty`) from machine code — the script path's
     /// fall-off-end completion reads it (`run_inner_inner`'s `None` arm), and
     /// the interpreter's completion steps are the source of truth the compiled
     /// code must mirror. Both fields are traced/reset with the Vm, so the
@@ -5843,19 +5874,10 @@ impl<'a> Lowerer<'a> {
         let skip = self.builder.create_block();
         self.builder.ins().brif(has_vm_64, store, &[], skip, &[]);
         self.builder.switch_to_block(store);
-        self.builder.ins().store(
-            MemFlagsData::new(),
-            value,
-            vm,
-            Offset32::new(VM_COMPLETION_OFFSET as i32),
-        );
+        let act = self.activation_ptr();
+        self.store_act(act, ACT_COMPLETION_OFFSET, value);
         let empty = self.builder.ins().iconst(types::I8, is_empty as i64);
-        self.builder.ins().store(
-            MemFlagsData::new(),
-            empty,
-            vm,
-            Offset32::new(VM_COMPLETION_IS_EMPTY_OFFSET as i32),
-        );
+        self.store_act(act, ACT_COMPLETION_IS_EMPTY_OFFSET, empty);
         self.builder.ins().jump(skip, &[]);
         self.builder.seal_block(store);
         self.builder.switch_to_block(skip);
@@ -5903,14 +5925,10 @@ impl<'a> Lowerer<'a> {
             self.builder.ins().brif(has_vm, look, &[], slow, &[]);
             self.builder.switch_to_block(look);
             self.builder.seal_block(look);
+            let act = self.activation_ptr();
             let pick = self.builder.create_block();
             if key_from_body {
-                let body = self.builder.ins().load(
-                    types::I64,
-                    MemFlagsData::new(),
-                    vm_ptr,
-                    Offset32::new(VM_BODY_CONTEXT_OFFSET as i32),
-                );
+                let body = self.load_act(act, ACT_BODY_CONTEXT_OFFSET);
                 let present = self.builder.ins().icmp_imm_u(IntCC::NotEqual, body, 0);
                 let cap = self.builder.create_block();
                 self.builder.ins().brif(present, cap, &[], slow, &[]);
@@ -5919,12 +5937,7 @@ impl<'a> Lowerer<'a> {
                 self.builder.def_var(base_var, body);
                 self.builder.ins().jump(pick, &[]);
             } else {
-                let lexical = self.builder.ins().load(
-                    types::I64,
-                    MemFlagsData::new(),
-                    vm_ptr,
-                    Offset32::new(VM_LEXICAL_ENV_OFFSET as i32),
-                );
+                let lexical = self.load_act(act, ACT_LEXICAL_ENV_OFFSET);
                 self.builder.def_var(base_var, lexical);
                 self.builder.ins().jump(pick, &[]);
             }
@@ -6101,18 +6114,9 @@ impl<'a> Lowerer<'a> {
         self.builder.ins().brif(ok, fast, &[], slow, &[]);
         self.builder.switch_to_block(fast);
         self.builder.seal_block(fast);
-        let saved_body = self.builder.ins().load(
-            types::I64,
-            MemFlagsData::new(),
-            vm_ptr,
-            Offset32::new(VM_BODY_CONTEXT_OFFSET as i32),
-        );
-        let saved_lex = self.builder.ins().load(
-            types::I64,
-            MemFlagsData::new(),
-            vm_ptr,
-            Offset32::new(VM_LEXICAL_ENV_OFFSET as i32),
-        );
+        let act = self.activation_ptr();
+        let saved_body = self.load_act(act, ACT_BODY_CONTEXT_OFFSET);
+        let saved_lex = self.load_act(act, ACT_LEXICAL_ENV_OFFSET);
         let saved_stack = self.builder.ins().load(
             types::I64,
             MemFlagsData::new(),
@@ -6129,18 +6133,8 @@ impl<'a> Lowerer<'a> {
         // `lexical_env`, so only that shape swaps the second field.
         let needs_env = self.builder.ins().icmp_imm_u(IntCC::NotEqual, needs_env, 0);
         let new_lex = self.builder.ins().select(needs_env, env, saved_lex);
-        self.builder.ins().store(
-            MemFlagsData::new(),
-            env,
-            vm_ptr,
-            Offset32::new(VM_BODY_CONTEXT_OFFSET as i32),
-        );
-        self.builder.ins().store(
-            MemFlagsData::new(),
-            new_lex,
-            vm_ptr,
-            Offset32::new(VM_LEXICAL_ENV_OFFSET as i32),
-        );
+        self.store_act(act, ACT_BODY_CONTEXT_OFFSET, env);
+        self.store_act(act, ACT_LEXICAL_ENV_OFFSET, new_lex);
         let frame_bytes = self.builder.ins().imul_imm_s(frame_size_64, 8);
         let stack_ptr = self.builder.ins().iadd(args_ptr, frame_bytes);
         let inst =
@@ -6148,18 +6142,8 @@ impl<'a> Lowerer<'a> {
                 .ins()
                 .call_indirect(self.sig_entry, entry, &[args_ptr, stack_ptr, ctx]);
         let result = self.builder.func.dfg.inst_results(inst)[0];
-        self.builder.ins().store(
-            MemFlagsData::new(),
-            saved_body,
-            vm_ptr,
-            Offset32::new(VM_BODY_CONTEXT_OFFSET as i32),
-        );
-        self.builder.ins().store(
-            MemFlagsData::new(),
-            saved_lex,
-            vm_ptr,
-            Offset32::new(VM_LEXICAL_ENV_OFFSET as i32),
-        );
+        self.store_act(act, ACT_BODY_CONTEXT_OFFSET, saved_body);
+        self.store_act(act, ACT_LEXICAL_ENV_OFFSET, saved_lex);
         self.restore_stack_len(vm_ptr, VM_STACK_LEN_OFFSET, saved_stack);
         self.restore_stack_len(vm_ptr, VM_ARRAY_INDEX_STACK_LEN_OFFSET, saved_index);
         self.emit_leaf_result_tail(result, pre_call_offset, merge)
@@ -6346,8 +6330,8 @@ impl<'a> Lowerer<'a> {
     /// rest. Returns a 0/1 value in the current block.
     fn emit_switch_test(&mut self, case: usize, test: ClifValue) -> Result<ClifValue, Unsupported> {
         let var = self.builder.declare_var(types::I8);
-        let vm = self.vm_ptr();
-        let disc = self.load_vm(vm, VM_SWITCH_DISC_OFFSET);
+        let act = self.activation_ptr();
+        let disc = self.load_act(act, ACT_SWITCH_DISC_OFFSET);
         let num = self.builder.create_block();
         let bits = self.builder.create_block();
         let same = self.builder.create_block();
@@ -6443,7 +6427,8 @@ impl<'a> Lowerer<'a> {
             frame,
             Offset32::new(TRY_FRAME_HANDLER_OFFSET as i32),
         );
-        let saved_env = self.load_vm(vm, VM_LEXICAL_ENV_OFFSET);
+        let act = self.activation_ptr();
+        let saved_env = self.load_act(act, ACT_LEXICAL_ENV_OFFSET);
         self.builder.ins().store(
             MemFlagsData::new(),
             saved_env,
@@ -6463,8 +6448,8 @@ impl<'a> Lowerer<'a> {
         let saved_strict = self.builder.ins().load(
             types::I8,
             MemFlagsData::new(),
-            vm,
-            Offset32::new(VM_STRICT_OFFSET as i32),
+            act,
+            Offset32::new(ACT_STRICT_OFFSET as i32),
         );
         self.builder.ins().store(
             MemFlagsData::new(),
@@ -6525,7 +6510,8 @@ impl<'a> Lowerer<'a> {
         let empty = self.builder.ins().iconst(types::I64, 0);
         self.store_vm(vm, VM_TRY_STACK_LEN_OFFSET, empty);
         let after_imm = self.builder.ins().iconst(types::I64, after as i64);
-        self.store_vm(vm, VM_IP_OFFSET, after_imm);
+        let act = self.activation_ptr();
+        self.store_act(act, ACT_IP_OFFSET, after_imm);
         // Parity with the helper path, which dispatches through
         // `emit_dispatch_call`: the mutation invalidates the leaf-call
         // verdicts that require the try stack at rest.
@@ -7720,9 +7706,9 @@ impl<'a> Lowerer<'a> {
             ctx,
             Offset32::new(std::mem::offset_of!(JitCallContext, suspend_sp) as i32),
         );
-        let vm = self.vm_ptr();
+        let act = self.activation_ptr();
         let ip = self.builder.ins().iconst(types::I64, index as i64);
-        self.store_vm(vm, VM_IP_OFFSET, ip);
+        self.store_act(act, ACT_IP_OFFSET, ip);
         let sentinel = self.builder.ins().iconst(types::I64, DISPATCH_DEOPT as i64);
         self.builder.ins().return_(&[sentinel]);
         self.builder.switch_to_block(cont);
@@ -10718,10 +10704,10 @@ impl<'a> Lowerer<'a> {
                 // fallback share the field (a register would not survive a
                 // suspension inside a case expression).
                 let disc = self.pop();
-                let vm = self.vm_ptr();
-                self.store_vm(vm, VM_SWITCH_DISC_OFFSET, disc);
+                let act = self.activation_ptr();
+                self.store_act(act, ACT_SWITCH_DISC_OFFSET, disc);
                 let set = self.builder.ins().iconst(types::I8, 1);
-                self.store_vm(vm, VM_SWITCH_DISC_SET_OFFSET, set);
+                self.store_act(act, ACT_SWITCH_DISC_SET_OFFSET, set);
                 self.fall_through(index);
             }
             Step::SwitchTest { case } => {

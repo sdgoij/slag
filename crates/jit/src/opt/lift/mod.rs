@@ -4398,6 +4398,7 @@ mod tests {
             error: None,
             agent: std::ptr::null_mut(),
             vm: std::ptr::null_mut(),
+            activation: std::ptr::null_mut(),
             global_object: std::ptr::null_mut(),
             global_bits: 0,
             global_value_cells: std::ptr::null_mut(),

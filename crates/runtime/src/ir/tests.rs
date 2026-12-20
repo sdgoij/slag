@@ -197,6 +197,118 @@ fn a_nested_run_restores_the_callers_globals_unshadowed() {
     );
 }
 
+/// `save_scratch` swaps the caller's boxed activation for a fresh one that
+/// inherits only the env/identity fields and resets every register;
+/// `restore_scratch` swaps the caller's box back with its exact prior state,
+/// including `reg_resume`.
+#[test]
+fn save_scratch_swaps_activations_and_restores_the_caller_state() {
+    let initial_env = crate::env::new_declarative_environment(None);
+    let caller_env = crate::env::new_declarative_environment(None);
+    let mut vm = Vm::new(initial_env, false);
+    vm.activation.lexical_env = caller_env;
+    vm.activation.body_context = Some(caller_env);
+    vm.activation.strict = true;
+    vm.activation.pause_ok = true;
+    vm.activation.globals_unshadowed = true;
+    vm.activation.legacy_args = crate::frame::FrameArgsLoc::Stack { base: 3, count: 2 };
+    vm.activation.ip = 17;
+    vm.activation.acc = Value::Number(7.0);
+    vm.activation.loop_counter = 3.5;
+    vm.activation.loop_num = 2.5;
+    vm.activation.completion = Value::Number(11.0);
+    vm.activation.completion_is_empty = false;
+    vm.activation.switch_disc = Value::Number(5.0);
+    vm.activation.switch_disc_set = true;
+    vm.activation.chain_short = true;
+    vm.activation.reg_resume = Some(9);
+    let caller_acc = vm.activation.acc.bits();
+    let caller_completion = vm.activation.completion.bits();
+    let caller_switch_disc = vm.activation.switch_disc.bits();
+
+    let scratch = vm.save_scratch();
+
+    // The fresh activation inherits the env/identity fields...
+    assert_eq!(vm.activation.lexical_env.as_ptr(), caller_env.as_ptr());
+    assert_eq!(
+        vm.activation.body_context.map(|env| env.as_ptr()),
+        Some(caller_env.as_ptr())
+    );
+    assert!(vm.activation.strict);
+    assert!(vm.activation.pause_ok);
+    assert!(vm.activation.globals_unshadowed);
+    assert_eq!(
+        vm.activation.legacy_args,
+        crate::frame::FrameArgsLoc::Stack { base: 3, count: 2 }
+    );
+    // ...and starts every register afresh.
+    assert_eq!(vm.activation.ip, 0);
+    assert_eq!(vm.activation.acc.bits(), Value::Undefined.bits());
+    assert_eq!(vm.activation.loop_counter, 0.0);
+    assert_eq!(vm.activation.loop_num, 0.0);
+    assert_eq!(vm.activation.completion.bits(), Value::Undefined.bits());
+    assert!(vm.activation.completion_is_empty);
+    assert_eq!(vm.activation.switch_disc.bits(), Value::Undefined.bits());
+    assert!(!vm.activation.switch_disc_set);
+    assert!(!vm.activation.chain_short);
+    assert!(vm.activation.reg_resume.is_none());
+
+    // Clobber every fresh register (and an inherited identity field) while the
+    // caller is parked; restore must return the caller's exact state.
+    vm.activation.ip = 99;
+    vm.activation.acc = Value::Number(99.0);
+    vm.activation.loop_counter = 9.0;
+    vm.activation.loop_num = 8.0;
+    vm.activation.completion = Value::Number(88.0);
+    vm.activation.completion_is_empty = true;
+    vm.activation.switch_disc = Value::Number(77.0);
+    vm.activation.switch_disc_set = false;
+    vm.activation.chain_short = false;
+    vm.activation.reg_resume = Some(3);
+    vm.activation.strict = false;
+    vm.activation.lexical_env = initial_env;
+    vm.restore_scratch(scratch);
+
+    assert_eq!(vm.activation.ip, 17);
+    assert_eq!(vm.activation.acc.bits(), caller_acc);
+    assert_eq!(vm.activation.loop_counter, 3.5);
+    assert_eq!(vm.activation.loop_num, 2.5);
+    assert_eq!(vm.activation.completion.bits(), caller_completion);
+    assert!(!vm.activation.completion_is_empty);
+    assert_eq!(vm.activation.switch_disc.bits(), caller_switch_disc);
+    assert!(vm.activation.switch_disc_set);
+    assert!(vm.activation.chain_short);
+    assert_eq!(vm.activation.reg_resume, Some(9));
+    assert_eq!(vm.activation.lexical_env.as_ptr(), caller_env.as_ptr());
+    assert_eq!(
+        vm.activation.body_context.map(|env| env.as_ptr()),
+        Some(caller_env.as_ptr())
+    );
+    assert!(vm.activation.strict);
+    assert!(vm.activation.pause_ok);
+    assert!(vm.activation.globals_unshadowed);
+    assert_eq!(
+        vm.activation.legacy_args,
+        crate::frame::FrameArgsLoc::Stack { base: 3, count: 2 }
+    );
+
+    // A nested save/restore preserves the middle activation's registers too.
+    vm.activation.acc = Value::Number(21.0);
+    vm.activation.reg_resume = Some(4);
+    let outer_scratch = vm.save_scratch();
+    vm.activation.acc = Value::Number(22.0);
+    vm.activation.reg_resume = Some(5);
+    let inner_scratch = vm.save_scratch();
+    vm.activation.acc = Value::Number(23.0);
+    vm.activation.reg_resume = Some(6);
+    vm.restore_scratch(inner_scratch);
+    assert_eq!(vm.activation.acc.bits(), Value::Number(22.0).bits());
+    assert_eq!(vm.activation.reg_resume, Some(5));
+    vm.restore_scratch(outer_scratch);
+    assert_eq!(vm.activation.acc.bits(), Value::Number(21.0).bits());
+    assert_eq!(vm.activation.reg_resume, Some(4));
+}
+
 /// A `ScopeInfo` with only the frame-layout fields a `setup_frame` test
 /// reads; every other field is the empty/absent value.
 fn frame_scope(frame_size: usize, arity: usize, tdz_store: Vec<bool>) -> ScopeInfo {

@@ -631,11 +631,11 @@ impl Drop for ActiveRunGuard {
 /// and `builder_saved` records that it did.
 #[derive(Debug)]
 pub(crate) struct VmScratch {
-    /// The caller's per-activation state (the registers, completion,
-    /// activation environment fields, and `pause_ok`/`legacy_args` records).
-    /// Save captures it; restore puts it back before resetting `env_stack`
-    /// (which addresses `lexical_env`).
-    activation: Activation,
+    /// The caller's boxed activation (the registers, completion, activation
+    /// environment fields, and `pause_ok`/`legacy_args` records). Save moves
+    /// the caller's box aside and swaps in a fresh one; restore swaps it back
+    /// before resetting `env_stack` (which addresses `lexical_env`).
+    activation: Box<Activation>,
     /// The caller's `Agent::field_initializer_depth` at save (set by
     /// [`Vm::save_activation`]). A plain scalar with no GC edge, so `Trace`
     /// does not visit it.
@@ -755,7 +755,7 @@ impl Trace for SavedControl {
 
 impl Trace for VmScratch {
     fn trace(&self, visit: &mut dyn FnMut(GcAny)) {
-        self.activation.trace(visit);
+        (*self.activation).trace(visit);
     }
 }
 
@@ -996,7 +996,7 @@ pub(crate) struct Activation {
     /// be provably Number — so the head's test and increment are plain
     /// float ops, never the Value round-trip.
     ///
-    /// `pub(crate)` because the JIT exposes its offset (`VM_LOOP_COUNTER_OFFSET`)
+    /// `pub(crate)` because the JIT exposes its offset (`ACT_LOOP_COUNTER_OFFSET`)
     /// and a compiled guard's deopt path restores it.
     pub(crate) loop_counter: f64,
     /// Route B: the loop-carried Number slot (see `LeafOp::BinStoreNum`): a
@@ -1069,6 +1069,56 @@ pub(crate) struct Activation {
     pub(crate) reg_resume: Option<u32>,
 }
 
+impl Activation {
+    /// The fresh activation a new (or reset) `Vm` starts with.
+    pub(crate) fn base(lexical_env: EnvRef, strict: bool) -> Self {
+        Self {
+            ip: 0,
+            acc: Value::Undefined,
+            loop_counter: 0.0,
+            loop_num: 0.0,
+            completion: Value::Undefined,
+            completion_is_empty: true,
+            switch_disc: Value::Undefined,
+            switch_disc_set: false,
+            chain_short: false,
+            lexical_env,
+            body_context: None,
+            current_function: None,
+            strict,
+            pause_ok: false,
+            legacy_args: FrameArgsLoc::None,
+            globals_unshadowed: false,
+            reg_resume: None,
+        }
+    }
+
+    /// A fresh nested activation: inherits only the caller's env/identity
+    /// fields and starts every register at the state `save_scratch` used to
+    /// reset them to.
+    pub(crate) fn nested_from(caller: &Activation) -> Self {
+        Self {
+            ip: 0,
+            acc: Value::Undefined,
+            loop_counter: 0.0,
+            loop_num: 0.0,
+            completion: Value::Undefined,
+            completion_is_empty: true,
+            switch_disc: Value::Undefined,
+            switch_disc_set: false,
+            chain_short: false,
+            lexical_env: caller.lexical_env,
+            body_context: caller.body_context,
+            current_function: caller.current_function,
+            strict: caller.strict,
+            pause_ok: caller.pause_ok,
+            legacy_args: caller.legacy_args,
+            globals_unshadowed: caller.globals_unshadowed,
+            reg_resume: None,
+        }
+    }
+}
+
 impl Trace for Activation {
     fn trace(&self, visit: &mut dyn FnMut(GcAny)) {
         self.acc.trace(visit);
@@ -1080,9 +1130,19 @@ impl Trace for Activation {
     }
 }
 
+/// Cap the recycled activation boxes a `Vm` keeps, so nested calls do not
+/// grow an unbounded pool of dead boxes.
+const MAX_SPARE_ACTIVATIONS: usize = 16;
+
 #[derive(Debug)]
 pub struct Vm {
-    pub(crate) activation: Activation,
+    pub(crate) activation: Box<Activation>,
+    /// Recycled activation boxes for nested runs (untraced: a spare is
+    /// overwritten with a fresh `Activation::nested_from` before reuse). The
+    /// boxes are swapped onto `Vm::activation` and addressed by the JIT's
+    /// active-activation pointer, so their addresses must stay stable.
+    #[allow(clippy::vec_box)]
+    spare_activations: Vec<Box<Activation>>,
     pub stack: Vec<Value>,
     /// The activation-granularity value-stack cap (see [`MAX_VALUE_STACK`]): an
     /// activation whose `max_stack` would push `stack` past this throws a
@@ -1238,7 +1298,7 @@ impl Trace for Vm {
         self.stack.trace(visit);
         self.frame.trace(visit);
         self.args.trace(visit);
-        self.activation.trace(visit);
+        (*self.activation).trace(visit);
         self.env_stack.trace(visit);
         self.ctx_run.trace(visit);
         self.lex_run.trace(visit);
@@ -1408,25 +1468,8 @@ impl Vm {
 
     pub fn new(lexical_env: EnvRef, strict: bool) -> Self {
         Self {
-            activation: Activation {
-                ip: 0,
-                acc: Value::Undefined,
-                loop_counter: 0.0,
-                loop_num: 0.0,
-                completion: Value::Undefined,
-                completion_is_empty: true,
-                switch_disc: Value::Undefined,
-                switch_disc_set: false,
-                chain_short: false,
-                lexical_env,
-                body_context: None,
-                current_function: None,
-                strict,
-                pause_ok: false,
-                legacy_args: FrameArgsLoc::None,
-                globals_unshadowed: false,
-                reg_resume: None,
-            },
+            activation: Box::new(Activation::base(lexical_env, strict)),
+            spare_activations: Vec::new(),
             stack: Vec::new(),
             stack_cap: MAX_VALUE_STACK,
             frame: SlotFrame::Inline(std::array::from_fn(|_| Value::Undefined)),
@@ -1474,33 +1517,16 @@ impl Vm {
     /// puts the caller's back.
     #[inline]
     pub(crate) fn save_scratch(&mut self) -> VmScratch {
-        // Read the caller's control verdict BEFORE the literal: taking it out
-        // afterwards forces a second copy of the whole struct on every call.
+        // Read the caller's control verdict BEFORE swapping: taking it out
+        // afterwards would observe the fresh activation.
         let control_saved = self.has_control_state();
         let builder_saved = self.builder.owner != usize::MAX;
         if builder_saved {
             let builder = std::mem::replace(&mut self.builder, Builder::inactive());
             self.ensure_cold().saved_builders.push(builder);
         }
-        let activation = Activation {
-            ip: self.activation.ip,
-            acc: self.activation.acc,
-            loop_counter: self.activation.loop_counter,
-            loop_num: self.activation.loop_num,
-            completion: self.activation.completion,
-            completion_is_empty: self.activation.completion_is_empty,
-            switch_disc: self.activation.switch_disc,
-            switch_disc_set: self.activation.switch_disc_set,
-            chain_short: self.activation.chain_short,
-            lexical_env: self.activation.lexical_env,
-            body_context: self.activation.body_context,
-            current_function: self.activation.current_function,
-            strict: self.activation.strict,
-            pause_ok: self.activation.pause_ok,
-            legacy_args: self.activation.legacy_args,
-            globals_unshadowed: self.activation.globals_unshadowed,
-            reg_resume: self.activation.reg_resume.take(),
-        };
+        let fresh = self.take_nested_activation();
+        let activation = std::mem::replace(&mut self.activation, fresh);
         let scratch = VmScratch {
             activation,
             field_initializer_depth: 0,
@@ -1515,15 +1541,6 @@ impl Vm {
             env_swapped: false,
             builder_saved,
         };
-        self.activation.ip = 0;
-        self.activation.acc = Value::Undefined;
-        self.activation.loop_counter = 0.0;
-        self.activation.loop_num = 0.0;
-        self.activation.completion = Value::Undefined;
-        self.activation.completion_is_empty = true;
-        self.activation.switch_disc = Value::Undefined;
-        self.activation.switch_disc_set = false;
-        self.activation.chain_short = false;
         // C1c: only the caller's `env_stack` can be lost — a lane callee is a
         // compiled body whose list/completion wrappers are no-ops and whose
         // gate excludes every other control-stack producer (see
@@ -1536,6 +1553,34 @@ impl Vm {
             self.save_control_state();
         }
         scratch
+    }
+
+    /// A pointer to the live activation block (the JIT reads activation fields
+    /// through `JitCallContext::activation`). Stable for as long as the box is
+    /// the active activation; null is never returned.
+    pub fn activation_ptr(&mut self) -> *mut std::os::raw::c_void {
+        &mut *self.activation as *mut Activation as *mut std::os::raw::c_void
+    }
+
+    /// Take a boxed activation for a nested run, reusing a recycled box when
+    /// one is available and filling it with a fresh `nested_from` state.
+    #[inline]
+    fn take_nested_activation(&mut self) -> Box<Activation> {
+        if let Some(mut slot) = self.spare_activations.pop() {
+            *slot = Activation::nested_from(&self.activation);
+            slot
+        } else {
+            Box::new(Activation::nested_from(&self.activation))
+        }
+    }
+
+    /// Return a finished nested activation box to the spare pool (bounded, so a
+    /// spill drops it instead of retaining unbounded boxes).
+    #[inline]
+    fn recycle_activation(&mut self, boxed: Box<Activation>) {
+        if self.spare_activations.len() < MAX_SPARE_ACTIVATIONS {
+            self.spare_activations.push(boxed);
+        }
     }
 
     /// Save the caller's activation state for a nested run: [`Self::save_scratch`]
@@ -1719,10 +1764,8 @@ impl Vm {
     /// Restore the scratch registers [`Vm::save_scratch`] saved.
     #[inline]
     pub(crate) fn restore_scratch(&mut self, scratch: VmScratch) {
-        self.activation.ip = scratch.activation.ip;
-        self.activation.acc = scratch.activation.acc;
-        self.activation.loop_counter = scratch.activation.loop_counter;
-        self.activation.loop_num = scratch.activation.loop_num;
+        let callee = std::mem::replace(&mut self.activation, scratch.activation);
+        self.recycle_activation(callee);
         if scratch.builder_saved {
             self.builder = self
                 .cold_mut()
@@ -1732,21 +1775,6 @@ impl Vm {
             // The caller had no builder; drop whatever the nested run left.
             self.builder = Builder::inactive();
         }
-        self.activation.completion = scratch.activation.completion;
-        self.activation.completion_is_empty = scratch.activation.completion_is_empty;
-        self.activation.switch_disc = scratch.activation.switch_disc;
-        self.activation.switch_disc_set = scratch.activation.switch_disc_set;
-        self.activation.chain_short = scratch.activation.chain_short;
-        self.activation.globals_unshadowed = scratch.activation.globals_unshadowed;
-        self.activation.reg_resume = scratch.activation.reg_resume;
-        // The env fields go back before the `env_stack` reset below, which
-        // addresses the restored `lexical_env`.
-        self.activation.lexical_env = scratch.activation.lexical_env;
-        self.activation.body_context = scratch.activation.body_context;
-        self.activation.current_function = scratch.activation.current_function;
-        self.activation.strict = scratch.activation.strict;
-        self.activation.pause_ok = scratch.activation.pause_ok;
-        self.activation.legacy_args = scratch.activation.legacy_args;
         // A nested run's pushes above these cursors are dropped (the lane
         // returns its result through the entry's return value, not the shared
         // stack), so an error path inside it cannot leave a stale entry for
@@ -13613,11 +13641,13 @@ impl Vm {
         };
         let lane_stats_on = crate::jit::lane_stats::on();
         let body_stats_on = crate::jit::body_stats::on();
+        let activation = self.activation_ptr();
         let mut ctx = crate::jit::JitCallContext {
             pending: false,
             error: crate::jit::none_jit_error(),
             agent: agent as *mut Agent,
             vm: self as *mut Vm,
+            activation,
             global_object: global.as_ptr() as *mut std::os::raw::c_void,
             global_bits: Value::Object(global).bits(),
             global_value_cells: agent.roots.global_value_cell_base(),
@@ -16395,7 +16425,8 @@ mod cold_state_tests {
         // 32-byte `NestedFloor` that tail-call frame replacement inside a
         // nested activation preserves the caller's state by; 1080 after
         // replacing the three frame-addressing fields with the indexed
-        // `Frame` stack (`Vec<Frame>`) and a legacy offset.
+        // `Frame` stack (`Vec<Frame>`) and a legacy offset. Boxing the
+        // activation shrinks it further.
         assert!(
             size <= 1080,
             "Vm grew to {size} bytes; cold activation state belongs behind \

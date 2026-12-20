@@ -21,14 +21,14 @@ use runtime::ir::{
     MemberReadRecord, MemberStoreRecord, MemberValueCell,
 };
 use runtime::jit::{
-    AGENT_REALM_COUNT_OFFSET, CertifiedInlineInfo, DISPATCH_DEOPT, ENV_DECL_RUN_LEN_OFFSET,
-    ENV_DECL_SLOTS_OFFSET, ENV_DECLARATIVE_TAG, ENV_TAG_OFFSET, GlobalValueCell, HELPER_COUNT,
-    JIT_GC_PROBE_INTERVAL, JIT_HELPER_COUNTS, JitCallContext, LEAF_CALL_RECORD_SHIFT,
-    LeafCallRecord, LeafInlineInfo, VM_ARRAY_INDEX_STACK_LEN_OFFSET,
-    VM_ASYNC_FOR_OF_STACK_LEN_OFFSET, VM_BODY_CONTEXT_OFFSET, VM_COMPLETION_IS_EMPTY_OFFSET,
-    VM_COMPLETION_OFFSET, VM_DESTRUCTURE_STACK_LEN_OFFSET, VM_ENV_STACK_LEN_OFFSET,
-    VM_FOR_IN_STACK_LEN_OFFSET, VM_FOR_OF_BOUNDARIES_LEN_OFFSET, VM_FOR_OF_STACK_LEN_OFFSET,
-    VM_IP_OFFSET, VM_LEXICAL_ENV_OFFSET, VM_LOOP_COUNTER_OFFSET, VM_PENDING_LEN_OFFSET,
+    ACT_BODY_CONTEXT_OFFSET, ACT_COMPLETION_IS_EMPTY_OFFSET, ACT_COMPLETION_OFFSET, ACT_IP_OFFSET,
+    ACT_LEXICAL_ENV_OFFSET, ACT_LOOP_COUNTER_OFFSET, AGENT_REALM_COUNT_OFFSET, CertifiedInlineInfo,
+    DISPATCH_DEOPT, ENV_DECL_RUN_LEN_OFFSET, ENV_DECL_SLOTS_OFFSET, ENV_DECLARATIVE_TAG,
+    ENV_TAG_OFFSET, GlobalValueCell, HELPER_COUNT, JIT_GC_PROBE_INTERVAL, JIT_HELPER_COUNTS,
+    JitCallContext, LEAF_CALL_RECORD_SHIFT, LeafCallRecord, LeafInlineInfo,
+    VM_ARRAY_INDEX_STACK_LEN_OFFSET, VM_ASYNC_FOR_OF_STACK_LEN_OFFSET,
+    VM_DESTRUCTURE_STACK_LEN_OFFSET, VM_ENV_STACK_LEN_OFFSET, VM_FOR_IN_STACK_LEN_OFFSET,
+    VM_FOR_OF_BOUNDARIES_LEN_OFFSET, VM_FOR_OF_STACK_LEN_OFFSET, VM_PENDING_LEN_OFFSET,
     VM_STACK_LEN_OFFSET, VM_TRY_STACK_LEN_OFFSET,
 };
 use syntax::ast::{BinaryOp, UnaryOp, UpdateOp};
@@ -3696,6 +3696,36 @@ fn emit_global_read(
     Ok(builder.use_var(value))
 }
 
+/// Load the active `Activation` pointer from the ctx's `activation` field.
+fn act_ptr(builder: &mut FunctionBuilder, ctx: ClifValue) -> ClifValue {
+    builder.ins().load(
+        types::I64,
+        MemFlagsData::new(),
+        ctx,
+        Offset32::new(std::mem::offset_of!(JitCallContext, activation) as i32),
+    )
+}
+
+/// Load an `Activation` field from an activation pointer.
+fn load_act(builder: &mut FunctionBuilder, act: ClifValue, offset: usize) -> ClifValue {
+    builder.ins().load(
+        types::I64,
+        MemFlagsData::new(),
+        act,
+        Offset32::new(offset as i32),
+    )
+}
+
+/// Store an `Activation` field through an activation pointer.
+fn store_act(builder: &mut FunctionBuilder, act: ClifValue, offset: usize, value: ClifValue) {
+    builder.ins().store(
+        MemFlagsData::new(),
+        value,
+        act,
+        Offset32::new(offset as i32),
+    );
+}
+
 /// The lifted depth-0 context-slot read: an inline walk of the live capture
 /// context (the mirror of the per-step `emit_context_slot_read`), declining to
 /// the shared env helper for any record the walk cannot serve.
@@ -3722,12 +3752,8 @@ fn emit_context_read(
         builder.ins().brif(has_vm, look, &[], slow, &[]);
         builder.seal_block(look);
         builder.switch_to_block(look);
-        let body = builder.ins().load(
-            types::I64,
-            MemFlagsData::new(),
-            vm,
-            Offset32::new(VM_BODY_CONTEXT_OFFSET as i32),
-        );
+        let act = act_ptr(builder, abi.vm);
+        let body = load_act(builder, act, ACT_BODY_CONTEXT_OFFSET);
         let present = builder.ins().icmp_imm_u(IntCC::NotEqual, body, 0);
         let probe = builder.create_block();
         builder.ins().brif(present, probe, &[], slow, &[]);
@@ -6624,18 +6650,9 @@ fn emit_env_leaf_fast(
     let fast = builder.create_block();
     builder.ins().brif(ok, fast, &[], slow, &[]);
     builder.switch_to_block(fast);
-    let saved_body = builder.ins().load(
-        types::I64,
-        MemFlagsData::new(),
-        vm_ptr,
-        Offset32::new(VM_BODY_CONTEXT_OFFSET as i32),
-    );
-    let saved_lex = builder.ins().load(
-        types::I64,
-        MemFlagsData::new(),
-        vm_ptr,
-        Offset32::new(VM_LEXICAL_ENV_OFFSET as i32),
-    );
+    let act = act_ptr(builder, abi.vm);
+    let saved_body = load_act(builder, act, ACT_BODY_CONTEXT_OFFSET);
+    let saved_lex = load_act(builder, act, ACT_LEXICAL_ENV_OFFSET);
     let saved_stack = builder.ins().load(
         types::I64,
         MemFlagsData::new(),
@@ -6650,36 +6667,16 @@ fn emit_env_leaf_fast(
     );
     let needs_env = builder.ins().icmp_imm_u(IntCC::NotEqual, needs_env, 0);
     let new_lex = builder.ins().select(needs_env, env, saved_lex);
-    builder.ins().store(
-        MemFlagsData::new(),
-        env,
-        vm_ptr,
-        Offset32::new(VM_BODY_CONTEXT_OFFSET as i32),
-    );
-    builder.ins().store(
-        MemFlagsData::new(),
-        new_lex,
-        vm_ptr,
-        Offset32::new(VM_LEXICAL_ENV_OFFSET as i32),
-    );
+    store_act(builder, act, ACT_BODY_CONTEXT_OFFSET, env);
+    store_act(builder, act, ACT_LEXICAL_ENV_OFFSET, new_lex);
     let frame_bytes = builder.ins().imul_imm_s(frame_size_64, 8);
     let stack_ptr = builder.ins().iadd(args_ptr, frame_bytes);
     let inst = builder
         .ins()
         .call_indirect(abi.sig_entry, entry, &[args_ptr, stack_ptr, abi.vm]);
     let result = builder.func.dfg.inst_results(inst)[0];
-    builder.ins().store(
-        MemFlagsData::new(),
-        saved_body,
-        vm_ptr,
-        Offset32::new(VM_BODY_CONTEXT_OFFSET as i32),
-    );
-    builder.ins().store(
-        MemFlagsData::new(),
-        saved_lex,
-        vm_ptr,
-        Offset32::new(VM_LEXICAL_ENV_OFFSET as i32),
-    );
+    store_act(builder, act, ACT_BODY_CONTEXT_OFFSET, saved_body);
+    store_act(builder, act, ACT_LEXICAL_ENV_OFFSET, saved_lex);
     restore_stack_len(builder, vm_ptr, VM_STACK_LEN_OFFSET, saved_stack);
     restore_stack_len(
         builder,
@@ -7254,13 +7251,9 @@ fn emit_guard(
     let ret = builder.create_block();
     builder.ins().brif(has_vm, store, &[], ret, &[]);
     builder.switch_to_block(store);
+    let act = act_ptr(builder, abi.vm);
     let ip = builder.ins().iconst(types::I64, step as i64);
-    builder.ins().store(
-        MemFlagsData::new(),
-        ip,
-        vm,
-        Offset32::new(VM_IP_OFFSET as i32),
-    );
+    store_act(builder, act, ACT_IP_OFFSET, ip);
     // A guard inside a fused register body also names the op to resume the
     // body's program at (`op + 1`, 0 = none). `run_jit_body` transfers it to
     // `Vm::reg_resume`; the interpreter's `RunRegBody` handler then pops the
@@ -7286,12 +7279,7 @@ fn emit_guard(
             abi.frame,
             Offset32::new((slot as i32) * 8),
         );
-        builder.ins().store(
-            MemFlagsData::new(),
-            count,
-            vm,
-            Offset32::new(VM_LOOP_COUNTER_OFFSET as i32),
-        );
+        store_act(builder, act, ACT_LOOP_COUNTER_OFFSET, count);
     }
     builder.ins().jump(ret, &[]);
     builder.seal_block(store);
@@ -7330,19 +7318,10 @@ fn emit_completion_store(
     let skip = builder.create_block();
     builder.ins().brif(has_vm, store, &[], skip, &[]);
     builder.switch_to_block(store);
-    builder.ins().store(
-        MemFlagsData::new(),
-        value,
-        vm,
-        Offset32::new(VM_COMPLETION_OFFSET as i32),
-    );
+    let act = act_ptr(builder, ctx);
+    store_act(builder, act, ACT_COMPLETION_OFFSET, value);
     let empty = builder.ins().iconst(types::I8, is_empty as i64);
-    builder.ins().store(
-        MemFlagsData::new(),
-        empty,
-        vm,
-        Offset32::new(VM_COMPLETION_IS_EMPTY_OFFSET as i32),
-    );
+    store_act(builder, act, ACT_COMPLETION_IS_EMPTY_OFFSET, empty);
     builder.ins().jump(skip, &[]);
     builder.seal_block(store);
     builder.switch_to_block(skip);
@@ -8140,6 +8119,7 @@ mod tests {
             error: None,
             agent: std::ptr::null_mut(),
             vm: std::ptr::null_mut(),
+            activation: std::ptr::null_mut(),
             global_object: std::ptr::null_mut(),
             global_bits: 0,
             global_value_cells: std::ptr::null_mut(),

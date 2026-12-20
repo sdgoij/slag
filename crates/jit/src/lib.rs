@@ -1157,6 +1157,7 @@ mod tests {
             error: None,
             agent: std::ptr::null_mut(),
             vm: std::ptr::null_mut(),
+            activation: std::ptr::null_mut(),
             global_object: std::ptr::null_mut(),
             global_bits: 0,
             global_value_cells: std::ptr::null_mut(),
@@ -1277,11 +1278,13 @@ mod tests {
         }
         let mut frame = vec![0u64; 1];
         let mut stack = vec![0u64; 65];
+        let activation = vm.activation_ptr();
         let mut ctx = runtime::jit::JitCallContext {
             pending: false,
             error: None,
             agent: &mut agent as *mut runtime::Agent,
             vm: &mut vm as *mut runtime::ir::Vm,
+            activation,
             global_object: std::ptr::null_mut(),
             global_bits: 0,
             global_value_cells: std::ptr::null_mut(),
@@ -1731,6 +1734,7 @@ mod tests {
             error: None,
             agent: std::ptr::null_mut(),
             vm: std::ptr::null_mut(),
+            activation: std::ptr::null_mut(),
             global_object: std::ptr::null_mut(),
             global_bits: 0,
             global_value_cells: std::ptr::null_mut(),
@@ -2053,6 +2057,7 @@ mod tests {
             error: None,
             agent: std::ptr::null_mut(),
             vm: std::ptr::null_mut(),
+            activation: std::ptr::null_mut(),
             global_object: std::ptr::null_mut(),
             global_bits: 0,
             global_value_cells: std::ptr::null_mut(),
@@ -2160,6 +2165,7 @@ mod tests {
             error: None,
             agent: std::ptr::null_mut(),
             vm: std::ptr::null_mut(),
+            activation: std::ptr::null_mut(),
             global_object: std::ptr::null_mut(),
             global_bits: 0,
             global_value_cells: std::ptr::null_mut(),
@@ -13574,6 +13580,7 @@ run(); run(); run(); run(); run(); run(); run(); run(); run();";
             error: None,
             agent: std::ptr::null_mut(),
             vm: std::ptr::null_mut(),
+            activation: std::ptr::null_mut(),
             global_object: std::ptr::null_mut(),
             global_bits: 0,
             global_value_cells: std::ptr::null_mut(),
