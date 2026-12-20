@@ -3480,16 +3480,13 @@ impl JsObject {
         let len_ord = map.find(&length_key())?;
         let mapped = slots.is_mapped();
         if self.props_deferred.get() {
-            if !self.properties.is_empty() || map.descriptor_count() > INLINE_FIELDS {
+            if !self.properties.is_empty() {
                 return None;
             }
             if !map.attrs_at(len_ord).is_some_and(|attrs| attrs.writable()) {
                 return None;
             }
-            let length_value = self.in_fields.get(len_ord)?.get();
-            if length_value.is_uninitialized() {
-                return None;
-            }
+            let length_value = self.slot_value(len_ord)?;
             let length = arguments_fast_length(length_value)?;
             if length != len_ord {
                 return None;
@@ -3657,13 +3654,9 @@ impl JsObject {
         match storage {
             ArgumentsFastStorage::DeferredFields => {
                 for index in 0..length {
-                    let Some(field) = self.in_fields.get(index) else {
+                    let Some(value) = self.slot_value(index) else {
                         return false;
                     };
-                    let value = field.get();
-                    if value.is_uninitialized() {
-                        return false;
-                    }
                     out.push(value);
                 }
                 true
@@ -5862,23 +5855,16 @@ impl JsObject {
                     return Some((Some(ord), writable));
                 }
                 self.materialize_properties();
-            } else if !matches!(self.kind, ObjectKind::Arguments(_))
-                || map.descriptor_count() < INLINE_FIELDS
-            {
-                if let Some((_, ordinal)) = self.map_add_property_cell_at_ref(key, attrs) {
-                    // The fork placed the new descriptor at the parent's
-                    // descriptor count; write the value into the slot it assigned.
-                    // `map_add_property_cell_at` already bumped the generation.
-                    self.set_slot_value(ordinal, value);
-                    self.props_deferred.set(true);
-                    return Some((Some(ordinal), writable));
-                }
+            } else if let Some((_, ordinal)) = self.map_add_property_cell_at_ref(key, attrs) {
+                // The fork placed the new descriptor at the parent's
+                // descriptor count; write the value into the slot it assigned.
+                // `map_add_property_cell_at` already bumped the generation.
+                self.set_slot_value(ordinal, value);
+                self.props_deferred.set(true);
+                return Some((Some(ordinal), writable));
+            } else {
                 // The map could not fork (a shared-handle mutation limit):
                 // fall through to the standard append with the flag clear.
-                self.materialize_properties();
-            } else {
-                // Arguments objects keep the vector spill at the inline cap
-                // until their fast-state consumers read slot values.
                 self.materialize_properties();
             }
         }
@@ -11348,19 +11334,19 @@ mod tests {
                     assert_eq!(map_count, 7);
                 }
                 5 => {
-                    assert!(!args.props_deferred.get());
+                    assert!(args.props_deferred.get());
+                    assert!(args.properties.is_empty());
                     assert_eq!(map_count, 8);
-                    assert_eq!(args.properties.borrow().len(), 8);
                 }
                 6 => {
-                    assert!(!args.props_deferred.get());
+                    assert!(args.props_deferred.get());
+                    assert!(args.properties.is_empty());
                     assert_eq!(map_count, 9);
-                    assert_eq!(args.properties.borrow().len(), 9);
                 }
                 7 => {
-                    assert!(!args.props_deferred.get());
+                    assert!(args.props_deferred.get());
+                    assert!(args.properties.is_empty());
                     assert_eq!(map_count, 10);
-                    assert_eq!(args.properties.borrow().len(), 10);
                 }
                 _ => unreachable!(),
             }
@@ -11394,7 +11380,8 @@ mod tests {
                 false,
                 true
             ));
-            assert!(!args.props_deferred.get());
+            assert!(args.props_deferred.get());
+            assert!(args.properties.is_empty());
             args
         };
         let changed = materialized();
