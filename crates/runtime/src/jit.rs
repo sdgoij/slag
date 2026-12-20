@@ -9806,6 +9806,16 @@ pub(crate) fn run_jit_resume(
     resume: crate::ir::Resume,
     suspended_at_delegate: bool,
 ) -> Result<JitRunOutcome, JsError> {
+    // A normal resume of a pending async-dispose continuation must go through
+    // the interpreter's `Vm::run`, which drives the disposal; certified bodies
+    // reject `using`, so this is a defensive gate only.
+    if matches!(resume, crate::ir::Resume::Normal(_))
+        && vm
+            .cold()
+            .is_some_and(|cold| cold.pending_disposal.is_some())
+    {
+        return Ok(JitRunOutcome::Interp);
+    }
     let Some(hook) = agent.jit_hook else {
         return Ok(JitRunOutcome::Interp);
     };

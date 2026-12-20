@@ -260,7 +260,7 @@ pub fn call_generator(
         params,
         body,
         is_async,
-        certified_body,
+        ir,
     ) = {
         let data = agent.ecma_function(&function.id()).ok_or_else(|| {
             JsError::new(
@@ -268,7 +268,7 @@ pub fn call_generator(
                 "Function body is not registered".into(),
             )
         })?;
-        let certified_body = data.ir.as_ref().is_some_and(|ir| ir.scope.is_some());
+        let ir = data.ir.clone();
         (
             data.environment,
             data.this_mode,
@@ -279,9 +279,10 @@ pub fn call_generator(
             data.params.clone(),
             data.body.clone(),
             data.is_async,
-            certified_body,
+            ir,
         )
     };
+    let certified_body = ir.as_ref().is_some_and(|ir| ir.scope.is_some());
     let function_value = function.self_value();
     let function_env = crate::env::new_function_environment(
         Some(environment),
@@ -355,7 +356,7 @@ pub fn call_generator(
     // The VM drives the body's lexical environment (the one
     // function_declaration_instantiation installed on the running context),
     // so body-level let/const bindings are reachable.
-    let instantiated_context = agent
+    let mut instantiated_context = agent
         .roots
         .execution_context_stack
         .last()
@@ -366,6 +367,23 @@ pub fn call_generator(
     // The popped context leaves the execution stack, so nothing else roots the
     // instantiated environment until `GeneratorState` is inserted below.
     call_roots.root(&instantiated_context);
+    // A certified body runs against the closure's [[Environment]] (mirroring
+    // `call_async_function`): its capture context when the body captures
+    // bindings, else the closure environment itself. Build it here while the
+    // call's arguments are at hand, and keep the saved context on it so
+    // closures the body creates capture the right [[Environment]].
+    let runtime_env = if let Some(scope) = ir.as_ref().and_then(|ir| ir.scope.as_ref()) {
+        let capture = match scope.new_body_context(&environment, args)? {
+            Some(capture) => capture,
+            None => environment,
+        };
+        call_roots.root(&capture);
+        instantiated_context.lexical_environment = capture;
+        instantiated_context.variable_environment = capture;
+        capture
+    } else {
+        body_env
+    };
 
     let proto_value = crate::context::get_property(
         agent,
@@ -408,7 +426,7 @@ pub fn call_generator(
     // instead of an owned Vec. The env path bound its parameters at call time
     // and defers Vm creation.
     let vm = if certified_body {
-        let mut vm = Vm::new(body_env, strict);
+        let mut vm = Vm::new(runtime_env, strict);
         vm.set_legacy_call_args(args);
         Some(Box::new(vm))
     } else {
@@ -424,7 +442,7 @@ pub fn call_generator(
             context: Some(instantiated_context),
             function: Value::Function(*function),
             realm,
-            body_env: Some(body_env),
+            body_env: Some(runtime_env),
             this_value: bound_this.unwrap_or(Value::Undefined),
         })),
     );
@@ -652,33 +670,21 @@ fn start_body(
     let outcome = {
         let vm = state.vm.as_mut().expect("vm set");
         if let Some(scope) = body.scope.as_ref() {
-            // A certified body: the capture context (holding the body's
-            // captured bindings — the per-iteration machinery copies fresh
-            // head bindings from it) replaces the instantiated env as the
-            // Vm's env AND the saved context's lexical environment, so
-            // closures created in the body capture it (mirroring
-            // `ordinary_call`). The fallback when the body captures nothing
-            // is the closure's [[Environment]] — a nested closure's
-            // `LoadContextSlot` at outer-chain depth 0 resolves through it
-            // (the instantiated `state.body_env` would be a Function env
-            // for a strict generator — the Cut 58 crash).
+            // A certified body: the call-time capture context (or the
+            // closure environment when nothing is captured) is installed on
+            // the Vm's body context, lexical env, and env stack base, so
+            // closures created in the body capture it and a try/per-iteration
+            // unwind restores to it rather than to the stale instantiated
+            // function env.
+            vm.activation.body_context = Some(body_env);
+            vm.activation.lexical_env = body_env;
+            vm.env_stack.reset(body_env);
             let (arg_base, argc) = match vm.activation.legacy_args {
                 crate::frame::FrameArgsLoc::Stack { base, count } => {
                     (base as usize, count as usize)
                 }
                 crate::frame::FrameArgsLoc::None => (0, 0),
             };
-            let capture = match scope
-                .new_body_context(&data.environment, &vm.stack[arg_base..arg_base + argc])?
-            {
-                Some(capture) => capture,
-                None => data.environment,
-            };
-            vm.activation.body_context = Some(capture);
-            vm.activation.lexical_env = capture;
-            if let Some(context) = state.context.as_mut() {
-                context.lexical_environment = capture;
-            }
             // Fill the frame (params from the call-time argument block on
             // the stack, the this slot), then run the compiled machine code
             // (looping on tail replacements).
@@ -1312,5 +1318,96 @@ mod tests {
             value,
             Value::String(Handle::new(JsString::from_utf8("0,0,1")))
         );
+    }
+
+    fn str_value(text: &str) -> Value {
+        Value::String(Handle::new(JsString::from_utf8(text)))
+    }
+
+    #[test]
+    fn generator_capture_context_orders_slots_independently_of_the_function_env() {
+        // A certified generator body's capture context holds only the captured
+        // bindings, in slot order; the instantiated function env has the
+        // parameters and body lexicals in a different layout. Closures created
+        // in the body and the body's own context-slot reads must use the
+        // capture context, not the function env.
+        let value = run(
+            "function* g(a, b) { let y = 10; yield () => b + y; yield () => a + y; return () => a + b + y; } \
+             var it = g(1, 2); \
+             var fb = it.next().value; \
+             var fa = it.next().value; \
+             var fr = it.next().value; \
+             var done = it.next().done; \
+             fb() + ',' + fa() + ',' + fr() + ',' + done",
+        )
+        .unwrap();
+        assert_eq!(value, str_value("12,11,13,true"));
+    }
+
+    #[test]
+    fn generator_captured_let_stays_in_tdz_until_initialized() {
+        let value = run(
+            "function* g() { yield () => y; let y = 5; yield () => y; } \
+             var it = g(); \
+             var before = it.next().value; \
+             var tdz = false; \
+             try { before(); } catch (e) { tdz = e instanceof ReferenceError; } \
+             var after = it.next().value; \
+             after() + ',' + tdz",
+        )
+        .unwrap();
+        assert_eq!(value, str_value("5,true"));
+    }
+
+    #[test]
+    fn generator_mutated_captured_binding_is_shared_across_yields() {
+        let value = run(
+            "function* g() { let n = 0; const read = () => n; yield read; n += 5; yield read; n = 9; yield read; } \
+             var it = g(); \
+             var read = it.next().value; \
+             var a = read(); \
+             it.next(); \
+             var b = read(); \
+             it.next(); \
+             var c = read(); \
+             a + ',' + b + ',' + c",
+        )
+        .unwrap();
+        assert_eq!(value, str_value("0,5,9"));
+    }
+
+    #[test]
+    fn generator_captured_closure_after_try_finally_and_per_iteration_loop() {
+        // The try's env restore and the loop's per-iteration environments must
+        // unwind back to the capture context, not to the instantiated body
+        // env the Vm's env stack was seeded with.
+        let value = run("function* g(a, b) { \
+               let y = 10; \
+               try { \
+                 for (let i = 0; i < 2; i++) { yield () => i; } \
+               } finally { y += 1; } \
+               yield () => b + y + a; \
+             } \
+             var it = g(1, 2); \
+             var f0 = it.next().value; \
+             var f1 = it.next().value; \
+             var f2 = it.next().value; \
+             f0() + ',' + f1() + ',' + f2()")
+        .unwrap();
+        assert_eq!(value, str_value("0,1,14"));
+    }
+
+    #[test]
+    fn generator_closure_survives_completion_and_capture_env() {
+        let value = run(
+            "function* g(a, b) { let y = 10; yield () => b + y; yield () => a + y; } \
+             var it = g(1, 2); \
+             var f = it.next().value; \
+             it.next(); \
+             var done = it.next().done; \
+             f() + ',' + done",
+        )
+        .unwrap();
+        assert_eq!(value, str_value("12,true"));
     }
 }

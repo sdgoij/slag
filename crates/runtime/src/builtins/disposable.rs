@@ -1657,4 +1657,116 @@ mod tests {
             Value::Boolean(true)
         );
     }
+
+    #[test]
+    fn async_generator_inner_block_disposal_resumes_on_normal_value() {
+        // Leaving an inner block suspends the generator on the first awaited
+        // async-dispose; the normal resume must finish the pending disposal
+        // (the second resource) before the body continues past the block.
+        assert_eq!(
+            settle(concat!(
+                "var log = [];",
+                "async function* g() {",
+                "  {",
+                "    await using x = { async [Symbol.asyncDispose]() { log.push('x'); } };",
+                "    await using y = { async [Symbol.asyncDispose]() { log.push('y'); } };",
+                "    log.push('body');",
+                "  }",
+                "  log.push('after');",
+                "  yield 1;",
+                "}",
+                "(async function () {",
+                "  var it = g(); var r = await it.next();",
+                "  return JSON.stringify([log, r.value, r.done]);",
+                "})()"
+            ))
+            .unwrap(),
+            Value::String(Handle::new(JsString::from_utf8(
+                "[[\"body\",\"y\",\"x\",\"after\"],1,false]"
+            )))
+        );
+    }
+
+    #[test]
+    fn async_generator_inner_block_disposal_error_nests_suppressed_error() {
+        // The rejected async-dispose is folded into the body's throw as a
+        // SuppressedError before the catch runs, and the remaining resource is
+        // still disposed before the catch observes the error.
+        assert_eq!(
+            settle(concat!(
+                "class MyError extends Error {}",
+                "var e1 = new MyError();",
+                "var e2 = new MyError();",
+                "var log = [];",
+                "async function* g() {",
+                "  try {",
+                "    {",
+                "      await using x = { async [Symbol.asyncDispose]() { log.push('x'); } };",
+                "      await using y = { async [Symbol.asyncDispose]() { log.push('y'); throw e1; } };",
+                "      throw e2;",
+                "    }",
+                "  } catch (e) {",
+                "    return JSON.stringify([log, e instanceof SuppressedError, e.error === e1,",
+                "      e.suppressed === e2]);",
+                "  }",
+                "}",
+                "(async function () { var it = g(); return (await it.next()).value; })()"
+            ))
+            .unwrap(),
+            Value::String(Handle::new(JsString::from_utf8(
+                "[[\"y\",\"x\"],true,true,true]"
+            )))
+        );
+    }
+
+    #[test]
+    fn async_generator_await_using_inside_loop_resumes_each_iteration() {
+        assert_eq!(
+            settle(concat!(
+                "var log = [];",
+                "async function* g() {",
+                "  for (let i = 0; i < 2; i++) {",
+                "    await using x = { async [Symbol.asyncDispose]() { log.push('d1' + i); } };",
+                "    await using y = { async [Symbol.asyncDispose]() { log.push('d2' + i); } };",
+                "    log.push('b' + i);",
+                "  }",
+                "  log.push('end');",
+                "  yield 1;",
+                "}",
+                "(async function () {",
+                "  var it = g(); var r = await it.next();",
+                "  return JSON.stringify([log, r.value]);",
+                "})()"
+            ))
+            .unwrap(),
+            Value::String(Handle::new(JsString::from_utf8(
+                "[[\"b0\",\"d20\",\"d10\",\"b1\",\"d21\",\"d11\",\"end\"],1]"
+            )))
+        );
+    }
+
+    #[test]
+    fn async_function_inner_block_disposal_resumes_on_normal_value() {
+        // Parity for the async-function driver (its resume runs through
+        // `run_abrupt`, which already checks the pending disposal).
+        assert_eq!(
+            settle(concat!(
+                "var log = [];",
+                "async function f() {",
+                "  {",
+                "    await using x = { async [Symbol.asyncDispose]() { log.push('x'); } };",
+                "    await using y = { async [Symbol.asyncDispose]() { log.push('y'); } };",
+                "    log.push('body');",
+                "  }",
+                "  log.push('after');",
+                "  return 1;",
+                "}",
+                "f().then(function (v) { return JSON.stringify([log, v]); })"
+            ))
+            .unwrap(),
+            Value::String(Handle::new(JsString::from_utf8(
+                "[[\"body\",\"y\",\"x\",\"after\"],1]"
+            )))
+        );
+    }
 }

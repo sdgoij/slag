@@ -5481,6 +5481,30 @@ impl Vm {
         body: &CompiledBody,
         resume: Resume,
     ) -> Result<VmOutcome, JsError> {
+        if matches!(resume, Resume::Normal(_))
+            && self
+                .cold()
+                .is_some_and(|cold| cold.pending_disposal.is_some())
+        {
+            let Resume::Normal(value) = resume else {
+                unreachable!()
+            };
+            // The awaited async-dispose settled: keep driving the scope
+            // disposal. Root the Vm for the duration because disposal calls
+            // user code and allocates before `run_inner` would register it,
+            // and the async-generator driver takes its Vm out of the state.
+            ACTIVE_RUNS.with(|stack| {
+                stack.borrow_mut().push(ActiveRun {
+                    vm: self as *const Vm,
+                    body: body as *const CompiledBody,
+                });
+            });
+            let result = self.resume_pending_disposal(agent, body, Ok(value));
+            ACTIVE_RUNS.with(|stack| {
+                stack.borrow_mut().pop();
+            });
+            return result;
+        }
         match resume {
             Resume::Normal(value) => self.stack.push(value),
             Resume::Throw(value) => {

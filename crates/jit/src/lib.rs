@@ -9425,6 +9425,35 @@ run(); run(); run(); run(); run(); run(); run(); run(); run();";
     }
 
     #[test]
+    fn installed_jit_generator_captures_its_call_time_environment() {
+        // The certified generator driver builds the capture context at call
+        // time and installs it on the saved context, the Vm activation, and
+        // the env stack, so closures created after a yield see the captured
+        // params/lexicals (not the instantiated function env).
+        let (value, compiled) = with_jit_agent(|agent| {
+            agent
+                .run_script(
+                    "function* g(a, b) { let y = 10; yield () => b + y; yield () => a + y; \
+                       return () => a + b + y; }\n\
+                     var it = g(1, 2);\n\
+                     var fb = it.next().value; var fa = it.next().value; var fr = it.next().value;\n\
+                     var done = it.next().done;\n\
+                     var out = fb() + ',' + fa() + ',' + fr() + ',' + done;\n\
+                     for (var j = 0; j < 6; j++) {\n\
+                       var s = g(j, j + 1); s.next(); s.next(); s.next(); s.next();\n\
+                     }\n\
+                     out;",
+                )
+                .expect("runs")
+        });
+        assert_eq!(
+            value.as_string().map(|s| s.to_string()),
+            Some("12,11,13,true".to_string())
+        );
+        assert!(compiled >= 1, "{compiled} bodies");
+    }
+
+    #[test]
     fn installed_jit_generator_throw_routes_through_the_machinery() {
         // Cut 58: `it.throw(v)` at a plain `yield` resumes with
         // `Resume::Throw` — the machine code's entry routes it through
@@ -9476,6 +9505,42 @@ run(); run(); run(); run(); run(); run(); run(); run(); run();";
         // under Cut 69 the one-shot `.then` callback stays interpreted too
         // (below the promotion threshold) — the async-generator machinery
         // runs correctly either way.
+        assert_eq!(compiled, 0, "{compiled} bodies");
+    }
+
+    #[test]
+    fn installed_jit_async_generator_resumes_pending_disposal() {
+        // An async generator's normal resume through the hook-installed agent
+        // must still drive the pending async-dispose continuation (the async
+        // generator body stays interpreted, so this exercises the same
+        // `Vm::run` path the interpreter uses).
+        let (value, compiled) = with_jit_agent(|agent| {
+            runtime::jit::force_lazy_compilation_for_tests();
+            agent
+                .run_script(
+                    "var log = []; var result = 'pending';\n\
+                     async function* g() {\n\
+                       {\n\
+                         await using x = { async [Symbol.asyncDispose]() { log.push('x'); } };\n\
+                         await using y = { async [Symbol.asyncDispose]() { log.push('y'); } };\n\
+                         log.push('body');\n\
+                       }\n\
+                       log.push('after');\n\
+                       yield 1;\n\
+                     }\n\
+                     (async function () {\n\
+                       var it = g(); var r = await it.next();\n\
+                       result = JSON.stringify([log, r.value]);\n\
+                     })();",
+                )
+                .expect("runs");
+            agent.run_jobs().expect("jobs");
+            agent.run_script("result").expect("reads")
+        });
+        assert_eq!(
+            value.as_string().map(|s| s.to_string()),
+            Some("[[\"body\",\"y\",\"x\",\"after\"],1]".to_string())
+        );
         assert_eq!(compiled, 0, "{compiled} bodies");
     }
 
