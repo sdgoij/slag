@@ -55,10 +55,6 @@ pub struct GeneratorState {
     /// step 1), and the VM runs against this environment on the first
     /// `next()`.
     pub body_env: Option<EnvRef>,
-    /// Cut 58: the generator call's arguments — a certified body's frame
-    /// slots (params, this slot) are filled from them at the first `next()`
-    /// (the env path binds them at call time).
-    pub args: Vec<Value>,
     /// Cut 58: the OrdinaryCallBindThis result (see `call_generator`).
     pub this_value: Value,
 }
@@ -70,7 +66,6 @@ impl Trace for GeneratorState {
         self.function.trace(visit);
         self.realm.trace(visit);
         self.body_env.trace(visit);
-        self.args.trace(visit);
         self.this_value.trace(visit);
         // The compiled body's steps embed literal `Value`s; while suspended
         // at a yield the body is no longer in the active-run stack, so the
@@ -263,6 +258,7 @@ pub fn call_generator(
         params,
         body,
         is_async,
+        certified_body,
     ) = {
         let data = agent.ecma_function(&function.id()).ok_or_else(|| {
             JsError::new(
@@ -270,6 +266,7 @@ pub fn call_generator(
                 "Function body is not registered".into(),
             )
         })?;
+        let certified_body = data.ir.as_ref().is_some_and(|ir| ir.scope.is_some());
         (
             data.environment,
             data.this_mode,
@@ -280,6 +277,7 @@ pub fn call_generator(
             data.params.clone(),
             data.body.clone(),
             data.is_async,
+            certified_body,
         )
     };
     let function_value = function.self_value();
@@ -403,18 +401,28 @@ pub fn call_generator(
     proto_roots.root_value(proto_value);
     let object = JsObject::ordinary_object_create(Some(proto));
     let object_value = Value::Object(object);
+    // A certified body's frame slots are filled from the call arguments at
+    // the first `next()`, so carry them on the suspended VM's value stack
+    // instead of an owned Vec. The env path bound its parameters at call time
+    // and defers Vm creation.
+    let vm = if certified_body {
+        let mut vm = Vm::new(body_env, strict);
+        vm.set_legacy_call_args(args);
+        Some(vm)
+    } else {
+        None
+    };
     agent.roots.generators.borrow_mut().insert(
         object.id(),
         Rc::new(RefCell::new(GeneratorState {
             flag: GeneratorFlag::SuspendedStart,
             object_addr: object.as_any().addr(),
-            vm: None,
+            vm,
             body: None,
             context: Some(instantiated_context),
             function: Value::Function(*function),
             realm,
             body_env: Some(body_env),
-            args: args.to_vec(),
             this_value: bound_this.unwrap_or(Value::Undefined),
         })),
     );
@@ -571,10 +579,10 @@ fn generator_resume_abrupt(
             };
             state.flag = GeneratorFlag::Completed;
             // The body will never resume: release the environment, the
-            // context and the arguments the suspended start carried.
+            // context and the suspended VM's argument block.
             state.context = None;
             state.body_env = None;
-            state.args.clear();
+            state.vm = None;
             match completion {
                 Resume::Return(value) => iterator_result(agent, value, true),
                 Resume::Throw(value) => Err(JsError::new(
@@ -632,7 +640,10 @@ fn start_body(
         )
     })?;
     agent.roots.execution_context_stack.push(context);
-    let mut vm = Vm::new(body_env, data.strict);
+    let mut vm = match state.vm.take() {
+        Some(vm) => vm,
+        None => Vm::new(body_env, data.strict),
+    };
     vm.activation.current_function = Some(Value::Function(function_handle));
     state.body = Some(body.clone());
     state.vm = Some(vm);
@@ -649,7 +660,15 @@ fn start_body(
             // `LoadContextSlot` at outer-chain depth 0 resolves through it
             // (the instantiated `state.body_env` would be a Function env
             // for a strict generator — the Cut 58 crash).
-            let capture = match scope.new_body_context(&data.environment, &state.args)? {
+            let (arg_base, argc) = match vm.activation.legacy_args {
+                crate::frame::FrameArgsLoc::Stack { base, count } => {
+                    (base as usize, count as usize)
+                }
+                crate::frame::FrameArgsLoc::None => (0, 0),
+            };
+            let capture = match scope
+                .new_body_context(&data.environment, &vm.stack[arg_base..arg_base + argc])?
+            {
                 Some(capture) => capture,
                 None => data.environment,
             };
@@ -658,10 +677,17 @@ fn start_body(
             if let Some(context) = state.context.as_mut() {
                 context.lexical_environment = capture;
             }
-            // Fill the frame (params from the generator call's args, the
-            // this slot), then run the compiled machine code (looping on
-            // tail replacements).
-            vm.setup_certified_frame(scope, &state.args, Some(state.this_value));
+            // Fill the frame (params from the call-time argument block on
+            // the stack, the this slot), then run the compiled machine code
+            // (looping on tail replacements).
+            vm.setup_certified_frame_from_stack(scope, arg_base, argc, Some(state.this_value));
+            if scope.arguments_slot.is_none() {
+                // The argument values are no longer needed and must not pin
+                // stack slots for the generator's whole life: the Vm starts
+                // with only that block on its stack.
+                vm.stack.clear();
+                vm.clear_legacy_call_args();
+            }
             crate::jit::run_jit_body_loop(agent, vm, state.body.as_mut().expect("body set"))
         } else {
             vm.start(agent, &body)
@@ -745,7 +771,6 @@ fn finish_resume(
             state.vm = None;
             state.context = None;
             state.body_env = None;
-            state.args.clear();
             Err(error)
         }
         Ok(outcome) => match outcome {
@@ -808,7 +833,6 @@ fn finish_resume(
                 state.vm = None;
                 state.context = None;
                 state.body_env = None;
-                state.args.clear();
                 let completion = match env {
                     Some(env) => crate::eval::dispose_env_resources(agent, &env, Ok(completion))?,
                     None => completion,

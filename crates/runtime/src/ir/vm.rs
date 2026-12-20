@@ -2415,6 +2415,27 @@ impl Vm {
         }
     }
 
+    /// Fill a certified resumable body's frame from arguments already on
+    /// `vm.stack[base..base + argc]` (the generator call-time argument block).
+    pub(crate) fn setup_certified_frame_from_stack(
+        &mut self,
+        scope: &ScopeInfo,
+        base: usize,
+        argc: usize,
+        this_value: Option<Value>,
+    ) {
+        if scope.frame_size > 0 {
+            let frame = {
+                let args = &self.stack[base..base + argc];
+                leaf_frame(scope, args)
+            };
+            self.frame = frame;
+        }
+        if let (Some(slot), Some(this_value)) = (scope.this_slot, this_value) {
+            self.frame_set(slot, this_value);
+        }
+    }
+
     /// The active frame slot: an installed stack frame addressed through
     /// `Frame` (`base`/`len`/`offset`), else the legacy local-slot buffer with
     /// `legacy_frame_offset`. A `CallerSlots` register leaf sets the offset so
