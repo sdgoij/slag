@@ -9454,6 +9454,220 @@ run(); run(); run(); run(); run(); run(); run(); run(); run();";
     }
 
     #[test]
+    fn installed_jit_generator_carved_frame_resumes_in_jit_and_interpreter() {
+        // JIT-start then interpreter-resume: the suspended carved frame
+        // (locals, this, arguments) must resume through `Vm::run` after a
+        // hot generator body suspends.
+        let (value, compiled) = with_jit_agent(|agent| {
+            agent
+                .run_script(
+                    "function* g(a, b) { \
+                       let local = { sum: a + b }; \
+                       let first = yield this.tag + ':' + local.sum + ':' + arguments.length; \
+                       return this.tag + ':' + local.sum + ':' + arguments[1] + ':' + first; \
+                     } \
+                     for (var j = 0; j < 16; j++) { \
+                       var w = g.call({ tag: 'W' }, 1, 2); w.next(); w.next(3); \
+                     } \
+                     var it = g.call({ tag: 'T' }, 1, 2); \
+                     var first = it.next();",
+                )
+                .expect("warm and suspend");
+            agent.jit_hook = None;
+            agent
+                .run_script(
+                    "var second = it.next(9); \
+                     first.value + '|' + second.value + '|' + second.done;",
+                )
+                .expect("interpreter resume")
+        });
+        assert_eq!(
+            value.as_string().map(|s| s.to_string()),
+            Some("T:3:2|T:3:2:9|true".to_string())
+        );
+        assert!(compiled >= 1, "{compiled} bodies");
+    }
+
+    #[test]
+    fn installed_jit_generator_resumes_compiled_after_interpreter_start() {
+        // Interpreter-start then JIT-resume: the body compiles on the resume
+        // and the compiled machine code re-enters the carved suspended frame.
+        let (value, compiled) = with_jit_agent(|agent| {
+            let hook = agent.jit_hook;
+            agent.jit_hook = None;
+            agent
+                .run_script(
+                    "function* g(a, b) { \
+                       let local = { sum: a + b }; \
+                       let first = yield this.tag + ':' + local.sum + ':' + arguments.length; \
+                       return this.tag + ':' + local.sum + ':' + arguments[1] + ':' + first; \
+                     } \
+                     var it = g.call({ tag: 'T' }, 1, 2); \
+                     var first = it.next();",
+                )
+                .expect("interpreter start");
+            agent.jit_hook = hook;
+            agent
+                .run_script(
+                    "var second = it.next(9); \
+                     first.value + '|' + second.value + '|' + second.done;",
+                )
+                .expect("jit resume")
+        });
+        assert_eq!(
+            value.as_string().map(|s| s.to_string()),
+            Some("T:3:2|T:3:2:9|true".to_string())
+        );
+        assert!(compiled >= 1, "{compiled} bodies");
+    }
+
+    #[test]
+    fn installed_jit_async_carved_frame_resumes_in_jit_and_interpreter() {
+        // JIT-start then interpreter-resume after warming the async body.
+        let (value, compiled) = with_jit_agent(|agent| {
+            agent
+                .run_script(
+                    "var out = ''; \
+                     async function f(a, b) { \
+                       let local = { sum: a + b }; \
+                       let r = await 1; \
+                       let s = await (r + 1); \
+                       return this.tag + ':' + local.sum + ':' + arguments[1] + ':' + s; \
+                     } \
+                     var warm = []; \
+                     for (var j = 0; j < 16; j++) { warm.push(f.call({ tag: 'W' }, 1, 2)); }",
+                )
+                .expect("warm");
+            agent.run_jobs().expect("warm jobs");
+            agent
+                .run_script(
+                    "var result = 'pending'; \
+                     f.call({ tag: 'T' }, 1, 3).then(function (v) { result = v; });",
+                )
+                .expect("start final");
+            agent.jit_hook = None;
+            agent.run_jobs().expect("interpreter resume");
+            agent.run_script("result").expect("reads")
+        });
+        assert_eq!(
+            value.as_string().map(|s| s.to_string()),
+            Some("T:4:3:2".to_string())
+        );
+        assert!(compiled >= 1, "{compiled} bodies");
+    }
+
+    #[test]
+    fn installed_jit_async_resumes_compiled_after_interpreter_start() {
+        // Interpreter-start then JIT-resume: the suspended carved frame is
+        // resumed by the compiled entry.
+        let (value, compiled) = with_jit_agent(|agent| {
+            let hook = agent.jit_hook;
+            agent.jit_hook = None;
+            agent
+                .run_script(
+                    "async function f(a, b) { \
+                       let local = { sum: a + b }; \
+                       let r = await 1; \
+                       let s = await (r + 1); \
+                       return this.tag + ':' + local.sum + ':' + arguments[1] + ':' + s; \
+                     } \
+                     var result = 'pending'; \
+                     f.call({ tag: 'T' }, 1, 3).then(function (v) { result = v; });",
+                )
+                .expect("interpreter start");
+            agent.jit_hook = hook;
+            agent.run_jobs().expect("jit resumes");
+            agent.run_script("result").expect("reads")
+        });
+        assert_eq!(
+            value.as_string().map(|s| s.to_string()),
+            Some("T:4:3:2".to_string())
+        );
+        assert!(compiled >= 1, "{compiled} bodies");
+    }
+
+    #[test]
+    fn installed_jit_resumable_carved_frames_match_the_interpreter() {
+        let source = "var out = ''; \
+             function* g(a, b) { \
+               let local = { sum: a + b }; \
+               let first = yield this.tag + ':' + local.sum + ':' + arguments.length + ':' + arguments[0]; \
+               return this.tag + ':' + local.sum + ':' + arguments[1] + ':' + first; \
+             } \
+             var it = g.call({ tag: 'T' }, 1, 2); \
+             out += it.next().value + '|'; \
+             out += it.next(9).value + ';'; \
+             async function f(a, b) { \
+               let local = { sum: a + b }; \
+               let r = await 1; \
+               let s = await (r + 1); \
+               return this.tag + ':' + local.sum + ':' + arguments[1] + ':' + s; \
+             } \
+             var result = 'pending'; \
+             f.call({ tag: 'U' }, 3, 4).then(function (v) { result = v; });";
+        let interp = {
+            let mut agent = runtime::Agent::new();
+            agent.initialize_host_defined_realm().expect("realm");
+            agent.run_script(source).expect("interp runs");
+            agent.run_jobs().expect("jobs");
+            agent.run_script("out + result").expect("reads")
+        };
+        let (value, compiled) = with_jit_agent(|agent| {
+            agent.run_script(source).expect("jit runs");
+            agent.run_jobs().expect("jobs");
+            agent.run_script("out + result").expect("reads")
+        });
+        assert_eq!(
+            value, interp,
+            "the resumable frames must match the interpreter"
+        );
+        assert_eq!(
+            value.as_string().map(|s| s.to_string()),
+            Some("T:3:2:1|T:3:2:9;U:7:4:2".to_string())
+        );
+        assert!(compiled >= 1, "{compiled} bodies");
+    }
+
+    #[test]
+    fn installed_jit_resumable_carved_frames_survive_gc_stress() {
+        let (value, compiled) = with_jit_agent(|agent| {
+            agent.set_gc_stress(true);
+            agent
+                .run_script(
+                    "var out = ''; \
+                     async function f(a) { \
+                       let local = { tag: 'L' + a }; \
+                       await 1; \
+                       var junk = []; \
+                       for (var i = 0; i < 8; i++) { junk.push({ i: i }); } \
+                       await 2; \
+                       out = local.tag + ':' + this.tag + ':' + arguments[1].v + ':' + arguments[0]; \
+                     } \
+                     function* g(a) { \
+                       let local = { tag: 'G' + a }; \
+                       yield 1; \
+                       var junk = []; \
+                       for (var i = 0; i < 8; i++) { junk.push({ i: i }); } \
+                       return local.tag + ':' + this.tag + ':' + arguments[1].v + ':' + arguments[0]; \
+                     } \
+                     var p = f.call({ tag: 'T' }, 'A', { v: 'B' }); \
+                     var it = g.call({ tag: 'T' }, 'C', { v: 'D' }); \
+                     it.next();",
+                )
+                .expect("start");
+            agent.run_jobs().expect("jobs");
+            agent
+                .run_script("out + '|' + it.next().value")
+                .expect("reads")
+        });
+        assert_eq!(
+            value.as_string().map(|s| s.to_string()),
+            Some("LA:T:B:A|GC:T:D:C".to_string())
+        );
+        assert!(compiled >= 2, "{compiled} bodies");
+    }
+
+    #[test]
     fn installed_jit_generator_throw_routes_through_the_machinery() {
         // Cut 58: `it.throw(v)` at a plain `yield` resumes with
         // `Resume::Throw` — the machine code's entry routes it through

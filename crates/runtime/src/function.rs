@@ -4496,7 +4496,7 @@ pub(crate) fn run_compiled_body_on(
     // frame (C3.2) skips the whole setup too.
     if !frame_prepared && let Some(scope) = &ir.scope {
         let _p = phases::call_enter(phases::CALL_SETUP);
-        vm.setup_certified_frame(scope, args, this_value);
+        vm.setup_certified_frame(scope, args, this_value)?;
     }
     // The JIT path (when installed): the general path runs certified bodies
     // that may contain calls (leaf bodies never do — `steps_are_leaf`

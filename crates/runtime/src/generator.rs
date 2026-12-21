@@ -729,17 +729,10 @@ fn start_body(
                 }
                 crate::frame::FrameArgsLoc::None => (0, 0),
             };
-            // Fill the frame (params from the call-time argument block on
+            // Carve the frame (params from the call-time argument block on
             // the stack, the this slot), then run the compiled machine code
             // (looping on tail replacements).
-            vm.setup_certified_frame_from_stack(scope, arg_base, argc, Some(state.this_value));
-            if scope.arguments_slot.is_none() {
-                // The argument values are no longer needed and must not pin
-                // stack slots for the generator's whole life: the Vm starts
-                // with only that block on its stack.
-                vm.stack.clear();
-                vm.clear_legacy_call_args();
-            }
+            vm.setup_certified_frame_from_stack(scope, arg_base, argc, Some(state.this_value))?;
             crate::jit::run_jit_body_loop(agent, vm, state.body.as_mut().expect("body set"))
         } else {
             vm.start(agent, &body)
@@ -1572,5 +1565,128 @@ mod tests {
         )
         .unwrap();
         assert_eq!(value, str_value("12,true"));
+    }
+
+    #[test]
+    fn generator_suspended_frame_is_carved_with_args_across_yields() {
+        let mut agent = Agent::new();
+        agent.initialize_host_defined_realm().unwrap();
+        agent
+            .run_script(
+                "function* g(a, b) { \
+                   let local = { sum: a + b }; \
+                   let first = yield [this.tag, local.sum, arguments.length, arguments[0]]; \
+                   let second = yield local.sum + this.n + first; \
+                   return this.tag + ':' + local.sum + ':' + arguments[1] + ':' + second; \
+                 } \
+                 var it = g.call({ tag: 'T', n: 10 }, 1, 2); \
+                 var first = it.next();",
+            )
+            .unwrap();
+        let it = agent.run_script("it").unwrap();
+        let ValueKind::Object(obj) = it.kind() else {
+            panic!("generator is not an object");
+        };
+        let state = {
+            let map = agent.roots.generators.borrow();
+            map.get(&obj.id()).cloned().expect("generator state")
+        };
+        let (frame, scope_frame_size, argc) = {
+            let state = state.borrow();
+            let vm = state.vm.as_ref().expect("suspended vm");
+            let frame = *vm.current_frame().expect("suspended frame");
+            let scope = state
+                .body
+                .as_ref()
+                .expect("body")
+                .scope
+                .as_ref()
+                .expect("certified scope");
+            (frame, scope.frame_size, scope.arity)
+        };
+        assert!(
+            !frame.legacy,
+            "the suspended frame is not the legacy SlotFrame"
+        );
+        assert_eq!(frame.offset, 0);
+        assert_eq!(frame.base as usize, argc);
+        assert_eq!(frame.len as usize, scope_frame_size);
+        assert_eq!(
+            frame.args,
+            crate::frame::FrameArgsLoc::Stack {
+                base: 0,
+                count: argc as u32,
+            }
+        );
+        let rest = agent
+            .run_script(
+                "var second = it.next(5); \
+                 var third = it.next(7); \
+                 first.value.join(',') + '|' + second.value + '|' + third.value + '|' + third.done",
+            )
+            .unwrap();
+        assert_eq!(rest, str_value("T,3,2,1|18|T:3:2:7|true"));
+    }
+
+    #[test]
+    fn generator_unobserved_arguments_compacts_the_frame_to_the_stack_bottom() {
+        let mut agent = Agent::new();
+        agent.initialize_host_defined_realm().unwrap();
+        agent
+            .run_script(
+                "function* g(a, b) { let y = a + b; yield y; return y + 1; } \
+                 var it = g(1, 2); var first = it.next();",
+            )
+            .unwrap();
+        let it = agent.run_script("it").unwrap();
+        let ValueKind::Object(obj) = it.kind() else {
+            panic!("generator is not an object");
+        };
+        let state = {
+            let map = agent.roots.generators.borrow();
+            map.get(&obj.id()).cloned().expect("generator state")
+        };
+        let (frame, scope_frame_size, stack_len) = {
+            let state = state.borrow();
+            let vm = state.vm.as_ref().expect("suspended vm");
+            let frame = *vm.current_frame().expect("suspended frame");
+            let scope = state.body.as_ref().expect("body").scope.as_ref().unwrap();
+            (frame, scope.frame_size, vm.stack.len())
+        };
+        assert!(!frame.legacy);
+        assert_eq!(frame.base, 0);
+        assert_eq!(frame.len as usize, scope_frame_size);
+        assert_eq!(frame.args, crate::frame::FrameArgsLoc::None);
+        assert_eq!(stack_len, scope_frame_size);
+        let rest = agent.run_script("it.next().value").unwrap();
+        assert_eq!(rest, Value::Number(4.0));
+    }
+
+    #[test]
+    fn generator_suspended_frame_and_recorded_args_survive_gc_stress() {
+        let mut agent = Agent::new();
+        agent.initialize_host_defined_realm().unwrap();
+        agent.set_gc_stress(true);
+        agent
+            .run_script(
+                "function* g(a) { \
+                   let local = { tag: 'local-' + a }; \
+                   yield 1; \
+                   var junk = []; \
+                   for (var i = 0; i < 16; i++) { junk.push({ i: i, s: 'j' + i }); } \
+                   return local.tag + ':' + this.tag + ':' + arguments[1].v + ':' + arguments[0]; \
+                 } \
+                 var it = g.call({ tag: 'T' }, 'A', { v: 'B' }); \
+                 it.next();",
+            )
+            .unwrap();
+        agent
+            .run_script(
+                "var more = []; \
+                 for (var i = 0; i < 64; i++) { more.push({ i: i, s: 'x' + i }); }",
+            )
+            .unwrap();
+        let result = agent.run_script("it.next().value").unwrap();
+        assert_eq!(result, str_value("local-A:T:B:A"));
     }
 }

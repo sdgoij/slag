@@ -359,7 +359,7 @@ pub fn call_async_function(
                     // compiled machine code (looping on tail replacements).
                     vm.activation.body_context = Some(run_env);
                     if let Some(scope) = &body.scope {
-                        vm.setup_certified_frame(scope, args, bound_this);
+                        vm.setup_certified_frame(scope, args, bound_this)?;
                     }
                     let mut body_rc = body.clone();
                     let result = crate::jit::run_jit_body_loop(agent, vm, &mut body_rc);
@@ -1235,6 +1235,95 @@ mod tests {
         assert_eq!(
             settle("async function f() { return new.target; } f()").unwrap(),
             Value::Undefined
+        );
+    }
+
+    #[test]
+    fn async_suspended_frame_is_carved_with_args_across_awaits() {
+        let mut agent = Agent::new();
+        agent.initialize_host_defined_realm().unwrap();
+        let promise = agent
+            .run_script(
+                "async function f(a, b) { \
+                   let local = { sum: a + b }; \
+                   let r = await 1; \
+                   let s = await (r + 1); \
+                   return this.tag + ':' + local.sum + ':' + arguments[1] + ':' + s; \
+                 } \
+                 f.call({ tag: 'T' }, 1, 2)",
+            )
+            .unwrap();
+        let state = {
+            let map = agent.roots.await_states.borrow();
+            assert_eq!(map.len(), 1, "expected one suspended await state");
+            map.values().next().cloned().expect("await state")
+        };
+        let (frame, scope_frame_size, argc) = {
+            let state = state.borrow();
+            let vm = state.vm.as_ref().expect("suspended vm");
+            let frame = *vm.current_frame().expect("suspended frame");
+            let scope = state.body.scope.as_ref().expect("certified scope");
+            (frame, scope.frame_size, scope.arity)
+        };
+        assert!(
+            !frame.legacy,
+            "the suspended frame is not the legacy SlotFrame"
+        );
+        assert_eq!(frame.offset, 0);
+        assert_eq!(frame.base as usize, argc);
+        assert_eq!(frame.len as usize, scope_frame_size);
+        assert_eq!(
+            frame.args,
+            crate::frame::FrameArgsLoc::Stack {
+                base: 0,
+                count: argc as u32,
+            }
+        );
+        agent.run_jobs().unwrap();
+        let ValueKind::Object(obj) = promise.kind() else {
+            panic!("not a promise");
+        };
+        let data = agent.promise_data(&obj).unwrap();
+        let state = data.borrow();
+        let PromiseState::Fulfilled(value) = state.state else {
+            panic!("promise did not fulfill: {:?}", state.state);
+        };
+        assert_eq!(
+            value,
+            Value::String(Handle::new(JsString::from_utf8("T:3:2:2")))
+        );
+    }
+
+    #[test]
+    fn async_suspended_frame_and_recorded_args_survive_gc_stress() {
+        let mut agent = Agent::new();
+        agent.initialize_host_defined_realm().unwrap();
+        agent.set_gc_stress(true);
+        agent
+            .run_script(
+                "var out = ''; \
+                 async function f(a) { \
+                   let local = { tag: 'local-' + a }; \
+                   await 1; \
+                   var junk = []; \
+                   for (var i = 0; i < 16; i++) { junk.push({ i: i, s: 'j' + i }); } \
+                   await 2; \
+                   out = local.tag + ':' + this.tag + ':' + arguments[1].v + ':' + arguments[0]; \
+                 } \
+                 var p = f.call({ tag: 'T' }, 'A', { v: 'B' });",
+            )
+            .unwrap();
+        agent
+            .run_script(
+                "var more = []; \
+                 for (var i = 0; i < 64; i++) { more.push({ i: i, s: 'x' + i }); }",
+            )
+            .unwrap();
+        agent.run_jobs().unwrap();
+        let out = agent.run_script("out").unwrap();
+        assert_eq!(
+            out,
+            Value::String(Handle::new(JsString::from_utf8("local-A:T:B:A")))
         );
     }
 

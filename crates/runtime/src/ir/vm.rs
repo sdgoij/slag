@@ -2401,45 +2401,85 @@ impl Vm {
         Ok(())
     }
 
-    /// Cut 58: fill a certified resumable body's frame — params from `args`,
-    /// the `this` slot, and the arguments-object inputs — the async/generator
-    /// drivers share `run_compiled_body`'s certified setup.
+    /// Cut 58: carve a certified resumable body's frame as a flat `vm.stack`
+    /// segment — params from `args`, the `this` slot, the arguments-object
+    /// inputs, and the TDZ markers — the async/generator drivers share
+    /// `run_compiled_body`'s certified setup. The suspended frame is the same
+    /// layout as the active one, so `Frame::args` and the other frame fields
+    /// survive suspension.
     pub(crate) fn setup_certified_frame(
         &mut self,
         scope: &ScopeInfo,
         args: &[Value],
         this_value: Option<Value>,
-    ) {
-        if scope.frame_size > 0 {
-            self.setup_frame(scope, args);
+    ) -> Result<(), JsError> {
+        let arg_slots = if scope.arguments_slot.is_some() {
+            args.len()
+        } else {
+            0
+        };
+        let need = scope.frame_size.saturating_add(arg_slots);
+        if self
+            .stack
+            .len()
+            .checked_add(need)
+            .is_none_or(|end| end > self.stack_cap)
+        {
+            return Err(JsError::new(
+                ErrorKind::RangeError,
+                "Maximum call stack size exceeded".into(),
+            ));
         }
-        if scope.arguments_slot.is_some() {
-            self.set_legacy_call_args(args);
-        }
-        if let (Some(slot), Some(this_value)) = (scope.this_slot, this_value) {
-            self.frame_set(slot, this_value);
-        }
+        self.carve_frame(scope, FrameArgs::Slice(args), this_value, false);
+        Ok(())
     }
 
-    /// Fill a certified resumable body's frame from arguments already on
+    /// Carve a certified resumable body's frame from arguments already on
     /// `vm.stack[base..base + argc]` (the generator call-time argument block).
+    /// The block stays at the bottom of the stack when the body observes
+    /// `arguments`, so the carved frame records it as `Frame::args`; otherwise
+    /// the frame is compacted down over the unobservable block.
     pub(crate) fn setup_certified_frame_from_stack(
         &mut self,
         scope: &ScopeInfo,
         base: usize,
         argc: usize,
         this_value: Option<Value>,
-    ) {
-        if scope.frame_size > 0 {
-            let frame = {
-                let args = &self.stack[base..base + argc];
-                leaf_frame(scope, args)
-            };
-            self.frame = frame;
+    ) -> Result<(), JsError> {
+        debug_assert!(base.saturating_add(argc) <= self.stack.len());
+        if self
+            .stack
+            .len()
+            .checked_add(scope.frame_size)
+            .is_none_or(|end| end > self.stack_cap)
+        {
+            return Err(JsError::new(
+                ErrorKind::RangeError,
+                "Maximum call stack size exceeded".into(),
+            ));
         }
-        if let (Some(slot), Some(this_value)) = (scope.this_slot, this_value) {
-            self.frame_set(slot, this_value);
+        let record_args = scope.arguments_slot.is_some();
+        let frame = self.carve_frame_activation(
+            scope,
+            FrameArgs::Stack { start: base, argc },
+            this_value,
+            false,
+            None,
+            record_args,
+        );
+        if !record_args {
+            let frame_base = frame.base as usize;
+            let len = frame.len as usize;
+            if frame_base != base {
+                self.stack.copy_within(frame_base..frame_base + len, base);
+                self.stack.truncate(base + len);
+                if let Some(last) = self.frames.last_mut() {
+                    last.base = frame_index(base);
+                }
+            }
         }
+        self.activation.legacy_args = FrameArgsLoc::None;
+        Ok(())
     }
 
     /// The active frame slot: an installed stack frame addressed through
@@ -2483,7 +2523,7 @@ impl Vm {
         this_value: Option<Value>,
         derived: bool,
     ) -> Frame {
-        self.carve_frame_activation(scope, args, this_value, derived, None)
+        self.carve_frame_activation(scope, args, this_value, derived, None, true)
     }
 
     /// Carve a frame and record the activation's `new.target` (a construct
@@ -2496,17 +2536,19 @@ impl Vm {
         this_value: Option<Value>,
         derived: bool,
         new_target: Option<Value>,
+        record_stack_args: bool,
     ) -> Frame {
         let argc = args.argc();
         // Resolve the argument block before pushing frame slots. A stack-backed
-        // source records its existing range; a slice source is copied onto the
-        // stack only when the body observes `arguments` (otherwise there is no
-        // reader and the frame records no arguments). Either way the frame
-        // carries a stack index range, never a raw pointer or GC edge.
+        // source records its existing range when the caller permits it; a
+        // slice source is copied onto the stack only when the body observes
+        // `arguments` (otherwise there is no reader and the frame records no
+        // arguments). Either way the frame carries a stack index range, never
+        // a raw pointer or GC edge.
         let (slice_source, args_start, record_args) = match args {
-            FrameArgs::Stack { start, .. } => (None, start, true),
+            FrameArgs::Stack { start, .. } => (None, start, record_stack_args),
             FrameArgs::Slice(slice) => {
-                if scope.arguments_slot.is_some() {
+                if scope.arguments_slot.is_some() && record_stack_args {
                     let start = self.stack.len();
                     self.stack.extend_from_slice(slice);
                     (None, start, true)
@@ -2594,6 +2636,7 @@ impl Vm {
             this_value,
             derived,
             Some(new_target),
+            true,
         ))
     }
 
@@ -7349,6 +7392,7 @@ impl Vm {
                 Some(this),
                 derived,
                 Some(*callee),
+                true,
             );
             self.activation.pause_ok = false;
             self.activation.lexical_env = body_env;
@@ -7584,6 +7628,7 @@ impl Vm {
                                 Some(this),
                                 derived,
                                 Some(*callee),
+                                true,
                             )),
                             None,
                         ),
@@ -17077,8 +17122,14 @@ mod arguments_apply_tests {
         let mut vm = Vm::new(env, false);
         let scope = super::frame_stack_tests::scope_info(2, 0, Some(1), vec![false, false]);
         let target = Value::String(Handle::new(crux::string::JsString::from_utf8("ctor")));
-        let frame =
-            vm.carve_frame_activation(&scope, FrameArgs::Slice(&[]), None, true, Some(target));
+        let frame = vm.carve_frame_activation(
+            &scope,
+            FrameArgs::Slice(&[]),
+            None,
+            true,
+            Some(target),
+            true,
+        );
         assert_eq!(frame.new_target, Some(target));
         assert!(frame.derived_this);
         assert_eq!(frame.arg_count(), 0);

@@ -9623,19 +9623,16 @@ pub(crate) fn run_jit_body(
     }
     if result == DISPATCH_SUSPEND {
         // The machine code suspended: keep the live working region on
-        // `vm.stack`, normalized to the stack bottom (the DEOPT shape), so it
-        // stays traced with the Vm and `run_jit_resume` re-derives the base as
-        // the bottom — no copy into a side buffer. `vm.ip` was set by the
-        // helper to the continuation step.
+        // `vm.stack` so it stays traced with the Vm and `run_jit_resume`
+        // re-derives its base — no copy into a side buffer. `vm.ip` was set by
+        // the helper to the continuation step.
         let suspension = ctx
             .suspension
             .take()
             .expect("a DISPATCH_SUSPEND result carries a payload");
         let base = vm.stack.as_ptr() as usize + work_base * std::mem::size_of::<Value>();
         let depth = (ctx.suspend_sp as usize).saturating_sub(base) / std::mem::size_of::<Value>();
-        vm.stack.copy_within(work_base..work_base + depth, 0);
-        vm.stack.truncate(depth);
-        vm.clear_legacy_call_args();
+        normalize_suspended_stack(vm, work_base, depth);
         return Ok(JitRunOutcome::Suspended(suspension));
     }
     if result == DISPATCH_DEOPT {
@@ -9722,6 +9719,27 @@ pub(crate) fn deopt_body_id(ir: &CompiledBody) -> String {
 /// frame replacements, convert the outcomes to the interpreter shape the
 /// async/generator drivers match on, and fall back to `vm.start` when the
 /// body has no compiled code.
+/// Keep a suspended run's live state on `vm.stack`. A stack-carved frame (and
+/// any recorded argument block below it) stays in place so its `Frame::args`
+/// range and slot segment survive suspension; only the live working region is
+/// kept, compacted to end at the frame. A legacy frame lives in `vm.frame`, so
+/// its working region moves to the stack bottom as before.
+fn normalize_suspended_stack(vm: &mut Vm, work_base: usize, depth: usize) {
+    if let Some(frame) = vm.current_frame().filter(|frame| !frame.legacy) {
+        let frame_end = frame.base as usize + frame.len as usize;
+        debug_assert!(work_base >= frame_end);
+        if work_base != frame_end {
+            vm.stack
+                .copy_within(work_base..work_base + depth, frame_end);
+        }
+        vm.stack.truncate(frame_end + depth);
+    } else {
+        vm.stack.copy_within(work_base..work_base + depth, 0);
+        vm.stack.truncate(depth);
+        vm.clear_legacy_call_args();
+    }
+}
+
 pub(crate) fn run_jit_body_loop(
     agent: &mut Agent,
     vm: &mut Vm,
@@ -9833,17 +9851,22 @@ pub(crate) fn run_jit_resume(
     }
     let info = unsafe { &*info_ptr };
     let entry: JitEntry = unsafe { std::mem::transmute(info.entry) };
-    // The frame lives in `vm.frame` (persisted); the suspended working region
-    // is on `vm.stack`, normalized to the bottom at the suspension, so the
-    // base is re-derived here (no side buffer to restore from). Extend the
-    // region for the resume value and the machine code's own usage; the entry
-    // block re-enters at `vm.ip`.
-    let saved = vm.stack.len();
+    // The frame persists in its carved `vm.stack` segment (or the legacy
+    // `vm.frame`), and the suspended working region sits above it, normalized
+    // at the suspension, so the working base is derived from the live frame
+    // (the end of its slot segment) — no side buffer to restore from. Extend
+    // the region for the resume value and the machine code's own usage; the
+    // entry block re-enters at `vm.ip`.
+    let work_base = match vm.current_frame() {
+        Some(frame) if !frame.legacy => frame.base as usize + frame.len as usize,
+        _ => 0,
+    };
+    debug_assert!(vm.stack.len() >= work_base);
+    let saved = vm.stack.len().saturating_sub(work_base);
     let work_len = saved + 1 + info.stack_usage + JIT_STACK_SLACK + JIT_INLINE_HEADROOM;
-    let work_base = 0;
     // C0a (mechanism 1): the region is a segment of `vm.stack`, reserved to
     // `stack_cap` so it cannot reallocate mid-run (see `run_jit_body`).
-    vm.stack.resize(work_len, Value::Undefined);
+    vm.stack.resize(work_base + work_len, Value::Undefined);
     vm.stack
         .reserve(vm.stack_cap.saturating_sub(vm.stack.len()));
     let work_ptr = unsafe { vm.stack.as_mut_ptr().add(work_base) } as *mut c_void;
@@ -9979,17 +10002,15 @@ pub(crate) fn run_jit_resume(
         return Ok(JitRunOutcome::TailReplaced);
     }
     if result == DISPATCH_SUSPEND {
-        // Keep the live region on `vm.stack`, normalized to the bottom (see
-        // `run_jit_body`'s suspend arm), so the next resume re-derives it.
+        // Keep the live region on `vm.stack` (see `run_jit_body`'s suspend
+        // arm), so the next resume re-derives it from the frame.
         let suspension = ctx
             .suspension
             .take()
             .expect("a DISPATCH_SUSPEND result carries a payload");
         let base = vm.stack.as_ptr() as usize + work_base * std::mem::size_of::<Value>();
         let depth = (ctx.suspend_sp as usize).saturating_sub(base) / std::mem::size_of::<Value>();
-        vm.stack.copy_within(work_base..work_base + depth, 0);
-        vm.stack.truncate(depth);
-        vm.clear_legacy_call_args();
+        normalize_suspended_stack(vm, work_base, depth);
         return Ok(JitRunOutcome::Suspended(suspension));
     }
     vm.stack.truncate(work_base);
