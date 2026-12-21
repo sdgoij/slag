@@ -46,11 +46,11 @@ use syntax::ast::{
 };
 
 use super::core_body::{ClosureSite, CoreBody, DeclSite, GlobalGuard, MemberGuard};
-use super::isa::{NONE, NONE_A, NONE_B, Op};
+use super::isa::{CALL_APPLY, CALL_CALL, CALL_DIRECT_EVAL, NONE, NONE_A, NONE_B, Op};
 use super::*;
 use crate::agent::Agent;
 use crate::context::{
-    Reference, ReferenceBase, get_new_target, get_this_environment, resolve_binding,
+    Reference, ReferenceBase, get_new_target, get_this_environment, resolve_binding_atom,
     to_property_key,
 };
 use crate::env::EnvRecord;
@@ -128,7 +128,7 @@ pub fn run_core(
     body: &CoreBody,
     run: &CoreRun<'_>,
 ) -> Result<VmOutcome, JsError> {
-    let carrier = make_carrier(body, run);
+    let carrier = make_carrier(run);
     let code = &body.code;
     let len = code.len();
     loop {
@@ -295,9 +295,14 @@ pub fn run_core(
                 }
             }
             Op::LoadIdent => {
-                let name = inst.imm();
-                let reference = resolve_binding(agent, &crux::lookup(name), vm.activation.strict)?;
-                let value = crate::context::get_value(agent, &reference)?;
+                let value = vm.load_ident_value(agent, inst.imm(), run.env_constant)?;
+                vm.stack.push(value);
+            }
+            Op::UpdateGlobal => {
+                let op = update_op(inst.a() & 1)
+                    .ok_or_else(|| internal(Op::UpdateGlobal, "unknown update op"))?;
+                let prefix = inst.a() & 2 != 0;
+                let value = vm.update_global(agent, inst.imm(), op, prefix)?;
                 vm.stack.push(value);
             }
             Op::StoreIdent => {
@@ -326,8 +331,7 @@ pub fn run_core(
                     }
                     let mut roots = crux::heap::RootScope::new();
                     roots.root_value(value);
-                    let reference =
-                        resolve_binding(agent, &crux::lookup(name), vm.activation.strict)?;
+                    let reference = resolve_binding_atom(agent, name, vm.activation.strict)?;
                     crate::context::put_value(agent, &reference, value)?;
                     vm.stack.push(value);
                 }
@@ -335,8 +339,7 @@ pub fn run_core(
             Op::Delete => match inst.a() {
                 0 => {
                     let name = inst.imm();
-                    let reference =
-                        resolve_binding(agent, &crux::lookup(name), vm.activation.strict)?;
+                    let reference = resolve_binding_atom(agent, name, vm.activation.strict)?;
                     let deleted = crate::context::delete_property_or_throw(agent, &reference)?;
                     vm.stack.push(Value::Boolean(deleted));
                 }
@@ -375,8 +378,7 @@ pub fn run_core(
             Op::Typeof => {
                 let value = if inst.a() == 1 {
                     let name = inst.imm();
-                    let reference =
-                        resolve_binding(agent, &crux::lookup(name), vm.activation.strict)?;
+                    let reference = resolve_binding_atom(agent, name, vm.activation.strict)?;
                     match &reference.base {
                         ReferenceBase::Unresolvable => Value::Undefined,
                         _ => crate::context::get_value(agent, &reference)?,
@@ -835,11 +837,17 @@ pub fn run_core(
             // ----- calls -----
             Op::Call => {
                 let argc = argument_count(vm, inst.a())?;
-                let direct_eval = inst.imm() != NONE;
-                if inst.b() == NONE_B {
-                    vm.do_call_fast(agent, argc, direct_eval)?;
-                } else {
-                    vm.do_call_fast_slot(agent, inst.b() as usize, None, argc)?;
+                match inst.imm() {
+                    CALL_APPLY => vm.do_call_apply(agent, argc, ApplyKind::Apply)?,
+                    CALL_CALL => vm.do_call_apply(agent, argc, ApplyKind::Call)?,
+                    imm => {
+                        let direct_eval = imm == CALL_DIRECT_EVAL;
+                        if inst.b() == NONE_B {
+                            vm.do_call_fast(agent, argc, direct_eval)?;
+                        } else {
+                            vm.do_call_fast_slot(agent, inst.b() as usize, None, argc)?;
+                        }
+                    }
                 }
                 if let Some(outcome) = vm.withdrawn_call_outcome() {
                     return Ok(outcome);
@@ -881,34 +889,13 @@ pub fn run_core(
             }
             Op::Construct => {
                 let argc = argument_count(vm, inst.a())?;
-                let n = vm.stack.len();
-                if n < argc {
+                if vm.stack.len() <= argc {
                     return Err(JsError::new(
                         ErrorKind::SyntaxError,
                         "Construct underflowed the value stack".into(),
                     ));
                 }
-                let arg_start = n - argc;
-                let args: Vec<Value> = vm.stack.drain(arg_start..).collect();
-                let callee = vm.pop();
-                let resumable = vm.activation.pause_ok && agent.pause_resumable_callee(&callee);
-                if resumable {
-                    agent.set_pause_ticket(true);
-                }
-                let result = vm.step_construct_from_args(agent, callee, &args, None);
-                if resumable {
-                    agent.clear_pause_ticket();
-                }
-                match result {
-                    Ok(value) => vm.stack.push(value),
-                    Err(error) => {
-                        if agent.pause_in_flight() {
-                            let site = vm.stack.len();
-                            vm.set_pause_site(site, 0);
-                        }
-                        return Err(error);
-                    }
-                }
+                vm.do_construct_fast_stack(agent, argc)?;
             }
             Op::TailCall => {
                 let argc = argument_count(vm, inst.a())?;
@@ -2677,16 +2664,22 @@ pub fn run_core(
                 return vm.do_tail_call_slot(agent, inst.b() as usize, inst.a() as usize, &carrier);
             }
             Op::TailCallSelf => {
-                vm.tail_call_self(agent, inst.a() as usize, &carrier)?;
+                let scope = run.scope.expect(
+                    "the compiler emits the self-tail-call steps only for certified bodies",
+                );
+                vm.tail_call_self_in_scope(agent, inst.a() as usize, scope, run.strict)?;
             }
             Op::TailCallSelfCheck => {
                 return vm.tail_call_fast(agent, inst.a() as usize, false, &carrier);
             }
             Op::TailCallSelfVector => {
-                vm.tail_call_self_vector(agent, &carrier)?;
+                let scope = run.scope.expect(
+                    "the compiler emits the self-tail-call steps only for certified bodies",
+                );
+                vm.tail_call_self_vector_stack_in_scope(agent, scope, run.strict)?;
             }
             Op::TailCallSelfCheckVector => {
-                return vm.tail_call_vector(agent, false, &carrier);
+                return vm.tail_call_vector_stack(agent, false, &carrier);
             }
             Op::Break => {
                 match vm.control_transfer(
@@ -2872,14 +2865,12 @@ pub fn run_core(
 
             // ----- reference machinery -----
             Op::ResolveVarIdent => {
-                let reference =
-                    resolve_binding(agent, &crux::lookup(inst.imm()), vm.activation.strict)?;
+                let reference = resolve_binding_atom(agent, inst.imm(), vm.activation.strict)?;
                 vm.var_ref_stack.push(reference);
             }
             Op::ResolveIdentStore => {
                 if !(run.env_constant && vm.activation.globals_unshadowed) {
-                    let reference =
-                        resolve_binding(agent, &crux::lookup(inst.imm()), vm.activation.strict)?;
+                    let reference = resolve_binding_atom(agent, inst.imm(), vm.activation.strict)?;
                     vm.var_ref_stack.push(reference);
                 }
             }
@@ -3080,18 +3071,21 @@ pub fn run_core(
 }
 
 /// Build the per-run `CompiledBody` the handler and tail-call machinery take.
-/// Only its `handlers`, `scope`, `consts`, and `env_constant` are read by the
-/// helpers `run_core` calls; `steps` is intentionally empty because the run is
-/// driven by `code`, not the `Step` stream.
-fn make_carrier(body: &CoreBody, run: &CoreRun<'_>) -> CompiledBody {
+/// The core interpreter's helpers (`control_transfer`, `throw_machinery`,
+/// `throw_js_error`, `find_finally_frame`, `step_inside_finally`) read only
+/// the instruction-indexed `handlers` table (and `strict` for the tail-call
+/// self-rebind is supplied separately by the caller). Nothing on this path
+/// reads `steps`, `consts`, or `scope`, so the carrier leaves them empty rather
+/// than cloning the body's pools and scope per activation.
+fn make_carrier(run: &CoreRun<'_>) -> CompiledBody {
     CompiledBody {
         steps: Vec::new(),
-        consts: body.consts.clone(),
+        consts: Vec::new(),
         body_site: 0,
         script: std::cell::Cell::new(None),
         handlers: run.handlers.to_vec(),
         strict: run.strict,
-        scope: run.scope.cloned(),
+        scope: None,
         env_constant: run.env_constant,
         leaf: false,
         leaf_needs_env: false,
@@ -3137,7 +3131,7 @@ pub(crate) fn carrier_for(body: &CompiledBody) -> CompiledBody {
         handlers: &core.handlers,
         strict: body.strict,
     };
-    make_carrier(core.as_ref(), &run)
+    make_carrier(&run)
 }
 
 /// Execute the declaration/environment form a [`DeclSite`] names. Returns

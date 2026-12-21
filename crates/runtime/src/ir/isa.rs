@@ -33,6 +33,13 @@ pub const NONE: u32 = u32::MAX;
 /// Operand sentinel for the 16-bit `b` field.
 pub const NONE_B: u16 = u16::MAX;
 
+/// `Call`/`TailCall` `imm` values: a direct eval call. `NONE` is a plain call;
+/// the apply/call forms use the next two values.
+pub const CALL_DIRECT_EVAL: u32 = 1;
+/// `Call` `imm`: `Function.prototype.apply`/`call` site (`a` = step kind).
+pub const CALL_APPLY: u32 = 2;
+pub const CALL_CALL: u32 = 3;
+
 /// Operand sentinel for the 8-bit `a` field: "argument count is dynamic". A
 /// call-family op whose arguments were built by `ArgsSpread` reads the argument
 /// base from `Vm::args_base_stack` and uses `stack.len() - base` as the count.
@@ -118,7 +125,9 @@ pub enum Op {
     /// `a` = comparison, `b` = constant pool index, `imm` = displacement.
     JumpIfCompareImm,
     /// `a` = argument count or [`NONE_A`] (dynamic, from `args_base_stack`);
-    /// `b` = callee slot or NONE_B (accumulator); `imm` = 1 for a direct eval.
+    /// `b` = callee slot or NONE_B (accumulator); `imm` = [`CALL_DIRECT_EVAL`]
+    /// for a direct eval, [`CALL_APPLY`]/[`CALL_CALL`] for the apply/call fast
+    /// path, else [`NONE`].
     Call,
     /// `a` = argument count, `imm` = atom id; `b` = an `arg_slot_lists` index
     /// when the fused store form supplies its arguments from frame slots, else
@@ -384,6 +393,9 @@ pub enum Op {
     BuilderStore,
     /// Reached on an invalid opcode byte, never emitted.
     Trap,
+    /// `a` = update operation (bit 0) and prefix (bit 1); `imm` = atom id.
+    /// Pushes the prefix/postfix result like `Step::UpdateGlobal`.
+    UpdateGlobal,
 }
 
 impl Op {
@@ -542,6 +554,7 @@ impl Op {
         Op::BuilderBind,
         Op::BuilderStore,
         Op::Trap,
+        Op::UpdateGlobal,
     ];
 
     /// The opcode for a byte. Bytes that are not opcodes map to [`Op::Trap`].

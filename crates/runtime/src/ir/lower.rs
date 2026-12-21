@@ -118,8 +118,8 @@ use syntax::ast::{AssignOp, BinaryOp, UpdateOp};
 use super::core_body::{
     ClosureSite, CoreBody, DeclSite, GlobalGuard, LoopHead, MemberGuard, SideTables, YieldStarSite,
 };
-use super::isa::{Inst, NONE, NONE_A, NONE_B, Op};
-use super::{CatchHandler, CompiledBody, FastLoopVar, Handler, RelLimit, Step};
+use super::isa::{CALL_APPLY, CALL_CALL, CALL_DIRECT_EVAL, Inst, NONE, NONE_A, NONE_B, Op};
+use super::{ApplyKind, CatchHandler, CompiledBody, FastLoopVar, Handler, RelLimit, Step};
 
 const COMPLETION_SET: u8 = 0;
 const COMPLETION_RESET: u8 = 1;
@@ -588,9 +588,7 @@ impl Lowerer {
     }
 
     fn inc_global(&mut self, name: u32, op: UpdateOp) {
-        self.atom_op(Op::LoadGlobal, name);
-        self.emit_update(op, true);
-        self.atom_op(Op::StoreGlobal, name);
+        self.atom_op_a(Op::UpdateGlobal, update_a(op, true), name);
         // The statement form leaves nothing on the stack.
         self.op(Op::Pop);
     }
@@ -859,7 +857,13 @@ impl Lowerer {
             Step::CallIntrinsic { kind, argc, .. } => {
                 self.op_ab(Op::CallIntrinsic, *kind as u8, *argc as u16);
             }
-            Step::CallApply { argc, .. } => self.op_ab_imm(Op::Call, *argc, NONE_B, NONE),
+            Step::CallApply { argc, kind, .. } => {
+                let imm = match kind {
+                    ApplyKind::Apply => CALL_APPLY,
+                    ApplyKind::Call => CALL_CALL,
+                };
+                self.op_ab_imm(Op::Call, *argc, NONE_B, imm);
+            }
             Step::CallFastGlobal { name, argc, .. } => {
                 self.op_ab_imm(Op::CallGlobal, *argc, NONE_B, *name);
             }
@@ -1325,9 +1329,7 @@ impl Lowerer {
             Step::ResolveIdentStore { name } => self.atom_op(Op::ResolveIdentStore, *name),
             Step::StoreIdent { name } => self.atom_op_a(Op::StoreIdent, 1, *name),
             Step::UpdateGlobal { name, op, prefix } => {
-                self.atom_op(Op::LoadGlobal, *name);
-                self.emit_update(*op, *prefix);
-                self.atom_op(Op::StoreGlobal, *name);
+                self.atom_op_a(Op::UpdateGlobal, update_a(*op, *prefix), *name);
             }
             Step::IncGlobal { name } => self.inc_global(*name, UpdateOp::Increment),
             Step::DecGlobal { name } => self.inc_global(*name, UpdateOp::Decrement),
@@ -1526,7 +1528,7 @@ impl Lowerer {
 
 /// The call op's `imm`: `1` marks a direct eval, `NONE` an ordinary call.
 fn direct_eval_flag(direct_eval: bool) -> u32 {
-    if direct_eval { 1 } else { NONE }
+    if direct_eval { CALL_DIRECT_EVAL } else { NONE }
 }
 
 /// `IncDec`'s `a`: the update op in bit 0 and the prefix flag in bit 1.

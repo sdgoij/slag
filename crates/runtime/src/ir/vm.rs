@@ -7939,7 +7939,7 @@ impl Vm {
     /// when it lands on a global-object data property, so a hot loop's second
     /// read hits the native load. Shared with the fused `CallFastIdent` callee
     /// read so the two cannot drift.
-    fn load_ident_value(
+    pub(crate) fn load_ident_value(
         &mut self,
         agent: &mut Agent,
         name: crux::AtomId,
@@ -11883,7 +11883,28 @@ impl Vm {
         argc: usize,
         span: crux::Span,
     ) -> Result<(), JsError> {
-        self.set_site(agent, span);
+        self.do_construct_fast_inner(agent, argc, Some(span))
+    }
+
+    /// The core interpreter's `Op::Construct`: same stack-based construct
+    /// core as [`Self::do_construct_fast`], without publishing a step site.
+    pub(crate) fn do_construct_fast_stack(
+        &mut self,
+        agent: &mut Agent,
+        argc: usize,
+    ) -> Result<(), JsError> {
+        self.do_construct_fast_inner(agent, argc, None)
+    }
+
+    fn do_construct_fast_inner(
+        &mut self,
+        agent: &mut Agent,
+        argc: usize,
+        span: Option<crux::Span>,
+    ) -> Result<(), JsError> {
+        if let Some(span) = span {
+            self.set_site(agent, span);
+        }
         let n = self.stack.len();
         let callee_index = n - argc - 1;
         let callee = self.stack[callee_index];
@@ -12525,6 +12546,40 @@ impl Vm {
         }
     }
 
+    pub(crate) fn tail_call_vector_stack(
+        &mut self,
+        agent: &mut Agent,
+        direct_eval: bool,
+        body: &CompiledBody,
+    ) -> Result<VmOutcome, JsError> {
+        let base = self.args_base_stack.pop().ok_or_else(|| {
+            JsError::new(
+                ErrorKind::SyntaxError,
+                "TailCall without an argument boundary".into(),
+            )
+        })?;
+        let n = self.stack.len();
+        let argc = n.checked_sub(base).ok_or_else(|| {
+            JsError::new(
+                ErrorKind::SyntaxError,
+                "TailCall argument base past the value stack".into(),
+            )
+        })?;
+        if base < 2 {
+            return Err(JsError::new(
+                ErrorKind::SyntaxError,
+                "TailCall without a callee".into(),
+            ));
+        }
+        let callee = self.stack[base - 1];
+        let this = self.stack[base - 2];
+        let keep = base - 2;
+        match self.tail_call_shared(agent, this, callee, argc, base, keep, direct_eval, body)? {
+            TailOutcome::Returned(outcome) => Ok(outcome),
+            TailOutcome::Replaced(ir) => Ok(VmOutcome::TailCall(ir)),
+        }
+    }
+
     /// The `TailCallFastGlobal` handler: the callee comes from the global
     /// cell with an `undefined` receiver (the compiler emitted no receiver
     /// push or callee load).
@@ -12962,9 +13017,25 @@ impl Vm {
         argc: usize,
         body: &CompiledBody,
     ) -> Result<(), JsError> {
+        let scope = body
+            .scope
+            .as_ref()
+            .expect("the compiler emits the self-tail-call steps only for certified bodies");
+        self.tail_call_self_in_scope(agent, argc, scope, body.strict)
+    }
+
+    /// The core interpreter's self-tail-call entry: the scope and strictness
+    /// come from the original body, never from the handler-only carrier.
+    pub(crate) fn tail_call_self_in_scope(
+        &mut self,
+        agent: &mut Agent,
+        argc: usize,
+        scope: &ScopeInfo,
+        strict: bool,
+    ) -> Result<(), JsError> {
         let n = self.stack.len();
         let args: Vec<Value> = self.stack[n - argc..].to_vec();
-        self.tail_call_self_rebind(agent, body, &args)
+        self.tail_call_self_rebind_in_scope(agent, scope, strict, &args)
     }
 
     /// Cut 51: the `TailCallSelfVector` handler — the same in-place rebind,
@@ -12985,6 +13056,28 @@ impl Vm {
         self.tail_call_self_rebind(agent, body, &args)
     }
 
+    pub(crate) fn tail_call_self_vector_stack_in_scope(
+        &mut self,
+        agent: &mut Agent,
+        scope: &ScopeInfo,
+        strict: bool,
+    ) -> Result<(), JsError> {
+        let base = self.args_base_stack.pop().ok_or_else(|| {
+            JsError::new(
+                ErrorKind::SyntaxError,
+                "TailCallSelfVector without an argument boundary".into(),
+            )
+        })?;
+        if base > self.stack.len() {
+            return Err(JsError::new(
+                ErrorKind::SyntaxError,
+                "TailCallSelfVector argument base past the value stack".into(),
+            ));
+        }
+        let args = self.stack.split_off(base);
+        self.tail_call_self_rebind_in_scope(agent, scope, strict, &args)
+    }
+
     /// The shared self-tail-call rebind: reset the per-run state and set up
     /// the body's frame from the new arguments, then re-enter the body's
     /// entry (`ip == 0`) — exactly `tail_prepare_ordinary`'s certified
@@ -13000,6 +13093,16 @@ impl Vm {
             .scope
             .as_ref()
             .expect("the compiler emits the self-tail-call steps only for certified bodies");
+        self.tail_call_self_rebind_in_scope(agent, scope, body.strict, args)
+    }
+
+    fn tail_call_self_rebind_in_scope(
+        &mut self,
+        agent: &mut Agent,
+        scope: &ScopeInfo,
+        strict: bool,
+        args: &[Value],
+    ) -> Result<(), JsError> {
         let env = agent.running_context()?.lexical_environment;
         // `setup_frame` may allocate the heap frame while `args` is a Rust
         // buffer: root it (and the env it rebinds to) for the window.
@@ -13007,7 +13110,7 @@ impl Vm {
         roots.root(&env);
         roots.root_slice(args);
         let nested_floor = self.nested_floor;
-        self.reset_for_tail_call(env, body.strict);
+        self.reset_for_tail_call(env, strict);
         self.activation.body_context = Some(env);
         if let Some(floor) = nested_floor {
             self.carve_nested_frame(floor, scope, args, None)?;
