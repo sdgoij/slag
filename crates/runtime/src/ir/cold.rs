@@ -3508,6 +3508,33 @@ impl Vm {
                 {
                     *self.frame_get_mut(*slot) = thrown;
                 }
+                // C6-5: a captured catch parameter gets a fresh
+                // per-evaluation environment holding the thrown value, so
+                // closures from separate catch evaluations observe distinct
+                // bindings. The body resolves the name through this
+                // per-iteration-style env instead of the capture context.
+                if let Some(scope) = &body.scope
+                    && let Some(param) = param
+                    && let BindingPattern::Ident(name) = param
+                    && scope.captured_catch_params.contains(name)
+                {
+                    let env_name = crux::lookup(*name);
+                    // Outer is the pre-catch environment, so nested fresh
+                    // capture scopes (a catch inside a loop, a loop or catch
+                    // inside this catch) chain directly for per-iteration
+                    // depth walks; the catch scaffolding envs are not in this
+                    // chain.
+                    let env = crate::env::new_initialized_environment(
+                        Some(old_env),
+                        std::slice::from_ref(&env_name),
+                        std::slice::from_ref(&thrown),
+                    );
+                    if let EnvRecord::Declarative(declarative) = &*env {
+                        declarative.mark_context_transparent();
+                    }
+                    self.activation.lexical_env = env;
+                    self.env_stack.push(env);
+                }
             }
             Step::FinallyEnd => {
                 let pending = self.pending.pop().ok_or_else(|| {

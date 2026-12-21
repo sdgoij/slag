@@ -387,6 +387,18 @@ pub(crate) enum BindingLoc {
     Env,
 }
 
+/// The Annex B block-function declaration site being compiled: the entry's
+/// block binding location and the hoisted var binding location when the B.3.3
+/// copy applies.
+struct AnnexBCopySite {
+    name: crux::AtomId,
+    block_captured: bool,
+    block_slot: usize,
+    block_iteration_index: Option<usize>,
+    var_slot: Option<usize>,
+    var_context: Option<usize>,
+}
+
 /// The fused call-store steps hand `arg_slots[0]` to the call core as a
 /// caller-frame base (the callee may read the arguments straight from the
 /// caller's frame), so their slots must be a contiguous run. A non-contiguous
@@ -426,10 +438,16 @@ impl Compiler {
             .is_some_and(|globals| globals.contains(&name))
         {
             BindingLoc::Global
-        } else if let Some((depth, index)) = self.captured_per_iteration(name) {
+        } else if self.scope.is_some()
+            && let Some((depth, index)) = self.captured_per_iteration(name)
+        {
             // Cut 28: a captured per-iteration head — checked before the
             // context chain (the head names are stripped from the enclosing
-            // entries).
+            // entries). Only a certified body indexes the per-iteration env
+            // statically: an env-path body's call creates its own
+            // param/var/function environments above the closure environment
+            // (simple vs non-simple parameters differ), so the head resolves
+            // by name through the dynamic env chain to the per-iteration env.
             BindingLoc::CapturedIteration(depth, index)
         } else if let Some((depth, index)) = self.outer_context(name) {
             BindingLoc::Context(depth, index)
@@ -496,16 +514,23 @@ impl Compiler {
 
     /// The block binding of an Annex B block function whose declaring block
     /// is open (Cut 6 first slice): the innermost enclosing block that
-    /// declares the name wins.
+    /// declares the name wins. A captured block binding resolves through the
+    /// block's fresh per-evaluation environment (the capture context slot
+    /// routes there via `per_iteration`), not a frame slot.
     fn annex_b_block_slot(&self, name: crux::AtomId) -> Option<usize> {
         let scope = self.scope.as_ref()?;
-        self.annex_b_stack
+        for index in self
+            .annex_b_stack
             .iter()
             .rev()
             .flat_map(|indices| indices.iter().rev().copied())
-            .map(|index| &scope.annex_b[index])
-            .find(|entry| entry.name == name)
-            .map(|entry| entry.block_slot)
+        {
+            let entry = &scope.annex_b[index];
+            if entry.name == name {
+                return (!entry.block_captured).then_some(entry.block_slot);
+            }
+        }
+        None
     }
 
     /// The `ScopeInfo::annex_b` indices of the Annex B block functions
@@ -531,19 +556,34 @@ impl Compiler {
     }
 
     /// The Annex B hoist copy of the given declaration statement (Cut 6
-    /// first slice): `(block_slot, var_slot)` when the statement is a live
-    /// hoisted block function of the innermost open block — the statement
-    /// copies the block binding into the var binding (B.3.3.3). `None` for
-    /// a top-level declaration, a dead block duplicate, or a non-hoisted
-    /// block declaration (all empty statements).
-    fn annex_b_copy_target(&self, function: &syntax::ast::Function) -> Option<(usize, usize)> {
+    /// first slice): the statement copies the block binding into the var
+    /// binding (B.3.3.3) when it is a live hoisted block function of the
+    /// innermost open block. `None` for a top-level declaration, a dead block
+    /// duplicate, or a non-hoisted block declaration (all empty statements).
+    fn annex_b_copy_target(&self, function: &syntax::ast::Function) -> Option<AnnexBCopySite> {
         let scope = self.scope.as_ref()?;
-        let index = self.annex_b_stack.last()?.iter().copied().find(|&index| {
+        let indices = self.annex_b_stack.last()?;
+        let index = indices.iter().copied().find(|&index| {
             let entry = &scope.annex_b[index];
-            entry.span == function.span && entry.var_slot.is_some()
+            entry.span == function.span && (entry.var_slot.is_some() || entry.var_context.is_some())
         })?;
         let entry = &scope.annex_b[index];
-        Some((entry.block_slot, entry.var_slot?))
+        let block_iteration_index = entry.block_captured.then(|| {
+            indices
+                .iter()
+                .copied()
+                .filter(|&index| scope.annex_b[index].block_captured)
+                .position(|candidate| candidate == index)
+                .expect("the declared captured entry is in its open block")
+        });
+        Some(AnnexBCopySite {
+            name: entry.name,
+            block_captured: entry.block_captured,
+            block_slot: entry.block_slot,
+            block_iteration_index,
+            var_slot: entry.var_slot,
+            var_context: entry.var_context,
+        })
     }
 
     /// The hoisted Annex B statement-position declaration matching the
@@ -829,7 +869,13 @@ impl Compiler {
         };
         match self.binding(*name) {
             BindingLoc::Slot(slot) => self.emit(Step::InitLocal { slot }),
-            BindingLoc::Context(0, index) => self.emit(Step::InitContextSlot { index }),
+            BindingLoc::Context(0, index) => {
+                if let Some((depth, index)) = self.per_iteration(*name) {
+                    self.emit(Step::StorePerIteration { depth, index });
+                } else {
+                    self.emit(Step::InitContextSlot { index });
+                }
+            }
             BindingLoc::Global => self.emit(Step::StoreGlobal { name: *name }),
             _ => {
                 self.emit(if lexical {
@@ -1878,14 +1924,51 @@ impl Compiler {
             // the hoisted var binding (B.3.3.3).
             let indices = self.annex_b_block_entries(&block.stmts);
             self.annex_b_stack.push(indices.clone());
+            // C6-5: a captured block function's lexical binding is fresh per
+            // block evaluation, so the block gets a per-evaluation capture
+            // environment (same machinery as a captured per-iteration loop
+            // head). The scratch frame slot holds the instantiated closure
+            // before it lands in the environment. The hoisted var binding
+            // stays function-scoped and is copied by the declaration
+            // statement (B.3.3.3).
+            let captured: Vec<(usize, crux::AtomId)> = if indices.is_empty() {
+                Vec::new()
+            } else {
+                let scope = self
+                    .scope
+                    .as_ref()
+                    .expect("Annex B entries imply a certified body");
+                indices
+                    .iter()
+                    .filter_map(|&index| {
+                        let entry = &scope.annex_b[index];
+                        entry.block_captured.then_some((index, entry.name))
+                    })
+                    .collect()
+            };
+            let has_block_env = !captured.is_empty();
+            if has_block_env {
+                let head_names: Vec<crux::AtomId> =
+                    captured.iter().map(|(_, name)| *name).collect();
+                let names: Vec<JsString> =
+                    head_names.iter().map(|name| crux::lookup(*name)).collect();
+                self.per_iteration_heads.push(head_names);
+                self.emit(Step::EnterPerIteration { names });
+                self.scope_count += 1;
+            }
             for &index in &indices {
-                let (name, function, block_slot) = {
+                let (name, function, block_slot, block_captured) = {
                     let scope = self
                         .scope
                         .as_ref()
                         .expect("Annex B entries imply a certified body");
                     let entry = &scope.annex_b[index];
-                    (entry.name, entry.function.clone(), entry.block_slot)
+                    (
+                        entry.name,
+                        entry.function.clone(),
+                        entry.block_slot,
+                        entry.block_captured,
+                    )
                 };
                 let outer_chain = self.closure_outer_chain();
                 let per_iteration_chain = self.closure_per_iteration_chain();
@@ -1897,9 +1980,25 @@ impl Compiler {
                     outer_chain,
                     per_iteration_chain,
                 });
+                if block_captured {
+                    let position = captured
+                        .iter()
+                        .position(|(candidate, _)| *candidate == index)
+                        .expect("a captured entry is in the captured list");
+                    self.emit(Step::LoadLocal { slot: block_slot });
+                    self.emit(Step::StorePerIteration {
+                        depth: 0,
+                        index: position,
+                    });
+                }
             }
             self.compile_statements(&block.stmts)?;
             self.annex_b_stack.pop();
+            if has_block_env {
+                self.per_iteration_heads.pop();
+                self.scope_count -= 1;
+                self.emit(Step::LeaveBlock);
+            }
         } else {
             self.emit(Step::EnterBlock {
                 decls: Self::block_decls(&block.stmts),
@@ -2448,13 +2547,30 @@ impl Compiler {
                             per_iteration_chain,
                         });
                     }
-                } else if let Some((block_slot, var_slot)) = self.annex_b_copy_target(function) {
+                } else if let Some(site) = self.annex_b_copy_target(function) {
                     // Cut 6 first slice: an Annex B block function — the
                     // declaration statement copies the block binding (its
                     // current value) into the hoisted var binding; the
                     // block binding itself was initialized at block entry.
-                    self.emit(Step::LoadLocal { slot: block_slot });
-                    self.emit(Step::InitLocal { slot: var_slot });
+                    // A captured block binding lives in the block's fresh
+                    // capture environment (per-iteration step); a captured
+                    // hoisted var binding lives in the capture context.
+                    if site.block_captured {
+                        let (depth, index) = self
+                            .per_iteration(site.name)
+                            .or_else(|| site.block_iteration_index.map(|index| (0, index)))
+                            .expect("a captured block binding has a block environment");
+                        self.emit(Step::LoadPerIteration { depth, index });
+                    } else {
+                        self.emit(Step::LoadLocal {
+                            slot: site.block_slot,
+                        });
+                    }
+                    if let Some(index) = site.var_context {
+                        self.emit(Step::InitContextSlot { index });
+                    } else if let Some(slot) = site.var_slot {
+                        self.emit(Step::InitLocal { slot });
+                    }
                 }
             }
         }
@@ -4101,26 +4217,35 @@ impl Compiler {
         span: crux::span::Span,
     ) -> Result<(usize, usize), JsError> {
         let ForBinding::VarDecl { kind, pattern, .. } = left else {
-            unreachable!("the certified scan only allows Ident VarDecl for-of/in heads")
-        };
-        let BindingPattern::Ident(name) = pattern else {
-            unreachable!("the certified scan only allows Ident for-of/in heads")
+            unreachable!("the certified scan only allows VarDecl for-of/in heads")
         };
         let lexical = *kind != VarDeclKind::Var;
-        let captured = matches!(self.binding(*name), BindingLoc::Context(0, _));
+        let mut bound = Vec::new();
+        crate::script::bound_names(pattern, &mut bound);
+        let bound: Vec<crux::AtomId> = bound
+            .iter()
+            .map(|name| crux::intern_utf8(&name.to_string_lossy()))
+            .collect();
+        // The captured lexical head names get fresh per-iteration bindings;
+        // uncaptured names stay flat slots (their freshness is unobservable).
+        let captured_heads: Vec<crux::AtomId> = if lexical {
+            bound
+                .iter()
+                .copied()
+                .filter(|name| matches!(self.binding(*name), BindingLoc::Context(0, _)))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let has_per_iteration = !captured_heads.is_empty();
         let mut per_iteration: Vec<JsString> = Vec::new();
-        if lexical && captured {
-            // The capture-context slot is TDZ'd at entry and EnterPerIteration
-            // copies it, so pre-init it with undefined — the only TDZ window
-            // (the RHS) already ran, and the first bind overwrites it.
-            let BindingLoc::Context(0, index) = self.binding(*name) else {
-                unreachable!("a captured lexical head is in the capture context")
-            };
-            self.emit(Step::Push(Value::Undefined));
-            self.emit(Step::InitContextSlot { index });
+        if has_per_iteration {
+            per_iteration = captured_heads
+                .iter()
+                .map(|name| crux::lookup(*name))
+                .collect();
             self.scope_count += 1;
-            self.per_iteration_heads.push(vec![*name]);
-            per_iteration.push(crux::lookup(*name));
+            self.per_iteration_heads.push(captured_heads.clone());
             self.emit(Step::EnterPerIteration {
                 names: per_iteration.clone(),
             });
@@ -4143,8 +4268,8 @@ impl Compiler {
         // step and the bind — the element writes the slot directly, one less
         // dispatch and no value-stack round-trip per element (the dense-array
         // bench inner-loop hot path).
-        let fused_slot = match &emit_next {
-            Step::ForOfNext { .. } => match self.binding(*name) {
+        let fused_slot = match (&emit_next, pattern) {
+            (Step::ForOfNext { .. }, BindingPattern::Ident(name)) => match self.binding(*name) {
                 BindingLoc::Slot(slot) => Some(slot),
                 _ => None,
             },
@@ -4170,7 +4295,10 @@ impl Compiler {
                 }
                 _ => unreachable!("the certified loop protocol step is ForInNext or ForOfNext"),
             }
-            self.emit_certified_for_bind(*name, *kind);
+            match pattern {
+                BindingPattern::Ident(name) => self.emit_certified_for_bind(*name, *kind),
+                _ => self.compile_destructure_binding(pattern, lexical)?,
+            }
         }
         // Cut 35 slice 18: the do-while back target — the step right after
         // the fetch (the head bind, or the body start when fused). Both the
@@ -4204,7 +4332,7 @@ impl Compiler {
             self.apply_register_runs(body_steps, body_fixups, runs);
         }
         self.place(continue_label);
-        if lexical && captured {
+        if has_per_iteration {
             self.emit(Step::PerIteration {
                 names: per_iteration.clone(),
             });
@@ -4243,7 +4371,7 @@ impl Compiler {
             }
         }
         self.place(end_label);
-        if lexical && captured {
+        if has_per_iteration {
             self.emit(Step::LeaveBlock);
         }
         if protocol_entered {
@@ -4251,12 +4379,12 @@ impl Compiler {
         }
         self.emit(Step::NormalizeCompletion);
         self.place(done_label);
-        if lexical && captured {
+        if has_per_iteration {
             self.emit(Step::LeaveBlock);
         }
         self.emit(Step::NormalizeCompletion);
         self.scope_stack.pop();
-        if lexical && captured {
+        if has_per_iteration {
             self.scope_count -= 1;
             self.per_iteration_heads.pop();
         }
@@ -4731,6 +4859,14 @@ impl Compiler {
         self.handlers[handler_index].try_end = exit_index;
 
         if let Some(handler) = handler {
+            let captured_catch = match (&handler.param, &self.scope) {
+                (Some(BindingPattern::Ident(name)), Some(scope))
+                    if scope.captured_catch_params.contains(name) =>
+                {
+                    Some(*name)
+                }
+                _ => None,
+            };
             let catch_start = self.steps.len();
             self.emit(Step::CatchBind {
                 param: handler.param.clone(),
@@ -4743,7 +4879,11 @@ impl Compiler {
             // runtime — count them as one scope per env so an abrupt
             // control transfer's `leave_scopes` pops the whole chain (the
             // normal path pops them with the explicit `LeaveBlock`s below).
-            self.scope_count += if handler.param.is_some() { 3 } else { 1 };
+            // A captured parameter adds one fresh per-evaluation capture
+            // environment on top.
+            let catch_scopes =
+                if handler.param.is_some() { 3 } else { 1 } + usize::from(captured_catch.is_some());
+            self.scope_count += catch_scopes;
             self.try_depth += 1;
             // A catch is tail-safe only when its try has no finally (the
             // finally would run after the catch's return).
@@ -4753,10 +4893,24 @@ impl Compiler {
             } else {
                 0
             };
-            self.compile_statements(&handler.body.stmts)?;
+            if let Some(name) = captured_catch {
+                // The catch body resolves the parameter through the fresh
+                // per-evaluation environment CatchBind created (the same
+                // per-iteration route a captured loop head uses).
+                self.per_iteration_heads.push(vec![name]);
+            }
+            let statements = self.compile_statements(&handler.body.stmts);
+            if captured_catch.is_some() {
+                self.per_iteration_heads.pop();
+            }
+            statements?;
             self.tail_safe_depth = saved_safe;
             self.try_depth -= 1;
-            self.scope_count -= if handler.param.is_some() { 3 } else { 1 };
+            self.scope_count -= catch_scopes;
+            if captured_catch.is_some() {
+                // Pop the fresh catch-parameter environment first.
+                self.emit(Step::LeaveBlock);
+            }
             if handler.param.is_some() {
                 // CatchBind pushed the block env and the parameter env in
                 // addition to the body env: unwind the parameter chain before
@@ -12003,6 +12157,7 @@ fn analyze_scope(function: &EcmaFunction) -> Option<ScopeInfo> {
         captured_arguments,
         captured_new_target,
         args_alias,
+        captured_catch_params: scan.captured_catch_params,
         annex_b: scan.annex_b,
         statement_fns: scan.statement_fns,
     })
@@ -12150,9 +12305,11 @@ fn collect_captures(
         StmtKind::Expr(expr) => collect_expr_captures(expr, bindings, captured),
         StmtKind::VarDecl { decls, .. } | StmtKind::UsingDecl { decls, .. } => {
             decls.iter().all(|decl| {
-                decl.init
-                    .as_ref()
-                    .is_none_or(|init| collect_expr_captures(init, bindings, captured))
+                collect_pattern_captures(&decl.pattern, bindings, captured)
+                    && decl
+                        .init
+                        .as_ref()
+                        .is_none_or(|init| collect_expr_captures(init, bindings, captured))
             })
         }
         StmtKind::If {
@@ -12180,9 +12337,11 @@ fn collect_captures(
                 None => true,
                 Some(ForInit::Expr(expr)) => collect_expr_captures(expr, bindings, captured),
                 Some(ForInit::VarDecl { decls, .. }) => decls.iter().all(|decl| {
-                    decl.init
-                        .as_ref()
-                        .is_none_or(|init| collect_expr_captures(init, bindings, captured))
+                    collect_pattern_captures(&decl.pattern, bindings, captured)
+                        && decl
+                            .init
+                            .as_ref()
+                            .is_none_or(|init| collect_expr_captures(init, bindings, captured))
                 }),
             };
             init_ok
@@ -12212,9 +12371,12 @@ fn collect_captures(
         } => {
             let left_ok = match left {
                 ForBinding::Expr(expr) => collect_expr_captures(expr, bindings, captured),
-                ForBinding::VarDecl { init, .. } => init
-                    .as_ref()
-                    .is_none_or(|init| collect_expr_captures(init, bindings, captured)),
+                ForBinding::VarDecl { pattern, init, .. } => {
+                    collect_pattern_captures(pattern, bindings, captured)
+                        && init
+                            .as_ref()
+                            .is_none_or(|init| collect_expr_captures(init, bindings, captured))
+                }
             };
             left_ok
                 && collect_expr_captures(right, bindings, captured)
@@ -12380,6 +12542,46 @@ fn collect_expr_captures(
         | ExprKind::Super
         | ExprKind::MetaProperty { .. }
         | ExprKind::ImportCall { .. } => true,
+    }
+}
+
+/// Walk a binding pattern's default initializers and computed keys for the
+/// closure-capture prepass: they are expressions of the enclosing code and
+/// can contain closures that capture the body's bindings.
+fn collect_pattern_captures(
+    pattern: &BindingPattern,
+    bindings: &HashSet<crux::AtomId>,
+    captured: &mut HashSet<crux::AtomId>,
+) -> bool {
+    match pattern {
+        BindingPattern::Ident(_) => true,
+        BindingPattern::Array(elements) => elements.iter().all(|element| match element {
+            ArrayBindingElement::Hole => true,
+            ArrayBindingElement::Element(element) | ArrayBindingElement::Rest(element) => {
+                collect_pattern_captures(&element.pattern, bindings, captured)
+                    && element
+                        .init
+                        .as_ref()
+                        .is_none_or(|init| collect_expr_captures(init, bindings, captured))
+            }
+        }),
+        BindingPattern::Object(props) => props.iter().all(|prop| match prop {
+            syntax::ast::ObjectBindingProperty::Property { key, element, .. } => {
+                key_captures(key, bindings, captured)
+                    && collect_pattern_captures(&element.pattern, bindings, captured)
+                    && element
+                        .init
+                        .as_ref()
+                        .is_none_or(|init| collect_expr_captures(init, bindings, captured))
+            }
+            syntax::ast::ObjectBindingProperty::Rest(element) => {
+                collect_pattern_captures(&element.pattern, bindings, captured)
+                    && element
+                        .init
+                        .as_ref()
+                        .is_none_or(|init| collect_expr_captures(init, bindings, captured))
+            }
+        }),
     }
 }
 
@@ -13228,6 +13430,10 @@ struct FastScopeScan {
     /// clobber the shadowed binding's slot (the interpreter's `CatchBind` and
     /// the JIT's `catch_bind` both skip the write).
     shadowed_catch_params: HashSet<crux::AtomId>,
+    /// C6-5: the catch parameters whose binding a closure captures: each catch
+    /// evaluation gets a fresh capture environment holding the parameter
+    /// (created by CatchBind), and the catch body resolves the name through it.
+    captured_catch_params: HashSet<crux::AtomId>,
 }
 
 impl FastScopeScan {
@@ -13262,10 +13468,9 @@ impl FastScopeScan {
                 // Annex B var binding in the flat map; that binding outlives
                 // the block, so the slot is not free for a later same-name
                 // declaration to take over.
-                let live_annex_b_var = self
-                    .annex_b
-                    .iter()
-                    .any(|entry| entry.name == name && entry.var_slot.is_some());
+                let live_annex_b_var = self.annex_b.iter().any(|entry| {
+                    entry.name == name && (entry.var_slot.is_some() || entry.var_context.is_some())
+                });
                 if !live_annex_b_var {
                     self.retired.insert(name);
                 }
@@ -13282,6 +13487,21 @@ impl FastScopeScan {
     /// root binding's slot and clobber it).
     fn reclaim_slot(&mut self, name: crux::AtomId) {
         self.retired.remove(&name);
+    }
+
+    /// Ensure `name` has a capture-context slot (a captured declaration or a
+    /// fresh-scope binding's layout registration), returning its index.
+    fn ensure_context_binding(&mut self, name: crux::AtomId, tdz: bool, is_const: bool) -> usize {
+        if let Some(index) = self.context_slots.get(&name) {
+            return *index;
+        }
+        let index = self.context_names.len();
+        self.context_slots.insert(name, index);
+        self.context_names.push(name);
+        self.context_tdz.push(tdz);
+        self.context_const.push(is_const);
+        self.context_param.push(None);
+        index
     }
 
     fn stmts(&mut self, stmts: &[Stmt], depth: usize) -> bool {
@@ -13484,9 +13704,6 @@ impl FastScopeScan {
                 let Some(name) = function.name else {
                     return false;
                 };
-                if self.captured.contains(&name) {
-                    return false;
-                }
                 // Already bound in this block (an earlier function
                 // declaration, or a catch parameter): the block binding must
                 // end up holding the *last* declaration (B.3.3.4), and the
@@ -13502,11 +13719,8 @@ impl FastScopeScan {
                 }
                 // The hoist (B.3.3.4): a sloppy plain declaration whose
                 // name is not a top-level lexical, a parameter, or any
-                // enclosing statement list's lexical. The var binding
-                // reuses an existing function-scoped slot (`var` or a
-                // top-level function declaration of the same name) or gets
-                // a fresh one.
-                let var_slot = if !self.strict
+                // enclosing statement list's lexical.
+                let hoist = !self.strict
                     && !function.is_async
                     && !function.is_generator
                     && !self.top_lexicals.contains(&name)
@@ -13515,20 +13729,31 @@ impl FastScopeScan {
                         .hoist_spans
                         .get(&(function.span.start, function.span.end))
                         .copied()
-                        .unwrap_or(false)
-                {
+                        .unwrap_or(false);
+                let captured = self.captured.contains(&name);
+                // A captured name's block binding lives in a fresh per-block
+                // capture environment (C6-5), using its capture-context slot
+                // as the layout registration; a captured hoisted var binding
+                // reuses that same context slot. An uncaptured var binding
+                // reuses an existing function-scoped frame slot (`var` or a
+                // top-level function declaration of the same name) or gets a
+                // fresh one.
+                let (var_slot, var_context) = if captured {
+                    let index = self.ensure_context_binding(name, false, false);
+                    (None, hoist.then_some(index))
+                } else if hoist {
                     match self.slots.get(&name) {
-                        Some(slot) => Some(*slot),
+                        Some(slot) => (Some(*slot), None),
                         None => {
                             let slot = self.next_slot;
                             self.tdz.push(false);
                             self.next_slot += 1;
                             self.slots.insert(name, slot);
-                            Some(slot)
+                            (Some(slot), None)
                         }
                     }
                 } else {
-                    None
+                    (None, None)
                 };
                 let block_slot = self.next_slot;
                 self.tdz.push(false);
@@ -13538,7 +13763,9 @@ impl FastScopeScan {
                     span: function.span,
                     function: Box::new(function.clone()),
                     block_slot,
+                    block_captured: captured,
                     var_slot,
+                    var_context,
                 });
                 if let Some(top) = self.block_names_stack.last_mut() {
                     top.insert(name);
@@ -13552,12 +13779,14 @@ impl FastScopeScan {
                 left, right, body, ..
             } => {
                 // Cut 3 continuation (for-of/for-in heads): a certified head
-                // is a plain Ident VarDecl (var/let/const) whose binding is a
-                // flat slot or the capture context, written per iteration.
-                // Destructuring heads, expression targets (member/ident
-                // assignment references), and `using` heads bind through the
-                // environment machinery and keep the whole body on the env
-                // path.
+                // is a VarDecl (var/let/const) whose binding is a flat slot
+                // or the capture context, written per iteration. C6-5 also
+                // certifies a destructuring head whose bindings a closure
+                // captures: each captured lexical name gets the same
+                // per-iteration freshness a captured Ident head has, and the
+                // pattern binds through the primitive destructure steps. An
+                // uncaptured destructuring head keeps the existing env path.
+                // Expression targets and `using` heads stay on the env path.
                 if matches!(&stmt.kind, StmtKind::ForOf { is_await: true, .. }) {
                     return false;
                 }
@@ -13572,46 +13801,62 @@ impl FastScopeScan {
                 if matches!(kind, VarDeclKind::Using | VarDeclKind::AwaitUsing) {
                     return false;
                 }
-                let BindingPattern::Ident(name) = pattern else {
+                if init.is_some() && !matches!(pattern, BindingPattern::Ident(_)) {
                     return false;
-                };
+                }
+                let mut bound = Vec::new();
+                crate::script::bound_names(pattern, &mut bound);
+                let names: Vec<crux::AtomId> = bound
+                    .iter()
+                    .map(|name| crux::intern_utf8(&name.to_string_lossy()))
+                    .collect();
+                if !matches!(pattern, BindingPattern::Ident(_))
+                    && !names.iter().any(|name| self.captured.contains(name))
+                {
+                    return false;
+                }
                 let lexical = kind != VarDeclKind::Var;
                 if lexical {
-                    // A lexical head binding is scoped to the loop: a
-                    // reference outside it (later, or in a sibling scope)
-                    // would leak the flat slot, and a binding still live
-                    // needs a second slot the flat maps cannot express.
-                    // A RETIRED binding's slot is reusable — its scope is
-                    // closed, so the live ranges are disjoint.
-                    if !self.retired.contains(name)
-                        && (self.slots.contains_key(name) || self.context_slots.contains_key(name))
-                    {
-                        return false;
-                    }
-                    if kind == VarDeclKind::Const {
-                        self.consts.insert(*name);
-                    }
-                    if self.captured.contains(name) && !self.context_slots.contains_key(name) {
-                        self.context_slots.insert(*name, self.context_names.len());
-                        self.context_names.push(*name);
-                        self.context_tdz.push(true);
-                        self.context_const.push(kind == VarDeclKind::Const);
-                        self.context_param.push(None);
-                    } else if !self.captured.contains(name) && !self.slots.contains_key(name) {
-                        let slot = self.next_slot;
-                        self.tdz.push(true);
-                        self.next_slot += 1;
-                        self.slots.insert(*name, slot);
-                    }
-                    // The head is scoped to the loop: a reference outside
-                    // the open loop would leak the flat slot.
-                    self.for_head_lexicals.insert(*name, depth);
-                    self.reclaim_slot(*name);
                     let mut head_names = HashSet::new();
-                    head_names.insert(*name);
+                    for name in &names {
+                        // A lexical head binding is scoped to the loop: a
+                        // reference outside it (later, or in a sibling scope)
+                        // would leak the flat slot, and a binding still live
+                        // needs a second slot the flat maps cannot express.
+                        // A RETIRED binding's slot is reusable — its scope is
+                        // closed, so the live ranges are disjoint.
+                        if !self.retired.contains(name)
+                            && (self.slots.contains_key(name)
+                                || self.context_slots.contains_key(name))
+                        {
+                            return false;
+                        }
+                        if kind == VarDeclKind::Const {
+                            self.consts.insert(*name);
+                        }
+                        if self.captured.contains(name) && !self.context_slots.contains_key(name) {
+                            let index = self.context_names.len();
+                            self.context_slots.insert(*name, index);
+                            self.context_names.push(*name);
+                            self.context_tdz.push(true);
+                            self.context_const.push(kind == VarDeclKind::Const);
+                            self.context_param.push(None);
+                        } else if !self.captured.contains(name) && !self.slots.contains_key(name) {
+                            let slot = self.next_slot;
+                            self.tdz.push(true);
+                            self.next_slot += 1;
+                            self.slots.insert(*name, slot);
+                        }
+                        // The head is scoped to the loop: a reference outside
+                        // the open loop would leak the flat slot.
+                        self.for_head_lexicals.insert(*name, depth);
+                        self.reclaim_slot(*name);
+                        head_names.insert(*name);
+                    }
                     self.open_for_heads.push(head_names);
                     self.open_loop_body_depths.push(depth + 1);
                     let result = init.is_none_or(|init| self.expr(init, depth))
+                        && self.pattern_exprs(pattern, depth)
                         && self.expr(right, depth)
                         && self.stmt(body, depth + 1);
                     self.open_loop_body_depths.pop();
@@ -13620,20 +13865,24 @@ impl FastScopeScan {
                 } else {
                     // A `var` head is function-scoped (hoisted): reuse the
                     // existing slot/context binding or allocate one.
-                    if self.captured.contains(name) && !self.context_slots.contains_key(name) {
-                        self.context_slots.insert(*name, self.context_names.len());
-                        self.context_names.push(*name);
-                        self.context_tdz.push(false);
-                        self.context_const.push(false);
-                        self.context_param.push(None);
-                    } else if !self.captured.contains(name) && !self.slots.contains_key(name) {
-                        let slot = self.next_slot;
-                        self.tdz.push(false);
-                        self.next_slot += 1;
-                        self.slots.insert(*name, slot);
+                    for name in &names {
+                        if self.captured.contains(name) && !self.context_slots.contains_key(name) {
+                            let index = self.context_names.len();
+                            self.context_slots.insert(*name, index);
+                            self.context_names.push(*name);
+                            self.context_tdz.push(false);
+                            self.context_const.push(false);
+                            self.context_param.push(None);
+                        } else if !self.captured.contains(name) && !self.slots.contains_key(name) {
+                            let slot = self.next_slot;
+                            self.tdz.push(false);
+                            self.next_slot += 1;
+                            self.slots.insert(*name, slot);
+                        }
                     }
                     self.open_loop_body_depths.push(depth + 1);
                     let result = init.is_none_or(|init| self.expr(init, depth))
+                        && self.pattern_exprs(pattern, depth)
                         && self.expr(right, depth)
                         && self.stmt(body, depth + 1);
                     self.open_loop_body_depths.pop();
@@ -13652,13 +13901,15 @@ impl FastScopeScan {
                 // The catch binds its parameter in a scope of its own (the
                 // parameter env sits between the block env and the body env).
                 // A simple Ident parameter gets a flat slot, written by
-                // `CatchBind` at catch entry — its per-entry freshness is
-                // unobservable without closures, so a captured parameter
-                // (whose closure must see the fresh binding) and a
-                // destructuring parameter (the pattern bindings need the env
-                // machinery) keep the body on the env path. The catch body is
-                // scanned one depth deeper than the try block so a try-block
-                // reference to the parameter bails (it is not in scope there).
+                // `CatchBind` at catch entry. C6-5: a captured parameter gets
+                // a fresh per-catch capture environment instead (CatchBind
+                // creates it initialized with the thrown value), so closures
+                // from separate catch evaluations see distinct bindings while
+                // mutations within one catch stay shared. A destructuring
+                // parameter still needs the env machinery and keeps the body
+                // on the env path. The catch body is scanned one depth deeper
+                // than the try block so a try-block reference to the parameter
+                // bails (it is not in scope there).
                 let catch_ok = match handler {
                     None => true,
                     Some(handler) => {
@@ -13667,33 +13918,48 @@ impl FastScopeScan {
                             let BindingPattern::Ident(name) = param else {
                                 return false;
                             };
-                            // A capture needs the env (its closure must see
-                            // the fresh binding). A RETIRED non-TDZ slot is
-                            // reusable: the scopes are disjoint, and the
-                            // parameter is written directly (no TDZ-checked
-                            // store), so a reused slot must not be a
-                            // `let`/`const` one.
-                            let reusable = self.retired.contains(name)
-                                && self.slots.get(name).is_some_and(|&slot| !self.tdz[slot]);
-                            if self.captured.contains(name) || self.context_slots.contains_key(name)
-                            {
-                                return false;
-                            }
-                            if self.slots.contains_key(name) && !reusable {
-                                // The parameter shadows a LIVE frame binding of
-                                // the same name, which the flat map cannot hold
-                                // twice. The parameter is left UNBOUND — the
-                                // catch body never mentions it, or a reference
-                                // bails below — so the shadowed binding keeps
-                                // its slot and value (even a read of it after
-                                // the catch stays correct).
-                                unbound_param = Some(*name);
-                                self.shadowed_catch_params.insert(*name);
-                            } else if !reusable {
-                                let slot = self.next_slot;
-                                self.tdz.push(false);
-                                self.next_slot += 1;
-                                self.slots.insert(*name, slot);
+                            if self.captured.contains(name) {
+                                // The fresh catch binding shadows any live
+                                // flat-slot/context binding only if that
+                                // binding is closed (the flat map holds one
+                                // binding per name).
+                                let live_slot =
+                                    self.slots.contains_key(name) && !self.retired.contains(name);
+                                let live_context = self.context_slots.contains_key(name)
+                                    && !self.retired.contains(name);
+                                if live_slot || live_context {
+                                    return false;
+                                }
+                                self.ensure_context_binding(*name, false, false);
+                                self.captured_catch_params.insert(*name);
+                            } else {
+                                // A RETIRED non-TDZ slot is reusable: the
+                                // scopes are disjoint, and the parameter is
+                                // written directly (no TDZ-checked store), so
+                                // a reused slot must not be a `let`/`const`
+                                // one.
+                                let reusable = self.retired.contains(name)
+                                    && self.slots.get(name).is_some_and(|&slot| !self.tdz[slot]);
+                                if self.context_slots.contains_key(name) {
+                                    return false;
+                                }
+                                if self.slots.contains_key(name) && !reusable {
+                                    // The parameter shadows a LIVE frame binding
+                                    // of the same name, which the flat map
+                                    // cannot hold twice. The parameter is left
+                                    // UNBOUND — the catch body never mentions
+                                    // it, or a reference bails below — so the
+                                    // shadowed binding keeps its slot and value
+                                    // (even a read of it after the catch stays
+                                    // correct).
+                                    unbound_param = Some(*name);
+                                    self.shadowed_catch_params.insert(*name);
+                                } else if !reusable {
+                                    let slot = self.next_slot;
+                                    self.tdz.push(false);
+                                    self.next_slot += 1;
+                                    self.slots.insert(*name, slot);
+                                }
                             }
                             self.reclaim_slot(*name);
                         }
@@ -13864,6 +14130,45 @@ impl FastScopeScan {
                 .init
                 .as_ref()
                 .is_none_or(|init| self.expr(init, depth))
+    }
+
+    /// Scan a binding pattern's default initializers and computed property
+    /// keys (the binding-initialization expressions of a destructuring head).
+    fn pattern_exprs(&mut self, pattern: &BindingPattern, depth: usize) -> bool {
+        match pattern {
+            BindingPattern::Ident(_) => true,
+            BindingPattern::Array(elements) => elements.iter().all(|element| match element {
+                ArrayBindingElement::Hole => true,
+                ArrayBindingElement::Element(element) | ArrayBindingElement::Rest(element) => {
+                    self.pattern_exprs(&element.pattern, depth)
+                        && element
+                            .init
+                            .as_ref()
+                            .is_none_or(|init| self.expr(init, depth))
+                }
+            }),
+            BindingPattern::Object(props) => props.iter().all(|prop| match prop {
+                syntax::ast::ObjectBindingProperty::Property { key, element, .. } => {
+                    let key_ok = match key {
+                        PropertyName::Computed(expr) => self.expr(expr, depth),
+                        _ => true,
+                    };
+                    key_ok
+                        && self.pattern_exprs(&element.pattern, depth)
+                        && element
+                            .init
+                            .as_ref()
+                            .is_none_or(|init| self.expr(init, depth))
+                }
+                syntax::ast::ObjectBindingProperty::Rest(element) => {
+                    self.pattern_exprs(&element.pattern, depth)
+                        && element
+                            .init
+                            .as_ref()
+                            .is_none_or(|init| self.expr(init, depth))
+                }
+            }),
+        }
     }
 
     fn declare_pattern_name(
@@ -14095,10 +14400,9 @@ impl FastScopeScan {
                 // Annex B block function's live function-scoped binding (its
                 // own slot, B.3.3.3). A name that is not a body binding at
                 // all falls through as the env/global read it is.
-                let block_scoped_only = self
-                    .annex_b
-                    .iter()
-                    .all(|entry| entry.name != *name || entry.var_slot.is_none());
+                let block_scoped_only = self.annex_b.iter().all(|entry| {
+                    entry.name != *name || (entry.var_slot.is_none() && entry.var_context.is_none())
+                });
                 !self.retired.contains(name)
                     || !block_scoped_only
                     || self.block_names_stack.iter().any(|set| set.contains(name))
@@ -16376,6 +16680,7 @@ fn analyze_script_scope(
                     captured_arguments: None,
                     captured_new_target: None,
                     args_alias: false,
+                    captured_catch_params: HashSet::new(),
                     annex_b: Vec::new(),
                     statement_fns: Vec::new(),
                 },

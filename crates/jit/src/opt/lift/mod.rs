@@ -3431,6 +3431,7 @@ mod tests {
             captured_arguments: None,
             captured_new_target: None,
             args_alias: false,
+            captured_catch_params: Default::default(),
             annex_b: Vec::new(),
             statement_fns: Vec::new(),
         }

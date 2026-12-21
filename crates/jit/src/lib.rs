@@ -900,6 +900,7 @@ mod tests {
             captured_arguments: None,
             captured_new_target: None,
             args_alias: false,
+            captured_catch_params: Default::default(),
             annex_b: Vec::new(),
             statement_fns: Vec::new(),
         }
@@ -14172,6 +14173,26 @@ run(); run(); run(); run(); run(); run(); run(); run(); run();";
                      }\n\
                      var ok = true;\n\
                      for (var i = 0; i < 100; i++) { ok = ok && f(2) === 'hi:3:3,3'; }\n\
+                     ok;",
+                )
+                .expect("runs")
+        });
+        assert_eq!(value.as_boolean(), Some(true));
+        assert!(compiled >= 1, "{compiled} bodies");
+    }
+
+    #[test]
+    fn installed_jit_captured_catch_destructured_loops_and_annex_b() {
+        // C6-5: captured catch parameters, destructured loop heads and Annex B
+        // block functions run through the JIT and agree with the interpreter.
+        let (value, compiled) = with_jit_agent(|agent| {
+            agent
+                .run_script(
+                    "function catchFns() { var a = []; for (var i = 0; i < 3; i++) { try { throw i + 1; } catch (e) { a.push(() => e); } } return a[0]() + a[1]() * 10 + a[2]() * 100; }\n\
+                     function destructured() { var a = []; for (let { x } of [{ x: 1 }, { x: 2 }]) { a.push(() => x); } return a[0]() + a[1]() * 10; }\n\
+                     function annex() { var a = []; { function g() { return 7; } a.push(() => g()); } return a[0](); }\n\
+                     var ok = true;\n\
+                     for (var i = 0; i < 100; i++) { ok = ok && catchFns() === 321 && destructured() === 21 && annex() === 7; }\n\
                      ok;",
                 )
                 .expect("runs")

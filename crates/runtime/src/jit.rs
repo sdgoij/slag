@@ -7376,6 +7376,28 @@ extern "C" fn catch_bind(ctx: *mut c_void, step: u64) -> u64 {
     {
         *vm.frame_get_mut(*slot) = thrown;
     }
+    // C6-5: a captured catch parameter gets a fresh per-evaluation
+    // environment holding the thrown value (mirrors the interpreter's
+    // CatchBind arm).
+    if let Some(scope) = &body.scope
+        && let Some(param) = param
+        && let syntax::ast::BindingPattern::Ident(name) = param
+        && scope.captured_catch_params.contains(name)
+    {
+        let env_name = crux::lookup(*name);
+        // See the interpreter's CatchBind arm: the outer is the pre-catch
+        // environment so nested per-iteration depth walks chain directly.
+        let env = crate::env::new_initialized_environment(
+            Some(old_env),
+            std::slice::from_ref(&env_name),
+            std::slice::from_ref(&thrown),
+        );
+        if let crate::env::EnvRecord::Declarative(declarative) = &*env {
+            declarative.mark_context_transparent();
+        }
+        vm.activation.lexical_env = env;
+        vm.env_stack.push(env);
+    }
     Value::Undefined.bits()
 }
 
@@ -10094,6 +10116,7 @@ mod tests {
             captured_arguments: None,
             captured_new_target: None,
             args_alias: false,
+            captured_catch_params: Default::default(),
             annex_b: Vec::new(),
             statement_fns: Vec::new(),
         }

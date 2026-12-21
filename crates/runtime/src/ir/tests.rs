@@ -445,6 +445,7 @@ fn frame_scope(frame_size: usize, arity: usize, tdz_store: Vec<bool>) -> ScopeIn
         captured_arguments: None,
         captured_new_target: None,
         args_alias: false,
+        captured_catch_params: HashSet::new(),
         annex_b: Vec::new(),
         statement_fns: Vec::new(),
     }
@@ -3088,5 +3089,286 @@ fn private_names_in_nested_closures_keep_working() {
     assert_eq!(
         result.as_string().map(|s| s.to_string_lossy()),
         Some("42,43,2,7".to_string())
+    );
+}
+
+/// C6-5: a closure in a catch body captures the catch parameter through a
+/// fresh per-catch binding. Separate catch evaluations observe their own
+/// value, and mutations within one catch stay shared with its closures.
+#[test]
+fn captured_catch_parameter_certifies_with_per_evaluation_bindings() {
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    agent
+        .run_script(
+            "function make(v) { try { throw v; } catch (e) { return () => e; } }\n\
+             function mutate() { try { throw 1; } catch (e) { var g = () => e; e += 1; return g(); } }\n\
+             function loop() { var a = []; for (var i = 0; i < 3; i++) { try { throw i; } catch (e) { a.push(() => e); } } return a; }\n\
+             function bare() { try { throw 1; } catch { return 2; } }",
+        )
+        .expect("captured catch definitions");
+    let make = compiled_body_of(&mut agent, "make");
+    assert!(make.scope.is_some(), "the catch body must certify");
+    assert!(
+        make.scope.as_ref().is_some_and(|scope| scope
+            .captured_catch_params
+            .contains(&crux::intern_utf8("e"))),
+        "the catch parameter must be marked as captured"
+    );
+    let loop_body = compiled_body_of(&mut agent, "loop");
+    assert!(loop_body.scope.is_some(), "a looped catch must certify");
+    let bare_body = compiled_body_of(&mut agent, "bare");
+    assert!(
+        bare_body.scope.is_some(),
+        "a bindingless catch must certify"
+    );
+    assert_eq!(
+        agent
+            .run_script("make(7)() + make(9)() * 10")
+            .expect("distinct catch values")
+            .as_number(),
+        Some(97.0)
+    );
+    assert_eq!(
+        agent
+            .run_script("mutate()")
+            .expect("shared catch mutation")
+            .as_number(),
+        Some(2.0)
+    );
+    let values = agent
+        .run_script("var a = loop(); a[0]() + a[1]() * 10 + a[2]() * 100")
+        .expect("per-catch loop values");
+    assert_eq!(values.as_number(), Some(210.0));
+    assert_eq!(
+        agent.run_script("bare()").expect("bare catch").as_number(),
+        Some(2.0)
+    );
+
+    // Destructured catch parameters still use the environment machinery and
+    // must keep the body on the env path.
+    agent
+        .run_script(
+            "function destructured() { try { throw { a: 4 }; } catch ({ a }) { return () => a; } }",
+        )
+        .expect("destructured catch definition");
+    let destructured = compiled_body_of(&mut agent, "destructured");
+    assert!(
+        destructured.scope.is_none(),
+        "a destructured catch parameter keeps the env path"
+    );
+    assert_eq!(
+        agent
+            .run_script("destructured()()")
+            .expect("destructured catch call")
+            .as_number(),
+        Some(4.0)
+    );
+}
+
+/// C6-5: closures capture destructured for-of/for-in head bindings with the
+/// same per-iteration freshness as a simple captured head.
+#[test]
+fn captured_destructured_loop_heads_certify() {
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    agent
+        .run_script(
+            "function obj() { var a = []; for (let { x } of [{ x: 1 }, { x: 2 }]) { a.push(() => x); } return a; }\n\
+             function arr() { var a = []; for (const [ x, y ] of [[1, 2], [3, 4]]) { a.push(() => x * 10 + y); } return a; }\n\
+             function shared() { var a = []; for (let { x } of [{ x: 1 }, { x: 2 }]) { var g = () => x; x += 10; a.push(g); } return a; }\n\
+             function keys() { var a = []; for (let { length } in { ab: 1, c: 2 }) { a.push(() => length); } return a; }",
+        )
+        .expect("destructured loop definitions");
+    let body = compiled_body_of(&mut agent, "obj");
+    assert!(body.scope.is_some(), "a captured object head must certify");
+    assert!(
+        body.steps.iter().any(|step| matches!(
+            step,
+            crate::ir::Step::EnterPerIteration { .. } | crate::ir::Step::PerIteration { .. }
+        )),
+        "the captured head must use per-iteration environments"
+    );
+    let body = compiled_body_of(&mut agent, "arr");
+    assert!(body.scope.is_some(), "a captured array head must certify");
+    let body = compiled_body_of(&mut agent, "keys");
+    assert!(
+        body.scope.is_some(),
+        "a captured for-in object head must certify"
+    );
+    assert_eq!(
+        agent
+            .run_script("var a = obj(); a[0]() + a[1]() * 10")
+            .expect("object destructured values")
+            .as_number(),
+        Some(21.0)
+    );
+    assert_eq!(
+        agent
+            .run_script("var a = arr(); a[0]() + a[1]() * 100")
+            .expect("array destructured values")
+            .as_number(),
+        Some(3412.0)
+    );
+    assert_eq!(
+        agent
+            .run_script("var a = shared(); a[0]() + a[1]() * 100")
+            .expect("within-iteration shared writes")
+            .as_number(),
+        Some(1211.0)
+    );
+    assert_eq!(
+        agent
+            .run_script("var a = keys(); a[0]() + a[1]() * 10")
+            .expect("for-in object destructured values")
+            .as_number(),
+        Some(12.0)
+    );
+}
+
+#[test]
+fn env_path_closures_capture_loop_heads_by_name() {
+    // A closure that stays on the env path (here: a destructured parameter)
+    // resolves a per-iteration head through its environment chain, not through
+    // the certified body's static per-iteration depth: the call's own
+    // param/var/function environments sit between its lexical env and the
+    // closure environment, and their count differs between simple and
+    // non-simple parameter lists (and sloppy vs strict bodies).
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    agent
+        .run_script(
+            "function simple() {\n\
+                 var out = [];\n\
+                 for (let i = 0; i < 3; i++) {\n\
+                     var f = function ({ x }) { return i * 10 + x; };\n\
+                     out.push(f);\n\
+                 }\n\
+                 return out.map(function (g, k) { return g({ x: k }); }).join(',');\n\
+             }\n\
+             function destructured() {\n\
+                 var out = [];\n\
+                 for (let [a, b] of [[1, 2], [3, 4]]) {\n\
+                     var f = function ({ x }) { return a * 10 + b + x; };\n\
+                     out.push(f);\n\
+                 }\n\
+                 return out.map(function (g, k) { return g({ x: k }); }).join(',');\n\
+             }\n\
+             function strictDestructured() {\n\
+                 'use strict';\n\
+                 var out = [];\n\
+                 for (let [a, b] of [[1, 2], [3, 4]]) {\n\
+                     var f = function ({ x }) { return a * 10 + b + x; };\n\
+                     out.push(f);\n\
+                 }\n\
+                 return out.map(function (g, k) { return g({ x: k }); }).join(',');\n\
+             }\n\
+             function arrowDestructured() {\n\
+                 var out = [];\n\
+                 for (let [a] of [[5], [7]]) {\n\
+                     var f = ({ x }) => a + x;\n\
+                     out.push(f);\n\
+                 }\n\
+                 return out.map(function (g, k) { return g({ x: k }); }).join(',');\n\
+             }\n\
+             function mutate() {\n\
+                 var get = [];\n\
+                 var set = [];\n\
+                 for (let i = 0; i < 2; i++) {\n\
+                     get.push(function ({ d }) { return i + d; });\n\
+                     set.push(function ({ v }) { i = v; });\n\
+                 }\n\
+                 set[0]({ v: 9 });\n\
+                 return get[0]({ d: 1 }) + ',' + get[1]({ d: 1 });\n\
+             }",
+        )
+        .expect("loop-head definitions");
+    for name in [
+        "simple",
+        "destructured",
+        "strictDestructured",
+        "arrowDestructured",
+    ] {
+        assert!(
+            compiled_body_of(&mut agent, name).scope.is_some(),
+            "{name} must certify its enclosing body"
+        );
+    }
+    let mut expect = |script: &str, want: &str| {
+        let value = agent.run_script(script).expect(script);
+        assert_eq!(
+            value.as_string().map(|s| s.to_string_lossy()),
+            Some(want.to_string()),
+            "{script}"
+        );
+    };
+    expect("simple()", "0,11,22");
+    expect("destructured()", "12,35");
+    expect("strictDestructured()", "12,35");
+    expect("arrowDestructured()", "5,8");
+    expect("mutate()", "10,2");
+}
+
+/// C6-5: a closure created inside a block captures an Annex B block function's
+/// block binding, while the hoisted var binding serves closures outside the
+/// block and the declaration-time copy keeps them distinct.
+#[test]
+fn captured_annex_b_block_function_certifies() {
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    agent
+        .run_script(
+            "function inner() { { function g() { return 1; } return () => g(); } }\n\
+             function split() { var a = []; { function g() { return 1; } a.push(() => g()); g = () => 5; } a.push(() => g()); return a; }\n\
+             function outer() { { function g() { return 2; } } return () => g(); }\n\
+             function loop() { var a = []; for (let i = 0; i < 3; i++) { { function g() { return i; } a.push(() => g()); } } return a; }",
+        )
+        .expect("captured Annex B definitions");
+    let body = compiled_body_of(&mut agent, "inner");
+    assert!(body.scope.is_some(), "an inner-block capture must certify");
+    let scope = body.scope.as_ref().unwrap();
+    assert_eq!(scope.annex_b.len(), 1, "the block function gets an entry");
+    assert!(
+        scope.annex_b[0].block_captured,
+        "the block binding is captured"
+    );
+    assert!(
+        body.steps
+            .iter()
+            .any(|step| matches!(step, crate::ir::Step::EnterPerIteration { .. })),
+        "the captured block binding uses a fresh per-block environment"
+    );
+    for name in ["split", "outer", "loop"] {
+        let body = compiled_body_of(&mut agent, name);
+        assert!(body.scope.is_some(), "{name} must certify");
+    }
+    assert_eq!(
+        agent
+            .run_script("inner()()")
+            .expect("inner call")
+            .as_number(),
+        Some(1.0)
+    );
+    assert_eq!(
+        agent
+            .run_script("var a = split(); a[0]() + ',' + a[1]()")
+            .expect("split call")
+            .as_string()
+            .map(|s| s.to_string_lossy()),
+        Some("5,1".to_string())
+    );
+    assert_eq!(
+        agent
+            .run_script("outer()()")
+            .expect("outer call")
+            .as_number(),
+        Some(2.0)
+    );
+    assert_eq!(
+        agent
+            .run_script("var a = loop(); a[0]() + a[1]() * 10 + a[2]() * 100")
+            .expect("loop call")
+            .as_number(),
+        Some(210.0)
     );
 }

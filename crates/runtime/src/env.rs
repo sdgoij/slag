@@ -1859,6 +1859,20 @@ impl ModuleEnv {
     }
 }
 
+/// A fixed-shape declarative environment initialized from explicit values.
+/// Used for a fresh per-evaluation catch binding, whose value comes from the
+/// thrown value rather than from an existing environment copy.
+pub fn new_initialized_environment(
+    outer: Option<EnvRef>,
+    names: &[JsString],
+    values: &[Value],
+) -> EnvRef {
+    let shared = Handle::new(EnvNames::from_names(names));
+    new_fixed_environment(outer, shared, |index| {
+        values.get(index).copied().unwrap_or(Value::Undefined)
+    })
+}
+
 /// NewDeclarativeEnvironment (spec 9.2.2.1).
 pub fn new_declarative_environment(outer: Option<EnvRef>) -> EnvRef {
     Handle::new(EnvRecord::Declarative(DeclarativeEnv::new(outer)))
@@ -1906,12 +1920,40 @@ pub fn new_per_iteration_environment(
                 declarative.run_len.set(names.len() as u32);
                 payload.write(EnvRecord::Declarative(declarative));
                 for (index, name) in names.iter().enumerate() {
-                    match source.get_binding_value(name, false) {
-                        Ok(value) => run.add(index).write(value),
-                        Err(error) => {
-                            failure = Some(error);
-                            break;
+                    // A source binding still in the TDZ copies as TDZ: a
+                    // for-of/in head's first per-iteration env is created
+                    // before its destructuring bind initializes the names, so
+                    // a default referring to a not-yet-bound name must throw
+                    // instead of seeing undefined. An initialized binding
+                    // copies its value.
+                    let copied = match &**source {
+                        EnvRecord::Declarative(declarative) => {
+                            if let Some(shared) = declarative.shared.get() {
+                                shared.index_of(name).map(|position| {
+                                    // SAFETY: as `slot_value`; the source
+                                    // record's run is live for its lifetime.
+                                    let value = *declarative.slots.get().add(position);
+                                    (!value.is_uninitialized()).then_some(value)
+                                })
+                            } else {
+                                let bindings = declarative.bindings.borrow();
+                                declarative
+                                    .index_position(&bindings, name)
+                                    .map(|position| bindings[position].1.value)
+                            }
                         }
+                        _ => None,
+                    };
+                    match copied {
+                        Some(Some(value)) => run.add(index).write(value),
+                        Some(None) => {}
+                        None => match source.get_binding_value(name, false) {
+                            Ok(value) => run.add(index).write(value),
+                            Err(error) => {
+                                failure = Some(error);
+                                break;
+                            }
+                        },
                     }
                 }
             },

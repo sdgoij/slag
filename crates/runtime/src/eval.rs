@@ -7605,17 +7605,16 @@ mod tests {
                 .unwrap(),
             Value::String(Handle::new(JsString::from_utf8("second declaration")))
         );
-        // A closure capturing the block fn stays on the env path.
+        // A closure capturing the block fn now certifies (C6-5): the block
+        // binding lives in a fresh per-block capture environment, the hoisted
+        // var binding in the capture context.
         let mut agent = Agent::new();
         agent.initialize_host_defined_realm().unwrap();
         agent
             .run_script("function f() { var a = []; { function g() { return 3; } a.push(() => g); } return a[0]()(); }")
             .unwrap();
         let cir = compiled_body_of(&mut agent, "f");
-        assert!(
-            cir.scope.is_none(),
-            "a captured block fn must stay on the env path"
-        );
+        assert!(cir.scope.is_some(), "a captured block fn must certify");
         assert_eq!(
             run("function f() { var a = []; { function g() { return 3; } a.push(() => g); } return a[0]()(); } f()")
                 .unwrap(),

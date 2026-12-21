@@ -2043,6 +2043,13 @@ pub struct ScopeInfo {
     /// site (no argument push, no aliased stack region); `StoreReg` to a
     /// param is impossible, so the aliased region is read-only.
     pub args_alias: bool,
+    /// C6-5: the capture-scope catch parameters whose fresh per-catch
+    /// binding a body closure captures. `CatchBind` creates a fresh
+    /// per-iteration-style environment holding the parameter for each catch
+    /// evaluation, and the catch body resolves the name through it (the
+    /// capture context's slot is only the layout registration; closures
+    /// observe the fresh environment, so separate evaluations do not alias).
+    pub captured_catch_params: HashSet<crux::AtomId>,
     /// Cut 6 first slice (Annex B): the body's block-level function
     /// declarations, in declaration order. Each binds a block-scoped
     /// binding in `block_slot` (initialized with the instantiated closure
@@ -2074,8 +2081,22 @@ pub struct AnnexBFunction {
     pub name: crux::AtomId,
     pub span: crux::Span,
     pub function: Box<syntax::ast::Function>,
+    /// The frame slot of the block binding (initialized at block entry). For
+    /// a captured block binding it is only the scratch slot holding the
+    /// freshly instantiated closure before it is stored into the block's
+    /// per-evaluation capture environment.
     pub block_slot: usize,
+    /// C6-5: the block binding is captured, so it lives in a fresh
+    /// per-block-evaluation environment (the same machinery as a captured
+    /// per-iteration loop head) instead of `block_slot`.
+    pub block_captured: bool,
+    /// The function-scoped var binding's frame slot, when the Annex B hoist
+    /// applies and the binding is not captured.
     pub var_slot: Option<usize>,
+    /// The function-scoped var binding's capture-context slot, when the
+    /// Annex B hoist applies and the binding is captured (or the name already
+    /// owns a context binding: an outer `var`/parameter/top-level binding).
+    pub var_context: Option<usize>,
 }
 
 /// An Annex B statement-position function declaration in a certified body
