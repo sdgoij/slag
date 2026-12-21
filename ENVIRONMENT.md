@@ -67,6 +67,12 @@ measurement and the knobs an embedder can experiment with; `SLAG_OPT` and
 | `SLAG_JIT_MAX_STEPS` | `4096` in release, `128` in debug | The body-size cap for compilation. Raise it to price a larger cap on a workload whose hot body sits just over it (`zlib`'s emscripten bodies are 1.3k-3k steps); `8192` was measured worse than `4096`. |
 | `SLAG_JIT_VERIFY` | **off in release** | `1` re-enables Cranelift's IR verifier. Release builds skip it (it was ~6% of codegen); debug builds and tests always keep it on. |
 
+## Interpreter
+
+| Variable | Default | Effect |
+|---|---|---|
+| `SLAG_IR` | `step` | selects the body executor. `SLAG_IR=core` runs each body on the fixed-width core instruction set (`crates/runtime/src/ir/exec.rs`), lowered once per `CompiledBody` from its `Step` stream; the lowered body is cached on the side and traced with its parent. Unset (or any other value) keeps the `Step` interpreter. Read once at first use. |
+
 ## JIT diagnostics
 
 Most write to **stderr**. The two census counters (`JIT_HELPER_STATS`, `SLAG_JIT_COVERAGE`) write to **stdout** because the corpus tools parse them there. They are for debugging a workload, not for production.

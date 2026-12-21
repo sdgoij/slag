@@ -5114,7 +5114,7 @@ impl Vm {
     /// boolean. The limit is a literal, a frame slot, or a declared global —
     /// the binding forms re-read the limit every iteration, matching the
     /// general path's per-iteration evaluation.
-    fn fast_loop_test(
+    pub(crate) fn fast_loop_test(
         &mut self,
         agent: &mut Agent,
         var: FastLoopVar,
@@ -5190,7 +5190,7 @@ impl Vm {
     /// The fused canonical loop's increment `var++`/`var--` (see
     /// `Step::FastLoop`): a Number counter updates in place; other values go
     /// through the general `++`/`--` machinery.
-    fn fast_loop_inc(
+    pub(crate) fn fast_loop_inc(
         &mut self,
         agent: &mut Agent,
         var: FastLoopVar,
@@ -5455,6 +5455,12 @@ impl Vm {
         })
     }
 
+    /// The statement-list completion saves (see `list_stack`), exposed for the
+    /// core interpreter's `Op::Completion` list sub-cases.
+    pub(crate) fn list_stack_mut(&mut self) -> &mut Vec<(Value, bool)> {
+        &mut self.list_stack
+    }
+
     pub(crate) fn restore_env(&mut self, env: EnvRef, depth: usize) {
         // A control transfer's leave_scopes may have pre-popped envs a
         // finally's frame restore must re-establish: the finally body runs
@@ -5592,17 +5598,38 @@ impl Vm {
                 // the abrupt completion through the pattern, closing its
                 // iterators (spec 13.15.5.2 step 5 + 7.4.11).
                 self.close_destructures_abrupt(agent, false)?;
-                match self.throw_machinery(agent, body, value)? {
+                // The core lane's ip indexes its instruction stream, so the
+                // handler table it routes through must be the translated one.
+                let carrier;
+                let route = if super::core_body::core_selected() {
+                    carrier = super::exec::carrier_for(body);
+                    &carrier
+                } else {
+                    body
+                };
+                match self.throw_machinery(agent, route, value)? {
                     CtlResult::Continue => self.run_inner(agent, body),
                     CtlResult::Done(outcome) => Ok(outcome),
                 }
             }
             Resume::Return(value) => {
                 match self.close_destructures_abrupt(agent, true) {
-                    Ok(()) => match self.control_transfer(agent, body, Ctl::Return { value })? {
-                        CtlResult::Continue => self.run_inner(agent, body),
-                        CtlResult::Done(outcome) => Ok(outcome),
-                    },
+                    Ok(()) => {
+                        // The core lane's ip indexes its instruction stream, so
+                        // the handler table it routes through must be the
+                        // translated one.
+                        let carrier;
+                        let route = if super::core_body::core_selected() {
+                            carrier = super::exec::carrier_for(body);
+                            &carrier
+                        } else {
+                            body
+                        };
+                        match self.control_transfer(agent, route, Ctl::Return { value })? {
+                            CtlResult::Continue => self.run_inner(agent, body),
+                            CtlResult::Done(outcome) => Ok(outcome),
+                        }
+                    }
                     // A throwing or non-object `return` replaces the return
                     // completion with that error (spec 7.4.11 steps 6-8).
                     Err(error) => self.throw_error(agent, body, error),
@@ -6118,6 +6145,9 @@ impl Vm {
         body: &CompiledBody,
         caller: Option<&std::rc::Rc<CompiledBody>>,
     ) -> Result<VmOutcome, JsError> {
+        if super::core_body::core_selected() {
+            return self.run_core_segment(agent, body);
+        }
         let Some(ops) = body.reg_ops.as_deref() else {
             return self.run_inner_inner(agent, body);
         };
@@ -6141,6 +6171,26 @@ impl Vm {
                 Err(error)
             }
         }
+    }
+
+    /// Run one segment of the current body on the core-ISA interpreter. The
+    /// outcome vocabulary is the driver's: a withdrawn call, tail call,
+    /// suspension or pending control is returned unperformed, exactly as
+    /// `run_inner_inner` returns it, so the driver's handoff is shared rather
+    /// than forked.
+    fn run_core_segment(
+        &mut self,
+        agent: &mut Agent,
+        body: &CompiledBody,
+    ) -> Result<VmOutcome, JsError> {
+        let core = super::core_body::core_body_for(body);
+        let run = super::exec::CoreRun {
+            scope: body.scope.as_ref(),
+            env_constant: body.env_constant,
+            handlers: &core.handlers,
+            strict: body.strict,
+        };
+        super::exec::run_core(self, agent, core.as_ref(), &run)
     }
 
     fn run_inner_impl(
@@ -6343,6 +6393,16 @@ impl Vm {
         body: &CompiledBody,
         error: JsError,
     ) -> Result<Option<VmOutcome>, JsError> {
+        // The core lane keeps `Vm::ip` as an instruction index, so route
+        // against the instruction-indexed handler table (the carrier) rather
+        // than the source body's step-indexed one.
+        let carrier;
+        let body = if super::core_body::core_selected() {
+            carrier = super::exec::carrier_for(body);
+            &carrier
+        } else {
+            body
+        };
         // An error escaping a step while a destructuring pattern is in
         // progress closes the not-done iterators (spec 13.15.5.2 step 5): the
         // first throwing `return` replaces the error (spec 7.4.11). The
@@ -8707,7 +8767,16 @@ impl Vm {
             Ok(value) => value,
             Err(_) => error_message_value(&error),
         };
-        match self.throw_machinery(agent, body, value)? {
+        // The core lane's ip indexes its instruction stream, so route through
+        // the translated handler table while continuing the source body.
+        let carrier;
+        let route = if super::core_body::core_selected() {
+            carrier = super::exec::carrier_for(body);
+            &carrier
+        } else {
+            body
+        };
+        match self.throw_machinery(agent, route, value)? {
             CtlResult::Continue => self.run_inner(agent, body),
             CtlResult::Done(outcome) => Ok(outcome),
         }
@@ -10310,7 +10379,7 @@ impl Vm {
     /// consumed the call's result — the caller pops it into `acc`, which is
     /// where the call op leaves it.
     #[inline(always)]
-    fn run_leaf_ops<const SUSPENDING: bool, const WHOLE_BODY: bool>(
+    pub(crate) fn run_leaf_ops<const SUSPENDING: bool, const WHOLE_BODY: bool>(
         &mut self,
         agent: &mut Agent,
         ops: &[LeafOp],

@@ -3987,7 +3987,8 @@ impl Compiler {
                     // duration (no enclosing accumulator loop, and the body
                     // only reads it or assigns/updates it in statement
                     // position), the head works on the accumulator — no
-                    // frame round-trip per iteration.
+                    // frame round-trip per iteration. The core seam lowers
+                    // the counter forms, so both interpreters take it.
                     if matches!(var, FastLoopVar::Slot(_))
                         && self.acc_binding.is_none()
                         // Cut 35 slice 22: the acc-path counter lives in an
@@ -4080,7 +4081,27 @@ impl Compiler {
                     self.emit_fused_rel_test(op, loc, name, limit, end_label);
                     let body_start = self.new_label();
                     self.place(body_start);
+                    let body_steps = self.steps.len();
+                    let body_fixups = self.fixups.len();
                     self.compile_fast_loop_body(body, continue_label)?;
+                    // The body is the core ISA's fused register run: segment it
+                    // into maximal straight-line runs and collapse each to one
+                    // `RunRegBody` (the core seam lowers it back to a single
+                    // op). A control-flow statement keeps the surrounding
+                    // statements fused. Non-certified bodies (`scope` is none)
+                    // stay on plain core ops. Only the core seam needs this
+                    // step-stream rewrite; the default `step` compiler keeps
+                    // its existing stream and runtime behavior.
+                    if super::core_body::core_selected() && self.scope.is_some() {
+                        let runs = {
+                            let (steps, scope) = (&self.steps, &mut self.scope);
+                            lower_leaf_ops_segmented(
+                                &steps[body_steps..],
+                                scope.as_mut().expect("checked above"),
+                            )
+                        };
+                        self.apply_register_runs(body_steps, body_fixups, runs);
+                    }
                     self.place(continue_label);
                     self.emit_debug_point(span);
                     let index = self.steps.len();
@@ -11633,7 +11654,7 @@ pub fn compile_body(
             leaf_ops,
             reg_ops,
             script_globals: None,
-            jit_info: std::cell::Cell::new(0),
+            jit_info: std::cell::Cell::new(super::core_body::initial_jit_info()),
             deopt_retries: std::cell::Cell::new(0),
             jit_calls: std::cell::Cell::new(0),
             jit_work: std::cell::Cell::new(0),
@@ -11741,7 +11762,7 @@ pub fn compile_statements(
         leaf_ops: None,
         reg_ops: None,
         script_globals: compiler.script_globals,
-        jit_info: std::cell::Cell::new(0),
+        jit_info: std::cell::Cell::new(super::core_body::initial_jit_info()),
         deopt_retries: std::cell::Cell::new(0),
         jit_calls: std::cell::Cell::new(0),
         jit_work: std::cell::Cell::new(0),
@@ -11810,7 +11831,7 @@ pub(crate) fn compile_eval_in_frame(
         leaf_ops: None,
         reg_ops: None,
         script_globals: None,
-        jit_info: std::cell::Cell::new(0),
+        jit_info: std::cell::Cell::new(super::core_body::initial_jit_info()),
         deopt_retries: std::cell::Cell::new(0),
         jit_calls: std::cell::Cell::new(0),
         jit_work: std::cell::Cell::new(0),
