@@ -8,3 +8,4 @@ crates/v8/cpp/build/
 /docs/slag.wasm
 # TMP DO NOT COMMIT!
 /crates/ladybird-bridge
+/.zed
