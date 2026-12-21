@@ -785,10 +785,6 @@ impl<T: Trace> Gc<InlineArray<T>> {
     /// allocate through the heap — the heap is mutably borrowed here — so an
     /// element it returns must be built without one.
     pub fn with_len(len: usize, mut init: impl FnMut(usize) -> T) -> Self {
-        assert!(
-            std::mem::align_of::<T>() <= std::mem::align_of::<usize>(),
-            "an inline element must not out-align a word"
-        );
         let element_bytes = len.saturating_mul(std::mem::size_of::<T>());
         // SAFETY: the tail is `len` elements at `ELEMENTS_OFFSET` from the
         // payload (the alignment keeps them there), and `InlineArray`'s own

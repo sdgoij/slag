@@ -35,11 +35,10 @@ pub struct InlineArray<T> {
 impl<T> InlineArray<T> {
     /// Byte offset of the first element from the array's own address.
     ///
-    /// `repr(C)` starts the elements at the next multiple of `align_of::<T>()`
-    /// after `len`. The allocator refuses an element type wider than
-    /// [`ARENA_GRANULARITY`](crate::heap) so that offset is always one
-    /// `usize`.
-    pub const ELEMENTS_OFFSET: usize = std::mem::size_of::<usize>();
+    /// The zero-length `data` marker gives the actual `repr(C)` payload
+    /// layout. Deriving it from `offset_of!` keeps the tail pointer correct
+    /// when a target aligns `T` wider than `usize`.
+    pub const ELEMENTS_OFFSET: usize = std::mem::offset_of!(InlineArray<T>, data);
 
     /// The number of initialized elements.
     #[inline]

@@ -19,23 +19,14 @@ pub struct ValueSlots {
 }
 
 impl ValueSlots {
-    /// Byte offset of the first value from this header's address. Matches
-    /// `with_tail`'s placement: `align_up(payload_offset + size_of::<Self>(),
-    /// align_of::<Value>())` equals this offset because the header is one
-    /// word plus the zero-length array marker.
+    /// Byte offset of the first value from this header's address. The
+    /// zero-length `data` marker gives the payload layout; `with_tail` aligns
+    /// the trailing storage to the same offset on every target.
     const DATA_OFFSET: usize = std::mem::offset_of!(ValueSlots, data);
 
     /// Allocate an empty slot array with room for `cap` values in the GC
     /// arena, values in the same box.
     pub fn new_box(cap: usize) -> Handle<Self> {
-        assert!(
-            Self::DATA_OFFSET == std::mem::size_of::<usize>(),
-            "the value offset must match the tail placement"
-        );
-        assert!(
-            std::mem::align_of::<Value>() <= std::mem::align_of::<usize>(),
-            "a value must not out-align a word"
-        );
         let cap = u32::try_from(cap).expect("a value slot capacity must fit in u32");
         let bytes = (cap as usize).saturating_mul(std::mem::size_of::<Value>());
         let tail_align = std::mem::align_of::<Value>().max(Self::DATA_OFFSET);

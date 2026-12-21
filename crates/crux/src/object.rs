@@ -278,23 +278,14 @@ pub struct PropSlots {
 }
 
 impl PropSlots {
-    /// Byte offset of the first entry from this header's address. `with_tail`
-    /// places the tail at `align_up(header + size_of::<PropSlots>(), align)`,
-    /// which equals this offset because the header is a word plus the
-    /// zero-length array marker (the same layout `InlineArray` uses).
+    /// Byte offset of the first entry from this header's address. The
+    /// zero-length `data` marker gives the payload layout; `with_tail` aligns
+    /// the trailing storage to the same offset on every target.
     const ENTRIES_OFFSET: usize = std::mem::offset_of!(PropSlots, data);
 
     /// Allocate an empty slot array with room for `cap` entries, in the GC
     /// arena with the entries in the same slot.
     fn new_box(cap: usize) -> Handle<PropSlots> {
-        assert!(
-            std::mem::align_of::<PropEntry>() <= std::mem::align_of::<usize>(),
-            "a property entry must not out-align a word"
-        );
-        assert!(
-            std::mem::offset_of!(PropSlots, data) == std::mem::size_of::<usize>(),
-            "the entries offset must match the tail placement"
-        );
         let cap = u32::try_from(cap).expect("a property vector capacity must fit in u32");
         let bytes = (cap as usize).saturating_mul(std::mem::size_of::<PropEntry>());
         let tail_align = std::mem::align_of::<PropEntry>().max(Self::ENTRIES_OFFSET);
