@@ -3675,6 +3675,10 @@ fn binary_op(code: u8) -> Option<BinaryOp> {
 /// The loop back-edge safe point the step interpreter runs on every backward
 /// transfer: honour a termination request and pace the collection trigger on
 /// the allocation budget.
+/// A loop back-edge safe point: termination and the GC allocation budget.
+/// Inlined into the dispatch loop so a branch pays the two loads and not an
+/// outlined call on every jump (the step interpreter's checks are inline).
+#[inline(always)]
 fn backward_edge(agent: &mut Agent, target: usize, ip: usize) -> Result<(), JsError> {
     if target < ip {
         if agent.is_terminating() {
