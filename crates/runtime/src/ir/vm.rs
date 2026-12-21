@@ -1402,7 +1402,7 @@ pub enum DisposalResume {
 /// `RootScope`: a Number is not a GC edge, and no numeric op allocates it
 /// away, so the scope would preserve nothing. `SLAG_SKIP_NUMERIC_ROOTS=0`
 /// restores the unconditional root for a same-binary A/B.
-fn skip_numeric_roots() -> bool {
+pub(crate) fn skip_numeric_roots() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("SLAG_SKIP_NUMERIC_ROOTS").map_or(true, |v| v != "0"))
 }
@@ -5603,7 +5603,7 @@ impl Vm {
                 let carrier;
                 let route = if super::core_body::core_selected() {
                     carrier = super::exec::carrier_for(body);
-                    &carrier
+                    &*carrier
                 } else {
                     body
                 };
@@ -5621,7 +5621,7 @@ impl Vm {
                         let carrier;
                         let route = if super::core_body::core_selected() {
                             carrier = super::exec::carrier_for(body);
-                            &carrier
+                            &*carrier
                         } else {
                             body
                         };
@@ -6145,32 +6145,44 @@ impl Vm {
         body: &CompiledBody,
         caller: Option<&std::rc::Rc<CompiledBody>>,
     ) -> Result<VmOutcome, JsError> {
+        // A whole-body register program runs on the shared register executor
+        // in both modes: this transitional shared register engine is not yet
+        // lowered into core instructions, and the core seam lowers the `Step`
+        // stream, so a body that has a register program keeps using it. Such a
+        // program is compiled only when the body has no handlers, so its error
+        // and carrier routing match the driver's either way.
+        if let Some(ops) = body.reg_ops.as_deref() {
+            let start = self.activation.reg_resume.take();
+            if start.is_some() {
+                // The driver landed the withdrawn call's result on the stack,
+                // where the call op leaves it in `acc`. The depth is therefore
+                // the program's entry depth (nothing but the call site can be
+                // above it: the ops keep live operands in the shadow, not the
+                // stack).
+                self.activation.acc = self.pop();
+            }
+            let stack_len = self.stack.len();
+            return match self.run_leaf_ops::<true, true>(
+                agent,
+                ops,
+                start.unwrap_or(0) as usize,
+                caller,
+            ) {
+                Ok(_completion) if self.activation.reg_resume.is_some() => Ok(VmOutcome::Call),
+                Ok(completion) => {
+                    self.stack.truncate(stack_len);
+                    Ok(VmOutcome::Completed(completion))
+                }
+                Err(error) => {
+                    self.stack.truncate(stack_len);
+                    Err(error)
+                }
+            };
+        }
         if super::core_body::core_selected() {
             return self.run_core_segment(agent, body);
         }
-        let Some(ops) = body.reg_ops.as_deref() else {
-            return self.run_inner_inner(agent, body);
-        };
-        let start = self.activation.reg_resume.take();
-        if start.is_some() {
-            // The driver landed the withdrawn call's result on the stack,
-            // where the call op leaves it in `acc`. The depth is therefore the
-            // program's entry depth (nothing but the call site can be above
-            // it: the ops keep live operands in the shadow, not the stack).
-            self.activation.acc = self.pop();
-        }
-        let stack_len = self.stack.len();
-        match self.run_leaf_ops::<true, true>(agent, ops, start.unwrap_or(0) as usize, caller) {
-            Ok(_completion) if self.activation.reg_resume.is_some() => Ok(VmOutcome::Call),
-            Ok(completion) => {
-                self.stack.truncate(stack_len);
-                Ok(VmOutcome::Completed(completion))
-            }
-            Err(error) => {
-                self.stack.truncate(stack_len);
-                Err(error)
-            }
-        }
+        self.run_inner_inner(agent, body)
     }
 
     /// Run one segment of the current body on the core-ISA interpreter. The
@@ -6187,7 +6199,6 @@ impl Vm {
         let run = super::exec::CoreRun {
             scope: body.scope.as_ref(),
             env_constant: body.env_constant,
-            handlers: &core.handlers,
             strict: body.strict,
         };
         super::exec::run_core(self, agent, core.as_ref(), &run)
@@ -6399,7 +6410,7 @@ impl Vm {
         let carrier;
         let body = if super::core_body::core_selected() {
             carrier = super::exec::carrier_for(body);
-            &carrier
+            &*carrier
         } else {
             body
         };
@@ -8772,7 +8783,7 @@ impl Vm {
         let carrier;
         let route = if super::core_body::core_selected() {
             carrier = super::exec::carrier_for(body);
-            &carrier
+            &*carrier
         } else {
             body
         };
@@ -15052,7 +15063,7 @@ pub(crate) fn truthy(value: &Value) -> bool {
 /// BigInt operand) the `Option` round-trip it exists to avoid. Only two sites
 /// inline it, so the code growth is bounded.
 #[inline(always)]
-fn imm_binary_inline(op: BinaryOp, left: f64, imm: f64) -> Option<Value> {
+pub(crate) fn imm_binary_inline(op: BinaryOp, left: f64, imm: f64) -> Option<Value> {
     let to_int32 = crux::convert::to_int32;
     let to_uint32 = |value: f64| crux::convert::to_int32(value) as u32;
     Some(match op {

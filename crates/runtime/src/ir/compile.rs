@@ -11677,6 +11677,7 @@ pub fn compile_body(
             respec_step: std::cell::Cell::new(u32::MAX),
             spec_budget: std::cell::Cell::new(u32::MAX),
             force_opt: std::cell::Cell::new(false),
+            core_body: Default::default(),
         },
         compiler.this_writes,
     ))
@@ -11785,6 +11786,7 @@ pub fn compile_statements(
         respec_step: std::cell::Cell::new(u32::MAX),
         spec_budget: std::cell::Cell::new(u32::MAX),
         force_opt: std::cell::Cell::new(false),
+        core_body: Default::default(),
     })
 }
 
@@ -11854,6 +11856,7 @@ pub(crate) fn compile_eval_in_frame(
         respec_step: std::cell::Cell::new(u32::MAX),
         spec_budget: std::cell::Cell::new(u32::MAX),
         force_opt: std::cell::Cell::new(false),
+        core_body: Default::default(),
     })
 }
 

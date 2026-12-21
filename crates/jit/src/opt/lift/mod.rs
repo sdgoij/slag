@@ -3477,6 +3477,7 @@ mod tests {
             respec_step: std::cell::Cell::new(u32::MAX),
             spec_budget: std::cell::Cell::new(u32::MAX),
             force_opt: std::cell::Cell::new(false),
+            core_body: Default::default(),
         }
     }
 

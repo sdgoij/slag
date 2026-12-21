@@ -22,8 +22,9 @@
 //!   `imm` pool indices address [`CoreBody::consts`] or a
 //!   [`super::core_body::SideTables`] table; the loop targets in `ForIn*`/`ForOf*`
 //!   and `Op::Switch`'s test target are absolute instruction indices.
-//! * [`CoreRun::handlers`] is indexed by instruction, so the `try` machinery
-//!   (`control_transfer`, `throw_machinery`) resumes at instruction boundaries.
+//! * The [`CoreBody`]'s cached handler carrier is indexed by instruction, so
+//!   the `try` machinery (`control_transfer`, `throw_machinery`) resumes at
+//!   instruction boundaries.
 //! * Call ops keep the VM's layouts: `Call`/`CallSlot`/`CallGlobal` take their
 //!   arguments on the stack with an `undefined` receiver (slot/global callee) or
 //!   `[this, callee, args..]` (accumulator callee); `Construct` takes
@@ -103,13 +104,13 @@ const PER_ITERATION_TDZ: u8 = 2;
 
 /// The run-scoped metadata a [`CoreBody`] does not carry: the certified scope
 /// (for block-environment transparency), whether the lexical environment is
-/// fixed for the whole run, and the `try` handler table the control machinery
-/// indexes by instruction.
+/// fixed for the whole run, and the body's strictness. The `try` handler table
+/// the control machinery indexes by instruction lives on the [`CoreBody`]'s
+/// cached handler-only carrier.
 #[derive(Clone, Copy)]
 pub struct CoreRun<'a> {
     pub scope: Option<&'a ScopeInfo>,
     pub env_constant: bool,
-    pub handlers: &'a [Handler],
     /// The body's strictness; the carrier a self-tail-call rebinds through must
     /// carry it (`Vm::reset` takes the callee's strict mode).
     pub strict: bool,
@@ -128,7 +129,7 @@ pub fn run_core(
     body: &CoreBody,
     run: &CoreRun<'_>,
 ) -> Result<VmOutcome, JsError> {
-    let carrier = make_carrier(run);
+    let carrier: &CompiledBody = body.carrier.as_ref();
     let code = &body.code;
     let len = code.len();
     loop {
@@ -541,9 +542,15 @@ pub fn run_core(
                 let operand = vm.pop();
                 let op = unary_op(inst.a())
                     .ok_or_else(|| internal(Op::Unary, "unknown unary operation"))?;
-                let mut roots = crux::heap::RootScope::new();
-                roots.root_value(operand);
-                let value = crate::expr::eval_unary_value(agent, &op, operand)?;
+                // Mirror the `Step` VM: a Number operand is not a GC edge and
+                // no unary op allocates it away, so the root scope is skipped.
+                let value = if super::vm::skip_numeric_roots() && operand.as_number().is_some() {
+                    crate::expr::eval_unary_value(agent, &op, operand)?
+                } else {
+                    let mut roots = crux::heap::RootScope::new();
+                    roots.root_value(operand);
+                    crate::expr::eval_unary_value(agent, &op, operand)?
+                };
                 vm.stack.push(value);
             }
             Op::Binary => {
@@ -568,10 +575,19 @@ pub fn run_core(
                 };
                 let op = binary_op(inst.a())
                     .ok_or_else(|| internal(Op::Binary, "unknown binary operation"))?;
-                let mut roots = crux::heap::RootScope::new();
-                roots.root_value(left);
-                roots.root_value(right);
-                let value = Vm::binary_inline(agent, op, &left, &right)?;
+                // Two Numbers are not GC edges and the numeric op allocates
+                // nothing: skip the root scope on that path, as `Step::Binary` does.
+                let value = if super::vm::skip_numeric_roots()
+                    && left.as_number().is_some()
+                    && right.as_number().is_some()
+                {
+                    Vm::binary_inline(agent, op, &left, &right)?
+                } else {
+                    let mut roots = crux::heap::RootScope::new();
+                    roots.root_value(left);
+                    roots.root_value(right);
+                    Vm::binary_inline(agent, op, &left, &right)?
+                };
                 vm.stack.push(value);
             }
             Op::Compare => {
@@ -579,10 +595,17 @@ pub fn run_core(
                 let left = vm.pop();
                 let op = binary_op(inst.a())
                     .ok_or_else(|| internal(Op::Compare, "unknown binary operation"))?;
-                let mut roots = crux::heap::RootScope::new();
-                roots.root_value(left);
-                roots.root_value(right);
-                let value = Vm::binary_inline(agent, op, &left, &right)?;
+                let value = if super::vm::skip_numeric_roots()
+                    && left.as_number().is_some()
+                    && right.as_number().is_some()
+                {
+                    Vm::binary_inline(agent, op, &left, &right)?
+                } else {
+                    let mut roots = crux::heap::RootScope::new();
+                    roots.root_value(left);
+                    roots.root_value(right);
+                    Vm::binary_inline(agent, op, &left, &right)?
+                };
                 vm.stack.push(value);
             }
             Op::BinaryImm => {
@@ -594,9 +617,22 @@ pub fn run_core(
                     .unwrap_or(Value::Undefined);
                 let op = binary_op(inst.a())
                     .ok_or_else(|| internal(Op::BinaryImm, "unknown binary operation"))?;
-                let mut roots = crux::heap::RootScope::new();
-                roots.root_value(left);
-                let value = Vm::binary_inline(agent, op, &left, &right)?;
+                // Mirror `Step::BinaryImm`: a Number left operand skips the
+                // root scope and inlines the number-number immediate shape.
+                let value = match left.as_number() {
+                    Some(num) if super::vm::skip_numeric_roots() => match right
+                        .as_number()
+                        .and_then(|imm| super::vm::imm_binary_inline(op, num, imm))
+                    {
+                        Some(value) => value,
+                        None => crate::expr::apply_binary(agent, op, &left, &right)?,
+                    },
+                    _ => {
+                        let mut roots = crux::heap::RootScope::new();
+                        roots.root_value(left);
+                        Vm::binary_inline(agent, op, &left, &right)?
+                    }
+                };
                 vm.stack.push(value);
             }
             Op::IncDec => {
@@ -715,10 +751,17 @@ pub fn run_core(
                 };
                 let op = binary_op(inst.a())
                     .ok_or_else(|| internal(Op::JumpIfCompare, "unknown comparison"))?;
-                let mut roots = crux::heap::RootScope::new();
-                roots.root_value(left);
-                roots.root_value(right);
-                let value = Vm::binary_inline(agent, op, &left, &right)?;
+                let value = if super::vm::skip_numeric_roots()
+                    && left.as_number().is_some()
+                    && right.as_number().is_some()
+                {
+                    Vm::binary_inline(agent, op, &left, &right)?
+                } else {
+                    let mut roots = crux::heap::RootScope::new();
+                    roots.root_value(left);
+                    roots.root_value(right);
+                    Vm::binary_inline(agent, op, &left, &right)?
+                };
                 if truthy(&value) {
                     let target = inst.jump_target(at);
                     backward_edge(agent, target, vm.activation.ip)?;
@@ -734,9 +777,20 @@ pub fn run_core(
                     .unwrap_or(Value::Undefined);
                 let op = binary_op(inst.a())
                     .ok_or_else(|| internal(Op::JumpIfCompareImm, "unknown comparison"))?;
-                let mut roots = crux::heap::RootScope::new();
-                roots.root_value(left);
-                let value = Vm::binary_inline(agent, op, &left, &right)?;
+                let value = match left.as_number() {
+                    Some(num) if super::vm::skip_numeric_roots() => match right
+                        .as_number()
+                        .and_then(|imm| super::vm::imm_binary_inline(op, num, imm))
+                    {
+                        Some(value) => value,
+                        None => crate::expr::apply_binary(agent, op, &left, &right)?,
+                    },
+                    _ => {
+                        let mut roots = crux::heap::RootScope::new();
+                        roots.root_value(left);
+                        Vm::binary_inline(agent, op, &left, &right)?
+                    }
+                };
                 if truthy(&value) {
                     let target = inst.jump_target(at);
                     backward_edge(agent, target, vm.activation.ip)?;
@@ -900,18 +954,18 @@ pub fn run_core(
             Op::TailCall => {
                 let argc = argument_count(vm, inst.a())?;
                 let direct_eval = inst.imm() != NONE;
-                return vm.tail_call_fast(agent, argc, direct_eval, &carrier);
+                return vm.tail_call_fast(agent, argc, direct_eval, carrier);
             }
             Op::Return => {
                 let value = vm.pop();
-                match vm.control_transfer(agent, &carrier, Ctl::Return { value })? {
+                match vm.control_transfer(agent, carrier, Ctl::Return { value })? {
                     CtlResult::Continue => {}
                     CtlResult::Done(outcome) => return Ok(outcome),
                 }
             }
             Op::ReturnUndefined => match vm.control_transfer(
                 agent,
-                &carrier,
+                carrier,
                 Ctl::Return {
                     value: Value::Undefined,
                 },
@@ -1312,7 +1366,7 @@ pub fn run_core(
                     .declarations
                     .get(inst.imm() as usize)
                     .ok_or_else(|| internal(Op::EnterBlock, "declaration site out of range"))?;
-                if let Some(outcome) = enter_declaration(vm, agent, &carrier, run, site, at)? {
+                if let Some(outcome) = enter_declaration(vm, agent, carrier, run, site, at)? {
                     return Ok(outcome);
                 }
             }
@@ -1327,7 +1381,7 @@ pub fn run_core(
                     let completion = Completion::Normal(vm.activation.completion);
                     if let Some(outcome) = vm.start_scope_disposal(
                         agent,
-                        &carrier,
+                        carrier,
                         resources,
                         completion,
                         crate::ir::DisposalResume::ApplyCompletion,
@@ -1400,14 +1454,14 @@ pub fn run_core(
                 // The lowering emits `ExitTry` through a relative jump patch,
                 // so its `imm` is the displacement to the step after the try.
                 let after = inst.jump_target(at);
-                match vm.control_transfer(agent, &carrier, Ctl::Normal { after })? {
+                match vm.control_transfer(agent, carrier, Ctl::Normal { after })? {
                     CtlResult::Continue => {}
                     CtlResult::Done(outcome) => return Ok(outcome),
                 }
             }
             Op::Throw => {
                 let value = vm.pop();
-                match vm.throw_machinery(agent, &carrier, value)? {
+                match vm.throw_machinery(agent, carrier, value)? {
                     CtlResult::Continue => {}
                     CtlResult::Done(outcome) => return Ok(outcome),
                 }
@@ -1454,13 +1508,13 @@ pub fn run_core(
                         value, env, depth, ..
                     } => {
                         vm.restore_env(env, depth);
-                        match vm.throw_machinery(agent, &carrier, value)? {
+                        match vm.throw_machinery(agent, carrier, value)? {
                             CtlResult::Continue => continue,
                             CtlResult::Done(outcome) => return Ok(outcome),
                         }
                     }
                 };
-                match vm.control_transfer(agent, &carrier, ctl)? {
+                match vm.control_transfer(agent, carrier, ctl)? {
                     CtlResult::Continue => {}
                     CtlResult::Done(outcome) => return Ok(outcome),
                 }
@@ -1636,7 +1690,7 @@ pub fn run_core(
                 let value = vm.pop();
                 let iterator = match get_iterator(agent, &value) {
                     Ok(iterator) => iterator,
-                    Err(error) => match vm.throw_js_error(agent, &carrier, error)? {
+                    Err(error) => match vm.throw_js_error(agent, carrier, error)? {
                         CtlResult::Continue => continue,
                         CtlResult::Done(outcome) => return Ok(outcome),
                     },
@@ -1663,7 +1717,7 @@ pub fn run_core(
                 let iterator = state.iterator.clone();
                 let next = match crate::expr::iterator_next_method(agent, &iterator) {
                     Ok(next) => next,
-                    Err(error) => match vm.throw_js_error(agent, &carrier, error)? {
+                    Err(error) => match vm.throw_js_error(agent, carrier, error)? {
                         CtlResult::Continue => continue,
                         CtlResult::Done(outcome) => return Ok(outcome),
                     },
@@ -1671,7 +1725,7 @@ pub fn run_core(
                 let result =
                     match crate::function::call(agent, &next, iterator.iterator, &[received]) {
                         Ok(result) => result,
-                        Err(error) => match vm.throw_js_error(agent, &carrier, error)? {
+                        Err(error) => match vm.throw_js_error(agent, carrier, error)? {
                             CtlResult::Continue => continue,
                             CtlResult::Done(outcome) => return Ok(outcome),
                         },
@@ -1684,14 +1738,14 @@ pub fn run_core(
                         ErrorKind::TypeError,
                         "yield*: iterator next() result is not an object".into(),
                     );
-                    match vm.throw_js_error(agent, &carrier, error)? {
+                    match vm.throw_js_error(agent, carrier, error)? {
                         CtlResult::Continue => continue,
                         CtlResult::Done(outcome) => return Ok(outcome),
                     }
                 }
                 let done_flag = match iterator_result_done(agent, &result) {
                     Ok(done_flag) => done_flag,
-                    Err(error) => match vm.throw_js_error(agent, &carrier, error)? {
+                    Err(error) => match vm.throw_js_error(agent, carrier, error)? {
                         CtlResult::Continue => continue,
                         CtlResult::Done(outcome) => return Ok(outcome),
                     },
@@ -1699,7 +1753,7 @@ pub fn run_core(
                 if done_flag {
                     let value = match iterator_result_value(agent, &result) {
                         Ok(value) => value,
-                        Err(error) => match vm.throw_js_error(agent, &carrier, error)? {
+                        Err(error) => match vm.throw_js_error(agent, carrier, error)? {
                             CtlResult::Continue => continue,
                             CtlResult::Done(outcome) => return Ok(outcome),
                         },
@@ -1746,7 +1800,7 @@ pub fn run_core(
                             iterator.iterator,
                         ) {
                             Ok(method) => method,
-                            Err(error) => match vm.throw_js_error(agent, &carrier, error)? {
+                            Err(error) => match vm.throw_js_error(agent, carrier, error)? {
                                 CtlResult::Continue => continue,
                                 CtlResult::Done(outcome) => return Ok(outcome),
                             },
@@ -1759,7 +1813,7 @@ pub fn run_core(
                                 &[value],
                             ) {
                                 Ok(inner) => inner,
-                                Err(error) => match vm.throw_js_error(agent, &carrier, error)? {
+                                Err(error) => match vm.throw_js_error(agent, carrier, error)? {
                                     CtlResult::Continue => continue,
                                     CtlResult::Done(outcome) => return Ok(outcome),
                                 },
@@ -1772,14 +1826,14 @@ pub fn run_core(
                                     ErrorKind::TypeError,
                                     "yield*: iterator throw() result is not an object".into(),
                                 );
-                                match vm.throw_js_error(agent, &carrier, error)? {
+                                match vm.throw_js_error(agent, carrier, error)? {
                                     CtlResult::Continue => continue,
                                     CtlResult::Done(outcome) => return Ok(outcome),
                                 }
                             }
                             let done_flag = match iterator_result_done(agent, &inner) {
                                 Ok(done_flag) => done_flag,
-                                Err(error) => match vm.throw_js_error(agent, &carrier, error)? {
+                                Err(error) => match vm.throw_js_error(agent, carrier, error)? {
                                     CtlResult::Continue => continue,
                                     CtlResult::Done(outcome) => return Ok(outcome),
                                 },
@@ -1788,7 +1842,7 @@ pub fn run_core(
                                 let value = match iterator_result_value(agent, &inner) {
                                     Ok(value) => value,
                                     Err(error) => {
-                                        match vm.throw_js_error(agent, &carrier, error)? {
+                                        match vm.throw_js_error(agent, carrier, error)? {
                                             CtlResult::Continue => continue,
                                             CtlResult::Done(outcome) => return Ok(outcome),
                                         }
@@ -1805,7 +1859,7 @@ pub fn run_core(
                             // No throw method: IteratorClose with a normal
                             // completion, then a protocol-violation TypeError.
                             if let Err(error) = iterator_close(agent, &iterator) {
-                                match vm.throw_js_error(agent, &carrier, error)? {
+                                match vm.throw_js_error(agent, carrier, error)? {
                                     CtlResult::Continue => continue,
                                     CtlResult::Done(outcome) => return Ok(outcome),
                                 }
@@ -1815,7 +1869,7 @@ pub fn run_core(
                                 ErrorKind::TypeError,
                                 "yield* protocol violation: iterator has no throw method".into(),
                             );
-                            match vm.throw_js_error(agent, &carrier, violation)? {
+                            match vm.throw_js_error(agent, carrier, violation)? {
                                 CtlResult::Continue => continue,
                                 CtlResult::Done(outcome) => return Ok(outcome),
                             }
@@ -1840,7 +1894,7 @@ pub fn run_core(
                             iterator.iterator,
                         ) {
                             Ok(method) => method,
-                            Err(error) => match vm.throw_js_error(agent, &carrier, error)? {
+                            Err(error) => match vm.throw_js_error(agent, carrier, error)? {
                                 CtlResult::Continue => continue,
                                 CtlResult::Done(outcome) => return Ok(outcome),
                             },
@@ -1853,7 +1907,7 @@ pub fn run_core(
                                 &[value],
                             ) {
                                 Ok(inner) => inner,
-                                Err(error) => match vm.throw_js_error(agent, &carrier, error)? {
+                                Err(error) => match vm.throw_js_error(agent, carrier, error)? {
                                     CtlResult::Continue => continue,
                                     CtlResult::Done(outcome) => return Ok(outcome),
                                 },
@@ -1866,14 +1920,14 @@ pub fn run_core(
                                     ErrorKind::TypeError,
                                     "yield*: iterator return() result is not an object".into(),
                                 );
-                                match vm.throw_js_error(agent, &carrier, error)? {
+                                match vm.throw_js_error(agent, carrier, error)? {
                                     CtlResult::Continue => continue,
                                     CtlResult::Done(outcome) => return Ok(outcome),
                                 }
                             }
                             let done_flag = match iterator_result_done(agent, &inner) {
                                 Ok(done_flag) => done_flag,
-                                Err(error) => match vm.throw_js_error(agent, &carrier, error)? {
+                                Err(error) => match vm.throw_js_error(agent, carrier, error)? {
                                     CtlResult::Continue => continue,
                                     CtlResult::Done(outcome) => return Ok(outcome),
                                 },
@@ -1884,14 +1938,14 @@ pub fn run_core(
                                 let value = match iterator_result_value(agent, &inner) {
                                     Ok(value) => value,
                                     Err(error) => {
-                                        match vm.throw_js_error(agent, &carrier, error)? {
+                                        match vm.throw_js_error(agent, carrier, error)? {
                                             CtlResult::Continue => continue,
                                             CtlResult::Done(outcome) => return Ok(outcome),
                                         }
                                     }
                                 };
                                 vm.ensure_cold().yield_star_stack.pop();
-                                match vm.control_transfer(agent, &carrier, Ctl::Return { value })? {
+                                match vm.control_transfer(agent, carrier, Ctl::Return { value })? {
                                     CtlResult::Continue => {}
                                     CtlResult::Done(outcome) => return Ok(outcome),
                                 }
@@ -1903,7 +1957,7 @@ pub fn run_core(
                             // No return method: the delegation completes with
                             // the return completion carrying the received value.
                             vm.ensure_cold().yield_star_stack.pop();
-                            match vm.control_transfer(agent, &carrier, Ctl::Return { value })? {
+                            match vm.control_transfer(agent, carrier, Ctl::Return { value })? {
                                 CtlResult::Continue => {}
                                 CtlResult::Done(outcome) => return Ok(outcome),
                             }
@@ -1946,7 +2000,7 @@ pub fn run_core(
                         ErrorKind::TypeError,
                         "yield*: iterator result is not an object".into(),
                     );
-                    match vm.throw_js_error(agent, &carrier, error)? {
+                    match vm.throw_js_error(agent, carrier, error)? {
                         CtlResult::Continue => {}
                         CtlResult::Done(outcome) => return Ok(outcome),
                     }
@@ -1956,14 +2010,14 @@ pub fn run_core(
                 roots.root_value(result);
                 let done_flag = match iterator_result_done(agent, &result) {
                     Ok(done_flag) => done_flag,
-                    Err(error) => match vm.throw_js_error(agent, &carrier, error)? {
+                    Err(error) => match vm.throw_js_error(agent, carrier, error)? {
                         CtlResult::Continue => continue,
                         CtlResult::Done(outcome) => return Ok(outcome),
                     },
                 };
                 let value = match iterator_result_value(agent, &result) {
                     Ok(value) => value,
-                    Err(error) => match vm.throw_js_error(agent, &carrier, error)? {
+                    Err(error) => match vm.throw_js_error(agent, carrier, error)? {
                         CtlResult::Continue => continue,
                         CtlResult::Done(outcome) => return Ok(outcome),
                     },
@@ -1979,7 +2033,7 @@ pub fn run_core(
                         // spec 15.5.5 return case: a done return result
                         // completes the body with a return completion of its
                         // value.
-                        match vm.control_transfer(agent, &carrier, Ctl::Return { value })? {
+                        match vm.control_transfer(agent, carrier, Ctl::Return { value })? {
                             CtlResult::Continue => {}
                             CtlResult::Done(outcome) => return Ok(outcome),
                         }
@@ -2040,7 +2094,7 @@ pub fn run_core(
                             ErrorKind::TypeError,
                             "yield* protocol violation: iterator has no throw method".into(),
                         );
-                        match vm.throw_js_error(agent, &carrier, violation)? {
+                        match vm.throw_js_error(agent, carrier, violation)? {
                             CtlResult::Continue => {}
                             CtlResult::Done(outcome) => return Ok(outcome),
                         }
@@ -2430,7 +2484,7 @@ pub fn run_core(
                             .ok_or_else(|| {
                                 internal(Op::Class, "class declaration site out of range")
                             })?;
-                    if let Some(outcome) = enter_declaration(vm, agent, &carrier, run, site, at)? {
+                    if let Some(outcome) = enter_declaration(vm, agent, carrier, run, site, at)? {
                         return Ok(outcome);
                     }
                 }
@@ -2469,7 +2523,14 @@ pub fn run_core(
                             "SwitchTest without a discriminant".into(),
                         ));
                     }
-                    if crux::ops::is_strictly_equal(&vm.activation.switch_disc, &test) {
+                    // Strict equality of two Numbers is Rust's f64 `==`
+                    // (`+0 == -0`, NaN unequal), matching `is_strictly_equal`.
+                    let discriminant = vm.activation.switch_disc;
+                    let equal = match (discriminant.as_number(), test.as_number()) {
+                        (Some(left), Some(right)) => left == right,
+                        _ => crux::ops::is_strictly_equal(&discriminant, &test),
+                    };
+                    if equal {
                         vm.activation.ip = inst.imm() as usize;
                     }
                 }
@@ -2564,7 +2625,7 @@ pub fn run_core(
                     n - argc,
                     keep,
                     false,
-                    &carrier,
+                    carrier,
                 )? {
                     TailOutcome::Returned(outcome) => Ok(outcome),
                     TailOutcome::Replaced(ir) => Ok(VmOutcome::TailCall(ir)),
@@ -2658,10 +2719,10 @@ pub fn run_core(
                 }
             }
             Op::TailCallGlobal => {
-                return vm.do_tail_call_global(agent, inst.imm(), inst.a() as usize, &carrier);
+                return vm.do_tail_call_global(agent, inst.imm(), inst.a() as usize, carrier);
             }
             Op::TailCallSlot => {
-                return vm.do_tail_call_slot(agent, inst.b() as usize, inst.a() as usize, &carrier);
+                return vm.do_tail_call_slot(agent, inst.b() as usize, inst.a() as usize, carrier);
             }
             Op::TailCallSelf => {
                 let scope = run.scope.expect(
@@ -2670,7 +2731,7 @@ pub fn run_core(
                 vm.tail_call_self_in_scope(agent, inst.a() as usize, scope, run.strict)?;
             }
             Op::TailCallSelfCheck => {
-                return vm.tail_call_fast(agent, inst.a() as usize, false, &carrier);
+                return vm.tail_call_fast(agent, inst.a() as usize, false, carrier);
             }
             Op::TailCallSelfVector => {
                 let scope = run.scope.expect(
@@ -2679,12 +2740,12 @@ pub fn run_core(
                 vm.tail_call_self_vector_stack_in_scope(agent, scope, run.strict)?;
             }
             Op::TailCallSelfCheckVector => {
-                return vm.tail_call_vector_stack(agent, false, &carrier);
+                return vm.tail_call_vector_stack(agent, false, carrier);
             }
             Op::Break => {
                 match vm.control_transfer(
                     agent,
-                    &carrier,
+                    carrier,
                     Ctl::Break {
                         target: inst.imm() as usize,
                     },
@@ -2696,7 +2757,7 @@ pub fn run_core(
             Op::Continue => {
                 match vm.control_transfer(
                     agent,
-                    &carrier,
+                    carrier,
                     Ctl::Continue {
                         target: inst.imm() as usize,
                     },
@@ -3070,68 +3131,12 @@ pub fn run_core(
     }
 }
 
-/// Build the per-run `CompiledBody` the handler and tail-call machinery take.
-/// The core interpreter's helpers (`control_transfer`, `throw_machinery`,
-/// `throw_js_error`, `find_finally_frame`, `step_inside_finally`) read only
-/// the instruction-indexed `handlers` table (and `strict` for the tail-call
-/// self-rebind is supplied separately by the caller). Nothing on this path
-/// reads `steps`, `consts`, or `scope`, so the carrier leaves them empty rather
-/// than cloning the body's pools and scope per activation.
-fn make_carrier(run: &CoreRun<'_>) -> CompiledBody {
-    CompiledBody {
-        steps: Vec::new(),
-        consts: Vec::new(),
-        body_site: 0,
-        script: std::cell::Cell::new(None),
-        handlers: run.handlers.to_vec(),
-        strict: run.strict,
-        scope: None,
-        env_constant: run.env_constant,
-        leaf: false,
-        leaf_needs_env: false,
-        leaf_uses_env: false,
-        leaf_ops: None,
-        reg_ops: None,
-        script_globals: None,
-        jit_info: std::cell::Cell::new(0),
-        deopt_retries: std::cell::Cell::new(0),
-        jit_calls: std::cell::Cell::new(0),
-        jit_work: std::cell::Cell::new(0),
-        jit_evictions: std::cell::Cell::new(0),
-        jit_used: std::cell::Cell::new(0),
-        ident_names: Vec::new(),
-        has_loop: false,
-        is_script: false,
-        has_call_apply: false,
-        has_call_intrinsic: false,
-        max_stack: 0,
-        nested_gate: std::cell::Cell::new(None),
-        construct_gate: std::cell::Cell::new(None),
-        same_stack_gate: std::cell::Cell::new(None),
-        certified_gate: std::cell::Cell::new(None),
-        self_gate: std::cell::Cell::new(None),
-        feedback: std::cell::RefCell::new(None),
-        spec: std::cell::RefCell::new(None),
-        respec: std::cell::Cell::new(0),
-        respec_step: std::cell::Cell::new(u32::MAX),
-        spec_budget: std::cell::Cell::new(u32::MAX),
-        force_opt: std::cell::Cell::new(false),
-    }
-}
-
-/// Build the handler carrier the driver's error router takes for a core run.
-/// Its `handlers` are the [`CoreBody`]'s instruction-indexed table, so the
-/// router compares them against the `Vm::ip` the core interpreter leaves
-/// behind instead of the source body's step-indexed one.
-pub(crate) fn carrier_for(body: &CompiledBody) -> CompiledBody {
-    let core = super::core_body::core_body_for(body);
-    let run = CoreRun {
-        scope: body.scope.as_ref(),
-        env_constant: body.env_constant,
-        handlers: &core.handlers,
-        strict: body.strict,
-    };
-    make_carrier(&run)
+/// The handler carrier the driver's error router takes for a core run. It is
+/// built once per [`CoreBody`] with the instruction-indexed `handlers` table,
+/// so the router compares them against the `Vm::ip` the core interpreter
+/// leaves behind instead of the source body's step-indexed one.
+pub(crate) fn carrier_for(body: &CompiledBody) -> std::rc::Rc<CompiledBody> {
+    super::core_body::core_body_for(body).carrier.clone()
 }
 
 /// Execute the declaration/environment form a [`DeclSite`] names. Returns

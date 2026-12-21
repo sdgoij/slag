@@ -2382,6 +2382,10 @@ pub struct CompiledBody {
     /// routing this body there. Sticky — the body stays optimizing-tier for
     /// the rest of its life, including a later deopt rebuild.
     pub force_opt: std::cell::Cell<bool>,
+    /// The cached lowered core body for the `SLAG_IR=core` seam. Lowered on
+    /// the first core entry and kept for the body's lifetime; empty on the
+    /// default `step` path.
+    pub core_body: CoreBodyCache,
 }
 
 impl CompiledBody {
@@ -2906,9 +2910,6 @@ thread_local! {
 
 impl Drop for CompiledBody {
     fn drop(&mut self) {
-        // Evict the side-table entry for the `SLAG_IR=core` seam so a recycled
-        // step buffer cannot serve a stale program.
-        super::core_body::forget_core_body(self);
         let key = compiled_body_edge_key(self);
         let _ = BODY_EDGE_CACHE.try_with(|cache| {
             if let Ok(mut map) = cache.try_borrow_mut() {

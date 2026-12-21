@@ -14,7 +14,6 @@
 #![allow(dead_code)]
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::OnceLock;
 
@@ -32,6 +31,60 @@ use super::isa::Inst;
 use super::{CompiledBody, CompoundRhs, FastLoopVar, Handler, LeafOp, RegOperand, RelLimit};
 use crate::function::{OuterChain, PerIterationChain, SiteCell};
 
+/// The lazily lowered core body cached on a [`CompiledBody`] for the
+/// `SLAG_IR=core` seam. Cloning shares the lowered program (every clone of a
+/// body runs the same immutable instruction stream). Empty until the core
+/// interpreter first enters the body, and a no-op on the default `step` path.
+#[derive(Default)]
+pub struct CoreBodyCache {
+    lowered: RefCell<Option<Rc<CoreBody>>>,
+}
+
+impl CoreBodyCache {
+    pub(crate) fn get(&self) -> Option<Rc<CoreBody>> {
+        self.lowered
+            .try_borrow()
+            .ok()
+            .and_then(|cached| cached.clone())
+    }
+
+    pub(crate) fn set(&self, body: Rc<CoreBody>) {
+        // The cache is only borrowed for a lookup/clone; lowering never
+        // re-enters the cache, so the mutable borrow is uncontended. A
+        // re-entrant attempt is ignored rather than panicking.
+        if let Ok(mut cached) = self.lowered.try_borrow_mut() {
+            *cached = Some(body);
+        }
+    }
+}
+
+impl std::fmt::Debug for CoreBodyCache {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let lowered = self
+            .lowered
+            .try_borrow()
+            .ok()
+            .is_some_and(|cached| cached.is_some());
+        formatter
+            .debug_struct("CoreBodyCache")
+            .field("lowered", &lowered)
+            .finish()
+    }
+}
+
+impl Clone for CoreBodyCache {
+    fn clone(&self) -> Self {
+        let lowered = self
+            .lowered
+            .try_borrow()
+            .ok()
+            .and_then(|cached| cached.clone());
+        Self {
+            lowered: RefCell::new(lowered),
+        }
+    }
+}
+
 /// A lowered function body: the instruction stream, its constant pool, and the
 /// side tables the op operands index.
 pub struct CoreBody {
@@ -44,6 +97,12 @@ pub struct CoreBody {
     /// instruction pointer, so the tuple the caller supplies must already be in
     /// that space.
     pub handlers: Vec<Handler>,
+    /// The handler-only carrier the control and tail-call machinery take as
+    /// its `body` argument. Built once with the lowered body instead of per
+    /// activation: its `handlers` are the instruction-indexed table above,
+    /// and every other field is empty/none (no `steps`, `consts`, `scope` or
+    /// feedback is ever read through it).
+    pub carrier: Rc<CompiledBody>,
 }
 
 /// A `RegExp` literal site: the pattern and flags of a `Step::RegExpLiteral`.
@@ -432,40 +491,14 @@ pub(crate) fn initial_jit_info() -> usize {
     usize::from(core_selected())
 }
 
-thread_local! {
-    /// One lowered body per live `CompiledBody`, keyed by the identity of its
-    /// step buffer. Thread-local because a `CompiledBody` is `Rc`-owned and can
-    /// only be traced on the thread that owns it.
-    static CORE_BODIES: RefCell<HashMap<(usize, usize), Rc<CoreBody>>> =
-        RefCell::new(HashMap::new());
-}
-
-/// The step buffer is owned by the body and never reallocated after compile, so
-/// its `(address, len)` is a stable identity across a move of the
-/// `CompiledBody` struct (which the GC address is not). Two empty step buffers
-/// share Rust's dangling pointer but both lower to an empty program.
-fn core_key(body: &CompiledBody) -> (usize, usize) {
-    (body.steps.as_ptr() as usize, body.steps.len())
-}
-
-fn lookup(body: &CompiledBody) -> Option<Rc<CoreBody>> {
-    let key = core_key(body);
-    CORE_BODIES.with(|table| table.borrow().get(&key).cloned())
-}
-
-/// The core body for `body`, lowering it on first use and reusing the result
-/// for the body's lifetime.
+/// The core body for `body`, lowering it on first use and caching it in the
+/// body's own [`CoreBodyCache`] for the body's lifetime.
 pub(crate) fn core_body_for(body: &CompiledBody) -> Rc<CoreBody> {
-    if let Some(cached) = lookup(body) {
+    if let Some(cached) = body.core_body.get() {
         return cached;
     }
     let lowered = Rc::new(super::lower::lower_body(body));
-    let key = core_key(body);
-    // Return any replaced entry so it drops after the borrow: dropping a
-    // `CoreBody` can release the last handle to a function, whose body drop
-    // re-enters `forget_core_body` and would find the cache still borrowed.
-    let replaced = CORE_BODIES.with(|table| table.borrow_mut().insert(key, lowered.clone()));
-    drop(replaced);
+    body.core_body.set(lowered.clone());
     lowered
 }
 
@@ -475,19 +508,60 @@ pub(crate) fn trace_core_body(body: &CompiledBody, visit: &mut dyn FnMut(GcAny))
     if !core_selected() {
         return;
     }
-    if let Some(cached) = lookup(body) {
+    if let Some(cached) = body.core_body.get() {
         CoreBody::trace(&cached, visit);
     }
 }
 
-/// Drop a body's cached core body (from `CompiledBody::drop`), so a recycled
-/// step buffer cannot serve a stale program.
-pub(crate) fn forget_core_body(body: &CompiledBody) {
-    if !core_selected() {
-        return;
+/// Build the handler-only carrier `CompiledBody` the core lane's control and
+/// error machinery reads (`control_transfer`, `throw_machinery`,
+/// `throw_js_error`, `find_finally_frame`, `step_inside_finally`, the tail-call
+/// helpers). Only `handlers`, `strict` and `env_constant` are meaningful; the
+/// pools, steps, scope and feedback stay empty so nothing is cloned per
+/// activation.
+pub(crate) fn handler_carrier(
+    handlers: &[Handler],
+    strict: bool,
+    env_constant: bool,
+) -> CompiledBody {
+    CompiledBody {
+        steps: Vec::new(),
+        consts: Vec::new(),
+        body_site: 0,
+        script: std::cell::Cell::new(None),
+        handlers: handlers.to_vec(),
+        strict,
+        scope: None,
+        env_constant,
+        leaf: false,
+        leaf_needs_env: false,
+        leaf_uses_env: false,
+        leaf_ops: None,
+        reg_ops: None,
+        script_globals: None,
+        jit_info: std::cell::Cell::new(0),
+        deopt_retries: std::cell::Cell::new(0),
+        jit_calls: std::cell::Cell::new(0),
+        jit_work: std::cell::Cell::new(0),
+        jit_evictions: std::cell::Cell::new(0),
+        jit_used: std::cell::Cell::new(0),
+        ident_names: Vec::new(),
+        has_loop: false,
+        is_script: false,
+        has_call_apply: false,
+        has_call_intrinsic: false,
+        max_stack: 0,
+        nested_gate: std::cell::Cell::new(None),
+        construct_gate: std::cell::Cell::new(None),
+        same_stack_gate: std::cell::Cell::new(None),
+        certified_gate: std::cell::Cell::new(None),
+        self_gate: std::cell::Cell::new(None),
+        feedback: std::cell::RefCell::new(None),
+        spec: std::cell::RefCell::new(None),
+        respec: std::cell::Cell::new(0),
+        respec_step: std::cell::Cell::new(u32::MAX),
+        spec_budget: std::cell::Cell::new(u32::MAX),
+        force_opt: std::cell::Cell::new(false),
+        core_body: CoreBodyCache::default(),
     }
-    let key = core_key(body);
-    // Drop the removed entry after the borrow (see `core_body_for`).
-    let removed = CORE_BODIES.with(|table| table.borrow_mut().remove(&key));
-    drop(removed);
 }

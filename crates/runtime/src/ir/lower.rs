@@ -117,6 +117,7 @@ use syntax::ast::{AssignOp, BinaryOp, UpdateOp};
 
 use super::core_body::{
     ClosureSite, CoreBody, DeclSite, GlobalGuard, LoopHead, MemberGuard, SideTables, YieldStarSite,
+    handler_carrier,
 };
 use super::isa::{CALL_APPLY, CALL_CALL, CALL_DIRECT_EVAL, Inst, NONE, NONE_A, NONE_B, Op};
 use super::{ApplyKind, CatchHandler, CompiledBody, FastLoopVar, Handler, RelLimit, Step};
@@ -215,11 +216,13 @@ pub fn lower_body(body: &CompiledBody) -> CoreBody {
             finally_end: at(handler.finally_end),
         })
         .collect();
+    let carrier = std::rc::Rc::new(handler_carrier(&handlers, body.strict, body.env_constant));
     CoreBody {
         code: lower.out,
         consts: lower.consts,
         side: lower.side,
         handlers,
+        carrier,
     }
 }
 
