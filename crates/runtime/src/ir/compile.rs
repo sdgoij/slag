@@ -11633,12 +11633,12 @@ fn analyze_scope(function: &EcmaFunction) -> Option<ScopeInfo> {
     // anyway).
     let allow_arguments = function.this_mode != crate::function::ThisMode::Lexical;
     let allow_this = function.this_mode != crate::function::ThisMode::Lexical;
-    // Cut 61: super property access certifies in non-arrow method/accessor
+    // Cut 61/C6: super property access certifies in non-arrow method/accessor
     // bodies (the home object's prototype is the base; the certified this
-    // slot is the receiver). Class CONSTRUCTORS stay on the env path — a
-    // derived constructor's `super()` and the this-before-super() TDZ need
-    // the Function env the certified layout never creates.
-    let allow_super = allow_this && !function.is_class_constructor;
+    // slot is the receiver), and class constructors now certify too: `super()`
+    // and `super.prop` read the live constructor record and the derived
+    // this-before-super() TDZ rides the frame's this slot and derived_this flag.
+    let allow_super = allow_this;
     let arguments_id = crux::intern_utf8("arguments");
     let mut scan = FastScopeScan {
         allow_arguments,
@@ -11682,7 +11682,8 @@ fn analyze_scope(function: &EcmaFunction) -> Option<ScopeInfo> {
     // supply its own `this` (it captures the value into a context slot
     // below); an ARROW body only when its own outer chain carries the
     // marker (an enclosing certified body captured it). Class constructors
-    // stay on the env path for now (their `this` is construct machinery).
+    // stay on the env path when an arrow captures `this`: the entry-time
+    // context copy cannot observe a derived constructor's later super() bind.
     let captures_this = scan.captured.contains(&captured_this_atom());
     let this_from_chain = function
         .outer_chain
@@ -11790,7 +11791,8 @@ fn analyze_scope(function: &EcmaFunction) -> Option<ScopeInfo> {
     // value into a capture-context slot — the certified entry stores the
     // this slot into it (compile_body emits the store), and the arrows read
     // it through the context chain (their `outer_chain` carries the marker
-    // via `own_context_entry`).
+    // via `own_context_entry`). A class constructor bails above (derived
+    // `this` may bind after entry), so no constructor reaches this copy.
     let captured_this = if captures_this && allow_this && !function.is_class_constructor {
         let index = scan.context_names.len();
         scan.context_slots.insert(captured_this_atom(), index);
@@ -11806,8 +11808,14 @@ fn analyze_scope(function: &EcmaFunction) -> Option<ScopeInfo> {
     // the OrdinaryCallBindThis result; `this` is not a name, so it has no
     // `slots`-map entry. A `super` body (Cut 61) gets the slot too — the
     // super receiver is the this binding. An arrow-capturing body gets it so
-    // the entry store can copy the value into the capture context.
-    let this_slot = if scan.observes_this || scan.observes_super || captured_this.is_some() {
+    // the entry store can copy the value into the capture context. A class
+    // constructor always gets it: a derived constructor's `this` lives there
+    // in its TDZ until super() binds it, and its completion reads it back.
+    let this_slot = if scan.observes_this
+        || scan.observes_super
+        || captured_this.is_some()
+        || function.is_class_constructor
+    {
         let slot = scan.next_slot;
         scan.tdz.push(false);
         scan.next_slot += 1;
@@ -12737,11 +12745,11 @@ struct FastScopeScan {
     /// The body references `this`: it gets a `this` slot the certified call
     /// fills with the OrdinaryCallBindThis result.
     observes_this: bool,
-    /// Whether the body is a non-arrow method/accessor whose `super` reads
-    /// resolve through the home object (Cut 61): class and object-literal
-    /// methods and accessors — class CONSTRUCTORS (and arrows, whose `super`
-    /// is lexical) stay on the env path (a derived constructor's `super()`
-    /// and the this-before-super() TDZ need the Function env).
+    /// Whether the body is a non-arrow method/accessor/constructor whose
+    /// `super` reads resolve through the home object (Cut 61) or the live
+    /// prototype (C6, class constructors): class and object-literal methods,
+    /// accessors, and class constructors. Arrows (lexical `super`) stay on
+    /// the env path.
     allow_super: bool,
     /// The body references `super` (property access or `super.m()` calls):
     /// it gets a `this` slot too — the super receiver is the this binding.
@@ -13749,11 +13757,12 @@ impl FastScopeScan {
                 true
             }
             ExprKind::Super => {
-                // Cut 61: a method/accessor body's `super` — the base is the
-                // home object's prototype, the receiver the certified this
-                // slot. A closure (arrow) containing `super` bails the
-                // enclosing body via `closure_expr_allows` (its `super` is
-                // lexical); a class constructor's `super()` stays env-path.
+                // Cut 61/C6: a method/accessor/class-constructor body's
+                // `super` — the base is the home object's prototype (or the
+                // constructor's live [[Prototype]] for `super()`), the
+                // receiver the certified this slot. A closure (arrow)
+                // containing `super` bails the enclosing body via
+                // `closure_expr_allows` (its `super` is lexical).
                 if !self.allow_super {
                     return false;
                 }

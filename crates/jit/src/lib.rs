@@ -13166,6 +13166,62 @@ run(); run(); run(); run(); run(); run(); run(); run(); run();";
     }
 
     #[test]
+    fn installed_jit_certified_class_constructors_match_jitless() {
+        // C6-1: base and derived class constructors are certified flat-frame
+        // bodies (with certified super()/super.prop helpers). The JIT lane
+        // must produce the same result as jitless for this/super TDZ,
+        // new.target through super(), and a post-definition setPrototypeOf.
+        let source = "(function () {\n\
+             class Base {\n\
+                 constructor(x) { this.x = x; this.baseNt = (new.target === Base) ? 'b' : (new.target === Derived) ? 'd' : 'o'; }\n\
+                 describe() { return 'base:' + this.x; }\n\
+             }\n\
+             class Derived extends Base {\n\
+                 constructor(x) {\n\
+                     var pre = 'none';\n\
+                     try { this.x; } catch (e) { pre = (e instanceof ReferenceError) ? 'ref' : 'other'; }\n\
+                     var preS = 'none';\n\
+                     try { super.describe; } catch (e) { preS = (e instanceof ReferenceError) ? 'ref' : 'other'; }\n\
+                     super(x + 1);\n\
+                     this.pre = pre;\n\
+                     this.preS = preS;\n\
+                     this.after = super.describe();\n\
+                     this.nt = new.target === Derived;\n\
+                 }\n\
+                 sum() { return this.x + this.pre.length + (this.nt ? 1 : 0) + (this.preS === 'ref' ? 1 : 0); }\n\
+             }\n\
+             class Other { constructor(x) { this.x = x; this.tag = 'other'; } }\n\
+             class Redirect extends Base { constructor(x) { super(x); } }\n\
+             Object.setPrototypeOf(Redirect, Other);\n\
+             var out = [];\n\
+             for (var i = 0; i < 20; i++) {\n\
+                 var d = new Derived(i);\n\
+                 out.push(d.sum() + ':' + d.baseNt + ':' + d.after);\n\
+             }\n\
+             var r = new Redirect(9);\n\
+             out.push('r:' + r.x + ':' + r.tag + ':' + (r instanceof Redirect));\n\
+             return out.join(',');\n\
+         })()";
+        let (with_jit, compiled) = with_jit_agent(|agent| {
+            agent
+                .run_script(source)
+                .expect("the JIT constructor script")
+        });
+        let without_jit = {
+            let mut agent = runtime::Agent::new();
+            agent.initialize_host_defined_realm().expect("realm");
+            agent
+                .run_script(source)
+                .expect("the jitless constructor script")
+        };
+        assert_eq!(
+            with_jit.as_string().map(|s| s.to_string_lossy()),
+            without_jit.as_string().map(|s| s.to_string_lossy())
+        );
+        assert!(compiled >= 1, "{compiled} compiled bodies");
+    }
+
+    #[test]
     fn installed_jit_super_method_call_keeps_this() {
         // Cut 61: `super.m()` lowers to `ThisValue` + `GetSuperBase` +
         // `GetSuperName` + `CallFast` — the receiver must be the current

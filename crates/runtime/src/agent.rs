@@ -550,10 +550,14 @@ pub(crate) enum LevelKind {
     /// An ordinary call.
     Call,
     /// A `new`. `this_env` is the constructor's FunctionEnv, which only a
-    /// *derived* constructor needs, because `super()` is what binds `this`.
+    /// *derived* constructor on the env path needs, because `super()` is what
+    /// binds `this`; a certified derived frame instead carries `this_slot`, the
+    /// frame slot its completion reads through `initialized_derived_this`.
     Construct {
         this: Value,
         this_env: Option<crate::env::EnvRef>,
+        derived: bool,
+        this_slot: Option<usize>,
     },
 }
 
@@ -561,7 +565,7 @@ impl Trace for LevelKind {
     fn trace(&self, visit: &mut dyn FnMut(GcAny)) {
         match self {
             LevelKind::Script | LevelKind::Call => {}
-            LevelKind::Construct { this, this_env } => {
+            LevelKind::Construct { this, this_env, .. } => {
                 this.trace(visit);
                 this_env.trace(visit);
             }

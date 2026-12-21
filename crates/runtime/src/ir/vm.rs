@@ -7229,11 +7229,52 @@ impl Vm {
                 data.strict,
                 data.parse_text().cloned(),
                 data.private_environment,
-                !data.fields().is_empty() || !data.private_methods().is_empty(),
+                !data.fields().is_empty()
+                    || !data.private_methods().is_empty()
+                    || !data.decorator_initializers().is_empty(),
                 data.constructor_kind == crate::function::ConstructorKind::Derived,
                 data.default_derived,
             )
         };
+        if default_derived {
+            // The synthesized derived default constructor has an empty body:
+            // Construct the superclass with the original arguments and
+            // new.target (no iterator protocol), and initialize the instance
+            // elements (spec 15.7.14 step 23). GetSuperConstructor reads the
+            // constructor record's live [[Prototype]], so no FunctionEnv is
+            // built.
+            let control_free = self.is_control_free();
+            let scratch = self.save_activation(agent, !control_free);
+            let function_value = Value::Function(function);
+            agent
+                .roots
+                .execution_context_stack
+                .push(crate::context::ExecutionContext {
+                    function: Some(function_value),
+                    realm,
+                    script_or_module: None,
+                    lexical_environment: environment,
+                    variable_environment: environment,
+                    private_environment,
+                    source: parse_text,
+                    annex_b_hoistable: Default::default(),
+                    arguments_object: Default::default(),
+                    position: None,
+                });
+            let result = (|| -> Result<Value, JsError> {
+                let super_ctor =
+                    crate::context::super_constructor_for_function(agent, &function_value)?;
+                let this =
+                    crate::function::construct(agent, &super_ctor, args.slice(self), callee)?;
+                let mut super_roots = crux::heap::RootScope::new();
+                super_roots.root_value(this);
+                crate::function::initialize_instance_elements(agent, &this, &function_value)?;
+                Ok(this)
+            })();
+            self.restore_activation(agent, scratch);
+            agent.roots.execution_context_stack.pop();
+            return result.map(Some);
+        }
         let certified = !has_instance_elements && ir.as_ref().is_some_and(|ir| ir.scope.is_some());
         if certified {
             let ir = ir.as_ref().expect("the certified branch has an IR");
@@ -7256,46 +7297,6 @@ impl Vm {
             let control_free = self.is_control_free();
             let mut scratch = self.save_activation(agent, !control_free);
             let function_value = Value::Function(function);
-            if default_derived {
-                // The synthesized derived default constructor has an empty
-                // body: Construct the superclass with the original arguments
-                // and new.target (no iterator protocol), bind `this`, and
-                // initialize the instance elements (spec 15.7.14 step 23).
-                let function_env = crate::env::new_function_environment(
-                    Some(environment),
-                    function_value,
-                    *callee,
-                    false,
-                );
-                agent
-                    .roots
-                    .execution_context_stack
-                    .push(crate::context::ExecutionContext {
-                        function: Some(function_value),
-                        realm,
-                        script_or_module: None,
-                        lexical_environment: function_env,
-                        variable_environment: function_env,
-                        private_environment,
-                        source: parse_text.clone(),
-                        annex_b_hoistable: Default::default(),
-                        arguments_object: Default::default(),
-                        position: None,
-                    });
-                let result = (|| -> Result<Value, JsError> {
-                    let super_ctor = crate::context::get_super_constructor(agent)?;
-                    let this =
-                        crate::function::construct(agent, &super_ctor, args.slice(self), callee)?;
-                    let mut super_roots = crux::heap::RootScope::new();
-                    super_roots.root_value(this);
-                    function_env.bind_this_value(this)?;
-                    crate::function::initialize_instance_elements(agent, &this, &function_value)?;
-                    Ok(this)
-                })();
-                self.restore_activation(agent, scratch);
-                agent.roots.execution_context_stack.pop();
-                return result.map(Some);
-            }
             let this = if derived {
                 Value::Undefined
             } else {
@@ -7489,6 +7490,7 @@ impl Vm {
         };
         let mut this_roots = crux::heap::RootScope::new();
         this_roots.root_value(this);
+        let mut frame_derived_this: Option<Result<Value, JsError>> = None;
         let function_value = Value::Function(function);
         let old_env = environment;
         let function_env = crate::env::new_function_environment(
@@ -7524,20 +7526,6 @@ impl Vm {
                 position: None,
             });
         let result = (|| -> Result<Value, JsError> {
-            if default_derived {
-                // spec 15.7.14 step 23 (derived branch): Construct the
-                // superclass with the original arguments and the current
-                // newTarget, bind the result as this, and initialize the
-                // instance elements.
-                let super_ctor = crate::context::get_super_constructor(agent)?;
-                let this =
-                    crate::function::construct(agent, &super_ctor, args.slice(self), callee)?;
-                let mut super_roots = crux::heap::RootScope::new();
-                super_roots.root_value(this);
-                function_env.bind_this_value(this)?;
-                crate::function::initialize_instance_elements(agent, &this, &function_value)?;
-                return Ok(this);
-            }
             if derived {
                 // `this` stays uninitialized: a read before `super()` is a
                 // ReferenceError (the FunctionEnv's uninitialized status).
@@ -7616,6 +7604,13 @@ impl Vm {
                     self.activation.current_function = Some(function_value);
                     self.activation.strict = strict;
                     let outcome = self.start(agent, ir);
+                    if derived && let Some(scope) = scope {
+                        let resolved = self.initialized_derived_this(scope.this_slot);
+                        if let Ok(value) = &resolved {
+                            this_roots.root_value(*value);
+                        }
+                        frame_derived_this = Some(resolved);
+                    }
                     if let Some(previous) = saved_floor {
                         self.nested_floor = previous;
                     }
@@ -7690,12 +7685,18 @@ impl Vm {
                 }
                 None => crate::eval::eval_statement_list(agent, &body.stmts, strict)?,
             };
+            let mut bound_this = || -> Result<Value, JsError> {
+                match frame_derived_this.take() {
+                    Some(result) => result,
+                    None => function_env.get_this_binding(),
+                }
+            };
             match completed {
                 Completion::Return(value) => match value.kind() {
                     ValueKind::Object(_) | ValueKind::Function(_) => Ok(value),
                     _ if derived => {
                         if matches!(value.kind(), ValueKind::Undefined) {
-                            function_env.get_this_binding()
+                            bound_this()
                         } else {
                             Err(derived_bad_return())
                         }
@@ -7704,7 +7705,7 @@ impl Vm {
                 },
                 Completion::Normal(_) | Completion::Empty => {
                     if derived {
-                        function_env.get_this_binding()
+                        bound_this()
                     } else {
                         Ok(this)
                     }
@@ -9749,11 +9750,34 @@ impl Vm {
         }
     }
 
-    /// The certified run's this value (Cut 61): the running function's scope
-    /// this slot — the certified call filled it with the OrdinaryCallBindThis
-    /// result. A certified `super` body always has the slot (the scan
-    /// allocates it when `super` or `this` is observed); a method body's this
-    /// is always initialized (derived constructors never certify).
+    /// The super constructor for `super()` (C6): the running constructor's
+    /// live [[Prototype]] for a certified body, the FunctionEnv path otherwise.
+    pub(crate) fn vm_super_constructor(&self, agent: &Agent) -> Result<Value, JsError> {
+        if self.activation.body_context.is_some() {
+            self.certified_super_constructor(agent)
+        } else {
+            get_super_constructor(agent)
+        }
+    }
+
+    /// The certified super constructor: the running constructor record's
+    /// [[Prototype]], read live so a post-definition `Object.setPrototypeOf`
+    /// is observed, after checking the record is derived.
+    pub(crate) fn certified_super_constructor(&self, agent: &Agent) -> Result<Value, JsError> {
+        let Some(function_value) = self.activation.current_function else {
+            return Err(JsError::new(
+                ErrorKind::TypeError,
+                "super() is only valid inside a derived constructor".into(),
+            ));
+        };
+        crate::context::super_constructor_for_function(agent, &function_value)
+    }
+
+    /// The certified run's this value (Cut 61/C6): the running function's
+    /// scope this slot — the certified call or construct filled it with the
+    /// OrdinaryCallBindThis result (or super() bound it). A derived
+    /// constructor's slot holds the TDZ marker and the frame records the
+    /// still-uninitialized state, so reads before super() throw here.
     pub(crate) fn certified_this(&self, agent: &Agent) -> Result<Value, JsError> {
         let Some(function_id) = self
             .activation
@@ -9777,7 +9801,7 @@ impl Vm {
                 "No this binding".into(),
             ));
         };
-        Ok(*self.frame_get(slot))
+        self.initialized_derived_this(Some(slot))
     }
 
     /// The certified super base (Cut 61): the running function's home
@@ -12667,6 +12691,19 @@ impl Vm {
         let Some(ir) = ir else {
             return Ok(None); // an AST-only body keeps the normal path
         };
+        // A derived constructor's bound `this` lives in its frame slot; a
+        // tail-call frame replacement would discard that frame before the
+        // constructor's completion reads it. Fall back to a normal call.
+        if self.activation.current_function.is_some_and(|value| {
+            let ValueKind::Function(function) = value.kind() else {
+                return false;
+            };
+            agent.ecma_function(&function.id()).is_some_and(|data| {
+                data.constructor_kind == crate::function::ConstructorKind::Derived
+            })
+        }) {
+            return Ok(None);
+        }
         let saved_depth = agent.field_initializer_depth;
         agent.field_initializer_depth = if is_marked { saved_depth + 1 } else { 0 };
         if let Some(scope) = &ir.scope {

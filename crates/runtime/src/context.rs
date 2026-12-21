@@ -1482,36 +1482,41 @@ fn private_access_error(name_id: u64, what: &str) -> JsError {
 pub fn get_super_constructor(agent: &Agent) -> Result<Value, JsError> {
     let env = get_this_environment(agent)?;
     let EnvRecord::Function(function_env) = &*env else {
-        return Err(JsError::new(
-            ErrorKind::TypeError,
-            "super() is only valid inside a derived constructor".into(),
-        ));
+        return Err(super_constructor_error());
     };
-    let ValueKind::Function(function) = function_env.function_object.get().kind() else {
-        return Err(JsError::new(
-            ErrorKind::TypeError,
-            "super() is only valid inside a derived constructor".into(),
-        ));
+    super_constructor_for_function(agent, &function_env.function_object.get())
+}
+
+/// The certified analogue of [`get_super_constructor`]: read the function
+/// record's [[Prototype]] live (a certified frame has no FunctionEnv to find
+/// the constructor through) after checking [[ConstructorKind]] is derived.
+pub fn super_constructor_for_function(
+    agent: &Agent,
+    function_value: &Value,
+) -> Result<Value, JsError> {
+    let ValueKind::Function(function) = function_value.kind() else {
+        return Err(super_constructor_error());
     };
     let derived = agent
         .ecma_function(&function.id())
-        .is_some_and(|data| data.super_constructor().is_some());
+        .is_some_and(|data| data.constructor_kind == crate::function::ConstructorKind::Derived);
     if !derived {
-        return Err(JsError::new(
-            ErrorKind::TypeError,
-            "super() is only valid inside a derived constructor".into(),
-        ));
+        return Err(super_constructor_error());
     }
     match function.object.get_prototype_of()? {
         // The prototype may be a function's object part (a superclass
         // constructor): recover the function value so IsConstructor keeps
         // working (e.g. `class C extends B {}` with `super()`).
         Some(proto) => Ok(proto.function_value().unwrap_or(Value::Object(proto))),
-        None => Err(JsError::new(
-            ErrorKind::TypeError,
-            "super() is only valid inside a derived constructor".into(),
-        )),
+        None => Err(super_constructor_error()),
     }
+}
+
+fn super_constructor_error() -> JsError {
+    JsError::new(
+        ErrorKind::TypeError,
+        "super() is only valid inside a derived constructor".into(),
+    )
 }
 
 /// GetSuperBase (spec 9.2.4.5): the prototype of the nearest method's

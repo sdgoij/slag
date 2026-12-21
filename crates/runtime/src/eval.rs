@@ -332,9 +332,13 @@ pub fn resume_paused(agent: &mut Agent) -> Result<Value, JsError> {
             return finish_script_run(agent, vm, body, context, outcome);
         }
         let completion = match outcome {
-            Ok(crate::ir::VmOutcome::Completed(completion)) => {
-                crate::function::finish_level(agent, kind, &context.lexical_environment, completion)
-            }
+            Ok(crate::ir::VmOutcome::Completed(completion)) => crate::function::finish_level(
+                agent,
+                kind,
+                &context.lexical_environment,
+                completion,
+                &vm,
+            ),
             Ok(crate::ir::VmOutcome::Suspended(_)) => Err(JsError::new(
                 ErrorKind::SyntaxError,
                 "yield/await in a function a debugger stopped".into(),

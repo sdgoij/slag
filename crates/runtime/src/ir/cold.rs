@@ -596,7 +596,7 @@ impl Vm {
                 // GetSuperConstructor (spec 9.2.4.6), evaluated before the
                 // argument list: the running constructor's [[Prototype]] may
                 // change while the arguments run.
-                let super_ctor = get_super_constructor(agent)?;
+                let super_ctor = self.vm_super_constructor(agent)?;
                 self.stack.push(super_ctor);
             }
             Step::SuperCall => {
@@ -622,10 +622,20 @@ impl Vm {
                 };
                 roots.root_value(new_target);
                 let result = crate::function::construct(agent, &super_ctor, &args, &new_target)?;
-                // The env path binds the FunctionEnv (until C6); a certified
+                // The legacy env path binds the FunctionEnv; a certified
                 // derived frame binds its `this` slot and clears the derived
                 // uninitialized state. The slot holds the TDZ marker until here.
                 if certified {
+                    // BindThisValue (spec 9.2.1.2.4): a derived constructor's
+                    // `this` binds once. A second super() runs the superclass
+                    // constructor first, then throws ReferenceError here like
+                    // the env path's bind_this_value.
+                    if !self.current_frame().is_some_and(|frame| frame.derived_this) {
+                        return Err(JsError::new(
+                            ErrorKind::ReferenceError,
+                            "this binding is already initialized".into(),
+                        ));
+                    }
                     if let Some(slot) = body.scope.as_ref().and_then(|scope| scope.this_slot) {
                         *self.frame_get_mut(slot) = result;
                     }

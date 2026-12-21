@@ -1943,9 +1943,9 @@ fn nested_construct_class_fields_survive_gc_stress() {
     assert_eq!(result.as_number(), Some(156.0));
 }
 
-/// A derived constructor's body is an env-path IR (its `super()` bails scope
-/// certification): the construct gate admits `Step::SuperCall`, while the
-/// plain-call gate keeps excluding it.
+/// A derived constructor's `super()` body now certifies as a flat-frame body,
+/// so its IR has a scope; the construct gate admits `Step::SuperCall`, while
+/// the plain-call gate keeps excluding it.
 #[test]
 fn nested_construct_derived_gate_admits_super_call_but_not_plain_calls() {
     let mut agent = Agent::new();
@@ -1961,8 +1961,8 @@ fn nested_construct_derived_gate_admits_super_call_but_not_plain_calls() {
         .expect("the derived constructor record");
     let ir = record.ir.as_ref().expect("a compiled constructor body");
     assert!(
-        ir.scope.is_none(),
-        "a super()-calling constructor stays on the env path"
+        ir.scope.is_some(),
+        "a super()-calling constructor must certify on the flat frame"
     );
     assert!(
         !ir.nested_call_eligible(),
@@ -1971,6 +1971,177 @@ fn nested_construct_derived_gate_admits_super_call_but_not_plain_calls() {
     assert!(
         ir.nested_construct_eligible(),
         "the construct gate must admit SuperCall"
+    );
+}
+
+/// Certified base and derived constructors on the flat frame: base `this`,
+/// derived `super()` then `this`, the this/super-before-super() TDZ,
+/// `super.prop` before/after `super()`, `new.target` (including through
+/// `super()`), and a post-definition `Object.setPrototypeOf` observed live by
+/// `super()`.
+#[test]
+fn certified_class_constructors_base_and_derived_semantics() {
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    let result = agent
+        .run_script(
+            "(function () {\n\
+                 var out = [];\n\
+                 class Base {\n\
+                     constructor(x) { this.x = x; this.baseNt = (new.target === Base) ? 'base' : (new.target === Derived) ? 'derived' : 'other'; }\n\
+                     describe() { return 'base:' + this.x; }\n\
+                 }\n\
+                 class Derived extends Base {\n\
+                     constructor(x) {\n\
+                         var preThis = 'none';\n\
+                         try { this.x; } catch (e) { preThis = (e instanceof ReferenceError) ? 'ref' : 'other'; }\n\
+                         var preSuper = 'none';\n\
+                         try { super.describe; } catch (e) { preSuper = (e instanceof ReferenceError) ? 'ref' : 'other'; }\n\
+                         super(x + 1);\n\
+                         this.preThis = preThis;\n\
+                         this.preSuper = preSuper;\n\
+                         this.afterSuper = super.describe();\n\
+                         this.nt = (new.target === Derived) ? 'derived' : 'other';\n\
+                     }\n\
+                 }\n\
+                 class Other { constructor(x) { this.x = x; this.tag = 'other'; } }\n\
+                 class Redirect extends Base { constructor(x) { super(x); } }\n\
+                 Object.setPrototypeOf(Redirect, Other);\n\
+                 var b = new Base(1);\n\
+                 out.push('b:' + b.x + ':' + b.baseNt);\n\
+                 var d = new Derived(3);\n\
+                 out.push('d:' + d.x + ':' + d.baseNt + ':' + d.nt + ':' + d.preThis + ':' + d.preSuper + ':' + d.afterSuper);\n\
+                 var r = new Redirect(7);\n\
+                 out.push('r:' + r.x + ':' + r.tag + ':' + (r instanceof Redirect) + ':' + (r instanceof Other));\n\
+                 class NoSuper extends Base { constructor() { return undefined; } }\n\
+                 var ns = 'none';\n\
+                 try { new NoSuper(); } catch (e) { ns = (e instanceof ReferenceError) ? 'ref' : 'other'; }\n\
+                 out.push('ns:' + ns);\n\
+                 return out.join('|');\n\
+             })()",
+        )
+        .expect("the certified constructor semantics script");
+    assert_eq!(
+        result.as_string().map(|s| s.to_string_lossy()),
+        Some("b:1:base|d:4:derived:derived:ref:ref:base:4|r:7:other:true:false|ns:ref".to_string())
+    );
+}
+
+#[test]
+fn certified_derived_second_super_throws_reference_error() {
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    let result = agent
+        .run_script(
+            "(function () {\n\
+                 var log = [];\n\
+                 var caught;\n\
+                 function Parent() { log.push('parent'); }\n\
+                 class Child extends Parent {\n\
+                     constructor() {\n\
+                         super();\n\
+                         try { super(); } catch (e) { caught = e; }\n\
+                         log.push('after');\n\
+                     }\n\
+                 }\n\
+                 new Child();\n\
+                 return log.join(',') + ':' + (caught && caught.constructor === ReferenceError);\n\
+             })()",
+        )
+        .expect("the double-super script");
+    assert_eq!(
+        result.as_string().map(|s| s.to_string_lossy()),
+        Some("parent,parent,after:true".to_string())
+    );
+}
+
+/// The certified constructor bodies are flat-frame scopes: both a base and a
+/// derived explicit constructor carry a scope with a `this` slot (the derived
+/// one starts in its TDZ and is bound by `Step::SuperCall`).
+#[test]
+fn class_constructor_bodies_certify_with_this_slots() {
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    for (source, expect_super_call) in [
+        ("(class B { constructor(x) { this.x = x; } })", false),
+        (
+            "(class D extends Object { constructor(x) { super(x); this.y = this.x; } })",
+            true,
+        ),
+    ] {
+        let value = agent.run_script(source).expect("the class sample");
+        let ValueKind::Function(function) = value.kind() else {
+            panic!("the script must return a constructor");
+        };
+        let record = agent
+            .ecma_function(&function.id())
+            .expect("the constructor record");
+        let ir = record.ir.as_ref().expect("a compiled constructor body");
+        let scope = ir
+            .scope
+            .as_ref()
+            .expect("the class constructor body must certify");
+        assert!(
+            scope.this_slot.is_some(),
+            "a class constructor always gets a this slot"
+        );
+        assert_eq!(
+            ir.steps.iter().any(|step| matches!(step, Step::SuperCall)),
+            expect_super_call,
+            "{source}"
+        );
+    }
+}
+
+/// Derived constructors with instance fields still route their construct
+/// machinery through the nested env branch, while the body's `this` comes from
+/// the carved frame slot after `super()`.
+#[test]
+fn certified_derived_constructor_with_fields_initializes_and_returns_this() {
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    let result = agent
+        .run_script(
+            "(function () {\n\
+                 class Base { constructor(x) { this.x = x; } }\n\
+                 class D extends Base {\n\
+                     f = 10;\n\
+                     constructor(x) { super(x); this.y = this.x + this.f; }\n\
+                 }\n\
+                 var d = new D(5);\n\
+                 return d.x + ':' + d.f + ':' + d.y + ':' + (d instanceof D);\n\
+             })()",
+        )
+        .expect("the derived fields constructor script");
+    assert_eq!(
+        result.as_string().map(|s| s.to_string_lossy()),
+        Some("5:10:15:true".to_string())
+    );
+}
+
+/// A tail call inside a certified derived constructor falls back to a normal
+/// call, so returning the callee's `undefined` still resolves the original
+/// `super()`-bound this rather than a replaced frame's slot.
+#[test]
+fn certified_derived_tail_call_preserves_the_bound_this() {
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    let result = agent
+        .run_script(
+            "(function () {\n\
+                 function finishUndef() { return undefined; }\n\
+                 class Base { constructor(x) { this.x = x; } }\n\
+                 class D extends Base {\n\
+                     constructor(x) { super(x); return finishUndef(); }\n\
+                 }\n\
+                 var d = new D(7);\n\
+                 return d.x + ':' + (d instanceof D);\n\
+             })()",
+        )
+        .expect("the derived tail-undefined script");
+    assert_eq!(
+        result.as_string().map(|s| s.to_string_lossy()),
+        Some("7:true".to_string())
     );
 }
 

@@ -4608,10 +4608,11 @@ pub(crate) fn finish_level(
     kind: crate::agent::LevelKind,
     body_env: &crate::env::EnvRef,
     completion: Completion,
+    vm: &crate::ir::Vm,
 ) -> Result<Value, JsError> {
     match kind {
-        crate::agent::LevelKind::Construct { this, this_env } => {
-            finish_construct_level(agent, body_env, completion, this, this_env)
+        kind @ crate::agent::LevelKind::Construct { .. } => {
+            finish_construct_level(agent, body_env, completion, kind, vm)
         }
         crate::agent::LevelKind::Script | crate::agent::LevelKind::Call => {
             finish_call_level(agent, body_env, completion)
@@ -4622,26 +4623,57 @@ pub(crate) fn finish_level(
 /// Finish a constructor body that ran to completion: dispose the body env's
 /// `using` resources, then apply spec 10.2.1 [[Construct]] steps 15-21 — an
 /// object return wins, a base constructor falls back to the `this` the engine
-/// bound, and a derived one to the `this` its `super()` bound.
+/// bound, and a derived one to the `this` its `super()` bound. A parked
+/// construct on a certified/IR frame (this_slot Some) reads that binding from
+/// the parked Vm's frame; the env path still reads its FunctionEnv.
 pub(crate) fn finish_construct_level(
     agent: &mut Agent,
     body_env: &crate::env::EnvRef,
     completion: Completion,
-    this: Value,
-    this_env: Option<crate::env::EnvRef>,
+    kind: crate::agent::LevelKind,
+    vm: &crate::ir::Vm,
 ) -> Result<Value, JsError> {
+    let crate::agent::LevelKind::Construct {
+        this,
+        this_env,
+        derived,
+        this_slot,
+    } = kind
+    else {
+        unreachable!("finish_construct_level is called with a construct level")
+    };
+    // A successful frame-derived this survives the env-resource disposal's
+    // allocations only if rooted here.
+    let mut derived_roots = crux::heap::RootScope::new();
+    let frame_this = if derived && let Some(slot) = this_slot {
+        Some(match vm.initialized_derived_this(Some(slot)) {
+            Ok(value) => {
+                derived_roots.root_value(value);
+                Ok(value)
+            }
+            Err(error) => Err(error),
+        })
+    } else {
+        None
+    };
     let result = crate::eval::dispose_env_resources(agent, body_env, Ok(completion));
     let completion = result?;
-    let derived = this_env.is_some();
+    let mut frame_this = frame_this;
+    let mut bound_this = || -> Result<Value, JsError> {
+        match frame_this.take() {
+            Some(result) => result,
+            None => this_env
+                .as_ref()
+                .expect("a derived constructor carries its FunctionEnv")
+                .get_this_binding(),
+        }
+    };
     match completion {
         Completion::Return(value) => match value.kind() {
             ValueKind::Object(_) | ValueKind::Function(_) => Ok(value),
             _ if derived => {
                 if matches!(value.kind(), ValueKind::Undefined) {
-                    this_env
-                        .as_ref()
-                        .expect("a derived constructor carries its FunctionEnv")
-                        .get_this_binding()
+                    bound_this()
                 } else {
                     Err(JsError::new(
                         ErrorKind::TypeError,
@@ -4651,10 +4683,13 @@ pub(crate) fn finish_construct_level(
             }
             _ => Ok(this),
         },
-        Completion::Normal(_) | Completion::Empty => match &this_env {
-            Some(env) => env.get_this_binding(),
-            None => Ok(this),
-        },
+        Completion::Normal(_) | Completion::Empty => {
+            if derived {
+                bound_this()
+            } else {
+                Ok(this)
+            }
+        }
         Completion::Throw(value) => Err(crate::flow::uncaught_error(value)),
         Completion::Break { .. } | Completion::Continue { .. } => Err(JsError::new(
             ErrorKind::SyntaxError,
@@ -5060,9 +5095,10 @@ fn ordinary_construct(
             )
         })?;
         if data.this_mode != ThisMode::Lexical
-            && data.constructor_kind == ConstructorKind::Base
+            && !data.default_derived
             && data.fields().is_empty()
             && data.private_methods().is_empty()
+            && data.decorator_initializers().is_empty()
         {
             data.ir.clone().and_then(|ir| {
                 if ir.scope.is_some() {
@@ -5072,6 +5108,7 @@ fn ordinary_construct(
                         data.realm,
                         data.strict,
                         data.parse_text().cloned(),
+                        data.constructor_kind == ConstructorKind::Derived,
                     ))
                 } else {
                     None
@@ -5081,8 +5118,15 @@ fn ordinary_construct(
             None
         }
     };
-    if let Some((ir, environment, realm, strict, parse_text)) = certified {
-        let this = construct_this_object(agent, new_target)?;
+    if let Some((ir, environment, realm, strict, parse_text, derived)) = certified {
+        // Base constructors create `this` up front (spec 10.2.1 steps 2-4);
+        // derived constructors receive it from `super()`, so the frame's this
+        // slot starts in its TDZ and the completion reads it back.
+        let this = if derived {
+            Value::Undefined
+        } else {
+            construct_this_object(agent, new_target)?
+        };
         // `this` is a Rust local until it lands in the body's slot (or is
         // returned), across the context/frame setup and the body's allocations.
         // Without this root a body that creates an `arguments` object first
@@ -5137,13 +5181,15 @@ fn ordinary_construct(
             // static context-chain read lands on the right context.
             vm.activation.body_context = Some(body_env);
             vm.activation.lexical_env = body_env;
+            vm.activation.current_function = Some(function_value);
             // Carve the activation's frame in one pass: the constructed
-            // `this` lands in its slot, the arguments become the recorded
-            // stack range (only copied when the body observes `arguments`),
-            // and `new.target` travels on the frame rather than a Vm field.
+            // `this` lands in its slot (or the derived TDZ marker), the
+            // arguments become the recorded stack range (only copied when the
+            // body observes `arguments`), and `new.target` travels on the
+            // frame rather than a Vm field.
             if let Some(scope) = &ir.scope
                 && let Err(error) =
-                    vm.carve_constructor_frame(scope, args, Some(this), false, *new_target)
+                    vm.carve_constructor_frame(scope, args, Some(this), derived, *new_target)
             {
                 agent.return_vm(vm);
                 return Err(error);
@@ -5192,6 +5238,8 @@ fn ordinary_construct(
                             kind: crate::agent::LevelKind::Construct {
                                 this,
                                 this_env: None,
+                                derived,
+                                this_slot: ir.scope.as_ref().and_then(|scope| scope.this_slot),
                             },
                         });
                         return Err(crate::ir::pause_unwinds());
@@ -5208,17 +5256,53 @@ fn ordinary_construct(
                     return Err(body_error_after_disposal(agent, &body_env, error));
                 }
             };
+            let mut frame_derived_this: Option<Result<Value, JsError>> = None;
+            if derived {
+                let scope = ir
+                    .scope
+                    .as_ref()
+                    .expect("a certified constructor has a scope");
+                let resolved = vm.initialized_derived_this(scope.this_slot);
+                if let Ok(value) = &resolved {
+                    this_roots.root_value(*value);
+                }
+                frame_derived_this = Some(resolved);
+            }
             let result = crate::eval::dispose_env_resources(agent, &body_env, Ok(completion));
             agent.return_vm(vm);
             let completion = result?;
-            // spec 10.2.1 [[Construct]] steps 15-21 (base): an object
-            // return wins; anything else falls back to `this`.
+            let mut bound_this = || -> Result<Value, JsError> {
+                match frame_derived_this.take() {
+                    Some(result) => result,
+                    None => Ok(this),
+                }
+            };
+            // spec 10.2.1 [[Construct]] steps 15-21: an object return wins; a
+            // base constructor falls back to `this`; a derived constructor
+            // returns the `super()`-bound this slot (or throws on any other
+            // primitive).
             match completion {
                 Completion::Return(value) => match value.kind() {
                     ValueKind::Object(_) | ValueKind::Function(_) => Ok(value),
+                    _ if derived => {
+                        if matches!(value.kind(), ValueKind::Undefined) {
+                            bound_this()
+                        } else {
+                            Err(JsError::new(
+                                ErrorKind::TypeError,
+                                "Derived constructors may only return object or undefined".into(),
+                            ))
+                        }
+                    }
                     _ => Ok(this),
                 },
-                Completion::Normal(_) | Completion::Empty => Ok(this),
+                Completion::Normal(_) | Completion::Empty => {
+                    if derived {
+                        bound_this()
+                    } else {
+                        Ok(this)
+                    }
+                }
                 Completion::Throw(value) => Err(crate::flow::uncaught_error(value)),
                 Completion::Break { .. } | Completion::Continue { .. } => Err(JsError::new(
                     ErrorKind::SyntaxError,
@@ -5245,6 +5329,54 @@ fn ordinary_construct(
             format!("{} is not a constructor", type_of(&function.self_value())),
         ));
     }
+    if data.default_derived {
+        // spec 15.7.14 step 23 (derived branch): Construct the superclass
+        // with the original arguments and the current newTarget — the
+        // arguments are passed directly, without the iterator protocol. The
+        // synthesized body has no FunctionEnv to read: GetSuperConstructor
+        // reads the constructor record's live [[Prototype]] directly (so a
+        // later Object.setPrototypeOf is observed), and there is no `this`
+        // binding to write back.
+        let function_value = function.self_value();
+        let old_env = data.environment;
+        let caller_script_or_module = agent
+            .running_context()
+            .ok()
+            .and_then(|context| context.script_or_module.clone());
+        let script_or_module = data
+            .declaring_script_or_module
+            .clone()
+            .or(caller_script_or_module);
+        let source = data.parse_text().cloned().or_else(|| {
+            agent
+                .running_context()
+                .ok()
+                .and_then(|context| context.source.clone())
+        });
+        agent.roots.execution_context_stack.push(ExecutionContext {
+            function: Some(function_value),
+            realm: data.realm,
+            script_or_module,
+            lexical_environment: old_env,
+            variable_environment: old_env,
+            private_environment: data.private_environment,
+            source,
+            annex_b_hoistable: Default::default(),
+            arguments_object: Default::default(),
+            position: None,
+        });
+        let result = (|| -> Result<Value, JsError> {
+            let super_ctor =
+                crate::context::super_constructor_for_function(agent, &function_value)?;
+            let this = crate::function::construct(agent, &super_ctor, args, new_target)?;
+            let mut super_roots = crux::heap::RootScope::new();
+            super_roots.root_value(this);
+            initialize_instance_elements(agent, &this, &function_value)?;
+            Ok(this)
+        })();
+        agent.roots.execution_context_stack.pop();
+        return result;
+    }
     let derived = data.constructor_kind == ConstructorKind::Derived;
     // Base constructors create `this` up front (spec 10.2.1 steps 2-4);
     // derived constructors receive it from `super()`.
@@ -5257,6 +5389,7 @@ fn ordinary_construct(
     // constructors) or returned, across the env/context setup below.
     let mut this_roots = crux::heap::RootScope::new();
     this_roots.root_value(this);
+    let mut frame_derived_this: Option<Result<Value, JsError>> = None;
     let function_value = function.self_value();
     let old_env = data.environment;
     let function_env = new_function_environment(Some(old_env), function_value, *new_target, false);
@@ -5289,20 +5422,6 @@ fn ordinary_construct(
         position: None,
     });
     let result = (|| -> Result<Value, JsError> {
-        if data.default_derived {
-            // spec 15.7.14 step 23 (derived branch): Construct the superclass
-            // with the original arguments and the current newTarget — the
-            // arguments are passed directly, without the iterator protocol.
-            // The default constructor's body is `super(...args)`, so the
-            // superclass is GetSuperConstructor — the running constructor's
-            // live [[Prototype]] (Object.setPrototypeOf can replace the
-            // class-time heritage) — not the captured `super_constructor`.
-            let super_ctor = crate::context::get_super_constructor(agent)?;
-            let this = crate::function::construct(agent, &super_ctor, args, new_target)?;
-            function_env.bind_this_value(this)?;
-            initialize_instance_elements(agent, &this, &function_value)?;
-            return Ok(this);
-        }
         if derived {
             // `this` stays uninitialized: accessing it before `super()` is a
             // ReferenceError (the FunctionEnv's uninitialized status).
@@ -5356,6 +5475,7 @@ fn ordinary_construct(
                     // function's captured environment is the right base for
                     // both the VM walk and the execution context.
                     vm.activation.lexical_env = data.environment;
+                    vm.activation.current_function = Some(function_value);
                     agent.running_context_mut()?.lexical_environment = data.environment;
                 }
                 // Carve the frame in one pass (this slot, params, TDZ,
@@ -5408,15 +5528,20 @@ fn ordinary_construct(
                         if let Ok(context) = agent.running_context() {
                             let site = vm.take_pause_site();
                             let context = context.clone();
+                            let this_slot = ir.scope.as_ref().and_then(|scope| scope.this_slot);
                             let kind = if derived {
                                 crate::agent::LevelKind::Construct {
                                     this: Value::Undefined,
                                     this_env: Some(function_env),
+                                    derived: true,
+                                    this_slot,
                                 }
                             } else {
                                 crate::agent::LevelKind::Construct {
                                     this,
                                     this_env: None,
+                                    derived: false,
+                                    this_slot,
                                 }
                             };
                             agent.park_paused_level(crate::agent::PausedLevel {
@@ -5440,11 +5565,24 @@ fn ordinary_construct(
                         return Err(body_error_after_disposal(agent, &body_env, error));
                     }
                 };
+                if derived && let Some(scope) = &ir.scope {
+                    let resolved = vm.initialized_derived_this(scope.this_slot);
+                    if let Ok(value) = &resolved {
+                        this_roots.root_value(*value);
+                    }
+                    frame_derived_this = Some(resolved);
+                }
                 let result = crate::eval::dispose_env_resources(agent, &body_env, Ok(completion));
                 agent.return_vm(vm);
                 result?
             }
             _ => eval_statement_list(agent, &data.body.stmts, data.strict)?,
+        };
+        let mut bound_this = || -> Result<Value, JsError> {
+            match frame_derived_this.take() {
+                Some(result) => result,
+                None => function_env.get_this_binding(),
+            }
         };
         // spec 10.2.1 [[Construct]] steps 15-21: an object return wins; a base
         // constructor falls back to `this`; a derived constructor returns the
@@ -5454,7 +5592,7 @@ fn ordinary_construct(
                 ValueKind::Object(_) | ValueKind::Function(_) => Ok(value),
                 _ if derived => {
                     if matches!(value.kind(), ValueKind::Undefined) {
-                        function_env.get_this_binding()
+                        bound_this()
                     } else {
                         Err(JsError::new(
                             ErrorKind::TypeError,
@@ -5466,7 +5604,7 @@ fn ordinary_construct(
             },
             Completion::Normal(_) | Completion::Empty => {
                 if derived {
-                    function_env.get_this_binding()
+                    bound_this()
                 } else {
                     Ok(this)
                 }
