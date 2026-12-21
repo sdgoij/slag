@@ -6145,6 +6145,37 @@ impl Vm {
         body: &CompiledBody,
         caller: Option<&std::rc::Rc<CompiledBody>>,
     ) -> Result<VmOutcome, JsError> {
+        // M4-B2: under core mode with the core JIT enabled, attempt the
+        // core-JIT entry before the shared whole-body register path, so a body
+        // with a register program can still be compiled when its core stream
+        // lifts. A refusal (`NoEntry`) falls through to the existing `reg_ops`
+        // path unchanged; a deopt resumes in the **core** interpreter at the
+        // restored core ip, never in the register or Step lane.
+        if super::core_body::core_selected()
+            && super::core_body::core_jit_selected()
+            && self.activation.ip == 0
+            && self.activation.reg_resume.is_none()
+        {
+            let core = super::core_body::core_body_for(body);
+            match crate::jit::run_core_jit_body(agent, self, body, &core)? {
+                crate::jit::CoreJitRun::Value(value) => {
+                    return Ok(VmOutcome::Completed(Completion::Return(value)));
+                }
+                crate::jit::CoreJitRun::TailReplaced => {
+                    let next = self.tail_replaced.take().ok_or_else(|| {
+                        JsError::new(
+                            crux::error::ErrorKind::Error,
+                            "core JIT tail call replaced no body".into(),
+                        )
+                    })?;
+                    return Ok(VmOutcome::TailCall(next));
+                }
+                crate::jit::CoreJitRun::Deopt => {
+                    return self.run_core_interp(agent, body, &core);
+                }
+                crate::jit::CoreJitRun::NoEntry => {}
+            }
+        }
         // A whole-body register program runs on the shared register executor
         // in both modes: this transitional shared register engine is not yet
         // lowered into core instructions, and the core seam lowers the `Step`
@@ -6196,17 +6227,19 @@ impl Vm {
         body: &CompiledBody,
     ) -> Result<VmOutcome, JsError> {
         let core = super::core_body::core_body_for(body);
-        // M4-A: a body compiled by the core-JIT tier runs its machine code on
-        // the same frame/working-region discipline as `run_jit_body`. The core
-        // interpreter is the fallback for every unsupported/refused body, and
-        // the default (`SLAG_CORE_JIT` unset) never enters this branch.
-        if super::core_body::core_jit_selected()
-            && self.activation.ip == 0
-            && self.activation.reg_resume.is_none()
-            && let Some(value) = crate::jit::run_core_jit_body(agent, self, body, &core)?
-        {
-            return Ok(VmOutcome::Completed(Completion::Return(value)));
-        }
+        self.run_core_interp(agent, body, &core)
+    }
+
+    /// Execute the core interpreter from the activation's current ip, with the
+    /// body's certified scope/strictness metadata. Shared by the normal core
+    /// lane and by a compiled core body's deopt resume (the compiled guard
+    /// restores `activation.ip` and `vm.stack` before returning `Deopt`).
+    fn run_core_interp(
+        &mut self,
+        agent: &mut Agent,
+        body: &CompiledBody,
+        core: &std::rc::Rc<super::core_body::CoreBody>,
+    ) -> Result<VmOutcome, JsError> {
         let run = super::exec::CoreRun {
             scope: body.scope.as_ref(),
             env_constant: body.env_constant,

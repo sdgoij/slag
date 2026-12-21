@@ -2932,6 +2932,109 @@ outer();";
         assert_same_value(&got, &expected);
     }
 
+    #[test]
+    fn core_jit_lifts_calls_constructs_tail_calls_and_matches_the_core_interpreter() {
+        let _switch = opt_switch_guard();
+        let cases = [
+            // Environment/identifier callee, non-tail and tail positions.
+            "function f(x) { return x + 1; } function g() { var y = f(41); return y; } g();",
+            "function f2(x) { return x * 2; } function g2() { return f2(21); } g2();",
+            // Parameter-slot callee and the fused argument-slot call form
+            // (`var r = callee(a, b)`).
+            "function add(a, b) { return a + b; } function outer(inner) { var x = 20; var y = 22; var r = inner(x, y); return r; } outer(add);",
+            "function times2(x) { return x * 2; } function tailer(inner, x) { return inner(x); } tailer(times2, 21);",
+            // Named method read followed by a call.
+            "function m() { return 'abc'.toUpperCase(); } m();",
+            // Builtin intrinsic call (Math.sqrt).
+            "function math() { var x = 4; return Math.sqrt(x); } math();",
+            // Base construct followed by a primitive coercion.
+            "function ctor() { return new Number(42) + 1; } ctor();",
+            // Function.prototype.call / apply intrinsic sites.
+            "function ap() { return Number.call(null, '42') + 1; } ap();",
+            "function ap2() { return Number.apply(null, null); } ap2();",
+            // Recursive fib shape (CallFastIdent inside the body).
+            "function fib(n) { if (n < 2) return n; return fib(n - 1) + fib(n - 2); } fib(12);",
+            // Proper tail-call self recursion through a generic tail call
+            // (tail calls are strict-mode only).
+            "'use strict'; function count(n) { if (n <= 0) return 7; return count(n - 1); } count(20000);",
+            // Fused accumulator loop with a register body (RunRegBody) that
+            // calls through a parameter slot, plus a statement-list scope.
+            "function idb(x) { return x; } function sum(inner, n) { var s = 0; for (var i = 0; i < n; i = i + 1) { s = s + inner(i); } return s; } sum(idb, 101);",
+        ];
+        for source in cases {
+            let (expected, compiled_interp, _) = run_core_script(source, false);
+            assert_eq!(
+                compiled_interp, 0,
+                "the core interpreter must not use the core-JIT cache: {source}"
+            );
+            let (got, compiled, refused, deopts) = run_core_script_with_deopts(source, true);
+            assert_same_value(&got, &expected);
+            assert!(
+                compiled >= 1,
+                "expected at least one body to compile (refused={refused}): {source}"
+            );
+            assert_eq!(deopts, 0, "no guard should fire: {source}");
+        }
+    }
+
+    #[test]
+    fn core_jit_deopts_through_a_call_and_resumes_the_core_interpreter() {
+        let _switch = opt_switch_guard();
+        // `inner` reads the captured `x` (the Number read guard) and then calls
+        // `id`. The first call compiles the guarded body; after outer makes `x`
+        // a string, the second call's guard fails mid-body and must resume in
+        // the core interpreter at the post-read instruction, still performing
+        // the call exactly once.
+        let source = "\
+function outer() { \
+  let x = 1; \
+  function id(v) { return v; } \
+  function inner() { \
+    var a = x + 1; \
+    var b = id(a); \
+    return '' + b; \
+  } \
+  var r1 = inner(); \
+  x = 'z'; \
+  var r2 = inner(); \
+  return r1 + ':' + r2; \
+} \
+outer();";
+        let (expected, compiled_interp, _) = run_core_script(source, false);
+        assert_eq!(compiled_interp, 0);
+        let (got, compiled, refused, deopts) = run_core_script_with_deopts(source, true);
+        assert_same_value(&got, &expected);
+        assert!(
+            compiled >= 2,
+            "the inner body should compile once and rebuild guard-free after the deopt (refused={refused})"
+        );
+        assert_eq!(deopts, 1, "the captured-number guard should fire once");
+    }
+
+    #[test]
+    fn core_jit_spread_and_vector_calls_fall_back_to_the_core_interpreter() {
+        let _switch = opt_switch_guard();
+        let cases = [
+            // Spread call builds the VM argument vector (vector call op).
+            "function sp() { return Math.max(...[1, 2]); } sp();",
+            // Named-function-expression self-tail call (`TailCallSelf`, strict
+            // mode for tail-call eligibility).
+            "'use strict'; var loop = function self(n) { if (n <= 0) return 0; return self(n - 1); }; loop(20000);",
+        ];
+        for source in cases {
+            let (expected, compiled_interp, _) = run_core_script(source, false);
+            assert_eq!(compiled_interp, 0);
+            let (got, compiled, refused, deopts) = run_core_script_with_deopts(source, true);
+            assert_same_value(&got, &expected);
+            assert_eq!(
+                compiled, 0,
+                "the body must stay on the interpreter: {source}"
+            );
+            assert!(refused >= 1, "the refusal is remembered: {source}");
+            assert_eq!(deopts, 0);
+        }
+    }
+
     /// Serializes the tests that flip the process-global `OPT_TYPER` and
     /// `OPT_PROBE_DEPTH` switches. Tests run in parallel threads, and a test
     /// that resets a switch while another is mid-run changes what the other's

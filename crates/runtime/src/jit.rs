@@ -9732,12 +9732,30 @@ pub(crate) fn run_jit_body(
     Ok(JitRunOutcome::Value(Value::from_bits(result)))
 }
 
+/// The outcome of a compiled core-JIT body run. The runtime uses this to
+/// restore the Vm/stack exactly like the interpreter and to choose the next
+/// execution route (completed value, replaced tail frame, core-interpreter
+/// deopt resume, or no compiled entry at all).
+pub(crate) enum CoreJitRun {
+    /// The compiled body returned a value.
+    Value(Value),
+    /// The compiled body performed a proper tail call; `vm.tail_replaced`
+    /// holds the replacement body the driver loops on.
+    TailReplaced,
+    /// A compiled core guard failed: `vm.stack` and `activation.ip` are
+    /// restored for the core interpreter (`exec::run_core`).
+    Deopt,
+    /// No hook/entry, or the body is already known non-compilable.
+    NoEntry,
+}
+
 /// Run a lowered core body through the M4-A core-JIT tier when `SLAG_IR=core`
 /// and `SLAG_CORE_JIT=1` are both active and the body has a compiled core
-/// entry. Returns `Ok(Some(value))` when the compiled body completed with a
-/// return value, `Ok(None)` when there is no hook/entry or a guard deopted (the
-/// caller runs the core interpreter from the current activation/ip), and `Err`
-/// for an error the compiled code raised through a helper (a TDZ check, a
+/// entry. Returns `Value` when the compiled body completed, `TailReplaced`
+/// when it replaced the frame with a proper tail call, `Deopt` when a guard
+/// resumed into the core interpreter, and `NoEntry` when there is no
+/// hook/entry (the caller keeps the core interpreter / register path). `Err`
+/// reports an error the compiled code raised through a helper (a TDZ check, a
 /// coercing operator, ...). The caller owns the body's frame/layout, exactly
 /// like `run_core`.
 pub(crate) fn run_core_jit_body(
@@ -9745,12 +9763,12 @@ pub(crate) fn run_core_jit_body(
     vm: &mut Vm,
     body: &CompiledBody,
     core: &std::rc::Rc<crate::ir::CoreBody>,
-) -> Result<Option<Value>, JsError> {
+) -> Result<CoreJitRun, JsError> {
     let Some(hook) = agent.core_jit_hook else {
-        return Ok(None);
+        return Ok(CoreJitRun::NoEntry);
     };
     if agent.debug_attached.get() || agent.jit_depth >= MAX_JIT_DEPTH {
-        return Ok(None);
+        return Ok(CoreJitRun::NoEntry);
     }
     if agent.jit_depth == 0 {
         agent.leaf_gen = agent.leaf_gen.wrapping_add(1);
@@ -9773,12 +9791,12 @@ pub(crate) fn run_core_jit_body(
         };
         if ptr.is_null() {
             core.jit_info.set(1);
-            return Ok(None);
+            return Ok(CoreJitRun::NoEntry);
         }
         core.jit_info.set(ptr as usize);
         ptr as *const JitCompiledInfo
     } else {
-        return Ok(None);
+        return Ok(CoreJitRun::NoEntry);
     };
     // SAFETY: the cache never evicts M4-A core entries while its hook is
     // installed, so the pointer into the cache's `Rc<Compiled>` stays live.
@@ -9881,14 +9899,23 @@ pub(crate) fn run_core_jit_body(
         vm.stack.truncate(work_base);
         return Err(ctx.error.take().expect("a pending JIT error is present"));
     }
+    if ctx.tail {
+        // A proper tail call replaced the frame: mirror `run_jit_body`'s
+        // trimming condition and let the driver loop on `vm.tail_replaced`.
+        if vm.current_frame().is_none_or(|frame| frame.legacy)
+            && vm.current_args_location() == crate::frame::FrameArgsLoc::None
+        {
+            vm.stack.truncate(work_base);
+        }
+        return Ok(CoreJitRun::TailReplaced);
+    }
     if result == DISPATCH_DEOPT {
         // A compiled core guard failed. The machine code wrote the core
         // instruction to resume at (`Imm::CoreResume` -> `Activation::ip`) and
         // mirrored the live operand stack into the working region, with
         // `suspend_sp` at its live top. Restore those operands onto `vm.stack`
-        // at the working-region base and let `run_core_segment` fall through to
-        // `exec::run_core`, which resumes at `activation.ip` (never into the
-        // Step interpreter).
+        // at the working-region base and let the caller run `exec::run_core`,
+        // which resumes at `activation.ip` (never into the Step interpreter).
         let base = vm.stack.as_ptr() as usize + work_base * std::mem::size_of::<Value>();
         let depth = (ctx.suspend_sp as usize).saturating_sub(base) / std::mem::size_of::<Value>();
         vm.stack.truncate(work_base + depth);
@@ -9903,7 +9930,7 @@ pub(crate) fn run_core_jit_body(
                 vm.activation.ip, depth, body.body_site
             );
         }
-        return Ok(None);
+        return Ok(CoreJitRun::Deopt);
     }
     if result == DISPATCH_SUSPEND {
         vm.stack.truncate(work_base);
@@ -9913,7 +9940,7 @@ pub(crate) fn run_core_jit_body(
         ));
     }
     vm.stack.truncate(work_base);
-    Ok(Some(Value::from_bits(result)))
+    Ok(CoreJitRun::Value(Value::from_bits(result)))
 }
 
 /// The body-identity fields the deopt trace prints. A `CompiledBody` has no

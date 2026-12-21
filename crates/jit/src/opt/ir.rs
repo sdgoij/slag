@@ -458,6 +458,21 @@ pub enum Op {
     /// frame or context slot; no value.
     FunctionDecl,
     Call,
+    /// A `Function.prototype.apply`/`call` call site: `args = [callee, resolved,
+    /// thisArg, a1..aN]`, `imm` is `Int(0)` for `apply` and `Int(1)` for `call`.
+    /// Lowered through the shared `call_apply` helper, which handles the
+    /// intrinsic fast path and the shadowed fallback exactly like the
+    /// interpreter.
+    CallApply,
+    /// A direct-eval call: `args = [this, callee, a1..aN]`. Lowered through
+    /// `call_slow` with `direct_eval = 1`, so it skips the inline lanes the way
+    /// the interpreter's direct-eval path does.
+    CallEval,
+    /// A proper tail call: `args = [this, callee, a1..aN]`, `imm` is
+    /// `Int(direct_eval)`. Lowered through the shared `tail_call` helper; when
+    /// the helper replaces the frame the compiled entry returns immediately and
+    /// the runtime loops on the replacement body.
+    TailCall,
     /// A Stage-B builtin intrinsic call (`Step::CallIntrinsic`): `args = [this,
     /// callee, a1..aN]`, `imm` is the `runtime::ir::Intrinsic` discriminant. The
     /// lowering reproduces the per-step fast path — a `%`-identity gate on the
@@ -650,6 +665,9 @@ impl Op {
             | Op::NewClosure
             | Op::FunctionDecl
             | Op::Call
+            | Op::CallApply
+            | Op::CallEval
+            | Op::TailCall
             | Op::Intrinsic
             | Op::Construct
             | Op::ConstructArgs

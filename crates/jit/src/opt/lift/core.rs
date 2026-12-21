@@ -1,4 +1,4 @@
-//! The M4-A lift from the fixed-width core instruction stream into the SSA IR.
+//! The M4-A/M4-B lift from the fixed-width core instruction stream into the SSA IR.
 //!
 //! The core ISA is de-fused compared with the `Step` stream, so a core
 //! instruction's operands are already final: pool indices address
@@ -9,10 +9,11 @@
 //! * constants and operand-stack ops, frame and context slots, numeric
 //!   unary/binary/compare/update ops, branches and fused comparison tests,
 //!   `Switch`, `Completion` set/reset/normalize, `Return`/`ReturnUndefined`,
-//!   `Nop`, scalar globals (`LoadGlobal`/`StoreGlobal` a=0) and `typeof` of a
-//!   value;
-//! * every other op (calls, constructs, members, handlers, suspension,
-//!   loops' register programs, destructuring, classes, super, private names,
+//!   `Nop`, scalar globals (`LoadGlobal`/`StoreGlobal` a=0), environment
+//!   identifier reads, named/computed member reads and plain stores, and
+//!   static-argument calls/constructs/intrinsics/apply-call/tail calls;
+//! * every other op (vector/spread calls, `super`, handlers, suspension,
+//!   loops' fused register programs, destructuring, classes, private names,
 //!   reference machinery, ...) refuses the body so it stays on `run_core`.
 //!
 //! Guard sites carry a core-instruction resume point
@@ -27,8 +28,12 @@
 //! the next core instruction with the post-read stack so the read is not re-run.
 //! `compile_core` verifies every guard carries a `CoreResume` before lowering.
 
-use runtime::ir::isa::{Inst, NONE_B, Op as CoreOp};
-use runtime::ir::{CompiledBody, CompoundRhs, CoreBody, RelLimit, ScopeInfo};
+use runtime::ir::isa::{
+    CALL_APPLY, CALL_CALL, CALL_DIRECT_EVAL, Inst, NONE, NONE_A, NONE_B, Op as CoreOp,
+};
+use runtime::ir::{
+    CompiledBody, CompoundRhs, CoreBody, FastLoopVar, INTRINSICS, LeafOp, RelLimit, ScopeInfo,
+};
 use syntax::ast::{BinaryOp, UnaryOp, UpdateOp};
 
 use super::{
@@ -56,12 +61,6 @@ pub(crate) fn lift_core_with_stack(
     let scope = body.scope.as_ref().ok_or(Unsupported::Uncertified)?;
     if !body.handlers.is_empty() || !core.handlers.is_empty() {
         return Err(core_refusal("handlers"));
-    }
-    if body.reg_ops.is_some() {
-        return Err(core_refusal("reg_ops"));
-    }
-    if body.leaf_ops.is_some() {
-        return Err(core_refusal("leaf_ops"));
     }
     let code = &core.code;
     let n = code.len();
@@ -175,6 +174,7 @@ pub(crate) fn lift_core_with_stack(
     }
 
     let (depths, max_stack) = stack_depths(core, &infos, &block_starts, &ends, &terms, &succs, n)?;
+    let counter_slots = counter_slots(core, &infos, n)?;
 
     let mut func = Function::new();
     for slot in 0..scope.arity {
@@ -215,6 +215,7 @@ pub(crate) fn lift_core_with_stack(
                 scope,
                 at,
                 guard_reads,
+                counter_slots[at],
                 &mut stack,
             )?;
         }
@@ -227,7 +228,9 @@ pub(crate) fn lift_core_with_stack(
                     block,
                     code[ti],
                     core,
+                    scope,
                     &block_of,
+                    counter_slots[ti],
                     &mut stack,
                     ti,
                 )?
@@ -377,6 +380,17 @@ fn analyze_inst(
         }
         CoreOp::LoadContext => next(1),
         CoreOp::StoreContext | CoreOp::InitContext => next(-1),
+        CoreOp::LoadIdent => next(1),
+        CoreOp::GetMember => match inst.a() {
+            0 => next(0),
+            1 => next(-1),
+            _ => return Err(bail(op)),
+        },
+        CoreOp::SetMember => match inst.a() {
+            0 => next(-2),
+            1 => next(-3),
+            _ => return Err(bail(op)),
+        },
         CoreOp::LoadGlobal => {
             if inst.a() != 0 {
                 return Err(bail(op));
@@ -447,6 +461,14 @@ fn analyze_inst(
             info.delta = -1;
             info
         }
+        // A `HoistMemberGuard`/`HoistGlobalGuard`: a pure compiler perf-guard.
+        // On a hit the guarded copy runs with a hoisted value, on a miss the
+        // general copy runs — both compute the same result. Model it as an
+        // always-taken jump to the general copy (the Step lift does the same).
+        CoreOp::JumpIfFalse if matches!(inst.a(), 1 | 2) => InstrInfo {
+            delta: 0,
+            flow: Flow::Jump(target()?),
+        },
         CoreOp::JumpIfFalse => return Err(bail(op)),
         CoreOp::JumpIfTrueKeep | CoreOp::JumpIfFalseKeep => branch(target()?)?,
         CoreOp::JumpIfCompare => {
@@ -480,8 +502,160 @@ fn analyze_inst(
             }
             _ => return Err(bail(op)),
         },
-        CoreOp::Completion if inst.a() <= 2 => next(if inst.a() == 0 { -1 } else { 0 }),
+        CoreOp::Completion if matches!(inst.a(), 0..=2 | 5 | 6) => {
+            next(if inst.a() == 0 { -1 } else { 0 })
+        }
         CoreOp::Completion => return Err(bail(op)),
+        CoreOp::FastLoopBind | CoreOp::FastLoopStore => {
+            let var = *core
+                .side
+                .loop_vars
+                .get(inst.imm() as usize)
+                .ok_or(Unsupported::Malformed("core loop var out of range"))?;
+            if !matches!(var, FastLoopVar::Slot(_)) {
+                return Err(bail(op));
+            }
+            next(0)
+        }
+        CoreOp::FastLoopHead => {
+            let head = core
+                .side
+                .loop_heads
+                .get(inst.imm() as usize)
+                .ok_or(Unsupported::Malformed("core loop head out of range"))?;
+            if head.body_start > n || head.after > n {
+                return Err(Unsupported::Malformed("core loop head target out of range"));
+            }
+            if !matches!(
+                head.op,
+                BinaryOp::LessThan
+                    | BinaryOp::LessEqual
+                    | BinaryOp::GreaterThan
+                    | BinaryOp::GreaterEqual
+            ) {
+                return Err(bail(op));
+            }
+            InstrInfo {
+                delta: 0,
+                flow: Flow::Branch {
+                    target: head.body_start,
+                    fallthrough: head.after,
+                },
+            }
+        }
+        CoreOp::PushAcc => next(1),
+        CoreOp::PopAcc => next(-1),
+        CoreOp::IncAcc | CoreOp::DecAcc => next(0),
+        CoreOp::RunRegBody => {
+            if core.side.reg_bodies.get(inst.imm() as usize).is_none() {
+                return Err(Unsupported::Malformed("core register body out of range"));
+            }
+            next(0)
+        }
+        CoreOp::Call => {
+            let argc = inst.a();
+            if argc == NONE_A {
+                return Err(bail(op));
+            }
+            let argc = i32::from(argc);
+            match inst.imm() {
+                CALL_APPLY | CALL_CALL => {
+                    // `[f, apply/call, thisArg, args..]`.
+                    next(-(argc + 1))
+                }
+                _ => {
+                    if inst.b() == NONE_B {
+                        // `[this, callee, args..]`.
+                        next(-(argc + 1))
+                    } else {
+                        slot_of(inst, scope)?;
+                        // `[args..]`, callee from the frame slot.
+                        next(1 - argc)
+                    }
+                }
+            }
+        }
+        CoreOp::CallGlobal => {
+            let argc = u32::from(inst.a());
+            if inst.b() != NONE_B {
+                let slots = core.side.arg_slot_lists.get(inst.b() as usize).ok_or(
+                    Unsupported::Malformed("core argument slot list out of range"),
+                )?;
+                if slots.len() != argc as usize {
+                    return Err(Unsupported::Malformed("core argument slot list length"));
+                }
+                // Arguments come from the frame slots, not the stack.
+                next(1)
+            } else {
+                next(1 - argc as i32)
+            }
+        }
+        CoreOp::CallSlot => {
+            let argc = u32::from(inst.a());
+            slot_of(inst, scope)?;
+            if inst.imm() != NONE {
+                let slots = core.side.arg_slot_lists.get(inst.imm() as usize).ok_or(
+                    Unsupported::Malformed("core argument slot list out of range"),
+                )?;
+                if slots.len() != argc as usize {
+                    return Err(Unsupported::Malformed("core argument slot list length"));
+                }
+                next(1)
+            } else {
+                next(1 - argc as i32)
+            }
+        }
+        CoreOp::CallIdent => {
+            if inst.a() == NONE_A {
+                return Err(bail(op));
+            }
+            next(1 - i32::from(inst.a()))
+        }
+        CoreOp::CallIntrinsic => {
+            if INTRINSICS.get(inst.a() as usize).is_none() {
+                return Err(Unsupported::Malformed("core intrinsic out of range"));
+            }
+            next(-(i32::from(inst.b()) + 1))
+        }
+        CoreOp::Construct => {
+            if inst.a() == NONE_A {
+                return Err(bail(op));
+            }
+            // `[callee, args..]` -> result.
+            next(-i32::from(inst.a()))
+        }
+        CoreOp::TailCall => {
+            if inst.a() == NONE_A {
+                return Err(bail(op));
+            }
+            if !matches!(inst.imm(), NONE | CALL_DIRECT_EVAL) {
+                return Err(bail(op));
+            }
+            InstrInfo {
+                delta: -(i32::from(inst.a()) + 1),
+                flow: Flow::Stop,
+            }
+        }
+        CoreOp::TailCallGlobal => InstrInfo {
+            delta: 1 - i32::from(inst.a()),
+            flow: Flow::Stop,
+        },
+        CoreOp::TailCallSlot => {
+            slot_of(inst, scope)?;
+            InstrInfo {
+                delta: 1 - i32::from(inst.a()),
+                flow: Flow::Stop,
+            }
+        }
+        CoreOp::TailCallSelfCheck => {
+            if inst.a() == NONE_A {
+                return Err(bail(op));
+            }
+            InstrInfo {
+                delta: -(i32::from(inst.a()) + 1),
+                flow: Flow::Stop,
+            }
+        }
         CoreOp::Return => InstrInfo {
             delta: -1,
             flow: Flow::Stop,
@@ -578,6 +752,113 @@ fn stack_depths(
         }
     }
     Ok((out, max_stack))
+}
+
+/// Propagate the active accumulator-loop counter frame slot through the CFG.
+/// `FastLoopBind` binds the loop counter to a certified frame slot; until the
+/// matching `FastLoopStore` every `PushAcc`/`PopAcc`/`IncAcc`/`DecAcc`, a
+/// `FastLoopHead` with the `Counter` variable, and a `RunRegBody`'s
+/// `LoadCounter`/`Counter` operands refer to that slot in the lifted model.
+/// The state must agree at every join, and counter-dependent ops outside a
+/// bound loop refuse the body.
+fn counter_slots(
+    core: &CoreBody,
+    infos: &[Option<InstrInfo>],
+    n: usize,
+) -> Result<Vec<Option<usize>>, Unsupported> {
+    let mut states: Vec<Option<Option<usize>>> = vec![None; n];
+    let mut out: Vec<Option<usize>> = vec![None; n];
+    if n == 0 {
+        return Ok(out);
+    }
+    states[0] = Some(None);
+    let mut work = vec![0usize];
+    while let Some(at) = work.pop() {
+        let input = states[at].ok_or(Unsupported::Malformed("core counter state missing"))?;
+        out[at] = input;
+        let inst = core.code[at];
+        let op = inst.op();
+        let after = match op {
+            CoreOp::FastLoopBind => {
+                let var = *core
+                    .side
+                    .loop_vars
+                    .get(inst.imm() as usize)
+                    .ok_or(Unsupported::Malformed("core loop var out of range"))?;
+                match var {
+                    FastLoopVar::Slot(slot) => Some(slot),
+                    _ => return Err(bail(op)),
+                }
+            }
+            CoreOp::FastLoopStore => {
+                let var = *core
+                    .side
+                    .loop_vars
+                    .get(inst.imm() as usize)
+                    .ok_or(Unsupported::Malformed("core loop var out of range"))?;
+                let FastLoopVar::Slot(slot) = var else {
+                    return Err(bail(op));
+                };
+                if input != Some(slot) {
+                    return Err(Unsupported::Malformed("core loop counter mismatch"));
+                }
+                None
+            }
+            CoreOp::FastLoopHead => {
+                let head = core
+                    .side
+                    .loop_heads
+                    .get(inst.imm() as usize)
+                    .ok_or(Unsupported::Malformed("core loop head out of range"))?;
+                if matches!(head.var, FastLoopVar::Counter) && input.is_none() {
+                    return Err(Unsupported::Malformed("core loop counter missing"));
+                }
+                input
+            }
+            CoreOp::PushAcc | CoreOp::PopAcc | CoreOp::IncAcc | CoreOp::DecAcc => {
+                if input.is_none() {
+                    return Err(Unsupported::Malformed("core loop counter missing"));
+                }
+                input
+            }
+            _ => input,
+        };
+        let info = infos[at].ok_or(Unsupported::Malformed("unreachable core instruction"))?;
+        let mut push = |succ: usize| -> Result<(), Unsupported> {
+            if succ >= n {
+                return Ok(());
+            }
+            match states[succ] {
+                Some(existing) if existing != after => Err(Unsupported::Malformed(
+                    "core counter slot mismatch at a join",
+                )),
+                Some(_) => Ok(()),
+                None => {
+                    states[succ] = Some(after);
+                    work.push(succ);
+                    Ok(())
+                }
+            }
+        };
+        match info.flow {
+            Flow::Next => push(at + 1)?,
+            Flow::Jump(target) => push(target)?,
+            Flow::Branch {
+                target,
+                fallthrough,
+            } => {
+                push(target)?;
+                push(fallthrough)?;
+            }
+            Flow::Stop => {}
+        }
+    }
+    for (at, info) in infos.iter().enumerate() {
+        if info.is_some() && states[at].is_none() {
+            return Err(Unsupported::Malformed("unreachable core counter state"));
+        }
+    }
+    Ok(out)
 }
 
 fn emit_const_value(
@@ -746,6 +1027,7 @@ fn emit_core_inst(
     scope: &ScopeInfo,
     at: usize,
     guard_reads: bool,
+    counter: Option<usize>,
     stack: &mut Vec<ValueId>,
 ) -> Result<(), Unsupported> {
     let pop = |stack: &mut Vec<ValueId>| stack.pop().ok_or(Unsupported::Stack);
@@ -860,6 +1142,64 @@ fn emit_core_inst(
                 },
             );
         }
+        CoreOp::LoadIdent => {
+            let v = builder.emit(
+                block,
+                Op::IdentLoad,
+                &[],
+                Type::Unknown,
+                Effects::call(),
+                Imm::Atom(inst.imm()),
+            );
+            stack.push(v);
+        }
+        CoreOp::GetMember => match inst.a() {
+            0 => {
+                let object = pop(stack)?;
+                let v = super::emit_named_read(builder, block, object, inst.imm());
+                stack.push(v);
+            }
+            1 => {
+                let key = pop(stack)?;
+                let object = pop(stack)?;
+                let v = builder.emit(
+                    block,
+                    Op::ElementLoad,
+                    &[object, key],
+                    Type::Unknown,
+                    Effects::call(),
+                    Imm::None,
+                );
+                stack.push(v);
+            }
+            _ => return Err(bail(inst.op())),
+        },
+        CoreOp::SetMember => match inst.a() {
+            0 => {
+                let value = pop(stack)?;
+                let object = pop(stack)?;
+                builder.emit_void(
+                    block,
+                    Op::MemberStore,
+                    &[object, value],
+                    Op::MemberStore.default_effects(),
+                    Imm::Atom(inst.imm()),
+                );
+            }
+            1 => {
+                let value = pop(stack)?;
+                let key = pop(stack)?;
+                let object = pop(stack)?;
+                builder.emit_void(
+                    block,
+                    Op::ElementStore,
+                    &[object, key, value],
+                    Op::ElementStore.default_effects(),
+                    Imm::None,
+                );
+            }
+            _ => return Err(bail(inst.op())),
+        },
         CoreOp::LoadGlobal => {
             let v = builder.emit(
                 block,
@@ -936,6 +1276,296 @@ fn emit_core_inst(
             let right = emit_const_value(builder, block, value)?;
             let op = binary_op_for(inst)?;
             let result = emit_core_binary(builder, block, op, left, right)?;
+            stack.push(result);
+        }
+        CoreOp::Call => {
+            if inst.a() == NONE_A {
+                return Err(bail(inst.op()));
+            }
+            let argc = usize::from(inst.a());
+            match inst.imm() {
+                CALL_APPLY | CALL_CALL => {
+                    if stack.len() < argc + 2 {
+                        return Err(Unsupported::Stack);
+                    }
+                    let start = stack.len() - argc;
+                    let args: Vec<ValueId> = stack.drain(start..).collect();
+                    let resolved = pop(stack)?;
+                    let callee = pop(stack)?;
+                    let mut call_args = Vec::with_capacity(argc + 2);
+                    call_args.push(callee);
+                    call_args.push(resolved);
+                    call_args.extend(args);
+                    let kind = if inst.imm() == CALL_APPLY { 0 } else { 1 };
+                    let result = builder.emit(
+                        block,
+                        Op::CallApply,
+                        &call_args,
+                        Type::Unknown,
+                        Effects::call(),
+                        Imm::Int(kind),
+                    );
+                    stack.push(result);
+                }
+                CALL_DIRECT_EVAL if inst.b() == NONE_B => {
+                    if stack.len() < argc + 2 {
+                        return Err(Unsupported::Stack);
+                    }
+                    let start = stack.len() - argc;
+                    let args: Vec<ValueId> = stack.drain(start..).collect();
+                    let callee = pop(stack)?;
+                    let this = pop(stack)?;
+                    let mut call_args = Vec::with_capacity(argc + 2);
+                    call_args.push(this);
+                    call_args.push(callee);
+                    call_args.extend(args);
+                    let result = builder.emit(
+                        block,
+                        Op::CallEval,
+                        &call_args,
+                        Type::Unknown,
+                        Effects::call(),
+                        Imm::None,
+                    );
+                    stack.push(result);
+                }
+                _ if inst.b() == NONE_B => {
+                    if stack.len() < argc + 2 {
+                        return Err(Unsupported::Stack);
+                    }
+                    let start = stack.len() - argc;
+                    let args: Vec<ValueId> = stack.drain(start..).collect();
+                    let callee = pop(stack)?;
+                    let this = pop(stack)?;
+                    let mut call_args = Vec::with_capacity(argc + 2);
+                    call_args.push(this);
+                    call_args.push(callee);
+                    call_args.extend(args);
+                    let result = builder.emit(
+                        block,
+                        Op::Call,
+                        &call_args,
+                        Type::Unknown,
+                        Effects::call(),
+                        Imm::None,
+                    );
+                    stack.push(result);
+                }
+                _ => {
+                    if stack.len() < argc {
+                        return Err(Unsupported::Stack);
+                    }
+                    let start = stack.len() - argc;
+                    let args: Vec<ValueId> = stack.drain(start..).collect();
+                    let callee = emit_frame_load(builder, block, inst.b() as usize);
+                    let this = builder.emit(
+                        block,
+                        Op::Const,
+                        &[],
+                        Type::Undefined,
+                        Effects::pure(),
+                        Imm::U64(crux::Value::Undefined.bits()),
+                    );
+                    let mut call_args = Vec::with_capacity(argc + 2);
+                    call_args.push(this);
+                    call_args.push(callee);
+                    call_args.extend(args);
+                    let result = builder.emit(
+                        block,
+                        Op::Call,
+                        &call_args,
+                        Type::Unknown,
+                        Effects::call(),
+                        Imm::None,
+                    );
+                    stack.push(result);
+                }
+            }
+        }
+        CoreOp::CallGlobal => {
+            let argc = usize::from(inst.a());
+            let args: Vec<ValueId> = if inst.b() != NONE_B {
+                let slots = core.side.arg_slot_lists.get(inst.b() as usize).ok_or(
+                    Unsupported::Malformed("core argument slot list out of range"),
+                )?;
+                let mut values = Vec::with_capacity(slots.len());
+                for &slot in slots.iter() {
+                    if tdz_slot(slot) {
+                        emit_tdz_check(builder, block, slot);
+                    }
+                    values.push(emit_frame_load(builder, block, slot));
+                }
+                values
+            } else {
+                if stack.len() < argc {
+                    return Err(Unsupported::Stack);
+                }
+                let start = stack.len() - argc;
+                stack.drain(start..).collect()
+            };
+            let callee = builder.emit(
+                block,
+                Op::GlobalLoad,
+                &[],
+                Type::Unknown,
+                Effects::call(),
+                Imm::Atom(inst.imm()),
+            );
+            let this = builder.emit(
+                block,
+                Op::Const,
+                &[],
+                Type::Undefined,
+                Effects::pure(),
+                Imm::U64(crux::Value::Undefined.bits()),
+            );
+            let mut call_args = Vec::with_capacity(args.len() + 2);
+            call_args.push(this);
+            call_args.push(callee);
+            call_args.extend(args);
+            let result = builder.emit(
+                block,
+                Op::Call,
+                &call_args,
+                Type::Unknown,
+                Effects::call(),
+                Imm::None,
+            );
+            stack.push(result);
+        }
+        CoreOp::CallSlot => {
+            let argc = usize::from(inst.a());
+            let args: Vec<ValueId> = if inst.imm() != NONE {
+                let slots = core.side.arg_slot_lists.get(inst.imm() as usize).ok_or(
+                    Unsupported::Malformed("core argument slot list out of range"),
+                )?;
+                let mut values = Vec::with_capacity(slots.len());
+                for &slot in slots.iter() {
+                    if tdz_slot(slot) {
+                        emit_tdz_check(builder, block, slot);
+                    }
+                    values.push(emit_frame_load(builder, block, slot));
+                }
+                values
+            } else {
+                if stack.len() < argc {
+                    return Err(Unsupported::Stack);
+                }
+                let start = stack.len() - argc;
+                stack.drain(start..).collect()
+            };
+            let callee = emit_frame_load(builder, block, inst.b() as usize);
+            let this = builder.emit(
+                block,
+                Op::Const,
+                &[],
+                Type::Undefined,
+                Effects::pure(),
+                Imm::U64(crux::Value::Undefined.bits()),
+            );
+            let mut call_args = Vec::with_capacity(args.len() + 2);
+            call_args.push(this);
+            call_args.push(callee);
+            call_args.extend(args);
+            let result = builder.emit(
+                block,
+                Op::Call,
+                &call_args,
+                Type::Unknown,
+                Effects::call(),
+                Imm::None,
+            );
+            stack.push(result);
+        }
+        CoreOp::CallIdent => {
+            if inst.a() == NONE_A {
+                return Err(bail(inst.op()));
+            }
+            let argc = usize::from(inst.a());
+            if stack.len() < argc {
+                return Err(Unsupported::Stack);
+            }
+            let start = stack.len() - argc;
+            let args: Vec<ValueId> = stack.drain(start..).collect();
+            let callee = builder.emit(
+                block,
+                Op::IdentLoad,
+                &[],
+                Type::Unknown,
+                Effects::call(),
+                Imm::Atom(inst.imm()),
+            );
+            let this = builder.emit(
+                block,
+                Op::Const,
+                &[],
+                Type::Undefined,
+                Effects::pure(),
+                Imm::U64(crux::Value::Undefined.bits()),
+            );
+            let mut call_args = Vec::with_capacity(args.len() + 2);
+            call_args.push(this);
+            call_args.push(callee);
+            call_args.extend(args);
+            let result = builder.emit(
+                block,
+                Op::Call,
+                &call_args,
+                Type::Unknown,
+                Effects::call(),
+                Imm::None,
+            );
+            stack.push(result);
+        }
+        CoreOp::CallIntrinsic => {
+            let kind = INTRINSICS
+                .get(inst.a() as usize)
+                .copied()
+                .ok_or(Unsupported::Malformed("core intrinsic out of range"))?;
+            let argc = usize::from(inst.b());
+            if stack.len() < argc + 2 {
+                return Err(Unsupported::Stack);
+            }
+            let start = stack.len() - argc;
+            let args: Vec<ValueId> = stack.drain(start..).collect();
+            let callee = pop(stack)?;
+            let this = pop(stack)?;
+            let mut call_args = Vec::with_capacity(argc + 2);
+            call_args.push(this);
+            call_args.push(callee);
+            call_args.extend(args);
+            let result = builder.emit(
+                block,
+                Op::Intrinsic,
+                &call_args,
+                Type::Unknown,
+                Op::Intrinsic.default_effects(),
+                Imm::Int(kind as i32),
+            );
+            stack.push(result);
+        }
+        CoreOp::Construct => {
+            if inst.a() == NONE_A {
+                return Err(bail(inst.op()));
+            }
+            let argc = usize::from(inst.a());
+            if stack.len() < argc + 1 {
+                return Err(Unsupported::Stack);
+            }
+            let start = stack.len() - argc;
+            let args: Vec<ValueId> = stack.drain(start..).collect();
+            let callee = pop(stack)?;
+            let mut call_args = Vec::with_capacity(argc + 1);
+            call_args.push(callee);
+            call_args.extend(args);
+            let result = builder.emit(
+                block,
+                Op::ConstructArgs,
+                &call_args,
+                Type::Unknown,
+                Op::ConstructArgs.default_effects(),
+                Imm::None,
+            );
             stack.push(result);
         }
         CoreOp::IncDec => {
@@ -1047,6 +1677,9 @@ fn emit_core_inst(
                 Op::CompletionNormalize.default_effects(),
                 Imm::None,
             ),
+            // Statement-list completion scopes are unobservable mid-run in a
+            // certified body (the Step JIT treats them the same way).
+            5 | 6 => {}
             _ => return Err(bail(inst.op())),
         },
         CoreOp::Switch if inst.a() == 0 => {
@@ -1072,21 +1705,106 @@ fn emit_core_inst(
             stack.push(v);
         }
         CoreOp::Nop => {}
+        CoreOp::PushAcc => {
+            let slot = counter.ok_or(Unsupported::Malformed("core loop counter missing"))?;
+            let value = emit_frame_load(builder, block, slot);
+            stack.push(value);
+        }
+        CoreOp::PopAcc => {
+            let slot = counter.ok_or(Unsupported::Malformed("core loop counter missing"))?;
+            let value = pop(stack)?;
+            emit_frame_store(builder, block, slot, value);
+        }
+        CoreOp::IncAcc | CoreOp::DecAcc => {
+            let slot = counter.ok_or(Unsupported::Malformed("core loop counter missing"))?;
+            let old = emit_frame_load(builder, block, slot);
+            let one = builder.emit(
+                block,
+                Op::Const,
+                &[],
+                Type::Number,
+                Effects::pure(),
+                Imm::Float(1.0),
+            );
+            let op = if inst.op() == CoreOp::IncAcc {
+                Op::Add
+            } else {
+                Op::Sub
+            };
+            let new = builder.emit(
+                block,
+                op,
+                &[old, one],
+                Type::Unknown,
+                op.default_effects(),
+                Imm::None,
+            );
+            emit_frame_store(builder, block, slot, new);
+        }
+        CoreOp::FastLoopBind | CoreOp::FastLoopStore => {
+            // The lifted model keeps the acc-loop counter in its binding frame
+            // slot (updated through the loop head), so the interpreter's
+            // dedicated-field seed/write-back need no IR op.
+        }
+        CoreOp::RunRegBody => {
+            let ops = core
+                .side
+                .reg_bodies
+                .get(inst.imm() as usize)
+                .ok_or(Unsupported::Malformed("core register body out of range"))?;
+            emit_core_reg_body(builder, block, ops.as_ref(), counter)?;
+        }
         other => return Err(bail(other)),
     }
     Ok(())
 }
 
+/// Emit one `Op::RunRegBody`'s leaf program as the readable SSA ops of the
+/// shared register-body lift, with no Step-indexed guards: a core body's
+/// deopt sites must resume at core instruction boundaries, so the core lift
+/// keeps this program exact (and guard-free). The accumulator starts undefined
+/// and its final value is dead (core ops never observe it); internal spills
+/// must balance.
+fn emit_core_reg_body(
+    builder: &mut Builder<'_>,
+    block: BlockId,
+    ops: &[LeafOp],
+    counter: Option<usize>,
+) -> Result<(), Unsupported> {
+    let mut acc = builder.emit(
+        block,
+        Op::Const,
+        &[],
+        Type::Undefined,
+        Effects::pure(),
+        Imm::U64(crux::Value::Undefined.bits()),
+    );
+    let mut spill: Vec<ValueId> = Vec::new();
+    for op in ops {
+        acc = super::emit_leaf_op(builder, block, op, acc, counter, &mut spill, None)?;
+    }
+    if !spill.is_empty() {
+        return Err(Unsupported::Malformed(
+            "core register body left spilled values",
+        ));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn emit_core_term(
     builder: &mut Builder<'_>,
     block: BlockId,
     inst: Inst,
     core: &CoreBody,
+    scope: &ScopeInfo,
     block_of: &[usize],
+    counter: Option<usize>,
     stack: &mut Vec<ValueId>,
     at: usize,
 ) -> Result<(), Unsupported> {
     let pop = |stack: &mut Vec<ValueId>| stack.pop().ok_or(Unsupported::Stack);
+    let tdz_slot = |slot: usize| scope.tdz_store.get(slot).copied().unwrap_or(false);
     match inst.op() {
         CoreOp::Jump => {
             let target = block_of[inst.jump_target(at)] as BlockId;
@@ -1211,6 +1929,243 @@ fn emit_core_term(
                     then_args,
                     else_block: fall_block,
                     else_args,
+                },
+            );
+        }
+        CoreOp::TailCall => {
+            if inst.a() == NONE_A {
+                return Err(bail(inst.op()));
+            }
+            let argc = usize::from(inst.a());
+            if stack.len() < argc + 2 {
+                return Err(Unsupported::Stack);
+            }
+            let start = stack.len() - argc;
+            let args: Vec<ValueId> = stack.drain(start..).collect();
+            let callee = pop(stack)?;
+            let this = pop(stack)?;
+            let mut call_args = Vec::with_capacity(argc + 2);
+            call_args.push(this);
+            call_args.push(callee);
+            call_args.extend(args);
+            let direct = i32::from(inst.imm() != NONE);
+            let result = builder.emit(
+                block,
+                Op::TailCall,
+                &call_args,
+                Type::Unknown,
+                Effects::call(),
+                Imm::Int(direct),
+            );
+            builder.term(block, Term::Return(Some(result)));
+        }
+        CoreOp::TailCallGlobal => {
+            let argc = usize::from(inst.a());
+            if stack.len() < argc {
+                return Err(Unsupported::Stack);
+            }
+            let start = stack.len() - argc;
+            let args: Vec<ValueId> = stack.drain(start..).collect();
+            let callee = builder.emit(
+                block,
+                Op::GlobalLoad,
+                &[],
+                Type::Unknown,
+                Effects::call(),
+                Imm::Atom(inst.imm()),
+            );
+            let this = builder.emit(
+                block,
+                Op::Const,
+                &[],
+                Type::Undefined,
+                Effects::pure(),
+                Imm::U64(crux::Value::Undefined.bits()),
+            );
+            let mut call_args = Vec::with_capacity(args.len() + 2);
+            call_args.push(this);
+            call_args.push(callee);
+            call_args.extend(args);
+            let result = builder.emit(
+                block,
+                Op::TailCall,
+                &call_args,
+                Type::Unknown,
+                Effects::call(),
+                Imm::Int(0),
+            );
+            builder.term(block, Term::Return(Some(result)));
+        }
+        CoreOp::TailCallSlot => {
+            let argc = usize::from(inst.a());
+            if stack.len() < argc {
+                return Err(Unsupported::Stack);
+            }
+            let start = stack.len() - argc;
+            let args: Vec<ValueId> = stack.drain(start..).collect();
+            let callee = emit_frame_load(builder, block, inst.b() as usize);
+            let this = builder.emit(
+                block,
+                Op::Const,
+                &[],
+                Type::Undefined,
+                Effects::pure(),
+                Imm::U64(crux::Value::Undefined.bits()),
+            );
+            let mut call_args = Vec::with_capacity(args.len() + 2);
+            call_args.push(this);
+            call_args.push(callee);
+            call_args.extend(args);
+            let result = builder.emit(
+                block,
+                Op::TailCall,
+                &call_args,
+                Type::Unknown,
+                Effects::call(),
+                Imm::Int(0),
+            );
+            builder.term(block, Term::Return(Some(result)));
+        }
+        CoreOp::TailCallSelfCheck => {
+            if inst.a() == NONE_A {
+                return Err(bail(inst.op()));
+            }
+            let argc = usize::from(inst.a());
+            if stack.len() < argc + 2 {
+                return Err(Unsupported::Stack);
+            }
+            let start = stack.len() - argc;
+            let args: Vec<ValueId> = stack.drain(start..).collect();
+            let callee = pop(stack)?;
+            let this = pop(stack)?;
+            let mut call_args = Vec::with_capacity(argc + 2);
+            call_args.push(this);
+            call_args.push(callee);
+            call_args.extend(args);
+            let result = builder.emit(
+                block,
+                Op::TailCall,
+                &call_args,
+                Type::Unknown,
+                Effects::call(),
+                Imm::Int(0),
+            );
+            builder.term(block, Term::Return(Some(result)));
+        }
+        CoreOp::FastLoopHead => {
+            let head = core
+                .side
+                .loop_heads
+                .get(inst.imm() as usize)
+                .ok_or(Unsupported::Malformed("core loop head out of range"))?;
+            if !matches!(
+                head.op,
+                BinaryOp::LessThan
+                    | BinaryOp::LessEqual
+                    | BinaryOp::GreaterThan
+                    | BinaryOp::GreaterEqual
+            ) {
+                return Err(bail(inst.op()));
+            }
+            let update = if matches!(head.inc, UpdateOp::Increment) {
+                UpdateOp::Increment
+            } else {
+                UpdateOp::Decrement
+            };
+            let increment = |builder: &mut Builder<'_>, old: ValueId| {
+                builder.emit(
+                    block,
+                    Op::UpdateValue,
+                    &[old],
+                    Type::Unknown,
+                    Op::UpdateValue.default_effects(),
+                    Imm::Int(update as i32),
+                )
+            };
+            let load_global = |builder: &mut Builder<'_>, name: u32| {
+                builder.emit(
+                    block,
+                    Op::GlobalLoad,
+                    &[],
+                    Type::Unknown,
+                    Effects::call(),
+                    Imm::Atom(name),
+                )
+            };
+            // 1. Increment the loop variable.
+            match head.var {
+                FastLoopVar::Counter => {
+                    let slot =
+                        counter.ok_or(Unsupported::Malformed("core loop counter missing"))?;
+                    let old = emit_frame_load(builder, block, slot);
+                    let new = increment(builder, old);
+                    emit_frame_store(builder, block, slot, new);
+                }
+                FastLoopVar::Slot(slot) => {
+                    if tdz_slot(slot) {
+                        emit_tdz_check(builder, block, slot);
+                    }
+                    let old = emit_frame_load(builder, block, slot);
+                    let new = increment(builder, old);
+                    emit_frame_store(builder, block, slot, new);
+                }
+                FastLoopVar::Global(name) => {
+                    let old = load_global(builder, name);
+                    let new = increment(builder, old);
+                    builder.emit_void(
+                        block,
+                        Op::GlobalStore,
+                        &[new],
+                        Effects::call(),
+                        Imm::Atom(name),
+                    );
+                }
+            }
+            // 2. Compare the loop variable against the limit.
+            let left = match head.var {
+                FastLoopVar::Counter => {
+                    let slot =
+                        counter.ok_or(Unsupported::Malformed("core loop counter missing"))?;
+                    emit_frame_load(builder, block, slot)
+                }
+                FastLoopVar::Slot(slot) => {
+                    if tdz_slot(slot) {
+                        emit_tdz_check(builder, block, slot);
+                    }
+                    emit_frame_load(builder, block, slot)
+                }
+                FastLoopVar::Global(name) => load_global(builder, name),
+            };
+            let right = match head.limit {
+                RelLimit::Imm(number) => builder.emit(
+                    block,
+                    Op::Const,
+                    &[],
+                    Type::Number,
+                    Effects::pure(),
+                    Imm::Float(number),
+                ),
+                RelLimit::Slot(slot) => {
+                    if tdz_slot(slot) {
+                        emit_tdz_check(builder, block, slot);
+                    }
+                    emit_frame_load(builder, block, slot)
+                }
+                RelLimit::Global(name) => load_global(builder, name),
+            };
+            let cond = emit_core_binary(builder, block, head.op, left, right)?;
+            let body_block = block_of[head.body_start] as BlockId;
+            let after_block = block_of[head.after] as BlockId;
+            let body_args = edge_args(builder.func(), body_block, stack);
+            let after_args = edge_args(builder.func(), after_block, stack);
+            builder.term(
+                block,
+                Term::Branch {
+                    cond,
+                    then_block: body_block,
+                    then_args: body_args,
+                    else_block: after_block,
+                    else_args: after_args,
                 },
             );
         }

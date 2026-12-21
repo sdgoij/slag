@@ -2120,6 +2120,104 @@ fn lower_inst(
                 builder, helpers, abi, callee, this, abi.work, argc_imm, step,
             )?
         }
+        // A lifted `Function.prototype.apply`/`call` site: `args = [callee,
+        // resolved, thisArg, a1..aN]`, `imm` = 0 (apply) or 1 (call). The
+        // arguments materialize at the working-region base and the shared
+        // `call_apply` helper runs the intrinsic check and the direct call.
+        Op::CallApply => {
+            if inst.args.len() < 2 {
+                return Err(Unsupported::Step("opt:call-apply"));
+            }
+            let Imm::Int(kind) = inst.imm else {
+                return Err(Unsupported::Step("opt:call-apply"));
+            };
+            let callee = arg!(0);
+            let resolved = arg!(1);
+            let argc = inst.args.len() - 2;
+            for k in 0..argc {
+                let a = arg!(2 + k);
+                builder.ins().store(
+                    MemFlagsData::new(),
+                    a,
+                    abi.work,
+                    Offset32::new((k * 8) as i32),
+                );
+            }
+            let argc_imm = builder.ins().iconst(types::I64, argc as i64);
+            let kind_imm = builder.ins().iconst(types::I64, kind as i64);
+            call_helper(
+                builder,
+                helpers,
+                abi,
+                abi.sig_call_slow,
+                Helper::CallApply,
+                &[resolved, callee, argc_imm, abi.work, kind_imm],
+            )?
+        }
+        // A lifted direct-eval call: `args = [this, callee, a1..aN]`. The
+        // `call_slow` helper's direct-eval arm skips the inline lanes and runs
+        // the interpreter's eval path with the caller's environment.
+        Op::CallEval => {
+            if inst.args.len() < 2 {
+                return Err(Unsupported::Step("opt:call-eval"));
+            }
+            let this = arg!(0);
+            let callee = arg!(1);
+            let argc = inst.args.len() - 2;
+            for k in 0..argc {
+                let a = arg!(2 + k);
+                builder.ins().store(
+                    MemFlagsData::new(),
+                    a,
+                    abi.work,
+                    Offset32::new((k * 8) as i32),
+                );
+            }
+            let argc_imm = builder.ins().iconst(types::I64, argc as i64);
+            let dir_imm = builder.ins().iconst(types::I64, 1);
+            call_helper(
+                builder,
+                helpers,
+                abi,
+                abi.sig_call_slow,
+                Helper::CallSlow,
+                &[callee, this, argc_imm, abi.work, dir_imm],
+            )?
+        }
+        // A lifted proper tail call: `args = [this, callee, a1..aN]`, `imm` =
+        // direct-eval flag. The helper either replaces the current frame (the
+        // runtime loops on the replacement) or runs the callee as a normal call
+        // whose result is this body's completion.
+        Op::TailCall => {
+            if inst.args.len() < 2 {
+                return Err(Unsupported::Step("opt:tail-call"));
+            }
+            let Imm::Int(direct) = inst.imm else {
+                return Err(Unsupported::Step("opt:tail-call"));
+            };
+            let this = arg!(0);
+            let callee = arg!(1);
+            let argc = inst.args.len() - 2;
+            for k in 0..argc {
+                let a = arg!(2 + k);
+                builder.ins().store(
+                    MemFlagsData::new(),
+                    a,
+                    abi.work,
+                    Offset32::new((k * 8) as i32),
+                );
+            }
+            let argc_imm = builder.ins().iconst(types::I64, argc as i64);
+            let dir_imm = builder.ins().iconst(types::I64, direct as i64);
+            call_helper(
+                builder,
+                helpers,
+                abi,
+                abi.sig_call_slow,
+                Helper::TailCall,
+                &[callee, this, argc_imm, abi.work, dir_imm],
+            )?
+        }
         // A lifted `x.f(a, ...)` intrinsic (I4a): `args = [this, callee, a1..aN]`,
         // `imm` the `Intrinsic` discriminant. The lowering reproduces the
         // per-step fast path (the `%`-identity gate, an inline `Math` op or a

@@ -2386,7 +2386,7 @@ fn emit_reg_body(
         .iter()
         .any(|op| matches!(op, LeafOp::BinStoreNum { .. }));
     for (pos, op) in ops.iter().enumerate() {
-        let produced = emit_leaf_op(builder, block, op, acc, counter, &mut spill, index)?;
+        let produced = emit_leaf_op(builder, block, op, acc, counter, &mut spill, Some(index))?;
         let replaced_read = matches!(op, LeafOp::GetMemberComputedLocal { .. });
         // Only where the spill stack is empty. A resume re-enters the step with
         // the mirrored stack and captures `stack_len` AFTER popping the
@@ -2502,8 +2502,15 @@ fn emit_leaf_op(
     acc: ValueId,
     counter: Option<usize>,
     spill: &mut Vec<ValueId>,
-    index: usize,
+    // The `Step` call-site index for `Op::Call`'s `Imm::Int` (the inline/
+    // certified-site feedback). `None` for a core-lifted body, whose calls
+    // carry no Step index and must use `Imm::None`.
+    call_step: Option<usize>,
 ) -> Result<ValueId, Unsupported> {
+    let call_imm = match call_step {
+        Some(step) => Imm::Int(step as i32),
+        None => Imm::None,
+    };
     let load = |b: &mut Builder, slot: usize, t: bool| -> ValueId {
         if t {
             emit_tdz_check(b, block, slot);
@@ -2854,7 +2861,7 @@ fn emit_leaf_op(
                 &call_args,
                 Type::Unknown,
                 Effects::call(),
-                Imm::Int(index as i32),
+                call_imm.clone(),
             )
         }
         LeafOp::CallFast { argc, .. } => {
@@ -2869,7 +2876,42 @@ fn emit_leaf_op(
                 &call_args,
                 Type::Unknown,
                 Effects::call(),
-                Imm::Int(index as i32),
+                call_imm.clone(),
+            )
+        }
+        LeafOp::CallFastIdent { name, argc, .. } => {
+            let argc = *argc as usize;
+            if spill.len() < argc {
+                return Err(Unsupported::Stack);
+            }
+            let args = spill.split_off(spill.len() - argc);
+            let callee = builder.emit(
+                block,
+                Op::IdentLoad,
+                &[],
+                Type::Unknown,
+                Effects::call(),
+                Imm::Atom(*name),
+            );
+            let this = builder.emit(
+                block,
+                Op::Const,
+                &[],
+                Type::Undefined,
+                Effects::pure(),
+                Imm::U64(crux::Value::Undefined.bits()),
+            );
+            let mut call_args = Vec::with_capacity(argc + 2);
+            call_args.push(this);
+            call_args.push(callee);
+            call_args.extend(args);
+            builder.emit(
+                block,
+                Op::Call,
+                &call_args,
+                Type::Unknown,
+                Effects::call(),
+                call_imm.clone(),
             )
         }
         // acc = acc.name — the same inline member-value cell probe the
