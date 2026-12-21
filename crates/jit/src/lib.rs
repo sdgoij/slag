@@ -897,6 +897,8 @@ mod tests {
             arguments_formals: None,
             this_slot: None,
             captured_this: None,
+            captured_arguments: None,
+            captured_new_target: None,
             args_alias: false,
             annex_b: Vec::new(),
             statement_fns: Vec::new(),
@@ -14125,5 +14127,56 @@ run(); run(); run(); run(); run(); run(); run(); run(); run();";
         let (result, pending) = run_with_frame(&compiled, &mut frame);
         assert!(!pending);
         assert_eq!(result, Value::Number(3.0).bits());
+    }
+
+    #[test]
+    fn installed_jit_arrow_captures_arguments_and_new_target() {
+        // C6-3: the certified entry stores the arguments object and the
+        // construct target into the capture context, and an arrow reads them
+        // through the context chain; JIT and interpreter must agree.
+        let (value, compiled) = with_jit_agent(|agent| {
+            agent
+                .run_script(
+                    "function f(a){ var g = () => arguments[0]; a = 5; return g(); }\n\
+                     function C(){ this.f = () => new.target; }\n\
+                     function O(){ return () => () => new.target; }\n\
+                     var ok = (f(1) === 5) && (new C().f() === C) && (O()()() === undefined);\n\
+                     for (var i = 0; i < 100; i++) {\n\
+                         ok = ok && (f(1) === 5) && (new C().f() === C) && (O()()() === undefined);\n\
+                     }\n\
+                     ok;",
+                )
+                .expect("runs")
+        });
+        assert_eq!(value.as_boolean(), Some(true));
+        assert!(compiled >= 1, "{compiled} bodies");
+    }
+
+    #[test]
+    fn installed_jit_class_captures_within_certified_body() {
+        // C6-4: an enclosing certified body with classes keeps its captured
+        // bindings in the capture context; its methods (including `super`) and
+        // constructor must agree between the interpreter and the JIT.
+        let (value, compiled) = with_jit_agent(|agent| {
+            agent
+                .run_script(
+                    "function f(v) {\n\
+                         var outer = v;\n\
+                         class Base { hello(){ return 'hi'; } }\n\
+                         class C extends Base {\n\
+                             constructor(y) { super(); this.v = outer + y; }\n\
+                             hello() { outer += 1; return super.hello() + ':' + this.v + ':' + outer; }\n\
+                         }\n\
+                         var c = new C(1);\n\
+                         return c.hello() + ',' + outer;\n\
+                     }\n\
+                     var ok = true;\n\
+                     for (var i = 0; i < 100; i++) { ok = ok && f(2) === 'hi:3:3,3'; }\n\
+                     ok;",
+                )
+                .expect("runs")
+        });
+        assert_eq!(value.as_boolean(), Some(true));
+        assert!(compiled >= 1, "{compiled} bodies");
     }
 }

@@ -2022,6 +2022,19 @@ pub struct ScopeInfo {
     /// through the context chain). The slot carries the reserved
     /// [`captured_this_atom`] binding.
     pub captured_this: Option<usize>,
+    /// C6-3: the capture-context slot holding this body's `arguments` object
+    /// when an arrow created here references lexical `arguments` — `Some` for
+    /// a non-arrow body whose arrows capture it (the certified entry stores
+    /// the object after `CreateArguments`; the arrows read it through the
+    /// context chain under [`captured_arguments_atom`]). `None` for a body
+    /// with no captured lexical `arguments`.
+    pub captured_arguments: Option<usize>,
+    /// C6-3: the capture-context slot holding this body's `new.target` when an
+    /// arrow created here references lexical `new.target` — `Some` for a
+    /// non-arrow body whose arrows capture it (the certified entry stores the
+    /// frame's target; the arrows read it through the context chain under
+    /// [`captured_new_target_atom`]). `None` when not captured.
+    pub captured_new_target: Option<usize>,
     /// Cut 35 slice 23: whether the frame is exactly the parameters, all
     /// present and never assigned — the frame holds only simple params
     /// (`frame_size == arity`, no `this`/`arguments`/`var` slots) and no

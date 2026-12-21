@@ -1353,10 +1353,23 @@ pub fn resolve_this_binding(agent: &Agent) -> Result<Value, JsError> {
     env.get_this_binding()
 }
 
-/// spec 9.4.5 GetNewTarget.
+/// spec 9.4.5 GetNewTarget. Unlike GetThisEnvironment, the walk stops at a
+/// capture context carrying a certified body's lexical `new.target` even when
+/// that body captured no `this` (C6-3).
 pub fn get_new_target(agent: &Agent) -> Result<Value, JsError> {
-    let env = get_this_environment(agent)?;
-    env.get_new_target()
+    let mut env = agent.running_context()?.lexical_environment;
+    loop {
+        if env.has_new_target_binding() {
+            return env.get_new_target();
+        }
+        let Some(outer) = env.outer() else {
+            return Err(JsError::new(
+                ErrorKind::ReferenceError,
+                "new.target is only valid inside functions".into(),
+            ));
+        };
+        env = outer;
+    }
 }
 
 /// spec 9.4.6 GetGlobalObject.

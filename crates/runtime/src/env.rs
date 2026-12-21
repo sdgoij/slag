@@ -30,6 +30,17 @@ type NameIndex = HashMap<JsString, usize, BuildHasherDefault<FxHasher>>;
 /// allocation would cost more than a handful of comparison checks.
 const NAME_INDEX_THRESHOLD: usize = 8;
 
+/// Whether `name` is the ASCII identifier `expected`, without allocating a
+/// comparison `JsString` on the env-lookup hot path.
+fn name_is(name: &JsString, expected: &str) -> bool {
+    let units = name.as_slice();
+    units.len() == expected.len()
+        && expected
+            .bytes()
+            .zip(units.iter())
+            .all(|(byte, &unit)| unit == byte as u16)
+}
+
 /// The Environment Record type hierarchy (spec 9.2.1).
 #[derive(Debug)]
 #[repr(C, u8)]
@@ -338,10 +349,28 @@ impl EnvRecord {
     pub fn get_new_target(&self) -> Result<Value, JsError> {
         match self {
             EnvRecord::Function(e) => Ok(e.new_target.get()),
+            // C6-3: an env-path arrow inside a certified body reads the
+            // lexical `new.target` this capture context carries.
+            EnvRecord::Declarative(e) if e.has_captured_new_target() => {
+                e.captured_new_target_value()
+            }
             _ => Err(JsError::new(
                 ErrorKind::ReferenceError,
                 "new.target is only valid inside functions".into(),
             )),
+        }
+    }
+
+    /// Whether this environment supplies GetNewTarget: a non-arrow Function
+    /// environment (its [[NewTarget]]), a capture context carrying a certified
+    /// body's lexical `new.target` (C6-3), or the Global/Module environments
+    /// that stop the walk and report the missing binding.
+    pub fn has_new_target_binding(&self) -> bool {
+        match self {
+            EnvRecord::Function(e) => e.has_this_binding(),
+            EnvRecord::Global(_) | EnvRecord::Module(_) => true,
+            EnvRecord::Declarative(e) => e.has_captured_new_target(),
+            EnvRecord::Object(_) => false,
         }
     }
 
@@ -968,18 +997,47 @@ impl DeclarativeEnv {
     }
 
     #[inline]
-    fn has_binding(&self, name: &JsString) -> bool {
+    fn has_own_binding(&self, name: &JsString) -> bool {
         if let Some(shared) = self.shared.get() {
             return shared.index_of(name).is_some();
         }
         self.dynamic_index_of(name).is_some()
     }
 
+    /// The certified capture-context binding that stands in for a lexical
+    /// source name (`arguments`) when this environment is a capture context
+    /// (C6-3). An env-path arrow created inside a certified body resolves the
+    /// source name through the reserved capture binding.
+    fn capture_binding_alias(&self, name: &JsString) -> Option<JsString> {
+        if name_is(name, "arguments") {
+            let reserved = crate::ir::captured_arguments_name();
+            if self.has_own_binding(&reserved) {
+                return Some(reserved);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn has_binding(&self, name: &JsString) -> bool {
+        self.has_own_binding(name) || self.capture_binding_alias(name).is_some()
+    }
+
     /// Tasklist 2.3: whether this capture context carries a certified body's
     /// captured `this` (the reserved binding). An env-path arrow's lexical
     /// `this` resolves through it.
     fn has_captured_this(&self) -> bool {
-        self.has_binding(&crate::ir::captured_this_name())
+        self.has_own_binding(&crate::ir::captured_this_name())
+    }
+
+    /// C6-3: whether this capture context carries a certified body's lexical
+    /// `new.target` for its env-path arrows.
+    fn has_captured_new_target(&self) -> bool {
+        self.has_own_binding(&crate::ir::captured_new_target_name())
+    }
+
+    fn captured_new_target_value(&self) -> Result<Value, JsError> {
+        self.get_binding_value(&crate::ir::captured_new_target_name(), true)
     }
 
     /// The captured-`this` value of a capture context (see
@@ -992,7 +1050,7 @@ impl DeclarativeEnv {
 
     fn create_mutable_binding(&self, name: &JsString, deletable: bool) -> Result<(), JsError> {
         self.materialize_shared();
-        if self.has_binding(name) {
+        if self.has_own_binding(name) {
             return Err(JsError::new(
                 ErrorKind::TypeError,
                 format!("Binding {:?} already exists", name.to_string_lossy()),
@@ -1020,7 +1078,7 @@ impl DeclarativeEnv {
 
     fn create_immutable_binding(&self, name: &JsString, strict: bool) -> Result<(), JsError> {
         self.materialize_shared();
-        if self.has_binding(name) {
+        if self.has_own_binding(name) {
             return Err(JsError::new(
                 ErrorKind::TypeError,
                 format!("Binding {:?} already exists", name.to_string_lossy()),
@@ -1074,6 +1132,11 @@ impl DeclarativeEnv {
     }
 
     fn initialize_binding(&self, name: &JsString, value: Value) -> Result<(), JsError> {
+        if !self.has_own_binding(name)
+            && let Some(reserved) = self.capture_binding_alias(name)
+        {
+            return self.initialize_binding(&reserved, value);
+        }
         if let Some(shared) = self.shared.get() {
             let Some(index) = shared.index_of(name) else {
                 return Err(JsError::new(
@@ -1102,6 +1165,11 @@ impl DeclarativeEnv {
         value: Value,
         strict: bool,
     ) -> Result<(), JsError> {
+        if !self.has_own_binding(name)
+            && let Some(reserved) = self.capture_binding_alias(name)
+        {
+            return self.set_mutable_binding(&reserved, value, strict);
+        }
         if let Some(shared) = self.shared.get() {
             let Some(index) = shared.index_of(name) else {
                 // spec step 1: sloppy code creates the missing binding.
@@ -1277,6 +1345,11 @@ impl DeclarativeEnv {
     }
 
     fn get_binding_value(&self, name: &JsString, _strict: bool) -> Result<Value, JsError> {
+        if !self.has_own_binding(name)
+            && let Some(reserved) = self.capture_binding_alias(name)
+        {
+            return self.get_binding_value(&reserved, _strict);
+        }
         if let Some(shared) = self.shared.get() {
             let Some(index) = shared.index_of(name) else {
                 return Err(JsError::new(
@@ -1321,6 +1394,12 @@ impl DeclarativeEnv {
     }
 
     fn delete_binding(&self, name: &JsString) -> Result<bool, JsError> {
+        let resolved = if self.has_own_binding(name) {
+            None
+        } else {
+            self.capture_binding_alias(name)
+        };
+        let name = resolved.as_ref().unwrap_or(name);
         self.materialize_shared();
         let mut bindings = self.bindings.borrow_mut();
         let Some(index) = self.index_position(&bindings, name) else {
@@ -1345,7 +1424,7 @@ impl DeclarativeEnv {
         target_name: &JsString,
     ) -> Result<(), JsError> {
         self.materialize_shared();
-        if self.has_binding(name) {
+        if self.has_own_binding(name) {
             return Err(JsError::new(
                 ErrorKind::TypeError,
                 format!("Binding {:?} already exists", name.to_string_lossy()),

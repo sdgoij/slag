@@ -3428,6 +3428,8 @@ mod tests {
             arguments_formals: None,
             this_slot: None,
             captured_this: None,
+            captured_arguments: None,
+            captured_new_target: None,
             args_alias: false,
             annex_b: Vec::new(),
             statement_fns: Vec::new(),

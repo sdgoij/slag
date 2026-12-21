@@ -663,6 +663,13 @@ impl Vm {
                 // visible (spec 15.7.14 steps 2-11).
                 let outer_env = self.activation.lexical_env;
                 let class_env = new_declarative_environment(Some(outer_env));
+                // A certified closure created in the heritage or a computed
+                // key records this env as its [[Environment]]; the class
+                // scope holds no capture-context bindings, so the static
+                // context-chain walk skips it (C6-4).
+                if let EnvRecord::Declarative(declarative) = &*class_env {
+                    declarative.mark_context_transparent();
+                }
                 // The class scope is installed on the running context and the
                 // class stack only below; binding creation, the private
                 // environment, and its names all allocate before that.

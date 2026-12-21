@@ -442,6 +442,8 @@ fn frame_scope(frame_size: usize, arity: usize, tdz_store: Vec<bool>) -> ScopeIn
         arguments_formals: None,
         this_slot: None,
         captured_this: None,
+        captured_arguments: None,
+        captured_new_target: None,
         args_alias: false,
         annex_b: Vec::new(),
         statement_fns: Vec::new(),
@@ -2704,4 +2706,387 @@ fn uncertified_tail_callee_keeps_the_outer_caller_frame_intact() {
         )
         .expect("the uncertified tail-call script");
     assert_eq!(result.as_boolean(), Some(true));
+}
+
+/// The compiled body of a function bound on the global object.
+fn compiled_body_of(agent: &mut Agent, name: &str) -> std::rc::Rc<CompiledBody> {
+    let global = agent
+        .running_context()
+        .expect("running context")
+        .realm
+        .global_object;
+    let value = global
+        .get(&JsString::from_utf8(name))
+        .expect("global binding");
+    let ValueKind::Function(function) = value.kind() else {
+        panic!("{name} is not a function");
+    };
+    agent
+        .ecma_function(&function.id())
+        .expect("function is registered")
+        .ir
+        .clone()
+        .expect("function has compiled IR")
+}
+
+/// C6-3: an arrow reads the enclosing body's `arguments` through the capture
+/// context, and the enclosing body still certifies.
+#[test]
+fn arrow_captures_lexical_arguments_and_certifies() {
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    agent
+        .run_script("function f(){ return () => arguments[0]; }")
+        .expect("definition");
+    let body = compiled_body_of(&mut agent, "f");
+    assert!(body.scope.is_some(), "the enclosing body must certify");
+    assert!(
+        body.scope
+            .as_ref()
+            .is_some_and(|scope| scope.captured_arguments.is_some()),
+        "the body must capture `arguments` into its context"
+    );
+    assert_eq!(
+        agent.run_script("f(1)()").expect("call").as_number(),
+        Some(1.0)
+    );
+
+    // Nested arrows forward the same capture through the context chain.
+    agent
+        .run_script("function g(){ return () => () => arguments[0]; }")
+        .expect("nested definition");
+    let body = compiled_body_of(&mut agent, "g");
+    assert!(body.scope.is_some(), "the enclosing body must certify");
+    assert_eq!(
+        agent
+            .run_script("g(7)()()")
+            .expect("nested call")
+            .as_number(),
+        Some(7.0)
+    );
+}
+
+/// C6-3: sloppy `arguments` stays mapped to the simple formals, and an
+/// arrow observes updates through the shared bindings.
+#[test]
+fn arrow_captures_sloppy_mapped_arguments() {
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    agent
+        .run_script("function mapped(a){ var g = () => arguments[0]; a = 5; return g(); }")
+        .expect("definition");
+    let body = compiled_body_of(&mut agent, "mapped");
+    assert!(body.scope.is_some(), "the enclosing body must certify");
+    assert_eq!(
+        agent.run_script("mapped(1)").expect("call").as_number(),
+        Some(5.0)
+    );
+
+    // Reassigning the `arguments` binding itself must be visible through the
+    // arrow too (the name aliases the capture-context slot).
+    agent
+        .run_script("function rebind(){ var g = () => arguments; arguments = 7; return g(); }")
+        .expect("definition");
+    let body = compiled_body_of(&mut agent, "rebind");
+    assert!(body.scope.is_some(), "the enclosing body must certify");
+    assert_eq!(
+        agent.run_script("rebind(1)").expect("call").as_number(),
+        Some(7.0)
+    );
+}
+
+/// C6-3: strict `arguments` is unmapped, so updating the parameter does not
+/// change the object the arrow reads.
+#[test]
+fn arrow_captures_strict_unmapped_arguments() {
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    agent
+        .run_script(
+            "function strictArgs(a){ 'use strict'; var g = () => arguments[0]; a = 5; return g(); }",
+        )
+        .expect("definition");
+    let body = compiled_body_of(&mut agent, "strictArgs");
+    assert!(body.scope.is_some(), "the enclosing body must certify");
+    assert!(
+        body.scope
+            .as_ref()
+            .is_some_and(|scope| scope.captured_arguments.is_some()),
+        "the body must capture `arguments` into its context"
+    );
+    assert_eq!(
+        agent.run_script("strictArgs(1)").expect("call").as_number(),
+        Some(1.0)
+    );
+}
+
+/// C6-3: an arrow's `new.target` is the enclosing activation's construct
+/// target — defined in a constructor, undefined for an ordinary call, and
+/// undefined through a method called as a function.
+#[test]
+fn arrow_captures_lexical_new_target() {
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    agent
+        .run_script(
+            "function C(){ this.f = () => new.target; }\n\
+             function O(){ return () => () => new.target; }",
+        )
+        .expect("definition");
+    let body = compiled_body_of(&mut agent, "C");
+    assert!(body.scope.is_some(), "the constructor must certify");
+    assert!(
+        body.scope
+            .as_ref()
+            .is_some_and(|scope| scope.captured_new_target.is_some()),
+        "the constructor must capture `new.target` into its context"
+    );
+    let body = compiled_body_of(&mut agent, "O");
+    assert!(body.scope.is_some(), "the ordinary function must certify");
+    assert_eq!(
+        agent
+            .run_script("new C().f() === C")
+            .expect("construct")
+            .as_boolean(),
+        Some(true)
+    );
+    assert_eq!(
+        agent
+            .run_script("O()()() === undefined")
+            .expect("ordinary call")
+            .as_boolean(),
+        Some(true)
+    );
+    let method_result = agent
+        .run_script(
+            "var m = new (class { m(){ return () => new.target; } })().m();\n\
+             var e = new (class { m(...a){ return () => new.target; } })().m();\n\
+             [m() === undefined, e() === undefined].join(',')",
+        )
+        .expect("method calls");
+    let text = method_result
+        .as_string()
+        .map(|s| s.to_string_lossy())
+        .unwrap_or_default();
+    assert_eq!(text, "true,true");
+}
+
+/// C6-3: an env-path arrow (here, rest parameters) inside a certified body
+/// still resolves lexical `arguments` and `new.target` through the capture
+/// context.
+#[test]
+fn env_path_arrow_resolves_captured_arguments_and_new_target() {
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    agent
+        .run_script(
+            "function f(){ return (...args) => arguments[0] + args.length; }\n\
+             function C(){ return (...args) => new.target; }",
+        )
+        .expect("definition");
+    let body = compiled_body_of(&mut agent, "f");
+    assert!(body.scope.is_some(), "the enclosing body must certify");
+    assert!(
+        body.scope
+            .as_ref()
+            .is_some_and(|scope| scope.captured_arguments.is_some()),
+        "the body must capture `arguments` for the env-path arrow"
+    );
+    let body = compiled_body_of(&mut agent, "C");
+    assert!(body.scope.is_some(), "the constructor must certify");
+    assert!(
+        body.scope
+            .as_ref()
+            .is_some_and(|scope| scope.captured_new_target.is_some()),
+        "the constructor must capture `new.target` for the env-path arrow"
+    );
+    assert_eq!(
+        agent
+            .run_script("f(4)(1, 2)")
+            .expect("arguments call")
+            .as_number(),
+        Some(6.0)
+    );
+    assert_eq!(
+        agent
+            .run_script("(new C())() === C")
+            .expect("construct")
+            .as_boolean(),
+        Some(true)
+    );
+    assert_eq!(
+        agent
+            .run_script("C()() === undefined")
+            .expect("ordinary call")
+            .as_boolean(),
+        Some(true)
+    );
+}
+
+/// C6-4: a certified enclosing body walks a class declaration, captures the
+/// bindings its methods reference, and both sides observe the mutation.
+#[test]
+fn certified_body_with_class_method_capture() {
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    agent
+        .run_script(
+            "function f(v) {\n\
+                 var outer = v;\n\
+                 class C { m(){ outer += 1; return outer; } }\n\
+                 var c = new C();\n\
+                 var a = c.m();\n\
+                 var b = c.m();\n\
+                 return [outer, a, b].join(',');\n\
+             }",
+        )
+        .expect("definition");
+    let body = compiled_body_of(&mut agent, "f");
+    assert!(body.scope.is_some(), "the enclosing body must certify");
+    let result = agent.run_script("f(1)").expect("call");
+    assert_eq!(
+        result.as_string().map(|s| s.to_string_lossy()),
+        Some("3,2,3".to_string())
+    );
+}
+
+/// C6-4: `class extends Base` with a method using `super` certifies the
+/// enclosing body; the nested method owns its `super`.
+#[test]
+fn certified_body_with_class_super_method() {
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    agent
+        .run_script(
+            "function f() {\n\
+                 class Base { hello(){ return 'hi'; } }\n\
+                 class C extends Base { hello(){ return super.hello() + '!'; } }\n\
+                 return new C().hello();\n\
+             }",
+        )
+        .expect("definition");
+    let body = compiled_body_of(&mut agent, "f");
+    assert!(body.scope.is_some(), "the enclosing body must certify");
+    let result = agent.run_script("f()").expect("call");
+    assert_eq!(
+        result.as_string().map(|s| s.to_string_lossy()),
+        Some("hi!".to_string())
+    );
+}
+
+/// C6-4: object literal methods/getters with capturing bodies keep the
+/// enclosing body certified.
+#[test]
+fn certified_body_with_object_method_getter_capture() {
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    agent
+        .run_script(
+            "function f(n) {\n\
+                 var step = 2;\n\
+                 var o = { m(){ step += n; return step; }, get g(){ return step; } };\n\
+                 return o.m() + o.g;\n\
+             }",
+        )
+        .expect("definition");
+    let body = compiled_body_of(&mut agent, "f");
+    assert!(body.scope.is_some(), "the enclosing body must certify");
+    assert_eq!(
+        agent.run_script("f(1)").expect("call").as_number(),
+        Some(6.0)
+    );
+}
+
+/// C6-4: a class method can build an array of closures observing both the
+/// method's `this` and an enclosing certified body's captured binding.
+#[test]
+fn certified_body_with_class_method_closure_array() {
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    agent
+        .run_script(
+            "function f() {\n\
+                 var outer = 5;\n\
+                 class C {\n\
+                     build() { return [() => this.base, () => outer]; }\n\
+                 }\n\
+                 var c = new C(); c.base = 9;\n\
+                 var fns = c.build();\n\
+                 return fns[0]() + ',' + fns[1]();\n\
+             }",
+        )
+        .expect("definition");
+    let body = compiled_body_of(&mut agent, "f");
+    assert!(body.scope.is_some(), "the enclosing body must certify");
+    let result = agent.run_script("f()").expect("call");
+    assert_eq!(
+        result.as_string().map(|s| s.to_string_lossy()),
+        Some("9,5".to_string())
+    );
+}
+
+/// C6-4: a class expression in a certified body whose constructor and method
+/// capture a parameter.
+#[test]
+fn certified_body_with_class_expression_capture() {
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    agent
+        .run_script(
+            "function make(x) {\n\
+                 var C = class {\n\
+                     constructor(y) { this.v = x + y; }\n\
+                     get() { return x * 2; }\n\
+                 };\n\
+                 var c = new C(1);\n\
+                 return c.v + ':' + c.get();\n\
+             }",
+        )
+        .expect("definition");
+    let body = compiled_body_of(&mut agent, "make");
+    assert!(body.scope.is_some(), "the enclosing body must certify");
+    let result = agent.run_script("make(4)").expect("call");
+    assert_eq!(
+        result.as_string().map(|s| s.to_string_lossy()),
+        Some("5:8".to_string())
+    );
+}
+
+#[test]
+fn private_names_in_nested_closures_keep_working() {
+    // Private names are lexical to the enclosing class; a certified body's
+    // execution context carries no private environment, so a body with a
+    // nested closure that reads `#field` must stay on the env path rather than
+    // certify and create the closure with no private environment.
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    let result = agent
+        .run_script(
+            "(function () {\n\
+                 class C {\n\
+                     #x = 41;\n\
+                     m() { return function () { return this.#x + 1; }; }\n\
+                     n() { var self = this; return () => self.#x + 2; }\n\
+                 }\n\
+                 class D {\n\
+                     #y = 2;\n\
+                     method() { return this.#y; }\n\
+                 }\n\
+                 function outer(x) {\n\
+                     class E { #z = 3; get() { return x + this.#z; } }\n\
+                     return new E().get();\n\
+                 }\n\
+                 var c = new C();\n\
+                 var a = c.m().call(c);\n\
+                 var b = c.n().call(c);\n\
+                 var d = new D().method();\n\
+                 var e = outer(4);\n\
+                 return a + ',' + b + ',' + d + ',' + e;\n\
+             })()",
+        )
+        .expect("the private-closure script");
+    assert_eq!(
+        result.as_string().map(|s| s.to_string_lossy()),
+        Some("42,43,2,7".to_string())
+    );
 }

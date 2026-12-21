@@ -16,7 +16,7 @@ use syntax::ast::{
 
 use crate::agent::Agent;
 use crate::context::{get_property, new_private_environment, new_private_name};
-use crate::env::{EnvRef, new_declarative_environment};
+use crate::env::{EnvRecord, EnvRef, new_declarative_environment};
 use crate::expr::eval_expr;
 use crate::function::{
     ConstructorKind, default_binding_display_name, instantiate_accessor,
@@ -193,6 +193,13 @@ fn setup_class_scope(
 ) -> Result<ClassScope, JsError> {
     let outer_env = agent.running_context()?.lexical_environment;
     let class_env = new_declarative_environment(Some(outer_env));
+    // A certified closure created in a class's heritage or computed keys
+    // records the running lexical env as its [[Environment]]; the class scope
+    // holds no capture-context bindings, so the static context-chain walk
+    // skips it (C6-4).
+    if let EnvRecord::Declarative(declarative) = &*class_env {
+        declarative.mark_context_transparent();
+    }
     // Binding creation may materialize the shared name table (a GC
     // allocation), and this scope is not installed anywhere yet.
     let mut env_roots = crux::heap::RootScope::new();

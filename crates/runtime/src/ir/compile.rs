@@ -179,6 +179,10 @@ struct Compiler {
     /// body inherit it as their enclosing strictness (and a class subtree
     /// forces strict — `class_depth`).
     strict: bool,
+    /// Whether this body is an arrow (`ThisMode::Lexical`): its `this`,
+    /// `arguments`, and `new.target` are lexical, read through the outer
+    /// capture-context chain rather than a frame slot or the active frame.
+    lexical_this: bool,
     /// The nesting depth of class definitions being compiled: every part of
     /// a class is strict mode code (spec 15.2.1), so function expressions in
     /// a heritage or computed-key expression are strict even in a sloppy
@@ -908,9 +912,19 @@ impl Compiler {
                     // A block function declaration in a certified body is an
                     // Annex B declaration the scope analysis allocated (Cut 6
                     // first slice): a block slot + optional var slot, no env.
-                    // Class and `using` declarations never certify (the scan
-                    // bails the body).
-                    matches!(decl.kind, StmtKind::FunctionDecl(_))
+                    // A class declaration's binding is a slot or context
+                    // binding too (C6-4); `using` declarations never certify.
+                    match &decl.kind {
+                        StmtKind::FunctionDecl(_) => true,
+                        StmtKind::ClassDecl(class) => class.name.is_some_and(|name| {
+                            self.slot_of(name).is_some()
+                                || self
+                                    .scope
+                                    .as_ref()
+                                    .is_some_and(|scope| scope.context_of(name).is_some())
+                        }),
+                        _ => false,
+                    }
                 }
             });
         }
@@ -2378,12 +2392,31 @@ impl Compiler {
                 // by declaration instantiation).
                 self.compile_class(class)?;
                 if let Some(name) = class.name {
-                    self.emit(Step::DeclInit {
-                        pattern: BindingPattern::Ident(name),
-                    });
-                    // `DeclInit` re-pushed the class value; a class
-                    // declaration completes empty.
-                    self.emit(Step::Pop);
+                    let certified_binding = if self.scope.is_some() {
+                        match self.binding(name) {
+                            BindingLoc::Slot(slot) => Some(Ok(slot)),
+                            BindingLoc::Context(0, index) => Some(Err(index)),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    match certified_binding {
+                        // A certified body's class binding is a frame or
+                        // capture slot (the scan declared it lexical); write
+                        // it directly — `DeclInit` resolves through an
+                        // environment the certified body never builds.
+                        Some(Ok(slot)) => self.emit(Step::InitLocal { slot }),
+                        Some(Err(index)) => self.emit(Step::InitContextSlot { index }),
+                        None => {
+                            self.emit(Step::DeclInit {
+                                pattern: BindingPattern::Ident(name),
+                            });
+                            // `DeclInit` re-pushed the class value; a class
+                            // declaration completes empty.
+                            self.emit(Step::Pop);
+                        }
+                    }
                 }
             }
             StmtKind::Empty | StmtKind::Debugger => {}
@@ -4878,7 +4911,21 @@ impl Compiler {
                     BindingLoc::CapturedIteration(depth, index) => {
                         self.emit(Step::LoadPerIteration { depth, index })
                     }
-                    BindingLoc::Env => self.emit(Step::LoadIdent { name: *name }),
+                    BindingLoc::Env => {
+                        // C6-3: an arrow's lexical `arguments` resolves through
+                        // the enclosing certified body's capture-context slot
+                        // (the reserved marker) when its outer chain carries
+                        // one; the name has no frame or normal context binding.
+                        if self.lexical_this
+                            && is_arguments_name(*name)
+                            && let Some((depth, index)) =
+                                self.outer_context(captured_arguments_atom())
+                        {
+                            self.emit(Step::LoadContextSlot { depth, index });
+                        } else {
+                            self.emit(Step::LoadIdent { name: *name });
+                        }
+                    }
                 }
                 Ok(())
             }
@@ -5301,6 +5348,12 @@ impl Compiler {
                 let property_name = crux::lookup(*property).to_string_lossy();
                 if meta_name == "import" && property_name == "meta" {
                     self.emit(Step::ImportMeta);
+                } else if self.lexical_this
+                    && let Some((depth, index)) = self.outer_context(captured_new_target_atom())
+                {
+                    // C6-3: an arrow's lexical `new.target` reads the enclosing
+                    // certified body's capture-context slot.
+                    self.emit(Step::LoadContextSlot { depth, index });
                 } else {
                     // new.target (spec 13.3.5.3).
                     self.emit(Step::NewTarget);
@@ -11237,6 +11290,7 @@ pub fn compile_body(
         resumable: function.is_generator || function.is_async,
         scope,
         strict: function.strict,
+        lexical_this: function.this_mode == crate::function::ThisMode::Lexical,
         outer_chain: function.outer_chain.clone(),
         per_iteration_chain: function.per_iteration_chain.clone(),
         function_name: function
@@ -11258,6 +11312,22 @@ pub fn compile_body(
             mapped: scope.arguments_formals.clone(),
         });
     }
+    // C6-3: an arrow's lexical `arguments` is the body's own arguments
+    // object. Copy it into the capture-context slot AFTER `CreateArguments`
+    // built the object; the body's own `arguments` name aliases that same
+    // slot so reassignment stays visible to the arrow too.
+    if let Some(scope) = &compiler.scope
+        && let (Some(arguments_slot), Some(context_index)) =
+            (scope.arguments_slot, scope.captured_arguments)
+    {
+        compiler.emit(Step::LoadLocal {
+            slot: arguments_slot,
+        });
+        compiler.emit(Step::StoreContextSlot {
+            depth: 0,
+            index: context_index,
+        });
+    }
     // Tasklist 2.3: a body whose arrows capture `this` stores its this
     // value into the capture-context slot at entry (the this slot was filled
     // by the certified call before the steps ran; the value is fixed for the
@@ -11266,6 +11336,18 @@ pub fn compile_body(
         && let (Some(this_slot), Some(context_index)) = (scope.this_slot, scope.captured_this)
     {
         compiler.emit(Step::LoadLocal { slot: this_slot });
+        compiler.emit(Step::StoreContextSlot {
+            depth: 0,
+            index: context_index,
+        });
+    }
+    // C6-3: an arrow's lexical `new.target` is this activation's construct
+    // target (undefined for an ordinary call); record it in the capture
+    // context for the arrows to read through the chain.
+    if let Some(scope) = &compiler.scope
+        && let Some(context_index) = scope.captured_new_target
+    {
+        compiler.emit(Step::NewTarget);
         compiler.emit(Step::StoreContextSlot {
             depth: 0,
             index: context_index,
@@ -11639,7 +11721,7 @@ fn analyze_scope(function: &EcmaFunction) -> Option<ScopeInfo> {
     // and `super.prop` read the live constructor record and the derived
     // this-before-super() TDZ rides the frame's this slot and derived_this flag.
     let allow_super = allow_this;
-    let arguments_id = crux::intern_utf8("arguments");
+    let arguments_id = arguments_atom();
     let mut scan = FastScopeScan {
         allow_arguments,
         allow_this,
@@ -11694,6 +11776,37 @@ fn analyze_scope(function: &EcmaFunction) -> Option<ScopeInfo> {
         return None;
     }
     scan.this_from_chain = this_from_chain;
+    // C6-3: the same capture path for an arrow's lexical `arguments` and
+    // `new.target`. A non-arrow body supplies its own arguments object (the
+    // step-0 `CreateArguments`) and the frame's construct target; an arrow
+    // body forwards them only when its own outer chain already carries the
+    // enclosing certified body's capture. A body that cannot supply the value
+    // stays on the env path.
+    let captures_arguments = scan.captured.contains(&captured_arguments_atom());
+    let arguments_from_chain = function
+        .outer_chain
+        .iter()
+        .flatten()
+        .any(|name| *name == captured_arguments_atom() || *name == arguments_id);
+    let captures_new_target = scan.captured.contains(&captured_new_target_atom());
+    let new_target_from_chain = function
+        .outer_chain
+        .iter()
+        .flatten()
+        .any(|name| *name == captured_new_target_atom());
+    if captures_arguments {
+        if allow_arguments {
+            // Allocate and store the arguments object for the arrow too.
+            scan.observes_arguments = true;
+        } else if !arguments_from_chain {
+            return None;
+        }
+    }
+    if captures_new_target && !allow_this && !new_target_from_chain {
+        return None;
+    }
+    scan.arguments_from_chain = arguments_from_chain;
+    scan.new_target_from_chain = new_target_from_chain;
     // Captured params get their context bindings first (context slots
     // `0..k`), so the declaration-order walk below appends the captured
     // declared bindings after them.
@@ -11804,6 +11917,35 @@ fn analyze_scope(function: &EcmaFunction) -> Option<ScopeInfo> {
     } else {
         None
     };
+    // C6-3: the capture-context slots an arrow reads lexical `arguments` and
+    // `new.target` through. The arguments slot also aliases the body's own
+    // `arguments` name, so a sloppy reassignment of the binding stays visible
+    // to the arrow (the object itself is copied in at entry from the frame
+    // slot `CreateArguments` filled). A body with no such capture pays no
+    // slot.
+    let captured_arguments = if captures_arguments && allow_arguments {
+        let index = scan.context_names.len();
+        scan.context_slots.insert(captured_arguments_atom(), index);
+        scan.context_slots.insert(arguments_id, index);
+        scan.context_names.push(captured_arguments_atom());
+        scan.context_tdz.push(false);
+        scan.context_const.push(false);
+        scan.context_param.push(None);
+        Some(index)
+    } else {
+        None
+    };
+    let captured_new_target = if captures_new_target && allow_this {
+        let index = scan.context_names.len();
+        scan.context_slots.insert(captured_new_target_atom(), index);
+        scan.context_names.push(captured_new_target_atom());
+        scan.context_tdz.push(false);
+        scan.context_const.push(false);
+        scan.context_param.push(None);
+        Some(index)
+    } else {
+        None
+    };
     // The body's `this` value is a frame slot the certified call fills with
     // the OrdinaryCallBindThis result; `this` is not a name, so it has no
     // `slots`-map entry. A `super` body (Cut 61) gets the slot too — the
@@ -11858,6 +12000,8 @@ fn analyze_scope(function: &EcmaFunction) -> Option<ScopeInfo> {
         arguments_formals,
         this_slot,
         captured_this,
+        captured_arguments,
+        captured_new_target,
         args_alias,
         annex_b: scan.annex_b,
         statement_fns: scan.statement_fns,
@@ -11963,7 +12107,14 @@ fn collect_stmt_bindings(stmts: &[Stmt], bindings: &mut HashSet<crux::AtomId>) {
             StmtKind::Labeled { body, .. } => {
                 collect_stmt_bindings(std::slice::from_ref(body), bindings);
             }
-            // Class/with are rejected by the certified-body scan; the rest
+            // A class declaration binds its name in the enclosing body; its
+            // methods' own bindings are that compilation's business.
+            StmtKind::ClassDecl(class) => {
+                if let Some(name) = class.name {
+                    bindings.insert(name);
+                }
+            }
+            // `with` is rejected by the certified-body scan; the rest
             // (expressions, return/throw) declare nothing.
             StmtKind::Empty
             | StmtKind::Debugger
@@ -11972,7 +12123,6 @@ fn collect_stmt_bindings(stmts: &[Stmt], bindings: &mut HashSet<crux::AtomId>) {
             | StmtKind::Expr(_)
             | StmtKind::Return(_)
             | StmtKind::Throw(_)
-            | StmtKind::ClassDecl(_)
             | StmtKind::With { .. } => {}
         }
     }
@@ -12096,11 +12246,11 @@ fn collect_captures(
                         && collect_captures(&case.consequent, bindings, captured)
                 })
         }
+        StmtKind::ClassDecl(class) => collect_class_captures(class, bindings, captured, false),
         StmtKind::Empty
         | StmtKind::Debugger
         | StmtKind::Break(_)
         | StmtKind::Continue(_)
-        | StmtKind::ClassDecl(_)
         | StmtKind::With { .. } => true,
     })
 }
@@ -12222,12 +12372,12 @@ fn collect_expr_captures(
             .as_ref()
             .is_none_or(|arg| collect_expr_captures(arg, bindings, captured)),
         ExprKind::Await(argument) => collect_expr_captures(argument, bindings, captured),
+        ExprKind::Class(class) => collect_class_captures(class, bindings, captured, true),
+        ExprKind::PrivateIn { object, .. } => collect_expr_captures(object, bindings, captured),
         ExprKind::Ident(_)
         | ExprKind::Literal(_)
         | ExprKind::This
         | ExprKind::Super
-        | ExprKind::Class(_)
-        | ExprKind::PrivateIn { .. }
         | ExprKind::MetaProperty { .. }
         | ExprKind::ImportCall { .. } => true,
     }
@@ -12250,6 +12400,181 @@ fn key_captures(
     }
 }
 
+/// A class element name is not a reference unless it is computed, and a
+/// computed name is evaluated in the class's enclosing code (not in the
+/// method body), so it walks like any other expression of that code.
+fn class_name_captures(
+    name: &ClassElementName,
+    bindings: &HashSet<crux::AtomId>,
+    captured: &mut HashSet<crux::AtomId>,
+) -> bool {
+    match name {
+        ClassElementName::Property(PropertyName::Computed(e)) => {
+            collect_expr_captures(e, bindings, captured)
+        }
+        ClassElementName::Property(_) | ClassElementName::Private(_) => true,
+    }
+}
+
+/// Walk a class definition for the closure-capture prepass (C6-4): the
+/// heritage and computed element names are the enclosing code's expressions;
+/// method/accessor bodies and the static block are nested non-arrow functions;
+/// a field initializer is a synthetic method body, so its `this`/`super`/
+/// `new.target` are its own. `shadow_check` rejects a named class expression
+/// whose own class-scope name would be shadowed by a statically resolved
+/// enclosing binding while heritage/computed keys evaluate (the certified
+/// compiler would read the enclosing binding instead of the TDZ class name).
+fn collect_class_captures(
+    class: &Class,
+    bindings: &HashSet<crux::AtomId>,
+    captured: &mut HashSet<crux::AtomId>,
+    shadow_check: bool,
+) -> bool {
+    if !class.decorators.is_empty() {
+        return false;
+    }
+    if shadow_check
+        && class.name.is_some_and(|name| bindings.contains(&name))
+        && (class.heritage.is_some() || class.elements.iter().any(has_computed_public_name))
+    {
+        return false;
+    }
+    if let Some(heritage) = &class.heritage
+        && !collect_expr_captures(heritage, bindings, captured)
+    {
+        return false;
+    }
+    class.elements.iter().all(|element| match element {
+        ClassElement::Method {
+            decorators,
+            name,
+            function,
+            ..
+        } => {
+            decorators.is_empty()
+                && class_name_captures(name, bindings, captured)
+                && closure_allows(&function.params, &function.body.stmts, bindings, captured)
+        }
+        ClassElement::Get {
+            decorators,
+            name,
+            body,
+            ..
+        } => {
+            decorators.is_empty()
+                && class_name_captures(name, bindings, captured)
+                && closure_allows(&[], &body.stmts, bindings, captured)
+        }
+        ClassElement::Set {
+            decorators,
+            name,
+            param,
+            init,
+            body,
+            span,
+            ..
+        } => {
+            let params = [BindingElement {
+                pattern: param.clone(),
+                init: init.clone(),
+                rest: false,
+                span: *span,
+            }];
+            decorators.is_empty()
+                && class_name_captures(name, bindings, captured)
+                && closure_allows(&params, &body.stmts, bindings, captured)
+        }
+        ClassElement::Field {
+            decorators,
+            name,
+            init,
+            ..
+        } => {
+            decorators.is_empty()
+                && class_name_captures(name, bindings, captured)
+                && init
+                    .as_ref()
+                    .is_none_or(|e| closure_expr_allows(e, bindings, captured, true))
+        }
+        ClassElement::StaticBlock(block) => closure_allows(&[], &block.stmts, bindings, captured),
+    })
+}
+
+/// Validate/collect a class definition nested in a closure (C6-4). The
+/// class's heritage and computed names are evaluated in the current scope (so
+/// they carry `own`), while its methods, field initializers, and static block
+/// are new non-arrow function scopes with their own `this`/`super`/private
+/// names.
+fn closure_class_allows(
+    class: &Class,
+    bindings: &HashSet<crux::AtomId>,
+    captured: &mut HashSet<crux::AtomId>,
+    own: bool,
+) -> bool {
+    if !class.decorators.is_empty() {
+        return false;
+    }
+    if let Some(heritage) = &class.heritage
+        && !closure_expr_allows(heritage, bindings, captured, own)
+    {
+        return false;
+    }
+    class.elements.iter().all(|element| match element {
+        ClassElement::Method {
+            decorators,
+            name,
+            function,
+            ..
+        } => {
+            decorators.is_empty()
+                && class_name_allows(name, bindings, captured, own)
+                && closure_allows(&function.params, &function.body.stmts, bindings, captured)
+        }
+        ClassElement::Get {
+            decorators,
+            name,
+            body,
+            ..
+        } => {
+            decorators.is_empty()
+                && class_name_allows(name, bindings, captured, own)
+                && closure_allows(&[], &body.stmts, bindings, captured)
+        }
+        ClassElement::Set {
+            decorators,
+            name,
+            param,
+            init,
+            body,
+            span,
+            ..
+        } => {
+            let params = [BindingElement {
+                pattern: param.clone(),
+                init: init.clone(),
+                rest: false,
+                span: *span,
+            }];
+            decorators.is_empty()
+                && class_name_allows(name, bindings, captured, own)
+                && closure_allows(&params, &body.stmts, bindings, captured)
+        }
+        ClassElement::Field {
+            decorators,
+            name,
+            init,
+            ..
+        } => {
+            decorators.is_empty()
+                && class_name_allows(name, bindings, captured, own)
+                && init
+                    .as_ref()
+                    .is_none_or(|e| closure_expr_allows(e, bindings, captured, true))
+        }
+        ClassElement::StaticBlock(block) => closure_allows(&[], &block.stmts, bindings, captured),
+    })
+}
+
 /// The interned marker for a `this` captured by an arrow from an enclosing
 /// certified body (tasklist 2.3): it names a synthetic capture-context
 /// binding holding the enclosing non-arrow body's `this` value. The name
@@ -12260,6 +12585,53 @@ fn captured_this_atom() -> crux::AtomId {
     use std::sync::OnceLock;
     static ATOM: OnceLock<crux::AtomId> = OnceLock::new();
     *ATOM.get_or_init(|| crux::string::intern_utf8("\u{1}captured-this"))
+}
+
+/// C6-3: the interned marker for an arrow's lexical `arguments` captured from
+/// an enclosing certified body: it names a synthetic capture-context binding
+/// holding that body's arguments object. The control-character prefix keeps
+/// it disjoint from every source identifier.
+fn captured_arguments_atom() -> crux::AtomId {
+    use std::sync::OnceLock;
+    static ATOM: OnceLock<crux::AtomId> = OnceLock::new();
+    *ATOM.get_or_init(|| crux::string::intern_utf8("\u{1}captured-arguments"))
+}
+
+/// C6-3: the interned marker for an arrow's lexical `new.target` captured from
+/// an enclosing certified body. Like [`captured_arguments_atom`], the name is
+/// unreachable from source.
+fn captured_new_target_atom() -> crux::AtomId {
+    use std::sync::OnceLock;
+    static ATOM: OnceLock<crux::AtomId> = OnceLock::new();
+    *ATOM.get_or_init(|| crux::string::intern_utf8("\u{1}captured-new-target"))
+}
+
+/// The canonical `arguments` identifier atom, resolved once for equality tests
+/// in the scan and closure walkers.
+fn arguments_atom() -> crux::AtomId {
+    use std::sync::OnceLock;
+    static ATOM: OnceLock<crux::AtomId> = OnceLock::new();
+    *ATOM.get_or_init(|| crux::string::intern_utf8("arguments"))
+}
+
+fn is_arguments_name(name: crux::AtomId) -> bool {
+    name == arguments_atom()
+}
+
+fn is_new_target(meta: crux::AtomId, property: crux::AtomId) -> bool {
+    crux::lookup(meta) == JsString::from_utf8("new")
+        && crux::lookup(property) == JsString::from_utf8("target")
+}
+
+/// C6-3: the reserved capture names exposed to the env layer, where an
+/// env-path arrow created inside a certified body resolves its lexical
+/// `arguments`/`new.target` through the capture context.
+pub(crate) fn captured_arguments_name() -> JsString {
+    crux::lookup(captured_arguments_atom())
+}
+
+pub(crate) fn captured_new_target_name() -> JsString {
+    crux::lookup(captured_new_target_atom())
 }
 
 /// The marker's canonical name (`JsString`), shared with the env layer: the
@@ -12452,7 +12824,8 @@ fn closure_stmt_allows(
                             .all(|s| closure_stmt_allows(s, bindings, captured, own))
                 })
         }
-        StmtKind::ClassDecl(_) | StmtKind::With { .. } => false,
+        StmtKind::ClassDecl(class) => closure_class_allows(class, bindings, captured, own),
+        StmtKind::With { .. } => false,
     }
 }
 
@@ -12469,6 +12842,20 @@ fn key_allows(
     match key {
         PropertyName::Ident(_) | PropertyName::Str(_) | PropertyName::Number(_) => true,
         PropertyName::Computed(e) => closure_expr_allows(e, bindings, captured, own),
+    }
+}
+
+fn class_name_allows(
+    name: &ClassElementName,
+    bindings: &HashSet<crux::AtomId>,
+    captured: &mut HashSet<crux::AtomId>,
+    own: bool,
+) -> bool {
+    match name {
+        ClassElementName::Property(PropertyName::Computed(e)) => {
+            closure_expr_allows(e, bindings, captured, own)
+        }
+        ClassElementName::Property(_) | ClassElementName::Private(_) => true,
     }
 }
 
@@ -12502,8 +12889,20 @@ fn closure_expr_allows(
         // the loop's per-iteration env gives the closure the
         // fresh-per-iteration value it needs.
         ExprKind::Ident(name) => {
-            if !own && crux::lookup(*name) == JsString::from_utf8("arguments") {
-                return false;
+            if is_arguments_name(*name) {
+                // A nested non-arrow function's `arguments` is its own; an
+                // arrow's is lexical, so it observes the analyzed body's
+                // arguments object (unless the body shadows the name with a
+                // real binding, which is then an ordinary capture).
+                if own {
+                    return true;
+                }
+                if bindings.contains(name) {
+                    captured.insert(*name);
+                } else {
+                    captured.insert(captured_arguments_atom());
+                }
+                return true;
             }
             if bindings.contains(name) {
                 captured.insert(*name);
@@ -12569,6 +12968,10 @@ fn closure_expr_allows(
         }
         ExprKind::Member(member) => {
             if matches!(member.property, MemberProperty::Private(_)) {
+                // Private names are lexical to the enclosing class, not owned
+                // by a nested non-arrow function: a certified body's execution
+                // context carries no private environment, so a closure using
+                // them bails the body to the env path like an arrow's.
                 return false;
             }
             let object_ok = closure_expr_allows(&member.object, bindings, captured, own);
@@ -12657,11 +13060,28 @@ fn closure_expr_allows(
                 true
             }
         }
-        ExprKind::Super
-        | ExprKind::Class(_)
-        | ExprKind::PrivateIn { .. }
-        | ExprKind::MetaProperty { .. }
-        | ExprKind::ImportCall { .. } => false,
+        ExprKind::MetaProperty { meta, property } => {
+            if !is_new_target(*meta, *property) {
+                return false;
+            }
+            // A nested non-arrow function's `new.target` is its own; an
+            // arrow's is lexical and observes the analyzed body's target
+            // (C6-3 records the reserved capture, supplied or forwarded by
+            // the enclosing certified body).
+            if !own {
+                captured.insert(captured_new_target_atom());
+            }
+            true
+        }
+        ExprKind::Class(class) => closure_class_allows(class, bindings, captured, own),
+        // A nested non-arrow function's own `super` (its home object's
+        // prototype) is that function's business (C6-4); an arrow's lexical
+        // `super` still bails the enclosing body, and `import` always does.
+        // Private names stay lexical to the class, so a closure using them
+        // bails the body to the env path too.
+        ExprKind::Super => own,
+        ExprKind::PrivateIn { .. } => false,
+        ExprKind::ImportCall { .. } => false,
     }
 }
 
@@ -12745,6 +13165,13 @@ struct FastScopeScan {
     /// The body references `this`: it gets a `this` slot the certified call
     /// fills with the OrdinaryCallBindThis result.
     observes_this: bool,
+    /// C6-3: whether an ARROW body's lexical `arguments` is available from
+    /// its outer chain (the reserved capture marker or a captured
+    /// `arguments` binding).
+    arguments_from_chain: bool,
+    /// C6-3: whether an ARROW body's lexical `new.target` is available from
+    /// its outer chain (the reserved capture marker).
+    new_target_from_chain: bool,
     /// Whether the body is a non-arrow method/accessor/constructor whose
     /// `super` reads resolve through the home object (Cut 61) or the live
     /// prototype (C6, class constructors): class and object-literal methods,
@@ -13344,7 +13771,20 @@ impl FastScopeScan {
                 self.close_scope();
                 tests_ok && body_ok
             }
-            StmtKind::UsingDecl { .. } | StmtKind::ClassDecl(_) | StmtKind::With { .. } => false,
+            StmtKind::ClassDecl(class) => {
+                // A class declaration binds a lexical name initialized at
+                // evaluation (TDZ before it, like `let`, but mutable); its
+                // heritage and computed names evaluate in the enclosing
+                // code's scope and its methods compile separately (C6-4).
+                let Some(name) = class.name else {
+                    return false;
+                };
+                if !self.declare_pattern_name(name, true, false, depth, None) {
+                    return false;
+                }
+                self.class_body(class, depth)
+            }
+            StmtKind::UsingDecl { .. } | StmtKind::With { .. } => false,
         }
     }
 
@@ -13622,18 +14062,21 @@ impl FastScopeScan {
                 {
                     return false;
                 }
-                let text = crux::lookup(*name);
-                if text == JsString::from_utf8("arguments") {
+                if is_arguments_name(*name) {
                     // Cut 3 continuation (unmapped slice): a strict
                     // non-arrow body's own `arguments` reads get an
                     // `arguments` slot the certified call fills; a sloppy
-                    // body needs the mapped object (deferred) and an arrow's
-                    // `arguments` is lexical.
-                    if !self.allow_arguments {
-                        return false;
+                    // body needs the mapped object (deferred). An arrow's
+                    // `arguments` is lexical: its own binding shadows it,
+                    // else it reads through the outer capture chain (C6-3).
+                    if self.allow_arguments {
+                        self.observes_arguments = true;
+                        return true;
                     }
-                    self.observes_arguments = true;
-                    return true;
+                    if self.slots.contains_key(name) || self.context_slots.contains_key(name) {
+                        return true;
+                    }
+                    return self.arguments_from_chain;
                 }
                 // A for-head lexical is scoped to its loop: a reference
                 // outside the open loop (after the statement, or in a
@@ -13772,16 +14215,36 @@ impl FastScopeScan {
             ExprKind::MetaProperty { meta, property } => {
                 // Cut 62: `new.target` certifies in non-arrow bodies — the
                 // certified `NewTarget` step reads the active frame's
-                // recorded `new_target` (the frame-slot model has no
-                // FunctionEnv). An arrow's `new.target` is lexical (the
-                // enclosing function's — like `this`), so it bails here;
-                // `import.meta` (modules — never certified anyway) stays on
-                // the env path.
-                self.allow_this
-                    && crux::lookup(*meta) == JsString::from_utf8("new")
-                    && crux::lookup(*property) == JsString::from_utf8("target")
+                // recorded `new.target` (the frame-slot model has no
+                // FunctionEnv). An arrow's `new.target` is lexical: C6-3
+                // reads it through the outer chain when the enclosing
+                // certified body captured it; `import.meta` (modules — never
+                // certified anyway) stays on the env path.
+                if !is_new_target(*meta, *property) {
+                    return false;
+                }
+                if self.allow_this {
+                    true
+                } else {
+                    self.new_target_from_chain
+                }
             }
-            ExprKind::Class(_) | ExprKind::PrivateIn { .. } | ExprKind::ImportCall { .. } => false,
+            ExprKind::Class(class) => {
+                // A named class expression's own name is a binding in the
+                // class scope evaluated for its heritage/computed keys. The
+                // enclosing compiled body would resolve the name statically
+                // to its own binding and miss that shadowing TDZ, so such a
+                // shape stays on the env path; the methods compile separately
+                // and see the class scope through their environment.
+                if class.name.is_some_and(|name| self.bindings.contains(&name))
+                    && (class.heritage.is_some()
+                        || class.elements.iter().any(has_computed_public_name))
+                {
+                    return false;
+                }
+                self.class_body(class, depth)
+            }
+            ExprKind::PrivateIn { .. } | ExprKind::ImportCall { .. } => false,
             ExprKind::TaggedTemplate { tag, quasi } => {
                 // Cut 78: a tagged template certifies — the tag and the
                 // substitution expressions scan like any other expression,
@@ -13829,6 +14292,98 @@ impl FastScopeScan {
             PropertyName::Ident(_) | PropertyName::Str(_) | PropertyName::Number(_) => true,
             PropertyName::Computed(expr) => self.expr(expr, depth),
         }
+    }
+
+    fn class_element_name(&mut self, name: &ClassElementName, depth: usize) -> bool {
+        match name {
+            ClassElementName::Property(PropertyName::Computed(expr)) => self.expr(expr, depth),
+            ClassElementName::Property(_) | ClassElementName::Private(_) => true,
+        }
+    }
+
+    /// Scan a class declaration/expression in a certified body (C6-4). Its
+    /// heritage and computed names are the enclosing code's expressions and
+    /// scan here; each method/accessor body and static block is a separate
+    /// non-arrow function whose own constructs are that body's business
+    /// (`closure_allows`), and a field initializer is a synthetic method body
+    /// scanned in the own scope (`closure_expr_allows(..., true)`). Decorators
+    /// stay on the env path: the certified compiler does not evaluate them.
+    fn class_body(&mut self, class: &Class, depth: usize) -> bool {
+        if !class.decorators.is_empty() {
+            return false;
+        }
+        if let Some(heritage) = &class.heritage
+            && !self.expr(heritage, depth)
+        {
+            return false;
+        }
+        for element in &class.elements {
+            let ok = match element {
+                ClassElement::Method {
+                    decorators,
+                    name,
+                    function,
+                    ..
+                } => {
+                    decorators.is_empty()
+                        && self.class_element_name(name, depth)
+                        && closure_allows(
+                            &function.params,
+                            &function.body.stmts,
+                            &self.bindings,
+                            &mut self.captured,
+                        )
+                }
+                ClassElement::Get {
+                    decorators,
+                    name,
+                    body,
+                    ..
+                } => {
+                    decorators.is_empty()
+                        && self.class_element_name(name, depth)
+                        && closure_allows(&[], &body.stmts, &self.bindings, &mut self.captured)
+                }
+                ClassElement::Set {
+                    decorators,
+                    name,
+                    param,
+                    init,
+                    body,
+                    span,
+                    ..
+                } => {
+                    let params = [BindingElement {
+                        pattern: param.clone(),
+                        init: init.clone(),
+                        rest: false,
+                        span: *span,
+                    }];
+                    decorators.is_empty()
+                        && self.class_element_name(name, depth)
+                        && closure_allows(&params, &body.stmts, &self.bindings, &mut self.captured)
+                }
+                ClassElement::Field {
+                    decorators,
+                    name,
+                    init,
+                    ..
+                } => {
+                    decorators.is_empty()
+                        && self.class_element_name(name, depth)
+                        && init.as_ref().is_none_or(|e| {
+                            closure_expr_allows(e, &self.bindings, &mut self.captured, true)
+                        })
+                }
+                ClassElement::StaticBlock(block) => {
+                    closure_allows(&[], &block.stmts, &self.bindings, &mut self.captured)
+                }
+            };
+            if !ok {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -13997,6 +14552,7 @@ fn collect_assigned_stmt(stmt: &Stmt, assigned: &mut HashSet<crux::AtomId>) {
             if let Some(name) = class.name {
                 assigned.insert(name);
             }
+            collect_assigned_class(class, assigned);
         }
         StmtKind::With { body, .. } => collect_assigned_stmt(body, assigned),
         StmtKind::UsingDecl { decls, .. } => {
@@ -14112,17 +14668,96 @@ fn collect_assigned_expr(expr: &Expr, assigned: &mut HashSet<crux::AtomId>) {
             syntax::ast::ArrowBody::Expr(expr) => collect_assigned_expr(expr, assigned),
             syntax::ast::ArrowBody::Block(block) => collect_assigned_stmts(&block.stmts, assigned),
         },
+        ExprKind::Class(class) => collect_assigned_class(class, assigned),
         ExprKind::Ident(_)
         | ExprKind::Literal(_)
         | ExprKind::This
         | ExprKind::Super
-        | ExprKind::Class(_)
         | ExprKind::TaggedTemplate { .. }
         | ExprKind::PrivateIn { .. }
         | ExprKind::Yield { .. }
         | ExprKind::Await(_)
         | ExprKind::MetaProperty { .. }
         | ExprKind::ImportCall { .. } => {}
+    }
+}
+
+/// Collect the names assigned anywhere in a class definition (heritage,
+/// computed keys, decorators, method/accessor bodies, field initializers,
+/// static blocks) as an over-approximation for the script/call fusion gates
+/// that must see every write a nested closure can perform.
+fn collect_assigned_class(class: &Class, assigned: &mut HashSet<crux::AtomId>) {
+    let element_name = |name: &ClassElementName, assigned: &mut HashSet<crux::AtomId>| {
+        if let ClassElementName::Property(PropertyName::Computed(e)) = name {
+            collect_assigned_expr(e, assigned);
+        }
+    };
+    for decorator in &class.decorators {
+        collect_assigned_expr(decorator, assigned);
+    }
+    if let Some(heritage) = &class.heritage {
+        collect_assigned_expr(heritage, assigned);
+    }
+    for element in &class.elements {
+        match element {
+            ClassElement::Method {
+                decorators,
+                name,
+                function,
+                ..
+            } => {
+                for decorator in decorators {
+                    collect_assigned_expr(decorator, assigned);
+                }
+                element_name(name, assigned);
+                collect_assigned_stmts(&function.body.stmts, assigned);
+            }
+            ClassElement::Get {
+                decorators,
+                name,
+                body,
+                ..
+            } => {
+                for decorator in decorators {
+                    collect_assigned_expr(decorator, assigned);
+                }
+                element_name(name, assigned);
+                collect_assigned_stmts(&body.stmts, assigned);
+            }
+            ClassElement::Set {
+                decorators,
+                name,
+                init,
+                body,
+                ..
+            } => {
+                for decorator in decorators {
+                    collect_assigned_expr(decorator, assigned);
+                }
+                element_name(name, assigned);
+                if let Some(init) = init {
+                    collect_assigned_expr(init, assigned);
+                }
+                collect_assigned_stmts(&body.stmts, assigned);
+            }
+            ClassElement::Field {
+                decorators,
+                name,
+                init,
+                ..
+            } => {
+                for decorator in decorators {
+                    collect_assigned_expr(decorator, assigned);
+                }
+                element_name(name, assigned);
+                if let Some(init) = init {
+                    collect_assigned_expr(init, assigned);
+                }
+            }
+            ClassElement::StaticBlock(block) => {
+                collect_assigned_stmts(&block.stmts, assigned);
+            }
+        }
     }
 }
 
@@ -15738,6 +16373,8 @@ fn analyze_script_scope(
                     arguments_formals: None,
                     this_slot: None,
                     captured_this: None,
+                    captured_arguments: None,
+                    captured_new_target: None,
                     args_alias: false,
                     annex_b: Vec::new(),
                     statement_fns: Vec::new(),
