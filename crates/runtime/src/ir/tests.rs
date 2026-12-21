@@ -197,10 +197,10 @@ fn a_nested_run_restores_the_callers_globals_unshadowed() {
     );
 }
 
-/// `save_scratch` swaps the caller's boxed activation for a fresh one that
-/// inherits only the env/identity fields and resets every register;
-/// `restore_scratch` swaps the caller's box back with its exact prior state,
-/// including `reg_resume`.
+/// `save_scratch` moves the caller's activation onto the traced `Vm` and
+/// installs a fresh one that inherits only the env/identity fields and resets
+/// every register; `restore_scratch` puts the caller's activation back with
+/// its exact prior state, including `reg_resume`.
 #[test]
 fn save_scratch_swaps_activations_and_restores_the_caller_state() {
     let initial_env = crate::env::new_declarative_environment(None);
@@ -225,18 +225,21 @@ fn save_scratch_swaps_activations_and_restores_the_caller_state() {
     let caller_acc = vm.activation.acc.bits();
     let caller_completion = vm.activation.completion.bits();
     let caller_switch_disc = vm.activation.switch_disc.bits();
-    let caller_activation = &*vm.activation as *const _ as usize;
 
     let scratch = vm.save_scratch();
     assert_eq!(
         vm.saved_activations.len(),
         1,
-        "save moves the caller's box onto the traced Vm stack"
+        "save moves the caller's activation onto the traced Vm stack"
     );
+    assert_eq!(vm.saved_activations[0].ip, 17);
+    assert_eq!(vm.saved_activations[0].acc.bits(), caller_acc);
+    assert_eq!(vm.saved_activations[0].completion.bits(), caller_completion);
     assert_eq!(
-        &*vm.saved_activations[0] as *const _ as usize, caller_activation,
-        "the saved box is the caller's exact activation"
+        vm.saved_activations[0].switch_disc.bits(),
+        caller_switch_disc
     );
+    assert_eq!(vm.saved_activations[0].reg_resume, Some(9));
 
     // The fresh activation inherits the env/identity fields...
     assert_eq!(vm.activation.lexical_env.as_ptr(), caller_env.as_ptr());
@@ -281,11 +284,7 @@ fn save_scratch_swaps_activations_and_restores_the_caller_state() {
 
     assert!(
         vm.saved_activations.is_empty(),
-        "restore pops the saved box"
-    );
-    assert_eq!(
-        &*vm.activation as *const _ as usize, caller_activation,
-        "restore swaps the caller's exact box back"
+        "restore pops the saved activation"
     );
     assert_eq!(vm.activation.ip, 17);
     assert_eq!(vm.activation.acc.bits(), caller_acc);
@@ -311,21 +310,31 @@ fn save_scratch_swaps_activations_and_restores_the_caller_state() {
     );
 
     // A nested save/restore preserves the middle activation's registers too,
-    // and the saved boxes stay in LIFO order on the Vm.
+    // and the saved activations stay in LIFO order on the Vm.
     vm.activation.acc = Value::Number(21.0);
     vm.activation.reg_resume = Some(4);
     let outer_scratch = vm.save_scratch();
     assert_eq!(vm.saved_activations.len(), 1);
-    let middle_activation = &*vm.activation as *const _ as usize;
+    assert_eq!(
+        vm.saved_activations[0].acc.bits(),
+        Value::Number(21.0).bits()
+    );
     vm.activation.acc = Value::Number(22.0);
     vm.activation.reg_resume = Some(5);
     let inner_scratch = vm.save_scratch();
     assert_eq!(vm.saved_activations.len(), 2);
+    assert_eq!(
+        vm.saved_activations[0].acc.bits(),
+        Value::Number(21.0).bits()
+    );
+    assert_eq!(
+        vm.saved_activations[1].acc.bits(),
+        Value::Number(22.0).bits()
+    );
     vm.activation.acc = Value::Number(23.0);
     vm.activation.reg_resume = Some(6);
     vm.restore_scratch(inner_scratch);
     assert_eq!(vm.saved_activations.len(), 1);
-    assert_eq!(&*vm.activation as *const _ as usize, middle_activation);
     assert_eq!(vm.activation.acc.bits(), Value::Number(22.0).bits());
     assert_eq!(vm.activation.reg_resume, Some(5));
     vm.restore_scratch(outer_scratch);
@@ -335,10 +344,10 @@ fn save_scratch_swaps_activations_and_restores_the_caller_state() {
 }
 
 /// A value reachable only through a saved activation must survive a
-/// collection. The saved box is owned by the traced `Vm`
+/// collection. The saved activation is owned by the traced `Vm`
 /// (`saved_activations`), not by the caller's Rust-local `VmScratch`: with
-/// precise roots, a `VmScratch` copy of the box would leave its values
-/// unreachable from every root while a nested run allocates.
+/// precise roots, a `VmScratch` copy would leave its values unreachable from
+/// every root while a nested run allocates.
 #[test]
 fn a_saved_activation_roots_its_values_across_a_collection() {
     use crux::heap::{
