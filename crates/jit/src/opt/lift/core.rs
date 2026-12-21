@@ -15,11 +15,17 @@
 //!   loops' register programs, destructuring, classes, super, private names,
 //!   reference machinery, ...) refuses the body so it stays on `run_core`.
 //!
-//! The lift is guard-free: it emits no `Check`/`GuardType`/`GuardCallee`/
-//! `DeoptStore`, and the M4-A pass pipeline is the guard-free subset in
-//! `opt::pass::run_core`. `compile_core` verifies that invariant before
-//! lowering, so a guard that would need core-ip deopt resume can never reach
-//! compiled code.
+//! Guard sites carry a core-instruction resume point
+//! (`Imm::CoreResume { ip, depth }`) rather than a `Step` index: the deopt block mirrors the live operand stack
+//! (`GuardType`'s `args[1..]`, bottom to top) into the working region and
+//! points `Activation::ip` at the core instruction to resume, where the core
+//! interpreter continues (`run_core_jit_body` never routes a core deopt into
+//! the `Step` interpreter). Promoted frame slots are flushed by the
+//! `DeoptStore` instructions `mem2reg` places before each guard. The M4-A
+//! subset's speculative guard is the Number read guard on a context-slot read
+//! (`LoadContext`), mirroring the `Step` lift's `guard_read_value`: it resumes at
+//! the next core instruction with the post-read stack so the read is not re-run.
+//! `compile_core` verifies every guard carries a `CoreResume` before lowering.
 
 use runtime::ir::isa::{Inst, NONE_B, Op as CoreOp};
 use runtime::ir::{CompiledBody, CompoundRhs, CoreBody, RelLimit, ScopeInfo};
@@ -31,6 +37,14 @@ use super::{
 };
 use crate::opt::builder::Builder;
 use crate::opt::ir::{BlockId, Effects, Function, Imm, Op, Term, Type, ValueId};
+
+/// Test-only diagnostic seam (like the `Step` lift's `OPT_PROBE_DEPTH`): when
+/// non-`u32::MAX`, the lift emits a constant-false `Op::Check` before the core
+/// instruction at this index, so a test can force a deopt at a chosen core
+/// instruction and verify resume fidelity. Production never sets it.
+#[cfg(test)]
+pub(crate) static CORE_PROBE_IP: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(u32::MAX);
 
 /// Lift a core body into the SSA IR, returning the function and its maximum
 /// operand-stack depth (in slots) for the compiled working area. The public
@@ -54,6 +68,10 @@ pub(crate) fn lift_core_with_stack(
     if n == 0 {
         return Err(Unsupported::NoReturn);
     }
+    // Speculative read guards mirror the Step tier's typer gates: enabled by
+    // default, dropped after a deopt (the speculation was wrong for this body,
+    // and a guard-free rebuild keeps the remaining iterations compiled).
+    let guard_reads = super::typer_reads_enabled() && core.deopt_retries() == 0;
 
     // Reachability and per-instruction validation. Only reachable instructions
     // need to be in the supported subset: a dead tail after an unconditional
@@ -185,19 +203,35 @@ pub(crate) fn lift_core_with_stack(
         let end = ends[bi];
         let term_idx = terms[bi];
         let emit_end = term_idx.unwrap_or(end);
-        for &inst in &code[start..emit_end] {
-            emit_core_inst(&mut builder, block, inst, core, scope, &mut stack)?;
-        }
-        match term_idx {
-            Some(ti) => emit_core_term(
+        for (offset, &inst) in code[start..emit_end].iter().enumerate() {
+            let at = start + offset;
+            #[cfg(test)]
+            emit_core_probe(&mut builder, block, at, &stack);
+            emit_core_inst(
                 &mut builder,
                 block,
-                code[ti],
+                inst,
                 core,
-                &block_of,
+                scope,
+                at,
+                guard_reads,
                 &mut stack,
-                ti,
-            )?,
+            )?;
+        }
+        match term_idx {
+            Some(ti) => {
+                #[cfg(test)]
+                emit_core_probe(&mut builder, block, ti, &stack);
+                emit_core_term(
+                    &mut builder,
+                    block,
+                    code[ti],
+                    core,
+                    &block_of,
+                    &mut stack,
+                    ti,
+                )?
+            }
             None => {
                 if end >= n {
                     builder.term(block, Term::Return(None));
@@ -642,12 +676,76 @@ fn emit_compound_rhs(
     })
 }
 
+/// Emit the test-only forced deopt guard at `at`, with the pre-instruction
+/// operand stack (`stack`) mirrored so the core interpreter re-executes that
+/// instruction from the exact state it would have had.
+#[cfg(test)]
+fn emit_core_probe(builder: &mut Builder<'_>, block: BlockId, at: usize, stack: &[ValueId]) {
+    use std::sync::atomic::Ordering;
+    if CORE_PROBE_IP.load(Ordering::Relaxed) != at as u32 {
+        return;
+    }
+    let cond = builder.emit(
+        block,
+        Op::Const,
+        &[],
+        Type::Bool,
+        Effects::pure(),
+        Imm::Bool(false),
+    );
+    let mut args = Vec::with_capacity(stack.len() + 1);
+    args.push(cond);
+    args.extend_from_slice(stack);
+    builder.emit_void(
+        block,
+        Op::Check,
+        &args,
+        Effects::pure(),
+        Imm::CoreResume {
+            ip: at as u32,
+            depth: stack.len() as u32,
+        },
+    );
+}
+
+/// Assert a freshly-read value is a Number so the arithmetic consuming it can
+/// lower tag-free. A wrong-type value deopts to the core interpreter at
+/// `resume_ip` (the instruction after the read) with the post-read operand
+/// stack `[stack..., value]` mirrored; the read already ran once, so it is not
+/// repeated. Mirrors the `Step` lift's `guard_read_value`.
+fn guard_core_read_value(
+    builder: &mut Builder<'_>,
+    block: BlockId,
+    stack: &[ValueId],
+    value: ValueId,
+    resume_ip: usize,
+) -> ValueId {
+    let mut args = Vec::with_capacity(stack.len() + 2);
+    args.push(value);
+    args.extend_from_slice(stack);
+    args.push(value);
+    builder.emit(
+        block,
+        Op::GuardType,
+        &args,
+        Type::Number,
+        Effects::pure(),
+        Imm::CoreResume {
+            ip: resume_ip as u32,
+            depth: (stack.len() + 1) as u32,
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn emit_core_inst(
     builder: &mut Builder<'_>,
     block: BlockId,
     inst: Inst,
     core: &CoreBody,
     scope: &ScopeInfo,
+    at: usize,
+    guard_reads: bool,
     stack: &mut Vec<ValueId>,
 ) -> Result<(), Unsupported> {
     let pop = |stack: &mut Vec<ValueId>| stack.pop().ok_or(Unsupported::Stack);
@@ -729,6 +827,11 @@ fn emit_core_inst(
                     index: inst.b() as u32,
                 },
             );
+            let v = if guard_reads {
+                guard_core_read_value(builder, block, stack, v, at + 1)
+            } else {
+                v
+            };
             stack.push(v);
         }
         CoreOp::StoreContext => {

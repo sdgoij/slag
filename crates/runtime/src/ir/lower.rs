@@ -224,6 +224,7 @@ pub fn lower_body(body: &CompiledBody) -> CoreBody {
         handlers,
         carrier,
         jit_info: std::cell::Cell::new(0),
+        deopt_retries: std::cell::Cell::new(0),
     }
 }
 

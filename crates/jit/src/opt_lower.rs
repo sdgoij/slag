@@ -946,8 +946,19 @@ fn lower_inst(
         // The continuation is a separate block, so a guard may sit mid-block
         // with the CFG intact.
         Op::Check => {
-            let Imm::Int(step) = inst.imm else {
-                return Err(Unsupported::Step("opt:check"));
+            let resume = match inst.imm {
+                Imm::CoreResume { ip, depth } => {
+                    if depth as usize != inst.args.len().saturating_sub(1) {
+                        return Err(Unsupported::Step("opt:core-resume-depth"));
+                    }
+                    GuardResume::Core { ip }
+                }
+                Imm::Int(step) => GuardResume::Step {
+                    step,
+                    reg_op: None,
+                    counter: None,
+                },
+                _ => return Err(Unsupported::Step("opt:check")),
             };
             let cond = arg!(0);
             let truthy = if types.get(inst.args[0] as usize) == Some(&Type::Bool) {
@@ -971,9 +982,7 @@ fn lower_inst(
                 builder,
                 abi,
                 truthy,
-                step,
-                None,
-                None,
+                resume,
                 &inst.args[1..],
                 flushes,
                 values,
@@ -991,14 +1000,25 @@ fn lower_inst(
         Op::GuardType => {
             // A step-lifted guard resumes the interpreter at a step; one inside
             // a fused register body resumes the interpreter at that step and the
-            // body's op within it (`Imm::RegResume`).
-            let (step, reg_op, counter) = match inst.imm {
-                Imm::Int(step) => (step, None, None),
-                Imm::RegResume { step, op, counter } => (
-                    step as i32,
-                    Some(op),
-                    (counter != u32::MAX).then_some(counter),
-                ),
+            // body's op within it (`Imm::RegResume`); a core-lifted guard resumes
+            // the core interpreter at a core instruction (`Imm::CoreResume`).
+            let resume = match inst.imm {
+                Imm::CoreResume { ip, depth } => {
+                    if depth as usize != inst.args.len().saturating_sub(1) {
+                        return Err(Unsupported::Step("opt:core-resume-depth"));
+                    }
+                    GuardResume::Core { ip }
+                }
+                Imm::Int(step) => GuardResume::Step {
+                    step,
+                    reg_op: None,
+                    counter: None,
+                },
+                Imm::RegResume { step, op, counter } => GuardResume::Step {
+                    step: step as i32,
+                    reg_op: Some(op),
+                    counter: (counter != u32::MAX).then_some(counter),
+                },
                 _ => return Err(Unsupported::Step("opt:guard")),
             };
             let value = arg!(0);
@@ -1006,25 +1026,26 @@ fn lower_inst(
                 Type::Number => is_number(builder, value),
                 _ => return Err(Unsupported::Step("opt:guard-type")),
             };
-            emit_guard(
-                builder,
-                abi,
-                ok,
-                step,
-                reg_op,
-                counter,
-                &inst.args[1..],
-                flushes,
-                values,
-            )?;
+            emit_guard(builder, abi, ok, resume, &inst.args[1..], flushes, values)?;
             value
         }
         // A callee guard (I5c-2b): the success path is the callee value
         // unchanged; a mismatch retires the body via the same deopt block
         // `Op::GuardType` uses. `args[2..]` is the live operand stack.
         Op::GuardCallee => {
-            let Imm::Int(step) = inst.imm else {
-                return Err(Unsupported::Step("opt:guard-callee"));
+            let resume = match inst.imm {
+                Imm::CoreResume { ip, depth } => {
+                    if depth as usize != inst.args.len().saturating_sub(2) {
+                        return Err(Unsupported::Step("opt:core-resume-depth"));
+                    }
+                    GuardResume::Core { ip }
+                }
+                Imm::Int(step) => GuardResume::Step {
+                    step,
+                    reg_op: None,
+                    counter: None,
+                },
+                _ => return Err(Unsupported::Step("opt:guard-callee")),
             };
             if inst.args.len() < 2 {
                 return Err(Unsupported::Step("opt:guard-callee"));
@@ -1032,17 +1053,7 @@ fn lower_inst(
             let callee = arg!(0);
             let expected = arg!(1);
             let ok = builder.ins().icmp(IntCC::Equal, callee, expected);
-            emit_guard(
-                builder,
-                abi,
-                ok,
-                step,
-                None,
-                None,
-                &inst.args[2..],
-                flushes,
-                values,
-            )?;
+            emit_guard(builder, abi, ok, resume, &inst.args[2..], flushes, values)?;
             callee
         }
         // The `for (let ... in/of ...)` per-iteration environment, and the
@@ -7295,23 +7306,36 @@ fn value_word(builder: &mut FunctionBuilder, value: ClifValue) -> ClifValue {
     }
 }
 
+/// Where a failed speculation guard resumes the interpreter.
+#[derive(Clone, Copy)]
+enum GuardResume {
+    /// A `Step` body: resume at `step`, optionally continuing a fused
+    /// register program at `reg_op + 1` and restoring the loop `counter`.
+    Step {
+        step: i32,
+        reg_op: Option<u32>,
+        counter: Option<u32>,
+    },
+    /// A body lifted from the fixed-width core stream: resume the core
+    /// interpreter at core instruction `ip`.
+    Core { ip: u32 },
+}
+
 /// Emit the shared tail of a speculation guard: branch on `ok`; on failure
 /// mirror the live operand stack (`live`, bottom to top) into the working
-/// region, point the context and `vm.ip` at the resume step, and return
-/// `DISPATCH_DEOPT`; on success continue in a fresh block. The caller returns
-/// its own result from the continuation block.
+/// region, point the context and `Activation::ip` at the resume point, and
+/// return `DISPATCH_DEOPT`; on success continue in a fresh block. The caller
+/// returns its own result from the continuation block.
 ///
-/// The `vm.ip` write is skipped when the ctx's `vm` pointer is null, matching
-/// `emit_completion_store` — the scaffold's bare-ctx test harness runs a
-/// guard's deopt with a null `vm`.
+/// The `Activation::ip` write is skipped when the ctx's `vm` pointer is null,
+/// matching `emit_completion_store` — the scaffold's bare-ctx test harness runs
+/// a guard's deopt with a null `vm`.
 #[allow(clippy::too_many_arguments)]
 fn emit_guard(
     builder: &mut FunctionBuilder,
     abi: &Abi,
     ok: ClifValue,
-    step: i32,
-    reg_op: Option<u32>,
-    counter: Option<u32>,
+    resume: GuardResume,
     live: &[ValueId],
     flushes: &[(u32, ValueId)],
     values: &[Option<ClifValue>],
@@ -7368,7 +7392,15 @@ fn emit_guard(
     builder.ins().brif(has_vm, store, &[], ret, &[]);
     builder.switch_to_block(store);
     let act = act_ptr(builder, abi.vm);
-    let ip = builder.ins().iconst(types::I64, step as i64);
+    let (ip, reg_op, counter) = match resume {
+        GuardResume::Step {
+            step,
+            reg_op,
+            counter,
+        } => (step as i64, reg_op, counter),
+        GuardResume::Core { ip } => (ip as i64, None, None),
+    };
+    let ip = builder.ins().iconst(types::I64, ip);
     store_act(builder, act, ACT_IP_OFFSET, ip);
     // A guard inside a fused register body also names the op to resume the
     // body's program at (`op + 1`, 0 = none). `run_jit_body` transfers it to

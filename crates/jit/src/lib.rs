@@ -318,14 +318,19 @@ struct Entry {
 
 /// One cached lowered core body. `core` keeps the `Rc<CoreBody>` (and its traced
 /// constants/pools through the live body) alive for the entry's lifetime; the
-/// entry is never evicted in M4-A. `compiled` is `None` for a remembered miss,
-/// so a refused body is not recompiled on every call.
+/// entry is replaced (retired, not freed while in flight) when a guard deopts.
+/// `compiled` is `None` for a remembered miss, so a refused body is not
+/// recompiled on every call.
 struct CoreEntry {
     /// Pins the lowered program (and its pool/side tables) for the entry's
     /// lifetime; the field is intentionally never read.
     #[allow(dead_code)]
     core: Rc<runtime::ir::CoreBody>,
     compiled: Option<Rc<Compiled>>,
+    /// The `CoreBody`'s deopt generation when this code was built. A mismatch
+    /// means a guard in the cached code deopted, and the entry is rebuilt from
+    /// the guard-free lift.
+    retries: u32,
 }
 
 /// The cache's capacity: beyond this many entries the least-used body is
@@ -504,10 +509,26 @@ impl JitCache {
         &mut self,
         core: &Rc<runtime::ir::CoreBody>,
         body: &runtime::ir::CompiledBody,
-        _in_flight: bool,
+        in_flight: bool,
     ) -> *const JitCompiledInfo {
         let key = Rc::as_ptr(core) as usize;
         self.clock = self.clock.wrapping_add(1);
+        if !in_flight {
+            // No compiled frame can still be running the retired code, so this
+            // is the safe point to free it.
+            self.retired.clear();
+        }
+        // A guard in the cached code deopted: the speculation was wrong for
+        // this body. Retire the old code and rebuild from the guard-free lift.
+        if self
+            .core_entries
+            .get(&key)
+            .is_some_and(|entry| entry.retries != core.deopt_retries())
+            && let Some(entry) = self.core_entries.remove(&key)
+            && let Some(compiled) = entry.compiled
+        {
+            self.retired.push(compiled);
+        }
         if let Some(entry) = self.core_entries.get(&key) {
             return match &entry.compiled {
                 Some(compiled) => &compiled.info,
@@ -543,6 +564,7 @@ impl JitCache {
             CoreEntry {
                 core: core.clone(),
                 compiled,
+                retries: core.deopt_retries(),
             },
         );
         match self.core_entries.get(&key) {
@@ -2733,6 +2755,12 @@ mod tests {
     /// deterministic without touching the process-global once-read env seams;
     /// each call builds a fresh Agent/cache so test order cannot matter.
     fn run_core_script(source: &str, core_jit: bool) -> (Value, usize, usize) {
+        let (value, compiled, refused, _) = run_core_script_with_deopts(source, core_jit);
+        (value, compiled, refused)
+    }
+
+    /// [`run_core_script`] plus the agent's per-test deopt count.
+    fn run_core_script_with_deopts(source: &str, core_jit: bool) -> (Value, usize, usize, u64) {
         extern "C" fn noop_drop(_cache: *mut c_void) {}
         let _guard = runtime::ir::force_core_mode_for_tests(true, core_jit);
         let mut agent = runtime::Agent::new();
@@ -2753,9 +2781,10 @@ mod tests {
         let value = agent.run_script(source).expect("script runs");
         let compiled = cache.core_compiled_count();
         let refused = cache.core_refused_count();
+        let deopts = agent.jit_deopts();
         agent.jit_hook = None;
         agent.core_jit_hook = None;
-        (value, compiled, refused)
+        (value, compiled, refused, deopts)
     }
 
     fn assert_same_value(got: &Value, expected: &Value) {
@@ -2840,6 +2869,66 @@ mod tests {
             refused, 1,
             "the refusal is remembered once, not retried per call"
         );
+        assert_same_value(&got, &expected);
+    }
+
+    #[test]
+    fn core_jit_read_guard_deopts_and_resumes_the_core_interpreter_mid_loop() {
+        let _switch = opt_switch_guard();
+        // The context read of `x` is guarded as a Number so `s + x` lowers
+        // tag-free. At `i === 2` the body makes `x` a string; on the next
+        // iteration the guard fails mid-loop with `s` and `x` live on the
+        // operand stack and the promoted frame slots (`s`, `t`, `i`, `k`)
+        // flushed by the DeoptStore path. The compiled body must resume in the
+        // **core** interpreter at the core instruction after the read and
+        // produce exactly the interpreter's result.
+        let source = "\
+function outer() { \
+  let x = 1; \
+  function inner(n) { \
+    var s = 0; \
+    var k = 2; \
+    for (var i = 0; i < n; i = i + 1) { \
+      var t = (s + x) * k; \
+      s = t + i; \
+      if (i === 2) x = 'z'; \
+    } \
+    return s; \
+  } \
+  var a = inner(6); \
+  var b = inner(3); \
+  return '' + a + ':' + b; \
+} \
+outer();";
+        let (expected, compiled_interp, _) = run_core_script(source, false);
+        assert_eq!(compiled_interp, 0, "the interpreter uses no core-JIT cache");
+        let (got, compiled, refused, deopts) = run_core_script_with_deopts(source, true);
+        assert_eq!(
+            compiled, 2,
+            "the inner body compiles once, then rebuilds guard-free after the deopt (refused={refused})"
+        );
+        assert_eq!(
+            deopts, 1,
+            "only the first call's read guard should fire; the rebuilt body is guard-free"
+        );
+        assert_same_value(&got, &expected);
+    }
+
+    #[test]
+    fn core_jit_probe_deopts_at_a_core_ip_and_resumes_the_core_interpreter() {
+        let _switch = opt_switch_guard();
+        let source = "var a = 1; var b = 2; var s = 0; \
+                      for (var i = 0; i < 10; i = i + 1) s = s + i * a + b; s;";
+        let (expected, compiled_interp, _) = run_core_script(source, false);
+        assert_eq!(compiled_interp, 0);
+        crate::opt::lift::CORE_PROBE_IP.store(0, Ordering::Relaxed);
+        let (got, compiled, refused, deopts) = run_core_script_with_deopts(source, true);
+        crate::opt::lift::CORE_PROBE_IP.store(u32::MAX, Ordering::Relaxed);
+        assert_eq!(
+            compiled, 1,
+            "the loop script should compile (refused={refused})"
+        );
+        assert!(deopts >= 1, "the forced core check must deopt");
         assert_same_value(&got, &expected);
     }
 

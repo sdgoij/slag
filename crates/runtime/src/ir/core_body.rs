@@ -103,14 +103,31 @@ pub struct CoreBody {
     /// and every other field is empty/none (no `steps`, `consts`, `scope` or
     /// feedback is ever read through it).
     pub carrier: Rc<CompiledBody>,
-    /// The M4-A core-JIT fast pointer for this lowered program: `0` = not yet
+    /// The core-JIT fast pointer for this lowered program: `0` = not yet
     /// consulted, `1` = known non-compilable, otherwise a `*const
-    /// JitCompiledInfo` owned by the installed core-JIT cache. The cache never
-    /// evicts in M4-A (work/lifetime admission is M4-C), so a set pointer stays
-    /// valid for the cache's lifetime; the field lives on the `CoreBody` rather
-    /// than the `Step`-indexed `CompiledBody::jit_info` so the two tiers' fast
-    /// pointers cannot overwrite each other.
+    /// JitCompiledInfo` owned by the installed core-JIT cache. The cache does
+    /// not evict live entries in M4-A (work/lifetime admission is M4-C); a
+    /// guard deopt clears this to `0` and bumps `deopt_retries`, so the next
+    /// consult rebuilds the entry guard-free. The field lives on the `CoreBody`
+    /// rather than the `Step`-indexed `CompiledBody::jit_info` so the two tiers'
+    /// fast pointers cannot overwrite each other.
     pub(crate) jit_info: Cell<usize>,
+    /// How many times a compiled core body has deopted back to the core
+    /// interpreter. A mismatch with the cache entry's retry count means the
+    /// cached code carries a speculation that already failed; the cache rebuilds
+    /// it with guards off (the core lift disables speculative read guards when
+    /// this is non-zero).
+    pub(crate) deopt_retries: Cell<u32>,
+}
+
+impl CoreBody {
+    /// The core body's deopt generation. Used by the core-JIT lift to drop
+    /// speculative guards after a deopt and by the cache to detect a stale
+    /// compiled entry.
+    #[must_use]
+    pub fn deopt_retries(&self) -> u32 {
+        self.deopt_retries.get()
+    }
 }
 
 /// A `RegExp` literal site: the pattern and flags of a `Step::RegExpLiteral`.

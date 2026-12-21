@@ -29,6 +29,8 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 mod core;
 
+#[cfg(test)]
+pub(crate) use core::CORE_PROBE_IP;
 pub use core::lift_core;
 pub(crate) use core::lift_core_with_stack;
 

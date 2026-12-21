@@ -98,6 +98,7 @@ fn imm_suffix(imm: &Imm) -> String {
                 format!(" step{step}:op{op} cnt{counter}")
             }
         }
+        Imm::CoreResume { ip, depth } => format!(" core_ip{ip} depth{depth}"),
     }
 }
 

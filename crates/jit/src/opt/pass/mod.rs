@@ -274,17 +274,22 @@ fn type_is_heap(ty: Type) -> bool {
     matches!(ty, Type::String | Type::Object | Type::Unknown)
 }
 
-/// The guard-free effect pipeline for the M4-A core-JIT lift. It runs only the
-/// Step-independent passes (the core lift emits no Step-indexed ops and no
-/// guards, so `guard`, `inline` and `scalar` are not applicable): folding,
-/// numeric narrowing, restricted frame-slot promotion, narrowing again over
-/// the promoted form, CSE, LICM, DCE, loop-counter proof, unrolling, parameter
-/// type normalization and unboxing. `compile_core` verifies the result has no
-/// guard/deopt ops before lowering, so a future pass change cannot silently
-/// introduce a deopt site the M4-A runtime cannot resume.
+/// The effect pipeline for the core-JIT lift. It runs only the Step-independent
+/// passes (the core lift emits no Step-indexed ops, so `inline` and `scalar`
+/// are not applicable): folding, numeric narrowing, read-guard pruning,
+/// restricted frame-slot promotion, narrowing again over the promoted form,
+/// CSE, LICM, DCE, loop-counter proof, unrolling, parameter type normalization
+/// and unboxing. Guards are allowed: the lift gives each one a core-instruction
+/// resume point (`Imm::CoreResume`), and `compile_core` verifies that every
+/// guard carries one before lowering.
+///
+/// The read-guard pruning pass preserves the `Imm`, so it cannot turn a core
+/// guard into a Step-indexed one; it only erases guards whose result no
+/// type-sensitive op consumes.
 pub(crate) fn run_core(func: &mut Function) -> bool {
     let folded = fold::run(func);
     let narrowed = narrow::run(func);
+    let guarded = guard_enabled() && guard::run(func);
     let promoted = mem2reg_enabled() && promote_frame_slots(func);
     let renarrowed = renarrow_enabled() && narrow::run(func);
     let cse = cse::run(func);
@@ -296,6 +301,7 @@ pub(crate) fn run_core(func: &mut Function) -> bool {
     let unboxed = unbox_enabled() && unbox::run(func);
     folded
         || narrowed
+        || guarded
         || promoted
         || renarrowed
         || cse
@@ -307,21 +313,22 @@ pub(crate) fn run_core(func: &mut Function) -> bool {
         || unboxed
 }
 
-/// Whether `func` contains a guard or deopt-only op. The M4-A core tier runs a
-/// guard-free pipeline and has no core-ip deopt resume yet; `compile_core`
-/// refuses a graph that acquires one.
-pub(crate) fn has_guard_or_deopt(func: &Function) -> bool {
+/// Whether every guard in `func` resumes in the core interpreter. The core-JIT
+/// lift emits `Imm::CoreResume` (a core instruction index); a guard carrying a
+/// `Step` index (from a lift/pass bug) cannot be resumed by the core
+/// interpreter, so `compile_core` refuses the body rather than route a core
+/// deopt into the `Step` lane.
+pub(crate) fn deopt_sites_are_core_resumable(func: &Function) -> bool {
     for b in 0..func.block_count() as u32 {
         for inst in &func.block(b).insts {
-            if matches!(
-                inst.op,
-                Op::Check | Op::GuardType | Op::GuardCallee | Op::DeoptStore
-            ) {
-                return true;
+            if matches!(inst.op, Op::Check | Op::GuardType | Op::GuardCallee)
+                && !matches!(inst.imm, Imm::CoreResume { .. })
+            {
+                return false;
             }
         }
     }
-    false
+    true
 }
 
 /// Run the pipeline without trial inlining over a single body. The resolver

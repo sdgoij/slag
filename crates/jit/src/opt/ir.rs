@@ -240,6 +240,21 @@ pub enum Imm {
         op: u32,
         counter: u32,
     },
+    /// A speculation guard in a body lifted from the fixed-width core stream:
+    /// the interpreter resumes at core instruction `ip` (unlike `Imm::Int`,
+    /// which is a `Step` index). The live operand stack at that instruction
+    /// boundary is the guard's `args[1..]` (bottom to top), mirrored into the
+    /// working region by the deopt block; promoted frame slots are flushed by
+    /// the preceding `DeoptStore` instructions. `depth` is that live operand
+    /// stack's height, recorded at lift time and checked by the lowerer against
+    /// `args[1..]` (a guard emitted after a read resumes at the *next*
+    /// instruction with the post-read stack, so the read is not re-run; a guard
+    /// emitted before an instruction resumes at that instruction with the
+    /// pre-instruction stack).
+    CoreResume {
+        ip: u32,
+        depth: u32,
+    },
 }
 
 impl PartialEq for Imm {
@@ -290,6 +305,9 @@ impl PartialEq for Imm {
                     counter: c2,
                 },
             ) => s1 == s2 && o1 == o2 && c1 == c2,
+            (Imm::CoreResume { ip: i1, depth: d1 }, Imm::CoreResume { ip: i2, depth: d2 }) => {
+                i1 == i2 && d1 == d2
+            }
             _ => false,
         }
     }

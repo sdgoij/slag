@@ -194,11 +194,12 @@ impl JitEngine {
         self.compile_counted(body, helpers).0
     }
 
-    /// Compile a lowered core body through the M4-A core-JIT tier: lift the
-    /// core instruction stream into the existing SSA IR, run the guard-free
-    /// effect pipeline, verify, and lower through `opt_lower`. Returns `None`
-    /// when the body is outside the M4-A subset or lowering declines it (the
-    /// caller keeps the core interpreter).
+    /// Compile a lowered core body through the core-JIT tier: lift the
+    /// core instruction stream into the existing SSA IR, run the effect
+    /// pipeline, verify every guard carries a core-instruction resume point,
+    /// and lower through `opt_lower`. Returns `None` when the body is outside
+    /// the M4-A subset or lowering declines it (the caller keeps the core
+    /// interpreter).
     pub(crate) fn compile_core(
         &self,
         body: &CompiledBody,
@@ -225,10 +226,10 @@ impl JitEngine {
             }
             return None;
         }
-        if crate::opt::pass::has_guard_or_deopt(&ir) {
+        if !crate::opt::pass::deopt_sites_are_core_resumable(&ir) {
             if dump_wanted() {
                 eprintln!(
-                    "core-jit declined: guard/deopt op in a guard-free M4-A body ({} instructions)",
+                    "core-jit declined: guard without a core resume point ({} instructions)",
                     core.code.len()
                 );
             }

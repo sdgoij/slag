@@ -9735,10 +9735,11 @@ pub(crate) fn run_jit_body(
 /// Run a lowered core body through the M4-A core-JIT tier when `SLAG_IR=core`
 /// and `SLAG_CORE_JIT=1` are both active and the body has a compiled core
 /// entry. Returns `Ok(Some(value))` when the compiled body completed with a
-/// return value, `Ok(None)` when there is no hook/entry (the caller runs the
-/// core interpreter from the current activation), and `Err` for an error the
-/// compiled code raised through a helper (a TDZ check, a coercing operator,
-/// ...). The caller owns the body's frame/layout, exactly like `run_core`.
+/// return value, `Ok(None)` when there is no hook/entry or a guard deopted (the
+/// caller runs the core interpreter from the current activation/ip), and `Err`
+/// for an error the compiled code raised through a helper (a TDZ check, a
+/// coercing operator, ...). The caller owns the body's frame/layout, exactly
+/// like `run_core`.
 pub(crate) fn run_core_jit_body(
     agent: &mut Agent,
     vm: &mut Vm,
@@ -9880,7 +9881,31 @@ pub(crate) fn run_core_jit_body(
         vm.stack.truncate(work_base);
         return Err(ctx.error.take().expect("a pending JIT error is present"));
     }
-    if result == DISPATCH_DEOPT || result == DISPATCH_SUSPEND {
+    if result == DISPATCH_DEOPT {
+        // A compiled core guard failed. The machine code wrote the core
+        // instruction to resume at (`Imm::CoreResume` -> `Activation::ip`) and
+        // mirrored the live operand stack into the working region, with
+        // `suspend_sp` at its live top. Restore those operands onto `vm.stack`
+        // at the working-region base and let `run_core_segment` fall through to
+        // `exec::run_core`, which resumes at `activation.ip` (never into the
+        // Step interpreter).
+        let base = vm.stack.as_ptr() as usize + work_base * std::mem::size_of::<Value>();
+        let depth = (ctx.suspend_sp as usize).saturating_sub(base) / std::mem::size_of::<Value>();
+        vm.stack.truncate(work_base + depth);
+        JIT_DEOPT_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        agent.note_jit_deopt();
+        core.deopt_retries
+            .set(core.deopt_retries.get().saturating_add(1));
+        core.jit_info.set(0);
+        if JIT_DEOPT_TRACE.load(std::sync::atomic::Ordering::Relaxed) {
+            eprintln!(
+                "core-jit-deopt ip={} depth={} site={}",
+                vm.activation.ip, depth, body.body_site
+            );
+        }
+        return Ok(None);
+    }
+    if result == DISPATCH_SUSPEND {
         vm.stack.truncate(work_base);
         return Err(JsError::new(
             ErrorKind::Error,
