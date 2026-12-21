@@ -38,9 +38,9 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use crux::Value;
 use runtime::ir::{
     ApplyKind, COMPUTED_READ_CELLS, COMPUTED_READ_INDEX_MUL, COMPUTED_READ_INDEX_SHIFT,
-    CompiledBody, CompoundRhs, ComputedReadCell, FastLoopVar, GLOBAL_CELLS, IntRhs, Intrinsic,
-    LeafOp, MEMBER_CELLS, MemberChainCell, MemberMapCell, MemberValueCell, NumRhs, RegOperand,
-    RelLimit, ScopeInfo, Step, TryFrame, is_compound_assign,
+    CompiledBody, CompoundRhs, ComputedReadCell, CoreBody, FastLoopVar, GLOBAL_CELLS, IntRhs,
+    Intrinsic, LeafOp, MEMBER_CELLS, MemberChainCell, MemberMapCell, MemberValueCell, NumRhs,
+    RegOperand, RelLimit, ScopeInfo, Step, TryFrame, is_compound_assign,
 };
 use runtime::jit::{
     ACT_BODY_CONTEXT_OFFSET, ACT_COMPLETION_IS_EMPTY_OFFSET, ACT_COMPLETION_OFFSET, ACT_IP_OFFSET,
@@ -192,6 +192,61 @@ impl JitEngine {
     /// helper that is missing from `helpers`.
     pub fn compile(&self, body: &CompiledBody, helpers: &JitHelpers) -> Option<Compiled> {
         self.compile_counted(body, helpers).0
+    }
+
+    /// Compile a lowered core body through the M4-A core-JIT tier: lift the
+    /// core instruction stream into the existing SSA IR, run the guard-free
+    /// effect pipeline, verify, and lower through `opt_lower`. Returns `None`
+    /// when the body is outside the M4-A subset or lowering declines it (the
+    /// caller keeps the core interpreter).
+    pub(crate) fn compile_core(
+        &self,
+        body: &CompiledBody,
+        core: &CoreBody,
+        helpers: &JitHelpers,
+    ) -> Option<Compiled> {
+        CURRENT_BODY_SITE.store(body.body_site, std::sync::atomic::Ordering::Relaxed);
+        let (mut ir, max_stack) = match crate::opt::lift::lift_core_with_stack(core, body) {
+            Ok(lifted) => lifted,
+            Err(reason) => {
+                if dump_wanted() {
+                    eprintln!(
+                        "core-jit lift bail: {reason:?} ({} instructions)",
+                        core.code.len()
+                    );
+                }
+                return None;
+            }
+        };
+        crate::opt::pass::run_core(&mut ir);
+        if crate::opt::verify::verify(&ir).is_err() {
+            if dump_wanted() {
+                eprintln!("core-jit verify failed ({} instructions)", core.code.len());
+            }
+            return None;
+        }
+        if crate::opt::pass::has_guard_or_deopt(&ir) {
+            if dump_wanted() {
+                eprintln!(
+                    "core-jit declined: guard/deopt op in a guard-free M4-A body ({} instructions)",
+                    core.code.len()
+                );
+            }
+            return None;
+        }
+        // One reserved working-region slot above the operand stack holds the
+        // postfix update's old numeric value (`UpdateValueWithOld`/`WorkLoad`).
+        let opt_max_stack = max_stack.max(1) + 1;
+        match crate::opt_lower::compile(&*self.isa, &ir, helpers, opt_max_stack) {
+            Some(compiled) => Some(compiled),
+            None => {
+                if dump_wanted() {
+                    eprintln!("core-jit lower declined ({} instructions)", core.code.len());
+                    eprintln!("--- core IR ---\n{}", crate::opt::print::dump(&ir));
+                }
+                None
+            }
+        }
     }
 
     /// Like [`JitEngine::compile`], but also reports whether the optimizing

@@ -42,7 +42,9 @@ pub use bytecode::*;
 pub use cells::*;
 pub(crate) use cold::StepControl;
 pub use compile::*;
-pub use core_body::CoreBodyCache;
+pub use core_body::{
+    CoreBody, CoreBodyCache, CoreModeTestGuard, SideTables, force_core_mode_for_tests,
+};
 pub use debug::*;
 pub use vm::*;
 

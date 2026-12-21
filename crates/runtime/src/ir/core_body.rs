@@ -13,7 +13,7 @@
 //! `Trace` impl.
 #![allow(dead_code)]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::OnceLock;
 
@@ -103,6 +103,14 @@ pub struct CoreBody {
     /// and every other field is empty/none (no `steps`, `consts`, `scope` or
     /// feedback is ever read through it).
     pub carrier: Rc<CompiledBody>,
+    /// The M4-A core-JIT fast pointer for this lowered program: `0` = not yet
+    /// consulted, `1` = known non-compilable, otherwise a `*const
+    /// JitCompiledInfo` owned by the installed core-JIT cache. The cache never
+    /// evicts in M4-A (work/lifetime admission is M4-C), so a set pointer stays
+    /// valid for the cache's lifetime; the field lives on the `CoreBody` rather
+    /// than the `Step`-indexed `CompiledBody::jit_info` so the two tiers' fast
+    /// pointers cannot overwrite each other.
+    pub(crate) jit_info: Cell<usize>,
 }
 
 /// A `RegExp` literal site: the pattern and flags of a `Step::RegExpLiteral`.
@@ -473,14 +481,64 @@ fn trace_leaf_op(op: &LeafOp, visit: &mut dyn FnMut(GcAny)) {
     }
 }
 
+thread_local! {
+    /// Test-only overrides for the two process-global seams. Production code
+    /// never writes them; the ordering tests set them deterministically on their
+    /// own thread without racing the `OnceLock` reads in parallel tests.
+    static CORE_MODE_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
+    static CORE_JIT_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// A scoped test override for [`core_selected`] / [`core_jit_selected`]. Its
+/// `Drop` restores the thread's previous values, so panics leave the harness
+/// clean. Production builds never construct one.
+#[doc(hidden)]
+pub struct CoreModeTestGuard {
+    previous_core: Option<bool>,
+    previous_jit: Option<bool>,
+}
+
+impl Drop for CoreModeTestGuard {
+    fn drop(&mut self) {
+        CORE_MODE_OVERRIDE.with(|cell| cell.set(self.previous_core));
+        CORE_JIT_OVERRIDE.with(|cell| cell.set(self.previous_jit));
+    }
+}
+
+/// Force the core interpreter / core JIT selection on the current thread for a
+/// test (a narrow test seam; production reads `SLAG_IR` / `SLAG_CORE_JIT` once).
+#[doc(hidden)]
+pub fn force_core_mode_for_tests(core: bool, core_jit: bool) -> CoreModeTestGuard {
+    let previous_core = CORE_MODE_OVERRIDE.with(|cell| cell.replace(Some(core)));
+    let previous_jit = CORE_JIT_OVERRIDE.with(|cell| cell.replace(Some(core_jit)));
+    CoreModeTestGuard {
+        previous_core,
+        previous_jit,
+    }
+}
+
 /// Whether the core-ISA interpreter is selected (`SLAG_IR=core`).
 ///
 /// The environment is read once into a `OnceLock`, so a body dispatch pays a
 /// single atomic load and never an `env::var` call on the hot path. Unset (or
 /// any other value) keeps the existing `Step` interpreter.
 pub(crate) fn core_selected() -> bool {
+    if let Some(override_value) = CORE_MODE_OVERRIDE.with(|cell| cell.get()) {
+        return override_value;
+    }
     static SELECTED: OnceLock<bool> = OnceLock::new();
     *SELECTED.get_or_init(|| matches!(std::env::var("SLAG_IR").as_deref(), Ok("core")))
+}
+
+/// Whether the core-ISA Cranelift tier is requested (`SLAG_CORE_JIT=1`). It is
+/// only consulted inside the core seam, so `SLAG_IR=core` alone keeps the core
+/// interpreter and the default `step` path is untouched. Read once.
+pub(crate) fn core_jit_selected() -> bool {
+    if let Some(override_value) = CORE_JIT_OVERRIDE.with(|cell| cell.get()) {
+        return override_value;
+    }
+    static SELECTED: OnceLock<bool> = OnceLock::new();
+    *SELECTED.get_or_init(|| matches!(std::env::var("SLAG_CORE_JIT").as_deref(), Ok("1")))
 }
 
 /// The initial `jit_info` mark for a compiled body. When the core seam is on the

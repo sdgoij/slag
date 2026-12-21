@@ -2247,6 +2247,10 @@ pub struct Agent {
     /// the leaf-call path before interpreting a certified body. The Drop
     /// impl frees the installed cache.
     pub jit_hook: Option<crate::jit::JitHook>,
+    /// The M4-A core-JIT hook (installed alongside `jit_hook`; shares its
+    /// cache allocation, so it has no separate drop). `None` on the default
+    /// `step` path and in tests that install only the Step hook.
+    pub core_jit_hook: Option<crate::jit::CoreJitHook>,
     /// The number of compiled JIT bodies currently executing on the native
     /// stack. The recursion guard for the JIT's private per-call frame
     /// buffers (`runtime::jit::MAX_JIT_DEPTH`), and the cache's in-flight
@@ -3105,6 +3109,7 @@ impl Agent {
             construct_property_patterns: Box::new(std::array::from_fn(|_| None)),
             collection_observers: RefCell::new(Vec::new()),
             jit_hook: None,
+            core_jit_hook: None,
             jit_depth: 0,
             deopt_count: std::cell::Cell::new(0),
             debug_attached: std::cell::Cell::new(false),

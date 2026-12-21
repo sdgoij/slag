@@ -27,6 +27,11 @@
 
 use std::sync::atomic::{AtomicU8, Ordering};
 
+mod core;
+
+pub use core::lift_core;
+pub(crate) use core::lift_core_with_stack;
+
 use crate::opt::builder::Builder;
 use crate::opt::ir::{BlockId, Effects, Function, Heap, Imm, Op, Term, Type, ValueId};
 use syntax::ast::{AssignOp, BinaryOp, UnaryOp, UpdateOp};
@@ -920,7 +925,7 @@ enum TermRec {
 
 /// The arguments a predecessor passes into `target`: its stack, or nothing
 /// when the target has a single predecessor and therefore no parameters.
-fn edge_args(func: &Function, target: BlockId, stack: &[ValueId]) -> Vec<ValueId> {
+pub(super) fn edge_args(func: &Function, target: BlockId, stack: &[ValueId]) -> Vec<ValueId> {
     if func.block(target).params.is_empty() {
         Vec::new()
     } else {
@@ -2254,7 +2259,7 @@ fn emit_step(
 
 /// A TDZ guard on `slot`: throw a `ReferenceError` when the slot still holds
 /// the uninitialized marker. Mirrors the per-step lowerer's `emit_tdz_check`.
-fn emit_tdz_check(builder: &mut Builder, block: BlockId, slot: usize) {
+pub(super) fn emit_tdz_check(builder: &mut Builder, block: BlockId, slot: usize) {
     builder.emit_void(
         block,
         Op::TdzCheck,
@@ -2266,7 +2271,7 @@ fn emit_tdz_check(builder: &mut Builder, block: BlockId, slot: usize) {
 
 /// A frame-slot load / store and a numeric constant, the building blocks of the
 /// fused-loop and register-body lowering.
-fn emit_frame_load(builder: &mut Builder, block: BlockId, slot: usize) -> ValueId {
+pub(super) fn emit_frame_load(builder: &mut Builder, block: BlockId, slot: usize) -> ValueId {
     builder.emit(
         block,
         Op::FrameLoad,
@@ -2277,7 +2282,7 @@ fn emit_frame_load(builder: &mut Builder, block: BlockId, slot: usize) -> ValueI
     )
 }
 
-fn emit_frame_store(builder: &mut Builder, block: BlockId, slot: usize, value: ValueId) {
+pub(super) fn emit_frame_store(builder: &mut Builder, block: BlockId, slot: usize, value: ValueId) {
     builder.emit_void(
         block,
         Op::FrameStore,
@@ -3127,7 +3132,7 @@ fn emit_binary(
     Ok(())
 }
 
-fn constant(value: &crux::Value) -> Result<(Imm, Type), Unsupported> {
+pub(super) fn constant(value: &crux::Value) -> Result<(Imm, Type), Unsupported> {
     if let Some(n) = value.as_number() {
         return Ok((Imm::Float(n), Type::Number));
     }
@@ -3150,7 +3155,7 @@ fn constant(value: &crux::Value) -> Result<(Imm, Type), Unsupported> {
     Err(Unsupported::step("Push"))
 }
 
-fn binary_op(op: BinaryOp) -> Result<Op, Unsupported> {
+pub(super) fn binary_op(op: BinaryOp) -> Result<Op, Unsupported> {
     Ok(match op {
         BinaryOp::Exp => Op::Pow,
         BinaryOp::Mul => Op::Mul,
@@ -3178,7 +3183,7 @@ fn binary_op(op: BinaryOp) -> Result<Op, Unsupported> {
     })
 }
 
-fn unary_op(op: UnaryOp) -> Result<Op, Unsupported> {
+pub(super) fn unary_op(op: UnaryOp) -> Result<Op, Unsupported> {
     Ok(match op {
         UnaryOp::Plus => Op::ToNumber,
         UnaryOp::Minus => Op::Neg,
@@ -3190,7 +3195,7 @@ fn unary_op(op: UnaryOp) -> Result<Op, Unsupported> {
     })
 }
 
-fn binary_type(op: Op) -> Type {
+pub(super) fn binary_type(op: Op) -> Type {
     match op {
         Op::Eq | Op::StrictEq | Op::Lt | Op::Le | Op::Gt | Op::Ge => Type::Bool,
         Op::BitAnd | Op::BitOr | Op::BitXor | Op::Shl | Op::Shr => Type::Int,
@@ -3203,7 +3208,7 @@ fn binary_type(op: Op) -> Type {
     }
 }
 
-fn unary_type(op: Op) -> Type {
+pub(super) fn unary_type(op: Op) -> Type {
     match op {
         Op::Not => Type::Bool,
         Op::BitNot => Type::Int,

@@ -99,6 +99,27 @@ pub struct JitHook {
     pub helpers: *const JitSlowPaths,
 }
 
+/// The M4-A core-JIT hook: a separate bridge because the core cache is keyed by
+/// the lowered [`CoreBody`](crate::ir::CoreBody), not the `Step`-indexed
+/// `CompiledBody::jit_info`. It shares the installed `JitCache` allocation with
+/// [`JitHook`] (whose `drop_cache` owns the free) and the same helper table.
+#[derive(Clone, Copy)]
+pub struct CoreJitHook {
+    /// The installed cache (owned by `JitHook::drop_cache`).
+    pub cache: *mut c_void,
+    /// Look up (and compile on first entry) a lowered core body. `core` points
+    /// at the caller's `Rc<CoreBody>`; `body` at the live `CompiledBody` (the
+    /// compile reads its scope/layout, and the cache does not retain it).
+    pub lookup_core: unsafe extern "C" fn(
+        cache: *mut c_void,
+        core: *const c_void,
+        body: *const c_void,
+        in_flight: bool,
+    ) -> *const c_void,
+    /// The slow-path helper table (shared with [`JitHook::helpers`]).
+    pub helpers: *const JitSlowPaths,
+}
+
 /// The per-call leaf-inline descriptor the compiled `CallFast`/`CallFastSlot`
 /// probe writes (Cut 37): the machine code reads the leaf's entry and frame
 /// layout from here after the probe accepts, then calls the entry directly
@@ -9709,6 +9730,165 @@ pub(crate) fn run_jit_body(
     }
     vm.stack.truncate(work_base);
     Ok(JitRunOutcome::Value(Value::from_bits(result)))
+}
+
+/// Run a lowered core body through the M4-A core-JIT tier when `SLAG_IR=core`
+/// and `SLAG_CORE_JIT=1` are both active and the body has a compiled core
+/// entry. Returns `Ok(Some(value))` when the compiled body completed with a
+/// return value, `Ok(None)` when there is no hook/entry (the caller runs the
+/// core interpreter from the current activation), and `Err` for an error the
+/// compiled code raised through a helper (a TDZ check, a coercing operator,
+/// ...). The caller owns the body's frame/layout, exactly like `run_core`.
+pub(crate) fn run_core_jit_body(
+    agent: &mut Agent,
+    vm: &mut Vm,
+    body: &CompiledBody,
+    core: &std::rc::Rc<crate::ir::CoreBody>,
+) -> Result<Option<Value>, JsError> {
+    let Some(hook) = agent.core_jit_hook else {
+        return Ok(None);
+    };
+    if agent.debug_attached.get() || agent.jit_depth >= MAX_JIT_DEPTH {
+        return Ok(None);
+    }
+    if agent.jit_depth == 0 {
+        agent.leaf_gen = agent.leaf_gen.wrapping_add(1);
+    }
+    crate::stack::enter_js()?;
+    let known = core.jit_info.get();
+    let info_ptr = if known > 1 {
+        known as *const JitCompiledInfo
+    } else if known == 0 {
+        // SAFETY: `core` and `body` are borrowed by the caller for the duration
+        // of this call; the cache clones the `Rc<CoreBody>` (keeping the lowered
+        // program alive) and reads `body` only while compiling.
+        let ptr = unsafe {
+            (hook.lookup_core)(
+                hook.cache,
+                core as *const std::rc::Rc<crate::ir::CoreBody> as *const c_void,
+                body as *const CompiledBody as *const c_void,
+                agent.jit_depth > 0,
+            )
+        };
+        if ptr.is_null() {
+            core.jit_info.set(1);
+            return Ok(None);
+        }
+        core.jit_info.set(ptr as usize);
+        ptr as *const JitCompiledInfo
+    } else {
+        return Ok(None);
+    };
+    // SAFETY: the cache never evicts M4-A core entries while its hook is
+    // installed, so the pointer into the cache's `Rc<Compiled>` stays live.
+    let info = unsafe { &*info_ptr };
+    vm.check_value_stack(body.max_stack.max(info.stack_usage))?;
+    // SAFETY: `info.entry` is a code pointer the cache owns; a function pointer
+    // is pointer-sized, so the integer cast is exact.
+    let entry: JitEntry = unsafe { std::mem::transmute(info.entry) };
+    let global = vm.global_object(agent)?;
+    let globals_unshadowed = {
+        let current = agent.running_context()?.lexical_environment;
+        Vm::global_reads_are_unshadowed(current, &body.ident_names)
+    };
+    let realm = RealmSnapshot::capture(agent);
+    let (apply_builtin_bits, call_builtin_bits) = if body.has_call_apply {
+        (realm.realm_apply_bits, realm.realm_call_bits)
+    } else {
+        (0, 0)
+    };
+    let intrinsic_bits = if body.has_call_intrinsic {
+        realm.realm_intrinsic_bits
+    } else {
+        ZERO_INTRINSIC_BITS.as_ptr()
+    };
+    let lane_stats_on = lane_stats::on();
+    let body_stats_on = body_stats::on();
+    let work_len = info.stack_usage + JIT_STACK_SLACK + JIT_INLINE_HEADROOM;
+    let work_base = vm.stack.len();
+    vm.stack.resize(work_base + work_len, Value::Undefined);
+    vm.stack
+        .reserve(vm.stack_cap.saturating_sub(vm.stack.len()));
+    // Derive the frame pointer after the reserve: the reserve can reallocate
+    // `vm.stack`, and a carved frame addresses a segment of it.
+    let frame_ptr = vm.frame_ptr() as *mut c_void;
+    let work_ptr = unsafe { vm.stack.as_mut_ptr().add(work_base) } as *mut c_void;
+    let activation = vm.activation_ptr();
+    let mut ctx = JitCallContext {
+        pending: false,
+        error: none_jit_error(),
+        agent: agent as *mut Agent,
+        vm: vm as *mut Vm,
+        activation,
+        global_object: global.as_ptr() as *mut c_void,
+        global_value_cells: agent.roots.global_value_cell_base(),
+        member_value_cells: agent.roots.member_value_cell_base(),
+        computed_read_cells: agent.roots.computed_read_cell_base(),
+        member_map_cells: agent.member_map_cells.as_ptr() as *mut c_void,
+        member_chain_cells: agent.member_chain_cells.as_mut_ptr() as *mut c_void,
+        member_chain_map_cells: agent.member_chain_map_cells.as_mut_ptr() as *mut c_void,
+        globals_unshadowed,
+        buf_end: (work_ptr as usize + work_len * std::mem::size_of::<Value>()) as *mut c_void,
+        leaf_epoch: 0,
+        leaf_records: agent.leaf_records.as_mut_ptr(),
+        member_read_records: agent.member_read_records.as_mut_ptr(),
+        member_store_records: agent.member_store_records.as_mut_ptr(),
+        leaf_gen: agent.leaf_gen,
+        body: body as *const CompiledBody,
+        tail: false,
+        current_function: vm
+            .activation
+            .current_function
+            .map(|value| value.bits())
+            .unwrap_or(0),
+        self_entry: 0,
+        self_stack_usage: info.stack_usage as u64,
+        self_inline_ok: false,
+        apply_builtin_bits,
+        call_builtin_bits,
+        intrinsic_bits,
+        string_prototype_bits: realm.realm_string_bits,
+        dispatch_value: 0,
+        suspension: None,
+        suspend_sp: 0,
+        global_bits: Value::Object(global).bits(),
+        resume_kind: 0,
+        resume_ip: 0,
+        reg_resume: 0,
+        resume_sp: 0,
+        resume_value: 0,
+        gc_ticks: JIT_GC_PROBE_INTERVAL,
+        alloc_count: crux::heap::alloc_counter_ptr(),
+        spec_step: u64::MAX,
+        realm_intrinsic_bits: realm.realm_intrinsic_bits,
+        realm_apply_bits: realm.realm_apply_bits,
+        realm_call_bits: realm.realm_call_bits,
+        realm_string_bits: realm.realm_string_bits,
+        lane_stats_on,
+        body_stats_on,
+    };
+    agent.jit_depth += 1;
+    let result = crate::ir::with_jit_run(vm, body, || unsafe {
+        (entry)(
+            frame_ptr,
+            work_ptr,
+            (&mut ctx as *mut JitCallContext) as *mut c_void,
+        )
+    });
+    agent.jit_depth -= 1;
+    if ctx.pending {
+        vm.stack.truncate(work_base);
+        return Err(ctx.error.take().expect("a pending JIT error is present"));
+    }
+    if result == DISPATCH_DEOPT || result == DISPATCH_SUSPEND {
+        vm.stack.truncate(work_base);
+        return Err(JsError::new(
+            ErrorKind::Error,
+            "core JIT produced a dispatch sentinel the M4-A backend cannot resume".into(),
+        ));
+    }
+    vm.stack.truncate(work_base);
+    Ok(Some(Value::from_bits(result)))
 }
 
 /// The body-identity fields the deopt trace prints. A `CompiledBody` has no

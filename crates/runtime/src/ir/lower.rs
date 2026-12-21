@@ -223,6 +223,7 @@ pub fn lower_body(body: &CompiledBody) -> CoreBody {
         side: lower.side,
         handlers,
         carrier,
+        jit_info: std::cell::Cell::new(0),
     }
 }
 

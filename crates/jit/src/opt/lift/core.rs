@@ -1,0 +1,1122 @@
+//! The M4-A lift from the fixed-width core instruction stream into the SSA IR.
+//!
+//! The core ISA is de-fused compared with the `Step` stream, so a core
+//! instruction's operands are already final: pool indices address
+//! [`CoreBody::consts`], side-table indices address [`runtime::ir::SideTables`],
+//! and jump displacements are resolved by [`Inst::jump_target`]. This lift
+//! covers the whole-body straight-line/loop subset only:
+//!
+//! * constants and operand-stack ops, frame and context slots, numeric
+//!   unary/binary/compare/update ops, branches and fused comparison tests,
+//!   `Switch`, `Completion` set/reset/normalize, `Return`/`ReturnUndefined`,
+//!   `Nop`, scalar globals (`LoadGlobal`/`StoreGlobal` a=0) and `typeof` of a
+//!   value;
+//! * every other op (calls, constructs, members, handlers, suspension,
+//!   loops' register programs, destructuring, classes, super, private names,
+//!   reference machinery, ...) refuses the body so it stays on `run_core`.
+//!
+//! The lift is guard-free: it emits no `Check`/`GuardType`/`GuardCallee`/
+//! `DeoptStore`, and the M4-A pass pipeline is the guard-free subset in
+//! `opt::pass::run_core`. `compile_core` verifies that invariant before
+//! lowering, so a guard that would need core-ip deopt resume can never reach
+//! compiled code.
+
+use runtime::ir::isa::{Inst, NONE_B, Op as CoreOp};
+use runtime::ir::{CompiledBody, CompoundRhs, CoreBody, RelLimit, ScopeInfo};
+use syntax::ast::{BinaryOp, UnaryOp, UpdateOp};
+
+use super::{
+    Unsupported, binary_op, binary_type, constant, edge_args, emit_frame_load, emit_frame_store,
+    emit_tdz_check, unary_op, unary_type,
+};
+use crate::opt::builder::Builder;
+use crate::opt::ir::{BlockId, Effects, Function, Imm, Op, Term, Type, ValueId};
+
+/// Lift a core body into the SSA IR, returning the function and its maximum
+/// operand-stack depth (in slots) for the compiled working area. The public
+/// [`lift_core`] wrapper drops the stack size.
+pub(crate) fn lift_core_with_stack(
+    core: &CoreBody,
+    body: &CompiledBody,
+) -> Result<(Function, usize), Unsupported> {
+    let scope = body.scope.as_ref().ok_or(Unsupported::Uncertified)?;
+    if !body.handlers.is_empty() || !core.handlers.is_empty() {
+        return Err(core_refusal("handlers"));
+    }
+    if body.reg_ops.is_some() {
+        return Err(core_refusal("reg_ops"));
+    }
+    if body.leaf_ops.is_some() {
+        return Err(core_refusal("leaf_ops"));
+    }
+    let code = &core.code;
+    let n = code.len();
+    if n == 0 {
+        return Err(Unsupported::NoReturn);
+    }
+
+    // Reachability and per-instruction validation. Only reachable instructions
+    // need to be in the supported subset: a dead tail after an unconditional
+    // transfer cannot run, so its op set is irrelevant.
+    let mut reachable = vec![false; n];
+    let mut infos: Vec<Option<InstrInfo>> = vec![None; n];
+    let mut work = vec![0usize];
+    reachable[0] = true;
+    while let Some(at) = work.pop() {
+        let info = analyze_inst(code[at], core, at, n, scope)?;
+        let mut push = |succ: usize| {
+            if succ == n {
+                return;
+            }
+            if !reachable[succ] {
+                reachable[succ] = true;
+                work.push(succ);
+            }
+        };
+        match info.flow {
+            Flow::Next => push(at + 1),
+            Flow::Jump(target) => push(target),
+            Flow::Branch {
+                target,
+                fallthrough,
+            } => {
+                push(target);
+                push(fallthrough);
+            }
+            Flow::Stop => {}
+        }
+        infos[at] = Some(info);
+    }
+
+    // Block starts: the entry, every branch/jump target (including the
+    // synthetic end block `n`), and every conditional's fall-through.
+    let mut starts = vec![false; n + 1];
+    starts[0] = true;
+    for at in 0..n {
+        if !reachable[at] {
+            continue;
+        }
+        let info = infos[at].as_ref().ok_or(Unsupported::Invalid)?;
+        match info.flow {
+            Flow::Next => {}
+            Flow::Jump(target) | Flow::Branch { target, .. } => {
+                starts[target] = true;
+            }
+            Flow::Stop => {}
+        }
+        if let Flow::Branch { fallthrough, .. } = info.flow {
+            starts[fallthrough] = true;
+        }
+    }
+    let block_starts: Vec<usize> = (0..=n).filter(|&at| starts[at]).collect();
+    let nb = block_starts.len();
+    let mut block_of = vec![usize::MAX; n + 1];
+    for (bi, &start) in block_starts.iter().enumerate() {
+        block_of[start] = bi;
+    }
+    let ends: Vec<usize> = (0..nb)
+        .map(|bi| block_starts.get(bi + 1).copied().unwrap_or(n))
+        .collect();
+    let terms: Vec<Option<usize>> = (0..nb)
+        .map(|bi| {
+            let start = block_starts[bi];
+            let end = ends[bi];
+            (start..end).find(|&at| {
+                infos
+                    .get(at)
+                    .and_then(|info| info.as_ref())
+                    .is_some_and(|info| !matches!(info.flow, Flow::Next))
+            })
+        })
+        .collect();
+
+    let mut succs: Vec<Vec<usize>> = Vec::with_capacity(nb);
+    for bi in 0..nb {
+        let mut row = Vec::new();
+        if let Some(ti) = terms[bi] {
+            let info = infos[ti].as_ref().ok_or(Unsupported::Invalid)?;
+            match info.flow {
+                Flow::Jump(target) => row.push(block_of[target]),
+                Flow::Branch {
+                    target,
+                    fallthrough,
+                } => {
+                    row.push(block_of[target]);
+                    row.push(block_of[fallthrough]);
+                }
+                Flow::Stop => {}
+                Flow::Next => return Err(Unsupported::Invalid),
+            }
+        } else if ends[bi] < n {
+            row.push(block_of[ends[bi]]);
+        }
+        if row.contains(&usize::MAX) {
+            return Err(Unsupported::Malformed("jump to a non-block start"));
+        }
+        succs.push(row);
+    }
+
+    let (depths, max_stack) = stack_depths(core, &infos, &block_starts, &ends, &terms, &succs, n)?;
+
+    let mut func = Function::new();
+    for slot in 0..scope.arity {
+        func.push_extern_slot(slot as u32);
+    }
+    if let Some(slot) = scope.this_slot {
+        func.push_extern_slot(slot as u32);
+    }
+    if let Some(slot) = scope.arguments_slot {
+        func.push_extern_slot(slot as u32);
+    }
+    for _ in 1..nb {
+        func.push_block();
+    }
+    let mut builder = Builder::new(&mut func);
+    for (bi, &depth) in depths.iter().enumerate().skip(1) {
+        for _ in 0..depth {
+            builder.param(bi as BlockId, Type::Unknown);
+        }
+    }
+
+    for bi in 0..nb {
+        let block = bi as BlockId;
+        let mut stack: Vec<ValueId> = builder.func().block(block).params.clone();
+        let start = block_starts[bi];
+        let end = ends[bi];
+        let term_idx = terms[bi];
+        let emit_end = term_idx.unwrap_or(end);
+        for &inst in &code[start..emit_end] {
+            emit_core_inst(&mut builder, block, inst, core, scope, &mut stack)?;
+        }
+        match term_idx {
+            Some(ti) => emit_core_term(
+                &mut builder,
+                block,
+                code[ti],
+                core,
+                &block_of,
+                &mut stack,
+                ti,
+            )?,
+            None => {
+                if end >= n {
+                    builder.term(block, Term::Return(None));
+                } else {
+                    let target = block_of[end] as BlockId;
+                    let args = edge_args(builder.func(), target, &stack);
+                    builder.term(block, Term::Jump { target, args });
+                }
+            }
+        }
+    }
+
+    if crate::opt::verify::verify(&func).is_err() {
+        return Err(Unsupported::Invalid);
+    }
+    Ok((func, max_stack))
+}
+
+/// Lift a core body into the SSA IR.
+pub fn lift_core(core: &CoreBody, body: &CompiledBody) -> Result<Function, Unsupported> {
+    lift_core_with_stack(core, body).map(|(func, _)| func)
+}
+
+fn core_refusal(what: &str) -> Unsupported {
+    Unsupported::Step(format!("core:{what}"))
+}
+
+fn bail(op: CoreOp) -> Unsupported {
+    Unsupported::Step(format!("core:{op:?}"))
+}
+
+#[derive(Clone, Copy)]
+enum Flow {
+    Next,
+    Jump(usize),
+    Branch { target: usize, fallthrough: usize },
+    Stop,
+}
+
+#[derive(Clone, Copy)]
+struct InstrInfo {
+    delta: i32,
+    flow: Flow,
+}
+
+fn slot_of(inst: Inst, scope: &ScopeInfo) -> Result<usize, Unsupported> {
+    let slot = inst.b() as usize;
+    if slot >= scope.frame_size {
+        return Err(Unsupported::Malformed("core frame slot out of range"));
+    }
+    Ok(slot)
+}
+
+fn core_binary(code: u8) -> Option<BinaryOp> {
+    Some(match code {
+        0 => BinaryOp::Exp,
+        1 => BinaryOp::Mul,
+        2 => BinaryOp::Div,
+        3 => BinaryOp::Rem,
+        4 => BinaryOp::Add,
+        5 => BinaryOp::Sub,
+        6 => BinaryOp::LeftShift,
+        7 => BinaryOp::RightShift,
+        8 => BinaryOp::UnsignedRightShift,
+        9 => BinaryOp::LessThan,
+        10 => BinaryOp::GreaterThan,
+        11 => BinaryOp::LessEqual,
+        12 => BinaryOp::GreaterEqual,
+        13 => BinaryOp::In,
+        14 => BinaryOp::Instanceof,
+        15 => BinaryOp::Equal,
+        16 => BinaryOp::NotEqual,
+        17 => BinaryOp::StrictEqual,
+        18 => BinaryOp::StrictNotEqual,
+        19 => BinaryOp::BitAnd,
+        20 => BinaryOp::BitXor,
+        21 => BinaryOp::BitOr,
+        _ => return None,
+    })
+}
+
+fn binary_op_for(inst: Inst) -> Result<BinaryOp, Unsupported> {
+    let op = core_binary(inst.a()).ok_or(Unsupported::Malformed("core binary op"))?;
+    if matches!(op, BinaryOp::In | BinaryOp::Instanceof) {
+        return Err(Unsupported::Step(format!("core:{op:?}")));
+    }
+    Ok(op)
+}
+
+fn analyze_inst(
+    inst: Inst,
+    core: &CoreBody,
+    at: usize,
+    n: usize,
+    scope: &ScopeInfo,
+) -> Result<InstrInfo, Unsupported> {
+    let op = inst.op();
+    let target = || -> Result<usize, Unsupported> {
+        let target = inst.jump_target(at);
+        if target > n {
+            Err(Unsupported::Malformed("jump out of range"))
+        } else {
+            Ok(target)
+        }
+    };
+    let branch = |target: usize| -> Result<InstrInfo, Unsupported> {
+        if at + 1 > n {
+            return Err(Unsupported::Malformed("conditional with no fall-through"));
+        }
+        Ok(InstrInfo {
+            delta: 0,
+            flow: Flow::Branch {
+                target,
+                fallthrough: at + 1,
+            },
+        })
+    };
+    let next = |delta: i32| InstrInfo {
+        delta,
+        flow: Flow::Next,
+    };
+    Ok(match op {
+        CoreOp::Const => {
+            if inst.imm() as usize >= core.consts.len() {
+                return Err(Unsupported::Malformed("core const index out of range"));
+            }
+            next(1)
+        }
+        CoreOp::Pop => next(-1),
+        CoreOp::Dup => next(1),
+        CoreOp::Dup2 => next(2),
+        CoreOp::LoadLocal => {
+            slot_of(inst, scope)?;
+            next(1)
+        }
+        CoreOp::StoreLocal | CoreOp::InitLocal => {
+            slot_of(inst, scope)?;
+            next(-1)
+        }
+        CoreOp::IncLocal => {
+            slot_of(inst, scope)?;
+            next(0)
+        }
+        CoreOp::LoadContext => next(1),
+        CoreOp::StoreContext | CoreOp::InitContext => next(-1),
+        CoreOp::LoadGlobal => {
+            if inst.a() != 0 {
+                return Err(bail(op));
+            }
+            next(1)
+        }
+        CoreOp::StoreGlobal => {
+            if inst.a() != 0 {
+                return Err(bail(op));
+            }
+            next(-1)
+        }
+        CoreOp::Unary => {
+            if !(3..=6).contains(&inst.a()) {
+                return Err(bail(op));
+            }
+            next(0)
+        }
+        CoreOp::Binary => {
+            if inst.b() == NONE_B {
+                let rhs = core
+                    .side
+                    .compound_rhs
+                    .get(inst.imm() as usize)
+                    .ok_or(Unsupported::Malformed("core compound rhs out of range"))?;
+                if matches!(rhs, CompoundRhs::Counter) {
+                    return Err(bail(op));
+                }
+            }
+            binary_op_for(inst)?;
+            if inst.b() == NONE_B {
+                next(0)
+            } else {
+                next(-1)
+            }
+        }
+        CoreOp::BinaryImm => {
+            if inst.imm() as usize >= core.consts.len() {
+                return Err(Unsupported::Malformed("core const index out of range"));
+            }
+            binary_op_for(inst)?;
+            next(0)
+        }
+        CoreOp::Compare => {
+            binary_op_for(inst)?;
+            next(-1)
+        }
+        CoreOp::IncDec => {
+            if inst.a() & !3 != 0 {
+                return Err(bail(op));
+            }
+            slot_of(inst, scope)?;
+            next(1)
+        }
+        CoreOp::UpdateValue => {
+            if inst.a() & !3 != 0 {
+                return Err(bail(op));
+            }
+            next(1)
+        }
+        CoreOp::Jump => InstrInfo {
+            delta: 0,
+            flow: Flow::Jump(target()?),
+        },
+        CoreOp::JumpIfTrue => branch(target()?)?,
+        CoreOp::JumpIfFalse if inst.a() == 0 => {
+            let mut info = branch(target()?)?;
+            info.delta = -1;
+            info
+        }
+        CoreOp::JumpIfFalse => return Err(bail(op)),
+        CoreOp::JumpIfTrueKeep | CoreOp::JumpIfFalseKeep => branch(target()?)?,
+        CoreOp::JumpIfCompare => {
+            binary_op_for(inst)?;
+            if core.side.rel_limits.get(inst.b() as usize).is_none() {
+                return Err(Unsupported::Malformed("core relational limit out of range"));
+            }
+            let mut info = branch(target()?)?;
+            info.delta = -1;
+            info
+        }
+        CoreOp::JumpIfCompareImm => {
+            binary_op_for(inst)?;
+            if inst.b() as usize >= core.consts.len() {
+                return Err(Unsupported::Malformed("core const index out of range"));
+            }
+            let mut info = branch(target()?)?;
+            info.delta = -1;
+            info
+        }
+        CoreOp::Switch => match inst.a() {
+            0 => next(-1),
+            1 => {
+                let target = inst.imm() as usize;
+                if target > n {
+                    return Err(Unsupported::Malformed("switch target out of range"));
+                }
+                let mut info = branch(target)?;
+                info.delta = -1;
+                info
+            }
+            _ => return Err(bail(op)),
+        },
+        CoreOp::Completion if inst.a() <= 2 => next(if inst.a() == 0 { -1 } else { 0 }),
+        CoreOp::Completion => return Err(bail(op)),
+        CoreOp::Return => InstrInfo {
+            delta: -1,
+            flow: Flow::Stop,
+        },
+        CoreOp::ReturnUndefined => InstrInfo {
+            delta: 0,
+            flow: Flow::Stop,
+        },
+        CoreOp::Nop => next(0),
+        CoreOp::Typeof if inst.a() == 0 => next(0),
+        _ => return Err(bail(op)),
+    })
+}
+
+fn stack_depths(
+    _core: &CoreBody,
+    infos: &[Option<InstrInfo>],
+    block_starts: &[usize],
+    ends: &[usize],
+    terms: &[Option<usize>],
+    succs: &[Vec<usize>],
+    n: usize,
+) -> Result<(Vec<usize>, usize), Unsupported> {
+    let nb = block_starts.len();
+    let mut depth: Vec<Option<i32>> = vec![None; nb];
+    depth[0] = Some(0);
+    loop {
+        let mut changed = false;
+        for bi in 0..nb {
+            let Some(entry) = depth[bi] else {
+                continue;
+            };
+            let start = block_starts[bi];
+            let end = ends[bi];
+            let end_excl = terms[bi].map(|ti| ti + 1).unwrap_or(end);
+            let mut after = entry;
+            for at in start..end_excl {
+                let info =
+                    infos
+                        .get(at)
+                        .and_then(|info| info.as_ref())
+                        .ok_or(Unsupported::Malformed(
+                            "unreachable core instruction in a block",
+                        ))?;
+                after += info.delta;
+                if after < 0 {
+                    return Err(Unsupported::Malformed("core stack underflow"));
+                }
+            }
+            if end_excl > n {
+                return Err(Unsupported::Malformed(
+                    "block extends past the core program",
+                ));
+            }
+            for &succ in &succs[bi] {
+                match depth[succ] {
+                    Some(existing) if existing != after => {
+                        return Err(Unsupported::Malformed(
+                            "core stack depth mismatch at a join",
+                        ));
+                    }
+                    Some(_) => {}
+                    None => {
+                        depth[succ] = Some(after);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut out = Vec::with_capacity(nb);
+    let mut max_stack = 0usize;
+    for bi in 0..nb {
+        let entry = depth[bi].ok_or(Unsupported::Malformed("unreachable core block"))?;
+        out.push(entry as usize);
+        max_stack = max_stack.max(entry.max(0) as usize);
+        let start = block_starts[bi];
+        let end = ends[bi];
+        let end_excl = terms[bi].map(|ti| ti + 1).unwrap_or(end);
+        let mut current = entry;
+        for at in start..end_excl {
+            let info =
+                infos
+                    .get(at)
+                    .and_then(|info| info.as_ref())
+                    .ok_or(Unsupported::Malformed(
+                        "unreachable core instruction in a block",
+                    ))?;
+            current += info.delta;
+            max_stack = max_stack.max(current.max(0) as usize);
+        }
+    }
+    Ok((out, max_stack))
+}
+
+fn emit_const_value(
+    builder: &mut Builder<'_>,
+    block: BlockId,
+    value: &crux::Value,
+) -> Result<ValueId, Unsupported> {
+    let (imm, ty) = constant(value)?;
+    Ok(builder.emit(block, Op::Const, &[], ty, Effects::pure(), imm))
+}
+
+fn emit_core_binary(
+    builder: &mut Builder<'_>,
+    block: BlockId,
+    op: BinaryOp,
+    left: ValueId,
+    right: ValueId,
+) -> Result<ValueId, Unsupported> {
+    let (ir_op, negate) = match op {
+        BinaryOp::NotEqual => (Op::Eq, true),
+        BinaryOp::StrictNotEqual => (Op::StrictEq, true),
+        other => (binary_op(other)?, false),
+    };
+    let value = builder.emit(
+        block,
+        ir_op,
+        &[left, right],
+        binary_type(ir_op),
+        ir_op.default_effects(),
+        Imm::None,
+    );
+    if negate {
+        Ok(builder.emit(
+            block,
+            Op::Not,
+            &[value],
+            Type::Bool,
+            Op::Not.default_effects(),
+            Imm::None,
+        ))
+    } else {
+        Ok(value)
+    }
+}
+
+fn emit_limit_or_rhs(
+    builder: &mut Builder<'_>,
+    block: BlockId,
+    rhs: &RelLimit,
+) -> Result<ValueId, Unsupported> {
+    Ok(match rhs {
+        RelLimit::Imm(number) => builder.emit(
+            block,
+            Op::Const,
+            &[],
+            Type::Number,
+            Effects::pure(),
+            Imm::Float(*number),
+        ),
+        RelLimit::Slot(slot) => emit_frame_load(builder, block, *slot),
+        RelLimit::Global(name) => builder.emit(
+            block,
+            Op::GlobalLoad,
+            &[],
+            Type::Unknown,
+            Effects::call(),
+            Imm::Atom(*name),
+        ),
+    })
+}
+
+fn emit_compound_rhs(
+    builder: &mut Builder<'_>,
+    block: BlockId,
+    rhs: &CompoundRhs,
+) -> Result<ValueId, Unsupported> {
+    Ok(match rhs {
+        CompoundRhs::Imm(number) => builder.emit(
+            block,
+            Op::Const,
+            &[],
+            Type::Number,
+            Effects::pure(),
+            Imm::Float(*number),
+        ),
+        CompoundRhs::Slot(slot) => emit_frame_load(builder, block, *slot),
+        CompoundRhs::Global(name) => builder.emit(
+            block,
+            Op::GlobalLoad,
+            &[],
+            Type::Unknown,
+            Effects::call(),
+            Imm::Atom(*name),
+        ),
+        CompoundRhs::Counter => return Err(Unsupported::Step("core:CompoundRhsCounter".into())),
+    })
+}
+
+fn emit_core_inst(
+    builder: &mut Builder<'_>,
+    block: BlockId,
+    inst: Inst,
+    core: &CoreBody,
+    scope: &ScopeInfo,
+    stack: &mut Vec<ValueId>,
+) -> Result<(), Unsupported> {
+    let pop = |stack: &mut Vec<ValueId>| stack.pop().ok_or(Unsupported::Stack);
+    let tdz_slot = |slot: usize| scope.tdz_store.get(slot).copied().unwrap_or(false);
+    match inst.op() {
+        CoreOp::Const => {
+            let value = core
+                .consts
+                .get(inst.imm() as usize)
+                .ok_or(Unsupported::Malformed("core const index out of range"))?;
+            let v = emit_const_value(builder, block, value)?;
+            stack.push(v);
+        }
+        CoreOp::Pop => {
+            pop(stack)?;
+        }
+        CoreOp::Dup => {
+            let top = *stack.last().ok_or(Unsupported::Stack)?;
+            stack.push(top);
+        }
+        CoreOp::Dup2 => {
+            if stack.len() < 2 {
+                return Err(Unsupported::Stack);
+            }
+            let a = stack[stack.len() - 2];
+            let b = stack[stack.len() - 1];
+            stack.push(a);
+            stack.push(b);
+        }
+        CoreOp::LoadLocal => {
+            let slot = inst.b() as usize;
+            if tdz_slot(slot) {
+                emit_tdz_check(builder, block, slot);
+            }
+            stack.push(emit_frame_load(builder, block, slot));
+        }
+        CoreOp::StoreLocal => {
+            let value = pop(stack)?;
+            let slot = inst.b() as usize;
+            if tdz_slot(slot) {
+                emit_tdz_check(builder, block, slot);
+            }
+            emit_frame_store(builder, block, slot, value);
+        }
+        CoreOp::InitLocal => {
+            let value = pop(stack)?;
+            emit_frame_store(builder, block, inst.b() as usize, value);
+        }
+        CoreOp::IncLocal => {
+            let slot = inst.b() as usize;
+            let update = if inst.a() == 0 {
+                UpdateOp::Decrement
+            } else {
+                UpdateOp::Increment
+            };
+            if tdz_slot(slot) {
+                emit_tdz_check(builder, block, slot);
+            }
+            let old = emit_frame_load(builder, block, slot);
+            let new = builder.emit(
+                block,
+                Op::UpdateValue,
+                &[old],
+                Type::Unknown,
+                Op::UpdateValue.default_effects(),
+                Imm::Int(update as i32),
+            );
+            emit_frame_store(builder, block, slot, new);
+        }
+        CoreOp::LoadContext => {
+            let v = builder.emit(
+                block,
+                Op::ContextLoad,
+                &[],
+                Type::Unknown,
+                Op::ContextLoad.default_effects(),
+                Imm::Context {
+                    depth: inst.a() as u32,
+                    index: inst.b() as u32,
+                },
+            );
+            stack.push(v);
+        }
+        CoreOp::StoreContext => {
+            let value = pop(stack)?;
+            builder.emit_void(
+                block,
+                Op::ContextStore,
+                &[value],
+                Op::ContextStore.default_effects(),
+                Imm::Context {
+                    depth: inst.a() as u32,
+                    index: inst.b() as u32,
+                },
+            );
+        }
+        CoreOp::InitContext => {
+            let value = pop(stack)?;
+            builder.emit_void(
+                block,
+                Op::ContextInit,
+                &[value],
+                Op::ContextInit.default_effects(),
+                Imm::Context {
+                    depth: 0,
+                    index: inst.b() as u32,
+                },
+            );
+        }
+        CoreOp::LoadGlobal => {
+            let v = builder.emit(
+                block,
+                Op::GlobalLoad,
+                &[],
+                Type::Unknown,
+                Effects::call(),
+                Imm::Atom(inst.imm()),
+            );
+            stack.push(v);
+        }
+        CoreOp::StoreGlobal => {
+            let value = pop(stack)?;
+            builder.emit_void(
+                block,
+                Op::GlobalStore,
+                &[value],
+                Effects::call(),
+                Imm::Atom(inst.imm()),
+            );
+        }
+        CoreOp::Unary => {
+            let operand = pop(stack)?;
+            let unary = match inst.a() {
+                3 => UnaryOp::Plus,
+                4 => UnaryOp::Minus,
+                5 => UnaryOp::BitNot,
+                6 => UnaryOp::Not,
+                _ => return Err(bail(inst.op())),
+            };
+            let ir_op = unary_op(unary)?;
+            let value = builder.emit(
+                block,
+                ir_op,
+                &[operand],
+                unary_type(ir_op),
+                ir_op.default_effects(),
+                Imm::None,
+            );
+            stack.push(value);
+        }
+        CoreOp::Binary => {
+            let op = binary_op_for(inst)?;
+            let (left, right) = if inst.b() == NONE_B {
+                let left = pop(stack)?;
+                let rhs = core
+                    .side
+                    .compound_rhs
+                    .get(inst.imm() as usize)
+                    .ok_or(Unsupported::Malformed("core compound rhs out of range"))?;
+                let right = emit_compound_rhs(builder, block, rhs)?;
+                (left, right)
+            } else {
+                let right = pop(stack)?;
+                let left = pop(stack)?;
+                (left, right)
+            };
+            let value = emit_core_binary(builder, block, op, left, right)?;
+            stack.push(value);
+        }
+        CoreOp::Compare => {
+            let right = pop(stack)?;
+            let left = pop(stack)?;
+            let op = binary_op_for(inst)?;
+            let value = emit_core_binary(builder, block, op, left, right)?;
+            stack.push(value);
+        }
+        CoreOp::BinaryImm => {
+            let left = pop(stack)?;
+            let value = core
+                .consts
+                .get(inst.imm() as usize)
+                .ok_or(Unsupported::Malformed("core const index out of range"))?;
+            let right = emit_const_value(builder, block, value)?;
+            let op = binary_op_for(inst)?;
+            let result = emit_core_binary(builder, block, op, left, right)?;
+            stack.push(result);
+        }
+        CoreOp::IncDec => {
+            let update = if inst.a() & 1 == 0 {
+                UpdateOp::Increment
+            } else {
+                UpdateOp::Decrement
+            };
+            let prefix = inst.a() & 2 != 0;
+            let slot = inst.b() as usize;
+            if tdz_slot(slot) {
+                emit_tdz_check(builder, block, slot);
+            }
+            let old = emit_frame_load(builder, block, slot);
+            if prefix {
+                let new = builder.emit(
+                    block,
+                    Op::UpdateValue,
+                    &[old],
+                    Type::Unknown,
+                    Op::UpdateValue.default_effects(),
+                    Imm::Int(update as i32),
+                );
+                emit_frame_store(builder, block, slot, new);
+                stack.push(new);
+            } else {
+                let new = builder.emit(
+                    block,
+                    Op::UpdateValueWithOld,
+                    &[old],
+                    Type::Unknown,
+                    Op::UpdateValueWithOld.default_effects(),
+                    Imm::Int(update as i32),
+                );
+                emit_frame_store(builder, block, slot, new);
+                let old_numeric = builder.emit(
+                    block,
+                    Op::WorkLoad,
+                    &[],
+                    Type::Unknown,
+                    Op::WorkLoad.default_effects(),
+                    Imm::None,
+                );
+                stack.push(old_numeric);
+            }
+        }
+        CoreOp::UpdateValue => {
+            let update = if inst.a() & 1 == 0 {
+                UpdateOp::Increment
+            } else {
+                UpdateOp::Decrement
+            };
+            let prefix = inst.a() & 2 != 0;
+            let old = pop(stack)?;
+            if prefix {
+                let new = builder.emit(
+                    block,
+                    Op::UpdateValue,
+                    &[old],
+                    Type::Unknown,
+                    Op::UpdateValue.default_effects(),
+                    Imm::Int(update as i32),
+                );
+                stack.push(new);
+                stack.push(new);
+            } else {
+                let new = builder.emit(
+                    block,
+                    Op::UpdateValueWithOld,
+                    &[old],
+                    Type::Unknown,
+                    Op::UpdateValueWithOld.default_effects(),
+                    Imm::Int(update as i32),
+                );
+                let old_numeric = builder.emit(
+                    block,
+                    Op::WorkLoad,
+                    &[],
+                    Type::Unknown,
+                    Op::WorkLoad.default_effects(),
+                    Imm::None,
+                );
+                stack.push(old_numeric);
+                stack.push(new);
+            }
+        }
+        CoreOp::Completion => match inst.a() {
+            0 => {
+                let value = pop(stack)?;
+                builder.emit_void(
+                    block,
+                    Op::CompletionStore,
+                    &[value],
+                    Op::CompletionStore.default_effects(),
+                    Imm::None,
+                );
+            }
+            1 => builder.emit_void(
+                block,
+                Op::CompletionReset,
+                &[],
+                Op::CompletionReset.default_effects(),
+                Imm::None,
+            ),
+            2 => builder.emit_void(
+                block,
+                Op::CompletionNormalize,
+                &[],
+                Op::CompletionNormalize.default_effects(),
+                Imm::None,
+            ),
+            _ => return Err(bail(inst.op())),
+        },
+        CoreOp::Switch if inst.a() == 0 => {
+            let disc = pop(stack)?;
+            builder.emit_void(
+                block,
+                Op::SwitchDisc,
+                &[disc],
+                Op::SwitchDisc.default_effects(),
+                Imm::None,
+            );
+        }
+        CoreOp::Typeof if inst.a() == 0 => {
+            let value = pop(stack)?;
+            let v = builder.emit(
+                block,
+                Op::TypeofTop,
+                &[value],
+                Type::String,
+                Op::TypeofTop.default_effects(),
+                Imm::None,
+            );
+            stack.push(v);
+        }
+        CoreOp::Nop => {}
+        other => return Err(bail(other)),
+    }
+    Ok(())
+}
+
+fn emit_core_term(
+    builder: &mut Builder<'_>,
+    block: BlockId,
+    inst: Inst,
+    core: &CoreBody,
+    block_of: &[usize],
+    stack: &mut Vec<ValueId>,
+    at: usize,
+) -> Result<(), Unsupported> {
+    let pop = |stack: &mut Vec<ValueId>| stack.pop().ok_or(Unsupported::Stack);
+    match inst.op() {
+        CoreOp::Jump => {
+            let target = block_of[inst.jump_target(at)] as BlockId;
+            let args = edge_args(builder.func(), target, stack);
+            builder.term(block, Term::Jump { target, args });
+        }
+        CoreOp::JumpIfTrue | CoreOp::JumpIfFalse => {
+            let cond = pop(stack)?;
+            let target_block = block_of[inst.jump_target(at)] as BlockId;
+            let fall_block = block_of[at + 1] as BlockId;
+            let jump_when_true = inst.op() == CoreOp::JumpIfTrue;
+            let (then_block, else_block) = if jump_when_true {
+                (target_block, fall_block)
+            } else {
+                (fall_block, target_block)
+            };
+            let then_args = edge_args(builder.func(), then_block, stack);
+            let else_args = edge_args(builder.func(), else_block, stack);
+            builder.term(
+                block,
+                Term::Branch {
+                    cond,
+                    then_block,
+                    then_args,
+                    else_block,
+                    else_args,
+                },
+            );
+        }
+        CoreOp::JumpIfTrueKeep | CoreOp::JumpIfFalseKeep => {
+            let cond = *stack.last().ok_or(Unsupported::Stack)?;
+            let target_block = block_of[inst.jump_target(at)] as BlockId;
+            let fall_block = block_of[at + 1] as BlockId;
+            let jump_when_true = inst.op() == CoreOp::JumpIfTrueKeep;
+            let (then_block, else_block) = if jump_when_true {
+                (target_block, fall_block)
+            } else {
+                (fall_block, target_block)
+            };
+            let then_args = edge_args(builder.func(), then_block, stack);
+            let else_args = edge_args(builder.func(), else_block, stack);
+            builder.term(
+                block,
+                Term::Branch {
+                    cond,
+                    then_block,
+                    then_args,
+                    else_block,
+                    else_args,
+                },
+            );
+        }
+        CoreOp::JumpIfCompare => {
+            let left = pop(stack)?;
+            let limit = core
+                .side
+                .rel_limits
+                .get(inst.b() as usize)
+                .ok_or(Unsupported::Malformed("core relational limit out of range"))?;
+            let right = emit_limit_or_rhs(builder, block, limit)?;
+            let op = binary_op_for(inst)?;
+            let cond = emit_core_binary(builder, block, op, left, right)?;
+            let target_block = block_of[inst.jump_target(at)] as BlockId;
+            let fall_block = block_of[at + 1] as BlockId;
+            let then_args = edge_args(builder.func(), target_block, stack);
+            let else_args = edge_args(builder.func(), fall_block, stack);
+            builder.term(
+                block,
+                Term::Branch {
+                    cond,
+                    then_block: target_block,
+                    then_args,
+                    else_block: fall_block,
+                    else_args,
+                },
+            );
+        }
+        CoreOp::JumpIfCompareImm => {
+            let left = pop(stack)?;
+            let value = core
+                .consts
+                .get(inst.b() as usize)
+                .ok_or(Unsupported::Malformed("core const index out of range"))?;
+            let right = emit_const_value(builder, block, value)?;
+            let op = binary_op_for(inst)?;
+            let cond = emit_core_binary(builder, block, op, left, right)?;
+            let target_block = block_of[inst.jump_target(at)] as BlockId;
+            let fall_block = block_of[at + 1] as BlockId;
+            let then_args = edge_args(builder.func(), target_block, stack);
+            let else_args = edge_args(builder.func(), fall_block, stack);
+            builder.term(
+                block,
+                Term::Branch {
+                    cond,
+                    then_block: target_block,
+                    then_args,
+                    else_block: fall_block,
+                    else_args,
+                },
+            );
+        }
+        CoreOp::Switch if inst.a() == 1 => {
+            let test = pop(stack)?;
+            let target = inst.imm() as usize;
+            let cond = builder.emit(
+                block,
+                Op::SwitchTest,
+                &[test],
+                Type::Bool,
+                Op::SwitchTest.default_effects(),
+                Imm::Int(target as i32),
+            );
+            let target_block = block_of[target] as BlockId;
+            let fall_block = block_of[at + 1] as BlockId;
+            let then_args = edge_args(builder.func(), target_block, stack);
+            let else_args = edge_args(builder.func(), fall_block, stack);
+            builder.term(
+                block,
+                Term::Branch {
+                    cond,
+                    then_block: target_block,
+                    then_args,
+                    else_block: fall_block,
+                    else_args,
+                },
+            );
+        }
+        CoreOp::Return => {
+            let value = pop(stack)?;
+            builder.term(block, Term::Return(Some(value)));
+        }
+        CoreOp::ReturnUndefined => builder.term(block, Term::Return(None)),
+        other => return Err(bail(other)),
+    }
+    Ok(())
+}

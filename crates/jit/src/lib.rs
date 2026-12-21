@@ -262,6 +262,15 @@ pub struct JitCache {
     engine: JitEngine,
     helpers: JitHelpers,
     entries: HashMap<usize, Entry>,
+    /// The M4-A core-JIT entries, keyed by `Rc<CoreBody>` address. Separate from
+    /// the Step map because the lowered program (not the Step body) is the
+    /// compilation unit; M4-A compiles eligible bodies on first entry and never
+    /// evicts them (work/lifetime admission and eviction are M4-C).
+    core_entries: HashMap<usize, CoreEntry>,
+    /// M4-A test/diagnostic counts: compiled core entries and bodies the lift or
+    /// lower refused (including capacity refusals).
+    core_compiled: usize,
+    core_refused: usize,
     /// A monotonic insert clock (bumped per lookup); the eviction policy
     /// breaks ties between equally-used entries with the smallest `last_used`,
     /// which is then the compile order. It is deliberately *not* the primary
@@ -307,6 +316,18 @@ struct Entry {
     respec: u32,
 }
 
+/// One cached lowered core body. `core` keeps the `Rc<CoreBody>` (and its traced
+/// constants/pools through the live body) alive for the entry's lifetime; the
+/// entry is never evicted in M4-A. `compiled` is `None` for a remembered miss,
+/// so a refused body is not recompiled on every call.
+struct CoreEntry {
+    /// Pins the lowered program (and its pool/side tables) for the entry's
+    /// lifetime; the field is intentionally never read.
+    #[allow(dead_code)]
+    core: Rc<runtime::ir::CoreBody>,
+    compiled: Option<Rc<Compiled>>,
+}
+
 /// The cache's capacity: beyond this many entries the least-used body is
 /// evicted. Sized for a whole application's body set — a scene with more bodies
 /// than the cap keeps its hot set resident and cycles its cold tail (a small
@@ -315,6 +336,21 @@ struct Entry {
 /// purpose. `SLAG_JIT_CACHE_CAP` overrides it, so a client can price the
 /// eviction policy in one binary.
 pub const MAX_CACHE_ENTRIES: usize = 1024;
+
+/// Diagnostic logging for the M4-A core JIT (`SLAG_CORE_JIT_STATS=1`): one line
+/// per compile/refusal so a corpus run can count compiled vs bailed bodies.
+fn core_jit_log(body_site: u64, instructions: usize, ms: Option<f64>, outcome: &str) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("SLAG_CORE_JIT_STATS").is_ok_and(|value| value != "0")) {
+        return;
+    }
+    match ms {
+        Some(ms) => {
+            eprintln!("core-jit	{outcome}\tsite={body_site}\tinsts={instructions}\tms={ms:.3}")
+        }
+        None => eprintln!("core-jit\t{outcome}\tsite={body_site}\tinsts={instructions}"),
+    }
+}
 
 /// The capacity [`JitCache::new`] uses: `MAX_CACHE_ENTRIES`, or
 /// `SLAG_JIT_CACHE_CAP` when set. Read once (one agent builds one cache).
@@ -364,6 +400,9 @@ impl JitCache {
             engine: JitEngine::new()?,
             helpers,
             entries: HashMap::new(),
+            core_entries: HashMap::new(),
+            core_compiled: 0,
+            core_refused: 0,
             clock: 0,
             cap,
             evictions_since_decay: 0,
@@ -452,6 +491,79 @@ impl JitCache {
             Some(compiled) => &compiled.info,
             None => std::ptr::null(),
         }
+    }
+
+    /// Look up `core`'s compiled core-JIT entry, compiling on first entry.
+    /// M4-A policy: compile every eligible body on first entry and never evict
+    /// (the cache simply refuses new bodies once `cap` is reached, leaving them
+    /// on the core interpreter). `body` supplies the scope/layout for the lift
+    /// and is not retained; the caller keeps it alive while the code runs and
+    /// `CoreBody` remains reachable through `CompiledBody::core_body` for GC
+    /// tracing. Returns null for a refused/unsupported body or a full cache.
+    pub fn lookup_core(
+        &mut self,
+        core: &Rc<runtime::ir::CoreBody>,
+        body: &runtime::ir::CompiledBody,
+        _in_flight: bool,
+    ) -> *const JitCompiledInfo {
+        let key = Rc::as_ptr(core) as usize;
+        self.clock = self.clock.wrapping_add(1);
+        if let Some(entry) = self.core_entries.get(&key) {
+            return match &entry.compiled {
+                Some(compiled) => &compiled.info,
+                None => std::ptr::null(),
+            };
+        }
+        if self.core_entries.len() >= self.cap {
+            self.core_refused += 1;
+            core_jit_log(body.body_site, core.code.len(), None, "capacity");
+            return std::ptr::null();
+        }
+        let started = std::time::Instant::now();
+        let compiled = self.engine.compile_core(body, core, &self.helpers);
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1e3;
+        if compiled.is_some() {
+            self.core_compiled += 1;
+        } else {
+            self.core_refused += 1;
+        }
+        core_jit_log(
+            body.body_site,
+            core.code.len(),
+            compiled.as_ref().map(|_| elapsed_ms),
+            if compiled.is_some() {
+                "compiled"
+            } else {
+                "refused"
+            },
+        );
+        let compiled = compiled.map(Rc::new);
+        self.core_entries.insert(
+            key,
+            CoreEntry {
+                core: core.clone(),
+                compiled,
+            },
+        );
+        match self.core_entries.get(&key) {
+            Some(entry) => match &entry.compiled {
+                Some(compiled) => &compiled.info,
+                None => std::ptr::null(),
+            },
+            None => std::ptr::null(),
+        }
+    }
+
+    /// The number of bodies compiled through the M4-A core-JIT tier (test
+    /// introspection; per-cache, so parallel tests do not interfere).
+    pub fn core_compiled_count(&self) -> usize {
+        self.core_compiled
+    }
+
+    /// The number of bodies the M4-A core-JIT lookup refused (unsupported or
+    /// over capacity) (test introspection).
+    pub fn core_refused_count(&self) -> usize {
+        self.core_refused
     }
 
     /// Whether a warm call site justifies rebuilding `body`. The site that armed
@@ -843,10 +955,16 @@ pub fn dump_coverage(agent: &runtime::Agent) {
 pub fn install(agent: &mut runtime::Agent) -> Result<(), String> {
     let rt = &runtime::jit::JIT_SLOW_PATHS;
     let cache = Box::new(JitCache::new(runtime_helpers())?);
+    let cache_ptr = Box::into_raw(cache) as *mut c_void;
     agent.jit_hook = Some(runtime::jit::JitHook {
-        cache: Box::into_raw(cache) as *mut c_void,
+        cache: cache_ptr,
         lookup: jit_cache_lookup,
         drop_cache: jit_cache_drop,
+        helpers: rt,
+    });
+    agent.core_jit_hook = Some(runtime::jit::CoreJitHook {
+        cache: cache_ptr,
+        lookup_core: jit_cache_lookup_core,
         helpers: rt,
     });
     Ok(())
@@ -862,6 +980,21 @@ unsafe extern "C" fn jit_cache_lookup(
     let cache = unsafe { &mut *(cache as *mut JitCache) };
     let body = unsafe { &*(body as *const Rc<CompiledBody>) };
     cache.lookup(body, in_flight) as *const c_void
+}
+
+unsafe extern "C" fn jit_cache_lookup_core(
+    cache: *mut c_void,
+    core: *const c_void,
+    body: *const c_void,
+    in_flight: bool,
+) -> *const c_void {
+    // SAFETY: the runtime passes the pointer `install` returned, a live
+    // `Rc<CoreBody>` (the caller holds it for the call), and the live
+    // `CompiledBody` the core body belongs to.
+    let cache = unsafe { &mut *(cache as *mut JitCache) };
+    let core = unsafe { &*(core as *const Rc<runtime::ir::CoreBody>) };
+    let body = unsafe { &*(body as *const CompiledBody) };
+    cache.lookup_core(core, body, in_flight) as *const c_void
 }
 
 unsafe extern "C" fn jit_cache_drop(cache: *mut c_void) {
@@ -2593,6 +2726,121 @@ mod tests {
         let opt_compiled = cache.opt_compiled_count();
         agent.jit_hook = None;
         (value, compiled, opt_compiled)
+    }
+
+    /// Run `source` on the core interpreter or the M4-A core-JIT tier. The
+    /// thread-local `force_core_mode_for_tests` guard makes the selector
+    /// deterministic without touching the process-global once-read env seams;
+    /// each call builds a fresh Agent/cache so test order cannot matter.
+    fn run_core_script(source: &str, core_jit: bool) -> (Value, usize, usize) {
+        extern "C" fn noop_drop(_cache: *mut c_void) {}
+        let _guard = runtime::ir::force_core_mode_for_tests(true, core_jit);
+        let mut agent = runtime::Agent::new();
+        agent.initialize_host_defined_realm().expect("realm");
+        let mut cache = JitCache::new(runtime_helpers()).expect("isa");
+        let cache_ptr = (&mut cache as *mut JitCache) as *mut c_void;
+        agent.jit_hook = Some(runtime::jit::JitHook {
+            cache: cache_ptr,
+            lookup: jit_cache_lookup,
+            drop_cache: noop_drop,
+            helpers: &runtime::jit::JIT_SLOW_PATHS,
+        });
+        agent.core_jit_hook = Some(runtime::jit::CoreJitHook {
+            cache: cache_ptr,
+            lookup_core: jit_cache_lookup_core,
+            helpers: &runtime::jit::JIT_SLOW_PATHS,
+        });
+        let value = agent.run_script(source).expect("script runs");
+        let compiled = cache.core_compiled_count();
+        let refused = cache.core_refused_count();
+        agent.jit_hook = None;
+        agent.core_jit_hook = None;
+        (value, compiled, refused)
+    }
+
+    fn assert_same_value(got: &Value, expected: &Value) {
+        match (got.kind(), expected.kind()) {
+            (crux::value::ValueKind::Number(a), crux::value::ValueKind::Number(b)) => {
+                assert_eq!(a.is_nan(), b.is_nan(), "NaN mismatch: {a} vs {b}");
+                if !a.is_nan() {
+                    assert_eq!(a.to_bits(), b.to_bits(), "number bits: {a} vs {b}");
+                }
+            }
+            (crux::value::ValueKind::String(a), crux::value::ValueKind::String(b)) => {
+                assert_eq!(a.to_string_lossy(), b.to_string_lossy())
+            }
+            _ => assert!(
+                crux::ops::same_value(got, expected),
+                "value mismatch: {got:?} vs {expected:?}"
+            ),
+        }
+    }
+
+    #[test]
+    fn core_jit_compiles_and_matches_the_core_interpreter_on_the_m4a_subset() {
+        let cases = [
+            // Loop, accumulator, frame slots, branch back-edge.
+            "var s = 0; for (var i = 0; i < 200; i = i + 1) s = s + i; s;",
+            // -0 must stay -0 (not canonicalised to +0).
+            "var x = 0; x = x * -1; x;",
+            // NaN must stay NaN and unequal to itself.
+            "var n = 0; n = n / n; n;",
+            // Non-number operand takes the slow binary path.
+            "var x = 'a'; x = x + 1; x;",
+            // Branch true and false arms.
+            "var r = 0; if (1 < 2) r = 1; else r = 2; r;",
+            "var r = 0; if (2 < 1) r = 1; else r = 2; r;",
+            // Postfix update: old_numeric is the expression value, new is stored.
+            "var i = 0; var a = i++; var b = i; a * 10 + b;",
+            "var i = 0; var a = ++i; a * 10 + i;",
+            // Postfix over a non-number exercises ToNumeric through the slow helper.
+            "var x = '3'; var y = x++; y * 10 + x;",
+            // Non-number comparison/guard fallback through the branch terminator.
+            "var r = 0; var s = 'x'; if (s === 'x') r = 7; else r = 8; r;",
+        ];
+        for source in cases {
+            let (expected, compiled_interp, _) = run_core_script(source, false);
+            assert_eq!(
+                compiled_interp, 0,
+                "core interpreter must not use the core-JIT cache: {source}"
+            );
+            let (got, compiled_jit, refused) = run_core_script(source, true);
+            assert_eq!(
+                compiled_jit, 1,
+                "expected the M4-A subset body to compile (refused={refused}): {source}"
+            );
+            assert_same_value(&got, &expected);
+        }
+    }
+
+    #[test]
+    fn core_jit_match_the_core_interpreter_on_nan_and_negative_zero() {
+        let source = "var x = 0; x = x * -1; x;";
+        let (expected, _, _) = run_core_script(source, false);
+        let (got, compiled, refused) = run_core_script(source, true);
+        assert_eq!(compiled, 1, "refused={refused}");
+        assert_same_value(&got, &expected);
+        assert!(
+            got.as_number()
+                .is_some_and(|n| n == 0.0 && n.is_sign_negative())
+        );
+    }
+
+    #[test]
+    fn core_jit_unsupported_body_falls_back_to_the_core_interpreter() {
+        let source = "var a = [1, 2, 3]; a.length;";
+        let (expected, compiled_interp, _) = run_core_script(source, false);
+        assert_eq!(compiled_interp, 0);
+        let (got, compiled, refused) = run_core_script(source, true);
+        assert_eq!(
+            compiled, 0,
+            "an object literal/member body must not compile"
+        );
+        assert_eq!(
+            refused, 1,
+            "the refusal is remembered once, not retried per call"
+        );
+        assert_same_value(&got, &expected);
     }
 
     /// Serializes the tests that flip the process-global `OPT_TYPER` and

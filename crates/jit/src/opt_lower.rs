@@ -136,6 +136,10 @@ struct Abi {
     /// parameter of the entry signature). A guard mirrors the operand stack
     /// here before it resumes the interpreter.
     work: ClifValue,
+    /// Byte offset of one reserved traced working-region slot above the
+    /// operand-stack scratch, used by the core-JIT postfix update to hand its
+    /// old numeric value to a following `WorkLoad` across the update helper.
+    scratch_offset: i64,
     vm: ClifValue,
     sig_binary: SigRef,
     sig_unary: SigRef,
@@ -198,6 +202,7 @@ fn lower(
     let abi = Abi {
         frame: entry_params[0],
         work: entry_params[1],
+        scratch_offset: (max_stack.saturating_sub(1)).saturating_mul(8) as i64,
         vm: entry_params[2],
         sig_binary: builder.import_signature(helper_sig(&[types::I64; 4], conv)),
         sig_unary: builder.import_signature(helper_sig(&[types::I64; 3], conv)),
@@ -1170,6 +1175,43 @@ fn lower_inst(
             emit_completion_store(builder, abi.vm, value, false);
             value
         }
+        Op::CompletionNormalize => {
+            emit_completion_normalize(builder, abi.vm);
+            builder
+                .ins()
+                .iconst(types::I64, JsValue::Undefined.bits() as i64)
+        }
+        Op::SwitchDisc => {
+            let value = arg!(0);
+            call_helper(
+                builder,
+                helpers,
+                abi,
+                abi.sig_bool,
+                Helper::SwitchDisc,
+                &[value],
+            )?;
+            builder
+                .ins()
+                .iconst(types::I64, JsValue::Undefined.bits() as i64)
+        }
+        Op::SwitchTest => {
+            let Imm::Int(case) = inst.imm else {
+                return Err(Unsupported::Step("opt:switch-test"));
+            };
+            let test = arg!(0);
+            let case_imm = builder.ins().iconst(types::I64, case as i64);
+            let res = call_helper(
+                builder,
+                helpers,
+                abi,
+                abi.sig_unary,
+                Helper::SwitchTest,
+                &[case_imm, test],
+            )?;
+            let matched = builder.ins().icmp_imm_u(IntCC::NotEqual, res, 0);
+            canonical_bool(builder, matched)
+        }
         // A speculative member-value cell load (see `crate::cells`): the cell's
         // value for `(object.id, atom)`, loaded behind an object-tag check so a
         // non-Object receiver never dereferences. The value is only used under a
@@ -1857,6 +1899,24 @@ fn lower_inst(
             };
             emit_global_read(builder, helpers, abi, *atom, false, Helper::GetGlobal)?
         }
+        Op::GlobalStore => {
+            let Imm::Atom(atom) = &inst.imm else {
+                return Err(Unsupported::Step("opt:global-store"));
+            };
+            let value = arg!(0);
+            let name = builder.ins().iconst(types::I64, *atom as i64);
+            call_helper(
+                builder,
+                helpers,
+                abi,
+                abi.sig_unary,
+                Helper::SetGlobal,
+                &[name, value],
+            )?;
+            builder
+                .ins()
+                .iconst(types::I64, JsValue::Undefined.bits() as i64)
+        }
         // A lifted `LoadIdent` (an env-resolved global read, `BindingLoc::Env`):
         // the same inline cell probe, gated on the ctx's `globals_unshadowed` (a
         // hit returns the GLOBAL binding's value, so the body's own reads must not
@@ -2340,6 +2400,62 @@ fn lower_inst(
             builder.seal_block(merge);
             builder.switch_to_block(merge);
             builder.use_var(result)
+        }
+        // The postfix core-ISA update: return the new value and side-write the
+        // old `ToNumeric` value into the reserved scratch slot for `WorkLoad`.
+        // A Number updates inline as `f64 ± 1` and its old numeric value is the
+        // operand word itself; every other value takes the helper with the
+        // scratch pointer as `out_old`.
+        Op::UpdateValueWithOld => {
+            let Imm::Int(inc) = inst.imm else {
+                return Err(Unsupported::Step("opt:update-value-old"));
+            };
+            let delta = if inc == UpdateOp::Increment as i32 {
+                1.0
+            } else {
+                -1.0
+            };
+            let value = arg!(0);
+            let scratch = builder.ins().iadd_imm_u(abi.work, abi.scratch_offset);
+            let result = builder.declare_var(types::I64);
+            let fast = builder.create_block();
+            let slow = builder.create_block();
+            let merge = builder.create_block();
+            let is_num = is_number(builder, value);
+            builder.ins().brif(is_num, fast, &[], slow, &[]);
+            builder.switch_to_block(fast);
+            builder
+                .ins()
+                .store(MemFlagsData::new(), value, scratch, Offset32::new(0));
+            let num = value_as_f64(builder, value);
+            let delta = builder.ins().f64const(delta);
+            let new = builder.ins().fadd(num, delta);
+            let bits = builder.ins().bitcast(types::I64, MemFlagsData::new(), new);
+            let bits = canon_double(builder, bits);
+            builder.def_var(result, bits);
+            builder.ins().jump(merge, &[]);
+            builder.switch_to_block(slow);
+            let inc_imm = builder.ins().iconst(types::I64, inc as i64);
+            let slow_value = call_helper(
+                builder,
+                helpers,
+                abi,
+                abi.sig_binary,
+                Helper::UpdateValueSlowWithOld,
+                &[inc_imm, value, scratch],
+            )?;
+            builder.def_var(result, slow_value);
+            builder.ins().jump(merge, &[]);
+            builder.seal_block(merge);
+            builder.switch_to_block(merge);
+            builder.use_var(result)
+        }
+        Op::WorkLoad => {
+            let _ = inst.imm;
+            let scratch = builder.ins().iadd_imm_u(abi.work, abi.scratch_offset);
+            builder
+                .ins()
+                .load(types::I64, MemFlagsData::new(), scratch, Offset32::new(0))
         }
         Op::ForOfClose => {
             call_helper(builder, helpers, abi, abi.sig_tdz, Helper::ForOfClose, &[])?;
@@ -7301,6 +7417,49 @@ fn emit_guard(
 /// skipped when the ctx's `vm` pointer is null — the scaffold's bare-ctx test
 /// harness (which never dereferences it) calls the compiled code with a null
 /// `vm`.
+/// Normalize the statement-completion register (`Op::CompletionNormalize`):
+/// an empty register becomes `undefined` marked non-empty; a non-empty one is
+/// left alone. Skipped when the context's `vm` is null (bare test harnesses).
+fn emit_completion_normalize(builder: &mut FunctionBuilder, ctx: ClifValue) {
+    let vm = builder.ins().load(
+        types::I64,
+        MemFlagsData::new(),
+        ctx,
+        Offset32::new(std::mem::offset_of!(JitCallContext, vm) as i32),
+    );
+    let has_vm = builder.ins().icmp_imm_u(IntCC::NotEqual, vm, 0);
+    let norm = builder.create_block();
+    let skip = builder.create_block();
+    builder.ins().brif(has_vm, norm, &[], skip, &[]);
+    builder.seal_block(norm);
+    builder.switch_to_block(norm);
+    let act = act_ptr(builder, ctx);
+    let empty = builder.ins().load(
+        types::I8,
+        MemFlagsData::new(),
+        act,
+        Offset32::new(ACT_COMPLETION_IS_EMPTY_OFFSET as i32),
+    );
+    let is_empty = builder.ins().icmp_imm_u(IntCC::NotEqual, empty, 0);
+    let set = builder.create_block();
+    let done = builder.create_block();
+    builder.ins().brif(is_empty, set, &[], done, &[]);
+    builder.seal_block(set);
+    builder.switch_to_block(set);
+    let undefined = builder
+        .ins()
+        .iconst(types::I64, JsValue::Undefined.bits() as i64);
+    store_act(builder, act, ACT_COMPLETION_OFFSET, undefined);
+    let zero = builder.ins().iconst(types::I8, 0);
+    store_act(builder, act, ACT_COMPLETION_IS_EMPTY_OFFSET, zero);
+    builder.ins().jump(done, &[]);
+    builder.seal_block(done);
+    builder.switch_to_block(done);
+    builder.ins().jump(skip, &[]);
+    builder.seal_block(skip);
+    builder.switch_to_block(skip);
+}
+
 fn emit_completion_store(
     builder: &mut FunctionBuilder,
     ctx: ClifValue,

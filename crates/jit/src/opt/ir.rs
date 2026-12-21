@@ -509,6 +509,18 @@ pub enum Op {
     /// non-empty (spec 6.2.2.4). The register lives on the `Vm`, not in a
     /// [`Heap`] region, so both ops are modelled as `World` writes.
     CompletionStore,
+    /// Normalize the statement-completion register (spec 6.2.2.3): if it is
+    /// empty, set it to `undefined` and mark it non-empty. Like the set/reset
+    /// ops this writes the activation directly.
+    CompletionNormalize,
+    /// Store a `switch` discriminant into the activation (`Op::Switch` a=0);
+    /// `args = [discriminant]`. Modelled as a `World` write because the value
+    /// lives on the activation, not in a [`Heap`] region.
+    SwitchDisc,
+    /// Strict-equality test against the stored `switch` discriminant
+    /// (`Op::Switch` a=1); `args = [test]`, the result a `Bool`. `imm` is the
+    /// absolute target the interpreter's helper records (unused by the branch).
+    SwitchTest,
     /// A `for-of` head (`Step::ForOfBegin`): opens the iteration, seeding the
     /// fast-array cursor; `imm` is the step index (the helper reads the head
     /// payload), `args = [rhs]`. Net stack −1 (pops the receiver).
@@ -536,6 +548,17 @@ pub enum Op {
     /// discriminant. Used by the non-`Counter` fused-loop head, whose counter
     /// is not Number-proven.
     UpdateValue,
+    /// The postfix `++`/`--` form of [`Op::UpdateValue`]: same `args = [old]`
+    /// and `imm` (the `UpdateOp` discriminant), returning the new value, and
+    /// writing the old `ToNumeric` value (`old_numeric`) into the working
+    /// region's reserved scratch slot for a following [`Op::WorkLoad`]. Used by
+    /// the core-ISA `IncDec`/`UpdateValue` postfix forms, which push the old
+    /// numeric value as the expression result.
+    UpdateValueWithOld,
+    /// Load the working-region scratch slot written by
+    /// [`Op::UpdateValueWithOld`]. Modelled as an opaque effect so no pass can
+    /// reorder or eliminate it across a later update.
+    WorkLoad,
 }
 
 impl Op {
@@ -577,7 +600,11 @@ impl Op {
             // `ToPropertyKey` on an object key may run user code (toString).
             Op::ElementKey => E::call(),
             Op::ElementStore => E::write(Heap::Elements).union(E::write(Heap::Members)),
-            Op::CompletionReset | Op::CompletionStore => E::write(Heap::World),
+            Op::CompletionReset | Op::CompletionStore | Op::CompletionNormalize => {
+                E::write(Heap::World)
+            }
+            Op::SwitchDisc => E::write(Heap::World),
+            Op::SwitchTest => E::call(),
             Op::Add
             | Op::Sub
             | Op::Mul
@@ -630,6 +657,8 @@ impl Op {
             | Op::ForInNext
             | Op::ForOfBindLocal
             | Op::UpdateValue
+            | Op::UpdateValueWithOld
+            | Op::WorkLoad
             | Op::MemberUpdate
             | Op::PerIterEnter
             | Op::PerIterNext

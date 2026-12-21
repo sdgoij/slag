@@ -6196,6 +6196,17 @@ impl Vm {
         body: &CompiledBody,
     ) -> Result<VmOutcome, JsError> {
         let core = super::core_body::core_body_for(body);
+        // M4-A: a body compiled by the core-JIT tier runs its machine code on
+        // the same frame/working-region discipline as `run_jit_body`. The core
+        // interpreter is the fallback for every unsupported/refused body, and
+        // the default (`SLAG_CORE_JIT` unset) never enters this branch.
+        if super::core_body::core_jit_selected()
+            && self.activation.ip == 0
+            && self.activation.reg_resume.is_none()
+            && let Some(value) = crate::jit::run_core_jit_body(agent, self, body, &core)?
+        {
+            return Ok(VmOutcome::Completed(Completion::Return(value)));
+        }
         let run = super::exec::CoreRun {
             scope: body.scope.as_ref(),
             env_constant: body.env_constant,

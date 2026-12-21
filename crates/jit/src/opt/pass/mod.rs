@@ -274,6 +274,56 @@ fn type_is_heap(ty: Type) -> bool {
     matches!(ty, Type::String | Type::Object | Type::Unknown)
 }
 
+/// The guard-free effect pipeline for the M4-A core-JIT lift. It runs only the
+/// Step-independent passes (the core lift emits no Step-indexed ops and no
+/// guards, so `guard`, `inline` and `scalar` are not applicable): folding,
+/// numeric narrowing, restricted frame-slot promotion, narrowing again over
+/// the promoted form, CSE, LICM, DCE, loop-counter proof, unrolling, parameter
+/// type normalization and unboxing. `compile_core` verifies the result has no
+/// guard/deopt ops before lowering, so a future pass change cannot silently
+/// introduce a deopt site the M4-A runtime cannot resume.
+pub(crate) fn run_core(func: &mut Function) -> bool {
+    let folded = fold::run(func);
+    let narrowed = narrow::run(func);
+    let promoted = mem2reg_enabled() && promote_frame_slots(func);
+    let renarrowed = renarrow_enabled() && narrow::run(func);
+    let cse = cse::run(func);
+    let licm = licm::run(func);
+    let dropped = dce::run(func);
+    let counted = loop_counter::run(func);
+    let unrolled = unroll::run(func);
+    let retyped = normalize_param_types(func);
+    let unboxed = unbox_enabled() && unbox::run(func);
+    folded
+        || narrowed
+        || promoted
+        || renarrowed
+        || cse
+        || licm
+        || dropped
+        || counted
+        || unrolled
+        || retyped
+        || unboxed
+}
+
+/// Whether `func` contains a guard or deopt-only op. The M4-A core tier runs a
+/// guard-free pipeline and has no core-ip deopt resume yet; `compile_core`
+/// refuses a graph that acquires one.
+pub(crate) fn has_guard_or_deopt(func: &Function) -> bool {
+    for b in 0..func.block_count() as u32 {
+        for inst in &func.block(b).insts {
+            if matches!(
+                inst.op,
+                Op::Check | Op::GuardType | Op::GuardCallee | Op::DeoptStore
+            ) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Run the pipeline without trial inlining over a single body. The resolver
 /// applies it to a callee's lifted IR, so the callee is optimized like the
 /// caller's body — in particular a guard that pruning removes (its value feeds a

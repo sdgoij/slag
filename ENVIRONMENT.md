@@ -72,6 +72,7 @@ measurement and the knobs an embedder can experiment with; `SLAG_OPT` and
 | Variable | Default | Effect |
 |---|---|---|
 | `SLAG_IR` | `step` | selects the body executor. `SLAG_IR=core` runs each body on the fixed-width core instruction set (`crates/runtime/src/ir/exec.rs`), lowered once per `CompiledBody` from its `Step` stream; the lowered body is cached on the side and traced with its parent. Unset (or any other value) keeps the `Step` interpreter. Read once at first use. |
+| `SLAG_CORE_JIT` | `0` | `=1` enables the M4-A Cranelift tier over the core instruction stream, active only when `SLAG_IR=core` is also selected. A supported body is lowered once per `CoreBody` from its core instructions, compiled through the shared SSA IR/`opt_lower`, and run with the existing JIT ABI, cache helpers and working-region discipline; unsupported bodies fall back per body to the core interpreter. The default `0` (and `SLAG_IR=core` alone) keeps the core interpreter, and the default `step` path is unaffected. Read once at first use. |
 
 ## JIT diagnostics
 
