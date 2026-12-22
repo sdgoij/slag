@@ -1302,7 +1302,7 @@ mod tests {
             core_enter_block: Some(helpers::test_core_one),
             core_per_iteration: Some(helpers::test_core_two),
             core_for_in_begin: Some(helpers::test_core_three),
-            core_for_of_begin: Some(helpers::test_core_three),
+            core_for_of_begin: Some(helpers::test_core_four),
             core_for_binding: Some(helpers::test_core_two),
             core_restore_per_iteration: Some(helpers::test_core_none),
             core_resolve_ident_store: Some(helpers::test_core_one),
@@ -3308,6 +3308,99 @@ outer();";
     }
 
     #[test]
+    fn core_jit_matches_the_core_interpreter_on_hoisted_member_and_global_reads() {
+        let _switch = opt_switch_guard();
+        let cases: &[(&str, &str)] = &[
+            (
+                "own property hoist",
+                "function f() { var o = { a: 1, b: 2, c: 3, d: 4 }; var s = 0; \
+                   for (var i = 0; i < 200; i = i + 1) { s += o.a + o.b; } return s; } f();",
+            ),
+            (
+                "int accumulator hoist",
+                "function f() { var M = 1023; var o = { x: 7 }; var s = 0; \
+                   for (var i = 0; i < 200; i = i + 1) { var k = i & M; s = (s + o.x) | 0; } \
+                   return s; } f();",
+            ),
+            (
+                "global var hoist",
+                "var G = 5; function f() { var s = 0; for (var i = 0; i < 200; i = i + 1) { s += G; } return s; } f();",
+            ),
+            (
+                "global lexical hoist",
+                "let K = 7; function f() { var s = 0; for (var i = 0; i < 200; i = i + 1) { s += K; } return s; } f();",
+            ),
+            (
+                "global object and member mix",
+                "var G = 3; function f() { var o = { v: 4 }; var s = 0; \
+                   for (var i = 0; i < 200; i = i + 1) { s += G + o.v; } return s; } f();",
+            ),
+            (
+                "prototype read",
+                "function f() { var p = { a: 2 }; var o = Object.create(p); var s = 0; \
+                   for (var i = 0; i < 200; i = i + 1) { s += o.a; } return s; } f();",
+            ),
+            (
+                "array length proto read",
+                "function f() { var a = [1, 2, 3]; var s = 0; \
+                   for (var i = 0; i < 200; i = i + 1) { s += a.length; } return s; } f();",
+            ),
+        ];
+        for (desc, source) in cases {
+            let (expected, compiled_interp, _) = run_core_script(source, false);
+            assert_eq!(compiled_interp, 0, "{desc}: interpreter uses no cache");
+            let (got, compiled, refused, deopts) = run_core_script_with_deopts(source, true);
+            assert_same_value(&got, &expected);
+            assert!(
+                compiled >= 1,
+                "{desc}: expected a compiled body (refused={refused})"
+            );
+            assert_eq!(deopts, 0, "{desc}: no read guard should fire");
+        }
+    }
+
+    #[test]
+    fn core_jit_member_guard_falls_back_on_a_mid_loop_shape_or_proto_change() {
+        let _switch = opt_switch_guard();
+        let cases: &[(&str, &str)] = &[
+            (
+                "property deleted mid-loop",
+                "function f(n) { var o = { x: 1, y: 2 }; var s = 0; \
+                   for (var i = 0; i < n; i = i + 1) { \
+                     s = s + o.x; \
+                     if (i === 2) { delete o.x; o.z = 9; } \
+                   } return s; } f(6);",
+            ),
+            (
+                "prototype value changed mid-loop",
+                "function f(n) { var p = { m: 3 }; var o = Object.create(p); var s = 0; \
+                   for (var i = 0; i < n; i = i + 1) { \
+                     s = s + o.m; \
+                     if (i === 2) { p.m = 10; } \
+                   } return s; } f(6);",
+            ),
+            (
+                "shape changed mid-loop",
+                "function f(n) { var o = { x: 1 }; var s = 0; \
+                   for (var i = 0; i < n; i = i + 1) { \
+                     s = s + o.x; \
+                     if (i === 1) { o = { q: 1, x: 4 }; } \
+                   } return s; } f(6);",
+            ),
+        ];
+        for (desc, source) in cases {
+            let (expected, compiled_interp, _) = run_core_script(source, false);
+            assert_eq!(compiled_interp, 0, "{desc}: interpreter uses no cache");
+            let (got, compiled, refused) = run_core_script(source, true);
+            assert_same_value(&got, &expected);
+            assert!(
+                compiled >= 1,
+                "{desc}: expected a compiled body (refused={refused})"
+            );
+        }
+    }
+
+    #[test]
     fn core_jit_for_using_head_stays_on_the_core_interpreter() {
         let _switch = opt_switch_guard();
         let source = "\
@@ -3347,6 +3440,100 @@ disposed;";
             );
             assert!(refused >= 1, "the refusal is remembered: {source}");
             assert_eq!(deopts, 0);
+        }
+    }
+
+    #[test]
+    fn core_jit_matches_the_core_interpreter_on_apply_switch_for_of_and_int_loops() {
+        let _switch = opt_switch_guard();
+        let cases: &[(&str, &str)] = &[
+            (
+                "dense apply with the intrinsic fast path",
+                "function g(a, b, c) { return a + b + c; } \
+                 function f() { var arr = [1, 2, 3]; var s = 0; \
+                   for (var i = 0; i < 20; i++) { s += g.apply(null, arr); } return s; } f();",
+            ),
+            (
+                "apply with a non-array array-like fallback",
+                "function g(a, b) { return a + b; } \
+                 function f() { var a = { 0: 4, 1: 5, length: 2 }; var s = 0; \
+                   for (var i = 0; i < 20; i++) { s += g.apply(null, a); } return s; } f();",
+            ),
+            (
+                "apply with a nullish argument list",
+                "function g() { return arguments.length; } \
+                 function f() { var s = 0; \
+                   for (var i = 0; i < 20; i++) { s += g.apply(null, null); } return s; } f();",
+            ),
+            (
+                "call intrinsic inside a loop",
+                "function g(a, b) { return a * 10 + b; } \
+                 function f() { var s = 0; \
+                   for (var i = 0; i < 20; i++) { s += g.call(null, i, 2); } return s; } f();",
+            ),
+            (
+                "switch matches +0 against -0 (strict equal)",
+                "function f(n) { var s = 0; var r = 0; \
+                   for (var i = 0; i < n; i++) { \
+                     switch (i - 2) { case 0: s += 1; break; case -0: s += 2; break; default: s += 3; break; } \
+                   } \
+                   switch (0) { case -0: r = 5; break; default: r = 6; } \
+                   switch (0 / 0) { case 0: r += 10; break; default: r += 20; } \
+                   return s * 100 + r; } f(5);",
+            ),
+            (
+                "switch on NaN (never matches a case)",
+                "function f(x) { var r = 0; switch (x) { case x: r = 1; break; default: r = 2; break; } return r; } f(0 / 0);",
+            ),
+            (
+                "switch on strings and mixed cases",
+                "function f(k) { var r = 0; \
+                   for (var i = 0; i < 8; i++) { \
+                     switch (k + i) { case 'a0': r += 1; break; case 'a1': r += 10; break; default: r += 100; break; } \
+                   } return r; } f('a');",
+            ),
+            (
+                "for-of over a dense array (cursor fast path)",
+                "function f(a) { var s = 0; for (var v of a) { s += v; } return s; } f([1, 2, 3, 4]);",
+            ),
+            (
+                "for-of dense array mutated mid-iteration",
+                "function f() { var a = [1, 2, 3, 4]; var s = 0; \
+                   for (var v of a) { s += v; if (v === 2) { a[3] = 20; } } return s; } f();",
+            ),
+            (
+                "for-of array with a hole",
+                "function f() { var a = [1, , 3]; var s = 0; \
+                   for (var v of a) { s += (v === undefined ? 10 : v); } return s; } f();",
+            ),
+            (
+                "for-of dense array with a custom iterator",
+                "function f() { var a = [1, 2]; var s = 0; \
+                   var it = { [Symbol.iterator]() { var i = 0; return { next() { return i < 3 ? { done: false, value: ++i } : { done: true }; } }; } }; \
+                   for (var v of it) { s += v; } return s; } f();",
+            ),
+            (
+                "hoisted member read with an int accumulator (BinStoreInt)",
+                "function f(n) { var M = 1023; var o = { x: 7 }; var s = 0; \
+                   for (var i = 0; i < n; i = i + 1) { var k = i & M; s = (s + o.x) | 0; } \
+                   return s; } f(200);",
+            ),
+            (
+                "hoisted member read with a mid-loop value change",
+                "function f(n) { var M = 1023; var o = { x: 7 }; var s = 0; \
+                   for (var i = 0; i < n; i = i + 1) { var k = i & M; s = (s + o.x) | 0; if (i === 20) o.x = 9; } \
+                   return s; } f(60);",
+            ),
+        ];
+        for (desc, source) in cases {
+            let (expected, compiled_interp, _) = run_core_script(source, false);
+            assert_eq!(compiled_interp, 0, "{desc}: interpreter uses no cache");
+            let (got, compiled, refused) = run_core_script(source, true);
+            assert_same_value(&got, &expected);
+            assert!(
+                compiled >= 1,
+                "{desc}: expected a compiled body (refused={refused})"
+            );
         }
     }
 

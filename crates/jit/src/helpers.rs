@@ -1117,9 +1117,10 @@ pub struct JitHelpers {
     pub core_for_in_begin:
         Option<extern "C" fn(vm: *mut c_void, top: u64, end: u64, value: u64) -> u64>,
     /// `Op::CoreForOfBegin`: open a for-of iteration with the core
-    /// instruction boundaries `(top, end)`.
+    /// instruction boundaries `(top, end)` and the optional packed fast-array
+    /// cursor slots (`u64::MAX` = none).
     pub core_for_of_begin:
-        Option<extern "C" fn(vm: *mut c_void, top: u64, end: u64, value: u64) -> u64>,
+        Option<extern "C" fn(vm: *mut c_void, top: u64, end: u64, value: u64, cursor: u64) -> u64>,
     /// `Op::CoreForBinding`: bind `value` into
     /// `CoreBody::side.for_bindings[site]`.
     pub core_for_binding: Option<extern "C" fn(vm: *mut c_void, site: u64, value: u64) -> u64>,
@@ -1574,6 +1575,10 @@ pub extern "C" fn test_core_two(_vm: *mut c_void, _a: u64, _b: u64) -> u64 {
 }
 
 pub extern "C" fn test_core_three(_vm: *mut c_void, _a: u64, _b: u64, _c: u64) -> u64 {
+    0
+}
+
+pub extern "C" fn test_core_four(_vm: *mut c_void, _a: u64, _b: u64, _c: u64, _d: u64) -> u64 {
     0
 }
 

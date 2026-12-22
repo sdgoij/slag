@@ -58,6 +58,11 @@ fn is_safepoint(op: Op) -> bool {
             | Op::CalleeEq
             | Op::FrameLoad
             | Op::MemberCellLoad
+            | Op::MemberCellProbe
+            | Op::GlobalCellProbe
+            | Op::And
+            | Op::HoistValueCheck
+            | Op::GlobalsUnshadowed
             | Op::CompletionReset
             | Op::GuardCallee
             | Op::DeoptStore

@@ -1922,7 +1922,8 @@ pub struct JitSlowPaths {
     pub core_enter_block: extern "C" fn(ctx: *mut c_void, site: u64) -> u64,
     pub core_per_iteration: extern "C" fn(ctx: *mut c_void, site: u64, mode: u64) -> u64,
     pub core_for_in_begin: extern "C" fn(ctx: *mut c_void, top: u64, end: u64, value: u64) -> u64,
-    pub core_for_of_begin: extern "C" fn(ctx: *mut c_void, top: u64, end: u64, value: u64) -> u64,
+    pub core_for_of_begin:
+        extern "C" fn(ctx: *mut c_void, top: u64, end: u64, value: u64, cursor: u64) -> u64,
     pub core_for_binding: extern "C" fn(ctx: *mut c_void, site: u64, value: u64) -> u64,
     pub core_restore_per_iteration: extern "C" fn(ctx: *mut c_void) -> u64,
     pub core_resolve_ident_store: extern "C" fn(ctx: *mut c_void, name: u64) -> u64,
@@ -9498,16 +9499,27 @@ extern "C" fn core_for_in_begin(ctx: *mut c_void, top: u64, end: u64, value: u64
     }
 }
 
-extern "C" fn core_for_of_begin(ctx: *mut c_void, top: u64, end: u64, value: u64) -> u64 {
+extern "C" fn core_for_of_begin(
+    ctx: *mut c_void,
+    top: u64,
+    end: u64,
+    value: u64,
+    cursor: u64,
+) -> u64 {
     let ctx = unsafe { ctx_of(ctx) };
     let agent = unsafe { &mut *ctx.agent };
     let vm = unsafe { &mut *ctx.vm };
     crate::ir::sync_context_env(agent, vm);
+    let cursor = if cursor == u64::MAX {
+        None
+    } else {
+        Some((cursor as u32 as usize, (cursor >> 32) as u32 as usize))
+    };
     match vm.for_of_begin(
         agent,
         top as usize,
         end as usize,
-        None,
+        cursor,
         Value::from_bits(value),
     ) {
         Ok(()) => Value::Undefined.bits(),

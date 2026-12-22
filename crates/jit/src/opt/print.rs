@@ -100,7 +100,11 @@ fn imm_suffix(imm: &Imm) -> String {
         }
         Imm::CoreResume { ip, depth } => format!(" core_ip{ip} depth{depth}"),
         Imm::CoreSite { site, mode } => format!(" site{site} mode{mode}"),
-        Imm::CoreIndices { first, second } => format!(" [{first},{second}]"),
+        Imm::CoreIndices {
+            first,
+            second,
+            cursor,
+        } => format!(" [{first},{second};cur={},{}]", cursor.0, cursor.1),
     }
 }
 

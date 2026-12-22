@@ -301,6 +301,10 @@ pub(crate) fn run_core(func: &mut Function) -> bool {
     let renarrowed = renarrow_enabled() && narrow::run(func);
     let cse = cse::run(func);
     let licm = licm::run(func);
+    // Fuse each `MemberCellLoad` + `MemberGuard` pair into one `MemberRead`,
+    // the same read shape the `Step` pipeline emits. The pass is
+    // Step-independent (it matches within a block, no step indices).
+    let fused = fuse_member_read::run(func);
     let dropped = dce::run(func);
     let counted = loop_counter::run(func);
     let unrolled = unroll::run(func);
@@ -313,6 +317,7 @@ pub(crate) fn run_core(func: &mut Function) -> bool {
         || renarrowed
         || cse
         || licm
+        || fused
         || dropped
         || counted
         || unrolled

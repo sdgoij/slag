@@ -38,8 +38,8 @@ use runtime::ir::isa::{
     CALL_APPLY, CALL_CALL, CALL_DIRECT_EVAL, Inst, NONE, NONE_A, NONE_B, Op as CoreOp,
 };
 use runtime::ir::{
-    ClosureSite, CompiledBody, CompoundRhs, CoreBody, DeclSite, FastLoopVar, INTRINSICS, LeafOp,
-    RelLimit, ScopeInfo,
+    ClosureSite, CompiledBody, CompoundRhs, CoreBody, DeclSite, FastLoopVar, GlobalGuard,
+    INTRINSICS, LeafOp, MemberGuard, RelLimit, ScopeInfo,
 };
 use syntax::ast::{BinaryOp, UnaryOp, UpdateOp, VarDeclKind};
 
@@ -583,14 +583,39 @@ fn analyze_inst(
             info.delta = -1;
             info
         }
-        // A `HoistMemberGuard`/`HoistGlobalGuard`: a pure compiler perf-guard.
-        // On a hit the guarded copy runs with a hoisted value, on a miss the
-        // general copy runs — both compute the same result. Model it as an
-        // always-taken jump to the general copy (the Step lift does the same).
-        CoreOp::JumpIfFalse if matches!(inst.a(), 1 | 2) => InstrInfo {
-            delta: 0,
-            flow: Flow::Jump(target()?),
-        },
+        // A `HoistMemberGuard`/`HoistGlobalGuard`: a pure compiler perf-guard
+        // with two equivalent copies downstream. Model the guard as a real
+        // branch so the compiled body takes the hoisted fast copy on a hit and
+        // the general copy on a miss, exactly like the core interpreter.
+        CoreOp::JumpIfFalse if matches!(inst.a(), 1 | 2) => {
+            if inst.a() == 1 {
+                let guard = core
+                    .side
+                    .member_guards
+                    .get(inst.b() as usize)
+                    .ok_or(Unsupported::Malformed("core member guard out of range"))?;
+                for &(recv_slot, _, hoist_slot, _) in &guard.reads {
+                    slot_at(recv_slot, scope)?;
+                    slot_at(hoist_slot, scope)?;
+                }
+                for &slot in &guard.prim_slots {
+                    slot_at(slot, scope)?;
+                }
+                for &slot in &guard.int_slots {
+                    slot_at(slot, scope)?;
+                }
+            } else {
+                let guard = core
+                    .side
+                    .global_guards
+                    .get(inst.b() as usize)
+                    .ok_or(Unsupported::Malformed("core global guard out of range"))?;
+                for &(_, hoist_slot) in &guard.reads {
+                    slot_at(hoist_slot, scope)?;
+                }
+            }
+            branch(target()?)?
+        }
         CoreOp::JumpIfFalse => return Err(bail(op)),
         CoreOp::JumpIfTrueKeep | CoreOp::JumpIfFalseKeep => branch(target()?)?,
         CoreOp::JumpIfCompare => {
@@ -898,6 +923,16 @@ fn analyze_inst(
             if top > n || end > n {
                 return Err(Unsupported::Malformed("core loop boundary out of range"));
             }
+            if inst.op() == CoreOp::ForOfBegin
+                && inst.a() != 0
+                && core
+                    .side
+                    .for_of_cursors
+                    .get(inst.a() as usize - 1)
+                    .is_none()
+            {
+                return Err(Unsupported::Malformed("core for-of cursor out of range"));
+            }
             next(-1)
         }
         CoreOp::ForInNext => {
@@ -1201,6 +1236,151 @@ fn emit_const_value(
 ) -> Result<ValueId, Unsupported> {
     let (imm, ty) = constant(value)?;
     Ok(builder.emit(block, Op::Const, &[], ty, Effects::pure(), imm))
+}
+
+/// Combine two canonical-Boolean conditions into one `Op::And` value.
+fn combine_and(
+    builder: &mut Builder<'_>,
+    block: BlockId,
+    acc: Option<ValueId>,
+    rhs: ValueId,
+) -> ValueId {
+    match acc {
+        None => rhs,
+        Some(lhs) => builder.emit(
+            block,
+            Op::And,
+            &[lhs, rhs],
+            Type::Bool,
+            Effects::pure(),
+            Imm::None,
+        ),
+    }
+}
+
+/// Emit the `HoistMemberGuard` probe (`Step::HoistMemberGuard`): verify the
+/// primitive operand slots and probe every invariant member read, storing the
+/// speculative values in the hidden hoist slots. On a hit the guarded copy
+/// runs; on a miss the branch terminator takes the general copy. Mirrors
+/// `exec::member_guard_holds` (and the per-step compiler's lowering).
+fn emit_core_member_guard(
+    builder: &mut Builder<'_>,
+    block: BlockId,
+    guard: &MemberGuard,
+) -> Result<ValueId, Unsupported> {
+    let mut cond: Option<ValueId> = None;
+    let prim_mode = if guard.numbers { 1 } else { 0 };
+    for &slot in &guard.prim_slots {
+        let value = emit_frame_load(builder, block, slot);
+        let ok = builder.emit(
+            block,
+            Op::HoistValueCheck,
+            &[value],
+            Type::Bool,
+            Effects::pure(),
+            Imm::Int(prim_mode),
+        );
+        cond = Some(combine_and(builder, block, cond, ok));
+    }
+    for &slot in &guard.int_slots {
+        let value = emit_frame_load(builder, block, slot);
+        let ok = builder.emit(
+            block,
+            Op::HoistValueCheck,
+            &[value],
+            Type::Bool,
+            Effects::pure(),
+            Imm::Int(2),
+        );
+        cond = Some(combine_and(builder, block, cond, ok));
+    }
+    for &(recv_slot, name, hoist_slot, strict) in &guard.reads {
+        let object = emit_frame_load(builder, block, recv_slot);
+        let value = builder.emit(
+            block,
+            Op::MemberCellProbe,
+            &[object],
+            Type::Unknown,
+            Op::MemberCellProbe.default_effects(),
+            Imm::Atom(name),
+        );
+        // The hoist slot is hidden scratch only the guarded copy reads; a
+        // write on the miss path is unobservable.
+        emit_frame_store(builder, block, hoist_slot, value);
+        // Bit 2 rejects the probe's `UNINITIALIZED_BITS` miss sentinel.
+        let mode = if strict { 3 } else { 0 } | 4;
+        let ok = builder.emit(
+            block,
+            Op::HoistValueCheck,
+            &[value],
+            Type::Bool,
+            Effects::pure(),
+            Imm::Int(mode),
+        );
+        cond = Some(combine_and(builder, block, cond, ok));
+    }
+    Ok(cond.unwrap_or_else(|| {
+        builder.emit(
+            block,
+            Op::Const,
+            &[],
+            Type::Bool,
+            Effects::pure(),
+            Imm::Bool(true),
+        )
+    }))
+}
+
+/// Emit the `HoistGlobalGuard` probe (`Step::HoistGlobalGuard`): gate an env
+/// read on the body's unshadowed chain and probe each invariant global's data
+/// cell, storing hits in the hoist slots. Mirrors `exec::global_guard_holds`.
+fn emit_core_global_guard(
+    builder: &mut Builder<'_>,
+    block: BlockId,
+    guard: &GlobalGuard,
+) -> ValueId {
+    let mut cond: Option<ValueId> = None;
+    if guard.env {
+        let clean = builder.emit(
+            block,
+            Op::GlobalsUnshadowed,
+            &[],
+            Type::Bool,
+            Effects::pure(),
+            Imm::None,
+        );
+        cond = Some(clean);
+    }
+    for &(name, hoist_slot) in &guard.reads {
+        let value = builder.emit(
+            block,
+            Op::GlobalCellProbe,
+            &[],
+            Type::Unknown,
+            Op::GlobalCellProbe.default_effects(),
+            Imm::Atom(name),
+        );
+        emit_frame_store(builder, block, hoist_slot, value);
+        let ok = builder.emit(
+            block,
+            Op::HoistValueCheck,
+            &[value],
+            Type::Bool,
+            Effects::pure(),
+            Imm::Int(4),
+        );
+        cond = Some(combine_and(builder, block, cond, ok));
+    }
+    cond.unwrap_or_else(|| {
+        builder.emit(
+            block,
+            Op::Const,
+            &[],
+            Type::Bool,
+            Effects::pure(),
+            Imm::Bool(true),
+        )
+    })
 }
 
 fn emit_core_binary(
@@ -2432,6 +2612,16 @@ fn emit_core_inst(
             } else {
                 Op::CoreForOfBegin
             };
+            let cursor = if inst.op() == CoreOp::ForOfBegin && inst.a() != 0 {
+                let (array_slot, index_slot) = *core
+                    .side
+                    .for_of_cursors
+                    .get(inst.a() as usize - 1)
+                    .ok_or(Unsupported::Malformed("core for-of cursor out of range"))?;
+                (array_slot as u32, index_slot as u32)
+            } else {
+                (u32::MAX, u32::MAX)
+            };
             builder.emit_void(
                 block,
                 helper,
@@ -2440,6 +2630,7 @@ fn emit_core_inst(
                 Imm::CoreIndices {
                     first: inst.b() as u32,
                     second: inst.imm(),
+                    cursor,
                 },
             );
         }
@@ -2899,9 +3090,35 @@ fn emit_core_term(
             builder.term(block, Term::Jump { target, args });
         }
         CoreOp::JumpIfFalse if inst.a() != 0 => {
-            let target = block_of[inst.jump_target(at)] as BlockId;
-            let args = edge_args(builder.func(), target, stack);
-            builder.term(block, Term::Jump { target, args });
+            let cond = if inst.a() == 1 {
+                let guard = core
+                    .side
+                    .member_guards
+                    .get(inst.b() as usize)
+                    .ok_or(Unsupported::Malformed("core member guard out of range"))?;
+                emit_core_member_guard(builder, block, guard)?
+            } else {
+                let guard = core
+                    .side
+                    .global_guards
+                    .get(inst.b() as usize)
+                    .ok_or(Unsupported::Malformed("core global guard out of range"))?;
+                emit_core_global_guard(builder, block, guard)
+            };
+            let target_block = block_of[inst.jump_target(at)] as BlockId;
+            let fall_block = block_of[at + 1] as BlockId;
+            let then_args = edge_args(builder.func(), fall_block, stack);
+            let else_args = edge_args(builder.func(), target_block, stack);
+            builder.term(
+                block,
+                Term::Branch {
+                    cond,
+                    then_block: fall_block,
+                    then_args,
+                    else_block: target_block,
+                    else_args,
+                },
+            );
         }
         CoreOp::JumpIfTrue | CoreOp::JumpIfFalse => {
             let cond = pop(stack)?;
@@ -3088,16 +3305,17 @@ fn emit_core_term(
                 );
             } else {
                 let slot = inst.a() as u32;
+                let cursor = match core.side.for_of_bind_cursor(at) {
+                    Some((array_slot, index_slot)) => (array_slot as u32, index_slot as u32),
+                    None => (u32::MAX, u32::MAX),
+                };
                 let cond = builder.emit(
                     block,
                     Op::ForOfNextBindLocal,
                     &[],
                     Type::Bool,
                     Op::ForOfNextBindLocal.default_effects(),
-                    Imm::ForOfBind {
-                        slot,
-                        cursor: (u32::MAX, u32::MAX),
-                    },
+                    Imm::ForOfBind { slot, cursor },
                 );
                 let then_args = edge_args(builder.func(), back_block, stack);
                 let else_args = edge_args(builder.func(), done_block, stack);

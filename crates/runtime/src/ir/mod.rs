@@ -43,8 +43,8 @@ pub use cells::*;
 pub(crate) use cold::StepControl;
 pub use compile::*;
 pub use core_body::{
-    ClosureSite, CoreBody, CoreBodyCache, CoreModeTestGuard, DeclSite, SideTables,
-    force_core_mode_for_tests,
+    ClosureSite, CoreBody, CoreBodyCache, CoreModeTestGuard, DeclSite, GlobalGuard, MemberGuard,
+    SideTables, force_core_mode_for_tests,
 };
 pub(crate) use core_body::{core_body_for, core_jit_selected, core_selected};
 

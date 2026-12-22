@@ -395,7 +395,9 @@ pub fn run_core(
                 0 => {
                     let name = inst.imm();
                     let object = vm.pop();
+                    body.record_member_read(at, Vm::member_read_map(&object));
                     let value = vm.get_member_name(agent, object, name)?;
+                    body.record_member_read_type(at, value.as_number().is_some());
                     vm.stack.push(value);
                 }
                 1 => {
@@ -897,9 +899,17 @@ pub fn run_core(
                     imm => {
                         let direct_eval = imm == CALL_DIRECT_EVAL;
                         if inst.b() == NONE_B {
+                            let n = vm.stack.len();
+                            if n > argc {
+                                let callee = vm.stack[n - argc - 1];
+                                record_core_call_site(agent, body, at, &callee);
+                            }
                             vm.do_call_fast(agent, argc, direct_eval)?;
                         } else {
-                            vm.do_call_fast_slot(agent, inst.b() as usize, None, argc)?;
+                            let slot = inst.b() as usize;
+                            let callee = *vm.frame_get(slot);
+                            record_core_call_site(agent, body, at, &callee);
+                            vm.do_call_fast_slot(agent, slot, None, argc)?;
                         }
                     }
                 }
@@ -913,6 +923,10 @@ pub fn run_core(
                 if inst.b() != NONE_B {
                     push_arg_slots(vm, body, inst.b() as u32)?;
                 }
+                if core_call_recording(agent) {
+                    let callee = vm.load_global_value(agent, name)?;
+                    record_core_call_site(agent, body, at, &callee);
+                }
                 vm.do_call_fast_global(agent, name, None, argc, false)?;
                 if let Some(outcome) = vm.withdrawn_call_outcome() {
                     return Ok(outcome);
@@ -923,7 +937,10 @@ pub fn run_core(
                 if inst.imm() != NONE {
                     push_arg_slots(vm, body, inst.imm())?;
                 }
-                vm.do_call_fast_slot(agent, inst.b() as usize, None, argc)?;
+                let slot = inst.b() as usize;
+                let callee = *vm.frame_get(slot);
+                record_core_call_site(agent, body, at, &callee);
+                vm.do_call_fast_slot(agent, slot, None, argc)?;
                 if let Some(outcome) = vm.withdrawn_call_outcome() {
                     return Ok(outcome);
                 }
@@ -1568,8 +1585,13 @@ pub fn run_core(
             Op::ForOfBegin => {
                 let top = inst.b() as usize;
                 let end = inst.imm() as usize;
+                let cursor = if inst.a() == 0 {
+                    None
+                } else {
+                    body.side.for_of_cursors.get(inst.a() as usize - 1).copied()
+                };
                 let rhs = vm.pop();
-                vm.for_of_begin(agent, top, end, None, rhs)?;
+                vm.for_of_begin(agent, top, end, cursor, rhs)?;
             }
             Op::ForOfNext => {
                 let target = if inst.a() == NO_FOR_OF_BIND {
@@ -3508,6 +3530,29 @@ fn argument_count(vm: &mut Vm, a: u8) -> Result<usize, JsError> {
     } else {
         Ok(a as usize)
     }
+}
+
+/// Whether the core interpreter should record call-site feedback. The
+/// diagnostic switch forces it on; otherwise only a core-JIT run (whose lift
+/// may consume the map) records, so `SLAG_IR=core` alone pays nothing.
+fn core_call_recording(agent: &Agent) -> bool {
+    crate::feedback::enabled()
+        || (super::core_body::core_jit_selected()
+            && agent.core_jit_hook.is_some()
+            && crate::feedback::inliner_wanted())
+}
+
+/// Record a call-site observation at core instruction `ip`, keyed by the core
+/// instruction index exactly like the `Step` interpreter's `record_call_site`.
+fn record_core_call_site(agent: &Agent, body: &CoreBody, ip: usize, callee: &Value) {
+    if !core_call_recording(agent) {
+        return;
+    }
+    if body.record_repeat_call(ip, callee) {
+        return;
+    }
+    let (identity, id, value, certified, steps) = Vm::callee_call_info(agent, callee);
+    body.record_call(ip, identity, id, value, certified, steps);
 }
 
 /// Materialize a fused call-store's argument slots onto the value stack, with

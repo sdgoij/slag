@@ -458,6 +458,100 @@ impl Feedback {
     }
 }
 
+/// Record one member-read observation from a body's instruction-indexed
+/// feedback store. Shared by the `Step` and core interpreters so site policy
+/// and budgets stay identical; `len` is the body's instruction/step count.
+pub(crate) fn record_member_read_site(
+    slot: &std::cell::RefCell<Option<Feedback>>,
+    len: usize,
+    ip: usize,
+    map: u64,
+) {
+    if !enabled() {
+        return;
+    }
+    let mut slot = slot.borrow_mut();
+    let store = slot.get_or_insert_with(|| Feedback::new(len));
+    let Some(site) = store.member_read(ip) else {
+        return;
+    };
+    let observed = site.observe(map);
+    match observed {
+        Observed::Repeat | Observed::NewMap | Observed::Overflow => record_write(),
+        // A frozen or shapeless read writes nothing.
+        Observed::Shapeless | Observed::Frozen => return,
+    }
+    match observed {
+        // A second distinct shape means a monomorphic guard built from the
+        // first would have to retire.
+        Observed::NewMap if site.distinct_maps() == 2 => record_polymorphic(),
+        Observed::Overflow => record_generic(),
+        _ => {}
+    }
+}
+
+/// Record the result type of one member read at `ip` (the C0 value-type probe).
+pub(crate) fn record_member_read_type_site(
+    slot: &std::cell::RefCell<Option<Feedback>>,
+    len: usize,
+    ip: usize,
+    is_number: bool,
+) {
+    if !type_feedback_enabled() {
+        return;
+    }
+    let mut slot = slot.borrow_mut();
+    let store = slot.get_or_insert_with(|| Feedback::new(len));
+    if let Some(site) = store.member_read(ip) {
+        site.observe_value(is_number);
+    }
+}
+
+/// Record one call observation at `ip` from a body's instruction-indexed
+/// feedback store (shared by the `Step` and core interpreters).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_call_site(
+    slot: &std::cell::RefCell<Option<Feedback>>,
+    len: usize,
+    ip: usize,
+    identity: u64,
+    function_id: u64,
+    callee: Value,
+    certified: bool,
+    steps: u32,
+) {
+    let mut slot = slot.borrow_mut();
+    let store = slot.get_or_insert_with(|| Feedback::new(len));
+    let Some(site) = store.call_site(ip) else {
+        return;
+    };
+    let observed = site.observe(identity, function_id, callee);
+    record_call(observed, site.distinct_callees(), certified, steps);
+}
+
+/// Fast-path repeat observation at `ip`: true when the site already holds a
+/// monomorphic call record matching `callee`, after bumping its hit count. Never
+/// allocates or creates a record.
+pub(crate) fn record_repeat_call_site(
+    slot: &std::cell::RefCell<Option<Feedback>>,
+    ip: usize,
+    callee: &Value,
+) -> bool {
+    if enabled() {
+        return false;
+    }
+    let Some(function) = callee.as_function() else {
+        return false;
+    };
+    let Ok(mut slot) = slot.try_borrow_mut() else {
+        return false;
+    };
+    let Some(store) = slot.as_mut() else {
+        return false;
+    };
+    store.repeat_call(ip, function.id(), *callee)
+}
+
 /// Whether the feedback probe is active (`SLAG_FEEDBACK`). Resolved once and
 /// cached, so a hot site pays one predictable load.
 #[must_use]
@@ -1121,6 +1215,66 @@ mod tests {
         let wrote = writes() - before;
         force_enabled(false);
         assert!(wrote > 0, "the probe recorded {wrote} member reads");
+    }
+
+    #[test]
+    fn the_core_interpreter_records_instruction_indexed_member_and_call_feedback() {
+        use crate::ir::isa::Op;
+        let _guard = probe_guard();
+        let _mode = crate::ir::force_core_mode_for_tests(true, false);
+        force_enabled(true);
+        let mut agent = crate::Agent::new();
+        agent.initialize_host_defined_realm().expect("realm");
+        let _ = agent
+            .run_script(
+                "function f(x) { return x + 1; } \
+                 function g(o, n) { var s = 0; \
+                   for (var i = 0; i < n; i = i + 1) { s += o.m(i) + o.a; } \
+                   return s; } \
+                 g({ a: 1, m: f }, 5);",
+            )
+            .expect("runs");
+        force_enabled(false);
+        let mut reads = 0;
+        let mut calls = 0;
+        for data in agent.roots.ecma_functions.borrow().values() {
+            let Some(body) = data.ir.as_ref() else {
+                continue;
+            };
+            let Some(core) = body.core_body.get() else {
+                continue;
+            };
+            let store = core.feedback.borrow();
+            let Some(store) = store.as_ref() else {
+                continue;
+            };
+            for (ip, inst) in core.code.iter().enumerate() {
+                match store.site(ip) {
+                    Some(SiteRecord::MemberRead(site)) => {
+                        assert_eq!(
+                            inst.op(),
+                            Op::GetMember,
+                            "a member-read record must key a GetMember core instruction",
+                        );
+                        assert_eq!(inst.a(), 0, "only the named form records");
+                        assert!(site.hits() > 0);
+                        reads += 1;
+                    }
+                    Some(SiteRecord::Call(site)) => {
+                        assert!(
+                            matches!(inst.op(), Op::Call | Op::CallGlobal | Op::CallSlot),
+                            "a call record must key a core call instruction, got {:?}",
+                            inst.op(),
+                        );
+                        assert_eq!(site.distinct_callees(), 1);
+                        calls += 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(reads > 0, "the core interpreter recorded member reads");
+        assert!(calls > 0, "the core interpreter recorded the call site");
     }
 
     #[test]

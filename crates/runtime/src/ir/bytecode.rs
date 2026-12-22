@@ -2762,30 +2762,7 @@ impl CompiledBody {
     /// A no-op unless the probe is enabled; the store is allocated on the first
     /// write, and a site that has turned generic is frozen (no further writes).
     pub(crate) fn record_member_read(&self, ip: usize, map: u64) {
-        use crate::feedback::Observed;
-        if !crate::feedback::enabled() {
-            return;
-        }
-        let mut slot = self.feedback.borrow_mut();
-        let store = slot.get_or_insert_with(|| crate::feedback::Feedback::new(self.steps.len()));
-        let Some(site) = store.member_read(ip) else {
-            return;
-        };
-        let observed = site.observe(map);
-        match observed {
-            Observed::Repeat | Observed::NewMap | Observed::Overflow => {
-                crate::feedback::record_write();
-            }
-            // A frozen or shapeless read writes nothing.
-            Observed::Shapeless | Observed::Frozen => return,
-        }
-        match observed {
-            // A second distinct shape means a monomorphic guard built from the
-            // first would have to retire.
-            Observed::NewMap if site.distinct_maps() == 2 => crate::feedback::record_polymorphic(),
-            Observed::Overflow => crate::feedback::record_generic(),
-            _ => {}
-        }
+        crate::feedback::record_member_read_site(&self.feedback, self.steps.len(), ip, map);
     }
 
     /// C0 value-type probe: record that the member read at step `ip` produced a
@@ -2795,14 +2772,12 @@ impl CompiledBody {
     /// vice versa. It answers "would a typed read pay?" before any lowering
     /// consumes the note.
     pub(crate) fn record_member_read_type(&self, ip: usize, is_number: bool) {
-        if !crate::feedback::type_feedback_enabled() {
-            return;
-        }
-        let mut slot = self.feedback.borrow_mut();
-        let store = slot.get_or_insert_with(|| crate::feedback::Feedback::new(self.steps.len()));
-        if let Some(site) = store.member_read(ip) {
-            site.observe_value(is_number);
-        }
+        crate::feedback::record_member_read_type_site(
+            &self.feedback,
+            self.steps.len(),
+            ip,
+            is_number,
+        );
     }
 
     /// I5a count probe: record the call at step `ip` whose callee's encoded
@@ -2819,13 +2794,16 @@ impl CompiledBody {
         certified: bool,
         steps: u32,
     ) {
-        let mut slot = self.feedback.borrow_mut();
-        let store = slot.get_or_insert_with(|| crate::feedback::Feedback::new(self.steps.len()));
-        let Some(site) = store.call_site(ip) else {
-            return;
-        };
-        let observed = site.observe(identity, function_id, callee);
-        crate::feedback::record_call(observed, site.distinct_callees(), certified, steps);
+        crate::feedback::record_call_site(
+            &self.feedback,
+            self.steps.len(),
+            ip,
+            identity,
+            function_id,
+            callee,
+            certified,
+            steps,
+        );
     }
 
     /// Fast path for a call site already monomorphically specialized on this
@@ -2836,19 +2814,7 @@ impl CompiledBody {
     /// unless `SLAG_FEEDBACK` is on. Returns false when the full observation
     /// (with its callee-body lookup) is needed.
     pub(crate) fn record_repeat_call(&self, ip: usize, callee: &Value) -> bool {
-        if crate::feedback::enabled() {
-            return false;
-        }
-        let Some(function) = callee.as_function() else {
-            return false;
-        };
-        let Ok(mut slot) = self.feedback.try_borrow_mut() else {
-            return false;
-        };
-        let Some(store) = slot.as_mut() else {
-            return false;
-        };
-        store.repeat_call(ip, function.id(), *callee)
+        crate::feedback::record_repeat_call_site(&self.feedback, ip, callee)
     }
 }
 

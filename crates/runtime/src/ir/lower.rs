@@ -225,6 +225,7 @@ pub fn lower_body(body: &CompiledBody) -> CoreBody {
         carrier,
         jit_info: std::cell::Cell::new(0),
         deopt_retries: std::cell::Cell::new(0),
+        feedback: std::cell::RefCell::new(None),
     }
 }
 
@@ -376,6 +377,15 @@ impl Lowerer {
     /// Pop the plain-argument count a call step consumes.
     fn take_arg_count(&mut self) -> Option<u32> {
         self.arg_frames.pop()
+    }
+
+    /// Encode a `for-of` head's fast-array cursor slots in `ForOfBegin`'s `a`
+    /// field (1 + `SideTables::for_of_cursors` index; 0 = no cursor).
+    fn for_of_cursor_a(&mut self, cursor: (usize, usize)) -> u8 {
+        if cursor == super::NO_FOR_OF_CURSOR || self.side.for_of_cursors.len() >= 254 {
+            return 0;
+        }
+        (self.side.push_for_of_cursor(cursor) as u8) + 1
     }
 
     /// A loop-invariant-read guard: fall through when the guard holds, jump to
@@ -1202,14 +1212,26 @@ impl Lowerer {
                 self.op_a_imm(Op::ForInBind, 2, index);
             }
             Step::ForInRestore => self.op(Op::ForInRestore),
-            Step::ForOfBegin { top, end, .. } => self.two_target(Op::ForOfBegin, 0, *top, *end),
+            Step::ForOfBegin { top, end, cursor } => {
+                let a = self.for_of_cursor_a(*cursor);
+                self.two_target(Op::ForOfBegin, a, *top, *end);
+            }
             Step::ForOfNext { done, back } => {
                 self.two_target(Op::ForOfNext, NO_FOR_OF_BIND, *done, *back);
             }
             Step::ForOfNextBindLocal {
-                slot, done, back, ..
+                slot,
+                done,
+                back,
+                cursor,
             } => match u8::try_from(*slot) {
-                Ok(a) => self.two_target(Op::ForOfNext, a, *done, *back),
+                Ok(a) => {
+                    if *cursor != super::NO_FOR_OF_CURSOR {
+                        let at = self.out.len() as u32;
+                        self.side.push_for_of_bind_cursor(at, *cursor);
+                    }
+                    self.two_target(Op::ForOfNext, a, *done, *back);
+                }
                 Err(_) => self.trap(),
             },
             Step::ForOfBind { left } => {

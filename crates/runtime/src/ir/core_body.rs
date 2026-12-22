@@ -128,6 +128,15 @@ pub struct CoreBody {
     /// it with guards off (the core lift disables speculative read guards when
     /// this is non-zero).
     pub(crate) deopt_retries: Cell<u32>,
+    /// Instruction-indexed observation records, sized to `code.len()` and
+    /// allocated on first write. Mirrors [`CompiledBody::feedback`] for the
+    /// core instruction space; the core interpreter records the same
+    /// member-read and call site families the `Step` interpreter records, and
+    /// any future core-tier pass consumes them through the shared
+    /// [`crate::feedback`] policy (site valves, budgets, respec thresholds).
+    /// Traced by [`CoreBody`]'s `Trace` impl because a call site retains its
+    /// first callee value.
+    pub(crate) feedback: RefCell<Option<crate::feedback::Feedback>>,
 }
 
 impl CoreBody {
@@ -137,6 +146,50 @@ impl CoreBody {
     #[must_use]
     pub fn deopt_retries(&self) -> u32 {
         self.deopt_retries.get()
+    }
+
+    /// Record one member-read observation at core instruction `ip` (the core
+    /// mirror of [`CompiledBody::record_member_read`]).
+    pub(crate) fn record_member_read(&self, ip: usize, map: u64) {
+        crate::feedback::record_member_read_site(&self.feedback, self.code.len(), ip, map);
+    }
+
+    /// Record the result type of one member read at core instruction `ip`.
+    pub(crate) fn record_member_read_type(&self, ip: usize, is_number: bool) {
+        crate::feedback::record_member_read_type_site(
+            &self.feedback,
+            self.code.len(),
+            ip,
+            is_number,
+        );
+    }
+
+    /// Record one call-site observation at core instruction `ip` (the core
+    /// mirror of [`CompiledBody::record_call`]).
+    pub(crate) fn record_call(
+        &self,
+        ip: usize,
+        identity: u64,
+        function_id: u64,
+        callee: Value,
+        certified: bool,
+        steps: u32,
+    ) {
+        crate::feedback::record_call_site(
+            &self.feedback,
+            self.code.len(),
+            ip,
+            identity,
+            function_id,
+            callee,
+            certified,
+            steps,
+        );
+    }
+
+    /// Fast-path repeat observation at core instruction `ip`.
+    pub(crate) fn record_repeat_call(&self, ip: usize, callee: &Value) -> bool {
+        crate::feedback::record_repeat_call_site(&self.feedback, ip, callee)
     }
 }
 
@@ -283,6 +336,13 @@ pub struct SideTables {
     pub loop_heads: Vec<LoopHead>,
     pub loop_vars: Vec<FastLoopVar>,
     pub yield_star_sites: Vec<YieldStarSite>,
+    /// The compiled fast-array cursor slots `(array_slot, index_slot)` of a
+    /// `for-of` head; `ForOfBegin`'s `a` is `index + 1` (0 = no cursor).
+    pub for_of_cursors: Vec<(usize, usize)>,
+    /// ForOfNextBindLocal fast-array cursor slots keyed by the core instruction
+    /// index of the `ForOfNext` op (the side table the instruction operands
+    /// cannot address).
+    pub for_of_bind_cursors: Vec<(u32, (usize, usize))>,
 }
 
 impl SideTables {
@@ -411,6 +471,25 @@ impl SideTables {
         self.yield_star_sites.push(site);
         index
     }
+
+    pub fn push_for_of_cursor(&mut self, cursor: (usize, usize)) -> u32 {
+        let index = self.for_of_cursors.len() as u32;
+        self.for_of_cursors.push(cursor);
+        index
+    }
+
+    pub fn push_for_of_bind_cursor(&mut self, ip: u32, cursor: (usize, usize)) {
+        self.for_of_bind_cursors.push((ip, cursor));
+    }
+
+    /// The fused fast-array cursor of the `ForOfNext` instruction at `ip`.
+    pub fn for_of_bind_cursor(&self, ip: usize) -> Option<(usize, usize)> {
+        self.for_of_bind_cursors
+            .iter()
+            .rev()
+            .find(|(at, _)| *at as usize == ip)
+            .map(|&(_, cursor)| cursor)
+    }
 }
 
 impl Trace for CoreBody {
@@ -419,6 +498,11 @@ impl Trace for CoreBody {
             value.trace(visit);
         }
         self.side.trace(visit);
+        if let Ok(feedback) = self.feedback.try_borrow()
+            && let Some(store) = feedback.as_ref()
+        {
+            store.trace(visit);
+        }
     }
 }
 

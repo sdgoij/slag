@@ -3594,7 +3594,7 @@ impl Vm {
 
     /// The receiver's object map id for the stage-O member-read probe (`0` = a
     /// receiver with no speculatable shape: a primitive or an exotic object).
-    fn member_read_map(value: &Value) -> u64 {
+    pub(crate) fn member_read_map(value: &Value) -> u64 {
         Self::cell_object(value)
             .and_then(|object| object.map.get())
             .map_or(0, |map| map.id())
@@ -3630,7 +3630,7 @@ impl Vm {
     /// `Op::GuardCallee` compares and what the feedback retains (roots). A
     /// non-function is all-zero (shapeless); a callee with no compiled body (a
     /// builtin) keeps its box identity and a zero id.
-    fn callee_call_info(agent: &Agent, callee: &Value) -> (u64, u64, Value, bool, u32) {
+    pub(crate) fn callee_call_info(agent: &Agent, callee: &Value) -> (u64, u64, Value, bool, u32) {
         let Some(function) = callee.as_function() else {
             return (0, 0, Value::Undefined, false, 0);
         };

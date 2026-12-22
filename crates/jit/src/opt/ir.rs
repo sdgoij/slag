@@ -264,10 +264,13 @@ pub enum Imm {
         mode: u32,
     },
     /// Two absolute core instruction indices (the `for-in`/`for-of` head's
-    /// loop boundaries after lowering has patched them).
+    /// loop boundaries after lowering has patched them), plus the optional
+    /// fast-array cursor frame slots of a `for-of` head (`u32::MAX` in both
+    /// when the head has no fused slot-bind cursor).
     CoreIndices {
         first: u32,
         second: u32,
+        cursor: (u32, u32),
     },
 }
 
@@ -329,12 +332,14 @@ impl PartialEq for Imm {
                 Imm::CoreIndices {
                     first: f1,
                     second: s1,
+                    cursor: c1,
                 },
                 Imm::CoreIndices {
                     first: f2,
                     second: s2,
+                    cursor: c2,
                 },
-            ) => f1 == f2 && s1 == s2,
+            ) => f1 == f2 && s1 == s2 && c1 == c2,
             _ => false,
         }
     }
@@ -705,6 +710,28 @@ pub enum Op {
     CoreRegExpLiteral,
     /// `Op::SuperBase`: `GetThisBinding` then `GetSuperBase`; yields the base.
     GetSuperBase,
+    /// Boolean conjunction of canonical `Value` booleans: `args = [b1, b2, ..]`,
+    /// result a canonical Boolean true when every operand is truthy. Pure.
+    And,
+    /// A speculative, non-deopting member-cell probe for the core lift's
+    /// loop-invariant-read guard: `args = [object]`, `imm` the atom. Yields the
+    /// speculative value from `member_value_cells` when the cell matches the
+    /// live object id/name/generation, else `UNINITIALIZED_BITS` (a sentinel no
+    /// JS value can carry). Never traps and never calls a helper.
+    MemberCellProbe,
+    /// The global-cell counterpart of [`Op::MemberCellProbe`]: `args = []`,
+    /// `imm` the atom; yields the cached global value when the cell matches the
+    /// live global object id/generation and name, else `UNINITIALIZED_BITS`.
+    GlobalCellProbe,
+    /// The core hoist guard's value classification: `args = [value]`, `imm` is
+    /// the mode (low two bits: 0 = not an object/function, 1 = Number, 2 = exact
+    /// int32, 3 = not an object/function and not a BigInt/Symbol; bit 2 also
+    /// rejects the `UNINITIALIZED_BITS` probe sentinel); yields a canonical
+    /// Boolean. Pure.
+    HoistValueCheck,
+    /// The `JitCallContext::globals_unshadowed` flag as a canonical Boolean
+    /// (the `Step` global guard's env gate). Pure.
+    GlobalsUnshadowed,
 }
 
 impl Op {
@@ -740,8 +767,12 @@ impl Op {
             Op::MemberStore => E::write(Heap::Slots)
                 .union(E::write(Heap::Elements))
                 .union(E::write(Heap::Members)),
-            Op::MemberCellLoad => E::read(Heap::Slots).union(E::read(Heap::Members)),
+            Op::MemberCellLoad | Op::MemberCellProbe => {
+                E::read(Heap::Slots).union(E::read(Heap::Members))
+            }
+            Op::GlobalCellProbe => E::read(Heap::Globals),
             Op::MemberGuard | Op::MemberRead => E::call(),
+            Op::And | Op::HoistValueCheck | Op::GlobalsUnshadowed => E::pure(),
             Op::ElementLoad => E::read(Heap::Elements),
             // `ToPropertyKey` on an object key may run user code (toString).
             Op::ElementKey => E::call(),

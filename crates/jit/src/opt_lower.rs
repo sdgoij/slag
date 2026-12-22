@@ -22,14 +22,14 @@ use runtime::ir::{
 };
 use runtime::jit::{
     ACT_BODY_CONTEXT_OFFSET, ACT_COMPLETION_IS_EMPTY_OFFSET, ACT_COMPLETION_OFFSET, ACT_IP_OFFSET,
-    ACT_LEXICAL_ENV_OFFSET, ACT_LOOP_COUNTER_OFFSET, AGENT_REALM_COUNT_OFFSET, CertifiedInlineInfo,
-    DISPATCH_DEOPT, ENV_DECL_RUN_LEN_OFFSET, ENV_DECL_SLOTS_OFFSET, ENV_DECLARATIVE_TAG,
-    ENV_TAG_OFFSET, GlobalValueCell, HELPER_COUNT, JIT_GC_PROBE_INTERVAL, JIT_HELPER_COUNTS,
-    JitCallContext, LEAF_CALL_RECORD_SHIFT, LeafCallRecord, LeafInlineInfo,
-    VM_ARRAY_INDEX_STACK_LEN_OFFSET, VM_ASYNC_FOR_OF_STACK_LEN_OFFSET,
-    VM_DESTRUCTURE_STACK_LEN_OFFSET, VM_ENV_STACK_LEN_OFFSET, VM_FOR_IN_STACK_LEN_OFFSET,
-    VM_FOR_OF_BOUNDARIES_LEN_OFFSET, VM_FOR_OF_STACK_LEN_OFFSET, VM_PENDING_LEN_OFFSET,
-    VM_STACK_LEN_OFFSET, VM_TRY_STACK_LEN_OFFSET,
+    ACT_LEXICAL_ENV_OFFSET, ACT_LOOP_COUNTER_OFFSET, ACT_SWITCH_DISC_OFFSET,
+    ACT_SWITCH_DISC_SET_OFFSET, AGENT_REALM_COUNT_OFFSET, CertifiedInlineInfo, DISPATCH_DEOPT,
+    ENV_DECL_RUN_LEN_OFFSET, ENV_DECL_SLOTS_OFFSET, ENV_DECLARATIVE_TAG, ENV_TAG_OFFSET,
+    GlobalValueCell, HELPER_COUNT, JIT_GC_PROBE_INTERVAL, JIT_HELPER_COUNTS, JitCallContext,
+    LEAF_CALL_RECORD_SHIFT, LeafCallRecord, LeafInlineInfo, VM_ARRAY_INDEX_STACK_LEN_OFFSET,
+    VM_ASYNC_FOR_OF_STACK_LEN_OFFSET, VM_DESTRUCTURE_STACK_LEN_OFFSET, VM_ENV_STACK_LEN_OFFSET,
+    VM_FOR_IN_STACK_LEN_OFFSET, VM_FOR_OF_BOUNDARIES_LEN_OFFSET, VM_FOR_OF_STACK_LEN_OFFSET,
+    VM_PENDING_LEN_OFFSET, VM_STACK_LEN_OFFSET, VM_TRY_STACK_LEN_OFFSET,
 };
 use syntax::ast::{BinaryOp, UnaryOp, UpdateOp};
 
@@ -962,15 +962,44 @@ fn lower_inst(
         // copies — makes likely) leaves an `Int` op over word registers, where
         // `iadd` would compute on tag bits. Refuse instead of miscompiling.
         Op::IntAdd | Op::IntSub | Op::IntMul => {
-            let int_operands = inst
-                .args
-                .iter()
-                .all(|a| types.get(*a as usize) == Some(&Type::Int));
-            if !int_operands {
-                return Err(Unsupported::Step("opt:int-operand"));
-            }
-            let lhs = value_of(values, inst.args[0])?;
-            let rhs = value_of(values, inst.args[1])?;
+            // `narrow` may demote the `ToInt32` producer feeding a wrapping i32
+            // op to a `Value` word (a body with a hoist guard carries two
+            // copies of its loop, so the whole-body prover cannot pin the
+            // slot). Its contract is still `ToInt32` of each operand, so a
+            // non-`Int` operand converts through the same checked `| 0` path
+            // as a bit op instead of miscompiling on tag bits.
+            let disc = binary_op(Op::BitOr).ok_or(Unsupported::Step("opt:int-operand"))? as i64;
+            let to_i32 =
+                |builder: &mut FunctionBuilder, id: ValueId| -> Result<ClifValue, Unsupported> {
+                    let ty = types.get(id as usize).copied().unwrap_or(Type::Unknown);
+                    if ty == Type::Int {
+                        return value_of(values, id);
+                    }
+                    let known = matches!(ty, Type::Number | Type::Float);
+                    let mut bits = value_of(values, id)?;
+                    if ty == Type::Float {
+                        bits = canon_double(builder, bits);
+                    }
+                    let zero = builder
+                        .ins()
+                        .iconst(types::I64, JsValue::Number(0.0).bits() as i64);
+                    call_int_binary(
+                        builder,
+                        helpers,
+                        abi,
+                        Op::BitOr,
+                        disc,
+                        bits,
+                        zero,
+                        known,
+                        true,
+                        false,
+                        false,
+                        true,
+                    )
+                };
+            let lhs = to_i32(builder, inst.args[0])?;
+            let rhs = to_i32(builder, inst.args[1])?;
             match inst.op {
                 Op::IntAdd => builder.ins().iadd(lhs, rhs),
                 Op::IntSub => builder.ins().isub(lhs, rhs),
@@ -1276,23 +1305,82 @@ fn lower_inst(
         }
         Op::SwitchDisc => {
             let value = arg!(0);
-            call_helper(
-                builder,
-                helpers,
-                abi,
-                abi.sig_bool,
-                Helper::SwitchDisc,
-                &[value],
-            )?;
+            let act = act_ptr(builder, abi.vm);
+            builder.ins().store(
+                MemFlagsData::new(),
+                value,
+                act,
+                Offset32::new(ACT_SWITCH_DISC_OFFSET as i32),
+            );
+            let one = builder.ins().iconst(types::I8, 1);
+            builder.ins().store(
+                MemFlagsData::new(),
+                one,
+                act,
+                Offset32::new(ACT_SWITCH_DISC_SET_OFFSET as i32),
+            );
             builder
                 .ins()
                 .iconst(types::I64, JsValue::Undefined.bits() as i64)
         }
+        // The inline strictly-equal switch test (mirrors the per-step
+        // `emit_switch_test`): two Numbers compare as f64 (NaN unequal, +0 ===
+        // -0), identical bits are the same value, and only distinct string/
+        // BigInt boxes or a missing discriminant take the helper.
         Op::SwitchTest => {
             let Imm::Int(case) = inst.imm else {
                 return Err(Unsupported::Step("opt:switch-test"));
             };
             let test = arg!(0);
+            let act = act_ptr(builder, abi.vm);
+            let set = builder.ins().load(
+                types::I8,
+                MemFlagsData::new(),
+                act,
+                Offset32::new(ACT_SWITCH_DISC_SET_OFFSET as i32),
+            );
+            let set_ok = builder.ins().icmp_imm_u(IntCC::NotEqual, set, 0);
+            let disc = builder.ins().load(
+                types::I64,
+                MemFlagsData::new(),
+                act,
+                Offset32::new(ACT_SWITCH_DISC_OFFSET as i32),
+            );
+            let result = builder.declare_var(types::I64);
+            let num = builder.create_block();
+            let bits = builder.create_block();
+            let same = builder.create_block();
+            let helper_blk = builder.create_block();
+            let done = builder.create_block();
+            let disc_num = is_number(builder, disc);
+            let test_num = is_number(builder, test);
+            let both_num = builder.ins().band(disc_num, test_num);
+            let compare = builder.create_block();
+            builder.ins().brif(set_ok, compare, &[], helper_blk, &[]);
+            builder.seal_block(compare);
+            builder.switch_to_block(compare);
+            builder.ins().brif(both_num, num, &[], bits, &[]);
+            builder.seal_block(num);
+            builder.switch_to_block(num);
+            let a = value_as_f64(builder, disc);
+            let b = value_as_f64(builder, test);
+            let eq = builder.ins().fcmp(FloatCC::Equal, a, b);
+            let eq_val = canonical_bool(builder, eq);
+            builder.def_var(result, eq_val);
+            builder.ins().jump(done, &[]);
+            builder.seal_block(bits);
+            builder.switch_to_block(bits);
+            let same_bits = builder.ins().icmp(IntCC::Equal, disc, test);
+            builder.ins().brif(same_bits, same, &[], helper_blk, &[]);
+            builder.seal_block(same);
+            builder.switch_to_block(same);
+            let one = builder
+                .ins()
+                .iconst(types::I64, JsValue::Boolean(true).bits() as i64);
+            builder.def_var(result, one);
+            builder.ins().jump(done, &[]);
+            builder.seal_block(helper_blk);
+            builder.switch_to_block(helper_blk);
             let case_imm = builder.ins().iconst(types::I64, case as i64);
             let res = call_helper(
                 builder,
@@ -1303,7 +1391,12 @@ fn lower_inst(
                 &[case_imm, test],
             )?;
             let matched = builder.ins().icmp_imm_u(IntCC::NotEqual, res, 0);
-            canonical_bool(builder, matched)
+            let matched_val = canonical_bool(builder, matched);
+            builder.def_var(result, matched_val);
+            builder.ins().jump(done, &[]);
+            builder.seal_block(done);
+            builder.switch_to_block(done);
+            builder.use_var(result)
         }
         // A speculative member-value cell load (see `crate::cells`): the cell's
         // value for `(object.id, atom)`, loaded behind an object-tag check so a
@@ -1997,18 +2090,115 @@ fn lower_inst(
                 return Err(Unsupported::Step("opt:global-store"));
             };
             let value = arg!(0);
-            let name = builder.ins().iconst(types::I64, *atom as i64);
-            call_helper(
+            let name_imm = builder.ins().iconst(types::I64, *atom as i64);
+            let global = builder.ins().load(
+                types::I64,
+                MemFlagsData::new(),
+                abi.vm,
+                Offset32::new(std::mem::offset_of!(JitCallContext, global_object) as i32),
+            );
+            let cells = builder.ins().load(
+                types::I64,
+                MemFlagsData::new(),
+                abi.vm,
+                Offset32::new(std::mem::offset_of!(JitCallContext, global_value_cells) as i32),
+            );
+            let result = builder.declare_var(types::I64);
+            let probe = builder.create_block();
+            let fast = builder.create_block();
+            let slow = builder.create_block();
+            let merge = builder.create_block();
+            let has_global = builder.ins().icmp_imm_u(IntCC::NotEqual, global, 0);
+            builder.ins().brif(has_global, probe, &[], slow, &[]);
+            builder.switch_to_block(probe);
+            let live_id = builder.ins().load(
+                types::I64,
+                MemFlagsData::new(),
+                global,
+                Offset32::new(std::mem::offset_of!(crux::JsObject, id) as i32),
+            );
+            let live_gen = builder.ins().load(
+                types::I32,
+                MemFlagsData::new(),
+                global,
+                Offset32::new(std::mem::offset_of!(crux::JsObject, generation) as i32),
+            );
+            let cell = builder.ins().iadd_imm_s(
+                cells,
+                ((*atom as usize & (GLOBAL_CELLS - 1)) * std::mem::size_of::<GlobalValueCell>())
+                    as i64,
+            );
+            let cell_name = builder.ins().load(
+                types::I32,
+                MemFlagsData::new(),
+                cell,
+                Offset32::new(std::mem::offset_of!(GlobalValueCell, name) as i32),
+            );
+            let cell_id = builder.ins().load(
+                types::I64,
+                MemFlagsData::new(),
+                cell,
+                Offset32::new(std::mem::offset_of!(GlobalValueCell, global_id) as i32),
+            );
+            let cell_gen = builder.ins().load(
+                types::I32,
+                MemFlagsData::new(),
+                cell,
+                Offset32::new(std::mem::offset_of!(GlobalValueCell, generation) as i32),
+            );
+            let cell_slot = builder.ins().load(
+                types::I32,
+                MemFlagsData::new(),
+                cell,
+                Offset32::new(std::mem::offset_of!(GlobalValueCell, slot) as i32),
+            );
+            let name_ok = builder
+                .ins()
+                .icmp_imm_u(IntCC::Equal, cell_name, *atom as i64);
+            let id_ok = builder.ins().icmp(IntCC::Equal, cell_id, live_id);
+            let gen_ok = builder.ins().icmp(IntCC::Equal, cell_gen, live_gen);
+            let cell_slot_64 = builder.ins().uextend(types::I64, cell_slot);
+            let slot_ok = builder
+                .ins()
+                .icmp_imm_u(IntCC::NotEqual, cell_slot_64, u32::MAX as i64);
+            let ok = builder.ins().band(name_ok, id_ok);
+            let ok = builder.ins().band(ok, gen_ok);
+            let ok = builder.ins().band(ok, slot_ok);
+            builder.ins().brif(ok, fast, &[], slow, &[]);
+            builder.seal_block(probe);
+            builder.switch_to_block(fast);
+            builder.ins().store(
+                MemFlagsData::new(),
+                value,
+                cell,
+                Offset32::new(std::mem::offset_of!(GlobalValueCell, value) as i32),
+            );
+            let stored = call_helper(
+                builder,
+                helpers,
+                abi,
+                abi.sig_binary,
+                Helper::SetGlobalSlot,
+                &[name_imm, cell_slot_64, value],
+            )?;
+            builder.def_var(result, stored);
+            builder.ins().jump(merge, &[]);
+            builder.seal_block(fast);
+            builder.seal_block(slow);
+            builder.switch_to_block(slow);
+            let res = call_helper(
                 builder,
                 helpers,
                 abi,
                 abi.sig_unary,
                 Helper::SetGlobal,
-                &[name, value],
+                &[name_imm, value],
             )?;
-            builder
-                .ins()
-                .iconst(types::I64, JsValue::Undefined.bits() as i64)
+            builder.def_var(result, res);
+            builder.ins().jump(merge, &[]);
+            builder.seal_block(merge);
+            builder.switch_to_block(merge);
+            builder.use_var(result)
         }
         // A lifted `LoadIdent` (an env-resolved global read, `BindingLoc::Env`):
         // the same inline cell probe, gated on the ctx's `globals_unshadowed` (a
@@ -2227,14 +2417,138 @@ fn lower_inst(
             }
             let argc_imm = builder.ins().iconst(types::I64, argc as i64);
             let kind_imm = builder.ins().iconst(types::I64, kind as i64);
-            call_helper(
+            // The inline intrinsic fast path (mirrors the per-step `CallApply`
+            // lowering): the realm's `apply`/`call` identity and a function
+            // receiver rebuild the direct-call layout in machine code and enter
+            // the shared leaf/certified call lanes; every other shape (a
+            // shadowed apply/call or non-function receiver) falls to the
+            // `call_apply` helper, which keeps its exact TypeError.
+            let result = builder.declare_var(types::I64);
+            let fast = builder.create_block();
+            let slow = builder.create_block();
+            let merge = builder.create_block();
+            let intrinsic_offset = if kind == 0 {
+                std::mem::offset_of!(JitCallContext, apply_builtin_bits)
+            } else {
+                std::mem::offset_of!(JitCallContext, call_builtin_bits)
+            };
+            let intrinsic = builder.ins().load(
+                types::I64,
+                MemFlagsData::new(),
+                abi.vm,
+                Offset32::new(intrinsic_offset as i32),
+            );
+            let is_intrinsic = builder.ins().icmp(IntCC::Equal, resolved, intrinsic);
+            let is_fn = crate::cells::is_function(builder, callee);
+            let gate = builder.ins().band(is_intrinsic, is_fn);
+            builder.ins().brif(gate, fast, &[], slow, &[]);
+            builder.switch_to_block(fast);
+            let undef_bits = JsValue::Undefined.bits() as i64;
+            let undef = builder.ins().iconst(types::I64, undef_bits);
+            let this = if argc == 0 {
+                undef
+            } else {
+                builder
+                    .ins()
+                    .load(types::I64, MemFlagsData::new(), abi.work, Offset32::new(0))
+            };
+            if kind == 1 {
+                let (args_ptr, count) = if argc <= 1 {
+                    (abi.work, builder.ins().iconst(types::I64, 0))
+                } else {
+                    let ptr = builder.ins().iadd_imm_s(abi.work, 8);
+                    let count = builder.ins().iconst(types::I64, (argc - 1) as i64);
+                    (ptr, count)
+                };
+                let value = emit_leaf_call(
+                    builder,
+                    helpers,
+                    abi,
+                    callee,
+                    this,
+                    args_ptr,
+                    count,
+                    u64::MAX,
+                )?;
+                builder.def_var(result, value);
+                builder.ins().jump(merge, &[]);
+                builder.seal_block(fast);
+            } else {
+                let arg_array = if argc >= 2 {
+                    builder
+                        .ins()
+                        .load(types::I64, MemFlagsData::new(), abi.work, Offset32::new(8))
+                } else {
+                    undef
+                };
+                let null_bits = JsValue::Null.bits() as i64;
+                let is_undef = builder
+                    .ins()
+                    .icmp_imm_u(IntCC::Equal, arg_array, undef_bits);
+                let is_null = builder.ins().icmp_imm_u(IntCC::Equal, arg_array, null_bits);
+                let nullish = builder.ins().bor(is_undef, is_null);
+                let zero_blk = builder.create_block();
+                let fill_blk = builder.create_block();
+                builder.ins().brif(nullish, zero_blk, &[], fill_blk, &[]);
+                builder.seal_block(fast);
+                builder.switch_to_block(zero_blk);
+                let zero = builder.ins().iconst(types::I64, 0);
+                let value = emit_leaf_call(
+                    builder,
+                    helpers,
+                    abi,
+                    callee,
+                    this,
+                    abi.work,
+                    zero,
+                    u64::MAX,
+                )?;
+                builder.def_var(result, value);
+                builder.ins().jump(merge, &[]);
+                builder.seal_block(zero_blk);
+                builder.switch_to_block(fill_blk);
+                let count = call_helper(
+                    builder,
+                    helpers,
+                    abi,
+                    abi.sig_unary,
+                    Helper::ApplyArgsFill,
+                    &[arg_array, abi.work],
+                )?;
+                let not_fast = builder
+                    .ins()
+                    .icmp_imm_u(IntCC::Equal, count, u64::MAX as i64);
+                let filled_blk = builder.create_block();
+                builder.ins().brif(not_fast, slow, &[], filled_blk, &[]);
+                builder.switch_to_block(filled_blk);
+                let value = emit_leaf_call(
+                    builder,
+                    helpers,
+                    abi,
+                    callee,
+                    this,
+                    abi.work,
+                    count,
+                    u64::MAX,
+                )?;
+                builder.def_var(result, value);
+                builder.ins().jump(merge, &[]);
+                builder.seal_block(filled_blk);
+            }
+            builder.switch_to_block(slow);
+            let value = call_helper(
                 builder,
                 helpers,
                 abi,
                 abi.sig_call_slow,
                 Helper::CallApply,
                 &[resolved, callee, argc_imm, abi.work, kind_imm],
-            )?
+            )?;
+            builder.def_var(result, value);
+            builder.ins().jump(merge, &[]);
+            builder.seal_block(merge);
+            builder.switch_to_block(merge);
+            builder.use_var(result)
         }
         // A lifted direct-eval call: `args = [this, callee, a1..aN]`. The
         // `call_slow` helper's direct-eval arm skips the inline lanes and runs
@@ -2822,7 +3136,12 @@ fn lower_inst(
                 .iconst(types::I64, JsValue::Undefined.bits() as i64)
         }
         Op::CoreForInBegin | Op::CoreForOfBegin => {
-            let Imm::CoreIndices { first, second } = inst.imm else {
+            let Imm::CoreIndices {
+                first,
+                second,
+                cursor,
+            } = inst.imm
+            else {
                 return Err(Unsupported::Step("opt:core-for-head"));
             };
             let rhs = arg!(0);
@@ -2833,14 +3152,31 @@ fn lower_inst(
             } else {
                 Helper::CoreForOfBegin
             };
-            call_helper(
-                builder,
-                helpers,
-                abi,
-                abi.sig_binary,
-                helper,
-                &[top, end, rhs],
-            )?;
+            if inst.op == Op::CoreForInBegin {
+                call_helper(
+                    builder,
+                    helpers,
+                    abi,
+                    abi.sig_binary,
+                    helper,
+                    &[top, end, rhs],
+                )?;
+            } else {
+                let packed = if cursor == (u32::MAX, u32::MAX) {
+                    u64::MAX
+                } else {
+                    (cursor.0 as u64) | ((cursor.1 as u64) << 32)
+                };
+                let cursor_imm = builder.ins().iconst(types::I64, packed as i64);
+                call_helper(
+                    builder,
+                    helpers,
+                    abi,
+                    abi.sig_construct_args,
+                    helper,
+                    &[top, end, rhs, cursor_imm],
+                )?;
+            }
             builder
                 .ins()
                 .iconst(types::I64, JsValue::Undefined.bits() as i64)
@@ -3059,6 +3395,166 @@ fn lower_inst(
             Helper::GetSuperBase,
             &[],
         )?,
+        Op::And => {
+            if inst.args.is_empty() {
+                let one = builder.ins().iconst(types::I8, 1);
+                return Ok(canonical_bool(builder, one));
+            }
+            let true_bits = JsValue::Boolean(true).bits() as i64;
+            let first = arg!(0);
+            let mut acc = builder.ins().icmp_imm_u(IntCC::Equal, first, true_bits);
+            for k in 1..inst.args.len() {
+                let v = arg!(k);
+                let is_true = builder.ins().icmp_imm_u(IntCC::Equal, v, true_bits);
+                acc = builder.ins().band(acc, is_true);
+            }
+            canonical_bool(builder, acc)
+        }
+        Op::MemberCellProbe => {
+            let Imm::Atom(atom) = &inst.imm else {
+                return Err(Unsupported::Step("opt:member-probe"));
+            };
+            let object = arg!(0);
+            let name = builder.ins().iconst(types::I64, *atom as i64);
+            let cells = builder.ins().load(
+                types::I64,
+                MemFlagsData::new(),
+                abi.vm,
+                Offset32::new(std::mem::offset_of!(JitCallContext, member_value_cells) as i32),
+            );
+            let result = builder.declare_var(types::I64);
+            let uninit = crux::value::UNINITIALIZED_BITS as i64;
+            let missing = builder.ins().iconst(types::I64, uninit);
+            builder.def_var(result, missing);
+            let probe = builder.create_block();
+            let merge = builder.create_block();
+            let obj_ok = crate::cells::is_plain_object(builder, object);
+            builder.ins().brif(obj_ok, probe, &[], merge, &[]);
+            builder.switch_to_block(probe);
+            let ptr = crate::cells::object_data_ptr(builder, object);
+            let live_id = builder.ins().load(
+                types::I64,
+                MemFlagsData::new(),
+                ptr,
+                Offset32::new(std::mem::offset_of!(crux::JsObject, id) as i32),
+            );
+            let live_gen = builder.ins().load(
+                types::I32,
+                MemFlagsData::new(),
+                ptr,
+                Offset32::new(std::mem::offset_of!(crux::JsObject, generation) as i32),
+            );
+            let cell = crate::cells::member_value_cell_addr(builder, cells, live_id, name);
+            let valid =
+                crate::cells::member_value_cell_valid(builder, cell, live_id, *atom, live_gen);
+            let cell_value = crate::cells::member_value_cell_value(builder, cell);
+            let value = builder.ins().select(valid, cell_value, missing);
+            builder.def_var(result, value);
+            builder.ins().jump(merge, &[]);
+            builder.seal_block(probe);
+            builder.switch_to_block(merge);
+            builder.seal_block(merge);
+            builder.use_var(result)
+        }
+        Op::GlobalCellProbe => {
+            let Imm::Atom(atom) = &inst.imm else {
+                return Err(Unsupported::Step("opt:global-probe"));
+            };
+            let global = builder.ins().load(
+                types::I64,
+                MemFlagsData::new(),
+                abi.vm,
+                Offset32::new(std::mem::offset_of!(JitCallContext, global_object) as i32),
+            );
+            let cells = builder.ins().load(
+                types::I64,
+                MemFlagsData::new(),
+                abi.vm,
+                Offset32::new(std::mem::offset_of!(JitCallContext, global_value_cells) as i32),
+            );
+            let result = builder.declare_var(types::I64);
+            let uninit = crux::value::UNINITIALIZED_BITS as i64;
+            let missing = builder.ins().iconst(types::I64, uninit);
+            builder.def_var(result, missing);
+            let probe = builder.create_block();
+            let merge = builder.create_block();
+            let has_global = builder.ins().icmp_imm_u(IntCC::NotEqual, global, 0);
+            builder.ins().brif(has_global, probe, &[], merge, &[]);
+            builder.switch_to_block(probe);
+            let live_id = builder.ins().load(
+                types::I64,
+                MemFlagsData::new(),
+                global,
+                Offset32::new(std::mem::offset_of!(crux::JsObject, id) as i32),
+            );
+            let live_gen = builder.ins().load(
+                types::I32,
+                MemFlagsData::new(),
+                global,
+                Offset32::new(std::mem::offset_of!(crux::JsObject, generation) as i32),
+            );
+            let cell = builder.ins().iadd_imm_s(
+                cells,
+                ((*atom as usize & (GLOBAL_CELLS - 1)) * std::mem::size_of::<GlobalValueCell>())
+                    as i64,
+            );
+            let cell_name = builder.ins().load(
+                types::I32,
+                MemFlagsData::new(),
+                cell,
+                Offset32::new(std::mem::offset_of!(GlobalValueCell, name) as i32),
+            );
+            let cell_id = builder.ins().load(
+                types::I64,
+                MemFlagsData::new(),
+                cell,
+                Offset32::new(std::mem::offset_of!(GlobalValueCell, global_id) as i32),
+            );
+            let cell_gen = builder.ins().load(
+                types::I32,
+                MemFlagsData::new(),
+                cell,
+                Offset32::new(std::mem::offset_of!(GlobalValueCell, generation) as i32),
+            );
+            let cell_value = builder.ins().load(
+                types::I64,
+                MemFlagsData::new(),
+                cell,
+                Offset32::new(std::mem::offset_of!(GlobalValueCell, value) as i32),
+            );
+            let name_ok = builder
+                .ins()
+                .icmp_imm_u(IntCC::Equal, cell_name, *atom as i64);
+            let id_ok = builder.ins().icmp(IntCC::Equal, cell_id, live_id);
+            let gen_ok = builder.ins().icmp(IntCC::Equal, cell_gen, live_gen);
+            let ok = builder.ins().band(name_ok, id_ok);
+            let ok = builder.ins().band(ok, gen_ok);
+            let value = builder.ins().select(ok, cell_value, missing);
+            builder.def_var(result, value);
+            builder.ins().jump(merge, &[]);
+            builder.seal_block(probe);
+            builder.switch_to_block(merge);
+            builder.seal_block(merge);
+            builder.use_var(result)
+        }
+        Op::HoistValueCheck => {
+            let Imm::Int(mode) = inst.imm else {
+                return Err(Unsupported::Step("opt:hoist-check"));
+            };
+            let value = arg!(0);
+            let ok = hoist_value_check(builder, value, mode);
+            canonical_bool(builder, ok)
+        }
+        Op::GlobalsUnshadowed => {
+            let clean = builder.ins().load(
+                types::I8,
+                MemFlagsData::new(),
+                abi.vm,
+                Offset32::new(std::mem::offset_of!(JitCallContext, globals_unshadowed) as i32),
+            );
+            let clean_ok = builder.ins().icmp_imm_u(IntCC::NotEqual, clean, 0);
+            canonical_bool(builder, clean_ok)
+        }
         Op::BuilderBind | Op::BuilderStore => {
             let Imm::Slot(slot) = inst.imm else {
                 return Err(Unsupported::Step("opt:builder"));
@@ -8543,6 +9039,61 @@ fn is_number(builder: &mut FunctionBuilder, bits: ClifValue) -> ClifValue {
 /// `is_number`.
 fn value_as_f64(builder: &mut FunctionBuilder, bits: ClifValue) -> ClifValue {
     builder.ins().bitcast(types::F64, MemFlagsData::new(), bits)
+}
+
+/// `bits` is a heap-tagged value with exactly `tag` — the shared tag test the
+/// core hoist guard's BigInt/Symbol exclusion and the value classifiers use.
+fn has_value_tag(builder: &mut FunctionBuilder, bits: ClifValue, tag: i64) -> ClifValue {
+    let is_heap = builder.ins().band_imm_u(bits, crux::TAG_MASK as i64);
+    let is_heap = builder
+        .ins()
+        .icmp_imm_u(IntCC::Equal, is_heap, crux::TAG_PREFIX as i64);
+    let value_tag = builder.ins().ushr_imm_u(bits, 44);
+    let value_tag = builder.ins().band_imm_u(value_tag, 0xF);
+    let tag_ok = builder.ins().icmp_imm_u(IntCC::Equal, value_tag, tag);
+    builder.ins().band(is_heap, tag_ok)
+}
+
+/// The core hoist guard's value classification (the machine twin of
+/// `exec::member_guard_holds`/`global_guard_holds`'s filters): low two bits
+/// 0 = not an object/function, 1 = Number, 2 = exact int32, 3 = not an
+/// object/function and not a BigInt/Symbol; bit 2 additionally rejects the
+/// `UNINITIALIZED_BITS` probe sentinel.
+fn hoist_value_check(builder: &mut FunctionBuilder, value: ClifValue, mode: i32) -> ClifValue {
+    let reject_uninit = mode & 4 != 0;
+    let ok = match mode & 3 {
+        1 => is_number(builder, value),
+        2 => {
+            let num_ok = is_number(builder, value);
+            let num = value_as_f64(builder, value);
+            let int = builder.ins().fcvt_to_sint_sat(types::I32, num);
+            let back = builder.ins().fcvt_from_sint(types::F64, int);
+            let exact = builder.ins().fcmp(FloatCC::Equal, back, num);
+            builder.ins().band(num_ok, exact)
+        }
+        3 => {
+            let danger = is_object_or_function(builder, value);
+            let big = has_value_tag(builder, value, crux::TAG_BIGINT as i64);
+            let sym = has_value_tag(builder, value, crux::TAG_SYMBOL as i64);
+            let bad = builder.ins().bor(danger, big);
+            let bad = builder.ins().bor(bad, sym);
+            builder.ins().icmp_imm_u(IntCC::Equal, bad, 0)
+        }
+        _ => {
+            let danger = is_object_or_function(builder, value);
+            builder.ins().icmp_imm_u(IntCC::Equal, danger, 0)
+        }
+    };
+    if reject_uninit {
+        let uninit =
+            builder
+                .ins()
+                .icmp_imm_u(IntCC::Equal, value, crux::value::UNINITIALIZED_BITS as i64);
+        let not_uninit = builder.ins().icmp_imm_u(IntCC::Equal, uninit, 0);
+        builder.ins().band(ok, not_uninit)
+    } else {
+        ok
+    }
 }
 
 /// Canonicalize a computed double's bits: a NaN whose top bits collide with the
