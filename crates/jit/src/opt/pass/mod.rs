@@ -142,43 +142,50 @@ pub fn run(
 /// parameter in the same register class.
 fn normalize_param_types(func: &mut Function) -> bool {
     let n = func.block_count() as u32;
-    let mut retype: Vec<(ValueId, Type)> = Vec::new();
-    for b in 0..n {
-        let params = func.block(b).params.clone();
-        if params.is_empty() {
-            continue;
-        }
-        let mut joined = vec![None::<Type>; params.len()];
-        for p in 0..n {
-            for (to, args) in edge_args(func, p) {
-                if to != b {
-                    continue;
-                }
-                for (i, a) in args.iter().enumerate() {
-                    if i >= joined.len() {
-                        break;
+    let mut any_changed = false;
+    // Chained edges (a param fed only by another param) need the lattice to
+    // settle, so propagate until no parameter changes.
+    loop {
+        let mut retype: Vec<(ValueId, Type)> = Vec::new();
+        for b in 0..n {
+            let params = func.block(b).params.clone();
+            if params.is_empty() {
+                continue;
+            }
+            let mut joined = vec![None::<Type>; params.len()];
+            for p in 0..n {
+                for (to, args) in edge_args(func, p) {
+                    if to != b {
+                        continue;
                     }
-                    let t = func.value_type(*a);
-                    joined[i] = Some(match joined[i] {
-                        Some(j) => j.join(t),
-                        None => t,
-                    });
+                    for (i, a) in args.iter().enumerate() {
+                        if i >= joined.len() {
+                            break;
+                        }
+                        let t = func.value_type(*a);
+                        joined[i] = Some(match joined[i] {
+                            Some(j) => j.join(t),
+                            None => t,
+                        });
+                    }
+                }
+            }
+            for (i, j) in joined.into_iter().enumerate() {
+                if let Some(j) = j
+                    && func.value_type(params[i]) != j
+                {
+                    retype.push((params[i], j));
                 }
             }
         }
-        for (i, j) in joined.into_iter().enumerate() {
-            if let Some(j) = j
-                && func.value_type(params[i]) != j
-            {
-                retype.push((params[i], j));
-            }
+        if retype.is_empty() {
+            return any_changed;
+        }
+        any_changed = true;
+        for (v, t) in retype {
+            func.set_value_type(v, t);
         }
     }
-    let changed = !retype.is_empty();
-    for (v, t) in retype {
-        func.set_value_type(v, t);
-    }
-    changed
 }
 
 /// The `(target, args)` edges leaving `from` (empty for a non-branching

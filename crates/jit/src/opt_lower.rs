@@ -2601,6 +2601,459 @@ fn lower_inst(
                 .iconst(types::I64, JsValue::Undefined.bits() as i64);
             builder.ins().select(is_elem, key, undef)
         }
+        // ----- core-ISA object/array literal and environment ops -----
+        Op::CoreObjectFast => {
+            let Imm::CoreSite { site, .. } = inst.imm else {
+                return Err(Unsupported::Step("opt:core-object-fast"));
+            };
+            let n = inst.args.len();
+            for k in 0..n {
+                let value = arg!(k);
+                builder.ins().store(
+                    MemFlagsData::new(),
+                    value,
+                    abi.work,
+                    Offset32::new((k * 8) as i32),
+                );
+            }
+            let site_imm = builder.ins().iconst(types::I64, site as i64);
+            let sp = builder.ins().iadd_imm_u(abi.work, (n * 8) as i64);
+            call_helper(
+                builder,
+                helpers,
+                abi,
+                abi.sig_unary,
+                Helper::CoreObjectFast,
+                &[site_imm, sp],
+            )?
+        }
+        Op::ObjectInitComputed => {
+            let Imm::Bool(set_name) = inst.imm else {
+                return Err(Unsupported::Step("opt:object-init-computed"));
+            };
+            let object = arg!(0);
+            let key = arg!(1);
+            let value = arg!(2);
+            let set_imm = builder.ins().iconst(types::I64, i64::from(set_name));
+            call_helper(
+                builder,
+                helpers,
+                abi,
+                abi.sig_construct_args,
+                Helper::ObjectInitComputed,
+                &[object, key, set_imm, value],
+            )?
+        }
+        Op::ObjectSpread => {
+            let object = arg!(0);
+            let from = arg!(1);
+            call_helper(
+                builder,
+                helpers,
+                abi,
+                abi.sig_unary,
+                Helper::ObjectSpread,
+                &[object, from],
+            )?
+        }
+        Op::ObjectKeyToPropertyKey => {
+            let key = arg!(0);
+            call_helper(
+                builder,
+                helpers,
+                abi,
+                abi.sig_bool,
+                Helper::ObjectKeyToPropertyKey,
+                &[key],
+            )?
+        }
+        Op::ArraySpread => {
+            let array = arg!(0);
+            let iterable = arg!(1);
+            call_helper(
+                builder,
+                helpers,
+                abi,
+                abi.sig_unary,
+                Helper::ArraySpread,
+                &[array, iterable],
+            )?
+        }
+        Op::ArrayHole => {
+            call_helper(builder, helpers, abi, abi.sig_tdz, Helper::ArrayHole, &[])?;
+            builder
+                .ins()
+                .iconst(types::I64, JsValue::Undefined.bits() as i64)
+        }
+        Op::CoreClosure => {
+            let Imm::CoreSite { site, .. } = inst.imm else {
+                return Err(Unsupported::Step("opt:core-closure"));
+            };
+            let site_imm = builder.ins().iconst(types::I64, site as i64);
+            let undef = builder
+                .ins()
+                .iconst(types::I64, JsValue::Undefined.bits() as i64);
+            let arg0 = if inst.args.is_empty() { undef } else { arg!(0) };
+            let arg1 = if inst.args.len() < 2 { undef } else { arg!(1) };
+            call_helper(
+                builder,
+                helpers,
+                abi,
+                abi.sig_binary,
+                Helper::CoreClosure,
+                &[site_imm, arg0, arg1],
+            )?
+        }
+        Op::CoreEnterBlock => {
+            let Imm::CoreSite { site, .. } = inst.imm else {
+                return Err(Unsupported::Step("opt:core-enter-block"));
+            };
+            let site_imm = builder.ins().iconst(types::I64, site as i64);
+            call_helper(
+                builder,
+                helpers,
+                abi,
+                abi.sig_bool,
+                Helper::CoreEnterBlock,
+                &[site_imm],
+            )?;
+            builder
+                .ins()
+                .iconst(types::I64, JsValue::Undefined.bits() as i64)
+        }
+        Op::CorePerIteration => {
+            let Imm::CoreSite { site, mode } = inst.imm else {
+                return Err(Unsupported::Step("opt:core-per-iteration"));
+            };
+            let site_imm = builder.ins().iconst(types::I64, site as i64);
+            let mode_imm = builder.ins().iconst(types::I64, mode as i64);
+            call_helper(
+                builder,
+                helpers,
+                abi,
+                abi.sig_unary,
+                Helper::CorePerIteration,
+                &[site_imm, mode_imm],
+            )?;
+            builder
+                .ins()
+                .iconst(types::I64, JsValue::Undefined.bits() as i64)
+        }
+        Op::CoreForInBegin | Op::CoreForOfBegin => {
+            let Imm::CoreIndices { first, second } = inst.imm else {
+                return Err(Unsupported::Step("opt:core-for-head"));
+            };
+            let rhs = arg!(0);
+            let top = builder.ins().iconst(types::I64, first as i64);
+            let end = builder.ins().iconst(types::I64, second as i64);
+            let helper = if inst.op == Op::CoreForInBegin {
+                Helper::CoreForInBegin
+            } else {
+                Helper::CoreForOfBegin
+            };
+            call_helper(
+                builder,
+                helpers,
+                abi,
+                abi.sig_binary,
+                helper,
+                &[top, end, rhs],
+            )?;
+            builder
+                .ins()
+                .iconst(types::I64, JsValue::Undefined.bits() as i64)
+        }
+        Op::CoreForOfNextStack => {
+            let scratch = builder.ins().iadd_imm_u(abi.work, abi.scratch_offset);
+            let code = call_helper(
+                builder,
+                helpers,
+                abi,
+                abi.sig_bool,
+                Helper::ForOfNext,
+                &[scratch],
+            )?;
+            raw_code_to_bool(builder, code)
+        }
+        Op::CoreForBinding => {
+            let Imm::CoreSite { site, .. } = inst.imm else {
+                return Err(Unsupported::Step("opt:core-for-binding"));
+            };
+            let site_imm = builder.ins().iconst(types::I64, site as i64);
+            let value = arg!(0);
+            call_helper(
+                builder,
+                helpers,
+                abi,
+                abi.sig_unary,
+                Helper::CoreForBinding,
+                &[site_imm, value],
+            )?;
+            builder
+                .ins()
+                .iconst(types::I64, JsValue::Undefined.bits() as i64)
+        }
+        Op::CoreRestorePerIteration => {
+            call_helper(
+                builder,
+                helpers,
+                abi,
+                abi.sig_tdz,
+                Helper::CoreRestorePerIteration,
+                &[],
+            )?;
+            builder
+                .ins()
+                .iconst(types::I64, JsValue::Undefined.bits() as i64)
+        }
+        // ----- core-ISA reference machinery and helpers -----
+        Op::ResolveVarIdent => {
+            let Imm::Atom(atom) = inst.imm else {
+                return Err(Unsupported::Step("opt:resolve-var-ident"));
+            };
+            let name = builder.ins().iconst(types::I64, atom as i64);
+            call_helper(
+                builder,
+                helpers,
+                abi,
+                abi.sig_bool,
+                Helper::ResolveVarIdent,
+                &[name],
+            )?;
+            builder
+                .ins()
+                .iconst(types::I64, JsValue::Undefined.bits() as i64)
+        }
+        Op::ResolveIdentStore => {
+            let Imm::Atom(atom) = inst.imm else {
+                return Err(Unsupported::Step("opt:resolve-ident-store"));
+            };
+            let name = builder.ins().iconst(types::I64, atom as i64);
+            call_helper(
+                builder,
+                helpers,
+                abi,
+                abi.sig_bool,
+                Helper::CoreResolveIdentStore,
+                &[name],
+            )?;
+            builder
+                .ins()
+                .iconst(types::I64, JsValue::Undefined.bits() as i64)
+        }
+        Op::StoreIdent => {
+            let Imm::Atom(atom) = inst.imm else {
+                return Err(Unsupported::Step("opt:store-ident"));
+            };
+            let value = arg!(0);
+            let name = builder.ins().iconst(types::I64, atom as i64);
+            call_helper(
+                builder,
+                helpers,
+                abi,
+                abi.sig_unary,
+                Helper::StoreIdent,
+                &[name, value],
+            )?
+        }
+        Op::PutVarReference => {
+            let value = arg!(0);
+            call_helper(
+                builder,
+                helpers,
+                abi,
+                abi.sig_bool,
+                Helper::PutVarReference,
+                &[value],
+            )?
+        }
+        Op::PutVarReferenceOp => {
+            let Imm::Int(op) = inst.imm else {
+                return Err(Unsupported::Step("opt:put-var-reference-op"));
+            };
+            let old = arg!(0);
+            let value = arg!(1);
+            let op_imm = builder.ins().iconst(types::I64, op as i64);
+            call_helper(
+                builder,
+                helpers,
+                abi,
+                abi.sig_binary,
+                Helper::PutVarReferenceOp,
+                &[op_imm, old, value],
+            )?
+        }
+        Op::UpdateVarReference => {
+            let Imm::Int(a) = inst.imm else {
+                return Err(Unsupported::Step("opt:update-var-reference"));
+            };
+            let old = arg!(0);
+            let op_imm = builder.ins().iconst(types::I64, i64::from(a & 1));
+            let prefix_imm = builder.ins().iconst(types::I64, i64::from((a >> 1) & 1));
+            call_helper(
+                builder,
+                helpers,
+                abi,
+                abi.sig_binary,
+                Helper::UpdateVarReference,
+                &[op_imm, prefix_imm, old],
+            )?
+        }
+        Op::PopVarReference => {
+            call_helper(
+                builder,
+                helpers,
+                abi,
+                abi.sig_tdz,
+                Helper::PopVarReference,
+                &[],
+            )?;
+            builder
+                .ins()
+                .iconst(types::I64, JsValue::Undefined.bits() as i64)
+        }
+        Op::GetVarReference => call_helper(
+            builder,
+            helpers,
+            abi,
+            abi.sig_tdz,
+            Helper::GetVarReference,
+            &[],
+        )?,
+        Op::TypeofIdent => {
+            let Imm::Atom(atom) = inst.imm else {
+                return Err(Unsupported::Step("opt:typeof-ident"));
+            };
+            let name = builder.ins().iconst(types::I64, atom as i64);
+            call_helper(
+                builder,
+                helpers,
+                abi,
+                abi.sig_bool,
+                Helper::TypeofIdent,
+                &[name],
+            )?
+        }
+        Op::ThisValue => call_helper(builder, helpers, abi, abi.sig_tdz, Helper::ThisValue, &[])?,
+        Op::NewTarget => call_helper(builder, helpers, abi, abi.sig_tdz, Helper::NewTarget, &[])?,
+        Op::SetFunctionName => {
+            let Imm::Atom(atom) = inst.imm else {
+                return Err(Unsupported::Step("opt:set-function-name"));
+            };
+            let value = arg!(0);
+            let name = builder.ins().iconst(types::I64, atom as i64);
+            call_helper(
+                builder,
+                helpers,
+                abi,
+                abi.sig_unary,
+                Helper::CoreSetFunctionName,
+                &[name, value],
+            )?
+        }
+        Op::UpdateMemberComputed => {
+            let Imm::Int(a) = inst.imm else {
+                return Err(Unsupported::Step("opt:update-member-computed"));
+            };
+            let object = arg!(0);
+            let key = arg!(1);
+            let old = arg!(2);
+            let op_imm = builder.ins().iconst(types::I64, i64::from(a & 1));
+            let prefix_imm = builder.ins().iconst(types::I64, i64::from((a >> 1) & 1));
+            call_helper(
+                builder,
+                helpers,
+                abi,
+                abi.sig_call_slow,
+                Helper::UpdateMemberComputed,
+                &[op_imm, prefix_imm, object, key, old],
+            )?
+        }
+        Op::GetSuperBase => call_helper(
+            builder,
+            helpers,
+            abi,
+            abi.sig_tdz,
+            Helper::GetSuperBase,
+            &[],
+        )?,
+        Op::BuilderBind | Op::BuilderStore => {
+            let Imm::Slot(slot) = inst.imm else {
+                return Err(Unsupported::Step("opt:builder"));
+            };
+            let slot_imm = builder.ins().iconst(types::I64, slot as i64);
+            let helper = if inst.op == Op::BuilderBind {
+                Helper::BuilderBind
+            } else {
+                Helper::BuilderStore
+            };
+            call_helper(builder, helpers, abi, abi.sig_bool, helper, &[slot_imm])?;
+            builder
+                .ins()
+                .iconst(types::I64, JsValue::Undefined.bits() as i64)
+        }
+        Op::BuilderAppend => {
+            let Imm::Slot(slot) = inst.imm else {
+                return Err(Unsupported::Step("opt:builder"));
+            };
+            let slot_imm = builder.ins().iconst(types::I64, slot as i64);
+            let right = arg!(0);
+            call_helper(
+                builder,
+                helpers,
+                abi,
+                abi.sig_unary,
+                Helper::BuilderAppend,
+                &[slot_imm, right],
+            )?;
+            builder
+                .ins()
+                .iconst(types::I64, JsValue::Undefined.bits() as i64)
+        }
+        Op::BuilderLength => {
+            let Imm::Slot(slot) = inst.imm else {
+                return Err(Unsupported::Step("opt:builder"));
+            };
+            let slot_imm = builder.ins().iconst(types::I64, slot as i64);
+            call_helper(
+                builder,
+                helpers,
+                abi,
+                abi.sig_bool,
+                Helper::BuilderLength,
+                &[slot_imm],
+            )?
+        }
+        Op::CoreBindPattern => {
+            let Imm::CoreSite { site, mode } = inst.imm else {
+                return Err(Unsupported::Step("opt:bind-pattern"));
+            };
+            let site_imm = builder.ins().iconst(types::I64, site as i64);
+            let decl_imm = builder.ins().iconst(types::I64, mode as i64);
+            let value = arg!(0);
+            call_helper(
+                builder,
+                helpers,
+                abi,
+                abi.sig_binary,
+                Helper::CoreBindPattern,
+                &[site_imm, decl_imm, value],
+            )?
+        }
+        Op::CoreRegExpLiteral => {
+            let Imm::CoreSite { site, .. } = inst.imm else {
+                return Err(Unsupported::Step("opt:regexp"));
+            };
+            let site_imm = builder.ins().iconst(types::I64, site as i64);
+            call_helper(
+                builder,
+                helpers,
+                abi,
+                abi.sig_bool,
+                Helper::CoreRegExpLiteral,
+                &[site_imm],
+            )?
+        }
         _ => return Err(Unsupported::Step("opt:op")),
     })
 }

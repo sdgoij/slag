@@ -10,11 +10,17 @@
 //!   unary/binary/compare/update ops, branches and fused comparison tests,
 //!   `Switch`, `Completion` set/reset/normalize, `Return`/`ReturnUndefined`,
 //!   `Nop`, scalar globals (`LoadGlobal`/`StoreGlobal` a=0), environment
-//!   identifier reads, named/computed member reads and plain stores, and
-//!   static-argument calls/constructs/intrinsics/apply-call/tail calls;
+//!   identifier reads and stores, named/computed member reads and stores,
+//!   member updates, static-argument calls/constructs/intrinsics/apply-call/
+//!   tail calls, object/array literals (including spread and computed keys),
+//!   closures/arrows/function declarations and block scopes, whole-pattern
+//!   binding initialization, `for-in`/`for-of` heads and binds, `Break`/
+//!   `Continue`, `RegExp` literals, `typeof`/`this`/`new.target`, and the
+//!   fused loop head/register-body leaf shapes;
 //! * every other op (vector/spread calls, `super`, handlers, suspension,
-//!   loops' fused register programs, destructuring, classes, private names,
-//!   reference machinery, ...) refuses the body so it stays on `run_core`.
+//!   primitive destructuring steps, classes, private names, reference
+//!   machinery, `using` heads, ...) refuses the body so it stays on
+//!   `run_core`.
 //!
 //! Guard sites carry a core-instruction resume point
 //! (`Imm::CoreResume { ip, depth }`) rather than a `Step` index: the deopt block mirrors the live operand stack
@@ -32,9 +38,10 @@ use runtime::ir::isa::{
     CALL_APPLY, CALL_CALL, CALL_DIRECT_EVAL, Inst, NONE, NONE_A, NONE_B, Op as CoreOp,
 };
 use runtime::ir::{
-    CompiledBody, CompoundRhs, CoreBody, FastLoopVar, INTRINSICS, LeafOp, RelLimit, ScopeInfo,
+    ClosureSite, CompiledBody, CompoundRhs, CoreBody, DeclSite, FastLoopVar, INTRINSICS, LeafOp,
+    RelLimit, ScopeInfo,
 };
-use syntax::ast::{BinaryOp, UnaryOp, UpdateOp};
+use syntax::ast::{BinaryOp, UnaryOp, UpdateOp, VarDeclKind};
 
 use super::{
     Unsupported, binary_op, binary_type, constant, edge_args, emit_frame_load, emit_frame_store,
@@ -42,6 +49,9 @@ use super::{
 };
 use crate::opt::builder::Builder;
 use crate::opt::ir::{BlockId, Effects, Function, Imm, Op, Term, Type, ValueId};
+
+/// `Op::ForOfNext`'s `a` when the element stays on the operand stack.
+const NO_FOR_OF_BIND: u8 = 0xFF;
 
 /// Test-only diagnostic seam (like the `Step` lift's `OPT_PROBE_DEPTH`): when
 /// non-`u32::MAX`, the lift emits a constant-false `Op::Check` before the core
@@ -58,7 +68,7 @@ pub(crate) fn lift_core_with_stack(
     core: &CoreBody,
     body: &CompiledBody,
 ) -> Result<(Function, usize), Unsupported> {
-    let scope = body.scope.as_ref().ok_or(Unsupported::Uncertified)?;
+    let scope = body.scope.as_ref();
     if !body.handlers.is_empty() || !core.handlers.is_empty() {
         return Err(core_refusal("handlers"));
     }
@@ -100,9 +110,57 @@ pub(crate) fn lift_core_with_stack(
                 push(target);
                 push(fallthrough);
             }
+            Flow::Fetch { back, done, .. } => {
+                push(back);
+                push(done);
+            }
             Flow::Stop => {}
         }
         infos[at] = Some(info);
+    }
+    // A return/tail-call from inside a for-in/for-of loop would skip the
+    // loop's iterator close / enumeration cleanup (the core interpreter's
+    // control transfer performs it on the completion). Refuse the body so it
+    // stays on the core interpreter; the loop's normal exit and break-free
+    // paths are unaffected.
+    let mut iteration_spans: Vec<(usize, usize)> = Vec::new();
+    for at in 0..n {
+        if !reachable[at] {
+            continue;
+        }
+        let inst = code[at];
+        if matches!(inst.op(), CoreOp::ForInBegin | CoreOp::ForOfBegin) {
+            let top = inst.b() as usize;
+            let end = inst.imm() as usize;
+            if top <= n && end <= n && top < end {
+                iteration_spans.push((top, end));
+            }
+        }
+    }
+    if !iteration_spans.is_empty() {
+        for at in 0..n {
+            if !reachable[at] {
+                continue;
+            }
+            let Some(info) = infos[at].as_ref() else {
+                continue;
+            };
+            if matches!(info.flow, Flow::Stop)
+                && iteration_spans
+                    .iter()
+                    .any(|&(top, end)| at >= top && at < end)
+            {
+                return Err(core_refusal("return-in-iteration"));
+            }
+            if matches!(code[at].op(), CoreOp::Break | CoreOp::Continue)
+                && let Flow::Jump(target) = info.flow
+                && iteration_spans
+                    .iter()
+                    .any(|&(top, end)| at >= top && at < end && !(top <= target && target < end))
+            {
+                return Err(core_refusal("break-in-iteration"));
+            }
+        }
     }
 
     // Block starts: the entry, every branch/jump target (including the
@@ -118,6 +176,10 @@ pub(crate) fn lift_core_with_stack(
             Flow::Next => {}
             Flow::Jump(target) | Flow::Branch { target, .. } => {
                 starts[target] = true;
+            }
+            Flow::Fetch { back, done, .. } => {
+                starts[back] = true;
+                starts[done] = true;
             }
             Flow::Stop => {}
         }
@@ -161,6 +223,10 @@ pub(crate) fn lift_core_with_stack(
                     row.push(block_of[target]);
                     row.push(block_of[fallthrough]);
                 }
+                Flow::Fetch { back, done, .. } => {
+                    row.push(block_of[back]);
+                    row.push(block_of[done]);
+                }
                 Flow::Stop => {}
                 Flow::Next => return Err(Unsupported::Invalid),
             }
@@ -173,18 +239,20 @@ pub(crate) fn lift_core_with_stack(
         succs.push(row);
     }
 
-    let (depths, max_stack) = stack_depths(core, &infos, &block_starts, &ends, &terms, &succs, n)?;
+    let (depths, max_stack) = stack_depths(&infos, &block_starts, &ends, &terms, &succs, n)?;
     let counter_slots = counter_slots(core, &infos, n)?;
 
     let mut func = Function::new();
-    for slot in 0..scope.arity {
-        func.push_extern_slot(slot as u32);
-    }
-    if let Some(slot) = scope.this_slot {
-        func.push_extern_slot(slot as u32);
-    }
-    if let Some(slot) = scope.arguments_slot {
-        func.push_extern_slot(slot as u32);
+    if let Some(scope) = scope {
+        for slot in 0..scope.arity {
+            func.push_extern_slot(slot as u32);
+        }
+        if let Some(slot) = scope.this_slot {
+            func.push_extern_slot(slot as u32);
+        }
+        if let Some(slot) = scope.arguments_slot {
+            func.push_extern_slot(slot as u32);
+        }
     }
     for _ in 1..nb {
         func.push_block();
@@ -270,7 +338,18 @@ fn bail(op: CoreOp) -> Unsupported {
 enum Flow {
     Next,
     Jump(usize),
-    Branch { target: usize, fallthrough: usize },
+    Branch {
+        target: usize,
+        fallthrough: usize,
+    },
+    /// A `for-in`/`for-of` fetch: branches to `back` on a yielded element
+    /// (pushing it on the operand stack when `push` is set) and to `done` on
+    /// exhaustion.
+    Fetch {
+        back: usize,
+        done: usize,
+        push: bool,
+    },
     Stop,
 }
 
@@ -280,12 +359,22 @@ struct InstrInfo {
     flow: Flow,
 }
 
-fn slot_of(inst: Inst, scope: &ScopeInfo) -> Result<usize, Unsupported> {
-    let slot = inst.b() as usize;
+fn slot_of(inst: Inst, scope: Option<&ScopeInfo>) -> Result<usize, Unsupported> {
+    slot_at(inst.b() as usize, scope)
+}
+
+fn slot_at(slot: usize, scope: Option<&ScopeInfo>) -> Result<usize, Unsupported> {
+    let Some(scope) = scope else {
+        return Err(Unsupported::Malformed("core frame slot without a scope"));
+    };
     if slot >= scope.frame_size {
         return Err(Unsupported::Malformed("core frame slot out of range"));
     }
     Ok(slot)
+}
+
+fn tdz_slot(scope: Option<&ScopeInfo>, slot: usize) -> bool {
+    scope.is_some_and(|scope| scope.tdz_store.get(slot).copied().unwrap_or(false))
 }
 
 fn core_binary(code: u8) -> Option<BinaryOp> {
@@ -329,7 +418,7 @@ fn analyze_inst(
     core: &CoreBody,
     at: usize,
     n: usize,
-    scope: &ScopeInfo,
+    scope: Option<&ScopeInfo>,
 ) -> Result<InstrInfo, Unsupported> {
     let op = inst.op();
     let target = || -> Result<usize, Unsupported> {
@@ -380,15 +469,18 @@ fn analyze_inst(
         }
         CoreOp::LoadContext => next(1),
         CoreOp::StoreContext | CoreOp::InitContext => next(-1),
+        CoreOp::LoadPerIteration => next(1),
+        CoreOp::StorePerIteration => next(-1),
         CoreOp::LoadIdent => next(1),
         CoreOp::GetMember => match inst.a() {
             0 => next(0),
             1 => next(-1),
+            2 => next(-1),
             _ => return Err(bail(op)),
         },
         CoreOp::SetMember => match inst.a() {
-            0 => next(-2),
-            1 => next(-3),
+            0 => next(-1),
+            1 => next(-2),
             _ => return Err(bail(op)),
         },
         CoreOp::LoadGlobal => {
@@ -451,11 +543,37 @@ fn analyze_inst(
             }
             next(1)
         }
+        CoreOp::Break | CoreOp::Continue => {
+            let target = inst.imm() as usize;
+            if target > n {
+                return Err(Unsupported::Malformed("break target out of range"));
+            }
+            InstrInfo {
+                delta: 0,
+                flow: Flow::Jump(target),
+            }
+        }
+        CoreOp::Destructure if matches!(inst.a(), 14 | 15) => {
+            if inst.imm() as usize >= core.side.patterns.len() {
+                return Err(Unsupported::Malformed("core pattern out of range"));
+            }
+            next(0)
+        }
+        CoreOp::NewRegExp => {
+            if inst.imm() as usize >= core.side.regexps.len() {
+                return Err(Unsupported::Malformed("core regexp site out of range"));
+            }
+            next(1)
+        }
         CoreOp::Jump => InstrInfo {
             delta: 0,
             flow: Flow::Jump(target()?),
         },
-        CoreOp::JumpIfTrue => branch(target()?)?,
+        CoreOp::JumpIfTrue => {
+            let mut info = branch(target()?)?;
+            info.delta = -1;
+            info
+        }
         CoreOp::JumpIfFalse if inst.a() == 0 => {
             let mut info = branch(target()?)?;
             info.delta = -1;
@@ -666,12 +784,208 @@ fn analyze_inst(
         },
         CoreOp::Nop => next(0),
         CoreOp::Typeof if inst.a() == 0 => next(0),
+        CoreOp::Typeof if inst.a() == 1 => next(1),
+        // ---- object / array literals ----
+        CoreOp::NewObject => match inst.a() {
+            0 => next(1),
+            1 => {
+                let names = core.side.name_slices.get(inst.imm() as usize).ok_or(
+                    Unsupported::Malformed("core object name slice out of range"),
+                )?;
+                let count = i32::try_from(names.len())
+                    .map_err(|_| Unsupported::Malformed("core object literal too large"))?;
+                next(1 - count)
+            }
+            _ => return Err(bail(op)),
+        },
+        CoreOp::ObjectKey => {
+            let attrs = inst.a();
+            if attrs & 1 != 0 {
+                next(-2)
+            } else if inst.b() == NONE_B {
+                return Err(bail(op));
+            } else {
+                next(-1)
+            }
+        }
+        CoreOp::ObjectSpread => next(-1),
+        CoreOp::ObjectKeyToPropertyKey => next(0),
+        CoreOp::NewArray => match inst.a() {
+            0 => next(1),
+            1 => {
+                let count = inst.imm();
+                let delta = i32::try_from(count)
+                    .map_err(|_| Unsupported::Malformed("core array literal too large"))?;
+                next(1 - delta)
+            }
+            _ => return Err(bail(op)),
+        },
+        CoreOp::ArrayElement | CoreOp::ArraySpread => next(-1),
+        CoreOp::ArrayHole | CoreOp::ArrayEnd => next(0),
+        // ---- closures ----
+        CoreOp::CreateClosure | CoreOp::CreateArrow => {
+            let site = core
+                .side
+                .closures
+                .get(inst.imm() as usize)
+                .ok_or(Unsupported::Malformed("core closure site out of range"))?;
+            match site {
+                ClosureSite::Declaration {
+                    frame_slot,
+                    context_slot,
+                    ..
+                } => {
+                    if let Some(slot) = frame_slot {
+                        slot_at(*slot, scope)?;
+                    }
+                    if frame_slot.is_none() && context_slot.is_none() {
+                        return Err(Unsupported::Malformed(
+                            "core declaration closure without a slot",
+                        ));
+                    }
+                    next(0)
+                }
+                ClosureSite::Function { .. } | ClosureSite::Arrow { .. } => next(1),
+                ClosureSite::MethodName { .. } | ClosureSite::AccessorName { .. } => next(0),
+                ClosureSite::MethodComputed { .. } | ClosureSite::AccessorComputed { .. } => {
+                    next(-1)
+                }
+            }
+        }
+        // ---- declarations / per-iteration environments ----
+        CoreOp::EnterBlock => {
+            let site = core
+                .side
+                .declarations
+                .get(inst.imm() as usize)
+                .ok_or(Unsupported::Malformed("core declaration site out of range"))?;
+            match site {
+                // A `for (using ...)` head registers disposable resources in
+                // the loop environment; the JIT's `LeaveBlock` helper would
+                // drop them without running their disposers (and async
+                // disposal can suspend), so keep such bodies on the core
+                // interpreter.
+                DeclSite::Loop {
+                    kind: VarDeclKind::Using | VarDeclKind::AwaitUsing,
+                    ..
+                } => {
+                    return Err(core_refusal("using"));
+                }
+                DeclSite::Block(_) | DeclSite::Function(_) | DeclSite::Loop { .. } => next(0),
+                DeclSite::Catch { .. }
+                | DeclSite::ClassBegin { .. }
+                | DeclSite::ClassFinish { .. } => return Err(bail(op)),
+            }
+        }
+        CoreOp::LeaveBlock => next(0),
+        CoreOp::PerIteration => {
+            if inst.a() > 2 {
+                return Err(bail(op));
+            }
+            if core.side.name_lists.get(inst.imm() as usize).is_none() {
+                return Err(Unsupported::Malformed("core name list out of range"));
+            }
+            next(0)
+        }
+        // ---- iteration protocols ----
+        CoreOp::ForInBegin | CoreOp::ForOfBegin => {
+            let top = inst.b() as usize;
+            let end = inst.imm() as usize;
+            if top > n || end > n {
+                return Err(Unsupported::Malformed("core loop boundary out of range"));
+            }
+            next(-1)
+        }
+        CoreOp::ForInNext => {
+            let done = inst.b() as usize;
+            let back = inst.imm() as usize;
+            if done > n || back > n {
+                return Err(Unsupported::Malformed("core for-in target out of range"));
+            }
+            InstrInfo {
+                delta: 0,
+                flow: Flow::Fetch {
+                    back,
+                    done,
+                    push: true,
+                },
+            }
+        }
+        CoreOp::ForOfNext => {
+            let done = inst.b() as usize;
+            let back = inst.imm() as usize;
+            if done > n || back > n {
+                return Err(Unsupported::Malformed("core for-of target out of range"));
+            }
+            let (push, delta) = if inst.a() == NO_FOR_OF_BIND {
+                (true, 0)
+            } else {
+                slot_at(inst.a() as usize, scope)?;
+                (false, 0)
+            };
+            InstrInfo {
+                delta,
+                flow: Flow::Fetch { back, done, push },
+            }
+        }
+        CoreOp::ForInBind | CoreOp::ForOfBind => match inst.a() {
+            0 => {
+                slot_of(inst, scope)?;
+                next(-1)
+            }
+            1 => next(-1),
+            2 => {
+                if core.side.for_bindings.get(inst.imm() as usize).is_none() {
+                    return Err(Unsupported::Malformed("core for binding out of range"));
+                }
+                next(-1)
+            }
+            _ => return Err(bail(op)),
+        },
+        CoreOp::ForInRestore | CoreOp::ForOfRestore | CoreOp::ForOfClose => next(0),
+        // ---- reference machinery / identifiers / misc ----
+        CoreOp::ResolveVarIdent | CoreOp::ResolveIdentStore => next(0),
+        CoreOp::StoreIdent => match inst.a() {
+            0 | 1 => next(0),
+            2 => next(-1),
+            _ => return Err(bail(op)),
+        },
+        CoreOp::PutVarReference => next(0),
+        CoreOp::PutVarReferenceOp => {
+            if inst.a() > 15 {
+                return Err(bail(op));
+            }
+            next(-1)
+        }
+        CoreOp::UpdateVarReference => {
+            if inst.a() & !3 != 0 {
+                return Err(bail(op));
+            }
+            next(0)
+        }
+        CoreOp::PopVarReference => next(0),
+        CoreOp::GetVarReference => next(1),
+        CoreOp::This | CoreOp::NewTarget | CoreOp::SuperBase => next(1),
+        CoreOp::SetFunctionName => next(0),
+        CoreOp::UpdateMember => {
+            if inst.a() & !7 != 0 {
+                return Err(bail(op));
+            }
+            if inst.a() & 4 != 0 {
+                next(-2)
+            } else {
+                next(-1)
+            }
+        }
+        CoreOp::BuilderBind | CoreOp::BuilderStore => {
+            slot_of(inst, scope)?;
+            next(0)
+        }
         _ => return Err(bail(op)),
     })
 }
 
 fn stack_depths(
-    _core: &CoreBody,
     infos: &[Option<InstrInfo>],
     block_starts: &[usize],
     ends: &[usize],
@@ -710,16 +1024,27 @@ fn stack_depths(
                     "block extends past the core program",
                 ));
             }
-            for &succ in &succs[bi] {
+            let fetch_push = terms[bi].is_some_and(|ti| {
+                infos
+                    .get(ti)
+                    .and_then(|info| info.as_ref())
+                    .is_some_and(|info| matches!(info.flow, Flow::Fetch { push: true, .. }))
+            });
+            for (k, &succ) in succs[bi].iter().enumerate() {
+                let d = if fetch_push && k == 0 {
+                    after + 1
+                } else {
+                    after
+                };
                 match depth[succ] {
-                    Some(existing) if existing != after => {
+                    Some(existing) if existing != d => {
                         return Err(Unsupported::Malformed(
                             "core stack depth mismatch at a join",
                         ));
                     }
                     Some(_) => {}
                     None => {
-                        depth[succ] = Some(after);
+                        depth[succ] = Some(d);
                         changed = true;
                     }
                 }
@@ -849,6 +1174,10 @@ fn counter_slots(
             } => {
                 push(target)?;
                 push(fallthrough)?;
+            }
+            Flow::Fetch { back, done, .. } => {
+                push(back)?;
+                push(done)?;
             }
             Flow::Stop => {}
         }
@@ -1024,14 +1353,14 @@ fn emit_core_inst(
     block: BlockId,
     inst: Inst,
     core: &CoreBody,
-    scope: &ScopeInfo,
+    scope: Option<&ScopeInfo>,
     at: usize,
     guard_reads: bool,
     counter: Option<usize>,
     stack: &mut Vec<ValueId>,
 ) -> Result<(), Unsupported> {
     let pop = |stack: &mut Vec<ValueId>| stack.pop().ok_or(Unsupported::Stack);
-    let tdz_slot = |slot: usize| scope.tdz_store.get(slot).copied().unwrap_or(false);
+    let tdz_slot = |slot: usize| tdz_slot(scope, slot);
     match inst.op() {
         CoreOp::Const => {
             let value = core
@@ -1142,6 +1471,33 @@ fn emit_core_inst(
                 },
             );
         }
+        CoreOp::LoadPerIteration => {
+            let v = builder.emit(
+                block,
+                Op::PerIterLoad,
+                &[],
+                Type::Unknown,
+                Op::PerIterLoad.default_effects(),
+                Imm::Context {
+                    depth: inst.a() as u32,
+                    index: inst.b() as u32,
+                },
+            );
+            stack.push(v);
+        }
+        CoreOp::StorePerIteration => {
+            let value = pop(stack)?;
+            builder.emit_void(
+                block,
+                Op::PerIterStore,
+                &[value],
+                Op::PerIterStore.default_effects(),
+                Imm::Context {
+                    depth: inst.a() as u32,
+                    index: inst.b() as u32,
+                },
+            );
+        }
         CoreOp::LoadIdent => {
             let v = builder.emit(
                 block,
@@ -1172,6 +1528,29 @@ fn emit_core_inst(
                 );
                 stack.push(v);
             }
+            2 => {
+                let key = pop(stack)?;
+                let object = pop(stack)?;
+                let _write_copy = pop(stack)?;
+                let prepared = builder.emit(
+                    block,
+                    Op::ElementKey,
+                    &[object, key],
+                    Type::Unknown,
+                    Op::ElementKey.default_effects(),
+                    Imm::None,
+                );
+                let value = builder.emit(
+                    block,
+                    Op::ElementLoad,
+                    &[object, prepared],
+                    Type::Unknown,
+                    Effects::call(),
+                    Imm::None,
+                );
+                stack.push(prepared);
+                stack.push(value);
+            }
             _ => return Err(bail(inst.op())),
         },
         CoreOp::SetMember => match inst.a() {
@@ -1185,6 +1564,8 @@ fn emit_core_inst(
                     Op::MemberStore.default_effects(),
                     Imm::Atom(inst.imm()),
                 );
+                // SetMember leaves the stored value as its result.
+                stack.push(value);
             }
             1 => {
                 let value = pop(stack)?;
@@ -1197,6 +1578,7 @@ fn emit_core_inst(
                     Op::ElementStore.default_effects(),
                     Imm::None,
                 );
+                stack.push(value);
             }
             _ => return Err(bail(inst.op())),
         },
@@ -1704,6 +2086,653 @@ fn emit_core_inst(
             );
             stack.push(v);
         }
+        CoreOp::Typeof if inst.a() == 1 => {
+            let v = builder.emit(
+                block,
+                Op::TypeofIdent,
+                &[],
+                Type::Unknown,
+                Op::TypeofIdent.default_effects(),
+                Imm::Atom(inst.imm()),
+            );
+            stack.push(v);
+        }
+        // ----- object / array literals -----
+        CoreOp::NewObject => match inst.a() {
+            0 => {
+                let v = builder.emit(
+                    block,
+                    Op::ObjectBegin,
+                    &[],
+                    Type::Object,
+                    Op::ObjectBegin.default_effects(),
+                    Imm::None,
+                );
+                stack.push(v);
+            }
+            1 => {
+                let names = core.side.name_slices.get(inst.imm() as usize).ok_or(
+                    Unsupported::Malformed("core object name slice out of range"),
+                )?;
+                let count = names.len();
+                if stack.len() < count {
+                    return Err(Unsupported::Stack);
+                }
+                let start = stack.len() - count;
+                let values: Vec<ValueId> = stack.drain(start..).collect();
+                let object = builder.emit(
+                    block,
+                    Op::CoreObjectFast,
+                    &values,
+                    Type::Object,
+                    Op::CoreObjectFast.default_effects(),
+                    Imm::CoreSite {
+                        site: inst.imm(),
+                        mode: 0,
+                    },
+                );
+                stack.push(object);
+            }
+            _ => return Err(bail(inst.op())),
+        },
+        CoreOp::ObjectKey => {
+            let attrs = inst.a();
+            let computed = attrs & 1 != 0;
+            let set_name = attrs & 2 != 0;
+            let shorthand = attrs & 4 != 0;
+            if computed {
+                let value = pop(stack)?;
+                let key = pop(stack)?;
+                let object = pop(stack)?;
+                let object = builder.emit(
+                    block,
+                    Op::ObjectInitComputed,
+                    &[object, key, value],
+                    Type::Object,
+                    Op::ObjectInitComputed.default_effects(),
+                    Imm::Bool(set_name),
+                );
+                stack.push(object);
+            } else if inst.b() == NONE_B {
+                return Err(bail(inst.op()));
+            } else {
+                let value = pop(stack)?;
+                let object = pop(stack)?;
+                let name_c = builder.emit(
+                    block,
+                    Op::Const,
+                    &[],
+                    Type::Unknown,
+                    Effects::pure(),
+                    Imm::U64(inst.imm() as u64),
+                );
+                let set_c = builder.emit(
+                    block,
+                    Op::Const,
+                    &[],
+                    Type::Unknown,
+                    Effects::pure(),
+                    Imm::U64(u64::from(set_name)),
+                );
+                let short_c = builder.emit(
+                    block,
+                    Op::Const,
+                    &[],
+                    Type::Unknown,
+                    Effects::pure(),
+                    Imm::U64(u64::from(shorthand)),
+                );
+                let object = builder.emit(
+                    block,
+                    Op::ObjectInitName,
+                    &[object, value, name_c, set_c, short_c],
+                    Type::Object,
+                    Op::ObjectInitName.default_effects(),
+                    Imm::None,
+                );
+                stack.push(object);
+            }
+        }
+        CoreOp::ObjectSpread => {
+            let from = pop(stack)?;
+            let object = pop(stack)?;
+            let object = builder.emit(
+                block,
+                Op::ObjectSpread,
+                &[object, from],
+                Type::Object,
+                Op::ObjectSpread.default_effects(),
+                Imm::None,
+            );
+            stack.push(object);
+        }
+        CoreOp::ObjectKeyToPropertyKey => {
+            let key = pop(stack)?;
+            let v = builder.emit(
+                block,
+                Op::ObjectKeyToPropertyKey,
+                &[key],
+                Type::Unknown,
+                Op::ObjectKeyToPropertyKey.default_effects(),
+                Imm::None,
+            );
+            stack.push(v);
+        }
+        CoreOp::NewArray => match inst.a() {
+            0 => {
+                let v = builder.emit(
+                    block,
+                    Op::ArrayBegin,
+                    &[],
+                    Type::Object,
+                    Op::ArrayBegin.default_effects(),
+                    Imm::None,
+                );
+                stack.push(v);
+            }
+            1 => {
+                let count = inst.imm() as usize;
+                if stack.len() < count {
+                    return Err(Unsupported::Stack);
+                }
+                let start = stack.len() - count;
+                let values: Vec<ValueId> = stack.drain(start..).collect();
+                let array = builder.emit(
+                    block,
+                    Op::NewArray,
+                    &values,
+                    Type::Object,
+                    Op::NewArray.default_effects(),
+                    Imm::None,
+                );
+                stack.push(array);
+            }
+            _ => return Err(bail(inst.op())),
+        },
+        CoreOp::ArrayElement => {
+            let value = pop(stack)?;
+            let array = pop(stack)?;
+            let v = builder.emit(
+                block,
+                Op::ArrayElement,
+                &[array, value],
+                Type::Object,
+                Op::ArrayElement.default_effects(),
+                Imm::None,
+            );
+            stack.push(v);
+        }
+        CoreOp::ArraySpread => {
+            let iterable = pop(stack)?;
+            let array = pop(stack)?;
+            let v = builder.emit(
+                block,
+                Op::ArraySpread,
+                &[array, iterable],
+                Type::Object,
+                Op::ArraySpread.default_effects(),
+                Imm::None,
+            );
+            stack.push(v);
+        }
+        CoreOp::ArrayHole => {
+            builder.emit_void(
+                block,
+                Op::ArrayHole,
+                &[],
+                Op::ArrayHole.default_effects(),
+                Imm::None,
+            );
+        }
+        CoreOp::ArrayEnd => {
+            let array = pop(stack)?;
+            let v = builder.emit(
+                block,
+                Op::ArrayEnd,
+                &[array],
+                Type::Object,
+                Op::ArrayEnd.default_effects(),
+                Imm::None,
+            );
+            stack.push(v);
+        }
+        // ----- closures -----
+        CoreOp::CreateClosure | CoreOp::CreateArrow => {
+            let site = core
+                .side
+                .closures
+                .get(inst.imm() as usize)
+                .ok_or(Unsupported::Malformed("core closure site out of range"))?;
+            match site {
+                ClosureSite::Declaration {
+                    frame_slot,
+                    context_slot,
+                    ..
+                } => {
+                    let value = builder.emit(
+                        block,
+                        Op::CoreClosure,
+                        &[],
+                        Type::Unknown,
+                        Op::CoreClosure.default_effects(),
+                        Imm::CoreSite {
+                            site: inst.imm(),
+                            mode: 0,
+                        },
+                    );
+                    if let Some(slot) = frame_slot {
+                        emit_frame_store(builder, block, *slot, value);
+                    } else if let Some(index) = context_slot {
+                        builder.emit_void(
+                            block,
+                            Op::ContextInit,
+                            &[value],
+                            Op::ContextInit.default_effects(),
+                            Imm::Context {
+                                depth: 0,
+                                index: *index as u32,
+                            },
+                        );
+                    } else {
+                        return Err(Unsupported::Malformed(
+                            "core declaration closure without a slot",
+                        ));
+                    }
+                }
+                ClosureSite::Function { .. } | ClosureSite::Arrow { .. } => {
+                    let value = builder.emit(
+                        block,
+                        Op::CoreClosure,
+                        &[],
+                        Type::Unknown,
+                        Op::CoreClosure.default_effects(),
+                        Imm::CoreSite {
+                            site: inst.imm(),
+                            mode: 0,
+                        },
+                    );
+                    stack.push(value);
+                }
+                ClosureSite::MethodName { .. } | ClosureSite::AccessorName { .. } => {
+                    let object = pop(stack)?;
+                    let value = builder.emit(
+                        block,
+                        Op::CoreClosure,
+                        &[object],
+                        Type::Object,
+                        Op::CoreClosure.default_effects(),
+                        Imm::CoreSite {
+                            site: inst.imm(),
+                            mode: 0,
+                        },
+                    );
+                    stack.push(value);
+                }
+                ClosureSite::MethodComputed { .. } | ClosureSite::AccessorComputed { .. } => {
+                    let key = pop(stack)?;
+                    let object = pop(stack)?;
+                    let value = builder.emit(
+                        block,
+                        Op::CoreClosure,
+                        &[object, key],
+                        Type::Object,
+                        Op::CoreClosure.default_effects(),
+                        Imm::CoreSite {
+                            site: inst.imm(),
+                            mode: 0,
+                        },
+                    );
+                    stack.push(value);
+                }
+            }
+        }
+        // ----- declarations / per-iteration environments -----
+        CoreOp::EnterBlock => {
+            builder.emit_void(
+                block,
+                Op::CoreEnterBlock,
+                &[],
+                Op::CoreEnterBlock.default_effects(),
+                Imm::CoreSite {
+                    site: inst.imm(),
+                    mode: 0,
+                },
+            );
+        }
+        CoreOp::LeaveBlock => {
+            builder.emit_void(
+                block,
+                Op::LeaveBlock,
+                &[],
+                Op::LeaveBlock.default_effects(),
+                Imm::None,
+            );
+        }
+        CoreOp::PerIteration => {
+            builder.emit_void(
+                block,
+                Op::CorePerIteration,
+                &[],
+                Op::CorePerIteration.default_effects(),
+                Imm::CoreSite {
+                    site: inst.imm(),
+                    mode: u32::from(inst.a()),
+                },
+            );
+        }
+        // ----- iteration protocols -----
+        CoreOp::ForInBegin | CoreOp::ForOfBegin => {
+            let rhs = pop(stack)?;
+            let helper = if inst.op() == CoreOp::ForInBegin {
+                Op::CoreForInBegin
+            } else {
+                Op::CoreForOfBegin
+            };
+            builder.emit_void(
+                block,
+                helper,
+                &[rhs],
+                helper.default_effects(),
+                Imm::CoreIndices {
+                    first: inst.b() as u32,
+                    second: inst.imm(),
+                },
+            );
+        }
+        CoreOp::ForInBind | CoreOp::ForOfBind => {
+            let value = pop(stack)?;
+            match inst.a() {
+                0 => {
+                    emit_frame_store(builder, block, inst.b() as usize, value);
+                }
+                1 => {
+                    builder.emit_void(
+                        block,
+                        Op::GlobalStore,
+                        &[value],
+                        Effects::call(),
+                        Imm::Atom(inst.imm()),
+                    );
+                }
+                2 => {
+                    builder.emit_void(
+                        block,
+                        Op::CoreForBinding,
+                        &[value],
+                        Op::CoreForBinding.default_effects(),
+                        Imm::CoreSite {
+                            site: inst.imm(),
+                            mode: 0,
+                        },
+                    );
+                }
+                _ => return Err(bail(inst.op())),
+            }
+        }
+        CoreOp::ForInRestore | CoreOp::ForOfRestore => {
+            builder.emit_void(
+                block,
+                Op::CoreRestorePerIteration,
+                &[],
+                Op::CoreRestorePerIteration.default_effects(),
+                Imm::None,
+            );
+        }
+        CoreOp::ForOfClose => {
+            builder.emit_void(
+                block,
+                Op::ForOfClose,
+                &[],
+                Op::ForOfClose.default_effects(),
+                Imm::None,
+            );
+        }
+        // ----- reference machinery and identifiers -----
+        CoreOp::ResolveVarIdent => {
+            builder.emit_void(
+                block,
+                Op::ResolveVarIdent,
+                &[],
+                Op::ResolveVarIdent.default_effects(),
+                Imm::Atom(inst.imm()),
+            );
+        }
+        CoreOp::ResolveIdentStore => {
+            builder.emit_void(
+                block,
+                Op::ResolveIdentStore,
+                &[],
+                Op::ResolveIdentStore.default_effects(),
+                Imm::Atom(inst.imm()),
+            );
+        }
+        CoreOp::StoreIdent => {
+            let name = inst.imm();
+            match inst.a() {
+                1 => {
+                    let value = pop(stack)?;
+                    let v = builder.emit(
+                        block,
+                        Op::StoreIdent,
+                        &[value],
+                        Type::Unknown,
+                        Op::StoreIdent.default_effects(),
+                        Imm::Atom(name),
+                    );
+                    stack.push(v);
+                }
+                0 | 2 => {
+                    let value = pop(stack)?;
+                    if inst.a() == 2 {
+                        let _old = pop(stack)?;
+                    }
+                    builder.emit_void(
+                        block,
+                        Op::ResolveVarIdent,
+                        &[],
+                        Op::ResolveVarIdent.default_effects(),
+                        Imm::Atom(name),
+                    );
+                    let v = builder.emit(
+                        block,
+                        Op::PutVarReference,
+                        &[value],
+                        Type::Unknown,
+                        Op::PutVarReference.default_effects(),
+                        Imm::None,
+                    );
+                    stack.push(v);
+                }
+                _ => return Err(bail(inst.op())),
+            }
+        }
+        CoreOp::PutVarReference => {
+            let value = pop(stack)?;
+            let v = builder.emit(
+                block,
+                Op::PutVarReference,
+                &[value],
+                Type::Unknown,
+                Op::PutVarReference.default_effects(),
+                Imm::None,
+            );
+            stack.push(v);
+        }
+        CoreOp::PutVarReferenceOp => {
+            if inst.a() > 15 {
+                return Err(bail(inst.op()));
+            }
+            let value = pop(stack)?;
+            let old = pop(stack)?;
+            let v = builder.emit(
+                block,
+                Op::PutVarReferenceOp,
+                &[old, value],
+                Type::Unknown,
+                Op::PutVarReferenceOp.default_effects(),
+                Imm::Int(inst.a() as i32),
+            );
+            stack.push(v);
+        }
+        CoreOp::UpdateVarReference => {
+            if inst.a() & !3 != 0 {
+                return Err(bail(inst.op()));
+            }
+            let old = pop(stack)?;
+            let v = builder.emit(
+                block,
+                Op::UpdateVarReference,
+                &[old],
+                Type::Unknown,
+                Op::UpdateVarReference.default_effects(),
+                Imm::Int(inst.a() as i32),
+            );
+            stack.push(v);
+        }
+        CoreOp::PopVarReference => {
+            builder.emit_void(
+                block,
+                Op::PopVarReference,
+                &[],
+                Op::PopVarReference.default_effects(),
+                Imm::None,
+            );
+        }
+        CoreOp::GetVarReference => {
+            let v = builder.emit(
+                block,
+                Op::GetVarReference,
+                &[],
+                Type::Unknown,
+                Op::GetVarReference.default_effects(),
+                Imm::None,
+            );
+            stack.push(v);
+        }
+        CoreOp::This => {
+            let v = builder.emit(
+                block,
+                Op::ThisValue,
+                &[],
+                Type::Unknown,
+                Op::ThisValue.default_effects(),
+                Imm::None,
+            );
+            stack.push(v);
+        }
+        CoreOp::NewTarget => {
+            let v = builder.emit(
+                block,
+                Op::NewTarget,
+                &[],
+                Type::Unknown,
+                Op::NewTarget.default_effects(),
+                Imm::None,
+            );
+            stack.push(v);
+        }
+        CoreOp::SuperBase => {
+            let v = builder.emit(
+                block,
+                Op::GetSuperBase,
+                &[],
+                Type::Unknown,
+                Op::GetSuperBase.default_effects(),
+                Imm::None,
+            );
+            stack.push(v);
+        }
+        CoreOp::SetFunctionName => {
+            let value = pop(stack)?;
+            let v = builder.emit(
+                block,
+                Op::SetFunctionName,
+                &[value],
+                Type::Unknown,
+                Op::SetFunctionName.default_effects(),
+                Imm::Atom(inst.imm()),
+            );
+            stack.push(v);
+        }
+        CoreOp::UpdateMember => {
+            let a = inst.a();
+            if a & !7 != 0 {
+                return Err(bail(inst.op()));
+            }
+            if a & 4 != 0 {
+                let old = pop(stack)?;
+                let key = pop(stack)?;
+                let object = pop(stack)?;
+                let v = builder.emit(
+                    block,
+                    Op::UpdateMemberComputed,
+                    &[object, key, old],
+                    Type::Unknown,
+                    Op::UpdateMemberComputed.default_effects(),
+                    Imm::Int(a as i32),
+                );
+                stack.push(v);
+            } else {
+                let old = pop(stack)?;
+                let object = pop(stack)?;
+                let v = builder.emit(
+                    block,
+                    Op::MemberUpdate,
+                    &[object, old],
+                    Type::Unknown,
+                    Op::MemberUpdate.default_effects(),
+                    Imm::MemberUpdate {
+                        name: inst.imm(),
+                        op: (a & 1) as i32,
+                        prefix: a & 2 != 0,
+                    },
+                );
+                stack.push(v);
+            }
+        }
+        CoreOp::BuilderBind | CoreOp::BuilderStore => {
+            let slot = slot_of(inst, scope)?;
+            let op = if inst.op() == CoreOp::BuilderBind {
+                Op::BuilderBind
+            } else {
+                Op::BuilderStore
+            };
+            builder.emit_void(block, op, &[], op.default_effects(), Imm::Slot(slot as u32));
+        }
+        CoreOp::Destructure if matches!(inst.a(), 14 | 15) => {
+            let value = pop(stack)?;
+            let site = inst.imm();
+            if site as usize >= core.side.patterns.len() {
+                return Err(Unsupported::Malformed("core pattern out of range"));
+            }
+            let v = builder.emit(
+                block,
+                Op::CoreBindPattern,
+                &[value],
+                Type::Unknown,
+                Op::CoreBindPattern.default_effects(),
+                Imm::CoreSite {
+                    site,
+                    mode: u32::from(inst.a() == 15),
+                },
+            );
+            stack.push(v);
+        }
+        CoreOp::NewRegExp => {
+            let site = inst.imm();
+            if site as usize >= core.side.regexps.len() {
+                return Err(Unsupported::Malformed("core regexp site out of range"));
+            }
+            let v = builder.emit(
+                block,
+                Op::CoreRegExpLiteral,
+                &[],
+                Type::Unknown,
+                Op::CoreRegExpLiteral.default_effects(),
+                Imm::CoreSite { site, mode: 0 },
+            );
+            stack.push(v);
+        }
         CoreOp::Nop => {}
         CoreOp::PushAcc => {
             let slot = counter.ok_or(Unsupported::Malformed("core loop counter missing"))?;
@@ -1781,7 +2810,56 @@ fn emit_core_reg_body(
     );
     let mut spill: Vec<ValueId> = Vec::new();
     for op in ops {
-        acc = super::emit_leaf_op(builder, block, op, acc, counter, &mut spill, None)?;
+        acc = match op {
+            LeafOp::BuilderAppend { slot } => {
+                builder.emit_void(
+                    block,
+                    Op::BuilderAppend,
+                    &[acc],
+                    Op::BuilderAppend.default_effects(),
+                    Imm::Slot(*slot as u32),
+                );
+                acc
+            }
+            LeafOp::BuilderLength { slot } => builder.emit(
+                block,
+                Op::BuilderLength,
+                &[],
+                Type::Unknown,
+                Op::BuilderLength.default_effects(),
+                Imm::Slot(*slot as u32),
+            ),
+            LeafOp::LoadContext { depth, index } => builder.emit(
+                block,
+                Op::ContextLoad,
+                &[],
+                Type::Unknown,
+                Op::ContextLoad.default_effects(),
+                Imm::Context {
+                    depth: *depth,
+                    index: *index,
+                },
+            ),
+            LeafOp::BinRemConst { divisor } => {
+                let divisor = builder.emit(
+                    block,
+                    Op::Const,
+                    &[],
+                    Type::Number,
+                    Effects::pure(),
+                    Imm::Float(f64::from(*divisor)),
+                );
+                builder.emit(
+                    block,
+                    Op::Mod,
+                    &[acc, divisor],
+                    Type::Number,
+                    Op::Mod.default_effects(),
+                    Imm::None,
+                )
+            }
+            _ => super::emit_leaf_op(builder, block, op, acc, counter, &mut spill, None)?,
+        };
     }
     if !spill.is_empty() {
         return Err(Unsupported::Malformed(
@@ -1797,16 +2875,26 @@ fn emit_core_term(
     block: BlockId,
     inst: Inst,
     core: &CoreBody,
-    scope: &ScopeInfo,
+    scope: Option<&ScopeInfo>,
     block_of: &[usize],
     counter: Option<usize>,
     stack: &mut Vec<ValueId>,
     at: usize,
 ) -> Result<(), Unsupported> {
     let pop = |stack: &mut Vec<ValueId>| stack.pop().ok_or(Unsupported::Stack);
-    let tdz_slot = |slot: usize| scope.tdz_store.get(slot).copied().unwrap_or(false);
+    let tdz_slot = |slot: usize| tdz_slot(scope, slot);
     match inst.op() {
         CoreOp::Jump => {
+            let target = block_of[inst.jump_target(at)] as BlockId;
+            let args = edge_args(builder.func(), target, stack);
+            builder.term(block, Term::Jump { target, args });
+        }
+        CoreOp::Break | CoreOp::Continue => {
+            let target = block_of[inst.imm() as usize] as BlockId;
+            let args = edge_args(builder.func(), target, stack);
+            builder.term(block, Term::Jump { target, args });
+        }
+        CoreOp::JumpIfFalse if inst.a() != 0 => {
             let target = block_of[inst.jump_target(at)] as BlockId;
             let args = edge_args(builder.func(), target, stack);
             builder.term(block, Term::Jump { target, args });
@@ -1905,6 +2993,121 @@ fn emit_core_term(
                     else_args,
                 },
             );
+        }
+        CoreOp::ForInNext => {
+            let back = inst.imm() as usize;
+            let done = inst.b() as usize;
+            let value = builder.emit(
+                block,
+                Op::ForInNext,
+                &[],
+                Type::Unknown,
+                Op::ForInNext.default_effects(),
+                Imm::None,
+            );
+            let undef = builder.emit(
+                block,
+                Op::Const,
+                &[],
+                Type::Undefined,
+                Effects::pure(),
+                Imm::U64(crux::Value::Undefined.bits()),
+            );
+            let is_undef = builder.emit(
+                block,
+                Op::StrictEq,
+                &[value, undef],
+                Type::Bool,
+                Effects::pure(),
+                Imm::None,
+            );
+            let cond = builder.emit(
+                block,
+                Op::Not,
+                &[is_undef],
+                Type::Bool,
+                Effects::pure(),
+                Imm::None,
+            );
+            let back_block = block_of[back] as BlockId;
+            let done_block = block_of[done] as BlockId;
+            let mut back_stack = stack.clone();
+            back_stack.push(value);
+            let then_args = edge_args(builder.func(), back_block, &back_stack);
+            let else_args = edge_args(builder.func(), done_block, stack);
+            builder.term(
+                block,
+                Term::Branch {
+                    cond,
+                    then_block: back_block,
+                    then_args,
+                    else_block: done_block,
+                    else_args,
+                },
+            );
+        }
+        CoreOp::ForOfNext => {
+            let back = inst.imm() as usize;
+            let done = inst.b() as usize;
+            let back_block = block_of[back] as BlockId;
+            let done_block = block_of[done] as BlockId;
+            if inst.a() == NO_FOR_OF_BIND {
+                let cond = builder.emit(
+                    block,
+                    Op::CoreForOfNextStack,
+                    &[],
+                    Type::Bool,
+                    Op::CoreForOfNextStack.default_effects(),
+                    Imm::None,
+                );
+                let value = builder.emit(
+                    block,
+                    Op::WorkLoad,
+                    &[],
+                    Type::Unknown,
+                    Op::WorkLoad.default_effects(),
+                    Imm::None,
+                );
+                let mut back_stack = stack.clone();
+                back_stack.push(value);
+                let then_args = edge_args(builder.func(), back_block, &back_stack);
+                let else_args = edge_args(builder.func(), done_block, stack);
+                builder.term(
+                    block,
+                    Term::Branch {
+                        cond,
+                        then_block: back_block,
+                        then_args,
+                        else_block: done_block,
+                        else_args,
+                    },
+                );
+            } else {
+                let slot = inst.a() as u32;
+                let cond = builder.emit(
+                    block,
+                    Op::ForOfNextBindLocal,
+                    &[],
+                    Type::Bool,
+                    Op::ForOfNextBindLocal.default_effects(),
+                    Imm::ForOfBind {
+                        slot,
+                        cursor: (u32::MAX, u32::MAX),
+                    },
+                );
+                let then_args = edge_args(builder.func(), back_block, stack);
+                let else_args = edge_args(builder.func(), done_block, stack);
+                builder.term(
+                    block,
+                    Term::Branch {
+                        cond,
+                        then_block: back_block,
+                        then_args,
+                        else_block: done_block,
+                        else_args,
+                    },
+                );
+            }
         }
         CoreOp::Switch if inst.a() == 1 => {
             let test = pop(stack)?;

@@ -255,6 +255,20 @@ pub enum Imm {
         ip: u32,
         depth: u32,
     },
+    /// A side-table index on a core body (closure site, declaration site,
+    /// name list, name slice, for-binding, …). The op identifies the table;
+    /// `mode` carries a small variant/flags field (e.g. the `PerIteration`
+    /// sub-case). Distinct from [`Imm::Int`], which is a `Step` index.
+    CoreSite {
+        site: u32,
+        mode: u32,
+    },
+    /// Two absolute core instruction indices (the `for-in`/`for-of` head's
+    /// loop boundaries after lowering has patched them).
+    CoreIndices {
+        first: u32,
+        second: u32,
+    },
 }
 
 impl PartialEq for Imm {
@@ -308,6 +322,19 @@ impl PartialEq for Imm {
             (Imm::CoreResume { ip: i1, depth: d1 }, Imm::CoreResume { ip: i2, depth: d2 }) => {
                 i1 == i2 && d1 == d2
             }
+            (Imm::CoreSite { site: s1, mode: m1 }, Imm::CoreSite { site: s2, mode: m2 }) => {
+                s1 == s2 && m1 == m2
+            }
+            (
+                Imm::CoreIndices {
+                    first: f1,
+                    second: s1,
+                },
+                Imm::CoreIndices {
+                    first: f2,
+                    second: s2,
+                },
+            ) => f1 == f2 && s1 == s2,
             _ => false,
         }
     }
@@ -592,6 +619,92 @@ pub enum Op {
     /// [`Op::UpdateValueWithOld`]. Modelled as an opaque effect so no pass can
     /// reorder or eliminate it across a later update.
     WorkLoad,
+    /// The core body's whole-literal object create (`Op::NewObject` a=1):
+    /// `args` are the property values in source order and `imm` is
+    /// [`Imm::CoreSite`] addressing `SideTables::name_slices`.
+    CoreObjectFast,
+    /// A computed-key object literal element (`Op::ObjectKey` bit 0):
+    /// `args = [object, key, value]`, `imm` is `Imm::Bool` for `set_name`.
+    ObjectInitComputed,
+    /// An object spread element (`Op::ObjectSpread`): `args = [object, from]`.
+    ObjectSpread,
+    /// `Op::ObjectKeyToPropertyKey`: `args = [key]`, result the property-key
+    /// value (String or Symbol).
+    ObjectKeyToPropertyKey,
+    /// An array spread element (`Op::ArraySpread`): `args = [array, iterable]`.
+    ArraySpread,
+    /// An elision in a hole-bearing array literal (`Op::ArrayHole`).
+    ArrayHole,
+    /// A core closure/object-literal method/accessor site (`Op::CreateClosure`
+    /// / `Op::CreateArrow`): `imm` is [`Imm::CoreSite`] addressing
+    /// `SideTables::closures`, and `args` carries the receiver (and key for a
+    /// computed method) the site consumes; the result is the closure or the
+    /// receiver object.
+    CoreClosure,
+    /// A core block/function/loop declaration site (`Op::EnterBlock`): `imm`
+    /// is [`Imm::CoreSite`] addressing `SideTables::declarations`.
+    CoreEnterBlock,
+    /// A core per-iteration environment op (`Op::PerIteration`): `imm` is
+    /// [`Imm::CoreSite`] whose `site` addresses `SideTables::name_lists` and
+    /// whose `mode` is the interpreter sub-case (0 each, 1 enter, 2 TDZ).
+    CorePerIteration,
+    /// A core `for-in` head (`Op::ForInBegin`): `args = [rhs]`, `imm` is
+    /// [`Imm::CoreIndices`] carrying the absolute `(top, end)` instruction
+    /// boundaries.
+    CoreForInBegin,
+    /// A core `for-of` head (`Op::ForOfBegin`): `args = [rhs]`, `imm` is
+    /// [`Imm::CoreIndices`] carrying the absolute `(top, end)` instruction
+    /// boundaries.
+    CoreForOfBegin,
+    /// The stack-binding form of a core `for-of` fetch (`Op::ForOfNext` with
+    /// `a = NO_FOR_OF_BIND`): returns a canonical `Bool` code and writes the
+    /// element into the working-region scratch slot (`WorkLoad` reads it on
+    /// the back edge).
+    CoreForOfNextStack,
+    /// A pattern `for-in`/`for-of` binding (`ForInBind`/`ForOfBind` a=2):
+    /// `args = [value]`, `imm` is [`Imm::CoreSite`] addressing
+    /// `SideTables::for_bindings`.
+    CoreForBinding,
+    /// `ForInRestore`/`ForOfRestore`: pop the per-iteration environment.
+    CoreRestorePerIteration,
+    /// The core reference-machinery ops, lowered through the same helpers the
+    /// `Step` interpreter uses.
+    ResolveVarIdent,
+    ResolveIdentStore,
+    StoreIdent,
+    PutVarReference,
+    PutVarReferenceOp,
+    UpdateVarReference,
+    PopVarReference,
+    GetVarReference,
+    TypeofIdent,
+    ThisValue,
+    NewTarget,
+    SetFunctionName,
+    /// The computed form of a core member update (`Op::UpdateMember` bit 2):
+    /// `args = [object, key, old]`, `imm` is `Imm::Int(update_a)`.
+    UpdateMemberComputed,
+    /// A core string-builder bind/store placeholder (`Op::BuilderBind` /
+    /// `Op::BuilderStore`): `imm` is `Imm::Slot(slot)`.
+    BuilderBind,
+    BuilderStore,
+    /// The core string-builder append/length leaf ops (`LeafOp::BuilderAppend`
+    /// / `LeafOp::BuilderLength`): `imm` is `Imm::Slot(slot)`; the append takes
+    /// `args = [right]` and yields no value, the length takes no args and
+    /// yields the counted length.
+    BuilderAppend,
+    BuilderLength,
+    /// A whole-pattern binding initialization (`Op::Destructure` a=14/15):
+    /// `args = [value]`, `imm` is `Imm::CoreSite { site, mode }` where `site`
+    /// addresses `SideTables::patterns` and `mode` is 1 for `DeclInit` (bind in
+    /// the lexical environment) and 0 for assignment (resolve and store).
+    /// Yields the initialized value.
+    CoreBindPattern,
+    /// A core RegExp literal (`Op::NewRegExp`): `imm` is
+    /// `Imm::CoreSite { site, mode: 0 }` addressing `SideTables::regexps`.
+    CoreRegExpLiteral,
+    /// `Op::SuperBase`: `GetThisBinding` then `GetSuperBase`; yields the base.
+    GetSuperBase,
 }
 
 impl Op {
@@ -700,7 +813,41 @@ impl Op {
             | Op::PerIterNext
             | Op::PerIterLoad
             | Op::PerIterStore
-            | Op::LeaveBlock => E::call(),
+            | Op::LeaveBlock
+            | Op::CoreObjectFast
+            | Op::ObjectInitComputed
+            | Op::ObjectSpread
+            | Op::ObjectKeyToPropertyKey
+            | Op::ArraySpread
+            | Op::ArrayHole
+            | Op::CoreClosure
+            | Op::CoreEnterBlock
+            | Op::CorePerIteration
+            | Op::CoreForInBegin
+            | Op::CoreForOfBegin
+            | Op::CoreForOfNextStack
+            | Op::CoreForBinding
+            | Op::CoreRestorePerIteration
+            | Op::ResolveVarIdent
+            | Op::ResolveIdentStore
+            | Op::StoreIdent
+            | Op::PutVarReference
+            | Op::PutVarReferenceOp
+            | Op::UpdateVarReference
+            | Op::PopVarReference
+            | Op::GetVarReference
+            | Op::TypeofIdent
+            | Op::ThisValue
+            | Op::NewTarget
+            | Op::SetFunctionName
+            | Op::UpdateMemberComputed
+            | Op::BuilderBind
+            | Op::BuilderStore
+            | Op::BuilderAppend
+            | Op::BuilderLength
+            | Op::CoreBindPattern
+            | Op::CoreRegExpLiteral
+            | Op::GetSuperBase => E::call(),
             Op::TypeofTop => E::pure(),
         }
     }

@@ -14377,6 +14377,76 @@ impl Vm {
         Ok(())
     }
 
+    /// Open a `for-in` enumeration (spec 14.7.5): a nullish RHS pushes an empty
+    /// state that skips the loop, otherwise the enumerated keys are captured
+    /// with the generation/fast verdict. `top`/`end` are the loop's instruction
+    /// boundaries in whichever stream is running (step indices for the Step
+    /// VM, core instruction indices for the core ISA).
+    pub(crate) fn for_in_begin(
+        &mut self,
+        agent: &mut Agent,
+        top: usize,
+        end: usize,
+        rhs: Value,
+    ) -> Result<(), JsError> {
+        if is_nullish(&rhs) {
+            let dummy = crux::object::JsObject::ordinary_object_create(None);
+            self.for_in_stack.push(ForInState {
+                base: dummy,
+                keys: std::rc::Rc::new(Vec::new()),
+                index: 0,
+                base_generation: 0,
+                fast: false,
+                top,
+                end,
+            });
+            return Ok(());
+        }
+        let obj = crate::context::to_object(agent, &rhs)?;
+        let obj = crate::context::as_object(&obj)
+            .ok_or_else(|| JsError::new(ErrorKind::TypeError, "for-in over a non-object".into()))?;
+        let keys = for_in_keys(agent, &obj, &rhs)?;
+        let fast = for_in_generation_tracked(&obj) && keys.iter().all(|(level, _)| *level == 0);
+        self.for_in_stack.push(ForInState {
+            base: obj,
+            keys,
+            index: 0,
+            base_generation: obj.generation.get(),
+            fast,
+            top,
+            end,
+        });
+        Ok(())
+    }
+
+    /// Open a `for-of` iteration (spec 14.7.6): capture either the dense-array
+    /// fast entry or the iterator record, push the `(top, end)` boundary, and
+    /// seed the optional compiled fast cursor slots `(array_slot, index_slot)`.
+    pub(crate) fn for_of_begin(
+        &mut self,
+        agent: &mut Agent,
+        top: usize,
+        end: usize,
+        cursor: Option<(usize, usize)>,
+        rhs: Value,
+    ) -> Result<(), JsError> {
+        let entry = match crate::expr::for_of_begin(agent, &rhs)? {
+            crate::expr::ForOfState::Generic(record) => ForOfEntry::Generic(record),
+            crate::expr::ForOfState::FastArray(array) => ForOfEntry::Fast { array, index: 0 },
+        };
+        let fast = match &entry {
+            ForOfEntry::Fast { array, .. } => *array,
+            ForOfEntry::Generic(_) => Value::Undefined,
+        };
+        self.for_of_stack.push(entry);
+        self.for_of_boundaries.push((top, end));
+        if let Some((array_slot, index_slot)) = cursor {
+            *self.frame_get_mut(array_slot) = fast;
+            *self.frame_get_mut(index_slot) = Value::from_bits(0);
+        }
+        Ok(())
+    }
+
     /// The for-of iteration step (spec 14.7.6.2, `%ArrayIteratorPrototype%.next`
     /// for the fast path): advance the innermost for-of entry and land the
     /// element on the value stack (the general shape) or in a frame slot

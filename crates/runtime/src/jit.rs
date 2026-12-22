@@ -1020,7 +1020,7 @@ impl crux::heap::Trace for GlobalValueCell {
 /// `Helper` variant fits, so the array can never be indexed out of bounds in a
 /// release build. `runtime` cannot name the enum (`jit` depends on `runtime`,
 /// not the reverse), hence the literal with headroom.
-pub const HELPER_COUNT: usize = 176;
+pub const HELPER_COUNT: usize = 194;
 
 /// Temporary instrumentation: how many times each slow-path helper entry point
 /// ran, indexed by `Helper as usize` (`crates/jit/src/helpers.rs` defines the
@@ -1912,6 +1912,20 @@ pub struct JitSlowPaths {
     /// the per-step tier, the end of the argument run in the optimizing tier).
     pub construct_args:
         extern "C" fn(ctx: *mut c_void, callee: u64, args: *mut u64, argc: u64, sp: u64) -> u64,
+    /// Core-body helpers (field order mirrors `jit::JitHelpers`): read their
+    /// payload from `CoreBody::side`.
+    pub core_object_fast: extern "C" fn(ctx: *mut c_void, site: u64, sp: u64) -> u64,
+    pub core_closure: extern "C" fn(ctx: *mut c_void, site: u64, arg0: u64, arg1: u64) -> u64,
+    pub core_enter_block: extern "C" fn(ctx: *mut c_void, site: u64) -> u64,
+    pub core_per_iteration: extern "C" fn(ctx: *mut c_void, site: u64, mode: u64) -> u64,
+    pub core_for_in_begin: extern "C" fn(ctx: *mut c_void, top: u64, end: u64, value: u64) -> u64,
+    pub core_for_of_begin: extern "C" fn(ctx: *mut c_void, top: u64, end: u64, value: u64) -> u64,
+    pub core_for_binding: extern "C" fn(ctx: *mut c_void, site: u64, value: u64) -> u64,
+    pub core_restore_per_iteration: extern "C" fn(ctx: *mut c_void) -> u64,
+    pub core_resolve_ident_store: extern "C" fn(ctx: *mut c_void, name: u64) -> u64,
+    pub core_set_function_name: extern "C" fn(ctx: *mut c_void, name: u64, value: u64) -> u64,
+    pub core_bind_pattern: extern "C" fn(ctx: *mut c_void, site: u64, decl: u64, value: u64) -> u64,
+    pub core_regexp_literal: extern "C" fn(ctx: *mut c_void, site: u64) -> u64,
 }
 
 /// Print the closure-creation phase instrument's per-phase cycles
@@ -2091,6 +2105,18 @@ pub static JIT_SLOW_PATHS: JitSlowPaths = JitSlowPaths {
     resolve_super_ref_name,
     resolve_super_ref_computed,
     construct_args,
+    core_object_fast,
+    core_closure,
+    core_enter_block,
+    core_per_iteration,
+    core_for_in_begin,
+    core_for_of_begin,
+    core_for_binding,
+    core_restore_per_iteration,
+    core_resolve_ident_store,
+    core_set_function_name,
+    core_bind_pattern,
+    core_regexp_literal,
 };
 
 /// The slack (in slots) reserved above a compiled body's working area on the
@@ -7064,6 +7090,7 @@ extern "C" fn enter_block(ctx: *mut c_void, step: u64) -> u64 {
 
 extern "C" fn leave_block(ctx: *mut c_void) -> u64 {
     let ctx = unsafe { ctx_of(ctx) };
+    let agent = unsafe { &mut *ctx.agent };
     let vm = unsafe { &mut *ctx.vm };
     let Some(popped) = vm.env_stack.pop() else {
         return slow_error(
@@ -7072,12 +7099,14 @@ extern "C" fn leave_block(ctx: *mut c_void) -> u64 {
         );
     };
     // A certified body contains no `using` declarations (those steps bail),
-    // so the popped env's disposable resources are always empty.
+    // and the core lift refuses `for (using ...)` heads, so the popped env's
+    // disposable resources are always empty.
     debug_assert!(
         popped.drain_disposable_resources().is_empty(),
-        "a certified JIT body cannot contain using declarations"
+        "a JIT body cannot contain using declarations"
     );
     vm.activation.lexical_env = popped.outer().unwrap_or(popped);
+    crate::ir::sync_context_env(agent, vm);
     Value::Undefined.bits()
 }
 
@@ -7495,54 +7524,11 @@ extern "C" fn for_in_begin(ctx: *mut c_void, step: u64, value: u64) -> u64 {
     // The fixup-patched span drives `close_for_in_upto` on a transfer that
     // leaves the loop (the compiled `Break`/`Continue`/`Return` route through
     // the interpreter's control helpers, which run it).
-    let (top, end) = (*top, *end);
     let rhs = Value::from_bits(value);
-    if crate::expr::is_nullish(&rhs) {
-        // spec ForInOfHeadEvaluation step 7.a: a nullish exprValue is a
-        // break completion — the loop is skipped, not an error (the S12.6.4
-        // and cptn-skip fixtures). The empty-key state makes ForInNext pop
-        // straight to the done label.
-        let dummy = crux::object::JsObject::ordinary_object_create(None);
-        vm.for_in_stack.push(crate::ir::ForInState {
-            base: dummy,
-            keys: std::rc::Rc::new(Vec::new()),
-            index: 0,
-            base_generation: 0,
-            fast: false,
-            top,
-            end,
-        });
-        return Value::Undefined.bits();
+    match vm.for_in_begin(agent, *top, *end, rhs) {
+        Ok(()) => Value::Undefined.bits(),
+        Err(error) => slow_error(ctx, error),
     }
-    let obj = match crate::context::to_object(agent, &rhs) {
-        Ok(obj) => obj,
-        Err(error) => return slow_error(ctx, error),
-    };
-    let obj = match crate::context::as_object(&obj) {
-        Some(obj) => obj,
-        None => {
-            return slow_error(
-                ctx,
-                JsError::new(ErrorKind::TypeError, "for-in over a non-object".into()),
-            );
-        }
-    };
-    let keys = match crate::ir::for_in_keys(agent, &obj, &rhs) {
-        Ok(keys) => keys,
-        Err(error) => return slow_error(ctx, error),
-    };
-    let fast =
-        crate::ir::for_in_generation_tracked(&obj) && keys.iter().all(|(level, _)| *level == 0);
-    vm.for_in_stack.push(crate::ir::ForInState {
-        base: obj,
-        keys,
-        index: 0,
-        base_generation: obj.generation.get(),
-        fast,
-        top,
-        end,
-    });
-    Value::Undefined.bits()
 }
 
 extern "C" fn for_in_next(ctx: *mut c_void, stack: u64) -> u64 {
@@ -7598,36 +7584,15 @@ extern "C" fn for_of_begin(ctx: *mut c_void, step: u64, value: u64) -> u64 {
         unreachable!("for_of_begin on a non-ForOfBegin step");
     };
     let rhs = Value::from_bits(value);
-    let entry = match crate::expr::for_of_begin(agent, &rhs) {
-        Ok(crate::expr::ForOfState::Generic(record)) => crate::ir::ForOfEntry::Generic(record),
-        Ok(crate::expr::ForOfState::FastArray(array)) => {
-            crate::ir::ForOfEntry::Fast { array, index: 0 }
-        }
-        Err(error) => return slow_error(ctx, error),
-    };
     // The compiled fast cursor (G17): seed `(array_slot, index_slot)` with the
     // dense-Array Value (or `undefined` for every other receiver, so the
-    // compiled advance takes the helper path) and index 0. `frame_get_mut` is
-    // the same slot access the fused bind uses; a missing cursor leaves the
-    // slots untouched. The index rides as a raw `u64` (never a `Value`: only
-    // the compiled read touches it, and its tag bits are 0, so a frame scan
-    // cannot mistake it for a heap pointer).
-    let fast = match &entry {
-        crate::ir::ForOfEntry::Fast { array, .. } => *array,
-        crate::ir::ForOfEntry::Generic(_) => Value::Undefined,
-    };
-    vm.for_of_stack.push(entry);
-    // The fixup-patched span drives `close_for_of_upto` on an external
-    // break/return/throw (mirroring the interpreter handler).
-    vm.for_of_boundaries.push((*top, *end));
-    if cursor.0 != usize::MAX {
-        *vm.frame_get_mut(cursor.0) = fast;
-        // A raw element count, not a `Value`: only the compiled read touches
-        // it (its tag bits stay 0, so a frame scan cannot read it as a heap
-        // pointer), and it starts at 0.
-        *vm.frame_get_mut(cursor.1) = Value::from_bits(0);
+    // compiled advance takes the helper path) and index 0. A missing cursor
+    // leaves the slots untouched.
+    let cursor = (cursor.0 != usize::MAX).then_some((cursor.0, cursor.1));
+    match vm.for_of_begin(agent, *top, *end, cursor, rhs) {
+        Ok(()) => Value::Undefined.bits(),
+        Err(error) => slow_error(ctx, error),
     }
-    Value::Undefined.bits()
 }
 
 /// The shared element write of the for-of protocol helpers: advance the
@@ -9100,6 +9065,508 @@ extern "C" fn pop_var_reference(ctx: *mut c_void) -> u64 {
     }
 }
 
+/// The lowered core body whose compiled machine code is running this helper.
+/// The `CompiledBody` stays alive (and traces the cached `CoreBody`) for the
+/// whole call, so the cloned `Rc` is always valid.
+fn core_tables(ctx: &JitCallContext) -> Option<std::rc::Rc<crate::ir::CoreBody>> {
+    // SAFETY: `ctx.body` points at the `CompiledBody` the runtime borrowed for
+    // the duration of this compiled call.
+    let body = unsafe { &*ctx.body };
+    body.core_body.get()
+}
+
+extern "C" fn core_object_fast(ctx: *mut c_void, site: u64, sp: u64) -> u64 {
+    let ctx = unsafe { ctx_of(ctx) };
+    let agent = unsafe { &mut *ctx.agent };
+    let Some(core) = core_tables(ctx) else {
+        return slow_error(
+            ctx,
+            JsError::new(ErrorKind::Error, "core helper without a core body".into()),
+        );
+    };
+    let Some(names) = core.side.name_slices.get(site as usize) else {
+        return slow_error(
+            ctx,
+            JsError::new(
+                ErrorKind::Error,
+                "core object name slice out of range".into(),
+            ),
+        );
+    };
+    let n = names.len();
+    let base = (sp as usize).saturating_sub(n * 8);
+    // SAFETY: `sp` points into the machine-code working region (the traced JIT
+    // buffer) with the n consumed values below it.
+    let values: &[Value] = unsafe { std::slice::from_raw_parts(base as *const Value, n) };
+    match crate::ir::object_fast_create(agent, names, values) {
+        Ok(value) => value.bits(),
+        Err(error) => slow_error(ctx, error),
+    }
+}
+
+extern "C" fn core_closure(ctx: *mut c_void, site: u64, arg0: u64, arg1: u64) -> u64 {
+    let ctx = unsafe { ctx_of(ctx) };
+    let agent = unsafe { &mut *ctx.agent };
+    let vm = unsafe { &mut *ctx.vm };
+    let Some(core) = core_tables(ctx) else {
+        return slow_error(
+            ctx,
+            JsError::new(ErrorKind::Error, "core closure without a core body".into()),
+        );
+    };
+    let Some(site_ref) = core.side.closures.get(site as usize) else {
+        return slow_error(
+            ctx,
+            JsError::new(ErrorKind::Error, "core closure site out of range".into()),
+        );
+    };
+    crate::ir::sync_context_env(agent, vm);
+    let env = vm.activation.lexical_env;
+    let strict = vm.activation.strict;
+    let arg0 = Value::from_bits(arg0);
+    let arg1 = Value::from_bits(arg1);
+    match site_ref {
+        crate::ir::ClosureSite::Declaration {
+            function,
+            outer_chain,
+            per_iteration_chain,
+            ..
+        } => match crate::function::instantiate_function(
+            agent,
+            function,
+            env,
+            strict,
+            outer_chain.clone(),
+            per_iteration_chain.clone(),
+            false,
+            None,
+            None,
+        ) {
+            Ok(value) => value.bits(),
+            Err(error) => slow_error(ctx, error),
+        },
+        crate::ir::ClosureSite::Function {
+            function,
+            strict: fn_strict,
+            named,
+            outer_chain,
+            per_iteration_chain,
+            site: cell,
+        } => match crate::function::instantiate_function_expression(
+            agent,
+            function,
+            env,
+            *fn_strict,
+            outer_chain.clone(),
+            per_iteration_chain.clone(),
+            named.clone(),
+            Some(cell),
+        ) {
+            Ok(value) => value.bits(),
+            Err(error) => slow_error(ctx, error),
+        },
+        crate::ir::ClosureSite::Arrow {
+            is_async,
+            params,
+            body,
+            strict: arrow_strict,
+            named,
+            outer_chain,
+            per_iteration_chain,
+            span,
+            site: cell,
+        } => match crate::function::instantiate_arrow(
+            agent,
+            *is_async,
+            params,
+            body,
+            env,
+            *arrow_strict,
+            outer_chain.clone(),
+            per_iteration_chain.clone(),
+            *span,
+            named.clone(),
+            Some(cell),
+        ) {
+            Ok(value) => value.bits(),
+            Err(error) => slow_error(ctx, error),
+        },
+        crate::ir::ClosureSite::MethodName { name, function } => {
+            let mut roots = crux::heap::RootScope::new();
+            roots.root_value(arg0);
+            match crate::ir::object_method(
+                agent,
+                env,
+                &arg0,
+                crux::property::PropertyKey::String(*name),
+                function,
+                strict,
+            ) {
+                Ok(()) => arg0.bits(),
+                Err(error) => slow_error(ctx, error),
+            }
+        }
+        crate::ir::ClosureSite::MethodComputed { function } => {
+            let mut roots = crux::heap::RootScope::new();
+            roots.root_value(arg0);
+            roots.root_value(arg1);
+            let key = match crate::context::to_property_key(agent, &arg1) {
+                Ok(key) => key,
+                Err(error) => return slow_error(ctx, error),
+            };
+            match crate::ir::object_method(agent, env, &arg0, key, function, strict) {
+                Ok(()) => arg0.bits(),
+                Err(error) => slow_error(ctx, error),
+            }
+        }
+        crate::ir::ClosureSite::AccessorName {
+            name,
+            get,
+            param,
+            body,
+            span,
+        } => {
+            let mut roots = crux::heap::RootScope::new();
+            roots.root_value(arg0);
+            match crate::ir::object_accessor(
+                agent,
+                env,
+                &arg0,
+                crux::property::PropertyKey::String(*name),
+                *get,
+                param.as_ref(),
+                body,
+                strict,
+                *span,
+            ) {
+                Ok(()) => arg0.bits(),
+                Err(error) => slow_error(ctx, error),
+            }
+        }
+        crate::ir::ClosureSite::AccessorComputed {
+            get,
+            param,
+            body,
+            span,
+        } => {
+            let mut roots = crux::heap::RootScope::new();
+            roots.root_value(arg0);
+            roots.root_value(arg1);
+            let key = match crate::context::to_property_key(agent, &arg1) {
+                Ok(key) => key,
+                Err(error) => return slow_error(ctx, error),
+            };
+            match crate::ir::object_accessor(
+                agent,
+                env,
+                &arg0,
+                key,
+                *get,
+                param.as_ref(),
+                body,
+                strict,
+                *span,
+            ) {
+                Ok(()) => arg0.bits(),
+                Err(error) => slow_error(ctx, error),
+            }
+        }
+    }
+}
+
+extern "C" fn core_enter_block(ctx: *mut c_void, site: u64) -> u64 {
+    let ctx = unsafe { ctx_of(ctx) };
+    let agent = unsafe { &mut *ctx.agent };
+    let vm = unsafe { &mut *ctx.vm };
+    let certified = unsafe { &*ctx.body }.scope.is_some();
+    let Some(core) = core_tables(ctx) else {
+        return slow_error(
+            ctx,
+            JsError::new(ErrorKind::Error, "core block without a core body".into()),
+        );
+    };
+    let Some(site_ref) = core.side.declarations.get(site as usize) else {
+        return slow_error(
+            ctx,
+            JsError::new(
+                ErrorKind::Error,
+                "core declaration site out of range".into(),
+            ),
+        );
+    };
+    crate::ir::sync_context_env(agent, vm);
+    let result = match site_ref {
+        crate::ir::DeclSite::Block(decls) => {
+            crate::ir::enter_declaration_block(vm, agent, decls, certified)
+        }
+        crate::ir::DeclSite::Function(stmt) => {
+            crate::ir::eval_declaration_function(vm, agent, stmt)
+        }
+        crate::ir::DeclSite::Loop { kind, decls } => {
+            crate::ir::enter_loop_env(vm, agent, *kind, decls)
+        }
+        crate::ir::DeclSite::Catch { .. }
+        | crate::ir::DeclSite::ClassBegin { .. }
+        | crate::ir::DeclSite::ClassFinish { .. } => Err(JsError::new(
+            ErrorKind::Error,
+            "core JIT enter-block site is not lifted".into(),
+        )),
+    };
+    match result {
+        Ok(()) => {
+            crate::ir::sync_context_env(agent, vm);
+            Value::Undefined.bits()
+        }
+        Err(error) => slow_error(ctx, error),
+    }
+}
+
+extern "C" fn core_per_iteration(ctx: *mut c_void, site: u64, mode: u64) -> u64 {
+    let ctx = unsafe { ctx_of(ctx) };
+    let agent = unsafe { &mut *ctx.agent };
+    let vm = unsafe { &mut *ctx.vm };
+    let Some(core) = core_tables(ctx) else {
+        return slow_error(
+            ctx,
+            JsError::new(
+                ErrorKind::Error,
+                "core per-iteration without a core body".into(),
+            ),
+        );
+    };
+    let Some(names) = core.side.name_lists.get(site as usize) else {
+        return slow_error(
+            ctx,
+            JsError::new(
+                ErrorKind::Error,
+                "core per-iteration site out of range".into(),
+            ),
+        );
+    };
+    let result = match mode {
+        0 => {
+            let last = vm.activation.lexical_env;
+            match last.outer() {
+                Some(outer) => {
+                    match crate::env::new_per_iteration_environment(Some(outer), &last, names) {
+                        Ok(env) => {
+                            if let crate::env::EnvRecord::Declarative(declarative) = &*env {
+                                declarative.mark_context_transparent();
+                            }
+                            vm.activation.lexical_env = env;
+                            Ok(())
+                        }
+                        Err(error) => Err(error),
+                    }
+                }
+                None => Err(JsError::new(
+                    ErrorKind::ReferenceError,
+                    "No outer environment for per-iteration bindings".into(),
+                )),
+            }
+        }
+        1 => {
+            let source = vm
+                .activation
+                .body_context
+                .unwrap_or(vm.activation.lexical_env);
+            match crate::env::new_per_iteration_environment(
+                Some(vm.activation.lexical_env),
+                &source,
+                names,
+            ) {
+                Ok(env) => {
+                    if let crate::env::EnvRecord::Declarative(declarative) = &*env {
+                        declarative.mark_context_transparent();
+                    }
+                    vm.activation.lexical_env = env;
+                    vm.env_stack.push(env);
+                    Ok(())
+                }
+                Err(error) => Err(error),
+            }
+        }
+        2 => {
+            let old_env = vm.activation.lexical_env;
+            let env = crate::env::new_declarative_environment(Some(old_env));
+            let created = (|| -> Result<(), JsError> {
+                for name in names {
+                    env.create_mutable_binding(name, false)?;
+                }
+                Ok(())
+            })();
+            match created {
+                Ok(()) => {
+                    vm.activation.lexical_env = env;
+                    vm.env_stack.push(env);
+                    Ok(())
+                }
+                Err(error) => Err(error),
+            }
+        }
+        _ => Err(JsError::new(
+            ErrorKind::Error,
+            "unknown core per-iteration form".into(),
+        )),
+    };
+    match result {
+        Ok(()) => {
+            crate::ir::sync_context_env(agent, vm);
+            Value::Undefined.bits()
+        }
+        Err(error) => slow_error(ctx, error),
+    }
+}
+
+extern "C" fn core_for_in_begin(ctx: *mut c_void, top: u64, end: u64, value: u64) -> u64 {
+    let ctx = unsafe { ctx_of(ctx) };
+    let agent = unsafe { &mut *ctx.agent };
+    let vm = unsafe { &mut *ctx.vm };
+    crate::ir::sync_context_env(agent, vm);
+    match vm.for_in_begin(agent, top as usize, end as usize, Value::from_bits(value)) {
+        Ok(()) => Value::Undefined.bits(),
+        Err(error) => slow_error(ctx, error),
+    }
+}
+
+extern "C" fn core_for_of_begin(ctx: *mut c_void, top: u64, end: u64, value: u64) -> u64 {
+    let ctx = unsafe { ctx_of(ctx) };
+    let agent = unsafe { &mut *ctx.agent };
+    let vm = unsafe { &mut *ctx.vm };
+    crate::ir::sync_context_env(agent, vm);
+    match vm.for_of_begin(
+        agent,
+        top as usize,
+        end as usize,
+        None,
+        Value::from_bits(value),
+    ) {
+        Ok(()) => Value::Undefined.bits(),
+        Err(error) => slow_error(ctx, error),
+    }
+}
+
+extern "C" fn core_for_binding(ctx: *mut c_void, site: u64, value: u64) -> u64 {
+    let ctx = unsafe { ctx_of(ctx) };
+    let agent = unsafe { &mut *ctx.agent };
+    let vm = unsafe { &mut *ctx.vm };
+    let Some(core) = core_tables(ctx) else {
+        return slow_error(
+            ctx,
+            JsError::new(
+                ErrorKind::Error,
+                "core for-binding without a core body".into(),
+            ),
+        );
+    };
+    let Some(binding) = core.side.for_bindings.get(site as usize) else {
+        return slow_error(
+            ctx,
+            JsError::new(
+                ErrorKind::Error,
+                "core for-binding site out of range".into(),
+            ),
+        );
+    };
+    crate::ir::sync_context_env(agent, vm);
+    match vm.for_binding_put(agent, binding, Value::from_bits(value)) {
+        Ok(()) => Value::Undefined.bits(),
+        Err(error) => slow_error(ctx, error),
+    }
+}
+
+extern "C" fn core_restore_per_iteration(ctx: *mut c_void) -> u64 {
+    let ctx = unsafe { ctx_of(ctx) };
+    let agent = unsafe { &mut *ctx.agent };
+    let vm = unsafe { &mut *ctx.vm };
+    crate::ir::sync_context_env(agent, vm);
+    match vm.restore_per_iteration(agent) {
+        Ok(()) => {
+            crate::ir::sync_context_env(agent, vm);
+            Value::Undefined.bits()
+        }
+        Err(error) => slow_error(ctx, error),
+    }
+}
+
+extern "C" fn core_resolve_ident_store(ctx: *mut c_void, name: u64) -> u64 {
+    let ctx = unsafe { ctx_of(ctx) };
+    if ctx.globals_unshadowed {
+        return 0;
+    }
+    let vm = unsafe { &mut *ctx.vm };
+    match crate::context::resolve_binding_from_atom(
+        vm.activation.lexical_env,
+        name as crux::AtomId,
+        vm.activation.strict,
+    ) {
+        Ok(reference) => {
+            vm.var_ref_stack.push(reference);
+            0
+        }
+        Err(error) => slow_error(ctx, error),
+    }
+}
+
+extern "C" fn core_set_function_name(ctx: *mut c_void, name: u64, value: u64) -> u64 {
+    let ctx = unsafe { ctx_of(ctx) };
+    let agent = unsafe { &mut *ctx.agent };
+    let value = Value::from_bits(value);
+    match crate::ir::set_function_name_inferred(agent, value, name as crux::AtomId) {
+        Ok(()) => value.bits(),
+        Err(error) => slow_error(ctx, error),
+    }
+}
+
+extern "C" fn core_bind_pattern(ctx: *mut c_void, site: u64, decl: u64, value: u64) -> u64 {
+    let ctx = unsafe { ctx_of(ctx) };
+    let agent = unsafe { &mut *ctx.agent };
+    let vm = unsafe { &mut *ctx.vm };
+    let Some(core) = core_tables(ctx) else {
+        return slow_error(
+            ctx,
+            JsError::new(ErrorKind::Error, "core pattern without a core body".into()),
+        );
+    };
+    let Some(pattern) = core.side.patterns.get(site as usize) else {
+        return slow_error(
+            ctx,
+            JsError::new(ErrorKind::Error, "core pattern out of range".into()),
+        );
+    };
+    let value = Value::from_bits(value);
+    // The interpreter syncs the agent's running lexical environment at dispatch
+    // top; a binding initialization without an explicit env resolves through
+    // that context, so mirror the sync before the helper runs.
+    crate::ir::sync_context_env(agent, vm);
+    let env = (decl != 0).then_some(&vm.activation.lexical_env);
+    match crate::binding::binding_initialization(agent, pattern, value, env, vm.activation.strict) {
+        Ok(()) => value.bits(),
+        Err(error) => slow_error(ctx, error),
+    }
+}
+
+extern "C" fn core_regexp_literal(ctx: *mut c_void, site: u64) -> u64 {
+    let ctx = unsafe { ctx_of(ctx) };
+    let agent = unsafe { &mut *ctx.agent };
+    let Some(core) = core_tables(ctx) else {
+        return slow_error(
+            ctx,
+            JsError::new(ErrorKind::Error, "core regexp without a core body".into()),
+        );
+    };
+    let Some(site) = core.side.regexps.get(site as usize) else {
+        return slow_error(
+            ctx,
+            JsError::new(ErrorKind::Error, "core regexp site out of range".into()),
+        );
+    };
+    match crate::expr::eval_regexp_literal(agent, &site.pattern, &site.flags) {
+        Ok(value) => value.bits(),
+        Err(error) => slow_error(ctx, error),
+    }
+}
+
 /// A callee resolved for the optimizing-tier inline pass
 /// (`.notes/archive/perf/optimizing-tier-impl.md` I5c-2c-ii): its compiled body and the input
 /// frame layout the splice binds.
@@ -9806,7 +10273,11 @@ pub(crate) fn run_core_jit_body(
     // is pointer-sized, so the integer cast is exact.
     let entry: JitEntry = unsafe { std::mem::transmute(info.entry) };
     let global = vm.global_object(agent)?;
-    let globals_unshadowed = {
+    // The core interpreter gates its global-cell fast path on BOTH
+    // `env_constant` and the unshadowed-chain verdict (an env-changing body
+    // can push a shadowing block/catch env mid-run). Fold `env_constant` into
+    // the context flag here so every lowered helper/op shares one gate.
+    let globals_unshadowed = body.env_constant && {
         let current = agent.running_context()?.lexical_environment;
         Vm::global_reads_are_unshadowed(current, &body.ident_names)
     };

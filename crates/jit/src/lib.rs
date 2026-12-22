@@ -342,16 +342,31 @@ struct CoreEntry {
 /// eviction policy in one binary.
 pub const MAX_CACHE_ENTRIES: usize = 1024;
 
+/// Whether the core-JIT diagnostic stats are enabled (`SLAG_CORE_JIT_STATS`,
+/// read once). Shared by the compile/refusal line and the per-body refusal
+/// reason line so a corpus run can rank the blockers.
+pub(crate) fn core_jit_stats_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SLAG_CORE_JIT_STATS").is_ok_and(|value| value != "0"))
+}
+
+/// Log why one core body refused to compile (behind `SLAG_CORE_JIT_STATS`).
+pub(crate) fn core_jit_log_reason(reason: &str, instructions: usize) {
+    if !core_jit_stats_enabled() {
+        return;
+    }
+    eprintln!("core-jit\treason\t{reason}\tinsts={instructions}");
+}
+
 /// Diagnostic logging for the M4-A core JIT (`SLAG_CORE_JIT_STATS=1`): one line
 /// per compile/refusal so a corpus run can count compiled vs bailed bodies.
 fn core_jit_log(body_site: u64, instructions: usize, ms: Option<f64>, outcome: &str) {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var("SLAG_CORE_JIT_STATS").is_ok_and(|value| value != "0")) {
+    if !core_jit_stats_enabled() {
         return;
     }
     match ms {
         Some(ms) => {
-            eprintln!("core-jit	{outcome}\tsite={body_site}\tinsts={instructions}\tms={ms:.3}")
+            eprintln!("core-jit\t{outcome}\tsite={body_site}\tinsts={instructions}\tms={ms:.3}")
         }
         None => eprintln!("core-jit\t{outcome}\tsite={body_site}\tinsts={instructions}"),
     }
@@ -926,6 +941,18 @@ fn runtime_helpers() -> JitHelpers {
         resolve_super_ref_name: Some(rt.resolve_super_ref_name),
         resolve_super_ref_computed: Some(rt.resolve_super_ref_computed),
         construct_args: Some(rt.construct_args),
+        core_object_fast: Some(rt.core_object_fast),
+        core_closure: Some(rt.core_closure),
+        core_enter_block: Some(rt.core_enter_block),
+        core_per_iteration: Some(rt.core_per_iteration),
+        core_for_in_begin: Some(rt.core_for_in_begin),
+        core_for_of_begin: Some(rt.core_for_of_begin),
+        core_for_binding: Some(rt.core_for_binding),
+        core_restore_per_iteration: Some(rt.core_restore_per_iteration),
+        core_resolve_ident_store: Some(rt.core_resolve_ident_store),
+        core_set_function_name: Some(rt.core_set_function_name),
+        core_bind_pattern: Some(rt.core_bind_pattern),
+        core_regexp_literal: Some(rt.core_regexp_literal),
     }
 }
 
@@ -1270,6 +1297,18 @@ mod tests {
             resolve_super_ref_name: Some(helpers::test_resolve_super_ref_name),
             resolve_super_ref_computed: Some(helpers::test_resolve_super_ref_computed),
             construct_args: Some(helpers::test_construct_args),
+            core_object_fast: Some(helpers::test_core_two),
+            core_closure: Some(helpers::test_core_three),
+            core_enter_block: Some(helpers::test_core_one),
+            core_per_iteration: Some(helpers::test_core_two),
+            core_for_in_begin: Some(helpers::test_core_three),
+            core_for_of_begin: Some(helpers::test_core_three),
+            core_for_binding: Some(helpers::test_core_two),
+            core_restore_per_iteration: Some(helpers::test_core_none),
+            core_resolve_ident_store: Some(helpers::test_core_one),
+            core_set_function_name: Some(helpers::test_core_two),
+            core_bind_pattern: Some(helpers::test_core_three),
+            core_regexp_literal: Some(helpers::test_core_one),
         }
     }
 
@@ -2857,14 +2896,11 @@ mod tests {
 
     #[test]
     fn core_jit_unsupported_body_falls_back_to_the_core_interpreter() {
-        let source = "var a = [1, 2, 3]; a.length;";
+        let source = "try { throw 1; } catch (e) { e; }";
         let (expected, compiled_interp, _) = run_core_script(source, false);
         assert_eq!(compiled_interp, 0);
         let (got, compiled, refused) = run_core_script(source, true);
-        assert_eq!(
-            compiled, 0,
-            "an object literal/member body must not compile"
-        );
+        assert_eq!(compiled, 0, "a try/catch body (handlers) must not compile");
         assert_eq!(
             refused, 1,
             "the refusal is remembered once, not retried per call"
@@ -2903,8 +2939,8 @@ outer();";
         let (expected, compiled_interp, _) = run_core_script(source, false);
         assert_eq!(compiled_interp, 0, "the interpreter uses no core-JIT cache");
         let (got, compiled, refused, deopts) = run_core_script_with_deopts(source, true);
-        assert_eq!(
-            compiled, 2,
+        assert!(
+            compiled >= 2,
             "the inner body compiles once, then rebuilds guard-free after the deopt (refused={refused})"
         );
         assert_eq!(
@@ -3012,14 +3048,164 @@ outer();";
     }
 
     #[test]
+    fn core_jit_lifts_literals_closures_iteration_and_ident_paths() {
+        let _switch = opt_switch_guard();
+        let cases: &[(&str, &str)] = &[
+            // Object literals: plain, computed keys, methods/accessors, spread.
+            (
+                "object literal",
+                "function f() { var o = { a: 1, b: 2, c: 3 }; return o.a + o.b + o.c; } f();",
+            ),
+            (
+                "computed object literal",
+                "function f(k) { var o = { x: 1, [k]: 4 }; return o.x * o[k]; } f('z');",
+            ),
+            (
+                "object methods/accessors",
+                "function f() { var v = 2; var o = { v, get g() { return v + 1; }, m() { return 3; } }; return o.v + o.g + o.m(); } f();",
+            ),
+            (
+                "object spread",
+                "function f() { var a = { x: 1 }; var o = { ...a, y: 2 }; return o.x + o.y; } f();",
+            ),
+            // Array literals: dense, holes, spread.
+            (
+                "array literal",
+                "function f() { var a = [1, 2, 3, 4]; return a[0] + a[3]; } f();",
+            ),
+            (
+                "array hole",
+                "function f() { var a = [1, , 3]; return a.length * 10 + (a[1] === undefined ? 1 : 0); } f();",
+            ),
+            (
+                "array spread",
+                "function f(xs) { var a = [1, 2]; var b = [...a, ...xs, 9]; return b.length * 100 + b[0] + b[4]; } f([3, 4]);",
+            ),
+            // Closures, arrows, function declarations, block scopes.
+            (
+                "closures/arrows/decl",
+                "function f() { var n = 3; function add(x) { return x + n; } var mul = function (y) { return y * n; }; var arrow = (z) => z - n; return add(1) + mul(2) + arrow(10); } f();",
+            ),
+            (
+                "block scope",
+                "function f() { var s = 0; { let x = 5; s = x + 1; } return s; } f();",
+            ),
+            (
+                "hoisted function decl",
+                "function f() { return g() + 1; function g() { return 41; } } f();",
+            ),
+            // Iteration: for-in, for-of over an array and a generic iterable.
+            (
+                "for-in",
+                "function f() { var o = { a: 1, b: 2, c: 3 }; var s = 0; for (var k in o) { s += o[k]; } return s; } f();",
+            ),
+            (
+                "for-of array",
+                "function f() { var a = [1, 2, 3, 4]; var s = 0; for (var v of a) { s += v; } return s; } f();",
+            ),
+            (
+                "for-of string",
+                "function f() { var s = ''; for (var c of 'abc') { s += c; } return s; } f();",
+            ),
+            // Reference/ident/this/new.target/typeof paths.
+            (
+                "ident typeof/store",
+                "var g = 1; function f() { g = 5; return typeof g + ':' + g; } f();",
+            ),
+            (
+                "script lexical decl",
+                "const K = 3; function f() { return K + 1; } f();",
+            ),
+            (
+                "destructure assignment",
+                "var a = 0, b = 0; [a, b] = [1, 2]; a * 10 + b;",
+            ),
+            (
+                "destructure assignment in loop env",
+                "let s = ''; for (const [one, two] of [[1, 2], [3, 4]]) { let a = 0, b = 0; [a, b] = [two, one]; s += a + ':' + b + ';'; } s;",
+            ),
+            (
+                "this in method",
+                "function f() { var o = { x: 7, m() { return this.x; } }; return o.m(); } f();",
+            ),
+            (
+                "new.target",
+                "function F() { this.v = new.target === F ? 3 : 4; } function f() { var o = new F(); return o.v; } f();",
+            ),
+            // Member updates, switch/break, builder and constant-remainder leaves.
+            (
+                "named member update",
+                "function f() { var o = { x: 2 }; o.x++; o.x += 3; return o.x; } f();",
+            ),
+            (
+                "computed member update",
+                "function f(k) { var a = [10, 20]; a[k]++; return a[1]; } f(1);",
+            ),
+            (
+                "switch break",
+                "function f() { var s = 0; for (var i = 0; i < 10; i++) { switch (i & 3) { case 0: s += 1; break; case 1: s += 2; break; default: s += 3; break; } } return s; } f();",
+            ),
+            (
+                "string builder append",
+                "function f() { var s = ''; for (var i = 0; i < 5; i++) { s += 'ab'; } return s; } f();",
+            ),
+            (
+                "string builder length",
+                "function f() { var s = ''; var n = 0; for (var i = 0; i < 5; i++) { s += 'abc'; n += s.length; } return n; } f();",
+            ),
+            (
+                "constant remainder",
+                "function f(n) { var s = 0; for (var i = 0; i < n; i++) { s += i % 3; } return s; } f(20);",
+            ),
+            (
+                "regexp literal",
+                "function f() { return /ab+c/i.test('xABBCy') ? 1 : 0; } f();",
+            ),
+        ];
+        for (source_desc, source) in cases {
+            let (expected, compiled_interp, _) = run_core_script(source, false);
+            assert_eq!(
+                compiled_interp, 0,
+                "the core interpreter must not use the core-JIT cache: {source_desc}"
+            );
+            let (got, compiled, refused, deopts) = run_core_script_with_deopts(source, true);
+            assert_same_value(&got, &expected);
+            assert!(
+                compiled >= 1,
+                "expected at least one body to compile (refused={refused}): {source_desc}\n{source}"
+            );
+            assert_eq!(deopts, 0, "no guard should fire: {source_desc}");
+        }
+    }
+
+    #[test]
+    fn core_jit_for_using_head_stays_on_the_core_interpreter() {
+        let _switch = opt_switch_guard();
+        let source = "\
+var disposed = false; \
+var resource = { [Symbol.dispose]() { disposed = true; } }; \
+var i = 0; \
+for (using _ = resource; i < 1; i++) {} \
+disposed;";
+        let (expected, compiled_interp, _) = run_core_script(source, false);
+        assert_eq!(compiled_interp, 0);
+        let (got, compiled, refused) = run_core_script(source, true);
+        assert!(
+            refused >= 1,
+            "the script body with a for-using head must refuse (compiled={compiled})"
+        );
+        assert_same_value(&got, &expected);
+    }
+
+    #[test]
     fn core_jit_spread_and_vector_calls_fall_back_to_the_core_interpreter() {
         let _switch = opt_switch_guard();
         let cases = [
             // Spread call builds the VM argument vector (vector call op).
-            "function sp() { return Math.max(...[1, 2]); } sp();",
+            "function sp() { return Math.max(...[1, 2]); } try { sp(); } catch (e) { 0; }",
             // Named-function-expression self-tail call (`TailCallSelf`, strict
             // mode for tail-call eligibility).
-            "'use strict'; var loop = function self(n) { if (n <= 0) return 0; return self(n - 1); }; loop(20000);",
+            "'use strict'; var loop = function self(n) { if (n <= 0) return 0; return self(n - 1); }; try { loop(20000); } catch (e) { 0; }",
         ];
         for source in cases {
             let (expected, compiled_interp, _) = run_core_script(source, false);

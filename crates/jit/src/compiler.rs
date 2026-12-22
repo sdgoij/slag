@@ -210,6 +210,7 @@ impl JitEngine {
         let (mut ir, max_stack) = match crate::opt::lift::lift_core_with_stack(core, body) {
             Ok(lifted) => lifted,
             Err(reason) => {
+                crate::core_jit_log_reason(&format!("lift:{reason:?}"), core.code.len());
                 if dump_wanted() {
                     eprintln!(
                         "core-jit lift bail: {reason:?} ({} instructions)",
@@ -221,12 +222,14 @@ impl JitEngine {
         };
         crate::opt::pass::run_core(&mut ir);
         if crate::opt::verify::verify(&ir).is_err() {
+            crate::core_jit_log_reason("verify", core.code.len());
             if dump_wanted() {
                 eprintln!("core-jit verify failed ({} instructions)", core.code.len());
             }
             return None;
         }
         if !crate::opt::pass::deopt_sites_are_core_resumable(&ir) {
+            crate::core_jit_log_reason("guard-resume", core.code.len());
             if dump_wanted() {
                 eprintln!(
                     "core-jit declined: guard without a core resume point ({} instructions)",
@@ -241,6 +244,7 @@ impl JitEngine {
         match crate::opt_lower::compile(&*self.isa, &ir, helpers, opt_max_stack) {
             Some(compiled) => Some(compiled),
             None => {
+                crate::core_jit_log_reason("lower", core.code.len());
                 if dump_wanted() {
                     eprintln!("core-jit lower declined ({} instructions)", core.code.len());
                     eprintln!("--- core IR ---\n{}", crate::opt::print::dump(&ir));

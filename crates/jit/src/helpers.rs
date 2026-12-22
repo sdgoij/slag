@@ -248,6 +248,20 @@ pub enum Helper {
     /// The fused plain-argument construct (no `ArgsBase`/`ArgsPush` vector):
     /// the callee and its arguments in the JIT buffer.
     ConstructArgs,
+    /// Core-ISA body helpers: read their payload from the running
+    /// [`runtime::ir::CoreBody`]'s side tables rather than the `Step` stream.
+    CoreObjectFast,
+    CoreClosure,
+    CoreEnterBlock,
+    CorePerIteration,
+    CoreForInBegin,
+    CoreForOfBegin,
+    CoreForBinding,
+    CoreRestorePerIteration,
+    CoreResolveIdentStore,
+    CoreSetFunctionName,
+    CoreBindPattern,
+    CoreRegExpLiteral,
 }
 
 // The instrument's counter array (`runtime::jit::HELPER_COUNT`) must cover every
@@ -420,12 +434,24 @@ impl Helper {
             Helper::ResolveSuperRefName => "resolve_super_ref_name",
             Helper::ResolveSuperRefComputed => "resolve_super_ref_computed",
             Helper::ConstructArgs => "construct_args",
+            Helper::CoreObjectFast => "core_object_fast",
+            Helper::CoreClosure => "core_closure",
+            Helper::CoreEnterBlock => "core_enter_block",
+            Helper::CorePerIteration => "core_per_iteration",
+            Helper::CoreForInBegin => "core_for_in_begin",
+            Helper::CoreForOfBegin => "core_for_of_begin",
+            Helper::CoreForBinding => "core_for_binding",
+            Helper::CoreRestorePerIteration => "core_restore_per_iteration",
+            Helper::CoreResolveIdentStore => "core_resolve_ident_store",
+            Helper::CoreSetFunctionName => "core_set_function_name",
+            Helper::CoreBindPattern => "core_bind_pattern",
+            Helper::CoreRegExpLiteral => "core_regexp_literal",
         }
     }
 
     /// One past the last variant; bounds the temporary helper instrument's
     /// counter array (`runtime::jit::HELPER_COUNT`).
-    pub const COUNT: usize = Helper::ConstructArgs as usize + 1;
+    pub const COUNT: usize = Helper::CoreRegExpLiteral as usize + 1;
 
     /// Whether calling this helper can re-enter the interpreter (a getter,
     /// setter, `valueOf`/`toString`, or nested call), which is the only way
@@ -1072,6 +1098,48 @@ pub struct JitHelpers {
     pub construct_args: Option<
         extern "C" fn(vm: *mut c_void, callee: u64, args: *mut u64, argc: u64, sp: u64) -> u64,
     >,
+    /// `Op::CoreObjectFast`: create the whole-literal object from
+    /// `CoreBody::side.name_slices[site]` and the `n` values below `sp`.
+    pub core_object_fast: Option<extern "C" fn(vm: *mut c_void, site: u64, sp: u64) -> u64>,
+    /// `Op::CoreClosure`: instantiate/define the closure site `site` from
+    /// `CoreBody::side.closures`; `arg0`/`arg1` are the receiver (and key for
+    /// a computed method/accessor).
+    pub core_closure:
+        Option<extern "C" fn(vm: *mut c_void, site: u64, arg0: u64, arg1: u64) -> u64>,
+    /// `Op::CoreEnterBlock`: run the declaration site `site` from
+    /// `CoreBody::side.declarations`.
+    pub core_enter_block: Option<extern "C" fn(vm: *mut c_void, site: u64) -> u64>,
+    /// `Op::CorePerIteration`: run the per-iteration form `mode` over
+    /// `CoreBody::side.name_lists[site]`.
+    pub core_per_iteration: Option<extern "C" fn(vm: *mut c_void, site: u64, mode: u64) -> u64>,
+    /// `Op::CoreForInBegin`: open a for-in enumeration with the core
+    /// instruction boundaries `(top, end)`.
+    pub core_for_in_begin:
+        Option<extern "C" fn(vm: *mut c_void, top: u64, end: u64, value: u64) -> u64>,
+    /// `Op::CoreForOfBegin`: open a for-of iteration with the core
+    /// instruction boundaries `(top, end)`.
+    pub core_for_of_begin:
+        Option<extern "C" fn(vm: *mut c_void, top: u64, end: u64, value: u64) -> u64>,
+    /// `Op::CoreForBinding`: bind `value` into
+    /// `CoreBody::side.for_bindings[site]`.
+    pub core_for_binding: Option<extern "C" fn(vm: *mut c_void, site: u64, value: u64) -> u64>,
+    /// `Op::CoreRestorePerIteration`: pop the per-iteration environment.
+    pub core_restore_per_iteration: Option<extern "C" fn(vm: *mut c_void) -> u64>,
+    /// `Op::ResolveIdentStore`: resolve the store target before its RHS when
+    /// the clean-chain gate is off.
+    pub core_resolve_ident_store: Option<extern "C" fn(vm: *mut c_void, name: u64) -> u64>,
+    /// `Op::SetFunctionName`: set the inferred function name and return the
+    /// value.
+    pub core_set_function_name:
+        Option<extern "C" fn(vm: *mut c_void, name: u64, value: u64) -> u64>,
+    /// A whole-pattern binding initialization (`Op::Destructure` a=14/15):
+    /// `site` addresses `SideTables::patterns`, `decl` is 1 for a declaration
+    /// (initialize in the lexical env) and 0 for an assignment (resolve and
+    /// store); returns `value` unchanged after binding.
+    pub core_bind_pattern:
+        Option<extern "C" fn(vm: *mut c_void, site: u64, decl: u64, value: u64) -> u64>,
+    /// `Op::NewRegExp`: build a fresh RegExp from `SideTables::regexps[site]`.
+    pub core_regexp_literal: Option<extern "C" fn(vm: *mut c_void, site: u64) -> u64>,
 }
 
 impl JitHelpers {
@@ -1241,6 +1309,18 @@ impl JitHelpers {
             resolve_super_ref_name: None,
             resolve_super_ref_computed: None,
             construct_args: None,
+            core_object_fast: None,
+            core_closure: None,
+            core_enter_block: None,
+            core_per_iteration: None,
+            core_for_in_begin: None,
+            core_for_of_begin: None,
+            core_for_binding: None,
+            core_restore_per_iteration: None,
+            core_resolve_ident_store: None,
+            core_set_function_name: None,
+            core_bind_pattern: None,
+            core_regexp_literal: None,
         }
     }
 
@@ -1428,6 +1508,22 @@ impl JitHelpers {
                 self.resolve_super_ref_computed.map(|f| f as usize as u64)
             }
             Helper::ConstructArgs => self.construct_args.map(|f| f as usize as u64),
+            Helper::CoreObjectFast => self.core_object_fast.map(|f| f as usize as u64),
+            Helper::CoreClosure => self.core_closure.map(|f| f as usize as u64),
+            Helper::CoreEnterBlock => self.core_enter_block.map(|f| f as usize as u64),
+            Helper::CorePerIteration => self.core_per_iteration.map(|f| f as usize as u64),
+            Helper::CoreForInBegin => self.core_for_in_begin.map(|f| f as usize as u64),
+            Helper::CoreForOfBegin => self.core_for_of_begin.map(|f| f as usize as u64),
+            Helper::CoreForBinding => self.core_for_binding.map(|f| f as usize as u64),
+            Helper::CoreRestorePerIteration => {
+                self.core_restore_per_iteration.map(|f| f as usize as u64)
+            }
+            Helper::CoreResolveIdentStore => {
+                self.core_resolve_ident_store.map(|f| f as usize as u64)
+            }
+            Helper::CoreSetFunctionName => self.core_set_function_name.map(|f| f as usize as u64),
+            Helper::CoreBindPattern => self.core_bind_pattern.map(|f| f as usize as u64),
+            Helper::CoreRegExpLiteral => self.core_regexp_literal.map(|f| f as usize as u64),
         }
     }
 }
@@ -1461,6 +1557,23 @@ pub extern "C" fn test_builder_bind(_vm: *mut c_void, _slot: u64) -> u64 {
 
 /// Test double: reports the store as a no-op.
 pub extern "C" fn test_builder_store(_vm: *mut c_void, _slot: u64) -> u64 {
+    0
+}
+
+/// Core-body helper test doubles (arity-compatible with every core helper).
+pub extern "C" fn test_core_none(_vm: *mut c_void) -> u64 {
+    0
+}
+
+pub extern "C" fn test_core_one(_vm: *mut c_void, _a: u64) -> u64 {
+    0
+}
+
+pub extern "C" fn test_core_two(_vm: *mut c_void, _a: u64, _b: u64) -> u64 {
+    0
+}
+
+pub extern "C" fn test_core_three(_vm: *mut c_void, _a: u64, _b: u64, _c: u64) -> u64 {
     0
 }
 

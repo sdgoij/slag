@@ -1525,35 +1525,7 @@ pub fn run_core(
                 let top = inst.b() as usize;
                 let end = inst.imm() as usize;
                 let rhs = vm.pop();
-                if is_nullish(&rhs) {
-                    let dummy = crux::object::JsObject::ordinary_object_create(None);
-                    vm.for_in_stack.push(ForInState {
-                        base: dummy,
-                        keys: std::rc::Rc::new(Vec::new()),
-                        index: 0,
-                        base_generation: 0,
-                        fast: false,
-                        top,
-                        end,
-                    });
-                } else {
-                    let obj = crate::context::to_object(agent, &rhs)?;
-                    let obj = crate::context::as_object(&obj).ok_or_else(|| {
-                        JsError::new(ErrorKind::TypeError, "for-in over a non-object".into())
-                    })?;
-                    let keys = for_in_keys(agent, &obj, &rhs)?;
-                    let fast = for_in_generation_tracked(&obj)
-                        && keys.iter().all(|(level, _)| *level == 0);
-                    vm.for_in_stack.push(ForInState {
-                        base: obj,
-                        keys,
-                        index: 0,
-                        base_generation: obj.generation.get(),
-                        fast,
-                        top,
-                        end,
-                    });
-                }
+                vm.for_in_begin(agent, top, end, rhs)?;
             }
             Op::ForInNext => {
                 let done = inst.b() as usize;
@@ -1597,14 +1569,7 @@ pub fn run_core(
                 let top = inst.b() as usize;
                 let end = inst.imm() as usize;
                 let rhs = vm.pop();
-                let entry = match crate::expr::for_of_begin(agent, &rhs)? {
-                    crate::expr::ForOfState::Generic(record) => ForOfEntry::Generic(record),
-                    crate::expr::ForOfState::FastArray(array) => {
-                        ForOfEntry::Fast { array, index: 0 }
-                    }
-                };
-                vm.for_of_stack.push(entry);
-                vm.for_of_boundaries.push((top, end));
+                vm.for_of_begin(agent, top, end, None, rhs)?;
             }
             Op::ForOfNext => {
                 let target = if inst.a() == NO_FOR_OF_BIND {
@@ -3060,23 +3025,8 @@ pub fn run_core(
                 vm.stack.push(if prefix { new } else { old_numeric });
             }
             Op::SetFunctionName => {
-                let name = inst.imm();
                 let value = vm.pop();
-                // The atom's string box may allocate and collect; the popped
-                // value is otherwise unrooted until the stack push below.
-                let mut roots = crux::heap::RootScope::new();
-                roots.root_value(value);
-                let raw = crux::lookup(name);
-                let display = crate::function::default_binding_display_name(Some(raw.clone()))
-                    .unwrap_or_else(|| raw.clone());
-                if display == raw {
-                    crate::function::set_function_name_value(
-                        &value,
-                        agent.atom_string_value(name),
-                    )?;
-                } else {
-                    crate::function::set_function_name(&value, &display, None)?;
-                }
+                set_function_name_inferred(agent, value, inst.imm())?;
                 vm.stack.push(value);
             }
             Op::SetChainShort => {
@@ -3142,6 +3092,83 @@ pub(crate) fn carrier_for(body: &CompiledBody) -> std::rc::Rc<CompiledBody> {
 /// Execute the declaration/environment form a [`DeclSite`] names. Returns
 /// `Some(outcome)` when the form suspended (a catch whose `using` resources
 /// dispose asynchronously); the caller returns it to the driver.
+/// Synchronize the running context's lexical environment with the VM's
+/// authoritative per-activation environment. The core interpreter does this
+/// on every instruction of an env-changing body; compiled core code calls it
+/// around helpers that consult the context environment directly.
+pub(crate) fn sync_context_env(agent: &mut Agent, vm: &Vm) {
+    if let Ok(mut context) = agent.running_context_mut()
+        && !Handle::ptr_eq(context.lexical_environment, vm.activation.lexical_env)
+    {
+        context.lexical_environment = vm.activation.lexical_env;
+    }
+}
+
+/// Enter a block scope and instantiate its declarations (spec 14.2.3).
+/// `certified` mirrors the core interpreter's `run.scope.is_some()`: a
+/// certified body's block env is scaffolding to its static capture chain and
+/// is marked context-transparent.
+pub(crate) fn enter_declaration_block(
+    vm: &mut Vm,
+    agent: &mut Agent,
+    decls: &[Stmt],
+    certified: bool,
+) -> Result<(), JsError> {
+    let old_env = vm.activation.lexical_env;
+    let env = crate::env::new_declarative_environment(Some(old_env));
+    crate::eval::block_declaration_instantiation(agent, decls, &env, vm.activation.strict)?;
+    if certified && let EnvRecord::Declarative(declarative) = &*env {
+        declarative.mark_context_transparent();
+    }
+    vm.activation.lexical_env = env;
+    vm.env_stack.push(env);
+    Ok(())
+}
+
+/// Evaluate a declaration-site function declaration (Annex B statement-position
+/// form or the ordinary function declaration evaluation).
+pub(crate) fn eval_declaration_function(
+    vm: &mut Vm,
+    agent: &mut Agent,
+    stmt: &Stmt,
+) -> Result<(), JsError> {
+    let StmtKind::FunctionDecl(function) = &stmt.kind else {
+        return Err(internal(
+            Op::EnterBlock,
+            "declaration site is not a function declaration",
+        ));
+    };
+    sync_context_env(agent, vm);
+    if function.statement_position && !vm.activation.strict {
+        crate::eval::eval_statement_position_function(agent, function, stmt, vm.activation.strict)
+    } else {
+        crate::eval::eval_function_declaration(agent, function, vm.activation.strict)
+    }
+}
+
+/// Set a value's inferred function name (NamedEvaluation, spec 14.2.2 step
+/// 2.d), shared by the core interpreter's `SetFunctionName` arm and the core
+/// JIT's helper.
+pub(crate) fn set_function_name_inferred(
+    agent: &mut Agent,
+    value: Value,
+    name: crux::AtomId,
+) -> Result<(), JsError> {
+    // The atom's string box may allocate and collect; the popped value is
+    // otherwise unrooted until the caller pushes it.
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_value(value);
+    let raw = crux::lookup(name);
+    let display = crate::function::default_binding_display_name(Some(raw.clone()))
+        .unwrap_or_else(|| raw.clone());
+    if display == raw {
+        crate::function::set_function_name_value(&value, agent.atom_string_value(name))?;
+    } else {
+        crate::function::set_function_name(&value, &display, None)?;
+    }
+    Ok(())
+}
+
 fn enter_declaration(
     vm: &mut Vm,
     agent: &mut Agent,
@@ -3152,35 +3179,11 @@ fn enter_declaration(
 ) -> Result<Option<VmOutcome>, JsError> {
     match site {
         DeclSite::Block(decls) => {
-            let old_env = vm.activation.lexical_env;
-            let env = crate::env::new_declarative_environment(Some(old_env));
-            crate::eval::block_declaration_instantiation(agent, decls, &env, vm.activation.strict)?;
-            if run.scope.is_some()
-                && let EnvRecord::Declarative(declarative) = &*env
-            {
-                declarative.mark_context_transparent();
-            }
-            vm.activation.lexical_env = env;
-            vm.env_stack.push(env);
+            enter_declaration_block(vm, agent, decls, run.scope.is_some())?;
             Ok(None)
         }
         DeclSite::Function(stmt) => {
-            let StmtKind::FunctionDecl(function) = &stmt.kind else {
-                return Err(internal(
-                    Op::EnterBlock,
-                    "declaration site is not a function declaration",
-                ));
-            };
-            if function.statement_position && !vm.activation.strict {
-                crate::eval::eval_statement_position_function(
-                    agent,
-                    function,
-                    stmt,
-                    vm.activation.strict,
-                )?;
-            } else {
-                crate::eval::eval_function_declaration(agent, function, vm.activation.strict)?;
-            }
+            eval_declaration_function(vm, agent, stmt)?;
             Ok(None)
         }
         DeclSite::Catch { param, decls } => {
@@ -3311,7 +3314,7 @@ fn catch_bind(
 
 /// The loop head's own environment (spec 14.7.4.2): its declarations bind
 /// before the first iteration and a throwing head disposes its resources.
-fn enter_loop_env(
+pub(crate) fn enter_loop_env(
     vm: &mut Vm,
     agent: &mut Agent,
     kind: VarDeclKind,

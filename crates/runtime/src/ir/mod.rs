@@ -43,9 +43,14 @@ pub use cells::*;
 pub(crate) use cold::StepControl;
 pub use compile::*;
 pub use core_body::{
-    CoreBody, CoreBodyCache, CoreModeTestGuard, SideTables, force_core_mode_for_tests,
+    ClosureSite, CoreBody, CoreBodyCache, CoreModeTestGuard, DeclSite, SideTables,
+    force_core_mode_for_tests,
 };
 pub use debug::*;
+pub(crate) use exec::{
+    enter_declaration_block, enter_loop_env, eval_declaration_function, set_function_name_inferred,
+    sync_context_env,
+};
 pub use vm::*;
 
 use crate::agent::Agent;
