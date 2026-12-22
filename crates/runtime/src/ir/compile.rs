@@ -9597,6 +9597,31 @@ pub(crate) fn body_has_call_intrinsic(steps: &[Step]) -> bool {
         .any(|step| matches!(step, Step::CallIntrinsic { .. }))
 }
 
+/// Whether the body contains a direct-eval call: a direct eval can introduce
+/// dynamic bindings into the running environment, so the compiled lanes keep
+/// the general env-chain resolve for such bodies.
+pub(crate) fn body_has_direct_eval(steps: &[Step]) -> bool {
+    steps.iter().any(|step| {
+        matches!(
+            step,
+            Step::Call {
+                direct_eval: true,
+                ..
+            } | Step::CallFast {
+                direct_eval: true,
+                ..
+            } | Step::CallFastGlobal {
+                direct_eval: true,
+                ..
+            } | Step::TailCall { direct_eval: true }
+                | Step::TailCallFast {
+                    direct_eval: true,
+                    ..
+                }
+        )
+    })
+}
+
 /// The distinct names a body reads through the env chain (`Step::LoadIdent`),
 /// in first-use order: what [`Vm::global_reads_are_unshadowed`] has to check
 /// before the global-value cell may serve those reads.
@@ -11636,6 +11661,7 @@ pub fn compile_body(
     let has_loop = body_has_loop(&compiler.steps);
     let has_call_apply = body_has_call_apply(&compiler.steps);
     let has_call_intrinsic = body_has_call_intrinsic(&compiler.steps);
+    let has_direct_eval = body_has_direct_eval(&compiler.steps);
     let ident_names = collect_ident_names(&compiler.steps);
     let max_stack = max_stack_usage(&compiler.steps);
     Ok((
@@ -11665,6 +11691,7 @@ pub fn compile_body(
             is_script: false,
             has_call_apply,
             has_call_intrinsic,
+            has_direct_eval,
             max_stack,
             nested_gate: std::cell::Cell::new(None),
             construct_gate: std::cell::Cell::new(None),
@@ -11744,6 +11771,7 @@ pub fn compile_statements(
     let has_loop = body_has_loop(&compiler.steps);
     let has_call_apply = body_has_call_apply(&compiler.steps);
     let has_call_intrinsic = body_has_call_intrinsic(&compiler.steps);
+    let has_direct_eval = body_has_direct_eval(&compiler.steps);
     let ident_names = collect_ident_names(&compiler.steps);
     let max_stack = max_stack_usage(&compiler.steps);
     Ok(CompiledBody {
@@ -11774,6 +11802,7 @@ pub fn compile_statements(
         is_script: true,
         has_call_apply,
         has_call_intrinsic,
+        has_direct_eval,
         max_stack,
         nested_gate: std::cell::Cell::new(None),
         construct_gate: std::cell::Cell::new(None),
@@ -11815,6 +11844,7 @@ pub(crate) fn compile_eval_in_frame(
     let has_loop = body_has_loop(&compiler.steps);
     let has_call_apply = body_has_call_apply(&compiler.steps);
     let has_call_intrinsic = body_has_call_intrinsic(&compiler.steps);
+    let has_direct_eval = body_has_direct_eval(&compiler.steps);
     let ident_names = collect_ident_names(&compiler.steps);
     let max_stack = max_stack_usage(&compiler.steps);
     Ok(CompiledBody {
@@ -11844,6 +11874,7 @@ pub(crate) fn compile_eval_in_frame(
         is_script: false,
         has_call_apply,
         has_call_intrinsic,
+        has_direct_eval,
         max_stack,
         nested_gate: std::cell::Cell::new(None),
         construct_gate: std::cell::Cell::new(None),

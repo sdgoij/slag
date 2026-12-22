@@ -2274,11 +2274,24 @@ pub(super) fn emit_tdz_check(builder: &mut Builder, block: BlockId, slot: usize)
 /// A frame-slot load / store and a numeric constant, the building blocks of the
 /// fused-loop and register-body lowering.
 pub(super) fn emit_frame_load(builder: &mut Builder, block: BlockId, slot: usize) -> ValueId {
+    emit_frame_load_typed(builder, block, slot, Type::Unknown)
+}
+
+/// A frame load whose value the caller has proven has type `ty` (a hoist
+/// guard's checked slot, or a planned register-body slot). The lowering reads
+/// the frame word directly in the `Value` representation for `Number` and
+/// converts it exactly for `Int`.
+pub(super) fn emit_frame_load_typed(
+    builder: &mut Builder,
+    block: BlockId,
+    slot: usize,
+    ty: Type,
+) -> ValueId {
     builder.emit(
         block,
         Op::FrameLoad,
         &[],
-        Type::Unknown,
+        ty,
         Effects::read(Heap::Slots),
         Imm::Slot(slot as u32),
     )
@@ -2386,7 +2399,16 @@ fn emit_reg_body(
         .iter()
         .any(|op| matches!(op, LeafOp::BinStoreNum { .. }));
     for (pos, op) in ops.iter().enumerate() {
-        let produced = emit_leaf_op(builder, block, op, acc, counter, &mut spill, Some(index))?;
+        let produced = emit_leaf_op(
+            builder,
+            block,
+            op,
+            acc,
+            counter,
+            &mut spill,
+            Some(index),
+            None,
+        )?;
         let replaced_read = matches!(op, LeafOp::GetMemberComputedLocal { .. });
         // Only where the spill stack is empty. A resume re-enters the step with
         // the mirrored stack and captures `stack_len` AFTER popping the
@@ -2495,6 +2517,7 @@ fn emit_reg_operand(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_leaf_op(
     builder: &mut Builder,
     block: BlockId,
@@ -2506,16 +2529,27 @@ fn emit_leaf_op(
     // certified-site feedback). `None` for a core-lifted body, whose calls
     // carry no Step index and must use `Imm::None`.
     call_step: Option<usize>,
+    // Guard-proven slot types (the core lift's hoist-guard facts). `None` on
+    // the Step path, whose lift does not model the hoist guards.
+    slot_types: Option<&std::collections::HashMap<usize, Type>>,
 ) -> Result<ValueId, Unsupported> {
     let call_imm = match call_step {
         Some(step) => Imm::Int(step as i32),
         None => Imm::None,
     };
-    let load = |b: &mut Builder, slot: usize, t: bool| -> ValueId {
+    let slot_type = |slot: usize| -> Type {
+        slot_types
+            .and_then(|types| types.get(&slot).copied())
+            .unwrap_or(Type::Unknown)
+    };
+    let load_typed = |b: &mut Builder, slot: usize, t: bool, ty: Type| -> ValueId {
         if t {
             emit_tdz_check(b, block, slot);
         }
-        emit_frame_load(b, block, slot)
+        emit_frame_load_typed(b, block, slot, ty)
+    };
+    let load = |b: &mut Builder, slot: usize, t: bool| -> ValueId {
+        load_typed(b, slot, t, slot_type(slot))
     };
     let bin = |b: &mut Builder, o: Op, l: ValueId, r: ValueId| -> ValueId {
         b.emit(
@@ -2527,11 +2561,17 @@ fn emit_leaf_op(
             Imm::None,
         )
     };
+    // A binary op whose operands the source plan proved `Number` (or `Int`);
+    // the result carries that type so the lowering emits the bare machine
+    // operation instead of re-checking tags per iteration.
+    let bin_typed = |b: &mut Builder, o: Op, l: ValueId, r: ValueId, ty: Type| -> ValueId {
+        b.emit(block, o, &[l, r], ty, o.default_effects(), Imm::None)
+    };
     Ok(match op {
         LeafOp::LoadReg { slot, tdz: t } => load(builder, *slot, *t),
         LeafOp::LoadCounter => {
             let slot = counter.ok_or(Unsupported::step("RunRegBody"))?;
-            emit_frame_load(builder, block, slot)
+            emit_frame_load_typed(builder, block, slot, slot_type(slot))
         }
         LeafOp::LoadConst(value) => {
             let (imm, ty) = constant(value)?;
@@ -2542,7 +2582,7 @@ fn emit_leaf_op(
             bin(builder, binary_op(*op)?, acc, right)
         }
         LeafOp::BinLeftReg { op, slot } => {
-            let left = emit_frame_load(builder, block, *slot);
+            let left = emit_frame_load_typed(builder, block, *slot, slot_type(*slot));
             bin(builder, binary_op(*op)?, left, acc)
         }
         LeafOp::BinImm { op, imm } => {
@@ -2572,7 +2612,7 @@ fn emit_leaf_op(
             acc
         }
         LeafOp::BinStoreReg { op, slot } => {
-            let cur = emit_frame_load(builder, block, *slot);
+            let cur = emit_frame_load_typed(builder, block, *slot, slot_type(*slot));
             let next = bin(builder, binary_op(*op)?, cur, acc);
             emit_frame_store(builder, block, *slot, next);
             next
@@ -2585,15 +2625,19 @@ fn emit_leaf_op(
         // interpreter's `num_arith` runs.
         LeafOp::BinStoreNum { op, slot, rhs } => {
             let counter = || counter.ok_or(Unsupported::step("RunRegBody"));
-            let cur = emit_frame_load(builder, block, *slot);
+            // `plan_loop_num` proved the carried slot, the recipe operands and
+            // the counter are Numbers, so the whole RMW lowers to bare f64 math.
+            let cur = emit_frame_load_typed(builder, block, *slot, Type::Number);
+            let num_load =
+                |b: &mut Builder, s: usize| emit_frame_load_typed(b, block, s, Type::Number);
             let right = match rhs {
                 NumRhs::Acc => acc,
                 NumRhs::Imm(imm) => emit_number(builder, block, *imm),
-                NumRhs::Counter => emit_frame_load(builder, block, counter()?),
+                NumRhs::Counter => num_load(builder, counter()?),
                 NumRhs::CounterImm { op: inner, imm } => {
-                    let c = emit_frame_load(builder, block, counter()?);
+                    let c = num_load(builder, counter()?);
                     let i = emit_number(builder, block, *imm);
-                    bin(builder, binary_op(*inner)?, c, i)
+                    bin_typed(builder, binary_op(*inner)?, c, i, Type::Number)
                 }
                 NumRhs::CounterImm2 {
                     op1,
@@ -2601,15 +2645,15 @@ fn emit_leaf_op(
                     op2,
                     imm2,
                 } => {
-                    let c = emit_frame_load(builder, block, counter()?);
+                    let c = num_load(builder, counter()?);
                     let i1 = emit_number(builder, block, *imm1);
-                    let mid = bin(builder, binary_op(*op1)?, c, i1);
+                    let mid = bin_typed(builder, binary_op(*op1)?, c, i1, Type::Number);
                     let i2 = emit_number(builder, block, *imm2);
-                    bin(builder, binary_op(*op2)?, mid, i2)
+                    bin_typed(builder, binary_op(*op2)?, mid, i2, Type::Number)
                 }
-                NumRhs::Slot(other) => emit_frame_load(builder, block, *other),
+                NumRhs::Slot(other) => num_load(builder, *other),
             };
-            let next = bin(builder, binary_op(*op)?, cur, right);
+            let next = bin_typed(builder, binary_op(*op)?, cur, right, Type::Number);
             emit_frame_store(builder, block, *slot, next);
             next
         }
@@ -2625,8 +2669,13 @@ fn emit_leaf_op(
             mask,
         } => {
             let counter = || counter.ok_or(Unsupported::step("RunRegBody"));
-            let cur = emit_frame_load(builder, block, *slot);
+            // The carried slot is proven int32 by the plan, so its word gets an
+            // exact conversion (no range guard).
+            let cur = emit_frame_load_typed(builder, block, *slot, Type::Int);
             let to_i32 = |b: &mut Builder, v: ValueId| -> ValueId {
+                if b.func().value_type(v) == Type::Int {
+                    return v;
+                }
                 let zero = emit_int(b, block, 0);
                 b.emit(
                     block,
@@ -2641,34 +2690,25 @@ fn emit_leaf_op(
             // (the counter may be outside int32); every other rhs is a proven i32.
             let wrapped = match rhs {
                 IntRhs::CounterChecked => {
-                    let right = emit_frame_load(builder, block, counter()?);
+                    let right = emit_frame_load_typed(builder, block, counter()?, Type::Number);
                     let f64_op = match op {
                         BinaryOp::Add => Op::Add,
                         BinaryOp::Sub => Op::Sub,
                         BinaryOp::Mul => Op::Mul,
                         _ => return Err(Unsupported::step("RunRegBody")),
                     };
-                    let combined = builder.emit(
-                        block,
-                        f64_op,
-                        &[cur, right],
-                        Type::Number,
-                        f64_op.default_effects(),
-                        Imm::None,
-                    );
+                    let combined = bin_typed(builder, f64_op, cur, right, Type::Number);
                     to_i32(builder, combined)
                 }
                 _ => {
-                    let left = to_i32(builder, cur);
+                    let left = cur;
                     let right = match rhs {
                         IntRhs::Imm(i) => emit_int(builder, block, *i),
                         IntRhs::Counter => {
-                            let c = emit_frame_load(builder, block, counter()?);
-                            to_i32(builder, c)
+                            emit_frame_load_typed(builder, block, counter()?, Type::Int)
                         }
                         IntRhs::CounterBit { op: bit, imm } => {
-                            let cf = emit_frame_load(builder, block, counter()?);
-                            let c = to_i32(builder, cf);
+                            let c = emit_frame_load_typed(builder, block, counter()?, Type::Int);
                             let i = emit_int(builder, block, *imm);
                             bin(builder, binary_op(*bit)?, c, i)
                         }
@@ -3514,6 +3554,7 @@ mod tests {
             is_script: false,
             has_call_apply: false,
             has_call_intrinsic: false,
+            has_direct_eval: false,
             max_stack,
             nested_gate: std::cell::Cell::new(None),
             construct_gate: std::cell::Cell::new(None),

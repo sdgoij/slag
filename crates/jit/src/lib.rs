@@ -1202,6 +1202,7 @@ mod tests {
             is_script: false,
             has_call_apply: false,
             has_call_intrinsic: false,
+            has_direct_eval: false,
             max_stack,
             nested_gate: std::cell::Cell::new(None),
             construct_gate: std::cell::Cell::new(None),
@@ -3410,6 +3411,10 @@ outer();";
                 "function f() { var o = { a: 1, b: 2, c: 3 }; var s = 0; for (var k in o) { s += o[k]; } return s; } f();",
             ),
             (
+                "for-in let fresh binding with global read",
+                "var G = 3; function f() { var o = { a: 1, b: 2, c: 3 }; var fns = {}; for (let x in o) { fns[x] = function () { return x + G; }; } return fns.a() + fns.b() + fns.c(); } f();",
+            ),
+            (
                 "for-of array",
                 "function f() { var a = [1, 2, 3, 4]; var s = 0; for (var v of a) { s += v; } return s; } f();",
             ),
@@ -3579,6 +3584,102 @@ outer();";
                 "{desc}: expected a compiled body (refused={refused})"
             );
         }
+    }
+
+    #[test]
+    fn core_jit_fresh_object_member_reads_hit_the_shape_probe_and_match() {
+        let _switch = opt_switch_guard();
+        // A per-call object literal is a fresh identity every invocation, so
+        // the identity-keyed value cell is cold at the hoist guard; the
+        // guard's map-keyed shape probe must serve the invariant reads (and
+        // the general copy must stay correct while the shape is still cold).
+        let source = "\
+function f(n) { \
+  var total = 0; \
+  for (var k = 0; k < n; k = k + 1) { \
+    var o = { a: 1, b: 2, c: 3, d: 4 }; \
+    var s = 0; \
+    for (var i = 0; i < 100; i = i + 1) { s += o.a + o.b; } \
+    total += s; \
+  } \
+  return total; \
+} \
+f(20);";
+        let (expected, compiled_interp, _) = run_core_script(source, false);
+        assert_eq!(compiled_interp, 0, "the interpreter uses no cache");
+        let (got, compiled, refused, deopts) = run_core_script_with_deopts(source, true);
+        assert_same_value(&got, &expected);
+        assert_eq!(got.as_number(), Some(6000.0));
+        assert!(
+            compiled >= 1,
+            "the hot loop body should compile (refused={refused})"
+        );
+        assert_eq!(deopts, 0, "the hoist guard is a branch, not a deopt");
+    }
+
+    #[test]
+    fn core_jit_reprobes_a_deferred_non_leaf_callee_once_it_compiles() {
+        let _switch = opt_switch_guard();
+        // Under work admission the caller compiles first while the callee is
+        // still deferred. Its call-site probe must treat the missing entry as
+        // transient (not cache an empty certified verdict forever) and re-probe
+        // once the callee compiles, so the callee is entered through the
+        // certified lane.
+        let source = "\
+function callee(x) { \
+  var s = 0; \
+  for (var i = 0; i < x; i = i + 1) { s = s + i; } \
+  return s; \
+} \
+function caller(k) { \
+  var s = 0; \
+  for (var j = 0; j < k; j = j + 1) { \
+    s = s + callee(j); \
+    s = s + 1; s = s + 2; s = s + 3; s = s + 4; s = s + 5; \
+    s = s + 6; s = s + 7; s = s + 8; s = s + 9; s = s + 10; \
+    s = s + 11; s = s + 12; s = s + 13; s = s + 14; s = s + 15; \
+  } \
+  return s; \
+} \
+caller(100); caller(100);";
+        let (expected, _, _) = run_core_script(source, false);
+        runtime::jit::reset_core_lane_probe_counts();
+        let (got, compiled, refused, deopts) = run_core_script_lazy(source, true, Some(1_000));
+        let (_leaf_probes, certified_probes) = runtime::jit::core_lane_probe_counts();
+        assert_same_value(&got, &expected);
+        assert!(
+            compiled >= 2,
+            "caller and callee should compile (compiled={compiled}, refused={refused})"
+        );
+        assert_eq!(refused, 0);
+        assert_eq!(deopts, 0, "these bodies carry no read guards");
+        assert!(
+            certified_probes >= 1,
+            "the call site must re-probe the deferred callee and fill the certified record"
+        );
+    }
+
+    #[test]
+    fn core_jit_matches_on_string_concat_and_char_code_loops() {
+        let _switch = opt_switch_guard();
+        let source = "\
+function f(n) { \
+  var t = ''; \
+  for (var i = 0; i < n; i = i + 1) { t = t + String.fromCharCode(65 + (i & 7)); } \
+  var sum = 0; \
+  for (var k = 0; k < t.length; k = k + 1) { sum += t.charCodeAt(k); } \
+  return t.length * 100000 + sum; \
+} \
+f(300);";
+        let (expected, compiled_interp, _) = run_core_script(source, false);
+        assert_eq!(compiled_interp, 0, "the interpreter uses no cache");
+        let (got, compiled, refused, deopts) = run_core_script_with_deopts(source, true);
+        assert_same_value(&got, &expected);
+        assert!(
+            compiled >= 1,
+            "expected the concat/charCode loop to compile (refused={refused})"
+        );
+        assert_eq!(deopts, 0, "these bodies carry no read guards");
     }
 
     #[test]

@@ -57,6 +57,15 @@ pub fn run_restricted(func: &mut Function, allow: &HashSet<u32>) -> bool {
     promote(func, Some(allow), None)
 }
 
+/// Like [`run_restricted`], but an unassigned read of a permitted slot sees
+/// its frame entry value `undefined` (the core lift's frame model: local `var`
+/// slots start `undefined`, and a hoist guard may read one before the body's
+/// first store). Parameters, `this` and `arguments` are the caller's values
+/// and must be excluded from `allow` by the caller.
+pub fn run_restricted_seeded(func: &mut Function, allow: &HashSet<u32>) -> bool {
+    promote(func, Some(allow), Some((0, None)))
+}
+
 fn promote(
     func: &mut Function,
     allow: Option<&HashSet<u32>>,
@@ -688,6 +697,664 @@ fn append_edge_arg(func: &mut Function, from: BlockId, to: BlockId, v: ValueId) 
         }
         _ => {}
     }
+}
+
+/// Set the `index`th argument on every `from -> to` edge.
+fn set_edge_arg(func: &mut Function, from: BlockId, to: BlockId, index: usize, v: ValueId) {
+    let set = |args: &mut Vec<ValueId>| {
+        if index < args.len() {
+            args[index] = v;
+        }
+    };
+    match func.block_mut(from).term.as_mut() {
+        Some(Term::Jump { target, args }) => {
+            if *target == to {
+                set(args);
+            }
+        }
+        Some(Term::Branch {
+            then_block,
+            then_args,
+            else_block,
+            else_args,
+            ..
+        }) => {
+            if *then_block == to {
+                set(then_args);
+            }
+            if *else_block == to {
+                set(else_args);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn block_successors(term: Option<&Term>) -> Vec<BlockId> {
+    match term {
+        Some(Term::Jump { target, .. }) => vec![*target],
+        Some(Term::Branch {
+            then_block,
+            else_block,
+            ..
+        }) => vec![*then_block, *else_block],
+        _ => Vec::new(),
+    }
+}
+
+fn join_slot_types(a: Type, b: Type) -> Option<Type> {
+    if a == b {
+        return Some(a);
+    }
+    match (a, b) {
+        (Type::Int, Type::Number) | (Type::Number, Type::Int) | (Type::Number, Type::Number) => {
+            Some(Type::Number)
+        }
+        _ => None,
+    }
+}
+
+/// Whether the instruction may write a frame slot other than through an
+/// explicit `FrameStore` (direct eval can touch the evaluated body's locals).
+fn writes_locals_implicitly(inst: &Inst) -> bool {
+    match inst.op {
+        Op::CallEval => true,
+        Op::CoreCallVector | Op::CoreTailCallVector => matches!(inst.imm, Imm::Int(n) if n != 0),
+        _ => false,
+    }
+}
+
+/// Natural loops, keyed by header, each as its full block set (including the
+/// header).
+fn natural_loops(func: &Function) -> Vec<(BlockId, HashSet<BlockId>)> {
+    let n = func.block_count();
+    let preds = predecessors(func, n);
+    let idom = immediate_dominators(&preds, n);
+    let dominates = |a: BlockId, b: BlockId| -> bool {
+        let mut cur = b as usize;
+        for _ in 0..=n {
+            if cur == a as usize {
+                return true;
+            }
+            let d = idom[cur];
+            if d == cur || d == usize::MAX {
+                return false;
+            }
+            cur = d;
+        }
+        false
+    };
+    let mut by_header: HashMap<BlockId, HashSet<BlockId>> = HashMap::new();
+    for s in 0..n as BlockId {
+        for t in block_successors(func.block(s).term.as_ref()) {
+            if !dominates(t, s) {
+                continue;
+            }
+            let nodes = by_header.entry(t).or_default();
+            nodes.insert(t);
+            let mut stack = vec![s];
+            while let Some(x) = stack.pop() {
+                if x == t {
+                    continue;
+                }
+                if !nodes.insert(x) {
+                    continue;
+                }
+                for &p in &preds[x as usize] {
+                    if !nodes.contains(&p) {
+                        stack.push(p);
+                    }
+                }
+            }
+        }
+    }
+    let mut loops: Vec<(BlockId, HashSet<BlockId>)> = by_header.into_iter().collect();
+    loops.sort_by_key(|(_, nodes)| nodes.len());
+    loops
+}
+
+/// The must-type of `slot`'s frame word on every outside predecessor of the
+/// header, computed over the subgraph reachable from entry without entering the
+/// loop. `None` when any such path cannot prove a numeric type.
+fn loop_entry_type(
+    func: &Function,
+    slot: u32,
+    in_loop: &HashSet<BlockId>,
+    preds: &[Vec<BlockId>],
+    header: BlockId,
+    inside_type: Type,
+) -> Option<Type> {
+    let n = func.block_count();
+    let entry = func.entry();
+    if in_loop.contains(&entry) {
+        return None;
+    }
+    // Reachable from entry without entering the loop.
+    let mut reachable = vec![false; n];
+    let mut stack = vec![entry];
+    while let Some(b) = stack.pop() {
+        if reachable[b as usize] {
+            continue;
+        }
+        reachable[b as usize] = true;
+        for t in block_successors(func.block(b).term.as_ref()) {
+            if !in_loop.contains(&t) {
+                stack.push(t);
+            }
+        }
+    }
+    let transfer = |b: BlockId, mut cur: Option<Type>| -> Option<Type> {
+        for inst in &func.block(b).insts {
+            if inst.op == Op::FrameStore && inst.imm == Imm::Slot(slot) {
+                let ty = func.value_type(inst.args[0]);
+                cur = if matches!(ty, Type::Number | Type::Int) {
+                    Some(ty)
+                } else {
+                    None
+                };
+            } else if inst.op == Op::FrameLoad && inst.imm == Imm::Slot(slot) {
+                // A load observes the slot but does not change it.
+            } else if writes_locals_implicitly(inst) {
+                cur = None;
+            }
+        }
+        cur
+    };
+    let mut states: Vec<Option<Option<Type>>> = vec![None; n];
+    states[entry as usize] = Some(transfer(entry, Some(Type::Undefined)));
+    let mut stable = false;
+    for _ in 0..(n * 4 + 8) {
+        let prev = states.clone();
+        for b in 0..n as BlockId {
+            if !reachable[b as usize] || b == entry {
+                continue;
+            }
+            let mut acc: Option<Option<Type>> = None;
+            for &p in &preds[b as usize] {
+                let p_state = if in_loop.contains(&p) {
+                    Some(inside_type)
+                } else if reachable[p as usize] {
+                    prev[p as usize].unwrap_or_default()
+                } else {
+                    continue;
+                };
+                acc = Some(match (acc, p_state) {
+                    (None, state) => state,
+                    (Some(Some(a)), Some(b)) => join_slot_types(a, b),
+                    _ => None,
+                });
+            }
+            let in_type = acc.unwrap_or_default();
+            states[b as usize] = Some(transfer(b, in_type));
+        }
+        if states == prev {
+            stable = true;
+            break;
+        }
+    }
+    if !stable {
+        return None;
+    }
+    let mut entry_type: Option<Type> = None;
+    let mut saw_pred = false;
+    for &p in &preds[header as usize] {
+        if in_loop.contains(&p) {
+            continue;
+        }
+        if !reachable[p as usize] {
+            return None;
+        }
+        let ty = states[p as usize]??;
+        if !matches!(ty, Type::Number | Type::Int) {
+            return None;
+        }
+        saw_pred = true;
+        entry_type = Some(match entry_type {
+            None => ty,
+            Some(t) => join_slot_types(t, ty)?,
+        });
+    }
+    if !saw_pred {
+        return None;
+    }
+    entry_type
+}
+
+fn frame_store_inst(slot: u32, value: ValueId) -> Inst {
+    Inst {
+        op: Op::FrameStore,
+        args: vec![value],
+        result: None,
+        ty: Type::Never,
+        effects: Effects::write(Heap::Slots),
+        imm: Imm::Slot(slot),
+        core_ip: u32::MAX,
+    }
+}
+
+fn frame_load_inst(slot: u32, result: ValueId, ty: Type) -> Inst {
+    Inst {
+        op: Op::FrameLoad,
+        args: Vec::new(),
+        result: Some(result),
+        ty,
+        effects: Effects::read(Heap::Slots),
+        imm: Imm::Slot(slot),
+        core_ip: u32::MAX,
+    }
+}
+
+/// Promote numeric loop-carried frame slots to loop-local SSA: a slot whose
+/// stores inside a natural loop are all numeric and whose value on every loop
+/// entry path is numeric becomes a block parameter of the loop header (with
+/// entry loads and exit stores at the loop boundary). This lets a fast guarded
+/// loop keep its accumulator in a register even when a sibling cold copy of the
+/// loop stores a non-numeric value into the same slot.
+pub fn run_loop_slots(func: &mut Function) -> bool {
+    if !slots_unobserved_loop(func) {
+        return false;
+    }
+    let mut changed = false;
+    for _ in 0..64 {
+        if !promote_one_loop_slot(func) {
+            return changed;
+        }
+        changed = true;
+    }
+    changed
+}
+
+fn slots_unobserved_loop(func: &Function) -> bool {
+    for b in 0..func.block_count() as u32 {
+        for inst in &func.block(b).insts {
+            if matches!(
+                inst.op,
+                Op::FunctionDecl | Op::ForOfBindLocal | Op::ForOfNextBindLocal
+            ) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn promote_one_loop_slot(func: &mut Function) -> bool {
+    let loops = natural_loops(func);
+    if loops.is_empty() {
+        return false;
+    }
+    let n = func.block_count();
+    let preds = predecessors(func, n);
+    let idom = immediate_dominators(&preds, n);
+    let children = dom_children(&idom, n);
+    let df = dominance_frontiers(&preds, &idom, n);
+    for (header, in_loop) in loops {
+        if header == func.entry() {
+            continue;
+        }
+        // A natural loop here must have the header as its only entry.
+        let single_entry = in_loop
+            .iter()
+            .all(|&b| b == header || preds[b as usize].iter().all(|p| in_loop.contains(p)));
+        if !single_entry {
+            continue;
+        }
+        let mut slots: Vec<u32> = Vec::new();
+        for &b in &in_loop {
+            for inst in &func.block(b).insts {
+                if inst.op == Op::FrameStore
+                    && let Imm::Slot(slot) = inst.imm
+                    && !slots.contains(&slot)
+                {
+                    slots.push(slot);
+                }
+            }
+        }
+        slots.sort_unstable();
+        for slot in slots {
+            if func.is_extern_slot(slot) {
+                continue;
+            }
+            if try_promote_loop_slot(func, slot, header, &in_loop, &preds, &children, &df) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_promote_loop_slot(
+    func: &mut Function,
+    slot: u32,
+    header: BlockId,
+    in_loop: &HashSet<BlockId>,
+    preds: &[Vec<BlockId>],
+    children: &[Vec<BlockId>],
+    df: &[Vec<BlockId>],
+) -> bool {
+    let mut inside_type: Option<Type> = None;
+    let mut defs: HashSet<BlockId> = HashSet::new();
+    let mut loads = 0usize;
+    for &b in in_loop {
+        for inst in &func.block(b).insts {
+            if inst.op == Op::TdzCheck && inst.imm == Imm::Slot(slot) {
+                return false;
+            }
+            if matches!(
+                inst.op,
+                Op::CoreEnterTry | Op::CoreExitTry | Op::CoreFinallyEnd | Op::CallEval
+            ) {
+                return false;
+            }
+            if matches!(inst.op, Op::CoreCallVector | Op::CoreTailCallVector)
+                && matches!(inst.imm, Imm::Int(n) if n != 0)
+            {
+                return false;
+            }
+            if inst.op == Op::DeoptStore && inst.imm == Imm::Slot(slot) {
+                return false;
+            }
+            if inst.op == Op::FrameLoad && inst.imm == Imm::Slot(slot) {
+                loads += 1;
+            }
+            if inst.op == Op::FrameStore && inst.imm == Imm::Slot(slot) {
+                let ty = func.value_type(inst.args[0]);
+                if !matches!(ty, Type::Number | Type::Int) {
+                    return false;
+                }
+                inside_type = Some(match inside_type {
+                    None => ty,
+                    Some(t) => match join_slot_types(t, ty) {
+                        Some(j) => j,
+                        None => return false,
+                    },
+                });
+                defs.insert(b);
+            }
+        }
+    }
+    let Some(inside_type) = inside_type else {
+        return false;
+    };
+    if loads == 0 {
+        return false;
+    }
+    // Frozen predecessors for the checks/flow; edge blocks are added only after
+    // every check passes.
+    let preds_snapshot: Vec<Vec<BlockId>> = preds.to_vec();
+    let Some(entry_type) =
+        loop_entry_type(func, slot, in_loop, &preds_snapshot, header, inside_type)
+    else {
+        return false;
+    };
+    let final_type = match join_slot_types(entry_type, inside_type) {
+        Some(t) => t,
+        None => return false,
+    };
+    if !matches!(final_type, Type::Number | Type::Int) {
+        return false;
+    }
+
+    // Phi blocks: the header plus the iterated dominance frontier of the defs
+    // inside the loop.
+    let mut phi_blocks: HashSet<BlockId> = defs.clone();
+    phi_blocks.insert(header);
+    let mut phi_work: Vec<BlockId> = defs.into_iter().collect();
+    while let Some(x) = phi_work.pop() {
+        for &y in &df[x as usize] {
+            if in_loop.contains(&y) && phi_blocks.insert(y) {
+                phi_work.push(y);
+            }
+        }
+    }
+    let mut phi_param: HashMap<BlockId, ValueId> = HashMap::new();
+    let mut phi_index: HashMap<BlockId, usize> = HashMap::new();
+    for &m in &phi_blocks {
+        let idx = func.block(m).params.len();
+        let p = func.push_value(final_type);
+        func.block_mut(m).params.push(p);
+        phi_param.insert(m, p);
+        phi_index.insert(m, idx);
+    }
+    let mut phi_sorted: Vec<BlockId> = phi_blocks.iter().copied().collect();
+    phi_sorted.sort_unstable();
+    for &m in &phi_sorted {
+        for &p in &preds_snapshot[m as usize] {
+            let placeholder = func.push_value(Type::Unknown);
+            append_edge_arg(func, p, m, placeholder);
+        }
+    }
+    // Seed the header parameter from the frame on every outside entry edge.
+    for &p in &preds_snapshot[header as usize] {
+        if in_loop.contains(&p) {
+            continue;
+        }
+        let load = func.push_value(final_type);
+        func.block_mut(p)
+            .insts
+            .push(frame_load_inst(slot, load, final_type));
+        let idx = phi_index[&header];
+        set_edge_arg(func, p, header, idx, load);
+    }
+    // Rename the slot loads/stores inside the loop to SSA values.
+    let mut stack: Vec<ValueId> = Vec::new();
+    let mut repl: HashMap<ValueId, ValueId> = HashMap::new();
+    rename_loop_block(
+        func, header, slot, in_loop, &phi_param, &phi_index, children, &mut stack, &mut repl,
+    );
+    // Apply the load replacements everywhere and assert no slot access remains
+    // inside the loop (the rename visited every loop block dominated by the
+    // header).
+    for b in 0..func.block_count() as u32 {
+        for inst in &mut func.block_mut(b).insts {
+            for a in &mut inst.args {
+                *a = resolve(&repl, *a);
+            }
+        }
+        match func.block_mut(b).term.as_mut() {
+            Some(Term::Jump { args, .. }) => {
+                for a in args.iter_mut() {
+                    *a = resolve(&repl, *a);
+                }
+            }
+            Some(Term::Branch {
+                cond,
+                then_args,
+                else_args,
+                ..
+            }) => {
+                *cond = resolve(&repl, *cond);
+                for a in then_args.iter_mut().chain(else_args) {
+                    *a = resolve(&repl, *a);
+                }
+            }
+            Some(Term::Return(Some(v)) | Term::Throw { value: v, .. }) => *v = resolve(&repl, *v),
+            _ => {}
+        }
+    }
+    // Normalize each new phi's type from its incoming edge values.
+    for &m in &phi_sorted {
+        let idx = phi_index[&m];
+        let mut ty = Type::Never;
+        for p in 0..func.block_count() as u32 {
+            if let Some(v) = edge_arg_of(func, p, m, idx) {
+                ty = ty.join(func.value_type(v));
+            }
+        }
+        if ty != Type::Never {
+            func.set_value_type(func.block(m).params[idx], ty);
+        }
+    }
+    true
+}
+
+fn edge_arg_of(func: &Function, from: BlockId, to: BlockId, index: usize) -> Option<ValueId> {
+    match func.block(from).term.as_ref()? {
+        Term::Jump { target, args } if *target == to => args.get(index).copied(),
+        Term::Branch {
+            then_block,
+            then_args,
+            else_block,
+            else_args,
+            ..
+        } => {
+            if *then_block == to {
+                then_args.get(index).copied()
+            } else if *else_block == to {
+                else_args.get(index).copied()
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn deopt_store_inst(slot: u32, value: ValueId) -> Inst {
+    Inst {
+        op: Op::DeoptStore,
+        args: vec![value],
+        result: None,
+        ty: Type::Never,
+        effects: Effects::write(Heap::Slots),
+        imm: Imm::Slot(slot),
+        core_ip: u32::MAX,
+    }
+}
+
+fn make_exit_edge(func: &mut Function, target: BlockId, slot: u32, live: ValueId) -> BlockId {
+    let types: Vec<Type> = func
+        .block(target)
+        .params
+        .iter()
+        .map(|p| func.value_type(*p))
+        .collect();
+    let e = func.push_block();
+    let mut params = Vec::with_capacity(types.len());
+    for ty in types {
+        let p = func.push_value(ty);
+        func.block_mut(e).params.push(p);
+        params.push(p);
+    }
+    func.block_mut(e).insts.push(frame_store_inst(slot, live));
+    func.block_mut(e).term = Some(Term::Jump {
+        target,
+        args: params,
+    });
+    e
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rename_loop_block(
+    func: &mut Function,
+    b: BlockId,
+    slot: u32,
+    in_loop: &HashSet<BlockId>,
+    phi_param: &HashMap<BlockId, ValueId>,
+    phi_index: &HashMap<BlockId, usize>,
+    children: &[Vec<BlockId>],
+    stack: &mut Vec<ValueId>,
+    repl: &mut HashMap<ValueId, ValueId>,
+) {
+    let saved = stack.len();
+    if let Some(&p) = phi_param.get(&b) {
+        stack.push(p);
+    }
+    let old_insts = std::mem::take(&mut func.block_mut(b).insts);
+    let mut new_insts = Vec::with_capacity(old_insts.len() + 1);
+    for mut inst in old_insts {
+        if inst.op == Op::FrameLoad && inst.imm == Imm::Slot(slot) {
+            let res = inst.result.expect("a frame load has a result");
+            let cur = *stack.last().expect("loop header phi seeds the rename");
+            repl.insert(res, cur);
+            continue;
+        }
+        if inst.op == Op::FrameStore && inst.imm == Imm::Slot(slot) {
+            let arg = resolve(repl, inst.args[0]);
+            stack.push(arg);
+            continue;
+        }
+        if matches!(
+            inst.op,
+            Op::Check | Op::GuardType | Op::GuardCallee | Op::CoreSuspend
+        ) {
+            let cur = resolve(
+                repl,
+                *stack.last().expect("loop header phi seeds the rename"),
+            );
+            new_insts.push(deopt_store_inst(slot, cur));
+        }
+        for a in &mut inst.args {
+            *a = resolve(repl, *a);
+        }
+        new_insts.push(inst);
+    }
+    let live = resolve(
+        repl,
+        *stack.last().expect("loop header phi seeds the rename"),
+    );
+    let mut new_term = func.block(b).term.clone().expect("block has a terminator");
+    match &mut new_term {
+        Term::Jump { target, args } => {
+            if in_loop.contains(target) {
+                if let Some(&idx) = phi_index.get(target) {
+                    args[idx] = live;
+                }
+            } else {
+                new_insts.push(frame_store_inst(slot, live));
+            }
+        }
+        Term::Branch {
+            cond,
+            then_block,
+            then_args,
+            else_block,
+            else_args,
+        } => {
+            *cond = resolve(repl, *cond);
+            for a in then_args.iter_mut().chain(else_args.iter_mut()) {
+                *a = resolve(repl, *a);
+            }
+            let then_in = in_loop.contains(then_block);
+            let else_in = in_loop.contains(else_block);
+            if then_in && let Some(&idx) = phi_index.get(then_block) {
+                then_args[idx] = live;
+            }
+            if else_in && let Some(&idx) = phi_index.get(else_block) {
+                else_args[idx] = live;
+            }
+            match (then_in, else_in) {
+                (true, true) => {}
+                (false, false) => new_insts.push(frame_store_inst(slot, live)),
+                (false, true) => {
+                    let tb = *then_block;
+                    let targs = std::mem::take(then_args);
+                    let e = make_exit_edge(func, tb, slot, live);
+                    *then_block = e;
+                    *then_args = targs;
+                }
+                (true, false) => {
+                    let eb = *else_block;
+                    let eargs = std::mem::take(else_args);
+                    let e = make_exit_edge(func, eb, slot, live);
+                    *else_block = e;
+                    *else_args = eargs;
+                }
+            }
+        }
+        Term::Return(_) | Term::Throw { .. } | Term::Unreachable => {}
+    }
+    func.block_mut(b).insts = new_insts;
+    func.block_mut(b).term = Some(new_term);
+    for &c in &children[b as usize] {
+        if in_loop.contains(&c) {
+            rename_loop_block(
+                func, c, slot, in_loop, phi_param, phi_index, children, stack, repl,
+            );
+        }
+    }
+    stack.truncate(saved);
 }
 
 #[cfg(test)]

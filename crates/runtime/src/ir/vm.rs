@@ -1244,7 +1244,7 @@ pub struct Vm {
     pub(crate) completion_stack: Vec<(Value, bool)>,
     /// Completion-state saves for the statement lists currently running
     /// (nested blocks/try bodies push in order).
-    list_stack: Vec<(Value, bool)>,
+    pub(crate) list_stack: Vec<(Value, bool)>,
     /// Pre-resolved `var` declaration references awaiting their initializer's
     /// value (spec 14.3.2 step 2).
     pub(crate) var_ref_stack: Vec<crate::context::Reference>,

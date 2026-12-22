@@ -22,16 +22,25 @@ use runtime::ir::{
 };
 use runtime::jit::{
     ACT_BODY_CONTEXT_OFFSET, ACT_COMPLETION_IS_EMPTY_OFFSET, ACT_COMPLETION_OFFSET, ACT_IP_OFFSET,
-    ACT_LEXICAL_ENV_OFFSET, ACT_LOOP_COUNTER_OFFSET, ACT_SWITCH_DISC_OFFSET,
+    ACT_LEXICAL_ENV_OFFSET, ACT_LOOP_COUNTER_OFFSET, ACT_STRICT_OFFSET, ACT_SWITCH_DISC_OFFSET,
     ACT_SWITCH_DISC_SET_OFFSET, AGENT_REALM_COUNT_OFFSET, CertifiedInlineInfo, DISPATCH_DEOPT,
     DISPATCH_RESUME, ENV_DECL_RUN_LEN_OFFSET, ENV_DECL_SLOTS_OFFSET, ENV_DECLARATIVE_TAG,
     ENV_TAG_OFFSET, GlobalValueCell, HELPER_COUNT, JIT_GC_PROBE_INTERVAL, JIT_HELPER_COUNTS,
-    JitCallContext, LEAF_CALL_RECORD_SHIFT, LeafCallRecord, LeafInlineInfo,
-    VM_ARRAY_INDEX_STACK_LEN_OFFSET, VM_ASYNC_FOR_OF_STACK_LEN_OFFSET,
-    VM_DESTRUCTURE_STACK_LEN_OFFSET, VM_ENV_STACK_LEN_OFFSET, VM_FOR_IN_STACK_LEN_OFFSET,
-    VM_FOR_OF_BOUNDARIES_LEN_OFFSET, VM_FOR_OF_STACK_LEN_OFFSET, VM_PENDING_LEN_OFFSET,
-    VM_STACK_LEN_OFFSET, VM_TRY_STACK_LEN_OFFSET,
+    JitCallContext, LEAF_CALL_RECORD_SHIFT, LIST_STACK_EMPTY_OFFSET, LIST_STACK_ENTRY_SIZE,
+    LIST_STACK_VALUE_OFFSET, LeafCallRecord, LeafInlineInfo, VM_ARRAY_INDEX_STACK_LEN_OFFSET,
+    VM_ASYNC_FOR_OF_STACK_LEN_OFFSET, VM_DESTRUCTURE_STACK_LEN_OFFSET, VM_ENV_STACK_LEN_OFFSET,
+    VM_FOR_IN_STACK_LEN_OFFSET, VM_FOR_OF_BOUNDARIES_LEN_OFFSET, VM_FOR_OF_STACK_LEN_OFFSET,
+    VM_LIST_STACK_CAP_OFFSET, VM_LIST_STACK_LEN_OFFSET, VM_LIST_STACK_PTR_OFFSET,
+    VM_PENDING_LEN_OFFSET, VM_STACK_LEN_OFFSET, VM_TRY_STACK_CAP_OFFSET, VM_TRY_STACK_LEN_OFFSET,
+    VM_TRY_STACK_PTR_OFFSET,
 };
+
+const TRY_FRAME_SIZE: usize = std::mem::size_of::<runtime::ir::TryFrame>();
+const TRY_FRAME_HANDLER_OFFSET: usize = std::mem::offset_of!(runtime::ir::TryFrame, handler);
+const TRY_FRAME_SAVED_ENV_OFFSET: usize = std::mem::offset_of!(runtime::ir::TryFrame, saved_env);
+const TRY_FRAME_ENV_DEPTH_OFFSET: usize = std::mem::offset_of!(runtime::ir::TryFrame, env_depth);
+const TRY_FRAME_SAVED_STRICT_OFFSET: usize =
+    std::mem::offset_of!(runtime::ir::TryFrame, saved_strict);
 use syntax::ast::{BinaryOp, UnaryOp, UpdateOp};
 
 use crate::Compiled;
@@ -744,6 +753,153 @@ fn alloc_member_store_site() -> usize {
     NEXT.fetch_add(1, Ordering::Relaxed) & (runtime::ir::MEMBER_STORE_RECORDS - 1)
 }
 
+/// The hoist-guard member probe: a value or the uninitialized sentinel.
+///
+/// Mirrors the runtime's `Vm::member_cell_warm_probe`, which probes the
+/// identity-keyed value cell and then falls back to the map-keyed shape cell
+/// (`member_cell_get_map`): a fresh object instance of a warm shape hits the
+/// shared map cell, so a per-call literal's invariant read still proves the
+/// hoist guard. A miss returns `UNINITIALIZED_BITS`, which the covering
+/// `HoistValueCheck` rejects (bit 2) and the guard takes its general copy.
+fn emit_member_cell_probe_value(
+    builder: &mut FunctionBuilder,
+    abi: &Abi,
+    object: ClifValue,
+    atom: crux::AtomId,
+) -> ClifValue {
+    let name = builder.ins().iconst(types::I64, atom as i64);
+    let cells = builder.ins().load(
+        types::I64,
+        MemFlagsData::new(),
+        abi.vm,
+        Offset32::new(std::mem::offset_of!(JitCallContext, member_value_cells) as i32),
+    );
+    let result = builder.declare_var(types::I64);
+    let missing = builder
+        .ins()
+        .iconst(types::I64, crux::value::UNINITIALIZED_BITS as i64);
+    builder.def_var(result, missing);
+    let probe = builder.create_block();
+    let shape = builder.create_block();
+    let map_present = builder.create_block();
+    let field = builder.create_block();
+    let hit = builder.create_block();
+    let merge = builder.create_block();
+    let obj_ok = crate::cells::is_plain_object(builder, object);
+    builder.ins().brif(obj_ok, probe, &[], merge, &[]);
+    builder.switch_to_block(probe);
+    let ptr = crate::cells::object_data_ptr(builder, object);
+    let live_id = builder.ins().load(
+        types::I64,
+        MemFlagsData::new(),
+        ptr,
+        Offset32::new(std::mem::offset_of!(crux::JsObject, id) as i32),
+    );
+    let live_gen = builder.ins().load(
+        types::I32,
+        MemFlagsData::new(),
+        ptr,
+        Offset32::new(std::mem::offset_of!(crux::JsObject, generation) as i32),
+    );
+    let cell = crate::cells::member_value_cell_addr(builder, cells, live_id, name);
+    let value = crate::cells::member_value_cell_value(builder, cell);
+    let valid = crate::cells::member_value_cell_valid(builder, cell, live_id, atom, live_gen);
+    let cell_hit = builder.create_block();
+    builder.ins().brif(valid, cell_hit, &[], shape, &[]);
+    builder.switch_to_block(cell_hit);
+    builder.def_var(result, value);
+    builder.ins().jump(merge, &[]);
+    // The map-keyed shape arm: a map id pins the descriptor layout for every
+    // instance of the shape, so a slot below `INLINE_FIELDS` is a direct
+    // in-fields read valid for any object count.
+    builder.switch_to_block(shape);
+    let map_handle = builder.ins().load(
+        types::I64,
+        MemFlagsData::new(),
+        ptr,
+        Offset32::new(std::mem::offset_of!(crux::JsObject, map) as i32),
+    );
+    let has_map = builder.ins().icmp_imm_u(IntCC::NotEqual, map_handle, 0);
+    builder.ins().brif(has_map, map_present, &[], merge, &[]);
+    builder.switch_to_block(map_present);
+    let map_data = builder
+        .ins()
+        .iadd_imm_s(map_handle, crux::heap::GCBOX_DATA_OFFSET as i64);
+    let map_id = builder.ins().load(
+        types::I64,
+        MemFlagsData::new(),
+        map_data,
+        Offset32::new(crux::map::MAP_ID_OFFSET as i32),
+    );
+    let map_cells = builder.ins().load(
+        types::I64,
+        MemFlagsData::new(),
+        abi.vm,
+        Offset32::new(std::mem::offset_of!(JitCallContext, member_map_cells) as i32),
+    );
+    let mcell = crate::cells::member_map_cell_addr(builder, map_cells, map_id, name);
+    let cell_map_id = builder.ins().load(
+        types::I64,
+        MemFlagsData::new(),
+        mcell,
+        Offset32::new(std::mem::offset_of!(MemberMapCell, map_id) as i32),
+    );
+    let cell_name = builder.ins().load(
+        types::I32,
+        MemFlagsData::new(),
+        mcell,
+        Offset32::new(std::mem::offset_of!(MemberMapCell, name) as i32),
+    );
+    let field_slot = builder.ins().load(
+        types::I64,
+        MemFlagsData::new(),
+        mcell,
+        Offset32::new(std::mem::offset_of!(MemberMapCell, slot) as i32),
+    );
+    let map_ok = builder.ins().icmp(IntCC::Equal, cell_map_id, map_id);
+    let name_ok = builder
+        .ins()
+        .icmp_imm_u(IntCC::Equal, cell_name, atom as i64);
+    let slot_inline = builder.ins().icmp_imm_u(
+        IntCC::UnsignedLessThan,
+        field_slot,
+        crux::object::INLINE_FIELDS as i64,
+    );
+    let described = builder.ins().band(map_ok, name_ok);
+    let ok = builder.ins().band(described, slot_inline);
+    builder.ins().brif(ok, field, &[], merge, &[]);
+    builder.switch_to_block(field);
+    let field_bytes = builder.ins().ishl_imm_u(field_slot, 3);
+    let field_base = builder
+        .ins()
+        .iadd_imm_s(ptr, std::mem::offset_of!(crux::JsObject, in_fields) as i64);
+    let field_addr = builder.ins().iadd(field_base, field_bytes);
+    let field_value = builder.ins().load(
+        types::I64,
+        MemFlagsData::new(),
+        field_addr,
+        Offset32::new(0),
+    );
+    let not_hole = builder.ins().icmp_imm_u(
+        IntCC::NotEqual,
+        field_value,
+        crux::value::UNINITIALIZED_BITS as i64,
+    );
+    builder.ins().brif(not_hole, hit, &[], merge, &[]);
+    builder.switch_to_block(hit);
+    builder.def_var(result, field_value);
+    builder.ins().jump(merge, &[]);
+    builder.seal_block(probe);
+    builder.seal_block(cell_hit);
+    builder.seal_block(shape);
+    builder.seal_block(map_present);
+    builder.seal_block(field);
+    builder.seal_block(hit);
+    builder.seal_block(merge);
+    builder.switch_to_block(merge);
+    builder.use_var(result)
+}
+
 /// Emit the `SLAG_PROP_IC` L0 per-site record probe for a fused `Op::MemberRead`
 /// on `object`. Enters at `entry` (reached from the `check` value-cell miss),
 /// falls to `miss` (the slow path) on any record miss, and serves a hit into
@@ -1327,16 +1483,20 @@ fn lower_inst(
             let Imm::Context { depth, index } = inst.imm else {
                 return Err(Unsupported::Step("opt:per-iter-load"));
             };
-            let depth = builder.ins().iconst(types::I64, depth as i64);
-            let index = builder.ins().iconst(types::I64, index as i64);
-            call_helper(
-                builder,
-                helpers,
-                abi,
-                abi.sig_unary,
-                Helper::LoadPerIter,
-                &[depth, index],
-            )?
+            if depth == 0 {
+                emit_env_slot_read(builder, helpers, abi, index, false, Helper::LoadPerIter)?
+            } else {
+                let depth = builder.ins().iconst(types::I64, depth as i64);
+                let index = builder.ins().iconst(types::I64, index as i64);
+                call_helper(
+                    builder,
+                    helpers,
+                    abi,
+                    abi.sig_unary,
+                    Helper::LoadPerIter,
+                    &[depth, index],
+                )?
+            }
         }
         Op::PerIterStore => {
             let Imm::Context { depth, index } = inst.imm else {
@@ -3549,46 +3709,7 @@ fn lower_inst(
                 return Err(Unsupported::Step("opt:member-probe"));
             };
             let object = arg!(0);
-            let name = builder.ins().iconst(types::I64, *atom as i64);
-            let cells = builder.ins().load(
-                types::I64,
-                MemFlagsData::new(),
-                abi.vm,
-                Offset32::new(std::mem::offset_of!(JitCallContext, member_value_cells) as i32),
-            );
-            let result = builder.declare_var(types::I64);
-            let uninit = crux::value::UNINITIALIZED_BITS as i64;
-            let missing = builder.ins().iconst(types::I64, uninit);
-            builder.def_var(result, missing);
-            let probe = builder.create_block();
-            let merge = builder.create_block();
-            let obj_ok = crate::cells::is_plain_object(builder, object);
-            builder.ins().brif(obj_ok, probe, &[], merge, &[]);
-            builder.switch_to_block(probe);
-            let ptr = crate::cells::object_data_ptr(builder, object);
-            let live_id = builder.ins().load(
-                types::I64,
-                MemFlagsData::new(),
-                ptr,
-                Offset32::new(std::mem::offset_of!(crux::JsObject, id) as i32),
-            );
-            let live_gen = builder.ins().load(
-                types::I32,
-                MemFlagsData::new(),
-                ptr,
-                Offset32::new(std::mem::offset_of!(crux::JsObject, generation) as i32),
-            );
-            let cell = crate::cells::member_value_cell_addr(builder, cells, live_id, name);
-            let valid =
-                crate::cells::member_value_cell_valid(builder, cell, live_id, *atom, live_gen);
-            let cell_value = crate::cells::member_value_cell_value(builder, cell);
-            let value = builder.ins().select(valid, cell_value, missing);
-            builder.def_var(result, value);
-            builder.ins().jump(merge, &[]);
-            builder.seal_block(probe);
-            builder.switch_to_block(merge);
-            builder.seal_block(merge);
-            builder.use_var(result)
+            emit_member_cell_probe_value(builder, abi, object, *atom)
         }
         Op::GlobalCellProbe => {
             let Imm::Atom(atom) = &inst.imm else {
@@ -3708,16 +3829,8 @@ fn lower_inst(
             let Imm::Slot(slot) = inst.imm else {
                 return Err(Unsupported::Step("opt:builder"));
             };
-            let slot_imm = builder.ins().iconst(types::I64, slot as i64);
             let right = arg!(0);
-            call_helper(
-                builder,
-                helpers,
-                abi,
-                abi.sig_unary,
-                Helper::BuilderAppend,
-                &[slot_imm, right],
-            )?;
+            emit_builder_append(builder, helpers, abi, slot, right)?;
             builder
                 .ins()
                 .iconst(types::I64, JsValue::Undefined.bits() as i64)
@@ -3726,15 +3839,7 @@ fn lower_inst(
             let Imm::Slot(slot) = inst.imm else {
                 return Err(Unsupported::Step("opt:builder"));
             };
-            let slot_imm = builder.ins().iconst(types::I64, slot as i64);
-            call_helper(
-                builder,
-                helpers,
-                abi,
-                abi.sig_bool,
-                Helper::BuilderLength,
-                &[slot_imm],
-            )?
+            emit_builder_length(builder, helpers, abi, slot)?
         }
         Op::CoreBindPattern => {
             let Imm::CoreSite { site, mode } = inst.imm else {
@@ -3770,15 +3875,7 @@ fn lower_inst(
             let Imm::Int(handler) = inst.imm else {
                 return Err(Unsupported::Step("opt:core-enter-try"));
             };
-            let handler_imm = builder.ins().iconst(types::I64, handler as i64);
-            call_helper(
-                builder,
-                helpers,
-                abi,
-                abi.sig_bool,
-                Helper::EnterTry,
-                &[handler_imm],
-            )?;
+            emit_enter_try(builder, helpers, abi, handler as u32)?;
             builder
                 .ins()
                 .iconst(types::I64, JsValue::Undefined.bits() as i64)
@@ -3789,22 +3886,27 @@ fn lower_inst(
                 after,
                 handler,
                 target,
+                fast_exit,
             } = inst.imm
             else {
                 return Err(Unsupported::Step("opt:core-exit-try"));
             };
-            let ip_imm = builder.ins().iconst(types::I64, ip as i64);
-            let after_imm = builder.ins().iconst(types::I64, after as i64);
-            let handler_imm = builder.ins().iconst(types::I64, handler as i64);
-            let result = call_helper(
-                builder,
-                helpers,
-                abi,
-                abi.sig_binary,
-                Helper::ExitTry,
-                &[ip_imm, after_imm, handler_imm],
-            )?;
-            emit_core_control_dispatch(builder, abi, result, target as u64)?;
+            if fast_exit {
+                emit_exit_try_fast(builder, helpers, abi, ip, after, handler, target)?;
+            } else {
+                let ip_imm = builder.ins().iconst(types::I64, ip as i64);
+                let after_imm = builder.ins().iconst(types::I64, after as i64);
+                let handler_imm = builder.ins().iconst(types::I64, handler as i64);
+                let result = call_helper(
+                    builder,
+                    helpers,
+                    abi,
+                    abi.sig_binary,
+                    Helper::ExitTry,
+                    &[ip_imm, after_imm, handler_imm],
+                )?;
+                emit_core_control_dispatch(builder, abi, result, target as u64)?;
+            }
             builder
                 .ins()
                 .iconst(types::I64, JsValue::Undefined.bits() as i64)
@@ -3981,13 +4083,14 @@ fn lower_inst(
                 .ins()
                 .iconst(types::I64, JsValue::Undefined.bits() as i64)
         }
-        Op::CompletionListBegin | Op::CompletionListEnd => {
-            let helper = if inst.op == Op::CompletionListBegin {
-                Helper::CoreCompletionListBegin
-            } else {
-                Helper::CoreCompletionListEnd
-            };
-            call_helper(builder, helpers, abi, abi.sig_tdz, helper, &[])?;
+        Op::CompletionListBegin => {
+            emit_completion_list_begin(builder, helpers, abi)?;
+            builder
+                .ins()
+                .iconst(types::I64, JsValue::Undefined.bits() as i64)
+        }
+        Op::CompletionListEnd => {
+            emit_completion_list_end(builder, helpers, abi)?;
             builder
                 .ins()
                 .iconst(types::I64, JsValue::Undefined.bits() as i64)
@@ -5424,6 +5527,579 @@ fn store_act(builder: &mut FunctionBuilder, act: ClifValue, offset: usize, value
     );
 }
 
+/// The ctx's running `Vm` pointer.
+fn ctx_vm_ptr(builder: &mut FunctionBuilder, ctx: ClifValue) -> ClifValue {
+    builder.ins().load(
+        types::I64,
+        MemFlagsData::new(),
+        ctx,
+        Offset32::new(std::mem::offset_of!(JitCallContext, vm) as i32),
+    )
+}
+
+/// Inline `Op::CompletionListBegin`: save the completion register on the
+/// statement-list stack when the Vec has capacity, falling back to the helper
+/// to grow the stack.
+fn emit_completion_list_begin(
+    builder: &mut FunctionBuilder,
+    helpers: &JitHelpers,
+    abi: &Abi,
+) -> Result<(), Unsupported> {
+    let vm = ctx_vm_ptr(builder, abi.vm);
+    let has_vm = builder.ins().icmp_imm_u(IntCC::NotEqual, vm, 0);
+    let probe = builder.create_block();
+    let store = builder.create_block();
+    let slow = builder.create_block();
+    let merge = builder.create_block();
+    builder.ins().brif(has_vm, probe, &[], slow, &[]);
+    builder.switch_to_block(probe);
+    builder.seal_block(probe);
+    let len = builder.ins().load(
+        types::I64,
+        MemFlagsData::new(),
+        vm,
+        Offset32::new(VM_LIST_STACK_LEN_OFFSET as i32),
+    );
+    let cap = builder.ins().load(
+        types::I64,
+        MemFlagsData::new(),
+        vm,
+        Offset32::new(VM_LIST_STACK_CAP_OFFSET as i32),
+    );
+    let room = builder.ins().icmp(IntCC::UnsignedLessThan, len, cap);
+    builder.ins().brif(room, store, &[], slow, &[]);
+    builder.switch_to_block(store);
+    builder.seal_block(store);
+    let ptr = builder.ins().load(
+        types::I64,
+        MemFlagsData::new(),
+        vm,
+        Offset32::new(VM_LIST_STACK_PTR_OFFSET as i32),
+    );
+    let size = builder
+        .ins()
+        .iconst(types::I64, LIST_STACK_ENTRY_SIZE as i64);
+    let offset = builder.ins().imul(len, size);
+    let dest = builder.ins().iadd(ptr, offset);
+    let act = act_ptr(builder, abi.vm);
+    let value = load_act(builder, act, ACT_COMPLETION_OFFSET);
+    let empty = builder.ins().load(
+        types::I8,
+        MemFlagsData::new(),
+        act,
+        Offset32::new(ACT_COMPLETION_IS_EMPTY_OFFSET as i32),
+    );
+    builder.ins().store(
+        MemFlagsData::new(),
+        value,
+        dest,
+        Offset32::new(LIST_STACK_VALUE_OFFSET as i32),
+    );
+    builder.ins().store(
+        MemFlagsData::new(),
+        empty,
+        dest,
+        Offset32::new(LIST_STACK_EMPTY_OFFSET as i32),
+    );
+    let undefined = builder
+        .ins()
+        .iconst(types::I64, JsValue::Undefined.bits() as i64);
+    store_act(builder, act, ACT_COMPLETION_OFFSET, undefined);
+    let one = builder.ins().iconst(types::I8, 1);
+    builder.ins().store(
+        MemFlagsData::new(),
+        one,
+        act,
+        Offset32::new(ACT_COMPLETION_IS_EMPTY_OFFSET as i32),
+    );
+    let next = builder.ins().iadd_imm_u(len, 1);
+    builder.ins().store(
+        MemFlagsData::new(),
+        next,
+        vm,
+        Offset32::new(VM_LIST_STACK_LEN_OFFSET as i32),
+    );
+    builder.ins().jump(merge, &[]);
+    builder.switch_to_block(slow);
+    builder.seal_block(slow);
+    call_helper(
+        builder,
+        helpers,
+        abi,
+        abi.sig_tdz,
+        Helper::CoreCompletionListBegin,
+        &[],
+    )?;
+    builder.ins().jump(merge, &[]);
+    builder.seal_block(merge);
+    builder.switch_to_block(merge);
+    Ok(())
+}
+
+/// Inline `Op::CompletionListEnd`: pop the statement-list completion save and
+/// restore it only when the current completion is still empty (the
+/// interpreter's `list_stack` rule).
+fn emit_completion_list_end(
+    builder: &mut FunctionBuilder,
+    helpers: &JitHelpers,
+    abi: &Abi,
+) -> Result<(), Unsupported> {
+    let vm = ctx_vm_ptr(builder, abi.vm);
+    let has_vm = builder.ins().icmp_imm_u(IntCC::NotEqual, vm, 0);
+    let probe = builder.create_block();
+    let slow = builder.create_block();
+    let merge = builder.create_block();
+    builder.ins().brif(has_vm, probe, &[], slow, &[]);
+    builder.switch_to_block(probe);
+    builder.seal_block(probe);
+    let len = builder.ins().load(
+        types::I64,
+        MemFlagsData::new(),
+        vm,
+        Offset32::new(VM_LIST_STACK_LEN_OFFSET as i32),
+    );
+    let nonempty = builder.ins().icmp_imm_u(IntCC::NotEqual, len, 0);
+    let pop = builder.create_block();
+    let done = builder.create_block();
+    builder.ins().brif(nonempty, pop, &[], done, &[]);
+    builder.switch_to_block(done);
+    builder.seal_block(done);
+    builder.ins().jump(merge, &[]);
+    builder.switch_to_block(pop);
+    builder.seal_block(pop);
+    let one = builder.ins().iconst(types::I64, 1);
+    let prev = builder.ins().isub(len, one);
+    builder.ins().store(
+        MemFlagsData::new(),
+        prev,
+        vm,
+        Offset32::new(VM_LIST_STACK_LEN_OFFSET as i32),
+    );
+    let act = act_ptr(builder, abi.vm);
+    let empty = builder.ins().load(
+        types::I8,
+        MemFlagsData::new(),
+        act,
+        Offset32::new(ACT_COMPLETION_IS_EMPTY_OFFSET as i32),
+    );
+    let is_empty = builder.ins().icmp_imm_u(IntCC::NotEqual, empty, 0);
+    let restore = builder.create_block();
+    builder.ins().brif(is_empty, restore, &[], merge, &[]);
+    builder.switch_to_block(restore);
+    builder.seal_block(restore);
+    let ptr = builder.ins().load(
+        types::I64,
+        MemFlagsData::new(),
+        vm,
+        Offset32::new(VM_LIST_STACK_PTR_OFFSET as i32),
+    );
+    let size = builder
+        .ins()
+        .iconst(types::I64, LIST_STACK_ENTRY_SIZE as i64);
+    let offset = builder.ins().imul(prev, size);
+    let entry = builder.ins().iadd(ptr, offset);
+    let value = builder.ins().load(
+        types::I64,
+        MemFlagsData::new(),
+        entry,
+        Offset32::new(LIST_STACK_VALUE_OFFSET as i32),
+    );
+    let saved_empty = builder.ins().load(
+        types::I8,
+        MemFlagsData::new(),
+        entry,
+        Offset32::new(LIST_STACK_EMPTY_OFFSET as i32),
+    );
+    store_act(builder, act, ACT_COMPLETION_OFFSET, value);
+    builder.ins().store(
+        MemFlagsData::new(),
+        saved_empty,
+        act,
+        Offset32::new(ACT_COMPLETION_IS_EMPTY_OFFSET as i32),
+    );
+    builder.ins().jump(merge, &[]);
+    builder.switch_to_block(slow);
+    builder.seal_block(slow);
+    call_helper(
+        builder,
+        helpers,
+        abi,
+        abi.sig_tdz,
+        Helper::CoreCompletionListEnd,
+        &[],
+    )?;
+    builder.ins().jump(merge, &[]);
+    builder.seal_block(merge);
+    builder.switch_to_block(merge);
+    Ok(())
+}
+
+/// The inline 1-unit append fast path for `Op::BuilderAppend` (the mirror of
+/// the per-step `LeafOp::BuilderAppend` emitter): append the cached unit
+/// straight into the builder buffer when the owner, operand and capacity match,
+/// else take the helper (which decodes, grows, or runs the generic `+`).
+fn emit_builder_append(
+    builder: &mut FunctionBuilder,
+    helpers: &JitHelpers,
+    abi: &Abi,
+    slot: u32,
+    right: ClifValue,
+) -> Result<(), Unsupported> {
+    let slot_imm = builder.ins().iconst(types::I64, slot as i64);
+    let vm = ctx_vm_ptr(builder, abi.vm);
+    let has_vm = builder.ins().icmp_imm_u(IntCC::NotEqual, vm, 0);
+    let check = builder.create_block();
+    let fast = builder.create_block();
+    let store = builder.create_block();
+    let slow = builder.create_block();
+    let merge = builder.create_block();
+    builder.ins().brif(has_vm, check, &[], slow, &[]);
+    builder.switch_to_block(check);
+    builder.seal_block(check);
+    let builder_off = runtime::jit::VM_BUILDER_OFFSET;
+    let owner = builder.ins().load(
+        types::I64,
+        MemFlagsData::new(),
+        vm,
+        Offset32::new((builder_off + runtime::jit::BUILDER_OWNER_OFFSET) as i32),
+    );
+    let owner_ok = builder.ins().icmp(IntCC::Equal, owner, slot_imm);
+    let enabled = builder.ins().load(
+        types::I8,
+        MemFlagsData::new(),
+        vm,
+        Offset32::new((builder_off + runtime::jit::BUILDER_ENABLED_OFFSET) as i32),
+    );
+    let enabled_ok = builder.ins().icmp_imm_u(IntCC::NotEqual, enabled, 0);
+    let rhs_ok = builder.ins().load(
+        types::I8,
+        MemFlagsData::new(),
+        vm,
+        Offset32::new((builder_off + runtime::jit::BUILDER_RHS_OK_OFFSET) as i32),
+    );
+    let rhs_ok = builder.ins().icmp_imm_u(IntCC::NotEqual, rhs_ok, 0);
+    let rhs_bits = builder.ins().load(
+        types::I64,
+        MemFlagsData::new(),
+        vm,
+        Offset32::new((builder_off + runtime::jit::BUILDER_RHS_BITS_OFFSET) as i32),
+    );
+    let rhs_match = builder.ins().icmp(IntCC::Equal, rhs_bits, right);
+    let cond = builder.ins().band(owner_ok, enabled_ok);
+    let cond = builder.ins().band(cond, rhs_ok);
+    let cond = builder.ins().band(cond, rhs_match);
+    builder.ins().brif(cond, fast, &[], slow, &[]);
+    builder.switch_to_block(fast);
+    builder.seal_block(fast);
+    let len_off = (builder_off + runtime::jit::BUILDER_LEN_OFFSET) as i32;
+    let len = builder
+        .ins()
+        .load(types::I64, MemFlagsData::new(), vm, Offset32::new(len_off));
+    let cap = builder.ins().load(
+        types::I64,
+        MemFlagsData::new(),
+        vm,
+        Offset32::new((builder_off + runtime::jit::BUILDER_CAP_OFFSET) as i32),
+    );
+    let has_cap = builder.ins().icmp(IntCC::UnsignedLessThan, len, cap);
+    builder.ins().brif(has_cap, store, &[], slow, &[]);
+    builder.switch_to_block(store);
+    builder.seal_block(store);
+    let ptr = builder.ins().load(
+        types::I64,
+        MemFlagsData::new(),
+        vm,
+        Offset32::new((builder_off + runtime::jit::BUILDER_BUF_OFFSET) as i32),
+    );
+    let unit = builder.ins().load(
+        types::I16,
+        MemFlagsData::new(),
+        vm,
+        Offset32::new((builder_off + runtime::jit::BUILDER_RHS_UNIT_OFFSET) as i32),
+    );
+    let two = builder.ins().iconst(types::I64, 2);
+    let byte_off = builder.ins().imul(len, two);
+    let dest = builder.ins().iadd(ptr, byte_off);
+    builder.ins().store(MemFlagsData::new(), unit, dest, 0);
+    let one = builder.ins().iconst(types::I64, 1);
+    let next = builder.ins().iadd(len, one);
+    builder
+        .ins()
+        .store(MemFlagsData::new(), next, vm, Offset32::new(len_off));
+    builder.ins().jump(merge, &[]);
+    builder.switch_to_block(slow);
+    builder.seal_block(slow);
+    call_helper(
+        builder,
+        helpers,
+        abi,
+        abi.sig_unary,
+        Helper::BuilderAppend,
+        &[slot_imm, right],
+    )?;
+    builder.ins().jump(merge, &[]);
+    builder.seal_block(merge);
+    builder.switch_to_block(merge);
+    Ok(())
+}
+
+/// The inline `Op::BuilderLength`: the live builder cursor length when the
+/// builder owns the slot, else the helper's exact `slot.length`.
+fn emit_builder_length(
+    builder: &mut FunctionBuilder,
+    helpers: &JitHelpers,
+    abi: &Abi,
+    slot: u32,
+) -> Result<ClifValue, Unsupported> {
+    let slot_imm = builder.ins().iconst(types::I64, slot as i64);
+    let vm = ctx_vm_ptr(builder, abi.vm);
+    let has_vm = builder.ins().icmp_imm_u(IntCC::NotEqual, vm, 0);
+    let check = builder.create_block();
+    let fast = builder.create_block();
+    let slow = builder.create_block();
+    let merge = builder.create_block();
+    let result = builder.declare_var(types::I64);
+    builder.ins().brif(has_vm, check, &[], slow, &[]);
+    builder.switch_to_block(check);
+    builder.seal_block(check);
+    let builder_off = runtime::jit::VM_BUILDER_OFFSET;
+    let owner = builder.ins().load(
+        types::I64,
+        MemFlagsData::new(),
+        vm,
+        Offset32::new((builder_off + runtime::jit::BUILDER_OWNER_OFFSET) as i32),
+    );
+    let owner_ok = builder.ins().icmp(IntCC::Equal, owner, slot_imm);
+    let enabled = builder.ins().load(
+        types::I8,
+        MemFlagsData::new(),
+        vm,
+        Offset32::new((builder_off + runtime::jit::BUILDER_ENABLED_OFFSET) as i32),
+    );
+    let enabled_ok = builder.ins().icmp_imm_u(IntCC::NotEqual, enabled, 0);
+    let ok = builder.ins().band(owner_ok, enabled_ok);
+    builder.ins().brif(ok, fast, &[], slow, &[]);
+    builder.switch_to_block(fast);
+    builder.seal_block(fast);
+    let len = builder.ins().load(
+        types::I64,
+        MemFlagsData::new(),
+        vm,
+        Offset32::new((builder_off + runtime::jit::BUILDER_LEN_OFFSET) as i32),
+    );
+    let len_f = builder.ins().fcvt_from_sint(types::F64, len);
+    let bits = builder
+        .ins()
+        .bitcast(types::I64, MemFlagsData::new(), len_f);
+    builder.def_var(result, bits);
+    builder.ins().jump(merge, &[]);
+    builder.switch_to_block(slow);
+    builder.seal_block(slow);
+    let res = call_helper(
+        builder,
+        helpers,
+        abi,
+        abi.sig_bool,
+        Helper::BuilderLength,
+        &[slot_imm],
+    )?;
+    builder.def_var(result, res);
+    builder.ins().jump(merge, &[]);
+    builder.seal_block(merge);
+    builder.switch_to_block(merge);
+    Ok(builder.use_var(result))
+}
+
+/// The inline `CoreEnterTry`: push the handler's `TryFrame` in place when the
+/// try stack has room, else grow it through the helper (the mirror of the
+/// per-step `emit_enter_try`).
+fn emit_enter_try(
+    builder: &mut FunctionBuilder,
+    helpers: &JitHelpers,
+    abi: &Abi,
+    handler: u32,
+) -> Result<(), Unsupported> {
+    let vm = ctx_vm_ptr(builder, abi.vm);
+    let has_vm = builder.ins().icmp_imm_u(IntCC::NotEqual, vm, 0);
+    let probe = builder.create_block();
+    let push = builder.create_block();
+    let slow = builder.create_block();
+    let merge = builder.create_block();
+    builder.ins().brif(has_vm, probe, &[], slow, &[]);
+    builder.switch_to_block(probe);
+    builder.seal_block(probe);
+    let len = builder.ins().load(
+        types::I64,
+        MemFlagsData::new(),
+        vm,
+        Offset32::new(VM_TRY_STACK_LEN_OFFSET as i32),
+    );
+    let cap = builder.ins().load(
+        types::I64,
+        MemFlagsData::new(),
+        vm,
+        Offset32::new(VM_TRY_STACK_CAP_OFFSET as i32),
+    );
+    let room = builder.ins().icmp(IntCC::UnsignedLessThan, len, cap);
+    builder.ins().brif(room, push, &[], slow, &[]);
+    builder.switch_to_block(push);
+    builder.seal_block(push);
+    let ptr = builder.ins().load(
+        types::I64,
+        MemFlagsData::new(),
+        vm,
+        Offset32::new(VM_TRY_STACK_PTR_OFFSET as i32),
+    );
+    let size = builder.ins().iconst(types::I64, TRY_FRAME_SIZE as i64);
+    let offset = builder.ins().imul(len, size);
+    let frame = builder.ins().iadd(ptr, offset);
+    let handler_imm = builder.ins().iconst(types::I64, handler as i64);
+    builder.ins().store(
+        MemFlagsData::new(),
+        handler_imm,
+        frame,
+        Offset32::new(TRY_FRAME_HANDLER_OFFSET as i32),
+    );
+    let act = act_ptr(builder, abi.vm);
+    let saved_env = load_act(builder, act, ACT_LEXICAL_ENV_OFFSET);
+    builder.ins().store(
+        MemFlagsData::new(),
+        saved_env,
+        frame,
+        Offset32::new(TRY_FRAME_SAVED_ENV_OFFSET as i32),
+    );
+    let env_depth = builder.ins().load(
+        types::I64,
+        MemFlagsData::new(),
+        vm,
+        Offset32::new(VM_ENV_STACK_LEN_OFFSET as i32),
+    );
+    builder.ins().store(
+        MemFlagsData::new(),
+        env_depth,
+        frame,
+        Offset32::new(TRY_FRAME_ENV_DEPTH_OFFSET as i32),
+    );
+    let saved_strict = builder.ins().load(
+        types::I8,
+        MemFlagsData::new(),
+        act,
+        Offset32::new(ACT_STRICT_OFFSET as i32),
+    );
+    builder.ins().store(
+        MemFlagsData::new(),
+        saved_strict,
+        frame,
+        Offset32::new(TRY_FRAME_SAVED_STRICT_OFFSET as i32),
+    );
+    let next = builder.ins().iadd_imm_u(len, 1);
+    builder.ins().store(
+        MemFlagsData::new(),
+        next,
+        vm,
+        Offset32::new(VM_TRY_STACK_LEN_OFFSET as i32),
+    );
+    builder.ins().jump(merge, &[]);
+    builder.switch_to_block(slow);
+    builder.seal_block(slow);
+    let handler_imm = builder.ins().iconst(types::I64, handler as i64);
+    call_helper(
+        builder,
+        helpers,
+        abi,
+        abi.sig_bool,
+        Helper::EnterTry,
+        &[handler_imm],
+    )?;
+    builder.ins().jump(merge, &[]);
+    builder.seal_block(merge);
+    builder.switch_to_block(merge);
+    Ok(())
+}
+
+/// The inline `CoreExitTry` fast path for a handler with no finally: when this
+/// try frame is the only one on the stack and matches, pop it, set the
+/// continuation ip, invalidate leaf verdicts, and continue; otherwise run the
+/// shared control-transfer helper and dispatch on its result.
+#[allow(clippy::too_many_arguments)]
+fn emit_exit_try_fast(
+    builder: &mut FunctionBuilder,
+    helpers: &JitHelpers,
+    abi: &Abi,
+    ip: u32,
+    after: u32,
+    handler: u32,
+    target: u32,
+) -> Result<(), Unsupported> {
+    let vm = ctx_vm_ptr(builder, abi.vm);
+    let has_vm = builder.ins().icmp_imm_u(IntCC::NotEqual, vm, 0);
+    let count = builder.create_block();
+    let top = builder.create_block();
+    let pop = builder.create_block();
+    let slow = builder.create_block();
+    let merge = builder.create_block();
+    builder.ins().brif(has_vm, count, &[], slow, &[]);
+    builder.switch_to_block(count);
+    builder.seal_block(count);
+    let len = builder.ins().load(
+        types::I64,
+        MemFlagsData::new(),
+        vm,
+        Offset32::new(VM_TRY_STACK_LEN_OFFSET as i32),
+    );
+    let single = builder.ins().icmp_imm_u(IntCC::Equal, len, 1);
+    builder.ins().brif(single, top, &[], slow, &[]);
+    builder.switch_to_block(top);
+    builder.seal_block(top);
+    let ptr = builder.ins().load(
+        types::I64,
+        MemFlagsData::new(),
+        vm,
+        Offset32::new(VM_TRY_STACK_PTR_OFFSET as i32),
+    );
+    let frame_handler = builder.ins().load(
+        types::I64,
+        MemFlagsData::new(),
+        ptr,
+        Offset32::new(TRY_FRAME_HANDLER_OFFSET as i32),
+    );
+    let handler_imm = builder.ins().iconst(types::I64, handler as i64);
+    let ours = builder.ins().icmp(IntCC::Equal, frame_handler, handler_imm);
+    builder.ins().brif(ours, pop, &[], slow, &[]);
+    builder.switch_to_block(pop);
+    builder.seal_block(pop);
+    let zero = builder.ins().iconst(types::I64, 0);
+    builder.ins().store(
+        MemFlagsData::new(),
+        zero,
+        vm,
+        Offset32::new(VM_TRY_STACK_LEN_OFFSET as i32),
+    );
+    let act = act_ptr(builder, abi.vm);
+    let after_imm = builder.ins().iconst(types::I64, after as i64);
+    store_act(builder, act, ACT_IP_OFFSET, after_imm);
+    bump_leaf_epoch(builder, abi.vm);
+    builder.ins().jump(merge, &[]);
+    builder.switch_to_block(slow);
+    builder.seal_block(slow);
+    let ip_imm = builder.ins().iconst(types::I64, ip as i64);
+    let after_imm = builder.ins().iconst(types::I64, after as i64);
+    let handler_imm = builder.ins().iconst(types::I64, handler as i64);
+    let result = call_helper(
+        builder,
+        helpers,
+        abi,
+        abi.sig_binary,
+        Helper::ExitTry,
+        &[ip_imm, after_imm, handler_imm],
+    )?;
+    emit_core_control_dispatch(builder, abi, result, target as u64)?;
+    builder.ins().jump(merge, &[]);
+    builder.seal_block(merge);
+    builder.switch_to_block(merge);
+    Ok(())
+}
+
 /// The lifted depth-0 context-slot read: an inline walk of the live capture
 /// context (the mirror of the per-step `emit_context_slot_read`), declining to
 /// the shared env helper for any record the walk cannot serve.
@@ -5433,13 +6109,19 @@ fn emit_context_read(
     abi: &Abi,
     index: u32,
 ) -> Result<ClifValue, Unsupported> {
+    emit_env_slot_read(builder, helpers, abi, index, true, Helper::LoadContext)
+}
+
+fn emit_env_slot_read(
+    builder: &mut FunctionBuilder,
+    helpers: &JitHelpers,
+    abi: &Abi,
+    index: u32,
+    body_context: bool,
+    helper: Helper,
+) -> Result<ClifValue, Unsupported> {
     let value = builder.declare_var(types::I64);
-    let vm = builder.ins().load(
-        types::I64,
-        MemFlagsData::new(),
-        abi.vm,
-        Offset32::new(std::mem::offset_of!(JitCallContext, vm) as i32),
-    );
+    let vm = ctx_vm_ptr(builder, abi.vm);
     let slow = builder.create_block();
     let merge = builder.create_block();
     if !crate::compiler::ctx_walk_enabled() {
@@ -5451,17 +6133,22 @@ fn emit_context_read(
         builder.seal_block(look);
         builder.switch_to_block(look);
         let act = act_ptr(builder, abi.vm);
-        let body = load_act(builder, act, ACT_BODY_CONTEXT_OFFSET);
-        let present = builder.ins().icmp_imm_u(IntCC::NotEqual, body, 0);
-        let probe = builder.create_block();
-        builder.ins().brif(present, probe, &[], slow, &[]);
-        builder.seal_block(probe);
-        builder.switch_to_block(probe);
-        // `body` is a `Gc<EnvRecord>` box pointer; the record begins past the
+        let base = if body_context {
+            let body = load_act(builder, act, ACT_BODY_CONTEXT_OFFSET);
+            let present = builder.ins().icmp_imm_u(IntCC::NotEqual, body, 0);
+            let probe = builder.create_block();
+            builder.ins().brif(present, probe, &[], slow, &[]);
+            builder.seal_block(probe);
+            builder.switch_to_block(probe);
+            body
+        } else {
+            load_act(builder, act, ACT_LEXICAL_ENV_OFFSET)
+        };
+        // `base` is a `Gc<EnvRecord>` box pointer; the record begins past the
         // box header.
         let record = builder
             .ins()
-            .iadd_imm_s(body, runtime::jit::env_record_offset() as i64);
+            .iadd_imm_s(base, runtime::jit::env_record_offset() as i64);
         let tag = builder.ins().load(
             types::I8,
             MemFlagsData::new(),
@@ -5519,14 +6206,7 @@ fn emit_context_read(
     builder.switch_to_block(slow);
     let depth = builder.ins().iconst(types::I64, 0);
     let slot = builder.ins().iconst(types::I64, index as i64);
-    let res = call_helper(
-        builder,
-        helpers,
-        abi,
-        abi.sig_unary,
-        Helper::LoadContext,
-        &[depth, slot],
-    )?;
+    let res = call_helper(builder, helpers, abi, abi.sig_unary, helper, &[depth, slot])?;
     builder.def_var(value, res);
     builder.ins().jump(merge, &[]);
     builder.seal_block(merge);
@@ -9353,6 +10033,31 @@ fn call_numeric_binary(
     let slow = builder.create_block();
     builder.ins().brif(both, merge, &[], slow, &[]);
     builder.switch_to_block(slow);
+    // String concatenation is the common `s += piece` shape: when both
+    // operands are strings, the narrow concat helper is the same path the
+    // per-step emitter takes (no ToPrimitive dispatch in `binary_slow`).
+    if op == Op::Add {
+        let l_str = is_string(builder, lhs);
+        let r_str = is_string(builder, rhs);
+        let both_str = builder.ins().band(l_str, r_str);
+        let concat = builder.create_block();
+        let str_slow = builder.create_block();
+        builder.ins().brif(both_str, concat, &[], str_slow, &[]);
+        builder.switch_to_block(concat);
+        let concat_res = call_helper(
+            builder,
+            helpers,
+            abi,
+            abi.sig_unary,
+            Helper::ConcatStrings,
+            &[lhs, rhs],
+        )?;
+        builder.def_var(result, concat_res);
+        builder.ins().jump(merge, &[]);
+        builder.seal_block(concat);
+        builder.seal_block(str_slow);
+        builder.switch_to_block(str_slow);
+    }
     // Abstract equality against `null`/`undefined` is decided by the tag
     // alone (a nullish operand equals only another nullish operand; no
     // coercion runs), so `x == null` never pays the helper.

@@ -439,6 +439,11 @@ fn rewrite(
                 } else {
                     continue;
                 };
+                // A typed load the lift already proved `Int` is at least as
+                // precise as the whole-body Number fact; keep it.
+                if inst.ty == Type::Int && want == Type::Number {
+                    continue;
+                }
                 if inst.ty != want {
                     inst.ty = want;
                     changed = true;

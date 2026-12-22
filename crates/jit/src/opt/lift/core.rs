@@ -34,6 +34,8 @@
 //! the next core instruction with the post-read stack so the read is not re-run.
 //! `compile_core` verifies every guard carries a `CoreResume` before lowering.
 
+use std::collections::HashMap;
+
 use runtime::ir::isa::{
     CALL_APPLY, CALL_CALL, CALL_DIRECT_EVAL, Inst, NONE, NONE_A, NONE_B, Op as CoreOp,
 };
@@ -44,8 +46,8 @@ use runtime::ir::{
 use syntax::ast::{BinaryOp, UnaryOp, UpdateOp, VarDeclKind};
 
 use super::{
-    Unsupported, binary_op, binary_type, constant, edge_args, emit_frame_load, emit_frame_store,
-    emit_tdz_check, unary_op, unary_type,
+    Unsupported, binary_op, binary_type, constant, edge_args, emit_frame_load,
+    emit_frame_load_typed, emit_frame_store, emit_tdz_check, unary_op, unary_type,
 };
 use crate::opt::builder::Builder;
 use crate::opt::ir::{BlockId, Effects, Function, Imm, Op, Term, Type, ValueId};
@@ -259,6 +261,7 @@ pub(crate) fn lift_core_with_stack(
     let (depths, block_bases, max_stack) =
         stack_depths(&infos, &block_starts, &ends, &terms, &succs, n)?;
     let counter_slots = counter_slots(core, &infos, n)?;
+    let slot_type_facts = slot_type_facts(core, &infos, &block_starts, &ends, &terms, &block_of, n);
 
     let mut func = Function::new();
     if let Some(scope) = scope {
@@ -304,6 +307,7 @@ pub(crate) fn lift_core_with_stack(
                 at,
                 guard_reads,
                 counter_slots[at],
+                &slot_type_facts[bi],
                 &mut arg_base,
                 &mut stack,
             )?;
@@ -321,6 +325,7 @@ pub(crate) fn lift_core_with_stack(
                     scope,
                     &block_of,
                     counter_slots[ti],
+                    &slot_type_facts[bi],
                     &mut arg_base,
                     &mut stack,
                     ti,
@@ -907,7 +912,7 @@ fn analyze_inst(
         }
         CoreOp::ExitTry => {
             let after = target()?;
-            let (handler_index, target) = exit_try_target(core, at, after)?;
+            let (handler_index, target, _leaves) = exit_try_target(core, at, after)?;
             let handler = &core.handlers[handler_index];
             if handler.finally.is_some() && Some(target) == handler.finally {
                 // Leaving a try with a finally runs the finally body, which is
@@ -1370,7 +1375,7 @@ fn exit_try_target(
     core: &CoreBody,
     at: usize,
     after: usize,
-) -> Result<(usize, usize), Unsupported> {
+) -> Result<(usize, usize, bool), Unsupported> {
     let Some((index, handler)) = core
         .handlers
         .iter()
@@ -1386,7 +1391,7 @@ fn exit_try_target(
     } else {
         after
     };
-    Ok((index, target))
+    Ok((index, target, leaves))
 }
 
 /// The static target of a core `FinallyEnd` at `at`: the handler's
@@ -1508,6 +1513,227 @@ fn counter_slots(
         }
     }
     Ok(out)
+}
+
+/// Propagate the guard-proven slot types through the CFG.
+///
+/// A member hoist guard's hit edge proves the checked slots hold Numbers
+/// (`numbers` prim slots) or exact int32s (`int_slots`). Tracking that as a
+/// forward must-analysis keeps the fast copy's frame loads and arithmetic
+/// typed after a guard branch, without letting the general copy's imprecise
+/// stores poison the whole body (which whole-body `narrow` cannot see past).
+fn slot_type_facts(
+    core: &CoreBody,
+    infos: &[Option<InstrInfo>],
+    block_starts: &[usize],
+    ends: &[usize],
+    terms: &[Option<usize>],
+    block_of: &[usize],
+    n: usize,
+) -> Vec<HashMap<usize, Type>> {
+    let nb = block_starts.len();
+    let mut states: Vec<Option<HashMap<usize, Type>>> = vec![None; nb];
+    states[0] = Some(HashMap::new());
+    let mut work = vec![0usize];
+    let mut queued = vec![false; nb];
+    queued[0] = true;
+    while let Some(bi) = work.pop() {
+        queued[bi] = false;
+        let Some(start_state) = states[bi].clone() else {
+            continue;
+        };
+        let mut cur = start_state;
+        let start = block_starts[bi];
+        let end = ends[bi];
+        let emit_end = terms[bi].unwrap_or(end);
+        for &inst in &core.code[start..emit_end] {
+            kill_core_slots(core, inst, &mut cur);
+        }
+        let mut push = |succ: usize, facts: HashMap<usize, Type>| {
+            if succ >= nb {
+                return;
+            }
+            let changed = match &mut states[succ] {
+                None => {
+                    states[succ] = Some(facts);
+                    true
+                }
+                Some(existing) => {
+                    let meet: HashMap<usize, Type> = existing
+                        .iter()
+                        .filter_map(|(&slot, &a)| {
+                            let b = *facts.get(&slot)?;
+                            let ty = match (a, b) {
+                                (Type::Int, Type::Int) => Type::Int,
+                                (Type::Int, Type::Number)
+                                | (Type::Number, Type::Int)
+                                | (Type::Number, Type::Number) => Type::Number,
+                                _ => return None,
+                            };
+                            Some((slot, ty))
+                        })
+                        .collect();
+                    if meet != *existing {
+                        *existing = meet;
+                        true
+                    } else {
+                        false
+                    }
+                }
+            };
+            if changed && !queued[succ] {
+                queued[succ] = true;
+                work.push(succ);
+            }
+        };
+        match terms[bi] {
+            Some(ti) => {
+                let Some(info) = infos[ti].as_ref() else {
+                    continue;
+                };
+                let inst = core.code[ti];
+                match info.flow {
+                    Flow::Jump(target) => push(block_of[target], cur),
+                    Flow::Branch {
+                        target,
+                        fallthrough,
+                    } => {
+                        let mut hit = cur.clone();
+                        apply_guard_facts(core, inst, &mut hit);
+                        // `JumpIfFalse`'s guard jumps to `target` on a miss and
+                        // falls through on a hit; a plain conditional adds no facts.
+                        let is_guard =
+                            inst.op() == CoreOp::JumpIfFalse && matches!(inst.a(), 1 | 2);
+                        if is_guard {
+                            push(block_of[target], cur);
+                            push(block_of[fallthrough], hit);
+                        } else {
+                            push(block_of[target], cur.clone());
+                            push(block_of[fallthrough], cur);
+                        }
+                    }
+                    Flow::Fetch { back, done, .. } => {
+                        push(block_of[back], cur.clone());
+                        push(block_of[done], cur);
+                    }
+                    Flow::Stop => {}
+                    Flow::Next => {
+                        if end < n {
+                            push(block_of[end], cur);
+                        }
+                    }
+                }
+            }
+            None => {
+                if end < n {
+                    push(block_of[end], cur);
+                }
+            }
+        }
+    }
+    states
+        .into_iter()
+        .map(|state| state.unwrap_or_default())
+        .collect()
+}
+
+/// Strengthen `facts` with the types a member hoist guard proves on its hit
+/// edge (`exec::member_guard_holds`).
+fn apply_guard_facts(core: &CoreBody, inst: Inst, facts: &mut HashMap<usize, Type>) {
+    if inst.op() != CoreOp::JumpIfFalse || inst.a() != 1 {
+        return;
+    }
+    let Some(guard) = core.side.member_guards.get(inst.b() as usize) else {
+        return;
+    };
+    let mut set = |slot: usize, ty: Type| {
+        let entry = facts.entry(slot).or_insert(ty);
+        if matches!(
+            (*entry, ty),
+            (Type::Number, Type::Int) | (Type::Int, Type::Number)
+        ) {
+            *entry = Type::Int;
+        }
+    };
+    if guard.numbers {
+        for &slot in &guard.prim_slots {
+            set(slot, Type::Number);
+        }
+    }
+    for &slot in &guard.int_slots {
+        set(slot, Type::Int);
+    }
+}
+
+/// Kill the slot-type facts a core instruction invalidates by writing a frame
+/// slot (or by running user code that can write locals).
+fn kill_core_slots(core: &CoreBody, inst: Inst, facts: &mut HashMap<usize, Type>) {
+    if facts.is_empty() {
+        return;
+    }
+    let remove = |facts: &mut HashMap<usize, Type>, slot: usize| {
+        facts.remove(&slot);
+    };
+    match inst.op() {
+        CoreOp::StoreLocal | CoreOp::InitLocal | CoreOp::IncLocal | CoreOp::IncDec => {
+            remove(facts, inst.b() as usize);
+        }
+        CoreOp::FastLoopBind | CoreOp::FastLoopStore => {
+            if let Some(var) = core.side.loop_vars.get(inst.imm() as usize)
+                && let FastLoopVar::Slot(slot) = var
+            {
+                remove(facts, *slot);
+            }
+            if inst.op() == CoreOp::FastLoopStore && inst.b() != NONE_B {
+                remove(facts, inst.b() as usize);
+            }
+        }
+        CoreOp::FastLoopHead => {
+            if let Some(head) = core.side.loop_heads.get(inst.imm() as usize)
+                && let FastLoopVar::Slot(slot) = head.var
+            {
+                remove(facts, slot);
+            }
+        }
+        CoreOp::ForInBind | CoreOp::ForOfBind => match inst.a() {
+            0 => remove(facts, inst.b() as usize),
+            2 => facts.clear(),
+            _ => {}
+        },
+        CoreOp::Destructure | CoreOp::EnterWith => facts.clear(),
+        CoreOp::CreateClosure => {
+            if let Some(ClosureSite::Declaration {
+                frame_slot: Some(slot),
+                ..
+            }) = core.side.closures.get(inst.imm() as usize)
+            {
+                remove(facts, *slot);
+            }
+        }
+        CoreOp::Call | CoreOp::TailCall => {
+            if inst.imm() == CALL_DIRECT_EVAL {
+                facts.clear();
+            }
+        }
+        CoreOp::RunRegBody => {
+            if let Some(ops) = core.side.reg_bodies.get(inst.imm() as usize) {
+                for op in ops.iter() {
+                    let slot = match op {
+                        LeafOp::StoreReg { slot, .. }
+                        | LeafOp::BinStoreReg { slot, .. }
+                        | LeafOp::BinStoreNum { slot, .. }
+                        | LeafOp::BinStoreInt { slot, .. }
+                        | LeafOp::UpdateReg { slot, .. } => Some(*slot),
+                        _ => None,
+                    };
+                    if let Some(slot) = slot {
+                        remove(facts, slot);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 fn emit_const_value(
@@ -1837,11 +2063,13 @@ fn emit_core_inst(
     at: usize,
     guard_reads: bool,
     counter: Option<usize>,
+    slot_types: &HashMap<usize, Type>,
     arg_base: &mut Option<usize>,
     stack: &mut Vec<ValueId>,
 ) -> Result<(), Unsupported> {
     let pop = |stack: &mut Vec<ValueId>| stack.pop().ok_or(Unsupported::Stack);
     let tdz_slot = |slot: usize| tdz_slot(scope, slot);
+    let slot_type = |slot: usize| slot_types.get(&slot).copied().unwrap_or(Type::Unknown);
     match inst.op() {
         CoreOp::Const => {
             let value = core
@@ -1872,7 +2100,7 @@ fn emit_core_inst(
             if tdz_slot(slot) {
                 emit_tdz_check(builder, block, slot);
             }
-            stack.push(emit_frame_load(builder, block, slot));
+            stack.push(emit_frame_load_typed(builder, block, slot, slot_type(slot)));
         }
         CoreOp::StoreLocal => {
             let value = pop(stack)?;
@@ -1896,12 +2124,20 @@ fn emit_core_inst(
             if tdz_slot(slot) {
                 emit_tdz_check(builder, block, slot);
             }
-            let old = emit_frame_load(builder, block, slot);
+            let old = emit_frame_load_typed(builder, block, slot, slot_type(slot));
+            let ty = if matches!(
+                builder.func().value_type(old),
+                Type::Number | Type::Int | Type::Float
+            ) {
+                Type::Number
+            } else {
+                Type::Unknown
+            };
             let new = builder.emit(
                 block,
                 Op::UpdateValue,
                 &[old],
-                Type::Unknown,
+                ty,
                 Op::UpdateValue.default_effects(),
                 Imm::Int(update as i32),
             );
@@ -2525,12 +2761,20 @@ fn emit_core_inst(
             };
             let prefix = inst.a() & 2 != 0;
             let old = pop(stack)?;
+            let ty = if matches!(
+                builder.func().value_type(old),
+                Type::Number | Type::Int | Type::Float
+            ) {
+                Type::Number
+            } else {
+                Type::Unknown
+            };
             if prefix {
                 let new = builder.emit(
                     block,
                     Op::UpdateValue,
                     &[old],
-                    Type::Unknown,
+                    ty,
                     Op::UpdateValue.default_effects(),
                     Imm::Int(update as i32),
                 );
@@ -3442,7 +3686,7 @@ fn emit_core_inst(
                 .reg_bodies
                 .get(inst.imm() as usize)
                 .ok_or(Unsupported::Malformed("core register body out of range"))?;
-            emit_core_reg_body(builder, block, ops.as_ref(), counter)?;
+            emit_core_reg_body(builder, block, ops.as_ref(), counter, Some(slot_types))?;
         }
         other => return Err(bail(other)),
     }
@@ -3460,6 +3704,7 @@ fn emit_core_reg_body(
     block: BlockId,
     ops: &[LeafOp],
     counter: Option<usize>,
+    slot_types: Option<&HashMap<usize, Type>>,
 ) -> Result<(), Unsupported> {
     let mut acc = builder.emit(
         block,
@@ -3519,7 +3764,9 @@ fn emit_core_reg_body(
                     Imm::None,
                 )
             }
-            _ => super::emit_leaf_op(builder, block, op, acc, counter, &mut spill, None)?,
+            _ => super::emit_leaf_op(
+                builder, block, op, acc, counter, &mut spill, None, slot_types,
+            )?,
         };
     }
     if !spill.is_empty() {
@@ -3565,12 +3812,14 @@ fn emit_core_term(
     scope: Option<&ScopeInfo>,
     block_of: &[usize],
     counter: Option<usize>,
+    slot_types: &HashMap<usize, Type>,
     arg_base: &mut Option<usize>,
     stack: &mut Vec<ValueId>,
     at: usize,
 ) -> Result<(), Unsupported> {
     let pop = |stack: &mut Vec<ValueId>| stack.pop().ok_or(Unsupported::Stack);
     let tdz_slot = |slot: usize| tdz_slot(scope, slot);
+    let slot_type = |slot: usize| slot_types.get(&slot).copied().unwrap_or(Type::Unknown);
     match inst.op() {
         CoreOp::Jump => {
             let target = block_of[inst.jump_target(at)] as BlockId;
@@ -3614,7 +3863,7 @@ fn emit_core_term(
         }
         CoreOp::ExitTry => {
             let after = inst.jump_target(at);
-            let (handler_index, target) = exit_try_target(core, at, after)?;
+            let (handler_index, target, leaves) = exit_try_target(core, at, after)?;
             let handler = &core.handlers[handler_index];
             if handler.finally.is_some() && Some(target) == handler.finally {
                 emit_core_interp(builder, block, at, stack);
@@ -3623,6 +3872,7 @@ fn emit_core_term(
             if !stack.is_empty() {
                 return Err(core_refusal("exit-try-stack"));
             }
+            let fast_exit = handler.finally.is_none() && leaves;
             let handler = handler_index;
             let target_block = block_of[target] as BlockId;
             builder.emit_void(
@@ -3635,6 +3885,7 @@ fn emit_core_term(
                     after: after as u32,
                     handler: handler as u32,
                     target: target as u32,
+                    fast_exit,
                 },
             );
             let args = edge_args(builder.func(), target_block, stack);
@@ -4116,12 +4367,20 @@ fn emit_core_term(
             } else {
                 UpdateOp::Decrement
             };
-            let increment = |builder: &mut Builder<'_>, old: ValueId| {
+            // The accumulator-path counter is a raw f64 in the interpreter and
+            // is gated to Numbers, so its lifted frame model is Number-typed:
+            // the increment and test lower to bare f64 operations.
+            let counter_ty = if matches!(head.var, FastLoopVar::Counter) {
+                Type::Number
+            } else {
+                Type::Unknown
+            };
+            let increment = |builder: &mut Builder<'_>, old: ValueId, ty: Type| {
                 builder.emit(
                     block,
                     Op::UpdateValue,
                     &[old],
-                    Type::Unknown,
+                    ty,
                     Op::UpdateValue.default_effects(),
                     Imm::Int(update as i32),
                 )
@@ -4141,21 +4400,29 @@ fn emit_core_term(
                 FastLoopVar::Counter => {
                     let slot =
                         counter.ok_or(Unsupported::Malformed("core loop counter missing"))?;
-                    let old = emit_frame_load(builder, block, slot);
-                    let new = increment(builder, old);
+                    let old = emit_frame_load_typed(builder, block, slot, Type::Number);
+                    let new = increment(builder, old, Type::Number);
                     emit_frame_store(builder, block, slot, new);
                 }
                 FastLoopVar::Slot(slot) => {
                     if tdz_slot(slot) {
                         emit_tdz_check(builder, block, slot);
                     }
-                    let old = emit_frame_load(builder, block, slot);
-                    let new = increment(builder, old);
+                    let old = emit_frame_load_typed(builder, block, slot, slot_type(slot));
+                    let ty = if matches!(
+                        builder.func().value_type(old),
+                        Type::Number | Type::Int | Type::Float
+                    ) {
+                        Type::Number
+                    } else {
+                        Type::Unknown
+                    };
+                    let new = increment(builder, old, ty);
                     emit_frame_store(builder, block, slot, new);
                 }
                 FastLoopVar::Global(name) => {
                     let old = load_global(builder, name);
-                    let new = increment(builder, old);
+                    let new = increment(builder, old, Type::Unknown);
                     builder.emit_void(
                         block,
                         Op::GlobalStore,
@@ -4170,13 +4437,13 @@ fn emit_core_term(
                 FastLoopVar::Counter => {
                     let slot =
                         counter.ok_or(Unsupported::Malformed("core loop counter missing"))?;
-                    emit_frame_load(builder, block, slot)
+                    emit_frame_load_typed(builder, block, slot, counter_ty)
                 }
                 FastLoopVar::Slot(slot) => {
                     if tdz_slot(slot) {
                         emit_tdz_check(builder, block, slot);
                     }
-                    emit_frame_load(builder, block, slot)
+                    emit_frame_load_typed(builder, block, slot, slot_type(slot))
                 }
                 FastLoopVar::Global(name) => load_global(builder, name),
             };
@@ -4193,7 +4460,7 @@ fn emit_core_term(
                     if tdz_slot(slot) {
                         emit_tdz_check(builder, block, slot);
                     }
-                    emit_frame_load(builder, block, slot)
+                    emit_frame_load_typed(builder, block, slot, slot_type(slot))
                 }
                 RelLimit::Global(name) => load_global(builder, name),
             };

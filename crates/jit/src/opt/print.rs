@@ -111,7 +111,8 @@ fn imm_suffix(imm: &Imm) -> String {
             after,
             handler,
             target,
-        } => format!(" try_ip{ip} after{after} h{handler} target{target}"),
+            fast_exit,
+        } => format!(" try_ip{ip} after{after} h{handler} target{target} fast{fast_exit}"),
         Imm::CoreTryEnd { ip, target } => format!(" tryend_ip{ip} target{target}"),
         Imm::CoreSuspend { ip, mode } => format!(" suspend_ip{ip} mode{mode}"),
     }

@@ -2315,6 +2315,12 @@ pub struct CompiledBody {
     /// per-run context snapshots the realm's intrinsic identity bits only for
     /// such bodies.
     pub has_call_intrinsic: bool,
+    /// Whether the body contains a direct-eval call. Such a call can introduce
+    /// dynamic bindings into the running environment, so a compiled body's
+    /// global-value cell fast path (gated on `globals_unshadowed`) must stay
+    /// off; a pushed lexical/per-iteration env only binds statically resolved
+    /// names and cannot shadow an `IdentLoad`.
+    pub has_direct_eval: bool,
     /// The body's maximum value-stack depth above its entry stack pointer, in
     /// slots (see [`max_stack_usage`]). Computed once at compile time so the
     /// JIT can size its working area and the interpreter can bound an

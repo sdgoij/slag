@@ -18,7 +18,7 @@
 //! only removes a type annotation, and a pruned guard is one no type-sensitive
 //! op reads that annotation from.
 
-use crate::opt::ir::{Function, Inst, Op, Term, Type, ValueId};
+use crate::opt::ir::{BlockId, Function, Inst, Op, Term, Type, ValueId};
 
 /// Whether an op reads its operand's *type* to choose a cheaper lowering.
 ///
@@ -52,10 +52,6 @@ fn is_certain_concat(inst: &Inst, is_string: &[bool]) -> bool {
 /// changed.
 pub fn run(func: &mut Function) -> bool {
     let n = func.value_count() as usize;
-    // A value is "kept" when some use reads its type: a type-sensitive op, a
-    // slot store (narrow's numeric-slot proof feeds on it), or an edge argument
-    // (the value may be consumed type-sensitively in the target block).
-    let mut keep = vec![false; n];
     // Which values are certainly strings at runtime: a `String`-typed value, or
     // the result of an `Add` that is itself a concatenation. Propagated to a
     // fixed point because a concatenation chains — `a + ":" + b`'s second
@@ -85,6 +81,9 @@ pub fn run(func: &mut Function) -> bool {
             break;
         }
     }
+    let mut needed = vec![false; n];
+    // A value is needed when some use reads its type: a type-sensitive op or a
+    // slot store (narrow's numeric-slot proof feeds on it).
     for b in 0..func.block_count() as u32 {
         let block = func.block(b);
         for inst in &block.insts {
@@ -92,26 +91,51 @@ pub fn run(func: &mut Function) -> bool {
                 || inst.op == Op::FrameStore
             {
                 for &a in &inst.args {
-                    keep[a as usize] = true;
+                    needed[a as usize] = true;
                 }
             }
         }
-        match block.term.as_ref() {
-            Some(Term::Jump { args, .. }) => {
-                for &a in args {
-                    keep[a as usize] = true;
+    }
+    // Flow "needed" backwards through block parameters: a value passed as an
+    // edge argument is needed only when the parameter it binds is needed. A
+    // parameter that only feeds a call or a return does not read the guard's
+    // type annotation, so the guard feeding it can be dropped too (keeping
+    // every edge argument was why a cold-path guard behind a branch-and-join
+    // kept a deopt site alive for the whole body).
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for b in 0..func.block_count() as u32 {
+            let block = func.block(b);
+            let Some(term) = block.term.as_ref() else {
+                continue;
+            };
+            let mut propagate = |target: BlockId, args: &[ValueId]| {
+                let params = &func.block(target).params;
+                for (i, &arg) in args.iter().enumerate() {
+                    if let Some(&param) = params.get(i)
+                        && needed[param as usize]
+                        && !needed[arg as usize]
+                    {
+                        needed[arg as usize] = true;
+                        changed = true;
+                    }
                 }
-            }
-            Some(Term::Branch {
-                then_args,
-                else_args,
-                ..
-            }) => {
-                for &a in then_args.iter().chain(else_args) {
-                    keep[a as usize] = true;
+            };
+            match term {
+                Term::Jump { target, args } => propagate(*target, args),
+                Term::Branch {
+                    then_block,
+                    then_args,
+                    else_block,
+                    else_args,
+                    ..
+                } => {
+                    propagate(*then_block, then_args);
+                    propagate(*else_block, else_args);
                 }
+                _ => {}
             }
-            _ => {}
         }
     }
 
@@ -126,7 +150,7 @@ pub fn run(func: &mut Function) -> bool {
                 continue;
             }
             let Some(r) = inst.result else { continue };
-            if keep[r as usize] {
+            if needed[r as usize] {
                 continue;
             }
             let Some(&operand) = inst.args.first() else {
@@ -500,6 +524,104 @@ mod tests {
         // An `Add` whose other operand is not known to be a string can still
         // lower to tag-free arithmetic, so the guard pays there.
         let mut func = body_add(false);
+        assert!(!run(&mut func));
+        assert_eq!(guards(&func), 1);
+    }
+
+    /// A guard result passed through a diamond through block parameters into
+    /// `consumer` at the join block.
+    fn body_via_block_params(consumer: Op) -> Function {
+        let mut func = Function::new();
+        let entry = func.entry();
+        let join;
+        {
+            let mut b = Builder::new(&mut func);
+            let obj = b.emit(
+                entry,
+                Op::FrameLoad,
+                &[],
+                Type::Object,
+                Effects::read(crate::opt::ir::Heap::Slots),
+                Imm::Slot(0),
+            );
+            let read = b.emit(
+                entry,
+                Op::MemberGuard,
+                &[obj, obj],
+                Type::Unknown,
+                Effects::call(),
+                Imm::None,
+            );
+            let guarded = b.emit(
+                entry,
+                Op::GuardType,
+                &[read, read],
+                Type::Number,
+                Effects::pure(),
+                Imm::Int(1),
+            );
+            let cond = b.emit(
+                entry,
+                Op::Const,
+                &[],
+                Type::Bool,
+                Effects::pure(),
+                Imm::Bool(true),
+            );
+            let left = b.block();
+            let right = b.block();
+            let p_left = b.param(left, Type::Number);
+            let p_right = b.param(right, Type::Number);
+            join = b.block();
+            let joined = b.param(join, Type::Number);
+            b.term(
+                entry,
+                Term::Branch {
+                    cond,
+                    then_block: left,
+                    then_args: vec![guarded],
+                    else_block: right,
+                    else_args: vec![guarded],
+                },
+            );
+            b.term(
+                left,
+                Term::Jump {
+                    target: join,
+                    args: vec![p_left],
+                },
+            );
+            b.term(
+                right,
+                Term::Jump {
+                    target: join,
+                    args: vec![p_right],
+                },
+            );
+            let out = b.emit(
+                join,
+                consumer,
+                &[joined, joined],
+                Type::Number,
+                Effects::call(),
+                Imm::None,
+            );
+            b.term(join, Term::Return(Some(out)));
+        }
+        func
+    }
+
+    #[test]
+    fn drops_a_guard_whose_block_param_only_feeds_a_call() {
+        let mut func = body_via_block_params(Op::Call);
+        assert!(run(&mut func));
+        assert_eq!(crate::opt::verify::verify(&func), Ok(()));
+        assert_eq!(guards(&func), 0);
+    }
+
+    #[test]
+    fn keeps_a_guard_whose_block_param_feeds_an_add() {
+        let mut func = body_via_block_params(Op::Add);
         assert!(!run(&mut func));
         assert_eq!(guards(&func), 1);
     }

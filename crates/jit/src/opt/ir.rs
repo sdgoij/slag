@@ -291,6 +291,9 @@ pub enum Imm {
         after: u32,
         handler: u32,
         target: u32,
+        /// The exit leaves a no-finally handler whose only frame is the top of
+        /// the try stack, so the lowering may pop it inline.
+        fast_exit: bool,
     },
     /// A core `Op::FinallyEnd`: `ip` the core continuation and `target` the
     /// statically expected resume target (the handler's `finally_end`).
@@ -382,14 +385,16 @@ impl PartialEq for Imm {
                     after: a1,
                     handler: h1,
                     target: t1,
+                    fast_exit: f1,
                 },
                 Imm::CoreTry {
                     ip: i2,
                     after: a2,
                     handler: h2,
                     target: t2,
+                    fast_exit: f2,
                 },
-            ) => i1 == i2 && a1 == a2 && h1 == h2 && t1 == t2,
+            ) => i1 == i2 && a1 == a2 && h1 == h2 && t1 == t2 && f1 == f2,
             (Imm::CoreTryEnd { ip: i1, target: t1 }, Imm::CoreTryEnd { ip: i2, target: t2 }) => {
                 i1 == i2 && t1 == t2
             }

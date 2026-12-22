@@ -1017,6 +1017,7 @@ pub(crate) fn handler_carrier(
         is_script: false,
         has_call_apply: false,
         has_call_intrinsic: false,
+        has_direct_eval: false,
         max_stack: 0,
         nested_gate: std::cell::Cell::new(None),
         construct_gate: std::cell::Cell::new(None),

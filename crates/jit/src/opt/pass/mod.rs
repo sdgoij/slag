@@ -90,7 +90,7 @@ pub fn run(
     // therefore run after both so it can materialize each promoted slot on the
     // guard's deopt path.
     let guarded = guard_enabled() && guard::run(func);
-    let promoted = mem2reg_enabled() && promote_frame_slots(func);
+    let promoted = mem2reg_enabled() && promote_frame_slots(func, false);
     // `promote_frame_slots` rewrites the body into block parameters, a form the
     // first `narrow` could not see: a loop accumulator only becomes a param
     // *after* the lattice was solved, so its bit op was typed `Number` and is
@@ -211,15 +211,24 @@ fn edge_args(func: &Function, from: BlockId) -> Vec<(BlockId, Vec<ValueId>)> {
 /// (`.notes/archive/perf/opt-per-op-overhead.md` §8). A promoted slot must also never hold a
 /// heap value: a frame slot is a GC root, so promoting a heap value into an
 /// untraced register would unroot it.
-fn promote_frame_slots(func: &mut Function) -> bool {
+fn promote_frame_slots(func: &mut Function, seeded: bool) -> bool {
     if !slots_unobserved(func) {
         return false;
     }
-    let allowed = non_heap_slots(func);
+    let mut allowed = non_heap_slots(func);
+    if seeded {
+        // The caller's slots (parameters, `this`, `arguments`) carry values the
+        // body did not initialize; only body-local slots may start `undefined`.
+        allowed.retain(|slot| !func.is_extern_slot(*slot));
+    }
     if allowed.is_empty() {
         return false;
     }
-    mem2reg::run_restricted(func, &allowed)
+    if seeded {
+        mem2reg::run_restricted_seeded(func, &allowed)
+    } else {
+        mem2reg::run_restricted(func, &allowed)
+    }
 }
 
 /// Whether the body's frame is invisible to everything but its own
@@ -297,7 +306,13 @@ pub(crate) fn run_core(func: &mut Function) -> bool {
     let folded = fold::run(func);
     let narrowed = narrow::run(func);
     let guarded = guard_enabled() && guard::run(func);
-    let promoted = mem2reg_enabled() && promote_frame_slots(func);
+    // The core lift's local frame slots start `undefined` and its hoist guards
+    // may read them before the body's first store; seed those slots so the
+    // promotion is not blocked by the guard's pre-loop read.
+    let promoted = mem2reg_enabled() && promote_frame_slots(func, true);
+    // Promote numeric loop-carried slots inside a single loop even when a
+    // sibling cold copy stores a non-numeric value into the same slot.
+    let loop_promoted = mem2reg_enabled() && mem2reg::run_loop_slots(func);
     let renarrowed = renarrow_enabled() && narrow::run(func);
     let cse = cse::run(func);
     let licm = licm::run(func);
@@ -314,6 +329,7 @@ pub(crate) fn run_core(func: &mut Function) -> bool {
         || narrowed
         || guarded
         || promoted
+        || loop_promoted
         || renarrowed
         || cse
         || licm

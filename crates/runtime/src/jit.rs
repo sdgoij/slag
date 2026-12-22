@@ -283,6 +283,10 @@ pub struct CertifiedBodyEntry {
 struct CertifiedVerdict {
     info: CertifiedInlineInfo,
     body: Option<std::rc::Rc<CompiledBody>>,
+    /// The refusal may clear once the callee compiles (a core-JIT body still
+    /// deferred by work admission, or one that will rebuild guard-free after
+    /// its first deopt). The probe must not cache this as a stable rejection.
+    transient: bool,
 }
 
 impl CertifiedVerdict {
@@ -290,6 +294,15 @@ impl CertifiedVerdict {
         Self {
             info: CertifiedInlineInfo::empty(),
             body: None,
+            transient: false,
+        }
+    }
+
+    fn transient_empty() -> Self {
+        Self {
+            info: CertifiedInlineInfo::empty(),
+            body: None,
+            transient: true,
         }
     }
 }
@@ -579,6 +592,15 @@ pub const VM_TRY_STACK_LEN_OFFSET: usize = std::mem::offset_of!(Vm, try_stack) +
 /// records at entry and the `ip` an exit leaves behind.
 pub const VM_TRY_STACK_PTR_OFFSET: usize = std::mem::offset_of!(Vm, try_stack) + VEC_PTR_OFFSET;
 pub const VM_TRY_STACK_CAP_OFFSET: usize = std::mem::offset_of!(Vm, try_stack) + VEC_CAP_OFFSET;
+/// The statement-list completion stack (`Vm::list_stack`) cursor and the
+/// layout of one `(Value, bool)` save entry, for the compiled inline
+/// `CompletionListBegin`/`CompletionListEnd` fast paths.
+pub const VM_LIST_STACK_PTR_OFFSET: usize = std::mem::offset_of!(Vm, list_stack) + VEC_PTR_OFFSET;
+pub const VM_LIST_STACK_CAP_OFFSET: usize = std::mem::offset_of!(Vm, list_stack) + VEC_CAP_OFFSET;
+pub const VM_LIST_STACK_LEN_OFFSET: usize = std::mem::offset_of!(Vm, list_stack) + VEC_LEN_OFFSET;
+pub const LIST_STACK_ENTRY_SIZE: usize = std::mem::size_of::<(Value, bool)>();
+pub const LIST_STACK_VALUE_OFFSET: usize = std::mem::offset_of!((Value, bool), 0);
+pub const LIST_STACK_EMPTY_OFFSET: usize = std::mem::offset_of!((Value, bool), 1);
 pub const ACT_LEXICAL_ENV_OFFSET: usize = std::mem::offset_of!(Activation, lexical_env);
 pub const ACT_STRICT_OFFSET: usize = std::mem::offset_of!(Activation, strict);
 pub const ACT_BODY_CONTEXT_OFFSET: usize = std::mem::offset_of!(Activation, body_context);
@@ -5229,16 +5251,17 @@ extern "C" fn leaf_call_fill(
 }
 
 /// The compiled `LoadIdent`/global-cell gate for a body run on this Vm. The
-/// core interpreter's gate is `body.env_constant && unshadowed`, while the
-/// Step tier relies on its body-shape exclusion; under the core-JIT seam the
-/// shared inline/nested lanes must use the same folded gate as
-/// [`run_core_jit_body`] so a body that can push a shadowing env mid-run
-/// never takes the cell fast path.
+/// core interpreter's gate is `body.env_constant && unshadowed`, because its
+/// run-entry flag can go stale when a body pushes envs mid-run; for compiled
+/// code the only way an `IdentLoad` name can be shadowed mid-run is a dynamic
+/// scope (`with`, which the lift refuses) or a direct eval introducing a
+/// binding, so a lexical/block/per-iteration env (which binds only names the
+/// compiler resolved statically to slots) does not disqualify the chain.
 #[inline]
 pub(crate) fn globals_unshadowed_for(body: &CompiledBody, environment: crate::env::EnvRef) -> bool {
     let unshadowed = Vm::global_reads_are_unshadowed(environment, &body.ident_names);
     if crate::ir::core_jit_active() {
-        body.env_constant && unshadowed
+        unshadowed && !body.has_direct_eval
     } else {
         unshadowed
     }
@@ -5278,6 +5301,20 @@ fn certified_verdict(agent: &mut Agent, function: &crux::function::Function) -> 
     }
     let info_ptr = lookup_info_for(agent, hook, &ir, depth > 0);
     if info_ptr.is_null() {
+        // Under the core-JIT seam the compiled-body fast pointer is the core
+        // lane's `jit_info`, not the Step one (`CompiledBody::jit_info` stays
+        // `1` to keep Step code off these bodies). A `0` mark means the body
+        // is merely below its work-admission threshold: the verdict is
+        // transient, so the call-site record must re-probe later instead of
+        // caching "never certified".
+        if crate::ir::core_jit_active()
+            && ir
+                .core_body
+                .get_ref()
+                .is_some_and(|core| core.jit_info.get() == 0)
+        {
+            return CertifiedVerdict::transient_empty();
+        }
         return CertifiedVerdict::empty();
     }
     // SAFETY: `lookup_info` returned the cache's live entry.
@@ -5318,6 +5355,7 @@ fn certified_verdict(agent: &mut Agent, function: &crux::function::Function) -> 
     CertifiedVerdict {
         info,
         body: Some(ir),
+        transient: false,
     }
 }
 
@@ -5412,6 +5450,7 @@ extern "C" fn leaf_call_probe(
     // to the certified helper without re-deriving it. S3-A: the compiled body
     // the verdict was derived from is cached alongside it in the side table.
     let verdict = certified_verdict(agent, &function);
+    let transient = verdict.transient;
     let environment = callee_environment(agent, &function);
     store_certified(
         agent,
@@ -5421,6 +5460,15 @@ extern "C" fn leaf_call_probe(
         verdict,
         environment,
     );
+    if transient {
+        // The certified verdict is not settled yet (the core-JIT callee is
+        // still deferred or will recompile guard-free after a deopt). Clear
+        // the record so the next call re-probes; caching an empty certified
+        // slot with a matching identity would otherwise pin the site to
+        // `call_slow` for the body's whole life.
+        *cache_entry = LeafCallRecord::empty();
+        reject!("certified-transient");
+    }
     let Some(entry) = agent.leaf_lookup(function.id()) else {
         reject!("leaf-lookup-miss")
     };
@@ -5454,7 +5502,14 @@ extern "C" fn leaf_call_probe(
         // reuse "not inlineable" forever and the threshold could never be
         // reached — the reason every straight-line leaf call stayed on
         // `call_slow`.
-        if ir.jit_info.get() != 1 {
+        let refused = if crate::ir::core_jit_active() {
+            ir.core_body
+                .get_ref()
+                .is_some_and(|core| core.jit_info.get() == 1)
+        } else {
+            ir.jit_info.get() == 1
+        };
+        if !refused {
             *cache_entry = LeafCallRecord::empty();
         }
         reject!("no-compiled-code");
@@ -9533,12 +9588,16 @@ extern "C" fn pop_var_reference(ctx: *mut c_void) -> u64 {
 
 /// The lowered core body whose compiled machine code is running this helper.
 /// The `CompiledBody` stays alive (and traces the cached `CoreBody`) for the
-/// whole call, so the cloned `Rc` is always valid.
-fn core_tables(ctx: &JitCallContext) -> Option<std::rc::Rc<crate::ir::CoreBody>> {
+/// whole call, so a borrowed reference is always valid and costs no `Rc`
+/// refcount traffic on the hot helper path.
+fn core_tables(ctx: &JitCallContext) -> Option<&'static crate::ir::CoreBody> {
     // SAFETY: `ctx.body` points at the `CompiledBody` the runtime borrowed for
-    // the duration of this compiled call.
-    let body = unsafe { &*ctx.body };
-    body.core_body.get()
+    // the duration of this compiled call, and the body's cached core body is
+    // filled once and never replaced: it outlives the synchronous helper call
+    // (the JIT cache holds the code's `Rc<CoreBody>` too), so borrowing it
+    // costs no `Rc` refcount traffic on the hot helper path.
+    let body: &'static crate::ir::CompiledBody = unsafe { &*ctx.body };
+    body.core_body.get_ref().map(|core| core.as_ref())
 }
 
 extern "C" fn core_object_fast(ctx: *mut c_void, site: u64, sp: u64) -> u64 {
@@ -11056,12 +11115,14 @@ pub(crate) fn run_core_jit_body(
     let entry: JitEntry = unsafe { std::mem::transmute(info.entry) };
     let global = vm.global_object(agent)?;
     // The core interpreter gates its global-cell fast path on BOTH
-    // `env_constant` and the unshadowed-chain verdict (an env-changing body
-    // can push a shadowing block/catch env mid-run). Fold `env_constant` into
-    // the context flag here so every lowered helper/op shares one gate.
-    let globals_unshadowed = body.env_constant && {
+    // `env_constant` and the unshadowed-chain verdict, because its run-entry
+    // flag can go stale when a body pushes envs mid-run. A compiled body can
+    // only be shadowed mid-run by a dynamic scope (`with`, refused by the
+    // lift) or a direct eval, so the shared compiled gate keeps the fast path
+    // for lexical/per-iteration env bodies.
+    let globals_unshadowed = {
         let current = agent.running_context()?.lexical_environment;
-        Vm::global_reads_are_unshadowed(current, &body.ident_names)
+        globals_unshadowed_for(body, current)
     };
     let self_ok = body.self_call_eligible();
     let realm = RealmSnapshot::capture(agent);
@@ -12089,6 +12150,7 @@ mod tests {
             is_script: false,
             has_call_apply: false,
             has_call_intrinsic: false,
+            has_direct_eval: false,
             max_stack,
             nested_gate: std::cell::Cell::new(None),
             construct_gate: std::cell::Cell::new(None),
