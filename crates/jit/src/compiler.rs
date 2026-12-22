@@ -207,6 +207,18 @@ impl JitEngine {
         helpers: &JitHelpers,
     ) -> Option<Compiled> {
         CURRENT_BODY_SITE.store(body.body_site, std::sync::atomic::Ordering::Relaxed);
+        let max_insts = crate::core_jit_max_insts();
+        if max_insts > 0 && core.code.len() > max_insts {
+            crate::core_jit_log_reason("too-large", core.code.len());
+            if dump_wanted() {
+                eprintln!(
+                    "core-jit skip: body too large ({} instructions > {})",
+                    core.code.len(),
+                    max_insts
+                );
+            }
+            return None;
+        }
         let (mut ir, max_stack) = match crate::opt::lift::lift_core_with_stack(core, body) {
             Ok(lifted) => lifted,
             Err(reason) => {

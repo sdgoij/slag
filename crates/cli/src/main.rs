@@ -814,11 +814,14 @@ fn dump_jit_diagnostics(context: &Context) {
     jit::dump_feedback_summary();
     // The call-path lane census (`SLAG_CALL_CENSUS`); inert unless set.
     runtime::jit::dump_call_census();
+    // The M4-C core-JIT summary (`SLAG_CORE_JIT_STATS`); inert unless set.
+    runtime::jit::dump_core_jit_stats();
 }
 
 #[cfg(not(feature = "jit"))]
 fn dump_jit_diagnostics(_context: &Context) {
     runtime::jit::dump_call_census();
+    runtime::jit::dump_core_jit_stats();
 }
 
 fn finish_gc_trace() {
@@ -1172,6 +1175,8 @@ fn run_corpus(dir: &std::path::Path, jit: bool, options: &Options) -> Result<(),
     // The per-compiled-body self-time profile (`SLAG_BODY_STATS`); inert
     // unless set.
     runtime::jit::dump_body_stats();
+    // The M4-C core-JIT summary (`SLAG_CORE_JIT_STATS`); inert unless set.
+    runtime::jit::dump_core_jit_stats();
     // The I5a call-site probe runs in the INTERPRETER (`--jitless`), so it dumps
     // in either mode; inert unless `SLAG_FEEDBACK` is set.
     jit::dump_feedback_summary();

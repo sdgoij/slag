@@ -1084,6 +1084,131 @@ static JIT_REFUSED_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 /// How many bodies the compiled-body cache evicted.
 static JIT_EVICTED_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// M4-C core-JIT diagnostic counters: compiled/refused bodies, deferred
+/// admission consults, budget declines, cache evictions/retirements and total
+/// compile time/units (the latter feeds the adaptive cost estimate).
+static CORE_JIT_COMPILED_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CORE_JIT_REFUSED_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CORE_JIT_DEFERRED_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CORE_JIT_BUDGET_DECLINED_COUNT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static CORE_JIT_EVICTED_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CORE_JIT_COMPILE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CORE_JIT_COMPILE_UNITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Start of the process-wide core-JIT compile budget window. Initialized when
+/// the JIT is installed (or on the first admission consult in a harness that
+/// builds the cache directly), so compile share is measured against elapsed
+/// wall time rather than a short slice.
+static CORE_JIT_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+/// Start the core-JIT compile-budget clock (idempotent).
+pub fn init_core_jit_clock() {
+    let _ = CORE_JIT_START.get_or_init(std::time::Instant::now);
+}
+
+// A narrow test override for the core-JIT admission gate: when set, the work
+// threshold is exactly this value and the compile budget is bypassed, so a
+// test can exercise admission/crossing deterministically without depending on
+// ambient compile time.
+thread_local! {
+    static CORE_JIT_ADMISSION_OVERRIDE: std::cell::Cell<Option<u32>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Set (or clear) the per-thread admission override; see
+/// [`CORE_JIT_ADMISSION_OVERRIDE`].
+#[doc(hidden)]
+pub fn force_core_jit_work_threshold_for_tests(threshold: Option<u32>) {
+    CORE_JIT_ADMISSION_OVERRIDE.with(|cell| cell.set(threshold));
+}
+
+/// Whether the core-JIT diagnostic stats are enabled (`SLAG_CORE_JIT_STATS`,
+/// read once). Shared by the `jit` crate's per-body compile/refusal lines.
+pub fn core_jit_stats_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SLAG_CORE_JIT_STATS").is_ok_and(|value| value != "0"))
+}
+
+/// Record one core body compiled to machine code. `units` is
+/// [`CoreBody::compile_cost_units`](crate::ir::CoreBody::compile_cost_units),
+/// recorded so the estimate adapts to this host's measured compile speed.
+#[inline]
+pub fn record_core_jit_compiled(ms: f64, units: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    CORE_JIT_COMPILED_COUNT.fetch_add(1, Relaxed);
+    let ns = (ms.max(0.0) * 1_000_000.0) as u64;
+    CORE_JIT_COMPILE_NS.fetch_add(ns, Relaxed);
+    CORE_JIT_COMPILE_UNITS.fetch_add(units.max(1), Relaxed);
+}
+
+/// Record one core body the lift/lower/static cap refused.
+#[inline]
+pub fn record_core_jit_refused() {
+    CORE_JIT_REFUSED_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Record one core-JIT admission consult that stayed below the work threshold.
+#[inline]
+pub fn record_core_jit_deferred() {
+    CORE_JIT_DEFERRED_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Record one core-JIT admission consult deferred by the compile-time budget.
+#[inline]
+pub fn record_core_jit_budget_declined() {
+    CORE_JIT_BUDGET_DECLINED_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Record one core-JIT entry retired or evicted from the cache.
+#[inline]
+pub fn record_core_jit_evicted() {
+    CORE_JIT_EVICTED_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// A snapshot of the process-global core-JIT counters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CoreJitStats {
+    pub compiled: u64,
+    pub refused: u64,
+    pub deferred: u64,
+    pub budget_declined: u64,
+    pub evicted: u64,
+    pub compile_ns: u64,
+}
+
+/// The process-global core-JIT counters.
+pub fn core_jit_stats() -> CoreJitStats {
+    use std::sync::atomic::Ordering::Relaxed;
+    CoreJitStats {
+        compiled: CORE_JIT_COMPILED_COUNT.load(Relaxed),
+        refused: CORE_JIT_REFUSED_COUNT.load(Relaxed),
+        deferred: CORE_JIT_DEFERRED_COUNT.load(Relaxed),
+        budget_declined: CORE_JIT_BUDGET_DECLINED_COUNT.load(Relaxed),
+        evicted: CORE_JIT_EVICTED_COUNT.load(Relaxed),
+        compile_ns: CORE_JIT_COMPILE_NS.load(Relaxed),
+    }
+}
+
+/// Print the core-JIT summary (`SLAG_CORE_JIT_STATS=1`), including the total
+/// compile time, at exit or at the end of a corpus run. A no-op unless the
+/// variable is set.
+pub fn dump_core_jit_stats() {
+    if !core_jit_stats_enabled() {
+        return;
+    }
+    let stats = core_jit_stats();
+    eprintln!(
+        "core-jit-stats\tcompiled={}\trefused={}\tdeferred={}\tbudget_declined={}\tevicted={}\tcompile_ms={:.3}",
+        stats.compiled,
+        stats.refused,
+        stats.deferred,
+        stats.budget_declined,
+        stats.evicted,
+        stats.compile_ns as f64 / 1e6
+    );
+}
+
 /// A snapshot of the process-global JIT counters, for a host's telemetry.
 /// These aggregate every context on the thread: a host that runs one context
 /// (the common embed) reads that context's totals. This is the read the
@@ -2298,6 +2423,191 @@ pub(crate) fn work_threshold_for(steps: usize) -> u32 {
         .saturating_mul(work_per_step() as u64)
         .min(u32::MAX as u64) as u32;
     base.max(scaled)
+}
+
+/// The M4-C core-JIT executed-work floor, independent of the Step tier's
+/// thresholds. A body must accumulate this much core work before it is
+/// considered for compilation; `SLAG_CORE_JIT_WORK=0` disables the gate.
+const CORE_JIT_WORK_THRESHOLD: u32 = 16_384;
+
+/// Bootstrap and safety constants for the compile-cost estimate. The estimate
+/// is refined by measured compile time per `compile_cost_units` once bodies
+/// have compiled in this process, so the same model adapts across hosts. The
+/// safety factor is modest: the smoothed rate is a mean over measured
+/// compiles, and an inflated estimate both delays hot bodies and makes the
+/// process-wide budget deny compiles that would fit.
+const CORE_JIT_DEFAULT_MS_PER_UNIT: f64 = 0.15;
+const CORE_JIT_BOOTSTRAP_UNITS: f64 = 128.0;
+const CORE_JIT_FIXED_COMPILE_MS: f64 = 0.5;
+const CORE_JIT_ESTIMATE_SAFETY: f64 = 1.25;
+const CORE_JIT_MIN_MS_PER_UNIT: f64 = 0.04;
+const CORE_JIT_MAX_MS_PER_UNIT: f64 = 1.0;
+
+/// Default interpreted core work units per millisecond, used to convert the
+/// compile-cost estimate into an executed-work threshold. Calibrated for a
+/// mix of tight loops (faster) and call/object-heavy bodies (slower).
+const CORE_JIT_WORK_PER_MS_DEFAULT: u64 = 100_000;
+
+/// Default required ratio of executed interpreted work time to estimated
+/// compile time before a body is admitted. With the estimate safety above, a
+/// body compiles only after running for several times its compile cost.
+const CORE_JIT_WORK_RATIO_DEFAULT: f64 = 2.0;
+
+/// Default process-wide compile budget: estimated compile time may not exceed
+/// this percentage of elapsed wall time. The estimate already carries a small
+/// safety factor, so a 4% budget keeps measured compile share below the 5%
+/// target even when the smoothed rate slightly underpredicts a body.
+const CORE_JIT_BUDGET_PCT_DEFAULT: f64 = 4.0;
+
+/// Virtual elapsed-time head start for the compile budget. A short-lived
+/// process (a corpus row, a small workload) has almost no elapsed time at its
+/// first hot body, so a pure elapsed-relative budget would starve it until the
+/// body it needs has already run. At the default percentage this grants each
+/// process a bounded initial allowance (~20 ms) whose share of a multi-second
+/// run is a fraction of a percent.
+const CORE_JIT_BUDGET_CREDIT_MS: f64 = 500.0;
+
+fn env_u64(name: &str, default: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.trim().parse().ok())
+        .unwrap_or(default)
+}
+
+fn env_f64(name: &str, default: f64) -> f64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.trim().parse().ok())
+        .unwrap_or(default)
+}
+
+fn core_jit_work_floor() -> u32 {
+    static VALUE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *VALUE.get_or_init(|| env_u32("SLAG_CORE_JIT_WORK", CORE_JIT_WORK_THRESHOLD))
+}
+
+fn core_jit_work_per_ms() -> u64 {
+    static VALUE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *VALUE.get_or_init(|| env_u64("SLAG_CORE_JIT_WORK_PER_MS", CORE_JIT_WORK_PER_MS_DEFAULT))
+}
+
+fn core_jit_work_ratio() -> f64 {
+    static VALUE: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *VALUE.get_or_init(|| env_f64("SLAG_CORE_JIT_WORK_RATIO", CORE_JIT_WORK_RATIO_DEFAULT))
+}
+
+fn core_jit_budget_pct() -> f64 {
+    static VALUE: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *VALUE.get_or_init(|| env_f64("SLAG_CORE_JIT_BUDGET_PCT", CORE_JIT_BUDGET_PCT_DEFAULT))
+}
+
+/// The compile-cost estimate's millisecond-per-unit ratio, a smoothed blend of
+/// the bootstrap default and this process's measured compile time. Clamped so
+/// one compile-time outlier cannot poison every later estimate.
+fn core_jit_ms_per_unit() -> f64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    let units = CORE_JIT_COMPILE_UNITS.load(Relaxed) as f64;
+    let total_ms = CORE_JIT_COMPILE_NS.load(Relaxed) as f64 / 1e6;
+    let ratio = (total_ms + CORE_JIT_DEFAULT_MS_PER_UNIT * CORE_JIT_BOOTSTRAP_UNITS)
+        / (units + CORE_JIT_BOOTSTRAP_UNITS);
+    ratio.clamp(CORE_JIT_MIN_MS_PER_UNIT, CORE_JIT_MAX_MS_PER_UNIT)
+}
+
+/// Compile-time estimate for `units` at `ms_per_unit`, including the fixed
+/// overhead and the safety factor.
+fn core_jit_estimate_ms(units: u64, ms_per_unit: f64) -> f64 {
+    (CORE_JIT_FIXED_COMPILE_MS + units as f64 * ms_per_unit) * CORE_JIT_ESTIMATE_SAFETY
+}
+
+/// Estimated compile time in milliseconds for `core`, including a fixed
+/// overhead, the adaptive per-unit rate and a safety factor for the budget
+/// guard and admission threshold.
+fn core_jit_estimate_compile_ms(core: &crate::ir::CoreBody) -> f64 {
+    core_jit_estimate_ms(core.compile_cost_units(), core_jit_ms_per_unit())
+}
+
+/// Whether `spent_ms + est_ms` fits within `pct` percent of `elapsed_ms`.
+/// `pct <= 0` disables the budget.
+fn core_jit_budget_fits(elapsed_ms: f64, spent_ms: f64, est_ms: f64, pct: f64) -> bool {
+    pct <= 0.0 || spent_ms + est_ms <= elapsed_ms * pct / 100.0
+}
+
+/// The process-wide compile budget's elapsed window in milliseconds.
+fn core_jit_elapsed_ms() -> f64 {
+    CORE_JIT_START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_secs_f64()
+        * 1e3
+}
+
+/// Whether the process-wide compile budget allows spending `est_ms` more on a
+/// compile: cumulative measured compile time plus this estimate must stay
+/// within the configured percentage of elapsed wall time since process start.
+fn core_jit_budget_allows(est_ms: f64) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    if eager_compilation()
+        || CORE_JIT_ADMISSION_OVERRIDE
+            .with(|cell| cell.get())
+            .is_some()
+    {
+        return true;
+    }
+    let pct = core_jit_budget_pct();
+    let elapsed_ms = core_jit_elapsed_ms() + CORE_JIT_BUDGET_CREDIT_MS;
+    let spent_ms = CORE_JIT_COMPILE_NS.load(Relaxed) as f64 / 1e6;
+    core_jit_budget_fits(elapsed_ms, spent_ms, est_ms, pct)
+}
+
+/// The executed core work a body must reach before compilation: the flat
+/// floor, raised by the estimated compile cost converted to interpreted
+/// runtime at the conservative work rate and required payback ratio. The core
+/// tier never consults the Step tier's `steps.len()` thresholds,
+/// `OPT_MAX_STEPS` or `prefer_register_tier`.
+fn core_jit_work_threshold(core: &crate::ir::CoreBody) -> u64 {
+    let floor = u64::from(core_jit_work_floor());
+    let ratio = core_jit_work_ratio();
+    if ratio <= 0.0 {
+        return floor;
+    }
+    let est_ms = core_jit_estimate_compile_ms(core);
+    if !est_ms.is_finite() || est_ms <= 0.0 {
+        return floor;
+    }
+    let work_per_ms = core_jit_work_per_ms() as f64;
+    let required = est_ms * ratio * work_per_ms;
+    let required = if required >= u64::MAX as f64 {
+        u64::MAX
+    } else {
+        required as u64
+    };
+    floor.max(required)
+}
+
+/// Whether `core` has accumulated enough executed work (or the test build's
+/// eager/override seam is active) to attempt compilation, together with the
+/// work threshold in effect so a deferral can record the next work count to
+/// consult at.
+fn core_jit_admitted_with_threshold(core: &crate::ir::CoreBody) -> (bool, u64) {
+    if eager_compilation() {
+        return (true, 0);
+    }
+    if let Some(threshold) = CORE_JIT_ADMISSION_OVERRIDE.with(|cell| cell.get()) {
+        return (core.jit_work() >= threshold, u64::from(threshold));
+    }
+    let generation = CORE_JIT_COMPILED_COUNT.load(std::sync::atomic::Ordering::Relaxed);
+    let threshold = match core.cached_jit_threshold(generation) {
+        Some(threshold) => threshold,
+        None => {
+            let threshold = core_jit_work_threshold(core);
+            core.set_cached_jit_threshold(generation, threshold);
+            threshold
+        }
+    };
+    (
+        threshold == 0 || u64::from(core.jit_work()) >= threshold,
+        threshold,
+    )
 }
 
 /// The body-size cap for compilation: [`JIT_MAX_COMPILE_STEPS`], or
@@ -4300,16 +4610,13 @@ fn certified_lane_inline<const CONSTRUCT: bool>(
     };
     // A core-JIT callee's handler table is instruction-indexed and lives on
     // the `CoreBody`'s carrier: hand the nested entry that carrier (kept alive
-    // through the call) so `control_body(ctx)` routes core instructions
-    // against the right ranges.
-    let core_holder = if crate::ir::core_jit_active() {
-        Some(crate::ir::core_body_for(&body))
+    // through the call by the cached core body on `body`) so `control_body(ctx)`
+    // routes core instructions against the right ranges.
+    let nested_carrier = if crate::ir::core_jit_active() {
+        crate::ir::core_body_ref(&body).carrier.as_ref() as *const crate::ir::CompiledBody
     } else {
-        None
+        std::ptr::null()
     };
-    let nested_carrier = core_holder.as_ref().map_or(std::ptr::null(), |core| {
-        core.carrier.as_ref() as *const crate::ir::CompiledBody
-    });
     let error = none_jit_error();
     let mut nested = JitCallContext {
         pending: false,
@@ -10000,40 +10307,76 @@ pub(crate) fn lookup_info_for(
     lookup_info(hook, ir, in_flight)
 }
 
-/// Look up (and compile on first use) the core-JIT entry for `ir`'s lowered
-/// [`CoreBody`](crate::ir::CoreBody). Mirrors [`lookup_info`]'s per-body fast
-/// pointer (`CoreBody::jit_info`: 0 unconsulted, 1 refused, otherwise the
-/// live `JitCompiledInfo` pointer) so the leaf/certified call lanes and the
-/// core-JIT runner share one compile and one cached entry.
-pub(crate) fn lookup_core_info_for(
+/// Whether a core body's fast pointer is known-not-compiled or still below
+/// the work count at which admission should next be consulted. The common
+/// interpreted call can return from the core-JIT entry paths without paying
+/// the full lookup (stack-guard/leaf-generation bookkeeping, hook dispatch,
+/// admission consult). A body not yet lowered (`core_body.get_ref()` is
+/// `None`) is never deferred here — the lookup lowers it on first use.
+#[inline]
+pub(crate) fn core_jit_deferred(core: &crate::ir::CoreBody) -> bool {
+    let known = core.jit_info.get();
+    known == 1 || (known == 0 && core.jit_work() < core.jit_retry_work())
+}
+
+/// Shared core-JIT admission and lookup. A body below its work threshold is
+/// deferred (fast pointer left `0`, never marked refused); an admitted body is
+/// compiled by the cache and its pointer cached on the `CoreBody`. A null from
+/// the cache is a sticky lift/lower/static-cap refusal (`jit_info = 1`).
+fn core_jit_lookup_with(
     agent: &crate::agent::Agent,
-    ir: &std::rc::Rc<CompiledBody>,
+    body: &CompiledBody,
+    core: &std::rc::Rc<crate::ir::CoreBody>,
     in_flight: bool,
 ) -> *const JitCompiledInfo {
     let Some(hook) = agent.core_jit_hook else {
         return std::ptr::null();
     };
-    // The hot path reads the cached CoreBody's fast pointer without cloning
-    // the `Rc`: only the first consult (or a retired entry) needs the shared
-    // body for the compile hook.
-    if let Some(known) = ir.core_body.jit_info() {
-        if known > 1 {
-            return known as *const JitCompiledInfo;
-        }
-        if known == 1 {
-            return std::ptr::null();
-        }
+    let known = core.jit_info.get();
+    if known > 1 {
+        core.note_jit_use();
+        return known as *const JitCompiledInfo;
     }
-    let core = crate::ir::core_body_for(ir);
-    // SAFETY: `ir` and `core` are live for the call; the cache clones the
+    if known == 1 {
+        return std::ptr::null();
+    }
+    let work = core.jit_work();
+    if work < core.jit_retry_work() {
+        return std::ptr::null();
+    }
+    core.note_jit_consult();
+    let (admitted, threshold) = core_jit_admitted_with_threshold(core);
+    if !admitted {
+        let retry = threshold.min(u64::from(u32::MAX)) as u32;
+        core.set_jit_retry_work(retry);
+        if core.note_jit_deferred() {
+            record_core_jit_deferred();
+        }
+        return std::ptr::null();
+    }
+    if work < core.jit_budget_retry() {
+        return std::ptr::null();
+    }
+    let est_ms = core_jit_estimate_compile_ms(core);
+    if !core_jit_budget_allows(est_ms) {
+        let advance = (work / 8).max(4_096);
+        core.set_jit_budget_retry(work.saturating_add(advance));
+        if core.note_jit_deferred() {
+            record_core_jit_deferred();
+        }
+        record_core_jit_budget_declined();
+        return std::ptr::null();
+    }
+    core.set_jit_budget_retry(0);
+    core.set_jit_retry_work(0);
+    // SAFETY: `body` and `core` are live for the call; the cache clones the
     // `Rc<CoreBody>` (pinning the lowered program and its pools) and reads
-    // `ir` only while compiling. Core entries are never evicted while the
-    // cache lives, so the returned pointer stays valid.
+    // `body` only while compiling.
     let ptr = unsafe {
         (hook.lookup_core)(
             hook.cache,
-            &core as *const std::rc::Rc<crate::ir::CoreBody> as *const c_void,
-            &**ir as *const CompiledBody as *const c_void,
+            core as *const std::rc::Rc<crate::ir::CoreBody> as *const c_void,
+            body as *const CompiledBody as *const c_void,
             in_flight,
         )
     };
@@ -10042,8 +10385,39 @@ pub(crate) fn lookup_core_info_for(
         std::ptr::null()
     } else {
         core.jit_info.set(ptr as usize);
+        core.note_jit_use();
         ptr as *const JitCompiledInfo
     }
+}
+
+/// Look up (and compile on first admitted use) the core-JIT entry for `ir`'s
+/// lowered [`CoreBody`](crate::ir::CoreBody). Mirrors [`lookup_info`]'s per-body
+/// fast pointer (`CoreBody::jit_info`: 0 unconsulted/deferred, 1 refused,
+/// otherwise the live `JitCompiledInfo` pointer) so the leaf/certified call
+/// lanes and the core-JIT runner share one compile and one cached entry.
+pub(crate) fn lookup_core_info_for(
+    agent: &crate::agent::Agent,
+    ir: &std::rc::Rc<CompiledBody>,
+    in_flight: bool,
+) -> *const JitCompiledInfo {
+    if agent.core_jit_hook.is_none() {
+        return std::ptr::null();
+    }
+    // The hot path reads the cached CoreBody's fast pointer without cloning
+    // the `Rc`: only the first compile needs the shared body.
+    if let Some(core) = ir.core_body.get_ref() {
+        let known = core.jit_info.get();
+        if known > 1 {
+            core.note_jit_use();
+            return known as *const JitCompiledInfo;
+        }
+        if known == 1 {
+            return std::ptr::null();
+        }
+        return core_jit_lookup_with(agent, ir, core, in_flight);
+    }
+    let core = crate::ir::core_body_for(ir);
+    core_jit_lookup_with(agent, ir, &core, in_flight)
 }
 
 pub(crate) fn lookup_info(
@@ -10294,16 +10668,15 @@ pub(crate) fn run_jit_body(
         return Ok(JitRunOutcome::Interp);
     };
     let core_entry = crate::ir::core_jit_active() && agent.core_jit_hook.is_some();
-    // Keep the lowered core body (and its handler carrier) alive for the whole
-    // compiled call when the core tier owns the entry.
-    let core_holder = if core_entry {
-        Some(crate::ir::core_body_for(ir))
-    } else {
-        None
-    };
-    let core_carrier_ptr = core_holder.as_ref().map_or(std::ptr::null(), |core| {
-        core.carrier.as_ref() as *const crate::ir::CompiledBody
-    });
+    // Fast path for a deferred core body: the lookup below would return null
+    // anyway, so skip the leaf-generation bump, stack guard and admission
+    // consult on this interpreted call.
+    if core_entry
+        && let Some(core) = ir.core_body.get_ref()
+        && core_jit_deferred(core)
+    {
+        return Ok(JitRunOutcome::Interp);
+    }
     // The recursion guard (see `Vm::run_jit_leaf`): beyond the cap, fall
     // back to the interpreter. Each JIT activation is a native stack frame,
     // so the cap bounds native-stack use.
@@ -10328,6 +10701,14 @@ pub(crate) fn run_jit_body(
     if info_ptr.is_null() {
         return Ok(JitRunOutcome::Interp);
     }
+    // The lowered core body's handler carrier is owned by the cached
+    // `CoreBody` inside `ir`, which stays alive for the whole compiled call,
+    // so the pointer needs no extra `Rc` clone on this hot path.
+    let core_carrier_ptr = if core_entry {
+        crate::ir::core_body_ref(ir).carrier.as_ref() as *const crate::ir::CompiledBody
+    } else {
+        std::ptr::null()
+    };
     // SAFETY: the cache clears the per-body fast pointer on eviction, so a
     // pointer the caller just obtained (with no frame in flight to evict)
     // is into the cache's own live entry.
@@ -10562,10 +10943,8 @@ pub(crate) fn run_jit_body(
             // the speculated code for a guard-free rebuild.
             JIT_DEOPT_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             agent.note_jit_deopt();
-            let core = crate::ir::core_body_for(ir);
-            core.deopt_retries
-                .set(core.deopt_retries.get().saturating_add(1));
-            core.jit_info.set(0);
+            let core = crate::ir::core_body_ref(ir);
+            core.note_deopt();
             vm.activation.core_deopt = true;
             if JIT_DEOPT_TRACE.load(std::sync::atomic::Ordering::Relaxed) {
                 eprintln!(
@@ -10648,42 +11027,28 @@ pub(crate) fn run_core_jit_body(
     body: &CompiledBody,
     core: &std::rc::Rc<crate::ir::CoreBody>,
 ) -> Result<CoreJitRun, JsError> {
-    let Some(hook) = agent.core_jit_hook else {
+    if agent.core_jit_hook.is_none() {
         return Ok(CoreJitRun::NoEntry);
-    };
+    }
+    if core_jit_deferred(core) {
+        return Ok(CoreJitRun::NoEntry);
+    }
     if agent.debug_attached.get() || agent.jit_depth >= MAX_JIT_DEPTH {
         return Ok(CoreJitRun::NoEntry);
     }
     if agent.jit_depth == 0 {
         agent.leaf_gen = agent.leaf_gen.wrapping_add(1);
     }
-    crate::stack::enter_js()?;
-    let known = core.jit_info.get();
-    let info_ptr = if known > 1 {
-        known as *const JitCompiledInfo
-    } else if known == 0 {
-        // SAFETY: `core` and `body` are borrowed by the caller for the duration
-        // of this call; the cache clones the `Rc<CoreBody>` (keeping the lowered
-        // program alive) and reads `body` only while compiling.
-        let ptr = unsafe {
-            (hook.lookup_core)(
-                hook.cache,
-                core as *const std::rc::Rc<crate::ir::CoreBody> as *const c_void,
-                body as *const CompiledBody as *const c_void,
-                agent.jit_depth > 0,
-            )
-        };
-        if ptr.is_null() {
-            core.jit_info.set(1);
-            return Ok(CoreJitRun::NoEntry);
-        }
-        core.jit_info.set(ptr as usize);
-        ptr as *const JitCompiledInfo
-    } else {
+    let info_ptr = core_jit_lookup_with(agent, body, core, agent.jit_depth > 0);
+    if info_ptr.is_null() {
         return Ok(CoreJitRun::NoEntry);
-    };
-    // SAFETY: the cache never evicts M4-A core entries while its hook is
-    // installed, so the pointer into the cache's `Rc<Compiled>` stays live.
+    }
+    // Only a compiled entry needs the JIT side of the stack-exhaustion guard;
+    // a deferred/refused body falls through to the interpreter's own check.
+    crate::stack::enter_js()?;
+    // SAFETY: the cache clears the `CoreBody` fast pointer before releasing an
+    // evicted/retired entry and never evicts while a frame is in flight, so the
+    // returned pointer into the cache's `Rc<Compiled>` stays live for the call.
     let info = unsafe { &*info_ptr };
     vm.check_value_stack(body.max_stack.max(info.stack_usage))?;
     // SAFETY: `info.entry` is a code pointer the cache owns; a function pointer
@@ -10821,9 +11186,7 @@ pub(crate) fn run_core_jit_body(
         vm.stack.truncate(work_base + depth);
         JIT_DEOPT_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         agent.note_jit_deopt();
-        core.deopt_retries
-            .set(core.deopt_retries.get().saturating_add(1));
-        core.jit_info.set(0);
+        core.note_deopt();
         vm.activation.core_deopt = true;
         if JIT_DEOPT_TRACE.load(std::sync::atomic::Ordering::Relaxed) {
             eprintln!(
@@ -12307,5 +12670,31 @@ mod tests {
         // A self-tail-call re-enters the body's own entry (the interpreter's
         // TCO loop never re-consults the JIT), so it is a loop too.
         assert!(crate::ir::body_has_loop(&[Step::TailCallSelf { argc: 1 }]));
+    }
+
+    #[test]
+    fn core_jit_cost_estimate_scales_with_units_and_budget_caps_spend() {
+        let small = core_jit_estimate_ms(100, 0.25);
+        let large = core_jit_estimate_ms(1_000, 0.25);
+        assert!(
+            large > small,
+            "compile estimate must grow with body cost units"
+        );
+        assert!(
+            core_jit_estimate_ms(1_000, 0.5) > core_jit_estimate_ms(1_000, 0.25),
+            "the adaptive feedback rate must scale the estimate"
+        );
+        assert!(
+            core_jit_budget_fits(1_000.0, 10.0, 20.0, 4.0),
+            "4% of 1s allows 30ms of compile spend"
+        );
+        assert!(
+            !core_jit_budget_fits(1_000.0, 30.0, 20.0, 4.0),
+            "a compile that would push spend over 4% is deferred"
+        );
+        assert!(
+            core_jit_budget_fits(1_000.0, 900.0, 900.0, 0.0),
+            "pct=0 disables the budget"
+        );
     }
 }

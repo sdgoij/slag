@@ -13,7 +13,7 @@
 //! `Trace` impl.
 #![allow(dead_code)]
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::rc::Rc;
 use std::sync::OnceLock;
 
@@ -27,7 +27,7 @@ use syntax::ast::{
     TemplateLiteral, UpdateOp, VarDeclKind, VarDeclarator,
 };
 
-use super::isa::Inst;
+use super::isa::{Inst, Op};
 use super::{CompiledBody, CompoundRhs, FastLoopVar, Handler, LeafOp, RegOperand, RelLimit};
 use crate::function::{OuterChain, PerIterationChain, SiteCell};
 
@@ -37,61 +37,57 @@ use crate::function::{OuterChain, PerIterationChain, SiteCell};
 /// interpreter first enters the body, and a no-op on the default `step` path.
 #[derive(Default)]
 pub struct CoreBodyCache {
-    lowered: RefCell<Option<Rc<CoreBody>>>,
+    lowered: OnceCell<Rc<CoreBody>>,
 }
 
 impl CoreBodyCache {
     pub(crate) fn get(&self) -> Option<Rc<CoreBody>> {
-        self.lowered
-            .try_borrow()
-            .ok()
-            .and_then(|cached| cached.clone())
+        self.lowered.get().cloned()
+    }
+
+    /// Borrow the cached lowered body without cloning the `Rc` (the hot
+    /// call/entry paths use this; the cache is filled once and never replaced).
+    pub(crate) fn get_ref(&self) -> Option<&Rc<CoreBody>> {
+        self.lowered.get()
+    }
+
+    /// Borrow the cached lowered body, lowering it on first use.
+    pub(crate) fn get_or_init(&self, init: impl FnOnce() -> Rc<CoreBody>) -> &Rc<CoreBody> {
+        self.lowered.get_or_init(init)
     }
 
     /// Read the cached core body's core-JIT fast pointer without cloning the
     /// `Rc`: the compiled-call fast path (`lookup_info_for`) consults this on
     /// every call/leaf probe, and only the first compile needs the shared body.
     pub(crate) fn jit_info(&self) -> Option<usize> {
-        self.lowered
-            .try_borrow()
-            .ok()
-            .and_then(|cached| cached.as_ref().map(|core| core.jit_info.get()))
+        self.lowered.get().map(|core| core.jit_info.get())
     }
 
-    pub(crate) fn set(&self, body: Rc<CoreBody>) {
-        // The cache is only borrowed for a lookup/clone; lowering never
-        // re-enters the cache, so the mutable borrow is uncontended. A
-        // re-entrant attempt is ignored rather than panicking.
-        if let Ok(mut cached) = self.lowered.try_borrow_mut() {
-            *cached = Some(body);
+    /// Bump the cached core body's compiled-entry use counter without cloning
+    /// the `Rc` (the per-call fast path).
+    pub(crate) fn note_jit_use(&self) {
+        if let Some(core) = self.lowered.get() {
+            core.note_jit_use();
         }
     }
 }
 
 impl std::fmt::Debug for CoreBodyCache {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let lowered = self
-            .lowered
-            .try_borrow()
-            .ok()
-            .is_some_and(|cached| cached.is_some());
         formatter
             .debug_struct("CoreBodyCache")
-            .field("lowered", &lowered)
+            .field("lowered", &self.lowered.get().is_some())
             .finish()
     }
 }
 
 impl Clone for CoreBodyCache {
     fn clone(&self) -> Self {
-        let lowered = self
-            .lowered
-            .try_borrow()
-            .ok()
-            .and_then(|cached| cached.clone());
-        Self {
-            lowered: RefCell::new(lowered),
+        let lowered = OnceCell::new();
+        if let Some(cached) = self.lowered.get() {
+            let _ = lowered.set(cached.clone());
         }
+        Self { lowered }
     }
 }
 
@@ -128,6 +124,40 @@ pub struct CoreBody {
     /// it with guards off (the core lift disables speculative read guards when
     /// this is non-zero).
     pub(crate) deopt_retries: Cell<u32>,
+    /// Executed work accumulated by the core interpreter and the shared
+    /// register runner while this body is uncompiled: one body-length unit per
+    /// entry and per loop back edge, matching the Step tier's work unit. The
+    /// M4-C admission gate compares it with a compile-cost estimate; the cache
+    /// resets it on eviction so an evicted body re-earns its compile.
+    pub(crate) jit_work: Cell<u32>,
+    /// Core-JIT consultations while uncompiled (diagnostics/admission).
+    pub(crate) jit_calls: Cell<u32>,
+    /// Entries into the compiled core body since the eviction policy last
+    /// decayed its counters (used by least-used eviction, like
+    /// `CompiledBody::jit_used`).
+    pub(crate) jit_used: Cell<u32>,
+    /// How many times the cache has evicted this body's compiled core entry.
+    pub(crate) jit_evictions: Cell<u32>,
+    /// Work count at which a budget-declined body may retry admission; avoids
+    /// an elapsed-time/budget check on every call while the budget is full.
+    pub(crate) jit_budget_retry: Cell<u32>,
+    /// Work count below which the body skips the admission consult entirely
+    /// (set to the work threshold when a consult is deferred). The common
+    /// interpreted call then pays a load-and-compare instead of the full
+    /// consult (thread-local override/eager checks, generation atomic and
+    /// deferral bookkeeping).
+    pub(crate) jit_retry_work: Cell<u32>,
+    /// Cached admission threshold and the compile-count generation it was
+    /// computed under, so a deferred hot body's per-call consult is a load and
+    /// compare rather than a cost-model calculation.
+    pub(crate) jit_threshold: Cell<u64>,
+    pub(crate) jit_threshold_gen: Cell<u64>,
+    /// Whether this episode's deferral was already reported to the process
+    /// `deferred` counter (avoids a global atomic on every deferred call).
+    pub(crate) jit_deferred_reported: Cell<bool>,
+    /// Number of loop sites (backward relative jumps and fused loop heads),
+    /// cached at lowering for the admission cost estimate.
+    pub(crate) loop_sites: u32,
     /// Instruction-indexed observation records, sized to `code.len()` and
     /// allocated on first write. Mirrors [`CompiledBody::feedback`] for the
     /// core instruction space; the core interpreter records the same
@@ -146,6 +176,176 @@ impl CoreBody {
     #[must_use]
     pub fn deopt_retries(&self) -> u32 {
         self.deopt_retries.get()
+    }
+
+    /// Record one guard deopt: bump the retry generation and clear the fast
+    /// pointer so the next consult rebuilds the entry guard-free.
+    pub fn note_deopt(&self) {
+        self.deopt_retries
+            .set(self.deopt_retries.get().saturating_add(1));
+        self.jit_info.set(0);
+    }
+
+    /// The core body's executed-work counter (M4-C admission).
+    #[must_use]
+    pub fn jit_work(&self) -> u32 {
+        self.jit_work.get()
+    }
+
+    /// The core body's compilation-consult count.
+    #[must_use]
+    pub fn jit_calls(&self) -> u32 {
+        self.jit_calls.get()
+    }
+
+    /// The core body's compiled-entry use count (eviction ordering).
+    #[must_use]
+    pub fn jit_used(&self) -> u32 {
+        self.jit_used.get()
+    }
+
+    /// The number of backward jumps / loop heads in the core stream.
+    #[must_use]
+    pub fn loop_sites(&self) -> u32 {
+        self.loop_sites
+    }
+
+    /// The compile-cost estimate input shared by admission and the cache's
+    /// compile-time feedback. Calibrated against measured compile time: a core
+    /// Compile-cost units for the admission estimate: one per core
+    /// instruction, two per side-table entry (small constants/pool entries that
+    /// add little lowering work, unlike the one-per-op weight used for a
+    /// body's instructions) and four per loop site. Calibrated against
+    /// measured compile times so the estimate tracks the lift/lower work
+    /// rather than over-predicting small bodies with many side entries.
+    #[must_use]
+    pub fn compile_cost_units(&self) -> u64 {
+        (self.code.len() as u64)
+            .saturating_add((self.side.entry_count() as u64).saturating_mul(2))
+            .saturating_add(u64::from(self.loop_sites).saturating_mul(4))
+    }
+
+    /// Add executed work units to the admission counter. Called from the core
+    /// interpreter and the shared register runner only while the body is
+    /// uncompiled.
+    pub(crate) fn note_jit_work(&self, units: u32) {
+        let work = self.jit_work.get();
+        self.jit_work.set(work.saturating_add(units));
+    }
+
+    /// Count one core-JIT consultation while uncompiled.
+    pub(crate) fn note_jit_consult(&self) {
+        let calls = self.jit_calls.get();
+        if calls < u32::MAX {
+            self.jit_calls.set(calls + 1);
+        }
+    }
+
+    /// Count one entry into compiled core code (eviction ordering).
+    pub(crate) fn note_jit_use(&self) {
+        let used = self.jit_used.get();
+        if used < u32::MAX {
+            self.jit_used.set(used + 1);
+        }
+    }
+
+    /// Read the fast-pointer mark (`0` unconsulted, `1` refused, `>1` entry
+    /// pointer) without exposing the field across crates.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn jit_info_mark(&self) -> usize {
+        self.jit_info.get()
+    }
+
+    /// Clear the fast pointer when the cache retires or evicts the compiled
+    /// entry it names.
+    pub fn clear_jit_info(&self) {
+        self.jit_info.set(0);
+    }
+
+    /// Clear compiled-entry state after an eviction: the body must re-consult
+    /// and re-earn its compile like a Step body evicted from its cache.
+    pub fn reset_after_eviction(&self) {
+        self.clear_jit_info();
+        self.jit_calls.set(0);
+        self.jit_work.set(0);
+        self.jit_budget_retry.set(0);
+        self.jit_retry_work.set(0);
+        self.jit_threshold_gen.set(u64::MAX);
+        self.jit_deferred_reported.set(false);
+        let evictions = self.jit_evictions.get();
+        if evictions < u32::MAX {
+            self.jit_evictions.set(evictions + 1);
+        }
+    }
+
+    /// Halve the use counter on a cache turnover (see the Step eviction
+    /// policy).
+    pub fn halve_jit_used(&self) {
+        self.jit_used.set(self.jit_used.get() / 2);
+    }
+
+    /// The work count at which a budget-declined body retries admission.
+    pub(crate) fn jit_budget_retry(&self) -> u32 {
+        self.jit_budget_retry.get()
+    }
+
+    /// Set the next work count for a budget-deferred retry (`0` clears it).
+    pub(crate) fn set_jit_budget_retry(&self, work: u32) {
+        self.jit_budget_retry.set(work);
+    }
+
+    /// The work count below which admission is skipped without consulting.
+    pub(crate) fn jit_retry_work(&self) -> u32 {
+        self.jit_retry_work.get()
+    }
+
+    /// Set the work count at which admission should next be consulted.
+    pub(crate) fn set_jit_retry_work(&self, work: u32) {
+        self.jit_retry_work.set(work);
+    }
+
+    /// The cached admission threshold for compile generation `generation`.
+    pub(crate) fn cached_jit_threshold(&self, generation: u64) -> Option<u64> {
+        (self.jit_threshold_gen.get() == generation).then(|| self.jit_threshold.get())
+    }
+
+    /// Cache a computed admission threshold for `generation`.
+    pub(crate) fn set_cached_jit_threshold(&self, generation: u64, threshold: u64) {
+        self.jit_threshold.set(threshold);
+        self.jit_threshold_gen.set(generation);
+    }
+
+    /// Report a deferral episode once per body/eviction. Returns `true` the
+    /// first time; subsequent calls return `false`.
+    pub(crate) fn note_jit_deferred(&self) -> bool {
+        !self.jit_deferred_reported.replace(true)
+    }
+
+    /// Re-admit a body after a cache eviction cleared its work: allow a test or
+    /// the cache to preserve the deopt generation while resetting the rest.
+    #[doc(hidden)]
+    pub fn set_jit_work_for_tests(&self, units: u32) {
+        self.jit_work.set(units);
+    }
+
+    /// Set the fast pointer for cache tests (production sets it through the
+    /// runtime's admission path).
+    #[doc(hidden)]
+    pub fn set_jit_info_for_tests(&self, mark: usize) {
+        self.jit_info.set(mark);
+    }
+
+    /// Force a deopt for cache tests without a compiled call.
+    #[doc(hidden)]
+    pub fn note_deopt_for_tests(&self) {
+        self.note_deopt();
+    }
+
+    /// Bump the compiled-entry use counter for cache tests.
+    #[doc(hidden)]
+    pub fn note_jit_use_for_tests(&self) {
+        self.note_jit_use();
     }
 
     /// Record one member-read observation at core instruction `ip` (the core
@@ -346,6 +546,34 @@ pub struct SideTables {
 }
 
 impl SideTables {
+    /// Total number of side-table entries, used by the compile-cost estimate.
+    #[must_use]
+    pub fn entry_count(&self) -> usize {
+        self.regexps.len()
+            + self.templates.len()
+            + self.template_literals.len()
+            + self.closures.len()
+            + self.declarations.len()
+            + self.patterns.len()
+            + self.for_bindings.len()
+            + self.name_lists.len()
+            + self.name_slices.len()
+            + self.excluded_keys.len()
+            + self.property_keys.len()
+            + self.global_pairs.len()
+            + self.member_guards.len()
+            + self.global_guards.len()
+            + self.reg_bodies.len()
+            + self.arg_slot_lists.len()
+            + self.compound_rhs.len()
+            + self.rel_limits.len()
+            + self.loop_heads.len()
+            + self.loop_vars.len()
+            + self.yield_star_sites.len()
+            + self.for_of_cursors.len()
+            + self.for_of_bind_cursors.len()
+    }
+
     pub fn push_regexp(&mut self, pattern: JsString, flags: JsString) -> u32 {
         let index = self.regexps.len() as u32;
         self.regexps.push(RegexpSite { pattern, flags });
@@ -559,6 +787,76 @@ fn trace_keys(keys: &[PropertyKey], visit: &mut dyn FnMut(GcAny)) {
     }
 }
 
+/// Count the loop sites of a lowered core body for the admission cost
+/// estimate: every relative jump whose target is at or before the jump itself,
+/// plus each fused loop head.
+pub(crate) fn count_loop_sites(code: &[Inst], side: &SideTables) -> u32 {
+    let mut sites = side.loop_heads.len() as u32;
+    for (at, inst) in code.iter().enumerate() {
+        let backward = match inst.op() {
+            Op::Jump
+            | Op::JumpIfTrue
+            | Op::JumpIfFalse
+            | Op::JumpIfTrueKeep
+            | Op::JumpIfFalseKeep
+            | Op::JumpIfNullish
+            | Op::JumpIfNotNullish
+            | Op::JumpIfCompare
+            | Op::JumpIfCompareImm
+            | Op::JumpIfChainShort => inst.jump_target(at) <= at,
+            _ => false,
+        };
+        if backward {
+            sites = sites.saturating_add(1);
+        }
+    }
+    sites
+}
+
+/// Executed-work accounting for one run of the core interpreter or the shared
+/// register runner. Created only while the core-JIT is active and the body is
+/// still uncompiled; dropping the guard flushes the accumulated units into the
+/// `CoreBody` counter the admission gate reads.
+pub(crate) struct CoreWorkGuard<'a> {
+    core: &'a CoreBody,
+    step: u32,
+    units: u32,
+}
+
+impl<'a> CoreWorkGuard<'a> {
+    pub(crate) fn new(core: &'a CoreBody, len: usize) -> Self {
+        let step = len.min(u32::MAX as usize) as u32;
+        Self {
+            core,
+            step,
+            units: step,
+        }
+    }
+
+    /// Add one body-length work unit for a loop back edge.
+    #[inline(always)]
+    pub(crate) fn note_back_edge(&mut self) {
+        self.units = self.units.saturating_add(self.step);
+    }
+
+    /// Add a body-length work unit when `target` jumps backwards from the
+    /// already-advanced program counter `next_ip`.
+    #[inline(always)]
+    pub(crate) fn note_jump(&mut self, target: usize, next_ip: usize) {
+        if target < next_ip {
+            self.note_back_edge();
+        }
+    }
+}
+
+impl Drop for CoreWorkGuard<'_> {
+    fn drop(&mut self) {
+        if self.units > 0 {
+            self.core.note_jit_work(self.units);
+        }
+    }
+}
+
 /// Trace a register op's literal heap values, mirroring the `Step` body's
 /// `RunRegBody` arm.
 fn trace_leaf_op(op: &LeafOp, visit: &mut dyn FnMut(GcAny)) {
@@ -662,13 +960,13 @@ pub(crate) fn initial_jit_info() -> usize {
 
 /// The core body for `body`, lowering it on first use and caching it in the
 /// body's own [`CoreBodyCache`] for the body's lifetime.
+pub(crate) fn core_body_ref(body: &CompiledBody) -> &Rc<CoreBody> {
+    body.core_body
+        .get_or_init(|| Rc::new(super::lower::lower_body(body)))
+}
+
 pub(crate) fn core_body_for(body: &CompiledBody) -> Rc<CoreBody> {
-    if let Some(cached) = body.core_body.get() {
-        return cached;
-    }
-    let lowered = Rc::new(super::lower::lower_body(body));
-    body.core_body.set(lowered.clone());
-    lowered
+    core_body_ref(body).clone()
 }
 
 /// Trace a body's cached core body. A no-op unless the seam is on and the body
@@ -677,8 +975,8 @@ pub(crate) fn trace_core_body(body: &CompiledBody, visit: &mut dyn FnMut(GcAny))
     if !core_selected() {
         return;
     }
-    if let Some(cached) = body.core_body.get() {
-        CoreBody::trace(&cached, visit);
+    if let Some(cached) = body.core_body.get_ref() {
+        CoreBody::trace(cached, visit);
     }
 }
 

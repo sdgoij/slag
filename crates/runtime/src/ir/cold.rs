@@ -2042,6 +2042,7 @@ impl Vm {
     /// Everything else: debug checks, hoist guards, computed member compounds, context-slot updates, imports.
     #[cold]
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn cold_misc(
         &mut self,
         agent: &mut Agent,
@@ -2050,6 +2051,7 @@ impl Vm {
         track_work: bool,
         work_limit: u32,
         work_step: u32,
+        core_work: &mut Option<super::core_body::CoreWorkGuard<'_>>,
     ) -> Result<StepControl, JsError> {
         match step {
             Step::DebugCheck { span } => {
@@ -2584,62 +2586,112 @@ impl Vm {
                 *self.frame_get_mut(*slot) = value;
             }
             Step::JumpIfLtImm { slot, imm, target } => {
-                if *target < self.activation.ip && track_work {
-                    self.note_loop_work(body, work_limit, work_step);
+                if *target < self.activation.ip {
+                    if track_work {
+                        self.note_loop_work(body, work_limit, work_step);
+                    }
+                    if let Some(work) = core_work.as_mut() {
+                        work.note_back_edge();
+                    }
                 }
                 self.jump_if_rel_imm(agent, BinaryOp::LessThan, *slot, *imm, *target)?
             }
             Step::JumpIfEqImm { slot, imm, target } => {
-                if *target < self.activation.ip && track_work {
-                    self.note_loop_work(body, work_limit, work_step);
+                if *target < self.activation.ip {
+                    if track_work {
+                        self.note_loop_work(body, work_limit, work_step);
+                    }
+                    if let Some(work) = core_work.as_mut() {
+                        work.note_back_edge();
+                    }
                 }
                 self.jump_if_strict_eq_imm(*slot, *imm, false, *target)?
             }
             Step::JumpIfNeqImm { slot, imm, target } => {
-                if *target < self.activation.ip && track_work {
-                    self.note_loop_work(body, work_limit, work_step);
+                if *target < self.activation.ip {
+                    if track_work {
+                        self.note_loop_work(body, work_limit, work_step);
+                    }
+                    if let Some(work) = core_work.as_mut() {
+                        work.note_back_edge();
+                    }
                 }
                 self.jump_if_strict_eq_imm(*slot, *imm, true, *target)?
             }
             Step::JumpIfLeImm { slot, imm, target } => {
-                if *target < self.activation.ip && track_work {
-                    self.note_loop_work(body, work_limit, work_step);
+                if *target < self.activation.ip {
+                    if track_work {
+                        self.note_loop_work(body, work_limit, work_step);
+                    }
+                    if let Some(work) = core_work.as_mut() {
+                        work.note_back_edge();
+                    }
                 }
                 self.jump_if_rel_imm(agent, BinaryOp::LessEqual, *slot, *imm, *target)?
             }
             Step::JumpIfGtImm { slot, imm, target } => {
-                if *target < self.activation.ip && track_work {
-                    self.note_loop_work(body, work_limit, work_step);
+                if *target < self.activation.ip {
+                    if track_work {
+                        self.note_loop_work(body, work_limit, work_step);
+                    }
+                    if let Some(work) = core_work.as_mut() {
+                        work.note_back_edge();
+                    }
                 }
                 self.jump_if_rel_imm(agent, BinaryOp::GreaterThan, *slot, *imm, *target)?
             }
             Step::JumpIfGeImm { slot, imm, target } => {
-                if *target < self.activation.ip && track_work {
-                    self.note_loop_work(body, work_limit, work_step);
+                if *target < self.activation.ip {
+                    if track_work {
+                        self.note_loop_work(body, work_limit, work_step);
+                    }
+                    if let Some(work) = core_work.as_mut() {
+                        work.note_back_edge();
+                    }
                 }
                 self.jump_if_rel_imm(agent, BinaryOp::GreaterEqual, *slot, *imm, *target)?
             }
             Step::JumpIfLtGlobalImm { name, imm, target } => {
-                if *target < self.activation.ip && track_work {
-                    self.note_loop_work(body, work_limit, work_step);
+                if *target < self.activation.ip {
+                    if track_work {
+                        self.note_loop_work(body, work_limit, work_step);
+                    }
+                    if let Some(work) = core_work.as_mut() {
+                        work.note_back_edge();
+                    }
                 }
                 self.jump_if_rel_global(agent, BinaryOp::LessThan, *name, *imm, *target)?
             }
             Step::JumpIfLeGlobalImm { name, imm, target } => {
-                if *target < self.activation.ip && track_work {
-                    self.note_loop_work(body, work_limit, work_step);
+                if *target < self.activation.ip {
+                    if track_work {
+                        self.note_loop_work(body, work_limit, work_step);
+                    }
+                    if let Some(work) = core_work.as_mut() {
+                        work.note_back_edge();
+                    }
                 }
                 self.jump_if_rel_global(agent, BinaryOp::LessEqual, *name, *imm, *target)?
             }
             Step::JumpIfGtGlobalImm { name, imm, target } => {
-                if *target < self.activation.ip && track_work {
-                    self.note_loop_work(body, work_limit, work_step);
+                if *target < self.activation.ip {
+                    if track_work {
+                        self.note_loop_work(body, work_limit, work_step);
+                    }
+                    if let Some(work) = core_work.as_mut() {
+                        work.note_back_edge();
+                    }
                 }
                 self.jump_if_rel_global(agent, BinaryOp::GreaterThan, *name, *imm, *target)?
             }
             Step::JumpIfGeGlobalImm { name, imm, target } => {
-                if *target < self.activation.ip && track_work {
-                    self.note_loop_work(body, work_limit, work_step);
+                if *target < self.activation.ip {
+                    if track_work {
+                        self.note_loop_work(body, work_limit, work_step);
+                    }
+                    if let Some(work) = core_work.as_mut() {
+                        work.note_back_edge();
+                    }
                 }
                 self.jump_if_rel_global(agent, BinaryOp::GreaterEqual, *name, *imm, *target)?
             }
@@ -2649,8 +2701,13 @@ impl Vm {
                 limit,
                 target,
             } => {
-                if *target < self.activation.ip && track_work {
-                    self.note_loop_work(body, work_limit, work_step);
+                if *target < self.activation.ip {
+                    if track_work {
+                        self.note_loop_work(body, work_limit, work_step);
+                    }
+                    if let Some(work) = core_work.as_mut() {
+                        work.note_back_edge();
+                    }
                 }
                 self.jump_if_rel_limit(agent, *op, *slot, *limit, *target)?
             }
@@ -2824,8 +2881,13 @@ impl Vm {
             Step::JumpIfTrue(target) => {
                 let value = self.pop();
                 if truthy(&value) {
-                    if *target < self.activation.ip && track_work {
-                        self.note_loop_work(body, work_limit, work_step);
+                    if *target < self.activation.ip {
+                        if track_work {
+                            self.note_loop_work(body, work_limit, work_step);
+                        }
+                        if let Some(work) = core_work.as_mut() {
+                            work.note_back_edge();
+                        }
                     }
                     self.activation.ip = *target;
                 }
@@ -2834,8 +2896,13 @@ impl Vm {
                 let value = self.pop();
                 if !truthy(&value) {
                     self.stack.push(value);
-                    if *target < self.activation.ip && track_work {
-                        self.note_loop_work(body, work_limit, work_step);
+                    if *target < self.activation.ip {
+                        if track_work {
+                            self.note_loop_work(body, work_limit, work_step);
+                        }
+                        if let Some(work) = core_work.as_mut() {
+                            work.note_back_edge();
+                        }
                     }
                     self.activation.ip = *target;
                 } else {
@@ -2848,8 +2915,13 @@ impl Vm {
                 let value = self.pop();
                 if is_nullish(&value) {
                     self.stack.push(value);
-                    if *target < self.activation.ip && track_work {
-                        self.note_loop_work(body, work_limit, work_step);
+                    if *target < self.activation.ip {
+                        if track_work {
+                            self.note_loop_work(body, work_limit, work_step);
+                        }
+                        if let Some(work) = core_work.as_mut() {
+                            work.note_back_edge();
+                        }
                     }
                     self.activation.ip = *target;
                 }
@@ -2858,8 +2930,13 @@ impl Vm {
                 let value = self.pop();
                 if !is_nullish(&value) {
                     self.stack.push(value);
-                    if *target < self.activation.ip && track_work {
-                        self.note_loop_work(body, work_limit, work_step);
+                    if *target < self.activation.ip {
+                        if track_work {
+                            self.note_loop_work(body, work_limit, work_step);
+                        }
+                        if let Some(work) = core_work.as_mut() {
+                            work.note_back_edge();
+                        }
                     }
                     self.activation.ip = *target;
                 } else {

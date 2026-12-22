@@ -132,6 +132,12 @@ pub fn run_core(
     let carrier: &CompiledBody = body.carrier.as_ref();
     let code = &body.code;
     let len = code.len();
+    // Core-JIT admission work accounting: only while the tier is active and
+    // this body has not been compiled or refused. The guard flushes entry and
+    // loop-back-edge work on every return path.
+    let track_work =
+        super::core_jit_active() && agent.core_jit_hook.is_some() && body.jit_info.get() == 0;
+    let mut work = track_work.then(|| super::core_body::CoreWorkGuard::new(body, len));
     loop {
         let at = vm.activation.ip;
         if at >= len {
@@ -658,14 +664,14 @@ pub fn run_core(
             // ----- branches -----
             Op::Jump => {
                 let target = inst.jump_target(at);
-                backward_edge(agent, target, vm.activation.ip)?;
+                backward_edge(agent, target, vm.activation.ip, &mut work)?;
                 vm.activation.ip = target;
             }
             Op::JumpIfTrue => {
                 let value = vm.pop();
                 if truthy(&value) {
                     let target = inst.jump_target(at);
-                    backward_edge(agent, target, vm.activation.ip)?;
+                    backward_edge(agent, target, vm.activation.ip, &mut work)?;
                     vm.activation.ip = target;
                 }
             }
@@ -674,7 +680,7 @@ pub fn run_core(
                     let value = vm.pop();
                     if !truthy(&value) {
                         let target = inst.jump_target(at);
-                        backward_edge(agent, target, vm.activation.ip)?;
+                        backward_edge(agent, target, vm.activation.ip, &mut work)?;
                         vm.activation.ip = target;
                     }
                 }
@@ -705,7 +711,7 @@ pub fn run_core(
                 vm.stack.push(value);
                 if truthy(&value) {
                     let target = inst.jump_target(at);
-                    backward_edge(agent, target, vm.activation.ip)?;
+                    backward_edge(agent, target, vm.activation.ip, &mut work)?;
                     vm.activation.ip = target;
                 }
             }
@@ -714,7 +720,7 @@ pub fn run_core(
                 vm.stack.push(value);
                 if !truthy(&value) {
                     let target = inst.jump_target(at);
-                    backward_edge(agent, target, vm.activation.ip)?;
+                    backward_edge(agent, target, vm.activation.ip, &mut work)?;
                     vm.activation.ip = target;
                 }
             }
@@ -725,7 +731,7 @@ pub fn run_core(
                 if is_nullish(&value) {
                     vm.stack.push(value);
                     let target = inst.jump_target(at);
-                    backward_edge(agent, target, vm.activation.ip)?;
+                    backward_edge(agent, target, vm.activation.ip, &mut work)?;
                     vm.activation.ip = target;
                 }
             }
@@ -736,7 +742,7 @@ pub fn run_core(
                 vm.stack.push(value);
                 if !is_nullish(&value) {
                     let target = inst.jump_target(at);
-                    backward_edge(agent, target, vm.activation.ip)?;
+                    backward_edge(agent, target, vm.activation.ip, &mut work)?;
                     vm.activation.ip = target;
                 }
             }
@@ -766,7 +772,7 @@ pub fn run_core(
                 };
                 if truthy(&value) {
                     let target = inst.jump_target(at);
-                    backward_edge(agent, target, vm.activation.ip)?;
+                    backward_edge(agent, target, vm.activation.ip, &mut work)?;
                     vm.activation.ip = target;
                 }
             }
@@ -795,7 +801,7 @@ pub fn run_core(
                 };
                 if truthy(&value) {
                     let target = inst.jump_target(at);
-                    backward_edge(agent, target, vm.activation.ip)?;
+                    backward_edge(agent, target, vm.activation.ip, &mut work)?;
                     vm.activation.ip = target;
                 }
             }
@@ -823,6 +829,7 @@ pub fn run_core(
                     ops.as_ref(),
                     start.unwrap_or(0) as usize,
                     None,
+                    work.is_some().then_some(body),
                 ) {
                     Ok(_) if vm.activation.reg_resume.is_some() => {
                         // Re-enter this instruction on resume: the record
@@ -846,7 +853,7 @@ pub fn run_core(
                     .loop_heads
                     .get(inst.imm() as usize)
                     .ok_or_else(|| internal(Op::FastLoopHead, "loop head out of range"))?;
-                backward_edge(agent, head.body_start, vm.activation.ip)?;
+                backward_edge(agent, head.body_start, vm.activation.ip, &mut work)?;
                 vm.fast_loop_inc(agent, head.var, head.inc)?;
                 if vm.fast_loop_test(agent, head.var, head.op, head.limit)? {
                     vm.activation.ip = head.body_start;
@@ -3060,7 +3067,7 @@ pub fn run_core(
             Op::JumpIfChainShort => {
                 if vm.activation.chain_short {
                     let target = inst.jump_target(at);
-                    backward_edge(agent, target, vm.activation.ip)?;
+                    backward_edge(agent, target, vm.activation.ip, &mut work)?;
                     vm.activation.ip = target;
                 }
             }
@@ -3727,8 +3734,16 @@ fn binary_op(code: u8) -> Option<BinaryOp> {
 /// Inlined into the dispatch loop so a branch pays the two loads and not an
 /// outlined call on every jump (the step interpreter's checks are inline).
 #[inline(always)]
-fn backward_edge(agent: &mut Agent, target: usize, ip: usize) -> Result<(), JsError> {
+fn backward_edge(
+    agent: &mut Agent,
+    target: usize,
+    ip: usize,
+    work: &mut Option<super::core_body::CoreWorkGuard<'_>>,
+) -> Result<(), JsError> {
     if target < ip {
+        if let Some(work) = work.as_mut() {
+            work.note_back_edge();
+        }
         if agent.is_terminating() {
             return Err(crate::agent::termination_error());
         }

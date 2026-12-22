@@ -6193,6 +6193,12 @@ impl Vm {
         body: &CompiledBody,
         caller: Option<&std::rc::Rc<CompiledBody>>,
     ) -> Result<VmOutcome, JsError> {
+        // Borrow the lowered core body once per segment: the core-JIT attempt,
+        // the register-run work accounting and the core interpreter all share
+        // it (a per-path `core_body_for` clone was measurable on call-heavy
+        // interpreted bodies).
+        let core_body =
+            super::core_body::core_selected().then(|| super::core_body::core_body_ref(body));
         // M4-B2: under core mode with the core JIT enabled, attempt the
         // core-JIT entry before the shared whole-body register path, so a body
         // with a register program can still be compiled when its core stream
@@ -6200,16 +6206,16 @@ impl Vm {
         // path unchanged; a deopt resumes in the **core** interpreter at the
         // restored core ip, never in the register or Step lane.
         if super::core_body::core_selected() && self.activation.core_deopt {
-            let core = super::core_body::core_body_for(body);
-            return self.run_core_interp(agent, body, &core);
+            let core = core_body.expect("core selected lowers a body");
+            return self.run_core_interp(agent, body, core);
         }
         if super::core_body::core_selected()
             && super::core_body::core_jit_selected()
             && self.activation.ip == 0
             && self.activation.reg_resume.is_none()
         {
-            let core = super::core_body::core_body_for(body);
-            match crate::jit::run_core_jit_body(agent, self, body, &core)? {
+            let core = core_body.expect("core selected lowers a body");
+            match crate::jit::run_core_jit_body(agent, self, body, core)? {
                 crate::jit::CoreJitRun::Value(value) => {
                     return Ok(VmOutcome::Completed(Completion::Return(value)));
                 }
@@ -6223,10 +6229,10 @@ impl Vm {
                     return Ok(VmOutcome::TailCall(next));
                 }
                 crate::jit::CoreJitRun::Deopt => {
-                    return self.run_core_interp(agent, body, &core);
+                    return self.run_core_interp(agent, body, core);
                 }
                 crate::jit::CoreJitRun::Resume => {
-                    return self.run_core_interp(agent, body, &core);
+                    return self.run_core_interp(agent, body, core);
                 }
                 crate::jit::CoreJitRun::Suspended(suspension) => {
                     return Ok(VmOutcome::Suspended(suspension));
@@ -6253,11 +6259,16 @@ impl Vm {
                 self.activation.acc = self.pop();
             }
             let stack_len = self.stack.len();
+            let core_work = core_body
+                .map(|core| core.as_ref())
+                .filter(|_| super::core_jit_active() && agent.core_jit_hook.is_some())
+                .filter(|core| core.jit_info.get() == 0);
             return match self.run_leaf_ops::<true, true>(
                 agent,
                 ops,
                 start.unwrap_or(0) as usize,
                 caller,
+                core_work,
             ) {
                 Ok(_completion) if self.activation.reg_resume.is_some() => Ok(VmOutcome::Call),
                 Ok(completion) => {
@@ -6270,24 +6281,10 @@ impl Vm {
                 }
             };
         }
-        if super::core_body::core_selected() {
-            return self.run_core_segment(agent, body);
+        if let Some(core) = core_body {
+            return self.run_core_interp(agent, body, core);
         }
         self.run_inner_inner(agent, body)
-    }
-
-    /// Run one segment of the current body on the core-ISA interpreter. The
-    /// outcome vocabulary is the driver's: a withdrawn call, tail call,
-    /// suspension or pending control is returned unperformed, exactly as
-    /// `run_inner_inner` returns it, so the driver's handoff is shared rather
-    /// than forked.
-    fn run_core_segment(
-        &mut self,
-        agent: &mut Agent,
-        body: &CompiledBody,
-    ) -> Result<VmOutcome, JsError> {
-        let core = super::core_body::core_body_for(body);
-        self.run_core_interp(agent, body, &core)
     }
 
     /// Execute the core interpreter from the activation's current ip, with the
@@ -6298,14 +6295,14 @@ impl Vm {
         &mut self,
         agent: &mut Agent,
         body: &CompiledBody,
-        core: &std::rc::Rc<super::core_body::CoreBody>,
+        core: &super::core_body::CoreBody,
     ) -> Result<VmOutcome, JsError> {
         let run = super::exec::CoreRun {
             scope: body.scope.as_ref(),
             env_constant: body.env_constant,
             strict: body.strict,
         };
-        super::exec::run_core(self, agent, core.as_ref(), &run)
+        super::exec::run_core(self, agent, core, &run)
     }
 
     fn run_inner_impl(
@@ -8097,6 +8094,19 @@ impl Vm {
         agent: &mut Agent,
         body: &CompiledBody,
     ) -> Result<VmOutcome, JsError> {
+        let mut no_work = None;
+        self.run_inner_inner_work(agent, body, &mut no_work)
+    }
+
+    fn run_inner_inner_work(
+        &mut self,
+        agent: &mut Agent,
+        body: &CompiledBody,
+        // Core-JIT admission work for a leaf body running through the Step
+        // interpreter under `SLAG_IR=core SLAG_CORE_JIT=1`; `None` everywhere
+        // else, so the default Step path does no extra work.
+        core_work: &mut Option<super::core_body::CoreWorkGuard<'_>>,
+    ) -> Result<VmOutcome, JsError> {
         debug_assert!(
             self.pending_call.is_none(),
             "a withdrawn call must be performed before the next body step"
@@ -8495,14 +8505,22 @@ impl Vm {
                         if track_work {
                             self.note_loop_work(body, work_limit, work_step);
                         }
+                        if let Some(work) = core_work.as_mut() {
+                            work.note_back_edge();
+                        }
                     }
                     self.activation.ip = *target
                 }
                 Step::JumpIfFalse(target) => {
                     let value = self.pop();
                     if !truthy(&value) {
-                        if *target < self.activation.ip && track_work {
-                            self.note_loop_work(body, work_limit, work_step);
+                        if *target < self.activation.ip {
+                            if track_work {
+                                self.note_loop_work(body, work_limit, work_step);
+                            }
+                            if let Some(work) = core_work.as_mut() {
+                                work.note_back_edge();
+                            }
                         }
                         self.activation.ip = *target;
                     }
@@ -8527,6 +8545,9 @@ impl Vm {
                     // The head is the loop's back edge: one executed iteration.
                     if track_work {
                         self.note_loop_work(body, work_limit, work_step);
+                    }
+                    if let Some(work) = core_work.as_mut() {
+                        work.note_back_edge();
                     }
                     // The fused canonical loop head: increment, re-test, and
                     // jump back (or out) in one dispatch — the body dispatches
@@ -8568,6 +8589,7 @@ impl Vm {
                         agent,
                         ops,
                         start.unwrap_or(0) as usize,
+                        None,
                         None,
                     ) {
                         Ok(_) if self.activation.reg_resume.is_some() => {
@@ -8826,7 +8848,9 @@ impl Vm {
                 | Step::InvalidAssignmentTarget
                 | Step::Await { .. }
                 | Step::ImportMeta) => {
-                    match self.cold_misc(agent, body, step, track_work, work_limit, work_step)? {
+                    match self.cold_misc(
+                        agent, body, step, track_work, work_limit, work_step, core_work,
+                    )? {
                         StepControl::Next => {}
                         StepControl::Outcome(outcome) => return Ok(outcome),
                     }
@@ -10218,7 +10242,14 @@ impl Vm {
         // frame and no driver loop, so it performs the withdrawal here and
         // re-enters the step that owns the run (the run's recorded op
         // resumes it).
-        let mut outcome = self.run_inner_inner(agent, ir);
+        let mut core_work = if crate::ir::core_jit_active() && agent.core_jit_hook.is_some() {
+            let core = crate::ir::core_body_ref(ir);
+            (core.jit_info.get() == 0)
+                .then(|| super::core_body::CoreWorkGuard::new(core, core.code.len()))
+        } else {
+            None
+        };
+        let mut outcome = self.run_inner_inner_work(agent, ir, &mut core_work);
         while matches!(outcome, Ok(VmOutcome::Call)) {
             let Some(pending) = self.pending_call.take() else {
                 break;
@@ -10228,7 +10259,7 @@ impl Vm {
                 outcome = Err(error);
                 break;
             }
-            outcome = self.run_inner_inner(agent, ir);
+            outcome = self.run_inner_inner_work(agent, ir, &mut core_work);
         }
         self.activation.ip = caller_ip;
         let popped = self.pop_frame();
@@ -10409,7 +10440,13 @@ impl Vm {
             debug_assert!(!ir.leaf_uses_env);
             (None, None)
         };
-        let outcome = self.run_leaf_ops::<false, false>(agent, ops, 0, None);
+        let core_work = if crate::ir::core_jit_active() && agent.core_jit_hook.is_some() {
+            let core = crate::ir::core_body_ref(ir);
+            (core.jit_info.get() == 0).then_some(core.as_ref())
+        } else {
+            None
+        };
+        let outcome = self.run_leaf_ops::<false, false>(agent, ops, 0, None, core_work);
         if let Some(frame) = pushed_frame {
             let popped = self.pop_frame();
             debug_assert_eq!(popped, Some(frame));
@@ -10501,6 +10538,7 @@ impl Vm {
         ops: &[LeafOp],
         start: usize,
         caller: Option<&std::rc::Rc<CompiledBody>>,
+        core_work: Option<&super::core_body::CoreBody>,
     ) -> Result<Completion, JsError> {
         // An exception unwinding out of a planned append loop must not leave the
         // accumulator at its unmaterialized seed: `s` seen by a `catch` has to
@@ -10510,7 +10548,9 @@ impl Vm {
         // propagates. The pre-generalization plan only admitted non-throwing
         // bodies, so this is a new requirement of a body that also reads
         // `s.length` or does other work.
-        match self.run_leaf_ops_inner::<SUSPENDING, WHOLE_BODY>(agent, ops, start, caller) {
+        match self
+            .run_leaf_ops_inner::<SUSPENDING, WHOLE_BODY>(agent, ops, start, caller, core_work)
+        {
             Ok(completion) => Ok(completion),
             Err(error) => {
                 self.builder_unwind();
@@ -10528,7 +10568,11 @@ impl Vm {
         // The caller's own body when the driver owns it (see `run_body_segment`),
         // for the in-loop self-call lane. `None` everywhere else.
         caller: Option<&std::rc::Rc<CompiledBody>>,
+        // Present while the core-JIT tier is active and the owning body is still
+        // uncompiled: the register runner's work counts toward its admission.
+        core_work: Option<&super::core_body::CoreBody>,
     ) -> Result<Completion, JsError> {
+        let mut work = core_work.map(|core| super::core_body::CoreWorkGuard::new(core, ops.len()));
         // The number of in-loop self-call frames this program itself pushed:
         // a `ReturnAcc` above this depth returns from a self-call, at it
         // returns from the activation.
@@ -11240,13 +11284,21 @@ impl Vm {
                     }
                     return Ok(Completion::Return(self.activation.acc));
                 }
-                LeafOp::Jump(target) => pc = *target,
+                LeafOp::Jump(target) => {
+                    if let Some(work) = work.as_mut() {
+                        work.note_jump(*target, pc);
+                    }
+                    pc = *target;
+                }
                 LeafOp::JumpIfFalsy(target) => {
                     // `truthy`, not `to_boolean`: a comparison's result is a
                     // Boolean, and the cross-crate call for it is the one
                     // outlined call this branch does not need (the step path's
                     // `JumpIfFalse` already uses the same fast path).
                     if !truthy(&self.activation.acc) {
+                        if let Some(work) = work.as_mut() {
+                            work.note_jump(*target, pc);
+                        }
                         pc = *target;
                     }
                 }
@@ -13890,6 +13942,16 @@ impl Vm {
         let Some(hook) = agent.jit_hook else {
             return Ok(false);
         };
+        // A deferred/refused core leaf returns to the interpreter without the
+        // per-call leaf-generation bump and full admission lookup; the work
+        // counter (fed by the interpreter leaf runner) re-enables the consult
+        // once the body crosses its threshold.
+        if crate::ir::core_jit_active()
+            && let Some(core) = ir.core_body.get_ref()
+            && crate::jit::core_jit_deferred(core)
+        {
+            return Ok(false);
+        }
         // The recursion guard: a nested JIT frame runs with its own private
         // frame/working buffer on the native stack, so unbounded JIT nesting
         // could exhaust it — beyond the cap, fall back to the interpreter
@@ -14133,11 +14195,9 @@ impl Vm {
                 // A core-JIT leaf guard resumes at a core instruction index in
                 // the core interpreter, never the Step interpreter. Retire the
                 // speculated core entry so the next call rebuilds guard-free.
-                let core = crate::ir::core_body_for(ir);
-                core.deopt_retries
-                    .set(core.deopt_retries.get().saturating_add(1));
-                core.jit_info.set(0);
-                self.run_core_interp(agent, ir, &core)
+                let core = crate::ir::core_body_ref(ir);
+                core.note_deopt();
+                self.run_core_interp(agent, ir, core)
             } else {
                 self.run_inner_inner(agent, ir)
             };

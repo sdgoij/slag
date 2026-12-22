@@ -262,15 +262,23 @@ pub struct JitCache {
     engine: JitEngine,
     helpers: JitHelpers,
     entries: HashMap<usize, Entry>,
-    /// The M4-A core-JIT entries, keyed by `Rc<CoreBody>` address. Separate from
+    /// The M4-C core-JIT entries, keyed by `Rc<CoreBody>` address. Separate from
     /// the Step map because the lowered program (not the Step body) is the
-    /// compilation unit; M4-A compiles eligible bodies on first entry and never
-    /// evicts them (work/lifetime admission and eviction are M4-C).
+    /// compilation unit. Admission is work/lifetime based in the runtime
+    /// (`runtime::jit::core_jit_lookup_with`); this map is bounded by the same
+    /// capacity as the Step map and evicts the least-used entry when a frame is
+    /// not in flight.
     core_entries: HashMap<usize, CoreEntry>,
-    /// M4-A test/diagnostic counts: compiled core entries and bodies the lift or
-    /// lower refused (including capacity refusals).
+    /// Per-cache core-JIT counts (test introspection and diagnostics).
     core_compiled: usize,
     core_refused: usize,
+    core_evicted: usize,
+    /// Core entries replaced while a compiled frame could still be running.
+    /// Kept alongside the `Rc<CoreBody>` so the lowered pools stay alive for
+    /// the retired code's lifetime; cleared at the next non-in-flight consult.
+    core_retired: Vec<(Rc<runtime::ir::CoreBody>, Rc<Compiled>)>,
+    /// Core evictions since the last halving of the core `jit_used` counters.
+    core_evictions_since_decay: usize,
     /// A monotonic insert clock (bumped per lookup); the eviction policy
     /// breaks ties between equally-used entries with the smallest `last_used`,
     /// which is then the compile order. It is deliberately *not* the primary
@@ -323,10 +331,11 @@ struct Entry {
 /// recompiled on every call.
 struct CoreEntry {
     /// Pins the lowered program (and its pool/side tables) for the entry's
-    /// lifetime; the field is intentionally never read.
-    #[allow(dead_code)]
+    /// lifetime.
     core: Rc<runtime::ir::CoreBody>,
     compiled: Option<Rc<Compiled>>,
+    /// Compile/last-touch order for least-used eviction tie-breaking.
+    last_used: u64,
     /// The `CoreBody`'s deopt generation when this code was built. A mismatch
     /// means a guard in the cached code deopted, and the entry is rebuilt from
     /// the guard-free lift.
@@ -346,8 +355,20 @@ pub const MAX_CACHE_ENTRIES: usize = 1024;
 /// read once). Shared by the compile/refusal line and the per-body refusal
 /// reason line so a corpus run can rank the blockers.
 pub(crate) fn core_jit_stats_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("SLAG_CORE_JIT_STATS").is_ok_and(|value| value != "0"))
+    runtime::jit::core_jit_stats_enabled()
+}
+
+/// The static core-JIT body-size cap (`SLAG_CORE_JIT_MAX_INSTS`, read once).
+/// `0` disables the cap; a positive value refuses larger core bodies (sticky,
+/// logged like any other lift refusal).
+fn core_jit_max_insts() -> usize {
+    static VALUE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *VALUE.get_or_init(|| {
+        std::env::var("SLAG_CORE_JIT_MAX_INSTS")
+            .ok()
+            .and_then(|value| value.trim().parse().ok())
+            .unwrap_or(0)
+    })
 }
 
 /// Log why one core body refused to compile (behind `SLAG_CORE_JIT_STATS`).
@@ -423,6 +444,9 @@ impl JitCache {
             core_entries: HashMap::new(),
             core_compiled: 0,
             core_refused: 0,
+            core_evicted: 0,
+            core_retired: Vec::new(),
+            core_evictions_since_decay: 0,
             clock: 0,
             cap,
             evictions_since_decay: 0,
@@ -444,6 +468,7 @@ impl JitCache {
             // Nothing is executing compiled code, so no retired code can still
             // be on the native stack: the only safe point to free it.
             self.retired.clear();
+            self.core_retired.clear();
         }
         // A body whose code deopted since this entry was built is rebuilt: the
         // deopt means a speculation in that code was wrong, so re-running it
@@ -513,13 +538,15 @@ impl JitCache {
         }
     }
 
-    /// Look up `core`'s compiled core-JIT entry, compiling on first entry.
-    /// M4-A policy: compile every eligible body on first entry and never evict
-    /// (the cache simply refuses new bodies once `cap` is reached, leaving them
-    /// on the core interpreter). `body` supplies the scope/layout for the lift
-    /// and is not retained; the caller keeps it alive while the code runs and
-    /// `CoreBody` remains reachable through `CompiledBody::core_body` for GC
-    /// tracing. Returns null for a refused/unsupported body or a full cache.
+    /// Look up `core`'s compiled core-JIT entry, compiling on first admitted
+    /// use. The runtime's work/lifetime gate decides whether to call this; a
+    /// body that reached here either hits an entry or compiles (or is refused
+    /// once and remembered as `None`). Bounded cache: a miss with no compiled
+    /// frame in flight evicts the least-used core entries to stay at `cap`;
+    /// while a frame is in flight it overflows instead of freeing live code.
+    /// `body` supplies the scope/layout for the lift and is not retained; the
+    /// caller keeps it alive while compiling. Returns null for a refused or
+    /// unsupported body.
     pub fn lookup_core(
         &mut self,
         core: &Rc<runtime::ir::CoreBody>,
@@ -529,12 +556,15 @@ impl JitCache {
         let key = Rc::as_ptr(core) as usize;
         self.clock = self.clock.wrapping_add(1);
         if !in_flight {
-            // No compiled frame can still be running the retired code, so this
-            // is the safe point to free it.
+            // No compiled frame can still be running retired code, so this is
+            // the safe point to free it.
             self.retired.clear();
+            self.core_retired.clear();
         }
         // A guard in the cached code deopted: the speculation was wrong for
-        // this body. Retire the old code and rebuild from the guard-free lift.
+        // this body. Retire the old code (keeping its pools alive for any
+        // frame still running it) and rebuild from the guard-free lift. The
+        // work counter is preserved so the body re-admits promptly.
         if self
             .core_entries
             .get(&key)
@@ -542,26 +572,28 @@ impl JitCache {
             && let Some(entry) = self.core_entries.remove(&key)
             && let Some(compiled) = entry.compiled
         {
-            self.retired.push(compiled);
+            entry.core.clear_jit_info();
+            self.core_retired.push((entry.core, compiled));
+            runtime::jit::record_core_jit_evicted();
+            self.core_evicted += 1;
         }
-        if let Some(entry) = self.core_entries.get(&key) {
+        if let Some(entry) = self.core_entries.get_mut(&key) {
+            entry.last_used = self.clock;
             return match &entry.compiled {
                 Some(compiled) => &compiled.info,
                 None => std::ptr::null(),
             };
         }
-        if self.core_entries.len() >= self.cap {
-            self.core_refused += 1;
-            core_jit_log(body.body_site, core.code.len(), None, "capacity");
-            return std::ptr::null();
-        }
+        self.evict_core_if_needed(in_flight);
         let started = std::time::Instant::now();
         let compiled = self.engine.compile_core(body, core, &self.helpers);
         let elapsed_ms = started.elapsed().as_secs_f64() * 1e3;
         if compiled.is_some() {
             self.core_compiled += 1;
+            runtime::jit::record_core_jit_compiled(elapsed_ms, core.compile_cost_units());
         } else {
             self.core_refused += 1;
+            runtime::jit::record_core_jit_refused();
         }
         core_jit_log(
             body.body_site,
@@ -579,6 +611,7 @@ impl JitCache {
             CoreEntry {
                 core: core.clone(),
                 compiled,
+                last_used: self.clock,
                 retries: core.deopt_retries(),
             },
         );
@@ -591,16 +624,62 @@ impl JitCache {
         }
     }
 
-    /// The number of bodies compiled through the M4-A core-JIT tier (test
+    /// The number of bodies compiled through the core-JIT tier (test
     /// introspection; per-cache, so parallel tests do not interfere).
     pub fn core_compiled_count(&self) -> usize {
         self.core_compiled
     }
 
-    /// The number of bodies the M4-A core-JIT lookup refused (unsupported or
-    /// over capacity) (test introspection).
+    /// The number of bodies the core-JIT lookup refused (test introspection).
     pub fn core_refused_count(&self) -> usize {
         self.core_refused
+    }
+
+    /// The number of core-JIT entries evicted or retired (test introspection).
+    pub fn core_evicted_count(&self) -> usize {
+        self.core_evicted
+    }
+
+    /// Evict the least-used core entries when the cache is at capacity and no
+    /// compiled frame is executing. The victim ranking mirrors the Step cache:
+    /// a body's own `jit_used` counter first (a warm body is entered through
+    /// its fast pointer and never re-consults this map), then `last_used`, then
+    /// the key. Only compiled entries have their fast pointer cleared and work
+    /// reset; a refusal keeps its sticky `1` mark.
+    fn evict_core_if_needed(&mut self, in_flight: bool) {
+        if in_flight || self.core_entries.len() < self.cap {
+            return;
+        }
+        let remove = self.core_entries.len() - self.cap + 1;
+        let mut keys: Vec<(u32, u64, usize)> = self
+            .core_entries
+            .iter()
+            .map(|(key, entry)| (entry.core.jit_used(), entry.last_used, *key))
+            .collect();
+        keys.sort_unstable();
+        let victims: Vec<usize> = keys
+            .into_iter()
+            .take(remove)
+            .map(|(_, _, key)| key)
+            .collect();
+        for key in victims {
+            if let Some(entry) = self.core_entries.remove(&key)
+                && entry.compiled.is_some()
+            {
+                entry.core.reset_after_eviction();
+                runtime::jit::record_core_jit_evicted();
+                self.core_evicted += 1;
+                self.core_evictions_since_decay += 1;
+            }
+            // The compiled `Rc` drops here only because `in_flight` is false:
+            // no native frame can still be executing it.
+        }
+        if self.core_evictions_since_decay >= self.cap {
+            self.core_evictions_since_decay = 0;
+            for entry in self.core_entries.values() {
+                entry.core.halve_jit_used();
+            }
+        }
     }
 
     /// Whether a warm call site justifies rebuilding `body`. The site that armed
@@ -1008,6 +1087,7 @@ pub fn dump_coverage(agent: &runtime::Agent) {
 /// it (via `Agent::jit_hook`) before interpreting a certified body. The
 /// cache is owned by the hook and freed when the agent drops.
 pub fn install(agent: &mut runtime::Agent) -> Result<(), String> {
+    runtime::jit::init_core_jit_clock();
     let rt = &runtime::jit::JIT_SLOW_PATHS;
     let cache = Box::new(JitCache::new(runtime_helpers())?);
     let cache_ptr = Box::into_raw(cache) as *mut c_void;
@@ -2874,6 +2954,57 @@ mod tests {
         (value, compiled, refused)
     }
 
+    /// Run `source` on the core-JIT tier with the production (lazy) work
+    /// admission policy. `JitCache::new` enables the eager test seam in test
+    /// builds, so this turns it back off for the thread and restores it on
+    /// drop.
+    fn run_core_script_lazy(
+        source: &str,
+        core_jit: bool,
+        threshold: Option<u32>,
+    ) -> (Value, usize, usize, u64) {
+        struct RestoreEager;
+        impl Drop for RestoreEager {
+            fn drop(&mut self) {
+                runtime::jit::force_eager_compilation_for_tests();
+                runtime::jit::force_core_jit_work_threshold_for_tests(None);
+            }
+        }
+        extern "C" fn noop_drop(_cache: *mut c_void) {}
+        let _guard = runtime::ir::force_core_mode_for_tests(true, core_jit);
+        let mut agent = runtime::Agent::new();
+        agent.initialize_host_defined_realm().expect("realm");
+        let mut cache = JitCache::new(runtime_helpers()).expect("isa");
+        runtime::jit::force_lazy_compilation_for_tests();
+        runtime::jit::force_core_jit_work_threshold_for_tests(threshold);
+        let _restore = RestoreEager;
+        let cache_ptr = (&mut cache as *mut JitCache) as *mut c_void;
+        agent.jit_hook = Some(runtime::jit::JitHook {
+            cache: cache_ptr,
+            lookup: jit_cache_lookup,
+            drop_cache: noop_drop,
+            helpers: &runtime::jit::JIT_SLOW_PATHS,
+        });
+        agent.core_jit_hook = Some(runtime::jit::CoreJitHook {
+            cache: cache_ptr,
+            lookup_core: jit_cache_lookup_core,
+            helpers: &runtime::jit::JIT_SLOW_PATHS,
+        });
+        let value = agent.run_script(source).expect("script runs");
+        let compiled = cache.core_compiled_count();
+        let refused = cache.core_refused_count();
+        let deopts = agent.jit_deopts();
+        agent.jit_hook = None;
+        agent.core_jit_hook = None;
+        (value, compiled, refused, deopts)
+    }
+
+    fn core_test_body(number: f64) -> (CompiledBody, std::rc::Rc<runtime::ir::CoreBody>) {
+        let body = make_body(vec![Step::Push(Value::Number(number)), Step::Return], 0);
+        let core = std::rc::Rc::new(runtime::ir::lower_body(&body));
+        (body, core)
+    }
+
     fn assert_same_value(got: &Value, expected: &Value) {
         match (got.kind(), expected.kind()) {
             (crux::value::ValueKind::Number(a), crux::value::ValueKind::Number(b)) => {
@@ -3765,6 +3896,208 @@ result;";
                 "{desc}: expected a compiled body (refused={refused})"
             );
         }
+    }
+
+    #[test]
+    fn core_jit_admission_defers_cold_bodies_and_compiles_a_hot_loop_once() {
+        let _switch = opt_switch_guard();
+        // A small cold body stays interpreted: its work stays below the
+        // compile-cost-aware threshold and it is never marked refused.
+        let cold = "function add(a, b) { return a + b; } add(1, 2);";
+        let (expected, _, _) = run_core_script(cold, false);
+        let (got, compiled, refused, _) = run_core_script_lazy(cold, true, Some(5_000));
+        assert_eq!(compiled, 0, "a cold body must not compile under admission");
+        assert_eq!(refused, 0, "below threshold is deferred, not refused");
+        assert_same_value(&got, &expected);
+
+        // Repeated calls below the threshold stay interpreted too.
+        let tepid = "function add(a, b) { return a + b; } \
+            var s = 0; for (var i = 0; i < 200; i = i + 1) s = s + add(i, 1); s;";
+        let (expected, _, _) = run_core_script(tepid, false);
+        let (got, compiled, refused, _) = run_core_script_lazy(tepid, true, Some(5_000));
+        assert_eq!(compiled, 0, "tepid body stays below the threshold");
+        assert_eq!(refused, 0);
+        assert_same_value(&got, &expected);
+
+        // A body whose single call runs a long loop records enough work, but a
+        // single consult has no second entry at which to compile.
+        let one_call = "function sum(n) { var s = 0; \
+            for (var i = 0; i < n; i = i + 1) s = s + i; return s; } sum(50000);";
+        let (expected, _, _) = run_core_script(one_call, false);
+        let (got, compiled, refused, _) = run_core_script_lazy(one_call, true, Some(5_000));
+        assert_eq!(compiled, 0);
+        assert_eq!(refused, 0);
+        assert_same_value(&got, &expected);
+
+        // The next consult after that work crosses the threshold compiles the
+        // body once and reuses the compiled entry.
+        let repeated = "function sum(n) { var s = 0; \
+            for (var i = 0; i < n; i = i + 1) s = s + i; return s; } \
+            sum(50000); sum(1); sum(1);";
+        let (expected, _, _) = run_core_script(repeated, false);
+        let (got, compiled, refused, _) = run_core_script_lazy(repeated, true, Some(5_000));
+        assert_eq!(
+            compiled, 1,
+            "the hot loop body compiles exactly once (refused={refused})"
+        );
+        assert_eq!(refused, 0);
+        assert_same_value(&got, &expected);
+    }
+
+    #[test]
+    fn core_jit_re_admits_promptly_after_a_deopt() {
+        let _switch = opt_switch_guard();
+        // `inner` runs a long loop in its first call so it earns the work to
+        // compile on its second call. The compiled body reads the captured
+        // `x` under a Number guard; making `x` a string deopts the third call
+        // mid-loop. The work counter is preserved across the deopt, so the
+        // fourth call re-admits and rebuilds guard-free immediately instead of
+        // waiting to re-earn the compile.
+        let source = "\
+function outer() { \
+  let x = 1; \
+  function id(v) { return v; } \
+  function inner(n) { \
+    var s = 0; \
+    for (var i = 0; i < n; i = i + 1) { s = id((s + x) * 2 + i); } \
+    return s; \
+  } \
+  var a = inner(20000); \
+  var b = inner(20000); \
+  x = 'z'; \
+  var c = inner(2); \
+  var d = inner(2); \
+  return '' + a + ':' + b + ':' + c + ':' + d; \
+} \
+outer();";
+        let (expected, _, _) = run_core_script(source, false);
+        let (got, compiled, refused, deopts) = run_core_script_lazy(source, true, Some(5_000));
+        assert_same_value(&got, &expected);
+        assert_eq!(refused, 0);
+        assert!(
+            compiled >= 2,
+            "inner compiles once, then rebuilds guard-free after the deopt (compiled={compiled}, deopts={deopts})"
+        );
+        assert_eq!(deopts, 1, "the captured-number guard fires once");
+    }
+
+    #[test]
+    fn core_jit_default_cost_threshold_defers_a_cold_body() {
+        let _switch = opt_switch_guard();
+        let cold = "function add(a, b) { return a + b; } add(1, 2);";
+        let (expected, _, _) = run_core_script(cold, false);
+        let (got, compiled, refused, _) = run_core_script_lazy(cold, true, None);
+        assert_eq!(
+            compiled, 0,
+            "the calibrated cost threshold must defer a body this cold"
+        );
+        assert_eq!(refused, 0);
+        assert_same_value(&got, &expected);
+    }
+
+    #[test]
+    fn core_jit_refusal_is_sticky_and_not_recompiled_per_call() {
+        let _switch = opt_switch_guard();
+        let source = "function f() { var o = { a: 1 }; with (o) { a; } } f(); f(); f();";
+        let (expected, _, _) = run_core_script(source, false);
+        let (got, _compiled, refused) = run_core_script(source, true);
+        assert_eq!(
+            refused, 1,
+            "an unsupported body is refused once and then skips the hook"
+        );
+        assert_same_value(&got, &expected);
+    }
+
+    #[test]
+    fn core_jit_cache_evicts_least_used_and_clears_fast_pointer() {
+        let mut cache = JitCache::with_capacity(helpers_all(), 2).expect("isa");
+        let (body0, core0) = core_test_body(1.0);
+        let (body1, core1) = core_test_body(2.0);
+        let (body2, core2) = core_test_body(3.0);
+        let p0 = cache.lookup_core(&core0, &body0, false);
+        assert!(!p0.is_null());
+        core0.set_jit_info_for_tests(p0 as usize);
+        let p1 = cache.lookup_core(&core1, &body1, false);
+        assert!(!p1.is_null());
+        core1.set_jit_info_for_tests(p1 as usize);
+        core1.set_jit_work_for_tests(1234);
+        for _ in 0..5 {
+            core0.note_jit_use_for_tests();
+        }
+        core1.note_jit_use_for_tests();
+        let p2 = cache.lookup_core(&core2, &body2, false);
+        assert!(!p2.is_null());
+        assert_eq!(
+            core0.jit_info_mark(),
+            p0 as usize,
+            "the warm body keeps its fast pointer"
+        );
+        assert_eq!(
+            core1.jit_info_mark(),
+            0,
+            "the evicted body's fast pointer is cleared"
+        );
+        assert_eq!(
+            core1.jit_work(),
+            0,
+            "the evicted body must re-earn its compile"
+        );
+        assert_eq!(cache.core_compiled_count(), 3);
+        assert_eq!(cache.core_evicted_count(), 1);
+        assert_eq!(cache.core_entries.len(), 2);
+        assert!(
+            !cache
+                .core_entries
+                .contains_key(&(std::rc::Rc::as_ptr(&core1) as usize))
+        );
+    }
+
+    #[test]
+    fn core_jit_cache_overflows_in_flight_and_evicts_when_idle() {
+        let mut cache = JitCache::with_capacity(helpers_all(), 1).expect("isa");
+        let (body0, core0) = core_test_body(1.0);
+        let (body1, core1) = core_test_body(2.0);
+        let (body2, core2) = core_test_body(3.0);
+        assert!(!cache.lookup_core(&core0, &body0, false).is_null());
+        // A nested consult while compiled code is in flight must not evict the
+        // running entry, even though the cache is at its cap.
+        assert!(!cache.lookup_core(&core1, &body1, true).is_null());
+        assert_eq!(cache.core_entries.len(), 2);
+        assert_eq!(cache.core_evicted_count(), 0);
+        // Once idle, the next miss evicts the overflow (and enough to fit).
+        assert!(!cache.lookup_core(&core2, &body2, false).is_null());
+        assert_eq!(cache.core_entries.len(), 1);
+        assert_eq!(cache.core_evicted_count(), 2);
+    }
+
+    #[test]
+    fn core_jit_cache_retires_deopting_code_and_rebuilds_guard_free() {
+        let mut cache = JitCache::with_capacity(helpers_all(), 4).expect("isa");
+        let (body, core) = core_test_body(2.0);
+        let p0 = cache.lookup_core(&core, &body, false);
+        assert!(!p0.is_null());
+        core.set_jit_info_for_tests(p0 as usize);
+        core.set_jit_work_for_tests(777);
+        core.note_deopt_for_tests();
+        assert_eq!(core.jit_info_mark(), 0);
+        assert_eq!(core.deopt_retries(), 1);
+        assert_eq!(
+            core.jit_work(),
+            777,
+            "deopt preserves the earned work so the body re-admits promptly"
+        );
+        let p1 = cache.lookup_core(&core, &body, false);
+        assert!(!p1.is_null());
+        assert_eq!(cache.core_compiled_count(), 2);
+        assert_eq!(cache.core_evicted_count(), 1);
+        assert_eq!(
+            cache.core_retired.len(),
+            1,
+            "the old code is retired, not freed while it may still be running"
+        );
+        // A later idle consult frees the retired code.
+        let _ = cache.lookup_core(&core, &body, false);
+        assert_eq!(cache.core_retired.len(), 0);
     }
 
     /// Serializes the tests that flip the process-global `OPT_TYPER` and

@@ -46,7 +46,7 @@ pub use core_body::{
     ClosureSite, CoreBody, CoreBodyCache, CoreModeTestGuard, DeclSite, GlobalGuard, MemberGuard,
     SideTables, force_core_mode_for_tests,
 };
-pub(crate) use core_body::{core_body_for, core_jit_selected, core_selected};
+pub(crate) use core_body::{core_body_for, core_body_ref, core_jit_selected, core_selected};
 
 /// Whether the core interpreter and its Cranelift tier are both selected.
 /// This is the gate for every core-JIT call-path hook: `SLAG_IR=core` alone
@@ -77,6 +77,10 @@ pub(crate) use exec::{
     enter_declaration_block, enter_loop_env, eval_declaration_function, set_function_name_inferred,
     sync_context_env,
 };
+/// Expose the `Step`-to-core lowering for cross-crate cache tests (not a
+/// production API; the runtime lowers through `core_body_for`).
+#[doc(hidden)]
+pub use lower::lower_body;
 pub use vm::*;
 
 use crate::agent::Agent;
