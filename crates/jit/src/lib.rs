@@ -3875,6 +3875,99 @@ run();";
     }
 
     #[test]
+    fn core_jit_matches_on_fused_context_update_in_and_instanceof() {
+        let _switch = opt_switch_guard();
+        // The first case exercises the fused `LoadContext`/`UpdateValue`/
+        // `StoreContext` triple in a closure loop; the second lifts `in` and
+        // `instanceof` (which previously refused the body to the helper-free
+        // path).
+        let cases: &[(&str, &str)] = &[
+            (
+                "postfix and prefix context updates",
+                "function outer() { var count = 0; \
+                   function bump() { for (var i = 0; i < 500; i++) { count++; ++count; count += 0; } return count; } \
+                   return bump(); } outer();",
+            ),
+            (
+                "context update flips a numeric slot between values",
+                "function outer() { var x = 1; \
+                   function f(n) { for (var i = 0; i < n; i++) { x--; } return x; } \
+                   return f(300); } outer();",
+            ),
+            (
+                "in and instanceof in a loop",
+                "function C() {} function f(o) { var c = 0; \
+                   for (var i = 0; i < 300; i++) { if ('x' in o) c += 1; if (o instanceof C) c += 2; } return c; } \
+                   var p = new C(); p.x = 1; f(p) + f({ x: 1 });",
+            ),
+            (
+                "in and instanceof fall back for exotic/missing operands",
+                "function C() {} function f(v) { var c = 0; \
+                   for (var i = 0; i < 100; i++) { try { c += ('x' in v) ? 1 : 0; } catch (e) { c += 4; } \
+                   try { c += (v instanceof C) ? 2 : 0; } catch (e) { c += 8; } } return c; } \
+                   f({}) + f([]) + f('str');",
+            ),
+        ];
+        for (label, source) in cases {
+            let (expected, compiled_interp, _) = run_core_script(source, false);
+            assert_eq!(compiled_interp, 0, "{label}: interpreter must not compile");
+            let (got, compiled, refused) = run_core_script(source, true);
+            assert_same_value(&got, &expected);
+            assert!(
+                compiled >= 1,
+                "{label}: expected a compiled body (refused={refused})"
+            );
+        }
+    }
+
+    #[test]
+    fn core_jit_matches_on_computed_member_ops_in_register_loops() {
+        let _switch = opt_switch_guard();
+        // `o.data[i] = i * 3` and `o.data[i]` lower to the register-body
+        // computed member store/read ops (`StoreMemberComputed`/
+        // `GetMemberComputed`) when the loop is fused into a register body.
+        let source = "\
+function fill(o, n) { \
+  var s = 0; \
+  for (var i = 0; i < n; i++) { o.data[i] = i * 3; s += o.data[i]; } \
+  return s; \
+} \
+var o = { data: [] }; \
+var total = fill(o, 400); \
+var a = [0, 0, 0, 0]; \
+for (var j = 0; j < 200; j++) { a[j & 3] = j; } \
+total + ':' + o.data[399] + ':' + a.length + ':' + a[3];";
+        let (expected, compiled_interp, _) = run_core_script(source, false);
+        assert_eq!(compiled_interp, 0);
+        let (got, compiled, refused) = run_core_script(source, true);
+        assert_same_value(&got, &expected);
+        assert!(
+            compiled >= 1,
+            "expected the computed-member loop body to compile (refused={refused})"
+        );
+    }
+
+    #[test]
+    fn core_jit_matches_on_typed_array_and_string_length_reads() {
+        let _switch = opt_switch_guard();
+        let source = "\
+function sumLen(a, n) { var s = 0; for (var i = 0; i < n; i++) { s += a.length; } return s; } \
+var ta = new Uint8Array(7); \
+var clamped = new Uint8ClampedArray(3); \
+var view = new Int32Array(new ArrayBuffer(32), 4, 5); \
+var dense = [1, 2, 3, 4]; \
+sumLen(ta, 100) + ':' + sumLen(clamped, 100) + ':' + sumLen(view, 100) + ':' + sumLen(dense, 100) + ':' + sumLen('abcd', 100);";
+        let (expected, compiled_interp, _) = run_core_script(source, false);
+        assert_eq!(compiled_interp, 0);
+        let (got, compiled, refused) = run_core_script(source, true);
+        assert_same_value(&got, &expected);
+        assert!(
+            compiled >= 1,
+            "expected the length-loop body to compile (refused={refused})"
+        );
+    }
+
+    #[test]
     fn core_jit_resolves_directive_prologue_of_closures_created_in_inlined_callees() {
         let _switch = opt_switch_guard();
         // The certified lane runs the callee's compiled body without pushing

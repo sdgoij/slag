@@ -115,6 +115,15 @@ fn imm_suffix(imm: &Imm) -> String {
         } => format!(" try_ip{ip} after{after} h{handler} target{target} fast{fast_exit}"),
         Imm::CoreTryEnd { ip, target } => format!(" tryend_ip{ip} target{target}"),
         Imm::CoreSuspend { ip, mode } => format!(" suspend_ip{ip} mode{mode}"),
+        Imm::ContextUpdate {
+            depth,
+            index,
+            op,
+            prefix,
+        } => format!(
+            " ctx{depth}:{index} op{op}{}",
+            if *prefix { " prefix" } else { "" }
+        ),
     }
 }
 

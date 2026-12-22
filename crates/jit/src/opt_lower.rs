@@ -157,6 +157,9 @@ struct Abi {
     /// `(vm, record, map_id, slot, name)` — the `SLAG_PROP_IC` L0 record fill.
     sig_record_fill: SigRef,
     sig_tdz: SigRef,
+    /// The `(vm, a, b, c, d)` signature of a four-argument helper (the fused
+    /// context/per-iteration update).
+    sig_quaternary: SigRef,
     /// The `(vm, callee, args, argc, sp)` signature of the fused
     /// `construct_args` helper (`Op::ConstructArgs`).
     sig_construct_args: SigRef,
@@ -422,6 +425,7 @@ fn lower(
         sig_bool: builder.import_signature(helper_sig(&[types::I64; 2], conv)),
         sig_record_fill: builder.import_signature(helper_sig(&[types::I64; 5], conv)),
         sig_tdz: builder.import_signature(helper_sig(&[types::I64; 1], conv)),
+        sig_quaternary: builder.import_signature(helper_sig(&[types::I64; 5], conv)),
         sig_construct_args: builder.import_signature(helper_sig(&[types::I64; 5], conv)),
         sig_call_slow: builder.import_signature(helper_sig(&[types::I64; 6], conv)),
         sig_entry: builder.import_signature(helper_sig(&[types::I64; 3], conv)),
@@ -1111,6 +1115,32 @@ fn lower_inst(
             builder
                 .ins()
                 .iconst(types::I64, JsValue::Undefined.bits() as i64)
+        }
+        // `in` and `instanceof` have no numeric fast path: the property-key
+        // conversion, the non-object TypeError and `@@hasInstance` user code
+        // all belong to the shared binary helper, exactly as the interpreter.
+        Op::In | Op::Instanceof => {
+            for &id in &inst.args {
+                if types.get(id as usize) == Some(&Type::Float) {
+                    return Err(Unsupported::Step("opt:raw-float-boundary"));
+                }
+            }
+            let disc = if inst.op == Op::In {
+                BinaryOp::In
+            } else {
+                BinaryOp::Instanceof
+            } as i64;
+            let op_imm = builder.ins().iconst(types::I64, disc);
+            let lhs = arg!(0);
+            let rhs = arg!(1);
+            call_helper(
+                builder,
+                helpers,
+                abi,
+                abi.sig_binary,
+                Helper::BinarySlow,
+                &[op_imm, lhs, rhs],
+            )?
         }
         Op::Add
         | Op::Sub
@@ -1950,7 +1980,18 @@ fn lower_inst(
                 );
                 let dense_ok = builder.ins().icmp_imm_u(IntCC::NotEqual, dense, 0);
                 let len_hit = builder.create_block();
-                builder.ins().brif(dense_ok, len_hit, &[], chain_entry, &[]);
+                // A typed array's `length` is a prototype accessor; the per-step
+                // compiler serves it from the slots box (`emit_typed_array_
+                // length_inline`), but the opt lift used to decline it to the
+                // general helper on every read. Gate the receiver to a fixed
+                // typed-array view (the mirror is cleared when an own `length`
+                // shadows the accessor) and read `array_length` directly; any
+                // non-fixed view (auto-length, detached, resizable) falls
+                // through to the helper, which handles the live geometry.
+                let typed_entry = builder.create_block();
+                let typed_check = builder.create_block();
+                let typed_hit = builder.create_block();
+                builder.ins().brif(dense_ok, len_hit, &[], typed_entry, &[]);
                 builder.seal_block(len_hit);
                 builder.switch_to_block(len_hit);
                 let slots_ptr = builder
@@ -1966,6 +2007,78 @@ fn lower_inst(
                     .ins()
                     .bitcast(types::I64, MemFlagsData::new(), length);
                 builder.def_var(result, bits);
+                builder.ins().jump(merge, &[]);
+                builder.switch_to_block(typed_entry);
+                let ta_slots = builder.ins().load(
+                    types::I64,
+                    MemFlagsData::new(),
+                    obj_ptr,
+                    Offset32::new(std::mem::offset_of!(crux::JsObject, typed_array) as i32),
+                );
+                let ta_ok = builder.ins().icmp_imm_u(IntCC::NotEqual, ta_slots, 0);
+                builder
+                    .ins()
+                    .brif(ta_ok, typed_check, &[], chain_entry, &[]);
+                builder.seal_block(typed_entry);
+                builder.switch_to_block(typed_check);
+                let ta_ptr = builder
+                    .ins()
+                    .iadd_imm_s(ta_slots, crux::heap::GCBOX_DATA_OFFSET as i64);
+                let auto_len = builder.ins().load(
+                    types::I8,
+                    MemFlagsData::new(),
+                    ta_ptr,
+                    Offset32::new(
+                        std::mem::offset_of!(crux::object::TypedArraySlots, auto_length) as i32,
+                    ),
+                );
+                const TA_FLAGS_OFFSET: usize =
+                    std::mem::offset_of!(crux::object::TypedArraySlots, buffer)
+                        + std::mem::offset_of!(crux::typed_array::SharedBuffer, flags);
+                let flags_addr = builder.ins().load(
+                    types::I64,
+                    MemFlagsData::new(),
+                    ta_ptr,
+                    Offset32::new(TA_FLAGS_OFFSET as i32),
+                );
+                let detached = builder.ins().load(
+                    types::I8,
+                    MemFlagsData::new(),
+                    flags_addr,
+                    Offset32::new(
+                        std::mem::offset_of!(crux::typed_array::BufferFlags, detached) as i32,
+                    ),
+                );
+                let resizable = builder.ins().load(
+                    types::I8,
+                    MemFlagsData::new(),
+                    flags_addr,
+                    Offset32::new(
+                        std::mem::offset_of!(crux::typed_array::BufferFlags, resizable) as i32,
+                    ),
+                );
+                let arr_len = builder.ins().load(
+                    types::I64,
+                    MemFlagsData::new(),
+                    ta_ptr,
+                    Offset32::new(
+                        std::mem::offset_of!(crux::object::TypedArraySlots, array_length) as i32,
+                    ),
+                );
+                let auto_ok = builder.ins().icmp_imm_u(IntCC::Equal, auto_len, 0);
+                let det_ok = builder.ins().icmp_imm_u(IntCC::Equal, detached, 0);
+                let res_ok = builder.ins().icmp_imm_u(IntCC::Equal, resizable, 0);
+                let fixed = builder.ins().band(auto_ok, det_ok);
+                let fixed = builder.ins().band(fixed, res_ok);
+                builder.ins().brif(fixed, typed_hit, &[], chain_entry, &[]);
+                builder.seal_block(typed_check);
+                builder.seal_block(typed_hit);
+                builder.switch_to_block(typed_hit);
+                let len_f = crate::index_gate::number_from_index(builder, arr_len);
+                let len_bits = builder
+                    .ins()
+                    .bitcast(types::I64, MemFlagsData::new(), len_f);
+                builder.def_var(result, len_bits);
                 builder.ins().jump(merge, &[]);
             } else {
                 // The shape probe runs first: a map-described own property is
@@ -2544,6 +2657,38 @@ fn lower_inst(
             builder
                 .ins()
                 .iconst(types::I64, JsValue::Undefined.bits() as i64)
+        }
+        // A fused context-slot update (`LoadContext` + `UpdateValue` +
+        // `StoreContext` lowered from `UpdateContextSlot`, or the per-iteration
+        // triple): the shared update helper applies ToNumeric and the TDZ/
+        // const checks and returns the prefix new / postfix old value.
+        Op::ContextUpdate | Op::PerIterUpdate => {
+            let Imm::ContextUpdate {
+                depth,
+                index,
+                op,
+                prefix,
+            } = inst.imm
+            else {
+                return Err(Unsupported::Step("opt:context-update"));
+            };
+            let depth = builder.ins().iconst(types::I64, depth as i64);
+            let index = builder.ins().iconst(types::I64, index as i64);
+            let op_imm = builder.ins().iconst(types::I64, op as i64);
+            let prefix_imm = builder.ins().iconst(types::I64, if prefix { 1 } else { 0 });
+            let helper = if inst.op == Op::ContextUpdate {
+                Helper::UpdateContext
+            } else {
+                Helper::UpdatePerIter
+            };
+            call_helper(
+                builder,
+                helpers,
+                abi,
+                abi.sig_quaternary,
+                helper,
+                &[depth, index, op_imm, prefix_imm],
+            )?
         }
         // A lifted `InitContextSlot`: `args = [value]` (depth 0).
         Op::ContextInit => {

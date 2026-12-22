@@ -223,6 +223,15 @@ pub enum Imm {
         op: i32,
         prefix: bool,
     },
+    /// A fused captured-slot update ([`Op::ContextUpdate`]/[`Op::PerIterUpdate`]):
+    /// the context chain `depth`, slot `index`, the `op` (`UpdateOp`
+    /// discriminant) and whether this is the `prefix` form.
+    ContextUpdate {
+        depth: u32,
+        index: u32,
+        op: i32,
+        prefix: bool,
+    },
     /// A speculation guard *inside* a fused register body (`Step::RunRegBody`
     /// or a body's `reg_ops`): the interpreter resumes at the `RunRegBody` step
     /// `step`, and its register interpreter continues from `op` — the op after
@@ -401,6 +410,20 @@ impl PartialEq for Imm {
             (Imm::CoreSuspend { ip: i1, mode: m1 }, Imm::CoreSuspend { ip: i2, mode: m2 }) => {
                 i1 == i2 && m1 == m2
             }
+            (
+                Imm::ContextUpdate {
+                    depth: d1,
+                    index: i1,
+                    op: o1,
+                    prefix: p1,
+                },
+                Imm::ContextUpdate {
+                    depth: d2,
+                    index: i2,
+                    op: o2,
+                    prefix: p2,
+                },
+            ) => d1 == d2 && i1 == i2 && o1 == o2 && p1 == p2,
             _ => false,
         }
     }
@@ -440,6 +463,14 @@ pub enum Op {
     Not,
     Eq,
     StrictEq,
+    /// The `in` operator: `args = [key, object]`, the result a `Bool`. Lowered
+    /// through `binary_slow` (the property-key conversion and the non-object
+    /// TypeError are the interpreter's).
+    In,
+    /// The `instanceof` operator: `args = [value, constructor]`, the result a
+    /// `Bool`. Lowered through `binary_slow` (`@@hasInstance` may run user
+    /// code).
+    Instanceof,
     Lt,
     Le,
     Gt,
@@ -465,6 +496,15 @@ pub enum Op {
     /// A context slot init (`Step::InitContextSlot`), lowered through
     /// `init_context`; `args = [value]`.
     ContextInit,
+    /// A fused context-slot `++`/`--` (the core `LoadContext` + `UpdateValue` +
+    /// `StoreContext` lowered from `Step::UpdateContextSlot`), lowered through
+    /// the shared `update_context` helper. `imm` is `Imm::ContextUpdate`;
+    /// yields the prefix's new value or the postfix's old numeric value.
+    ContextUpdate,
+    /// The per-iteration-slot counterpart of [`Op::ContextUpdate`]
+    /// (`LoadPerIteration` + `UpdateValue` + `StorePerIteration`), lowered
+    /// through `update_per_iter`.
+    PerIterUpdate,
     /// Push the core `try` handler frame (`Op::EnterTry`): `imm` is
     /// `Imm::Int(handler)`; the helper pushes `Vm::try_stack`.
     CoreEnterTry,
@@ -899,6 +939,8 @@ impl Op {
             | Op::Neg
             | Op::BitNot
             | Op::Eq
+            | Op::In
+            | Op::Instanceof
             | Op::Lt
             | Op::Le
             | Op::Gt
@@ -928,6 +970,8 @@ impl Op {
             | Op::ContextLoad
             | Op::ContextStore
             | Op::ContextInit
+            | Op::ContextUpdate
+            | Op::PerIterUpdate
             | Op::StringPush
             | Op::StringSub
             | Op::StringTemplate

@@ -2822,6 +2822,35 @@ fn emit_leaf_op(
             );
             next
         }
+        // acc = acc[key] (the register `GetMemberComputed`): the object is the
+        // live accumulator, the key a direct operand. The same inline element
+        // read as the local form, with the receiver already in `acc`.
+        LeafOp::GetMemberComputed { key } => {
+            let key = emit_reg_operand(builder, block, key, counter)?;
+            builder.emit(
+                block,
+                Op::ElementLoad,
+                &[acc, key],
+                Type::Unknown,
+                Effects::call(),
+                Imm::None,
+            )
+        }
+        // The computed register-body store (`acc[key] = value`): the object is
+        // the accumulator, key and value direct operands. Effect-only; the
+        // accumulator is unchanged.
+        LeafOp::StoreMemberComputed { key, value } => {
+            let key = emit_reg_operand(builder, block, key, counter)?;
+            let value = emit_reg_operand(builder, block, value, counter)?;
+            builder.emit_void(
+                block,
+                Op::ElementStore,
+                &[acc, key, value],
+                Op::ElementStore.default_effects(),
+                Imm::None,
+            );
+            acc
+        }
         // The computed register-body store (`o[k] = v`): the object is a frame
         // slot, the key and value direct operands. Effect-only; the accumulator
         // is unchanged.
@@ -3281,7 +3310,9 @@ pub(super) fn unary_op(op: UnaryOp) -> Result<Op, Unsupported> {
 
 pub(super) fn binary_type(op: Op) -> Type {
     match op {
-        Op::Eq | Op::StrictEq | Op::Lt | Op::Le | Op::Gt | Op::Ge => Type::Bool,
+        Op::Eq | Op::StrictEq | Op::In | Op::Instanceof | Op::Lt | Op::Le | Op::Gt | Op::Ge => {
+            Type::Bool
+        }
         Op::BitAnd | Op::BitOr | Op::BitXor | Op::Shl | Op::Shr => Type::Int,
         Op::IntAdd | Op::IntSub | Op::IntMul => Type::Int,
         // `>>>` answers a `ToUint32` (`0..2^32-1`), which is a Number but not a

@@ -721,6 +721,8 @@ fn op_blocker(op: Op) -> &'static str {
         Op::ContextLoad => "ContextLoad",
         Op::ContextStore => "ContextStore",
         Op::ContextInit => "ContextInit",
+        Op::ContextUpdate => "ContextUpdate",
+        Op::PerIterUpdate => "PerIterUpdate",
         Op::NewClosure => "NewClosure",
         Op::FunctionDecl => "FunctionDecl",
         Op::PerIterEnter => "PerIterEnter",

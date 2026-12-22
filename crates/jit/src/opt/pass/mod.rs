@@ -306,13 +306,28 @@ pub(crate) fn run_core(func: &mut Function) -> bool {
     let folded = fold::run(func);
     let narrowed = narrow::run(func);
     let guarded = guard_enabled() && guard::run(func);
+    // A lowering with exception handlers resumes in the core interpreter at a
+    // catch/finally instruction when a helper throws. Frame slots the promoted
+    // pass kept only in SSA registers would not be visible to that interpreter
+    // (its stores were elided), so a handler-carrying body keeps its frame
+    // slots materialized in memory. This is conservative: the interpreter
+    // reads the frame at every handler entry, and there is no per-helper-call
+    // slot flush in the compiled error exit.
+    let has_handlers = (0..func.block_count() as u32).any(|b| {
+        func.block(b).insts.iter().any(|inst| {
+            matches!(
+                inst.op,
+                Op::CoreEnterTry | Op::CoreExitTry | Op::CoreFinallyEnd
+            )
+        })
+    });
     // The core lift's local frame slots start `undefined` and its hoist guards
     // may read them before the body's first store; seed those slots so the
     // promotion is not blocked by the guard's pre-loop read.
-    let promoted = mem2reg_enabled() && promote_frame_slots(func, true);
+    let promoted = mem2reg_enabled() && !has_handlers && promote_frame_slots(func, true);
     // Promote numeric loop-carried slots inside a single loop even when a
     // sibling cold copy stores a non-numeric value into the same slot.
-    let loop_promoted = mem2reg_enabled() && mem2reg::run_loop_slots(func);
+    let loop_promoted = mem2reg_enabled() && !has_handlers && mem2reg::run_loop_slots(func);
     let renarrowed = renarrow_enabled() && narrow::run(func);
     let cse = cse::run(func);
     let licm = licm::run(func);

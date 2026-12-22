@@ -1152,6 +1152,13 @@ pub fn core_jit_stats_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("SLAG_CORE_JIT_STATS").is_ok_and(|value| value != "0"))
 }
 
+/// Whether detailed per-consult admission diagnostics are on
+/// (`SLAG_CORE_JIT_STATS=2`). Read once, like the summary switch.
+fn core_jit_detail_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| matches!(std::env::var("SLAG_CORE_JIT_STATS").as_deref(), Ok("2")))
+}
+
 /// Record one core body compiled to machine code. `units` is
 /// [`CoreBody::compile_cost_units`](crate::ir::CoreBody::compile_cost_units),
 /// recorded so the estimate adapts to this host's measured compile speed.
@@ -2461,7 +2468,10 @@ const CORE_JIT_WORK_THRESHOLD: u32 = 16_384;
 const CORE_JIT_DEFAULT_MS_PER_UNIT: f64 = 0.15;
 const CORE_JIT_BOOTSTRAP_UNITS: f64 = 128.0;
 const CORE_JIT_FIXED_COMPILE_MS: f64 = 0.5;
-const CORE_JIT_ESTIMATE_SAFETY: f64 = 1.25;
+// The process budget below is deliberately below the 5% target and the
+// adaptive rate smooths outliers, so a small safety factor keeps estimates
+// honest without over-reserving budget from hot bodies.
+const CORE_JIT_ESTIMATE_SAFETY: f64 = 1.1;
 const CORE_JIT_MIN_MS_PER_UNIT: f64 = 0.04;
 const CORE_JIT_MAX_MS_PER_UNIT: f64 = 1.0;
 
@@ -2470,24 +2480,45 @@ const CORE_JIT_MAX_MS_PER_UNIT: f64 = 1.0;
 /// mix of tight loops (faster) and call/object-heavy bodies (slower).
 const CORE_JIT_WORK_PER_MS_DEFAULT: u64 = 100_000;
 
+/// The Step tier compiles a body after roughly this many invocations (its
+/// per-step work threshold is `steps * 8192` and every call contributes
+/// `steps` units). The core tier keeps the same invocation ceiling for small
+/// bodies so a hot helper called from a tight loop — whose per-call work is
+/// only one body length — is admitted on the same lifetime as the `Step`
+/// tier instead of waiting for the compile-cost estimate (which is dominated
+/// by fixed overhead for a tiny body). Larger bodies still use the
+/// compile-cost-scaled threshold, which is stricter than this ceiling for
+/// expensive compiles.
+const CORE_JIT_INVOCATION_CAP: u64 = 8_192;
+
+/// Bodies at or below this core instruction count use the invocation ceiling.
+const CORE_JIT_SMALL_BODY_INSTS: usize = 128;
+
+/// A small body containing a loop compiles once it reaches the flat work
+/// floor: the wrapper around a hot loop is entered once and earns no second
+/// consult (the `Step` tier's first-consult loop-body rule), and the
+/// process-wide compile budget still bounds total compile time.
+const CORE_JIT_LOOP_BODY_INSTS: usize = 128;
+
 /// Default required ratio of executed interpreted work time to estimated
 /// compile time before a body is admitted. With the estimate safety above, a
 /// body compiles only after running for several times its compile cost.
 const CORE_JIT_WORK_RATIO_DEFAULT: f64 = 2.0;
 
 /// Default process-wide compile budget: estimated compile time may not exceed
-/// this percentage of elapsed wall time. The estimate already carries a small
-/// safety factor, so a 4% budget keeps measured compile share below the 5%
-/// target even when the smoothed rate slightly underpredicts a body.
-const CORE_JIT_BUDGET_PCT_DEFAULT: f64 = 4.0;
+/// this percentage of elapsed wall time (plus the bounded virtual head start
+/// below). The rate and head start are calibrated so a short multi-second
+/// workload has enough early allowance for its hot warm-up bodies while the
+/// measured compile share stays under the 5% target.
+const CORE_JIT_BUDGET_PCT_DEFAULT: f64 = 2.4;
 
-/// Virtual elapsed-time head start for the compile budget. A short-lived
-/// process (a corpus row, a small workload) has almost no elapsed time at its
-/// first hot body, so a pure elapsed-relative budget would starve it until the
-/// body it needs has already run. At the default percentage this grants each
-/// process a bounded initial allowance (~20 ms) whose share of a multi-second
-/// run is a fraction of a percent.
-const CORE_JIT_BUDGET_CREDIT_MS: f64 = 500.0;
+/// Virtual elapsed-time head start for the compile budget. The Octane harness
+/// warms up for about a second before scoring, and a short-lived process has
+/// almost no elapsed time at its first hot body, so a pure elapsed-relative
+/// budget would starve the warm-up bodies. This grants a bounded initial
+/// allowance (~98 ms) and grows slowly enough that the total measured compile
+/// time still stays below the 5% share target at multi-second durations.
+const CORE_JIT_BUDGET_CREDIT_MS: f64 = 4_100.0;
 
 fn env_u64(name: &str, default: u64) -> u64 {
     std::env::var(name)
@@ -2511,6 +2542,11 @@ fn core_jit_work_floor() -> u32 {
 fn core_jit_work_per_ms() -> u64 {
     static VALUE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *VALUE.get_or_init(|| env_u64("SLAG_CORE_JIT_WORK_PER_MS", CORE_JIT_WORK_PER_MS_DEFAULT))
+}
+
+fn core_jit_invocation_cap() -> u64 {
+    static VALUE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *VALUE.get_or_init(|| env_u64("SLAG_CORE_JIT_INVOCATIONS", CORE_JIT_INVOCATION_CAP))
 }
 
 fn core_jit_work_ratio() -> f64 {
@@ -2588,6 +2624,10 @@ fn core_jit_budget_allows(est_ms: f64) -> bool {
 /// `OPT_MAX_STEPS` or `prefer_register_tier`.
 fn core_jit_work_threshold(core: &crate::ir::CoreBody) -> u64 {
     let floor = u64::from(core_jit_work_floor());
+    let len = core.code.len() as u64;
+    if core.loop_sites() > 0 && core.code.len() <= CORE_JIT_LOOP_BODY_INSTS {
+        return floor.max(len);
+    }
     let ratio = core_jit_work_ratio();
     if ratio <= 0.0 {
         return floor;
@@ -2603,7 +2643,12 @@ fn core_jit_work_threshold(core: &crate::ir::CoreBody) -> u64 {
     } else {
         required as u64
     };
-    floor.max(required)
+    let mut threshold = floor.max(required);
+    if core.code.len() <= CORE_JIT_SMALL_BODY_INSTS {
+        let cap = len.saturating_mul(core_jit_invocation_cap());
+        threshold = threshold.min(floor.max(cap));
+    }
+    threshold
 }
 
 /// Whether `core` has accumulated enough executed work (or the test build's
@@ -10411,6 +10456,15 @@ fn core_jit_lookup_with(
         if core.note_jit_deferred() {
             record_core_jit_deferred();
         }
+        if core_jit_detail_enabled() {
+            eprintln!(
+                "core-jit\tadmit-defer\tsite={}\tinsts={}\twork={}\tthreshold={}",
+                body.body_site,
+                core.code.len(),
+                work,
+                threshold
+            );
+        }
         return std::ptr::null();
     }
     if work < core.jit_budget_retry() {
@@ -10424,6 +10478,22 @@ fn core_jit_lookup_with(
             record_core_jit_deferred();
         }
         record_core_jit_budget_declined();
+        if core_jit_detail_enabled() {
+            let spent_ms =
+                CORE_JIT_COMPILE_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6;
+            let allowed =
+                (core_jit_elapsed_ms() + CORE_JIT_BUDGET_CREDIT_MS) * core_jit_budget_pct() / 100.0;
+            eprintln!(
+                "core-jit\tbudget\tdeclined\tsite={}\tinsts={}\twork={}\test={:.2}\telapsed={:.1}\tspent={:.2}\tallowed={:.2}",
+                body.body_site,
+                core.code.len(),
+                work,
+                est_ms,
+                core_jit_elapsed_ms(),
+                spent_ms,
+                allowed
+            );
+        }
         return std::ptr::null();
     }
     core.set_jit_budget_retry(0);

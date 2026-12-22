@@ -293,15 +293,29 @@ pub(crate) fn lift_core_with_stack(
         let term_idx = terms[bi];
         let emit_end = term_idx.unwrap_or(end);
         let mut arg_base = block_bases[bi];
-        for (offset, &inst) in code[start..emit_end].iter().enumerate() {
-            let at = start + offset;
+        let mut at = start;
+        while at < emit_end {
             builder.set_core_ip((at + 1) as u32);
             #[cfg(test)]
             emit_core_probe(&mut builder, block, at, &stack);
+            if let Some((ir_op, imm, consumed)) = fused_context_update(code, at, emit_end) {
+                builder.set_core_ip((at + consumed) as u32);
+                let result = builder.emit(
+                    block,
+                    ir_op,
+                    &[],
+                    Type::Unknown,
+                    ir_op.default_effects(),
+                    imm,
+                );
+                stack.push(result);
+                at += consumed;
+                continue;
+            }
             emit_core_inst(
                 &mut builder,
                 block,
-                inst,
+                code[at],
                 core,
                 scope,
                 at,
@@ -311,6 +325,7 @@ pub(crate) fn lift_core_with_stack(
                 &mut arg_base,
                 &mut stack,
             )?;
+            at += 1;
         }
         match term_idx {
             Some(ti) => {
@@ -360,6 +375,55 @@ fn core_refusal(what: &str) -> Unsupported {
 
 fn bail(op: CoreOp) -> Unsupported {
     Unsupported::Step(format!("core:{op:?}"))
+}
+
+/// Recognize the de-fused `UpdateContextSlot`/`UpdatePerIteration` triple
+/// (`LoadContext` + `UpdateValue` + `StoreContext`, or the per-iteration pair)
+/// when it sits contiguously inside one basic block, and collapse it to the
+/// shared update helper — the fused shape the `Step` per-step compiler emits.
+/// Returns the IR op, its `Imm::ContextUpdate` payload and the consumed core
+/// instruction count.
+fn fused_context_update(code: &[Inst], at: usize, emit_end: usize) -> Option<(Op, Imm, usize)> {
+    if at + 3 > emit_end {
+        return None;
+    }
+    let load = code[at];
+    let upd = code[at + 1];
+    let store = code[at + 2];
+    let (ir_op, store_op) = match load.op() {
+        CoreOp::LoadContext => (Op::ContextUpdate, CoreOp::StoreContext),
+        CoreOp::LoadPerIteration => (Op::PerIterUpdate, CoreOp::StorePerIteration),
+        _ => return None,
+    };
+    if upd.op() != CoreOp::UpdateValue || upd.a() & !3 != 0 {
+        return None;
+    }
+    if store.op() != store_op || store.a() != load.a() || store.b() != load.b() {
+        return None;
+    }
+    #[cfg(test)]
+    {
+        let probe = CORE_PROBE_IP.load(std::sync::atomic::Ordering::Relaxed);
+        if probe != u32::MAX && (probe as usize) >= at && (probe as usize) < at + 3 {
+            return None;
+        }
+    }
+    let op = if upd.a() & 1 == 0 {
+        UpdateOp::Increment
+    } else {
+        UpdateOp::Decrement
+    };
+    let prefix = upd.a() & 2 != 0;
+    Some((
+        ir_op,
+        Imm::ContextUpdate {
+            depth: u32::from(load.a()),
+            index: u32::from(load.b()),
+            op: op as i32,
+            prefix,
+        },
+        3,
+    ))
 }
 
 #[derive(Clone, Copy)]
@@ -453,11 +517,7 @@ fn core_binary(code: u8) -> Option<BinaryOp> {
 }
 
 fn binary_op_for(inst: Inst) -> Result<BinaryOp, Unsupported> {
-    let op = core_binary(inst.a()).ok_or(Unsupported::Malformed("core binary op"))?;
-    if matches!(op, BinaryOp::In | BinaryOp::Instanceof) {
-        return Err(Unsupported::Step(format!("core:{op:?}")));
-    }
-    Ok(op)
+    core_binary(inst.a()).ok_or(Unsupported::Malformed("core binary op"))
 }
 
 fn analyze_inst(
@@ -1900,6 +1960,8 @@ fn emit_core_binary(
     let (ir_op, negate) = match op {
         BinaryOp::NotEqual => (Op::Eq, true),
         BinaryOp::StrictNotEqual => (Op::StrictEq, true),
+        BinaryOp::In => (Op::In, false),
+        BinaryOp::Instanceof => (Op::Instanceof, false),
         other => (binary_op(other)?, false),
     };
     let value = builder.emit(
@@ -2921,13 +2983,14 @@ fn emit_core_inst(
                 Op::CompletionReset.default_effects(),
                 Imm::None,
             ),
-            2 => builder.emit_void(
-                block,
-                Op::CompletionNormalize,
-                &[],
-                Op::CompletionNormalize.default_effects(),
-                Imm::None,
-            ),
+            // The compiled model treats normalize and the statement-list
+            // completion scopes as no-ops, matching the `Step` per-step
+            // compiler and the `Step` opt lift: in a compiled body the
+            // completion register is unobservable, and at fall-off-end `Empty`
+            // and `Normal(undefined)` produce the same top-level value. Emitting
+            // the list push/pop here cost a helper call per invocation because a
+            // nested certified call swaps `list_stack` out (`save_scratch`).
+            2 | 5 | 6 => {}
             3 => builder.emit_void(
                 block,
                 Op::CompletionSave,
@@ -2941,20 +3004,6 @@ fn emit_core_inst(
                 &[],
                 Op::CompletionRestore.default_effects(),
                 Imm::Int(inst.imm() as i32),
-            ),
-            5 => builder.emit_void(
-                block,
-                Op::CompletionListBegin,
-                &[],
-                Op::CompletionListBegin.default_effects(),
-                Imm::None,
-            ),
-            6 => builder.emit_void(
-                block,
-                Op::CompletionListEnd,
-                &[],
-                Op::CompletionListEnd.default_effects(),
-                Imm::None,
             ),
             _ => return Err(bail(inst.op())),
         },
