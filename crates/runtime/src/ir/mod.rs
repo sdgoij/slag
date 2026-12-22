@@ -46,6 +46,14 @@ pub use core_body::{
     ClosureSite, CoreBody, CoreBodyCache, CoreModeTestGuard, DeclSite, SideTables,
     force_core_mode_for_tests,
 };
+pub(crate) use core_body::{core_body_for, core_jit_selected, core_selected};
+
+/// Whether the core interpreter and its Cranelift tier are both selected.
+/// This is the gate for every core-JIT call-path hook: `SLAG_IR=core` alone
+/// stays on the core interpreter, and the default `step` path is untouched.
+pub(crate) fn core_jit_active() -> bool {
+    core_selected() && core_jit_selected()
+}
 pub use debug::*;
 pub(crate) use exec::{
     enter_declaration_block, enter_loop_env, eval_declaration_function, set_function_name_inferred,

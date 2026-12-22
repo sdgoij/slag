@@ -78,9 +78,13 @@ pub(crate) fn lift_core_with_stack(
         return Err(Unsupported::NoReturn);
     }
     // Speculative read guards mirror the Step tier's typer gates: enabled by
-    // default, dropped after a deopt (the speculation was wrong for this body,
-    // and a guard-free rebuild keeps the remaining iterations compiled).
-    let guard_reads = super::typer_reads_enabled() && core.deopt_retries() == 0;
+    // default and dropped after a deopt (the speculation was wrong for this
+    // body, and a guard-free rebuild keeps the remaining iterations compiled).
+    // Leaf bodies are exempt exactly as the Step lift exempts them: a guard
+    // marks the entry `deopts`, which makes the leaf/certified inline lanes
+    // refuse it, and a leaf callee that always sees Numbers would then stay on
+    // the call_slow funnel instead of being inlined into its compiled caller.
+    let guard_reads = super::typer_reads_enabled() && core.deopt_retries() == 0 && !body.leaf;
 
     // Reachability and per-instruction validation. Only reachable instructions
     // need to be in the supported subset: a dead tail after an unconditional

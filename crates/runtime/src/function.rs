@@ -4508,7 +4508,7 @@ pub(crate) fn run_compiled_body_on(
     // tail-call frame replacement loops on the next body with the SAME Vm
     // (its frame is already set up), so a deep TCO chain never grows the
     // native stack.
-    if ir.scope.is_some() {
+    if ir.scope.is_some() || crate::ir::core_jit_active() {
         loop {
             match crate::jit::run_jit_body(agent, vm, &ir, ir.self_call_eligible())? {
                 crate::jit::JitRunOutcome::Value(value) => {

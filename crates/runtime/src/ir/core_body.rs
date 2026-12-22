@@ -48,6 +48,16 @@ impl CoreBodyCache {
             .and_then(|cached| cached.clone())
     }
 
+    /// Read the cached core body's core-JIT fast pointer without cloning the
+    /// `Rc`: the compiled-call fast path (`lookup_info_for`) consults this on
+    /// every call/leaf probe, and only the first compile needs the shared body.
+    pub(crate) fn jit_info(&self) -> Option<usize> {
+        self.lowered
+            .try_borrow()
+            .ok()
+            .and_then(|cached| cached.as_ref().map(|core| core.jit_info.get()))
+    }
+
     pub(crate) fn set(&self, body: Rc<CoreBody>) {
         // The cache is only borrowed for a lookup/clone; lowering never
         // re-enters the cache, so the mutable borrow is uncontended. A

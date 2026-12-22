@@ -3253,6 +3253,14 @@ impl Agent {
     /// no context of its own; the same-stack call frame saved the caller's
     /// function.
     pub(crate) fn caller_of_activation(&self, function: &Value) -> Option<Value> {
+        // Compiled inline/nested lanes run an activation on the caller's Vm
+        // without pushing an ExecutionContext of its own, so the context stack
+        // alone would skip the immediate caller and report a function further
+        // out (or none). The active Vm's saved-activation chain records the
+        // real caller, so consult it first.
+        if let Some(caller) = crate::ir::active_activation_caller(function) {
+            return caller;
+        }
         let (matched, caller_below) = self.roots.execution_context_stack.with(|stack| match stack
             .iter()
             .rposition(|context| {

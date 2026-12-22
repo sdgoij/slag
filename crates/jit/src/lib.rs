@@ -3014,6 +3014,135 @@ outer();";
     }
 
     #[test]
+    fn core_jit_compiled_caller_uses_the_leaf_inline_path_for_a_leaf_callee() {
+        let _switch = opt_switch_guard();
+        // The caller is compiled by the core JIT and calls a leaf callee in a
+        // loop: its machine-code call site must probe the callee, resolve the
+        // compiled core-JIT entry into the leaf record, and from then on invoke
+        // that entry directly in-frame (no interpreter funnel per call).
+        let source = "\
+function leaf(x) { return x * 3 + 1; } \
+function caller(n) { \
+  var s = 0; \
+  for (var i = 0; i < n; i = i + 1) { s = s + leaf(i); } \
+  return s; \
+} \
+caller(40);";
+        let (expected, compiled_interp, _) = run_core_script(source, false);
+        assert_eq!(compiled_interp, 0, "the interpreter uses no core-JIT cache");
+        runtime::jit::reset_core_lane_probe_counts();
+        let (got, compiled, refused) = run_core_script(source, true);
+        let (leaf_probes, certified_probes) = runtime::jit::core_lane_probe_counts();
+        assert_same_value(&got, &expected);
+        assert!(
+            compiled >= 2,
+            "caller and leaf should both compile through the core JIT (refused={refused})"
+        );
+        assert!(
+            leaf_probes >= 1,
+            "the compiled core caller's leaf call site must fill its record from the core cache"
+        );
+        assert!(
+            certified_probes >= 1,
+            "the probe must also seed the certified descriptor for the core callee"
+        );
+    }
+
+    #[test]
+    fn core_jit_non_leaf_calls_from_compiled_bodies_match_the_interpreter() {
+        let _switch = opt_switch_guard();
+        // A compiled core caller loops over calls to a non-leaf certified callee
+        // (it calls `add1` itself) and a method call on an object: neither is a
+        // leaf in-body inline, so each call must still enter the compiled core
+        // callee directly through the shared certified/nested lanes.
+        let source = "\
+function add1(x) { return x + 1; } \
+function step(x) { return add1(x) * 2; } \
+var obj = { base: 5, m: function (x) { return this.base + add1(x); } }; \
+function run(n) { \
+  var s = 0; \
+  for (var i = 0; i < n; i = i + 1) { \
+    s = s + step(i) + obj.m(i); \
+  } \
+  return s; \
+} \
+run(30);";
+        let (expected, compiled_interp, _) = run_core_script(source, false);
+        assert_eq!(compiled_interp, 0, "the interpreter uses no core-JIT cache");
+        runtime::jit::reset_core_lane_probe_counts();
+        let (got, compiled, refused, deopts) = run_core_script_with_deopts(source, true);
+        let (_leaf_probes, certified_probes) = runtime::jit::core_lane_probe_counts();
+        assert_same_value(&got, &expected);
+        assert!(
+            compiled >= 2,
+            "the caller and its callee bodies should compile (refused={refused})"
+        );
+        assert_eq!(deopts, 0, "these bodies carry no read guards");
+        assert!(
+            certified_probes >= 1,
+            "a non-leaf compiled core callee should resolve through the certified descriptor"
+        );
+    }
+
+    #[test]
+    fn core_jit_compiled_call_lanes_keep_caller_and_error_cleanup_semantics() {
+        let _switch = opt_switch_guard();
+        // Two behaviors the compiled call lanes must preserve (the same ones the
+        // per-step tier's error ABI and legacy `.caller` support cover):
+        // 1. A helper error inside a compiled for-of body closes the iterator
+        //    before escaping (spec 14.7.6.2), mirroring the per-step emitter's
+        //    error exit.
+        // 2. A compiled call chain pushes no ExecutionContext, so the legacy
+        //    `.caller` must still resolve to the real immediate caller (a
+        //    strict caller censors the value to null; a sloppy one receives the
+        //    calling function).
+        let cases = [
+            (
+                "iterator close on a compiled for-of helper error",
+                "var callCount = 0, iterationCount = 0, iterable = {}; \
+                 var x = { set attr(_) { throw new Error('boom'); } }; \
+                 iterable[Symbol.iterator] = function() { return { \
+                   next: function() { return { done: false, value: 0 }; }, \
+                   return: function() { callCount += 1; return {}; } \
+                 }; }; \
+                 function run() { for (x.attr of iterable) { iterationCount += 1; } } \
+                 try { run(); } catch (e) {} \
+                 callCount === 1 && iterationCount === 0;",
+            ),
+            (
+                "legacy caller through compiled call lanes",
+                "var called = false; \
+                 function test1(flag) { if (flag !== true) { test2(); } else { called = true; } } \
+                 function test2() { \
+                   if (arguments.callee.caller === undefined) { called = true; } \
+                   else { arguments.callee.caller(true); } \
+                 } \
+                 test1(); \
+                 called;",
+            ),
+            (
+                "strict caller censors legacy caller through compiled lanes",
+                "function f() { 'use strict'; gNonStrict(); } \
+                 function gNonStrict() { return gNonStrict.caller || gNonStrict.caller.throwTypeError; } \
+                 var threw = false; \
+                 try { f(); } catch (e) { threw = e instanceof TypeError; } \
+                 threw;",
+            ),
+        ];
+        for (label, source) in cases {
+            let (interp, compiled_interp, _) = run_core_script(source, false);
+            assert_eq!(compiled_interp, 0, "{label}: interpreter used no cache");
+            let (got, compiled, refused) = run_core_script(source, true);
+            assert!(
+                compiled >= 1,
+                "{label}: expected a compiled core body (refused={refused})"
+            );
+            assert_same_value(&got, &interp);
+            assert_same_value(&interp, &Value::Boolean(true));
+        }
+    }
+
+    #[test]
     fn core_jit_deopts_through_a_call_and_resumes_the_core_interpreter() {
         let _switch = opt_switch_guard();
         // `inner` reads the captured `x` (the Number read guard) and then calls

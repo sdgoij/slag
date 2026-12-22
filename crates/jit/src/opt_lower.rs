@@ -156,6 +156,71 @@ struct Abi {
     /// The `(frame, stack, ctx) -> value` signature of a compiled body's entry —
     /// the in-frame leaf lane calls the callee's entry with it directly.
     sig_entry: SigRef,
+    /// Which per-activation cleanup a helper-error escape runs before the body
+    /// returns `undefined` (the opt-tier mirror of `compiler.rs::call_slow`'s
+    /// error ABI): [`ERROR_BUILDER_UNWIND`], [`ERROR_CLOSE_DESTRUCTURE`], or
+    /// [`ERROR_CLOSE_FOR_OF`]. Derived from the lifted body's ops.
+    error_cleanup: u8,
+    /// Resolved addresses for those cleanup helpers (0 when not needed), in
+    /// the same order as the flags: builder unwind, destructure close, for-of
+    /// close.
+    error_helpers: [u64; 3],
+}
+
+/// The body owns a string-builder loop: a helper error must materialize the
+/// builder before the error escapes so a catching caller observes the slot.
+const ERROR_BUILDER_UNWIND: u8 = 1;
+/// The body may hold an active destructure iterator.
+const ERROR_CLOSE_DESTRUCTURE: u8 = 2;
+/// The body may hold an active `for-of` iterator.
+const ERROR_CLOSE_FOR_OF: u8 = 4;
+
+/// The cleanup set a compiled body needs on its helper-error exit, from the
+/// lifted ops (mirrors the per-step emitter's `has_for_of`/`has_destructure`
+/// gates). A body that cannot open one of these stacks never runs its
+/// cleanup, so a throwing callee cannot disturb a caller's open loop.
+fn ir_error_cleanup(ir: &IrFunction) -> u8 {
+    let mut flags = 0u8;
+    for block in 0..ir.block_count() as BlockId {
+        for inst in &ir.block(block).insts {
+            match inst.op {
+                Op::BuilderBind | Op::BuilderStore | Op::BuilderAppend | Op::BuilderLength => {
+                    flags |= ERROR_BUILDER_UNWIND;
+                }
+                Op::ForOfBegin
+                | Op::ForOfNextBindLocal
+                | Op::ForOfClose
+                | Op::ForOfBindLocal
+                | Op::CoreForOfBegin
+                | Op::CoreForOfNextStack => {
+                    flags |= ERROR_CLOSE_FOR_OF;
+                }
+                _ => {}
+            }
+        }
+    }
+    flags
+}
+
+/// Run the body's helper-error cleanup: the raw calls skip the pending check
+/// (the error is already set; a throwing close is swallowed or replaces the
+/// error per spec 7.4.11) and mirror `compiler.rs::call_slow`'s order.
+fn emit_error_cleanup(builder: &mut FunctionBuilder, abi: &Abi) {
+    let call = |builder: &mut FunctionBuilder, slot: usize| {
+        let callee = builder
+            .ins()
+            .iconst(types::I64, abi.error_helpers[slot] as i64);
+        builder.ins().call_indirect(abi.sig_tdz, callee, &[abi.vm]);
+    };
+    if abi.error_cleanup & ERROR_BUILDER_UNWIND != 0 {
+        call(builder, 0);
+    }
+    if abi.error_cleanup & ERROR_CLOSE_DESTRUCTURE != 0 {
+        call(builder, 1);
+    }
+    if abi.error_cleanup & ERROR_CLOSE_FOR_OF != 0 {
+        call(builder, 2);
+    }
 }
 
 fn lower(
@@ -199,6 +264,20 @@ fn lower(
 
     builder.switch_to_block(func_entry);
     let entry_params = builder.block_params(func_entry).to_vec();
+    let error_cleanup = ir_error_cleanup(ir);
+    let resolve_cleanup = |flag: u8, helper: Helper| -> Result<u64, Unsupported> {
+        if error_cleanup & flag == 0 {
+            return Ok(0);
+        }
+        helpers
+            .get(helper)
+            .ok_or(Unsupported::Helper(helper.name()))
+    };
+    let error_helpers = [
+        resolve_cleanup(ERROR_BUILDER_UNWIND, Helper::BuilderUnwind)?,
+        resolve_cleanup(ERROR_CLOSE_DESTRUCTURE, Helper::DestructureCloseAll)?,
+        resolve_cleanup(ERROR_CLOSE_FOR_OF, Helper::ForOfCloseAll)?,
+    ];
     let abi = Abi {
         frame: entry_params[0],
         work: entry_params[1],
@@ -212,6 +291,8 @@ fn lower(
         sig_construct_args: builder.import_signature(helper_sig(&[types::I64; 5], conv)),
         sig_call_slow: builder.import_signature(helper_sig(&[types::I64; 6], conv)),
         sig_entry: builder.import_signature(helper_sig(&[types::I64; 3], conv)),
+        error_cleanup,
+        error_helpers,
     };
     let undefined = JsValue::Undefined.bits() as i64;
     // GC roots for the optimizing tier: every heap-typed value live across a
@@ -1163,6 +1244,7 @@ fn lower_inst(
                 .ok_or(Unsupported::Helper(Helper::TdzError.name()))?;
             let callee = builder.ins().iconst(types::I64, f as i64);
             builder.ins().call_indirect(abi.sig_tdz, callee, &[abi.vm]);
+            emit_error_cleanup(builder, abi);
             let undef = builder
                 .ins()
                 .iconst(types::I64, JsValue::Undefined.bits() as i64);
@@ -7094,6 +7176,7 @@ fn call_helper(
     let err = builder.create_block();
     builder.ins().brif(ok, cont, &[], err, &[]);
     builder.switch_to_block(err);
+    emit_error_cleanup(builder, abi);
     let undef = builder
         .ins()
         .iconst(types::I64, JsValue::Undefined.bits() as i64);
@@ -7423,6 +7506,7 @@ fn emit_leaf_result_tail(
     let err = builder.create_block();
     builder.ins().brif(ok, cont, &[], err, &[]);
     builder.switch_to_block(err);
+    emit_error_cleanup(builder, abi);
     let undef = builder
         .ins()
         .iconst(types::I64, JsValue::Undefined.bits() as i64);

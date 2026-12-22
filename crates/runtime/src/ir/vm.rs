@@ -541,6 +541,45 @@ pub(crate) fn is_running_activation(function: &Value) -> bool {
     })
 }
 
+/// The caller of `function` on the innermost active Vm's activation chain —
+/// the current activation plus the caller activations `save_scratch` saved for
+/// every nested compiled or interpreter call — or `None` when the chain cannot
+/// answer (`function` is not on it, or the innermost activation has no saved
+/// caller because it runs on a pooled Vm whose caller lives on another Vm; the
+/// caller then reads the execution-context stack). `Some(None)` is a real
+/// answer: the caller is a top-level/script frame with no function.
+pub(crate) fn active_activation_caller(function: &Value) -> Option<Option<Value>> {
+    ACTIVE_RUNS.with(|stack| {
+        let vm_ptr = stack.borrow().last().map(|run| run.vm)?;
+        // SAFETY: as in `trace_active_vms` — an entry is live and immobile
+        // for the duration of its run.
+        let vm = unsafe { &*vm_ptr };
+        let same = |candidate: Option<&Value>| {
+            candidate.is_some_and(|current| crux::ops::same_value(current, function))
+        };
+        if same(vm.activation.current_function.as_ref()) {
+            // The caller is the activation saved directly below the current
+            // one; without one, this Vm cannot tell (a pooled activation's
+            // caller is on another Vm).
+            let caller = vm.saved_activations.last()?;
+            return Some(caller.current_function);
+        }
+        let saved = &vm.saved_activations;
+        for index in (0..saved.len()).rev() {
+            if same(saved[index].current_function.as_ref()) {
+                // The caller of `saved[index]` is the activation saved before
+                // it; the outermost saved activation's caller is outside this
+                // Vm (fall back to the contexts).
+                if index == 0 {
+                    return None;
+                }
+                return Some(saved[index - 1].current_function);
+            }
+        }
+        None
+    })
+}
+
 /// Root a JIT body running on `vm` (covering the vm's own state — its
 /// frame, and its stack, which carries the working region) for the duration
 /// of `f`: a helper the compiled code calls can allocate and trigger a
@@ -1051,6 +1090,11 @@ pub(crate) struct Activation {
     /// certified-callee lane) neither observes nor clobbers the caller's
     /// record, and the same-stack frame's pop restores it.
     pub(crate) reg_resume: Option<u32>,
+    /// Set when a compiled core-JIT activation guard deopted and restored
+    /// `ip`/the operand stack for the core interpreter. The run stays on the
+    /// core interpreter for the rest of this activation, bypassing both the
+    /// compiled entry and the shared register-program path.
+    pub(crate) core_deopt: bool,
 }
 
 impl Activation {
@@ -1074,6 +1118,7 @@ impl Activation {
             legacy_args: FrameArgsLoc::None,
             globals_unshadowed: false,
             reg_resume: None,
+            core_deopt: false,
         }
     }
 
@@ -1090,6 +1135,7 @@ impl Activation {
         self.switch_disc_set = false;
         self.chain_short = false;
         self.reg_resume = None;
+        self.core_deopt = false;
     }
 }
 
@@ -1867,6 +1913,7 @@ impl Vm {
         self.activation.legacy_args = FrameArgsLoc::None;
         self.pending_call = None;
         self.activation.reg_resume = None;
+        self.activation.core_deopt = false;
         self.activation.pause_ok = false;
         self.activation.current_function = None;
         self.inline_calls.clear();
@@ -1966,6 +2013,7 @@ impl Vm {
         self.activation.legacy_args = FrameArgsLoc::None;
         self.pending_call = None;
         self.activation.reg_resume = None;
+        self.activation.core_deopt = false;
         self.activation.pause_ok = false;
         self.activation.current_function = None;
         self.inline_calls.truncate(floor.inline_calls_len as usize);
@@ -6151,6 +6199,10 @@ impl Vm {
         // lifts. A refusal (`NoEntry`) falls through to the existing `reg_ops`
         // path unchanged; a deopt resumes in the **core** interpreter at the
         // restored core ip, never in the register or Step lane.
+        if super::core_body::core_selected() && self.activation.core_deopt {
+            let core = super::core_body::core_body_for(body);
+            return self.run_core_interp(agent, body, &core);
+        }
         if super::core_body::core_selected()
             && super::core_body::core_jit_selected()
             && self.activation.ip == 0
@@ -11593,7 +11645,7 @@ impl Vm {
         // rule regardless.
         // The per-body compiled entry (see `run_jit_leaf`): null means not
         // JIT-compilable — fall back.
-        let info_ptr = crate::jit::lookup_info(hook, ir, agent.jit_depth > 0);
+        let info_ptr = crate::jit::lookup_info_for(agent, hook, ir, agent.jit_depth > 0);
         if info_ptr.is_null() {
             return Ok(None);
         }
@@ -13855,7 +13907,7 @@ impl Vm {
         // enclosing JIT depth: a nested lookup (a helper re-entering the
         // interpreter mid-run) must not let the cache evict a running
         // frame's code.
-        let info_ptr = crate::jit::lookup_info(hook, ir, agent.jit_depth > 0);
+        let info_ptr = crate::jit::lookup_info_for(agent, hook, ir, agent.jit_depth > 0);
         if info_ptr.is_null() {
             return Ok(false);
         }
@@ -13938,7 +13990,7 @@ impl Vm {
         // this is computed for uniformity only.
         let globals_unshadowed = {
             let current = agent.running_context()?.lexical_environment;
-            Vm::global_reads_are_unshadowed(current, &ir.ident_names)
+            crate::jit::globals_unshadowed_for(ir, current)
         };
         // M10/C4a: snapshot the realm once for the leaf run (same words and
         // fallbacks as `run_jit_body`); a leaf without an apply/intrinsic site
@@ -14067,7 +14119,18 @@ impl Vm {
             let caller_chain_short = self.activation.chain_short;
             self.activation.chain_short = false;
             self.activation.ip = resume_ip;
-            let outcome = self.run_inner_inner(agent, ir);
+            let outcome = if crate::ir::core_jit_active() && agent.core_jit_hook.is_some() {
+                // A core-JIT leaf guard resumes at a core instruction index in
+                // the core interpreter, never the Step interpreter. Retire the
+                // speculated core entry so the next call rebuilds guard-free.
+                let core = crate::ir::core_body_for(ir);
+                core.deopt_retries
+                    .set(core.deopt_retries.get().saturating_add(1));
+                core.jit_info.set(0);
+                self.run_core_interp(agent, ir, &core)
+            } else {
+                self.run_inner_inner(agent, ir)
+            };
             self.activation.ip = caller_ip;
             self.activation.completion = caller_completion;
             self.activation.completion_is_empty = caller_completion_is_empty;

@@ -307,6 +307,9 @@ fn store_certified(
     environment: Option<crate::env::EnvRef>,
 ) {
     record.certified = verdict.info;
+    if record.certified.entry != 0 {
+        note_core_lane_probe(1);
+    }
     let global = agent.current_realm().ok().map(|realm| realm.global_object);
     let entry = match (verdict.body, environment, global) {
         (Some(body), Some(environment), Some(global)) => Some(CertifiedBodyEntry {
@@ -2201,6 +2204,42 @@ pub fn force_default_tiering_for_tests() {
     EAGER_BUDGET_OFF.with(|flag| flag.set(false));
 }
 
+// M4-B4 diagnostic seam: count the call-site probes on this thread that
+// resolved a compiled core-JIT callee entry into a leaf record (`[0]`) or a
+// certified descriptor (`[1]`). Both are cold paths (a call site probes once per
+// callee before its cached record gate hits), so the counters add no per-call
+// cost; thread-local so parallel tests do not interfere.
+thread_local! {
+    static CORE_LANE_PROBES: std::cell::Cell<[u64; 2]> =
+        const { std::cell::Cell::new([0, 0]) };
+}
+
+/// The core-JIT call-site probes resolved on this thread since the last reset.
+#[doc(hidden)]
+pub fn core_lane_probe_counts() -> (u64, u64) {
+    CORE_LANE_PROBES.with(|counts| {
+        let [leaf, certified] = counts.get();
+        (leaf, certified)
+    })
+}
+
+/// Reset [`core_lane_probe_counts`] on this thread.
+#[doc(hidden)]
+pub fn reset_core_lane_probe_counts() {
+    CORE_LANE_PROBES.with(|counts| counts.set([0, 0]));
+}
+
+#[inline]
+fn note_core_lane_probe(slot: usize) {
+    if crate::ir::core_jit_active() {
+        CORE_LANE_PROBES.with(|counts| {
+            let mut current = counts.get();
+            current[slot] = current[slot].saturating_add(1);
+            counts.set(current);
+        });
+    }
+}
+
 fn eager_compilation() -> bool {
     FORCE_EAGER.with(|flag| flag.get())
 }
@@ -3825,19 +3864,15 @@ fn resolve_derived_lane_callee(
     }
     let body = data.ir.clone()?;
     let realm = data.realm;
-    // An unmapped-`arguments` object is built from the *current* realm's
-    // intrinsics (`%Object.prototype%`, `%ThrowTypeError%`), and a lane run
-    // pushes no context, so `current_realm` is the caller's: a cross-realm
-    // callee would build its object in the wrong realm. Refuse that case —
-    // the funnel pushes the callee's realm and is correct. The cached path
-    // skips this check: `certified_body_for` only serves one realm.
-    if body
-        .scope
-        .as_ref()
-        .is_some_and(|scope| scope.arguments_slot.is_some())
-        && !agent
-            .current_realm()
-            .is_ok_and(|current| current.as_ptr() == realm.as_ptr())
+    // A lane run pushes no execution context/realm, so `current_realm` stays
+    // the caller's: a cross-realm callee must use the funnel, which pushes the
+    // callee's realm. That realm is what error objects, intrinsic identities
+    // and the unmapped-`arguments` object are built from (the TCO realm test:
+    // a revoked Proxy invocation inside a cross-realm function must throw that
+    // realm's TypeError).
+    if !agent
+        .current_realm()
+        .is_ok_and(|current| current.as_ptr() == realm.as_ptr())
     {
         return None;
     }
@@ -3921,6 +3956,17 @@ fn certified_lane_inline<const CONSTRUCT: bool>(
     let Some(scope) = body.scope.as_ref() else {
         return Ok(None);
     };
+    // The cached record was filled for the callee's realm; if this call runs
+    // under a different current realm the lane would run the callee with the
+    // caller's realm (wrong error objects / intrinsics), so fall back to the
+    // funnel that pushes the callee's realm. Single-realm runs skip the check.
+    if agent.realm_count.get() > 1
+        && !agent
+            .current_realm()
+            .is_ok_and(|current| current.global_object.id() == global.id())
+    {
+        return Ok(None);
+    }
     // C1: the call-site probe cached the entry, `stack_usage` and the frame
     // descriptor, validated by the record's identity + code-generation gates.
     // A run's eviction is a boundary event (the compile that opens a run), not
@@ -4193,7 +4239,7 @@ fn certified_lane_inline<const CONSTRUCT: bool>(
     // slot `undefined`. Resolved before the context literal so no lazy call
     // sits between sourcing `error` and storing it into the context.
     let globals_unshadowed = cached.map_or_else(
-        || Vm::global_reads_are_unshadowed(environment, &body.ident_names),
+        || globals_unshadowed_for(&body, environment),
         |c| same_callee && c.globals_unshadowed != 0,
     );
     let self_ok = match cached {
@@ -4717,9 +4763,18 @@ fn record_certified(ctx: &mut JitCallContext, callee: u64) -> Option<(CertifiedI
             return None;
         };
         let agent = unsafe { &mut *ctx.agent };
+        let core_active = crate::ir::core_jit_active();
         let compiled = agent
             .ecma_function(&function.id())
-            .and_then(|data| data.ir.as_ref().map(|ir| ir.jit_info.get() > 1))
+            .and_then(|data| {
+                data.ir.as_ref().map(|ir| {
+                    if core_active {
+                        ir.core_body.jit_info().is_some_and(|info| info > 1)
+                    } else {
+                        ir.jit_info.get() > 1
+                    }
+                })
+            })
             .unwrap_or(false);
         if !compiled {
             return None;
@@ -4786,6 +4841,22 @@ extern "C" fn leaf_call_fill(
     info.entry
 }
 
+/// The compiled `LoadIdent`/global-cell gate for a body run on this Vm. The
+/// core interpreter's gate is `body.env_constant && unshadowed`, while the
+/// Step tier relies on its body-shape exclusion; under the core-JIT seam the
+/// shared inline/nested lanes must use the same folded gate as
+/// [`run_core_jit_body`] so a body that can push a shadowing env mid-run
+/// never takes the cell fast path.
+#[inline]
+pub(crate) fn globals_unshadowed_for(body: &CompiledBody, environment: crate::env::EnvRef) -> bool {
+    let unshadowed = Vm::global_reads_are_unshadowed(environment, &body.ident_names);
+    if crate::ir::core_jit_active() {
+        body.env_constant && unshadowed
+    } else {
+        unshadowed
+    }
+}
+
 /// C1: the certified-callee verdict for `function`, or an empty descriptor
 /// when it is not a lane target. Mirrors the gate in `certified_call_inline`
 /// (minus the per-call `this`/realm checks, which the lane re-runs) and caches
@@ -4847,10 +4918,7 @@ fn certified_verdict(agent: &mut Agent, function: &crux::function::Function) -> 
         strict: u32::from(strict),
         tdz_mask,
         fill_ok,
-        globals_unshadowed: u32::from(Vm::global_reads_are_unshadowed(
-            environment,
-            &ir.ident_names,
-        )),
+        globals_unshadowed: u32::from(globals_unshadowed_for(&ir, environment)),
         has_call_apply: u32::from(ir.has_call_apply),
         has_call_intrinsic: u32::from(ir.has_call_intrinsic),
         self_ok: u32::from(ir.self_call_eligible()),
@@ -5066,6 +5134,7 @@ extern "C" fn leaf_call_probe(
     if uses_env {
         reject!("uses-env");
     }
+    note_core_lane_probe(0);
     compiled.entry as u64
 }
 
@@ -9674,7 +9743,56 @@ pub(crate) fn lookup_info_for(
         }
         return std::ptr::null();
     }
+    if crate::ir::core_jit_active() && agent.core_jit_hook.is_some() {
+        return lookup_core_info_for(agent, ir, in_flight);
+    }
     lookup_info(hook, ir, in_flight)
+}
+
+/// Look up (and compile on first use) the core-JIT entry for `ir`'s lowered
+/// [`CoreBody`](crate::ir::CoreBody). Mirrors [`lookup_info`]'s per-body fast
+/// pointer (`CoreBody::jit_info`: 0 unconsulted, 1 refused, otherwise the
+/// live `JitCompiledInfo` pointer) so the leaf/certified call lanes and the
+/// core-JIT runner share one compile and one cached entry.
+pub(crate) fn lookup_core_info_for(
+    agent: &crate::agent::Agent,
+    ir: &std::rc::Rc<CompiledBody>,
+    in_flight: bool,
+) -> *const JitCompiledInfo {
+    let Some(hook) = agent.core_jit_hook else {
+        return std::ptr::null();
+    };
+    // The hot path reads the cached CoreBody's fast pointer without cloning
+    // the `Rc`: only the first consult (or a retired entry) needs the shared
+    // body for the compile hook.
+    if let Some(known) = ir.core_body.jit_info() {
+        if known > 1 {
+            return known as *const JitCompiledInfo;
+        }
+        if known == 1 {
+            return std::ptr::null();
+        }
+    }
+    let core = crate::ir::core_body_for(ir);
+    // SAFETY: `ir` and `core` are live for the call; the cache clones the
+    // `Rc<CoreBody>` (pinning the lowered program and its pools) and reads
+    // `ir` only while compiling. Core entries are never evicted while the
+    // cache lives, so the returned pointer stays valid.
+    let ptr = unsafe {
+        (hook.lookup_core)(
+            hook.cache,
+            &core as *const std::rc::Rc<crate::ir::CoreBody> as *const c_void,
+            &**ir as *const CompiledBody as *const c_void,
+            in_flight,
+        )
+    };
+    if ptr.is_null() {
+        core.jit_info.set(1);
+        std::ptr::null()
+    } else {
+        core.jit_info.set(ptr as usize);
+        ptr as *const JitCompiledInfo
+    }
 }
 
 pub(crate) fn lookup_info(
@@ -9924,6 +10042,7 @@ pub(crate) fn run_jit_body(
     let Some(hook) = agent.jit_hook else {
         return Ok(JitRunOutcome::Interp);
     };
+    let core_entry = crate::ir::core_jit_active() && agent.core_jit_hook.is_some();
     // The recursion guard (see `Vm::run_jit_leaf`): beyond the cap, fall
     // back to the interpreter. Each JIT activation is a native stack frame,
     // so the cap bounds native-stack use.
@@ -10008,7 +10127,7 @@ pub(crate) fn run_jit_body(
     // `with`/`eval` in its own statements), so one walk at entry covers the run.
     let globals_unshadowed = {
         let current = agent.running_context()?.lexical_environment;
-        Vm::global_reads_are_unshadowed(current, &ir.ident_names)
+        globals_unshadowed_for(ir, current)
     };
     // M10/C4a: snapshot the realm once per top-level run (apply/call/intrinsic
     // words and %String.prototype%); nested certified contexts inherit these
@@ -10165,6 +10284,26 @@ pub(crate) fn run_jit_body(
         // the mirrored accumulator and continues the run from that op rather
         // than restarting the program (which would re-fire a getter or
         // re-apply a store).
+        if core_entry {
+            // The core tier's guard resumed at a core instruction index: mark
+            // this activation so the driver stays on the core interpreter past
+            // both the compiled entry and the shared register path, and retire
+            // the speculated code for a guard-free rebuild.
+            JIT_DEOPT_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            agent.note_jit_deopt();
+            let core = crate::ir::core_body_for(ir);
+            core.deopt_retries
+                .set(core.deopt_retries.get().saturating_add(1));
+            core.jit_info.set(0);
+            vm.activation.core_deopt = true;
+            if JIT_DEOPT_TRACE.load(std::sync::atomic::Ordering::Relaxed) {
+                eprintln!(
+                    "core-jit-deopt ip={} depth={} site={}",
+                    vm.activation.ip, depth, ir.body_site
+                );
+            }
+            return Ok(JitRunOutcome::Interp);
+        }
         if ctx.reg_resume != 0 {
             vm.set_reg_resume((ctx.reg_resume - 1) as u32);
             ctx.reg_resume = 0;
@@ -10281,6 +10420,7 @@ pub(crate) fn run_core_jit_body(
         let current = agent.running_context()?.lexical_environment;
         Vm::global_reads_are_unshadowed(current, &body.ident_names)
     };
+    let self_ok = body.self_call_eligible();
     let realm = RealmSnapshot::capture(agent);
     let (apply_builtin_bits, call_builtin_bits) = if body.has_call_apply {
         (realm.realm_apply_bits, realm.realm_call_bits)
@@ -10331,9 +10471,9 @@ pub(crate) fn run_core_jit_body(
             .current_function
             .map(|value| value.bits())
             .unwrap_or(0),
-        self_entry: 0,
+        self_entry: if self_ok { info.entry as u64 } else { 0 },
         self_stack_usage: info.stack_usage as u64,
-        self_inline_ok: false,
+        self_inline_ok: self_ok && !info.deopts,
         apply_builtin_bits,
         call_builtin_bits,
         intrinsic_bits,
@@ -10395,6 +10535,7 @@ pub(crate) fn run_core_jit_body(
         core.deopt_retries
             .set(core.deopt_retries.get().saturating_add(1));
         core.jit_info.set(0);
+        vm.activation.core_deopt = true;
         if JIT_DEOPT_TRACE.load(std::sync::atomic::Ordering::Relaxed) {
             eprintln!(
                 "core-jit-deopt ip={} depth={} site={}",
@@ -10633,7 +10774,7 @@ pub(crate) fn run_jit_resume(
     // unshadowed (walked once here, for the names this body reads).
     let globals_unshadowed = {
         let current = agent.running_context()?.lexical_environment;
-        Vm::global_reads_are_unshadowed(current, &ir.ident_names)
+        globals_unshadowed_for(ir, current)
     };
     // M10/C4a: see `run_jit_body` — snapshot the realm once for the resumed
     // run; nested certified contexts inherit the same words.
