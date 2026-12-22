@@ -24,12 +24,13 @@ use runtime::jit::{
     ACT_BODY_CONTEXT_OFFSET, ACT_COMPLETION_IS_EMPTY_OFFSET, ACT_COMPLETION_OFFSET, ACT_IP_OFFSET,
     ACT_LEXICAL_ENV_OFFSET, ACT_LOOP_COUNTER_OFFSET, ACT_SWITCH_DISC_OFFSET,
     ACT_SWITCH_DISC_SET_OFFSET, AGENT_REALM_COUNT_OFFSET, CertifiedInlineInfo, DISPATCH_DEOPT,
-    ENV_DECL_RUN_LEN_OFFSET, ENV_DECL_SLOTS_OFFSET, ENV_DECLARATIVE_TAG, ENV_TAG_OFFSET,
-    GlobalValueCell, HELPER_COUNT, JIT_GC_PROBE_INTERVAL, JIT_HELPER_COUNTS, JitCallContext,
-    LEAF_CALL_RECORD_SHIFT, LeafCallRecord, LeafInlineInfo, VM_ARRAY_INDEX_STACK_LEN_OFFSET,
-    VM_ASYNC_FOR_OF_STACK_LEN_OFFSET, VM_DESTRUCTURE_STACK_LEN_OFFSET, VM_ENV_STACK_LEN_OFFSET,
-    VM_FOR_IN_STACK_LEN_OFFSET, VM_FOR_OF_BOUNDARIES_LEN_OFFSET, VM_FOR_OF_STACK_LEN_OFFSET,
-    VM_PENDING_LEN_OFFSET, VM_STACK_LEN_OFFSET, VM_TRY_STACK_LEN_OFFSET,
+    DISPATCH_RESUME, ENV_DECL_RUN_LEN_OFFSET, ENV_DECL_SLOTS_OFFSET, ENV_DECLARATIVE_TAG,
+    ENV_TAG_OFFSET, GlobalValueCell, HELPER_COUNT, JIT_GC_PROBE_INTERVAL, JIT_HELPER_COUNTS,
+    JitCallContext, LEAF_CALL_RECORD_SHIFT, LeafCallRecord, LeafInlineInfo,
+    VM_ARRAY_INDEX_STACK_LEN_OFFSET, VM_ASYNC_FOR_OF_STACK_LEN_OFFSET,
+    VM_DESTRUCTURE_STACK_LEN_OFFSET, VM_ENV_STACK_LEN_OFFSET, VM_FOR_IN_STACK_LEN_OFFSET,
+    VM_FOR_OF_BOUNDARIES_LEN_OFFSET, VM_FOR_OF_STACK_LEN_OFFSET, VM_PENDING_LEN_OFFSET,
+    VM_STACK_LEN_OFFSET, VM_TRY_STACK_LEN_OFFSET,
 };
 use syntax::ast::{BinaryOp, UnaryOp, UpdateOp};
 
@@ -165,6 +166,19 @@ struct Abi {
     /// the same order as the flags: builder unwind, destructure close, for-of
     /// close.
     error_helpers: [u64; 3],
+    /// The core continuation `ip` of the instruction currently being lowered
+    /// (`u32::MAX` for a Step-lifted/synthesized instruction). A helper error's
+    /// cold path writes it to `Activation::ip` so the core error router finds
+    /// the covering handler in core-instruction space.
+    core_ip: std::cell::Cell<u32>,
+    /// Whether the lowered body is a core body with a `try` handler table
+    /// entered through `CoreEnterTry`. A helper error must then dispatch
+    /// through the instruction-indexed handler table (the core interpreter's
+    /// `dispatch_error`), not escape the compiled body to the caller.
+    core_handlers: bool,
+    /// Resolved `dispatch_error` helper address (0 when the body has no
+    /// handlers).
+    dispatch_error: u64,
 }
 
 /// The body owns a string-builder loop: a helper error must materialize the
@@ -174,6 +188,20 @@ const ERROR_BUILDER_UNWIND: u8 = 1;
 const ERROR_CLOSE_DESTRUCTURE: u8 = 2;
 /// The body may hold an active `for-of` iterator.
 const ERROR_CLOSE_FOR_OF: u8 = 4;
+
+/// Whether the IR is a lowered core body with a `try` handler table entered in
+/// reachable code. Such a body routes helper errors through the handler table
+/// (`dispatch_error`) rather than returning them to its caller.
+fn ir_core_handlers(ir: &IrFunction) -> bool {
+    (0..ir.block_count() as BlockId).any(|block| {
+        ir.block(block).insts.iter().any(|inst| {
+            matches!(
+                inst.op,
+                Op::CoreEnterTry | Op::CoreExitTry | Op::CoreFinallyEnd
+            )
+        })
+    })
+}
 
 /// The cleanup set a compiled body needs on its helper-error exit, from the
 /// lifted ops (mirrors the per-step emitter's `has_for_of`/`has_destructure`
@@ -221,6 +249,95 @@ fn emit_error_cleanup(builder: &mut FunctionBuilder, abi: &Abi) {
     if abi.error_cleanup & ERROR_CLOSE_FOR_OF != 0 {
         call(builder, 2);
     }
+}
+
+/// The helper-error exit shared by every lowered helper call site: the caller
+/// entered this block with `ctx.pending` set and `ctx.error` carrying the
+/// engine error.
+///
+/// A Step-lifted body (or a core body with no `try` handlers) cleans up and
+/// returns `undefined` with the error still pending — the runtime surfaces it
+/// (or the caller's own error path routes it). A core body that has handlers
+/// must instead route the error through the instruction-indexed handler table:
+/// `dispatch_error` consumes the pending error and either completes the body
+/// (`DISPATCH_DONE`), propagates an escaping throw (`ctx.pending` re-set), or
+/// transfers to the core interpreter at the catch/finally instruction it
+/// selected (the remainder of the body runs interpreted, since the catch and
+/// finally bodies are not lowered).
+fn emit_error_exit(builder: &mut FunctionBuilder, abi: &Abi) {
+    if abi.core_handlers {
+        // Only the string-builder unwind runs before dispatch: the handler
+        // machinery itself closes destructure/for-of iterators on the right
+        // path (a caught error inside a loop keeps its iterator open).
+        if abi.error_cleanup & ERROR_BUILDER_UNWIND != 0 {
+            let callee = builder
+                .ins()
+                .iconst(types::I64, abi.error_helpers[0] as i64);
+            builder.ins().call_indirect(abi.sig_tdz, callee, &[abi.vm]);
+        }
+        let ip = builder.ins().iconst(types::I64, abi.core_ip.get() as i64);
+        let callee = builder.ins().iconst(types::I64, abi.dispatch_error as i64);
+        let call = builder
+            .ins()
+            .call_indirect(abi.sig_bool, callee, &[abi.vm, ip]);
+        let result = builder.func.dfg.inst_results(call)[0];
+        bump_leaf_epoch(builder, abi.vm);
+        let pending = builder
+            .ins()
+            .load(types::I8, MemFlagsData::new(), abi.vm, Offset32::new(0));
+        let failed = builder.ins().icmp_imm_u(IntCC::NotEqual, pending, 0);
+        let fail_block = builder.create_block();
+        let check_done = builder.create_block();
+        builder.ins().brif(failed, fail_block, &[], check_done, &[]);
+        builder.switch_to_block(fail_block);
+        let undef = builder
+            .ins()
+            .iconst(types::I64, JsValue::Undefined.bits() as i64);
+        builder.ins().return_(&[undef]);
+        builder.seal_block(fail_block);
+        builder.switch_to_block(check_done);
+        let done = builder
+            .ins()
+            .icmp_imm_u(IntCC::Equal, result, (u64::MAX - 1) as i64);
+        let done_block = builder.create_block();
+        let resume_block = builder.create_block();
+        builder.ins().brif(done, done_block, &[], resume_block, &[]);
+        builder.seal_block(check_done);
+        builder.switch_to_block(done_block);
+        let value = builder.ins().load(
+            types::I64,
+            MemFlagsData::new(),
+            abi.vm,
+            Offset32::new(std::mem::offset_of!(JitCallContext, dispatch_value) as i32),
+        );
+        builder.ins().return_(&[value]);
+        builder.seal_block(done_block);
+        builder.switch_to_block(resume_block);
+        // The catch/finally bodies are not lowered, so the interpreter owns the
+        // remainder from the target instruction with a cleared operand stack
+        // (statement boundaries are the only places handlers begin).
+        builder.ins().store(
+            MemFlagsData::new(),
+            abi.work,
+            abi.vm,
+            Offset32::new(std::mem::offset_of!(JitCallContext, suspend_sp) as i32),
+        );
+        let sentinel = builder.ins().iconst(types::I64, DISPATCH_RESUME as i64);
+        builder.ins().return_(&[sentinel]);
+        builder.seal_block(resume_block);
+        return;
+    }
+    emit_error_cleanup(builder, abi);
+    let core_ip = abi.core_ip.get();
+    if core_ip != u32::MAX {
+        let act = act_ptr(builder, abi.vm);
+        let ip = builder.ins().iconst(types::I64, core_ip as i64);
+        store_act(builder, act, ACT_IP_OFFSET, ip);
+    }
+    let undef = builder
+        .ins()
+        .iconst(types::I64, JsValue::Undefined.bits() as i64);
+    builder.ins().return_(&[undef]);
 }
 
 fn lower(
@@ -278,6 +395,14 @@ fn lower(
         resolve_cleanup(ERROR_CLOSE_DESTRUCTURE, Helper::DestructureCloseAll)?,
         resolve_cleanup(ERROR_CLOSE_FOR_OF, Helper::ForOfCloseAll)?,
     ];
+    let core_handlers = ir_core_handlers(ir);
+    let dispatch_error = if core_handlers {
+        helpers
+            .get(Helper::DispatchError)
+            .ok_or(Unsupported::Helper(Helper::DispatchError.name()))?
+    } else {
+        0
+    };
     let abi = Abi {
         frame: entry_params[0],
         work: entry_params[1],
@@ -293,6 +418,9 @@ fn lower(
         sig_entry: builder.import_signature(helper_sig(&[types::I64; 3], conv)),
         error_cleanup,
         error_helpers,
+        core_ip: std::cell::Cell::new(u32::MAX),
+        core_handlers,
+        dispatch_error,
     };
     let undefined = JsValue::Undefined.bits() as i64;
     // GC roots for the optimizing tier: every heap-typed value live across a
@@ -410,11 +538,15 @@ fn lower(
                 pending_flushes.push((slot, *value));
                 continue;
             }
-            let flushes = if matches!(inst.op, Op::Check | Op::GuardType | Op::GuardCallee) {
+            let flushes = if matches!(
+                inst.op,
+                Op::Check | Op::GuardType | Op::GuardCallee | Op::CoreSuspend
+            ) {
                 std::mem::take(&mut pending_flushes)
             } else {
                 Vec::new()
             };
+            abi.core_ip.set(inst.core_ip);
             let result = lower_inst(&mut builder, inst, &abi, helpers, &values, types, &flushes)?;
             if let Some(id) = inst.result {
                 values[id as usize] = Some(result);
@@ -1063,6 +1195,12 @@ fn lower_inst(
                     }
                     GuardResume::Core { ip }
                 }
+                Imm::CoreInterp { ip, depth } => {
+                    if depth as usize != inst.args.len().saturating_sub(1) {
+                        return Err(Unsupported::Step("opt:core-interp-depth"));
+                    }
+                    GuardResume::CoreInterp { ip }
+                }
                 Imm::Int(step) => GuardResume::Step {
                     step,
                     reg_op: None,
@@ -1273,11 +1411,7 @@ fn lower_inst(
                 .ok_or(Unsupported::Helper(Helper::TdzError.name()))?;
             let callee = builder.ins().iconst(types::I64, f as i64);
             builder.ins().call_indirect(abi.sig_tdz, callee, &[abi.vm]);
-            emit_error_cleanup(builder, abi);
-            let undef = builder
-                .ins()
-                .iconst(types::I64, JsValue::Undefined.bits() as i64);
-            builder.ins().return_(&[undef]);
+            emit_error_exit(builder, abi);
             builder.seal_block(throw);
             builder.switch_to_block(cont);
             builder.seal_block(cont);
@@ -3632,8 +3766,316 @@ fn lower_inst(
                 &[site_imm],
             )?
         }
+        Op::CoreEnterTry => {
+            let Imm::Int(handler) = inst.imm else {
+                return Err(Unsupported::Step("opt:core-enter-try"));
+            };
+            let handler_imm = builder.ins().iconst(types::I64, handler as i64);
+            call_helper(
+                builder,
+                helpers,
+                abi,
+                abi.sig_bool,
+                Helper::EnterTry,
+                &[handler_imm],
+            )?;
+            builder
+                .ins()
+                .iconst(types::I64, JsValue::Undefined.bits() as i64)
+        }
+        Op::CoreExitTry => {
+            let Imm::CoreTry {
+                ip,
+                after,
+                handler,
+                target,
+            } = inst.imm
+            else {
+                return Err(Unsupported::Step("opt:core-exit-try"));
+            };
+            let ip_imm = builder.ins().iconst(types::I64, ip as i64);
+            let after_imm = builder.ins().iconst(types::I64, after as i64);
+            let handler_imm = builder.ins().iconst(types::I64, handler as i64);
+            let result = call_helper(
+                builder,
+                helpers,
+                abi,
+                abi.sig_binary,
+                Helper::ExitTry,
+                &[ip_imm, after_imm, handler_imm],
+            )?;
+            emit_core_control_dispatch(builder, abi, result, target as u64)?;
+            builder
+                .ins()
+                .iconst(types::I64, JsValue::Undefined.bits() as i64)
+        }
+        Op::CoreFinallyEnd => {
+            let Imm::CoreTryEnd { ip, target } = inst.imm else {
+                return Err(Unsupported::Step("opt:core-finally-end"));
+            };
+            let ip_imm = builder.ins().iconst(types::I64, ip as i64);
+            let result = call_helper(
+                builder,
+                helpers,
+                abi,
+                abi.sig_bool,
+                Helper::FinallyEnd,
+                &[ip_imm],
+            )?;
+            emit_core_control_dispatch(builder, abi, result, target as u64)?;
+            builder
+                .ins()
+                .iconst(types::I64, JsValue::Undefined.bits() as i64)
+        }
+        Op::CoreSuspend => {
+            let Imm::CoreSuspend { ip, mode } = inst.imm else {
+                return Err(Unsupported::Step("opt:core-suspend"));
+            };
+            // Materialize promoted frame slots before the suspension, exactly
+            // like a guard deopt, so the core interpreter sees the live frame.
+            for &(slot, id) in flushes {
+                let value = value_of(values, id)?;
+                let word = value_word(builder, value);
+                builder.ins().store(
+                    MemFlagsData::new(),
+                    word,
+                    abi.frame,
+                    Offset32::new((slot as i32) * 8),
+                );
+            }
+            let value = value_of(values, inst.args[0])?;
+            let value = value_word(builder, value);
+            let live = &inst.args[1..];
+            for (i, id) in live.iter().enumerate() {
+                let v = value_of(values, *id)?;
+                let word = value_word(builder, v);
+                builder.ins().store(
+                    MemFlagsData::new(),
+                    word,
+                    abi.work,
+                    Offset32::new((i * 8) as i32),
+                );
+            }
+            let sp = builder.ins().iadd_imm_u(abi.work, (live.len() * 8) as i64);
+            let ip_imm = builder.ins().iconst(types::I64, ip as i64);
+            if mode & 2 != 0 {
+                call_helper(
+                    builder,
+                    helpers,
+                    abi,
+                    abi.sig_binary,
+                    Helper::AwaitSuspend,
+                    &[sp, value, ip_imm],
+                )?
+            } else {
+                let delegate = builder.ins().iconst(types::I64, i64::from(mode & 1));
+                call_helper(
+                    builder,
+                    helpers,
+                    abi,
+                    abi.sig_construct_args,
+                    Helper::YieldSuspend,
+                    &[sp, value, delegate, ip_imm],
+                )?
+            }
+        }
+        Op::CoreTemplateJoin => {
+            let Imm::CoreSite { site, .. } = inst.imm else {
+                return Err(Unsupported::Step("opt:core-template"));
+            };
+            let n = inst.args.len();
+            for (k, id) in inst.args.iter().enumerate() {
+                let v = value_of(values, *id)?;
+                let word = value_word(builder, v);
+                builder.ins().store(
+                    MemFlagsData::new(),
+                    word,
+                    abi.work,
+                    Offset32::new((k * 8) as i32),
+                );
+            }
+            let site_imm = builder.ins().iconst(types::I64, site as i64);
+            let sp = builder.ins().iadd_imm_u(abi.work, (n * 8) as i64);
+            call_helper(
+                builder,
+                helpers,
+                abi,
+                abi.sig_unary,
+                Helper::CoreTemplateJoin,
+                &[site_imm, sp],
+            )?
+        }
+        Op::CoreTaggedTemplate => {
+            let Imm::CoreSite { site, .. } = inst.imm else {
+                return Err(Unsupported::Step("opt:core-tagged-template"));
+            };
+            let this = arg!(0);
+            let tag = arg!(1);
+            let site_imm = builder.ins().iconst(types::I64, site as i64);
+            call_helper(
+                builder,
+                helpers,
+                abi,
+                abi.sig_binary,
+                Helper::CoreTaggedTemplate,
+                &[tag, this, site_imm],
+            )?
+        }
+        Op::CoreCallVector => {
+            let Imm::Int(direct) = inst.imm else {
+                return Err(Unsupported::Step("opt:core-call-vector"));
+            };
+            let this = arg!(0);
+            let callee = arg!(1);
+            let direct_imm = builder.ins().iconst(types::I64, direct as i64);
+            call_helper(
+                builder,
+                helpers,
+                abi,
+                abi.sig_binary,
+                Helper::CallVector,
+                &[this, callee, direct_imm],
+            )?
+        }
+        Op::CoreTailCallVector => {
+            let Imm::Int(direct) = inst.imm else {
+                return Err(Unsupported::Step("opt:core-tail-call-vector"));
+            };
+            let this = arg!(0);
+            let callee = arg!(1);
+            let direct_imm = builder.ins().iconst(types::I64, direct as i64);
+            call_helper(
+                builder,
+                helpers,
+                abi,
+                abi.sig_binary,
+                Helper::TailCallVector,
+                &[this, callee, direct_imm],
+            )?
+        }
+        Op::CoreConstructVector => {
+            let callee = arg!(0);
+            call_helper(
+                builder,
+                helpers,
+                abi,
+                abi.sig_unary,
+                Helper::Construct,
+                &[callee, abi.work],
+            )?
+        }
+        Op::CompletionSave => {
+            let Imm::Int(handler) = inst.imm else {
+                return Err(Unsupported::Step("opt:completion-save"));
+            };
+            let handler_imm = builder.ins().iconst(types::I64, handler as i64);
+            call_helper(
+                builder,
+                helpers,
+                abi,
+                abi.sig_bool,
+                Helper::CoreCompletionSave,
+                &[handler_imm],
+            )?;
+            builder
+                .ins()
+                .iconst(types::I64, JsValue::Undefined.bits() as i64)
+        }
+        Op::CompletionListBegin | Op::CompletionListEnd => {
+            let helper = if inst.op == Op::CompletionListBegin {
+                Helper::CoreCompletionListBegin
+            } else {
+                Helper::CoreCompletionListEnd
+            };
+            call_helper(builder, helpers, abi, abi.sig_tdz, helper, &[])?;
+            builder
+                .ins()
+                .iconst(types::I64, JsValue::Undefined.bits() as i64)
+        }
+        Op::CompletionRestore => {
+            let Imm::Int(handler) = inst.imm else {
+                return Err(Unsupported::Step("opt:completion-restore"));
+            };
+            let handler_imm = builder.ins().iconst(types::I64, handler as i64);
+            call_helper(
+                builder,
+                helpers,
+                abi,
+                abi.sig_bool,
+                Helper::CoreCompletionRestore,
+                &[handler_imm],
+            )?;
+            builder
+                .ins()
+                .iconst(types::I64, JsValue::Undefined.bits() as i64)
+        }
         _ => return Err(Unsupported::Step("opt:op")),
     })
+}
+
+/// Dispatch a core control helper's result: `expected` continues in the
+/// current function, `u64::MAX` propagates an escaping throw (the pending error
+/// is set), `u64::MAX - 1` returns the completion value from `dispatch_value`,
+/// and anything else is a target the static model did not predict — transfer to
+/// the core interpreter at the helper's `activation.ip`.
+fn emit_core_control_dispatch(
+    builder: &mut FunctionBuilder,
+    abi: &Abi,
+    result: ClifValue,
+    expected: u64,
+) -> Result<(), Unsupported> {
+    let matched = builder
+        .ins()
+        .icmp_imm_u(IntCC::Equal, result, expected as i64);
+    let propagate = builder
+        .ins()
+        .icmp_imm_u(IntCC::Equal, result, u64::MAX as i64);
+    let done = builder
+        .ins()
+        .icmp_imm_u(IntCC::Equal, result, (u64::MAX - 1) as i64);
+    let cont = builder.create_block();
+    let check_prop = builder.create_block();
+    let check_done = builder.create_block();
+    let prop_block = builder.create_block();
+    let done_block = builder.create_block();
+    let resume_block = builder.create_block();
+    builder.ins().brif(matched, cont, &[], check_prop, &[]);
+    builder.switch_to_block(check_prop);
+    builder
+        .ins()
+        .brif(propagate, prop_block, &[], check_done, &[]);
+    builder.seal_block(check_prop);
+    builder.switch_to_block(prop_block);
+    let undef = builder
+        .ins()
+        .iconst(types::I64, JsValue::Undefined.bits() as i64);
+    builder.ins().return_(&[undef]);
+    builder.seal_block(prop_block);
+    builder.switch_to_block(check_done);
+    builder.ins().brif(done, done_block, &[], resume_block, &[]);
+    builder.seal_block(check_done);
+    builder.switch_to_block(done_block);
+    let value = builder.ins().load(
+        types::I64,
+        MemFlagsData::new(),
+        abi.vm,
+        Offset32::new(std::mem::offset_of!(JitCallContext, dispatch_value) as i32),
+    );
+    builder.ins().return_(&[value]);
+    builder.seal_block(done_block);
+    builder.switch_to_block(resume_block);
+    builder.ins().store(
+        MemFlagsData::new(),
+        abi.work,
+        abi.vm,
+        Offset32::new(std::mem::offset_of!(JitCallContext, suspend_sp) as i32),
+    );
+    let sentinel = builder.ins().iconst(types::I64, DISPATCH_RESUME as i64);
+    builder.ins().return_(&[sentinel]);
+    builder.seal_block(resume_block);
+    builder.seal_block(cont);
+    builder.switch_to_block(cont);
+    Ok(())
 }
 
 /// Convert a helper's raw `0`/`1` code into a canonical `Value` boolean, so a
@@ -7672,11 +8114,7 @@ fn call_helper(
     let err = builder.create_block();
     builder.ins().brif(ok, cont, &[], err, &[]);
     builder.switch_to_block(err);
-    emit_error_cleanup(builder, abi);
-    let undef = builder
-        .ins()
-        .iconst(types::I64, JsValue::Undefined.bits() as i64);
-    builder.ins().return_(&[undef]);
+    emit_error_exit(builder, abi);
     builder.seal_block(err);
     builder.switch_to_block(cont);
     // A helper that can re-enter the interpreter may disturb the Vm state the
@@ -8002,11 +8440,7 @@ fn emit_leaf_result_tail(
     let err = builder.create_block();
     builder.ins().brif(ok, cont, &[], err, &[]);
     builder.switch_to_block(err);
-    emit_error_cleanup(builder, abi);
-    let undef = builder
-        .ins()
-        .iconst(types::I64, JsValue::Undefined.bits() as i64);
-    builder.ins().return_(&[undef]);
+    emit_error_exit(builder, abi);
     builder.switch_to_block(cont);
     builder.def_var(value, result);
     builder.ins().jump(merge, &[]);
@@ -8448,8 +8882,11 @@ enum GuardResume {
         counter: Option<u32>,
     },
     /// A body lifted from the fixed-width core stream: resume the core
-    /// interpreter at core instruction `ip`.
+    /// interpreter at core instruction `ip` (`DISPATCH_DEOPT`).
     Core { ip: u32 },
+    /// A deliberate transfer to the core interpreter at `ip` (no speculation
+    /// failed): returns `DISPATCH_RESUME` and keeps the compiled entry.
+    CoreInterp { ip: u32 },
 }
 
 /// Emit the shared tail of a speculation guard: branch on `ok`; on failure
@@ -8523,13 +8960,14 @@ fn emit_guard(
     builder.ins().brif(has_vm, store, &[], ret, &[]);
     builder.switch_to_block(store);
     let act = act_ptr(builder, abi.vm);
-    let (ip, reg_op, counter) = match resume {
+    let (ip, reg_op, counter, sentinel_kind) = match resume {
         GuardResume::Step {
             step,
             reg_op,
             counter,
-        } => (step as i64, reg_op, counter),
-        GuardResume::Core { ip } => (ip as i64, None, None),
+        } => (step as i64, reg_op, counter, false),
+        GuardResume::Core { ip } => (ip as i64, None, None, false),
+        GuardResume::CoreInterp { ip } => (ip as i64, None, None, true),
     };
     let ip = builder.ins().iconst(types::I64, ip);
     store_act(builder, act, ACT_IP_OFFSET, ip);
@@ -8563,7 +9001,12 @@ fn emit_guard(
     builder.ins().jump(ret, &[]);
     builder.seal_block(store);
     builder.switch_to_block(ret);
-    let sentinel = builder.ins().iconst(types::I64, DISPATCH_DEOPT as i64);
+    let sentinel_bits = if sentinel_kind {
+        DISPATCH_RESUME
+    } else {
+        DISPATCH_DEOPT
+    };
+    let sentinel = builder.ins().iconst(types::I64, sentinel_bits as i64);
     builder.ins().return_(&[sentinel]);
     builder.seal_block(ret);
     builder.seal_block(deopt);
@@ -9513,6 +9956,7 @@ mod tests {
             member_store_records: std::ptr::null_mut(),
             leaf_gen: 0,
             body: std::ptr::null(),
+            carrier: std::ptr::null(),
             tail: false,
             current_function: 0,
             self_entry: 0,

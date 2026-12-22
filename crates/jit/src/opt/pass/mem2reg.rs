@@ -111,6 +111,7 @@ fn entry_undefined(func: &mut Function) -> ValueId {
             ty: Type::Undefined,
             effects: Effects::pure(),
             imm: Imm::U64(crux::Value::Undefined.bits()),
+            core_ip: u32::MAX,
         },
     );
     value
@@ -259,6 +260,7 @@ fn insert_flushes(
                     ty: Type::Never,
                     effects: Effects::write(Heap::Slots),
                     imm: Imm::Slot(slot),
+                    core_ip: u32::MAX,
                 },
             );
         }
@@ -344,8 +346,10 @@ fn rename(
         // word: record the value to materialize there. A guard before the
         // slot's first store on this path leaves the initial `undefined`,
         // which is exactly what the frame already holds.
-        if matches!(inst.op, Op::Check | Op::GuardType | Op::GuardCallee)
-            && let Some(&current) = state.stack.last()
+        if matches!(
+            inst.op,
+            Op::Check | Op::GuardType | Op::GuardCallee | Op::CoreSuspend
+        ) && let Some(&current) = state.stack.last()
         {
             state.flushes.push((b, i, current));
         }

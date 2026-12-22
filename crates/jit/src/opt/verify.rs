@@ -469,6 +469,7 @@ mod tests {
             ty: Type::Int,
             effects: Effects::pure(),
             imm: Imm::Int(2),
+            core_ip: u32::MAX,
         });
         assert_eq!(verify(&func), Err(Error::DuplicateDefinition { value: v }));
     }

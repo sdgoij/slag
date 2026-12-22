@@ -272,6 +272,39 @@ pub enum Imm {
         second: u32,
         cursor: (u32, u32),
     },
+    /// A forced core-interpreter resume point (`Op::Check`): unlike
+    /// [`Imm::CoreResume`], the machine code always resumes the core interpreter
+    /// at `ip` with the live stack mirrored (no speculation failed, so no deopt
+    /// is counted and no guard-free rebuild is requested). Used for core
+    /// control transfers (throw/return/break/continue inside a handler region)
+    /// and rare ops whose exact semantics the core interpreter owns.
+    CoreInterp {
+        ip: u32,
+        depth: u32,
+    },
+    /// A core `Op::ExitTry`: `ip` is the core continuation for error
+    /// attribution, `after` the normal target, `handler` the owning handler
+    /// index (the helper's fast path), and `target` the statically expected
+    /// dispatch target (the handler's finally or `after`).
+    CoreTry {
+        ip: u32,
+        after: u32,
+        handler: u32,
+        target: u32,
+    },
+    /// A core `Op::FinallyEnd`: `ip` the core continuation and `target` the
+    /// statically expected resume target (the handler's `finally_end`).
+    CoreTryEnd {
+        ip: u32,
+        target: u32,
+    },
+    /// A core `Op::Yield`/`Op::Await` suspension: `ip` is the continuation core
+    /// instruction, `mode` bit 0 is the yield delegate flag and bit 1 marks an
+    /// await.
+    CoreSuspend {
+        ip: u32,
+        mode: u32,
+    },
 }
 
 impl PartialEq for Imm {
@@ -340,6 +373,29 @@ impl PartialEq for Imm {
                     cursor: c2,
                 },
             ) => f1 == f2 && s1 == s2 && c1 == c2,
+            (Imm::CoreInterp { ip: i1, depth: d1 }, Imm::CoreInterp { ip: i2, depth: d2 }) => {
+                i1 == i2 && d1 == d2
+            }
+            (
+                Imm::CoreTry {
+                    ip: i1,
+                    after: a1,
+                    handler: h1,
+                    target: t1,
+                },
+                Imm::CoreTry {
+                    ip: i2,
+                    after: a2,
+                    handler: h2,
+                    target: t2,
+                },
+            ) => i1 == i2 && a1 == a2 && h1 == h2 && t1 == t2,
+            (Imm::CoreTryEnd { ip: i1, target: t1 }, Imm::CoreTryEnd { ip: i2, target: t2 }) => {
+                i1 == i2 && t1 == t2
+            }
+            (Imm::CoreSuspend { ip: i1, mode: m1 }, Imm::CoreSuspend { ip: i2, mode: m2 }) => {
+                i1 == i2 && m1 == m2
+            }
             _ => false,
         }
     }
@@ -404,6 +460,47 @@ pub enum Op {
     /// A context slot init (`Step::InitContextSlot`), lowered through
     /// `init_context`; `args = [value]`.
     ContextInit,
+    /// Push the core `try` handler frame (`Op::EnterTry`): `imm` is
+    /// `Imm::Int(handler)`; the helper pushes `Vm::try_stack`.
+    CoreEnterTry,
+    /// Exit a core `try` region and route the normal completion
+    /// (`Op::ExitTry`): `imm` is `Imm::CoreTry`; the helper runs the shared
+    /// control transfer and the lowered code branches on its dispatch result.
+    CoreExitTry,
+    /// Finish a core `finally` (`Op::FinallyEnd`): `imm` is `Imm::CoreTryEnd`;
+    /// the helper reapplies the pending control and the code dispatches on its
+    /// result.
+    CoreFinallyEnd,
+    /// Suspend at a core `yield`/`await`: `args = [value, live..]`, `imm` is
+    /// `Imm::CoreSuspend`; lowers to the shared `yield_suspend`/`await_suspend`
+    /// helper and returns `DISPATCH_SUSPEND`.
+    CoreSuspend,
+    /// Assemble a core template literal (`Op::TemplateJoin`): `args` are the
+    /// substitution values in source order, `imm` is `Imm::CoreSite` addressing
+    /// `SideTables::templates`.
+    CoreTemplateJoin,
+    /// A core tagged-template call (`Op::TaggedTemplate`): `args = [this, tag]`,
+    /// substitutions live in `Vm::args`, `imm` is `Imm::CoreSite` addressing
+    /// `SideTables::template_literals`.
+    CoreTaggedTemplate,
+    /// The core vector `Op::Call` (`a = NONE_A`): `args = [this, callee]`,
+    /// arguments live in `Vm::args`, `imm` is `Imm::Int(direct_eval)`.
+    CoreCallVector,
+    /// The core vector `Op::TailCall` (`a = NONE_A`).
+    CoreTailCallVector,
+    /// The core vector `Op::Construct` (`a = NONE_A`): `args = [callee]`,
+    /// arguments live in `Vm::args`.
+    CoreConstructVector,
+    /// Save the core completion/pending-control snapshot (`Op::Completion`
+    /// a = 3): `imm` is `Imm::Int(handler)`.
+    CompletionSave,
+    /// Restore the core completion/pending-control snapshot (`Op::Completion`
+    /// a = 4): `imm` is `Imm::Int(handler)`.
+    CompletionRestore,
+    /// Begin a statement-list completion scope (`Op::Completion` a = 5).
+    CompletionListBegin,
+    /// End a statement-list completion scope (`Op::Completion` a = 6).
+    CompletionListEnd,
     /// The `for (let ... in/of ...)` per-iteration environment: the first
     /// iteration's fresh bindings (`Step::EnterPerIteration`), the later
     /// iterations' copies (`Step::PerIteration`), and their reads and writes
@@ -878,6 +975,19 @@ impl Op {
             | Op::BuilderLength
             | Op::CoreBindPattern
             | Op::CoreRegExpLiteral
+            | Op::CoreEnterTry
+            | Op::CoreExitTry
+            | Op::CoreFinallyEnd
+            | Op::CoreSuspend
+            | Op::CoreTemplateJoin
+            | Op::CoreTaggedTemplate
+            | Op::CoreCallVector
+            | Op::CoreTailCallVector
+            | Op::CoreConstructVector
+            | Op::CompletionSave
+            | Op::CompletionRestore
+            | Op::CompletionListBegin
+            | Op::CompletionListEnd
             | Op::GetSuperBase => E::call(),
             Op::TypeofTop => E::pure(),
         }
@@ -895,6 +1005,13 @@ pub struct Inst {
     pub ty: Type,
     pub effects: Effects,
     pub imm: Imm,
+    /// The core instruction index to resume at if this instruction's helper
+    /// raises a pending error (the core interpreter's post-instruction `ip`),
+    /// or `u32::MAX` for a `Step`-lifted instruction / synthesized op. The
+    /// core lift stamps every instruction it emits, so a helper-thrown error
+    /// inside compiled code routes through the core body's instruction-indexed
+    /// handler table.
+    pub core_ip: u32,
 }
 
 /// A block terminator.

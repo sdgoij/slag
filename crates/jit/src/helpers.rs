@@ -262,6 +262,23 @@ pub enum Helper {
     CoreSetFunctionName,
     CoreBindPattern,
     CoreRegExpLiteral,
+    /// A core template join (`Op::TemplateJoin`): read the quasis from
+    /// `CoreBody::side.templates[site]` and join the substitution values below
+    /// the working `sp`.
+    CoreTemplateJoin,
+    /// A core tagged-template call (`Op::TaggedTemplate`): read the payload
+    /// from `CoreBody::side.template_literals[site]`.
+    CoreTaggedTemplate,
+    /// Save the core completion/pending-control snapshot (`Op::Completion`
+    /// a=3), keyed by the handler index.
+    CoreCompletionSave,
+    /// Restore the core completion/pending-control snapshot (`Op::Completion`
+    /// a=4), keyed by the handler index.
+    CoreCompletionRestore,
+    /// The statement-list completion scope begin (`Op::Completion` a=5).
+    CoreCompletionListBegin,
+    /// The statement-list completion scope end (`Op::Completion` a=6).
+    CoreCompletionListEnd,
 }
 
 // The instrument's counter array (`runtime::jit::HELPER_COUNT`) must cover every
@@ -446,12 +463,18 @@ impl Helper {
             Helper::CoreSetFunctionName => "core_set_function_name",
             Helper::CoreBindPattern => "core_bind_pattern",
             Helper::CoreRegExpLiteral => "core_regexp_literal",
+            Helper::CoreTemplateJoin => "core_template_join",
+            Helper::CoreTaggedTemplate => "core_tagged_template",
+            Helper::CoreCompletionSave => "core_completion_save",
+            Helper::CoreCompletionRestore => "core_completion_restore",
+            Helper::CoreCompletionListBegin => "core_completion_list_begin",
+            Helper::CoreCompletionListEnd => "core_completion_list_end",
         }
     }
 
     /// One past the last variant; bounds the temporary helper instrument's
     /// counter array (`runtime::jit::HELPER_COUNT`).
-    pub const COUNT: usize = Helper::CoreRegExpLiteral as usize + 1;
+    pub const COUNT: usize = Helper::CoreCompletionListEnd as usize + 1;
 
     /// Whether calling this helper can re-enter the interpreter (a getter,
     /// setter, `valueOf`/`toString`, or nested call), which is the only way
@@ -1141,6 +1164,13 @@ pub struct JitHelpers {
         Option<extern "C" fn(vm: *mut c_void, site: u64, decl: u64, value: u64) -> u64>,
     /// `Op::NewRegExp`: build a fresh RegExp from `SideTables::regexps[site]`.
     pub core_regexp_literal: Option<extern "C" fn(vm: *mut c_void, site: u64) -> u64>,
+    pub core_template_join: Option<extern "C" fn(vm: *mut c_void, site: u64, sp: u64) -> u64>,
+    pub core_tagged_template:
+        Option<extern "C" fn(vm: *mut c_void, tag: u64, this: u64, site: u64) -> u64>,
+    pub core_completion_save: Option<extern "C" fn(vm: *mut c_void, handler: u64) -> u64>,
+    pub core_completion_restore: Option<extern "C" fn(vm: *mut c_void, handler: u64) -> u64>,
+    pub core_completion_list_begin: Option<extern "C" fn(vm: *mut c_void) -> u64>,
+    pub core_completion_list_end: Option<extern "C" fn(vm: *mut c_void) -> u64>,
 }
 
 impl JitHelpers {
@@ -1322,6 +1352,12 @@ impl JitHelpers {
             core_set_function_name: None,
             core_bind_pattern: None,
             core_regexp_literal: None,
+            core_template_join: None,
+            core_tagged_template: None,
+            core_completion_save: None,
+            core_completion_restore: None,
+            core_completion_list_begin: None,
+            core_completion_list_end: None,
         }
     }
 
@@ -1525,6 +1561,18 @@ impl JitHelpers {
             Helper::CoreSetFunctionName => self.core_set_function_name.map(|f| f as usize as u64),
             Helper::CoreBindPattern => self.core_bind_pattern.map(|f| f as usize as u64),
             Helper::CoreRegExpLiteral => self.core_regexp_literal.map(|f| f as usize as u64),
+            Helper::CoreTemplateJoin => self.core_template_join.map(|f| f as usize as u64),
+            Helper::CoreTaggedTemplate => self.core_tagged_template.map(|f| f as usize as u64),
+            Helper::CoreCompletionSave => self.core_completion_save.map(|f| f as usize as u64),
+            Helper::CoreCompletionRestore => {
+                self.core_completion_restore.map(|f| f as usize as u64)
+            }
+            Helper::CoreCompletionListBegin => {
+                self.core_completion_list_begin.map(|f| f as usize as u64)
+            }
+            Helper::CoreCompletionListEnd => {
+                self.core_completion_list_end.map(|f| f as usize as u64)
+            }
         }
     }
 }

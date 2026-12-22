@@ -391,6 +391,7 @@ fn push_number_const(func: &mut Function, block: u32, value: f64) -> ValueId {
             ty: Type::Number,
             effects: Effects::pure(),
             imm: Imm::Float(value),
+            core_ip: u32::MAX,
         },
     );
     result

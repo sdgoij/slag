@@ -173,6 +173,7 @@ pub fn run(func: &mut Function) -> bool {
                 ty: Type::Int,
                 effects: Effects::pure(),
                 imm: Imm::Int(delta),
+                core_ip: u32::MAX,
             },
         );
     }
@@ -183,7 +184,13 @@ pub fn run(func: &mut Function) -> bool {
 fn const_int(inst: &Inst) -> Option<i32> {
     match &inst.imm {
         Imm::Int(i) => Some(*i),
-        Imm::Float(f) if f.fract() == 0.0 && f.abs() < 2_147_483_648.0 => Some(*f as i32),
+        Imm::Float(f)
+            if f.fract() == 0.0
+                && f.abs() < 2_147_483_648.0
+                && f.to_bits() != (-0.0f64).to_bits() =>
+        {
+            Some(*f as i32)
+        }
         _ => None,
     }
 }

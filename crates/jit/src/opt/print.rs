@@ -105,6 +105,15 @@ fn imm_suffix(imm: &Imm) -> String {
             second,
             cursor,
         } => format!(" [{first},{second};cur={},{}]", cursor.0, cursor.1),
+        Imm::CoreInterp { ip, depth } => format!(" interp_ip{ip} depth{depth}"),
+        Imm::CoreTry {
+            ip,
+            after,
+            handler,
+            target,
+        } => format!(" try_ip{ip} after{after} h{handler} target{target}"),
+        Imm::CoreTryEnd { ip, target } => format!(" tryend_ip{ip} target{target}"),
+        Imm::CoreSuspend { ip, mode } => format!(" suspend_ip{ip} mode{mode}"),
     }
 }
 

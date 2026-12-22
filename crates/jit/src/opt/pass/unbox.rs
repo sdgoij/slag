@@ -306,7 +306,7 @@ fn param_has_boundary_use(func: &Function, p: ValueId, raw: &[bool]) -> bool {
 /// branch (the lowering canonicalizes it there).
 fn guard_live_arg(op: Op, index: usize) -> bool {
     match op {
-        Op::Check | Op::GuardType => index >= 1,
+        Op::Check | Op::GuardType | Op::CoreSuspend => index >= 1,
         Op::GuardCallee => index >= 2,
         _ => false,
     }
@@ -335,6 +335,7 @@ fn insert_canons(
                 ty: Type::Number,
                 effects: Effects::pure(),
                 imm: Imm::None,
+                core_ip: u32::MAX,
             },
         );
         created.push((value, canon));

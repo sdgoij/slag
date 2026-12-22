@@ -953,6 +953,12 @@ fn runtime_helpers() -> JitHelpers {
         core_set_function_name: Some(rt.core_set_function_name),
         core_bind_pattern: Some(rt.core_bind_pattern),
         core_regexp_literal: Some(rt.core_regexp_literal),
+        core_template_join: Some(rt.core_template_join),
+        core_tagged_template: Some(rt.core_tagged_template),
+        core_completion_save: Some(rt.core_completion_save),
+        core_completion_restore: Some(rt.core_completion_restore),
+        core_completion_list_begin: Some(rt.core_completion_list_begin),
+        core_completion_list_end: Some(rt.core_completion_list_end),
     }
 }
 
@@ -1309,6 +1315,12 @@ mod tests {
             core_set_function_name: Some(helpers::test_core_two),
             core_bind_pattern: Some(helpers::test_core_three),
             core_regexp_literal: Some(helpers::test_core_one),
+            core_template_join: Some(helpers::test_core_two),
+            core_tagged_template: Some(helpers::test_core_three),
+            core_completion_save: Some(helpers::test_core_one),
+            core_completion_restore: Some(helpers::test_core_one),
+            core_completion_list_begin: Some(helpers::test_core_none),
+            core_completion_list_end: Some(helpers::test_core_none),
         }
     }
 
@@ -1372,6 +1384,7 @@ mod tests {
             member_store_records: test_member_store_records(),
             leaf_gen: 0,
             body: std::ptr::null(),
+            carrier: std::ptr::null(),
             tail: false,
             current_function: 0,
             self_entry: 0,
@@ -1499,6 +1512,7 @@ mod tests {
             member_store_records: test_member_store_records(),
             leaf_gen: 0,
             body: std::rc::Rc::as_ptr(&body),
+            carrier: std::ptr::null(),
             tail: false,
             current_function: 0,
             self_entry: 0,
@@ -1949,6 +1963,7 @@ mod tests {
             member_store_records: test_member_store_records(),
             leaf_gen: 0,
             body: std::ptr::null(),
+            carrier: std::ptr::null(),
             tail: false,
             current_function: 0,
             self_entry: 0,
@@ -2272,6 +2287,7 @@ mod tests {
             member_store_records: test_member_store_records(),
             leaf_gen: 0,
             body: std::ptr::null(),
+            carrier: std::ptr::null(),
             tail: false,
             current_function: Value::Number(5.0).bits(),
             self_entry: 0,
@@ -2380,6 +2396,7 @@ mod tests {
             member_store_records: test_member_store_records(),
             leaf_gen: 0,
             body: std::ptr::null(),
+            carrier: std::ptr::null(),
             tail: false,
             current_function: 0,
             self_entry: 0,
@@ -2826,6 +2843,37 @@ mod tests {
         (value, compiled, refused, deopts)
     }
 
+    /// [`run_core_script`] plus job-queue draining (for async fixtures): the
+    /// script's microtasks run to completion, then `result` is read back as the
+    /// test value.
+    fn run_core_script_draining(source: &str, core_jit: bool) -> (Value, usize, usize) {
+        extern "C" fn noop_drop(_cache: *mut c_void) {}
+        let _guard = runtime::ir::force_core_mode_for_tests(true, core_jit);
+        let mut agent = runtime::Agent::new();
+        agent.initialize_host_defined_realm().expect("realm");
+        let mut cache = JitCache::new(runtime_helpers()).expect("isa");
+        let cache_ptr = (&mut cache as *mut JitCache) as *mut c_void;
+        agent.jit_hook = Some(runtime::jit::JitHook {
+            cache: cache_ptr,
+            lookup: jit_cache_lookup,
+            drop_cache: noop_drop,
+            helpers: &runtime::jit::JIT_SLOW_PATHS,
+        });
+        agent.core_jit_hook = Some(runtime::jit::CoreJitHook {
+            cache: cache_ptr,
+            lookup_core: jit_cache_lookup_core,
+            helpers: &runtime::jit::JIT_SLOW_PATHS,
+        });
+        agent.run_script(source).expect("script runs");
+        agent.run_jobs().expect("jobs run");
+        let value = agent.run_script("result").expect("result reads");
+        let compiled = cache.core_compiled_count();
+        let refused = cache.core_refused_count();
+        agent.jit_hook = None;
+        agent.core_jit_hook = None;
+        (value, compiled, refused)
+    }
+
     fn assert_same_value(got: &Value, expected: &Value) {
         match (got.kind(), expected.kind()) {
             (crux::value::ValueKind::Number(a), crux::value::ValueKind::Number(b)) => {
@@ -2896,11 +2944,13 @@ mod tests {
 
     #[test]
     fn core_jit_unsupported_body_falls_back_to_the_core_interpreter() {
-        let source = "try { throw 1; } catch (e) { e; }";
+        // A `with` statement needs `EnterWith`, which the core lift still
+        // refuses, so the script body stays on the core interpreter.
+        let source = "var o = { a: 1 }; with (o) { a; }";
         let (expected, compiled_interp, _) = run_core_script(source, false);
         assert_eq!(compiled_interp, 0);
         let (got, compiled, refused) = run_core_script(source, true);
-        assert_eq!(compiled, 0, "a try/catch body (handlers) must not compile");
+        assert_eq!(compiled, 0, "an EnterWith body must not compile");
         assert_eq!(
             refused, 1,
             "the refusal is remembered once, not retried per call"
@@ -3420,27 +3470,207 @@ disposed;";
     }
 
     #[test]
-    fn core_jit_spread_and_vector_calls_fall_back_to_the_core_interpreter() {
+    fn core_jit_lifts_spread_and_vector_calls() {
         let _switch = opt_switch_guard();
         let cases = [
             // Spread call builds the VM argument vector (vector call op).
             "function sp() { return Math.max(...[1, 2]); } try { sp(); } catch (e) { 0; }",
-            // Named-function-expression self-tail call (`TailCallSelf`, strict
-            // mode for tail-call eligibility).
-            "'use strict'; var loop = function self(n) { if (n <= 0) return 0; return self(n - 1); }; try { loop(20000); } catch (e) { 0; }",
+            // Global-name self-tail call (`TailCallSelfCheck`, strict mode
+            // for tail-call eligibility).
+            "'use strict'; function loop(n) { if (n <= 0) return 0; return loop(n - 1); } try { loop(20000); } catch (e) { 0; }",
+            // Spread to a user function and a constructor, with mixed plain
+            // and spread arguments.
+            "function add(a, b, c, d) { return a + b + c + d; } function f(xs) { return add(1, ...xs, 4); } f([2, 3]);",
+            "function Point(x, y) { this.x = x; this.y = y; } function f(xs) { var p = new Point(...xs); return p.x * 10 + p.y; } f([4, 5]);",
+            // Method call with a spread receiver argument.
+            "function run() { var o = { base: 10, m: function (a, b) { return this.base + a + b; } }; return o.m(...[1, 2]); } run();",
         ];
         for source in cases {
             let (expected, compiled_interp, _) = run_core_script(source, false);
             assert_eq!(compiled_interp, 0);
-            let (got, compiled, refused, deopts) = run_core_script_with_deopts(source, true);
+            let (got, compiled, refused) = run_core_script(source, true);
             assert_same_value(&got, &expected);
-            assert_eq!(
-                compiled, 0,
-                "the body must stay on the interpreter: {source}"
+            assert!(
+                compiled >= 1,
+                "expected the vector/spread body to compile (refused={refused}): {source}"
             );
-            assert!(refused >= 1, "the refusal is remembered: {source}");
-            assert_eq!(deopts, 0);
+            assert_eq!(refused, 0, "no refusal: {source}");
         }
+    }
+
+    #[test]
+    fn core_jit_lifts_try_catch_finally_matches_the_core_interpreter() {
+        let _switch = opt_switch_guard();
+        let source = "\
+function run() { \
+  var out = []; \
+  try { throw 1; } catch (e) { out.push('c:' + e); } \
+  try { (function () { var o = { valueOf() { throw new Error('vo'); } }; return 1 + o; })(); } \
+  catch (e) { out.push('e:' + e.message); } \
+  try { out.push('t'); } finally { out.push('f'); } \
+  (function () { try { throw 'x'; } catch (ie) { out.push('cx:' + ie); } finally { out.push('fin'); } })(); \
+  out.push((function () { try { return 'r'; } finally { out.push('finret'); } })()); \
+  out.push((function () { try { return 'r'; } finally { return 'override'; } })()); \
+  try { try { throw 'inner'; } finally { out.push('innerfin'); } } \
+  catch (e) { out.push('outer:' + e); } \
+  var log = []; \
+  for (var i = 0; i < 3; i++) { \
+    try { if (i === 1) continue; if (i === 2) break; log.push('b' + i); } \
+    finally { log.push('f' + i); } \
+  } \
+  out.push(log.join(',')); \
+  var r = []; \
+  for (var x of [1, 2, 3]) { \
+    try { if (x === 2) throw 'two'; r.push(x); } catch (e) { r.push(e); } \
+  } \
+  out.push(r.join('|')); \
+  out.push((function () { var n = 0; \
+    for (var i = 0; i < 4; i++) { try { if (i === 2) return 'ret' + i; n++; } finally { n += 10; } } \
+    return n; })()); \
+  out.push((function () { try { throw `err${1 + 1}`; } catch (te) { return te; } })()); \
+  return out.join(';'); \
+} \
+run();";
+        let (expected, compiled_interp, _) = run_core_script(source, false);
+        assert_eq!(compiled_interp, 0);
+        let (got, compiled, refused) = run_core_script(source, true);
+        assert_same_value(&got, &expected);
+        assert!(
+            compiled >= 1,
+            "expected the handler body to compile (refused={refused})"
+        );
+    }
+
+    #[test]
+    fn core_jit_lifts_generators_and_matches_the_core_interpreter() {
+        let _switch = opt_switch_guard();
+        let source = "\
+function run() { \
+  var out = []; \
+  function* gen(n) { \
+    try { \
+      for (var i = 0; i < n; i++) { \
+        var v = yield i; \
+        if (v === 'stop') return 'stopped:' + i; \
+      } \
+      return 'done'; \
+    } finally { out.push('gen-fin'); } \
+  } \
+  var it = gen(3); \
+  out.push(it.next().value); \
+  out.push(it.next().value); \
+  out.push(it.return('early').value); \
+  var it2 = gen(2); \
+  out.push(it2.next().value); \
+  try { it2.throw('err'); } catch (e) { out.push('threw:' + e); } \
+  function* inner() { yield 1; yield 2; return 'r'; } \
+  function* outer() { var r = yield* inner(); yield r; } \
+  var ito = outer(); \
+  out.push(ito.next().value); \
+  out.push(ito.next().value); \
+  out.push(ito.next().value); \
+  out.push(ito.next().done); \
+  return out.join(';'); \
+} \
+run();";
+        let (expected, compiled_interp, _) = run_core_script(source, false);
+        assert_eq!(compiled_interp, 0);
+        let (got, compiled, refused) = run_core_script(source, true);
+        assert_same_value(&got, &expected);
+        assert!(
+            compiled >= 1,
+            "expected a generator body to compile (refused={refused})"
+        );
+    }
+
+    #[test]
+    fn core_jit_lifts_async_await_and_matches_the_core_interpreter() {
+        let _switch = opt_switch_guard();
+        let source = "\
+var result = 'pending'; \
+function later(v) { return Promise.resolve(v); } \
+async function af(x) { \
+  var y = await later(x + 1); \
+  try { await later(y + 1); if (x === 99) throw new Error('boom'); } \
+  catch (e) { return 'caught:' + e.message; } \
+  return y * 2; \
+} \
+af(5).then(function (v) { result = 'a=' + v; });";
+        let (expected, compiled_interp, _) = run_core_script_draining(source, false);
+        assert_eq!(compiled_interp, 0);
+        let (got, compiled, refused) = run_core_script_draining(source, true);
+        assert_same_value(&got, &expected);
+        assert!(
+            compiled >= 1,
+            "expected the async body to compile (refused={refused})"
+        );
+    }
+
+    #[test]
+    fn core_jit_lifts_templates_spread_and_fallthrough_bodies() {
+        let _switch = opt_switch_guard();
+        let source = "\
+function run() { \
+  var out = []; \
+  var a = 3; \
+  out.push(`x=${a} y=${a + 1}`); \
+  function tag(strings, ...vals) { return strings.raw.join('|') + ':' + vals.join(','); } \
+  out.push(tag`a\\nb${a}c${a * 2}`); \
+  out.push(String.raw`hi\\t${a}`); \
+  function sum(x, y, z) { return x + y + z; } \
+  out.push(sum(1, ...[2, 3])); \
+  out.push(Math.max(...[4, 9, 2])); \
+  var o = { x: 10, f: function (x, y) { return this.x + x + y; } }; \
+  out.push(o.f(...[1, 2])); \
+  function Point(x, y) { this.x = x; this.y = y; } \
+  var pt = new Point(...[7, 8]); \
+  out.push(pt.x + ',' + pt.y); \
+  var side = 0; \
+  function fall() { side = 5; } \
+  out.push('' + fall()); \
+  out.push('' + side); \
+  return out.join(';'); \
+} \
+run();";
+        let (expected, compiled_interp, _) = run_core_script(source, false);
+        assert_eq!(compiled_interp, 0);
+        let (got, compiled, refused) = run_core_script(source, true);
+        assert_same_value(&got, &expected);
+        assert!(
+            compiled >= 1,
+            "expected template/spread/fallthrough bodies to compile (refused={refused})"
+        );
+    }
+
+    #[test]
+    fn core_jit_resolves_directive_prologue_of_closures_created_in_inlined_callees() {
+        let _switch = opt_switch_guard();
+        // The certified lane runs the callee's compiled body without pushing
+        // an execution context; a closure created inside it must still resolve
+        // its `"use strict"` directive against the callee's own source text,
+        // not the caller's (an eval script's spans can still fit the caller's
+        // text and slice unrelated bytes).
+        let source = "\
+var result = 'unset'; \
+function check(f) { try { f(); result = 'none'; } catch (e) { result = e.name; } } \
+(0, eval)(`check(function () { \
+  var obj = {}; \
+  Object.defineProperty(obj, \"p\", { get: function () { \"use strict\"; undeclared_xyz = null; return 11; } }); \
+  var t = obj.p === 11; \
+});`); \
+result;";
+        let (expected, compiled_interp, _) = run_core_script(source, false);
+        assert_eq!(compiled_interp, 0);
+        let (got, compiled, refused) = run_core_script(source, true);
+        assert_same_value(&got, &expected);
+        assert_eq!(
+            got.as_string().map(|s| s.to_string()),
+            Some("ReferenceError".to_string())
+        );
+        assert!(
+            compiled >= 1,
+            "expected the compiled closure body to run in the lane (refused={refused})"
+        );
     }
 
     #[test]
@@ -14878,6 +15108,7 @@ run(); run(); run(); run(); run(); run(); run(); run(); run();";
             member_store_records: test_member_store_records(),
             leaf_gen: 0,
             body: std::ptr::null(),
+            carrier: std::ptr::null(),
             tail: false,
             current_function: 0,
             self_entry: 0,

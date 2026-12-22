@@ -334,7 +334,7 @@ pub(crate) fn deopt_sites_are_core_resumable(func: &Function) -> bool {
     for b in 0..func.block_count() as u32 {
         for inst in &func.block(b).insts {
             if matches!(inst.op, Op::Check | Op::GuardType | Op::GuardCallee)
-                && !matches!(inst.imm, Imm::CoreResume { .. })
+                && !matches!(inst.imm, Imm::CoreResume { .. } | Imm::CoreInterp { .. })
             {
                 return false;
             }

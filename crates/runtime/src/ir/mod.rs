@@ -54,6 +54,24 @@ pub(crate) use core_body::{core_body_for, core_jit_selected, core_selected};
 pub(crate) fn core_jit_active() -> bool {
     core_selected() && core_jit_selected()
 }
+
+/// Whether the suspension point at the activation's current `ip` is a
+/// delegating `yield` (`yield*`), in the source representation the selected
+/// interpreter uses: the core stream under `SLAG_IR=core`, the `Step` stream
+/// otherwise.
+pub(crate) fn suspended_at_yield_delegate(vm: &Vm, body: &std::rc::Rc<CompiledBody>) -> bool {
+    let ip = vm.activation.ip;
+    if core_selected() {
+        let core = core_body_for(body);
+        ip.checked_sub(1)
+            .and_then(|at| core.code.get(at))
+            .is_some_and(|inst| inst.op() == isa::Op::Yield && inst.a() != 0)
+    } else {
+        ip.checked_sub(1)
+            .and_then(|at| body.steps.get(at))
+            .is_some_and(|step| matches!(step, Step::Yield { delegate: true }))
+    }
+}
 pub use debug::*;
 pub(crate) use exec::{
     enter_declaration_block, enter_loop_env, eval_declaration_function, set_function_name_inferred,

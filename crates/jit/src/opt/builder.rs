@@ -10,12 +10,22 @@ use super::ir::{BlockId, Effects, Function, Imm, Inst, Op, Term, Type, ValueId};
 /// Appends instructions and blocks to a [`Function`].
 pub struct Builder<'f> {
     func: &'f mut Function,
+    core_ip: u32,
 }
 
 impl<'f> Builder<'f> {
     /// A builder over `func`.
     pub fn new(func: &'f mut Function) -> Self {
-        Builder { func }
+        Builder {
+            func,
+            core_ip: u32::MAX,
+        }
+    }
+
+    /// Stamp subsequent instructions with this core continuation `ip` (the
+    /// core lift's helper-error attribution).
+    pub fn set_core_ip(&mut self, ip: u32) {
+        self.core_ip = ip;
     }
 
     /// The function under construction.
@@ -65,6 +75,7 @@ impl<'f> Builder<'f> {
             ty,
             effects,
             imm,
+            core_ip: self.core_ip,
         });
         result
     }
@@ -85,6 +96,7 @@ impl<'f> Builder<'f> {
             ty: Type::Never,
             effects,
             imm,
+            core_ip: self.core_ip,
         });
     }
 

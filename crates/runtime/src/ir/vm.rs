@@ -6225,6 +6225,12 @@ impl Vm {
                 crate::jit::CoreJitRun::Deopt => {
                     return self.run_core_interp(agent, body, &core);
                 }
+                crate::jit::CoreJitRun::Resume => {
+                    return self.run_core_interp(agent, body, &core);
+                }
+                crate::jit::CoreJitRun::Suspended(suspension) => {
+                    return Ok(VmOutcome::Suspended(suspension));
+                }
                 crate::jit::CoreJitRun::NoEntry => {}
             }
         }
@@ -6234,7 +6240,9 @@ impl Vm {
         // stream, so a body that has a register program keeps using it. Such a
         // program is compiled only when the body has no handlers, so its error
         // and carrier routing match the driver's either way.
-        if let Some(ops) = body.reg_ops.as_deref() {
+        if let Some(ops) = body.reg_ops.as_deref()
+            && !(super::core_body::core_selected() && self.activation.ip != 0)
+        {
             let start = self.activation.reg_resume.take();
             if start.is_some() {
                 // The driver landed the withdrawn call's result on the stack,
@@ -6534,6 +6542,7 @@ impl Vm {
                 self.activation.ip >= handler.start && self.activation.ip < handler.try_end
             })
         });
+
         if !covered && !self.for_of_stepping {
             self.close_for_of_throw(agent);
         }
@@ -14033,6 +14042,7 @@ impl Vm {
             member_store_records: agent.member_store_records.as_mut_ptr(),
             leaf_gen: agent.leaf_gen,
             body: std::rc::Rc::as_ptr(ir),
+            carrier: std::ptr::null(),
             tail: false,
             current_function: 0,
             self_entry: 0,

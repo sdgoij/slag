@@ -809,6 +809,11 @@ pub struct JitCallContext {
     /// marshalling it across the FFI boundary. The runtime holds the `Rc`
     /// for the duration of the call, so the pointer is live.
     pub body: *const crate::ir::CompiledBody,
+    /// The core-JIT handler carrier (`CoreBody::carrier`) for a compiled core
+    /// body. The control/error helpers consult this table instead of `body` so
+    /// their handler ranges and targets are in core-instruction space. Null for
+    /// the Step tier.
+    pub carrier: *const crate::ir::CompiledBody,
     /// Cut 45: a compiled body's `tail_call` helper replaced the frame (the
     /// Vm's `tail_replaced` field carries the next body). The machine code
     /// returns the placeholder value; `run_jit_body` signals the caller to
@@ -1930,6 +1935,13 @@ pub struct JitSlowPaths {
     pub core_set_function_name: extern "C" fn(ctx: *mut c_void, name: u64, value: u64) -> u64,
     pub core_bind_pattern: extern "C" fn(ctx: *mut c_void, site: u64, decl: u64, value: u64) -> u64,
     pub core_regexp_literal: extern "C" fn(ctx: *mut c_void, site: u64) -> u64,
+    pub core_template_join: extern "C" fn(ctx: *mut c_void, site: u64, sp: u64) -> u64,
+    pub core_tagged_template:
+        extern "C" fn(ctx: *mut c_void, tag: u64, this: u64, site: u64) -> u64,
+    pub core_completion_save: extern "C" fn(ctx: *mut c_void, handler: u64) -> u64,
+    pub core_completion_restore: extern "C" fn(ctx: *mut c_void, handler: u64) -> u64,
+    pub core_completion_list_begin: extern "C" fn(ctx: *mut c_void) -> u64,
+    pub core_completion_list_end: extern "C" fn(ctx: *mut c_void) -> u64,
 }
 
 /// Print the closure-creation phase instrument's per-phase cycles
@@ -2121,6 +2133,12 @@ pub static JIT_SLOW_PATHS: JitSlowPaths = JitSlowPaths {
     core_set_function_name,
     core_bind_pattern,
     core_regexp_literal,
+    core_template_join,
+    core_tagged_template,
+    core_completion_save,
+    core_completion_restore,
+    core_completion_list_begin,
+    core_completion_list_end,
 };
 
 /// The slack (in slots) reserved above a compiled body's working area on the
@@ -2474,6 +2492,16 @@ unsafe fn ctx_of(ctx: *mut c_void) -> &'static mut JitCallContext {
 
 /// Report an interpreter error through the per-call context and return the
 /// placeholder value the compiled code discards.
+/// The `CompiledBody` the control machinery routes against: the core carrier
+/// when this is a compiled core body, else the running body itself.
+fn control_body(ctx: &JitCallContext) -> *const crate::ir::CompiledBody {
+    if ctx.carrier.is_null() {
+        ctx.body
+    } else {
+        ctx.carrier
+    }
+}
+
 fn slow_error(ctx: &mut JitCallContext, error: JsError) -> u64 {
     ctx.error = Some(error);
     ctx.pending = true;
@@ -3922,6 +3950,23 @@ fn certified_lane_inline<const CONSTRUCT: bool>(
     };
     let id = function.id();
     let site = function.body_site();
+    // The callee's execution context: the lane runs the compiled body without
+    // pushing one, but a closure the body creates resolves its directive
+    // prologue and source text through the running context. In an eval script
+    // the caller's source is a different text whose offsets still fit the
+    // callee's spans (so `"use strict"` would be read from the wrong slice).
+    let (callee_realm, callee_source, callee_private, callee_script) = {
+        let agent = unsafe { &*ctx.agent };
+        let Some(data) = agent.ecma_function(&id) else {
+            return Ok(None);
+        };
+        (
+            data.realm,
+            data.parse_text().cloned(),
+            data.private_environment,
+            data.declaring_script_or_module.clone(),
+        )
+    };
     // S3-A: the record's side table can hand back the compiled body its
     // verdict was derived from, skipping the `ecma_functions` lookup and its
     // `Rc` clone — the lane's per-call cost once the record is warm. Any
@@ -3952,6 +3997,12 @@ fn certified_lane_inline<const CONSTRUCT: bool>(
     // construct already ran it inside `certified_construct_eligible` above, so
     // it is not re-scanned here.
     if cached.is_none() && !CONSTRUCT && !body.certified_callee_eligible() {
+        return Ok(None);
+    }
+    // A core-JIT body with a handler table can hand the remainder of its
+    // activation to the core interpreter (catch/finally bodies are not
+    // lowered); this nested lane has no resume path, so let the funnel run it.
+    if crate::ir::core_jit_active() && !body.handlers.is_empty() {
         return Ok(None);
     }
     let Some(scope) = body.scope.as_ref() else {
@@ -4247,6 +4298,18 @@ fn certified_lane_inline<const CONSTRUCT: bool>(
         Some(cached) => cached.self_ok != 0,
         None => body.self_call_eligible(),
     };
+    // A core-JIT callee's handler table is instruction-indexed and lives on
+    // the `CoreBody`'s carrier: hand the nested entry that carrier (kept alive
+    // through the call) so `control_body(ctx)` routes core instructions
+    // against the right ranges.
+    let core_holder = if crate::ir::core_jit_active() {
+        Some(crate::ir::core_body_for(&body))
+    } else {
+        None
+    };
+    let nested_carrier = core_holder.as_ref().map_or(std::ptr::null(), |core| {
+        core.carrier.as_ref() as *const crate::ir::CompiledBody
+    });
     let error = none_jit_error();
     let mut nested = JitCallContext {
         pending: false,
@@ -4269,6 +4332,7 @@ fn certified_lane_inline<const CONSTRUCT: bool>(
         member_store_records: ctx.member_store_records,
         leaf_gen: ctx.leaf_gen,
         body: std::rc::Rc::as_ptr(&body),
+        carrier: nested_carrier,
         tail: false,
         current_function: callee,
         self_entry: if self_ok { entry as usize as u64 } else { 0 },
@@ -4297,6 +4361,19 @@ fn certified_lane_inline<const CONSTRUCT: bool>(
         lane_stats_on: ctx.lane_stats_on,
         body_stats_on: ctx.body_stats_on,
     };
+    let callee_context = crate::context::ExecutionContext {
+        function: Some(callee_value),
+        realm: callee_realm,
+        script_or_module: callee_script,
+        lexical_environment: environment,
+        variable_environment: environment,
+        private_environment: callee_private,
+        source: callee_source,
+        annex_b_hoistable: Default::default(),
+        arguments_object: Default::default(),
+        position: None,
+    };
+    agent.roots.execution_context_stack.push(callee_context);
     agent.jit_depth += 1;
     lane_stats::lap(&mut mark, lane_stats::PH_CTX);
     if let Some(t0) = sample_t0 {
@@ -4321,6 +4398,8 @@ fn certified_lane_inline<const CONSTRUCT: bool>(
     };
     let restore_t0 = sample_t0.map(|_| lane_stats::now());
     agent.jit_depth -= 1;
+    let popped_context = agent.roots.execution_context_stack.pop();
+    debug_assert!(popped_context.is_some());
     if let Some(t0) = sample_t0 {
         lane_stats::note_whole(lane_stats::now().wrapping_sub(t0));
     }
@@ -4887,6 +4966,9 @@ fn certified_verdict(agent: &mut Agent, function: &crux::function::Function) -> 
     let Some(scope) = ir.scope.as_ref() else {
         return CertifiedVerdict::empty();
     };
+    if crate::ir::core_jit_active() && !ir.handlers.is_empty() {
+        return CertifiedVerdict::empty();
+    }
     let info_ptr = lookup_info_for(agent, hook, &ir, depth > 0);
     if info_ptr.is_null() {
         return CertifiedVerdict::empty();
@@ -7091,6 +7173,12 @@ const DISPATCH_SUSPEND: u64 = u64::MAX - 2;
 /// the step is re-executed from scratch, so the guarded fast path must
 /// leave the step's operands exactly as the interpreter expects them.
 pub const DISPATCH_DEOPT: u64 = u64::MAX - 3;
+/// A compiled core body returned to the core interpreter at the core
+/// instruction `Vm::activation.ip` with the live operand stack mirrored into
+/// the working region and its height in `ctx.suspend_sp` (a deliberate
+/// interpreter transfer, not a failed speculation: no deopt is counted and the
+/// compiled entry is kept).
+pub const DISPATCH_RESUME: u64 = u64::MAX - 4;
 
 /// A thrown value escaping the body becomes the same `JsError` the
 /// interpreter's `body_completion_to_value` produces — the attached value
@@ -7196,7 +7284,7 @@ extern "C" fn exit_try(ctx: *mut c_void, ip: u64, after: u64, handler: u64) -> u
     let ctx = unsafe { ctx_of(ctx) };
     let agent = unsafe { &mut *ctx.agent };
     let vm = unsafe { &mut *ctx.vm };
-    let body = unsafe { &*ctx.body };
+    let body = unsafe { &*control_body(ctx) };
     vm.activation.ip = ip as usize;
     // The common `try`/`finally` exit: this handler's frame is the only one on
     // the stack, so the transfer leaves exactly it and the finally runs next —
@@ -7231,7 +7319,7 @@ extern "C" fn return_control(ctx: *mut c_void, ip: u64, value: u64) -> u64 {
     let ctx = unsafe { ctx_of(ctx) };
     let agent = unsafe { &mut *ctx.agent };
     let vm = unsafe { &mut *ctx.vm };
-    let body = unsafe { &*ctx.body };
+    let body = unsafe { &*control_body(ctx) };
     vm.activation.ip = ip as usize;
     let result = vm.control_transfer(
         agent,
@@ -7247,7 +7335,7 @@ extern "C" fn break_control(ctx: *mut c_void, ip: u64, target: u64) -> u64 {
     let ctx = unsafe { ctx_of(ctx) };
     let agent = unsafe { &mut *ctx.agent };
     let vm = unsafe { &mut *ctx.vm };
-    let body = unsafe { &*ctx.body };
+    let body = unsafe { &*control_body(ctx) };
     vm.activation.ip = ip as usize;
     let result = vm.control_transfer(
         agent,
@@ -7263,7 +7351,7 @@ extern "C" fn continue_control(ctx: *mut c_void, ip: u64, target: u64) -> u64 {
     let ctx = unsafe { ctx_of(ctx) };
     let agent = unsafe { &mut *ctx.agent };
     let vm = unsafe { &mut *ctx.vm };
-    let body = unsafe { &*ctx.body };
+    let body = unsafe { &*control_body(ctx) };
     vm.activation.ip = ip as usize;
     let result = vm.control_transfer(
         agent,
@@ -7279,7 +7367,7 @@ extern "C" fn throw_control(ctx: *mut c_void, ip: u64, value: u64) -> u64 {
     let ctx = unsafe { ctx_of(ctx) };
     let agent = unsafe { &mut *ctx.agent };
     let vm = unsafe { &mut *ctx.vm };
-    let body = unsafe { &*ctx.body };
+    let body = unsafe { &*control_body(ctx) };
     vm.activation.ip = ip as usize;
     let result = vm.throw_machinery(agent, body, Value::from_bits(value));
     dispatch_result(ctx, vm, result)
@@ -7289,7 +7377,7 @@ extern "C" fn finally_end(ctx: *mut c_void, ip: u64) -> u64 {
     let ctx = unsafe { ctx_of(ctx) };
     let agent = unsafe { &mut *ctx.agent };
     let vm = unsafe { &mut *ctx.vm };
-    let body = unsafe { &*ctx.body };
+    let body = unsafe { &*control_body(ctx) };
     vm.activation.ip = ip as usize;
     // Mirrors the interpreter's `FinallyEnd` handler: pop the pending
     // control, restore to its recorded environment, then re-apply it
@@ -7525,7 +7613,8 @@ extern "C" fn dispatch_error(ctx: *mut c_void, ip: u64) -> u64 {
     let ctx = unsafe { ctx_of(ctx) };
     let agent = unsafe { &mut *ctx.agent };
     let vm = unsafe { &mut *ctx.vm };
-    let body = unsafe { &*ctx.body };
+    let body = unsafe { &*control_body(ctx) };
+
     // Consume the pending error (a covered error dispatches to the catch /
     // finally; an uncovered one re-sets the pending error and signals the
     // propagate sentinel so the machine code returns and the runtime
@@ -9648,6 +9737,156 @@ extern "C" fn core_regexp_literal(ctx: *mut c_void, site: u64) -> u64 {
     }
 }
 
+extern "C" fn core_template_join(ctx: *mut c_void, site: u64, sp: u64) -> u64 {
+    let ctx = unsafe { ctx_of(ctx) };
+    let agent = unsafe { &mut *ctx.agent };
+    let Some(core) = core_tables(ctx) else {
+        return slow_error(
+            ctx,
+            JsError::new(
+                ErrorKind::Error,
+                "core template join without a core body".into(),
+            ),
+        );
+    };
+    let Some(quasis) = core.side.templates.get(site as usize) else {
+        return slow_error(
+            ctx,
+            JsError::new(ErrorKind::Error, "core template site out of range".into()),
+        );
+    };
+    let n = quasis.len().saturating_sub(1);
+    let base = (sp as usize).saturating_sub(n * 8);
+    // SAFETY: `sp` points into the machine-code working region (the traced JIT
+    // buffer) with the n substitution values below it.
+    let values: &[Value] = unsafe { std::slice::from_raw_parts(base as *const Value, n) };
+    match crate::ir::template_join(agent, quasis, values) {
+        Ok(out) => out.bits(),
+        Err(error) => slow_error(ctx, error),
+    }
+}
+
+extern "C" fn core_tagged_template(ctx: *mut c_void, tag: u64, this: u64, site: u64) -> u64 {
+    let ctx = unsafe { ctx_of(ctx) };
+    let agent = unsafe { &mut *ctx.agent };
+    let vm = unsafe { &mut *ctx.vm };
+    let Some(core) = core_tables(ctx) else {
+        return slow_error(
+            ctx,
+            JsError::new(
+                ErrorKind::Error,
+                "core tagged template without a core body".into(),
+            ),
+        );
+    };
+    let Some(template) = core.side.template_literals.get(site as usize) else {
+        return slow_error(
+            ctx,
+            JsError::new(
+                ErrorKind::Error,
+                "core template literal out of range".into(),
+            ),
+        );
+    };
+    let base = match vm.args_base_stack.pop() {
+        Some(base) => base,
+        None => {
+            return slow_error(
+                ctx,
+                JsError::new(
+                    ErrorKind::SyntaxError,
+                    "TaggedTemplate without an argument boundary".into(),
+                ),
+            );
+        }
+    };
+    let substitutions = vm.args.split_off(base);
+    let mut roots = crux::heap::RootScope::new();
+    roots.root(&substitutions);
+    match crate::ir::tagged_template(
+        agent,
+        vm,
+        Value::from_bits(this),
+        Value::from_bits(tag),
+        template,
+        substitutions,
+    ) {
+        Ok(value) => value.bits(),
+        Err(error) => slow_error(ctx, error),
+    }
+}
+
+extern "C" fn core_completion_save(ctx: *mut c_void, handler: u64) -> u64 {
+    let ctx = unsafe { ctx_of(ctx) };
+    let vm = unsafe { &mut *ctx.vm };
+    let handler = handler as usize;
+    vm.completion_stack
+        .push((vm.activation.completion, vm.activation.completion_is_empty));
+    let saved_len = vm.pending.len();
+    let saved_top = vm.pending.last().cloned();
+    let cold = vm.ensure_cold();
+    if let Some(entry) = cold
+        .pending_saves
+        .iter_mut()
+        .find(|(key, _, _)| *key == handler)
+    {
+        entry.1 = saved_len;
+        entry.2 = saved_top;
+    } else {
+        cold.pending_saves.push((handler, saved_len, saved_top));
+    }
+    Value::Undefined.bits()
+}
+
+extern "C" fn core_completion_restore(ctx: *mut c_void, handler: u64) -> u64 {
+    let ctx = unsafe { ctx_of(ctx) };
+    let vm = unsafe { &mut *ctx.vm };
+    let handler = handler as usize;
+    if let Some((value, empty)) = vm.completion_stack.pop() {
+        vm.activation.completion = value;
+        vm.activation.completion_is_empty = empty;
+    }
+    if let Some(position) = vm
+        .ensure_cold()
+        .pending_saves
+        .iter()
+        .position(|(key, _, _)| *key == handler)
+    {
+        let (_, saved_len, saved_top) = vm.ensure_cold().pending_saves.swap_remove(position);
+        if vm.pending.len() > saved_len {
+            vm.pending.truncate(saved_len);
+        }
+        if let Some(record) = saved_top
+            && vm.pending.len() < saved_len
+        {
+            vm.pending.push(record);
+        }
+    }
+    Value::Undefined.bits()
+}
+
+extern "C" fn core_completion_list_begin(ctx: *mut c_void) -> u64 {
+    let ctx = unsafe { ctx_of(ctx) };
+    let vm = unsafe { &mut *ctx.vm };
+    let saved = (vm.activation.completion, vm.activation.completion_is_empty);
+    vm.list_stack_mut().push(saved);
+    vm.activation.completion = Value::Undefined;
+    vm.activation.completion_is_empty = true;
+    Value::Undefined.bits()
+}
+
+extern "C" fn core_completion_list_end(ctx: *mut c_void) -> u64 {
+    let ctx = unsafe { ctx_of(ctx) };
+    let vm = unsafe { &mut *ctx.vm };
+    if let Some((value, empty)) = vm.list_stack_mut().pop()
+        && vm.activation.completion_is_empty
+    {
+        vm.activation.completion = value;
+        vm.activation.completion_is_empty = empty;
+    }
+    Value::Undefined.bits()
+}
+
 /// A callee resolved for the optimizing-tier inline pass
 /// (`.notes/archive/perf/optimizing-tier-impl.md` I5c-2c-ii): its compiled body and the input
 /// frame layout the splice binds.
@@ -10055,6 +10294,16 @@ pub(crate) fn run_jit_body(
         return Ok(JitRunOutcome::Interp);
     };
     let core_entry = crate::ir::core_jit_active() && agent.core_jit_hook.is_some();
+    // Keep the lowered core body (and its handler carrier) alive for the whole
+    // compiled call when the core tier owns the entry.
+    let core_holder = if core_entry {
+        Some(crate::ir::core_body_for(ir))
+    } else {
+        None
+    };
+    let core_carrier_ptr = core_holder.as_ref().map_or(std::ptr::null(), |core| {
+        core.carrier.as_ref() as *const crate::ir::CompiledBody
+    });
     // The recursion guard (see `Vm::run_jit_leaf`): beyond the cap, fall
     // back to the interpreter. Each JIT activation is a native stack frame,
     // so the cap bounds native-stack use.
@@ -10187,6 +10436,7 @@ pub(crate) fn run_jit_body(
             member_store_records: agent.member_store_records.as_mut_ptr(),
             leaf_gen: agent.leaf_gen,
             body: std::rc::Rc::as_ptr(ir),
+            carrier: core_carrier_ptr,
             tail: false,
             current_function: vm
                 .activation
@@ -10276,6 +10526,15 @@ pub(crate) fn run_jit_body(
         normalize_suspended_stack(vm, work_base, depth);
         return Ok(JitRunOutcome::Suspended(suspension));
     }
+    if result == DISPATCH_RESUME && core_entry {
+        // A compiled core body deliberately transferred to the core
+        // interpreter (a control transfer or op the interpreter owns).
+        let base = vm.stack.as_ptr() as usize + work_base * std::mem::size_of::<Value>();
+        let depth = (ctx.suspend_sp as usize).saturating_sub(base) / std::mem::size_of::<Value>();
+        vm.stack.truncate(work_base + depth);
+        vm.activation.core_deopt = true;
+        return Ok(JitRunOutcome::Interp);
+    }
     if result == DISPATCH_DEOPT {
         // Stage O: a compiled guard failed. The machine code already set
         // `vm.ip` to the step to resume at and `suspend_sp` to the live
@@ -10363,6 +10622,13 @@ pub(crate) enum CoreJitRun {
     /// A compiled core guard failed: `vm.stack` and `activation.ip` are
     /// restored for the core interpreter (`exec::run_core`).
     Deopt,
+    /// A compiled core body deliberately transferred to the core interpreter
+    /// at the restored `activation.ip` (a control transfer or op the core
+    /// interpreter owns); `vm.stack` holds the mirrored live operands.
+    Resume,
+    /// The compiled core body suspended (`yield`/`await`); `vm.stack` holds the
+    /// normalized live working region and `activation.ip` the core continuation.
+    Suspended(crate::ir::Suspension),
     /// No hook/entry, or the body is already known non-compilable.
     NoEntry,
 }
@@ -10477,6 +10743,7 @@ pub(crate) fn run_core_jit_body(
         member_store_records: agent.member_store_records.as_mut_ptr(),
         leaf_gen: agent.leaf_gen,
         body: body as *const CompiledBody,
+        carrier: core.carrier.as_ref() as *const crate::ir::CompiledBody,
         tail: false,
         current_function: vm
             .activation
@@ -10532,6 +10799,16 @@ pub(crate) fn run_core_jit_body(
         }
         return Ok(CoreJitRun::TailReplaced);
     }
+    if result == DISPATCH_RESUME {
+        // A compiled core body deliberately returned to the core interpreter:
+        // `activation.ip` is already the core resume instruction and the live
+        // operand stack was mirrored into the working region with `suspend_sp`
+        // at its top. Restore `vm.stack` and let the caller run `exec::run_core`.
+        let base = vm.stack.as_ptr() as usize + work_base * std::mem::size_of::<Value>();
+        let depth = (ctx.suspend_sp as usize).saturating_sub(base) / std::mem::size_of::<Value>();
+        vm.stack.truncate(work_base + depth);
+        return Ok(CoreJitRun::Resume);
+    }
     if result == DISPATCH_DEOPT {
         // A compiled core guard failed. The machine code wrote the core
         // instruction to resume at (`Imm::CoreResume` -> `Activation::ip`) and
@@ -10557,11 +10834,17 @@ pub(crate) fn run_core_jit_body(
         return Ok(CoreJitRun::Deopt);
     }
     if result == DISPATCH_SUSPEND {
-        vm.stack.truncate(work_base);
-        return Err(JsError::new(
-            ErrorKind::Error,
-            "core JIT produced a dispatch sentinel the M4-A backend cannot resume".into(),
-        ));
+        // Keep the live working region on `vm.stack`, normalized like the Step
+        // JIT's suspension, so the driver can save the Vm and the core
+        // interpreter can resume at the core continuation instruction.
+        let suspension = ctx
+            .suspension
+            .take()
+            .expect("a DISPATCH_SUSPEND result carries a payload");
+        let base = vm.stack.as_ptr() as usize + work_base * std::mem::size_of::<Value>();
+        let depth = (ctx.suspend_sp as usize).saturating_sub(base) / std::mem::size_of::<Value>();
+        normalize_suspended_stack(vm, work_base, depth);
+        return Ok(CoreJitRun::Suspended(suspension));
     }
     vm.stack.truncate(work_base);
     Ok(CoreJitRun::Value(Value::from_bits(result)))
@@ -10656,12 +10939,21 @@ pub(crate) fn run_jit_resume_loop(
     ir: &mut std::rc::Rc<CompiledBody>,
     resume: crate::ir::Resume,
 ) -> Result<crate::ir::VmOutcome, JsError> {
-    let suspended_at_delegate = vm
-        .activation
-        .ip
-        .checked_sub(1)
-        .and_then(|ip| ir.steps.get(ip))
-        .is_some_and(|step| matches!(step, crate::ir::Step::Yield { delegate: true }));
+    let suspended_at_delegate = crate::ir::suspended_at_yield_delegate(vm, ir);
+    if crate::ir::core_jit_active() {
+        // The core-JIT backend has no per-core-ip resume dispatch: a suspended
+        // core body resumes in the core interpreter at the continuation core
+        // instruction (the helper set `activation.ip`), keyed on the core
+        // stream's delegate flag.
+        return match &resume {
+            crate::ir::Resume::Throw(_) | crate::ir::Resume::Return(_)
+                if !suspended_at_delegate =>
+            {
+                vm.run_abrupt(agent, ir, resume)
+            }
+            _ => vm.run(agent, ir, resume),
+        };
+    }
     match run_jit_resume(agent, vm, ir, resume.clone(), suspended_at_delegate)? {
         JitRunOutcome::Value(value) => Ok(crate::ir::VmOutcome::Completed(
             crate::flow::Completion::Return(value),
@@ -10825,6 +11117,7 @@ pub(crate) fn run_jit_resume(
         member_store_records: agent.member_store_records.as_mut_ptr(),
         leaf_gen: agent.leaf_gen,
         body: std::rc::Rc::as_ptr(ir),
+        carrier: std::ptr::null(),
         tail: false,
         current_function: vm
             .activation

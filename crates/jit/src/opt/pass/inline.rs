@@ -400,6 +400,7 @@ fn try_inline(
             ty: Type::Undefined,
             effects: Effects::pure(),
             imm: Imm::U64(crux::Value::Undefined.bits()),
+            core_ip: u32::MAX,
         });
         v
     });
@@ -460,6 +461,7 @@ fn try_inline(
                 ty: inst.ty,
                 effects: inst.effects,
                 imm: inst.imm.clone(),
+                core_ip: inst.core_ip,
             });
         }
         func.block_mut(dst).insts = insts;
@@ -515,6 +517,7 @@ fn try_inline(
         ty: Type::Object,
         effects: Effects::pure(),
         imm: Imm::U64(site.callee_box),
+        core_ip: u32::MAX,
     });
     let ok = func.push_value(Type::Bool);
     func.block_mut(b).insts.push(Inst {
@@ -524,6 +527,7 @@ fn try_inline(
         ty: Type::Bool,
         effects: Effects::pure(),
         imm: Imm::None,
+        core_ip: u32::MAX,
     });
     let fallback = func.push_block();
     let called = result.map(|_| func.push_value(ty));
@@ -534,6 +538,7 @@ fn try_inline(
         ty,
         effects: Effects::call(),
         imm: Imm::Int(step),
+        core_ip: u32::MAX,
     });
     func.block_mut(fallback).term = Some(Term::Jump {
         target: cont,

@@ -4468,6 +4468,7 @@ mod tests {
             member_store_records: std::ptr::null_mut(),
             leaf_gen: 0,
             body: std::ptr::null(),
+            carrier: std::ptr::null(),
             tail: false,
             current_function: 0,
             self_entry: 0,

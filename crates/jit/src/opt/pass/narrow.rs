@@ -245,7 +245,11 @@ fn accumulate_edge(
 fn is_int_const(imm: &Imm) -> bool {
     match imm {
         Imm::Int(_) => true,
-        Imm::Float(f) => f.fract() == 0.0 && f.abs() < 2_147_483_648.0,
+        // `-0.0` is an int32 by value but not by representation: narrowing it
+        // to `Const Int(0)` would lose the sign of zero.
+        Imm::Float(f) => {
+            f.fract() == 0.0 && f.abs() < 2_147_483_648.0 && f.to_bits() != (-0.0f64).to_bits()
+        }
         _ => false,
     }
 }

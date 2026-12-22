@@ -1068,21 +1068,17 @@ fn resume_body(
             .vm
             .take()
             .ok_or_else(|| JsError::new(ErrorKind::TypeError, "no suspended VM".into()))?;
-        let suspended_at_delegate = vm
-            .activation
-            .ip
-            .checked_sub(1)
-            .and_then(|ip| state.body.as_ref().and_then(|body| body.steps.get(ip)))
-            .is_some_and(|step| matches!(step, crate::ir::Step::Yield { delegate: true }));
+        let body = state
+            .body
+            .clone()
+            .ok_or_else(|| JsError::new(ErrorKind::TypeError, "no saved body".into()))?;
+        let suspended_at_delegate = crate::ir::suspended_at_yield_delegate(&vm, &body);
         (
             state
                 .context
                 .take()
                 .ok_or_else(|| JsError::new(ErrorKind::TypeError, "no saved context".into()))?,
-            state
-                .body
-                .clone()
-                .ok_or_else(|| JsError::new(ErrorKind::TypeError, "no saved body".into()))?,
+            body,
             suspended_at_delegate,
             vm,
         )

@@ -781,12 +781,7 @@ fn resume_body(
             // machinery. Only the interpreter path needs the answer (the
             // compiled resume re-derives it), so it is not computed on the
             // machine-code path.
-            let suspended_at_delegate = vm
-                .activation
-                .ip
-                .checked_sub(1)
-                .and_then(|ip| body.steps.get(ip))
-                .is_some_and(|step| matches!(step, crate::ir::Step::Yield { delegate: true }));
+            let suspended_at_delegate = crate::ir::suspended_at_yield_delegate(vm, &body);
             match completion {
                 Resume::Throw(_) | Resume::Return(_) if !suspended_at_delegate => {
                     vm.run_abrupt(agent, &body, completion)
