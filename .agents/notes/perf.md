@@ -1630,3 +1630,25 @@ Measured 2026-12-18 on the VM (`/root/slag-nested4` = `da26b1b5` vs
 - Gates: fmt, clippy, `cargo test --workspace`; test262 language 23726,
   built-ins 23821, annexB 1086, intl402 3365 all 0 fail/hang; gc-stress
   33/33 + 25/25.
+
+## 2026-12-24 — compiled member reads for Function receivers
+
+- A Function receiver's own properties live on its object part, but the
+  compiled member-read paths only entered the value-cell / shape probes for
+  TAG_OBJECT receivers, so reads of function own properties (a namespace
+  function's static constants, `fn.length`, `fn.tag`) always paid
+  `get_member_name`. `SLAG_MEMBER_STATS` on box2d showed 2.93M of 5.05M helper
+  reads (58%) were Function receivers.
+- Both the per-step (`compiler.rs::emit_member_cell_probe`) and the optimizing
+  (`opt_lower.rs` `Op::MemberGuard` / `Op::MemberRead` and its slow shape
+  path) now route a Function receiver into the same value-cell / shape probe
+  once `Function::props_pending` is clear; a pending function still falls to
+  the helper, which materializes its boilerplate.
+- Census after: box2d `non_plain_function` 2.93M -> 405k (-86%), total
+  member-helper reads 5.05M -> 2.79M (-45%).
+- Fixed-work function static-property loop (20M iterations): instructions
+  32.03B -> 13.05B (-59.3%), cycles 5.53B -> 2.43B (-56.0%).
+- Octane box2d, 9 interleaved reps: median score 1319 -> 1341 (+1.7%).
+- Gates: fmt, clippy, workspace tests; test262 language 23726, built-ins
+  23821, annexB 1086, intl402 3365 all 0 fail/hang; gc-stress 33/33 + 25/25;
+  corpus 83/83 mismatches=0.

@@ -8611,6 +8611,26 @@ run(); run(); run(); run(); run(); run(); run(); run(); run();";
     }
 
     #[test]
+    fn installed_jit_function_own_property_reads_match_the_interpreter() {
+        // A Function receiver's own properties (a namespace's static values and
+        // the deferred boilerplate `length`) are served by the same value-cell /
+        // shape probes as an object's; writing one after the cell was warmed
+        // must invalidate it. `C.length` is 2; 50 * (1 + 2) + 50 * (7 + 2) = 600.
+        let (value, compiled) = with_jit_agent(|agent| {
+            agent
+                .run_script(
+                    "function C(a, b) {} C.tag = 1; \
+                     function f(n) { var s = 0; for (var i = 0; i < n; i++) { \
+                       if (i === 50) { C.tag = 7; } s += C.tag + C.length; } return s; } \
+                     f(100);",
+                )
+                .expect("runs")
+        });
+        assert_eq!(value.as_number(), Some(600.0));
+        assert!(compiled >= 1, "{compiled} bodies");
+    }
+
+    #[test]
     fn installed_jit_chain_probe_serves_a_fresh_receiver_on_a_warm_map() {
         // A per-call-fresh receiver reads a prototype method in a loop. The
         // second call's first read is served by the MAP-keyed cell, which must

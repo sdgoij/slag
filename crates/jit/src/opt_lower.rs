@@ -1291,11 +1291,29 @@ fn lower_inst(
                 }
                 None => slow,
             };
+            // A Function receiver's own properties live on its object part,
+            // the payload address `object_data_ptr` yields, so the value-cell
+            // and shape probes serve them too once its boilerplate own props
+            // exist. Without this a function's own reads (namespace static
+            // constants, `fn.length`) always paid the full helper.
+            let fn_gate = builder.create_block();
+            let fn_ready = builder.create_block();
             // The probe is placed AFTER the value cell (see the `check` miss
             // below), so it never taxes a warm single-object read; a
             // many-distinct-object read thrashes the object-id value cell, so it
             // reaches the probe and hits its map-keyed record with no hash.
-            builder.ins().brif(obj_ok, check, &[], non_plain, &[]);
+            builder.ins().brif(obj_ok, check, &[], fn_gate, &[]);
+            builder.switch_to_block(fn_gate);
+            let is_fn = crate::cells::is_function(builder, object);
+            builder.ins().brif(is_fn, fn_ready, &[], non_plain, &[]);
+            builder.seal_block(fn_gate);
+            builder.switch_to_block(fn_ready);
+            let fn_ptr = crate::cells::chain_object_ptr(builder, object);
+            let fn_props_ready = crate::cells::function_own_props_ready(builder, fn_ptr);
+            builder
+                .ins()
+                .brif(fn_props_ready, check, &[], non_plain, &[]);
+            builder.seal_block(fn_ready);
             builder.switch_to_block(check);
             let ptr = crate::cells::object_data_ptr(builder, object);
             let live_id = builder.ins().load(
@@ -1407,10 +1425,25 @@ fn lower_inst(
             let plain_entry = builder.create_block();
             let chain_entry = builder.create_block();
             let shape_probe = builder.create_block();
+            let fn_slow_gate = builder.create_block();
+            let fn_slow_ready = builder.create_block();
             builder
                 .ins()
-                .brif(plain_here, plain_entry, &[], fallback, &[]);
+                .brif(plain_here, plain_entry, &[], fn_slow_gate, &[]);
             builder.seal_block(slow);
+            builder.switch_to_block(fn_slow_gate);
+            let slow_is_fn = crate::cells::is_function(builder, object);
+            builder
+                .ins()
+                .brif(slow_is_fn, fn_slow_ready, &[], fallback, &[]);
+            builder.seal_block(fn_slow_gate);
+            builder.switch_to_block(fn_slow_ready);
+            let slow_fn_ptr = crate::cells::chain_object_ptr(builder, object);
+            let slow_ready = crate::cells::function_own_props_ready(builder, slow_fn_ptr);
+            builder
+                .ins()
+                .brif(slow_ready, plain_entry, &[], fallback, &[]);
+            builder.seal_block(fn_slow_ready);
             // A dense Array's `length` is the slots cell (the compiled dense
             // append updates it in machine code), so the own-property read
             // needs no helper and no generation-validated value cell.

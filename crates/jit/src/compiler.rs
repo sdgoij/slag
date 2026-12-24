@@ -2088,6 +2088,8 @@ impl<'a> Lowerer<'a> {
         // own virtual property of the string rather than a prototype one, and
         // the block above already covers it, so this lane excludes it.
         let is_plain_obj = crate::cells::is_plain_object(&mut self.builder, object);
+        let fn_gate = self.builder.create_block();
+        let fn_ready = self.builder.create_block();
         if name != Self::length_atom() {
             let string = self.builder.create_block();
             self.builder
@@ -2107,15 +2109,32 @@ impl<'a> Lowerer<'a> {
                 .ins()
                 .icmp_imm_u(IntCC::NotEqual, proto_bits, 0);
             let gate = self.builder.ins().band(is_str, has_proto);
-            self.builder.ins().brif(gate, str_probe, &[], slow, &[]);
+            self.builder.ins().brif(gate, str_probe, &[], fn_gate, &[]);
             self.builder.switch_to_block(str_probe);
             let (cell_value, ok) =
                 crate::cells::string_proto_cell(&mut self.builder, ctx, name, name_imm);
             self.builder.def_var(value_var, cell_value);
             self.builder.ins().brif(ok, merge, &[], slow, &[]);
         } else {
-            self.builder.ins().brif(is_plain_obj, probe, &[], slow, &[]);
+            self.builder
+                .ins()
+                .brif(is_plain_obj, probe, &[], fn_gate, &[]);
         }
+        // A Function receiver's own properties live on its object part, the
+        // same payload address `object_data_ptr` yields, so the value-cell and
+        // shape probes serve them too — once its boilerplate own properties
+        // exist (`function_own_props_ready`). Without this a function's own
+        // reads (a namespace's static constants, `fn.length`) always paid the
+        // full helper.
+        self.builder.switch_to_block(fn_gate);
+        let is_fn = crate::cells::is_function(&mut self.builder, object);
+        self.builder.ins().brif(is_fn, fn_ready, &[], slow, &[]);
+        self.builder.seal_block(fn_gate);
+        self.builder.switch_to_block(fn_ready);
+        let fn_ptr = crate::cells::chain_object_ptr(&mut self.builder, object);
+        let ready = crate::cells::function_own_props_ready(&mut self.builder, fn_ptr);
+        self.builder.ins().brif(ready, probe, &[], slow, &[]);
+        self.builder.seal_block(fn_ready);
         // The probe: the cell's id/name/generation must match the
         // receiver's LIVE id and generation (a mutation anywhere bumps the
         // generation, so a match means the own data property is unchanged
