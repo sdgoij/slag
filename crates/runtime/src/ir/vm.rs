@@ -3411,18 +3411,19 @@ impl Vm {
             //   identity arm saves only a `has_own_property_atom` scan, less
             //   than the 64-byte store (measured: `set_churn` +10%, `push_pop`
             //   +9% in `--jitless` with an unconditional write);
-            // - `named_version == 0` is the compiled probe's layout-safe escape
-            //   from its generation check, so the record validates even when an
-            //   internal-slot mutation bumps the generation between reads (a
-            //   Set/Map receiver). A receiver that owns names would need an
-            //   unchanged generation, which a receiver this arm had to resolve
-            //   — one whose identity cell is cold — has not demonstrated.
+            // The record carries the receiver's generation, and the compiled
+            // probe re-validates it (`generation == cell.generation ||
+            // named_version == 0`), so a later own-property change — including
+            // one that adds a shadowing own `name` — invalidates it and falls
+            // back here, which re-warms at the new generation. Gating on
+            // `named_version == 0` left every vector-backed receiver with named
+            // properties (the common instance shape) with a permanently cold
+            // identity cell, so each prototype read paid the helper.
             //
             // An Array / TypedArray receiver is skipped for the same reason
             // every compiled probe declines it up front (`array_dense`/
             // `typed_array` set, so an identity record could never validate).
             if agent.jit_hook.is_some()
-                && object.named_version.get() == 0
                 && !matches!(
                     object.kind,
                     crux::object::ObjectKind::Array(_)

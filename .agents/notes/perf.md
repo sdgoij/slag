@@ -1602,3 +1602,31 @@ Measured 2026-12-18 on the VM (`/root/slag-nested4` = `da26b1b5` vs
   noisy (same-binary score spread ~9%); wall medians inconclusive.
 - Gates: `cargo fmt --all -- --check`; `cargo clippy --locked --workspace
   --all-targets -- -D warnings`; `cargo test --locked --workspace` (all green).
+
+## 2026-12-24 — warm the identity chain cell for named vector receivers
+
+- `Vm::member_chain_get`'s map-keyed arm warmed the identity chain cell only
+  when `named_version == 0`. A vector-backed receiver with named properties
+  (the common class-instance shape) kept a permanently cold identity cell: the
+  compiled chain probe missed on every read and paid `get_member_name`,
+  because the map arm returned before `resolve_chain_cell` could record it.
+  The arm now warms identity cells for those receivers too, as
+  `resolve_chain_cell` already did. The record carries `generation`, which the
+  compiled probe re-validates (`generation == cell.generation ||
+  named_version == 0`), so any later own-property change — an own `name`
+  included — invalidates it and re-resolves.
+- Census (`SLAG_MEMBER_STATS=1`): gbemu `read_proto` 1.136M -> 218k
+  (`proto_noident_vector` 952k -> 24k), box2d 1.98M -> 1.04M, typescript
+  19.87M -> 7.64M; total member-helper reads down 45% / 12% / 38%.
+- Fixed-work microbench (20M prototype-method reads on 64 vector-backed
+  instances): instructions 20.12B -> 13.33B (-33.8%), median wall 0.952s ->
+  0.688s (-27.8%). Fresh receiver per iteration: +0.3% instructions.
+- Octane (interleaved medians): gbemu +10.8% (7 reps), +21.5% (2 reps); box2d
+  mixed (-3.4% / +5.0%); typescript mixed (-2.3% / +4.3%). Host noise makes
+  fixed-time rows unreliable (same-binary spread up to 20%).
+- In-repo corpus (83 rows, 6 runs): `mismatches=0`; total `instructions:u`
+  289.64B -> 286.66B and 286.96B -> 285.48B (-1.0% / -0.5%); per-row wall
+  geomean +1.73% / +0.01% across two 3-rep sessions.
+- Gates: fmt, clippy, `cargo test --workspace`; test262 language 23726,
+  built-ins 23821, annexB 1086, intl402 3365 all 0 fail/hang; gc-stress
+  33/33 + 25/25.

@@ -8589,6 +8589,28 @@ run(); run(); run(); run(); run(); run(); run(); run(); run();";
     }
 
     #[test]
+    fn installed_jit_chain_probe_invalidates_a_warmed_named_receiver() {
+        // A vector-backed receiver with named properties (`named_version !=
+        // 0`): the warmed identity chain cell records its generation, so
+        // defining an own `m` after the cell was warmed must invalidate it and
+        // return the own value, not the prototype's. 50 * 1 + 50 * 7 = 400.
+        let (value, compiled) = with_jit_agent(|agent| {
+            agent
+                .run_script(
+                    "function C() { this.a = 1; this.b = 2; this.c = 3; this.d = 4; \
+                       this.e = 5; this.f = 6; this.g = 7; this.h = 8; } \
+                     C.prototype.m = 1; \
+                     function f(o, n) { var s = 0; for (var i = 0; i < n; i++) { \
+                       if (i === 50) { o.m = 7; } s += o.m; } return s; } \
+                     f(new C(), 100);",
+                )
+                .expect("runs")
+        });
+        assert_eq!(value.as_number(), Some(400.0));
+        assert!(compiled >= 1, "{compiled} bodies");
+    }
+
+    #[test]
     fn installed_jit_chain_probe_serves_a_fresh_receiver_on_a_warm_map() {
         // A per-call-fresh receiver reads a prototype method in a loop. The
         // second call's first read is served by the MAP-keyed cell, which must
