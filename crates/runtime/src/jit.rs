@@ -9081,6 +9081,23 @@ pub(crate) fn lookup_info_for(
     lookup_info(hook, ir, in_flight)
 }
 
+/// The `SLAG_JIT_STATS` level, read once: `lookup_info` consults it on every
+/// deferred call, so a per-consult `std::env::var` took the environment lock
+/// on the hot path (~1-2% of gbemu/box2d).
+fn jit_stats_level() -> u8 {
+    static LEVEL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *LEVEL.get_or_init(|| parse_jit_stats_level(std::env::var("SLAG_JIT_STATS").ok().as_deref()))
+}
+
+fn parse_jit_stats_level(value: Option<&str>) -> u8 {
+    match value {
+        Some("3") => 3,
+        Some("2") => 2,
+        Some(v) if !v.is_empty() => 1,
+        _ => 0,
+    }
+}
+
 pub(crate) fn lookup_info(
     hook: crate::jit::JitHook,
     ir: &std::rc::Rc<CompiledBody>,
@@ -9147,7 +9164,7 @@ pub(crate) fn lookup_info(
             && !(ir.is_script && ir.has_loop)
             && ir.jit_work.get() < work_threshold_for(ir.steps.len())
         {
-            if std::env::var("SLAG_JIT_STATS").is_ok_and(|level| level == "3") {
+            if jit_stats_level() == 3 {
                 use std::sync::atomic::{AtomicUsize, Ordering};
                 static SEEN: AtomicUsize = AtomicUsize::new(0);
                 if SEEN.fetch_add(1, Ordering::Relaxed) < 512 {
@@ -9168,7 +9185,7 @@ pub(crate) fn lookup_info(
         }
         // SAFETY: `hook.cache` is the installed cache and `ir` is alive for
         // the call.
-        if std::env::var("SLAG_JIT_STATS").is_ok_and(|level| level == "2" || level == "3") {
+        if matches!(jit_stats_level(), 2 | 3) {
             eprintln!(
                 "jit-compile site={} label={} steps={} work={} calls={} loop={} script={}",
                 ir.body_site,
@@ -10780,5 +10797,15 @@ mod tests {
         // A self-tail-call re-enters the body's own entry (the interpreter's
         // TCO loop never re-consults the JIT), so it is a loop too.
         assert!(crate::ir::body_has_loop(&[Step::TailCallSelf { argc: 1 }]));
+    }
+
+    #[test]
+    fn jit_stats_level_parses_the_environment_value() {
+        assert_eq!(parse_jit_stats_level(None), 0);
+        assert_eq!(parse_jit_stats_level(Some("")), 0);
+        assert_eq!(parse_jit_stats_level(Some("1")), 1);
+        assert_eq!(parse_jit_stats_level(Some("2")), 2);
+        assert_eq!(parse_jit_stats_level(Some("3")), 3);
+        assert_eq!(parse_jit_stats_level(Some("yes")), 1);
     }
 }

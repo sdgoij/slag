@@ -1585,3 +1585,20 @@ Measured 2026-12-18 on the VM (`/root/slag-nested4` = `da26b1b5` vs
 - The earlier blanket ContextLoad-guard rejection (-11% on navier) was caused
   by raw loop-carried parameters paying a Canon at every boundary use; that is
   now fixed in `unbox`.
+
+## 2026-12-24 — cache the JIT-stats env read in `lookup_info` (deferred-call path)
+
+- `runtime::jit::lookup_info` ran `std::env::var("SLAG_JIT_STATS")` on every
+  deferral consult (per interpreted call to a not-yet-compiled body) to decide
+  whether to log. `perf record` on `71c8138e` put `std::env::getenv` at 1.15%
+  of box2d and 1.96% of gbemu, all from `lookup_info`.
+- The level is now parsed once into a `OnceLock` (`jit_stats_level` /
+  `parse_jit_stats_level`); behaviour with any env value is unchanged.
+- Fixed-work deferred-call loop (2M/20M calls, `SLAG_JIT_WORK=1e9
+  SLAG_JIT_EAGER_MS=0`, 5 interleaved reps): instructions 4.00B -> 2.84B
+  (-29.1%), median wall 1.863s -> 1.330s (-28.6%).
+- Octane, 7 interleaved reps on the VM (`/root/slag-71c` -> `/root/slag-envfix`):
+  gbemu median score 3383 -> 3656 (+8.1%), box2d 1304 -> 1330 (+2.0%). Host
+  noisy (same-binary score spread ~9%); wall medians inconclusive.
+- Gates: `cargo fmt --all -- --check`; `cargo clippy --locked --workspace
+  --all-targets -- -D warnings`; `cargo test --locked --workspace` (all green).
