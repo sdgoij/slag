@@ -3053,7 +3053,7 @@ fn classify_member_read(agent: &crate::agent::Agent, object: Value, name: crux::
     let Some(map) = obj.map.get() else {
         return member_stats::READ_DICT;
     };
-    let index = ((map.id() as usize) ^ (name as usize)) & (MEMBER_CELLS - 1);
+    let index = crate::ir::Vm::member_map_cell_index(map.id(), name);
     let cell = &agent.member_map_cells[index];
     let described = cell.map_id == map.id() && cell.name == name;
     if obj.has_own_property_atom(name) {
@@ -5495,7 +5495,7 @@ fn store_pinned_vector_slot(
     let Some(map) = obj.map.get() else {
         return false;
     };
-    let index = ((map.id() as usize) ^ (name as usize)) & (MEMBER_CELLS - 1);
+    let index = crate::ir::Vm::member_map_cell_index(map.id(), name);
     let cell = agent.member_map_cells[index];
     if cell.map_id != map.id() || cell.name != name || cell.slot < crux::object::INLINE_FIELDS {
         return false;

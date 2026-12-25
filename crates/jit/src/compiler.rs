@@ -2210,11 +2210,7 @@ impl<'a> Lowerer<'a> {
             ctx,
             Offset32::new(std::mem::offset_of!(JitCallContext, member_map_cells) as i32),
         );
-        let cell_slot = self.builder.ins().bxor(map_id, name_imm);
-        let cell_slot = self
-            .builder
-            .ins()
-            .band_imm_u(cell_slot, (MEMBER_CELLS - 1) as i64);
+        let cell_slot = crate::cells::member_map_cell_slot(&mut self.builder, map_id, name_imm);
         let index_bytes = self
             .builder
             .ins()
@@ -2778,11 +2774,7 @@ impl<'a> Lowerer<'a> {
             ctx,
             Offset32::new(std::mem::offset_of!(JitCallContext, member_map_cells) as i32),
         );
-        let cell_slot = self.builder.ins().bxor(map_id, name_imm);
-        let cell_slot = self
-            .builder
-            .ins()
-            .band_imm_u(cell_slot, (MEMBER_CELLS - 1) as i64);
+        let cell_slot = crate::cells::member_map_cell_slot(&mut self.builder, map_id, name_imm);
         let index_bytes = self
             .builder
             .ins()
@@ -3029,11 +3021,7 @@ impl<'a> Lowerer<'a> {
             ctx,
             Offset32::new(std::mem::offset_of!(JitCallContext, member_map_cells) as i32),
         );
-        let cell_index = self.builder.ins().bxor(map_id, name_imm);
-        let cell_index = self
-            .builder
-            .ins()
-            .band_imm_u(cell_index, (MEMBER_CELLS - 1) as i64);
+        let cell_index = crate::cells::member_map_cell_slot(&mut self.builder, map_id, name_imm);
         let cell_index = self
             .builder
             .ins()

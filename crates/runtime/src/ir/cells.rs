@@ -16,6 +16,24 @@ use super::*;
 /// nothing further, so 256 is the knee.
 pub const MEMBER_CELLS: usize = 256;
 
+/// The map-keyed member cell capacity: the shape-keyed read cells and the
+/// map-keyed chain cells. Separate from and 16x larger than [`MEMBER_CELLS`]:
+/// a program's hot `(map, name)` working set is a product of many shapes and
+/// their field names, not a handful of identities. At 256 slots box2d's hot
+/// pairs collided under every index (map 779/col2 and map 780/position; then
+/// after hashing map 740/825 and map 1078/1347), each eviction costing a full
+/// helper read. The write-side shape table already measured its way to 4096
+/// ([`MEMBER_MAP_WRITE_CELLS`]). Power of two so the index is a mask; boxed on
+/// the Agent, so the count costs no hot-struct space.
+pub const MEMBER_MAP_CELLS: usize = 4096;
+
+/// Multiplicative mix for the map-keyed member cell index. The bare
+/// `map_id ^ atom` mask collides exactly when consecutive map ids and interned
+/// atom ids differ by the same xor (consecutive maps and their consecutively
+/// interned field names do). Mixing the atom id separates those correlations;
+/// the compiled probes multiply the same constant.
+pub const MEMBER_MAP_HASH: u64 = 0x9E37_79B9_7F4A_7C15;
+
 /// The per-site monomorphic named-read record (the `SLAG_PROP_IC` L0 cache).
 /// Each compiled `Op::MemberRead` site bakes ONE index into
 /// [`Agent::member_read_records`] (a process-global counter, `& (MEMBER_READ_RECORDS-1)`),

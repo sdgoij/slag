@@ -11,7 +11,9 @@ use cranelift_codegen::ir::immediates::Offset32;
 use cranelift_codegen::ir::{InstBuilder, MemFlagsData, Value, types};
 use cranelift_frontend::FunctionBuilder;
 
-use runtime::ir::{MEMBER_CELLS, MemberChainCell, MemberMapCell, MemberValueCell};
+use runtime::ir::{
+    MEMBER_CELLS, MEMBER_MAP_CELLS, MemberChainCell, MemberMapCell, MemberValueCell,
+};
 
 /// The `JsObject` data pointer from a NaN-boxed Object `Value`: the payload
 /// shifted past the NaN tag plus the `GcBox` header offset. Only valid for an
@@ -155,18 +157,36 @@ pub(crate) fn member_value_cell_addr(
     builder.ins().iadd(cells, index_bytes)
 }
 
+/// The direct-mapped slot for the map-keyed member cells, mirroring
+/// `Vm::member_map_cell_index`: `map_id ^ (name * MEMBER_MAP_HASH)` masked to
+/// the table. The multiplicative mix breaks the exact xor collisions a bare
+/// `map_id ^ name` has when consecutive map ids and interned atom ids differ
+/// by the same xor.
+pub(crate) fn member_map_cell_slot(
+    builder: &mut FunctionBuilder,
+    map_id: Value,
+    name_imm: Value,
+) -> Value {
+    let mixed = builder
+        .ins()
+        .imul_imm_s(name_imm, runtime::ir::MEMBER_MAP_HASH as i64);
+    let slot = builder.ins().bxor(map_id, mixed);
+    builder
+        .ins()
+        .band_imm_u(slot, (MEMBER_MAP_CELLS - 1) as i64)
+}
+
 /// The address of the map-keyed member cell for `(map_id, name_imm)`, mirroring
-/// `Vm::member_map_cell_index` (`(map_id ^ atom) & (MEMBER_CELLS - 1)`). A map
-/// id pins the descriptor layout for every instance of the shape, so this cell
-/// serves any object count with no per-object identity or generation.
+/// `Vm::member_map_cell_index`. A map id pins the descriptor layout for every
+/// instance of the shape, so this cell serves any object count with no
+/// per-object identity or generation.
 pub(crate) fn member_map_cell_addr(
     builder: &mut FunctionBuilder,
     cells: Value,
     map_id: Value,
     name_imm: Value,
 ) -> Value {
-    let slot = builder.ins().bxor(map_id, name_imm);
-    let slot = builder.ins().band_imm_u(slot, (MEMBER_CELLS - 1) as i64);
+    let slot = member_map_cell_slot(builder, map_id, name_imm);
     let index_bytes = builder
         .ins()
         .imul_imm_s(slot, std::mem::size_of::<MemberMapCell>() as i64);
@@ -201,8 +221,7 @@ pub(crate) fn member_chain_map_cell_addr(
     map_id: Value,
     name_imm: Value,
 ) -> Value {
-    let slot = builder.ins().bxor(map_id, name_imm);
-    let slot = builder.ins().band_imm_u(slot, (MEMBER_CELLS - 1) as i64);
+    let slot = member_map_cell_slot(builder, map_id, name_imm);
     let index_bytes = builder
         .ins()
         .imul_imm_s(slot, std::mem::size_of::<MemberChainCell>() as i64);

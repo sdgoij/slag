@@ -1652,3 +1652,31 @@ Measured 2026-12-18 on the VM (`/root/slag-nested4` = `da26b1b5` vs
 - Gates: fmt, clippy, workspace tests; test262 language 23726, built-ins
   23821, annexB 1086, intl402 3365 all 0 fail/hang; gc-stress 33/33 + 25/25;
   corpus 83/83 mismatches=0.
+
+## 2026-12-25 — enlarge the map-keyed member cell tables
+
+- The map-keyed member cells (`member_map_cells` for shape reads and
+  `member_chain_map_cells` for the map-keyed chain arm) shared the 256-slot
+  `MEMBER_CELLS` capacity with the identity tables. A program's hot
+  `(map, name)` working set is a product of shapes and field names, so box2d
+  thrash was systematic under every index: `map 779/col2` vs `map 780/position`
+  both hashed to slot 216, and after adding a multiplicative atom mix, `map
+  740/825` vs `map 1078/1347` both landed in slot 73 and `map 1107/1623` vs
+  `map 1102/1478` in slot 112. Each eviction sent a compiled member read to
+  `get_member_name` (`SLAG_MEMBER_STATS` own-unrec samples came in evicting
+  pairs, `cellmap`/`cellname` showing the other tenant).
+- Both map-keyed tables now have their own `MEMBER_MAP_CELLS = 4096` capacity
+  (heap-direct boxed, like the write-side shape table): the shape probe and
+  chain probes mask by `MEMBER_MAP_CELLS - 1`. The multiplicative atom mix
+  stays (`MEMBER_MAP_HASH`, shared by `Vm::member_map_cell_index` and the JIT
+  `member_map_cell_slot`): at 4096 slots the plain-xor index still left box2d
+  `read_own_unrecorded` at 264k vs 143-158k with the mix.
+- Census (`SLAG_MEMBER_STATS=1`, paired box2d runs): `read_own_unrecorded`
+  0.81-0.98M -> 0.136-0.158M; total member-helper reads 1.92-2.35M ->
+  1.06-1.45M; `read_proto` 0.98M -> 0.75M; `store_slot` 2.18M -> 1.73M.
+- Fixed-work benches flat (instructions: `fixed20` +0.001%, `proto_fixed`
+  +0.001%, `fn_fixed` +0.002%). Octane (7 interleaved reps, box2d/gbemu/
+  typescript): median score +3.5% / +1.0% / +1.1%. In-repo corpus (83 rows,
+  3 reps): `mismatches=[]`, wall geomean +0.25% (noise).
+- Gates: fmt, clippy, workspace tests; test262 language 23726, built-ins
+  23821, annexB 1086, intl402 3365 all 0 fail/hang; gc-stress 33/33 + 25/25.

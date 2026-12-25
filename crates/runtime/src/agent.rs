@@ -2124,7 +2124,8 @@ pub struct Agent {
     /// recorded links' (id, generation) exactly like the identity cell. `id`
     /// holds the map id; the hit ignores `generation`. All-scalar — no
     /// trace edges.
-    pub(crate) member_chain_map_cells: Box<[crate::ir::MemberChainCell; crate::ir::MEMBER_CELLS]>,
+    pub(crate) member_chain_map_cells:
+        Box<[crate::ir::MemberChainCell; crate::ir::MEMBER_MAP_CELLS]>,
     /// The array-length cache (Cut 35 slice 13): (id, generation, length) —
     /// a hit skips the borrow and number conversion the for-of fast path
     /// pays every step. Boxed per the Cut 27 lesson.
@@ -2140,8 +2141,9 @@ pub struct Agent {
     /// the fast path for fresh objects whose map describes the property.
     /// Non-`Option` with an impossible-id `MemberMapCell::empty()` (map ids
     /// start at 1) so the compiled `GetMemberName` probe reads the
-    /// `#[repr(C)]` cells directly at fixed offsets.
-    pub(crate) member_map_cells: [crate::ir::MemberMapCell; crate::ir::MEMBER_CELLS],
+    /// `#[repr(C)]` cells directly at fixed offsets. Boxed per the Cut 27
+    /// lesson (the 4096-slot table would otherwise bloat the Agent struct).
+    pub(crate) member_map_cells: Box<[crate::ir::MemberMapCell; crate::ir::MEMBER_MAP_CELLS]>,
     pub(crate) array_element_cells:
         [Option<(u64, u64, crux::AtomId, usize)>; crate::ir::MEMBER_CELLS],
     /// The write-side chain cache (Cut 22): "the chain from this prototype
@@ -3064,13 +3066,31 @@ impl Agent {
             member_chain_cells: Box::new(
                 [crate::ir::MemberChainCell::empty(); crate::ir::MEMBER_CELLS],
             ),
-            member_chain_map_cells: Box::new(
-                [const { crate::ir::MemberChainCell::empty() }; crate::ir::MEMBER_CELLS],
-            ),
+            member_chain_map_cells: {
+                // Heap-direct: the 4096-slot table must not sit on a small
+                // native stack.
+                let mut cells: Vec<crate::ir::MemberChainCell> =
+                    Vec::with_capacity(crate::ir::MEMBER_MAP_CELLS);
+                cells.resize_with(crate::ir::MEMBER_MAP_CELLS, || {
+                    crate::ir::MemberChainCell::empty()
+                });
+                cells
+                    .into_boxed_slice()
+                    .try_into()
+                    .unwrap_or_else(|_| unreachable!("sized exactly MEMBER_MAP_CELLS"))
+            },
             array_length_cells: Box::new(std::array::from_fn(|_| None)),
             member_proto_cells: [None; crate::ir::MEMBER_CELLS],
-            member_map_cells: [const { crate::ir::MemberMapCell::empty() };
-                crate::ir::MEMBER_CELLS],
+            member_map_cells: {
+                // Heap-direct, as with the chain map table above.
+                let mut cells: Vec<crate::ir::MemberMapCell> =
+                    Vec::with_capacity(crate::ir::MEMBER_MAP_CELLS);
+                cells.resize_with(crate::ir::MEMBER_MAP_CELLS, crate::ir::MemberMapCell::empty);
+                cells
+                    .into_boxed_slice()
+                    .try_into()
+                    .unwrap_or_else(|_| unreachable!("sized exactly MEMBER_MAP_CELLS"))
+            },
             array_element_cells: [None; crate::ir::MEMBER_CELLS],
             member_store_cells: [None; crate::ir::MEMBER_CELLS],
             for_of_array_cells: Box::new([None; crate::ir::MEMBER_CELLS]),

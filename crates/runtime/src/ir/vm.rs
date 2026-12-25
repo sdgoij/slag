@@ -3004,7 +3004,8 @@ impl Vm {
 
     /// The direct-mapped cache index for (map id, name atom). Part B, B5.2.
     pub(crate) fn member_map_cell_index(map_id: u64, name: crux::AtomId) -> usize {
-        (map_id as usize ^ name as usize) & (MEMBER_CELLS - 1)
+        let mixed = map_id ^ (name as u64).wrapping_mul(MEMBER_MAP_HASH);
+        (mixed as usize) & (MEMBER_MAP_CELLS - 1)
     }
 
     /// The direct prototype (id, generation) of `object`, for the map cell's
