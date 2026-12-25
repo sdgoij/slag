@@ -1739,3 +1739,10 @@ Measured 2026-12-18 on the VM (`/root/slag-nested4` = `da26b1b5` vs
 - In-repo corpus (83 rows, 3 interleaved reps): wall geomean -1.12% (faster), `mismatches=[]` in both opt and register tiers; total instructions flat (289.06B -> 289.87B median, noise).
 - Octane typescript (3 interleaved reps): median wall 39.67s -> 38.70s (-2.4%), median score 3286 -> 3365 (+2.4%); all three reps were faster.
 - Gates: fmt, clippy, workspace tests; test262 language 23726, built-ins 23821, annexB 1086, intl402 3365 all 0 fail/hang; gc-stress 33/33 + 25/25.
+
+## 2026-12-25 — explored and rejected: raw-copy SmallProps::push
+
+- `SmallProps::push` showed 1.49% self in the typescript profile: at `INLINE_PROPS` it cloned every inline `PropEntry` into the fresh slot box, and the growth path cloned the spilled vector into a new box. Two variants replaced the per-entry `clone` with a `copy_nonoverlapping` of the `PropEntry` prefix (plain data, no drop glue) plus a `PropSlots::set_len`: an `#[inline]` fast path calling a cold `push_spilled` (`slag-pushfast`), and plain `push` with a shared `copy_entries` helper (`slag-pushfast2`).
+- Octane typescript (3 interleaved reps, 3-way rotation of `slag-map16s`, `slag-pushfast`, `slag-pushfast2`): median scores 3333 / 3325 / 3342, median walls 39.03 / 39.18 / 38.95 s — all within the same-binary spread. The earlier 3-rep run that showed wall -2.6% for the inline variant did not reproduce; the base's spread covers it.
+- In-repo corpus (`--corpus tools/corpus/workloads`, `perf stat -e instructions:u`, 3 interleaved reps): total instructions 289.70G / 290.17G / 290.90G (+0.16% / +0.41%), wall flat (15.9s each). No win.
+- Reverted; the `SmallProps::push` self time is not the clone loop.
