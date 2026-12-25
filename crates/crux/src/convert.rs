@@ -725,6 +725,18 @@ pub fn to_uint8_clamp(number: f64) -> u8 {
     }
 }
 
+/// The canonical array-index value of `number` (spec 6.1.7: an integer in
+/// `[0, 2^32 - 1)`), or `None`. Written without `f64::fract`/`trunc` so the
+/// check does not call libm on a baseline x86-64 target.
+#[inline]
+pub fn canonical_index(number: f64) -> Option<u64> {
+    if (0.0..4294967295.0).contains(&number) && (number as i64 as f64) == number {
+        Some(number as i64 as u64)
+    } else {
+        None
+    }
+}
+
 /// ToPropertyKey (spec 7.1.14) — object handling joins in Phase 5.
 pub fn to_property_key(value: &Value) -> Result<PropertyKey, JsError> {
     // Primitives need no ToPrimitive; the common key kinds resolve without the
@@ -732,12 +744,10 @@ pub fn to_property_key(value: &Value) -> Result<PropertyKey, JsError> {
     // agent's string-box atom cache on top of these).
     match value.kind() {
         ValueKind::String(s) => return Ok(PropertyKey::String(intern(s.as_slice()))),
-        ValueKind::Number(number)
-            if number.fract() == 0.0 && (0.0..4294967295.0).contains(&number) =>
-        {
-            return Ok(PropertyKey::String(crate::string::index_atom(
-                number as u64,
-            )));
+        ValueKind::Number(number) => {
+            if let Some(index) = canonical_index(number) {
+                return Ok(PropertyKey::String(crate::string::index_atom(index)));
+            }
         }
         ValueKind::Symbol(sym) => return Ok(PropertyKey::Symbol(sym)),
         ValueKind::Undefined => {
@@ -895,6 +905,19 @@ mod tests {
         assert!(parse_int(&JsString::from_utf8("10"), 1).is_nan());
         assert!(parse_int(&JsString::from_utf8("10"), 37).is_nan());
         assert!(parse_int(&JsString::from_utf8("z"), 10).is_nan());
+    }
+
+    #[test]
+    fn canonical_index_values() {
+        assert_eq!(canonical_index(0.0), Some(0));
+        assert_eq!(canonical_index(-0.0), Some(0));
+        assert_eq!(canonical_index(1.0), Some(1));
+        assert_eq!(canonical_index(4294967294.0), Some(4294967294));
+        assert_eq!(canonical_index(4294967295.0), None);
+        assert_eq!(canonical_index(0.5), None);
+        assert_eq!(canonical_index(-1.0), None);
+        assert_eq!(canonical_index(f64::NAN), None);
+        assert_eq!(canonical_index(f64::INFINITY), None);
     }
 
     #[test]

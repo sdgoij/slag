@@ -1,7 +1,7 @@
 # The core-runtime program: object model, baseline tier, and call lanes
 
 - Date: 2026-12-18
-- Status: Phase 1-2 landed 2026-12-18; Phase 3a/3b landed 2026-12-20; Phase 4 T1/T2 landed 2026-12-18 and 4b (background compile) landed 2026-12-25 (4a baseline emitter parked on feature/baseline-emitter); Phase 5 baseline recorded and slice 2 (callee-prologue frame build) explored and reverted 2026-12-25.
+- Status: Phase 1-2 landed 2026-12-18; Phase 3a/3b landed 2026-12-20; Phase 4 T1/T2 landed 2026-12-18 and 4b (background compile) landed 2026-12-25 (4a baseline emitter parked on feature/baseline-emitter); Phase 5 baseline recorded and slice 2 (callee-prologue frame build) explored and reverted 2026-12-25; Phase 5 slice 3 (in-place lane scratch) landed 2026-12-25; Phase 6 budget written and in progress 2026-12-25.
 - Benchmark home: `root@donoteat.nl` (6x AMD EPYC-Milan, 24 GB RAM, Ubuntu 24.04.5), node v24.24.0, rust 1.98.0.
 - Baseline commit: `b3a7b5c2` (`main`).
 - Supersedes: the phase order of [`core-structural.md`](core-structural.md) after its phase 4 stopped (2026-12-17). Its landed phases (1, 2, 5, 6) and its never-worse invariants stay.
@@ -984,3 +984,28 @@ expansions. Block layout has no proof of a material win, so it is dropped.
   with deterministic row copies and rejected again: instructions -0.8%, cycles
   flat on deltablue and +1-4% worse on richards/earley-boyer (perf.md
   2026-12-25); the Rust frame fill is not the lever.
+
+## 11. Phase 6 — interpreter per-step cost (budget written 2026-12-25)
+
+Gate for opening the phase: the jitless rows still sit below the default tier on every scored row and well below node (`gbemu` jitless 2411 vs jit ~3700; `box2d` 1317 vs ~1390; `raytrace` 716 vs ~930; `navier-stokes` 776 vs ~4000; `typescript` 3237 vs ~3570): the default tier still runs the interpreter on most rows, so the interpreter per-step cost sets the floor for both modes. `--jitless` self-time at HEAD `f918cd75` (`/root/slag-scratch`, `perf record -F 999`, 1s rows, one run per row):
+
+| row | run_inner_inner | next hot self-time symbols |
+|---|---:|---|
+| gbemu | 34.3% | get_member_name 7.0, has_own_property_atom 3.3, cold_misc 3.2, update_value 2.2, member_cell_get 2.0, get_member_computed 1.9, trunc 1.8, do_call_fast 1.8, apply_binary 1.6, assign_computed_plain 1.6, ContextStack::push 1.4, string::lookup 1.3 |
+| box2d | 39.4% | get_member_name 10.3, member_cell_get 5.75, member_cell_get_map 2.56, warm_store_put 1.7, try_push_inline_call 1.5, do_call_fast 1.2, ContextStack::push 1.1 |
+| raytrace | 22.3% | get_member_name 5.7, run_nested_construct 3.8, ContextStack::push 2.6, assign_member 2.5, run_inner 2.3, do_call_fast 2.0, GC 2.0, run_leaf_entry 1.9, try_push_inline_call 1.9, restore_control_state 1.6 |
+| navier-stokes | 38.0% | cold_misc 8.3, update_value 6.8, intern 6.3, get_member_computed 5.4, trunc 4.5, array_element_get 3.8, lookup 3.6, assign_computed_plain 2.6, array_element_write 2.6, to_primitive 2.0 |
+| typescript | 21.7% | get_member_name 5.9, member_cell_get 2.65 |
+
+Slices (each one commit series, measured jitless first, deterministic row copies where possible; budget ~1 week):
+
+- **6a — canonical array-index check without libm `trunc`** (navier jitless `trunc` 4.5% + `get_member_computed` 5.4% + `to_property_key`): the `number.fract() == 0.0` guard lowers to a libm `trunc` call on x86-64 baseline; replace with an integral/range compare behind one `crux::convert` helper, used at `context::to_property_key`, `crux::convert::to_property_key`, `Vm::get_member_computed`/`assign_computed_plain`/`compound_member_computed`/`update_member_computed` and the `assign_member_computed` helper in `jit.rs`. Referee: `trunc` out of the profile; navier jitless +>=3%; keep only if the deterministic navier jitless cycles drop.
+- **6b — `update_value` Number fast path** (navier jitless 6.8% self, gbemu 2.2%): check `old.as_number()` before `to_numeric` (which is generic and inlined into update_value's self-time) and return `(*old, Number(n +- 1.0))`; keep BigInt/other values on `to_numeric`. Referee: `update_value` self share; navier jitless.
+- **6c — compound computed member read/write without re-boxing the key** (navier jitless `intern` 6.3%, `lookup` 3.6%, `cold_misc` 8.3%): `GetMemberComputedKeep` converts the key via `to_property_key` and then re-boxes the resulting atom via `crux::lookup(id)` + `Handle::new` (a fresh GC string box per compound op) so the write step can convert it again; the re-boxed string misses the computed-read cell and re-interns in `AssignMemberComputed`. For primitive keys (Number/String/Symbol/Boolean/nullish) ToPropertyKey is pure and repeatable: keep the ORIGINAL key Value on the stack, serve the read through `get_member_computed`'s numeric/cell fast paths instead of generic `get_property_key`, and let `AssignMemberComputed` reconvert the primitive key (Number -> `index_atom`, no intern/allocation). Only an object/function key (whose ToPrimitive can run user code) keeps the converted key. Referee: `intern`/`lookup` out of the navier profile; navier jitless +>=5%; gate: deterministic navier jitless cycles.
+- **6d — move the hottest `cold_misc` steps inline into `run_inner_inner`** (navier `cold_misc` 8.3%, gbemu 3.2%): census the executed step variants with `--features step-stats` on jitless rows; move the top arms (e.g. `GetMemberComputed`, `GetMemberComputedKeep`, `AssignMemberComputed`, `JumpIfTrue`/`JumpIfFalseKeep`, `JumpIf*Imm`, `StoreLocal`, `Inc`/`Dec`, `LoadGlobal`/`StoreGlobal`, `PushStr`, `TemplateSub`) inline, leaving the truly cold ones in `cold_misc`. Referee: `cold_misc` self share; jitless rows.
+- **6e — interpreter named-member read path** (box2d jitless 10.3% `get_member_name` + 7.4% `member_cell_get` inclusive, gbemu 7.0%): streamline `get_member_name`/`member_cell_get`: two `length_atom()` OnceLock loads per read, the redundant kind test after `member_chain_get`, the chain-cell probe ahead of the own cell; collapse/hoist and check the own-property warm value cell first. Referee: `get_member_name`+`member_cell_get` shares; box2d/gbemu jitless.
+- **6f — interpreter call path** (raytrace jitless `ContextStack::push` 2.6%, `run_nested_construct` 3.8%, `try_push_inline_call` 1.9%, `do_call_fast` 2.0%; gbemu 1.8% `do_call_fast`): only if 6a-6e leave headroom.
+
+Gate for the phase: jitless deterministic instructions and cycles on gbemu/box2d/raytrace/navier-stokes down (or unchanged with the specific slice reverted), corpus 83 rows `mismatches=0`, test262 four areas unchanged, gc-stress 33/33 + 25/25, fmt/clippy clean. Kill: a slice whose deterministic instructions do not drop on its referee row is reverted.
+
+- **6a/6b landed 2026-12-25** (after `f918cd75`): `crux::convert::canonical_index` replaces the `fract()` guard in `context::to_property_key`, `crux::convert::to_property_key`, `Vm::{get_member_computed, assign_computed_plain, compound_member_computed, update_member_computed}` and `jit::fast_array_element_write`; `update_value` takes a Number fast path. Deterministic jitless A/B: navier-stokes instructions 131.12B -> 119.67B (-8.7%), cycles -5.1% (3/3 pairs); gbemu -3.0% instructions, -3.4% cycles (3/3); box2d -0.4%/flat; default tier neutral (gbemu -0.5% instructions, no cycle regression). Gates green; corpus `mismatches=0`; test262 four areas; gc-stress 33/33 + 25/25. Next: 6c (compound computed member key re-boxing: navier `intern` 6.3% + `lookup` 3.6% + `cold_misc` 8.3%), then 6d (cold_misc inline hot steps) and 6e (named-member read path).

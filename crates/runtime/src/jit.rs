@@ -5747,7 +5747,7 @@ extern "C" fn fast_array_element_write(
     let ValueKind::Number(number) = Value::from_bits(key).kind() else {
         return 0;
     };
-    if number.fract() != 0.0 || !(0.0..4294967295.0).contains(&number) {
+    if crux::convert::canonical_index(number).is_none() {
         return 0;
     }
     let value = Value::from_bits(value);

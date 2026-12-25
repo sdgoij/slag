@@ -1160,6 +1160,19 @@ Traps:
   declines mapped (`!bindings.is_empty()`), accessor/absent indices and
   non-number/out-of-range lengths to the spec [[Get]] loop.
 
+## 21. Canonical array-index checks must not use `f64::fract`/`trunc`
+
+On the baseline x86-64 target (no SSE4.1) `number.fract() == 0.0` lowers to a
+libm `trunc` call, which shows as a bare `trunc` symbol at ~4.5% self in the
+`--jitless` navier-stokes profile (and is paid on every computed member
+read/write with a Number key). Use `crux::convert::canonical_index(number)`
+(an integral/range compare with an `as i64` round-trip, no libm) in
+`to_property_key`, `get_member_computed`, `assign_computed_plain`,
+`compound_member_computed`, `update_member_computed` and the JIT's
+`fast_array_element_write`. `update_value` likewise checks `old.as_number()`
+first: the generic `to_numeric` match inlined into it was 6.8% self on navier
+jitless.
+
 ## Validation loop
 
 `cargo clippy --workspace --all-targets -- -D warnings` clean, then

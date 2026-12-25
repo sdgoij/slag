@@ -312,10 +312,10 @@ pub fn to_property_key(agent: &mut Agent, value: &Value) -> Result<PropertyKey, 
             }
             return Ok(PropertyKey::String(crux::intern(s.as_slice())));
         }
-        ValueKind::Number(number)
-            if number.fract() == 0.0 && (0.0..4294967295.0).contains(&number) =>
-        {
-            return Ok(PropertyKey::String(crux::string::index_atom(number as u64)));
+        ValueKind::Number(number) => {
+            if let Some(index) = crux::convert::canonical_index(number) {
+                return Ok(PropertyKey::String(crux::string::index_atom(index)));
+            }
         }
         ValueKind::Symbol(sym) => return Ok(PropertyKey::Symbol(sym)),
         ValueKind::Undefined => {

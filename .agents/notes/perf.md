@@ -1854,3 +1854,15 @@ The plan's phase 5 wants direct native call sequences with a fixed frame layout.
   - raytrace: instructions 103.668B -> 103.672B (unchanged; its lane callees are mostly opt-tier, which keeps the Rust fill); cycles too noisy to read.
   - Time-boxed score runs were mixed and noisy (deltablue batch 1 5/7 pairs +4.7% median, batch 2 4/9 -0.6%; raytrace 5/7 +3.2%; richards 2/7 -4.5%; earley-boyer 1/7 -1.9%).
 - Verdict: revert. The prologue removes ~0.8% of instructions but lowers IPC enough that cycles are flat (deltablue) or worse (richards/earley-boyer): the CLIF fill writes the frame/tail as unvectorised 8-byte stores and adds the lane branch + per-arg selects at every certified entry, while the Rust fill was vectorised (`movups`) and already cheap. The earlier "re-test with scores" note is resolved: the rejection stands, now on a valid deterministic referee.
+
+## 2026-12-25 — Phase 6a/6b: interpreter numeric hot path (canonical index check + update_value fast path)
+
+- Profile at HEAD `f918cd75` (`--jitless`, release, 1s rows): navier-stokes `run_inner_inner` 38.0%, `cold_misc` 8.3%, `update_value` 6.8%, `intern` 6.3%, `get_member_computed` 5.4%, `trunc` 4.5%, `array_element_get` 3.8%, `lookup` 3.6%; gbemu `run_inner_inner` 34.3%, `get_member_name` 7.0%, `cold_misc` 3.2%, `update_value` 2.2%; box2d `run_inner_inner` 39.4%, `get_member_name` 10.3%, `member_cell_get` 5.75%.
+- 6a: the canonical array-index guard `number.fract() == 0.0 && (0.0..4294967295.0).contains(&number)` lowers to a libm `trunc` call on baseline x86-64 (`trunc` 4.5% self on navier-stokes jitless). Added `crux::convert::canonical_index(f64) -> Option<u64>` (`(0.0..4294967295.0).contains(&number) && (number as i64 as f64) == number`) and routed `context::to_property_key`, `crux::convert::to_property_key`, `Vm::{get_member_computed, assign_computed_plain, compound_member_computed, update_member_computed}` and `jit::fast_array_element_write` through it; new `canonical_index_values` crux test.
+- 6b: `update_value` checks `old.as_number()` first (Number +-1 fast path) before the generic `to_numeric`; the inlined generic match was most of its 6.8% self.
+- Deterministic jitless A/B (copies in `/tmp/det` with the per-benchmark deterministic flag set and reduced counts: navier 12 iters, gbemu 4, box2d 10; `perf stat -e cycles:u,instructions:u`, interleaved pairs; base `/root/slag-scratch` = `aa562c7f`, cand `/root/slag-6ab`):
+  - navier-stokes: instructions 131.12B -> 119.67B (**-8.7%**); cycles median 28.81B -> 27.35B (-5.1%, 3/3 pairs).
+  - gbemu: instructions 76.32B -> 74.06B (**-3.0%**); cycles 18.20B -> 17.58B (-3.4%, 3/3).
+  - box2d: instructions 55.71B -> 55.50B (-0.37%); cycles 17.20B -> 17.12B (noise).
+- Default (JIT) mode sanity (deterministic copies, 2 pairs): navier instructions 15.898B -> 15.886B, gbemu 42.95B -> 42.74B (-0.5%), box2d 44.16B -> 43.99B (-0.4%); cycles flat/noisy, no regression.
+- Gates: fmt, clippy `-D warnings`, `cargo test --locked --workspace` (56 suites; crux 356, runtime 1315), corpus 83 rows five modes `mismatches=0`, test262 language 23726 / annexB 1086 / intl402 3365 / built-ins 23821, gc-stress 33/33 + 25/25.

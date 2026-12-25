@@ -8739,11 +8739,9 @@ impl Vm {
             return Err(nullish_error("Cannot set properties of null"));
         }
         if let ValueKind::Number(number) = key.kind()
-            && number.fract() == 0.0
-            && (0.0..4294967295.0).contains(&number)
+            && let Some(index) = crux::convert::canonical_index(number)
             && let ValueKind::Object(object_ref) = object.kind()
         {
-            let index = number as u64;
             if matches!(object_ref.kind, crux::object::ObjectKind::Array(_))
                 && object_ref.array_element_write(index, value)?.is_some()
             {
@@ -9035,11 +9033,7 @@ impl Vm {
         // A Number key converts purely (ToPropertyKey of a number runs no
         // user code), so a canonical array index reads the element directly.
         let numeric = match key.kind() {
-            ValueKind::Number(number)
-                if number.fract() == 0.0 && (0.0..4294967295.0).contains(&number) =>
-            {
-                Some(number as u64)
-            }
+            ValueKind::Number(number) => crux::convert::canonical_index(number),
             _ => None,
         };
         if let Some(index) = numeric
@@ -9180,11 +9174,7 @@ impl Vm {
             return Err(nullish_error("Cannot read properties of null"));
         }
         let numeric = match key.kind() {
-            ValueKind::Number(number)
-                if number.fract() == 0.0 && (0.0..4294967295.0).contains(&number) =>
-            {
-                Some(number as u64)
-            }
+            ValueKind::Number(number) => crux::convert::canonical_index(number),
             _ => None,
         };
         if let Some(index) = numeric
@@ -9251,11 +9241,7 @@ impl Vm {
             return Err(nullish_error("Cannot read properties of null"));
         }
         let numeric = match key.kind() {
-            ValueKind::Number(number)
-                if number.fract() == 0.0 && (0.0..4294967295.0).contains(&number) =>
-            {
-                Some(number as u64)
-            }
+            ValueKind::Number(number) => crux::convert::canonical_index(number),
             _ => None,
         };
         if let Some(index) = numeric
@@ -14642,6 +14628,14 @@ pub(crate) fn update_value(
     op: &UpdateOp,
     old: &Value,
 ) -> Result<(Value, Value), JsError> {
+    if let Some(number) = old.as_number() {
+        let delta = if matches!(op, UpdateOp::Increment) {
+            1.0
+        } else {
+            -1.0
+        };
+        return Ok((*old, Value::Number(number + delta)));
+    }
     let old_numeric = crux::convert::to_numeric(old)?;
     let new = match old_numeric.kind() {
         ValueKind::Number(n) => {
