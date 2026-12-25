@@ -1,7 +1,7 @@
 # The core-runtime program: object model, baseline tier, and call lanes
 
 - Date: 2026-12-18
-- Status: In progress: Phase 1 landed 2026-12-18; phases 2-6 pending
+- Status: Phase 1-2 landed 2026-12-18; Phase 3a/3b landed 2026-12-20; Phase 4 T1/T2 landed 2026-12-18 and 4b (background compile) landed 2026-12-25 (4a baseline emitter parked on feature/baseline-emitter); Phase 5 baseline recorded and slice 2 scoped 2026-12-25.
 - Benchmark home: `root@donoteat.nl` (6x AMD EPYC-Milan, 24 GB RAM, Ubuntu 24.04.5), node v24.24.0, rust 1.98.0.
 - Baseline commit: `b3a7b5c2` (`main`).
 - Supersedes: the phase order of [`core-structural.md`](core-structural.md) after its phase 4 stopped (2026-12-17). Its landed phases (1, 2, 5, 6) and its never-worse invariants stay.
@@ -824,7 +824,13 @@ jump TDZ checks, per-step optional-chain `JumpIfNullishKeep` stack contract, and
   guards where sound, ContextLoad hoisting, guard deopt expansion shrinking,
   root spill reduction (the `SLAG_OPT_ROOTS=0` ~2.3% gap remains; A4a/A4b
   root-dedup attempts did not capture it).
-<<<<<<< HEAD
+- **A4 partial (gate shrink) 2026-12-19**: `index_gate::canonical_index` now
+  uses one unsigned compare on the converted i64 for the `[0, 2^32-1)` range
+  check after the exact f64 round trip (5 CLIF ops vs 9 per element access,
+  shared by both tiers' eight element sites). Targeted jit tests pass (484);
+  no new VM run per measurement budget. Prior A4 root-spill attempts (pure
+  safepoints, frame-anchored dedup, and both combined on top of A3b) measured
+  no instruction delta and were reverted.
 
 ### 2026-12-20 Phase 3 kickoff: allocation + string keys
 
@@ -912,12 +918,28 @@ CLIF insts in 25,690 blocks with a `jmp` per step. Synthetic 16-step bodies
 (`SLAG_OPT=0`): arith 439 CLIF insts / 1.6 ms, member read 721, array read 652,
 call 818. Step-boundary jumps are ~3% of the CLIF; the bulk is inlined probe
 expansions. Block layout has no proof of a material win, so it is dropped.
-=======
-- **A4 partial (gate shrink) 2026-12-19**: `index_gate::canonical_index` now
-  uses one unsigned compare on the converted i64 for the `[0, 2^32-1)` range
-  check after the exact f64 round trip (5 CLIF ops vs 9 per element access,
-  shared by both tiers' eight element sites). Targeted jit tests pass (484);
-  no new VM run per measurement budget. Prior A4 root-spill attempts (pure
-  safepoints, frame-anchored dedup, and both combined on top of A3b) measured
-  no instruction delta and were reverted.
->>>>>>> d98090a7018641fe5f0d648dd8ae9e5f99b6d3c2
+
+### Phase 5 baseline and slice-2 scope (2026-12-25, HEAD `bd10e224`)
+
+- Fresh `SLAG_LANE_STATS=1` sweep on the VM (`/root/slag-mapped`, one run per
+  row): the certified-lane frame build (pre-entry) + restore is richards
+  62.68% + ~15.6% (~78% combined), deltablue 47.73% + ~14.3% (~62%), raytrace
+  21.14%, typescript 16.37%, gbemu 15.36%, earley-boyer 12.36%, box2d 8.74%,
+  pdfjs 7.58%, crypto 4.69%, mandreel 2.18%, splay 1.79%, zlib 1.25%, regexp
+  0.63%, navier-stokes/code-load 0% (no lane frame reached). Deltablue per
+  phase (cyc/call): lookup 33.5, this 30.1, scratch 33.7, resize 40.8, fill
+  28.2, ctx 62.0, restore 75.0 (pre 250.7). Full table in `.agents/notes/perf.md`
+  2026-12-25.
+- **Slice 2 — callee-prologue frame build (scoped, not started).** Move the
+  certified lane's `this` bind and `vm.stack` carve/fill out of
+  `certified_lane_inline` into a per-step-tier entry prologue driven by the
+  body's static `ScopeInfo` (arity, `this_slot`, TDZ mask, `frame_size`,
+  `stack_usage` + slack/headroom), with `lane_args`/`lane_argc`/`lane_this`/
+  `lane_base` on `JitCallContext`; the helper keeps the capacity check and the
+  sloppy-primitive `this` refusal, and opt-tier callees keep the Rust fill
+  behind a record flag. Referees: deltablue/richards `phase_this`, `phase_resize`,
+  `phase_fill`, `pre_cyc`, `frame_build_pct_of_exec`; controls navier-stokes,
+  box2d, gbemu. Follow-up slices: lookup 33.5, ctx 62.0, scratch 33.7 +
+  restore 75.0. Traps: the `Undefined` tail fill is the GC write barrier (no
+  watermark); save-and-reset scratch; `callee_id` + `body_site` identity;
+  `nested_frame`/`call_args` install and unwind.

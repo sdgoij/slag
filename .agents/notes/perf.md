@@ -1766,3 +1766,40 @@ Measured 2026-12-18 on the VM (`/root/slag-nested4` = `da26b1b5` vs
 - gbemu is bimodal: the same binary's instructions flip between ~49.5G and ~54.1G (wall 3.05-3.6 s). Follow-up (3 reps each, default / `SLAG_JIT_EAGER_MS=0` / `SLAG_JIT_ASYNC=0`) gave medians default 54.07G vs 54.08G (walls 3.56 vs 3.60), no-eager 50.25 vs 50.25, async-off 47.95 vs 52.77 — pre-existing tier-up/eager/async timing nondeterminism, not attributable to this change.
 - A mapped-args sanity script (aliasing both ways, descriptor is data, delete detaches, duplicate formals last-wins, defineProperty non-writable snapshot) passes rc=0.
 - Gates: fmt, clippy, `cargo test --locked --workspace`; test262 language 23726, built-ins 23821, annexB 1086, intl402 3365 all 0 fail/hang; gc-stress 33/33 + 25/25.
+
+## 2026-12-25 — Phase 5 baseline: the certified-lane frame build at HEAD
+
+- `core-runtime.md` phase 5 (call lanes) baseline at HEAD `bd10e224` (`/root/slag-mapped`, the mapped-args binary, VM `root@donoteat.nl`). `SLAG_LANE_STATS=1 --test262-object --test262-agent` on each Octane row, one run per process. `frame_build_pct_of_exec` is a same-process TSC ratio over the window from the first certified call, so it is far steadier than wall scores. `pre_cyc` is the sampled mean per-call pre-entry frame build; `phase_restore` is the sampled post-call restore; the combined total is derived as `frame_build_pct_of_exec * (1 + phase_restore / pre_cyc)` (same calls, same timebase).
+
+| row | lane calls | pre_cyc | restore | frame build % | + restore (derived) |
+|---|---:|---:|---:|---:|---:|
+| richards | 13,796,964 | 237.7 | 59.0 | 62.68 | 78.24 |
+| deltablue | 9,933,784 | 250.7 | 75.0 | 47.73 | 62.01 |
+| raytrace | 6,150,125 | 364.1 | 92.7 | 21.14 | 26.52 |
+| typescript | 31,079,497 | 396.0 | 96.6 | 16.37 | 20.36 |
+| gbemu | 3,413,344 | 338.3 | 82.8 | 15.36 | 19.12 |
+| earley-boyer | 10,002,896 | 457.7 | 112.1 | 12.36 | 15.39 |
+| box2d | 1,996,284 | 397.5 | 93.8 | 8.74 | 10.80 |
+| pdfjs | 1,132,817 | 398.4 | 86.1 | 7.58 | 9.22 |
+| crypto | 1,597,558 | 387.9 | 101.4 | 4.69 | 5.92 |
+| mandreel | 1,596,350 | 423.1 | 122.9 | 2.18 | 2.81 |
+| splay | 293,397 | 434.7 | 121.1 | 1.79 | 2.29 |
+| zlib | 4,370,101 | 479.7 | 119.8 | 1.25 | 1.56 |
+| regexp | 1,217,906 | 476.4 | 112.9 | 0.63 | 0.78 |
+| navier-stokes | 3,904 | 0.0 | 0.0 | 0.00 | 0.00 |
+| code-load | 423 | 0.0 | 0.0 | 0.00 | 0.00 |
+
+- navier-stokes and code-load count lane attempts but reach no frame build (`note_pre` is only called just before `entry`, so the attempts fall back earlier).
+- Deltablue per-phase (cycles/call, same run): lookup 33.5, this 30.1, scratch 33.7, resize 40.8, fill 28.2, ctx 62.0 (pre 250.7; ~22 unaccounted between laps), restore 75.0. Richards: pre 237.7, restore 59.0.
+- This is the plan's phase-5 referee (`deltablue call-lane 24.2% -> <=10%` at the 2026-12-18 baseline): the perf self-time undercounts because the frame build's helpers are attributed to their own symbols, while the TSC ratio is the inclusive lane window. Compared with the 2026-12-18 scoreboard (deltablue 43.5%, earley-boyer 16.1%, raytrace 14.7%, box2d 6.0%, gbemu 1.6%, regexp 0.6%) the lane share has not moved; some rows read higher now because the rest of the run got faster (background compile, member/map fast paths) while the per-call lane cost is unchanged.
+- Runner-up (same session, `SLAG_MEMBER_STATS=1`): the member store side. box2d `store_slot` 1,958,281 (55.81% of member ops; reads 3,509,129), gbemu 17,759,090 (reads 43,943; `store_unrecorded` 311,324), splay 1,773,541 (reads 172,498). The read-side fast paths landed; the store side is still the hot member helper.
+
+### Slice 2 scope: callee-prologue frame build for the certified lane
+
+The plan's phase 5 wants direct native call sequences with a fixed frame layout. The first slice moves the per-call frame construction out of `certified_lane_inline` and into the callee's own compiled prologue, where the frame descriptor is a compile-time constant of the body:
+
+- The per-step entry gains a small lane prologue in `crates/jit/src/compiler.rs`. When new `JitCallContext` lane fields are set (`lane_args`, `lane_argc`, `lane_this`, `lane_base`), it carves and fills the frame from the body's static `ScopeInfo` (`arity`, `this_slot`, TDZ mask, `frame_size`, `stack_usage + JIT_STACK_SLACK + JIT_INLINE_HEADROOM`), writes the frame slots (params from args or `Undefined`, TDZ `uninitialized`, bound `this`) and the `Undefined` tail, sets `vm.stack.len`, and falls through to the body with the computed `frame_ptr`/`stack_ptr`.
+- `certified_lane_inline` keeps the capacity check before `entry` (so a refusal stays a clean fallback), the sloppy-primitive `this` refusal, and the existing lookup/scratch/ctx/restore; it sets the lane fields on the nested ctx before the call. `PH_THIS` (30.1), `PH_RESIZE` (40.8, minus the check) and `PH_FILL` (28.2) move to the prologue. `CertifiedInlineInfo` gains a `lane_prologue` flag (set when the body compiled to the per-step tier with the prologue); opt-tier callees keep the Rust fill. New exports needed: `VM_STACK_PTR_OFFSET`, `VM_STACK_CAP_OFFSET` (the stack-length offset and the slack constants already exist). The entry stays `entry(frame_ptr, stack_ptr, ctx)` (the prologue recomputes both), so leaf/self/funnel callers are unaffected: the lane flag is one load + branch at entry.
+- Traps to keep: the `Undefined` fill of the working tail is the GC write barrier for the traced `vm.stack` segment (no high-water watermark; the 2026-12-05 attempt was unsound); the fill must mirror `setup_certified_frame` (TDZ slots `uninitialized`, missing params `Undefined`, `this` slot from `OrdinaryCallBindThis`); `nested_frame`/`call_args` install before `entry` and unwind on error; `save_scratch`/`restore_scratch` stay save-and-reset; the cached verdict identity is `callee_id` + `body_site`.
+- Referees: deltablue/richards `SLAG_LANE_STATS` `phase_fill`, `phase_resize`, `phase_this`, `pre_cyc`, `frame_build_pct_of_exec` and wall/score; control rows navier-stokes/box2d/gbemu; corpus `mismatches=0`. Expected ceiling: the moved phases are 99.1 of 325.7 cycles/call on deltablue before any gain from straight-line emission; the stores remain, so the measurement decides how much loop/branch overhead removal is worth.
+- Remaining lane phases are follow-up slices: lookup 33.5 (emit record validation / `callee_id` + `body_site` check), ctx 62.0 (nested context size/delta; the ~30 invariant fields are read at fixed offsets by generated code, so a parent-pointer scheme would cost every access), scratch 33.7 + restore 75.0 (what the gate actually needs saved/reset). The callee-prologue shape is the prerequisite for moving those into emitted code too.
