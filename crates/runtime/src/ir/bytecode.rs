@@ -2236,6 +2236,11 @@ pub struct CompiledBody {
     /// runs briefly stays interpreted, which is what keeps a program made of
     /// thousands of one-shot bodies from paying a Cranelift compile each.
     pub jit_work: std::cell::Cell<u32>,
+    /// Whether a background compile for this body is in flight
+    /// (`SLAG_JIT_ASYNC`): `lookup_info` sets it when the cache returns the
+    /// deferred sentinel and clears it once the body is installed or refused,
+    /// so the per-compile diagnostics log the launch once and not every poll.
+    pub jit_deferred: std::cell::Cell<bool>,
     /// How many times this body has been evicted from the JIT cache. A body
     /// that lost its slot has to earn a recompilation the way a straight-line
     /// body earns its first one — otherwise a body used once per frame is

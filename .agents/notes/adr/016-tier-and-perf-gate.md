@@ -47,6 +47,20 @@ optimizing tier once a warm call site proves spliceable (deltablue's splice).
 correction, not a general cost model; it is superseded pending the Phase 4 Cranelift audit and the
 work/cost-based gate in `.agents/notes/programs/core-runtime.md` (2026-12-19 direction revision).
 
+**Background compilation (2026-12-25).** The per-step tier's lifting to CLIF stays on the main thread
+(it reads the body and is a small fraction of a compile); Cranelift's `ctx.compile` (98-99% of a
+compile) runs on a worker thread for a body that can be reconsulted (`lookup_info`'s `defer` flag is
+cleared for eager and script-loop compiles) once the body is at least `SLAG_JIT_ASYNC_MIN` (64) steps.
+Until the worker answers, the cache returns `JIT_LOOKUP_DEFERRED`: the runtime interprets the body and
+reconsults on the next call, so the body has no `jit_info` pointer yet. The optimizing tier and
+`JIT_DUMP_CLIF` runs stay synchronous. The worker sees only the CLIF function and the shared
+`TargetIsa` — no interner, no GC heap, no body — and `ExecutableCode::new` still runs on the main
+thread. Measured on the VM (same binary, `SLAG_JIT_ASYNC=0` vs default, 15-row sweep): typescript wall -14.2%
+/ score +16.9%, box2d -18.4% / +47.5%, pdfjs -9.3% / +17.3%, mandreel -8.6% / +46.5%, gbemu
+-5.0% / +60.0%; a final-binary confirmation measured box2d -38.4%, gbemu -28.1%, typescript -15.5%,
+pdfjs -9.0%, mandreel -6.4%. Corpus 83 rows `mismatches=0`. The seams are `SLAG_JIT_ASYNC`,
+`SLAG_JIT_ASYNC_MIN` and `SLAG_JIT_WORKERS`.
+
 **What counts as a regression (the acceptance rule).** A change is accepted only when, **per corpus row** and
 not on the total: the control is re-measured in the same session, interleaved `A B A B`, min-of-each, never
 against a remembered number (skill, §Protocol); a row under ~5 ms is judged through a **same-binary seam** — an

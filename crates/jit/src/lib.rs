@@ -159,8 +159,102 @@ pub(crate) fn string_length_fast_enabled() -> bool {
 use std::collections::HashMap;
 use std::os::raw::c_void;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, Sender};
 
+use cranelift_codegen::ir::Function;
+use cranelift_codegen::isa::TargetIsa;
 use runtime::ir::CompiledBody;
+
+/// The worker count for background compilation: `SLAG_JIT_WORKERS` when set,
+/// else 2 in release builds and 0 in debug/test builds. `SLAG_JIT_ASYNC=0`
+/// disables it regardless.
+fn async_worker_count() -> usize {
+    static COUNT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *COUNT.get_or_init(|| {
+        let forced = std::env::var_os("SLAG_JIT_ASYNC");
+        if forced.as_deref().is_some_and(|value| value == "0") {
+            return 0;
+        }
+        if let Some(value) = std::env::var_os("SLAG_JIT_WORKERS") {
+            return value
+                .to_str()
+                .and_then(|text| text.trim().parse().ok())
+                .unwrap_or(0);
+        }
+        if forced.is_some() {
+            2
+        } else if cfg!(debug_assertions) {
+            0
+        } else {
+            2
+        }
+    })
+}
+
+/// The smallest body (in steps) the cache defers to a worker thread
+/// (`SLAG_JIT_ASYNC_MIN`, default 64). A small body compiles in well under a
+/// millisecond, so the channel hand-off and the extra interpreted call would
+/// not pay.
+fn async_min_steps() -> usize {
+    static MIN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| {
+        std::env::var("SLAG_JIT_ASYNC_MIN")
+            .ok()
+            .and_then(|value| value.trim().parse().ok())
+            .unwrap_or(64)
+    })
+}
+
+/// One background compile job: a lowered per-step CLIF function plus the shared
+/// ISA, and the channel the worker answers on.
+struct CompileJob {
+    func: Function,
+    stack_usage: usize,
+    deopts: bool,
+    isa: Arc<dyn TargetIsa>,
+    result: Sender<CompileOutcome>,
+}
+
+/// What a worker thread sends back.
+enum CompileOutcome {
+    Compiled(crate::compiler::RawCompiled),
+    Failed(String),
+}
+
+/// A background compile in flight: keeps the body (and its cache key) alive,
+/// and holds its result channel and the metadata its entry will carry.
+struct PendingCompile {
+    body: Rc<CompiledBody>,
+    result: Receiver<CompileOutcome>,
+    retries: u32,
+    respec: u32,
+    lower_ms: f64,
+}
+
+enum PendingPoll {
+    Running,
+    Ready(PendingCompile, CompileOutcome),
+}
+
+/// The worker loop: run Cranelift's pipeline for each job until the cache
+/// drops its senders.
+fn compile_worker(jobs: Receiver<CompileJob>) {
+    while let Ok(job) = jobs.recv() {
+        let lowered = crate::compiler::LoweredBody {
+            func: job.func,
+            stack_usage: job.stack_usage,
+            deopts: job.deopts,
+        };
+        let outcome = match crate::compiler::compile_lowered(&*job.isa, lowered, false) {
+            Ok((raw, _disasm)) => CompileOutcome::Compiled(raw),
+            Err(error) => CompileOutcome::Failed(error),
+        };
+        if job.result.send(outcome).is_err() {
+            break;
+        }
+    }
+}
 
 /// The compiled entry-point ABI: `(frame, stack, vm) -> completion value`.
 ///
@@ -289,6 +383,16 @@ pub struct JitCache {
     /// above us — a body that deopts in a nested call rebuilds itself — so the
     /// `Rc` is dropped only at the next consult with nothing in flight.
     retired: Vec<Rc<Compiled>>,
+    /// Background compiler threads (spawned lazily on the first deferred
+    /// compile; empty when `SLAG_JIT_ASYNC=0` or in debug builds).
+    workers: Vec<Sender<CompileJob>>,
+    next_worker: usize,
+    /// How many background compiler threads to spawn.
+    async_workers: usize,
+    /// Whether a body may be deferred, and the step floor (`0` disables).
+    async_min_steps: usize,
+    /// Background compiles in flight, keyed by body pointer.
+    pending: HashMap<usize, PendingCompile>,
 }
 
 /// One cached body: the strong `Rc` (pins the body so its identity cannot
@@ -360,6 +464,7 @@ impl JitCache {
         // mode is a no-op outside a test build.
         #[cfg(test)]
         runtime::jit::force_eager_compilation_for_tests();
+        let workers = async_worker_count();
         Ok(Self {
             engine: JitEngine::new()?,
             helpers,
@@ -369,7 +474,21 @@ impl JitCache {
             evictions_since_decay: 0,
             opt_compiled: 0,
             retired: Vec::new(),
+            workers: Vec::new(),
+            next_worker: 0,
+            async_workers: workers,
+            async_min_steps: if workers == 0 { 0 } else { async_min_steps() },
+            pending: HashMap::new(),
         })
+    }
+
+    /// A cache that defers every body to a background worker, for the async
+    /// compile-path tests (production derives the worker count from the env).
+    #[cfg(test)]
+    pub(crate) fn with_async_for_tests(mut self, workers: usize) -> Self {
+        self.async_workers = workers;
+        self.async_min_steps = if workers == 0 { 0 } else { 1 };
+        self
     }
 
     /// Look up `body`'s compiled code, compiling on first use. Returns a
@@ -379,12 +498,36 @@ impl JitCache {
     /// JIT-compilable. `in_flight` is true while another compiled body is
     /// executing: its entry pointer must survive, so no eviction runs.
     pub fn lookup(&mut self, body: &Rc<CompiledBody>, in_flight: bool) -> *const JitCompiledInfo {
+        self.lookup_inner(body, in_flight, false)
+    }
+
+    /// [`JitCache::lookup`] with the runtime's defer flag: `defer` permits
+    /// handing a large per-step body's Cranelift pipeline to a worker thread,
+    /// returning the deferred sentinel ([`crate::compiler::deferred_info`])
+    /// until the code is installed. The synchronous `lookup` keeps tests and
+    /// callers that expect immediate code unchanged.
+    pub(crate) fn lookup_inner(
+        &mut self,
+        body: &Rc<CompiledBody>,
+        in_flight: bool,
+        defer: bool,
+    ) -> *const JitCompiledInfo {
         let key = Rc::as_ptr(body) as usize;
         self.clock = self.clock.wrapping_add(1);
         if !in_flight {
             // Nothing is executing compiled code, so no retired code can still
             // be on the native stack: the only safe point to free it.
             self.retired.clear();
+        }
+        // A background compile for this body is in flight: poll it. No entry
+        // exists for a pending body, so this runs before the hit path.
+        if let Some(poll) = self.poll_pending(key) {
+            return match poll {
+                PendingPoll::Running => crate::compiler::deferred_info(),
+                PendingPoll::Ready(pending, outcome) => {
+                    self.finish_deferred(key, pending, outcome, in_flight)
+                }
+            };
         }
         // A body whose code deopted since this entry was built is rebuilt: the
         // deopt means a speculation in that code was wrong, so re-running it
@@ -420,35 +563,201 @@ impl JitCache {
             entry.last_used = self.clock;
         } else {
             self.evict_if_needed(in_flight);
+            let allow_defer =
+                defer && self.async_min_steps > 0 && body.steps.len() >= self.async_min_steps;
             let started = std::time::Instant::now();
-            let (compiled, used_opt) = self.engine.compile_counted(body, &self.helpers);
-            if std::env::var("SLAG_JIT_COMPILE_MS").is_ok() {
-                // Diagnostic (`SLAG_JIT_COMPILE_MS`): what one body's compile
-                // costs, the number a re-specialization spends a second time.
-                eprintln!(
-                    "compile-ms\t{}\t{}\t{:.3}",
-                    body.body_site,
-                    body.steps.len(),
-                    started.elapsed().as_secs_f64() * 1e3
-                );
+            match self
+                .engine
+                .compile_attempt(body, &self.helpers, allow_defer)
+            {
+                crate::compiler::Attempt::Compiled(compiled, used_opt) => {
+                    if std::env::var("SLAG_JIT_COMPILE_MS").is_ok() {
+                        // Diagnostic (`SLAG_JIT_COMPILE_MS`): what one body's
+                        // compile costs, the number a re-specialization spends a
+                        // second time.
+                        eprintln!(
+                            "compile-ms\t{}\t{}\t{:.3}",
+                            body.body_site,
+                            body.steps.len(),
+                            started.elapsed().as_secs_f64() * 1e3
+                        );
+                    }
+                    if used_opt {
+                        self.opt_compiled += 1;
+                    }
+                    let compiled = compiled.map(Rc::new);
+                    self.entries.insert(
+                        key,
+                        Entry {
+                            body: body.clone(),
+                            compiled,
+                            last_used: self.clock,
+                            retries: body.deopt_retries.get(),
+                            respec: body.respec.get(),
+                        },
+                    );
+                }
+                crate::compiler::Attempt::Lowered(lowered) => {
+                    let lowered = *lowered;
+                    let lower_ms = started.elapsed().as_secs_f64() * 1e3;
+                    self.ensure_workers();
+                    if self.workers.is_empty() {
+                        // Spawning failed: compile here rather than keep a
+                        // half-built state (the lowered CLIF is re-derived).
+                        self.async_workers = 0;
+                        self.async_min_steps = 0;
+                        let compiled = self.engine.compile(body, &self.helpers).map(Rc::new);
+                        self.entries.insert(
+                            key,
+                            Entry {
+                                body: body.clone(),
+                                compiled,
+                                last_used: self.clock,
+                                retries: body.deopt_retries.get(),
+                                respec: body.respec.get(),
+                            },
+                        );
+                    } else {
+                        let (tx, rx) = mpsc::channel();
+                        let index = self.next_worker % self.workers.len();
+                        self.next_worker = self.next_worker.wrapping_add(1);
+                        let job = CompileJob {
+                            func: lowered.func,
+                            stack_usage: lowered.stack_usage,
+                            deopts: lowered.deopts,
+                            isa: self.engine.isa(),
+                            result: tx,
+                        };
+                        if self.workers[index].send(job).is_ok() {
+                            self.pending.insert(
+                                key,
+                                PendingCompile {
+                                    body: body.clone(),
+                                    result: rx,
+                                    retries: body.deopt_retries.get(),
+                                    respec: body.respec.get(),
+                                    lower_ms,
+                                },
+                            );
+                            return crate::compiler::deferred_info();
+                        }
+                        // The worker vanished: fall back to a synchronous
+                        // compile and stop deferring.
+                        self.workers.clear();
+                        self.async_workers = 0;
+                        self.async_min_steps = 0;
+                        let compiled = self.engine.compile(body, &self.helpers).map(Rc::new);
+                        self.entries.insert(
+                            key,
+                            Entry {
+                                body: body.clone(),
+                                compiled,
+                                last_used: self.clock,
+                                retries: body.deopt_retries.get(),
+                                respec: body.respec.get(),
+                            },
+                        );
+                    }
+                }
             }
-            if used_opt {
-                self.opt_compiled += 1;
-            }
-            let compiled = compiled.map(Rc::new);
-            self.entries.insert(
-                key,
-                Entry {
-                    body: body.clone(),
-                    compiled,
-                    last_used: self.clock,
-                    retries: body.deopt_retries.get(),
-                    respec: body.respec.get(),
-                },
-            );
         }
         let entry = &self.entries[&key];
         match &entry.compiled {
+            Some(compiled) => &compiled.info,
+            None => std::ptr::null(),
+        }
+    }
+
+    /// Spawn the background compiler threads on first need.
+    fn ensure_workers(&mut self) {
+        if !self.workers.is_empty() || self.async_workers == 0 {
+            return;
+        }
+        for index in 0..self.async_workers {
+            let (tx, rx) = mpsc::channel();
+            let spawned = std::thread::Builder::new()
+                .name(format!("slag-jit-compile-{index}"))
+                .spawn(move || compile_worker(rx));
+            match spawned {
+                Ok(_handle) => self.workers.push(tx),
+                Err(_) => break,
+            }
+        }
+        if self.workers.is_empty() {
+            self.async_workers = 0;
+            self.async_min_steps = 0;
+        }
+    }
+
+    /// Check a pending background compile without blocking: `None` when the body
+    /// has none, `Running` while the worker is still busy, `Ready` with the
+    /// completed result.
+    fn poll_pending(&mut self, key: usize) -> Option<PendingPoll> {
+        let state = match self.pending.get(&key)?.result.try_recv() {
+            Ok(outcome) => Ok(outcome),
+            Err(mpsc::TryRecvError::Empty) => Err(false),
+            Err(mpsc::TryRecvError::Disconnected) => Err(true),
+        };
+        match state {
+            Ok(outcome) => Some(PendingPoll::Ready(
+                self.pending.remove(&key).expect("pending entry"),
+                outcome,
+            )),
+            Err(false) => Some(PendingPoll::Running),
+            Err(true) => Some(PendingPoll::Ready(
+                self.pending.remove(&key).expect("pending entry"),
+                CompileOutcome::Failed("the compile worker exited".into()),
+            )),
+        }
+    }
+
+    /// Install a completed background compile as the body's cache entry.
+    fn finish_deferred(
+        &mut self,
+        key: usize,
+        pending: PendingCompile,
+        outcome: CompileOutcome,
+        in_flight: bool,
+    ) -> *const JitCompiledInfo {
+        let compiled = match outcome {
+            CompileOutcome::Compiled(raw) => {
+                if std::env::var("SLAG_JIT_COMPILE_MS").is_ok() {
+                    eprintln!(
+                        "compile-ms\t{}\t{}\t{:.3}",
+                        pending.body.body_site,
+                        pending.body.steps.len(),
+                        pending.lower_ms + raw.clif_ms
+                    );
+                }
+                if crate::compiler::breakdown_enabled() {
+                    eprintln!(
+                        "jit-breakdown stage=assemble site={} clif_ms={:.3} total_ms={:.3}",
+                        pending.body.body_site,
+                        raw.clif_ms,
+                        pending.lower_ms + raw.clif_ms
+                    );
+                }
+                crate::compiler::materialize(raw).map(Rc::new)
+            }
+            CompileOutcome::Failed(error) => {
+                if std::env::var("JIT_DUMP_CLIF").is_ok() {
+                    eprintln!("jit codegen error: {error}");
+                }
+                None
+            }
+        };
+        self.evict_if_needed(in_flight);
+        self.entries.insert(
+            key,
+            Entry {
+                body: pending.body.clone(),
+                compiled,
+                last_used: self.clock,
+                retries: pending.retries,
+                respec: pending.respec,
+            },
+        );
+        match &self.entries[&key].compiled {
             Some(compiled) => &compiled.info,
             None => std::ptr::null(),
         }
@@ -856,12 +1165,13 @@ unsafe extern "C" fn jit_cache_lookup(
     cache: *mut c_void,
     body: *const c_void,
     in_flight: bool,
+    defer: bool,
 ) -> *const c_void {
     // SAFETY: the runtime passes the pointer `install` returned and a live
     // `Rc<CompiledBody>` (the caller holds it for the call).
     let cache = unsafe { &mut *(cache as *mut JitCache) };
     let body = unsafe { &*(body as *const Rc<CompiledBody>) };
-    cache.lookup(body, in_flight) as *const c_void
+    cache.lookup_inner(body, in_flight, defer) as *const c_void
 }
 
 unsafe extern "C" fn jit_cache_drop(cache: *mut c_void) {
@@ -924,6 +1234,7 @@ mod tests {
             jit_info: std::cell::Cell::new(0),
             jit_calls: std::cell::Cell::new(0),
             jit_work: std::cell::Cell::new(0),
+            jit_deferred: std::cell::Cell::new(false),
             jit_evictions: std::cell::Cell::new(0),
             jit_used: std::cell::Cell::new(0),
             ident_names: Vec::new(),
@@ -2243,6 +2554,61 @@ mod tests {
         let info = unsafe { &*p1 };
         assert_eq!(info.stack_usage, 1, "one push above the entry stack");
         assert_ne!(info.entry, 0);
+    }
+
+    #[test]
+    fn cache_defers_a_body_to_a_worker_and_installs_the_result() {
+        let mut cache = JitCache::new(helpers_all())
+            .expect("isa")
+            .with_async_for_tests(1);
+        let body = std::rc::Rc::new(make_body(
+            vec![Step::Push(Value::Number(41.0)), Step::Return],
+            0,
+        ));
+        // The deferring lookup lowers the body and hands Cranelift to the
+        // worker: no entry exists yet, only the sentinel.
+        let first = cache.lookup_inner(&body, false, true);
+        assert_eq!(
+            first as usize,
+            runtime::jit::JIT_LOOKUP_DEFERRED,
+            "a deferred body reports the sentinel until the worker finishes"
+        );
+        assert_eq!(cache.compiled_count(), 0);
+        let mut info = first;
+        for _ in 0..10_000 {
+            if info as usize != runtime::jit::JIT_LOOKUP_DEFERRED {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            info = cache.lookup_inner(&body, false, true);
+        }
+        assert!(
+            info as usize != runtime::jit::JIT_LOOKUP_DEFERRED,
+            "the worker must answer within the poll budget"
+        );
+        assert!(
+            !info.is_null(),
+            "the deferred compile installs a usable entry"
+        );
+        // SAFETY: the entry is installed and the cache is under capacity.
+        let info = unsafe { &*info };
+        assert_ne!(info.entry, 0);
+        assert_eq!(info.stack_usage, 1);
+    }
+
+    #[test]
+    fn cache_lookup_without_defer_compiles_synchronously() {
+        let mut cache = JitCache::new(helpers_all())
+            .expect("isa")
+            .with_async_for_tests(1);
+        let body = std::rc::Rc::new(make_body(
+            vec![Step::Push(Value::Number(1.0)), Step::Return],
+            0,
+        ));
+        let ptr = cache.lookup_inner(&body, false, false);
+        assert!(!ptr.is_null(), "a non-deferring lookup compiles here");
+        assert_ne!(ptr as usize, runtime::jit::JIT_LOOKUP_DEFERRED);
+        assert_eq!(cache.compiled_count(), 1);
     }
 
     #[test]

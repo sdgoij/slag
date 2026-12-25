@@ -99,6 +99,19 @@ Each of these has a section in the file named; none is guessable from the code.
   (`opt-tier.md` §40): storing `track_work` on `Vm` regressed `--jitless` 6.5%;
   a script body with a loop is the only unbudgeted first-consult compile, and
   a one-shot loop body gets the bounded `SLAG_JIT_EAGER_MS` budget.
+- **Per-step compiles run on background workers, so a lookup can return a
+  sentinel** (`JitCache::lookup_inner`): when the runtime's `defer` flag is set
+  (cleared for eager and script-loop compiles) and the body is at least
+  `SLAG_JIT_ASYNC_MIN` steps, the cache lowers the body to CLIF on the main
+  thread and hands Cranelift's pipeline (`compiler::compile_lowered`) to a
+  worker; until the worker answers, `lookup` returns
+  `runtime::jit::JIT_LOOKUP_DEFERRED` and the runtime interprets the body and
+  reconsults on the next call (`CompiledBody::jit_deferred` keeps the
+  `jit-compile` diagnostic logged once). The optimizing tier and
+  `JIT_DUMP_CLIF` runs stay synchronous; `SLAG_JIT_ASYNC=0` and
+  `SLAG_JIT_WORKERS` are the A/B seam. The worker touches only the CLIF
+  function and the shared `TargetIsa` — never the interner, the GC heap or the
+  body — and `ExecutableCode::new` still runs on the main thread.
 - **A probe that never hits is indistinguishable from a fast one**
   (`member-reads.md` §35.1): check the table pointer *and* the slot arithmetic
   against the runtime's index function before touching the gates.

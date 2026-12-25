@@ -127,6 +127,12 @@ impl JitEngine {
         })
     }
 
+    /// The shared target ISA, for a worker thread running Cranelift's pipeline
+    /// on a [`LoweredBody`] (`JitCache`'s background compiler).
+    pub(crate) fn isa(&self) -> Arc<dyn TargetIsa> {
+        self.isa.clone()
+    }
+
     /// Whether this body compiles in the register (per-step) tier by shape.
     /// `false` when the gate is disabled, so the opt-tier tests always lower
     /// through the optimizing tier.
@@ -205,6 +211,23 @@ impl JitEngine {
         body: &CompiledBody,
         helpers: &JitHelpers,
     ) -> (Option<Compiled>, bool) {
+        match self.compile_attempt(body, helpers, false) {
+            Attempt::Compiled(compiled, used_opt) => (compiled, used_opt),
+            Attempt::Lowered(_) => unreachable!("defer requested only by the cache"),
+        }
+    }
+
+    /// Compile `body`, or — when `allow_defer` is set and the body takes the
+    /// per-step tier — stop after lowering it to CLIF so the caller can run
+    /// Cranelift's pipeline on a worker thread (`JitCache`). The optimizing
+    /// tier and the diagnostics that dump a CLIF function are always compiled
+    /// here.
+    pub(crate) fn compile_attempt(
+        &self,
+        body: &CompiledBody,
+        helpers: &JitHelpers,
+        allow_defer: bool,
+    ) -> Attempt {
         CURRENT_BODY_SITE.store(body.body_site, std::sync::atomic::Ordering::Relaxed);
         // The optimizing tier (I1): a body the lift accepts is lowered from the
         // SSA IR instead of the per-step pass. Gated by `SLAG_OPT`; a body the
@@ -354,7 +377,7 @@ impl JitEngine {
                     }
                     if verified {
                         match crate::opt_lower::compile(&*self.isa, &ir, helpers, body.max_stack) {
-                            Some(compiled) => return (Some(compiled), true),
+                            Some(compiled) => return Attempt::Compiled(Some(compiled), true),
                             None => {
                                 if dump_wanted() {
                                     eprintln!("opt lower declined ({} steps)", body.steps.len());
@@ -399,21 +422,56 @@ impl JitEngine {
             if dump_wanted() {
                 eprintln!("jit bail: {reason:?} ({} steps)", body.steps.len());
             }
-            return (None, false);
+            return Attempt::Compiled(None, false);
         }
-        (
-            assemble(
-                &*self.isa,
+        // A conservative over-approximation: the Stage O diagnostic can make
+        // any body deopt when it names a step, and a deopt-bearing body must
+        // not be inlined by a compiled caller.
+        let deopts = JIT_DEOPT_PROBE.load(std::sync::atomic::Ordering::Relaxed) >= 0;
+        if allow_defer && !dump_wanted() {
+            return Attempt::Lowered(Box::new(LoweredBody {
                 func,
-                body.max_stack,
-                // A conservative over-approximation: the Stage O diagnostic can make
-                // any body deopt when it names a step, and a deopt-bearing body must
-                // not be inlined by a compiled caller.
-                JIT_DEOPT_PROBE.load(std::sync::atomic::Ordering::Relaxed) >= 0,
-            ),
-            false,
-        )
+                stack_usage: body.max_stack,
+                deopts,
+            }));
+        }
+        Attempt::Compiled(assemble(&*self.isa, func, body.max_stack, deopts), false)
     }
+}
+
+/// What [`JitEngine::compile_attempt`] produced: finished code, or a per-step
+/// body lowered to CLIF whose Cranelift pipeline has not run yet.
+pub(crate) enum Attempt {
+    Compiled(Option<Compiled>, bool),
+    Lowered(Box<LoweredBody>),
+}
+
+/// A per-step body lowered to CLIF, ready for Cranelift's pipeline off the main
+/// thread ([`compile_lowered`]). Contains no GC handles and no borrows of the
+/// body: the CLIF is built on the main thread and the worker only sees integer
+/// constants, helper addresses and the shared `TargetIsa`.
+pub(crate) struct LoweredBody {
+    pub(crate) func: Function,
+    pub(crate) stack_usage: usize,
+    pub(crate) deopts: bool,
+}
+
+/// The machine code Cranelift produced for a [`LoweredBody`], plus the metadata
+/// needed to materialize a [`Compiled`] on the thread that owns the cache.
+pub(crate) struct RawCompiled {
+    pub(crate) code: Vec<u8>,
+    pub(crate) stack_usage: usize,
+    pub(crate) deopts: bool,
+    pub(crate) maps: Vec<crate::StackMap>,
+    /// Cranelift's own pipeline time (the `clif_ms` of the breakdown line).
+    pub(crate) clif_ms: f64,
+}
+
+/// Sentinel pointer a lookup returns while a body's background compile is in
+/// flight: the runtime runs the interpreter and reconsults on a later call.
+/// Mirrors `runtime::jit::JIT_LOOKUP_DEFERRED`.
+pub(crate) fn deferred_info() -> *const crate::JitCompiledInfo {
+    std::ptr::without_provenance(runtime::jit::JIT_LOOKUP_DEFERRED)
 }
 
 /// Whether a body's shape favours the per-step register tier over the
@@ -594,48 +652,26 @@ fn site_wanted() -> bool {
     }
 }
 
-/// Assemble a lowered CLIF function into executable code. Shared by the
-/// per-step lowerer and the optimizing tier's `opt_lower` so both hand the
-/// runtime an identical `Compiled`. `deopts` records whether the code can
-/// return `DISPATCH_DEOPT` (see [`crate::JitCompiledInfo::deopts`]).
-pub(crate) fn assemble(
+/// Run Cranelift's pipeline over a lowered CLIF function and copy out the
+/// machine code and user stack maps. This is the expensive part of a compile
+/// (98-99% per the E1 audit) and touches nothing but the CLIF function and the
+/// shared ISA, so the cache may run it on a worker thread. `disasm` also
+/// captures the disassembly for `JIT_DUMP_CLIF`.
+pub(crate) fn compile_lowered(
     isa: &dyn TargetIsa,
-    func: Function,
-    stack_usage: usize,
-    deopts: bool,
-) -> Option<Compiled> {
-    let dump = dump_wanted();
-    if dump {
-        eprintln!(
-            "--- site {} ---\n{} \n",
-            CURRENT_BODY_SITE.load(std::sync::atomic::Ordering::Relaxed),
-            func.display()
-        );
-    }
-    let total_start = std::time::Instant::now();
-    let mut ctx = Context::for_function(func);
-    if dump {
+    lowered: LoweredBody,
+    disasm: bool,
+) -> Result<(RawCompiled, Option<String>), String> {
+    let mut ctx = Context::for_function(lowered.func);
+    if disasm {
         ctx.set_disasm(true);
     }
-    // Unlike the `Unsupported` bail above, a Cranelift rejection (a verifier
-    // error, a codegen failure) is not a step the compiler chose to skip — it
-    // is a bug in the emit — so surface it under the same debug switch instead
-    // of swallowing it into the `None` fallback.
     let compile_start = std::time::Instant::now();
-    let compiled = match ctx.compile(isa, &mut ControlPlane::default()) {
-        Ok(compiled) => compiled,
-        Err(error) => {
-            if dump {
-                eprintln!("jit codegen error: {error:?}");
-            }
-            return None;
-        }
-    };
+    let compiled = ctx
+        .compile(isa, &mut ControlPlane::default())
+        .map_err(|error| format!("{error:?}"))?;
     let clif_ms = compile_start.elapsed().as_secs_f64() * 1e3;
-    if dump && let Some(disasm) = compiled.vcode.as_ref() {
-        eprintln!("--- disasm ---\n{disasm}");
-    }
-    let code = ExecutableCode::new(compiled.code_buffer()).ok()?;
+    let disasm_text = compiled.vcode.as_ref().map(|text| text.to_string());
     // C2: the user stack maps Cranelift finalized for this body, keyed by the
     // safepoint's code offset and already resolved to SP-relative offsets. A
     // lowering that spills a live GC reference attaches an entry with
@@ -656,20 +692,86 @@ pub(crate) fn assemble(
                 .collect(),
         })
         .collect::<Vec<_>>();
-    if runtime::diag::enabled(runtime::diag::Channel::StackMap) {
-        for map in &maps {
-            runtime::diag!(StackMap, "{:x}: {:?}", map.offset, map.entries);
-        }
-    }
+    let raw = RawCompiled {
+        code: compiled.code_buffer().to_vec(),
+        stack_usage: lowered.stack_usage,
+        deopts: lowered.deopts,
+        maps,
+        clif_ms,
+    };
+    Ok((raw, disasm_text))
+}
+
+/// Copy compiled code into executable memory and build its metadata.
+pub(crate) fn materialize(raw: RawCompiled) -> Option<Compiled> {
+    let code = ExecutableCode::new(&raw.code).ok()?;
     // SAFETY: the allocation outlives the cast and is executable; a data
     // pointer to a fn pointer is a plain integer cast on every supported
     // target (no trampolines).
     let entry: JitEntry = unsafe { std::mem::transmute(code.as_ptr()) };
     let info = crate::JitCompiledInfo {
         entry: entry as usize,
-        stack_usage,
-        deopts,
+        stack_usage: raw.stack_usage,
+        deopts: raw.deopts,
     };
+    Some(Compiled {
+        code,
+        info,
+        maps: raw.maps,
+    })
+}
+
+/// Assemble a lowered CLIF function into executable code. Shared by the
+/// per-step lowerer and the optimizing tier's `opt_lower` so both hand the
+/// runtime an identical `Compiled`. `deopts` records whether the code can
+/// return `DISPATCH_DEOPT` (see [`crate::JitCompiledInfo::deopts`]).
+pub(crate) fn assemble(
+    isa: &dyn TargetIsa,
+    func: Function,
+    stack_usage: usize,
+    deopts: bool,
+) -> Option<Compiled> {
+    let dump = dump_wanted();
+    if dump {
+        eprintln!(
+            "--- site {} ---\n{} \n",
+            CURRENT_BODY_SITE.load(std::sync::atomic::Ordering::Relaxed),
+            func.display()
+        );
+    }
+    let total_start = std::time::Instant::now();
+    let compile_start = std::time::Instant::now();
+    let (raw, disasm) = match compile_lowered(
+        isa,
+        LoweredBody {
+            func,
+            stack_usage,
+            deopts,
+        },
+        dump,
+    ) {
+        Ok(result) => result,
+        Err(error) => {
+            // Unlike the `Unsupported` bail above, a Cranelift rejection (a
+            // verifier error, a codegen failure) is not a step the compiler
+            // chose to skip — it is a bug in the emit — so surface it under
+            // the same debug switch instead of swallowing it.
+            if dump {
+                eprintln!("jit codegen error: {error}");
+            }
+            return None;
+        }
+    };
+    let clif_ms = compile_start.elapsed().as_secs_f64() * 1e3;
+    if dump && let Some(disasm) = disasm {
+        eprintln!("--- disasm ---\n{disasm}");
+    }
+    if runtime::diag::enabled(runtime::diag::Channel::StackMap) {
+        for map in &raw.maps {
+            runtime::diag!(StackMap, "{:x}: {:?}", map.offset, map.entries);
+        }
+    }
+    let compiled = materialize(raw)?;
     if breakdown_enabled() {
         eprintln!(
             "jit-breakdown stage=assemble site={} clif_ms={:.3} total_ms={:.3}",
@@ -678,7 +780,7 @@ pub(crate) fn assemble(
             total_start.elapsed().as_secs_f64() * 1e3
         );
     }
-    Some(Compiled { code, info, maps })
+    Some(compiled)
 }
 
 /// The C ABI for the host platform: the JIT entry and the slow-path helpers

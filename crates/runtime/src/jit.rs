@@ -77,6 +77,12 @@ pub struct JitCompiledInfo {
     pub deopts: bool,
 }
 
+/// The `lookup` hook's sentinel return: the body's compile was handed to a
+/// background worker and has not finished yet. `lookup_info` treats it like a
+/// miss (the interpreter runs the body and reconsults on a later call) without
+/// marking the body non-compilable.
+pub const JIT_LOOKUP_DEFERRED: usize = usize::MAX;
+
 /// The registry the `jit` crate populates (see `jit::install`).
 #[derive(Clone, Copy)]
 pub struct JitHook {
@@ -85,12 +91,16 @@ pub struct JitHook {
     /// Look up (and compile on first use) a body. `body` points at the
     /// caller's `Rc<CompiledBody>`; `in_flight` is true while another
     /// compiled body is executing, so the cache must not evict (a running
-    /// frame's entry pointer stays live). Returns a `JitCompiledInfo`
-    /// pointer, or null when the body is not JIT-compilable.
+    /// frame's entry pointer stays live); `defer` allows the cache to compile
+    /// a large per-step body on a worker thread and return
+    /// [`JIT_LOOKUP_DEFERRED`] until it is ready. Returns a `JitCompiledInfo`
+    /// pointer, the deferred sentinel, or null when the body is not
+    /// JIT-compilable.
     pub lookup: unsafe extern "C" fn(
         cache: *mut c_void,
         body: *const c_void,
         in_flight: bool,
+        defer: bool,
     ) -> *const c_void,
     /// Free the cache (called by the Agent's drop).
     pub drop_cache: unsafe extern "C" fn(cache: *mut c_void),
@@ -9186,8 +9196,11 @@ pub(crate) fn lookup_info(
             return std::ptr::null();
         }
         // SAFETY: `hook.cache` is the installed cache and `ir` is alive for
-        // the call.
-        if matches!(jit_stats_level(), 2 | 3) {
+        // the call. A body whose compile is already deferred must not log a
+        // fresh `jit-compile` line on every poll; the per-compile line is
+        // emitted once, at the consult that launches the compile.
+        let log_launch = matches!(jit_stats_level(), 2 | 3) && !ir.jit_deferred.get();
+        if log_launch {
             eprintln!(
                 "jit-compile site={} label={} steps={} work={} calls={} loop={} script={}",
                 ir.body_site,
@@ -9200,16 +9213,23 @@ pub(crate) fn lookup_info(
             );
         }
         let started = eager.then(std::time::Instant::now);
+        let defer = !eager && !(ir.is_script && ir.has_loop);
         let ptr = unsafe {
             (hook.lookup)(
                 hook.cache,
                 ir as *const std::rc::Rc<CompiledBody> as *const std::os::raw::c_void,
                 in_flight,
+                defer,
             )
         };
         if let Some(started) = started {
             note_eager_compile(started.elapsed().as_nanos() as u64);
         }
+        if ptr as usize == JIT_LOOKUP_DEFERRED {
+            ir.jit_deferred.set(true);
+            return std::ptr::null();
+        }
+        ir.jit_deferred.set(false);
         if ptr.is_null() {
             record_refused();
             ir.jit_info.set(1);
@@ -10299,6 +10319,7 @@ mod tests {
         _cache: *mut c_void,
         _body: *const c_void,
         _in_flight: bool,
+        _defer: bool,
     ) -> *const c_void {
         FAKE_LOOKUP_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         FAKE_INFO as *const c_void
@@ -10308,6 +10329,7 @@ mod tests {
         _cache: *mut c_void,
         _body: *const c_void,
         _in_flight: bool,
+        _defer: bool,
     ) -> *const c_void {
         FAKE_LOOP_LOOKUP_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         FAKE_INFO as *const c_void
@@ -10317,6 +10339,7 @@ mod tests {
         _cache: *mut c_void,
         _body: *const c_void,
         _in_flight: bool,
+        _defer: bool,
     ) -> *const c_void {
         FAKE_CAP_LOOKUP_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         FAKE_INFO as *const c_void
@@ -10326,6 +10349,7 @@ mod tests {
         _cache: *mut c_void,
         _body: *const c_void,
         _in_flight: bool,
+        _defer: bool,
     ) -> *const c_void {
         FAKE_EVICT_LOOKUP_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         FAKE_INFO as *const c_void
@@ -10366,6 +10390,7 @@ mod tests {
             jit_info: std::cell::Cell::new(0),
             jit_calls: std::cell::Cell::new(0),
             jit_work: std::cell::Cell::new(0),
+            jit_deferred: std::cell::Cell::new(false),
             jit_evictions: std::cell::Cell::new(0),
             jit_used: std::cell::Cell::new(0),
             ident_names: Vec::new(),
