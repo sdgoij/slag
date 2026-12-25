@@ -3259,13 +3259,11 @@ impl Vm {
                             .running_context()?
                             .function
                             .unwrap_or(Value::Undefined);
-                        let formals: Vec<JsString> =
-                            formals.iter().map(|id| crux::lookup(*id)).collect();
-                        crate::function::create_mapped_arguments_object(
+                        crate::function::create_mapped_arguments_object_atoms(
                             agent,
                             func,
                             &self.call_args,
-                            &formals,
+                            formals,
                             self.lexical_env,
                         )?
                     }

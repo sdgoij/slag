@@ -11903,7 +11903,7 @@ impl Vm {
                 // original argument region intact.
                 if let ValueKind::Object(obj) = arg_array.kind()
                     && let crux::object::ObjectKind::Arguments(slots) = &obj.kind
-                    && slots.parameter_map.is_none()
+                    && slots.bindings.is_empty()
                     && let Some(read) = obj.arguments_fast_read()
                 {
                     let mut roots = crux::heap::RootScope::new();

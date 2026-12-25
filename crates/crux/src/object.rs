@@ -972,28 +972,93 @@ pub enum ObjectKind {
     Host(std::rc::Rc<crate::host::HostObject>),
 }
 
-/// The [[ParameterMap]] of an arguments exotic object (spec 10.4.4): an
-/// ordinary object holding accessor properties that read/write the mapped
-/// formal parameter bindings. `env` roots the environment the accessors
-/// read from — it is not a language value, so it rides along as an opaque
-/// GC edge (GC-2: the accessor closures capture the environment handle
-/// directly; the object keeps the box alive). `formals` is the parameter
-/// list the map was built from, kept because a mapped accessor's name lives
-/// only inside its closure: the map's keys are indices, so nothing else here
-/// can say which binding an entry reads, and a snapshot has to write that
-/// name.
+/// One live parameter mapping of a mapped arguments exotic object (spec
+/// 10.4.4): the arguments index aliases the named formal parameter binding.
+#[derive(Clone, Debug)]
+pub struct ArgumentBinding {
+    /// The arguments index that aliases the formal parameter.
+    pub index: u32,
+    /// The formal parameter's name in the parameter environment.
+    pub name: crate::string::JsString,
+}
+
+/// The [[ParameterMap]] of an arguments exotic object (spec 10.4.4): the live
+/// index -> formal parameter bindings. `env` is the parameter environment the
+/// bindings read from — it is not a language value, so it rides along as an
+/// opaque GC edge. The runtime supplies the read/write hooks that access the
+/// environment bindings, because crux cannot name its `EnvRecord`.
 #[derive(Clone)]
 pub struct ArgumentsSlots {
-    /// Present only when at least one index maps a formal parameter binding;
-    /// a sloppy arguments object whose formals map nothing (a zero-formal
-    /// wrapper, or more formals than arguments passed) keeps `None` and pays
-    /// no parameter-map lookup on every property operation.
-    pub parameter_map: Option<Handle<JsObject>>,
+    /// Live index -> parameter bindings in ascending index order. Empty when
+    /// nothing maps (unmapped form, or every mapping detached / no passed
+    /// argument matches a formal).
+    pub bindings: Vec<ArgumentBinding>,
     /// Whether this is the mapped (sloppy simple-parameter) arguments form,
     /// independent of whether any index currently maps a formal.
     pub mapped: bool,
     pub env: Option<crate::heap::GcAny>,
-    pub formals: Vec<crate::string::JsString>,
+}
+
+/// Whether a mapped arguments index can read a formal parameter binding.
+pub type MappedBindingGet = fn(crate::heap::GcAny, &JsString) -> Result<Value, JsError>;
+
+/// Whether a mapped arguments index can write a formal parameter binding.
+pub type MappedBindingSet = fn(crate::heap::GcAny, &JsString, Value) -> Result<(), JsError>;
+
+static MAPPED_BINDING_GET: std::sync::OnceLock<MappedBindingGet> = std::sync::OnceLock::new();
+static MAPPED_BINDING_SET: std::sync::OnceLock<MappedBindingSet> = std::sync::OnceLock::new();
+
+/// Install the runtime's parameter-environment binding accessors. The first
+/// call wins; a later call is ignored, like `install_ecma_hook`.
+pub fn install_mapped_argument_hooks(get: MappedBindingGet, set: MappedBindingSet) {
+    let _ = MAPPED_BINDING_GET.set(get);
+    let _ = MAPPED_BINDING_SET.set(set);
+}
+
+fn mapped_binding_get(slots: &ArgumentsSlots, binding: &ArgumentBinding) -> Result<Value, JsError> {
+    let env = slots.env.ok_or_else(|| {
+        JsError::new(
+            ErrorKind::TypeError,
+            "mapped arguments binding has no parameter environment".into(),
+        )
+    })?;
+    let get = *MAPPED_BINDING_GET.get().ok_or_else(|| {
+        JsError::new(
+            ErrorKind::TypeError,
+            "mapped arguments require the runtime's binding hooks".into(),
+        )
+    })?;
+    get(env, &binding.name)
+}
+
+fn mapped_binding_set(
+    slots: &ArgumentsSlots,
+    binding: &ArgumentBinding,
+    value: Value,
+) -> Result<(), JsError> {
+    let env = slots.env.ok_or_else(|| {
+        JsError::new(
+            ErrorKind::TypeError,
+            "mapped arguments binding has no parameter environment".into(),
+        )
+    })?;
+    let set = *MAPPED_BINDING_SET.get().ok_or_else(|| {
+        JsError::new(
+            ErrorKind::TypeError,
+            "mapped arguments require the runtime's binding hooks".into(),
+        )
+    })?;
+    set(env, &binding.name, value)
+}
+
+/// A rooting adapter for an erased environment edge: `RootScope::root` needs a
+/// `Trace` value, and `GcAny` is already an erased box rather than a typed one.
+struct ErasedEdge(crate::heap::GcAny);
+
+impl Trace for ErasedEdge {
+    fn trace(&self, visit: &mut dyn FnMut(GcAny)) {
+        visit(self.0);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1024,15 +1089,27 @@ impl ArgumentsSlots {
     pub fn is_mapped(&self) -> bool {
         self.mapped
     }
+
+    /// The live parameter binding for `key`, if one maps.
+    pub fn binding_for(&self, key: &PropertyKey) -> Option<&ArgumentBinding> {
+        self.bindings
+            .iter()
+            .find(|binding| *key == PropertyKey::from_index(binding.index as u64))
+    }
+
+    /// Detach the mapping for `key`, if one is present.
+    pub fn detach_binding(&mut self, key: &PropertyKey) {
+        self.bindings
+            .retain(|binding| *key != PropertyKey::from_index(binding.index as u64));
+    }
 }
 
 impl std::fmt::Debug for ArgumentsSlots {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ArgumentsSlots")
-            .field("parameter_map", &self.parameter_map.is_some())
+            .field("bindings", &self.bindings)
             .field("mapped", &self.mapped)
             .field("env", &self.env.is_some())
-            .field("formals", &self.formals)
             .finish()
     }
 }
@@ -1075,17 +1152,14 @@ pub struct ModuleNamespaceSlots {
 
 impl Trace for ArgumentsSlots {
     fn trace(&self, visit: &mut dyn FnMut(GcAny)) {
-        if let Some(parameter_map) = &self.parameter_map {
-            parameter_map.trace(visit);
-        }
         if let Some(env) = &self.env {
             visit(*env);
         }
         // A formal name is a `JsString`, which is a rope rather than a leaf
         // when it was built by concatenation, so its own edges have to be
         // traced like any other string's.
-        for formal in &self.formals {
-            formal.trace(visit);
+        for binding in &self.bindings {
+            binding.name.trace(visit);
         }
     }
 }
@@ -3149,58 +3223,105 @@ impl JsObject {
         Ok(object)
     }
 
-    /// CreateMappedArgumentsObject (spec 10.4.4.2). `make_getter`/`make_setter`
-    /// build the native functions that read/write a formal parameter binding
-    /// (MakeArgGetter/MakeArgSetter); the runtime supplies closures over the
-    /// parameter environment at call time (Phase 7).
+    /// CreateMappedArgumentsObject (spec 10.4.4.2). The bindings are resolved
+    /// from the formal parameter list and the passed arguments; the runtime
+    /// supplies the parameter environment the bindings alias.
     pub fn mapped_arguments_object_create(
         prototype: Option<Handle<JsObject>>,
         func: Value,
         formals: &[JsString],
         args: &[Value],
-        make_getter: impl Fn(&JsString) -> Value,
-        make_setter: impl Fn(&JsString) -> Value,
+        env: Option<crate::heap::GcAny>,
     ) -> Result<Handle<JsObject>, JsError> {
-        // spec 10.4.4.2 steps 18-24: the parameter map; the last parameter of a
-        // duplicated name wins the mapping, and only passed arguments map.
-        // Resolve the entries before allocating: a mapped arguments object
-        // whose formals map nothing needs no parameter-map object at all.
-        let mut mapped_names: Vec<JsString> = Vec::new();
-        let mut mapped_entries: Vec<(usize, &JsString)> = Vec::new();
-        let mut index = formals.len() as isize - 1;
-        while index >= 0 {
-            let name = &formals[index as usize];
-            if !mapped_names.contains(name) {
-                mapped_names.push(name.clone());
-                if (index as usize) < args.len() {
-                    mapped_entries.push((index as usize, name));
-                }
+        // spec 10.4.4.2 steps 18-24: the last parameter of a duplicated name
+        // wins the mapping, and only passed arguments map.
+        let mut seen: Vec<&JsString> = Vec::new();
+        let mut bindings: Vec<ArgumentBinding> = Vec::new();
+        for index in (0..formals.len()).rev() {
+            let name = &formals[index];
+            if seen.contains(&name) {
+                continue;
             }
-            index -= 1;
+            seen.push(name);
+            if index < args.len() {
+                bindings.push(ArgumentBinding {
+                    index: index as u32,
+                    name: name.clone(),
+                });
+            }
         }
-        // `map` lives inside the arguments object's slots only after the object
-        // is built, and that construction resolves the canonical empty map (a
-        // GC allocation); the object itself is then a bare handle across the
-        // getter/setter creation and the property defines.
+        // The scan runs backwards; the bindings stay in ascending index order.
+        bindings.reverse();
+        Self::mapped_arguments_object_build(prototype, func, bindings, args, env)
+    }
+
+    /// CreateMappedArgumentsObject from interned formal names (the compiled
+    /// call sites carry atoms); the duplicate-name rule matches
+    /// [`Self::mapped_arguments_object_create`].
+    pub fn mapped_arguments_object_create_atoms(
+        prototype: Option<Handle<JsObject>>,
+        func: Value,
+        formals: &[AtomId],
+        args: &[Value],
+        env: Option<crate::heap::GcAny>,
+    ) -> Result<Handle<JsObject>, JsError> {
+        let mut seen: Vec<AtomId> = Vec::new();
+        let mut bindings: Vec<ArgumentBinding> = Vec::new();
+        for index in (0..formals.len()).rev() {
+            let atom = formals[index];
+            if seen.contains(&atom) {
+                continue;
+            }
+            seen.push(atom);
+            if index < args.len() {
+                bindings.push(ArgumentBinding {
+                    index: index as u32,
+                    name: lookup(atom),
+                });
+            }
+        }
+        bindings.reverse();
+        Self::mapped_arguments_object_build(prototype, func, bindings, args, env)
+    }
+
+    /// Rebuild a mapped arguments object whose live bindings a snapshot
+    /// recorded.
+    pub fn mapped_arguments_object_restore(
+        prototype: Option<Handle<JsObject>>,
+        func: Value,
+        bindings: &[ArgumentBinding],
+        args: &[Value],
+        env: Option<crate::heap::GcAny>,
+    ) -> Result<Handle<JsObject>, JsError> {
+        Self::mapped_arguments_object_build(prototype, func, bindings.to_vec(), args, env)
+    }
+
+    fn mapped_arguments_object_build(
+        prototype: Option<Handle<JsObject>>,
+        func: Value,
+        bindings: Vec<ArgumentBinding>,
+        args: &[Value],
+        env: Option<GcAny>,
+    ) -> Result<Handle<JsObject>, JsError> {
+        // `env` is an opaque GC edge no language value reaches, so root it
+        // across the construction; the slots box keeps it alive afterwards.
         let mut roots = crate::heap::RootScope::new();
         if let Some(prototype) = prototype {
             roots.root_box(prototype);
         }
         roots.root_value(func);
-        let map = if mapped_entries.is_empty() {
-            None
-        } else {
-            let map = JsObject::ordinary_object_create(None);
-            roots.root_box(map);
-            Some(map)
-        };
+        if let Some(env) = env {
+            roots.root(&ErasedEdge(env));
+        }
         let slots_handle = Handle::new(ArgumentsSlots {
-            parameter_map: map,
+            bindings: Vec::new(),
             mapped: true,
-            env: None,
-            formals: formals.to_vec(),
+            env,
         });
         roots.root_box(slots_handle);
+        for binding in &bindings {
+            roots.root(&binding.name);
+        }
         let obj = Handle::new(Self {
             id: next_object_id(),
             kind: ObjectKind::Arguments(slots_handle),
@@ -3225,9 +3346,9 @@ impl JsObject {
         Self::link_self_handle(&obj);
         roots.root_box(obj);
         // spec steps 15-16 (index properties, length) and step 26 (the mapped
-        // `callee` data property). The object is fresh and the parameter map
-        // has no entries yet, so these defines skip the [[DefineOwnProperty]]
-        // mapping hooks.
+        // `callee` data property). The object is fresh and its own table has
+        // no keys yet, so these defines skip the [[DefineOwnProperty]] mapping
+        // hooks.
         if !obj.adopt_arguments_fields(args, func) {
             for (index, value) in args.iter().enumerate() {
                 let key = PropertyKey::from_index(index as u64);
@@ -3268,29 +3389,11 @@ impl JsObject {
                 )?;
             }
         }
-        // spec steps 18-24: the parameter map is populated after every
-        // object-level property define, so it has no entries while those
-        // define (the fresh-define contract requires an unmapped key).
-        if let Some(map) = map.as_ref() {
-            for (index, name) in mapped_entries.iter() {
-                let name: &JsString = name;
-                let getter = make_getter(name);
-                roots.root_value(getter);
-                let setter = make_setter(name);
-                roots.root_value(setter);
-                map.define_property_key(
-                    &PropertyKey::from_index(*index as u64),
-                    &PropertyDescriptor {
-                        value: None,
-                        writable: None,
-                        get: Some(getter),
-                        set: Some(setter),
-                        enumerable: Some(false),
-                        configurable: Some(true),
-                    },
-                )?;
-            }
-        }
+        // The mappings are installed after the object-level defines: while the
+        // fresh-define path runs the object has no mappings yet (the spec
+        // creates the index properties before the parameter map is populated).
+        let mut slots = slots_handle;
+        slots.bindings = bindings;
         Ok(obj)
     }
 
@@ -3309,10 +3412,9 @@ impl JsObject {
         }
         roots.root_value(thrower);
         let slots_handle = Handle::new(ArgumentsSlots {
-            parameter_map: None,
+            bindings: Vec::new(),
             mapped: false,
             env: None,
-            formals: Vec::new(),
         });
         roots.root_box(slots_handle);
         let obj = Handle::new(Self {
@@ -3379,15 +3481,15 @@ impl JsObject {
     }
 
     /// Validate the canonical index storage of an arguments object with no
-    /// parameter map and return its readable index count and the storage those
-    /// values live in. A mapped parameter map, a deleted or redefined index,
-    /// an added or reordered descriptor, a hole, or a non-writable length
-    /// declines so the caller takes the spec [[Get]] path.
+    /// live parameter bindings and return its readable index count and the
+    /// storage those values live in. A mapped binding, a deleted or redefined
+    /// index, an added or reordered descriptor, a hole, or a non-writable
+    /// length declines so the caller takes the spec [[Get]] path.
     fn arguments_fast_state(&self) -> Option<(usize, ArgumentsFastStorage)> {
         let ObjectKind::Arguments(slots) = &self.kind else {
             return None;
         };
-        if slots.parameter_map.is_some() {
+        if !slots.bindings.is_empty() {
             return None;
         }
         let map = self.map.get()?;
@@ -3811,11 +3913,9 @@ impl JsObject {
                     return Ok(None);
                 };
                 // spec 10.4.4.1 steps 3-6: mapped index properties reflect the
-                // current parameter binding through the map's getter.
-                if let Some(map) = slots.parameter_map.as_ref()
-                    && map.has_own_property_key(key)?
-                {
-                    let value = map.get_key(key)?;
+                // current parameter binding.
+                if let Some(binding) = slots.binding_for(key) {
+                    let value = mapped_binding_get(slots, binding)?;
                     return match property.kind {
                         PropertyKind::Data { writable, .. } => Ok(Some(Property::data(
                             value,
@@ -4659,11 +4759,11 @@ impl JsObject {
         {
             return Ok(value);
         }
-        // The arguments exotic without a parameter map has no [[Get]] hook
+        // The arguments exotic with no mapped bindings has no [[Get]] hook
         // beyond the ordinary own property; serve its data properties here
         // without constructing the receiver or running the exotic dispatch.
         if let ObjectKind::Arguments(slots) = &self.kind
-            && slots.parameter_map.is_none()
+            && slots.bindings.is_empty()
             && let Some(property) = self.ordinary_get_own_property(key)?
             && let PropertyKind::Data { value, .. } = property.kind
         {
@@ -4691,10 +4791,8 @@ impl JsObject {
                 return Ok(Value::Undefined);
             }
             ObjectKind::Arguments(slots) => {
-                if let Some(map) = slots.parameter_map.as_ref()
-                    && map.has_own_property_key(key)?
-                {
-                    return map.get_key(key);
+                if let Some(binding) = slots.binding_for(key) {
+                    return mapped_binding_get(slots, binding);
                 }
             }
             ObjectKind::Host(ops) => {
@@ -5148,10 +5246,9 @@ impl JsObject {
             ObjectKind::ModuleNamespace(_) => return Ok(false),
             ObjectKind::Arguments(slots) => {
                 if same_value(&receiver, &self.self_value())
-                    && let Some(map) = slots.parameter_map.as_ref()
-                    && map.has_own_property_key(key)?
+                    && let Some(binding) = slots.binding_for(key)
                 {
-                    map.set_key(key, value, false)?;
+                    mapped_binding_set(slots, binding, value)?;
                 }
             }
             ObjectKind::Host(ops) => {
@@ -5461,7 +5558,7 @@ impl JsObject {
 
     /// Creation-time fresh data define for an Arguments exotic: only its
     /// constructor paths use it (the index, length and callee properties,
-    /// while the parameter map has no entries yet) or the runtime's @@iterator
+    /// while no mapped bindings exist yet) or the runtime's @@iterator
     /// join. It skips the Arguments [[DefineOwnProperty]] mapping hooks, so
     /// the caller must guarantee the key is absent and unmapped; `false` tells
     /// the caller to fall back to the full define.
@@ -5479,11 +5576,9 @@ impl JsObject {
                 .is_none(),
             "fresh_arguments_data_define requires an absent key"
         );
-        if let ObjectKind::Arguments(slots) = &self.kind
-            && let Some(map) = slots.parameter_map.as_ref()
-        {
+        if let ObjectKind::Arguments(slots) = &self.kind {
             debug_assert!(
-                !map.has_own_property_key(key).unwrap_or(true),
+                slots.binding_for(key).is_none(),
                 "fresh_arguments_data_define requires an unmapped key"
             );
         }
@@ -5990,12 +6085,7 @@ impl JsObject {
                 }
             }
             ObjectKind::Arguments(slots) => {
-                let mapped = slots
-                    .parameter_map
-                    .as_ref()
-                    .map(|map| map.has_own_property_key(key))
-                    .transpose()?
-                    .unwrap_or(false);
+                let mapped = slots.binding_for(key).is_some();
                 // A fresh mapped arguments object lives in the vector-free
                 // state (`properties` empty, values in `in_fields`); deleting
                 // from the empty vector would silently no-op. The ordinary
@@ -6018,11 +6108,9 @@ impl JsObject {
                         true
                     }
                 };
-                if result
-                    && mapped
-                    && let Some(map) = slots.parameter_map.as_ref()
-                {
-                    map.delete_key(key)?;
+                if result && mapped {
+                    let mut slots = *slots;
+                    slots.detach_binding(key);
                 }
                 return Ok(result);
             }
@@ -7023,8 +7111,8 @@ fn array_set_length(array: &JsObject, desc: &PropertyDescriptor) -> Result<bool,
     Ok(true)
 }
 
-/// Arguments [[DefineOwnProperty]] (spec 10.4.4.5): keep the parameter map
-/// in sync — detach the mapping when a mapped property becomes
+/// Arguments [[DefineOwnProperty]] (spec 10.4.4.5): keep the parameter
+/// bindings in sync — detach the mapping when a mapped property becomes
 /// non-writable, an accessor, or gets a new value.
 fn arguments_define_own_property(
     args: &JsObject,
@@ -7032,30 +7120,32 @@ fn arguments_define_own_property(
     key: &PropertyKey,
     desc: &PropertyDescriptor,
 ) -> Result<bool, JsError> {
-    let Some(map) = slots.parameter_map.as_ref() else {
+    if slots.bindings.is_empty() {
         return args.ordinary_define_own_property(key, desc);
-    };
-    let is_mapped = map.has_own_property_key(key)?;
+    }
+    let binding = slots.binding_for(key).cloned();
     let mut new_arg_desc = desc.clone();
-    if is_mapped
+    if let Some(binding) = &binding
         && desc.is_data_descriptor()
         && desc.value.is_none()
         && desc.writable == Some(false)
     {
-        new_arg_desc.value = Some(map.get_key(key)?);
+        new_arg_desc.value = Some(mapped_binding_get(slots, binding)?);
     }
     if !args.ordinary_define_own_property(key, &new_arg_desc)? {
         return Ok(false);
     }
-    if is_mapped {
+    if let Some(binding) = &binding {
         if desc.is_accessor_descriptor() {
-            map.delete_key(key)?;
+            let mut slots = *slots;
+            slots.detach_binding(key);
         } else {
             if let Some(value) = &desc.value {
-                map.set_key(key, *value, false)?;
+                mapped_binding_set(slots, binding, *value)?;
             }
             if desc.writable == Some(false) {
-                map.delete_key(key)?;
+                let mut slots = *slots;
+                slots.detach_binding(key);
             }
         }
     }
@@ -8408,6 +8498,36 @@ mod tests {
             )
             .unwrap(),
         )
+    }
+
+    #[derive(Clone)]
+    struct TestEnv;
+
+    impl crate::heap::Trace for TestEnv {
+        fn trace(&self, _visit: &mut dyn FnMut(crate::heap::GcAny)) {}
+    }
+
+    thread_local! {
+        static TEST_BINDING: std::cell::RefCell<Value> =
+            const { std::cell::RefCell::new(Value::Undefined) };
+    }
+
+    fn install_test_mapped_hook() -> Option<crate::heap::GcAny> {
+        static INSTALL: std::sync::Once = std::sync::Once::new();
+        INSTALL.call_once(|| {
+            install_mapped_argument_hooks(
+                |_env, _name| TEST_BINDING.with(|binding| Ok(*binding.borrow())),
+                |_env, _name, value| {
+                    TEST_BINDING.with(|binding| *binding.borrow_mut() = value);
+                    Ok(())
+                },
+            );
+        });
+        Some(Handle::new(TestEnv).as_any())
+    }
+
+    fn set_test_binding(value: Value) {
+        TEST_BINDING.with(|binding| *binding.borrow_mut() = value);
     }
 
     /// The lazy property index must stay consistent across inserts, in-place
@@ -10953,39 +11073,30 @@ mod tests {
 
     #[test]
     fn mapped_arguments_reflect_parameter_bindings() {
-        let binding = std::rc::Rc::new(std::cell::RefCell::new(Value::Number(1.0)));
-        let binding_for_getter = binding.clone();
-        let binding_for_setter = binding.clone();
+        let env = install_test_mapped_hook();
+        set_test_binding(Value::Number(1.0));
         let args = JsObject::mapped_arguments_object_create(
             None,
             Value::Undefined,
             &[JsString::from_utf8("a"), JsString::from_utf8("b")],
             &[Value::Number(1.0), Value::Number(2.0)],
-            move |_name| {
-                let binding = binding_for_getter.clone();
-                builtin("get a", move |_, _| Ok(*binding.borrow()))
-            },
-            move |_name| {
-                let binding = binding_for_setter.clone();
-                builtin("set a", move |_, args| {
-                    let value = args.first().cloned().unwrap_or(Value::Undefined);
-                    *binding.borrow_mut() = value;
-                    Ok(Value::Undefined)
-                })
-            },
+            env,
         )
         .unwrap();
         assert_eq!(args.get(&key("0")).unwrap(), Value::Number(1.0));
         assert_eq!(args.get(&key("length")).unwrap(), Value::Number(2.0));
         // Writing the mapped property updates the binding.
         assert!(args.set(&key("0"), Value::Number(10.0), false).unwrap());
-        assert_eq!(binding.borrow().clone(), Value::Number(10.0));
+        assert_eq!(
+            TEST_BINDING.with(|binding| *binding.borrow()),
+            Value::Number(10.0)
+        );
         // Reading reflects the binding.
-        *binding.borrow_mut() = Value::Number(20.0);
+        set_test_binding(Value::Number(20.0));
         assert_eq!(args.get(&key("0")).unwrap(), Value::Number(20.0));
         // Deleting the mapped property detaches the mapping.
         assert!(args.delete(&key("0")).unwrap());
-        *binding.borrow_mut() = Value::Number(30.0);
+        set_test_binding(Value::Number(30.0));
         assert_eq!(args.get(&key("0")).unwrap(), Value::Undefined);
     }
 
@@ -10996,15 +11107,14 @@ mod tests {
             Value::Number(9.0),
             &[],
             &[Value::Number(1.0), Value::Number(2.0)],
-            |_| builtin("get", |_, _| Ok(Value::Undefined)),
-            |_| builtin("set", |_, _| Ok(Value::Undefined)),
+            None,
         )
         .unwrap();
         let ObjectKind::Arguments(slots) = &args.kind else {
             panic!("an arguments exotic");
         };
         assert!(slots.is_mapped());
-        assert!(slots.parameter_map.is_none());
+        assert!(slots.bindings.is_empty());
         assert_eq!(args.get(&key("0")).unwrap(), Value::Number(1.0));
         assert_eq!(args.get(&key("length")).unwrap(), Value::Number(2.0));
         assert_eq!(args.get(&key("callee")).unwrap(), Value::Number(9.0));
@@ -11019,8 +11129,7 @@ mod tests {
             Value::Number(9.0),
             &[],
             &[Value::Number(1.0), Value::Number(2.0)],
-            |_| builtin("get", |_, _| Ok(Value::Undefined)),
-            |_| builtin("set", |_, _| Ok(Value::Undefined)),
+            None,
         )
         .unwrap();
         for name in ["0", "length", "callee"] {
@@ -11047,16 +11156,14 @@ mod tests {
             Value::Number(9.0),
             &[key("a")],
             &[Value::Number(1.0), Value::Number(2.0)],
-            |_| builtin("get", |_, _| Ok(Value::Undefined)),
-            |_| builtin("set", |_, _| Ok(Value::Undefined)),
+            None,
         )
         .unwrap();
         let index_key = PropertyKey::from_index(0);
         let ObjectKind::Arguments(slots) = &args.kind else {
             panic!("an arguments exotic");
         };
-        let parameter_map = slots.parameter_map.as_ref().expect("a parameter map");
-        assert!(parameter_map.has_own_property_key(&index_key).unwrap());
+        assert!(slots.binding_for(&index_key).is_some());
         for name in ["0", "length", "callee"] {
             let property = key(name);
             let property_key = PropertyKey::from_js_string(&property);
@@ -11069,8 +11176,8 @@ mod tests {
             assert!(!args.has_own_property_key(&property_key).unwrap());
         }
         assert!(
-            !parameter_map.has_own_property_key(&index_key).unwrap(),
-            "deleting a mapped index detaches it from the parameter map"
+            slots.binding_for(&index_key).is_none(),
+            "deleting a mapped index detaches its parameter binding"
         );
     }
 
@@ -11090,8 +11197,7 @@ mod tests {
                 Value::Undefined,
                 &[],
                 &[Value::Number(1.0)],
-                |_| builtin("get", |_, _| Ok(Value::Undefined)),
-                |_| builtin("set", |_, _| Ok(Value::Undefined)),
+                None,
             )
             .unwrap()
         };
@@ -11111,8 +11217,7 @@ mod tests {
             Value::Undefined,
             &[JsString::from_utf8("a")],
             &[Value::Number(1.0)],
-            |_| builtin("get", |_, _| Ok(Value::Undefined)),
-            |_| builtin("set", |_, _| Ok(Value::Undefined)),
+            None,
         )
         .unwrap();
         assert!(mapped.arguments_fast_list().is_none());
@@ -11137,15 +11242,14 @@ mod tests {
             Value::Number(9.0),
             &[],
             &[Value::Number(1.0), Value::Number(2.0)],
-            |_| builtin("get", |_, _| Ok(Value::Undefined)),
-            |_| builtin("set", |_, _| Ok(Value::Undefined)),
+            None,
         )
         .unwrap();
         let ObjectKind::Arguments(slots) = &args.kind else {
             panic!("an arguments exotic");
         };
         assert!(slots.is_mapped());
-        assert!(slots.parameter_map.is_none());
+        assert!(slots.bindings.is_empty());
         assert!(args.props_deferred.get());
         assert!(args.properties.is_empty());
         assert_eq!(args.map.get().unwrap().descriptor_count(), 4);
@@ -11177,8 +11281,7 @@ mod tests {
                 Value::Number(9.0),
                 &[],
                 &[Value::Number(1.0), Value::Number(2.0)],
-                |_| builtin("get", |_, _| Ok(Value::Undefined)),
-                |_| builtin("set", |_, _| Ok(Value::Undefined)),
+                None,
             )
             .unwrap()
         };
@@ -11233,15 +11336,8 @@ mod tests {
             let args: Vec<Value> = (0..count)
                 .map(|index| Value::Number(index as f64 + 1.0))
                 .collect();
-            JsObject::mapped_arguments_object_create(
-                None,
-                Value::Number(9.0),
-                &[],
-                &args,
-                |_| builtin("get", |_, _| Ok(Value::Undefined)),
-                |_| builtin("set", |_, _| Ok(Value::Undefined)),
-            )
-            .unwrap()
+            JsObject::mapped_arguments_object_create(None, Value::Number(9.0), &[], &args, None)
+                .unwrap()
         };
         let expected = |count: usize| -> Vec<Value> {
             (0..count)
@@ -11293,15 +11389,8 @@ mod tests {
             let args: Vec<Value> = (0..count)
                 .map(|index| Value::Number(index as f64 + 1.0))
                 .collect();
-            JsObject::mapped_arguments_object_create(
-                None,
-                Value::Number(9.0),
-                &[],
-                &args,
-                |_| builtin("get", |_, _| Ok(Value::Undefined)),
-                |_| builtin("set", |_, _| Ok(Value::Undefined)),
-            )
-            .unwrap()
+            JsObject::mapped_arguments_object_create(None, Value::Number(9.0), &[], &args, None)
+                .unwrap()
         };
         let iterator = PropertyKey::Symbol(crate::symbol::well_known("iterator"));
         let materialized = || {
@@ -11497,13 +11586,14 @@ mod tests {
 
     #[test]
     fn mapped_arguments_callee_and_duplicate_names() {
+        let env = install_test_mapped_hook();
+        set_test_binding(Value::Number(2.0));
         let args = JsObject::mapped_arguments_object_create(
             None,
             Value::Number(7.0),
             &[JsString::from_utf8("a"), JsString::from_utf8("a")],
             &[Value::Number(1.0), Value::Number(2.0)],
-            |_name| builtin("get a", |_, _| Ok(Value::Undefined)),
-            |_name| builtin("set a", |_, _| Ok(Value::Undefined)),
+            env,
         )
         .unwrap();
         assert_eq!(args.get(&key("callee")).unwrap(), Value::Number(7.0));
@@ -11525,15 +11615,8 @@ mod tests {
     fn arguments_shapes_are_shared_and_keep_mappedness_distinct() {
         let make_mapped = |formals: &[&str], args: &[Value]| {
             let formals: Vec<JsString> = formals.iter().map(|s| JsString::from_utf8(s)).collect();
-            JsObject::mapped_arguments_object_create(
-                None,
-                Value::Number(7.0),
-                &formals,
-                args,
-                |_| builtin("get", |_, _| Ok(Value::Undefined)),
-                |_| builtin("set", |_, _| Ok(Value::Undefined)),
-            )
-            .unwrap()
+            JsObject::mapped_arguments_object_create(None, Value::Number(7.0), &formals, args, None)
+                .unwrap()
         };
         let args = [Value::Number(1.0), Value::Number(2.0)];
         let mapped_a = make_mapped(&["a", "b"], &args);
@@ -11587,8 +11670,7 @@ mod tests {
                 Value::Number(9.0),
                 &[],
                 &args,
-                |_| builtin("get", |_, _| Ok(Value::Undefined)),
-                |_| builtin("set", |_, _| Ok(Value::Undefined)),
+                None,
             )
             .unwrap()
         };
@@ -11650,8 +11732,7 @@ mod tests {
             Value::Number(9.0),
             &[],
             &args,
-            |_| builtin("get", |_, _| Ok(Value::Undefined)),
-            |_| builtin("set", |_, _| Ok(Value::Undefined)),
+            None,
         )
         .unwrap();
         assert_eq!(over.get(&key("5")).unwrap(), Value::Number(5.0));
@@ -11727,8 +11808,7 @@ mod tests {
             Value::Number(7.0),
             &[JsString::from_utf8("a"), JsString::from_utf8("b")],
             &[Value::Number(1.0), Value::Number(2.0)],
-            |_| builtin("get", |_, _| Ok(Value::Undefined)),
-            |_| builtin("set", |_, _| Ok(Value::Undefined)),
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -11795,14 +11875,15 @@ mod tests {
 
     #[test]
     fn arguments_cached_shape_is_not_mutated_by_later_properties() {
+        let env = install_test_mapped_hook();
+        set_test_binding(Value::Number(1.0));
         let make = || {
             JsObject::mapped_arguments_object_create(
                 None,
                 Value::Number(7.0),
                 &[JsString::from_utf8("a")],
                 &[Value::Number(1.0)],
-                |_| builtin("get", |_, _| Ok(Value::Number(1.0))),
-                |_| builtin("set", |_, _| Ok(Value::Undefined)),
+                env,
             )
             .unwrap()
         };
@@ -11829,21 +11910,21 @@ mod tests {
 
     #[test]
     fn mapped_arguments_duplicate_formal_maps_last_occurrence() {
+        let env = install_test_mapped_hook();
+        set_test_binding(Value::Number(10.0));
         let args = JsObject::mapped_arguments_object_create(
             None,
             Value::Number(7.0),
             &[JsString::from_utf8("a"), JsString::from_utf8("a")],
             &[Value::Number(1.0), Value::Number(2.0)],
-            |_| builtin("get", |_, _| Ok(Value::Number(10.0))),
-            |_| builtin("set", |_, _| Ok(Value::Undefined)),
+            env,
         )
         .unwrap();
         let ObjectKind::Arguments(slots) = &args.kind else {
             panic!("an arguments exotic");
         };
-        let parameter_map = slots.parameter_map.as_ref().expect("a parameter map");
-        assert!(!parameter_map.has_own_property(&key("0")).unwrap());
-        assert!(parameter_map.has_own_property(&key("1")).unwrap());
+        assert!(slots.binding_for(&PropertyKey::from_index(0)).is_none());
+        assert!(slots.binding_for(&PropertyKey::from_index(1)).is_some());
         assert_eq!(args.get(&key("0")).unwrap(), Value::Number(1.0));
         assert_eq!(args.get(&key("1")).unwrap(), Value::Number(10.0));
     }

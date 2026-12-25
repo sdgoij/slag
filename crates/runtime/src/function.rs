@@ -83,7 +83,37 @@ pub fn ensure_ecma_hook() {
                     .and_then(|value| crate::context::as_object(&value))
             })
         });
+        crux::object::install_mapped_argument_hooks(mapped_binding_get, mapped_binding_set);
     });
+}
+
+/// Read a mapped arguments index's parameter binding from the parameter
+/// environment record.
+fn mapped_binding_get(env: crux::heap::GcAny, name: &JsString) -> Result<Value, JsError> {
+    let env = mapped_environment_record(env)?;
+    env.get_binding_value(name, false)
+}
+
+/// Write a mapped arguments index's parameter binding.
+fn mapped_binding_set(
+    env: crux::heap::GcAny,
+    name: &JsString,
+    value: Value,
+) -> Result<(), JsError> {
+    let env = mapped_environment_record(env)?;
+    env.set_mutable_binding(name, value, false)
+}
+
+fn mapped_environment_record(env: crux::heap::GcAny) -> Result<EnvRef, JsError> {
+    // SAFETY: a mapped arguments object stores the `EnvRecord` handle of its
+    // own call (see `create_mapped_arguments_object`) and traces it for the
+    // object's lifetime, so the box is live while a binding is accessed.
+    unsafe { env.cast::<crate::env::EnvRecord>() }.ok_or_else(|| {
+        JsError::new(
+            ErrorKind::TypeError,
+            "mapped arguments environment is not an environment record".into(),
+        )
+    })
 }
 
 /// [[ThisMode]] (spec 10.2.1): how the function binds `this`.
@@ -4696,12 +4726,11 @@ pub(crate) fn create_unmapped_arguments_object(
 }
 
 /// CreateMappedArgumentsObject (spec 10.4.4.2): the sloppy-mode arguments
-/// object aliasing the formal parameters — `arguments[i]` reads/writes the
-/// parameter binding through per-name getter/setter accessors (MakeArgGetter/
-/// MakeArgSetter) over `env`. The certified body's capture context is that
-/// env, so the accessors and the body's `LoadContextSlot`s observe the same
-/// values. Joins @@iterator to %Array.prototype.values% (a Phase 8 join the
-/// crux creation site cannot make), mirroring the unmapped path.
+/// object aliasing the formal parameters. The live index -> parameter bindings
+/// live on the object's `ArgumentsSlots`, and the runtime's binding hooks
+/// (`mapped_binding_get`/`mapped_binding_set`) read and write the parameter
+/// environment `env`. Joins @@iterator to %Array.prototype.values% (a Phase 8
+/// join the crux creation site cannot make), mirroring the unmapped path.
 pub(crate) fn create_mapped_arguments_object(
     agent: &mut Agent,
     func: Value,
@@ -4714,73 +4743,69 @@ pub(crate) fn create_mapped_arguments_object(
         .intrinsics
         .object_prototype()
         .and_then(|value| crate::context::as_object(&value));
-    let make_getter = {
-        move |name: &JsString| -> Value {
-            let env = env;
-            // GC-2: the parameter name is interned (immortal) and the
-            // environment handle is rooted by the arguments object's
-            // `ArgumentsSlots::env` — the closure box itself captures no GC
-            // handles that tracing can miss, so a `--gc-stress` collection
-            // cannot sweep them.
-            let name = crux::intern(name.as_slice());
-            Value::Function(
-                Function::create_builtin(
-                    None,
-                    0,
-                    Box::new(move |_, _, _| {
-                        let name = crux::string::lookup(name);
-                        env.get_binding_value(&name, false)
-                    }),
-                    None,
-                    None,
-                )
-                .unwrap_or_else(|_| Function::new(None)),
-            )
-        }
-    };
-    let make_setter = {
-        move |name: &JsString| -> Value {
-            let env = env;
-            let name = crux::intern(name.as_slice());
-            Value::Function(
-                Function::create_builtin(
-                    None,
-                    0,
-                    Box::new(move |_agent, _, value| {
-                        let name = crux::string::lookup(name);
-                        let value = value.first().cloned().unwrap_or(Value::Undefined);
-                        env.set_mutable_binding(&name, value, false)?;
-                        Ok(Value::Undefined)
-                    }),
-                    None,
-                    None,
-                )
-                .unwrap_or_else(|_| Function::new(None)),
-            )
-        }
-    };
     let value = Value::Object(JsObject::mapped_arguments_object_create(
         arguments_prototype,
         func,
         formals,
         args,
-        make_getter,
-        make_setter,
+        Some(env.as_any()),
     )?);
-    // The @@iterator join can fork a map (a GC allocation): keep the fresh
-    // arguments object rooted across it and the env attach below.
+    finish_arguments_object(value, &realm)
+}
+
+/// CreateMappedArgumentsObject from the interned formal-parameter names the
+/// compiled `CreateArguments` step carries.
+pub(crate) fn create_mapped_arguments_object_atoms(
+    agent: &mut Agent,
+    func: Value,
+    args: &[Value],
+    formals: &[crux::AtomId],
+    env: EnvRef,
+) -> Result<Value, JsError> {
+    let realm = agent.current_realm()?;
+    let arguments_prototype = realm
+        .intrinsics
+        .object_prototype()
+        .and_then(|value| crate::context::as_object(&value));
+    let value = Value::Object(JsObject::mapped_arguments_object_create_atoms(
+        arguments_prototype,
+        func,
+        formals,
+        args,
+        Some(env.as_any()),
+    )?);
+    finish_arguments_object(value, &realm)
+}
+
+/// Rebuild a mapped arguments object whose live bindings a snapshot recorded.
+pub(crate) fn restore_mapped_arguments_object(
+    agent: &mut Agent,
+    func: Value,
+    bindings: &[crux::object::ArgumentBinding],
+    args: &[Value],
+    env: EnvRef,
+) -> Result<Value, JsError> {
+    let realm = agent.current_realm()?;
+    let arguments_prototype = realm
+        .intrinsics
+        .object_prototype()
+        .and_then(|value| crate::context::as_object(&value));
+    let value = Value::Object(JsObject::mapped_arguments_object_restore(
+        arguments_prototype,
+        func,
+        bindings,
+        args,
+        Some(env.as_any()),
+    )?);
+    finish_arguments_object(value, &realm)
+}
+
+/// Root a fresh arguments object across the @@iterator join, which can fork a
+/// map (a GC allocation).
+fn finish_arguments_object(value: Value, realm: &crate::realm::Realm) -> Result<Value, JsError> {
     let mut roots = crux::heap::RootScope::new();
     roots.root_value(value);
-    // GC-2: root the parameter environment from the arguments object itself
-    // (the accessor closures capture its handle; `ArgumentsSlots::env` keeps
-    // the box alive for exactly the object's lifetime).
-    if let Some(obj) = crate::context::as_object(&value)
-        && let crux::object::ObjectKind::Arguments(slots) = &obj.kind
-    {
-        let mut slots = *slots;
-        slots.env = Some(env.as_any());
-    }
-    attach_arguments_iterator(&value, &realm)?;
+    attach_arguments_iterator(&value, realm)?;
     Ok(value)
 }
 

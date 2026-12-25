@@ -61,13 +61,11 @@
 //!   character.
 //! - An **arguments object** (spec 10.4.4) comes in the two forms the spec
 //!   makes. An *unmapped* one is rebuilt by the engine's own creation from its
-//!   elements. A *mapped* one aliases the call's formal parameters, and the
-//!   aliasing is the whole of what it is: its parameter map is an object of
-//!   accessor properties whose getters and setters read a *named binding* of the
-//!   call's environment, and that name lives only inside the closure — the map's
-//!   own keys are indices. So the record carries the pair the map was built from,
-//!   the **formal names** (kept on the slots for exactly this reason) and the
-//!   **environment**, and the restore rebuilds the map over that same environment.
+//!   elements. A *mapped* one aliases the call's formal parameters: each live
+//!   binding pairs an arguments index with a *named binding* of the call's
+//!   environment. So the record carries the **bindings** (index and formal
+//!   name) and the **environment**, and the restore rebuilds the object with
+//!   those bindings over that same environment.
 //!   A restore that dropped the map — an ordinary object with index properties —
 //!   would read back as an arguments object whose indices no longer write the
 //!   parameters, which is the kind of silent difference this format refuses
@@ -205,7 +203,7 @@ use crate::realm::Realm;
 pub const MAGIC: &[u8; 8] = b"SLAGSNP\0";
 
 /// The format this tree writes and reads.
-pub const FORMAT_VERSION: u32 = 1;
+pub const FORMAT_VERSION: u32 = 2;
 
 /// magic (8) + version (4) + word size (1) + endianness (1) + reserved (2) +
 /// body length (4) + context count (4).
@@ -632,13 +630,14 @@ enum Record {
         properties: Vec<StoredProperty>,
     },
     /// An arguments exotic (spec 10.4.4): which of the two forms it is — a
-    /// mapped one also carries the formal names its parameter map is keyed by
-    /// and the environment the accessors read through — its element values, and
-    /// its object part. The element count is what the element list's own length
-    /// says; `length` is an ordinary property and travels with the object part.
+    /// mapped one also carries its live index -> parameter bindings (the
+    /// argument index and the formal name) and the environment the bindings
+    /// read through — its element values, and its object part. The element
+    /// count is what the element list's own length says; `length` is an
+    /// ordinary property and travels with the object part.
     Arguments {
         mapped: bool,
-        formals: Vec<Vec<u16>>,
+        bindings: Vec<(u32, Vec<u16>)>,
         environment: u32,
         elements: Vec<u32>,
         proto: u32,
@@ -2869,7 +2868,8 @@ fn children(agent: &Agent, object: &Handle<JsObject>) -> Result<Vec<Value>, Unsu
 /// Whether an own property is written as a property of its own, rather than as
 /// one of the slots an exotic keeps elsewhere: an Array's indices are its
 /// elements, a view's are virtual (they read the block its buffer holds), a
-/// mapped arguments object's are read through its parameter map, and a String's
+/// mapped arguments object's are read through its parameter bindings, and a
+/// String's
 /// are the code units of the primitive it wraps. Each of those is *derived* from
 /// state the record already carries, so writing one as a property would write it
 /// twice — and for a String, once per code unit.
@@ -3942,12 +3942,11 @@ fn arguments_element_count(object: &Handle<JsObject>) -> Result<u32, Unsupported
 /// Write an arguments exotic as the form it is, its elements, and its object
 /// part.
 ///
-/// A mapped object's parameter map is deliberately **not** written: its entries
-/// are accessors over the call's environment, and the closures that read a named
-/// binding cannot be named by a blob. What travels instead is the pair the map
-/// is made from — the formal names and the environment — and the restore rebuilds
-/// the map over the same environment, which is the only way an index write can go
-/// on aliasing the parameter binding the way it did before the snapshot.
+/// A mapped object's live parameter bindings are written as (index, formal
+/// name) pairs together with the environment they read, and the restore
+/// rebuilds the bindings over that same environment, which is the only way an
+/// index write can go on aliasing the parameter binding the way it did before
+/// the snapshot.
 fn write_arguments(
     realm: &Handle<Realm>,
     object: Handle<JsObject>,
@@ -3974,10 +3973,11 @@ fn write_arguments(
         write_u32(body, env_serial(realm, environment, serials)?);
         write_u32(
             body,
-            length_as_u32(slots.formals.len(), "an arguments object")?,
+            length_as_u32(slots.bindings.len(), "an arguments object")?,
         );
-        for formal in &slots.formals {
-            write_units(body, formal.as_slice());
+        for binding in &slots.bindings {
+            write_u32(body, binding.index);
+            write_units(body, binding.name.as_slice());
         }
     }
     write_u32(body, count);
@@ -4348,14 +4348,16 @@ fn read_record(reader: &mut Reader<'_>) -> Result<Record, DecodeError> {
             // The two fields a mapped object has on top of an unmapped one are
             // read under the same byte that writes them, so a blob that says
             // "unmapped" and carries them is a blob that disagrees with itself.
-            let (environment, formals) = if mapped {
+            let (environment, bindings) = if mapped {
                 let environment = reader.u32().ok_or(DecodeError::Truncated)?;
                 let count = reader.u32().ok_or(DecodeError::Truncated)? as usize;
-                let mut formals = Vec::with_capacity(count.min(1024));
+                let mut bindings = Vec::with_capacity(count.min(1024));
                 for _ in 0..count {
-                    formals.push(reader.units().ok_or(DecodeError::Truncated)?);
+                    let index = reader.u32().ok_or(DecodeError::Truncated)?;
+                    let name = reader.units().ok_or(DecodeError::Truncated)?;
+                    bindings.push((index, name));
                 }
-                (environment, formals)
+                (environment, bindings)
             } else {
                 (NO_REF, Vec::new())
             };
@@ -4369,7 +4371,7 @@ fn read_record(reader: &mut Reader<'_>) -> Result<Record, DecodeError> {
             let properties = read_properties(reader)?;
             Ok(Record::Arguments {
                 mapped,
-                formals,
+                bindings,
                 environment,
                 elements,
                 proto,
@@ -5574,7 +5576,7 @@ impl Builder<'_> {
             }
             Record::Arguments {
                 mapped,
-                formals,
+                bindings,
                 environment,
                 elements,
                 proto,
@@ -5608,15 +5610,18 @@ impl Builder<'_> {
                 self.agent.push_bootstrap_context(realm);
                 let value = if *mapped {
                     let environment = self.function_environment(*environment)?;
-                    let names = formals
+                    let restored: Vec<crux::object::ArgumentBinding> = bindings
                         .iter()
-                        .map(|units| JsString::from_utf16(units))
-                        .collect::<Vec<_>>();
-                    crate::function::create_mapped_arguments_object(
+                        .map(|(index, units)| crux::object::ArgumentBinding {
+                            index: *index,
+                            name: JsString::from_utf16(units),
+                        })
+                        .collect();
+                    crate::function::restore_mapped_arguments_object(
                         self.agent,
                         Value::Undefined,
+                        &restored,
                         &args,
-                        &names,
                         environment,
                     )
                 } else {
@@ -7444,8 +7449,8 @@ mod tests {
             "a strict body's object is the unmapped form"
         );
         assert!(
-            slots.parameter_map.is_none(),
-            "a strict body's object has no parameter map"
+            slots.bindings.is_empty(),
+            "a strict body's object has no parameter bindings"
         );
         let read = |source: &str| run_restored(&isolate, &realm, Value::Object(back), source);
         let text = |value: Value| value.as_string().map(|text| text.to_string_lossy());
@@ -7512,17 +7517,17 @@ mod tests {
             "a sloppy simple-parameter body's object is still the mapped form"
         );
         assert!(
-            slots.parameter_map.is_some(),
-            "a sloppy simple-parameter body's object keeps its parameter map"
+            !slots.bindings.is_empty(),
+            "a sloppy simple-parameter body's object keeps its parameter bindings"
         );
         assert_eq!(
             slots
-                .formals
+                .bindings
                 .iter()
-                .map(|name| name.to_string_lossy())
+                .map(|binding| (binding.index, binding.name.to_string_lossy()))
                 .collect::<Vec<_>>(),
-            vec!["a".to_string(), "b".to_string()],
-            "the names the map is keyed by travel with the record"
+            vec![(0, "a".to_string()), (1, "b".to_string())],
+            "the bindings the map is keyed by travel with the record"
         );
 
         let read = |source: &str| run_restored(&isolate, &realm, Value::Object(back), source);

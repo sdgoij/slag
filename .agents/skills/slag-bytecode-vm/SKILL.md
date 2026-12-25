@@ -1129,12 +1129,18 @@ Traps:
   a different function (a leaf run pushes no context), so the caller's
   recorded object is never clobbered.
 
-## 23. Fresh arguments objects: deferred storage, isolated maps, optional parameter map
+## 23. Fresh arguments objects: deferred storage, isolated maps, direct parameter bindings
 
-- `ArgumentsSlots` carries `mapped: bool`; `parameter_map` is `None` unless at
-  least one index actually aliases a formal (zero-formal wrappers and calls
-  with fewer passed arguments than formals have no map object). Never use
-  `parameter_map.is_some()` as mappedness — use `is_mapped()` (snapshot does).
+- `ArgumentsSlots` carries `mapped: bool` and `bindings: Vec<ArgumentBinding>`
+  (index -> formal name in ascending index order; empty when nothing maps).
+  The runtime's read/write hooks (`crux::object::install_mapped_argument_hooks`,
+  installed in `runtime::function::ensure_ecma_hook`) reach the parameter
+  environment through `ArgumentsSlots.env`; there is no internal parameter-map
+  object or per-formal getter/setter Function to allocate. Never use
+  `bindings.is_empty()` as mappedness — use `is_mapped()` (snapshot does).
+- The bindings are installed after the object-level `fresh_arguments_data_define`
+  defines (index/length/callee), so that contract's "unmapped key" holds
+  during creation.
 - Small mapped arguments objects created through `fresh_arguments_data_define`
   live in the vector-free `props_deferred` map/field state, not in
   `properties`. `delete_key`'s Arguments arm must `materialize_properties()`
@@ -1143,15 +1149,15 @@ Traps:
 - Arguments shapes start from `canonical_arguments_empty_map(prototype)`, not
   `canonical_empty_map`: the Arguments kind bit in the EmptyMapCache key keeps
   their map ids out of the Ordinary transition tree. Their `in_fields` can be
-  stale for mapped indices (the parameter-map accessors own those reads), so a
-  compiled map-id cell filled from an Ordinary object must never validate on
-  an Arguments map.
+  stale for mapped indices (the binding hooks own those reads), so a compiled
+  map-id cell filled from an Ordinary object must never validate on an
+  Arguments map.
 - `fresh_arguments_data_define` skips the Arguments [[DefineOwnProperty]]
   hooks and assumes an absent, unmapped key; only the creation-time index/
   length/callee defines and the runtime's single `@@iterator` join may call it
-  (the parameter map has no entries during object-level defines).
+  (the bindings are installed after the object-level defines).
 - `arguments_fast_list` is the CreateListFromArrayLike/apply fast path and
-  declines mapped (`parameter_map.is_some()`), accessor/absent indices and
+  declines mapped (`!bindings.is_empty()`), accessor/absent indices and
   non-number/out-of-range lengths to the spec [[Get]] loop.
 
 ## Validation loop

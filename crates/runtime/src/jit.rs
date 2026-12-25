@@ -8055,12 +8055,11 @@ extern "C" fn create_arguments(ctx: *mut c_void, step: u64) -> u64 {
                 Ok(context) => context.function.unwrap_or(Value::Undefined),
                 Err(error) => return slow_error(ctx, error),
             };
-            let formals: Vec<crux::JsString> = formals.iter().map(|id| crux::lookup(*id)).collect();
-            match crate::function::create_mapped_arguments_object(
+            match crate::function::create_mapped_arguments_object_atoms(
                 agent,
                 func,
                 &vm.call_args,
-                &formals,
+                formals,
                 vm.lexical_env,
             ) {
                 Ok(value) => value,
