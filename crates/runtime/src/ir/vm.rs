@@ -3449,18 +3449,23 @@ impl Vm {
                         | crux::object::ObjectKind::IntegerIndexed(_)
                 )
             {
-                // Re-read the cell: the hit's own borrow of the map table is
-                // dead, and `MemberChainCell` is `Copy`.
-                let recorded = agent.member_chain_map_cells[map_index];
-                agent.member_chain_cells[Self::member_chain_index(object.id(), name)] =
-                    MemberChainCell {
-                        id: object.id(),
-                        name,
-                        generation: object.generation(),
-                        slot: recorded.slot,
-                        link_count: recorded.link_count,
-                        links: recorded.links,
-                    };
+                // Write the identity cell in place, field by field, from a
+                // disjoint borrow of the map cell. Building a
+                // `MemberChainCell` temporary and assigning it whole stores
+                // `links` at unaligned offsets in the temporary and then
+                // reloads it aligned (a store-forwarding stall on this hot
+                // path); the field-wise write copies `links` straight from
+                // the map cell. The layout stays `#[repr(C)]` with this
+                // field order — the compiled probe reads fixed offsets.
+                let recorded = &agent.member_chain_map_cells[map_index];
+                let cell =
+                    &mut agent.member_chain_cells[Self::member_chain_index(object.id(), name)];
+                cell.id = object.id();
+                cell.name = name;
+                cell.generation = object.generation();
+                cell.slot = recorded.slot;
+                cell.link_count = recorded.link_count;
+                cell.links = recorded.links;
             }
             return Some(value);
         }
