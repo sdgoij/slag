@@ -1,7 +1,7 @@
 # The core-runtime program: object model, baseline tier, and call lanes
 
 - Date: 2026-12-18
-- Status: Phase 1-2 landed 2026-12-18; Phase 3a/3b landed 2026-12-20; Phase 4 T1/T2 landed 2026-12-18 and 4b (background compile) landed 2026-12-25 (4a baseline emitter parked on feature/baseline-emitter); Phase 5 baseline recorded and slice 2 scoped 2026-12-25.
+- Status: Phase 1-2 landed 2026-12-18; Phase 3a/3b landed 2026-12-20; Phase 4 T1/T2 landed 2026-12-18 and 4b (background compile) landed 2026-12-25 (4a baseline emitter parked on feature/baseline-emitter); Phase 5 baseline recorded and slice 2 (callee-prologue frame build) explored and reverted 2026-12-25.
 - Benchmark home: `root@donoteat.nl` (6x AMD EPYC-Milan, 24 GB RAM, Ubuntu 24.04.5), node v24.24.0, rust 1.98.0.
 - Baseline commit: `b3a7b5c2` (`main`).
 - Supersedes: the phase order of [`core-structural.md`](core-structural.md) after its phase 4 stopped (2026-12-17). Its landed phases (1, 2, 5, 6) and its never-worse invariants stay.
@@ -919,7 +919,7 @@ CLIF insts in 25,690 blocks with a `jmp` per step. Synthetic 16-step bodies
 call 818. Step-boundary jumps are ~3% of the CLIF; the bulk is inlined probe
 expansions. Block layout has no proof of a material win, so it is dropped.
 
-### Phase 5 baseline and slice-2 scope (2026-12-25, HEAD `bd10e224`)
+### Phase 5 baseline and slice-2 result (2026-12-25, HEAD `bd10e224`)
 
 - Fresh `SLAG_LANE_STATS=1` sweep on the VM (`/root/slag-mapped`, one run per
   row): the certified-lane frame build (pre-entry) + restore is richards
@@ -927,19 +927,24 @@ expansions. Block layout has no proof of a material win, so it is dropped.
   21.14%, typescript 16.37%, gbemu 15.36%, earley-boyer 12.36%, box2d 8.74%,
   pdfjs 7.58%, crypto 4.69%, mandreel 2.18%, splay 1.79%, zlib 1.25%, regexp
   0.63%, navier-stokes/code-load 0% (no lane frame reached). Deltablue per
-  phase (cyc/call): lookup 33.5, this 30.1, scratch 33.7, resize 40.8, fill
-  28.2, ctx 62.0, restore 75.0 (pre 250.7). Full table in `.agents/notes/perf.md`
-  2026-12-25.
-- **Slice 2 — callee-prologue frame build (scoped, not started).** Move the
-  certified lane's `this` bind and `vm.stack` carve/fill out of
-  `certified_lane_inline` into a per-step-tier entry prologue driven by the
-  body's static `ScopeInfo` (arity, `this_slot`, TDZ mask, `frame_size`,
-  `stack_usage` + slack/headroom), with `lane_args`/`lane_argc`/`lane_this`/
-  `lane_base` on `JitCallContext`; the helper keeps the capacity check and the
-  sloppy-primitive `this` refusal, and opt-tier callees keep the Rust fill
-  behind a record flag. Referees: deltablue/richards `phase_this`, `phase_resize`,
-  `phase_fill`, `pre_cyc`, `frame_build_pct_of_exec`; controls navier-stokes,
-  box2d, gbemu. Follow-up slices: lookup 33.5, ctx 62.0, scratch 33.7 +
-  restore 75.0. Traps: the `Undefined` tail fill is the GC write barrier (no
-  watermark); save-and-reset scratch; `callee_id` + `body_site` identity;
-  `nested_frame`/`call_args` install and unwind.
+  phase (instrumented cyc/call): lookup 33.5, this 30.1, scratch 33.7, resize
+  40.8, fill 28.2, ctx 62.0, restore 75.0 (pre 250.7). Full table in
+  `.agents/notes/perf.md` 2026-12-25.
+- **Instrumentation correction (same entry):** each `lane_stats::lap` adds
+  ~20-25 cycles of `rdtsc` + atomic RMW to the next lap's delta, so the six
+  pre-entry laps inflate `pre_cyc` by ~120-130 cycles/call and the table's
+  shares are ~2x the real ones. Real deltablue pre ~143 + restore ~63 =
+  ~36% of the TSC window (not 62%); richards ~44% (not 78%). Real deltablue
+  phases: restore ~63, ctx ~45, lookup ~20-25, resize ~20-22, scratch
+  ~13-17, this ~8-10, fill ~6-8.
+- **Slice 2 — callee-prologue frame build (explored and rejected).** Implemented
+  the `JitCallContext` lane fields, `lane_prologue` flags, stack-pointer/cap
+  offsets and the per-step entry prologue driven by the body's static
+  `ScopeInfo`; all tests, clippy and corpus (83 rows, five modes,
+  `mismatches=0`) passed. Deltablue cycles were flat after unrolling the tail
+  (median 9054M vs 9055M; instructions -2-5%, IPC down), so the slice was
+  reverted (perf.md 2026-12-25). The frame fill is not the lever: the Rust fill
+  is already cheap and vectorized.
+- **Next Phase 5 work:** the remaining real lane costs are restore ~63, ctx
+  copy ~45, lookup ~20-25, scratch ~13-17. The member-store runner-up (box2d
+  `store_slot` 1.96M, gbemu 17.76M, splay 1.77M) is untouched.
