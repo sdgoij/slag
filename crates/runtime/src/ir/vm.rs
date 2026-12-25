@@ -8919,26 +8919,26 @@ impl Vm {
         // `.length` every iteration. A boxed String OBJECT is not a primitive
         // (its ordinary machinery applies; the shortcut is only for the raw
         // value).
-        if name == Self::length_atom()
-            && let ValueKind::String(s) = object.kind()
-        {
-            return Ok(Value::Number(s.len() as f64));
-        }
-        // A typed array's `length` is a prototype accessor; serving it from
-        // the slots skips the accessor invocation, which the fixture
-        // byte-copy loops read every iteration (~6.6µs per accessor call).
-        // An own `length` shadows the accessor (spec OrdinaryGet — a
-        // define-created own property wins), so the shortcut fires only when
-        // none exists: the check is a plain (usually empty) vector scan, no
-        // key-string parse.
-        if name == Self::length_atom()
-            && let ValueKind::Object(object_ref) = object.kind()
-            && let crux::object::ObjectKind::IntegerIndexed(slots) = &object_ref.kind
-            && !object_ref.has_own_property_atom(name)
-        {
-            return Ok(Value::Number(
-                crux::object::typed_array_effective_length(slots) as f64,
-            ));
+        let is_length = name == Self::length_atom();
+        if is_length {
+            if let ValueKind::String(s) = object.kind() {
+                return Ok(Value::Number(s.len() as f64));
+            }
+            // A typed array's `length` is a prototype accessor; serving it from
+            // the slots skips the accessor invocation, which the fixture
+            // byte-copy loops read every iteration (~6.6µs per accessor call).
+            // An own `length` shadows the accessor (spec OrdinaryGet — a
+            // define-created own property wins), so the shortcut fires only when
+            // none exists: the check is a plain (usually empty) vector scan, no
+            // key-string parse.
+            if let ValueKind::Object(object_ref) = object.kind()
+                && let crux::object::ObjectKind::IntegerIndexed(slots) = &object_ref.kind
+                && !object_ref.has_own_property_atom(name)
+            {
+                return Ok(Value::Number(
+                    crux::object::typed_array_effective_length(slots) as f64,
+                ));
+            }
         }
         // A prototype-chain read (a method like `f.apply`/`arr.push` — the
         // property lives on a prototype, so the own-property cells never serve
@@ -8959,6 +8959,29 @@ impl Vm {
         // directly is behaviour-identical.
         if !matches!(object.kind(), ValueKind::Object(_) | ValueKind::Function(_)) {
             return Self::get_primitive_member(agent, object, &PropertyKey::String(name));
+        }
+        // A warm own-data value cell is validated by (id, name, generation) —
+        // the same proof `member_cell_get`'s warm probe uses — so it can serve
+        // the read before the chain probe's identity/map-cell probe and
+        // own-property absence re-check, which are pure overhead for an own
+        // read. A dense Array's `length` keeps the `member_cell_get`
+        // slots-cell precedence below.
+        if let Some(object_ref) = Self::cell_object(&object) {
+            let dense_array_length = is_length
+                && matches!(
+                    &object_ref.kind,
+                    crux::object::ObjectKind::Array(slots) if slots.dense.get()
+                );
+            if !dense_array_length {
+                let index = Self::member_value_cell_index(object_ref.id(), name);
+                let cell = agent.roots.member_value_cells[index].get();
+                if cell.id == object_ref.id()
+                    && cell.name == name
+                    && cell.generation == object_ref.generation()
+                {
+                    return Ok(cell.value);
+                }
+            }
         }
         if let Some(value) = Self::member_chain_get(agent, &object, name) {
             return Ok(value);

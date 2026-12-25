@@ -324,6 +324,79 @@ fn a_chain_record_caches_the_map_resolution_for_a_dense_array() {
     );
 }
 
+#[test]
+fn an_own_value_cell_serves_the_read_before_the_chain_probe() {
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    let vm = Vm::new(crate::env::new_declarative_environment(None), false);
+    let object = agent
+        .run_script("(function () { var o = { x: 1 }; return o; })()")
+        .expect("the own-property object");
+    let name = crux::intern_utf8("x");
+
+    assert_eq!(
+        vm.get_member_name(&mut agent, object, name)
+            .expect("the first own read"),
+        Value::Number(1.0)
+    );
+    let object_ref = Vm::cell_object(&object).expect("a plain object is cell-backed");
+    let cell =
+        agent.roots.member_value_cells[Vm::member_value_cell_index(object_ref.id(), name)].get();
+    assert_eq!(
+        (cell.id, cell.name, cell.generation),
+        (object_ref.id(), name, object_ref.generation()),
+        "the own data read warms the value cell the early probe compares"
+    );
+    assert_eq!(
+        vm.get_member_name(&mut agent, object, name)
+            .expect("the warm own read"),
+        Value::Number(1.0)
+    );
+
+    // A store that bumps the generation invalidates the warm value cell; the
+    // re-read must observe the new value rather than the stale cached one.
+    let generation = object_ref.generation();
+    object_ref
+        .set_key(
+            &crux::property::PropertyKey::String(name),
+            Value::Number(2.0),
+            true,
+        )
+        .expect("the own-property store");
+    assert_ne!(
+        object_ref.generation(),
+        generation,
+        "the store bumps the generation"
+    );
+    assert_eq!(
+        vm.get_member_name(&mut agent, object, name)
+            .expect("the post-store own read"),
+        Value::Number(2.0),
+        "the stale value cell must be rejected"
+    );
+
+    // A prototype method still resolves through the chain probe.
+    let array = agent
+        .run_script("(function () { var a = [1, 2]; return a; })()")
+        .expect("the array");
+    let push = crux::intern_utf8("push");
+    let read = vm
+        .get_member_name(&mut agent, array, push)
+        .expect("the prototype method read");
+    let array_ref = Vm::cell_object(&array).expect("the array is cell-backed");
+    let proto = array_ref
+        .get_prototype_of()
+        .expect("the prototype query")
+        .expect("Array.prototype");
+    let expected = proto
+        .get(&crux::lookup(push))
+        .expect("Array.prototype.push");
+    assert_eq!(
+        read, expected,
+        "the chain probe still resolves a prototype method"
+    );
+}
+
 /// A host class whose reads are all the engine's ordinary internal method,
 /// which is the first read-caching level.
 #[derive(Debug)]
