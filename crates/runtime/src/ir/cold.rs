@@ -15,6 +15,14 @@
 //! The arms are moved verbatim. The only rewrites are the ones the move forces:
 //! `continue` (which resumed the dispatch loop) becomes `Ok(StepControl::Next)`,
 //! and `return Ok(x)` becomes `Ok(StepControl::Outcome(x))`.
+//!
+//! Each list of arms lives in an `#[inline(always)]` `cold_*_body` method called
+//! once by the `#[cold] #[inline(never)]` wrapper. The body keeps `?` and returns
+//! `Result<StepControl, JsError>`, and the wrapper maps that result to the
+//! register-sized [`ColdFlow`] (parking the rare payload on the `Vm`) so the
+//! ~60-byte `Result` never crosses the wrapper's call boundary. The
+//! `#[rustfmt::skip]` keeps the arms at their original indentation instead of
+//! re-indenting the whole family.
 
 use super::*;
 
@@ -31,11 +39,54 @@ pub(crate) enum StepControl {
     Outcome(VmOutcome),
 }
 
+/// The compact answer a cold step family hands back to the dispatch loop.
+/// `Next` is the hot case (a register-sized return); the rare `Outcome`/`Error`
+/// payloads are parked on the `Vm` (`cold_outcome`/`cold_error`) so the call
+/// never returns a ~60-byte `Result<StepControl, JsError>` through an sret
+/// buffer, whose read at the call site stalled store forwarding.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ColdFlow {
+    Next,
+    Outcome,
+    Error,
+}
+
 impl Vm {
+    /// Route a cold handler's result to the compact `ColdFlow` answer, parking
+    /// the rare payload on the Vm for the dispatch loop to take.
+    #[inline(always)]
+    fn finish_cold_flow(&mut self, flow: Result<StepControl, JsError>) -> ColdFlow {
+        debug_assert!(self.cold_outcome.is_none() && self.cold_error.is_none());
+        match flow {
+            Ok(StepControl::Next) => ColdFlow::Next,
+            Ok(StepControl::Outcome(outcome)) => {
+                self.cold_outcome = Some(outcome);
+                ColdFlow::Outcome
+            }
+            Err(error) => {
+                self.cold_error = Some(error);
+                ColdFlow::Error
+            }
+        }
+    }
+
     /// `for await`-of steps, which await an iterator result before advancing.
     #[cold]
     #[inline(never)]
+    #[rustfmt::skip]
     pub(crate) fn cold_async_(
+        &mut self,
+        agent: &mut Agent,
+        _body: &CompiledBody,
+        step: &Step,
+    ) -> ColdFlow {
+        let flow = self.cold_async_body(agent, _body, step);
+        self.finish_cold_flow(flow)
+    }
+
+    #[inline(always)]
+    #[rustfmt::skip]
+    fn cold_async_body(
         &mut self,
         agent: &mut Agent,
         _body: &CompiledBody,
@@ -124,7 +175,20 @@ impl Vm {
     /// The fused call and construct steps that are not on the hot path: the store forms, `Construct`, and tail calls.
     #[cold]
     #[inline(never)]
+    #[rustfmt::skip]
     pub(crate) fn cold_call(
+        &mut self,
+        agent: &mut Agent,
+        body: &CompiledBody,
+        step: &Step,
+    ) -> ColdFlow {
+        let flow = self.cold_call_body(agent, body, step);
+        self.finish_cold_flow(flow)
+    }
+
+    #[inline(always)]
+    #[rustfmt::skip]
+    fn cold_call_body(
         &mut self,
         agent: &mut Agent,
         body: &CompiledBody,
@@ -364,7 +428,20 @@ impl Vm {
     /// Class definition, `super` access, and private names.
     #[cold]
     #[inline(never)]
+    #[rustfmt::skip]
     pub(crate) fn cold_class(
+        &mut self,
+        agent: &mut Agent,
+        body: &CompiledBody,
+        step: &Step,
+    ) -> ColdFlow {
+        let flow = self.cold_class_body(agent, body, step);
+        self.finish_cold_flow(flow)
+    }
+
+    #[inline(always)]
+    #[rustfmt::skip]
+    fn cold_class_body(
         &mut self,
         agent: &mut Agent,
         body: &CompiledBody,
@@ -763,7 +840,20 @@ impl Vm {
     /// Destructuring patterns, including rest elements and object rest.
     #[cold]
     #[inline(never)]
+    #[rustfmt::skip]
     pub(crate) fn cold_destructure(
+        &mut self,
+        agent: &mut Agent,
+        _body: &CompiledBody,
+        step: &Step,
+    ) -> ColdFlow {
+        let flow = self.cold_destructure_body(agent, _body, step);
+        self.finish_cold_flow(flow)
+    }
+
+    #[inline(always)]
+    #[rustfmt::skip]
+    fn cold_destructure_body(
         &mut self,
         agent: &mut Agent,
         _body: &CompiledBody,
@@ -1016,7 +1106,20 @@ impl Vm {
     /// Generator and yield* steps: `yield`, `yield*`, their async forms, and the resumption protocol they drive.
     #[cold]
     #[inline(never)]
+    #[rustfmt::skip]
     pub(crate) fn cold_generator(
+        &mut self,
+        agent: &mut Agent,
+        body: &CompiledBody,
+        step: &Step,
+    ) -> ColdFlow {
+        let flow = self.cold_generator_body(agent, body, step);
+        self.finish_cold_flow(flow)
+    }
+
+    #[inline(always)]
+    #[rustfmt::skip]
+    fn cold_generator_body(
         &mut self,
         agent: &mut Agent,
         body: &CompiledBody,
@@ -1569,7 +1672,20 @@ impl Vm {
     /// `for-in` and synchronous `for-of` heads.
     #[cold]
     #[inline(never)]
+    #[rustfmt::skip]
     pub(crate) fn cold_iteration(
+        &mut self,
+        agent: &mut Agent,
+        _body: &CompiledBody,
+        step: &Step,
+    ) -> ColdFlow {
+        let flow = self.cold_iteration_body(agent, _body, step);
+        self.finish_cold_flow(flow)
+    }
+
+    #[inline(always)]
+    #[rustfmt::skip]
+    fn cold_iteration_body(
         &mut self,
         agent: &mut Agent,
         _body: &CompiledBody,
@@ -1661,7 +1777,20 @@ impl Vm {
     /// Literal and allocation steps: array and object construction, tagged templates, typed-array hoists, accessor definitions.
     #[cold]
     #[inline(never)]
+    #[rustfmt::skip]
     pub(crate) fn cold_literal(
+        &mut self,
+        agent: &mut Agent,
+        body: &CompiledBody,
+        step: &Step,
+    ) -> ColdFlow {
+        let flow = self.cold_literal_body(agent, body, step);
+        self.finish_cold_flow(flow)
+    }
+
+    #[inline(always)]
+    #[rustfmt::skip]
+    fn cold_literal_body(
         &mut self,
         agent: &mut Agent,
         body: &CompiledBody,
@@ -1999,7 +2128,23 @@ impl Vm {
     /// Everything else: debug checks, hoist guards, computed member compounds, context-slot updates, imports.
     #[cold]
     #[inline(never)]
+    #[rustfmt::skip]
     pub(crate) fn cold_misc(
+        &mut self,
+        agent: &mut Agent,
+        body: &CompiledBody,
+        step: &Step,
+        track_work: bool,
+        work_limit: u32,
+        work_step: u32,
+    ) -> ColdFlow {
+        let flow = self.cold_misc_body(agent, body, step, track_work, work_limit, work_step);
+        self.finish_cold_flow(flow)
+    }
+
+    #[inline(always)]
+    #[rustfmt::skip]
+    fn cold_misc_body(
         &mut self,
         agent: &mut Agent,
         body: &CompiledBody,
@@ -2856,7 +3001,20 @@ impl Vm {
     /// Block, loop-environment, argument-object, declaration and script-global steps.
     #[cold]
     #[inline(never)]
+    #[rustfmt::skip]
     pub(crate) fn cold_scope(
+        &mut self,
+        agent: &mut Agent,
+        body: &CompiledBody,
+        step: &Step,
+    ) -> ColdFlow {
+        let flow = self.cold_scope_body(agent, body, step);
+        self.finish_cold_flow(flow)
+    }
+
+    #[inline(always)]
+    #[rustfmt::skip]
+    fn cold_scope_body(
         &mut self,
         agent: &mut Agent,
         body: &CompiledBody,
@@ -3309,7 +3467,20 @@ impl Vm {
     /// `try`/`catch`/`finally` state, `throw`, and `continue` across a finally.
     #[cold]
     #[inline(never)]
+    #[rustfmt::skip]
     pub(crate) fn cold_tryctl(
+        &mut self,
+        agent: &mut Agent,
+        body: &CompiledBody,
+        step: &Step,
+    ) -> ColdFlow {
+        let flow = self.cold_tryctl_body(agent, body, step);
+        self.finish_cold_flow(flow)
+    }
+
+    #[inline(always)]
+    #[rustfmt::skip]
+    fn cold_tryctl_body(
         &mut self,
         agent: &mut Agent,
         body: &CompiledBody,

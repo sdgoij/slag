@@ -36,7 +36,7 @@ mod vm;
 
 pub use bytecode::*;
 pub use cells::*;
-pub(crate) use cold::StepControl;
+pub(crate) use cold::ColdFlow;
 pub use compile::*;
 pub use debug::*;
 pub use vm::*;

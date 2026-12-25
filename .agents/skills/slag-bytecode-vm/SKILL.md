@@ -1180,6 +1180,16 @@ read/write with a Number key). Use `crux::convert::canonical_index(number)`
 first: the generic `to_numeric` match inlined into it was 6.8% self on navier
 jitless.
 
+Cold step families (`cold_misc`/`cold_call`/`cold_scope`/...) return the
+1-byte `ColdFlow { Next, Outcome, Error }` with the rare `Outcome`/`Error`
+payloads parked on `Vm::{cold_outcome,cold_error}` and taken immediately by
+`run_inner_inner`. Never return `Result<StepControl, JsError>` from them: the
+~60-byte sret buffer makes the dispatch loop copy the `VmOutcome` payload
+speculatively before reading the tag (8% of `run_inner_inner` on navier
+jitless). Keep each handler body in an `#[inline(always)] cold_*_body` method
+called once by the wrapper; a locally-invoked closure (or a `_inner` call) is
+not inlined and moves the stall inside the wrapper (navier +3.8%).
+
 ## Validation loop
 
 `cargo clippy --workspace --all-targets -- -D warnings` clean, then

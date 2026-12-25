@@ -1121,6 +1121,14 @@ pub struct Vm {
     reg_self_pcs: Vec<u32>,
     /// Cold per-activation state (see [`VmCold`]), allocated only when used.
     cold: Option<Box<VmCold>>,
+    /// The payload of a cold step family's rare [`ColdFlow::Outcome`] answer.
+    /// Written at the end of the cold call and taken by the dispatch loop
+    /// immediately after it returns, with no allocation in between, so it is
+    /// never live at a GC safepoint and is not traced.
+    pub(crate) cold_outcome: Option<VmOutcome>,
+    /// The payload of a cold step family's [`ColdFlow::Error`] answer. Same
+    /// lifetime rule as `cold_outcome`.
+    pub(crate) cold_error: Option<JsError>,
     /// The preserve-floor of the current nested activation (see
     /// [`NestedFloor`]): present while a nested lane runs a body whose steps
     /// include a tail-call frame replacement.
@@ -1206,6 +1214,9 @@ impl Trace for Vm {
         if let Some(cold) = &self.cold {
             cold.trace(visit);
         }
+        // `cold_outcome` / `cold_error` are never live at a safepoint: the
+        // cold handler parks one and the dispatch loop takes it immediately,
+        // with no allocation in between, so they are not traced.
     }
 }
 
@@ -1395,6 +1406,8 @@ impl Vm {
             inline_calls: Vec::new(),
             reg_self_pcs: Vec::new(),
             cold: None,
+            cold_outcome: None,
+            cold_error: None,
             nested_floor: None,
         }
     }
@@ -1754,6 +1767,8 @@ impl Vm {
         // One drop instead of clearing every cold vector: a pooled Vm starts
         // with no cold state at all.
         self.cold = None;
+        self.cold_outcome = None;
+        self.cold_error = None;
         self.ip = 0;
         self.stack.clear();
         self.leaf_frame_base = None;
@@ -1850,6 +1865,8 @@ impl Vm {
                 self.cold = None;
             }
         }
+        self.cold_outcome = None;
+        self.cold_error = None;
         self.ip = 0;
         self.stack.truncate(floor.stack_floor as usize);
         self.leaf_frame_base = None;
@@ -8213,9 +8230,20 @@ impl Vm {
                 | Step::AsyncForOfNext
                 | Step::AsyncForOfTest { .. }
                 | Step::AsyncForOfBind { .. }
-                | Step::AsyncForOfRestore) => match self.cold_async_(agent, body, step)? {
-                    StepControl::Next => {}
-                    StepControl::Outcome(outcome) => return Ok(outcome),
+                | Step::AsyncForOfRestore) => match self.cold_async_(agent, body, step) {
+                    ColdFlow::Next => {}
+                    ColdFlow::Outcome => {
+                        return Ok(self
+                            .cold_outcome
+                            .take()
+                            .expect("a ColdFlow::Outcome carries its payload"));
+                    }
+                    ColdFlow::Error => {
+                        return Err(self
+                            .cold_error
+                            .take()
+                            .expect("a ColdFlow::Error carries its payload"));
+                    }
                 },
                 step @ (Step::Call { .. }
                 | Step::TailCallFast { .. }
@@ -8233,9 +8261,20 @@ impl Vm {
                 | Step::CallFastGlobalStore { .. }
                 | Step::Construct { .. }
                 | Step::ConstructFast { .. }
-                | Step::ImportCall { .. }) => match self.cold_call(agent, body, step)? {
-                    StepControl::Next => {}
-                    StepControl::Outcome(outcome) => return Ok(outcome),
+                | Step::ImportCall { .. }) => match self.cold_call(agent, body, step) {
+                    ColdFlow::Next => {}
+                    ColdFlow::Outcome => {
+                        return Ok(self
+                            .cold_outcome
+                            .take()
+                            .expect("a ColdFlow::Outcome carries its payload"));
+                    }
+                    ColdFlow::Error => {
+                        return Err(self
+                            .cold_error
+                            .take()
+                            .expect("a ColdFlow::Error carries its payload"));
+                    }
                 },
                 step @ (Step::GetSuperComputedKeep
                 | Step::GetSuperName { .. }
@@ -8260,9 +8299,20 @@ impl Vm {
                 | Step::ClassBegin { .. }
                 | Step::ClassHeritage
                 | Step::ClassKeyToPropertyKey
-                | Step::ClassFinish { .. }) => match self.cold_class(agent, body, step)? {
-                    StepControl::Next => {}
-                    StepControl::Outcome(outcome) => return Ok(outcome),
+                | Step::ClassFinish { .. }) => match self.cold_class(agent, body, step) {
+                    ColdFlow::Next => {}
+                    ColdFlow::Outcome => {
+                        return Ok(self
+                            .cold_outcome
+                            .take()
+                            .expect("a ColdFlow::Outcome carries its payload"));
+                    }
+                    ColdFlow::Error => {
+                        return Err(self
+                            .cold_error
+                            .take()
+                            .expect("a ColdFlow::Error carries its payload"));
+                    }
                 },
                 step @ (Step::Destructure { .. }
                 | Step::DestructureBegin
@@ -8276,9 +8326,20 @@ impl Vm {
                 | Step::DestructureObjKeyGet
                 | Step::DestructureObjRest { .. }
                 | Step::DestructureClose
-                | Step::DestructureObjEnd) => match self.cold_destructure(agent, body, step)? {
-                    StepControl::Next => {}
-                    StepControl::Outcome(outcome) => return Ok(outcome),
+                | Step::DestructureObjEnd) => match self.cold_destructure(agent, body, step) {
+                    ColdFlow::Next => {}
+                    ColdFlow::Outcome => {
+                        return Ok(self
+                            .cold_outcome
+                            .take()
+                            .expect("a ColdFlow::Outcome carries its payload"));
+                    }
+                    ColdFlow::Error => {
+                        return Err(self
+                            .cold_error
+                            .take()
+                            .expect("a ColdFlow::Error carries its payload"));
+                    }
                 },
                 step @ (Step::Yield { .. }
                 | Step::YieldStarBegin
@@ -8288,9 +8349,20 @@ impl Vm {
                 | Step::AsyncYieldStarNext { .. }
                 | Step::AsyncYieldStarInspect { .. }
                 | Step::AsyncYieldStarResume { .. }) => {
-                    match self.cold_generator(agent, body, step)? {
-                        StepControl::Next => {}
-                        StepControl::Outcome(outcome) => return Ok(outcome),
+                    match self.cold_generator(agent, body, step) {
+                        ColdFlow::Next => {}
+                        ColdFlow::Outcome => {
+                            return Ok(self
+                                .cold_outcome
+                                .take()
+                                .expect("a ColdFlow::Outcome carries its payload"));
+                        }
+                        ColdFlow::Error => {
+                            return Err(self
+                                .cold_error
+                                .take()
+                                .expect("a ColdFlow::Error carries its payload"));
+                        }
                     }
                 }
                 step @ (Step::ForInBegin { .. }
@@ -8301,9 +8373,20 @@ impl Vm {
                 | Step::ForOfBind { .. }
                 | Step::ForOfBindGlobal { .. }
                 | Step::ForOfRestore
-                | Step::ForOfClose) => match self.cold_iteration(agent, body, step)? {
-                    StepControl::Next => {}
-                    StepControl::Outcome(outcome) => return Ok(outcome),
+                | Step::ForOfClose) => match self.cold_iteration(agent, body, step) {
+                    ColdFlow::Next => {}
+                    ColdFlow::Outcome => {
+                        return Ok(self
+                            .cold_outcome
+                            .take()
+                            .expect("a ColdFlow::Outcome carries its payload"));
+                    }
+                    ColdFlow::Error => {
+                        return Err(self
+                            .cold_error
+                            .take()
+                            .expect("a ColdFlow::Error carries its payload"));
+                    }
                 },
                 step @ (Step::RegExpLiteral { .. }
                 | Step::TaggedTemplate(..)
@@ -8324,9 +8407,20 @@ impl Vm {
                 | Step::ObjectAccessorComputed { .. }
                 | Step::ObjectSpread
                 | Step::TypedArrayLengthHoist { .. }) => {
-                    match self.cold_literal(agent, body, step)? {
-                        StepControl::Next => {}
-                        StepControl::Outcome(outcome) => return Ok(outcome),
+                    match self.cold_literal(agent, body, step) {
+                        ColdFlow::Next => {}
+                        ColdFlow::Outcome => {
+                            return Ok(self
+                                .cold_outcome
+                                .take()
+                                .expect("a ColdFlow::Outcome carries its payload"));
+                        }
+                        ColdFlow::Error => {
+                            return Err(self
+                                .cold_error
+                                .take()
+                                .expect("a ColdFlow::Error carries its payload"));
+                        }
                     }
                 }
                 step @ (Step::DebugCheck { .. }
@@ -8403,9 +8497,20 @@ impl Vm {
                 | Step::InvalidAssignmentTarget
                 | Step::Await { .. }
                 | Step::ImportMeta) => {
-                    match self.cold_misc(agent, body, step, track_work, work_limit, work_step)? {
-                        StepControl::Next => {}
-                        StepControl::Outcome(outcome) => return Ok(outcome),
+                    match self.cold_misc(agent, body, step, track_work, work_limit, work_step) {
+                        ColdFlow::Next => {}
+                        ColdFlow::Outcome => {
+                            return Ok(self
+                                .cold_outcome
+                                .take()
+                                .expect("a ColdFlow::Outcome carries its payload"));
+                        }
+                        ColdFlow::Error => {
+                            return Err(self
+                                .cold_error
+                                .take()
+                                .expect("a ColdFlow::Error carries its payload"));
+                        }
                     }
                 }
                 step @ (Step::ScriptGlobalFlush { .. }
@@ -8430,16 +8535,38 @@ impl Vm {
                 | Step::EnterLoopEnv { .. }
                 | Step::FastLoopBind { .. }
                 | Step::FastLoopStore { .. }
-                | Step::CreateArguments { .. }) => match self.cold_scope(agent, body, step)? {
-                    StepControl::Next => {}
-                    StepControl::Outcome(outcome) => return Ok(outcome),
+                | Step::CreateArguments { .. }) => match self.cold_scope(agent, body, step) {
+                    ColdFlow::Next => {}
+                    ColdFlow::Outcome => {
+                        return Ok(self
+                            .cold_outcome
+                            .take()
+                            .expect("a ColdFlow::Outcome carries its payload"));
+                    }
+                    ColdFlow::Error => {
+                        return Err(self
+                            .cold_error
+                            .take()
+                            .expect("a ColdFlow::Error carries its payload"));
+                    }
                 },
                 step @ (Step::CatchBind { .. }
                 | Step::FinallyEnd
                 | Step::Continue { .. }
-                | Step::Throw { .. }) => match self.cold_tryctl(agent, body, step)? {
-                    StepControl::Next => {}
-                    StepControl::Outcome(outcome) => return Ok(outcome),
+                | Step::Throw { .. }) => match self.cold_tryctl(agent, body, step) {
+                    ColdFlow::Next => {}
+                    ColdFlow::Outcome => {
+                        return Ok(self
+                            .cold_outcome
+                            .take()
+                            .expect("a ColdFlow::Outcome carries its payload"));
+                    }
+                    ColdFlow::Error => {
+                        return Err(self
+                            .cold_error
+                            .take()
+                            .expect("a ColdFlow::Error carries its payload"));
+                    }
                 },
             }
         }
@@ -15609,9 +15736,11 @@ mod cold_state_tests {
         let size = std::mem::size_of::<Vm>();
         // 1440 bytes before the cold split; 1056 after it; 1088 with the
         // 32-byte `NestedFloor` that tail-call frame replacement inside a
-        // nested activation preserves the caller's state by.
+        // nested activation preserves the caller's state by; 1176 with the
+        // `Option<VmOutcome>`/`Option<JsError>` slots the cold handlers park
+        // their rare payloads on (the hot `ColdFlow::Next` stays register-sized).
         assert!(
-            size <= 1088,
+            size <= 1176,
             "Vm grew to {size} bytes; cold activation state belongs behind \
              Vm::cold so reset drops it with one store"
         );
