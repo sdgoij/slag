@@ -187,7 +187,10 @@ fn a_nested_run_restores_the_callers_globals_unshadowed() {
     // "StoreIdent without a resolution".
     let mut vm = Vm::new(crate::env::new_declarative_environment(None), false);
     vm.globals_unshadowed = true;
-    let scratch = vm.save_scratch();
+    let mut slot = std::mem::MaybeUninit::<VmScratch>::uninit();
+    vm.save_scratch_init(&mut slot, false, false);
+    // SAFETY: `save_scratch_init` initialized the slot above.
+    let scratch = unsafe { slot.assume_init_ref() };
     vm.globals_unshadowed = false;
     vm.restore_scratch(scratch);
     assert!(
@@ -1129,7 +1132,10 @@ fn restore_scratch_unwinds_the_args_watermark() {
     let mut vm = Vm::new(crate::env::new_declarative_environment(None), false);
     vm.args.push(Value::Number(1.0));
     vm.args_base_stack.push(0);
-    let scratch = vm.save_scratch();
+    let mut slot = std::mem::MaybeUninit::<VmScratch>::uninit();
+    vm.save_scratch_init(&mut slot, false, false);
+    // SAFETY: `save_scratch_init` initialized the slot above.
+    let scratch = unsafe { slot.assume_init_ref() };
     vm.args.push(Value::Number(2.0));
     vm.args_base_stack.push(1);
     vm.restore_scratch(scratch);

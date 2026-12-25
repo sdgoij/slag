@@ -2499,8 +2499,8 @@ impl CompiledBody {
     /// [`has_shared_vm_step_hazard`](Self::has_shared_vm_step_hazard) minus the
     /// classes the certified lane isolates: a `try` body (its frames are
     /// parked with the caller's control state and the leftovers cleared) and
-    /// the `Vm::args` builders/consumers (`save_scratch`'s watermark unwinds
-    /// them). Refusing these cost every function with a `try` or a cold
+    /// the `Vm::args` builders/consumers (`save_scratch_init`'s watermark
+    /// unwinds them). Refusing these cost every function with a `try` or a cold
     /// `throw new Error(...)` its call lane entirely — one never-taken step,
     /// ~12x the call (`.notes/archive/perf/perf.md`, 2026-10-20).
     fn has_certified_lane_step_hazard(&self) -> bool {
@@ -2623,8 +2623,8 @@ impl CompiledBody {
     /// `has_shared_vm_step_hazard`, the nested run isolates the caller's full
     /// control state (a watermark/clear, not the lane's narrowed env-only
     /// save), so the control-flow steps (`try`/for-in/for-of/destructure) and
-    /// the `Vm::args` vector call builders (`save_scratch`'s watermark unwinds
-    /// them) are admissible. Tail-call bodies are admitted too: the lane
+    /// the `Vm::args` vector call builders (`save_scratch_init`'s watermark
+    /// unwinds them) are admissible. Tail-call bodies are admitted too: the lane
     /// records a preserve-floor so `tail_prepare_ordinary`/self-rebind reset
     /// only this activation and keep the caller's suspended state. Excluded
     /// are only the steps that build a constructor frame (`SuperCall`) or

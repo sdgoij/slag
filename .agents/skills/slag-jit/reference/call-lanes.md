@@ -469,13 +469,22 @@ produced a wrong answer first:
   realm and is correct). `create_arguments` writes its slot through
   `frame_get_mut`, so this depends on the `nested_frame` bullet below.
 - **Every per-activation `Vm` scratch register must be saved AND reset, not
-  merely saved.** Use `Vm::save_scratch`/`restore_scratch` (defined in
-  `ir/`): `ip`, `acc`, `loop_counter`, `loop_num`, the string builder
-  (`Builder`, moved out via `mem::replace`, so no memset), `completion`,
-  `completion_is_empty`, `switch_disc`, `switch_disc_set`, `chain_short`. The
+  merely saved.** Use `Vm::save_scratch_init`/`restore_scratch` (defined in
+  `ir/`): `save_scratch_init(&mut MaybeUninit<VmScratch>, full, env_swapped)`
+  builds the struct in place and resets the fields;
+  `restore_scratch(&VmScratch)` puts them back: `ip`, `acc`, `loop_counter`,
+  `loop_num`, the string builder (`Builder`, moved out via `mem::replace`, so no
+  memset), `completion`, `completion_is_empty`, `switch_disc`,
+  `switch_disc_set`, `chain_short`. **Never return or pass a `VmScratch` by
+  value on a call path:** the 120-byte struct goes through an sret temp / the
+  outgoing arg area, copying mixed-width byte/word stores with wide loads that
+  fail store forwarding (65% of `certified_lane_inline`'s release samples sat on
+  that copy store and 93% of `restore_scratch`'s on the receiving copy; writing
+  in place and restoring by reference was +6.3% deltablue / +6.6% raytrace
+  scores). The
   lane also saves/restores `lexical_env`, `body_context`, `current_function`,
   `current_new_target`, `strict` (setting the callee's). The self path now uses
-  `save_scratch` too — it shared the same latent clobber (a fall-through
+  `save_scratch_init` too — it shared the same latent clobber (a fall-through
   `switch` across a self call). Private fields (`acc`, `loop_counter`,
   `loop_num`) are not reachable from `jit.rs`, which is why the helper lives on
   `Vm` in `ir/`.
@@ -497,8 +506,8 @@ produced a wrong answer first:
 - **Isolate the shared cursors, on the error path too.** A nested run on the
   caller's `Vm` shares `stack`, `array_index_stack`, `var_ref_stack` and
   `class_stack`; a push it does not pop (a throw mid-`var x = …` or mid-class)
-  would otherwise leak an entry into the caller. `save_scratch` records all four
-  lengths and `restore_scratch` truncates back to them. This is *not* optional
+  would otherwise leak an entry into the caller. `save_scratch_init` records all
+  four lengths and `restore_scratch` truncates back to them. This is *not* optional
   once the gate admits builder and function-declaration bodies; the earlier
   `private_frame_safe` refusal was what hid it.
 - **Compiled binding resolution must read `vm.lexical_env`, not the running
@@ -744,7 +753,11 @@ Traps this lane added:
   are undef and copies it into the context — a store-forwarding stall on the hot
   lane. Use `crate::jit::none_jit_error()` (a fully initialized static `None`
   read out) at every context literal (`certified_lane_inline`, `run_jit_body`,
-  `run_jit_resume`, `run_leaf_body`). The lane's frame build is measured by
+  `run_jit_resume`, `run_leaf_body`). **The same trap bites `VmScratch`:**
+  write it in place into a `MaybeUninit` slot (`save_scratch_init`) and
+  read it by reference (`restore_scratch(&VmScratch)`); returning or passing
+  the struct by value adds an aggregate copy whose wide loads cannot forward
+  from the mixed-width field stores. The lane's frame build is measured by
   `SLAG_LANE_STATS=1`, which now also reports `phase_restore` (the post-call
   `restore_scratch`/env restore); on deltablue it is ~63 cycles vs ~254 pre-entry
   and the lane decodes the callee once (`decode_lane_callee`) before the cached

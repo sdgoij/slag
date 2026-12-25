@@ -531,8 +531,8 @@ impl Drop for ActiveRunGuard {
 }
 
 /// The caller's per-activation `Vm` state a nested certified JIT run on the
-/// shared `Vm` must neither observe nor clobber (see [`Vm::save_scratch`]): the
-/// scratch registers (saved and reset to a fresh activation's values), the
+/// shared `Vm` must neither observe nor clobber (see [`Vm::save_scratch_init`]):
+/// the scratch registers (saved and reset to a fresh activation's values), the
 /// caller's `globals_unshadowed` verdict, and the shared value/array-index/
 /// `var`-reference/class cursors (saved, and truncated back on restore so a
 /// nested run's error path cannot leak an entry into the caller).
@@ -568,9 +568,9 @@ pub(crate) struct VmScratch {
     args_len: usize,
     /// The caller's `args_base_stack` depth at save.
     args_base_len: usize,
-    /// Whether [`Vm::save_scratch`] moved the caller's per-activation control
-    /// state onto `Vm::saved_control` (the C1c isolation). When false, restore
-    /// resets the shared `env_stack` only if the nested run changed it.
+    /// Whether [`Vm::save_scratch_init`] moved the caller's per-activation
+    /// control state onto `Vm::saved_control` (the C1c isolation). When false,
+    /// restore resets the shared `env_stack` only if the nested run changed it.
     control_saved: bool,
     /// The `env_stack` depth at save (C1c); restore skips the reset when an
     /// unchanged-depth run left the caller's base in place.
@@ -586,14 +586,6 @@ pub(crate) struct VmScratch {
     /// `Vm::reg_resume`). A nested run must not observe it — a stale op index
     /// would resume the callee's program at the caller's position.
     reg_resume: Option<u32>,
-}
-
-impl VmScratch {
-    /// Mark that the lane re-pointed the shared `env_stack` at the callee's
-    /// environment, so [`Vm::restore_scratch`] resets it to the caller's base.
-    pub(crate) fn mark_env_swapped(&mut self) {
-        self.env_swapped = true;
-    }
 }
 
 /// C1c: the per-activation control state a nested compiled run (the self-call
@@ -687,7 +679,7 @@ impl Trace for VmScratch {
 /// callee that the driver runs in the SAME `run_inner_impl` loop instead of a
 /// nested `run_inner` activation (and thus a Rust recursion).
 ///
-/// It stores what [`Vm::save_scratch`] plus the activation's env fields and
+/// It stores what [`Vm::save_scratch_init`] plus the activation's env fields and
 /// frame cursors hold. It lives on the `Vm` (`Vm::inline_calls`) rather than in
 /// the driver's Rust frame because `acc`/`completion`/`lexical_env` can hold
 /// live GC values and a collection may run during the callee; a `Vec` on the
@@ -1412,19 +1404,38 @@ impl Vm {
     /// certified-callee lanes): the `ip` span, the register-executor
     /// accumulator and its counter/Numbers, the string builder, the
     /// statement-completion register, and the `switch`/optional-chain control
-    /// flags. [`Vm::save_scratch`] saves and resets them; [`Vm::restore_scratch`]
-    /// puts the caller's back.
+    /// flags. [`Vm::save_scratch_init`] saves and resets them into `out`;
+    /// [`Vm::restore_scratch`] puts the caller's back.
+    ///
+    /// Writing the fields straight through `out` (`MaybeUninit::write`) keeps
+    /// the struct in the caller's slot instead of an sret temp plus an
+    /// aggregate copy per call.
+    ///
+    /// C3a: `full` also parks the caller's *full* per-activation control state.
+    /// The compiled lanes' `has_control_state` narrowing (only `env_stack` can
+    /// be lost, because a lane callee is a compiled body whose gate excludes
+    /// every other control-stack producer) does not hold for the interpreter
+    /// nested run: its callee may itself contain `try`/for-of/destructure, so
+    /// the whole control state must come off the shared stacks. `env_swapped`
+    /// records that the lane re-pointed the shared `env_stack` at the callee's
+    /// environment, so [`Vm::restore_scratch`] resets it to the caller's base
+    /// even when the depth did not change.
     #[inline]
-    pub(crate) fn save_scratch(&mut self) -> VmScratch {
-        // Read the caller's control verdict BEFORE the literal: taking it out
-        // afterwards forces a second copy of the whole struct on every call.
-        let control_saved = self.has_control_state();
+    pub(crate) fn save_scratch_init(
+        &mut self,
+        out: &mut std::mem::MaybeUninit<VmScratch>,
+        full: bool,
+        env_swapped: bool,
+    ) {
+        // Read the caller's control verdict BEFORE the literal and the
+        // `save_control_state` below (which replaces `env_stack`).
+        let control_saved = full || self.has_control_state();
         let builder_saved = self.builder.owner != usize::MAX;
         if builder_saved {
             let builder = std::mem::replace(&mut self.builder, Builder::inactive());
             self.ensure_cold().saved_builders.push(builder);
         }
-        let scratch = VmScratch {
+        out.write(VmScratch {
             ip: self.ip,
             acc: self.acc,
             loop_counter: self.loop_counter,
@@ -1443,10 +1454,10 @@ impl Vm {
             args_base_len: self.args_base_stack.len(),
             control_saved,
             env_len: self.env_stack.len(),
-            env_swapped: false,
+            env_swapped,
             builder_saved,
             reg_resume: self.reg_resume.take(),
-        };
+        });
         self.ip = 0;
         self.acc = Value::Undefined;
         self.loop_counter = 0.0;
@@ -1467,23 +1478,6 @@ impl Vm {
         if control_saved {
             self.save_control_state();
         }
-        scratch
-    }
-
-    /// C3a: [`save_scratch`] plus the caller's *full* per-activation control
-    /// state. The compiled lanes' `has_control_state` narrowing (only
-    /// `env_stack` can be lost, because a lane callee is a compiled body whose
-    /// gate excludes every other control-stack producer) does not hold for the
-    /// interpreter nested run: its callee may itself contain `try`/for-of/
-    /// destructure, so the whole control state must come off the shared stacks.
-    #[inline]
-    pub(crate) fn save_scratch_full(&mut self) -> VmScratch {
-        let mut scratch = self.save_scratch();
-        if !scratch.control_saved {
-            self.save_control_state();
-            scratch.control_saved = true;
-        }
-        scratch
     }
 
     /// C3: install a nested lane's frame pointer for the run, taking
@@ -1656,9 +1650,9 @@ impl Vm {
         self.env_stack.len() > 1
     }
 
-    /// Restore the scratch registers [`Vm::save_scratch`] saved.
+    /// Restore the scratch registers [`Vm::save_scratch_init`] saved.
     #[inline]
-    pub(crate) fn restore_scratch(&mut self, scratch: VmScratch) {
+    pub(crate) fn restore_scratch(&mut self, scratch: &VmScratch) {
         self.ip = scratch.ip;
         self.acc = scratch.acc;
         self.loop_counter = scratch.loop_counter;
@@ -5587,13 +5581,8 @@ impl Vm {
         // plus a clear on exit; the callee is gated to leave nothing on the
         // semantically scanned stacks.
         let control_free = self.is_control_free();
-        let scratch = if control_free {
-            let mut scratch = self.save_scratch();
-            scratch.mark_env_swapped();
-            scratch
-        } else {
-            self.save_scratch_full()
-        };
+        let mut scratch = std::mem::MaybeUninit::<VmScratch>::uninit();
+        self.save_scratch_init(&mut scratch, !control_free, true);
         // Carve the callee's frame above the call site — the leaf/nested lane's
         // layout, so the callee's frame slots are a flat `vm.stack` segment.
         // Every slot is written, so the frame is pushed rather than resized
@@ -5615,7 +5604,8 @@ impl Vm {
         let caller_call_args =
             (!self.call_args.is_empty()).then(|| std::mem::take(&mut self.call_args));
         self.inline_calls.push(InlineCallFrame {
-            scratch,
+            // SAFETY: `save_scratch_init` initialized the slot above.
+            scratch: unsafe { scratch.assume_init() },
             lexical_env: self.lexical_env,
             body_context: self.body_context,
             current_function: self.current_function,
@@ -5711,7 +5701,7 @@ impl Vm {
             // skipped its block's `ListEnd`) restores it exactly.
             self.clear_control_state();
         }
-        self.restore_scratch(scratch);
+        self.restore_scratch(&scratch);
         agent.roots.execution_context_stack.pop();
         if result.is_none() {
             // An abrupt callee exit abandons the caller's register program:
@@ -6049,8 +6039,8 @@ impl Vm {
     /// take/reset. The callee's frame is carved as a flat `vm.stack` segment
     /// and installed as `leaf_frame_base` (C3.2), so the caller's `vm.frame` is
     /// never touched; the callee's activation is built with `new_body_context`,
-    /// the per-activation registers are saved by `save_scratch`, and the
-    /// control state is isolated (`save_scratch_full`/`clear_control_state`).
+    /// the per-activation registers are saved by `save_scratch_init`, and the
+    /// control state is isolated (`full`/`clear_control_state`).
     /// The body runs through the shared `run_compiled_body_on`. Returns
     /// `Ok(None)` when the callee is not an ordinary certified body the nested
     /// run can serve (the caller then takes `call_inner`).
@@ -6216,9 +6206,9 @@ impl Vm {
         };
         // C3.2: carve the callee's frame as a flat `vm.stack` segment (the leaf
         // lane's layout) and install it as `leaf_frame_base`, so the caller's
-        // `vm.frame` is never touched — no frame park. `save_scratch` records
-        // the pre-carve top (`base`) so `restore_scratch` unwinds the whole
-        // frame segment and any operand residue on the error path too.
+        // `vm.frame` is never touched — no frame park. `save_scratch_init`
+        // records the pre-carve top (`base`) so `restore_scratch` unwinds the
+        // whole frame segment and any operand residue on the error path too.
         let base = self.stack.len();
         let control_free = self.is_control_free();
         // A callee with no semantic-control step can only leave a LIFO
@@ -6226,13 +6216,10 @@ impl Vm {
         // `ListEnd`); one with `try`/for-of/destructure can leave the
         // semantically scanned stacks, which the full clear drops. (The verdict
         // is `callee_semantic_control`, cached on the body above.)
-        let scratch = if control_free {
-            let mut scratch = self.save_scratch();
-            scratch.mark_env_swapped();
-            scratch
-        } else {
-            self.save_scratch_full()
-        };
+        let mut scratch = std::mem::MaybeUninit::<VmScratch>::uninit();
+        self.save_scratch_init(&mut scratch, !control_free, true);
+        // SAFETY: `save_scratch_init` initialized the slot above.
+        let scratch = unsafe { scratch.assume_init_ref() };
         let saved_floor = if has_tail {
             Some(self.install_nested_floor(base))
         } else {
@@ -6707,13 +6694,10 @@ impl Vm {
                 match body_env {
                     Ok(body_env) => {
                         let control_free = self.is_control_free();
-                        let scratch = if control_free {
-                            let mut scratch = self.save_scratch();
-                            scratch.mark_env_swapped();
-                            scratch
-                        } else {
-                            self.save_scratch_full()
-                        };
+                        let mut scratch = std::mem::MaybeUninit::<VmScratch>::uninit();
+                        self.save_scratch_init(&mut scratch, !control_free, true);
+                        // SAFETY: `save_scratch_init` initialized the slot above.
+                        let scratch = unsafe { scratch.assume_init_ref() };
                         let saved_floor = if body_has_tail {
                             Some(self.install_nested_floor(self.stack.len()))
                         } else {
@@ -7050,13 +7034,10 @@ impl Vm {
                 });
             let base = self.stack.len();
             let control_free = self.is_control_free();
-            let scratch = if control_free {
-                let mut scratch = self.save_scratch();
-                scratch.mark_env_swapped();
-                scratch
-            } else {
-                self.save_scratch_full()
-            };
+            let mut scratch = std::mem::MaybeUninit::<VmScratch>::uninit();
+            self.save_scratch_init(&mut scratch, !control_free, true);
+            // SAFETY: `save_scratch_init` initialized the slot above.
+            let scratch = unsafe { scratch.assume_init_ref() };
             let saved_floor = if has_tail {
                 Some(self.install_nested_floor(base))
             } else {
@@ -7347,13 +7328,10 @@ impl Vm {
                         None => None,
                     };
                     let control_free = self.is_control_free();
-                    let scratch = if control_free {
-                        let mut scratch = self.save_scratch();
-                        scratch.mark_env_swapped();
-                        scratch
-                    } else {
-                        self.save_scratch_full()
-                    };
+                    let mut scratch = std::mem::MaybeUninit::<VmScratch>::uninit();
+                    self.save_scratch_init(&mut scratch, !control_free, true);
+                    // SAFETY: `save_scratch_init` initialized the slot above.
+                    let scratch = unsafe { scratch.assume_init_ref() };
                     let saved_floor = if body_has_tail {
                         Some(self.install_nested_floor(base))
                     } else {
@@ -15659,7 +15637,10 @@ mod cold_state_tests {
         let env = new_declarative_environment(None);
         let mut vm = Vm::new(env, false);
         assert!(vm.cold.is_none(), "a fresh Vm starts cold-free");
-        let scratch = vm.save_scratch();
+        let mut slot = std::mem::MaybeUninit::<VmScratch>::uninit();
+        vm.save_scratch_init(&mut slot, false, false);
+        // SAFETY: `save_scratch_init` initialized the slot above.
+        let scratch = unsafe { slot.assume_init_ref() };
         vm.restore_scratch(scratch);
         assert!(
             vm.cold.is_none(),

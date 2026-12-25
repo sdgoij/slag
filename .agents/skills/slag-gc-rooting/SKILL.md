@@ -141,7 +141,7 @@ Two rules follow for anything a payload destructor touches:
 `impl Trace for Vm` traces `stack` wholesale, i.e. `[0, len)`. A nested
 compiled run carves its frame and working region as a segment above the
 caller's top and truncates it afterwards with a bare `Vec::truncate` (see
-`Vm::save_scratch`/`restore_scratch`), so **the slots just above `len` keep
+`Vm::save_scratch_init`/`restore_scratch`), so **the slots just above `len` keep
 the heap `Value`s that run wrote into them**. They are untraced, so a minor
 collection can sweep those boxes and hand the slots to a young allocation.
 

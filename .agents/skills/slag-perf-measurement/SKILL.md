@@ -1,6 +1,6 @@
 ---
 name: slag-perf-measurement
-description: Measure and A/B a Slag interpreter/JIT performance change without fooling yourself. Load before claiming any speedup or regression from wall-clock numbers, comparing two binaries, or reporting a benchmark row. Covers the same-session interleaved control protocol, the same-binary env seam for rows under 5 ms, `ir_diff.py` to bound a change's blast radius, the helper census (`helper_rows.py`), dependency-provenance and native-layout swings (git vs path dep, `-align-all-functions`), representation changes that are free in one tier and paid in the other, the global-loop-bound confound, jitless vs JIT mode checks, the step census (--features step-stats) and how to read its bucket totals, the tier-split verdict table, the sampling-profile driver for whole benchmark rows, its lost-resume hangs and how to cure them, and the traps that produced a false "minus 19 percent".
+description: Measure and A/B a Slag interpreter/JIT performance change without fooling yourself. Load before claiming any speedup or regression from wall-clock numbers, comparing two binaries, or reporting a benchmark row. Covers the same-session interleaved control protocol, the same-binary env seam for rows under 5 ms, `ir_diff.py` to bound a change's blast radius, the helper census (`helper_rows.py`), dependency-provenance and native-layout swings (git vs path dep, `-align-all-functions`), representation changes that are free in one tier and paid in the other, the global-loop-bound confound, jitless vs JIT mode checks, the step census (--features step-stats) and how to read its bucket totals, the tier-split verdict table, the sampling-profile driver for whole benchmark rows, its lost-resume hangs and how to cure them, the time-boxed Octane runner (which makes `perf stat cycles:u` constant), and the traps that produced a false "minus 19 percent".
 ---
 
 # Measuring a Slag performance change
@@ -25,6 +25,20 @@ was 211 ms, five fresh control runs were 166-175 ms, and the variant was 171 ms.
    mode a row that equals its `--jitless` value means the JIT did not engage
    (tier refused, or a lane op the compiled tier does not support). Treat
    "JIT row == jitless row" as a bug signal, not a data point.
+5. **`perf stat cycles:u` on the Octane row files is blind.**
+   `BenchmarkSuite.RunSingleBenchmark` runs `Measure` as `for (var i = 0;
+   elapsed < 1000; i++)` when `doDeterministic` is unset (all the
+   `/root/zoo/bench/*.js` rows), so the iteration count — and the work done —
+   is time-boxed: `cycles:u` over a row is core frequency x ~1 s and reads
+   ~9B for a +6% candidate and its control alike; `instructions:u` is IPC x
+   cycles, not per-iteration work. Use the printed score (reference / mean
+   usec per iteration) with interleaved pairs, or set
+   `BenchmarkSuite.config.doDeterministic = true` (then the row's
+   `deterministicIterations` fixes the count and the counters are comparable).
+   A 2026-12-25 lane slice was rejected on flat `cycles:u` plus a "falling
+   IPC" (the IPC was just the instruction drop); its instruction delta was a
+   real per-iteration reduction. Treat a flat `cycles:u` on a time-boxed row
+   as no measurement at all, not as evidence of no effect.
 
 ## Confounds that have actually bitten
 

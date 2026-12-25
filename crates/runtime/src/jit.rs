@@ -36,7 +36,7 @@ use crate::context::ReferenceBase;
 use crate::env::EnvRecord;
 use crate::ir::{
     Builder, CompiledBody, EnvStack, INTRINSIC_COUNT, MEMBER_CELLS, MemberValueCell,
-    PropertyKeyName, ScopeInfo, Vm,
+    PropertyKeyName, ScopeInfo, Vm, VmScratch,
 };
 use crux::error::{ErrorKind, JsError};
 
@@ -3618,7 +3618,8 @@ fn self_call_inline(ctx: &mut JitCallContext, args: *mut u64, argc: u64) -> Opti
     // caller's own region (which reserved the stack to `stack_cap`, so the
     // `resize` below cannot reallocate under either run's baked pointers). A
     // nest that would exceed the cap falls back to the funnel instead.
-    let (buf_base, saved_scratch) = unsafe {
+    let mut scratch = std::mem::MaybeUninit::<VmScratch>::uninit();
+    let buf_base = unsafe {
         let vm = &mut *ctx.vm;
         let base = vm.stack.len();
         if base + buf_len > vm.stack_cap {
@@ -3627,15 +3628,18 @@ fn self_call_inline(ctx: &mut JitCallContext, args: *mut u64, argc: u64) -> Opti
         // The per-activation scratch registers must not leak either way: a
         // caller mid-`switch` (fall-through), mid-optional-chain, mid-`s += e`
         // append loop, or writing an error span would otherwise have its live
-        // values read by the nested body or clobbered by it. `save_scratch`
+        // values read by the nested body or clobbered by it. `save_scratch_init`
         // records the stack top (this segment's base) so `restore_scratch`
         // unwinds the segment along with the other cursors.
-        let scratch = vm.save_scratch();
+        vm.save_scratch_init(&mut scratch, false, false);
         vm.stack.resize(base + buf_len, Value::Undefined);
         vm.stack
             .reserve(vm.stack_cap.saturating_sub(vm.stack.len()));
-        (base, scratch)
+        base
     };
+    // SAFETY: `save_scratch_init` initialized the slot above (the early
+    // `return None` happens before it).
+    let saved_scratch = unsafe { scratch.assume_init_ref() };
     let buf_ptr = unsafe { (&mut *ctx.vm).stack.as_mut_ptr().add(buf_base) };
     // The frame fill mirrors `run_leaf_body`: the params from the call's
     // arguments (missing stay undefined), the TDZ slots uninitialized, the
@@ -3934,7 +3938,7 @@ fn certified_lane_inline<const CONSTRUCT: bool>(
     // from the shared `Vm`, and a *different* body may use the shared scratch
     // registers (the `switch` discriminant, the statement-completion register,
     // the optional-chain short flag, the string builder, the register
-    // accumulator, `ip`); `save_scratch` saves and resets them and
+    // accumulator, `ip`); `save_scratch_init` saves and resets them and
     // `restore_scratch` puts the caller's back, so neither run sees the
     // other's. It runs before the region is carved so `restore_scratch` unwinds
     // the segment along with the other cursors.
@@ -3947,7 +3951,8 @@ fn certified_lane_inline<const CONSTRUCT: bool>(
     // `handlers` cannot touch those stacks (the gate), so the common call keeps
     // the one-length fast path.
     let callee_control = !body.handlers.is_empty();
-    let (scratch, saved, control_free, buf_base) = unsafe {
+    let mut scratch = std::mem::MaybeUninit::<VmScratch>::uninit();
+    let (saved, control_free, buf_base) = unsafe {
         let vm = &mut *ctx.vm;
         let base = vm.stack.len();
         // C0c: the region is a `vm.stack` segment above the caller's own
@@ -3962,12 +3967,7 @@ fn certified_lane_inline<const CONSTRUCT: bool>(
         } else {
             true
         };
-        let mut scratch = if control_free {
-            vm.save_scratch()
-        } else {
-            vm.save_scratch_full()
-        };
-        scratch.mark_env_swapped();
+        vm.save_scratch_init(&mut scratch, !control_free, true);
         let saved = (
             vm.lexical_env,
             vm.body_context,
@@ -3981,8 +3981,11 @@ fn certified_lane_inline<const CONSTRUCT: bool>(
         vm.current_function = Some(callee_value);
         vm.current_new_target = CONSTRUCT.then_some(callee_value);
         vm.strict = strict;
-        (scratch, saved, control_free, base)
+        (saved, control_free, base)
     };
+    // SAFETY: `save_scratch_init` initialized the slot above (the early
+    // `return Ok(None)` happens before it).
+    let scratch = unsafe { scratch.assume_init_ref() };
     lane_stats::lap(&mut mark, lane_stats::PH_SCRATCH);
     unsafe {
         let vm = &mut *ctx.vm;

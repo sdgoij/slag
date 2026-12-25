@@ -945,9 +945,10 @@ expansions. Block layout has no proof of a material win, so it is dropped.
   (median 9054M vs 9055M; instructions -2-5%, IPC down), so the slice was
   reverted (perf.md 2026-12-25). The frame fill is not the lever: the Rust fill
   is already cheap and vectorized.
-- **Next Phase 5 work:** the remaining real lane costs are restore ~63, ctx
-  copy ~45, lookup ~20-25, scratch ~13-17. The member-store runner-up landed
-  as a separate slice (see below).
+- **Next Phase 5 work:** the remaining real lane costs were restore ~63, ctx
+  copy ~45, lookup ~20-25, scratch ~13-17. The scratch/restore item landed as
+  slice 3 (see below) and the member-store runner-up landed as a separate
+  slice; remaining: ctx copy ~45 and lookup ~20-25.
 - **Member-store slice (2026-12-25, after the Phase 5 rejection):** the
   `SLAG_MEMBER_STATS` store sub-buckets showed the compiled narrow helper was
   dominated by vector-authoritative map-described keys, with the pinned O(1)
@@ -961,3 +962,24 @@ expansions. Block layout has no proof of a material win, so it is dropped.
   test262 four areas and gc-stress 0 fail. Details in perf.md 2026-12-25.
   The residual gbemu store cost (~5.4% self) is the helper call + guard; an
   inline machine vector store needs a machine-addressable vector layout.
+- **Phase 5 slice 3 — certified-lane scratch save/restore (2026-12-25, landed
+  after `aeb57fbe`):** `Vm::save_scratch_init(&mut MaybeUninit<VmScratch>,
+  full, env_swapped)` writes the 120-byte `VmScratch` in place
+  (`MaybeUninit::write`, folding `save_scratch_full`'s `control_saved` flip)
+  and `Vm::restore_scratch(&VmScratch)` reads it by reference; the two
+  compiled lanes and the five interpreter nested-run sites use one
+  uninitialised slot, removing the sret-temp + aggregate-copy store-forwarding
+  stalls (prof: `certified_lane_inline` 15.70% -> 13.01% self, top instruction
+  65.6% -> 4.3%; `restore_scratch` 1.93% -> 1.41%). VM scores (interleaved,
+  median): deltablue 799 -> 849 (+6.3%, 7/7 pairs), raytrace 880 -> 938 (+6.6%,
+  9/9), earley-boyer 711 -> 730 (+2.7%, 3/5), gbemu +1.3%, richards +1.3%,
+  box2d +1.2%, typescript -0.5% (flat). Gates green; corpus 83 rows
+  `mismatches=0`; test262 four areas 23726/1086/3365/23821; gc-stress 33/33 +
+  25/25. Details in perf.md 2026-12-25, including the time-boxed-runner metric
+  trap: `perf stat cycles:u` on these rows is constant by construction; use
+  the printed score, or set `BenchmarkSuite.config.doDeterministic = true`.
+  **Remaining Phase 5 lane costs:** ctx copy ~45 cycles/call (the ~30-field
+  `JitCallContext` literal at fixed offsets generated code reads) and lookup
+  ~20-25 (`resolve_cached_callee`). The rejected callee-prologue slice
+  (2026-12-25) was decided on the blind `cycles:u` metric and should be
+  re-tested with scores.
