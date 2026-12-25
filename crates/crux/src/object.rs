@@ -7050,6 +7050,14 @@ fn canonical_numeric_index_string(text: &[u16]) -> Option<f64> {
     if text == [b'-' as u16, b'0' as u16] {
         return Some(-0.0);
     }
+    // ToString of a Number starts with '-', a digit, "Infinity", or "NaN"
+    // (never '+', whitespace, or another letter), so any other leading code
+    // unit cannot round-trip. This skips the parse and allocating
+    // `number::to_string` for ordinary property names.
+    let &first = text.first()?;
+    if first > 0x7f || !matches!(first as u8, b'-' | b'0'..=b'9' | b'I' | b'N') {
+        return None;
+    }
     let value = crate::convert::string_numeric_literal(text);
     let roundtrip = crate::number::to_string(value);
     (roundtrip.as_slice() == text).then_some(value)
@@ -11991,6 +11999,40 @@ mod tests {
             array_index_of(&PropertyKey::Symbol(Handle::new(Symbol::new(None)))),
             None
         );
+    }
+
+    #[test]
+    fn canonical_numeric_index_string_round_trips_and_rejects_names() {
+        // Canonical strings round-trip ToNumber → ToString; everything else
+        // (including the common property names) is rejected up front.
+        for text in ["0", "1", "42", "-0", "1.5", "Infinity", "NaN", "1e+21"] {
+            let units: Vec<u16> = text.encode_utf16().collect();
+            let value = canonical_numeric_index_string(&units)
+                .unwrap_or_else(|| panic!("{text:?} should be a canonical index string"));
+            match text {
+                "-0" => assert!(value == 0.0 && value.is_sign_negative(), "-0"),
+                "NaN" => assert!(value.is_nan(), "NaN"),
+                "Infinity" => assert_eq!(value, f64::INFINITY, "Infinity"),
+                _ => assert_eq!(value, text.parse::<f64>().unwrap(), "{text:?}"),
+            }
+        }
+        for text in [
+            "",
+            "push",
+            "length",
+            "constructor",
+            " 1",
+            "+1",
+            "01",
+            "0x10",
+        ] {
+            let units: Vec<u16> = text.encode_utf16().collect();
+            assert_eq!(
+                canonical_numeric_index_string(&units),
+                None,
+                "{text:?} is not a canonical index string"
+            );
+        }
     }
 
     /// A heap can be entered from any thread, and the per-object tables are

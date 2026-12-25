@@ -1971,3 +1971,13 @@ The plan's phase 5 wants direct native call sequences with a fixed frame layout.
   - jitless other rows: box2d -0.01%, gbemu -0.01%, raytrace flat, earley-boyer flat, richards flat (the 818.48B vs 817.59B richards instruction count appears on both binaries as run nondeterminism).
 - Gates: fmt, clippy `-D warnings`, `cargo test --locked --workspace` (56 suites), corpus 83 rows five modes `mismatches=0`, test262 language 23726 / annexB 1086 / intl402 3365 / built-ins 23821, gc-stress 33/33.
 - Deltablue's remaining major blocks from the same profile: the certified lane per-call machinery (11.4% + scratch 2.7% + `certified_call`/`leaf_call_fill`/`run_certified_call_nested` ~2.5%, per-call costs ~206 cycles/call measured earlier), JIT code quality (30%), compile workers (~10%), and the remaining member/string helpers.
+
+## 2026-12-25 — deltablue: fast-reject non-numeric keys in the canonical index-string check
+
+- Call graph (dwarf, prof build): dense array `push` → `array_element_write` → `array_element_write_dense` → `store_chain_walk` → `has_index_keyed_own_property` scans the prototype's property keys ("push", "length", "constructor", ...) and calls `canonical_index` on each → `string::lookup` + `canonical_numeric_index_string` → `string_numeric_literal` + `number::to_string` → `JsString::from_utf8` (allocating the decimal text) for every key. Shares in the deltablue default profile: `JsString::from_utf8` 1.6% self, `string::lookup` 0.75%, plus `number::to_string`/`canonical_index`.
+- Change (`crates/crux/src/object.rs`): `canonical_numeric_index_string` returns `None` immediately when the first UTF-16 code unit is not `-`, `0`..=`9`, `I` (Infinity) or `N` (NaN) — `ToString` of a Number cannot start with anything else, so no such text can round-trip. Canonical strings (including `-0`, `Infinity`, `NaN`, exponents) still take the existing parse/format round-trip. New crux test `canonical_numeric_index_string_round_trips_and_rejects_names`.
+- Deterministic A/B (base `/root/slag-chainwarm2` = `11aa56f1`, cand `/root/slag-canonfast`, interleaved):
+  - deltablue default: instructions 130.85-131.04B -> 128.27-128.45B (**-1.97%**); cycles 38.47B -> 37.57B average (-2.3%; pairs -3.1% / -4.2% / +0.3%).
+  - deltablue jitless: instructions 300.00B -> 297.46B (-0.84%); cycles flat/noisy.
+  - jitless other rows: box2d -0.03%, gbemu -0.01%, raytrace flat, earley-boyer -0.02%. No regressions.
+- Gates: fmt, clippy `-D warnings`, `cargo test --locked --workspace` (56 suites; crux 357), corpus 83 rows five modes `mismatches=0`, test262 language 23726 / annexB 1086 / intl402 3365 / built-ins 23821, gc-stress 33/33.
