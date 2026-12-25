@@ -58,22 +58,32 @@ struct Descriptor {
     attrs: MapAttrs,
 }
 
-type DescriptorIndex = HashMap<AtomId, usize, BuildHasherDefault<FxHasher>>;
 type CompositeCache = HashMap<Box<[AtomId]>, Handle<Map>, BuildHasherDefault<FxHasher>>;
 
-/// Direct-mapped slots for a small map's string-key lookup. `find_atom`
-/// indexes this table by a multiplicative hash of the atom; an occupied slot
-/// names the first descriptor that hashed there. A collision or duplicate key
-/// falls back to the linear descriptor scan, so the table is only a hint and
-/// never changes which ordinal `find` reports.
+/// The sorted string-descriptor index of a map past `SMALL_MAP_HASH_LIMIT`.
+/// Boxed as a thin pointer (the field is `OnceCell<Box<DescriptorIndex>>`) so
+/// the `Map` payload keeps its 288-byte arena class; the pairs themselves sit
+/// in one contiguous slice.
+struct DescriptorIndex {
+    pairs: Box<[(AtomId, u32)]>,
+}
+
+/// Open-addressed slots (linear probing) for a small map's string-key lookup.
+/// `find_atom` hashes the atom and probes until it matches a descriptor or
+/// hits an empty slot; the table holds every string descriptor of a map with
+/// at most `SMALL_MAP_HASH_LIMIT` descriptors, so the load factor stays at or
+/// below 0.5 and a miss always terminates at an empty slot. Duplicate keys (a
+/// repeated add) keep the first ordinal reachable first, matching `find`'s
+/// first-descriptor contract.
 const SMALL_LOOKUP_SLOTS: usize = 32;
 
-/// Maps with at most this many descriptors answer `find`/`field_offset` with
-/// the inline small-index table plus a linear fallback scan instead of
-/// allocating and probing a lazy hash index. The common hot shapes (argument
-/// objects, freshly constructed objects) have only a handful of descriptors,
-/// where the inline table avoids the per-map hash-table allocation.
-const SMALL_MAP_LINEAR_SCAN_LIMIT: usize = 8;
+/// Maps with at most this many descriptors answer `find`/`field_offset` from
+/// the inline open-addressed table instead of allocating and probing a lazy
+/// hash index. The common hot shapes (argument objects, freshly constructed
+/// objects, AST-like records of a dozen fields) stay out of the heap table;
+/// raising the limit from 8 to 16 trades a slightly longer probe for removing
+/// the per-map `HashMap` box those shapes used to build on their first read.
+const SMALL_MAP_HASH_LIMIT: usize = 16;
 
 /// Number of recent transition edges a map remembers inline. A define loop
 /// asks each parent for the same small set of children repeatedly; a few
@@ -133,11 +143,14 @@ pub struct Map {
     /// shape, so a literal resolves with one lookup instead of one per key.
     /// Boxed lazily because most maps never record a composite transition.
     composite: Option<Box<CompositeCache>>,
-    /// Lazy string-key lookup index: atom → the ordinal of the first
-    /// descriptor with that key in `descriptors`. Only built on a map with
-    /// more than `SMALL_MAP_LINEAR_SCAN_LIMIT` descriptors (small maps use
+    /// Lazy string-key lookup index: the string descriptors as a sorted
+    /// `(atom, ordinal)` slice, searched with binary search. Only built on a
+    /// map with more than `SMALL_MAP_HASH_LIMIT` descriptors (small maps use
     /// `small_index`); cleared whenever descriptors change; forks start empty.
-    /// Symbol keys are absent here and keep the linear descriptor scan.
+    /// A sorted slice avoids the per-map `HashMap` box those larger shapes
+    /// used to allocate and keeps the probes in one contiguous region.
+    /// Duplicate keys keep the first ordinal. Symbol keys are absent here and
+    /// keep the linear descriptor scan.
     descriptor_index: OnceCell<Box<DescriptorIndex>>,
     /// Prototype of objects described by this map.
     prototype: Option<Handle<JsObject>>,
@@ -332,20 +345,20 @@ impl Map {
 
     #[inline]
     fn insert_small_descriptor(&mut self, atom: AtomId, ordinal: usize) {
-        if ordinal >= SMALL_MAP_LINEAR_SCAN_LIMIT {
+        if ordinal >= SMALL_MAP_HASH_LIMIT {
             return;
         }
-        let slot = Self::small_slot(atom);
-        // Only the first key to hash into a slot is recorded; a collision or a
-        // duplicate key stays reachable through the linear fallback scan.
-        if self.small_index[slot] == 0 {
-            self.small_index[slot] = (ordinal as u8) + 1;
+        let mask = SMALL_LOOKUP_SLOTS - 1;
+        let mut slot = Self::small_slot(atom);
+        while self.small_index[slot] != 0 {
+            slot = (slot + 1) & mask;
         }
+        self.small_index[slot] = (ordinal as u8) + 1;
     }
 
     fn rebuild_small_index(&mut self) {
         self.small_index = [0; SMALL_LOOKUP_SLOTS];
-        for ordinal in 0..self.descriptors.len().min(SMALL_MAP_LINEAR_SCAN_LIMIT) {
+        for ordinal in 0..self.descriptors.len().min(SMALL_MAP_HASH_LIMIT) {
             let atom = match &self.descriptors[ordinal].key {
                 PropertyKey::String(atom) => *atom,
                 PropertyKey::Symbol(_) => continue,
@@ -354,39 +367,54 @@ impl Map {
         }
     }
 
-    fn descriptor_index(&self) -> &DescriptorIndex {
+    fn descriptor_index(&self) -> &[(AtomId, u32)] {
         let index = self.descriptor_index.get_or_init(|| {
-            let mut index = HashMap::default();
-            for (ordinal, descriptor) in self.descriptors.iter().enumerate() {
-                if let PropertyKey::String(atom) = &descriptor.key {
-                    index.entry(*atom).or_insert(ordinal);
-                }
-            }
-            Box::new(index)
+            let mut pairs: Vec<(AtomId, u32)> = self
+                .descriptors
+                .iter()
+                .enumerate()
+                .filter_map(|(ordinal, descriptor)| match &descriptor.key {
+                    PropertyKey::String(atom) => Some((*atom, ordinal as u32)),
+                    PropertyKey::Symbol(_) => None,
+                })
+                .collect();
+            pairs.sort_unstable();
+            // A duplicate key keeps its lowest ordinal (the entry sort is by
+            // `(atom, ordinal)`, and `dedup_by_key` keeps the first of a run).
+            pairs.dedup_by_key(|pair| pair.0);
+            Box::new(DescriptorIndex {
+                pairs: pairs.into_boxed_slice(),
+            })
         });
-        index.as_ref()
+        &index.pairs
     }
 
     /// Look up a string-key property atom in this map's descriptors.
     #[inline]
     pub fn find_atom(&self, atom: AtomId) -> Option<usize> {
-        if self.descriptors.len() <= SMALL_MAP_LINEAR_SCAN_LIMIT {
-            let entry = self.small_index[Self::small_slot(atom)];
-            if entry == 0 {
-                return None;
+        if self.descriptors.len() <= SMALL_MAP_HASH_LIMIT {
+            let mask = SMALL_LOOKUP_SLOTS - 1;
+            let mut slot = Self::small_slot(atom);
+            loop {
+                let entry = self.small_index[slot];
+                if entry == 0 {
+                    return None;
+                }
+                let ordinal = (entry - 1) as usize;
+                if let Some(descriptor) = self.descriptors.get(ordinal)
+                    && let PropertyKey::String(found) = &descriptor.key
+                    && *found == atom
+                {
+                    return Some(ordinal);
+                }
+                slot = (slot + 1) & mask;
             }
-            let ordinal = (entry - 1) as usize;
-            if let Some(descriptor) = self.descriptors.get(ordinal)
-                && let PropertyKey::String(found) = &descriptor.key
-                && *found == atom
-            {
-                return Some(ordinal);
-            }
-            return self.descriptors.iter().position(|descriptor| {
-                matches!(&descriptor.key, PropertyKey::String(found) if *found == atom)
-            });
         }
-        self.descriptor_index().get(&atom).copied()
+        let index = self.descriptor_index();
+        index
+            .binary_search_by_key(&atom, |&(candidate, _)| candidate)
+            .ok()
+            .map(|position| index[position].1 as usize)
     }
 
     /// Look up a property key in this map's descriptors.
@@ -1246,20 +1274,32 @@ mod tests {
     }
 
     #[test]
+    fn sorted_index_keeps_the_first_ordinal_of_a_duplicate() {
+        let attrs = MapAttrs::new(true, true, true);
+        let mut map = Map::new_empty(None);
+        let a = PropertyKey::from_utf8("a");
+        assert_eq!(map.add_descriptor(a.clone(), 0, attrs), 0);
+        for i in 0..SMALL_MAP_HASH_LIMIT {
+            map.add_descriptor(PropertyKey::from_utf8(&format!("p{i}")), 0, attrs);
+        }
+        let duplicate = map.add_descriptor(a.clone(), 0, attrs);
+        assert!(duplicate > SMALL_MAP_HASH_LIMIT);
+        assert_eq!(map.find(&a), Some(0));
+        assert_eq!(map.find(&PropertyKey::from_utf8("missing")), None);
+    }
+
+    #[test]
     fn small_maps_use_the_hint_table_and_crossing_the_threshold_builds_the_index() {
         let attrs = MapAttrs::new(true, true, true);
         let mut map = Map::new_empty(None);
-        for i in 0..SMALL_MAP_LINEAR_SCAN_LIMIT {
+        for i in 0..SMALL_MAP_HASH_LIMIT {
             let ordinal = map.add_descriptor(PropertyKey::from_utf8(&format!("p{i}")), 0, attrs);
             assert_eq!(ordinal, i);
         }
-        assert_eq!(map.descriptor_count(), SMALL_MAP_LINEAR_SCAN_LIMIT);
-        let last = PropertyKey::from_utf8(&format!("p{}", SMALL_MAP_LINEAR_SCAN_LIMIT - 1));
-        assert_eq!(map.find(&last), Some(SMALL_MAP_LINEAR_SCAN_LIMIT - 1));
-        assert_eq!(
-            map.field_offset(&last),
-            Some(SMALL_MAP_LINEAR_SCAN_LIMIT - 1)
-        );
+        assert_eq!(map.descriptor_count(), SMALL_MAP_HASH_LIMIT);
+        let last = PropertyKey::from_utf8(&format!("p{}", SMALL_MAP_HASH_LIMIT - 1));
+        assert_eq!(map.find(&last), Some(SMALL_MAP_HASH_LIMIT - 1));
+        assert_eq!(map.field_offset(&last), Some(SMALL_MAP_HASH_LIMIT - 1));
         assert_eq!(map.find(&PropertyKey::from_utf8("missing")), None);
         assert_eq!(map.field_offset(&PropertyKey::from_utf8("missing")), None);
         assert!(
@@ -1267,13 +1307,13 @@ mod tests {
             "a map at the limit uses the hint table without allocating the index"
         );
 
-        let extra = PropertyKey::from_utf8(&format!("p{}", SMALL_MAP_LINEAR_SCAN_LIMIT));
+        let extra = PropertyKey::from_utf8(&format!("p{}", SMALL_MAP_HASH_LIMIT));
         assert_eq!(
             map.add_descriptor(extra.clone(), 0, attrs),
-            SMALL_MAP_LINEAR_SCAN_LIMIT
+            SMALL_MAP_HASH_LIMIT
         );
-        assert_eq!(map.find(&extra), Some(SMALL_MAP_LINEAR_SCAN_LIMIT));
-        assert_eq!(map.field_offset(&extra), Some(SMALL_MAP_LINEAR_SCAN_LIMIT));
+        assert_eq!(map.find(&extra), Some(SMALL_MAP_HASH_LIMIT));
+        assert_eq!(map.field_offset(&extra), Some(SMALL_MAP_HASH_LIMIT));
         assert!(
             map.descriptor_index.get().is_some(),
             "one descriptor past the limit uses the lazy index"
@@ -1307,12 +1347,12 @@ mod tests {
     fn find_and_field_offset_handle_strings_and_symbols_past_the_threshold() {
         let attrs = MapAttrs::new(true, true, true);
         let mut map = Map::new_empty(None);
-        for i in 0..=SMALL_MAP_LINEAR_SCAN_LIMIT {
+        for i in 0..=SMALL_MAP_HASH_LIMIT {
             map.add_descriptor(PropertyKey::from_utf8(&format!("p{i}")), 0, attrs);
         }
         let sym = Handle::new(crate::symbol::Symbol::new(None));
         let sym_ordinal = map.add_descriptor(PropertyKey::Symbol(sym), 0, attrs);
-        assert_eq!(sym_ordinal, SMALL_MAP_LINEAR_SCAN_LIMIT + 1);
+        assert_eq!(sym_ordinal, SMALL_MAP_HASH_LIMIT + 1);
         let string_key = PropertyKey::from_utf8("p0");
         let symbol_key = PropertyKey::Symbol(sym);
         assert_eq!(map.find(&string_key), Some(0));
@@ -1391,13 +1431,13 @@ mod tests {
     fn forked_child_builds_its_own_index_lazily_and_mutation_invalidates() {
         let attrs = MapAttrs::new(true, true, true);
         let mut map = Map::new_empty(None);
-        for i in 0..SMALL_MAP_LINEAR_SCAN_LIMIT {
+        for i in 0..SMALL_MAP_HASH_LIMIT {
             map.add_descriptor(PropertyKey::from_utf8(&format!("p{i}")), 0, attrs);
         }
         let a = PropertyKey::from_utf8("a");
         let a_ordinal = map.add_descriptor(a.clone(), 0, attrs);
-        assert_eq!(a_ordinal, SMALL_MAP_LINEAR_SCAN_LIMIT);
-        assert_eq!(map.descriptor_count(), SMALL_MAP_LINEAR_SCAN_LIMIT + 1);
+        assert_eq!(a_ordinal, SMALL_MAP_HASH_LIMIT);
+        assert_eq!(map.descriptor_count(), SMALL_MAP_HASH_LIMIT + 1);
         assert_eq!(map.find(&a), Some(a_ordinal));
         assert!(map.descriptor_index.get().is_some());
 
