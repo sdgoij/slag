@@ -3019,7 +3019,7 @@ impl Vm {
     /// chain-clean provenance: 0/0 when there is no prototype. The machine
     /// fill gate re-checks the fill-time receiver's own direct prototype
     /// against the pair recorded by the last chain-verified fill.
-    fn member_map_proto(object: &Handle<crux::object::JsObject>) -> (u64, u32) {
+    pub(crate) fn member_map_proto(object: &Handle<crux::object::JsObject>) -> (u64, u32) {
         match object.get_prototype_of() {
             Ok(Some(proto)) => (proto.id(), proto.generation()),
             _ => (0, 0),

@@ -946,5 +946,18 @@ expansions. Block layout has no proof of a material win, so it is dropped.
   reverted (perf.md 2026-12-25). The frame fill is not the lever: the Rust fill
   is already cheap and vectorized.
 - **Next Phase 5 work:** the remaining real lane costs are restore ~63, ctx
-  copy ~45, lookup ~20-25, scratch ~13-17. The member-store runner-up (box2d
-  `store_slot` 1.96M, gbemu 17.76M, splay 1.77M) is untouched.
+  copy ~45, lookup ~20-25, scratch ~13-17. The member-store runner-up landed
+  as a separate slice (see below).
+- **Member-store slice (2026-12-25, after the Phase 5 rejection):** the
+  `SLAG_MEMBER_STATS` store sub-buckets showed the compiled narrow helper was
+  dominated by vector-authoritative map-described keys, with the pinned O(1)
+  vector write gated to `>= INLINE_FIELDS` and the scan fallback never warming
+  the shape cell. `store_pinned_vector_slot` now serves every mapped key and
+  `set_member_slot` records the `(map id, name)` read cell after the scan
+  fallback. VM: gbemu instructions -1.3% (49.77B -> 49.12B), typescript -1.26%
+  (278.5B -> 275.0B), box2d -0.3%, splay/raytrace neutral; census
+  `store_slot_vector_write` 2.92M -> 47 (gbemu), 1.45M -> 40k (box2d),
+  21.5M -> 22k (typescript). Gates green; corpus 83 rows `mismatches=0`;
+  test262 four areas and gc-stress 0 fail. Details in perf.md 2026-12-25.
+  The residual gbemu store cost (~5.4% self) is the helper call + guard; an
+  inline machine vector store needs a machine-addressable vector layout.

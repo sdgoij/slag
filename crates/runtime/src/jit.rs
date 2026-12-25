@@ -2628,7 +2628,17 @@ mod member_stats {
     pub const PROTO_IDENT_OTHER: usize = 12;
     pub const PROTO_NOIDENT_DEFERRED: usize = 13;
     pub const PROTO_NOIDENT_VECTOR: usize = 14;
-    pub const N: usize = 15;
+    // Sub-buckets of `STORE_SLOT` (the compiled narrow member-store helper):
+    // why the machine field store declined and the call reached Rust.
+    pub const STORE_SLOT_DEFERRED: usize = 15;
+    pub const STORE_SLOT_VECTOR: usize = 16;
+    pub const STORE_SLOT_PINNED: usize = 17;
+    pub const STORE_SLOT_VECTOR_WRITE: usize = 18;
+    pub const STORE_SLOT_FALLBACK: usize = 19;
+    pub const STORE_SLOT_ORD_HIGH: usize = 20;
+    pub const STORE_SLOT_VALUE_HEAP: usize = 21;
+    pub const STORE_SLOT_NON_OBJECT: usize = 22;
+    pub const N: usize = 23;
 
     static COUNTERS: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
     // 0 = unknown, 1 = off, 2 = on. A relaxed load keeps the hot path free when
@@ -2672,6 +2682,14 @@ mod member_stats {
             "proto_ident_other",
             "proto_noident_deferred",
             "proto_noident_vector",
+            "store_slot_deferred",
+            "store_slot_vector",
+            "store_slot_pinned",
+            "store_slot_vector_write",
+            "store_slot_fallback",
+            "store_slot_ord_high",
+            "store_slot_value_heap",
+            "store_slot_non_object",
         ];
         let total = COUNTERS[READ_TOTAL].load(Ordering::Relaxed);
         for (bucket, name) in NAMES.iter().enumerate() {
@@ -5487,14 +5505,26 @@ fn store_pinned_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("SLAG_STORE_PINNED").map_or(true, |v| v != "0"))
 }
 
-/// The O(1) vector-only write behind `set_member_slot`: the compiled shape
-/// probe validated the shared `(map id, name)` read cell, whose `slot` is the
-/// descriptor offset. A key at or above `INLINE_FIELDS` lives in the property
-/// vector at exactly that offset, so the store indexes it directly instead of
-/// the two scans `write_data_property` runs (the vector lookup and the
-/// `map_set` mirror's descriptor scan, a no-op for a vector-only key). The
-/// slot/key and writability checks inside `write_data_property_slot` are the
-/// backstop for a stale cell, a hole, or a shifted vector.
+/// The O(1) pinned write behind `set_member_slot`: the compiled shape probe
+/// validated the shared `(map id, name)` read cell, whose `slot` is the
+/// descriptor ordinal. The pinned path now serves every map-described key,
+/// both halves of the `INLINE_FIELDS` boundary:
+///
+/// - At or above `INLINE_FIELDS`, the key lives in the property vector at
+///   exactly that offset, so the store indexes it directly instead of the two
+///   scans `write_data_property` runs (the vector lookup and the `map_set`
+///   mirror's descriptor scan, a no-op for a vector-only key).
+/// - Below `INLINE_FIELDS`, the descriptor ordinal is still the key's vector
+///   position on a map-carrying object (the vector mirrors the descriptors in
+///   ordinal order), and `write_data_property_slot` writes both that vector
+///   slot and the `in_fields` mirror. A shifted vector (for example a skipped
+///   presize hole) fails the `stored != key` check inside
+///   `write_data_property_slot` and declines to `write_data_property`.
+///
+/// The slot/key, property-kind, and writability checks inside
+/// `write_data_property_slot` are the backstop for a stale cell, a hole, or a
+/// shifted vector; a `false` return falls through to `write_data_property`
+/// (and then the full [[Set]]) as before.
 fn store_pinned_vector_slot(
     agent: &mut crate::agent::Agent,
     obj: &crux::object::JsObject,
@@ -5510,7 +5540,7 @@ fn store_pinned_vector_slot(
     };
     let index = crate::ir::Vm::member_map_cell_index(map.id(), name);
     let cell = agent.member_map_cells[index];
-    if cell.map_id != map.id() || cell.name != name || cell.slot < crux::object::INLINE_FIELDS {
+    if cell.map_id != map.id() || cell.name != name {
         return false;
     }
     obj.write_data_property_slot(key, cell.slot, value, Some((map.id(), cell.slot)))
@@ -5527,6 +5557,29 @@ extern "C" fn set_member_slot(ctx: *mut c_void, object: u64, name: u64, value: u
     let value = Value::from_bits(value);
     let name = name as crux::AtomId;
     let key = crux::property::PropertyKey::String(name);
+    if member_stats::on() {
+        if value.bits() & crux::TAG_MASK == crux::TAG_PREFIX {
+            member_stats::bump(member_stats::STORE_SLOT_VALUE_HEAP);
+        }
+        match object.as_object() {
+            Some(obj) => {
+                if obj.props_deferred.get() {
+                    member_stats::bump(member_stats::STORE_SLOT_DEFERRED);
+                } else {
+                    member_stats::bump(member_stats::STORE_SLOT_VECTOR);
+                }
+                if let Some(map) = obj.map.get()
+                    && let Some(ord) = map.find(&key)
+                    && map
+                        .descriptor_at(ord)
+                        .is_some_and(|(_, offset, _)| offset >= crux::object::INLINE_FIELDS)
+                {
+                    member_stats::bump(member_stats::STORE_SLOT_ORD_HIGH);
+                }
+            }
+            None => member_stats::bump(member_stats::STORE_SLOT_NON_OBJECT),
+        }
+    }
     // The compiled `AssignMemberName` fast path validated the member value
     // cell (object id + name + generation), so the property is an own data
     // property; the writable check inside `write_data_property` is the
@@ -5537,9 +5590,40 @@ extern "C" fn set_member_slot(ctx: *mut c_void, object: u64, name: u64, value: u
     // [[Set]] — which mirrors the cell on the paths that bump the
     // generation, keeping the fast path warm next time.
     if let Some(obj) = object.as_object() {
-        let wrote = store_pinned_vector_slot(agent, &obj, name, &key, value)
-            || obj.write_data_property(&key, value);
+        let pinned = store_pinned_vector_slot(agent, &obj, name, &key, value);
+        let wrote = pinned || obj.write_data_property(&key, value);
         if wrote {
+            if member_stats::on() {
+                member_stats::bump(if pinned {
+                    member_stats::STORE_SLOT_PINNED
+                } else {
+                    member_stats::STORE_SLOT_VECTOR_WRITE
+                });
+            }
+            // The scan fallback (`write_data_property` checked writability and
+            // wrote a Data property) records the read-side shape cell so the
+            // next store's pinned probe — and the compiled shape gate — hits.
+            // A write never verifies the prototype chain, so `clean` stays 0.
+            // A vector-only/unmapped key has `map.find == None` and records
+            // nothing. Mirrors the interpreter's `warm_store_record`.
+            if !pinned
+                && let Some(map) = obj.map.get()
+                && let Some(slot) = map.find(&key)
+            {
+                let map_id = map.id();
+                let index = crate::ir::Vm::member_map_cell_index(map_id, name);
+                let (proto_id, proto_gen) = crate::ir::Vm::member_map_proto(&obj);
+                agent.member_map_cells[index] = crate::ir::MemberMapCell {
+                    map_id,
+                    name,
+                    slot,
+                    clean: 0,
+                    proto_id,
+                    proto_gen,
+                    writable: 1,
+                    count: map.descriptor_count() as u32,
+                };
+            }
             agent.roots.member_value_cells[crate::ir::Vm::member_value_cell_index(obj.id(), name)]
                 .set(MemberValueCell {
                     id: obj.id(),
@@ -5554,6 +5638,9 @@ extern "C" fn set_member_slot(ctx: *mut c_void, object: u64, name: u64, value: u
             Vm::refresh_global_read_cell(agent, &obj, name, value);
             return value.bits();
         }
+    }
+    if member_stats::on() {
+        member_stats::bump(member_stats::STORE_SLOT_FALLBACK);
     }
     // The narrow write declined. The common case on a FRESH constructor
     // `this` is a map-described hole (the shape gate hit pins the map, not
@@ -9889,6 +9976,94 @@ mod tests {
     use crux::handle::Handle;
     use crux::string::JsString;
 
+    /// A real per-call context for the member-store helper (it reads `agent`
+    /// and `vm` through the context). The cell-array pointers are the agent's
+    /// own tables; `set_member_slot` never reads the compiled-body/workspace
+    /// fields.
+    fn member_ctx(agent: &mut Agent, vm: &mut Vm) -> JitCallContext {
+        let global_value_cells = agent.roots.global_value_cell_base();
+        let member_value_cells = agent.roots.member_value_cell_base();
+        let computed_read_cells = agent.roots.computed_read_cell_base();
+        let member_map_cells = agent.member_map_cells.as_ptr() as *mut c_void;
+        let member_chain_cells = agent.member_chain_cells.as_mut_ptr() as *mut c_void;
+        let member_chain_map_cells = agent.member_chain_map_cells.as_mut_ptr() as *mut c_void;
+        let leaf_records = agent.leaf_records.as_mut_ptr();
+        let member_read_records = agent.member_read_records.as_mut_ptr();
+        let member_store_records = agent.member_store_records.as_mut_ptr();
+        let leaf_gen = agent.leaf_gen;
+        JitCallContext {
+            pending: false,
+            error: none_jit_error(),
+            agent: agent as *mut Agent,
+            vm: vm as *mut Vm,
+            global_object: std::ptr::null_mut(),
+            global_bits: 0,
+            global_value_cells,
+            member_value_cells,
+            computed_read_cells,
+            member_map_cells,
+            member_chain_cells,
+            member_chain_map_cells,
+            globals_unshadowed: false,
+            buf_end: std::ptr::null_mut(),
+            leaf_epoch: 0,
+            leaf_records,
+            member_read_records,
+            member_store_records,
+            leaf_gen,
+            body: std::ptr::null(),
+            tail: false,
+            current_function: 0,
+            self_entry: 0,
+            self_stack_usage: 0,
+            self_inline_ok: false,
+            apply_builtin_bits: 0,
+            call_builtin_bits: 0,
+            intrinsic_bits: zero_intrinsic_bits_ptr(),
+            string_prototype_bits: 0,
+            dispatch_value: 0,
+            suspension: None,
+            suspend_sp: 0,
+            resume_kind: 0,
+            resume_ip: 0,
+            reg_resume: 0,
+            resume_sp: 0,
+            resume_value: 0,
+            gc_ticks: JIT_GC_PROBE_INTERVAL,
+            alloc_count: crux::heap::alloc_counter_ptr(),
+            spec_step: u64::MAX,
+        }
+    }
+
+    fn string_key_atom(key: &crux::property::PropertyKey) -> crux::AtomId {
+        match key {
+            crux::property::PropertyKey::String(atom) => *atom,
+            crux::property::PropertyKey::Symbol(_) => panic!("expected a string key"),
+        }
+    }
+
+    /// Drive the compiled member-store helper (`set_member_slot`) against a
+    /// real Agent/Vm and return its result value.
+    fn store_slot(
+        agent: &mut Agent,
+        vm: &mut Vm,
+        object: Value,
+        name: crux::AtomId,
+        value: Value,
+    ) -> Value {
+        let mut ctx = member_ctx(agent, vm);
+        // SAFETY: the context and the pointed-to agent/vm outlive this
+        // synchronous call (production calls the helper the same way).
+        let bits = set_member_slot(
+            (&mut ctx as *mut JitCallContext).cast::<c_void>(),
+            object.bits(),
+            name as u64,
+            value.bits(),
+        );
+        assert!(!ctx.pending, "set_member_slot left a pending error");
+        Value::from_bits(bits)
+    }
+
     /// The compiled `EnterTry`/`Exit` fast paths read a `Vec`'s cursor fields
     /// (`VM_TRY_STACK_PTR_OFFSET`/`CAP_OFFSET`/`LEN_OFFSET`) from machine code.
     /// Those are private fields of `Vec`, so nothing else checks these offsets:
@@ -10833,5 +11008,239 @@ mod tests {
         assert_eq!(parse_jit_stats_level(Some("2")), 2);
         assert_eq!(parse_jit_stats_level(Some("3")), 3);
         assert_eq!(parse_jit_stats_level(Some("yes")), 1);
+    }
+
+    /// The pinned O(1) store serves a map-described key whose descriptor
+    /// ordinal is below `INLINE_FIELDS`: the descriptor ordinal is still the
+    /// key's property-vector slot on a map-carrying object, and
+    /// `write_data_property_slot` writes both that vector slot and the
+    /// `in_fields` mirror. Fails before the `< INLINE_FIELDS` gate was removed
+    /// from `store_pinned_vector_slot`.
+    #[test]
+    fn pinned_store_serves_map_described_inline_fields() {
+        let mut agent = Agent::new();
+        agent.initialize_host_defined_realm().unwrap();
+        let obj = crux::object::JsObject::ordinary_object_create(None);
+        let keys: Vec<crux::property::PropertyKey> = ["a", "b", "c", "d"]
+            .iter()
+            .map(|name| crux::property::PropertyKey::from_utf8(name))
+            .collect();
+        for (i, key) in keys.iter().enumerate() {
+            assert!(obj.fresh_data_define(key, Value::Number(i as f64)));
+        }
+        // Materialize the property vector so `props_deferred` is clear.
+        let _ = obj.own_property_keys().unwrap();
+        assert!(!obj.props_deferred.get());
+        let mut roots = crux::heap::RootScope::new();
+        roots.root_box(obj);
+
+        let key = &keys[2];
+        let name = string_key_atom(key);
+        let map = obj.map.get().expect("map");
+        let map_id = map.id();
+        let slot = map.find(key).expect("descriptor");
+        assert_eq!(slot, 2, "descriptor ordinal below INLINE_FIELDS");
+        assert!(slot < crux::object::INLINE_FIELDS);
+        let index = Vm::member_map_cell_index(map_id, name);
+        agent.member_map_cells[index] = crate::ir::MemberMapCell {
+            map_id,
+            name,
+            slot,
+            clean: 0,
+            proto_id: 0,
+            proto_gen: 0,
+            writable: 1,
+            count: map.descriptor_count() as u32,
+        };
+
+        let value = Value::Number(42.0);
+        assert!(store_pinned_vector_slot(&mut agent, &obj, name, key, value));
+        assert_eq!(obj.map_get(key), Some(value), "map read");
+        assert_eq!(obj.get_key(key).unwrap(), value, "ordinary read");
+        assert_eq!(obj.in_fields[slot].get(), value, "inline field mirror");
+        let props = obj.properties.borrow();
+        let (stored, property) = props.iter().find(|(k, _)| k == key).expect("vector entry");
+        assert_eq!(*stored, *key);
+        match &property.kind {
+            crux::object::PropertyKind::Data {
+                value: stored_value,
+                writable,
+            } => {
+                assert_eq!(*stored_value, value, "vector entry updated");
+                assert!(*writable);
+            }
+            _ => panic!("expected a data property"),
+        }
+    }
+
+    /// A shifted vector (a presize hole skipped on materialize) fails the
+    /// pinned slot's stored-key check, so the store falls back to
+    /// `write_data_property`'s scan and still lands at the key's real vector
+    /// position.
+    #[test]
+    fn pinned_store_declines_a_shifted_vector_to_the_scan_fallback() {
+        let mut agent = Agent::new();
+        agent.initialize_host_defined_realm().unwrap();
+        let mut vm = Vm::new(crate::env::new_declarative_environment(None), false);
+        // Presize shape: x at ordinal 0, y at ordinal 1. Only y is written, so
+        // x is a hole that materialization skips: y's vector position (0) no
+        // longer equals its descriptor ordinal (1).
+        let mut map = crux::map::Map::new_empty(None);
+        let x = crux::property::PropertyKey::from_utf8("x");
+        let y = crux::property::PropertyKey::from_utf8("y");
+        let attrs = crux::map::MapAttrs::new(true, true, true);
+        let m1 = map.get_or_create_child(x.clone(), attrs).unwrap();
+        let mut m1 = m1;
+        let shape = m1.get_or_create_child(y.clone(), attrs).unwrap();
+        let obj = crux::object::JsObject::ordinary_object_create_with_map(None, shape);
+        assert!(obj.fresh_data_define(&y, Value::Number(1.0)));
+        assert!(obj.props_deferred.get());
+        let _ = obj.own_property_keys().unwrap();
+        assert!(!obj.props_deferred.get());
+        assert_eq!(obj.properties.borrow().len(), 1);
+        let map = obj.map.get().expect("map");
+        assert_eq!(map.find(&y), Some(1), "descriptor ordinal");
+        assert_eq!(obj.property_slot(&y), Some(0), "shifted vector position");
+
+        let mut roots = crux::heap::RootScope::new();
+        let object = Value::Object(obj);
+        roots.root_value(object);
+        let name = string_key_atom(&y);
+
+        // First store: cold cell -> scan fallback writes and warms the cell.
+        let first = store_slot(&mut agent, &mut vm, object, name, Value::Number(10.0));
+        assert_eq!(first, Value::Number(10.0));
+        assert_eq!(obj.get_key(&y).unwrap(), Value::Number(10.0));
+        // Second store: the pinned probe hits slot 1, the shifted vector
+        // rejects it, and the scan fallback still lands at position 0.
+        let second = store_slot(&mut agent, &mut vm, object, name, Value::Number(20.0));
+        assert_eq!(second, Value::Number(20.0));
+        assert_eq!(obj.get_key(&y).unwrap(), Value::Number(20.0));
+        assert_eq!(obj.map_get(&y), Some(Value::Number(20.0)));
+        assert_eq!(
+            obj.properties.borrow().len(),
+            1,
+            "fallback must not grow the vector"
+        );
+    }
+
+    /// A deferred (vector-free) object still stores correctly through the
+    /// helper: the pinned path routes to `deferred_field_write` and leaves the
+    /// vector-free state intact.
+    #[test]
+    fn member_store_slot_updates_a_deferred_object_field() {
+        let mut agent = Agent::new();
+        agent.initialize_host_defined_realm().unwrap();
+        let mut vm = Vm::new(crate::env::new_declarative_environment(None), false);
+        let obj = crux::object::JsObject::ordinary_object_create(None);
+        let key = crux::property::PropertyKey::from_utf8("a");
+        assert!(obj.fresh_data_define(&key, Value::Number(1.0)));
+        assert!(obj.props_deferred.get());
+        let mut roots = crux::heap::RootScope::new();
+        let object = Value::Object(obj);
+        roots.root_value(object);
+        let name = string_key_atom(&key);
+
+        let first = store_slot(&mut agent, &mut vm, object, name, Value::Number(5.0));
+        assert_eq!(first, Value::Number(5.0));
+        assert_eq!(obj.get_key(&key).unwrap(), Value::Number(5.0));
+        assert_eq!(obj.map_get(&key), Some(Value::Number(5.0)));
+        assert!(obj.props_deferred.get(), "must stay vector-free");
+        assert_eq!(obj.properties.borrow().len(), 0);
+
+        // Second store uses the warmed shape cell's pinned path.
+        let second = store_slot(&mut agent, &mut vm, object, name, Value::Number(6.0));
+        assert_eq!(second, Value::Number(6.0));
+        assert_eq!(obj.get_key(&key).unwrap(), Value::Number(6.0));
+        assert_eq!(obj.map_get(&key), Some(Value::Number(6.0)));
+        assert!(obj.props_deferred.get());
+        assert_eq!(obj.properties.borrow().len(), 0);
+    }
+
+    /// The helper's scan fallback records the read-side shape cell for the
+    /// mapped key, so the next store's pinned probe hits. Fails before the
+    /// warm was added to `set_member_slot`.
+    #[test]
+    fn member_store_slot_warms_the_shape_cell_after_the_scan_fallback() {
+        let mut agent = Agent::new();
+        agent.initialize_host_defined_realm().unwrap();
+        let mut vm = Vm::new(crate::env::new_declarative_environment(None), false);
+        let obj = crux::object::JsObject::ordinary_object_create(None);
+        let key = crux::property::PropertyKey::from_utf8("a");
+        assert!(obj.fresh_data_define(&key, Value::Number(1.0)));
+        let _ = obj.own_property_keys().unwrap();
+        assert!(!obj.props_deferred.get());
+        let map = obj.map.get().expect("map");
+        let map_id = map.id();
+        let name = string_key_atom(&key);
+        let slot = map.find(&key).unwrap();
+        let count = map.descriptor_count() as u32;
+        let mut roots = crux::heap::RootScope::new();
+        let object = Value::Object(obj);
+        roots.root_value(object);
+
+        let index = Vm::member_map_cell_index(map_id, name);
+        let result = store_slot(&mut agent, &mut vm, object, name, Value::Number(7.0));
+        assert_eq!(result, Value::Number(7.0));
+        let cell = agent.member_map_cells[index];
+        assert_eq!(cell.map_id, map_id);
+        assert_eq!(cell.name, name);
+        assert_eq!(cell.slot, slot);
+        assert_eq!(cell.clean, 0, "a write never verifies the prototype chain");
+        assert_eq!(cell.writable, 1);
+        assert_eq!(cell.count, count);
+        assert_eq!(cell.proto_id, 0);
+        assert_eq!(cell.proto_gen, 0);
+        // The warmed cell lets the next store take the pinned path.
+        assert!(store_pinned_vector_slot(
+            &mut agent,
+            &obj,
+            name,
+            &key,
+            Value::Number(8.0)
+        ));
+        assert_eq!(obj.get_key(&key).unwrap(), Value::Number(8.0));
+    }
+
+    /// A non-writable mapped key still declines (the value is unchanged via
+    /// the sloppy assign fallback) and records no shape cell.
+    #[test]
+    fn member_store_slot_declines_a_non_writable_mapped_key() {
+        let mut agent = Agent::new();
+        agent.initialize_host_defined_realm().unwrap();
+        let mut vm = Vm::new(crate::env::new_declarative_environment(None), false);
+        let mut map = crux::map::Map::new_empty(None);
+        let key = crux::property::PropertyKey::from_utf8("ro");
+        let shape = map
+            .get_or_create_child(key.clone(), crux::map::MapAttrs::new(false, true, true))
+            .unwrap();
+        let obj = crux::object::JsObject::ordinary_object_create_with_map(None, shape);
+        assert!(obj.fresh_data_define(&key, Value::Number(1.0)));
+        let _ = obj.own_property_keys().unwrap();
+        assert!(!obj.props_deferred.get());
+        let map = obj.map.get().expect("map");
+        let map_id = map.id();
+        let name = string_key_atom(&key);
+        let mut roots = crux::heap::RootScope::new();
+        let object = Value::Object(obj);
+        roots.root_value(object);
+
+        let index = Vm::member_map_cell_index(map_id, name);
+        let result = store_slot(&mut agent, &mut vm, object, name, Value::Number(9.0));
+        // Sloppy-mode assignment to a non-writable own property is a silent
+        // no-op that evaluates to the assigned value.
+        assert_eq!(result, Value::Number(9.0));
+        assert_eq!(
+            obj.get_key(&key).unwrap(),
+            Value::Number(1.0),
+            "the value must not change"
+        );
+        assert_eq!(obj.map_get(&key), Some(Value::Number(1.0)));
+        let cell = agent.member_map_cells[index];
+        assert_eq!(
+            cell.map_id,
+            crate::ir::MemberMapCell::empty().map_id,
+            "a declined store must not warm the shape cell"
+        );
     }
 }
