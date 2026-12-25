@@ -1933,3 +1933,30 @@ The plan's phase 5 wants direct native call sequences with a fixed frame layout.
   - default: raytrace instructions 103.760B -> 102.661B (-1.06%); gbemu -0.18%; box2d flat; deltablue -0.07%.
   - Cycle caveat: the candidate binary shows deltablue cycles +2.5-3% in both modes with flat instructions (release-layout swing, not a work change); the Octane deltablue score median is identical over 5 interleaved pairs (765 base vs 765 cand), raytrace 944 vs 939 (within the 5% time-boxed drift). Instructions are the stable referee here.
 - Gates: fmt, clippy `-D warnings`, `cargo test --locked --workspace` (56 suites; crux 356, runtime 1318, jit 488), corpus 83 rows five modes `mismatches=0`, test262 language 23726 / annexB 1086 / intl402 3365 / built-ins 23821, gc-stress 33/33 + 25/25.
+
+## 2026-12-25 — VM Octane sweep: gap vs node v24.24.0 at the program baseline and now
+
+- Protocol: `root@donoteat.nl` (6 vCPU EPYC, load 0.88), node v24.24.0 run via stdin (`node - < row.js`, the harness's global-scope mode), slag default tier with `--test262-object --test262-agent`, the 15 Octane rows in `/root/zoo/bench`, 1 time-boxed rep per row (row noise ~5-10%; splay is bimodal, see below). Baseline binary `/root/slag-lane1b` = `b3a7b5c2` (the `core-runtime` program baseline, 2026-12-18); current `/root/slag-inplace` = `53132f65`. Logs on the VM: `/root/octane-node-stdin.log`, `/root/octane-base-lane1b.log`, `/root/octane-cur-slag.log` (a direct-file node run also exists at `/root/octane-cur-node.log`; deltas differ within the node noise, not used below).
+- Note: these numbers are NOT comparable to the 2026-12-11 survey's 64.5x — that ran on Windows with node 22.23.1; both the engine and node moved. This sweep is the same-host, same-node baseline (`b3a7b5c2` → `53132f65`).
+
+| row | node | slag base | slag now | speedup | gap base | gap now |
+|---|---:|---:|---:|---:|---:|---:|
+| richards | 62135 | 794 | 920 | +15.9% | 78.3x | 67.5x |
+| deltablue | 149070 | 779 | 784 | +0.6% | 191.4x | 190.1x |
+| crypto | 70922 | 2352 | 2402 | +2.1% | 30.2x | 29.5x |
+| raytrace | 131792 | 548 | 988 | +80.3% | 240.5x | 133.4x |
+| earley-boyer | 127211 | 616 | 776 | +26.0% | 206.5x | 163.9x |
+| regexp | 14849 | 42 | 46 | +9.5% | 353.5x | 322.8x |
+| splay | 45464 | 1197 | 1026 | (-14.3%, bimodal/noise) | 38.0x | 44.3x |
+| navier-stokes | 64638 | 6337 | 7116 | +12.3% | 10.2x | 9.1x |
+| pdfjs | 76885 | 1243 | 2333 | +87.7% | 61.9x | 33.0x |
+| mandreel | 82148 | 623 | 782 | +25.5% | 131.9x | 105.0x |
+| gbemu | 139860 | 2200 | 4743 | +115.6% | 63.6x | 29.5x |
+| code-load | 51445 | 1949 | 2239 | +14.9% | 26.4x | 23.0x |
+| box2d | 156694 | 896 | 1730 | +93.1% | 174.9x | 90.6x |
+| zlib | 133463 | 2171 | 2403 | +10.7% | 61.5x | 55.5x |
+| typescript | 93616 | 2811 | 4602 | +63.7% | 33.3x | 20.3x |
+
+- Geomean speedup vs `b3a7b5c2`: **+31.1%**. Geomean node/slag gap: **75.6x → 57.7x** across all 15 rows (60.0x over the 14 rows excluding pdfjs), i.e. ~24% of the gap closed since the program baseline; the `G0 / 2` target is ~37.8x, so another ~1.53x is needed.
+- The gains concentrate on the object/compile-heavy rows the program worked on (gbemu +116%, box2d +93%, pdfjs +88%, raytrace +80%, typescript +64%, earley-boyer/mandreel +25%); deltablue, crypto, code-load, zlib, regexp are still ~flat and carry the remaining gap.
+- Splay is run-order bimodal: 6 interleaved pairs alternate ~1500 (first run) and ~1000 (second run) regardless of binary (base 1487/1024/1480/998/1514/1038, now 986/1518/1013/1061/1084/1571); the row delta is not resolved by this protocol and needs the harness multi-rep run.
