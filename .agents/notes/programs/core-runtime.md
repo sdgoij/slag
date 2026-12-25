@@ -980,6 +980,7 @@ expansions. Block layout has no proof of a material win, so it is dropped.
   the printed score, or set `BenchmarkSuite.config.doDeterministic = true`.
   **Remaining Phase 5 lane costs:** ctx copy ~45 cycles/call (the ~30-field
   `JitCallContext` literal at fixed offsets generated code reads) and lookup
-  ~20-25 (`resolve_cached_callee`). The rejected callee-prologue slice
-  (2026-12-25) was decided on the blind `cycles:u` metric and should be
-  re-tested with scores.
+  ~20-25 (`resolve_cached_callee`). The callee-prologue slice was re-tested
+  with deterministic row copies and rejected again: instructions -0.8%, cycles
+  flat on deltablue and +1-4% worse on richards/earley-boyer (perf.md
+  2026-12-25); the Rust frame fill is not the lever.

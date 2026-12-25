@@ -38,7 +38,14 @@ was 211 ms, five fresh control runs were 166-175 ms, and the variant was 171 ms.
    A 2026-12-25 lane slice was rejected on flat `cycles:u` plus a "falling
    IPC" (the IPC was just the instruction drop); its instruction delta was a
    real per-iteration reduction. Treat a flat `cycles:u` on a time-boxed row
-   as no measurement at all, not as evidence of no effect.
+   as no measurement at all, not as evidence of no effect. To get a clean
+   counter A/B anyway, copy the row to a scratch dir and force the fixed-iteration
+   mode: set `BenchmarkSuite.config.doDeterministic = true` (or the richards
+   `new Benchmark(..., true, true, N, ...)`) and shrink the row's
+   `deterministicIterations` to a few seconds' worth; then `perf stat -e
+   cycles:u,instructions:u` is valid. Instructions are stable to <0.1% run to
+   run, cycles still vary ~3-5% on a busy VM, so compare both and trust the
+   instruction delta to tell whether the work changed at all.
 
 ## Confounds that have actually bitten
 
