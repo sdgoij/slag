@@ -285,20 +285,41 @@ impl Map {
         prototype: Option<Handle<JsObject>>,
         back_pointer: Option<Handle<Map>>,
     ) -> Handle<Self> {
-        Handle::new(Self {
-            id: MAP_ID_COUNTER.fetch_add(1, Ordering::Relaxed),
-            descriptors: Vec::new(),
-            descriptor_index: OnceCell::new(),
-            prototype,
-            transitions: HashMap::default(),
-            composite: None,
-            arguments_shapes: None,
-            back_pointer,
-            generation: Cell::new(0),
-            transition_cache: std::array::from_fn(|_| None),
-            small_index: [0; SMALL_LOOKUP_SLOTS],
-            symbol_keys: 0,
-            _reserved: [0; 19],
+        let id = MAP_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+        // The Map payload is a 288-byte arena class; initialize it in place
+        // rather than building the stack temp and memcpy `Handle::new` pays.
+        // Every field is written with `ptr::write` because the slot starts
+        // uninitialized and the empty containers here allocate no GC memory.
+        Handle::new_in_place(|this: *mut Self| {
+            // SAFETY: `new_in_place` hands back the fresh slot; this closure
+            // writes every field before returning.
+            unsafe {
+                std::ptr::write(std::ptr::addr_of_mut!((*this).id), id);
+                std::ptr::write(std::ptr::addr_of_mut!((*this).descriptors), Vec::new());
+                std::ptr::write(
+                    std::ptr::addr_of_mut!((*this).descriptor_index),
+                    OnceCell::new(),
+                );
+                std::ptr::write(std::ptr::addr_of_mut!((*this).prototype), prototype);
+                std::ptr::write(
+                    std::ptr::addr_of_mut!((*this).transitions),
+                    HashMap::default(),
+                );
+                std::ptr::write(std::ptr::addr_of_mut!((*this).composite), None);
+                std::ptr::write(std::ptr::addr_of_mut!((*this).arguments_shapes), None);
+                std::ptr::write(std::ptr::addr_of_mut!((*this).back_pointer), back_pointer);
+                std::ptr::write(std::ptr::addr_of_mut!((*this).generation), Cell::new(0));
+                std::ptr::write(
+                    std::ptr::addr_of_mut!((*this).transition_cache),
+                    std::array::from_fn(|_| None),
+                );
+                std::ptr::write(
+                    std::ptr::addr_of_mut!((*this).small_index),
+                    [0; SMALL_LOOKUP_SLOTS],
+                );
+                std::ptr::write(std::ptr::addr_of_mut!((*this).symbol_keys), 0);
+                std::ptr::write(std::ptr::addr_of_mut!((*this)._reserved), [0; 19]);
+            }
         })
     }
 

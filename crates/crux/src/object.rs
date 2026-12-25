@@ -2226,9 +2226,24 @@ impl JsObject {
     ) {
         // SAFETY: the caller guarantees `this` points at an uninitialized
         // slot sized for `Self`.
+        unsafe { Self::init_with_kind(this, ObjectKind::Ordinary, prototype, map, true) }
+    }
+
+    /// `init_ordinary` with the object's `kind`, map, and [[Extensible]] flag
+    /// supplied, for the exotic kinds that share the ordinary field layout.
+    /// Every field is written with `ptr::write`; the slot starts uninitialized.
+    unsafe fn init_with_kind(
+        this: *mut Self,
+        kind: ObjectKind,
+        prototype: Option<Handle<JsObject>>,
+        map: Handle<Map>,
+        extensible: bool,
+    ) {
+        // SAFETY: the caller guarantees `this` points at an uninitialized
+        // slot sized for `Self`.
         unsafe {
             std::ptr::write(std::ptr::addr_of_mut!((*this).id), next_object_id());
-            std::ptr::write(std::ptr::addr_of_mut!((*this).kind), ObjectKind::Ordinary);
+            std::ptr::write(std::ptr::addr_of_mut!((*this).kind), kind);
             std::ptr::write(
                 std::ptr::addr_of_mut!((*this).realm),
                 Cell::new(realm_for(prototype)),
@@ -2244,7 +2259,10 @@ impl JsObject {
                 std::ptr::addr_of_mut!((*this).in_fields),
                 [const { Cell::new(Value::uninitialized()) }; INLINE_FIELDS],
             );
-            std::ptr::write(std::ptr::addr_of_mut!((*this).extensible), Cell::new(true));
+            std::ptr::write(
+                std::ptr::addr_of_mut!((*this).extensible),
+                Cell::new(extensible),
+            );
             std::ptr::write(
                 std::ptr::addr_of_mut!((*this).immutable_prototype),
                 Cell::new(false),
@@ -2271,6 +2289,24 @@ impl JsObject {
                 Cell::new(None),
             );
         }
+    }
+
+    /// Allocate a fresh object with the shared ordinary layout initialized in
+    /// place in the arena slot. `map` is resolved by the caller: `new_in_place`
+    /// runs while the heap is mutably borrowed, so the init closure must not
+    /// allocate (a cache-miss `canonical_*_empty_map` allocates a Map box).
+    fn create_in_place(
+        kind: ObjectKind,
+        prototype: Option<Handle<JsObject>>,
+        map: Handle<Map>,
+        extensible: bool,
+    ) -> Handle<JsObject> {
+        let object = Handle::new_in_place(|this: *mut Self| {
+            // SAFETY: `init_with_kind` writes every field of the fresh slot.
+            unsafe { Self::init_with_kind(this, kind, prototype, map, extensible) }
+        });
+        Self::link_self_handle(&object);
+        object
     }
 
     pub(crate) fn link_self_handle(object: &Handle<JsObject>) {
@@ -2538,9 +2574,7 @@ impl JsObject {
         pointer: usize,
         prototype: Option<Handle<JsObject>>,
     ) -> Handle<JsObject> {
-        let object = Handle::new(Self::with_kind(ObjectKind::External(pointer), prototype));
-        Self::link_self_handle(&object);
-        object
+        Self::with_kind(ObjectKind::External(pointer), prototype)
     }
 
     /// Create a host exotic object: internal methods dispatch to `ops` with
@@ -2552,9 +2586,7 @@ impl JsObject {
         prototype: Option<Handle<JsObject>>,
     ) -> Handle<JsObject> {
         let kind = ObjectKind::Host(std::rc::Rc::new(crate::host::HostObject::new(ops)));
-        let object = Handle::new(Self::with_kind(kind, prototype));
-        Self::link_self_handle(&object);
-        object
+        Self::with_kind(kind, prototype)
     }
 
     /// Create a promise object (spec 27.2.1) with its Promise Record.
@@ -2571,13 +2603,12 @@ impl JsObject {
         let data = Handle::new(crate::heap::GcCell::new(
             crate::promise::PromiseData::pending(),
         ));
-        // The record is a bare handle until the object exists; building the
-        // object resolves its map (a GC allocation), which under precise roots
-        // would sweep the record.
+        // The record is a bare handle until the object exists; `with_kind`
+        // resolves the object's map (a GC allocation), which under precise
+        // roots would sweep the record.
         let mut roots = crate::heap::RootScope::new();
         roots.root_box(data);
-        let object = Handle::new(Self::with_kind(ObjectKind::Promise(data), prototype));
-        Self::link_self_handle(&object);
+        let object = Self::with_kind(ObjectKind::Promise(data), prototype);
         data.borrow_mut().promise = Value::Object(object);
         (object, data)
     }
@@ -2639,71 +2670,28 @@ impl JsObject {
         }
     }
 
-    /// The ordinary field layout with `kind` replaced (the `External`/`Host`
-    /// constructors' common body). A `Drop` impl makes the struct-update
-    /// spread (`..Self::basic_object_create(..)`) illegal — moving fields out
-    /// of a type with drop glue is an error — so the shared constructor
-    /// spells the fields out once.
-    fn with_kind(kind: ObjectKind, prototype: Option<Handle<JsObject>>) -> Self {
+    /// Allocate the ordinary field layout with `kind` in place (the
+    /// `External`/`Host`/`Promise` constructors' common body).
+    fn with_kind(kind: ObjectKind, prototype: Option<Handle<JsObject>>) -> Handle<JsObject> {
         // `canonical_empty_map` below allocates a Map box on a cache miss, and
         // a `--gc-stress` collection there sweeps any handle `kind` holds (a
         // promise record, a dense-element box, a proxy/typed-array shell): the
-        // struct under construction is only a stack value. Root the kind (and
-        // the prototype, which `realm_for`/the map also read) across it.
+        // slot under construction is not visible yet. Root the kind (and the
+        // prototype, which `realm_for`/the map also read) across it.
         let mut roots = crate::heap::RootScope::new();
         roots.root(&kind);
         if let Some(prototype) = prototype {
             roots.root_box(prototype);
         }
-        Self {
-            id: next_object_id(),
-            kind,
-            realm: Cell::new(realm_for(prototype)),
-            array_dense: Cell::new(None),
-            typed_array: Cell::new(None),
-            prototype: Cell::new(prototype),
-            map: Cell::new(Some(canonical_empty_map(prototype))),
-            in_fields: [const { Cell::new(Value::uninitialized()) }; INLINE_FIELDS],
-            extensible: Cell::new(true),
-            immutable_prototype: Cell::new(false),
-            generation: Cell::new(0),
-            named_version: Cell::new(0),
-            store_chain_clean: Cell::new(0),
-            is_prototype: Cell::new(false),
-            properties: Props::new(),
-            props_deferred: Cell::new(false),
-            ext: Cell::new(None),
-            self_handle: Cell::new(None),
-            function_self: Cell::new(None),
-        }
+        let map = canonical_empty_map(prototype);
+        Self::create_in_place(kind, prototype, map, true)
     }
 
     /// The host's `$262.IsHTMLDDA` (Annex B.3.7): an object with the
     /// [[IsHTMLDDA]] internal slot.
     pub fn is_htmldda_object_create(prototype: Option<Handle<JsObject>>) -> Handle<JsObject> {
-        let object = Handle::new(Self {
-            id: next_object_id(),
-            kind: ObjectKind::IsHTMLDDA,
-            realm: Cell::new(realm_for(prototype)),
-            array_dense: Cell::new(None),
-            typed_array: Cell::new(None),
-            prototype: Cell::new(prototype),
-            map: Cell::new(Some(canonical_empty_map(prototype))),
-            in_fields: [const { Cell::new(Value::uninitialized()) }; INLINE_FIELDS],
-            extensible: Cell::new(true),
-            immutable_prototype: Cell::new(false),
-            generation: Cell::new(0),
-            named_version: Cell::new(0),
-            store_chain_clean: Cell::new(0),
-            is_prototype: Cell::new(false),
-            properties: Props::new(),
-            props_deferred: Cell::new(false),
-            ext: Cell::new(None),
-            self_handle: Cell::new(None),
-            function_self: Cell::new(None),
-        });
-        Self::link_self_handle(&object);
-        object
+        let map = canonical_empty_map(prototype);
+        Self::create_in_place(ObjectKind::IsHTMLDDA, prototype, map, true)
     }
 
     /// ArrayCreate (spec 10.4.2.2): a fresh Array with `length` set via
@@ -2980,29 +2968,11 @@ impl JsObject {
         let mut roots = crate::heap::RootScope::new();
         let string_value = Handle::new(value);
         roots.root_box(string_value);
-        let string = Handle::new(Self {
-            id: next_object_id(),
-            kind: ObjectKind::String(string_value),
-            realm: Cell::new(realm_for(prototype)),
-            array_dense: Cell::new(None),
-            typed_array: Cell::new(None),
-            prototype: Cell::new(prototype),
-            map: Cell::new(Some(canonical_empty_map(prototype))),
-            in_fields: [const { Cell::new(Value::uninitialized()) }; INLINE_FIELDS],
-            extensible: Cell::new(true),
-            immutable_prototype: Cell::new(false),
-            generation: Cell::new(0),
-            named_version: Cell::new(0),
-            store_chain_clean: Cell::new(0),
-            is_prototype: Cell::new(false),
-            properties: Props::new(),
-            props_deferred: Cell::new(false),
-            ext: Cell::new(None),
-            self_handle: Cell::new(None),
-            function_self: Cell::new(None),
-        });
+        // Resolve the map before the heap borrow (`canonical_empty_map` can
+        // allocate, which `new_in_place`'s init must not do).
+        let map = canonical_empty_map(prototype);
+        let string = Self::create_in_place(ObjectKind::String(string_value), prototype, map, true);
         roots.root_box(string);
-        Self::link_self_handle(&string);
         let length_desc = PropertyDescriptor {
             value: Some(Value::Number(length)),
             writable: Some(false),
@@ -3023,29 +2993,8 @@ impl JsObject {
         let mut roots = crate::heap::RootScope::new();
         let slots_handle = Handle::new(slots);
         roots.root_box(slots_handle);
-        let proxy = Handle::new(Self {
-            id: next_object_id(),
-            kind: ObjectKind::Proxy(slots_handle),
-            realm: Cell::new(realm_for(None)),
-            array_dense: Cell::new(None),
-            typed_array: Cell::new(None),
-            prototype: Cell::new(None),
-            map: Cell::new(Some(canonical_empty_map(None))),
-            in_fields: [const { Cell::new(Value::uninitialized()) }; INLINE_FIELDS],
-            extensible: Cell::new(true),
-            immutable_prototype: Cell::new(false),
-            generation: Cell::new(0),
-            named_version: Cell::new(0),
-            store_chain_clean: Cell::new(0),
-            is_prototype: Cell::new(false),
-            properties: Props::new(),
-            props_deferred: Cell::new(false),
-            ext: Cell::new(None),
-            self_handle: Cell::new(None),
-            function_self: Cell::new(None),
-        });
-        Self::link_self_handle(&proxy);
-        proxy
+        let map = canonical_empty_map(None);
+        Self::create_in_place(ObjectKind::Proxy(slots_handle), None, map, true)
     }
 
     /// TypedArrayCreate (spec 25.2.4.1): an Integer-Indexed exotic with the
@@ -3059,26 +3008,23 @@ impl JsObject {
         let mut roots = crate::heap::RootScope::new();
         let slots_handle = Handle::new(slots);
         roots.root_box(slots_handle);
-        let object = Handle::new(Self {
-            id: next_object_id(),
-            kind: ObjectKind::IntegerIndexed(slots_handle),
-            realm: Cell::new(realm_for(prototype)),
-            array_dense: Cell::new(None),
-            typed_array: Cell::new(Some(slots_handle)),
-            prototype: Cell::new(prototype),
-            map: Cell::new(Some(canonical_empty_map(prototype))),
-            in_fields: [const { Cell::new(Value::uninitialized()) }; INLINE_FIELDS],
-            extensible: Cell::new(true),
-            immutable_prototype: Cell::new(false),
-            generation: Cell::new(0),
-            named_version: Cell::new(0),
-            store_chain_clean: Cell::new(0),
-            is_prototype: Cell::new(false),
-            properties: Props::new(),
-            props_deferred: Cell::new(false),
-            ext: Cell::new(None),
-            self_handle: Cell::new(None),
-            function_self: Cell::new(None),
+        let map = canonical_empty_map(prototype);
+        let object = Handle::new_in_place(|this: *mut Self| {
+            // SAFETY: `init_with_kind` writes every field of the fresh slot;
+            // the typed-array mirror is then filled with the same slots box.
+            unsafe {
+                Self::init_with_kind(
+                    this,
+                    ObjectKind::IntegerIndexed(slots_handle),
+                    prototype,
+                    map,
+                    true,
+                );
+                std::ptr::write(
+                    std::ptr::addr_of_mut!((*this).typed_array),
+                    Cell::new(Some(slots_handle)),
+                );
+            }
         });
         roots.root_box(object);
         Self::link_self_handle(&object);
@@ -3176,29 +3122,10 @@ impl JsObject {
         let mut roots = crate::heap::RootScope::new();
         let slots_handle = Handle::new(ModuleNamespaceSlots { exports, deferred });
         roots.root_box(slots_handle);
-        let object = Handle::new(Self {
-            id: next_object_id(),
-            kind: ObjectKind::ModuleNamespace(slots_handle),
-            realm: Cell::new(realm_for(None)),
-            array_dense: Cell::new(None),
-            typed_array: Cell::new(None),
-            prototype: Cell::new(None),
-            map: Cell::new(Some(canonical_empty_map(None))),
-            in_fields: [const { Cell::new(Value::uninitialized()) }; INLINE_FIELDS],
-            extensible: Cell::new(false),
-            immutable_prototype: Cell::new(false),
-            generation: Cell::new(0),
-            named_version: Cell::new(0),
-            store_chain_clean: Cell::new(0),
-            is_prototype: Cell::new(false),
-            properties: Props::new(),
-            props_deferred: Cell::new(false),
-            ext: Cell::new(None),
-            self_handle: Cell::new(None),
-            function_self: Cell::new(None),
-        });
+        let map = canonical_empty_map(None);
+        let object =
+            Self::create_in_place(ObjectKind::ModuleNamespace(slots_handle), None, map, false);
         roots.root_box(object);
-        Self::link_self_handle(&object);
         // spec 26.3.1: `@@toStringTag` is an own data property ("Module", or
         // "Deferred Module" for the deferred form, non-writable,
         // non-enumerable, non-configurable); it is not part of [[Exports]],
@@ -3322,28 +3249,8 @@ impl JsObject {
         for binding in &bindings {
             roots.root(&binding.name);
         }
-        let obj = Handle::new(Self {
-            id: next_object_id(),
-            kind: ObjectKind::Arguments(slots_handle),
-            realm: Cell::new(realm_for(prototype)),
-            array_dense: Cell::new(None),
-            typed_array: Cell::new(None),
-            prototype: Cell::new(prototype),
-            map: Cell::new(Some(canonical_arguments_empty_map(prototype))),
-            in_fields: [const { Cell::new(Value::uninitialized()) }; INLINE_FIELDS],
-            extensible: Cell::new(true),
-            immutable_prototype: Cell::new(false),
-            generation: Cell::new(0),
-            named_version: Cell::new(0),
-            store_chain_clean: Cell::new(0),
-            is_prototype: Cell::new(false),
-            properties: Props::new(),
-            props_deferred: Cell::new(false),
-            ext: Cell::new(None),
-            self_handle: Cell::new(None),
-            function_self: Cell::new(None),
-        });
-        Self::link_self_handle(&obj);
+        let map = canonical_arguments_empty_map(prototype);
+        let obj = Self::create_in_place(ObjectKind::Arguments(slots_handle), prototype, map, true);
         roots.root_box(obj);
         // spec steps 15-16 (index properties, length) and step 26 (the mapped
         // `callee` data property). The object is fresh and its own table has
@@ -3417,28 +3324,8 @@ impl JsObject {
             env: None,
         });
         roots.root_box(slots_handle);
-        let obj = Handle::new(Self {
-            id: next_object_id(),
-            kind: ObjectKind::Arguments(slots_handle),
-            realm: Cell::new(realm_for(prototype)),
-            array_dense: Cell::new(None),
-            typed_array: Cell::new(None),
-            prototype: Cell::new(prototype),
-            map: Cell::new(Some(canonical_arguments_empty_map(prototype))),
-            in_fields: [const { Cell::new(Value::uninitialized()) }; INLINE_FIELDS],
-            extensible: Cell::new(true),
-            immutable_prototype: Cell::new(false),
-            generation: Cell::new(0),
-            named_version: Cell::new(0),
-            store_chain_clean: Cell::new(0),
-            is_prototype: Cell::new(false),
-            properties: Props::new(),
-            props_deferred: Cell::new(false),
-            ext: Cell::new(None),
-            self_handle: Cell::new(None),
-            function_self: Cell::new(None),
-        });
-        Self::link_self_handle(&obj);
+        let map = canonical_arguments_empty_map(prototype);
+        let obj = Self::create_in_place(ObjectKind::Arguments(slots_handle), prototype, map, true);
         roots.root_box(obj);
         if !obj.adopt_arguments_fields(args, Value::Undefined) {
             for (index, value) in args.iter().enumerate() {
