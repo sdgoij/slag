@@ -4895,7 +4895,7 @@ pub(crate) fn construct_this_object(
         let object = function.object_handle();
         let id = object.id();
         let name = prototype_atom();
-        let index = (id as usize ^ name as usize) & (crate::ir::MEMBER_CELLS - 1);
+        let index = crate::ir::Vm::member_value_cell_index(id, name);
         let cell = agent.roots.member_value_cells[index].get();
         if cell.id == id && cell.name == name && cell.generation == object.generation() {
             cell.value

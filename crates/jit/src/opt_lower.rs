@@ -2797,10 +2797,7 @@ fn emit_element_read(
         Offset32::new(std::mem::offset_of!(JitCallContext, member_value_cells) as i32),
     );
     let atom_bits = builder.ins().uextend(types::I64, atom);
-    let member_slot = builder.ins().bxor(live_id, atom_bits);
-    let member_slot = builder
-        .ins()
-        .band_imm_u(member_slot, (MEMBER_CELLS - 1) as i64);
+    let member_slot = crate::cells::member_value_cell_slot(builder, live_id, atom_bits);
     let member_bytes = builder
         .ins()
         .imul_imm_s(member_slot, std::mem::size_of::<MemberValueCell>() as i64);
@@ -5181,8 +5178,7 @@ fn emit_value_cell_refresh(
         abi.vm,
         Offset32::new(std::mem::offset_of!(JitCallContext, member_value_cells) as i32),
     );
-    let vindex = builder.ins().bxor(live_id, name_imm);
-    let vindex = builder.ins().band_imm_u(vindex, (MEMBER_CELLS - 1) as i64);
+    let vindex = crate::cells::member_value_cell_slot(builder, live_id, name_imm);
     let vindex = builder
         .ins()
         .imul_imm_s(vindex, std::mem::size_of::<MemberValueCell>() as i64);
@@ -5507,10 +5503,7 @@ fn emit_deferred_update_store(
         abi.vm,
         Offset32::new(std::mem::offset_of!(JitCallContext, member_value_cells) as i32),
     );
-    let fill_index = builder.ins().bxor(fill_id, name_imm);
-    let fill_index = builder
-        .ins()
-        .band_imm_u(fill_index, (MEMBER_CELLS - 1) as i64);
+    let fill_index = crate::cells::member_value_cell_slot(builder, fill_id, name_imm);
     let fill_index = builder
         .ins()
         .imul_imm_s(fill_index, std::mem::size_of::<MemberValueCell>() as i64);
@@ -5565,8 +5558,7 @@ fn emit_deferred_update_store(
         abi.vm,
         Offset32::new(std::mem::offset_of!(JitCallContext, member_value_cells) as i32),
     );
-    let vindex = builder.ins().bxor(live_id, name_imm);
-    let vindex = builder.ins().band_imm_u(vindex, (MEMBER_CELLS - 1) as i64);
+    let vindex = crate::cells::member_value_cell_slot(builder, live_id, name_imm);
     let vindex = builder
         .ins()
         .imul_imm_s(vindex, std::mem::size_of::<MemberValueCell>() as i64);
@@ -6125,8 +6117,7 @@ fn emit_chain_value_read(
         abi.vm,
         Offset32::new(std::mem::offset_of!(JitCallContext, member_value_cells) as i32),
     );
-    let index = builder.ins().bxor(link_id, name_imm);
-    let index = builder.ins().band_imm_u(index, (MEMBER_CELLS - 1) as i64);
+    let index = crate::cells::member_value_cell_slot(builder, link_id, name_imm);
     let bytes = builder
         .ins()
         .imul_imm_s(index, std::mem::size_of::<MemberValueCell>() as i64);

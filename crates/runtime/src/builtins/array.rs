@@ -576,8 +576,7 @@ fn array_species_fast_resolve(
     // stock value and record its slot in the verdict: the probe re-reads the
     // constructor through that oracle, so a warm no-bump VALUE write to it
     // (compiled member store) is caught by the probe's value compare.
-    let ctor_vindex =
-        (array_proto.id() as usize ^ ctor_atom as usize) & (crate::ir::MEMBER_CELLS - 1);
+    let ctor_vindex = crate::ir::Vm::member_value_cell_index(array_proto.id(), ctor_atom);
     agent.roots.member_value_cells[ctor_vindex].set(crate::ir::MemberValueCell {
         id: array_proto.id(),
         name: ctor_atom,

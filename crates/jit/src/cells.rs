@@ -141,16 +141,28 @@ pub(crate) fn function_own_props_ready(
     builder.ins().icmp_imm_u(IntCC::Equal, pending, 0)
 }
 
+/// The direct-mapped slot for the member-value cells, mirroring
+/// `Vm::member_value_cell_index`: `(id ^ name) & (MEMBER_VALUE_CELLS - 1)`.
+pub(crate) fn member_value_cell_slot(
+    builder: &mut FunctionBuilder,
+    object_id: Value,
+    name_imm: Value,
+) -> Value {
+    let slot = builder.ins().bxor(object_id, name_imm);
+    builder
+        .ins()
+        .band_imm_u(slot, (runtime::ir::MEMBER_VALUE_CELLS - 1) as i64)
+}
+
 /// The address of the member-value cell for `(object_id, name_imm)`, mirroring
-/// `Vm::member_cell_index` (`(id ^ atom) & (MEMBER_CELLS - 1)`).
+/// `Vm::member_cell_index`.
 pub(crate) fn member_value_cell_addr(
     builder: &mut FunctionBuilder,
     cells: Value,
     object_id: Value,
     name_imm: Value,
 ) -> Value {
-    let slot = builder.ins().bxor(object_id, name_imm);
-    let slot = builder.ins().band_imm_u(slot, (MEMBER_CELLS - 1) as i64);
+    let slot = member_value_cell_slot(builder, object_id, name_imm);
     let index_bytes = builder
         .ins()
         .imul_imm_s(slot, std::mem::size_of::<MemberValueCell>() as i64);

@@ -706,22 +706,24 @@ pub struct JitCallContext {
     /// `name & (GLOBAL_CELLS - 1)` and reads the `#[repr(C)]` cells).
     pub global_value_cells: *mut c_void,
     /// The `Agent::member_value_cells` array base (the compiled
-    /// `GetMemberName` probe indexes it by `(object_id ^ name) &
-    /// (MEMBER_CELLS - 1)` and reads the `#[repr(C)]` cells).
+    /// `GetMemberName` probe indexes it by `member_value_cell_slot`
+    /// (`(object_id ^ name) & (MEMBER_VALUE_CELLS - 1)`) and reads the
+    /// `#[repr(C)]` cells).
     pub member_value_cells: *mut c_void,
     /// The `Agent::computed_read_cells` array base (the compiled computed-read
     /// probe indexes it by `computed_read_cell_index(id, key_bits)` and reads
     /// the `#[repr(C)]` cells).
     pub computed_read_cells: *mut c_void,
     /// The `Agent::member_map_cells` array base (the compiled
-    /// `GetMemberName` shape probe indexes it by `(map_id ^ name) &
-    /// (MEMBER_CELLS - 1)` and reads the `#[repr(C)]` cells: a map id pins
+    /// `GetMemberName` shape probe indexes it by `member_map_cell_slot`
+    /// (`map_id ^ (name * MEMBER_MAP_HASH) & (MEMBER_MAP_CELLS - 1)`) and
+    /// reads the `#[repr(C)]` cells: a map id pins
     /// the descriptor layout for every instance of the shape, so a hit needs
     /// no per-object identity or generation).
     pub member_map_cells: *mut c_void,
     /// The `Agent::member_chain_map_cells` array base (the compiled
-    /// prototype-chain read probe indexes it by `(map_id ^ name) &
-    /// (MEMBER_CELLS - 1)` and re-validates the map id, the name, and the
+    /// prototype-chain read probe indexes it by `member_map_cell_slot` and
+    /// re-validates the map id, the name, and the
     /// receiver's `named_version == 0`).
     pub member_chain_cells: *mut c_void,
     /// The `Agent::member_chain_map_cells` array base — the map-keyed
@@ -3143,13 +3145,14 @@ extern "C" fn get_member_map_slot(ctx: *mut c_void, object: u64, name: u64, slot
     if let Some(obj) = object.as_object()
         && let Some(value) = obj.map_field(slot as usize)
     {
-        agent.roots.member_value_cells[(obj.id() as usize ^ name as usize) & (MEMBER_CELLS - 1)]
-            .set(MemberValueCell {
+        agent.roots.member_value_cells[crate::ir::Vm::member_value_cell_index(obj.id(), name)].set(
+            MemberValueCell {
                 id: obj.id(),
                 name,
                 generation: obj.generation(),
                 value,
-            });
+            },
+        );
         return value.bits();
     }
     match vm.get_member_name(agent, object, name) {
@@ -5527,8 +5530,7 @@ extern "C" fn set_member_slot(ctx: *mut c_void, object: u64, name: u64, value: u
         let wrote = store_pinned_vector_slot(agent, &obj, name, &key, value)
             || obj.write_data_property(&key, value);
         if wrote {
-            agent.roots.member_value_cells
-                [(obj.id() as usize ^ name as usize) & (MEMBER_CELLS - 1)]
+            agent.roots.member_value_cells[crate::ir::Vm::member_value_cell_index(obj.id(), name)]
                 .set(MemberValueCell {
                     id: obj.id(),
                     name,

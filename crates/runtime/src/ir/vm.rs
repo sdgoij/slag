@@ -2962,9 +2962,16 @@ impl Vm {
         Ok(if prefix { new } else { old_numeric })
     }
 
-    /// The direct-mapped cache index for (object id, name atom).
+    /// The direct-mapped slot index for the 256-slot `member_cells` /
+    /// `member_proto_cells` slot caches.
     pub(crate) fn member_cell_index(object_id: u64, name: crux::AtomId) -> usize {
         (object_id as usize ^ name as usize) & (MEMBER_CELLS - 1)
+    }
+
+    /// The direct-mapped cache index for the read-side member value cells,
+    /// mirroring the JIT's `member_value_cell_slot`.
+    pub(crate) fn member_value_cell_index(object_id: u64, name: crux::AtomId) -> usize {
+        (object_id as usize ^ name as usize) & (MEMBER_VALUE_CELLS - 1)
     }
 
     /// Refresh the read-side member-value cell after an in-place write of
@@ -2979,7 +2986,7 @@ impl Vm {
         name: crux::AtomId,
         value: Value,
     ) {
-        agent.roots.member_value_cells[Self::member_cell_index(object_id, name)].set(
+        agent.roots.member_value_cells[Self::member_value_cell_index(object_id, name)].set(
             MemberValueCell {
                 id: object_id,
                 name,
@@ -3173,7 +3180,7 @@ impl Vm {
             // own data property like the slot path's, so the compiled
             // `GetMemberName` probe (id + name + generation validation)
             // serves the next read as a native load.
-            agent.roots.member_value_cells[Self::member_cell_index(object.id(), name)].set(
+            agent.roots.member_value_cells[Self::member_value_cell_index(object.id(), name)].set(
                 MemberValueCell {
                     id: object.id(),
                     name,
@@ -3210,7 +3217,7 @@ impl Vm {
             writable: u32::from(writable),
             count: map.descriptor_count() as u32,
         };
-        agent.roots.member_value_cells[Self::member_cell_index(object.id(), name)].set(
+        agent.roots.member_value_cells[Self::member_value_cell_index(object.id(), name)].set(
             MemberValueCell {
                 id: object.id(),
                 name,
@@ -3237,7 +3244,7 @@ impl Vm {
         object: &Handle<crux::object::JsObject>,
         name: crux::AtomId,
     ) -> Option<Value> {
-        let index = Self::member_cell_index(object.id(), name);
+        let index = Self::member_value_cell_index(object.id(), name);
         let cell = agent.roots.member_value_cells[index].get();
         if cell.id == object.id() && cell.name == name && cell.generation == object.generation() {
             return Some(cell.value);
@@ -3481,7 +3488,7 @@ impl Vm {
         // structural change bumps past it). Otherwise read the recorded
         // vector slot directly — the slot is stable while the link's
         // generation is unchanged, which the walk just validated.
-        let vindex = Self::member_cell_index(found_link.id(), name);
+        let vindex = Self::member_value_cell_index(found_link.id(), name);
         let vcell = agent.roots.member_value_cells[vindex].get();
         if vcell.id == found_link.id()
             && vcell.name == name
@@ -3650,7 +3657,7 @@ impl Vm {
                         // through that oracle (see `member_chain_get`), so
                         // it must be warm for the next hit to skip the
                         // vector read.
-                        let vindex = Self::member_cell_index(current.id(), name);
+                        let vindex = Self::member_value_cell_index(current.id(), name);
                         agent.roots.member_value_cells[vindex].set(MemberValueCell {
                             id: current.id(),
                             name,
@@ -3911,7 +3918,7 @@ impl Vm {
         // just-defined property in the read-side value cache so the next
         // `member_cell_get` returns it with no property-vector borrow or
         // proto-keyed fallback.
-        let index = Self::member_cell_index(receiver.id(), atom);
+        let index = Self::member_value_cell_index(receiver.id(), atom);
         agent.roots.member_value_cells[index].set(MemberValueCell {
             id: receiver.id(),
             name: atom,
@@ -3936,7 +3943,8 @@ impl Vm {
             {
                 let index = Self::member_cell_index(object.id(), name);
                 agent.member_cells[index] = Some((object.id(), name, slot));
-                agent.roots.member_value_cells[index].set(MemberValueCell {
+                let vindex = Self::member_value_cell_index(object.id(), name);
+                agent.roots.member_value_cells[vindex].set(MemberValueCell {
                     id: object.id(),
                     name,
                     generation: object.generation(),
@@ -4084,9 +4092,9 @@ impl Vm {
         // bump through their own paths.
         let generation = object.generation();
         // The read-side value cell keeps the SMALL table's index (the JIT's
-        // compiled probe and every read path mask by MEMBER_CELLS - 1); only
+        // compiled probe and every read path mask by MEMBER_VALUE_CELLS - 1); only
         // the store-cell probe/record use the larger write table.
-        let read_index = Self::member_cell_index(object.id(), name);
+        let read_index = Self::member_value_cell_index(object.id(), name);
         agent.roots.member_value_cells[read_index].set(MemberValueCell {
             id: object.id(),
             name,
@@ -4136,10 +4144,10 @@ impl Vm {
         // The L1c record discipline, as on the identity path: an in-place
         // VALUE write does not bump the generation; front the read-side
         // value cell (the SMALL table's index — the compiled probe masks by
-        // MEMBER_CELLS - 1) so the next read and the compiled `GetMemberName`
+        // MEMBER_VALUE_CELLS - 1) so the next read and the compiled `GetMemberName`
         // hit without a vector access.
         let generation = object.generation();
-        let read_index = Self::member_cell_index(object.id(), name);
+        let read_index = Self::member_value_cell_index(object.id(), name);
         agent.roots.member_value_cells[read_index].set(MemberValueCell {
             id: object.id(),
             name,
@@ -4217,7 +4225,7 @@ impl Vm {
         name: crux::AtomId,
         value: Value,
     ) {
-        let read_index = Self::member_cell_index(object.id(), name);
+        let read_index = Self::member_value_cell_index(object.id(), name);
         agent.roots.member_value_cells[read_index].set(MemberValueCell {
             id: object.id(),
             name,
@@ -4324,11 +4332,11 @@ impl Vm {
         }
         // The L1c record discipline: an in-place VALUE write does not bump
         // the generation. Front the read-side value cell (the SMALL table's
-        // index — the compiled probe masks by MEMBER_CELLS - 1) and re-key
+        // index — the compiled probe masks by MEMBER_VALUE_CELLS - 1) and re-key
         // the (id, name) cell so the same instance's next store is a primary
         // hit (valid at the unchanged generation).
         let generation = object.generation();
-        let read_index = Self::member_cell_index(object.id(), name);
+        let read_index = Self::member_value_cell_index(object.id(), name);
         agent.roots.member_value_cells[read_index].set(MemberValueCell {
             id: object.id(),
             name,
@@ -4453,7 +4461,7 @@ impl Vm {
             };
         }
         // The read-side value cell keeps the SMALL table's index.
-        let read_index = Self::member_cell_index(object.id(), name);
+        let read_index = Self::member_value_cell_index(object.id(), name);
         agent.roots.member_value_cells[read_index].set(MemberValueCell {
             id: object.id(),
             name,
@@ -8940,7 +8948,7 @@ impl Vm {
         {
             return None;
         }
-        let index = Self::member_cell_index(proto.id(), name);
+        let index = Self::member_value_cell_index(proto.id(), name);
         let cell = agent.roots.member_value_cells[index].get();
         if cell.id == proto.id() && cell.name == name && cell.generation == proto.generation() {
             return Some(cell.value);

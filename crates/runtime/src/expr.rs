@@ -2644,7 +2644,7 @@ fn for_of_fast_resolve(
         return Ok(None);
     };
     let next_atom = for_of_next_atom();
-    let aip_next_vindex = (aip.id() as usize ^ next_atom as usize) & (crate::ir::MEMBER_CELLS - 1);
+    let aip_next_vindex = crate::ir::Vm::member_value_cell_index(aip.id(), next_atom);
     agent.roots.member_value_cells[aip_next_vindex].set(crate::ir::MemberValueCell {
         id: aip.id(),
         name: next_atom,

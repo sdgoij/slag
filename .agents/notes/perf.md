@@ -1680,3 +1680,44 @@ Measured 2026-12-18 on the VM (`/root/slag-nested4` = `da26b1b5` vs
   3 reps): `mismatches=[]`, wall geomean +0.25% (noise).
 - Gates: fmt, clippy, workspace tests; test262 language 23726, built-ins
   23821, annexB 1086, intl402 3365 all 0 fail/hang; gc-stress 33/33 + 25/25.
+
+## 2026-12-25 — enlarge the read-side member value cell table
+
+- After the map-cell fix, the dominant remaining helper-read bucket was
+  `read_proto`, and its split showed `proto_ident_other`: the identity chain
+  cell matched (receiver id/name/generation, link0 id/generation all valid)
+  yet the compiled probe still missed (gbemu 240k / 93.6% of proto misses,
+  typescript 4.03M / 41.5%, raytrace 153k / 26.6%, splay 38.7k / 73.5%).
+- A diagnostic at helper entry showed the found prototype link's
+  `member_value_cells` entry was never empty and almost always held a
+  different object's cell (`v_id=false`): the map/identity tail is fine, but
+  the chain tail's value read requires the found link's value cell and the
+  256-slot direct-mapped `(id ^ name)` table thrashes. Shared prototype cells
+  lose collisions to fresh per-instance reads (raytrace: the slot occupant's
+  `vc_id` advanced every sample as fresh objects were allocated).
+- `member_value_cells` now has its own `MEMBER_VALUE_CELLS = 1024` capacity
+  (boxed heap-direct on AgentRoots), and `Vm::member_value_cell_index` / JIT
+  `member_value_cell_slot` are the single index source for every fill and
+  probe (the 256-slot `member_cells` / `member_proto_cells` slot caches keep
+  `Vm::member_cell_index`). The index stays the cheap two-instruction
+  `(id ^ name) & (MEMBER_VALUE_CELLS - 1)`: a high-bit multiply mix of id and
+  name fixed more thrash but cost +1.2% instructions on the fixed-work
+  benches (`fixed20` 9.66B -> 9.76B), and a one-multiply low-bit mix worsened
+  raytrace own-unrec (143k -> 499k).
+- Considered 4096 slots: it cut gbemu's helper reads further (24.5k vs 45k)
+  but the 98KB footprint measured no better on typescript (5.02M vs 6.48M
+  helpers; score +6.0% vs +6.5%) and worse on cache-bound box2d/raytrace
+  score medians (-5.9% / -7.7% vs +2.7% / -2.1%). Kept 1024.
+- Census (`SLAG_MEMBER_STATS=1`): gbemu helper reads 256,646 -> 44,797
+  (`proto_ident_other` 240,272 -> 18,475); typescript 9,704,510 -> 6,481,347
+  (`proto_ident_other` 4,029,439 -> 1,539,538); raytrace 576,164 -> 204,177
+  (`proto_ident_other` 153,301 -> 64,576); regexp 180,306 -> 179,170.
+- Fixed-work instructions: `fresh_fixed` -0.17%, `fixed20` +0.21%,
+  `proto_fixed` +0.15%, `fn_fixed` +0.15% (~+1 instruction per iteration).
+- Octane (interleaved; 5 reps, typescript 3, host noisy): score medians
+  box2d +2.7%, gbemu +0.7%, typescript +6.5% (wall -6.1%), raytrace -2.1%
+  (within same-binary spread). In-repo corpus (83 rows): `mismatches=[]` in
+  both opt and register tiers; total instructions flat (287.8B ->
+  286.6-289.4B over 3 reps).
+- Gates: fmt, clippy, workspace tests; test262 language 23726, built-ins
+  23821, annexB 1086, intl402 3365 all 0 fail/hang; gc-stress 33/33 + 25/25.

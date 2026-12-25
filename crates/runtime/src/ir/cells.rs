@@ -16,6 +16,20 @@ use super::*;
 /// nothing further, so 256 is the knee.
 pub const MEMBER_CELLS: usize = 256;
 
+/// The read-side member value cell capacity: `(object id, name)` → the cached
+/// value the compiled member probes read for own properties and for the found
+/// link of a prototype-chain hit. Separate from and 4x larger than
+/// [`MEMBER_CELLS`]: a 256-slot table mixes per-instance cells (fresh object
+/// ids) with shared prototype cells, and the prototype cells lose collisions
+/// — a hot prototype method's cell was evicted by fresh-object reads on every
+/// iteration, so the compiled chain tail missed (`proto_ident_other`) and paid
+/// the helper (typescript 4.0M misses, gbemu 240k, raytrace 153k). 1024
+/// relieves the thrash; 4096 cut gbemu's helper count further (24k vs 45k)
+/// but its 98KB footprint measured no better on typescript and worse on the
+/// cache-bound box2d/raytrace rows. Boxed on the AgentRoots, so the count
+/// costs no hot-struct space.
+pub const MEMBER_VALUE_CELLS: usize = 1024;
+
 /// The map-keyed member cell capacity: the shape-keyed read cells and the
 /// map-keyed chain cells. Separate from and 16x larger than [`MEMBER_CELLS`]:
 /// a program's hot `(map, name)` working set is a product of many shapes and

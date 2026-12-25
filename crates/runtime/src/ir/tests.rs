@@ -313,7 +313,7 @@ fn a_chain_record_caches_the_map_resolution_for_a_dense_array() {
     let served = Vm::member_chain_get(&mut agent, &value, name)
         .expect("the map-keyed chain cell serves a fresh array's method read");
     assert_eq!(served, push_fn, "the chain hit re-reads the recorded slot");
-    let vcell = agent.roots.member_value_cells[Vm::member_cell_index(proto.id(), name)].get();
+    let vcell = agent.roots.member_value_cells[Vm::member_value_cell_index(proto.id(), name)].get();
     assert_eq!(
         (vcell.id, vcell.name, vcell.generation),
         (proto.id(), name, proto.generation()),

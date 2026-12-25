@@ -39,8 +39,8 @@ use crux::Value;
 use runtime::ir::{
     ApplyKind, COMPUTED_READ_CELLS, COMPUTED_READ_INDEX_MUL, COMPUTED_READ_INDEX_SHIFT,
     CompiledBody, CompoundRhs, ComputedReadCell, FastLoopVar, GLOBAL_CELLS, IntRhs, Intrinsic,
-    LeafOp, MEMBER_CELLS, MemberChainCell, MemberMapCell, MemberValueCell, NumRhs, RegOperand,
-    RelLimit, ScopeInfo, Step, TryFrame, is_compound_assign,
+    LeafOp, MemberChainCell, MemberMapCell, MemberValueCell, NumRhs, RegOperand, RelLimit,
+    ScopeInfo, Step, TryFrame, is_compound_assign,
 };
 use runtime::jit::{
     AGENT_REALM_COUNT_OFFSET, BUILDER_BUF_OFFSET, BUILDER_CAP_OFFSET, BUILDER_ENABLED_OFFSET,
@@ -3281,11 +3281,7 @@ impl<'a> Lowerer<'a> {
             ctx,
             Offset32::new(std::mem::offset_of!(JitCallContext, member_value_cells) as i32),
         );
-        let vindex = self.builder.ins().bxor(upd_id, name_imm);
-        let vindex = self
-            .builder
-            .ins()
-            .band_imm_u(vindex, (MEMBER_CELLS - 1) as i64);
+        let vindex = crate::cells::member_value_cell_slot(&mut self.builder, upd_id, name_imm);
         let vindex = self
             .builder
             .ins()
@@ -3351,11 +3347,7 @@ impl<'a> Lowerer<'a> {
             ctx,
             Offset32::new(std::mem::offset_of!(JitCallContext, member_value_cells) as i32),
         );
-        let vindex = self.builder.ins().bxor(live_id, name_imm);
-        let vindex = self
-            .builder
-            .ins()
-            .band_imm_u(vindex, (MEMBER_CELLS - 1) as i64);
+        let vindex = crate::cells::member_value_cell_slot(&mut self.builder, live_id, name_imm);
         let vindex = self
             .builder
             .ins()
@@ -3719,11 +3711,8 @@ impl<'a> Lowerer<'a> {
             Offset32::new(std::mem::offset_of!(JitCallContext, member_value_cells) as i32),
         );
         let atom_bits = self.builder.ins().uextend(types::I64, atom);
-        let member_slot = self.builder.ins().bxor(live_id, atom_bits);
-        let member_slot = self
-            .builder
-            .ins()
-            .band_imm_u(member_slot, (MEMBER_CELLS - 1) as i64);
+        let member_slot =
+            crate::cells::member_value_cell_slot(&mut self.builder, live_id, atom_bits);
         let member_bytes = self
             .builder
             .ins()
@@ -8570,11 +8559,8 @@ impl<'a> Lowerer<'a> {
                     ptr,
                     Offset32::new(std::mem::offset_of!(crux::JsObject, generation) as i32),
                 );
-                let cell_slot = self.builder.ins().bxor(live_id, name_imm);
-                let cell_slot = self
-                    .builder
-                    .ins()
-                    .band_imm_u(cell_slot, (MEMBER_CELLS - 1) as i64);
+                let cell_slot =
+                    crate::cells::member_value_cell_slot(&mut self.builder, live_id, name_imm);
                 let index_bytes = self
                     .builder
                     .ins()

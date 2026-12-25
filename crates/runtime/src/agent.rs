@@ -1032,7 +1032,8 @@ pub(crate) struct AgentRoots {
     /// (id, name, generation, value), a plain `#[repr(C)]` array so the
     /// compiled `GetMemberName` probe reads the cells at fixed offsets;
     /// `MemberValueCell::empty()`'s impossible id never validates.
-    pub(crate) member_value_cells: [Cell<crate::ir::MemberValueCell>; crate::ir::MEMBER_CELLS],
+    pub(crate) member_value_cells:
+        Box<[Cell<crate::ir::MemberValueCell>; crate::ir::MEMBER_VALUE_CELLS]>,
     /// The computed-read value cache (G8): (key Value, interned atom) for
     /// `o[k]`, keyed by the key's identity rather than an interned atom so the
     /// compiled probe can run before the key is converted; traced, because the
@@ -1533,9 +1534,19 @@ impl AgentRoots {
             same_stack_cache: RefCell::new(Box::new(std::array::from_fn(|_| None))),
             enum_key_cells: RefCell::new(Box::new(std::array::from_fn(|_| None))),
             enum_key_shape_cells: RefCell::new(Box::new(std::array::from_fn(|_| None))),
-            member_value_cells: std::array::from_fn(|_| {
-                Cell::new(crate::ir::MemberValueCell::empty())
-            }),
+            member_value_cells: {
+                // Heap-direct: the 4096-slot table must not sit on a small
+                // native stack.
+                let mut cells: Vec<Cell<crate::ir::MemberValueCell>> =
+                    Vec::with_capacity(crate::ir::MEMBER_VALUE_CELLS);
+                cells.resize_with(crate::ir::MEMBER_VALUE_CELLS, || {
+                    Cell::new(crate::ir::MemberValueCell::empty())
+                });
+                cells
+                    .into_boxed_slice()
+                    .try_into()
+                    .unwrap_or_else(|_| unreachable!("sized exactly MEMBER_VALUE_CELLS"))
+            },
             computed_read_cells: std::array::from_fn(|_| {
                 Cell::new(crate::ir::ComputedReadCell::empty())
             }),
