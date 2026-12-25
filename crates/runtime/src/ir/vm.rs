@@ -9154,12 +9154,12 @@ impl Vm {
     /// converted ONCE and the old value read through the member cell, the
     /// compound applied to the caller-resolved RHS value, and the result
     /// stored through the SAME key. Sound because the step path's
-    /// `GetMemberComputedKeep` also converts before the read and hands the
-    /// write the converted key (spec 13.15.3) — re-converting an object key
-    /// at a separate store op would re-run its ToPropertyKey after the
-    /// read's getters. A canonical Number key on a dense Array or typed
-    /// array runs no user code (ToPropertyKey of a Number is pure), so the
-    /// element paths serve the read AND the write directly with no key
+    /// `GetMemberComputedKeep` also converts an object key before the read
+    /// and hands the write the converted key (spec 13.15.3) — re-converting
+    /// an object key at a separate store op would re-run its ToPropertyKey
+    /// after the read's getters. A canonical Number key on a dense Array or
+    /// typed array runs no user code (ToPropertyKey of a Number is pure), so
+    /// the element paths serve the read AND the write directly with no key
     /// conversion — mirroring `get_member_computed`'s numeric read and
     /// `assign_computed_plain`'s numeric write.
     pub(crate) fn compound_member_computed(

@@ -206,8 +206,10 @@ pub enum Step {
         name: crux::AtomId,
     },
     GetMemberComputed,
-    /// The compound/update variant of GetMemberComputed: convert the key once
-    /// (after the nullish check) and leave the converted key for the write.
+    /// The compound/update variant of GetMemberComputed: an Object/Function
+    /// key converts once (after the nullish check) and the converted key is
+    /// left for the write; a primitive key stays raw and the write reconverts
+    /// it.
     GetMemberComputedKeep,
     /// The compound/update variant of GetSuperComputed.
     GetSuperComputedKeep,
@@ -1745,9 +1747,10 @@ pub enum LeafOp {
     /// (`o[k] op= v`): the object is a frame slot and the key a
     /// `Reg`/`Const` operand. Converts the key ONCE inside the op and
     /// shares it between the read and the write (spec 13.15.3 — the step
-    /// path's `GetMemberComputedKeep` converts before the read and hands
-    /// the converted key to the write; a separate store op re-deriving an
-    /// object key would re-run its ToPropertyKey). Reads the old value
+    /// path's `GetMemberComputedKeep` converts an object key before the
+    /// read and hands the write the converted key; a separate store op
+    /// re-deriving an object key would re-run its ToPropertyKey). Reads
+    /// the old value
     /// (member-cell probed), applies the compound to the RHS value (a
     /// caller-resolved pure operand, stable across the read), and stores
     /// through the same key.

@@ -101,9 +101,16 @@ short-circuit `&&=`/`||=`/`??=` paths drop the reference with
 `GetSuperBase` runs the this-binding check and captures the base BEFORE the
 computed key's expression evaluates — a key whose `toString` mutates the
 prototype must see the original base. The compound/update paths
-(`GetMemberComputedKeep` / `GetSuperComputedKeep` + `Dup2`) convert the key
-once and leave the CONVERTED key on the stack for the write (spec 13.15.4:
-ToPropertyKey runs once, before the read).
+(`GetMemberComputedKeep` / `GetSuperComputedKeep` + `Dup2`) must run
+ToPropertyKey once before the read when the key is an Object/Function (its
+ToPrimitive can run user code) and leave the CONVERTED key on the stack for the
+write (spec 13.15.4). A PRIMITIVE key (Number/String/Symbol/Boolean/nullish/
+BigInt) has a pure, repeatable ToPropertyKey, so `GetMemberComputedKeep` keeps
+the ORIGINAL key Value on the stack and the write step reconverts it (Number ->
+`index_atom`, String -> the computed-read cell); re-boxing the converted atom
+with `crux::lookup` + `Handle::new` allocated a fresh string box per compound
+op whose bits missed the cell and re-interned on the write (navier-stokes
+jitless: lookup 3.6% + intern 6.3% self gone, cycles -12.3%).
 
 The destructuring pre-push (`compile_member_reference`) shares one helper for
 plain and super targets, so `emit_member_assign` must branch on

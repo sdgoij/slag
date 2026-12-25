@@ -2286,3 +2286,74 @@ fn construct_fast_survives_gc_stress() {
     let result = result.expect("the gc-stress construct script");
     assert_eq!(result.as_number(), Some(112.0));
 }
+
+/// `GetMemberComputedKeep` leaves a primitive key raw for the write step,
+/// which reconverts it (a Number through `index_atom`, a String through the
+/// computed-read cell, Boolean/nullish through the memoised interner, Symbol
+/// by identity). The compound and update results must match the expansion.
+#[test]
+fn computed_compound_and_update_reconvert_primitive_keys_for_the_write() {
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    let result = agent
+        .run_script(
+            "var array = [10, 20, 30];\
+             var object = { 2: 20, x: 1 };\
+             var numberKey = 2;\
+             var stringKey = 'x';\
+             var arrayAdd = (array[numberKey] += 5);\
+             var arrayPost = (array[numberKey]++);\
+             var objectAdd = (object[numberKey] += 5);\
+             var objectPost = (object[numberKey]++);\
+             var stringAdd = (object[stringKey] += 7);\
+             var stringPost = (object[stringKey]++);\
+             object[true] = 5;\
+             var boolAdd = (object[true] += 2);\
+             object[null] = 3;\
+             var nullAdd = (object[null] += 4);\
+             var symbolKey = Symbol('k');\
+             object[symbolKey] = 40;\
+             var symbolAdd = (object[symbolKey] += 2);\
+             [\
+                 arrayAdd, arrayPost, array[numberKey],\
+                 objectAdd, objectPost, object[numberKey],\
+                 stringAdd, stringPost, object[stringKey],\
+                 boolAdd, object[true], nullAdd, object[null],\
+                 symbolAdd, object[symbolKey],\
+             ].join(',');",
+        )
+        .expect("the computed primitive-key script");
+    assert_eq!(
+        result.as_string().map(|s| s.to_string_lossy()),
+        Some("35,35,36,25,25,26,8,8,9,7,7,7,7,42,42".to_string())
+    );
+}
+
+/// An Object key's ToPropertyKey can run user code, so it must run exactly
+/// once for a compound assignment and for an update (the converted key is
+/// left on the stack for the write).
+#[test]
+fn compound_and_update_convert_an_object_key_exactly_once() {
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    let result = agent
+        .run_script(
+            "var addCalls = 0;\
+             var addKey = { toString: function () { addCalls++; return 'x'; } };\
+             var addObject = { x: 1 };\
+             var addResult = (addObject[addKey] += 1);\
+             var updateCalls = 0;\
+             var updateKey = { toString: function () { updateCalls++; return 'y'; } };\
+             var updateObject = { y: 5 };\
+             var updateResult = (updateObject[updateKey]++);\
+             [\
+                 addResult, addObject.x, addCalls,\
+                 updateResult, updateObject.y, updateCalls,\
+             ].join(',');",
+        )
+        .expect("the computed object-key script");
+    assert_eq!(
+        result.as_string().map(|s| s.to_string_lossy()),
+        Some("2,2,1,5,6,1".to_string())
+    );
+}

@@ -6449,9 +6449,11 @@ impl Compiler {
                 self.compile_expr(&member.object)?;
                 self.compile_expr(key)?;
                 if is_compound_assign(op) {
-                    // ToPropertyKey runs once, after the nullish check, with
-                    // the converted key shared by the read and the write (spec
-                    // 13.15.4 step 2.c).
+                    // An Object/Function key's ToPropertyKey runs once, after
+                    // the nullish check, with the converted key shared by the
+                    // read and the write (spec 13.15.4 step 2.c); a primitive
+                    // key's conversion is pure and repeatable, so it stays
+                    // raw for the write.
                     self.emit(Step::Dup2);
                     self.emit(Step::GetMemberComputedKeep);
                 }
@@ -7841,10 +7843,11 @@ pub fn max_stack_usage(steps: &[Step]) -> usize {
             Step::GetMemberName { .. } => {}
             Step::GetMemberComputed => depth = depth.saturating_sub(1),
             // The computed compound/update path's duplicated `(object, key)`
-            // pair, then the keep-read that consumes one copy plus the write
-            // copy of the raw key and leaves the converted key + the value
-            // (net -1). The JIT compiles both since 2026-11-30, so the working
-            // region must reserve the extra two slots `Dup2` pushes.
+            // pair, then the keep-read that consumes one copy and leaves the
+            // key + the value (net -1; the object-key branch also replaces
+            // the write copy of the raw key with the converted key). The JIT
+            // compiles both since 2026-11-30, so the working region must
+            // reserve the extra two slots `Dup2` pushes.
             Step::Dup2 => depth += 2,
             Step::GetMemberComputedKeep => depth = depth.saturating_sub(1),
             Step::AssignMemberName { op, .. } => {

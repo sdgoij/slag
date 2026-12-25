@@ -2205,28 +2205,39 @@ impl Vm {
             }
             Step::GetMemberComputedKeep => {
                 // Compound/update paths: the (object, key) pair was
-                // duplicated; convert the key once (after the nullish
-                // check, spec 13.3.3 step 3 before step 6) and leave the
-                // converted key on the stack for the write, so the key's
-                // ToPropertyKey runs exactly once (spec 13.15.4).
+                // duplicated. A primitive key's ToPropertyKey runs no user
+                // code and is repeatable, so the original key stays on the
+                // stack and the write step reconverts it (a fresh converted
+                // key box would miss the write's string-box cell). An
+                // Object/Function key's ToPrimitive can run user code, so it
+                // converts exactly once here (after the nullish check, spec
+                // 13.3.3 step 3 before step 6) and the converted key is left
+                // for the write (spec 13.15.4).
                 let key = self.pop();
                 let object = self.pop();
                 if is_nullish(&object) {
                     return Err(nullish_error("Cannot read properties of null"));
                 }
-                let key = crate::context::to_property_key(agent, &key)?;
-                let value = crate::context::get_property_key(agent, &object, &key, object)?;
-                // The read value is a Rust local across the key's re-boxing
-                // (a `Handle::new` for a String key allocates).
-                let mut roots = crux::heap::RootScope::new();
-                roots.root_value(value);
-                self.pop(); // the write copy of the raw key
-                let key = match key {
-                    PropertyKey::String(id) => Value::String(Handle::new(crux::lookup(id))),
-                    PropertyKey::Symbol(symbol) => Value::Symbol(symbol),
-                };
-                self.stack.push(key);
-                self.stack.push(value);
+                if !matches!(key.kind(), ValueKind::Object(_) | ValueKind::Function(_)) {
+                    // The write copies of (object, key) still on the stack
+                    // root both across the read's allocations.
+                    let value = self.get_member_computed(agent, object, key)?;
+                    self.stack.push(value);
+                } else {
+                    let key = crate::context::to_property_key(agent, &key)?;
+                    let value = crate::context::get_property_key(agent, &object, &key, object)?;
+                    // The read value is a Rust local across the key's re-boxing
+                    // (a `Handle::new` for a String key allocates).
+                    let mut roots = crux::heap::RootScope::new();
+                    roots.root_value(value);
+                    self.pop(); // the write copy of the raw key
+                    let key = match key {
+                        PropertyKey::String(id) => Value::String(Handle::new(crux::lookup(id))),
+                        PropertyKey::Symbol(symbol) => Value::Symbol(symbol),
+                    };
+                    self.stack.push(key);
+                    self.stack.push(value);
+                }
             }
             Step::ThisValue => {
                 let this = self.vm_this_binding(agent)?;
