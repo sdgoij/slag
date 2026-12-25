@@ -8423,6 +8423,26 @@ impl Vm {
                         }
                     }
                 }
+                step @ (Step::GetMemberComputed
+                | Step::GetMemberComputedKeep
+                | Step::AssignMemberComputed { .. }
+                | Step::UpdateMemberComputed { .. }
+                | Step::Inc { .. }
+                | Step::Dec { .. }) => match self.cold_member(agent, body, step) {
+                    ColdFlow::Next => {}
+                    ColdFlow::Outcome => {
+                        return Ok(self
+                            .cold_outcome
+                            .take()
+                            .expect("a ColdFlow::Outcome carries its payload"));
+                    }
+                    ColdFlow::Error => {
+                        return Err(self
+                            .cold_error
+                            .take()
+                            .expect("a ColdFlow::Error carries its payload"));
+                    }
+                },
                 step @ (Step::DebugCheck { .. }
                 | Step::StoreLocal { .. }
                 | Step::FusedStoreGlobal { .. }
@@ -8430,8 +8450,6 @@ impl Vm {
                 | Step::StoreGlobal { .. }
                 | Step::ResolveIdentStore { .. }
                 | Step::StoreIdent { .. }
-                | Step::Inc { .. }
-                | Step::Dec { .. }
                 | Step::UpdateGlobal { .. }
                 | Step::IncGlobal { .. }
                 | Step::DecGlobal { .. }
@@ -8439,11 +8457,8 @@ impl Vm {
                 | Step::CreateArrow { .. }
                 | Step::NewTarget
                 | Step::Dup2
-                | Step::GetMemberComputed
-                | Step::GetMemberComputedKeep
                 | Step::ThisValue
                 | Step::AssignIdent { .. }
-                | Step::AssignMemberComputed { .. }
                 | Step::ResolveVarIdent { .. }
                 | Step::ResolveMemberRefComputed
                 | Step::PutVarReference
@@ -8457,7 +8472,6 @@ impl Vm {
                 | Step::ClearChainShort
                 | Step::JumpIfChainShort(..)
                 | Step::UpdateIdent { .. }
-                | Step::UpdateMemberComputed { .. }
                 | Step::DeleteIdent { .. }
                 | Step::DeleteMemberComputed
                 | Step::TypeofTop

@@ -1906,3 +1906,20 @@ The plan's phase 5 wants direct native call sequences with a fixed frame layout.
   - navier-stokes: instructions flat (114.153B -> 114.153B; its census has only 24 own reads), cycles noise.
 - Default (JIT) mode sanity (2 interleaved pairs): box2d instructions 44.06B -> 43.52B (-1.2%), cycles 19.66B -> 19.53B (noisy); gbemu instructions 42.68B -> 42.24B (-1.0%), cycles 14.42B -> 14.18B (-1.6%); no regression.
 - Gates: fmt, clippy `-D warnings`, `cargo test --locked --workspace` (56 suites; runtime ir 89), corpus 83 rows five modes `mismatches=0` (mean-jlGap 2.58, mean-jitGap 11.57), test262 language 23726 / annexB 1086 / intl402 3365 / built-ins 23821, gc-stress 33/33 + 25/25.
+
+## 2026-12-25 — Phase 6g: a dedicated `cold_member` family for the hot computed-member and update steps
+
+- Variant census at HEAD `1f557ac4` (`--features step-stats` on the deterministic jitless rows): navier-stokes is LoadLocal 35.62%, Binary 21.12%, GetMemberComputed 10.80%, UpdateLocal 7.77%, LoadContextSlot 3.58%, JumpIfFalse 3.57%, AssignMemberComputed 3.33%, Jump 2.91%, Inc 2.91%, FusedStoreLocal 2.14%, InitLocal 2.02%, SetCompletion 1.19%, BinaryImm 1.05%; box2d GetMemberName 22.84%, LoadLocal 30.51%, Binary 14.73%; gbemu GetMemberComputed 3.76%, AssignMemberComputed 2.78%, Inc 0.93%; raytrace GetMemberName 17.49%, JumpIfFalseKeep 0.44%, GetMemberComputed 0.24%. The computed-member and update family (`GetMemberComputed`/`Keep`/`AssignMemberComputed`/`UpdateMemberComputed`/`Inc`/`Dec`) is ~17.4% of navier's steps and ~7.5% of gbemu's, all dispatched through the shared `cold_misc` (536-byte stack frame, `add $0x218,%rsp`, plus a 75-way second switch).
+- Two rejected attempts, both reverted:
+  - Move 14 hot `cold_misc` arms inline into `run_inner_inner`. navier: instructions 114.153B -> 111.036B (-2.7%), cycles 24.83/25.26B -> 23.15/23.40B. But box2d instructions +3.1% (cycles +1.2%), gbemu +0.8%, raytrace +1.9% instructions / +8.7% cycles, deltablue +1.4%, earley-boyer +0.7%, richards +2.3% instructions (cycles -3.0%).
+  - Move only the 6 computed-member/update arms inline: navier -3.8% instructions / -8.9% cycles; still box2d +2.2% / +3.1% cycles, gbemu instructions flat / cycles +2.0%, raytrace +1.4% / +3.1%, deltablue +0.9%, earley-boyer +0.8%, richards +1.6% instructions. Growing the main match's body raises its register pressure and spills on every row, outweighing the saved cold calls on the rows that do not execute the moved arms.
+- Landed: the 6 variants move into their own `Vm::cold_member` family in `crates/runtime/src/ir/cold.rs` (`#[cold] #[inline(never)]` wrapper + `#[inline(always)] cold_member_body`, same `ColdFlow` contract as `cold_call`/`cold_literal`); `run_inner_inner` gains one call-site pattern arm, not the arm bodies. The hot steps skip the 536-byte `cold_misc` frame and its 75-way dispatch; the main loop's register pressure is unchanged.
+- Deterministic jitless A/B (base `/root/slag-6f` = `1f557ac4`, cand `/root/slag-6g3`, 2 interleaved pairs per row):
+  - navier-stokes: instructions 114.153B -> 111.468B (-2.35%), cycles 24.97B -> 23.68B (-5.2%).
+  - gbemu: instructions 68.362B -> 67.867B (-0.72%), cycles flat.
+  - raytrace: instructions 134.208B -> 134.174B (-0.03%), cycles 52.27B -> 50.57B (-3.2%).
+  - richards: instructions 817.80B -> 817.59B (-0.03%), cycles 236.82B -> 228.67B (-3.4%).
+  - box2d -0.16% instructions / cycles flat, deltablue -0.12% / flat, earley-boyer -0.08% / slightly better. No row regresses.
+- Default (JIT) mode sanity (2 pairs): navier instructions 15.886B -> 15.772B (-0.7%), cycles -1.3%; box2d, gbemu, raytrace flat/no regression.
+- Gates: fmt, clippy `-D warnings`, `cargo test --locked --workspace` (56 suites; runtime 1318, jit 488, ir 89), corpus 83 rows five modes `mismatches=0`, test262 language 23726 / annexB 1086 / intl402 3365 / built-ins 23821, gc-stress 33/33 + 25/25.
+- Next: the dispatch chain (~30% of `run_inner_inner` self: load ip, bounds check, `imul $0xb8` step address, discriminant, table load, indirect jump) and the same family-split measurement for the remaining hot cold clusters.

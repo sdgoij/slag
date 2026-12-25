@@ -2125,6 +2125,147 @@ impl Vm {
         Ok(StepControl::Next)
     }
 
+    /// Hot computed-member and update steps: computed reads, compounds, and local increments.
+    #[cold]
+    #[inline(never)]
+    #[rustfmt::skip]
+    pub(crate) fn cold_member(
+        &mut self,
+        agent: &mut Agent,
+        body: &CompiledBody,
+        step: &Step,
+    ) -> ColdFlow {
+        let flow = self.cold_member_body(agent, body, step);
+        self.finish_cold_flow(flow)
+    }
+
+    #[inline(always)]
+    #[rustfmt::skip]
+    fn cold_member_body(
+        &mut self,
+        agent: &mut Agent,
+        _body: &CompiledBody,
+        step: &Step,
+    ) -> Result<StepControl, JsError> {
+        match step {
+            Step::GetMemberComputed => {
+                let key = self.pop();
+                let object = self.pop();
+                let value = self.get_member_computed(agent, object, key)?;
+                self.stack.push(value);
+            }
+            Step::GetMemberComputedKeep => {
+                // Compound/update paths: the (object, key) pair was
+                // duplicated. A primitive key's ToPropertyKey runs no user
+                // code and is repeatable, so the original key stays on the
+                // stack and the write step reconverts it (a fresh converted
+                // key box would miss the write's string-box cell). An
+                // Object/Function key's ToPrimitive can run user code, so it
+                // converts exactly once here (after the nullish check, spec
+                // 13.3.3 step 3 before step 6) and the converted key is left
+                // for the write (spec 13.15.4).
+                let key = self.pop();
+                let object = self.pop();
+                if is_nullish(&object) {
+                    return Err(nullish_error("Cannot read properties of null"));
+                }
+                if !matches!(key.kind(), ValueKind::Object(_) | ValueKind::Function(_)) {
+                    // The write copies of (object, key) still on the stack
+                    // root both across the read's allocations.
+                    let value = self.get_member_computed(agent, object, key)?;
+                    self.stack.push(value);
+                } else {
+                    let key = crate::context::to_property_key(agent, &key)?;
+                    let value = crate::context::get_property_key(agent, &object, &key, object)?;
+                    // The read value is a Rust local across the key's re-boxing
+                    // (a `Handle::new` for a String key allocates).
+                    let mut roots = crux::heap::RootScope::new();
+                    roots.root_value(value);
+                    self.pop(); // the write copy of the raw key
+                    let key = match key {
+                        PropertyKey::String(id) => Value::String(Handle::new(crux::lookup(id))),
+                        PropertyKey::Symbol(symbol) => Value::Symbol(symbol),
+                    };
+                    self.stack.push(key);
+                    self.stack.push(value);
+                }
+            }
+            Step::AssignMemberComputed { op } => {
+                let value = self.pop();
+                let old = if is_compound_assign(op) {
+                    Some(self.pop())
+                } else {
+                    None
+                };
+                let key = self.pop();
+                let object = self.pop();
+                if let Some(old) = old {
+                    // The popped operands are Rust locals across the key
+                    // conversion (a Number key's ToString allocates) and the
+                    // compound's own allocations; root them first.
+                    let mut roots = crux::heap::RootScope::new();
+                    roots.root_value(object);
+                    roots.root_value(old);
+                    roots.root_value(value);
+                    if is_nullish(&object) {
+                        return Err(nullish_error("Cannot set properties of null"));
+                    }
+                    let key = crate::context::to_property_key(agent, &key)?;
+                    self.assign_member(
+                        agent,
+                        object,
+                        PropertyKeyName::Key(key),
+                        Some(old),
+                        value,
+                        *op,
+                    )?;
+                } else {
+                    self.assign_computed_plain(agent, object, key, value)?;
+                }
+            }
+            Step::UpdateMemberComputed { op, prefix } => {
+                let old = self.pop();
+                let key = self.pop();
+                let object = self.pop();
+                if is_nullish(&object) {
+                    return Err(nullish_error("Cannot set properties of null"));
+                }
+                let (old_numeric, new) = update_value(agent, op, &old)?;
+                let key = crate::context::to_property_key(agent, &key)?;
+                crate::context::put_value(
+                    agent,
+                    &member_reference(&object, &PropertyKeyName::Key(key), self.strict),
+                    new,
+                )?;
+                self.stack.push(if *prefix { new } else { old_numeric });
+            }
+            Step::Inc { slot } => {
+                let old = *self.frame_get(*slot);
+                if old.is_uninitialized() {
+                    return Err(JsError::new(
+                        ErrorKind::ReferenceError,
+                        "Cannot access a binding before initialization".into(),
+                    ));
+                }
+                *self.frame_get_mut(*slot) = update_value(agent, &UpdateOp::Increment, &old)?.1;
+            }
+            Step::Dec { slot } => {
+                let old = *self.frame_get(*slot);
+                if old.is_uninitialized() {
+                    return Err(JsError::new(
+                        ErrorKind::ReferenceError,
+                        "Cannot access a binding before initialization".into(),
+                    ));
+                }
+                *self.frame_get_mut(*slot) = update_value(agent, &UpdateOp::Decrement, &old)?.1;
+            }
+            // The dispatcher's or-pattern admits only this family's
+            // variants; anything else is a wiring mistake, not a case.
+            _ => unreachable!("step dispatched to the wrong cold family"),
+        }
+        Ok(StepControl::Next)
+    }
+
     /// Everything else: debug checks, hoist guards, computed member compounds, context-slot updates, imports.
     #[cold]
     #[inline(never)]
@@ -2244,26 +2385,6 @@ impl Vm {
                 }
                 self.stack.push(value);
             }
-            Step::Inc { slot } => {
-                let old = *self.frame_get(*slot);
-                if old.is_uninitialized() {
-                    return Err(JsError::new(
-                        ErrorKind::ReferenceError,
-                        "Cannot access a binding before initialization".into(),
-                    ));
-                }
-                *self.frame_get_mut(*slot) = update_value(agent, &UpdateOp::Increment, &old)?.1;
-            }
-            Step::Dec { slot } => {
-                let old = *self.frame_get(*slot);
-                if old.is_uninitialized() {
-                    return Err(JsError::new(
-                        ErrorKind::ReferenceError,
-                        "Cannot access a binding before initialization".into(),
-                    ));
-                }
-                *self.frame_get_mut(*slot) = update_value(agent, &UpdateOp::Decrement, &old)?.1;
-            }
             Step::UpdateGlobal { name, op, prefix } => {
                 let value = self.update_global(agent, *name, *op, *prefix)?;
                 self.stack.push(value);
@@ -2342,87 +2463,12 @@ impl Vm {
                 self.stack.push(a);
                 self.stack.push(b);
             }
-            Step::GetMemberComputed => {
-                let key = self.pop();
-                let object = self.pop();
-                let value = self.get_member_computed(agent, object, key)?;
-                self.stack.push(value);
-            }
-            Step::GetMemberComputedKeep => {
-                // Compound/update paths: the (object, key) pair was
-                // duplicated. A primitive key's ToPropertyKey runs no user
-                // code and is repeatable, so the original key stays on the
-                // stack and the write step reconverts it (a fresh converted
-                // key box would miss the write's string-box cell). An
-                // Object/Function key's ToPrimitive can run user code, so it
-                // converts exactly once here (after the nullish check, spec
-                // 13.3.3 step 3 before step 6) and the converted key is left
-                // for the write (spec 13.15.4).
-                let key = self.pop();
-                let object = self.pop();
-                if is_nullish(&object) {
-                    return Err(nullish_error("Cannot read properties of null"));
-                }
-                if !matches!(key.kind(), ValueKind::Object(_) | ValueKind::Function(_)) {
-                    // The write copies of (object, key) still on the stack
-                    // root both across the read's allocations.
-                    let value = self.get_member_computed(agent, object, key)?;
-                    self.stack.push(value);
-                } else {
-                    let key = crate::context::to_property_key(agent, &key)?;
-                    let value = crate::context::get_property_key(agent, &object, &key, object)?;
-                    // The read value is a Rust local across the key's re-boxing
-                    // (a `Handle::new` for a String key allocates).
-                    let mut roots = crux::heap::RootScope::new();
-                    roots.root_value(value);
-                    self.pop(); // the write copy of the raw key
-                    let key = match key {
-                        PropertyKey::String(id) => Value::String(Handle::new(crux::lookup(id))),
-                        PropertyKey::Symbol(symbol) => Value::Symbol(symbol),
-                    };
-                    self.stack.push(key);
-                    self.stack.push(value);
-                }
-            }
             Step::ThisValue => {
                 let this = self.vm_this_binding(agent)?;
                 self.stack.push(this);
             }
             Step::AssignIdent { name, op, set_name } => {
                 self.assign_ident(agent, *name, *op, *set_name)?;
-            }
-            Step::AssignMemberComputed { op } => {
-                let value = self.pop();
-                let old = if is_compound_assign(op) {
-                    Some(self.pop())
-                } else {
-                    None
-                };
-                let key = self.pop();
-                let object = self.pop();
-                if let Some(old) = old {
-                    // The popped operands are Rust locals across the key
-                    // conversion (a Number key's ToString allocates) and the
-                    // compound's own allocations; root them first.
-                    let mut roots = crux::heap::RootScope::new();
-                    roots.root_value(object);
-                    roots.root_value(old);
-                    roots.root_value(value);
-                    if is_nullish(&object) {
-                        return Err(nullish_error("Cannot set properties of null"));
-                    }
-                    let key = crate::context::to_property_key(agent, &key)?;
-                    self.assign_member(
-                        agent,
-                        object,
-                        PropertyKeyName::Key(key),
-                        Some(old),
-                        value,
-                        *op,
-                    )?;
-                } else {
-                    self.assign_computed_plain(agent, object, key, value)?;
-                }
             }
             Step::ResolveVarIdent { name } => {
                 let reference = crate::context::resolve_binding_atom(agent, *name, self.strict)?;
@@ -2539,22 +2585,6 @@ impl Vm {
                 let (old_numeric, new) = update_value(agent, op, &old)?;
                 let reference = crate::context::resolve_binding_atom(agent, *name, self.strict)?;
                 crate::context::put_value(agent, &reference, new)?;
-                self.stack.push(if *prefix { new } else { old_numeric });
-            }
-            Step::UpdateMemberComputed { op, prefix } => {
-                let old = self.pop();
-                let key = self.pop();
-                let object = self.pop();
-                if is_nullish(&object) {
-                    return Err(nullish_error("Cannot set properties of null"));
-                }
-                let (old_numeric, new) = update_value(agent, op, &old)?;
-                let key = crate::context::to_property_key(agent, &key)?;
-                crate::context::put_value(
-                    agent,
-                    &member_reference(&object, &PropertyKeyName::Key(key), self.strict),
-                    new,
-                )?;
                 self.stack.push(if *prefix { new } else { old_numeric });
             }
             Step::DeleteIdent { name } => {
