@@ -10,7 +10,16 @@ use crate::{CharClass, Node, Predicate, Regex};
 
 /// Canonicalize (spec 22.2.3.2.2): simple case folding under `u`/`v`,
 /// toUppercase-based otherwise.
+#[inline]
 pub(crate) fn canonicalize(unicode: bool, cp: u32) -> u32 {
+    if cp < 0x80 {
+        let table = if unicode {
+            &ASCII_FOLD_UNICODE
+        } else {
+            &ASCII_FOLD_LEGACY
+        };
+        return table[cp as usize];
+    }
     if unicode {
         unicode::simple_case_fold(cp)
     } else {
@@ -1746,6 +1755,22 @@ fn units_eq(ctx: &Ctx<'_>, a: &[u16], b: &[u16], fold: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ascii_fold_tables_match_the_unicode_functions() {
+        for cp in 0u32..128 {
+            assert_eq!(
+                ASCII_FOLD_UNICODE[cp as usize],
+                unicode::simple_case_fold(cp),
+                "unicode ASCII fold for {cp:#X}"
+            );
+            assert_eq!(
+                ASCII_FOLD_LEGACY[cp as usize],
+                unicode::non_unicode_canonicalize(cp),
+                "legacy ASCII fold for {cp:#X}"
+            );
+        }
+    }
 
     #[test]
     fn generated_fold_tables_match_a_runtime_scan() {

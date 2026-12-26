@@ -503,10 +503,14 @@ impl Regex {
 }
 
 /// CodePointAt for the regexp crate (avoids a crux dependency).
+#[inline]
 pub(crate) fn crux_code_point_at(input: &[u16], index: usize) -> (u32, bool, usize) {
     let Some(&hi) = input.get(index) else {
         return (0, false, 0);
     };
+    if !(0xD800..=0xDFFF).contains(&hi) {
+        return (hi as u32, false, 1);
+    }
     if (0xD800..=0xDBFF).contains(&hi) {
         if let Some(&lo) = input.get(index + 1)
             && (0xDC00..=0xDFFF).contains(&lo)
@@ -514,12 +518,10 @@ pub(crate) fn crux_code_point_at(input: &[u16], index: usize) -> (u32, bool, usi
             let cp = 0x10000 + (((hi as u32 - 0xD800) << 10) | (lo as u32 - 0xDC00));
             return (cp, false, 2);
         }
-        (hi as u32, true, 1)
-    } else if (0xDC00..=0xDFFF).contains(&hi) {
-        (hi as u32, true, 1)
-    } else {
-        (hi as u32, false, 1)
+        return (hi as u32, true, 1);
     }
+    // A lone trail surrogate.
+    (hi as u32, true, 1)
 }
 
 #[cfg(test)]
@@ -545,6 +547,27 @@ mod tests {
         NO_HEADROOM.with(|flag| flag.set(false));
         let error = refused.expect_err("a parse with no stack headroom is refused");
         assert!(error.to_string().contains("too deeply nested"), "{error}");
+    }
+
+    #[test]
+    fn code_point_at_handles_surrogates_and_non_surrogates() {
+        assert_eq!(crux_code_point_at(&[], 0), (0, false, 0));
+        assert_eq!(crux_code_point_at(&[0x41], 0), (0x41, false, 1));
+        // Out-of-range offset reads as EOF.
+        assert_eq!(crux_code_point_at(&[0x41], 1), (0, false, 0));
+        // A lead surrogate with no trail after it is unpaired.
+        assert_eq!(crux_code_point_at(&[0xD800], 0), (0xD800, true, 1));
+        assert_eq!(crux_code_point_at(&[0xD800, 0x41], 0), (0xD800, true, 1));
+        // A lone trail surrogate is unpaired.
+        assert_eq!(crux_code_point_at(&[0xDC00], 0), (0xDC00, true, 1));
+        assert_eq!(crux_code_point_at(&[0x41, 0xDC00], 1), (0xDC00, true, 1));
+        // A valid surrogate pair decodes to one supplementary code point.
+        assert_eq!(
+            crux_code_point_at(&[0xD83D, 0xDE00], 0),
+            (0x1F600, false, 2)
+        );
+        // The trail half is read as a lone trail when indexed directly.
+        assert_eq!(crux_code_point_at(&[0xD83D, 0xDE00], 1), (0xDE00, true, 1));
     }
 
     #[test]

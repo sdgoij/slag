@@ -234,6 +234,14 @@ fn perf() {
         });
     }
     {
+        let input: Vec<u16> = vec![b'a' as u16; 200_000];
+        let re = re("a+", "i");
+        bench("ignore-case repeat /a+/i on 200k", 3, || {
+            let m = re.exec(&input, 0).unwrap();
+            assert_eq!(m[0], Some((0, input.len())));
+        });
+    }
+    {
         let input: Vec<u16> = vec![b'A' as u16; 20_000];
         let re = re("\\p{L}+", "u");
         bench("unicode /\\p{L}+/u on 20k", 3, || {

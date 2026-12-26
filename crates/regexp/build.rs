@@ -27,6 +27,16 @@ fn main() {
         "FOLD_CLASSES_LEGACY",
         unicode::non_unicode_canonicalize,
     );
+    write_ascii_table(
+        &mut generated,
+        "ASCII_FOLD_UNICODE",
+        unicode::simple_case_fold,
+    );
+    write_ascii_table(
+        &mut generated,
+        "ASCII_FOLD_LEGACY",
+        unicode::non_unicode_canonicalize,
+    );
 
     let path = std::path::Path::new(&std::env::var("OUT_DIR").expect("OUT_DIR is set"))
         .join("fold_classes.rs");
@@ -57,6 +67,14 @@ fn write_table(out: &mut String, name: &str, canonicalize: fn(u32) -> u32) {
             write!(out, "(0x{start:X}, 0x{end:X}),").expect("write range");
         }
         out.push_str("]),\n");
+    }
+    out.push_str("];\n");
+}
+
+fn write_ascii_table(out: &mut String, name: &str, canonicalize: fn(u32) -> u32) {
+    writeln!(out, "static {name}: [u32; 128] = [").expect("write ascii table header");
+    for cp in 0u32..128 {
+        writeln!(out, "    0x{:X},", canonicalize(cp)).expect("write ascii entry");
     }
     out.push_str("];\n");
 }

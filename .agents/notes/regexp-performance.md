@@ -228,6 +228,21 @@ JavaScript corpus shape.
 **Measurement:** `tests/perf.rs` `/a+/`, `[a-z]+`, `/abcdefghij/i`, `/\p{L}+/u`;
 plus a microbenchmark that measures ns/char.
 
+**Landed 2026-12-26:** `build.rs` emits `ASCII_FOLD_UNICODE` / `ASCII_FOLD_LEGACY`
+`[u32; 128]` tables from the same `unicode` functions; `canonicalize` is
+`#[inline]` with a `cp < 0x80` table lookup before the unicode fallback;
+`crux_code_point_at` is `#[inline]` with the non-surrogate case first
+(`!(0xD800..=0xDFFF)` returns `(hi as u32, false, 1)`). `read_char`,
+`read_char_at` and `advance_string_index` are left non-inline: marking them
+`#[inline]` regressed the non-fold rows in measurement. `literal_ascii` deferred:
+legacy reads already widen a single unit and the surrogate fast path covers `/u`
+without a per-`Regex` flag. Tests: `ascii_fold_tables_match_the_unicode_functions`,
+`code_point_at_handles_surrogates_and_non_surrogates`. Scratch A/B (P2 vs this,
+5-sample min, interleaved): `/a+/i` on 200k 1,516k -> 478k ns/iter (-68%);
+`/a+/` on 200k 510k -> 473k (layout); `[a-zA-Z_0-9]+` 50k +3.5%, `/\w+/` 1M +6%,
+`/\p{L}+/u` +2-3% (layout-scale); `/abcdefghij/i` at end of 100k flat
+(prefilter-dominated).
+
 ### P4. Multi-unit literal prefix search (memmem/BMH-style prefilter)
 
 **Problem:** E, above.
