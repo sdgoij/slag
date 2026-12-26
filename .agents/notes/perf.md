@@ -2014,3 +2014,31 @@ The plan's phase 5 wants direct native call sequences with a fixed frame layout.
 - Correctness finding: a map-keyed cell is shared by shape id, and a map does not pin `[[Prototype]]` — two same-shape objects with different prototypes shared an entry, and taking the epoch path there served the first receiver's chain to the second (test262 resizable-buffer fixtures failed: `MyUint8Array.BYTES_PER_ELEMENT` returned `1` instead of the inherited value). The direct-prototype-id check fixed it, but with it the map-arm fast path lost most of its gain (deltablue default -0.10%, box2d +0.16%, raytrace +0.10%, earley-boyer +0.08%); a trimmed variant was worse still (deltablue default -0.06%, box2d +0.65%, gbemu +0.34%, raytrace +0.26%). The map arm now always walks; only the identity path takes the epoch shortcut. New tests: `a_chain_cell_epoch_fast_path_revalidates_and_re_reads_live` and `a_map_keyed_chain_cell_validates_the_receiver_prototype`.
 - Deterministic A/B (base `/root/slag-calltrim` = `72b722b1`, cand `/root/slag-bonly`, interleaved): deltablue jitless instructions 294.62B -> 292.78B (-0.63%), richards jitless 818.40B -> 810.34B (-0.98%), raytrace jitless 133.095B -> 132.903B (-0.14%), gbemu -0.03%, box2d and earley-boyer flat; deltablue default flat (-0.03%). No regressions; default tier unaffected.
 - Gates: fmt, clippy `-D warnings`, `cargo test --locked --workspace`, test262 language 23726 / annexB 1086 / intl402 3365 / built-ins 23821, gc-stress 33/33 + 25/25, corpus 83 rows five modes `mismatches=0`.
+
+## 2026-12-26 — tier split on the current binary and the node --jitless decomposition
+
+- Protocol: `/root/slag-bonly` (`a9fb4aad`) on `root@donoteat.nl`, the 15 Octane rows in `/root/zoo/bench`, one time-boxed rep per row per config (row noise ~5-10%; splay/mandreel use the primary `Splay:`/`Mandreel:` score, not the `*Latency` figure). Configs: default optimizing JIT, register tier (`SLAG_OPT=0`), interpreter (`--jitless`). `node --jitless -` is node v24.24.0's Ignition interpreter on the same rows; node JIT scores are the 2026-12-25 sweep's (same host, same node).
+
+| row | jit | reg | jitless | jit/reg | jit/jitless | node jit | node jitless | node/jit | node_jitless/jit |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| richards | 885 | 860 | 251 | 1.03 | 3.53 | 62135 | 2679 | 70x | 3.0x |
+| deltablue | 802 | 696 | 350 | 1.15 | 2.29 | 149070 | 2836 | 186x | 3.5x |
+| crypto | 2356 | 2427 | 667 | 0.97 | 3.53 | 70922 | 2441 | 30x | 1.04x |
+| raytrace | 1003 | 1008 | 769 | 1.00 | 1.30 | 131792 | 7128 | 131x | 7.1x |
+| earley-boyer | 750 | 684 | 618 | 1.10 | 1.21 | 127211 | 10732 | 170x | 14.3x |
+| regexp | 47.2 | 47.4 | 45.4 | 1.00 | 1.04 | 14849 | 4223 | 315x | 89.5x |
+| splay | 1092 | 1209 | 925 | 0.90 | 1.18 | 45464 | 11709 | 42x | 10.7x |
+| navier-stokes | 7074 | 4908 | 946 | 1.44 | 7.48 | 64638 | 3282 | 9.1x | 0.46x |
+| pdfjs | 2334 | 2154 | 1720 | 1.08 | 1.36 | 76885 | 15473 | 33x | 6.6x |
+| mandreel | 798 | 784 | 418 | 1.02 | 1.91 | 82148 | 12159 | 103x | 15.2x |
+| gbemu | 4676 | 4996 | 2922 | 0.94 | 1.60 | 139860 | 13668 | 30x | 2.9x |
+| code-load | 2053 | 2233 | 2297 | 0.92 | 0.89 | 51445 | 52872 | 25x | 25.8x |
+| box2d | 1902 | 1836 | 1500 | 1.04 | 1.27 | 156694 | 7553 | 82x | 4.0x |
+| zlib | 2385 | 2384 | 819 | 1.00 | 2.91 | 133463 | 3570 | 56x | 1.5x |
+| typescript | 4482 | 4715 | 3581 | 0.95 | 1.25 | 93616 | 26344 | 21x | 5.9x |
+
+- Finding 1 — the optimizing pass pipeline is not a lever: default vs `SLAG_OPT=0` is 1.028x geomean and loses on crypto (0.97), splay (0.90), gbemu (0.94), code-load (0.92), typescript (0.95). Best-of-three tiers per row (an oracle no gate can match) is +2.5% geomean. The tier gate / compile economics is settled as worth ~2-3% at most.
+- Finding 2 — the JIT as a whole buys 1.81x geomean over our interpreter, and 9 of 15 rows are within 1.04-1.60x (regexp 1.04, splay 1.18, earley-boyer 1.21, typescript 1.25, box2d 1.27, raytrace 1.30, pdfjs 1.36, mandreel 1.91, gbemu 1.60); code-load is 0.89 (the JIT loses to the interpreter); only navier (7.5x), richards/crypto (3.5x), zlib (2.9x), deltablue (2.3x) are meaningfully ahead.
+- Finding 3 — the gap decomposes cleanly against node v24.24.0: our default tier is 57.6x behind node's JIT (the same as the 2026-12-25 sweep), and our interpreter is ~104x behind node's JIT. Node's own JIT is 10.4x its interpreter (geomean); ours is 1.81x. And node's interpreter is 5.5x faster than our JIT geomean (10x faster than our interpreter): `57.6 ≈ (10.4 / 1.81) × (node_jitless / our_jitless = 10.0)` = 5.8x weaker JIT optimization ratio × 10x slower interpreter/helper per-op cost.
+- Outliers: regexp is tier-flat (jit 47.2 ≈ jitless 45.4) and 89x slower than node's interpreter and 315x slower than node's JIT — a regexp-engine gap on top of the per-op gap; a 10x fix there is +16% geomean. code-load has node JIT ≈ node interpreter (51445 vs 52872), so the row is parser/compiler-bound, and we are 23-26x slower than node's interpreter there; a 5x fix is +8% geomean.
+- Implication: neither the tier gate nor another helper-level slice moves the geomean; the two structural targets are the shared per-op interpreter/helper cost (~10x behind Ignition, paid by both tiers) and the JIT optimization ratio (1.8x vs 10.4x), with the regexp engine and the parse/compile path as self-contained outliers.
