@@ -315,6 +315,21 @@ row.
 **Measurement:** `opcost/regexp_test` row; `tests/perf.rs` alloc counts (already
 asserted 0 for boolean lanes on scan plan — extend to the general VM).
 
+**Landed 2026-12-26:** `need_captures: bool` threaded through `exec_run`,
+`run_insts`, `search_run` and `add_thread`. On the boolean lane the initial
+buffer is `Caps::Empty` (never materialized), `Save`/`Clear` push `(pc + 1, caps)`
+without touching the slots, and `Split`/`Match`/consuming propagation use
+`Caps::clone_lane` (copies on the capturing lane, `Empty` elsewhere); visited
+marks and priority order are unchanged. `exec_end`/`search_end` pass false,
+`exec`/`search` pass true. The scan-plan path receives `n_captures = 0` on the
+boolean lane (its `Save` always succeeds and the end does not depend on slot
+values). Test `boolean_lane_agrees_with_the_ast_for_large_capture_sets`;
+harness rows `allocs: P5 9-capture search_end_at` / `match_end_at` 0 allocs/call
+and `9-capture boolean 1k` 61.2 us for 20 iters. Scratch A/B (P1 vs this,
+5-sample min, interleaved, forced VM): `caps9_end_1000` 13.5k -> 9.15k ns/iter
+(-32%), `caps9_end_1000_hit` 2.03k -> 1.61k (-21%), `caps9_match_end_hit`
+1.17k -> 0.78k (-33%); capturing `caps9_1000` flat.
+
 ### P6. Broaden VM selection using a measured dispatch table
 
 **Problem:** B, above.

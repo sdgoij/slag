@@ -200,6 +200,16 @@ impl Caps {
         };
         (value != NONE).then_some(value as usize)
     }
+
+    /// Clone the slots for a thread continuation, or produce [`Caps::Empty`]
+    /// on the boolean lane where slot values are never observed.
+    fn clone_lane(&self, need_captures: bool) -> Self {
+        if need_captures {
+            self.clone()
+        } else {
+            Caps::Empty
+        }
+    }
 }
 
 /// A zero-width operation around the simple-repeat scan.
@@ -932,12 +942,27 @@ thread_local! {
 }
 
 /// Run the program anchored at `start`, returning the end position plus the
-/// capture slots of the highest-priority accepting path. The scan-plan path
-/// runs directly without borrowing the shared scratch.
-fn exec_run(re: &Regex, program: &Program, input: &[u16], start: usize) -> Option<Run> {
+/// capture slots of the highest-priority accepting path. On the boolean lane
+/// (`need_captures == false`) capture slots are never read, so `Save`/`Clear`
+/// are skipped and the buffer stays [`Caps::Empty`]. The scan-plan path runs
+/// directly without borrowing the shared scratch.
+fn exec_run(
+    re: &Regex,
+    program: &Program,
+    input: &[u16],
+    start: usize,
+    need_captures: bool,
+) -> Option<Run> {
     let unicode = re.flags.has_unicode();
     match &program.scan {
-        Some(scan) => scan.run(input, start, unicode, re.capturing_groups),
+        Some(scan) => {
+            let n_captures = if need_captures {
+                re.capturing_groups
+            } else {
+                0
+            };
+            scan.run(input, start, unicode, n_captures)
+        }
         None => VM_SCRATCH.with(|scratch| {
             let mut scratch = scratch.borrow_mut();
             run_insts(
@@ -946,18 +971,21 @@ fn exec_run(re: &Regex, program: &Program, input: &[u16], start: usize) -> Optio
                 start,
                 unicode,
                 re.capturing_groups,
+                need_captures,
                 &mut scratch,
             )
         }),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_insts(
     insts: &[Inst],
     input: &[u16],
     start: usize,
     unicode: bool,
     n_captures: usize,
+    need_captures: bool,
     scratch: &mut VmScratch,
 ) -> Option<Run> {
     if insts.is_empty() {
@@ -977,7 +1005,11 @@ fn run_insts(
         scratch.visited_heap.fill(0);
         scratch.generation = 1;
     }
-    let initial_caps = Caps::new(2 * n_captures);
+    let initial_caps = if need_captures {
+        Caps::new(2 * n_captures)
+    } else {
+        Caps::Empty
+    };
     const VISITED_INLINE: usize = 64;
     let VmScratch {
         visited_inline,
@@ -1004,6 +1036,7 @@ fn run_insts(
         start,
         input,
         unicode,
+        need_captures,
         closure,
     );
 
@@ -1030,7 +1063,7 @@ fn run_insts(
                     // higher-priority threads already added to `nlist`.
                     matched = Some(Run {
                         end: pos,
-                        caps: thread.caps.clone(),
+                        caps: thread.caps.clone_lane(need_captures),
                     });
                     break;
                 }
@@ -1045,10 +1078,11 @@ fn run_insts(
                             visited,
                             level,
                             thread.pc + 1,
-                            thread.caps.clone(),
+                            thread.caps.clone_lane(need_captures),
                             pos + len,
                             input,
                             unicode,
+                            need_captures,
                             closure,
                         );
                     }
@@ -1099,6 +1133,7 @@ fn add_thread(
     pos: usize,
     input: &[u16],
     unicode: bool,
+    need_captures: bool,
     stack: &mut SmallStack<(usize, Caps), 8>,
 ) {
     stack.clear();
@@ -1117,18 +1152,26 @@ fn add_thread(
             Some(Inst::Split { first, second }) => {
                 // Depth-first, first branch first, so the stack (LIFO) pushes
                 // the second branch underneath.
-                stack.push((*second, caps.clone()));
+                stack.push((*second, caps.clone_lane(need_captures)));
                 stack.push((*first, caps));
             }
             Some(Inst::Save(slot)) => {
-                let mut next = caps;
-                next.set(*slot, pos as u32);
-                stack.push((pc + 1, next));
+                if need_captures {
+                    let mut next = caps;
+                    next.set(*slot, pos as u32);
+                    stack.push((pc + 1, next));
+                } else {
+                    stack.push((pc + 1, caps));
+                }
             }
             Some(Inst::Clear(slot)) => {
-                let mut next = caps;
-                next.clear(*slot);
-                stack.push((pc + 1, next));
+                if need_captures {
+                    let mut next = caps;
+                    next.clear(*slot);
+                    stack.push((pc + 1, next));
+                } else {
+                    stack.push((pc + 1, caps));
+                }
             }
             Some(Inst::Start { multiline }) => {
                 if pos == 0
@@ -1235,12 +1278,25 @@ fn search_loop(
 /// The unbounded search used by `search`/`search_end`. The scan plan runs the
 /// shared loop without touching the thread-local scratch; only the general-VM
 /// path borrows it.
-fn search_run(re: &Regex, program: &Program, input: &[u16], start: usize) -> Option<(usize, Run)> {
+fn search_run(
+    re: &Regex,
+    program: &Program,
+    input: &[u16],
+    start: usize,
+    need_captures: bool,
+) -> Option<(usize, Run)> {
     let unicode = re.flags.has_unicode();
     match &program.scan {
-        Some(scan) => search_loop(re, input, start, |index| {
-            scan.run(input, index, unicode, re.capturing_groups)
-        }),
+        Some(scan) => {
+            let n_captures = if need_captures {
+                re.capturing_groups
+            } else {
+                0
+            };
+            search_loop(re, input, start, |index| {
+                scan.run(input, index, unicode, n_captures)
+            })
+        }
         None => VM_SCRATCH.with(|scratch| {
             let mut scratch = scratch.borrow_mut();
             search_loop(re, input, start, |index| {
@@ -1250,6 +1306,7 @@ fn search_run(re: &Regex, program: &Program, input: &[u16], start: usize) -> Opt
                     index,
                     unicode,
                     re.capturing_groups,
+                    need_captures,
                     &mut scratch,
                 )
             })
@@ -1263,7 +1320,7 @@ pub(crate) fn exec(
     input: &[u16],
     start: usize,
 ) -> Option<crate::Match> {
-    let run = exec_run(re, program, input, start)?;
+    let run = exec_run(re, program, input, start, true)?;
     Some(to_match(re, &run, start))
 }
 
@@ -1273,7 +1330,7 @@ pub(crate) fn exec_end(
     input: &[u16],
     start: usize,
 ) -> Option<usize> {
-    exec_run(re, program, input, start).map(|run| run.end)
+    exec_run(re, program, input, start, false).map(|run| run.end)
 }
 
 pub(crate) fn search(
@@ -1282,7 +1339,7 @@ pub(crate) fn search(
     input: &[u16],
     start: usize,
 ) -> Option<(usize, crate::Match)> {
-    let (index, run) = search_run(re, program, input, start)?;
+    let (index, run) = search_run(re, program, input, start, true)?;
     Some((index, to_match(re, &run, index)))
 }
 
@@ -1292,7 +1349,7 @@ pub(crate) fn search_end(
     input: &[u16],
     start: usize,
 ) -> Option<(usize, usize)> {
-    let (index, run) = search_run(re, program, input, start)?;
+    let (index, run) = search_run(re, program, input, start, false)?;
     Some((index, run.end))
 }
 
@@ -1730,6 +1787,45 @@ mod tests {
                     engine::search_end(&re, &input, 0),
                     search_end(&re, &program, &input, 0),
                     "search_end mismatch for {text:?} (round {round})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn boolean_lane_agrees_with_the_ast_for_large_capture_sets() {
+        // Nine groups means eighteen slots, above the inline capacity, so the
+        // capturing lane takes the heap arm of `Caps`; the boolean lane must
+        // still produce the same end positions without materializing it.
+        let pattern = "x(a)(b)(c)(d)(e)(f)(g)(h)(i)y";
+        let re = compile(&units(pattern), flags("")).unwrap();
+        let program = compile_program(&re.program).unwrap();
+        assert!(program.scan.is_none());
+        assert!(2 * re.capturing_groups > INLINE_SLOTS);
+        for text in [
+            "xabcdefghiy",
+            "zzxabcdefghiyzz",
+            "xabcdefghiz",
+            "xabcdefghi",
+            "abcdefghiy",
+            "",
+        ] {
+            let input = units(text);
+            for start in 0..=input.len() {
+                assert_eq!(
+                    engine::search_end(&re, &input, start),
+                    search_end(&re, &program, &input, start),
+                    "search_end mismatch for {text:?} at {start}"
+                );
+                assert_eq!(
+                    engine::exec_end(&re, &input, start),
+                    exec_end(&re, &program, &input, start),
+                    "exec_end mismatch for {text:?} at {start}"
+                );
+                assert_eq!(
+                    engine::search(&re, &input, start),
+                    search(&re, &program, &input, start),
+                    "search mismatch for {text:?} at {start}"
                 );
             }
         }

@@ -168,6 +168,15 @@ fn perf() {
         });
     }
     {
+        // P5: the same shape through the boolean lane, which skips Save/Clear
+        // and never materializes the eighteen-slot capture buffer.
+        let input: Vec<u16> = "xabcdefghi!".repeat(100).encode_utf16().collect();
+        let re = re("x(a)(b)(c)(d)(e)(f)(g)(h)(i)y", "");
+        bench("9-capture boolean 1k", 20, || {
+            assert!(re.search_end_at(&input, 0).is_none());
+        });
+    }
+    {
         let mut input: Vec<u16> = vec![b'x' as u16; 100_000];
         input.extend(utf16("abc"));
         let re = re("abc", "");
@@ -353,6 +362,27 @@ fn perf() {
         });
         if !forced_ast {
             assert_eq!(nested_allocs, 0.0, "VM scratch reuse should not allocate");
+        }
+    }
+
+    // P5: the boolean lane over a capture-bearing VM program (nine groups, so
+    // the capturing lane takes `Caps`'s heap arm). `Save`/`Clear` are skipped
+    // and the buffer stays empty, so the call allocates nothing.
+    {
+        let nine = re("x(a)(b)(c)(d)(e)(f)(g)(h)(i)y", "");
+        let input: Vec<u16> = "xabcdefghi!".repeat(100).encode_utf16().collect();
+        let nine_search = count_allocs("allocs: P5 9-capture search_end_at", || {
+            assert!(nine.search_end_at(&input, 0).is_none());
+        });
+        let nine_match = count_allocs("allocs: P5 9-capture match_end_at", || {
+            assert!(nine.match_end_at(&input, 0).is_none());
+        });
+        if !forced_ast {
+            assert_eq!(
+                nine_search, 0.0,
+                "boolean search_end_at should not allocate"
+            );
+            assert_eq!(nine_match, 0.0, "boolean match_end_at should not allocate");
         }
     }
 }
