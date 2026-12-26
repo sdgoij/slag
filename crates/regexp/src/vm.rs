@@ -126,10 +126,13 @@ pub(crate) fn compile_program(node: &Node) -> Option<Program> {
 }
 
 /// Capture slots stored inline for the common group counts, with a boxed
-/// fallback for patterns with many groups.
+/// fallback for patterns with many groups. A fresh buffer starts lazy
+/// ([`Caps::Zero`]) so a thread that never executes a `Save` allocates
+/// nothing, even for a pattern with more than [`INLINE_SLOTS`] slots.
 #[derive(Debug, Clone)]
 enum Caps {
     Empty,
+    Zero(usize),
     Inline([u32; INLINE_SLOTS]),
     Heap(Box<[u32]>),
 }
@@ -138,16 +141,27 @@ impl Caps {
     fn new(n_slots: usize) -> Self {
         if n_slots == 0 {
             Caps::Empty
-        } else if n_slots <= INLINE_SLOTS {
-            Caps::Inline([NONE; INLINE_SLOTS])
         } else {
-            Caps::Heap(vec![NONE; n_slots].into_boxed_slice())
+            Caps::Zero(n_slots)
         }
     }
 
     fn set(&mut self, slot: usize, value: u32) {
         match self {
             Caps::Empty => {}
+            Caps::Zero(n_slots) => {
+                let n_slots = *n_slots;
+                if slot >= n_slots {
+                    return;
+                }
+                let mut materialized = if n_slots <= INLINE_SLOTS {
+                    Caps::Inline([NONE; INLINE_SLOTS])
+                } else {
+                    Caps::Heap(vec![NONE; n_slots].into_boxed_slice())
+                };
+                materialized.set(slot, value);
+                *self = materialized;
+            }
             Caps::Inline(slots) => {
                 if let Some(entry) = slots.get_mut(slot) {
                     *entry = value;
@@ -162,12 +176,25 @@ impl Caps {
     }
 
     fn clear(&mut self, slot: usize) {
-        self.set(slot, NONE);
+        match self {
+            // A lazy buffer already reads every in-range slot as `NONE`.
+            Caps::Empty | Caps::Zero(_) => {}
+            Caps::Inline(slots) => {
+                if let Some(entry) = slots.get_mut(slot) {
+                    *entry = NONE;
+                }
+            }
+            Caps::Heap(slots) => {
+                if let Some(entry) = slots.get_mut(slot) {
+                    *entry = NONE;
+                }
+            }
+        }
     }
 
     fn get(&self, slot: usize) -> Option<usize> {
         let value = match self {
-            Caps::Empty => NONE,
+            Caps::Empty | Caps::Zero(_) => NONE,
             Caps::Inline(slots) => slots.get(slot).copied().unwrap_or(NONE),
             Caps::Heap(slots) => slots.get(slot).copied().unwrap_or(NONE),
         };
@@ -868,19 +895,61 @@ struct Run {
     caps: Caps,
 }
 
-/// Run the program anchored at `start`, returning the end position plus the
-/// capture slots of the highest-priority accepting path.
-fn run(
-    program: &Program,
-    input: &[u16],
-    start: usize,
-    unicode: bool,
-    n_captures: usize,
-) -> Option<Run> {
-    if let Some(scan) = &program.scan {
-        return scan.run(input, start, unicode, n_captures);
+/// Scratch state reused across the anchored attempts of one search. Creating
+/// it allocates nothing; the thread lists spill to the heap only when a
+/// pattern's epsilon closure holds more than eight entries, and that spill is
+/// then reused at every candidate position instead of reallocated.
+struct VmScratch {
+    visited_inline: [u32; 64],
+    visited_heap: Vec<u32>,
+    generation: u32,
+    clist: SmallStack<Thread, 8>,
+    nlist: SmallStack<Thread, 8>,
+    closure: SmallStack<(usize, Caps), 8>,
+}
+
+impl VmScratch {
+    fn new() -> Self {
+        Self {
+            visited_inline: [0; 64],
+            visited_heap: Vec::new(),
+            generation: 0,
+            clist: SmallStack::new(),
+            nlist: SmallStack::new(),
+            closure: SmallStack::new(),
+        }
     }
-    run_insts(&program.insts, input, start, unicode, n_captures)
+}
+
+thread_local! {
+    /// The scratch reused across VM entry points on this thread, so a call
+    /// pays neither a fresh stack frame nor a re-zeroed visited buffer: a
+    /// program above the inline visited window keeps its heap vector, and the
+    /// inline lists keep their spills. Matching never re-enters the VM, so the
+    /// borrow cannot nest.
+    static VM_SCRATCH: std::cell::RefCell<VmScratch> =
+        std::cell::RefCell::new(VmScratch::new());
+}
+
+/// Run the program anchored at `start`, returning the end position plus the
+/// capture slots of the highest-priority accepting path. The scan-plan path
+/// runs directly without borrowing the shared scratch.
+fn exec_run(re: &Regex, program: &Program, input: &[u16], start: usize) -> Option<Run> {
+    let unicode = re.flags.has_unicode();
+    match &program.scan {
+        Some(scan) => scan.run(input, start, unicode, re.capturing_groups),
+        None => VM_SCRATCH.with(|scratch| {
+            let mut scratch = scratch.borrow_mut();
+            run_insts(
+                &program.insts,
+                input,
+                start,
+                unicode,
+                re.capturing_groups,
+                &mut scratch,
+            )
+        }),
+    }
 }
 
 fn run_insts(
@@ -889,35 +958,53 @@ fn run_insts(
     start: usize,
     unicode: bool,
     n_captures: usize,
+    scratch: &mut VmScratch,
 ) -> Option<Run> {
     if insts.is_empty() {
         return None;
     }
+    // The lists are reused across attempts, so drop any `Caps` a previous
+    // attempt left behind (a failing attempt breaks out with threads still in
+    // the lists it was reading).
+    scratch.clist.clear();
+    scratch.nlist.clear();
+    scratch.closure.clear();
+    // Bump the generation so no mark from the previous attempt can match the
+    // first level's writes; zero the visited storage only on wrap.
+    scratch.generation = scratch.generation.wrapping_add(1);
+    if scratch.generation == 0 {
+        scratch.visited_inline.fill(0);
+        scratch.visited_heap.fill(0);
+        scratch.generation = 1;
+    }
     let initial_caps = Caps::new(2 * n_captures);
     const VISITED_INLINE: usize = 64;
-    let mut visited_inline = [0u32; VISITED_INLINE];
-    let mut visited_heap = Vec::new();
+    let VmScratch {
+        visited_inline,
+        visited_heap,
+        generation,
+        clist,
+        nlist,
+        closure,
+    } = scratch;
+    let mut level = *generation;
     let visited: &mut [u32] = if insts.len() <= VISITED_INLINE {
         &mut visited_inline[..insts.len()]
     } else {
         visited_heap.resize(insts.len(), 0);
-        &mut visited_heap
+        &mut visited_heap[..]
     };
-    let mut generation: u32 = 1;
-    let mut clist: SmallStack<Thread, 8> = SmallStack::new();
-    let mut nlist: SmallStack<Thread, 8> = SmallStack::new();
-    let mut closure: SmallStack<(usize, Caps), 8> = SmallStack::new();
     add_thread(
-        &mut clist,
+        clist,
         insts,
         visited,
-        generation,
+        level,
         0,
         initial_caps,
         start,
         input,
         unicode,
-        &mut closure,
+        closure,
     );
 
     let mut matched: Option<Run> = None;
@@ -926,10 +1013,10 @@ fn run_insts(
         if clist.len() == 0 {
             break;
         }
-        generation = generation.wrapping_add(1);
-        if generation == 0 {
+        level = level.wrapping_add(1);
+        if level == 0 {
             visited.iter_mut().for_each(|v| *v = 0);
-            generation = 1;
+            level = 1;
         }
         nlist.clear();
         let next = read_char_at(input, pos, unicode);
@@ -953,16 +1040,16 @@ fn run_insts(
                     {
                         consumed = true;
                         add_thread(
-                            &mut nlist,
+                            nlist,
                             insts,
                             visited,
-                            generation,
+                            level,
                             thread.pc + 1,
                             thread.caps.clone(),
                             pos + len,
                             input,
                             unicode,
-                            &mut closure,
+                            closure,
                         );
                     }
                 }
@@ -979,8 +1066,9 @@ fn run_insts(
         if nlist.len() == 0 {
             break;
         }
-        std::mem::swap(&mut clist, &mut nlist);
+        std::mem::swap(clist, nlist);
     }
+    *generation = level;
     matched
 }
 
@@ -1116,9 +1204,14 @@ fn to_match(re: &Regex, run: &Run, start: usize) -> crate::Match {
 
 /// The leftmost search shared by the VM entry points: advance `index` until an
 /// anchored attempt matches, applying the pattern's leading-unit prefilter and
-/// the spec's AdvanceStringIndex step.
-fn search_run(re: &Regex, program: &Program, input: &[u16], start: usize) -> Option<(usize, Run)> {
-    let unicode = re.flags.has_unicode();
+/// the spec's AdvanceStringIndex step. `attempt` runs the program at one
+/// candidate position.
+fn search_loop(
+    re: &Regex,
+    input: &[u16],
+    start: usize,
+    mut attempt: impl FnMut(usize) -> Option<Run>,
+) -> Option<(usize, Run)> {
     let mut index = start;
     while index <= input.len() {
         if let Some(set) = &re.prefilter
@@ -1128,7 +1221,7 @@ fn search_run(re: &Regex, program: &Program, input: &[u16], start: usize) -> Opt
             index = re.advance_string_index(input, index);
             continue;
         }
-        if let Some(run) = run(program, input, index, unicode, re.capturing_groups) {
+        if let Some(run) = attempt(index) {
             return Some((index, run));
         }
         if index >= input.len() {
@@ -1139,14 +1232,38 @@ fn search_run(re: &Regex, program: &Program, input: &[u16], start: usize) -> Opt
     None
 }
 
+/// The unbounded search used by `search`/`search_end`. The scan plan runs the
+/// shared loop without touching the thread-local scratch; only the general-VM
+/// path borrows it.
+fn search_run(re: &Regex, program: &Program, input: &[u16], start: usize) -> Option<(usize, Run)> {
+    let unicode = re.flags.has_unicode();
+    match &program.scan {
+        Some(scan) => search_loop(re, input, start, |index| {
+            scan.run(input, index, unicode, re.capturing_groups)
+        }),
+        None => VM_SCRATCH.with(|scratch| {
+            let mut scratch = scratch.borrow_mut();
+            search_loop(re, input, start, |index| {
+                run_insts(
+                    &program.insts,
+                    input,
+                    index,
+                    unicode,
+                    re.capturing_groups,
+                    &mut scratch,
+                )
+            })
+        }),
+    }
+}
+
 pub(crate) fn exec(
     re: &Regex,
     program: &Program,
     input: &[u16],
     start: usize,
 ) -> Option<crate::Match> {
-    let unicode = re.flags.has_unicode();
-    let run = run(program, input, start, unicode, re.capturing_groups)?;
+    let run = exec_run(re, program, input, start)?;
     Some(to_match(re, &run, start))
 }
 
@@ -1156,8 +1273,7 @@ pub(crate) fn exec_end(
     input: &[u16],
     start: usize,
 ) -> Option<usize> {
-    let unicode = re.flags.has_unicode();
-    run(program, input, start, unicode, re.capturing_groups).map(|run| run.end)
+    exec_run(re, program, input, start).map(|run| run.end)
 }
 
 pub(crate) fn search(
@@ -1510,6 +1626,133 @@ mod tests {
     fn a_long_unroll_declines_rather_than_growing_unbounded() {
         let re = compile(&units("a{200000}"), flags("")).unwrap();
         assert!(compile_program(&re.program).is_none());
+    }
+
+    #[test]
+    fn lazy_zero_caps_matches_materialized_semantics() {
+        assert!(matches!(Caps::new(0), Caps::Empty));
+        for n_slots in [4usize, 20] {
+            let mut caps = Caps::new(n_slots);
+            assert!(matches!(caps, Caps::Zero(n) if n == n_slots));
+
+            // A fresh buffer reads every slot as did-not-participate.
+            for slot in 0..n_slots + 2 {
+                assert_eq!(caps.get(slot), None);
+            }
+            assert_eq!(caps.get(usize::MAX), None);
+
+            // Clearing and out-of-range writing leave it lazy.
+            caps.clear(0);
+            caps.clear(n_slots + 3);
+            caps.set(n_slots, 7);
+            caps.set(n_slots + 5, 7);
+            assert!(matches!(caps, Caps::Zero(_)));
+            for slot in 0..n_slots {
+                assert_eq!(caps.get(slot), None);
+            }
+
+            // A clone taken while lazy is independent and stays lazy.
+            let mut clone = caps.clone();
+            assert!(matches!(clone, Caps::Zero(_)));
+            assert_eq!(clone.get(0), None);
+
+            // An in-range write materializes the right storage shape.
+            let last = n_slots - 1;
+            caps.set(last, 123);
+            if n_slots <= INLINE_SLOTS {
+                assert!(matches!(caps, Caps::Inline(_)));
+            } else {
+                assert!(matches!(caps, Caps::Heap(_)));
+            }
+            assert_eq!(caps.get(last), Some(123));
+            assert_eq!(caps.get(0), None);
+            assert_eq!(clone.get(last), None, "clone must not observe the write");
+            clone.set(last, 456);
+            assert_eq!(caps.get(last), Some(123));
+            assert_eq!(clone.get(last), Some(456));
+
+            // Writes beyond the materialized storage are ignored (the inline
+            // array has `INLINE_SLOTS` entries, the heap slice exactly
+            // `n_slots`).
+            let beyond = if n_slots <= INLINE_SLOTS {
+                INLINE_SLOTS
+            } else {
+                n_slots
+            };
+            caps.set(beyond, 9);
+            caps.set(beyond + 1, 9);
+            assert_eq!(caps.get(beyond), None);
+            assert_eq!(caps.get(beyond + 1), None);
+
+            // In-place writes and clears on the materialized arms.
+            caps.set(0, 1);
+            caps.set(1, 2);
+            assert_eq!(caps.get(0), Some(1));
+            assert_eq!(caps.get(1), Some(2));
+            caps.clear(0);
+            assert_eq!(caps.get(0), None);
+            assert_eq!(caps.get(1), Some(2));
+            caps.clear(beyond + 1);
+            assert_eq!(caps.get(1), Some(2));
+        }
+    }
+
+    #[test]
+    fn scratch_reuse_over_failing_positions_agrees_with_the_ast() {
+        // > 64 instructions so the heap visited buffer is used, and the
+        // alternation makes the search try many positions that fail.
+        let pattern = "(ab|cd|ef|gh|ij|kl|mn|op|qr|st|uv|wx|yz){2,}";
+        let re = compile(&units(pattern), flags("")).unwrap();
+        let program = compile_program(&re.program).unwrap();
+        assert!(program.scan.is_none());
+        assert!(
+            program.insts.len() > 64,
+            "expected > 64 instructions, got {}",
+            program.insts.len()
+        );
+
+        let mut failing = String::new();
+        for _ in 0..100 {
+            failing.push_str("az");
+        }
+        let mut matching = failing.clone();
+        matching.push_str("yzab");
+
+        for text in [failing.as_str(), matching.as_str()] {
+            let input = units(text);
+            for round in 0..2 {
+                assert_eq!(
+                    engine::search(&re, &input, 0),
+                    search(&re, &program, &input, 0),
+                    "search mismatch for {text:?} (round {round})"
+                );
+                assert_eq!(
+                    engine::search_end(&re, &input, 0),
+                    search_end(&re, &program, &input, 0),
+                    "search_end mismatch for {text:?} (round {round})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_scratch_stress_pattern_is_vm_selected_and_over_the_inline_window() {
+        let pattern = "(abcdefghij(b+)klmnopqrstuvwxyzabcdefghij){2,}";
+        let re = compile(&units(pattern), flags("")).unwrap();
+        let program = compile_program(&re.program).unwrap();
+        assert!(program.scan.is_none());
+        assert!(auto_prefers_vm(&re.program));
+        assert!(
+            program.insts.len() > 64,
+            "expected > 64 instructions, got {}",
+            program.insts.len()
+        );
+        let input: Vec<u16> = "a!".repeat(50).encode_utf16().collect();
+        assert_eq!(
+            engine::search(&re, &input, 0),
+            search(&re, &program, &input, 0)
+        );
+        assert!(search(&re, &program, &input, 0).is_none());
     }
 
     #[test]

@@ -88,6 +88,10 @@ fn runtime_search(re: &regexp::Regex, input: &[u16]) -> Option<(usize, usize)> {
 #[test]
 #[ignore]
 fn perf() {
+    let forced_ast = matches!(
+        std::env::var("SLAG_REGEXP_VM").as_deref(),
+        Ok("0") | Ok("false") | Ok("off") | Ok("no")
+    );
     // The `test` shape the corpus measures: a tiny input, a tiny pattern, so
     // the number is per-call engine setup plus one match.
     {
@@ -100,10 +104,6 @@ fn perf() {
         count_allocs("allocs: test /[a-z]+/ on 8 units", || {
             let _ = r3.search_end_at(&input, 0);
         });
-        let forced_ast = matches!(
-            std::env::var("SLAG_REGEXP_VM").as_deref(),
-            Ok("0") | Ok("false") | Ok("off") | Ok("no")
-        );
         let a10k: Vec<u16> = vec![b'a' as u16; 10_000];
         let cap = re("(a+)", "");
         let cap_boolean = count_allocs("allocs: /(a+)/ match_end_at", || {
@@ -146,6 +146,24 @@ fn perf() {
         let input: Vec<u16> = vec![b'x' as u16; 100_000];
         let re = re("abc", "");
         bench("literal /abc/ no match 100k", 20, || {
+            assert!(runtime_search(&re, &input).is_none());
+        });
+    }
+    {
+        // P1: the prefilter's first unit matches at every position, so the
+        // matcher is attempted 100k times and fails after one character.
+        let input: Vec<u16> = vec![b'a' as u16; 100_000];
+        let re = re("ab", "");
+        bench("literal /ab/ on 100k a (fail)", 20, || {
+            assert!(runtime_search(&re, &input).is_none());
+        });
+    }
+    {
+        // P1: more capture slots than the inline cap; each candidate fails
+        // after matching all nine groups.
+        let input: Vec<u16> = "xabcdefghi!".repeat(100).encode_utf16().collect();
+        let re = re("x(a)(b)(c)(d)(e)(f)(g)(h)(i)y", "");
+        bench("9-capture fail 1k", 20, || {
             assert!(runtime_search(&re, &input).is_none());
         });
     }
@@ -321,5 +339,20 @@ fn perf() {
         bench("compile date regex 10k", 10_000, || {
             compile(&pattern, flags).unwrap();
         });
+    }
+
+    // P1: a VM-selected pattern whose program exceeds the 64-instruction
+    // inline visited window. Before the scratch was hoisted, every failed
+    // candidate position allocated and re-zeroed a visited vector; now the
+    // scratch (and its visited buffer/spill) is reused across calls.
+    {
+        let nested = re("(abcdefghij(b+)klmnopqrstuvwxyzabcdefghij){2,}", "");
+        let failing: Vec<u16> = "a!".repeat(500).encode_utf16().collect();
+        let nested_allocs = count_allocs("allocs: P1 >64-inst VM no match", || {
+            assert!(nested.search_at(&failing, 0).is_none());
+        });
+        if !forced_ast {
+            assert_eq!(nested_allocs, 0.0, "VM scratch reuse should not allocate");
+        }
     }
 }

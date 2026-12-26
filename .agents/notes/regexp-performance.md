@@ -158,6 +158,28 @@ character and a failing match.
 match", and a new case with a prefilter that matches often but the full pattern
 fails at every position (e.g. `/ab/` on `"a".repeat(100_000)`).
 
+**Landed 2026-12-26:** `VmScratch` (inline 64-entry visited buffer plus a heap
+spill, persistent `generation`, and the `clist`/`nlist`/`closure` small stacks)
+lives in a thread-local (`VM_SCRATCH`), so the scratch is reused across calls as
+well as across candidate positions; allocation-free `new()`. `run_insts` takes
+`&mut VmScratch`, clears the three lists at entry, bumps the persistent
+generation (zeroing only on `u32` wrap) and writes the final level back.
+`Caps` gains a lazy `Zero(n)` arm so a slot buffer that never sees a `Save`
+allocates nothing (`set` materializes `Inline`/`Heap`, `clear` is a no-op, `get`
+is `None`, `Clone` is free). `exec_run` (`exec`/`exec_end`) and `search_run`
+(`search`/`search_end`) dispatch `program.scan` directly without touching the
+TLS and only borrow the scratch for the general-VM path; `search_loop` is the
+single prefilter/`advance_string_index` loop the four entry points share, with
+the scan-path check hoisted out of the loop. Tests:
+`lazy_zero_caps_matches_materialized_semantics`,
+`scratch_reuse_over_failing_positions_agrees_with_the_ast`,
+`the_scratch_stress_pattern_is_vm_selected_and_over_the_inline_window`; harness
+row `allocs: P1 >64-inst VM no match` 501 -> 0 allocs/call. Scratch A/B (P3
+`59f747a2` vs this, 5-sample min, interleaved, forced VM): `caps9_1000`
+16.1k -> 12.5k ns/iter (-23%), `wide_1000` 108.6k -> 86.2k (-21%),
+`ab_on_a_100k` 7.54M -> 7.36M (-2.4%); auto mode flat within layout noise (the
+rows there are scan-plan or AST).
+
 ### P2. Replace the per-character predicate mutex with a resolved class at compile time
 
 **Problem:** D, above. `predicate_ranges` locks a global `Mutex` per character
