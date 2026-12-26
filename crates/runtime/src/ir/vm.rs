@@ -3343,6 +3343,14 @@ impl Vm {
         (object_id as usize ^ name as usize) & (MEMBER_CELLS - 1)
     }
 
+    /// The live elements-protector epoch (`PROTOTYPE_EPOCH`): advanced by any
+    /// prototype link reassignment and any registered prototype's structural
+    /// mutation, so a chain cell recorded at the same epoch still describes
+    /// the receiver's current chain without walking it.
+    fn prototype_epoch() -> u64 {
+        crux::object::PROTOTYPE_EPOCH.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// The cached prototype-chain member read: returns the value when a
     /// chain cell validates — either the identity-keyed cell (Cut 23/2026-09-
     /// 01: receiver id/name/generation and every cached link's (id,
@@ -3381,24 +3389,37 @@ impl Vm {
             // generation-free, so a mismatched stamp need not miss.
             && (cell.generation == object.generation()
                 || Self::chain_shadow_free_without_generation(&object, name))
-            && let Some(value) = Self::chain_cell_read(
+        {
+            // Load the epoch only on a matched cell: a miss must not pay the
+            // atomic load.
+            let epoch = Self::prototype_epoch();
+            let links_fresh = cell.epoch == epoch;
+            if let Some(value) = Self::chain_cell_read(
                 agent,
                 &object,
                 name,
                 cell.slot,
                 cell.link_count,
                 cell.links,
-            )
-        {
-            return Some(value);
+                links_fresh,
+            ) {
+                // The links were validated (or proven unchanged by the epoch):
+                // re-stamp the cell so later reads take the epoch fast path.
+                if !links_fresh {
+                    agent.member_chain_cells[index].epoch = epoch;
+                }
+                return Some(value);
+            }
         }
         // (b) Map-keyed (Cut 75): a per-iteration-fresh receiver never hits
         // the identity cell, so every read pays the full [[Get]]. Any
         // receiver whose CURRENT map matches the recorded map id SHARES the
         // recorded resolution when it does not own `name` (re-checked per
-        // hit with `has_own_property_atom` — authoritative for both the
-        // deferred map-field state and the materialized vector state, so a
-        // vector-only or accessor-converted own `name` cannot be masked).
+        // hit with `has_own_property_atom` — authoritative for the materialized
+        // vector state, so a vector-only or accessor-converted own `name`
+        // cannot be masked; a deferred receiver's own keys are exactly its
+        // map descriptors, and the cell was recorded only for a map that does
+        // not describe `name`, so its absence is already proven).
         // A structural change since the record either transitions the map
         // (id mismatch), adds an own `name` (the re-check misses), or drops
         // the object to dictionary mode (map None) — all miss.
@@ -3407,67 +3428,79 @@ impl Vm {
         let cell = &agent.member_chain_map_cells[map_index];
         if cell.id == map.id()
             && cell.name == name
-            && !object.has_own_property_atom(name)
-            && let Some(value) =
-                Self::chain_cell_read(agent, &object, name, cell.slot, cell.link_count, cell.links)
+            && (object.props_deferred.get() || !object.has_own_property_atom(name))
         {
-            // Warm the IDENTITY cell for this receiver as well. A compiled read
-            // only probes the identity table, and this arm is the only thing
-            // that resolves a receiver whose own identity cell is cold (a fresh
-            // instance, or a later run whose map cell is already warm) — so
-            // without this record every subsequent read of this receiver pays
-            // the full [[Get]] again: the arm serves it, `resolve_chain_cell`
-            // is never reached, and the machine probe declines forever. The
-            // record is exact: `chain_cell_read` just validated the links
-            // against THIS receiver's live chain and re-read the value, and the
-            // own-`name` absence was just re-checked.
-            //
-            // Only written when a compiled tier can use it, and only for a
-            // receiver the machine probe will accept:
-            //
-            // - no JIT hook means no machine reader at all (a `--jitless`
-            //   run), where the write is pure cost: the interpreter's own
-            //   identity arm saves only a `has_own_property_atom` scan, less
-            //   than the 64-byte store (measured: `set_churn` +10%, `push_pop`
-            //   +9% in `--jitless` with an unconditional write);
-            // The record carries the receiver's generation, and the compiled
-            // probe re-validates it (`generation == cell.generation ||
-            // named_version == 0`), so a later own-property change — including
-            // one that adds a shadowing own `name` — invalidates it and falls
-            // back here, which re-warms at the new generation. Gating on
-            // `named_version == 0` left every vector-backed receiver with named
-            // properties (the common instance shape) with a permanently cold
-            // identity cell, so each prototype read paid the helper.
-            //
-            // An Array / TypedArray receiver is skipped for the same reason
-            // every compiled probe declines it up front (`array_dense`/
-            // `typed_array` set, so an identity record could never validate).
-            if agent.jit_hook.is_some()
-                && !matches!(
-                    object.kind,
-                    crux::object::ObjectKind::Array(_)
-                        | crux::object::ObjectKind::IntegerIndexed(_)
-                )
-            {
-                // Write the identity cell in place, field by field, from a
-                // disjoint borrow of the map cell. Building a
-                // `MemberChainCell` temporary and assigning it whole stores
-                // `links` at unaligned offsets in the temporary and then
-                // reloads it aligned (a store-forwarding stall on this hot
-                // path); the field-wise write copies `links` straight from
-                // the map cell. The layout stays `#[repr(C)]` with this
-                // field order — the compiled probe reads fixed offsets.
-                let recorded = &agent.member_chain_map_cells[map_index];
-                let cell =
-                    &mut agent.member_chain_cells[Self::member_chain_index(object.id(), name)];
-                cell.id = object.id();
-                cell.name = name;
-                cell.generation = object.generation();
-                cell.slot = recorded.slot;
-                cell.link_count = recorded.link_count;
-                cell.links = recorded.links;
+            let cell_slot = cell.slot;
+            let cell_link_count = cell.link_count;
+            let cell_links = cell.links;
+            if let Some(value) = Self::chain_cell_read(
+                agent,
+                &object,
+                name,
+                cell_slot,
+                cell_link_count,
+                cell_links,
+                false,
+            ) {
+                // Warm the IDENTITY cell for this receiver as well. A compiled read
+                // only probes the identity table, and this arm is the only thing
+                // that resolves a receiver whose own identity cell is cold (a fresh
+                // instance, or a later run whose map cell is already warm) — so
+                // without this record every subsequent read of this receiver pays
+                // the full [[Get]] again: the arm serves it, `resolve_chain_cell`
+                // is never reached, and the machine probe declines forever. The
+                // record is exact: `chain_cell_read` just validated the links
+                // against THIS receiver's live chain and re-read the value, and the
+                // own-`name` absence was just re-checked.
+                //
+                // Only written when a compiled tier can use it, and only for a
+                // receiver the machine probe will accept:
+                //
+                // - no JIT hook means no machine reader at all (a `--jitless`
+                //   run), where the write is pure cost: the interpreter's own
+                //   identity arm saves only a `has_own_property_atom` scan, less
+                //   than the 64-byte store (measured: `set_churn` +10%, `push_pop`
+                //   +9% in `--jitless` with an unconditional write);
+                // The record carries the receiver's generation, and the compiled
+                // probe re-validates it (`generation == cell.generation ||
+                // named_version == 0`), so a later own-property change — including
+                // one that adds a shadowing own `name` — invalidates it and falls
+                // back here, which re-warms at the new generation. Gating on
+                // `named_version == 0` left every vector-backed receiver with named
+                // properties (the common instance shape) with a permanently cold
+                // identity cell, so each prototype read paid the helper.
+                //
+                // An Array / TypedArray receiver is skipped for the same reason
+                // every compiled probe declines it up front (`array_dense`/
+                // `typed_array` set, so an identity record could never validate).
+                if agent.jit_hook.is_some()
+                    && !matches!(
+                        object.kind,
+                        crux::object::ObjectKind::Array(_)
+                            | crux::object::ObjectKind::IntegerIndexed(_)
+                    )
+                {
+                    // Write the identity cell in place, field by field, from a
+                    // disjoint borrow of the map cell. Building a
+                    // `MemberChainCell` temporary and assigning it whole stores
+                    // `links` at unaligned offsets in the temporary and then
+                    // reloads it aligned (a store-forwarding stall on this hot
+                    // path); the field-wise write copies `links` straight from
+                    // the map cell. The layout stays `#[repr(C)]` with this
+                    // field order — the compiled probe reads fixed offsets.
+                    let recorded = &agent.member_chain_map_cells[map_index];
+                    let cell =
+                        &mut agent.member_chain_cells[Self::member_chain_index(object.id(), name)];
+                    cell.id = object.id();
+                    cell.name = name;
+                    cell.generation = object.generation();
+                    cell.slot = recorded.slot;
+                    cell.link_count = recorded.link_count;
+                    cell.links = recorded.links;
+                    cell.epoch = Self::prototype_epoch();
+                }
+                return Some(value);
             }
-            return Some(value);
         }
         None
     }
@@ -3478,43 +3511,63 @@ impl Vm {
     /// anywhere bumps one and misses), then re-read the found property LIVE
     /// (the found link's member value cell when warm, else the recorded
     /// vector slot — the slot is stable while the link's generation is
-    /// unchanged, which the walk just validated). `None` on any validation
-    /// miss.
+    /// unchanged, which the walk just validated). `links_fresh` means the
+    /// caller proved the cell's recorded links are still current (an
+    /// identity-keyed cell whose prototype epoch is unchanged): the walk is
+    /// skipped unless the derived value cell is cold (the walk then recovers
+    /// the found link's handle for the vector re-read). A map-keyed cell is
+    /// shared across receivers by shape id, and the map does not pin
+    /// `[[Prototype]]`, so it always walks. `None` on any validation miss.
     fn chain_cell_read(
         agent: &mut Agent,
         object: &Handle<crux::object::JsObject>,
         name: crux::AtomId,
-        slot: usize,
+        slot: u32,
         link_count: u8,
         links: [(u64, u32); 2],
+        links_fresh: bool,
     ) -> Option<Value> {
+        let count = link_count as usize;
+        if count == 0 || count > links.len() {
+            return None;
+        }
+        let (found_id, found_gen) = links[count - 1];
+        // The epoch fast path: the recorded links are still current, so the
+        // found link's (id, generation) is too — re-read its live value with
+        // no prototype walk.
+        if links_fresh
+            && let Some(value) = Self::chain_value_cell_get(agent, name, found_id, found_gen)
+        {
+            return Some(value);
+        }
         let mut link = object.get_prototype_of().ok().flatten();
-        let mut found: Option<Handle<crux::object::JsObject>> = None;
-        for (expected_id, expected_gen) in links.iter().take(link_count as usize) {
+        let mut found_link: Option<Handle<crux::object::JsObject>> = None;
+        for (index, (expected_id, expected_gen)) in links.iter().take(count).enumerate() {
             let current = link?;
             if current.id() != *expected_id || current.generation() != *expected_gen {
                 return None;
             }
-            found = Some(current);
-            link = current.get_prototype_of().ok().flatten();
+            found_link = Some(current);
+            // The last link's prototype is never consulted: the probe stops at
+            // the link holding the property.
+            if index + 1 < count {
+                link = current.get_prototype_of().ok().flatten();
+            }
         }
-        let found_link = found?;
+        let found_link = found_link?;
         // The live re-read: the found link's member value cell, when warm,
         // IS the current value (every warm L1a store fronts it, every
         // structural change bumps past it). Otherwise read the recorded
         // vector slot directly — the slot is stable while the link's
         // generation is unchanged, which the walk just validated.
-        let vindex = Self::member_value_cell_index(found_link.id(), name);
-        let vcell = agent.roots.member_value_cells[vindex].get();
-        if vcell.id == found_link.id()
-            && vcell.name == name
-            && vcell.generation == found_link.generation()
+        if !links_fresh
+            && let Some(value) = Self::chain_value_cell_get(agent, name, found_id, found_gen)
         {
-            return Some(vcell.value);
+            return Some(value);
         }
         let key = PropertyKey::String(name);
         let props = found_link.properties.borrow();
-        let (stored, property) = props.get(slot)?;
+        let (stored, property) = props.get(slot as usize)?;
         if *stored != key {
             return None;
         }
@@ -3530,13 +3583,32 @@ impl Vm {
         // (`Agent::clear_derived_caches`), and without this the compiled
         // chain probe would miss on every iteration for the rest of the run
         // (the helper serves the read but never re-fronts the cell).
-        agent.roots.member_value_cells[vindex].set(MemberValueCell {
-            id: found_link.id(),
-            name,
-            generation: found_link.generation(),
-            value,
-        });
+        agent.roots.member_value_cells[Self::member_value_cell_index(found_id, name)].set(
+            MemberValueCell {
+                id: found_id,
+                name,
+                generation: found_gen,
+                value,
+            },
+        );
         Some(value)
+    }
+
+    /// The derived value-cell re-read of a chain resolution's found link: the
+    /// cell must hold the recorded (validated) `(link id, name, generation)`.
+    fn chain_value_cell_get(
+        agent: &Agent,
+        name: crux::AtomId,
+        found_id: u64,
+        found_gen: u32,
+    ) -> Option<Value> {
+        let vcell =
+            agent.roots.member_value_cells[Self::member_value_cell_index(found_id, name)].get();
+        if vcell.id == found_id && vcell.name == name && vcell.generation == found_gen {
+            Some(vcell.value)
+        } else {
+            None
+        }
     }
 
     /// Whether an own `name` on `object` is ruled out WITHOUT the object's
@@ -3585,6 +3657,10 @@ impl Vm {
         let Some(object) = Self::chain_object(object) else {
             return;
         };
+        // Load the epoch before the walk: a later epoch proves every recorded
+        // link is still current, while an epoch that moved during the walk
+        // only forces the next read to re-validate.
+        let epoch = Self::prototype_epoch();
         let key = PropertyKey::String(name);
         // An Integer-Indexed exotic intercepts every canonical numeric index
         // key — valid (`"0"`) or invalid (`"1.5"`) — and reads it from the
@@ -3614,6 +3690,12 @@ impl Vm {
             links[count] = (current.id(), current.generation());
             count += 1;
             if let Some(slot) = current.property_slot(&key) {
+                // The chain cell stores the vector slot as a `u32`; a slot
+                // beyond that bound is unrecordable (the full Get already
+                // produced the value).
+                let Ok(recorded_slot) = u32::try_from(slot) else {
+                    return;
+                };
                 let props = current.properties.borrow();
                 match props
                     .get(slot)
@@ -3630,8 +3712,9 @@ impl Vm {
                             id: object.id(),
                             name,
                             generation: object.generation(),
-                            slot,
+                            slot: recorded_slot,
                             link_count: count as u8,
+                            epoch,
                             links,
                         };
                         // Cut 75: also record the MAP-keyed chain cell so
@@ -3663,8 +3746,9 @@ impl Vm {
                                 id: map.id(),
                                 name,
                                 generation: object.generation(),
-                                slot,
+                                slot: recorded_slot,
                                 link_count: count as u8,
+                                epoch,
                                 links,
                             };
                         }

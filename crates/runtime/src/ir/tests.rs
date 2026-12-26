@@ -397,6 +397,107 @@ fn an_own_value_cell_serves_the_read_before_the_chain_probe() {
     );
 }
 
+#[test]
+fn a_chain_cell_epoch_fast_path_revalidates_and_re_reads_live() {
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    let value = agent
+        .run_script("(function () { function P() {} P.prototype.m = 1; return new P(); })()")
+        .expect("the prototype-chain script");
+    let name = crux::intern_utf8("m");
+    let vm = Vm::new(crate::env::new_declarative_environment(None), false);
+    assert_eq!(
+        vm.get_member_name(&mut agent, value, name)
+            .expect("the first chain read"),
+        Value::Number(1.0)
+    );
+    let ValueKind::Object(receiver) = value.kind() else {
+        panic!("the script returns the instance");
+    };
+    let proto = receiver
+        .get_prototype_of()
+        .expect("the prototype query")
+        .expect("P.prototype");
+    let map_id = receiver.map.get().expect("the instance map").id();
+    let recorded_epoch =
+        agent.member_chain_map_cells[Vm::member_map_cell_index(map_id, name)].epoch;
+    assert_ne!(
+        recorded_epoch, 0,
+        "the map-keyed chain cell records the live prototype epoch"
+    );
+    // While the epoch is unchanged the probe serves the derived value cell
+    // without walking the chain.
+    assert_eq!(
+        Vm::member_chain_get(&mut agent, &value, name),
+        Some(Value::Number(1.0))
+    );
+
+    // A structural change on the registered prototype advances the epoch; the
+    // stale resolution must not serve the pre-write value.
+    let epoch_before = crux::object::PROTOTYPE_EPOCH.load(std::sync::atomic::Ordering::Relaxed);
+    proto
+        .set_key(
+            &crux::property::PropertyKey::String(name),
+            Value::Number(2.0),
+            true,
+        )
+        .expect("the prototype store");
+    assert!(
+        crux::object::PROTOTYPE_EPOCH.load(std::sync::atomic::Ordering::Relaxed) > epoch_before,
+        "a registered prototype's own-property change advances the epoch"
+    );
+    assert_eq!(
+        vm.get_member_name(&mut agent, value, name)
+            .expect("the post-mutation chain read"),
+        Value::Number(2.0),
+        "the stale chain resolution is re-validated and observes the new value"
+    );
+
+    // The re-resolution re-stamped the epoch. A cold derived value cell still
+    // serves the read through the recorded vector slot and re-warms the cell.
+    let vindex = Vm::member_value_cell_index(proto.id(), name);
+    agent.roots.member_value_cells[vindex].set(MemberValueCell::empty());
+    assert_eq!(
+        Vm::member_chain_get(&mut agent, &value, name),
+        Some(Value::Number(2.0)),
+        "a cold value cell falls through to the recorded slot"
+    );
+    let vcell = agent.roots.member_value_cells[vindex].get();
+    assert_eq!(
+        (vcell.id, vcell.name, vcell.generation),
+        (proto.id(), name, proto.generation()),
+        "the slot re-read re-warms the derived value cell"
+    );
+}
+
+#[test]
+fn a_map_keyed_chain_cell_validates_the_receiver_prototype() {
+    // Two objects on the same map can have different [[Prototype]]s
+    // (`setPrototypeOf` does not change the map): the map-keyed chain cell
+    // is shared by shape id, so it must still check that the receiver's
+    // direct prototype is the recorded link before the epoch path serves it.
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    let result = agent
+        .run_script(
+            "(function () {
+                 function make() { return { x: 1 }; }
+                 var a = make();
+                 var b = make();
+                 Object.setPrototypeOf(a, { m: 11 });
+                 Object.setPrototypeOf(b, { m: 22 });
+                 var x = a.m;
+                 return b.m + x * 100;
+             })()",
+        )
+        .expect("the shared-map prototype script");
+    assert_eq!(
+        result.as_number(),
+        Some(1122.0),
+        "two same-map receivers with different prototypes must not share a chain resolution"
+    );
+}
+
 /// A host class whose reads are all the engine's ordinary internal method,
 /// which is the first read-caching level.
 #[derive(Debug)]

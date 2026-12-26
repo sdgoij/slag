@@ -402,21 +402,35 @@ pub(crate) struct MemberMapWriteCell {
 /// write to the found link's own property — a warm store that must not
 /// bump the link's generation under the L1c record discipline — is always
 /// observed (the slot is stable while the link's generation is unchanged,
-/// which the walk validates). All-scalar; no trace edges.
+/// which the walk validates). `epoch` is the `PROTOTYPE_EPOCH` at which the
+/// links were last validated: while it still matches the live epoch no
+/// prototype link was reassigned and no registered prototype had a
+/// structural change, so the recorded links are still current and the
+/// interpreter skips the walk (it still re-reads the value live). All-scalar;
+/// no trace edges.
+/// Field order is load-bearing: `link_count` then `epoch` fill the 4-byte
+/// gap before `links`, keeping `links` at offset 32 and the whole cell at
+/// exactly 64 bytes (one cache line). `slot` is the found property's vector
+/// slot (a `u32`, refused when it would overflow — a vector never approaches
+/// that bound).
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct MemberChainCell {
     pub id: u64,
     pub name: crux::AtomId,
     pub generation: u32,
-    pub slot: usize,
+    pub slot: u32,
     pub link_count: u8,
+    pub epoch: u64,
     pub links: [(u64, u32); 2],
 }
 
+const _: () = assert!(std::mem::size_of::<MemberChainCell>() == 64);
+
 impl MemberChainCell {
     /// An empty cell: map ids start at 1, so 0 never matches the compiled
-    /// probe's live map id.
+    /// probe's live map id, and the prototype epoch starts at 1, so 0 never
+    /// matches a live epoch either.
     pub(crate) const fn empty() -> Self {
         Self {
             id: 0,
@@ -424,6 +438,7 @@ impl MemberChainCell {
             generation: 0,
             slot: 0,
             link_count: 0,
+            epoch: 0,
             links: [(0, 0); 2],
         }
     }
