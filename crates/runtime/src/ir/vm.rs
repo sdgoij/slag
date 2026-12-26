@@ -833,6 +833,14 @@ impl Trace for SlotRun {
 /// pending-control snapshots, parked builders/control state, pauses, scope
 /// disposal). Keeping the whole set behind one optional box lets [`Vm::reset`]
 /// drop it with one store instead of clearing a dozen vectors on every run.
+/// A box that becomes empty after a save/restore pair is retained only when
+/// the restore was made by the interpreter same-stack call
+/// ([`Vm::cold_retain`], set in [`Vm::pop_inline_call`]), so that path reuses
+/// both the box and its `saved_control` buffer; the compiled lanes and nested
+/// runs leave the flag false and drop an emptied box (a retained empty box
+/// costs extra hot-path touches there). [`Vm::reset`] still drops it and
+/// [`Vm::clear_control_state`] still drops an empty box on the control-free
+/// path.
 #[derive(Debug, Default)]
 pub(crate) struct VmCold {
     pub(crate) pending_saves: Vec<(usize, usize, Option<PendingControl>)>,
@@ -1119,8 +1127,22 @@ pub struct Vm {
     /// It persists across a withdrawn (non-self) call for the same reason the
     /// frames do: activations nest LIFO.
     reg_self_pcs: Vec<u32>,
-    /// Cold per-activation state (see [`VmCold`]), allocated only when used.
+    /// Cold per-activation state (see [`VmCold`]), allocated when first used
+    /// and retained across a save/restore pair when [`Vm::cold_retain`] asks
+    /// for it (the interpreter same-stack call); compiled lanes and nested runs
+    /// drop an emptied box.
     cold: Option<Box<VmCold>>,
+    /// Whether [`Vm::restore_control_state`] keeps an emptied `Vm::cold` box
+    /// for reuse. Set only by the interpreter same-stack call
+    /// ([`Vm::pop_inline_call`]) just before its restore, because that path
+    /// repeats the save/restore pair and reuses the cold box plus its
+    /// `saved_control` buffer; the compiled lanes and nested runs leave it
+    /// false and drop an emptied box. It lives on `Vm` rather than in
+    /// `VmScratch` so `save_scratch_init` stays byte-identical to HEAD (an
+    /// extra scratch field store or parameter cost every compiled-lane call).
+    /// Read and cleared by [`Vm::restore_control_state`], and reset by
+    /// [`Vm::reset`].
+    cold_retain: bool,
     /// The payload of a cold step family's rare [`ColdFlow::Outcome`] answer.
     /// Written at the end of the cold call and taken by the dispatch loop
     /// immediately after it returns, with no allocation in between, so it is
@@ -1422,6 +1444,7 @@ impl Vm {
             inline_calls: Vec::new(),
             reg_self_pcs: Vec::new(),
             cold: None,
+            cold_retain: false,
             cold_outcome: None,
             cold_error: None,
             nested_floor: None,
@@ -1611,6 +1634,9 @@ impl Vm {
 
     /// Push the caller's per-activation control state onto `saved_control` and
     /// take it off the live stacks (the cold C1c path; see `has_control_state`).
+    /// Reuses the cold box and `saved_control` capacity retained by the
+    /// previous [`restore_control_state`](Self::restore_control_state) when
+    /// [`Vm::cold_retain`] kept it; otherwise it allocates.
     #[cold]
     #[inline(never)]
     fn save_control_state(&mut self) {
@@ -1731,7 +1757,15 @@ impl Vm {
     }
 
     /// Pop the caller's saved control state and put it back on the live stacks
-    /// (the cold C1c path; see `save_control_state`).
+    /// (the cold C1c path; see `save_control_state`). When [`Vm::cold_retain`]
+    /// is set (by `pop_inline_call` on the interpreter same-stack path) the
+    /// cold box is kept even if the restored state leaves it empty, so the box
+    /// and its `saved_control` buffer are reused by the next save/restore pair;
+    /// the flag is taken here so a later restore drops an emptied box. The
+    /// compiled lanes and nested runs never set it and drop an emptied box so
+    /// their hot sites short-circuit on `None`. An empty retained box still
+    /// reads as control-free ([`Self::is_control_free`]), and [`Vm::reset`]
+    /// drops it on the next pooled run.
     #[cold]
     #[inline(never)]
     fn restore_control_state(&mut self) {
@@ -1767,7 +1801,12 @@ impl Vm {
         self.completion_stack = control.completion_stack;
         self.list_stack = control.list_stack;
         self.env_stack = control.env_stack;
-        self.cold = if cold.is_empty() { None } else { Some(cold) };
+        let retain = std::mem::take(&mut self.cold_retain);
+        self.cold = if cold.is_empty() && !retain {
+            None
+        } else {
+            Some(cold)
+        };
     }
 
     /// Reset a pooled Vm for a new run (the per-call reuse): the Vec
@@ -1783,6 +1822,7 @@ impl Vm {
         // One drop instead of clearing every cold vector: a pooled Vm starts
         // with no cold state at all.
         self.cold = None;
+        self.cold_retain = false;
         self.cold_outcome = None;
         self.cold_error = None;
         self.ip = 0;
@@ -5881,7 +5921,14 @@ impl Vm {
         self.leaf_frame_base = leaf_frame_base;
         self.leaf_frame_offset = leaf_frame_offset;
         agent.field_initializer_depth = field_initializer_depth;
-        if !control_saved {
+        if control_saved {
+            // The interpreter same-stack call repeats this save/restore pair
+            // and reuses the cold box + `saved_control` buffer, so keep an
+            // emptied `VmCold` on this restore. `restore_scratch` only reaches
+            // `restore_control_state` when `control_saved` is true, and that
+            // call takes (clears) the flag.
+            self.cold_retain = true;
+        } else {
             // The caller held no control state at entry, so clearing whatever
             // the callee left (a `list_stack` entry from a `return` that
             // skipped its block's `ListEnd`) restores it exactly.
@@ -15984,6 +16031,11 @@ mod cold_state_tests {
             std::mem::size_of::<VmCold>() >= 9 * std::mem::size_of::<Vec<Value>>(),
             "VmCold must carry the moved vectors out of line"
         );
+        assert_eq!(
+            std::mem::size_of::<VmScratch>(),
+            120,
+            "VmScratch stays at its 120-byte HEAD layout"
+        );
     }
 
     #[test]
@@ -16019,6 +16071,90 @@ mod cold_state_tests {
         agent.return_vm(pooled);
         let restored = agent.take_vm(env, false);
         assert!(restored.cold.is_none(), "a returned pooled Vm is cold-free");
+    }
+
+    #[test]
+    fn restore_control_state_retains_the_cold_box_for_reuse() {
+        let mut vm = Vm::new(new_declarative_environment(None), false);
+        assert!(vm.cold.is_none(), "a fresh Vm starts cold-free");
+        // A shallow caller state (one active statement-list entry, env stack at
+        // base) leaves the restored VmCold empty. The interpreter same-stack
+        // call saves with `full = true` (the caller is not control-free) and
+        // `pop_inline_call` sets `Vm::cold_retain = true` before restoring, so
+        // the box and its saved_control buffer are kept for the next pair.
+        vm.list_stack.push((Value::Undefined, false));
+        let mut slot = std::mem::MaybeUninit::<VmScratch>::uninit();
+        vm.save_scratch_init(&mut slot, true, false);
+        {
+            // SAFETY: `save_scratch_init` initialized the slot above.
+            let scratch = unsafe { slot.assume_init_ref() };
+            vm.cold_retain = true;
+            vm.restore_scratch(scratch);
+        }
+        assert!(!vm.cold_retain, "restore must consume the retain flag");
+        let first_cap = {
+            let cold = vm
+                .cold
+                .as_ref()
+                .expect("restore must retain the cold box for reuse");
+            assert!(cold.is_empty(), "the restored cold state is empty");
+            let cap = cold.saved_control.capacity();
+            assert!(cap >= 1, "the saved_control buffer must be kept");
+            cap
+        };
+        assert_eq!(vm.list_stack.len(), 1, "the list_stack entry is restored");
+        assert_eq!(vm.list_stack[0].0.kind(), ValueKind::Undefined);
+        vm.list_stack.clear();
+        assert!(
+            vm.is_control_free(),
+            "an empty retained cold box still reads as control-free"
+        );
+
+        // A second retain pair reuses the box and its buffer: no realloc.
+        let box_ptr = vm.cold.as_deref().unwrap() as *const VmCold;
+        vm.list_stack.push((Value::Undefined, false));
+        let mut slot = std::mem::MaybeUninit::<VmScratch>::uninit();
+        vm.save_scratch_init(&mut slot, true, false);
+        {
+            // SAFETY: `save_scratch_init` initialized the slot above.
+            let scratch = unsafe { slot.assume_init_ref() };
+            vm.cold_retain = true;
+            vm.restore_scratch(scratch);
+        }
+        let cold = vm.cold.as_deref().expect("the cold box is still retained");
+        assert_eq!(
+            cold as *const VmCold, box_ptr,
+            "the same cold box is reused (no reallocation)"
+        );
+        assert_eq!(
+            cold.saved_control.capacity(),
+            first_cap,
+            "the saved_control capacity is reused on the next pair"
+        );
+        assert!(cold.is_empty());
+        assert_eq!(vm.list_stack.len(), 1, "the list_stack entry is restored");
+        vm.list_stack.clear();
+        assert!(vm.is_control_free());
+
+        // Compiled lanes and nested runs leave `cold_retain = false`: an
+        // emptied box is dropped so their hot sites keep short-circuiting on
+        // `None`.
+        vm.list_stack.push((Value::Undefined, false));
+        let mut slot = std::mem::MaybeUninit::<VmScratch>::uninit();
+        vm.save_scratch_init(&mut slot, true, false);
+        {
+            // SAFETY: `save_scratch_init` initialized the slot above.
+            let scratch = unsafe { slot.assume_init_ref() };
+            assert!(!vm.cold_retain, "the default must be false");
+            vm.restore_scratch(scratch);
+        }
+        assert!(
+            vm.cold.is_none(),
+            "cold_retain = false must drop the empty cold box"
+        );
+        assert_eq!(vm.list_stack.len(), 1, "the list_stack entry is restored");
+        vm.list_stack.clear();
+        assert!(vm.is_control_free());
     }
 
     #[test]
