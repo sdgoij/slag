@@ -5683,10 +5683,8 @@ impl Vm {
                 None => old_env,
             }
         };
-        agent
-            .roots
-            .execution_context_stack
-            .push(crate::context::ExecutionContext {
+        agent.roots.execution_context_stack.push_in_place(|slot| {
+            slot.write(crate::context::ExecutionContext {
                 function: Some(callee),
                 realm,
                 script_or_module: None,
@@ -5698,13 +5696,35 @@ impl Vm {
                 arguments_object: Default::default(),
                 position: None,
             });
+        });
         let base = self.stack.len();
         // A control-free caller (the common case) needs only the shallow save
         // plus a clear on exit; the callee is gated to leave nothing on the
         // semantically scanned stacks.
         let control_free = self.is_control_free();
-        let mut scratch = std::mem::MaybeUninit::<VmScratch>::uninit();
-        self.save_scratch_init(&mut scratch, !control_free, true);
+        // Reserve the frame slot up front and write the scratch and the
+        // remaining fields into it directly, instead of staging a ~260-byte
+        // `InlineCallFrame` on the Rust stack and moving it into the Vec.
+        // `reserve` runs before `save_scratch_init` so its allocation happens
+        // while the `Vm` is still untouched; `save_scratch_init` does not touch
+        // `inline_calls`, so the slot pointer stays valid across the call.
+        self.inline_calls.reserve(1);
+        let frame_len = self.inline_calls.len();
+        // SAFETY: `reserve(1)` above reserved `frame_len + 1` slots, so
+        // `frame_len` is within the allocation.
+        let frame_slot: *mut InlineCallFrame =
+            unsafe { self.inline_calls.as_mut_ptr().add(frame_len) };
+        // SAFETY: `reserve(1)` guarantees the spare slot at `frame_len`, and
+        // `MaybeUninit<VmScratch>` is `repr(transparent)` over the slot's
+        // uninitialized `scratch` field, so the `&mut MaybeUninit` is valid.
+        self.save_scratch_init(
+            unsafe {
+                &mut *(std::ptr::addr_of_mut!((*frame_slot).scratch)
+                    as *mut std::mem::MaybeUninit<VmScratch>)
+            },
+            !control_free,
+            true,
+        );
         // Carve the callee's frame above the call site — the leaf/nested lane's
         // layout, so the callee's frame slots are a flat `vm.stack` segment.
         // Every slot is written, so the frame is pushed rather than resized
@@ -5725,24 +5745,54 @@ impl Vm {
         }
         let caller_call_args =
             (!self.call_args.is_empty()).then(|| std::mem::take(&mut self.call_args));
-        self.inline_calls.push(InlineCallFrame {
-            // SAFETY: `save_scratch_init` initialized the slot above.
-            scratch: unsafe { scratch.assume_init() },
-            lexical_env: self.lexical_env,
-            body_context: self.body_context,
-            current_function: self.current_function,
-            current_new_target: self.current_new_target,
-            strict: self.strict,
-            call_args: caller_call_args,
-            nested_frame: self.nested_frame,
-            leaf_frame_base: self.leaf_frame_base,
-            leaf_frame_offset: self.leaf_frame_offset,
-            field_initializer_depth: agent.field_initializer_depth,
-            arg_start,
-            below,
-            caller,
-            in_loop_self: false,
-        });
+        // SAFETY: `frame_slot` still points at the reserved spare slot;
+        // `save_scratch_init` initialized `scratch` in place and the writes
+        // below initialize every remaining field before `set_len` publishes the
+        // frame. No write can panic, and each field is written once.
+        unsafe {
+            std::ptr::write(
+                std::ptr::addr_of_mut!((*frame_slot).lexical_env),
+                self.lexical_env,
+            );
+            std::ptr::write(
+                std::ptr::addr_of_mut!((*frame_slot).body_context),
+                self.body_context,
+            );
+            std::ptr::write(
+                std::ptr::addr_of_mut!((*frame_slot).current_function),
+                self.current_function,
+            );
+            std::ptr::write(
+                std::ptr::addr_of_mut!((*frame_slot).current_new_target),
+                self.current_new_target,
+            );
+            std::ptr::write(std::ptr::addr_of_mut!((*frame_slot).strict), self.strict);
+            std::ptr::write(
+                std::ptr::addr_of_mut!((*frame_slot).call_args),
+                caller_call_args,
+            );
+            std::ptr::write(
+                std::ptr::addr_of_mut!((*frame_slot).nested_frame),
+                self.nested_frame,
+            );
+            std::ptr::write(
+                std::ptr::addr_of_mut!((*frame_slot).leaf_frame_base),
+                self.leaf_frame_base,
+            );
+            std::ptr::write(
+                std::ptr::addr_of_mut!((*frame_slot).leaf_frame_offset),
+                self.leaf_frame_offset,
+            );
+            std::ptr::write(
+                std::ptr::addr_of_mut!((*frame_slot).field_initializer_depth),
+                agent.field_initializer_depth,
+            );
+            std::ptr::write(std::ptr::addr_of_mut!((*frame_slot).arg_start), arg_start);
+            std::ptr::write(std::ptr::addr_of_mut!((*frame_slot).below), below);
+            std::ptr::write(std::ptr::addr_of_mut!((*frame_slot).caller), caller);
+            std::ptr::write(std::ptr::addr_of_mut!((*frame_slot).in_loop_self), false);
+            self.inline_calls.set_len(frame_len + 1);
+        }
         self.leaf_frame_base = Some(base);
         self.leaf_frame_offset = 0;
         self.nested_frame = None;
@@ -5772,26 +5822,47 @@ impl Vm {
         agent: &mut Agent,
         result: Option<Value>,
     ) -> Option<std::rc::Rc<CompiledBody>> {
-        let InlineCallFrame {
-            scratch,
+        let Some(top) = self.inline_calls.len().checked_sub(1) else {
+            panic!("a same-stack frame is pushed before it is popped");
+        };
+        // SAFETY: `top` is the last initialized element (`len` is nonzero).
+        let frame = unsafe { self.inline_calls.as_mut_ptr().add(top) };
+        // SAFETY: the top slot is initialized; the `Copy` fields below are read
+        // by value, `scratch` is borrowed only by `restore_scratch` while the
+        // slot is still in the Vec, and `call_args`/`caller` are moved out with
+        // `ptr::read` immediately before `set_len` retires the slot without
+        // dropping it (every other field is `Copy` and has no destructor).
+        let (
             lexical_env,
             body_context,
             current_function,
             current_new_target,
             strict,
-            call_args,
             nested_frame,
             leaf_frame_base,
             leaf_frame_offset,
             field_initializer_depth,
             arg_start,
             below,
-            caller,
             in_loop_self,
-        } = self
-            .inline_calls
-            .pop()
-            .expect("a same-stack frame is pushed before it is popped");
+            control_saved,
+        ) = unsafe {
+            (
+                (*frame).lexical_env,
+                (*frame).body_context,
+                (*frame).current_function,
+                (*frame).current_new_target,
+                (*frame).strict,
+                (*frame).nested_frame,
+                (*frame).leaf_frame_base,
+                (*frame).leaf_frame_offset,
+                (*frame).field_initializer_depth,
+                (*frame).arg_start,
+                (*frame).below,
+                (*frame).in_loop_self,
+                (*frame).scratch.control_saved,
+            )
+        };
         if in_loop_self {
             // The register executor parked this frame's resume op on the pc
             // stack, not on the driver. Drop it here so every pop path (the
@@ -5799,7 +5870,6 @@ impl Vm {
             // step.
             self.reg_self_pcs.pop();
         }
-        let control_saved = scratch.control_saved;
         // The env fields go back first: `restore_scratch`'s `env_stack` reset
         // addresses the caller's `lexical_env`.
         self.lexical_env = lexical_env;
@@ -5807,12 +5877,6 @@ impl Vm {
         self.current_function = current_function;
         self.current_new_target = current_new_target;
         self.strict = strict;
-        match call_args {
-            Some(call_args) => self.call_args = call_args,
-            // The caller had none: drop whatever the callee's `arguments` slot
-            // left behind (the `Vec` is kept for reuse).
-            None => self.call_args.clear(),
-        }
         self.nested_frame = nested_frame;
         self.leaf_frame_base = leaf_frame_base;
         self.leaf_frame_offset = leaf_frame_offset;
@@ -5823,7 +5887,26 @@ impl Vm {
             // skipped its block's `ListEnd`) restores it exactly.
             self.clear_control_state();
         }
-        self.restore_scratch(&scratch);
+        // SAFETY: the slot is still live in `inline_calls` and
+        // `restore_scratch` only copies out the fields it needs, so the
+        // reference ends before the slot is retired below.
+        unsafe {
+            self.restore_scratch(&*std::ptr::addr_of!((*frame).scratch));
+        }
+        // Move out the two non-`Copy` fields, then retire the slot without
+        // dropping it: every other field is `Copy` and has no destructor.
+        let (call_args, caller) = unsafe {
+            let call_args = std::ptr::read(std::ptr::addr_of!((*frame).call_args));
+            let caller = std::ptr::read(std::ptr::addr_of!((*frame).caller));
+            self.inline_calls.set_len(top);
+            (call_args, caller)
+        };
+        match call_args {
+            Some(call_args) => self.call_args = call_args,
+            // The caller had none: drop whatever the callee's `arguments` slot
+            // left behind (the `Vec` is kept for reuse).
+            None => self.call_args.clear(),
+        }
         agent.roots.execution_context_stack.pop();
         if result.is_none() {
             // An abrupt callee exit abandons the caller's register program:
@@ -6283,10 +6366,8 @@ impl Vm {
                 Some(context) => context,
                 None => old_env,
             };
-        agent
-            .roots
-            .execution_context_stack
-            .push(crate::context::ExecutionContext {
+        agent.roots.execution_context_stack.push_in_place(|slot| {
+            slot.write(crate::context::ExecutionContext {
                 function: Some(Value::Function(function)),
                 realm,
                 script_or_module: None,
@@ -6298,6 +6379,7 @@ impl Vm {
                 arguments_object: Default::default(),
                 position: None,
             });
+        });
         // OrdinaryCallBindThis (spec 10.2.1.1), after the context push so the
         // slow sloppy coercion's global object resolves in the callee's realm
         // exactly as `ordinary_call` does. A primitive receiver needs boxing
@@ -6747,10 +6829,8 @@ impl Vm {
                 .ok()
                 .and_then(|context| context.source.clone())
         });
-        agent
-            .roots
-            .execution_context_stack
-            .push(crate::context::ExecutionContext {
+        agent.roots.execution_context_stack.push_in_place(|slot| {
+            slot.write(crate::context::ExecutionContext {
                 function: Some(function_value),
                 realm,
                 script_or_module,
@@ -6762,6 +6842,7 @@ impl Vm {
                 arguments_object: Default::default(),
                 position: None,
             });
+        });
         // Copy the arguments out of `self.stack` so the mutable Vm work below
         // does not overlap the borrow; the originals stay on the value stack
         // (rooted) for the duration.
@@ -7089,10 +7170,8 @@ impl Vm {
                     *callee,
                     false,
                 );
-                agent
-                    .roots
-                    .execution_context_stack
-                    .push(crate::context::ExecutionContext {
+                agent.roots.execution_context_stack.push_in_place(|slot| {
+                    slot.write(crate::context::ExecutionContext {
                         function: Some(function_value),
                         realm,
                         script_or_module: None,
@@ -7104,6 +7183,7 @@ impl Vm {
                         arguments_object: Default::default(),
                         position: None,
                     });
+                });
                 let result = (|| -> Result<Value, JsError> {
                     let super_ctor = crate::context::get_super_constructor(agent)?;
                     let this = crate::function::construct(agent, &super_ctor, args, callee)?;
@@ -7139,10 +7219,8 @@ impl Vm {
                     return Err(error);
                 }
             };
-            agent
-                .roots
-                .execution_context_stack
-                .push(crate::context::ExecutionContext {
+            agent.roots.execution_context_stack.push_in_place(|slot| {
+                slot.write(crate::context::ExecutionContext {
                     function: Some(function_value),
                     realm,
                     script_or_module: None,
@@ -7154,6 +7232,7 @@ impl Vm {
                     arguments_object: Default::default(),
                     position: None,
                 });
+            });
             let base = self.stack.len();
             let control_free = self.is_control_free();
             let mut scratch = std::mem::MaybeUninit::<VmScratch>::uninit();
@@ -7378,10 +7457,8 @@ impl Vm {
                 .ok()
                 .and_then(|context| context.source.clone())
         });
-        agent
-            .roots
-            .execution_context_stack
-            .push(crate::context::ExecutionContext {
+        agent.roots.execution_context_stack.push_in_place(|slot| {
+            slot.write(crate::context::ExecutionContext {
                 function: Some(function_value),
                 realm,
                 script_or_module,
@@ -7393,6 +7470,7 @@ impl Vm {
                 arguments_object: Default::default(),
                 position: None,
             });
+        });
         let result = (|| -> Result<Value, JsError> {
             if default_derived {
                 // spec 15.7.14 step 23 (derived branch): Construct the
@@ -12491,10 +12569,8 @@ impl Vm {
             };
             let context_function = Some(Value::Function(*function));
             agent.roots.execution_context_stack.pop();
-            agent
-                .roots
-                .execution_context_stack
-                .push(crate::context::ExecutionContext {
+            agent.roots.execution_context_stack.push_in_place(|slot| {
+                slot.write(crate::context::ExecutionContext {
                     function: context_function,
                     realm,
                     script_or_module: None,
@@ -12506,6 +12582,7 @@ impl Vm {
                     arguments_object: Default::default(),
                     position: None,
                 });
+            });
             let this_value = if scope.this_slot.is_some() {
                 Some(if strict {
                     this
@@ -12588,10 +12665,8 @@ impl Vm {
                 .ok()
                 .and_then(|context| context.source.clone())
         });
-        agent
-            .roots
-            .execution_context_stack
-            .push(crate::context::ExecutionContext {
+        agent.roots.execution_context_stack.push_in_place(|slot| {
+            slot.write(crate::context::ExecutionContext {
                 function: Some(function_value),
                 realm,
                 script_or_module,
@@ -12603,6 +12678,7 @@ impl Vm {
                 arguments_object: Default::default(),
                 position: None,
             });
+        });
         if this_mode != crate::function::ThisMode::Lexical {
             let this = if this_mode == crate::function::ThisMode::Sloppy {
                 match this.kind() {

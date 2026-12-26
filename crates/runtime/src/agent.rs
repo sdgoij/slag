@@ -478,13 +478,41 @@ impl ContextStack {
     }
 
     pub(crate) fn push(&self, context: ExecutionContext) {
+        self.push_in_place(|slot| {
+            slot.write(context);
+        });
+    }
+
+    /// Push a context written directly into the stack's spare slot.
+    ///
+    /// `init` must initialize the slot (with [`std::mem::MaybeUninit::write`])
+    /// and must not panic after writing: if it panics, nothing is committed and
+    /// the slot is never dropped.
+    pub(crate) fn push_in_place(
+        &self,
+        init: impl FnOnce(&mut std::mem::MaybeUninit<ExecutionContext>),
+    ) {
         // Objects created by the code this context runs belong to its realm, so
         // the realm the engine stamps them with follows the stack. The previous
         // value is saved rather than derived from the new top: the stack can be
         // empty underneath (a job), and `run_job` sets the ambient for that.
-        let previous = crux::object::set_current_realm(context.realm.signifier);
-        self.1.borrow_mut().push(previous);
-        self.0.borrow_mut().push(context);
+        let mut stack = self.0.borrow_mut();
+        let mut realms = self.1.borrow_mut();
+        stack.reserve(1);
+        let len = stack.len();
+        let slot = &mut stack.spare_capacity_mut()[0];
+        init(slot);
+        // SAFETY: `init` wrote the context into the spare slot above. Nothing
+        // between the write and `set_len` can panic (the realm stack push is
+        // the only fallible step, and a `Vec<u32>` push does not panic once the
+        // borrows are held), so an unwinding `init` leaves the slot
+        // uninitialized and uncommitted.
+        let signifier = unsafe { slot.assume_init_ref().realm.signifier };
+        let previous = crux::object::set_current_realm(signifier);
+        realms.push(previous);
+        // SAFETY: the slot at `len` was initialized by `init` and is within the
+        // capacity reserved above.
+        unsafe { stack.set_len(len + 1) };
     }
 
     pub(crate) fn pop(&self) -> Option<ExecutionContext> {

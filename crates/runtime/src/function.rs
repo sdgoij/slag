@@ -4203,21 +4203,23 @@ fn ordinary_call(
         let context_function = Some(Value::Function(*function));
         {
             let _p = phases::call_enter(phases::CALL_CONTEXT);
-            agent.roots.execution_context_stack.push(ExecutionContext {
-                function: context_function,
-                realm,
-                script_or_module: None,
-                // A certified body reads only the lexical environment (its
-                // certification rejects the `variable_environment` readers —
-                // Annex B function hoisting and direct eval), so both slots can
-                // share one clone.
-                lexical_environment: body_env,
-                variable_environment: body_env,
-                private_environment: None,
-                source: parse_text,
-                annex_b_hoistable: Default::default(),
-                arguments_object: Default::default(),
-                position: None,
+            agent.roots.execution_context_stack.push_in_place(|slot| {
+                slot.write(ExecutionContext {
+                    function: context_function,
+                    realm,
+                    script_or_module: None,
+                    // A certified body reads only the lexical environment (its
+                    // certification rejects the `variable_environment` readers —
+                    // Annex B function hoisting and direct eval), so both slots can
+                    // share one clone.
+                    lexical_environment: body_env,
+                    variable_environment: body_env,
+                    private_environment: None,
+                    source: parse_text,
+                    annex_b_hoistable: Default::default(),
+                    arguments_object: Default::default(),
+                    position: None,
+                });
             });
         }
         // Cut 3 continuation (this slots): a non-arrow certified body gets
@@ -4332,17 +4334,19 @@ fn ordinary_call(
             .ok()
             .and_then(|context| context.source.clone())
     });
-    agent.roots.execution_context_stack.push(ExecutionContext {
-        function: Some(function_value),
-        realm,
-        script_or_module,
-        lexical_environment: function_env,
-        variable_environment: function_env,
-        private_environment,
-        source,
-        annex_b_hoistable: Default::default(),
-        arguments_object: Default::default(),
-        position: None,
+    agent.roots.execution_context_stack.push_in_place(|slot| {
+        slot.write(ExecutionContext {
+            function: Some(function_value),
+            realm,
+            script_or_module,
+            lexical_environment: function_env,
+            variable_environment: function_env,
+            private_environment,
+            source,
+            annex_b_hoistable: Default::default(),
+            arguments_object: Default::default(),
+            position: None,
+        });
     });
     let result = (|| -> Result<Value, JsError> {
         // OrdinaryCallBindThis: strict keeps `this` as-is; sloppy coerces
@@ -5149,17 +5153,19 @@ fn ordinary_construct(
         // `Function.prototype.caller`/`arguments` accessors — which must find
         // this activation to report (or censor) its caller.
         let context_function = Some(function_value);
-        agent.roots.execution_context_stack.push(ExecutionContext {
-            function: context_function,
-            realm,
-            script_or_module: None,
-            lexical_environment: body_env,
-            variable_environment: body_env,
-            private_environment: None,
-            source: parse_text,
-            annex_b_hoistable: Default::default(),
-            arguments_object: Default::default(),
-            position: None,
+        agent.roots.execution_context_stack.push_in_place(|slot| {
+            slot.write(ExecutionContext {
+                function: context_function,
+                realm,
+                script_or_module: None,
+                lexical_environment: body_env,
+                variable_environment: body_env,
+                private_environment: None,
+                source: parse_text,
+                annex_b_hoistable: Default::default(),
+                arguments_object: Default::default(),
+                position: None,
+            });
         });
         let result = (|| -> Result<Value, JsError> {
             crate::call_census::count(crate::call_census::POOL_CTOR_CERT);
@@ -5317,17 +5323,19 @@ fn ordinary_construct(
             .ok()
             .and_then(|context| context.source.clone())
     });
-    agent.roots.execution_context_stack.push(ExecutionContext {
-        function: Some(function_value),
-        realm: data.realm,
-        script_or_module,
-        lexical_environment: function_env,
-        variable_environment: function_env,
-        private_environment: data.private_environment,
-        source,
-        annex_b_hoistable: Default::default(),
-        arguments_object: Default::default(),
-        position: None,
+    agent.roots.execution_context_stack.push_in_place(|slot| {
+        slot.write(ExecutionContext {
+            function: Some(function_value),
+            realm: data.realm,
+            script_or_module,
+            lexical_environment: function_env,
+            variable_environment: function_env,
+            private_environment: data.private_environment,
+            source,
+            annex_b_hoistable: Default::default(),
+            arguments_object: Default::default(),
+            position: None,
+        });
     });
     let result = (|| -> Result<Value, JsError> {
         if data.default_derived {
