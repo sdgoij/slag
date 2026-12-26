@@ -1774,6 +1774,12 @@ pub struct JsObject {
     /// dense appends bump it on every store, which would miss on the exact
     /// pattern the cache exists for.
     pub store_chain_clean: Cell<u64>,
+    /// A generation-stamped cache of `has_index_keyed_own_property` (only the
+    /// first two prototype links are queried, on the first store to a fresh
+    /// chain): bit 63 = valid, bits 1..=32 = the `generation` the verdict was
+    /// computed at, bit 0 = the verdict. `generation` is bumped by every
+    /// structural own-property change, so a mutation invalidates the stamp.
+    index_keyed_verdict: Cell<u64>,
     /// Own properties in insertion order (the [[OwnPropertyKeys]] string
     /// order for ordinary objects).
     pub properties: Props,
@@ -2205,6 +2211,7 @@ impl JsObject {
             generation: Cell::new(0),
             named_version: Cell::new(0),
             store_chain_clean: Cell::new(0),
+            index_keyed_verdict: Cell::new(0),
             is_prototype: Cell::new(false),
             properties: Props::new(),
             props_deferred: Cell::new(false),
@@ -2275,6 +2282,10 @@ impl JsObject {
             );
             std::ptr::write(
                 std::ptr::addr_of_mut!((*this).store_chain_clean),
+                Cell::new(0),
+            );
+            std::ptr::write(
+                std::ptr::addr_of_mut!((*this).index_keyed_verdict),
                 Cell::new(0),
             );
             std::ptr::write(std::ptr::addr_of_mut!((*this).properties), Props::new());
@@ -2762,6 +2773,10 @@ impl JsObject {
                 );
                 std::ptr::write(
                     std::ptr::addr_of_mut!((*this).store_chain_clean),
+                    Cell::new(0),
+                );
+                std::ptr::write(
+                    std::ptr::addr_of_mut!((*this).index_keyed_verdict),
                     Cell::new(0),
                 );
                 std::ptr::write(std::ptr::addr_of_mut!((*this).properties), Props::new());
@@ -4537,6 +4552,19 @@ impl JsObject {
         {
             return slots.elements().iter().any(|value| !value.is_hole());
         }
+        let generation = self.generation.get();
+        let cached = self.index_keyed_verdict.get();
+        if cached & (1u64 << 63) != 0 && ((cached >> 1) as u32) == generation {
+            return cached & 1 != 0;
+        }
+        let verdict = self.scan_index_keyed_own_property();
+        self.index_keyed_verdict
+            .set((1u64 << 63) | (u64::from(generation) << 1) | u64::from(verdict));
+        verdict
+    }
+
+    /// The uncached property-key scan behind [`Self::has_index_keyed_own_property`].
+    fn scan_index_keyed_own_property(&self) -> bool {
         // Option-3 vector-free: the vector is empty while deferred, but the
         // map describes every own key — an index-keyed descriptor is an
         // index-keyed own property (a chain-clean verdict must not treat it
@@ -8156,12 +8184,13 @@ mod tests {
         // and trimming `INLINE_FIELDS` from 8 to 7 shrank the payload from
         // 416 to 304 B. Phase 3b replaced `SmallProps`' `Vec` with a GC slot
         // box handle and added the owner handle to `Props`, shrinking the
-        // payload to 296 B (arena class 320; 296 + 16-byte GcHeader = 312,
-        // rounded up to 320). `Function` carries a 16-byte pad: 472 + pad =
-        // 488 payload, and 488 + 16-byte GcHeader = 504 rounded to the 512 B
-        // class (8 x 64). The extension itself is 96 B and only exists on
-        // objects that use a cold field or build the property index.
-        assert_eq!(std::mem::size_of::<JsObject>(), 296);
+        // payload to 296 B, and the `index_keyed_verdict` stamp grew it back
+        // to 304 B (arena class 320; 304 + 16-byte GcHeader = 320 exact).
+        // `Function` carries a 16-byte pad: 472 + pad = 488 payload, and
+        // 488 + 16-byte GcHeader = 504 rounded to the 512 B class (8 x 64).
+        // The extension itself is 96 B and only exists on objects that use a
+        // cold field or build the property index.
+        assert_eq!(std::mem::size_of::<JsObject>(), 304);
         assert_eq!(std::mem::size_of::<crate::function::Function>(), 488);
         assert_eq!(std::mem::size_of::<ObjectExt>(), 96);
         assert_eq!(std::mem::size_of::<Props>(), 136);
@@ -10744,6 +10773,47 @@ mod tests {
             "an exotic chain link must fall back to [[Set]]"
         );
         assert!(array2.store_chain_clean.get() == 0);
+    }
+
+    #[test]
+    fn has_index_keyed_own_property_caches_by_generation() {
+        let object_proto = JsObject::ordinary_object_create(None);
+        let object = JsObject::ordinary_object_create(Some(object_proto));
+        assert!(!object.has_index_keyed_own_property());
+        let stamp = object.index_keyed_verdict.get();
+        assert_ne!(stamp & (1u64 << 63), 0, "the verdict must be cached");
+        assert_eq!(stamp & 1, 0, "the cached verdict is false");
+        assert_eq!(
+            (stamp >> 1) as u32,
+            object.generation.get(),
+            "the stamp records the generation it was computed at"
+        );
+
+        // A second query at the same generation returns the cached verdict.
+        assert!(!object.has_index_keyed_own_property());
+        assert_eq!(object.index_keyed_verdict.get(), stamp);
+
+        // An own index-keyed property bumps the generation, invalidating the
+        // cache, and the fresh scan reports true.
+        object
+            .create_data_property(&key("0"), Value::Number(1.0))
+            .unwrap();
+        assert_ne!(object.generation.get(), (stamp >> 1) as u32);
+        assert!(object.has_index_keyed_own_property());
+        let stamp = object.index_keyed_verdict.get();
+        assert_ne!(stamp & (1u64 << 63), 0);
+        assert_eq!(stamp & 1, 1, "the cached verdict is true");
+        assert_eq!((stamp >> 1) as u32, object.generation.get());
+
+        // A non-index own property bumps the generation again; the verdict
+        // stays true and the cache repopulates at the new generation.
+        object
+            .create_data_property(&key("custom"), Value::Undefined)
+            .unwrap();
+        assert!(object.has_index_keyed_own_property());
+        let stamp = object.index_keyed_verdict.get();
+        assert_eq!((stamp >> 1) as u32, object.generation.get());
+        assert_eq!(stamp & 1, 1, "the verdict remains true");
     }
 
     #[test]

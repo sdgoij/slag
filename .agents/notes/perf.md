@@ -1981,3 +1981,13 @@ The plan's phase 5 wants direct native call sequences with a fixed frame layout.
   - deltablue jitless: instructions 300.00B -> 297.46B (-0.84%); cycles flat/noisy.
   - jitless other rows: box2d -0.03%, gbemu -0.01%, raytrace flat, earley-boyer -0.02%. No regressions.
 - Gates: fmt, clippy `-D warnings`, `cargo test --locked --workspace` (56 suites; crux 357), corpus 83 rows five modes `mismatches=0`, test262 language 23726 / annexB 1086 / intl402 3365 / built-ins 23821, gc-stress 33/33.
+
+## 2026-12-26 — deltablue: cache the chain-clean index-keyed scan by generation
+
+- Root cause: `has_index_keyed_own_property` (the `store_chain_walk` record gate on a dense push's first store to a fresh chain) rescans every own key of the two prototype links through `canonical_index` on each query. The leading-character reject shrunk the per-key work, but the scan itself runs again on every chain re-walk after a prototype-epoch bump.
+- Change (`crates/crux/src/object.rs`, `crates/crux/src/function.rs`): an 8-byte `JsObject.index_keyed_verdict` stamp caches the verdict keyed by `generation` (bit 63 valid, bits 1..=32 the generation, bit 0 the verdict); `has_index_keyed_own_property` checks the stamp and falls back to the split-out `scan_index_keyed_own_property` on a miss. The dense-Array early return stays uncached (its index properties live in the buffer, not props, and appends bump the generation). `JsObject` payload 296 -> 304 B (arena class 320, exact 304 + 16-byte header); `Function._pad` 24 -> 16 keeps the 488-byte payload in the 512 B class. Guard test updated; new crux test `has_index_keyed_own_property_caches_by_generation`.
+- Deterministic A/B (base `/root/slag-canonfast` = `7ffea635`, cand `/root/slag-verdictcache`, interleaved):
+  - deltablue default: instructions 128.46B -> 125.47B (-2.32%); cycles median 38.11B -> 37.14B (-2.6%; pairs -5.7% / -3.8% / -1.0%).
+  - deltablue jitless: instructions 297.42B -> 294.66B (-0.93%); cycles ~-1.3%.
+  - jitless other rows: earley-boyer -2.17% instructions, gbemu -0.75%, box2d -0.47%, raytrace flat (+0.01%), richards flat. No regressions.
+- Gates: fmt, clippy `-D warnings`, `cargo test --locked --workspace` (56 suites), corpus 83 rows five modes `mismatches=0`, test262 language 23726 / annexB 1086 / intl402 3365 / built-ins 23821, gc-stress 33/33 + 25/25.
