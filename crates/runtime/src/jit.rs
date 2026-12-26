@@ -7067,22 +7067,18 @@ fn dispatch_result(
 ) -> u64 {
     match result {
         Ok(crate::ir::CtlResult::Continue) => vm.ip as u64,
-        Ok(crate::ir::CtlResult::Done(crate::ir::VmOutcome::Completed(
-            crate::flow::Completion::Return(value),
-        ))) => {
-            ctx.dispatch_value = value.bits();
-            DISPATCH_DONE
-        }
-        Ok(crate::ir::CtlResult::Done(crate::ir::VmOutcome::Completed(
-            crate::flow::Completion::Throw(value),
-        ))) => {
-            ctx.pending = true;
-            ctx.error = Some(throw_value_error(value));
-            DISPATCH_PROPAGATE
-        }
-        Ok(crate::ir::CtlResult::Done(_)) => {
-            unreachable!("control transfer cannot suspend")
-        }
+        Ok(crate::ir::CtlResult::Done) => match vm.take_parked_outcome() {
+            crate::ir::VmOutcome::Completed(crate::flow::Completion::Return(value)) => {
+                ctx.dispatch_value = value.bits();
+                DISPATCH_DONE
+            }
+            crate::ir::VmOutcome::Completed(crate::flow::Completion::Throw(value)) => {
+                ctx.pending = true;
+                ctx.error = Some(throw_value_error(value));
+                DISPATCH_PROPAGATE
+            }
+            _ => unreachable!("control transfer cannot suspend"),
+        },
         Err(error) => slow_error(ctx, error),
     }
 }

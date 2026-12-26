@@ -60,7 +60,7 @@ impl Vm {
         match flow {
             Ok(StepControl::Next) => ColdFlow::Next,
             Ok(StepControl::Outcome(outcome)) => {
-                self.cold_outcome = Some(outcome);
+                self.park_outcome(outcome);
                 ColdFlow::Outcome
             }
             Err(error) => {
@@ -1144,7 +1144,7 @@ impl Vm {
                     Ok(iterator) => iterator,
                     Err(error) => match self.throw_js_error(agent, body, error)? {
                         CtlResult::Continue => return Ok(StepControl::Next),
-                        CtlResult::Done(outcome) => return Ok(StepControl::Outcome(outcome)),
+                        CtlResult::Done => return Ok(StepControl::Outcome(self.take_parked_outcome())),
                     },
                 };
                 self.ensure_cold().yield_star_stack.push(YieldStarState {
@@ -1166,7 +1166,7 @@ impl Vm {
                     Ok(next) => next,
                     Err(error) => match self.throw_js_error(agent, body, error)? {
                         CtlResult::Continue => return Ok(StepControl::Next),
-                        CtlResult::Done(outcome) => return Ok(StepControl::Outcome(outcome)),
+                        CtlResult::Done => return Ok(StepControl::Outcome(self.take_parked_outcome())),
                     },
                 };
                 let result =
@@ -1174,7 +1174,7 @@ impl Vm {
                         Ok(result) => result,
                         Err(error) => match self.throw_js_error(agent, body, error)? {
                             CtlResult::Continue => return Ok(StepControl::Next),
-                            CtlResult::Done(outcome) => return Ok(StepControl::Outcome(outcome)),
+                            CtlResult::Done => return Ok(StepControl::Outcome(self.take_parked_outcome())),
                         },
                     };
                 // The result is a Rust local across the `.done`/`.value` reads,
@@ -1189,14 +1189,14 @@ impl Vm {
                     );
                     match self.throw_js_error(agent, body, error)? {
                         CtlResult::Continue => return Ok(StepControl::Next),
-                        CtlResult::Done(outcome) => return Ok(StepControl::Outcome(outcome)),
+                        CtlResult::Done => return Ok(StepControl::Outcome(self.take_parked_outcome())),
                     }
                 }
                 let done_flag = match iterator_result_done(agent, &result) {
                     Ok(done_flag) => done_flag,
                     Err(error) => match self.throw_js_error(agent, body, error)? {
                         CtlResult::Continue => return Ok(StepControl::Next),
-                        CtlResult::Done(outcome) => return Ok(StepControl::Outcome(outcome)),
+                        CtlResult::Done => return Ok(StepControl::Outcome(self.take_parked_outcome())),
                     },
                 };
                 if done_flag {
@@ -1204,7 +1204,7 @@ impl Vm {
                         Ok(value) => value,
                         Err(error) => match self.throw_js_error(agent, body, error)? {
                             CtlResult::Continue => return Ok(StepControl::Next),
-                            CtlResult::Done(outcome) => return Ok(StepControl::Outcome(outcome)),
+                            CtlResult::Done => return Ok(StepControl::Outcome(self.take_parked_outcome())),
                         },
                     };
                     if let Some(cold) = self.cold_mut() {
@@ -1256,8 +1256,8 @@ impl Vm {
                             Ok(method) => method,
                             Err(error) => match self.throw_js_error(agent, body, error)? {
                                 CtlResult::Continue => return Ok(StepControl::Next),
-                                CtlResult::Done(outcome) => {
-                                    return Ok(StepControl::Outcome(outcome));
+                                CtlResult::Done => {
+                                    return Ok(StepControl::Outcome(self.take_parked_outcome()));
                                 }
                             },
                         };
@@ -1271,8 +1271,8 @@ impl Vm {
                                 Ok(inner) => inner,
                                 Err(error) => match self.throw_js_error(agent, body, error)? {
                                     CtlResult::Continue => return Ok(StepControl::Next),
-                                    CtlResult::Done(outcome) => {
-                                        return Ok(StepControl::Outcome(outcome));
+                                    CtlResult::Done => {
+                                        return Ok(StepControl::Outcome(self.take_parked_outcome()));
                                     }
                                 },
                             };
@@ -1287,8 +1287,8 @@ impl Vm {
                                 );
                                 match self.throw_js_error(agent, body, error)? {
                                     CtlResult::Continue => return Ok(StepControl::Next),
-                                    CtlResult::Done(outcome) => {
-                                        return Ok(StepControl::Outcome(outcome));
+                                    CtlResult::Done => {
+                                        return Ok(StepControl::Outcome(self.take_parked_outcome()));
                                     }
                                 }
                             }
@@ -1296,8 +1296,8 @@ impl Vm {
                                 Ok(done_flag) => done_flag,
                                 Err(error) => match self.throw_js_error(agent, body, error)? {
                                     CtlResult::Continue => return Ok(StepControl::Next),
-                                    CtlResult::Done(outcome) => {
-                                        return Ok(StepControl::Outcome(outcome));
+                                    CtlResult::Done => {
+                                        return Ok(StepControl::Outcome(self.take_parked_outcome()));
                                     }
                                 },
                             };
@@ -1306,8 +1306,8 @@ impl Vm {
                                     Ok(value) => value,
                                     Err(error) => match self.throw_js_error(agent, body, error)? {
                                         CtlResult::Continue => return Ok(StepControl::Next),
-                                        CtlResult::Done(outcome) => {
-                                            return Ok(StepControl::Outcome(outcome));
+                                        CtlResult::Done => {
+                                            return Ok(StepControl::Outcome(self.take_parked_outcome()));
                                         }
                                     },
                                 };
@@ -1328,8 +1328,8 @@ impl Vm {
                             if let Err(error) = iterator_close(agent, &iterator) {
                                 match self.throw_js_error(agent, body, error)? {
                                     CtlResult::Continue => return Ok(StepControl::Next),
-                                    CtlResult::Done(outcome) => {
-                                        return Ok(StepControl::Outcome(outcome));
+                                    CtlResult::Done => {
+                                        return Ok(StepControl::Outcome(self.take_parked_outcome()));
                                     }
                                 }
                             }
@@ -1342,8 +1342,8 @@ impl Vm {
                             );
                             match self.throw_js_error(agent, body, violation)? {
                                 CtlResult::Continue => return Ok(StepControl::Next),
-                                CtlResult::Done(outcome) => {
-                                    return Ok(StepControl::Outcome(outcome));
+                                CtlResult::Done => {
+                                    return Ok(StepControl::Outcome(self.take_parked_outcome()));
                                 }
                             }
                         }
@@ -1369,8 +1369,8 @@ impl Vm {
                             Ok(method) => method,
                             Err(error) => match self.throw_js_error(agent, body, error)? {
                                 CtlResult::Continue => return Ok(StepControl::Next),
-                                CtlResult::Done(outcome) => {
-                                    return Ok(StepControl::Outcome(outcome));
+                                CtlResult::Done => {
+                                    return Ok(StepControl::Outcome(self.take_parked_outcome()));
                                 }
                             },
                         };
@@ -1384,8 +1384,8 @@ impl Vm {
                                 Ok(inner) => inner,
                                 Err(error) => match self.throw_js_error(agent, body, error)? {
                                     CtlResult::Continue => return Ok(StepControl::Next),
-                                    CtlResult::Done(outcome) => {
-                                        return Ok(StepControl::Outcome(outcome));
+                                    CtlResult::Done => {
+                                        return Ok(StepControl::Outcome(self.take_parked_outcome()));
                                     }
                                 },
                             };
@@ -1400,8 +1400,8 @@ impl Vm {
                                 );
                                 match self.throw_js_error(agent, body, error)? {
                                     CtlResult::Continue => return Ok(StepControl::Next),
-                                    CtlResult::Done(outcome) => {
-                                        return Ok(StepControl::Outcome(outcome));
+                                    CtlResult::Done => {
+                                        return Ok(StepControl::Outcome(self.take_parked_outcome()));
                                     }
                                 }
                             }
@@ -1409,8 +1409,8 @@ impl Vm {
                                 Ok(done_flag) => done_flag,
                                 Err(error) => match self.throw_js_error(agent, body, error)? {
                                     CtlResult::Continue => return Ok(StepControl::Next),
-                                    CtlResult::Done(outcome) => {
-                                        return Ok(StepControl::Outcome(outcome));
+                                    CtlResult::Done => {
+                                        return Ok(StepControl::Outcome(self.take_parked_outcome()));
                                     }
                                 },
                             };
@@ -1422,8 +1422,8 @@ impl Vm {
                                     Ok(value) => value,
                                     Err(error) => match self.throw_js_error(agent, body, error)? {
                                         CtlResult::Continue => return Ok(StepControl::Next),
-                                        CtlResult::Done(outcome) => {
-                                            return Ok(StepControl::Outcome(outcome));
+                                        CtlResult::Done => {
+                                            return Ok(StepControl::Outcome(self.take_parked_outcome()));
                                         }
                                     },
                                 };
@@ -1432,8 +1432,8 @@ impl Vm {
                                 }
                                 match self.control_transfer(agent, body, Ctl::Return { value })? {
                                     CtlResult::Continue => return Ok(StepControl::Next),
-                                    CtlResult::Done(outcome) => {
-                                        return Ok(StepControl::Outcome(outcome));
+                                    CtlResult::Done => {
+                                        return Ok(StepControl::Outcome(self.take_parked_outcome()));
                                     }
                                 }
                             } else {
@@ -1449,8 +1449,8 @@ impl Vm {
                             }
                             match self.control_transfer(agent, body, Ctl::Return { value })? {
                                 CtlResult::Continue => return Ok(StepControl::Next),
-                                CtlResult::Done(outcome) => {
-                                    return Ok(StepControl::Outcome(outcome));
+                                CtlResult::Done => {
+                                    return Ok(StepControl::Outcome(self.take_parked_outcome()));
                                 }
                             }
                         }
@@ -1494,14 +1494,14 @@ impl Vm {
                     );
                     match self.throw_js_error(agent, body, error)? {
                         CtlResult::Continue => return Ok(StepControl::Next),
-                        CtlResult::Done(outcome) => return Ok(StepControl::Outcome(outcome)),
+                        CtlResult::Done => return Ok(StepControl::Outcome(self.take_parked_outcome())),
                     }
                 }
                 let done_flag = match iterator_result_done(agent, &result) {
                     Ok(done_flag) => done_flag,
                     Err(error) => match self.throw_js_error(agent, body, error)? {
                         CtlResult::Continue => return Ok(StepControl::Next),
-                        CtlResult::Done(outcome) => return Ok(StepControl::Outcome(outcome)),
+                        CtlResult::Done => return Ok(StepControl::Outcome(self.take_parked_outcome())),
                     },
                 };
                 if done_flag {
@@ -1511,7 +1511,7 @@ impl Vm {
                         Ok(value) => value,
                         Err(error) => match self.throw_js_error(agent, body, error)? {
                             CtlResult::Continue => return Ok(StepControl::Next),
-                            CtlResult::Done(outcome) => return Ok(StepControl::Outcome(outcome)),
+                            CtlResult::Done => return Ok(StepControl::Outcome(self.take_parked_outcome())),
                         },
                     };
                     let resumed_return = self
@@ -1527,7 +1527,7 @@ impl Vm {
                         // its value.
                         match self.control_transfer(agent, body, Ctl::Return { value })? {
                             CtlResult::Continue => return Ok(StepControl::Next),
-                            CtlResult::Done(outcome) => return Ok(StepControl::Outcome(outcome)),
+                            CtlResult::Done => return Ok(StepControl::Outcome(self.take_parked_outcome())),
                         }
                     } else {
                         // The loop's done case: the yield* expression
@@ -1540,7 +1540,7 @@ impl Vm {
                         Ok(value) => value,
                         Err(error) => match self.throw_js_error(agent, body, error)? {
                             CtlResult::Continue => return Ok(StepControl::Next),
-                            CtlResult::Done(outcome) => return Ok(StepControl::Outcome(outcome)),
+                            CtlResult::Done => return Ok(StepControl::Outcome(self.take_parked_outcome())),
                         },
                     };
                     self.stack.push(value);
@@ -1611,7 +1611,7 @@ impl Vm {
                         );
                         match self.throw_js_error(agent, body, violation)? {
                             CtlResult::Continue => return Ok(StepControl::Next),
-                            CtlResult::Done(outcome) => return Ok(StepControl::Outcome(outcome)),
+                            CtlResult::Done => return Ok(StepControl::Outcome(self.take_parked_outcome())),
                         }
                     }
                     Some(ResumeAbrupt::Return(value)) => {
@@ -3689,19 +3689,19 @@ impl Vm {
                         // it); control_transfer only routes finallys.
                         match self.throw_machinery(agent, body, value)? {
                             CtlResult::Continue => return Ok(StepControl::Next),
-                            CtlResult::Done(outcome) => return Ok(StepControl::Outcome(outcome)),
+                            CtlResult::Done => return Ok(StepControl::Outcome(self.take_parked_outcome())),
                         }
                     }
                 };
                 match self.control_transfer(agent, body, ctl)? {
                     CtlResult::Continue => {}
-                    CtlResult::Done(outcome) => return Ok(StepControl::Outcome(outcome)),
+                    CtlResult::Done => return Ok(StepControl::Outcome(self.take_parked_outcome())),
                 }
             }
             Step::Continue { target } => {
                 match self.control_transfer(agent, body, Ctl::Continue { target: *target })? {
                     CtlResult::Continue => return Ok(StepControl::Next),
-                    CtlResult::Done(outcome) => return Ok(StepControl::Outcome(outcome)),
+                    CtlResult::Done => return Ok(StepControl::Outcome(self.take_parked_outcome())),
                 }
             }
             Step::Throw { span } => {
@@ -3709,7 +3709,7 @@ impl Vm {
                 let value = self.pop();
                 match self.throw_machinery(agent, body, value)? {
                     CtlResult::Continue => return Ok(StepControl::Next),
-                    CtlResult::Done(outcome) => return Ok(StepControl::Outcome(outcome)),
+                    CtlResult::Done => return Ok(StepControl::Outcome(self.take_parked_outcome())),
                 }
             }
             // The dispatcher's or-pattern admits only this family's

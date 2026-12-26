@@ -1328,6 +1328,22 @@ fn define_fast() -> bool {
 }
 
 impl Vm {
+    /// Park a run outcome for the immediate caller that observes
+    /// [`CtlResult::Done`] (or a cold step's `ColdFlow::Outcome`).
+    #[inline(always)]
+    pub(crate) fn park_outcome(&mut self, outcome: VmOutcome) {
+        debug_assert!(self.cold_outcome.is_none());
+        self.cold_outcome = Some(outcome);
+    }
+
+    /// Take the outcome parked by a `Done` control transfer or a cold step.
+    #[inline(always)]
+    pub(crate) fn take_parked_outcome(&mut self) -> VmOutcome {
+        self.cold_outcome
+            .take()
+            .expect("a Done control transfer carries its outcome")
+    }
+
     /// The cold per-activation state, if any feature has created it.
     #[inline]
     pub(crate) fn cold(&self) -> Option<&VmCold> {
@@ -5272,14 +5288,14 @@ impl Vm {
                 self.close_destructures_abrupt(agent, false)?;
                 match self.throw_machinery(agent, body, value)? {
                     CtlResult::Continue => self.run_inner(agent, body),
-                    CtlResult::Done(outcome) => Ok(outcome),
+                    CtlResult::Done => Ok(self.take_parked_outcome()),
                 }
             }
             Resume::Return(value) => {
                 match self.close_destructures_abrupt(agent, true) {
                     Ok(()) => match self.control_transfer(agent, body, Ctl::Return { value })? {
                         CtlResult::Continue => self.run_inner(agent, body),
-                        CtlResult::Done(outcome) => Ok(outcome),
+                        CtlResult::Done => Ok(self.take_parked_outcome()),
                     },
                     // A throwing or non-object `return` replaces the return
                     // completion with that error (spec 7.4.11 steps 6-8).
@@ -6106,7 +6122,7 @@ impl Vm {
             };
             match self.throw_machinery(agent, body, value)? {
                 CtlResult::Continue => Ok(None),
-                CtlResult::Done(outcome) => Ok(Some(outcome)),
+                CtlResult::Done => Ok(Some(self.take_parked_outcome())),
             }
         } else {
             // spec 9.4.3: an error escaping the body disposes the active
@@ -7796,6 +7812,13 @@ impl Vm {
         // must not touch memory for it. Read once per activation; the hook
         // cannot change during a run.
         let track_work = agent.jit_hook.is_some();
+        // The per-step feedback probes (the Stage-O member-read map and the
+        // value-type note) are diagnostic seams that default to off; a probe
+        // that is off must not pay for computing its inputs (the map lookup is
+        // an object-kind decode and map read per named read). Resolved once
+        // per activation, like `track_work`.
+        let feedback_on = crate::feedback::enabled();
+        let type_feedback_on = crate::feedback::type_feedback_enabled();
         let work_step = body.steps.len().clamp(1, u32::MAX as usize) as u32;
         let work_limit = if track_work {
             crate::jit::work_threshold_for(work_step as usize)
@@ -7971,9 +7994,13 @@ impl Vm {
                 }
                 Step::GetMemberName { name } => {
                     let object = self.pop();
-                    body.record_member_read(self.ip - 1, Self::member_read_map(&object));
+                    if feedback_on {
+                        body.record_member_read(self.ip - 1, Self::member_read_map(&object));
+                    }
                     let value = self.get_member_name(agent, object, *name)?;
-                    body.record_member_read_type(self.ip - 1, value.as_number().is_some());
+                    if type_feedback_on {
+                        body.record_member_read_type(self.ip - 1, value.as_number().is_some());
+                    }
                     self.stack.push(value);
                 }
                 Step::AssignMemberName { name, op } => {
@@ -8061,7 +8088,7 @@ impl Vm {
                 Step::Exit { after } => {
                     match self.control_transfer(agent, body, Ctl::Normal { after: *after })? {
                         CtlResult::Continue => continue,
-                        CtlResult::Done(outcome) => return Ok(outcome),
+                        CtlResult::Done => return Ok(self.take_parked_outcome()),
                     }
                 }
                 Step::ForInNext { done, back } => {
@@ -8304,14 +8331,14 @@ impl Vm {
                 Step::Break { target } => {
                     match self.control_transfer(agent, body, Ctl::Break { target: *target })? {
                         CtlResult::Continue => continue,
-                        CtlResult::Done(outcome) => return Ok(outcome),
+                        CtlResult::Done => return Ok(self.take_parked_outcome()),
                     }
                 }
                 Step::Return => {
                     let value = self.pop();
                     match self.control_transfer(agent, body, Ctl::Return { value })? {
                         CtlResult::Continue => continue,
-                        CtlResult::Done(outcome) => return Ok(outcome),
+                        CtlResult::Done => return Ok(self.take_parked_outcome()),
                     }
                 }
                 step @ (Step::AsyncForOfClose
@@ -8692,7 +8719,7 @@ impl Vm {
         };
         match self.throw_machinery(agent, body, value)? {
             CtlResult::Continue => self.run_inner(agent, body),
-            CtlResult::Done(outcome) => Ok(outcome),
+            CtlResult::Done => Ok(self.take_parked_outcome()),
         }
     }
 
@@ -8746,7 +8773,7 @@ impl Vm {
                         Completion::Throw(value) => {
                             match self.throw_machinery(agent, body, value)? {
                                 CtlResult::Continue => None,
-                                CtlResult::Done(outcome) => Some(outcome),
+                                CtlResult::Done => Some(self.take_parked_outcome()),
                             }
                         }
                         _ => {
@@ -12411,7 +12438,7 @@ impl Vm {
             // gates on try_depth == 0), so Continue is unreachable; complete
             // the return anyway.
             CtlResult::Continue => Ok(VmOutcome::Completed(Completion::Return(value))),
-            CtlResult::Done(outcome) => Ok(outcome),
+            CtlResult::Done => Ok(self.take_parked_outcome()),
         }
     }
 
@@ -14348,10 +14375,12 @@ impl Vm {
                             CtlResult::Continue
                         }
                         Ctl::Return { value } => {
-                            CtlResult::Done(VmOutcome::Completed(Completion::Return(value)))
+                            self.park_outcome(VmOutcome::Completed(Completion::Return(value)));
+                            CtlResult::Done
                         }
                         Ctl::Throw { value } => {
-                            CtlResult::Done(VmOutcome::Completed(Completion::Throw(value)))
+                            self.park_outcome(VmOutcome::Completed(Completion::Throw(value)));
+                            CtlResult::Done
                         }
                     });
                 }
@@ -14548,11 +14577,11 @@ impl Vm {
                             DisposalResume::ApplyCompletion,
                         )?
                     {
-                        return Ok(CtlResult::Done(outcome));
+                        self.park_outcome(outcome);
+                        return Ok(CtlResult::Done);
                     }
-                    return Ok(CtlResult::Done(VmOutcome::Completed(Completion::Throw(
-                        value,
-                    ))));
+                    self.park_outcome(VmOutcome::Completed(Completion::Throw(value)));
+                    return Ok(CtlResult::Done);
                 }
             }
         }

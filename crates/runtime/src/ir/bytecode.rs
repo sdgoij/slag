@@ -3381,10 +3381,16 @@ pub enum Ctl {
     Throw { value: Value },
 }
 
+/// The control-transfer result for the try/finally machinery.
+///
+/// The completing run outcome is parked on the `Vm` (`Vm::cold_outcome`) at the
+/// moment `Done` is produced and taken immediately by the caller, so the
+/// heritage `Result<CtlResult, JsError>` stays register-sized instead of
+/// passing a 32-byte outcome through an sret buffer.
 #[derive(Debug)]
 pub enum CtlResult {
     Continue,
-    Done(VmOutcome),
+    Done,
 }
 
 /// A for-in key list: (prototype level, key) pairs. `Rc`-shared between the

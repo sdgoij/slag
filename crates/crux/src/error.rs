@@ -1,6 +1,7 @@
 //! ECMAScript error types (spec ch. 17, 20).
 
 use std::fmt;
+use std::ops::{Deref, DerefMut};
 
 use crate::span::Span;
 
@@ -19,8 +20,17 @@ pub enum ErrorKind {
 }
 
 /// An ECMAScript error before it is wrapped in a spec `Error` object.
+///
+/// A single-pointer handle to a [`JsErrorInner`]: errors cross the Rust
+/// `Result` frames on the interpreter's per-step paths, so keeping the handle
+/// one word lets `Result<_, JsError>` stay register-sized instead of paying an
+/// sret round-trip on every fallible step. Field access goes through `Deref` /
+/// `DerefMut`.
+pub struct JsError(Box<JsErrorInner>);
+
+/// The payload behind a [`JsError`]'s handle.
 #[derive(Debug, PartialEq)]
-pub struct JsError {
+pub struct JsErrorInner {
     pub kind: ErrorKind,
     pub message: String,
     /// The thrown language value, when the error came from a user `throw`
@@ -35,17 +45,31 @@ pub struct JsError {
     pub span: Option<Span>,
 }
 
+impl Deref for JsError {
+    type Target = JsErrorInner;
+
+    fn deref(&self) -> &JsErrorInner {
+        &self.0
+    }
+}
+
+impl DerefMut for JsError {
+    fn deref_mut(&mut self) -> &mut JsErrorInner {
+        &mut self.0
+    }
+}
+
 impl Clone for JsError {
     fn clone(&self) -> Self {
         if let Some(value) = &self.value {
             crate::heap::root_throw_value(*value);
         }
-        Self {
+        Self(Box::new(JsErrorInner {
             kind: self.kind,
             message: self.message.clone(),
             value: self.value,
             span: self.span,
-        }
+        }))
     }
 }
 
@@ -57,14 +81,31 @@ impl Drop for JsError {
     }
 }
 
+impl PartialEq for JsError {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl fmt::Debug for JsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("JsError")
+            .field("kind", &self.kind)
+            .field("message", &self.message)
+            .field("value", &self.value)
+            .field("span", &self.span)
+            .finish()
+    }
+}
+
 impl JsError {
-    pub const fn new(kind: ErrorKind, message: String) -> Self {
-        Self {
+    pub fn new(kind: ErrorKind, message: String) -> Self {
+        Self(Box::new(JsErrorInner {
             kind,
             message,
             value: None,
             span: None,
-        }
+        }))
     }
 
     /// Attach the thrown language value (a user `throw` crossing a Rust
@@ -100,6 +141,11 @@ mod tests {
     fn js_error_displays_kind_and_message() {
         let err = JsError::new(ErrorKind::TypeError, "boom".into());
         assert_eq!(err.to_string(), "TypeError: boom");
+    }
+
+    #[test]
+    fn js_error_stays_one_pointer_wide() {
+        assert_eq!(std::mem::size_of::<JsError>(), 8);
     }
 
     #[test]

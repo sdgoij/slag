@@ -2531,3 +2531,15 @@ fn compound_and_update_convert_an_object_key_exactly_once() {
         Some("2,2,1,5,6,1".to_string())
     );
 }
+
+/// The interpreter's and helper's fallible returns must stay register-sized:
+/// `JsError` is a single pointer and `Result<Value, JsError>` fits in two
+/// words (no sret buffer on the per-op paths).
+#[test]
+fn interpreter_error_returns_are_register_sized() {
+    assert_eq!(std::mem::size_of::<crux::error::JsError>(), 8);
+    assert_eq!(
+        std::mem::size_of::<Result<Value, crux::error::JsError>>(),
+        16
+    );
+}
