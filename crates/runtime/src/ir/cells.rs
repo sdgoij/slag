@@ -172,9 +172,12 @@ pub(crate) fn store_construct_patterns(
     agent.construct_property_patterns[index] = Some((this_writes.0 as u8, this_writes.1));
 }
 /// The read-side array-element value cache entry (Cut 35 slice 13): the
-/// cached value of `array[index]` at the array's generation — a generation
-/// match means no own-property change since the read (slice 11 bumps every
-/// mutation, including in-place element writes), so the value is current
+/// cached value of `array[index]` at the array's generation for a spilled
+/// (non-dense) plain Array — dense arrays read their element buffer directly
+/// and neither consult nor fill this cell. A generation match means no
+/// own-property change since the read (slice 11 bumps every mutation,
+/// including in-place element writes; `spill_dense_array` also bumps, so a
+/// dense-era cell cannot validate once spilled), so the value is current
 /// without re-borrowing the property vector.
 #[derive(Clone, Copy)]
 pub(crate) struct ArrayElementValueCell {

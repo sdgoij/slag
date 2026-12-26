@@ -4629,8 +4629,9 @@ impl Vm {
     /// The cached read of `object[index]` — an own data element of a plain
     /// Array at the direct-mapped slot, re-validated against the stored key
     /// atom. `None` falls back to the full Get (which then re-resolves).
-    /// The fronting value cache (Cut 35 slice 13) returns the element with
-    /// no property-vector borrow when the array's generation matches.
+    /// Dense arrays read the element buffer directly; spilled arrays use the
+    /// fronting value cache (Cut 35 slice 13) to return the element with no
+    /// property-vector borrow when the array's generation matches.
     pub(crate) fn array_element_get(
         agent: &mut Agent,
         object: &Value,
@@ -4644,28 +4645,17 @@ impl Vm {
         }
         // Dense fast path: the buffer is authoritative — the element is the
         // slot (a hole reads absent, so the caller's full Get sees the
-        // chain). The value cell below stays valid because buffer writes
-        // bump the generation.
+        // chain). No value-cell write: while the array is dense every read
+        // takes this branch, and `spill_dense_array` bumps the generation, so
+        // a dense-era cell could never validate after a spill.
         if let crux::object::ObjectKind::Array(slots) = &object.kind
             && slots.dense.get()
         {
-            let value = slots
+            return slots
                 .elements()
                 .get(index as usize)
                 .filter(|value| !value.is_hole())
                 .copied();
-            if let Some(value) = value {
-                let cache_index = Self::array_element_index(object.id(), index);
-                agent.roots.array_element_value_cells[cache_index].set(Some(
-                    ArrayElementValueCell {
-                        id: object.id(),
-                        index,
-                        generation: object.generation(),
-                        value,
-                    },
-                ));
-            }
-            return value;
         }
         let cache_index = Self::array_element_index(object.id(), index);
         if let Some(cell) = agent.roots.array_element_value_cells[cache_index].get()
@@ -4709,27 +4699,11 @@ impl Vm {
         if !matches!(object.kind, crux::object::ObjectKind::Array(_)) {
             return;
         }
-        // Dense: the value cell is the buffer slot directly (the generation
-        // catches a later write or spill); a hole caches nothing.
+        // Dense: reads take the buffer path directly, so there is no
+        // property slot or value cell to cache.
         if let crux::object::ObjectKind::Array(slots) = &object.kind
             && slots.dense.get()
         {
-            let value = slots
-                .elements()
-                .get(index as usize)
-                .filter(|value| !value.is_hole())
-                .copied();
-            if let Some(value) = value {
-                let cache_index = Self::array_element_index(object.id(), index);
-                agent.roots.array_element_value_cells[cache_index].set(Some(
-                    ArrayElementValueCell {
-                        id: object.id(),
-                        index,
-                        generation: object.generation(),
-                        value,
-                    },
-                ));
-            }
             return;
         }
         // Array element keys are the canonical interned index strings, so
