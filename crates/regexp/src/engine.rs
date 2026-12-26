@@ -1309,7 +1309,55 @@ pub(crate) fn exec_end(re: &Regex, input: &[u16], start: usize) -> Option<usize>
 /// The leftmost-search loop (spec RegExpBuiltinExec's AdvanceStringIndex walk
 /// with the leading-char prefilter): the match start and end of the first
 /// position that matches.
+#[inline]
 fn search_loop(
+    matcher: &mut Matcher<'_, '_>,
+    re: &Regex,
+    input: &[u16],
+    start: usize,
+) -> Option<(usize, usize)> {
+    let Some(prefix) = re.prefix.as_deref() else {
+        return search_loop_prefilter(matcher, re, input, start);
+    };
+    let mut index = start;
+    while index <= input.len() {
+        if index + prefix.len() <= input.len() {
+            // Jump to the next occurrence of the mandatory prefix. Positions
+            // without it cannot match; the matcher still verifies the rest of
+            // the pattern at the candidate. The prefix is all ASCII, so under
+            // `/u` an occurrence can never start inside a surrogate pair, and
+            // every candidate is a position the spec's loop would visit.
+            let Some(found) = find_prefix(input, index, prefix) else {
+                // The post-loop exhaustion check in `search_checked` /
+                // `search_end_checked` still runs on this early stop.
+                break;
+            };
+            index = found;
+        } else if let Some(set) = &re.prefilter
+            && index < input.len()
+            && !ranges_contain(set, input[index] as u32)
+        {
+            index = re.advance_string_index(input, index);
+            continue;
+        }
+        if let Some(end) = matcher.match_at(index) {
+            return Some((index, end));
+        }
+        if matcher.exhausted() {
+            return None;
+        }
+        if index >= input.len() {
+            break;
+        }
+        index = re.advance_string_index(input, index);
+    }
+    None
+}
+
+/// The search loop for a pattern without a multi-unit literal prefix: only
+/// the leading-unit prefilter skips positions.
+#[inline]
+fn search_loop_prefilter(
     matcher: &mut Matcher<'_, '_>,
     re: &Regex,
     input: &[u16],
@@ -1383,6 +1431,131 @@ pub(crate) fn search_end_checked(
 
 pub(crate) fn search_end(re: &Regex, input: &[u16], start: usize) -> Option<(usize, usize)> {
     search_end_checked(re, input, start).ok().flatten()
+}
+
+/// Find the first occurrence of `prefix` in `input[from..]`, returning its
+/// starting index. `prefix` is a non-empty ASCII literal; a plain first-unit
+/// scan with a tail compare keeps the search branch-predictable.
+pub(crate) fn find_prefix(input: &[u16], from: usize, prefix: &[u16]) -> Option<usize> {
+    let n = prefix.len();
+    if n == 0 || from > input.len() || input.len() - from < n {
+        return None;
+    }
+    let first = prefix[0];
+    let last = input.len() - n;
+    let mut i = from;
+    while i <= last {
+        if input[i] == first {
+            let mut j = 1;
+            while j < n && input[i + j] == prefix[j] {
+                j += 1;
+            }
+            if j == n {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Maximum length (in UTF-16 units) of the mandatory literal prefix extracted
+/// by `search_prefix`; keeps the prefix search short and compile cheap.
+const MAX_PREFIX_LEN: usize = 16;
+
+/// The mandatory leading literal prefix of `program`, computed at compile
+/// time: a contiguous sequence of at least two ASCII UTF-16 units that every
+/// match must begin with, or None. Because the prefix nodes are mandatory
+/// consuming literals, a pattern with a prefix can never match empty.
+///
+/// The units are ASCII (`cp < 0x80`) and non-folded, so an occurrence can
+/// never land on a surrogate half under `/u` and `/u` and legacy input agree
+/// on unit width.
+pub(crate) fn search_prefix(program: &Node, _unicode: bool) -> Option<Vec<u16>> {
+    let mut out = Vec::new();
+    literal_walk(program, &mut out, MAX_PREFIX_LEN);
+    if out.len() >= 2 { Some(out) } else { None }
+}
+
+/// Append the mandatory leading ASCII non-folded literal units of `node` to
+/// `out`, up to `cap`. Returns `true` when the node's entire consumed input is
+/// exactly those literals (transparent wrappers ignored), so a following
+/// sequence element can continue the run; `false` when the run stopped (at
+/// something that may consume more input, a folded or non-ASCII char, or the
+/// cap).
+fn literal_walk(node: &Node, out: &mut Vec<u16>, cap: usize) -> bool {
+    if out.len() >= cap {
+        return false;
+    }
+    match node {
+        Node::Char { cp, fold } => {
+            if *fold || *cp >= 0x80 {
+                return false;
+            }
+            out.push(*cp as u16);
+            true
+        }
+        Node::Sequence(nodes) => {
+            for n in nodes {
+                if !literal_walk(n, out, cap) || out.len() >= cap {
+                    return false;
+                }
+            }
+            true
+        }
+        Node::Capture { node, .. } => literal_walk(node, out, cap),
+        // Zero-width assertions consume nothing, so the literals after them
+        // are still contiguous with the match start.
+        Node::Empty
+        | Node::Start { .. }
+        | Node::End { .. }
+        | Node::WordBoundary { .. }
+        | Node::NotWordBoundary { .. }
+        | Node::Lookahead { .. }
+        | Node::Lookbehind { .. } => true,
+        Node::Repeat {
+            node: inner,
+            min,
+            max,
+            ..
+        } => {
+            if *min == 0 {
+                return false;
+            }
+            let mut unit = Vec::new();
+            let pure = literal_walk(inner, &mut unit, cap);
+            if unit.is_empty() {
+                return false;
+            }
+            if pure {
+                // Every iteration consumes exactly `unit`, so `min` copies
+                // are mandatory and contiguous. Only an exact repeat (min ==
+                // max) ends after them; otherwise the repeat may consume more.
+                let copies = (*min as usize).min(cap);
+                for _ in 0..copies {
+                    for &u in &unit {
+                        if out.len() >= cap {
+                            return false;
+                        }
+                        out.push(u);
+                    }
+                }
+                return max.is_some_and(|m| m == *min) && out.len() < cap;
+            }
+            // The atom may consume more than its leading literals, so only
+            // the first iteration's leading run is contiguous with the prefix.
+            for &u in &unit {
+                if out.len() >= cap {
+                    return false;
+                }
+                out.push(u);
+            }
+            false
+        }
+        // Any, Class, Alternate, Backref, ... — do not descend into
+        // alternation or classes: no single literal is mandatory.
+        _ => false,
+    }
 }
 
 /// A sound prefilter for the search loop: the UTF-16 units that any match
@@ -1909,5 +2082,126 @@ mod tests {
             );
         }
         watch_predicate_ranges_lookups(false);
+    }
+
+    #[test]
+    fn search_prefix_extracts_mandatory_ascii_literals() {
+        let prefix = |pattern: &str, flag_text: &str| -> Option<String> {
+            let re = crate::compile(&units(pattern), flags(flag_text)).unwrap();
+            re.prefix.map(|p| String::from_utf16(&p).unwrap())
+        };
+        assert_eq!(prefix("abc", "").as_deref(), Some("abc"));
+        assert_eq!(prefix("abc...", "").as_deref(), Some("abc"));
+        assert_eq!(prefix("abc.*", "").as_deref(), Some("abc"));
+        // Zero-width assertions are transparent; `b+` contributes one `b`.
+        assert_eq!(prefix("^ab+c", "").as_deref(), Some("ab"));
+        assert_eq!(prefix("\\bab", "").as_deref(), Some("ab"));
+        assert_eq!(prefix("(?=ab)ab", "").as_deref(), Some("ab"));
+        // Captures are transparent to the literal run.
+        assert_eq!(prefix("(ab)cd", "").as_deref(), Some("abcd"));
+        assert_eq!(prefix("x(?=y)yz", "").as_deref(), Some("xyz"));
+        // An exact repeat contributes every copy and the run continues; an
+        // inexact one stops after its mandatory copies.
+        assert_eq!(prefix("a{3}b", "").as_deref(), Some("aaab"));
+        assert_eq!(prefix("ab{2,5}cd", "").as_deref(), Some("abb"));
+        assert_eq!(prefix("(?:ab){3}x", "").as_deref(), Some("abababx"));
+        // The cap bounds the extracted prefix.
+        assert_eq!(
+            prefix("abcdefghijklmnopqrstuvwxyz", "").as_deref(),
+            Some("abcdefghijklmnop")
+        );
+        // A non-ASCII or folded char stops the run.
+        assert_eq!(prefix("ab\u{e9}cd", "").as_deref(), Some("ab"));
+        assert_eq!(prefix("\u{e9}ab", ""), None);
+        assert_eq!(prefix("ab", "i"), None);
+        assert_eq!(prefix("(?i:a)bc", ""), None);
+
+        // Refusals: too short, optional, alternation, class, unconstrained.
+        for pattern in [
+            "a",
+            "a?bc",
+            "a*bc",
+            "(abc|xyz)",
+            "\\dab",
+            ".ab",
+            "[a]bc",
+            "(a)\\1b",
+            "a",
+        ] {
+            assert_eq!(
+                prefix(pattern, ""),
+                None,
+                "/{pattern}/ should have no prefix"
+            );
+        }
+        assert_eq!(prefix("xyab{0}cd", "").as_deref(), Some("xya"));
+        assert_eq!(prefix("x(?:a.)+b", "").as_deref(), Some("xa"));
+    }
+
+    #[test]
+    fn find_prefix_scans_from_offset() {
+        let input = units("xxabcab");
+        assert_eq!(find_prefix(&input, 0, &units("abc")), Some(2));
+        assert_eq!(find_prefix(&input, 3, &units("abc")), None);
+        assert_eq!(find_prefix(&input, 2, &units("ab")), Some(2));
+        assert_eq!(find_prefix(&input, 5, &units("ab")), Some(5));
+        assert_eq!(find_prefix(&input, 6, &units("ab")), None);
+        assert_eq!(find_prefix(&input, 7, &units("ab")), None);
+        assert_eq!(find_prefix(&input, 0, &units("zz")), None);
+        assert_eq!(find_prefix(&[], 0, &units("ab")), None);
+    }
+
+    #[test]
+    fn prefix_search_agrees_with_ast_and_vm_around_surrogates() {
+        // Pattern, flags, input, expected (start, end).
+        type Case<'a> = (&'a str, &'a str, &'a str, Option<(usize, usize)>);
+        let cases: &[Case] = &[
+            ("ab", "u", "\u{1F600}\u{1F600}ab", Some((4, 6))),
+            ("ab", "u", "\u{1F600}a\u{1F600}ab", Some((5, 7))),
+            ("ab", "", "\u{1F600}\u{1F600}ab", Some((4, 6))),
+            ("abc", "u", "ab\u{1F600}abc", Some((4, 7))),
+            ("abc", "u", "\u{1F600}ab\u{1F600}", None),
+            ("^ab", "mu", "x\n\u{1F600}\nab", Some((5, 7))),
+            ("^ab", "m", "x\nab\nab", Some((2, 4))),
+            ("\\bab", "m", "xab ab", Some((4, 6))),
+            ("abc", "u", "\u{1F600}\u{1F600}", None),
+        ];
+        for &(pattern, flag_text, input_text, expected) in cases {
+            let re = crate::compile(&units(pattern), flags(flag_text)).unwrap();
+            let input = units(input_text);
+            let program = crate::vm::compile_program(&re.program)
+                .unwrap_or_else(|| panic!("/{pattern}/{flag_text} declined by the VM"));
+            assert_eq!(
+                crate::engine::search_end(&re, &input, 0),
+                expected,
+                "AST search_end /{pattern}/{flag_text} on {input_text:?}"
+            );
+            assert_eq!(
+                crate::vm::search_end(&re, &program, &input, 0),
+                expected,
+                "VM search_end /{pattern}/{flag_text} on {input_text:?}"
+            );
+            assert_eq!(
+                re.search_end_at(&input, 0),
+                expected,
+                "dispatch search_end_at /{pattern}/{flag_text} on {input_text:?}"
+            );
+            let expected_match = expected.map(|(i, _)| i);
+            assert_eq!(
+                crate::engine::search(&re, &input, 0).map(|(i, _)| i),
+                expected_match,
+                "AST search /{pattern}/{flag_text} on {input_text:?}"
+            );
+            assert_eq!(
+                crate::vm::search(&re, &program, &input, 0).map(|(i, _)| i),
+                expected_match,
+                "VM search /{pattern}/{flag_text} on {input_text:?}"
+            );
+            assert_eq!(
+                re.search_at(&input, 0).map(|(i, _)| i),
+                expected_match,
+                "dispatch search_at /{pattern}/{flag_text} on {input_text:?}"
+            );
+        }
     }
 }

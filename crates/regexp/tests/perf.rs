@@ -159,6 +159,32 @@ fn perf() {
         });
     }
     {
+        // P4: a multi-unit literal prefix turns this into a single scan for
+        // the prefix with no matcher attempts.
+        let input: Vec<u16> = vec![b'a' as u16; 100_000];
+        let re = re("abc", "");
+        bench("literal /abc/ on 100k a (fail)", 20, || {
+            assert!(runtime_search(&re, &input).is_none());
+        });
+    }
+    {
+        // P4: the prefix occurs only at the end of the text.
+        let mut input: Vec<u16> = vec![b'a' as u16; 100_000];
+        input.extend(utf16("abc"));
+        let re = re("abc", "");
+        bench("literal /abc/ on 100k random-ish (late hit)", 20, || {
+            assert!(runtime_search(&re, &input).is_some());
+        });
+    }
+    {
+        // P4: mandatory literal `ab` from the `a` plus `b+` (min 1).
+        let input: Vec<u16> = vec![b'a' as u16; 100_000];
+        let re = re("ab+c", "");
+        bench("literal /ab+c/ on 100k a (fail)", 20, || {
+            assert!(runtime_search(&re, &input).is_none());
+        });
+    }
+    {
         // P1: more capture slots than the inline cap; each candidate fails
         // after matching all nine groups.
         let input: Vec<u16> = "xabcdefghi!".repeat(100).encode_utf16().collect();

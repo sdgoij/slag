@@ -318,6 +318,12 @@ pub struct Regex {
     /// the UTF-16 units any match must start with (None = no skip, e.g. the
     /// pattern can match empty). See `engine::search_prefilter`.
     pub(crate) prefilter: Option<Vec<(u32, u32)>>,
+    /// Mandatory leading literal prefix, computed at compile time: a sequence
+    /// of at least two ASCII UTF-16 units that any match must begin with.
+    /// The search loops jump between occurrences of this exact sequence
+    /// instead of trying every position. None when the pattern does not start
+    /// with such a literal. See `engine::search_prefix`.
+    pub(crate) prefix: Option<Vec<u16>>,
     /// The Pike-VM program, compiled lazily on first use when the seam or the
     /// default shape heuristic selects it. `None` when the pattern uses a
     /// construct the VM declines; the entry points then use the AST matcher.

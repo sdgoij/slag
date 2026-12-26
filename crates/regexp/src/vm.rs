@@ -38,7 +38,7 @@
 //! and may override it at a later position. This reproduces the AST engine's
 //! leftmost-first result, including capture spans.
 
-use crate::engine::{canonicalize, class_membership, ranges_contain, read_char_at};
+use crate::engine::{canonicalize, class_membership, find_prefix, ranges_contain, read_char_at};
 use crate::small_stack::SmallStack;
 use crate::{Node, Regex};
 
@@ -1249,11 +1249,48 @@ fn to_match(re: &Regex, run: &Run, start: usize) -> crate::Match {
 /// anchored attempt matches, applying the pattern's leading-unit prefilter and
 /// the spec's AdvanceStringIndex step. `attempt` runs the program at one
 /// candidate position.
+#[inline]
 fn search_loop(
     re: &Regex,
     input: &[u16],
     start: usize,
     mut attempt: impl FnMut(usize) -> Option<Run>,
+) -> Option<(usize, Run)> {
+    let Some(prefix) = re.prefix.as_deref() else {
+        return search_loop_prefilter(re, input, start, &mut attempt);
+    };
+    let mut index = start;
+    while index <= input.len() {
+        if index + prefix.len() <= input.len() {
+            // Jump to the next occurrence of the mandatory literal prefix;
+            // positions without it cannot match.
+            index = find_prefix(input, index, prefix)?;
+        } else if let Some(set) = &re.prefilter
+            && index < input.len()
+            && !ranges_contain(set, input[index] as u32)
+        {
+            index = re.advance_string_index(input, index);
+            continue;
+        }
+        if let Some(run) = attempt(index) {
+            return Some((index, run));
+        }
+        if index >= input.len() {
+            break;
+        }
+        index = re.advance_string_index(input, index);
+    }
+    None
+}
+
+/// The search loop for a pattern without a multi-unit literal prefix: only
+/// the leading-unit prefilter skips positions.
+#[inline]
+fn search_loop_prefilter(
+    re: &Regex,
+    input: &[u16],
+    start: usize,
+    attempt: &mut impl FnMut(usize) -> Option<Run>,
 ) -> Option<(usize, Run)> {
     let mut index = start;
     while index <= input.len() {

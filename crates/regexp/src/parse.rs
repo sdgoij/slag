@@ -51,6 +51,7 @@ pub(crate) fn compile_pattern(pattern: &[u16], flags: Flags) -> Result<Regex, Er
     resolve_class_predicates(&mut parsed.program);
     Ok(Regex {
         prefilter: crate::engine::search_prefilter(&parsed.program, flags.has_unicode()),
+        prefix: crate::engine::search_prefix(&parsed.program, flags.has_unicode()),
         backref_free: crate::engine::is_backref_free(&parsed.program),
         memo_safe: crate::engine::memo_safe_atoms(&parsed.program),
         program: parsed.program,

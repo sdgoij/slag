@@ -291,6 +291,29 @@ O(n) unit compares with no matcher entries.
 **Measurement:** new `tests/perf.rs` cases: `/abc/` on 100k `a`s (fails at
 every position), `/abc/` on random text, `/ab+c/`.
 
+**Landed 2026-12-26:** `Regex` gains `prefix: Option<Vec<u16>>` computed by
+`engine::search_prefix` (called from `compile_pattern` beside `search_prefilter`).
+`literal_walk` extracts a mandatory leading run of ASCII non-folded literal
+tokens (>= 2 units, capped at 16): `Sequence` in order, `Capture` and zero-width
+assertions transparent, `Repeat { min >= 1 }` contributes `min` copies of a
+pure-literal body (or one copy of a non-pure body's leading run) and only an
+exact `min == max` repeat lets the run continue. Both search loops (the AST one
+in `engine.rs` and the shared VM one in `vm.rs`) jump with `find_prefix` (first
+unit scan + tail compare) between occurrences of the prefix whenever it fits in
+the remaining input, and stop early when no occurrence remains; the one-unit
+`prefilter` path is kept in a separate `#[inline]` `search_loop_prefilter` so
+prefix-less patterns pay no extra branch. The prefix is ASCII, so under `/u` an
+occurrence can never start inside a surrogate pair. Tests:
+`search_prefix_extracts_mandatory_ascii_literals`, `find_prefix_scans_from_offset`,
+`prefix_search_agrees_with_ast_and_vm_around_surrogates`; harness rows
+`literal /abc/ on 100k a (fail)`, `literal /abc/ on 100k random-ish (late hit)`,
+`literal /ab+c/ on 100k a (fail)`. Scratch A/B (P5 vs this, 5-sample min,
+interleaved, auto): `/abc/` on 100k `a`s 5.48M -> 59.9k ns/iter (-98.9%),
+`/ab+c/` on 100k `a`s 13.8M -> 59.6k (-99.6%), `/abc/` no match 100k
+98.7k -> 29.7k (-70%), `caps9_1000` 10.4k -> 399 (-96%, its literal prefix is
+the whole pattern); `alt_nomatch_100k`, `wide_1000`, `capture_10k` flat
+(+-2%, layout).
+
 ### P5. Boolean lane for the general VM
 
 **Problem:** H, above.
