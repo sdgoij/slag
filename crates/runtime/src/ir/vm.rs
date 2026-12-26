@@ -15027,9 +15027,11 @@ fn uninitialized_binding_error() -> JsError {
 
 /// The `++`/`--` result pair: (numeric old, new) — the postfix update
 /// returns the ToNumeric-converted old value (spec 13.4.4 step 5), the
-/// prefix the new value.
+/// prefix the new value. The Number fast path is inline so hot local
+/// updates skip the call; the coercion/BigInt body is out of line.
+#[inline]
 pub(crate) fn update_value(
-    _agent: &mut Agent,
+    agent: &mut Agent,
     op: &UpdateOp,
     old: &Value,
 ) -> Result<(Value, Value), JsError> {
@@ -15041,6 +15043,17 @@ pub(crate) fn update_value(
         };
         return Ok((*old, Value::Number(number + delta)));
     }
+    update_value_slow(agent, op, old)
+}
+
+/// The non-Number `update_value` body: ToNumeric coercion (which may run user
+/// code for a String or object) and the BigInt arithmetic, kept out of line.
+#[inline(never)]
+fn update_value_slow(
+    _agent: &mut Agent,
+    op: &UpdateOp,
+    old: &Value,
+) -> Result<(Value, Value), JsError> {
     let old_numeric = crux::convert::to_numeric(old)?;
     let new = match old_numeric.kind() {
         ValueKind::Number(n) => {
