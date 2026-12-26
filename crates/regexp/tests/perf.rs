@@ -216,6 +216,13 @@ fn perf() {
             assert!(re.exec(&input, 0).is_some());
         });
     }
+    {
+        let input: Vec<u16> = vec![b'a' as u16; 1_000_000];
+        let re = re("\\w+", "");
+        bench("word repeat /\\w+/ on 1M", 3, || {
+            assert!(re.exec(&input, 0).is_some());
+        });
+    }
 
     // Feature-specific cost.
     {

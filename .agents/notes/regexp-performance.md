@@ -188,6 +188,17 @@ loop.
 **Measurement:** `/\p{L}+/u` on 20k, `[a-zA-Z_0-9]+` on 50k, `/\w+/` on 1M;
 count lock acquisitions via a debug counter to prove zero at match time.
 
+**Landed 2026-12-26:** `compile_pattern` runs `resolve_class_predicates` on the
+parsed `Node` after `coalesce_repeats` and before `search_prefilter`; a class
+whose predicate is not `Digits`/`Word`/`Space` becomes explicit `class.ranges`
+with `predicate = None` (exact: both match-time arms test `ranges_contain` on
+`predicate_ranges(pred)`, and `negated`/`fold`/`strings` stay). `validate_pattern`
+stays parse-only. The test-only `predicate_ranges_lookups` counter proves zero
+lookups at match time in both engines (`property_predicates_never_hit_the_cache_at_match_time`).
+Harness (auto mode): `unicode /\p{L}+/u on 20k` 729,900 -> 245,000 ns/iter
+(-66%); `class repeat /[a-zA-Z_0-9]+/ 50k` flat; new `word repeat /\w+/ on 1M`
+row 4.46 ms/iter.
+
 ### P3. ASCII fast paths for character reads and case folding
 
 **Problem:** D, above.

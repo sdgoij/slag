@@ -48,6 +48,7 @@ struct Parser<'a> {
 pub(crate) fn compile_pattern(pattern: &[u16], flags: Flags) -> Result<Regex, Error> {
     let mut parsed = parse_and_validate(pattern, flags)?;
     coalesce_repeats(&mut parsed.program);
+    resolve_class_predicates(&mut parsed.program);
     Ok(Regex {
         prefilter: crate::engine::search_prefilter(&parsed.program, flags.has_unicode()),
         backref_free: crate::engine::is_backref_free(&parsed.program),
@@ -1782,6 +1783,35 @@ fn coalesce_repeats(node: &mut Node) {
         Node::Alternate(alts) => alts.iter_mut().for_each(merge_seq),
         Node::Capture { node, .. } | Node::Repeat { node, .. } => coalesce_repeats(node),
         Node::Lookahead { node, .. } | Node::Lookbehind { node, .. } => coalesce_repeats(node),
+        _ => {}
+    }
+}
+
+/// Resolve property predicates (`\p{…}`, `\P{…}`) to explicit code-point
+/// ranges once at compile time, so matching never touches the process-global
+/// predicate cache and its mutex. `Digits`/`Word`/`Space` stay predicates:
+/// their inline match-time test is cheaper than a range binary search. The
+/// substitution is exact because match time tests `ranges_contain` on the same
+/// ranges for both a `Some(pred)` property predicate and a `None` predicate,
+/// after the same optional canonicalization, and `negated`/`fold`/`strings`
+/// are left unchanged.
+fn resolve_class_predicates(node: &mut Node) {
+    match node {
+        Node::Class(class) => {
+            if let Some(pred) = &class.predicate
+                && !matches!(pred, Predicate::Digits | Predicate::Word | Predicate::Space)
+            {
+                let ranges = crate::engine::predicate_ranges(pred).to_vec();
+                class.ranges = ranges;
+                class.predicate = None;
+            }
+        }
+        Node::Sequence(nodes) => nodes.iter_mut().for_each(resolve_class_predicates),
+        Node::Alternate(alts) => alts.iter_mut().flatten().for_each(resolve_class_predicates),
+        Node::Repeat { node, .. }
+        | Node::Capture { node, .. }
+        | Node::Lookahead { node, .. }
+        | Node::Lookbehind { node, .. } => resolve_class_predicates(node),
         _ => {}
     }
 }

@@ -81,9 +81,41 @@ static PREDICATE_CACHE: std::sync::OnceLock<
     std::sync::Mutex<std::collections::HashMap<Predicate, PredicateRanges>>,
 > = std::sync::OnceLock::new();
 
-fn predicate_ranges(pred: &Predicate) -> PredicateRanges {
+/// Test-only count of `predicate_ranges` lookups, used to prove match-time
+/// code never resolves a predicate through the cache. Only threads that opted
+/// in with [`watch_predicate_ranges_lookups`] increment it, so tests running
+/// in parallel cannot perturb each other's counts.
+#[cfg(test)]
+pub(crate) static PREDICATE_RANGES_LOOKUPS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+thread_local! {
+    static PREDICATE_LOOKUPS_WATCHED: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn watch_predicate_ranges_lookups(enabled: bool) {
+    PREDICATE_LOOKUPS_WATCHED.with(|watched| watched.set(enabled));
+}
+
+/// The number of `predicate_ranges` calls counted on this thread while
+/// watching. Snapshot before/after a match to prove the cache is untouched.
+#[cfg(test)]
+pub(crate) fn predicate_ranges_lookups() -> usize {
+    PREDICATE_RANGES_LOOKUPS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(crate) fn predicate_ranges(pred: &Predicate) -> PredicateRanges {
     let cache =
         PREDICATE_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    #[cfg(test)]
+    PREDICATE_LOOKUPS_WATCHED.with(|watched| {
+        if watched.get() {
+            PREDICATE_RANGES_LOOKUPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    });
     if let Some(ranges) = cache.lock().unwrap().get(pred) {
         return ranges.clone();
     }
@@ -1744,5 +1776,113 @@ mod tests {
                 vec![(0x1F600, 0x1F600)]
             );
         }
+    }
+
+    fn units(text: &str) -> Vec<u16> {
+        text.encode_utf16().collect()
+    }
+
+    fn flags(text: &str) -> crate::Flags {
+        crate::Flags::parse(&units(text)).unwrap()
+    }
+
+    /// Whether any class still carries a property predicate (one that would
+    /// resolve through the global cache at match time).
+    fn has_unresolved_property_predicate(node: &Node) -> bool {
+        match node {
+            Node::Class(class) => matches!(
+                class.predicate.as_ref(),
+                Some(
+                    Predicate::GeneralCategory(_)
+                        | Predicate::Script(_)
+                        | Predicate::ScriptExtensions(_)
+                        | Predicate::Binary(_)
+                )
+            ),
+            Node::Sequence(nodes) => nodes.iter().any(has_unresolved_property_predicate),
+            Node::Alternate(alts) => alts.iter().flatten().any(has_unresolved_property_predicate),
+            Node::Repeat { node, .. }
+            | Node::Capture { node, .. }
+            | Node::Lookahead { node, .. }
+            | Node::Lookbehind { node, .. } => has_unresolved_property_predicate(node),
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn property_predicates_never_hit_the_cache_at_match_time() {
+        type Case<'a> = (&'a str, &'a str, &'a [(&'a str, Option<(usize, usize)>)]);
+        let cases: &[Case] = &[
+            (
+                "\\p{L}+",
+                "u",
+                &[
+                    ("abc", Some((0, 3))),
+                    ("123", None),
+                    ("a1", Some((0, 1))),
+                    ("", None),
+                ],
+            ),
+            (
+                "\\P{N}",
+                "u",
+                &[("a", Some((0, 1))), ("5", None), ("!5a", Some((0, 1)))],
+            ),
+            (
+                "[\\p{L}\\p{N}]+",
+                "u",
+                &[("a1", Some((0, 2))), ("!!", None), ("x", Some((0, 1)))],
+            ),
+        ];
+        watch_predicate_ranges_lookups(true);
+        for (pattern, flag_text, inputs) in cases {
+            let re = crate::compile(&units(pattern), flags(flag_text)).unwrap();
+            assert!(
+                !has_unresolved_property_predicate(&re.program),
+                "/{pattern}/{flag_text} kept a property predicate after compile"
+            );
+            let vm_program = crate::vm::compile_program(&re.program)
+                .unwrap_or_else(|| panic!("/{pattern}/{flag_text} declined by the VM"));
+            let lookups_before = predicate_ranges_lookups();
+            for (input_text, expected) in *inputs {
+                let input = units(input_text);
+                assert_eq!(
+                    search_end(&re, &input, 0),
+                    *expected,
+                    "AST search_end /{pattern}/{flag_text} on {input_text:?}"
+                );
+                assert_eq!(
+                    crate::vm::search_end(&re, &vm_program, &input, 0),
+                    *expected,
+                    "VM search_end /{pattern}/{flag_text} on {input_text:?}"
+                );
+                assert_eq!(
+                    re.search_end_at(&input, 0),
+                    *expected,
+                    "dispatch search_end_at /{pattern}/{flag_text} on {input_text:?}"
+                );
+                assert_eq!(
+                    exec(&re, &input, 0).and_then(|m| m[0]),
+                    *expected,
+                    "AST exec /{pattern}/{flag_text} on {input_text:?}"
+                );
+                assert_eq!(
+                    crate::vm::exec(&re, &vm_program, &input, 0).and_then(|m| m[0]),
+                    *expected,
+                    "VM exec /{pattern}/{flag_text} on {input_text:?}"
+                );
+                assert_eq!(
+                    re.exec_at(&input, 0).and_then(|m| m[0]),
+                    *expected,
+                    "dispatch exec_at /{pattern}/{flag_text} on {input_text:?}"
+                );
+            }
+            assert_eq!(
+                predicate_ranges_lookups(),
+                lookups_before,
+                "matching /{pattern}/{flag_text} touched the predicate cache"
+            );
+        }
+        watch_predicate_ranges_lookups(false);
     }
 }
