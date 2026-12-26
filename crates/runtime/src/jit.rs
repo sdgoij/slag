@@ -294,12 +294,17 @@ fn store_certified(
     verdict: CertifiedVerdict,
     environment: Option<crate::env::EnvRef>,
 ) {
-    record.certified = verdict.info;
+    let info = verdict.info;
+    debug_assert!(
+        info.entry == 0 || info.body_site == record.body_site,
+        "a stored certified descriptor must name the record's body site"
+    );
+    record.certified = info;
     let global = agent.current_realm().ok().map(|realm| realm.global_object);
     let entry = match (verdict.body, environment, global) {
         (Some(body), Some(environment), Some(global)) => Some(CertifiedBodyEntry {
-            callee_id: verdict.info.callee_id,
-            body_site: verdict.info.body_site,
+            callee_id: info.callee_id,
+            body_site: info.body_site,
             body,
             environment,
             global,
@@ -312,27 +317,37 @@ fn store_certified(
 }
 
 /// S3-A: the record-owned body, live environment and realm global for
-/// `function`, when the fresh descriptor and the side entry both still name it.
-/// Returns a clone of the cached `Rc` plus the entry's environment and global.
+/// `function`, when the side entry still name it. Returns a clone of the
+/// cached `Rc` plus the entry's environment and global.
+///
+/// The clone is the pin: the side table can be cleared or rewritten while the
+/// nested frame runs (`gc_safepoint` on a sweep, `set_debug_attached`, and a
+/// nested probe's `store_certified`), so the body must be held live
+/// independently for the whole run. The caller (`certified_call`) already
+/// validated the record's code generation, body site, nonzero `entry` and
+/// `fill_ok`; `store_certified` publishes the record descriptor and the side
+/// entry from the same verdict, so the side entry's identity is the one
+/// remaining gate. `slot` is the record index the caller already resolved, so
+/// the direct-mapped hash is not recomputed here.
 #[inline]
 fn certified_body_for(
     agent: &Agent,
     id: u64,
     site: u64,
     slot: usize,
-    info: &CertifiedInlineInfo,
 ) -> Option<(
     std::rc::Rc<CompiledBody>,
     crate::env::EnvRef,
     crux::handle::Handle<crux::object::JsObject>,
 )> {
+    debug_assert!(slot < LEAF_CALL_RECORDS);
+    let bodies = agent.certified_bodies.borrow();
+    // SAFETY: `Agent::certified_bodies` is constructed with `LEAF_CALL_RECORDS`
+    // entries and never resized (only its cells are cleared), and `slot` is
+    // masked below that length by the caller.
+    let entry = unsafe { bodies.get_unchecked(slot) }.as_ref()?;
     // `callee_id` is the discriminator the site alone cannot supply: a swept
     // box recycled by another closure can present the same `body_site`.
-    if info.entry == 0 || info.callee_id != id || info.body_site != site {
-        return None;
-    }
-    let bodies = agent.certified_bodies.borrow();
-    let entry = bodies.get(slot)?.as_ref()?;
     if entry.callee_id != id || entry.body_site != site {
         return None;
     }
@@ -353,6 +368,7 @@ fn resolve_cached_callee(
     id: u64,
     site: u64,
     info: &CertifiedInlineInfo,
+    slot: usize,
     stats_on: bool,
 ) -> Option<(
     std::rc::Rc<CompiledBody>,
@@ -366,8 +382,15 @@ fn resolve_cached_callee(
     if !agent.cached_body || agent.realm_count.get() != 1 {
         return None;
     }
-    let slot = leaf_record_slot(site) & (LEAF_CALL_RECORDS - 1);
-    let resolved = certified_body_for(agent, id, site, slot, info);
+    // The record's descriptor was validated by `certified_call` (body site,
+    // code generation, nonzero `entry` and `fill_ok`), and `store_certified`
+    // publishes it with the side entry from the same verdict; the side entry's
+    // identity check is the remaining gate (its `callee_id` is the closure the
+    // record was probed from, so a fresh closure of the same body site misses
+    // here and takes the derived path).
+    debug_assert!(info.entry != 0 && info.body_site == site);
+    debug_assert_eq!(slot, leaf_record_slot(site) & (LEAF_CALL_RECORDS - 1));
+    let resolved = certified_body_for(agent, id, site, slot);
     if stats_on {
         lane_stats::note_cached(resolved.is_some());
     }
@@ -3437,9 +3460,9 @@ extern "C" fn call_slow(
         } else {
             None
         };
-        let (info, same) = match cached {
-            Some((info, same)) => (Some(info), same),
-            None => (None, true),
+        let (info, same, slot) = match cached {
+            Some((info, same, slot)) => (Some(info), same, slot),
+            None => (None, true, 0),
         };
         let outcome = certified_lane_inline::<false>(
             ctx,
@@ -3449,6 +3472,7 @@ extern "C" fn call_slow(
             args,
             argc,
             info.as_ref(),
+            slot,
             same,
         );
         if slow_trace_on() {
@@ -3797,6 +3821,8 @@ fn certified_lane_inline<const CONSTRUCT: bool>(
     args: *mut u64,
     argc: u64,
     cached: Option<&CertifiedInlineInfo>,
+    // The record slot `certified_call` already resolved for `cached`.
+    cached_slot: usize,
     // Whether `callee` IS the closure the descriptor was probed from.
     same_callee: bool,
 ) -> Result<Option<u64>, JsError> {
@@ -3821,7 +3847,7 @@ fn certified_lane_inline<const CONSTRUCT: bool>(
     let cached_callee = if CONSTRUCT {
         None
     } else {
-        cached.and_then(|info| resolve_cached_callee(agent, id, site, info, stats_on))
+        cached.and_then(|info| resolve_cached_callee(agent, id, site, info, cached_slot, stats_on))
     };
     // Resolve the callee's registered record: a generator/async body's
     // call/construct produces an iterator or a promise rather than a run of
@@ -4318,6 +4344,7 @@ extern "C" fn certified_call(
         args,
         argc,
         Some(&cache_entry.certified),
+        record_slot,
         record_matches(ctx, cache_entry, callee),
     )
     .ok()
@@ -4349,6 +4376,7 @@ pub(crate) fn certified_construct_lane(
         args as *mut u64,
         argc as u64,
         None,
+        0,
         true,
     )
 }
@@ -4641,7 +4669,10 @@ fn record_body_matches_site(ctx: &JitCallContext, record: &LeafCallRecord, site:
 
 /// The record's certified descriptor for `callee`, when the record still
 /// describes the callee's body, together with whether it is the probed closure.
-fn record_certified(ctx: &mut JitCallContext, callee: u64) -> Option<(CertifiedInlineInfo, bool)> {
+fn record_certified(
+    ctx: &mut JitCallContext,
+    callee: u64,
+) -> Option<(CertifiedInlineInfo, bool, usize)> {
     let slot = leaf_record_slot(callee_body_site(callee)) & (LEAF_CALL_RECORDS - 1);
     // SAFETY: `leaf_records` is the running agent's table, live for this run.
     let record = unsafe { &mut *ctx.leaf_records.add(slot) };
@@ -4678,7 +4709,7 @@ fn record_certified(ctx: &mut JitCallContext, callee: u64) -> Option<(CertifiedI
     if record.certified.entry == 0 || record.certified.fill_ok == 0 {
         return None;
     }
-    Some((record.certified, record_matches(ctx, record, callee)))
+    Some((record.certified, record_matches(ctx, record, callee), slot))
 }
 
 /// G14: the compiled leaf-call *hit* path for a non-aliased frame. The
@@ -10588,6 +10619,55 @@ mod tests {
             spec_budget: std::cell::Cell::new(u32::MAX),
             force_opt: std::cell::Cell::new(false),
         })
+    }
+
+    #[test]
+    fn cached_callee_resolution_validates_the_side_entry_identity() {
+        let mut agent = Agent::new();
+        agent.initialize_host_defined_realm().unwrap();
+        agent.cached_body = true;
+        let body = make_body(vec![crate::ir::Step::Return], false);
+        let environment = crate::env::new_declarative_environment(None);
+        let global = agent.current_realm().unwrap().global_object;
+        let id = 7u64;
+        let site = 42u64;
+        let slot = leaf_record_slot(site) & (LEAF_CALL_RECORDS - 1);
+        let info = CertifiedInlineInfo {
+            entry: 1,
+            callee_id: id,
+            body_site: site,
+            ..CertifiedInlineInfo::empty()
+        };
+        let make = || CertifiedBodyEntry {
+            callee_id: id,
+            body_site: site,
+            body: body.clone(),
+            environment,
+            global,
+        };
+        let store = |agent: &Agent, entry: Option<CertifiedBodyEntry>| {
+            *agent.certified_bodies.borrow_mut().get_mut(slot).unwrap() = entry;
+        };
+        store(&agent, Some(make()));
+        let resolved = resolve_cached_callee(&agent, id, site, &info, slot, false)
+            .expect("the matching side entry resolves");
+        assert!(std::rc::Rc::ptr_eq(&resolved.0, &body));
+        assert!(!resolved.2, "the descriptor's strict flag is carried");
+        // A reused slot presenting another callee identity must miss.
+        let mut wrong = make();
+        wrong.callee_id = id + 1;
+        store(&agent, Some(wrong));
+        assert!(resolve_cached_callee(&agent, id, site, &info, slot, false).is_none());
+        let mut wrong = make();
+        wrong.body_site = site + 1;
+        store(&agent, Some(wrong));
+        assert!(resolve_cached_callee(&agent, id, site, &info, slot, false).is_none());
+        store(&agent, None);
+        assert!(resolve_cached_callee(&agent, id, site, &info, slot, false).is_none());
+        // The same-binary A/B switch still retires the whole side-table path.
+        store(&agent, Some(make()));
+        agent.cached_body = false;
+        assert!(resolve_cached_callee(&agent, id, site, &info, slot, false).is_none());
     }
 
     #[test]

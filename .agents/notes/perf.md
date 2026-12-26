@@ -1991,3 +1991,13 @@ The plan's phase 5 wants direct native call sequences with a fixed frame layout.
   - deltablue jitless: instructions 297.42B -> 294.66B (-0.93%); cycles ~-1.3%.
   - jitless other rows: earley-boyer -2.17% instructions, gbemu -0.75%, box2d -0.47%, raytrace flat (+0.01%), richards flat. No regressions.
 - Gates: fmt, clippy `-D warnings`, `cargo test --locked --workspace` (56 suites), corpus 83 rows five modes `mismatches=0`, test262 language 23726 / annexB 1086 / intl402 3365 / built-ins 23821, gc-stress 33/33 + 25/25.
+
+## 2026-12-26 — deltablue: skip the record re-hash and duplicate identity check in the lane
+
+- Profile (prof build at `100d607c`, deltablue Octane row, `perf record -F 499`): `certified_lane_inline::<false>` 12.48% self, `get_member_name` 2.83%, `restore_scratch` 2.28%, `certified_call` 1.69%, `chain_cell_read` 1.26%, `save_scratch_init` 1.21%, `ContextStack::push` 1.13%, regalloc/Cranelift ~6% over the compile workers. Annotate of the lane: the `resolve_cached_callee`/`certified_body_for` block (RefCell borrow flag, `leaf_record_slot` hash, Vec index, two identity compares, `Rc::clone` inc + overflow check) is ~9% of total samples, the `Rc` inc/overflow-check branch alone at 5.18%.
+- Liveness finding: the side-table `Rc` cannot be borrowed across the run (`gc_safepoint` clears `certified_bodies` on a sweep, `set_debug_attached` clears it, a nested probe can rewrite the slot), so the `Rc::clone` stays as the pin.
+- Change (`crates/runtime/src/jit.rs`): `record_certified` returns the resolved record slot with the descriptor, and `certified_call`/`call_slow` pass it into `certified_lane_inline`/`resolve_cached_callee`; the lane no longer recomputes `leaf_record_slot(site)` nor re-checks the descriptor identity the record gate already validated (`store_certified`/`resolve_cached_callee` debug-assert the agreement). `certified_body_for` reads the side entry indexed by that slot (fixed-size table, never resized) and the side entry's `callee_id`/`body_site` check is the one runtime gate. New jit test `cached_callee_resolution_validates_the_side_entry_identity`.
+- Deterministic A/B (base `/root/slag-verdictcache` = `100d607c`, cand `/root/slag-calltrim`, interleaved):
+  - deltablue default: instructions 125.47B -> 125.04B (-0.35%; all three candidate reps 125.035-125.038B); cycles flat/noisy (median -0.2%; pairs +2.6% / -0.2% / -3.5%).
+  - deltablue jitless and jitless box2d, gbemu, raytrace, earley-boyer, richards: flat.
+- Gates: fmt, clippy `-D warnings`, `cargo test --locked --workspace`, corpus 83 rows five modes `mismatches=0`, test262 language 23726 / annexB 1086 / intl402 3365 / built-ins 23821, gc-stress 33/33 + 25/25.
