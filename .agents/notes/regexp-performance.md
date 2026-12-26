@@ -1,0 +1,373 @@
+# RegExp engine performance: analysis and improvement proposal
+
+- Date: 2026-12-26
+- Status: proposal (design only, no code changed)
+- Verified 2026-12-26 against the tree: the code references, the 52-test
+  `cargo test -p regexp` count, the `tests/perf.rs` case names and the stale
+  ADR 011 claim all check out. One reference corrected: `MAX_CACHED_REGEXPS` is
+  at `agent.rs:5423` (not `:5403`).
+- Evidence: the engine in `crates/regexp` as of this commit; measurements quoted
+  from `.agents/notes/perf.md` and `.agents/notes/regexp-vm.md` are historical
+  pointers, not re-measured numbers. Re-measure before acting on them.
+
+## 1. Where the engine is
+
+`crates/regexp` is two matchers behind one `Regex` facade:
+
+1. **The AST backtracker** — `engine.rs`. `Matcher` walks `Node`
+   (`lib.rs:237`) with an explicit `tasks` stack, an explicit `choices` stack
+   (each choice snapshots the continuation with
+   `Rc::from(self.tasks.as_slice())` at `engine.rs:498`), and a capture
+   undo-log `Caps` (`engine.rs:196`). It supports the whole grammar: backrefs,
+   lookahead, lookbehind, `\v` class-set strings.
+2. **The Pike VM** — `vm.rs`. A flat `Inst` program (`vm.rs:47`) compiled from
+   the same `Node`, plus a whole-program `ScanPlan` fast path (`vm.rs:272`) for
+   one unbounded linear repeat framed by epsilon ops.
+
+Dispatch is `Regex::vm_program` (`lib.rs:354`): `SLAG_REGEXP_VM=0/1` forces
+AST/VM; unset (`Mode::Auto`) uses `auto_prefers_vm` (`vm.rs:1213`), which
+selects the VM only for scan-plan shapes and mandatory nested repeats
+(`min >= 2`). The VM is compiled lazily into `Regex.vm: OnceLock<Option<Arc<Program>>>`
+(`lib.rs:324`).
+
+The runtime entry points (`crates/runtime/src/builtins/regexp.rs:608`, `:850`)
+drive the `lastIndex` protocol and call `search_at_checked`/`search_end_at_checked`
+/`exec_at_checked`/`match_end_at_checked`. Input is always `&[u16]`.
+
+## 2. Observations that matter for performance
+
+Each is tied to the code that produces it.
+
+### A. Per-call setup cost in the VM
+
+- `search_run` (`vm.rs:1120`) calls `run` per candidate position; `run`
+  constructs a fresh `Caps` (`run_insts` at `vm.rs:896`, `Caps::new`), fresh
+  `SmallStack`s for `clist`/`nlist`/`closure` and a fresh `visited` array.
+  `run` is called once per candidate start, so a pattern that fails at many
+  positions pays the setup per position. The AST engine, by contrast, reuses
+  one `Matcher` across positions (`search_loop`, `engine.rs:1271`).
+- `run_insts` allocates `visited_heap` when `insts.len() > 64`
+  (`vm.rs:897-905`), and its thread lists hold `Thread { pc, caps: Caps }` by
+  value (`vm.rs:860`); on a `Split` every branch clones `Caps`
+  (`vm.rs:1032`). With `Caps::Inline([u32; 8])` that clone is 40 bytes; with
+  `Caps::Heap` it is a heap allocation per branch point.
+- `Caps::set`/`get` branch over the enum on every save (`vm.rs:148`), and
+  `to_match` (`vm.rs:1102`) allocates a fresh `Vec` for the result (expected,
+  the public return type).
+
+### B. The VM is only selected for a narrow shape
+
+`auto_prefers_vm` (`vm.rs:1213`) keeps the VM on scan-plan shapes and
+`min >= 2` nested repeats; everything else measured slower on the VM in the
+first slices (`regexp-vm.md`: `/a+/` 1.76x slower, `[a-zA-Z_0-9]+` 1.88x,
+`/(a+)/` 13.7x). So the VM's linear-time guarantee (no `BudgetExceeded`) does
+not protect the common backtracking shapes — a pattern like `(a|aa)+$` still
+runs on the AST engine and can hit `step_limit` (`engine.rs:447`,
+`5_000_000 + 64*len`).
+
+### C. Choice-point allocation in the AST engine
+
+`push_choice` (`engine.rs:494`) allocates `Rc::from(self.tasks.as_slice())` per
+choice. On a repeat, `greedy_simple` (`engine.rs:1022`) amortizes this by
+snapshotting once and re-arming `FastShrink`; on a branching atom every
+iteration pays an `Rc` allocation. The ADR (`011-regexp-vm.md`) names this as
+the 4.5% `Rc::from_iter_exact<Task>` part of the control-machinery share.
+
+### D. Per-character character handling
+
+- `read_char_at` (`engine.rs:1540`) calls `crux_code_point_at` (`lib.rs:506`)
+  per character under `/u`; in legacy mode it is one bounds-checked read.
+- `class_membership` (`engine.rs:1522`) / `class_matches` (`engine.rs:1546`)
+  binary-search `ranges_contain` (`engine.rs:176`) for every class member.
+  For property predicates it goes through `predicate_ranges` (`engine.rs:84`),
+  which takes a **global `Mutex`** (`PREDICATE_CACHE`, `engine.rs:80`) on every
+  character test to look up the cached ranges, then binary-searches them.
+- `canonicalize` (`engine.rs:13`) under `/iu` calls `unicode::simple_case_fold`
+  (`crates/unicode/src/lib.rs:136`), which on the fallback path does
+  `char::to_lowercase()` iterator work per character; under legacy `/i` it calls
+  `non_unicode_canonicalize` with `char::to_uppercase()`.
+- Class ranges are searched with `binary_search_by` over `(u32,u32)` pairs;
+  for the very common small classes (a single range, or ASCII bitmaps) the
+  binary search setup is more work than a direct test.
+
+### E. Search prefilter granularity
+
+`search_prefilter` (`engine.rs:1353`) produces a set of possible **first
+UTF-16 units**, so `/abc/` skips positions not starting with `a` but still
+attempts the matcher at every `a`. There is no multi-unit literal prefix
+compilation (a memchr-style scan for `abc`), no BMH. `first_char_analysis`
+(`engine.rs:1384`) folds `Char` with `fold`, unions alternatives, and gives up
+(`None`) on `Any`, negated classes, and predicates in folded classes. On a
+long input of `a`s searching for `abc`, every position is a candidate.
+
+### F. Predicate enumeration and compile cost
+
+- `predicate_ranges` (`engine.rs:84`) enumerates the full code point space
+  (`scan_predicate`, `engine.rs:61`, ~1.1M `pred_effective` calls) once per
+  unique predicate per process and caches it. The first compile touching a
+  predicate pays a full scan under a mutex.
+- `first_char_analysis` for a folded class unions `fold_class` per member up to
+  4096 members (`engine.rs:1430-1444`), and `ranges_union` (`engine.rs:134`)
+  re-sorts and re-merges from scratch each time, making it O(members^2 log).
+- Compile path: `parse_and_validate` (`parse.rs:81`) always runs
+  `scan_pattern` + full parse. `validate` exists to skip program analyses for
+  regexp literals (`parse.rs:69`).
+- `Regex` is cached in the runtime by (source, flags) (`agent.rs:5423`,
+  `MAX_CACHED_REGEXPS = 64`).
+
+### G. VM `Search` and AST `search` duplication
+
+`search_run` (`vm.rs:1120`) and `search_loop` (`engine.rs:1271`) implement the
+same prefilter loop (and the same `advance_string_index` logic) twice. Both
+call `re.advance_string_index` (`lib.rs:492`) per skipped position, which under
+`/u` calls `crux_code_point_at` again.
+
+### H. Unnecessary capture work on the boolean lanes
+
+The AST engine has a boolean lane (`Matcher::new_boolean`, `engine.rs:422`)
+that elides the capture buffer for backref-free patterns. The VM does not:
+`search_end`/`exec_end` (`vm.rs:1153`, `:1173`) still allocate and update
+`Caps` for capture groups, and `run_insts` executes `Save`/`Clear`
+instructions regardless. `ScanPlan` already tracks captures only when
+`!self.captures.is_empty()` (`vm.rs:353`), but the general VM path does not
+have this gate.
+
+## 3. Proposed improvements
+
+Ordered by expected value / risk. Each item names its touch points and a
+correctness argument.
+
+### P1. Reuse VM scratch state across search positions
+
+**Problem:** A, above.
+
+**Design:** Hoist `clist`, `nlist`, `closure`, `visited` and `generation` into a
+`VmScratch` struct created once per `search_run`/`exec`, and pass `&mut
+VmScratch` into `run_insts`. `Caps` for the root thread can be reset in place
+instead of reallocating. The `visited` generation counter already exists
+(`vm.rs:906`) and just needs to persist.
+
+**Correctness:** purely an allocation/lifetime change; the per-position semantics
+are unchanged because `run_insts` already initializes everything at entry.
+
+**Expected effect:** removes per-position `Vec`/boxed-slice allocations on
+non-matching positions; a big win on long inputs with a common prefilter
+character and a failing match.
+
+**Measurement:** `tests/perf.rs` "literal /abc/ no match", "alternation no
+match", and a new case with a prefilter that matches often but the full pattern
+fails at every position (e.g. `/ab/` on `"a".repeat(100_000)`).
+
+### P2. Replace the per-character predicate mutex with a resolved class at compile time
+
+**Problem:** D, above. `predicate_ranges` locks a global `Mutex` per character
+and binary-searches a cloned `Arc`.
+
+**Design:** resolve predicates to ranges (or a small enum of fast predicates)
+**at compile time** and store them directly in the `CharClass`. Add a `FastClass`
+representation to `CharClass`/`Inst::Class`:
+- `Ascii(digits/word/space + negation)` — a lookup table of 128 bits;
+- `Ranges(Arc<[(u32,u32)]>)` — explicit sorted ranges (what `predicate_ranges`
+  produces today, but resolved once at compile rather than looked up in a global
+  map per character);
+- `Span(u32,u32)` — a single range (the common `[a-z]`, `\d`, `\w` shape);
+- `Predicate` fallback for anything not resolved.
+
+The `PREDICATE_CACHE` then moves behind the compile-time `resolve` call only;
+match time never locks.
+
+**Correctness:** identical membership decision, just hoisted; the existing
+`class_membership` vs `class_matches` split and the `fold`/`negated`
+combination must be preserved (one shared function, as the comment at
+`engine.rs:1518` requires).
+
+**Expected effect:** large on `/\p{...}+/`, `\w+`, `[a-z]+` over long inputs
+and in the VM, where the per-character mutex + binary search is on the hottest
+loop.
+
+**Measurement:** `/\p{L}+/u` on 20k, `[a-zA-Z_0-9]+` on 50k, `/\w+/` on 1M;
+count lock acquisitions via a debug counter to prove zero at match time.
+
+### P3. ASCII fast paths for character reads and case folding
+
+**Problem:** D, above.
+
+**Design:**
+- Precompute an ASCII folding table (`[u16; 128]`) for both modes and use it
+  whenever `c < 128` before calling into `unicode::simple_case_fold` /
+  `non_unicode_canonicalize`. In the common case the whole pattern and input
+  are ASCII and the table is a single indexed load.
+- Under `/u`, avoid `crux_code_point_at` per character when the next unit is
+  not a lead surrogate: a single `input[pos] < 0xD800 || input[pos] > 0xDBFF`
+  check before falling back to the surrogate path.
+- Add a `literal_ascii` flag on `Regex` (set at compile time when the pattern
+  has no fold, no `u`, and all ASCII, or in `u` mode all ASCII literals): the
+  matcher can then compare `u16` directly without `u32` widening.
+
+**Correctness:** the tables are generated from the same `unicode` functions
+(`build.rs` already generates fold tables; extend it), and an ASCII table
+agrees with them for `< 128` by construction (add a test that asserts table ==
+function for all 128 entries, mirroring
+`generated_fold_tables_match_a_runtime_scan`, `engine.rs:1719`).
+
+**Expected effect:** removes function-call and iterator overhead from the
+per-character hot path for ASCII inputs, which is the dominant benchmark and
+JavaScript corpus shape.
+
+**Measurement:** `tests/perf.rs` `/a+/`, `[a-z]+`, `/abcdefghij/i`, `/\p{L}+/u`;
+plus a microbenchmark that measures ns/char.
+
+### P4. Multi-unit literal prefix search (memmem/BMH-style prefilter)
+
+**Problem:** E, above.
+
+**Design:** add a `fast_prefix: Option<Vec<u16>>` computed at compile time when
+the pattern begins with a mandatory literal sequence (sequence of `Char` nodes,
+non-folded, or folded with ASCII-only fold expanded into a small set). In
+`search_run`/`search_loop`, when a prefix of length >= 2 is available, scan with
+a simple two-way or Boyer-Moore-Horspool loop over the input units instead of
+testing one unit at a time. Because the input is `&[u16]`, a simple
+`memchr`-like loop on the last character of the prefix, then verify, is
+portable and fast.
+
+**Correctness:** the prefix set is a subset of the current first-character set,
+so any position skipped by the multi-unit scan would also be skipped by the
+one-character filter; the matcher still verifies the whole pattern. Under `/u` a
+multi-unit prefix must not start at the low half of a surrogate pair; the scan
+advances with `advance_string_index` (or the prefix is only enabled when it is
+all BMP/non-surrogate).
+
+**Expected effect:** turns `/abc/` on `aaaa...` from O(n) matcher attempts into
+O(n) unit compares with no matcher entries.
+
+**Measurement:** new `tests/perf.rs` cases: `/abc/` on 100k `a`s (fails at
+every position), `/abc/` on random text, `/ab+c/`.
+
+### P5. Boolean lane for the general VM
+
+**Problem:** H, above.
+
+**Design:** add a `need_captures: bool` to `run_insts`; when false, skip `Save`
+and `Clear` (treat them as no-ops, or compile a capture-free program variant),
+and make `Caps` a zero-size unit. `search_end`/`exec_end` pass false when the
+pattern has no backreferences (which is always true for a VM-compiled program,
+since backrefs are declined at `vm.rs:702`). Then the VM can return only the
+accepted end and the priority logic does not need to clone capture slots on
+`Split`.
+
+**Correctness:** the VM never compiles backreferences (`vm.rs:702`), and the
+result of the boolean lanes only exposes the match end, so capture values are
+never observed. The differential tests (`vm.rs:1417`) compare every entry point
+against the AST engine.
+
+**Expected effect:** removes `Caps` cloning from the per-thread hot path for all
+`test`/`search_end`/`match_end_at` calls, which is the `RegExp.prototype.test`
+row.
+
+**Measurement:** `opcost/regexp_test` row; `tests/perf.rs` alloc counts (already
+asserted 0 for boolean lanes on scan plan — extend to the general VM).
+
+### P6. Broaden VM selection using a measured dispatch table
+
+**Problem:** B, above.
+
+**Design:** once P1-P5 land, re-measure the shape split and replace the
+`auto_prefers_vm` heuristic with a table keyed on pattern features (program
+length, has-captures, has-splits, scan-plan) derived from the crate harness.
+Where the VM is within noise on simple shapes and strictly linear-time, prefer
+the VM so `BudgetExceeded` is reserved for genuinely declined shapes
+(backrefs/lookarounds).
+
+**Correctness:** unchanged; the differential tests guard every shape.
+
+**Expected effect:** protects common backtracking shapes from `BudgetExceeded`
+and from exponential blowup.
+
+**Measurement:** full `tests/perf.rs` in both seam modes; Octane `regexp` row
+(reference: 45.8 score / 36.25 s wall on 2026-12-18).
+
+### P7. Reduce AST choice allocations
+
+**Problem:** C, above.
+
+**Design (lower priority):** replace `Rc<[Task]>` snapshots with a persistent
+linked continuation or a shared task arena whose nodes are immutable; or,
+simpler, pool `Rc<[Task]>` allocations with a small bump arena per `Matcher`
+(freed on `match_at` failure/retry). Because the ADR notes a cursor cannot
+replace the copy (the forward path consumes entries), the arena approach keeps
+the copy semantics but removes the allocator round-trip.
+
+**Correctness:** identical task values; only allocation strategy changes.
+
+**Expected effect:** reduces the `Rc::from_iter_exact` share on
+backtracking-heavy shapes.
+
+**Measurement:** `tests/perf.rs` pathological `a*a*a*a*b`, `(a+)+b` with memo,
+and the AST-forced runs.
+
+### P8. Compile-time class resolution and cheaper fold/prefilter
+
+**Problem:** F, above.
+
+**Design:**
+- Store resolved predicate ranges in `CharClass` at compile time (same as P2),
+  so `first_char_analysis` and matching share one resolved form.
+- Replace the repeated `ranges_union` re-sort in `first_char_analysis` with a
+  single accumulate-then-merge (push all ranges, sort once at the end).
+- Add a fast reject in `scan_predicate` for known ASCII-only predicates and a
+  precomputed range table for `GeneralCategory` / `Script` / `Binary` built
+  from `crates/unicode` tables at compile time if a full scan per predicate
+  shows up in compile benchmarks.
+
+**Correctness:** `first_char_analysis` must remain a sound over-approximation
+(`engine.rs:1379`); the final union is the same set.
+
+**Expected effect:** faster compile for pattern-heavy programs; removes mutex
+contention at compile time.
+
+**Measurement:** `tests/perf.rs` "compile date regex 10k"; add a
+`\p{Script=Greek}` compile test.
+
+### P9. One shared search loop
+
+**Problem:** G, above.
+
+**Design:** move the prefilter walk into one function parameterized by a
+closure or an enum `MatcherKind`, so the VM and AST share the loop, the
+`advance_string_index` step, and the multi-unit prefix scan from P4.
+
+**Correctness:** the two loops are currently line-for-line equivalent; a
+differential test already exists (`vm_agrees_with_the_ast_engine`).
+
+**Expected effect:** less maintenance risk; enables P4 for both engines in one
+place.
+
+## 4. Measurement plan and acceptance
+
+- Harness: `cargo test -p regexp --release --test perf -- --ignored --nocapture`
+  (`tests/perf.rs`).
+- For every phase record ns/iter before/after in the same session, both
+  `SLAG_REGEXP_VM=0` and `SLAG_REGEXP_VM=1` (and unset), as the existing
+  journal does.
+- Correctness gates per phase: `cargo test -p regexp` (all 52 tests, in all
+  three seam modes), plus the VM differential test
+  (`vm_agrees_with_the_ast_engine` and `..._on_random_patterns`,
+  `vm.rs:1417`, `:1695`).
+- Runtime gates: `cargo test -p runtime --lib` and the `built-ins/RegExp`
+  sweep (`just sweep built-ins`), which must stay 0 fail / 0 crash / 0 hang.
+- Every phase adds a `tests/perf.rs` case that would have moved, and an
+  assertion (alloc count or result) proving the fast path is taken.
+- Suggested order: P2 -> P3 -> P1 -> P5 -> P4 -> P6 -> P8 -> P7 -> P9.
+
+## 5. Risks and non-goals
+
+- **Semantics**: the engine is leftmost-first with captures; every optimization
+  must preserve capture spans. The VM differential tests and the test262 RegExp
+  sweep are the safety nets.
+- **Non-goals**: rewriting the engine as a lazy DFA; JIT-compiling regexps;
+  translating the engine to byte-oriented (UTF-8) matching. The engine operates
+  on UTF-16 code units by design (the JS string representation), and changing
+  that is out of scope.
+- **Stale docs**: ADR 011 records that the `Inst` VM was never built, but
+  `vm.rs` now exists and is the default for scan-plan shapes. A follow-up
+  should supersede ADR 011 rather than editing its history.
